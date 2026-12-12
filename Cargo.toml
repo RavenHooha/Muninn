@@ -1,0 +1,7 @@
+# The kernel is deliberately not a member. It builds for bare metal
+# (x86_64-unknown-none) while xtask builds for this machine, and one
+# workspace cannot hold two default targets without a fight.
+[workspace]
+resolver = "2"
+members = ["xtask"]
+exclude = ["kernel"]

@@ -1,0 +1,133 @@
+//! The framebuffer, and a console drawn into it.
+//!
+//! The bootloader hands us a linear framebuffer and leaves. There is no
+//! firmware text mode to fall back on, so drawing glyphs ourselves is the
+//! only way to put a character on the screen.
+
+use bootloader_api::info::{FrameBufferInfo, PixelFormat};
+use core::fmt::{self, Write};
+use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
+use spin::Mutex;
+
+const HEIGHT: RasterHeight = RasterHeight::Size16;
+const WEIGHT: FontWeight = FontWeight::Regular;
+const LINE_GAP: usize = 2;
+const MARGIN: usize = 8;
+
+pub struct Screen {
+    buf: &'static mut [u8],
+    info: FrameBufferInfo,
+    x: usize,
+    y: usize,
+}
+
+impl Screen {
+    pub fn new(buf: &'static mut [u8], info: FrameBufferInfo) -> Self {
+        let mut s = Self { buf, info, x: MARGIN, y: MARGIN };
+        s.clear();
+        s
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.fill(0);
+        self.x = MARGIN;
+        self.y = MARGIN;
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.info.width, self.info.height)
+    }
+
+    /// One pixel. `v` is an intensity the glyph rasteriser produced; the
+    /// pixel format decides where the bytes go.
+    fn pixel(&mut self, x: usize, y: usize, v: u8) {
+        if x >= self.info.width || y >= self.info.height {
+            return;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        let off = (y * self.info.stride + x) * bpp;
+        if off + bpp > self.buf.len() {
+            return;
+        }
+        let px = match self.info.pixel_format {
+            // Amber on black. Easier on the eye than white at 3am.
+            PixelFormat::Bgr => [v / 3, (v as u16 * 8 / 10) as u8, v, 0],
+            PixelFormat::Rgb => [v, (v as u16 * 8 / 10) as u8, v / 3, 0],
+            PixelFormat::U8 => [v, 0, 0, 0],
+            _ => [v, v, v, 0],
+        };
+        self.buf[off..off + bpp].copy_from_slice(&px[..bpp]);
+    }
+
+    fn newline(&mut self) {
+        self.x = MARGIN;
+        self.y += HEIGHT.val() + LINE_GAP;
+        if self.y + HEIGHT.val() >= self.info.height {
+            // No scrolling yet. Wrapping to the top is wrong but visible,
+            // which beats silently running off the bottom.
+            self.clear();
+        }
+    }
+
+    fn glyph(&mut self, c: char) {
+        match c {
+            '\n' => return self.newline(),
+            '\r' => {
+                self.x = MARGIN;
+                return;
+            }
+            _ => {}
+        }
+        let w = get_raster_width(WEIGHT, HEIGHT);
+        if self.x + w >= self.info.width {
+            self.newline();
+        }
+        // Anything the font does not cover becomes a block, so a missing
+        // glyph is obvious rather than invisible.
+        let r = match get_raster(c, WEIGHT, HEIGHT) {
+            Some(r) => r,
+            None => get_raster('\u{fffd}', WEIGHT, HEIGHT)
+                .or_else(|| get_raster('?', WEIGHT, HEIGHT))
+                .expect("font has no fallback glyph"),
+        };
+        for (dy, row) in r.raster().iter().enumerate() {
+            for (dx, &v) in row.iter().enumerate() {
+                self.pixel(self.x + dx, self.y + dy, v);
+            }
+        }
+        self.x += w;
+    }
+}
+
+impl Write for Screen {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars() {
+            self.glyph(c);
+        }
+        Ok(())
+    }
+}
+
+pub static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
+
+pub fn init(buf: &'static mut [u8], info: FrameBufferInfo) {
+    *SCREEN.lock() = Some(Screen::new(buf, info));
+}
+
+#[doc(hidden)]
+pub fn _print(args: fmt::Arguments) {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        s.write_fmt(args).ok();
+    }
+}
+
+/// Writes to the screen and the serial port at once. Serial is the record,
+/// the screen is the proof it booted.
+#[macro_export]
+macro_rules! println {
+    () => ($crate::println!(""));
+    ($($arg:tt)*) => {{
+        $crate::screen::_print(format_args!("{}\n", format_args!($($arg)*)));
+        $crate::serial_println!($($arg)*);
+    }};
+}

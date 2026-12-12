@@ -1,0 +1,7 @@
+# The bootloader crate compiles its own BIOS boot sector and UEFI loader,
+# which needs -Z build-std and therefore nightly. Normal for OS work; the
+# kernel itself uses no nightly features.
+[toolchain]
+channel = "nightly"
+components = ["rust-src", "llvm-tools"]
+targets = ["x86_64-unknown-none"]

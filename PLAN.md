@@ -1,0 +1,361 @@
+# Heka
+
+An operating system, written from scratch, in Rust.
+
+Named for the Egyptian Heka — not a god *of* magic but magic itself: the
+animating force that makes creation work at all. Everything else in the
+cosmos functions because Heka is underneath it. That is what a kernel is.
+
+## What this is for
+
+Full control of the machine. Nothing running that we did not put there, and
+nothing leaving it that we did not send. Every line readable.
+
+## The honest shape of it
+
+This is a long project. Not "a big weekend" long — long. The plan below is
+staged so that **every stage ends in something that visibly works**, because a
+project measured in years dies if the only reward is at the end.
+
+Phases 1-6 are reachable by two people. Phase 7 is reachable. Phase 8 is where
+real operating systems spend decades, and it is laid out honestly rather than
+pretended away.
+
+---
+
+## Phase 0 — Rust (ongoing, parallel to everything)
+
+Kernel work is a bad first Rust project: no standard library, no allocator, no
+`println!`, and every mistake is a triple fault with no message. Learn the
+language on normal code first.
+
+- **The Book** — doc.rust-lang.org/book. Chapters 1-10 cover everything needed
+  for phases 1-3. Ownership and borrowing are the whole game; the rest is syntax.
+- **rustlings** — small broken programs you fix. Best drill for ownership.
+- You already ship Rust in Vision and Isimud. Change those rather than read about
+  changing them. [[sean-learns-by-doing]]
+
+The kernel will wait. It is not going anywhere.
+
+---
+
+## Phase 1 — It boots and says something
+
+**Deliverable: QEMU opens, the screen is ours, text comes out over serial.**
+
+- `bootloader_api` hands us a framebuffer and a memory map
+- Serial driver (COM1, port 0x3F8) — ~40 lines, and it is how we debug everything
+  after this. First thing that works, last thing to break.
+- Framebuffer writer: pixels, then a bitmap font, then a scrolling console
+- Panic handler that prints instead of silently halting
+
+Weeks. The hard part is the build plumbing, not the code.
+
+## Phase 2 — Memory
+
+**Deliverable: `Box::new` works. We have a heap.**
+
+- Physical frame allocator over the bootloader's memory map
+- Page tables: map, unmap, and understand why the recursive trick exists
+- A heap allocator, then `alloc` — `Vec`, `String`, `Box`
+- Guard pages, so a stack overflow is a fault and not silent corruption
+
+This is the phase that teaches you what an OS actually is.
+
+## Phase 3 — Interrupts and time
+
+**Deliverable: two things run at once.**
+
+- IDT, exception handlers that print a useful register dump
+- PIC or APIC, timer interrupt
+- Context switching, then a preemptive round-robin scheduler
+- Spinlocks, and the first real lesson in what "interrupt safety" means
+
+## Phase 4 — Userland
+
+**Deliverable: an unprivileged program runs, and cannot crash the kernel.**
+
+- Ring 3, TSS, separate address spaces per process
+- `syscall`/`sysret`
+- A tiny syscall set: write, exit, yield, alloc
+- A loader for our own executable format first — simpler than PE, and it proves
+  the machinery before adding format complexity
+
+## Phase 5 — Storage
+
+**Deliverable: it boots off a real disk and reads real files.**
+
+- PCI enumeration (needed again, much harder, in phase 8)
+- AHCI or NVMe driver
+- FAT32 to start — ugly, documented, and every machine can read it
+- A virtual filesystem layer so the ugly part is replaceable later
+
+## Phase 6 — The Win32 personality
+
+**Deliverable: a Windows `.exe` we did not compile, running on our kernel.**
+
+This is the milestone that makes the project feel real.
+
+- PE loader: headers, section mapping, import resolution, relocations
+- A `ntdll` shim mapping Win32 calls to our syscalls
+- `kernel32` subset: `GetStdHandle`, `WriteConsoleW`, `ReadConsoleW`, `HeapAlloc`,
+  `HeapFree`, `GetCommandLineW`, `ExitProcess`, `CreateFileW`, `GetLastError`
+- Target: console-mode binaries (PE subsystem 3). Start with something tiny
+  compiled by MSVC, work up to real CLI tools.
+
+Thirty-ish functions gets the first one running. This is weeks, not years,
+**provided phases 1-5 are solid.**
+
+## Phase 7 — Our own graphics
+
+**Deliverable: windows, drawn by us.**
+
+- Compositor over the framebuffer
+- Window manager, input routing, a shell
+- Our own GUI API — *not* GDI. We design this one.
+
+Still CPU rendering. Still no GPU. Entirely achievable.
+
+---
+
+## Phase 8 — The long tier
+
+Everything above gets us a real, usable, self-written OS. It does not get us
+M&M. This is what stands between those two, laid out in order of difficulty.
+
+### 8a. Networking
+TCP/IP stack, an e1000 or Realtek driver. Well-trodden; `smoltcp` exists in Rust
+and is a legitimate shortcut. **Months.**
+
+### 8b. Audio
+Intel HDA driver, a mixer. Tedious, documented, bounded. **Months.**
+
+### 8c. The GPU
+
+Your point stands and it changes the picture. The open pieces:
+
+- **nvidia-open** — NVIDIA's kernel modules, GPL/MIT, Turing and newer. Your 3060
+  qualifies.
+- **GSP firmware** — a RISC-V core *on the card* runs NVIDIA's firmware. This is
+  why they could open the kernel module: most of the logic moved onto the GPU.
+  The blob stays closed, but we load it rather than write it.
+- **NVK** — a fully open Vulkan driver in Mesa, now genuinely usable.
+
+So the stack exists in source. The cost is not secrecy, it is shape: every one of
+those is written against Linux's DMA mapping, IOMMU, PCI, scheduler and DRM
+subsystems. Porting means either building a Linux-compatible kernel API layer, or
+rewriting against ours. Plus porting Mesa, which assumes a POSIX userland.
+
+**Years. The single largest item in this document, and the one most likely to
+decide whether the project reaches phase 9.**
+
+### 8d. Direct3D
+M&M is Unity on D3D11. **DXVK** translates D3D to Vulkan and is open source.
+Once Vulkan works, this is a port rather than an invention. **Months.**
+
+### 8e. Win32 GUI
+`user32`, `gdi32`, the message pump, the window manager the apps expect, plus
+the C runtime, COM, and whatever Unity touches. Wine has spent thirty-three
+years here with hundreds of contributors. Either we port Wine's code, or we
+write it. **This is the decade.**
+
+---
+
+## Phase 9 — M&M
+
+Needs: kernel, drivers, filesystem, network, audio, GPU, Vulkan, D3D, Win32 GUI.
+Everything above, working together.
+
+Stated plainly so nobody is surprised later: **phases 1-7 are a project. Phase 8
+is a career.** Both are legitimate. The ordering is what matters — each phase is
+worth having on its own, so stopping anywhere still leaves something real.
+
+---
+
+## What we are not doing
+
+- Writing a GPU driver from nothing. We port the open one or we do not have a GPU.
+- Writing our own Vulkan. NVK exists.
+- Writing our own D3D. DXVK exists.
+- Chasing binary driver compatibility with Windows. That is the wall ReactOS has
+  been standing in front of since 1996.
+
+## Next action
+
+Phase 1, stage 1: boot in QEMU and print over serial. The scaffold is already in
+this repo. QEMU needs installing before any of it can be seen.
+
+---
+
+# Performance
+
+Speed in an operating system is not won by micro-optimising. It is won by a
+handful of architectural choices made early, each of which puts a ceiling on
+everything above it. Those are listed here so they are made deliberately
+rather than by accident.
+
+## Decisions that cannot be walked back
+
+**Monolithic kernel, not a microkernel.** Microkernels are the more elegant
+design and every service call becomes inter-process communication — a context
+switch where a function call would do. L4 spent decades making that cheap and
+it is still the dominant cost. Linux and NT are both effectively monolithic
+for this reason. Changing this later is a rewrite, not a refactor.
+
+**`syscall` / `sysret`, never `int 0x80`.** Roughly two orders of magnitude
+apart. There is no reason to implement the slow one first.
+
+**PCID from the start.** Every address-space switch flushes the TLB unless
+process context identifiers are used. Retrofitting PCID means touching every
+mapping path. Design for it in phase 2, use it in phase 4.
+
+**Huge page support in the page tables from day one.** 2MB pages collapse TLB
+pressure for anything with a large working set. A virtual memory layer written
+for 4KB only has to be reworked to add them.
+
+**Per-CPU data structures, no big kernel lock.** Linux spent ten years
+removing theirs. Start where they finished: per-CPU run queues, per-CPU
+allocator caches, and locks that protect one structure rather than a
+subsystem.
+
+**Completion-based I/O, not blocking calls everywhere.** Shared-memory
+submission and completion rings — io_uring's model — rather than a syscall per
+operation. This was hard to retrofit onto Linux precisely because the blocking
+model came first.
+
+**Measurement infrastructure in phase 1.** A cycle counter, a way to time a
+region, and a way to dump the numbers over serial. Built before there is
+anything worth measuring, because "we will add benchmarks later" means there
+is no baseline when a regression lands.
+
+## Shortcuts that are allowed, because they are reversible
+
+These get taken to keep the project moving. Each one is behind an interface so
+replacing it is local work.
+
+- **Round-robin scheduler first.** A good scheduler needs real workloads to
+  tune against. Swap it once there are any.
+- **FAT32 first.** Ugly and slow, universally readable, and behind a VFS layer
+  so a real filesystem replaces it without touching callers.
+- **A simple heap allocator first,** replaced by slab/slub once allocation
+  patterns are visible.
+- **CPU rendering in phase 7.** The GPU is phase 8 regardless.
+
+## The thing that actually makes it feel fast
+
+Not the kernel. Windows is not slow because NT is slow — NT is good. It is
+slow because of what runs on top: indexing, telemetry, Defender scanning every
+read, a deep compositor, and a service for everything.
+
+An OS with nothing running on it is fast by default. Keeping it that way is a
+discipline about what gets added, and it is the same discipline as the privacy
+goal. Every daemon has to justify itself.
+
+---
+
+# The design principle
+
+**Whatever you are running gets the machine. Everything else gets out of the
+way or does not exist.**
+
+Boot to a console. The graphical shell is a program you start, not a layer
+that is always underneath you. When it is not running it costs nothing —
+no compositor, no window server, no process at all. Hyprland on a minimal
+Linux is the right reference point for how it should feel.
+
+This is not a preference about aesthetics. It decides several things in the
+kernel, and they belong on the list that cannot be walked back.
+
+## Tickless from the start
+
+A conventional kernel fires a timer interrupt on every core hundreds or
+thousands of times a second, whether or not there is anything to do. A core
+running one task should receive **no** interrupts at all.
+
+Linux calls this `nohz_full` and it was retrofitted painfully. Designing the
+scheduler and timer subsystem around dynamic ticks from the beginning is the
+difference between "all resources to that thing" as a slogan and as a fact.
+
+## Core isolation as a normal operation
+
+Hand a task one or more cores outright — no other thread scheduled there, no
+timer, no kernel housekeeping. The rest of the system runs on what is left.
+On Linux this is `isolcpus` and it is an obscure boot parameter. Here it
+should be the ordinary way to run something that matters.
+
+## Focus is a kernel concept
+
+Most operating systems treat every process as equal and bolt priority on
+afterwards. The kernel should know which task has the user's attention and
+bias scheduling, I/O ordering and memory reclaim toward it by default,
+without the task asking.
+
+## The compositor must be able to disappear
+
+On Windows, DWM composites every frame: the application renders, then the
+compositor copies and composes it, costing GPU time and a frame of latency.
+Exclusive fullscreen exists to escape that.
+
+Our compositor gets direct scanout as the normal path, not an optimisation —
+a fullscreen surface goes straight to the display with no composition pass.
+And since the compositor is only a program, it can simply not be running.
+
+## No background anything
+
+No indexer. No telemetry. No update service. No scanner reading every file.
+Nothing periodic that the user did not ask for.
+
+This is the same rule as the privacy goal arrived at from the other
+direction, which is a good sign the project has one idea rather than two.
+Every daemon has to justify its existence, and the default answer is no.
+
+---
+
+# Boot integrity
+
+A bootkit loads before the operating system does, which means the operating
+system can never detect it — by the time our code runs, we are already
+running on top of the thing we would be looking for. The defence has to come
+from below us, which means the firmware and the TPM, and it has to be
+designed into the boot chain rather than added to it.
+
+Most of this belongs to phase 5, when there is a disk worth protecting. Two
+decisions are free now and expensive later.
+
+## Decided now
+
+**UEFI is the real target; BIOS is a convenience.** Legacy BIOS boot has no
+verification of any kind. We build a BIOS image today because it is the
+shorter path in QEMU, but nothing should come to depend on it, and it gets
+dropped rather than carried.
+
+**Leave a slot for signatures in the boot chain.** Each stage should have a
+defined place to carry a signature over the next stage, even while that
+field is empty. Retrofitting verification means restructuring the handoff;
+leaving room for it costs nothing.
+
+## Phase 5 and later
+
+**Secure Boot with our own key.** The firmware verifies the bootloader before
+running it. There is no need to pay to be signed by Microsoft's CA — enroll
+our own Platform Key on our own machine, which is strictly better anyway
+because the trust root is ours.
+
+**Measured boot into the TPM.** Each stage hashes the next into a PCR before
+handing control over. Then seal the disk encryption key to those PCRs. This
+does not prevent tampering; it makes a tampered chain unable to unseal
+anything, which is the stronger property.
+
+**Verified all the way up.** Bootloader checks the kernel, kernel checks
+whatever it loads. No gap in which unsigned code executes.
+
+**Merkle-tree root filesystem.** Read-only system partition with every block
+verified as it is read, the way ChromeOS does it. This is why ChromeOS
+bootkits are effectively not a thing.
+
+**No runtime module loading.** Drivers compiled in means there is no
+module-loading path to subvert. This costs flexibility and is worth it.
+
+Below all of this is Intel Boot Guard or AMD PSB verifying the firmware
+itself. We do not control that layer, but it is worth knowing it is the
+floor — if firmware is compromised, nothing above it can help.

@@ -1,0 +1,94 @@
+//! Builds the kernel, wraps it in a bootable disk image, and optionally
+//! launches QEMU.
+//!
+//! The kernel is not a workspace member: it builds for x86_64-unknown-none
+//! and this builds for the host, and one workspace cannot hold two default
+//! targets without a fight. So this shells out to a second cargo.
+
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command};
+
+fn main() {
+    let run = std::env::args().any(|a| a == "run");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask must live one level below the workspace root")
+        .to_path_buf();
+
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    // Run *inside* kernel/ rather than pointing at its manifest from here.
+    // Cargo finds .cargo/config.toml by walking up from the working
+    // directory, not from the manifest, so building it from the workspace
+    // root silently targets the host. --target is passed as well so the
+    // right thing happens even if that file goes missing.
+    let status = Command::new(&cargo)
+        .current_dir(root.join("kernel"))
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["build", "--release", "--target", "x86_64-unknown-none"])
+        .status()
+        .expect("failed to run cargo for the kernel");
+    if !status.success() {
+        exit(status.code().unwrap_or(1));
+    }
+
+    let kernel = root.join("kernel/target/x86_64-unknown-none/release/heka-kernel");
+    if !kernel.exists() {
+        eprintln!("kernel binary not found at {}", kernel.display());
+        exit(1);
+    }
+
+    let out = root.join("target");
+    std::fs::create_dir_all(&out).ok();
+    let bios = out.join("heka-bios.img");
+    let uefi = out.join("heka-uefi.img");
+
+    bootloader::BiosBoot::new(&kernel)
+        .create_disk_image(&bios)
+        .expect("could not build the BIOS image");
+    bootloader::UefiBoot::new(&kernel)
+        .create_disk_image(&uefi)
+        .expect("could not build the UEFI image");
+
+    println!("bios image: {}", bios.display());
+    println!("uefi image: {}", uefi.display());
+
+    if run {
+        let qemu = find_qemu();
+        println!("running:    {}", qemu.display());
+        let status = Command::new(&qemu)
+            .args([
+                "-drive",
+                &format!("format=raw,file={}", bios.display()),
+                // Serial to this terminal. The whole debugging story.
+                "-serial",
+                "stdio",
+                "-m",
+                "256M",
+                // Triple faults print a register dump instead of silently
+                // rebooting in a loop.
+                "-no-reboot",
+                "-d",
+                "guest_errors",
+            ])
+            .status()
+            .expect("failed to launch qemu");
+        exit(status.code().unwrap_or(0));
+    }
+}
+
+fn find_qemu() -> PathBuf {
+    let name = if cfg!(windows) { "qemu-system-x86_64.exe" } else { "qemu-system-x86_64" };
+    if Command::new(name).arg("--version").output().is_ok() {
+        return PathBuf::from(name);
+    }
+    for guess in [
+        r"C:\Program Files\qemu\qemu-system-x86_64.exe",
+        r"C:\Program Files (x86)\qemu\qemu-system-x86_64.exe",
+    ] {
+        if Path::new(guess).exists() {
+            return PathBuf::from(guess);
+        }
+    }
+    eprintln!("qemu-system-x86_64 not found on PATH or in Program Files");
+    exit(1);
+}
