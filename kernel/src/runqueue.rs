@@ -1,0 +1,107 @@
+//! Per-core run queues, and stealing between them.
+//!
+//! The free-pool half of the design. Leased cores are governed
+//! explicitly; everything else is governed by nobody. There is no
+//! balancer, no central list, and no decision taken anywhere about where
+//! work should go — an idle core takes work from a busy neighbour and
+//! that is the entire algorithm.
+//!
+//! Cooperative by construction, which is the point. A core only steals
+//! when it has nothing of its own, and only from someone who has more
+//! than one item. Nothing is ever taken from a core that is using it.
+//!
+//! A double-ended queue so the two halves do not meet. The owner pushes
+//! and pops its own **back**; a thief takes from the **front**. On a
+//! queue of any depth they touch different cache lines and never contend
+//! at all, which is the difference between stealing being free and
+//! stealing being the reason you are slow.
+
+use alloc::collections::VecDeque;
+use core::sync::atomic::Ordering;
+use spin::Mutex;
+
+use crate::percpu::MAX_CPUS;
+
+/// What a core is asked to do. A thread id for now; phase 4 makes these
+/// real tasks with their own address spaces.
+pub type Work = u64;
+
+#[repr(align(64))]
+struct Queue(Mutex<VecDeque<Work>>);
+
+/// One queue per core, each on its own cache line. Sharing a line here
+/// would mean a core pushing to its own queue invalidates a neighbour's,
+/// which is contention invented out of nothing but layout.
+static QUEUES: [Queue; MAX_CPUS] = [const { Queue(Mutex::new(VecDeque::new())) }; MAX_CPUS];
+
+/// The owner's end.
+pub fn push(cpu: u32, w: Work) {
+    QUEUES[cpu as usize].0.lock().push_back(w);
+}
+
+pub fn pop(cpu: u32) -> Option<Work> {
+    QUEUES[cpu as usize].0.lock().pop_back()
+}
+
+pub fn len(cpu: u32) -> usize {
+    QUEUES[cpu as usize].0.lock().len()
+}
+
+/// Takes one item from the far end of another core's queue.
+///
+/// Refuses to take the last item. A core down to one task is not a core
+/// with work to spare, and taking it means the victim immediately goes
+/// looking for work itself — two cores doing nothing but passing a
+/// single task back and forth.
+fn steal_from(victim: u32) -> Option<Work> {
+    let mut q = QUEUES[victim as usize].0.lock();
+    if q.len() < 2 {
+        return None;
+    }
+    q.pop_front()
+}
+
+/// Something to do, from this core or from a neighbour.
+///
+/// The scan starts at the next core along rather than always at zero, so
+/// that sixteen idle cores do not all descend on cpu 0 together. Nothing
+/// coordinates this; the offset is enough.
+pub fn take(cpu: u32, cores: u32) -> Option<Work> {
+    if let Some(w) = pop(cpu) {
+        return Some(w);
+    }
+    if !crate::lease::is_free(cpu) {
+        // A leased core does not go hunting. Its holder decides what it
+        // runs, and wandering off to help the free pool is exactly the
+        // interference a lease exists to prevent.
+        return None;
+    }
+
+    for i in 1..cores {
+        let victim = (cpu + i) % cores;
+        // Never steal from a leased core. Its queue is not ours to touch.
+        if !crate::lease::is_free(victim) {
+            continue;
+        }
+        if let Some(w) = steal_from(victim) {
+            if let Some(me) = crate::percpu::get(cpu as usize) {
+                me.stolen_by.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(them) = crate::percpu::get(victim as usize) {
+                them.stolen_from.fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(w);
+        }
+    }
+    None
+}
+
+pub fn total() -> usize {
+    (0..MAX_CPUS).map(|i| QUEUES[i].0.lock().len()).sum()
+}
+
+pub fn clear() {
+    for q in QUEUES.iter() {
+        q.0.lock().clear();
+    }
+}

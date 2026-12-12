@@ -22,6 +22,7 @@ pub mod lease;
 pub mod memory;
 pub mod percpu;
 pub mod pmu;
+pub mod runqueue;
 pub mod screen;
 pub mod smp;
 pub mod thread;
@@ -104,6 +105,12 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
     gdt::init();
     interrupts::init();
+    // The boot processor needs its block before anything calls this(),
+    // and that is almost everything. Doing it inside the SMP bring-up
+    // was fine until the bring-up moved to the end, at which point every
+    // gs: load in between was reading address zero.
+    unsafe { percpu::install(percpu::alloc(0, 0)) };
+
     let caps = apic::caps();
     // MMIO must not be cached, which the bootloader's blanket physical
     // mapping does not arrange, so the APIC page gets its own mapping.
@@ -166,14 +173,20 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         None => println!("  processors    firmware gave no RSDP"),
     }
 
-    if let Some(rsdp) = boot_info.rsdp_addr.into_option() {
-        if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
+    let ncpus = boot_info
+        .rsdp_addr
+        .into_option()
+        .and_then(|r| unsafe { acpi::topology(phys_offset, r) })
+        .map(|t| {
             println!("  processors    {} found, we are apic {}", t.cpus.len(), t.bsp);
-        }
-    }
+            t.cpus.len() as u32
+        })
+        .unwrap_or(1);
 
     println!("");
     threads();
+
+    stealing(ncpus);
 
     // Starting the other cores is the only thing in here that can reset
     // the machine, so it does not happen unless it is asked for. Left
@@ -205,6 +218,63 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     halt()
 }
 
+/// The free pool: no balancer, no central list, and no decision taken
+/// anywhere about where work should go.
+fn stealing(cores: u32) {
+    use core::sync::atomic::Ordering;
+
+    println!("");
+    println!("  ---- the free pool ----");
+
+    runqueue::clear();
+
+    // Everything dumped on one core, which is the worst case and the one
+    // a balancer exists to fix. Nothing here balances; the other cores
+    // simply come and take it.
+    const WORK: u64 = 4_000;
+    for i in 0..WORK {
+        runqueue::push(0, i);
+    }
+    println!("  {} items, all pushed onto cpu 0. {} cores in the pool.",
+             WORK, cores);
+
+    // Drained by this core alone, since the others are halted, so this
+    // measures the mechanism rather than the parallelism. Real
+    // distribution is phase 4, once the other cores run a scheduler loop
+    // instead of a halt loop.
+    let mut taken = 0u64;
+    let start = time::cycles();
+    while runqueue::take(0, cores).is_some() {
+        taken += 1;
+    }
+    let took = time::cycles() - start;
+    println!("  drained {} items in {} cycles ({} per item)",
+             taken, took, took / taken.max(1));
+
+    // And the half that matters: a core that is leased does not go
+    // hunting, and nobody hunts on it.
+    runqueue::clear();
+    for i in 0..100 {
+        runqueue::push(1, i);
+    }
+    let l = lease::grant("held", lease::CoreSet::of(1)).ok();
+    let got = runqueue::take(0, cores);
+    println!("  cpu 1 holds 100 items and is leased.");
+    println!("  cpu 0 looking for work finds: {:?}", got);
+    println!("  a lease is not a hint - its queue is not ours to touch.");
+    if let Some(l) = l {
+        lease::revoke(l.id);
+    }
+    let got = runqueue::take(0, cores);
+    println!("  after revoking, cpu 0 finds: {:?}", got);
+
+    let me = percpu::this();
+    println!("  cpu 0 stole {} times, was stolen from {} times",
+             me.stolen_by.load(Ordering::Relaxed),
+             me.stolen_from.load(Ordering::Relaxed));
+    runqueue::clear();
+}
+
 /// Nothing to read the screen with yet, so results have to sit there long
 /// enough to photograph.
 fn pause(cycles: u64) {
@@ -224,10 +294,6 @@ fn bring_up(
 
     println!("");
     serial_println!("  ---- bringing up the other cores ----");
-
-    // The boot processor gets a block of its own first, so that `this()`
-    // works everywhere rather than on three cores out of four.
-    unsafe { percpu::install(percpu::alloc(0, t.bsp)) };
 
     let (pml4, _) = x86_64::registers::control::Cr3::read();
 
