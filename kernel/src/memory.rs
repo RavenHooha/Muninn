@@ -14,6 +14,8 @@ use x86_64::{PhysAddr, VirtAddr};
 
 pub const PAGE: u64 = 4096;
 pub const HUGE: u64 = 2 * 1024 * 1024;
+/// Everything under this stays untouched. See the comment in `new`.
+pub const LOW_RESERVED: u64 = 1024 * 1024;
 
 /// # Safety
 /// `phys_offset` must be where the bootloader mapped all of physical memory,
@@ -82,10 +84,14 @@ impl FrameAlloc {
         // real buddy allocator in a later phase replaces all of this.
         let mut best: Option<(u64, u64)> = None;
         for r in regions.iter().filter(|r| r.kind == MemoryRegionKind::Usable) {
-            let len = r.end - r.start;
+            let start = r.start.max(LOW_RESERVED);
+            if start >= r.end {
+                continue;
+            }
+            let len = r.end - start;
             a.total += len;
             if best.map_or(true, |(_, bl)| len > bl) {
-                best = Some((r.start, len));
+                best = Some((start, len));
             }
         }
         let mut reserved: Option<(u64, u64)> = None;
@@ -103,7 +109,12 @@ impl FrameAlloc {
         // Pass two: record what is left as runs to bump through. No frame
         // is touched here, which is the whole point.
         for r in regions.iter().filter(|r| r.kind == MemoryRegionKind::Usable) {
-            let start = (r.start + PAGE - 1) & !(PAGE - 1);
+            // Nothing below one megabyte. It holds BIOS structures, the
+            // real-mode interrupt table, and the page the SMP trampoline
+            // is copied to — and a startup interrupt can only name a page
+            // down here, so that one is not negotiable. Handing these out
+            // meant the trampoline landed on top of a live page table.
+            let start = (r.start.max(LOW_RESERVED) + PAGE - 1) & !(PAGE - 1);
             let end = r.end & !(PAGE - 1);
             if start >= end {
                 continue;

@@ -192,6 +192,54 @@ pub fn disarm() {
     }
 }
 
+// Interrupt Command Register. xAPIC splits it across two 32-bit halves
+// at 0x300 and 0x310; x2APIC has one 64-bit MSR.
+const ICR_LOW: usize = 0x300;
+const ICR_HIGH: usize = 0x310;
+const X2APIC_ICR: u32 = 0x830;
+
+const DELIVERY_INIT: u32 = 0b101 << 8;
+const DELIVERY_STARTUP: u32 = 0b110 << 8;
+const LEVEL_ASSERT: u32 = 1 << 14;
+const DELIVERY_PENDING: u32 = 1 << 12;
+
+fn send_ipi(apic_id: u32, low: u32) {
+    match *MODE.lock() {
+        Mode::X2ApicDeadline => unsafe {
+            Msr::new(X2APIC_ICR).write(((apic_id as u64) << 32) | low as u64)
+        },
+        Mode::XApicOneShot => unsafe {
+            // The destination must be written first: writing the low half
+            // is what sends it.
+            wr(ICR_HIGH, apic_id << 24);
+            wr(ICR_LOW, low);
+            // Wait for the hardware to take it before touching the
+            // register again, or the next write is silently lost. Bounded:
+            // spinning forever on a status bit turns a device that does
+            // not behave as documented into a hung machine.
+            let deadline = crate::time::cycles() + 10_000_000;
+            while rd(ICR_LOW) & DELIVERY_PENDING != 0 {
+                if crate::time::cycles() > deadline {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        },
+        Mode::None => {}
+    }
+}
+
+/// Resets the target core and leaves it waiting for a startup interrupt.
+pub fn ipi_init(apic_id: u32) {
+    send_ipi(apic_id, DELIVERY_INIT | LEVEL_ASSERT);
+}
+
+/// Tells it to begin executing at `vector * 0x1000`. Eight bits of vector
+/// is why the trampoline has to live below one megabyte.
+pub fn ipi_startup(apic_id: u32, vector: u8) {
+    send_ipi(apic_id, DELIVERY_STARTUP | LEVEL_ASSERT | vector as u32);
+}
+
 /// This core's local APIC id. The only way to know which core we are.
 pub fn id() -> u32 {
     match *MODE.lock() {

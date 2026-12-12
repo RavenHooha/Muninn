@@ -20,6 +20,7 @@ pub mod interrupts;
 pub mod memory;
 pub mod pmu;
 pub mod screen;
+pub mod smp;
 pub mod thread;
 pub mod serial;
 pub mod time;
@@ -158,6 +159,12 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         None => println!("  processors    firmware gave no RSDP"),
     }
 
+    if let Some(rsdp) = boot_info.rsdp_addr.into_option() {
+        if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
+            bring_up(&t, phys_offset, &mut mapper, &mut frames);
+        }
+    }
+
     println!("");
     threads();
 
@@ -165,6 +172,67 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     println!("  phase 3b complete. threads run and hand the core over.");
 
     halt()
+}
+
+fn bring_up(
+    t: &acpi::Topology,
+    phys_offset: x86_64::VirtAddr,
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+    frames: &mut memory::FrameAlloc,
+) {
+    use core::sync::atomic::Ordering;
+
+    println!("");
+    serial_println!("  ---- bringing up the other cores ----");
+
+    let (pml4, _) = x86_64::registers::control::Cr3::read();
+
+    // The trampoline must be identity-mapped before any of this works.
+    // The instant the application processor sets CR0.PG it starts using
+    // these page tables, and its instruction pointer is still a low
+    // physical address — which our mappings put nowhere, because physical
+    // memory lives at a high offset. Unmapped RIP, no IDT on that core,
+    // triple fault, and the machine goes down with it.
+    {
+        use x86_64::structures::paging::{Mapper, Page, PageTableFlags, PhysFrame, Size4KiB};
+        let page: Page<Size4KiB> =
+            Page::containing_address(x86_64::VirtAddr::new(smp::BASE));
+        let frame: PhysFrame<Size4KiB> =
+            PhysFrame::containing_address(x86_64::PhysAddr::new(smp::BASE));
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+        match unsafe { mapper.map_to(page, frame, flags, frames) } {
+            Ok(f) => f.flush(),
+            Err(e) => {
+                serial_println!("  could not identity-map the trampoline: {:?}", e);
+                return;
+            }
+        }
+    }
+
+    unsafe { smp::install(phys_offset, pml4.start_address().as_u64(), &[]) };
+    serial_println!("  trampoline installed at {:#x}, pml4 {:#x}",
+                    smp::BASE, pml4.start_address().as_u64());
+
+    for c in t.cpus.iter().filter(|c| c.apic_id != t.bsp && (c.enabled || c.online_capable)) {
+        let i = smp::next_stack_index();
+        let rsp = smp::stack_for(i);
+        let ok = smp::start(phys_offset, c.apic_id, rsp);
+        let stage = smp::progress(phys_offset);
+        serial_println!(
+            "  apic {:<3} {}  (got as far as {})",
+            c.apic_id,
+            if ok { "online " } else { "FAILED " },
+            match stage {
+                0 => "nowhere - the startup interrupt did nothing",
+                1 => "real mode",
+                2 => "protected mode",
+                3 => "long mode",
+                _ => "somewhere unexpected",
+            }
+        );
+    }
+    serial_println!("  {} of {} cores online",
+                    smp::ONLINE.load(Ordering::SeqCst), t.cpus.len());
 }
 
 static PING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

@@ -1,0 +1,236 @@
+//! Starting the other cores.
+//!
+//! An application processor wakes in **16-bit real mode**, the way a PC
+//! did in 1981, and has to be walked up through protected mode into long
+//! mode by hand. The firmware does this for the boot processor before we
+//! ever run; for the others it is our job.
+//!
+//! The trampoline is copied to a page below 1MiB because the startup
+//! interrupt carries a page number, not an address — eight bits, so the
+//! target must live in the first megabyte.
+//!
+//! Everything here uses **absolute addresses**, not labels. The code is
+//! assembled at one address and executed at another, so a label would
+//! point into the kernel image rather than the copy. Fixed offsets inside
+//! a known page avoid relocation entirely, at the cost of looking
+//! primitive — which it is.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+use x86_64::registers::model_specific::Msr;
+use x86_64::VirtAddr;
+
+/// Where the trampoline is copied. Page 8, so the SIPI vector is 0x08.
+pub const BASE: u64 = 0x8000;
+pub const VECTOR: u8 = (BASE / 0x1000) as u8;
+
+// Fixed layout within the page.
+const OFF_PROT32: u64 = 0x100;
+const OFF_LONG64: u64 = 0x200;
+const OFF_GDT: u64 = 0x300;
+const OFF_GDTR32: u64 = 0x330;
+const OFF_GDTR64: u64 = 0x340;
+const OFF_PML4: u64 = 0x380;
+const OFF_STACK: u64 = 0x388;
+const OFF_ENTRY: u64 = 0x390;
+/// Written by the AP at each stage, so a core that dies says where.
+const OFF_PROGRESS: u64 = 0x398;
+
+core::arch::global_asm!(
+    r#"
+.section .rodata
+.align 16
+.global HEKA_TRAMPOLINE
+.global HEKA_TRAMPOLINE_END
+HEKA_TRAMPOLINE:
+.code16
+    cli
+    cld
+    xor  ax, ax
+    mov  ds, ax
+    mov  es, ax
+    mov  ss, ax
+    mov  byte ptr [0x8398], 1      // reached real mode
+
+    lgdt [0x8330]
+    mov  eax, cr0
+    or   eax, 1
+    mov  cr0, eax
+    // Far jump to an absolute address: the page is always at 0x8000.
+    .byte 0x66, 0xEA
+    .long 0x8100
+    .word 0x08
+
+.space 0x100 - (. - HEKA_TRAMPOLINE)
+.code32
+    mov  ax, 0x10
+    mov  ds, ax
+    mov  es, ax
+    mov  ss, ax
+    mov  byte ptr [0x8398], 2      // reached protected mode
+
+    // PAE. Long mode will not engage without it.
+    mov  eax, cr4
+    or   eax, 1 << 5
+    mov  cr4, eax
+
+    mov  eax, [0x8380]             // the kernel's PML4
+    mov  cr3, eax
+
+    mov  ecx, 0xC0000080           // EFER
+    rdmsr
+    or   eax, 1 << 8               // long mode enable
+    or   eax, 1 << 11              // NXE, since our mappings set NO_EXECUTE
+    wrmsr
+
+    mov  eax, cr0
+    or   eax, 1 << 31              // paging on; long mode activates here
+    mov  cr0, eax
+
+    lgdt [0x8340]
+    .byte 0xEA
+    .long 0x8200
+    .word 0x18
+
+.space 0x200 - (. - HEKA_TRAMPOLINE)
+.code64
+    mov  byte ptr [0x8398], 3      // reached long mode
+    mov  ax, 0x20
+    mov  ds, ax
+    mov  es, ax
+    mov  ss, ax
+    mov  rsp, [0x8388]
+    mov  rax, [0x8390]
+    jmp  rax
+
+.space 0x300 - (. - HEKA_TRAMPOLINE)
+    // GDT: null, code32, data32, code64, data64
+    .quad 0x0000000000000000
+    .quad 0x00CF9A000000FFFF
+    .quad 0x00CF92000000FFFF
+    .quad 0x00AF9A000000FFFF
+    .quad 0x00AF92000000FFFF
+
+.space 0x330 - (. - HEKA_TRAMPOLINE)
+    .word 0x27                     // 5 entries * 8 - 1
+    .long 0x8300
+
+.space 0x340 - (. - HEKA_TRAMPOLINE)
+    .word 0x27
+    .quad 0x8300
+
+.space 0x400 - (. - HEKA_TRAMPOLINE)
+HEKA_TRAMPOLINE_END:
+"#
+);
+
+unsafe extern "C" {
+    static HEKA_TRAMPOLINE: u8;
+    static HEKA_TRAMPOLINE_END: u8;
+}
+
+pub static ONLINE: AtomicU32 = AtomicU32::new(1);
+static NEXT_STACK: AtomicU32 = AtomicU32::new(0);
+
+/// Where an application processor lands once it is in long mode.
+extern "C" fn ap_main() -> ! {
+    ONLINE.fetch_add(1, Ordering::SeqCst);
+    // Nothing per-core exists yet — no GDT, no IDT, no lease. Those are
+    // the next commit. For now a core that is awake and counted is the
+    // whole claim.
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+fn poke(phys_offset: VirtAddr, off: u64) -> *mut u8 {
+    (phys_offset + BASE + off).as_mut_ptr()
+}
+
+/// # Safety
+/// Physical memory must be mapped at `phys_offset`, and the page at
+/// `BASE` must be free — it is below 1MiB and the bootloader does not
+/// place anything there, but nothing enforces that.
+pub unsafe fn install(phys_offset: VirtAddr, pml4: u64, stacks: &'static [u64]) {
+    unsafe {
+        let src = &raw const HEKA_TRAMPOLINE;
+        let end = &raw const HEKA_TRAMPOLINE_END;
+        let len = end as usize - src as usize;
+        let dst: *mut u8 = (phys_offset + BASE).as_mut_ptr();
+        core::ptr::copy_nonoverlapping(src, dst, len);
+
+        (poke(phys_offset, OFF_PML4) as *mut u64).write(pml4);
+        (poke(phys_offset, OFF_ENTRY) as *mut u64).write(ap_main as usize as u64);
+        (poke(phys_offset, OFF_PROGRESS)).write(0);
+        let _ = stacks;
+    }
+}
+
+pub fn progress(phys_offset: VirtAddr) -> u8 {
+    unsafe { poke(phys_offset, OFF_PROGRESS).read_volatile() }
+}
+
+fn set_stack(phys_offset: VirtAddr, rsp: u64) {
+    unsafe { (poke(phys_offset, OFF_STACK) as *mut u64).write_volatile(rsp) }
+}
+
+/// INIT, pause, SIPI, pause, SIPI again.
+///
+/// The second startup interrupt is in the specification and is not
+/// superstition: a core that took the first one ignores the second, and a
+/// core that missed it gets another chance.
+pub fn start(phys_offset: VirtAddr, apic_id: u32, rsp: u64) -> bool {
+    set_stack(phys_offset, rsp);
+    unsafe { poke(phys_offset, OFF_PROGRESS).write_volatile(0) };
+    let before = ONLINE.load(Ordering::SeqCst);
+
+    crate::apic::ipi_init(apic_id);
+    spin(200_000);
+    crate::apic::ipi_startup(apic_id, VECTOR);
+    spin(50_000);
+    if ONLINE.load(Ordering::SeqCst) == before {
+        crate::apic::ipi_startup(apic_id, VECTOR);
+    }
+
+    // A core that is going to come up does so in microseconds. Poll in
+    // slices and report the progress byte each time, so a core that dies
+    // partway says where rather than looking identical to one that never
+    // received the interrupt.
+    for round in 0..10 {
+        let deadline = crate::time::cycles() + 2_000_000;
+        while crate::time::cycles() < deadline {
+            if ONLINE.load(Ordering::SeqCst) > before {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        let _ = round;
+    }
+    false
+}
+
+fn spin(cycles: u64) {
+    let t = crate::time::cycles();
+    while crate::time::cycles() - t < cycles {
+        core::hint::spin_loop();
+    }
+}
+
+/// Stack space for the other cores, carved out of the kernel image so it
+/// exists before the heap does on their side.
+pub const AP_STACK: usize = 16 * 1024;
+pub static mut AP_STACKS: [[u8; AP_STACK]; 8] = [[0; AP_STACK]; 8];
+
+pub fn stack_for(i: usize) -> u64 {
+    unsafe {
+        let base = (&raw const AP_STACKS) as u64;
+        base + ((i + 1) * AP_STACK) as u64
+    }
+}
+
+pub fn next_stack_index() -> usize {
+    NEXT_STACK.fetch_add(1, Ordering::SeqCst) as usize
+}
+
+pub fn msr_apic_base() -> u64 {
+    unsafe { Msr::new(0x1B).read() }
+}
