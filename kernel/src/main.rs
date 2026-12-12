@@ -204,6 +204,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
             if let Some(rsdp) = boot_info.rsdp_addr.into_option() {
                 if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
                     bring_up(&t, phys_offset, &mut mapper, &mut frames);
+                    parallel(percpu::installed() as u32);
                 }
             } else {
                 println!("  firmware gave no RSDP - cannot find the other cores");
@@ -218,6 +219,19 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     halt()
 }
 
+/// Something for a core to do. Deliberately small and arithmetic — the
+/// point is which core ran it, not what it computed.
+static DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn chore(n: u64) {
+    let mut x = n;
+    for _ in 0..200 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    }
+    core::hint::black_box(x);
+    DONE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The free pool: no balancer, no central list, and no decision taken
 /// anywhere about where work should go.
 fn stealing(cores: u32) {
@@ -225,54 +239,92 @@ fn stealing(cores: u32) {
 
     println!("");
     println!("  ---- the free pool ----");
-
     runqueue::clear();
 
-    // Everything dumped on one core, which is the worst case and the one
-    // a balancer exists to fix. Nothing here balances; the other cores
-    // simply come and take it.
     const WORK: u64 = 4_000;
     for i in 0..WORK {
-        runqueue::push(0, i);
+        runqueue::push(0, runqueue::Work { run: chore, arg: i });
     }
-    println!("  {} items, all pushed onto cpu 0. {} cores in the pool.",
-             WORK, cores);
+    println!("  {} items, all pushed onto cpu 0. {} cores in the pool.", WORK, cores);
 
-    // Drained by this core alone, since the others are halted, so this
-    // measures the mechanism rather than the parallelism. Real
-    // distribution is phase 4, once the other cores run a scheduler loop
-    // instead of a halt loop.
-    let mut taken = 0u64;
+    DONE.store(0, Ordering::Relaxed);
     let start = time::cycles();
-    while runqueue::take(0, cores).is_some() {
-        taken += 1;
+    while let Some(w) = runqueue::take(0, cores) {
+        (w.run)(w.arg);
     }
     let took = time::cycles() - start;
-    println!("  drained {} items in {} cycles ({} per item)",
-             taken, took, took / taken.max(1));
+    println!("  one core drained {} in {} cycles ({} per item)",
+             DONE.load(Ordering::Relaxed), took, took / WORK);
 
-    // And the half that matters: a core that is leased does not go
-    // hunting, and nobody hunts on it.
+    // The half that matters: a leased core is not available to the pool,
+    // and does not go looking for the pool's work either.
     runqueue::clear();
     for i in 0..100 {
-        runqueue::push(1, i);
+        runqueue::push(1, runqueue::Work { run: chore, arg: i });
     }
     let l = lease::grant("held", lease::CoreSet::of(1)).ok();
-    let got = runqueue::take(0, cores);
     println!("  cpu 1 holds 100 items and is leased.");
-    println!("  cpu 0 looking for work finds: {:?}", got);
+    println!("  cpu 0 looking for work finds: {}",
+             if runqueue::take(0, cores).is_some() { "something" } else { "nothing" });
     println!("  a lease is not a hint - its queue is not ours to touch.");
     if let Some(l) = l {
         lease::revoke(l.id);
     }
-    let got = runqueue::take(0, cores);
-    println!("  after revoking, cpu 0 finds: {:?}", got);
-
-    let me = percpu::this();
-    println!("  cpu 0 stole {} times, was stolen from {} times",
-             me.stolen_by.load(Ordering::Relaxed),
-             me.stolen_from.load(Ordering::Relaxed));
+    println!("  after revoking, cpu 0 finds: {}",
+             if runqueue::take(0, cores).is_some() { "something" } else { "nothing" });
     runqueue::clear();
+}
+
+/// The same queue, drained by every core at once.
+///
+/// Nothing distributes this. Every item is pushed onto one core and the
+/// others come and take them, because that is what the loop each of them
+/// is running does when it has nothing of its own.
+fn parallel(cores: u32) {
+    use core::sync::atomic::Ordering;
+
+    println!("");
+    println!("  ---- all cores ----");
+    runqueue::clear();
+    DONE.store(0, Ordering::Relaxed);
+
+    const WORK: u64 = 20_000;
+    for i in 0..WORK {
+        runqueue::push(0, runqueue::Work { run: chore, arg: i });
+    }
+    println!("  {} items, all on cpu 0. nothing will distribute them.", WORK);
+
+    smp::CORES.store(cores, Ordering::Relaxed);
+    smp::STOP.store(false, Ordering::Relaxed);
+    let start = time::cycles();
+    smp::GO.store(true, Ordering::Release);
+
+    // The boot processor is not a supervisor here. It runs the same loop.
+    while DONE.load(Ordering::Relaxed) < WORK {
+        match runqueue::take(0, cores) {
+            Some(w) => {
+                (w.run)(w.arg);
+                if let Some(me) = percpu::get(0) {
+                    me.ran.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => core::hint::spin_loop(),
+        }
+    }
+    let took = time::cycles() - start;
+    smp::STOP.store(true, Ordering::Release);
+
+    println!("  drained in {} cycles", took);
+    let mut total = 0u64;
+    for c in percpu::all() {
+        let ran = c.ran.load(Ordering::Relaxed);
+        total += ran;
+        println!("      cpu {}  ran {:>6}   stole {:>4}   lost {:>4}",
+                 c.index, ran,
+                 c.stolen_by.load(Ordering::Relaxed),
+                 c.stolen_from.load(Ordering::Relaxed));
+    }
+    println!("  {} items across {} cores, arranged by nobody", total, cores);
 }
 
 /// Nothing to read the screen with yet, so results have to sit there long

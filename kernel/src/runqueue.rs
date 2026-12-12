@@ -22,9 +22,17 @@ use spin::Mutex;
 
 use crate::percpu::MAX_CPUS;
 
-/// What a core is asked to do. A thread id for now; phase 4 makes these
-/// real tasks with their own address spaces.
-pub type Work = u64;
+/// What a core is asked to do.
+///
+/// A function and an argument, which is the smallest thing that is
+/// actually *work* rather than a token standing in for it. Phase 4 makes
+/// these real tasks with their own address spaces; until then this is
+/// enough to prove that a queue drains and who drained it.
+#[derive(Clone, Copy)]
+pub struct Work {
+    pub run: fn(u64),
+    pub arg: u64,
+}
 
 #[repr(align(64))]
 struct Queue(Mutex<VecDeque<Work>>);
@@ -94,6 +102,37 @@ pub fn take(cpu: u32, cores: u32) -> Option<Work> {
         }
     }
     None
+}
+
+/// The loop every core runs when it is not doing anything else.
+///
+/// There is nothing in here that decides where work *should* go. A core
+/// takes what it has, and when it has nothing it looks at a neighbour.
+/// Sixteen cores running this distribute a queue between them because of
+/// what each one does alone, not because anything arranged it.
+pub fn run_loop(cpu: u32, cores: u32, stop: &core::sync::atomic::AtomicBool) {
+    use core::sync::atomic::Ordering;
+    let mut idle: u32 = 0;
+    while !stop.load(Ordering::Relaxed) {
+        match take(cpu, cores) {
+            Some(w) => {
+                idle = 0;
+                (w.run)(w.arg);
+                if let Some(me) = crate::percpu::get(cpu as usize) {
+                    me.ran.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => {
+                // Back off rather than hammering neighbours' locks. A
+                // core with nothing to do that spends its time taking
+                // other cores' locks is worse than a core that sleeps.
+                idle = idle.saturating_add(1);
+                for _ in 0..idle.min(1000) {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
 }
 
 pub fn total() -> usize {

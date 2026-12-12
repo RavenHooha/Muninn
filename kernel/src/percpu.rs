@@ -39,6 +39,8 @@ pub struct CpuLocal {
     /// Work stolen from this core by others, and by this core from others.
     pub stolen_from: AtomicU64,
     pub stolen_by: AtomicU64,
+    /// Items this core actually executed.
+    pub ran: AtomicU64,
 
     gdt: GlobalDescriptorTable,
     code: SegmentSelector,
@@ -67,6 +69,7 @@ pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
         ticks: AtomicU64::new(0),
         stolen_from: AtomicU64::new(0),
         stolen_by: AtomicU64::new(0),
+        ran: AtomicU64::new(0),
         gdt: GlobalDescriptorTable::new(),
         code: SegmentSelector(0),
         data: SegmentSelector(0),

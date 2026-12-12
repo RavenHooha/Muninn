@@ -142,11 +142,27 @@ static NEXT_STACK: AtomicU32 = AtomicU32::new(0);
 /// does before it is safe.
 extern "C" fn ap_main(block: *mut crate::percpu::CpuLocal) -> ! {
     unsafe { crate::percpu::install(block) };
+    let cpu = unsafe { (*block).index };
     ONLINE.fetch_add(1, Ordering::SeqCst);
+
+    // Wait to be let in, then run the same loop every core runs. Nothing
+    // assigns this core any work; it goes and finds some.
+    while !GO.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    crate::runqueue::run_loop(cpu, CORES.load(Ordering::Relaxed), &STOP);
+
     loop {
         x86_64::instructions::hlt();
     }
 }
+
+use core::sync::atomic::AtomicBool;
+/// Held shut until the boot processor has work to hand out, so the other
+/// cores do not spin on empty queues while it is still setting up.
+pub static GO: AtomicBool = AtomicBool::new(false);
+pub static STOP: AtomicBool = AtomicBool::new(false);
+pub static CORES: AtomicU32 = AtomicU32::new(1);
 
 fn poke(phys_offset: VirtAddr, off: u64) -> *mut u8 {
     (phys_offset + BASE + off).as_mut_ptr()
