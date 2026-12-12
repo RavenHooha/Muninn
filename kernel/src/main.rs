@@ -19,6 +19,7 @@ pub mod interrupts;
 pub mod memory;
 pub mod pmu;
 pub mod screen;
+pub mod thread;
 pub mod serial;
 pub mod time;
 
@@ -139,9 +140,63 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     irq_check(mode);
 
     println!("");
-    println!("  phase 3a complete. faults are survivable and time passes.");
+    threads();
+
+    println!("");
+    println!("  phase 3b complete. threads run and hand the core over.");
 
     halt()
+}
+
+static PING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn worker_a() -> ! {
+    loop {
+        PING.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        thread::yield_now();
+    }
+}
+
+extern "C" fn worker_b() -> ! {
+    for _ in 0..3 {
+        serial_println!("    worker b is alive, {} switches so far", thread::switches());
+        thread::yield_now();
+    }
+    serial_println!("    worker b is finishing");
+    thread::finish()
+}
+
+fn threads() {
+    use core::sync::atomic::Ordering;
+
+    serial_println!("  ---- threads ----");
+    thread::init();
+    thread::spawn("a", worker_a);
+    thread::spawn("b", worker_b);
+    serial_println!("  {} threads", thread::count());
+
+    // Let b run to completion, proving a finished thread is skipped
+    // rather than scheduled into oblivion.
+    for _ in 0..12 {
+        thread::yield_now();
+    }
+    serial_println!("  worker a ran {} times, {} switches total",
+                    PING.load(Ordering::Relaxed), thread::switches());
+
+    // Ping-pong with only two runnable threads left, so every yield is a
+    // real switch. This is the number the whole isolation argument needs
+    // to be compared against.
+    const N: u64 = 20_000;
+    let before = thread::switches();
+    let start = time::cycles();
+    for _ in 0..N {
+        thread::yield_now();
+    }
+    let took = time::cycles() - start;
+    let did = thread::switches() - before;
+    serial_println!("  {} switches in {} cycles", did, took);
+    serial_println!("  context switch                  {} cycles", took / did.max(1));
+    serial_println!("  for scale, a DRAM miss is 266 and an L1 hit is 4");
 }
 
 /// Proves the IDT is live and measures what an interrupt costs.
