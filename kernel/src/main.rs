@@ -17,6 +17,7 @@ pub mod bench;
 pub mod gdt;
 pub mod heap;
 pub mod interrupts;
+pub mod keyboard;
 pub mod lease;
 pub mod memory;
 pub mod percpu;
@@ -44,8 +45,8 @@ entry_point!(main, config = &CONFIG);
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
     serial::init();
-    serial_println!();
-    serial_println!("heka: serial up");
+    serial_raw!();
+    serial_raw!("heka: serial up");
 
     let Some(fb) = boot_info.framebuffer.as_mut() else {
         serial_println!("heka: no framebuffer - staying on serial");
@@ -84,8 +85,12 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     let mut frames = measure!("build the frame allocator", {
         unsafe { memory::FrameAlloc::new(&boot_info.memory_regions, phys_offset) }
     });
-    println!("  frames        {} MiB free, {} huge pages reserved",
-             frames.free / (1024 * 1024), frames.huge_available());
+    println!("  frames        {} MiB free, {} huge pages reserved, {} regions",
+             frames.free / (1024 * 1024), frames.huge_available(), frames.runs_used());
+    if frames.dropped > 0 {
+        println!("                {} regions did not fit, {} MiB lost",
+                 frames.dropped, frames.dropped_bytes / (1024 * 1024));
+    }
 
     match heap::init(&mut mapper, &mut frames) {
         Ok(huge) => println!("  heap          {} KiB at {:#x}, backed by {}",
@@ -131,8 +136,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     serial_println!("  ---- measurements ----");
     let caps = pmu::detect();
     if caps.version == 0 {
-        serial_println!("  no architectural PMU. cache numbers below mean nothing;");
-        serial_println!("  QEMU models no cache, so this is expected here.");
+        serial_println!("  no architectural PMU - no cache-miss attribution.");
+        serial_println!("  the latency sweep below does not need one.");
     } else {
         serial_println!("  PMU v{}, {} counters, {} bits wide",
                         caps.version, caps.counters, caps.width);
@@ -163,17 +168,50 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
     if let Some(rsdp) = boot_info.rsdp_addr.into_option() {
         if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
-            bring_up(&t, phys_offset, &mut mapper, &mut frames);
+            println!("  processors    {} found, we are apic {}", t.cpus.len(), t.bsp);
         }
     }
 
     println!("");
     threads();
 
+    // Starting the other cores is the only thing in here that can reset
+    // the machine, so it does not happen unless it is asked for. Left
+    // alone this halts with everything still on the screen.
     println!("");
-    println!("  phase 3b complete. threads run and hand the core over.");
+    println!("  everything above is finished. nothing else will happen.");
+    println!("");
+    println!("  press S to start the other cores.");
+    println!("  that is the only part that can reset the machine.");
+
+    keyboard::drain();
+    match keyboard::wait_for(&['s'], 0) {
+        Some(_) => {
+            println!("");
+            if let Some(rsdp) = boot_info.rsdp_addr.into_option() {
+                if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
+                    bring_up(&t, phys_offset, &mut mapper, &mut frames);
+                }
+            } else {
+                println!("  firmware gave no RSDP - cannot find the other cores");
+            }
+        }
+        None => println!("  no keyboard."),
+    }
+
+    println!("");
+    println!("  done. hold the power button.");
 
     halt()
+}
+
+/// Nothing to read the screen with yet, so results have to sit there long
+/// enough to photograph.
+fn pause(cycles: u64) {
+    let t = time::cycles();
+    while time::cycles() - t < cycles {
+        core::hint::spin_loop();
+    }
 }
 
 fn bring_up(
@@ -587,8 +625,8 @@ fn halt() -> ! {
 fn panic(info: &PanicInfo) -> ! {
     // Serial first: if the panic happened inside the screen code, the
     // screen write will deadlock or fault and we would lose the message.
-    serial_println!("heka: PANIC");
-    serial_println!("{}", info);
+    serial_raw!("heka: PANIC");
+    serial_raw!("{}", info);
     screen::_print(format_args!("\n  PANIC: {}\n", info));
     halt()
 }

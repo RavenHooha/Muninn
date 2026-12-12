@@ -47,6 +47,10 @@ pub struct FrameAlloc {
     regions: [Run; MAX_RUNS],
     runs: usize,
     cursor: usize,
+    /// Regions that did not fit, so truncation is visible rather than
+    /// silent. This is how the 12-percent bug hid.
+    pub dropped: u32,
+    pub dropped_bytes: u64,
     /// 2MiB-aligned runs carved out before anything else.
     huge_head: Option<PhysFrame<Size2MiB>>,
     huge_left: u64,
@@ -54,7 +58,10 @@ pub struct FrameAlloc {
     pub total: u64,
 }
 
-const MAX_RUNS: usize = 32;
+/// A real UEFI memory map has far more entries than a virtual machine's.
+/// At 32 this silently kept 1829 MiB of a 15 GiB laptop — 12 percent —
+/// because it took the first regions it saw and dropped the rest.
+const MAX_RUNS: usize = 256;
 
 #[derive(Clone, Copy, Default)]
 struct Run {
@@ -73,6 +80,8 @@ impl FrameAlloc {
             regions: [Run::default(); MAX_RUNS],
             runs: 0,
             cursor: 0,
+            dropped: 0,
+            dropped_bytes: 0,
             huge_head: None,
             huge_left: 0,
             free: 0,
@@ -127,14 +136,51 @@ impl FrameAlloc {
                 _ => [(start, end), (0, 0)],
             };
             for (s0, e0) in pieces {
-                if e0 > s0 && a.runs < MAX_RUNS {
-                    a.regions[a.runs] = Run { next: s0, end: e0 };
-                    a.runs += 1;
-                    a.free += e0 - s0;
+                if e0 > s0 {
+                    a.add_run(s0, e0);
                 }
             }
         }
         a
+    }
+
+    /// Records a run, merging it with the previous one where they touch
+    /// and, if the table is full, displacing the smallest run it holds
+    /// rather than dropping the new one on the floor. A map ordered badly
+    /// should cost a few pages, not most of the machine.
+    fn add_run(&mut self, start: u64, end: u64) {
+        if self.runs > 0 {
+            let last = &mut self.regions[self.runs - 1];
+            if last.end == start {
+                last.end = end;
+                self.free += end - start;
+                return;
+            }
+        }
+        if self.runs < MAX_RUNS {
+            self.regions[self.runs] = Run { next: start, end };
+            self.runs += 1;
+            self.free += end - start;
+            return;
+        }
+
+        let len = end - start;
+        let (i, smallest) = self
+            .regions
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.end - r.next))
+            .min_by_key(|(_, l)| *l)
+            .unwrap();
+        if len > smallest {
+            self.free -= smallest;
+            self.dropped_bytes += smallest;
+            self.regions[i] = Run { next: start, end };
+            self.free += len;
+        } else {
+            self.dropped_bytes += len;
+        }
+        self.dropped += 1;
     }
 
     /// Writes the current head into the frame and takes its place.
@@ -179,6 +225,10 @@ impl FrameAlloc {
             )))
         };
         Some(f)
+    }
+
+    pub fn runs_used(&self) -> usize {
+        self.runs
     }
 
     pub fn huge_available(&self) -> u64 {

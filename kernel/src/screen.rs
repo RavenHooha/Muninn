@@ -62,11 +62,33 @@ impl Screen {
     fn newline(&mut self) {
         self.x = MARGIN;
         self.y += HEIGHT.val() + LINE_GAP;
-        if self.y + HEIGHT.val() >= self.info.height {
-            // No scrolling yet. Wrapping to the top is wrong but visible,
-            // which beats silently running off the bottom.
-            self.clear();
+        if self.y + HEIGHT.val() + MARGIN >= self.info.height {
+            self.scroll();
+            self.y -= HEIGHT.val() + LINE_GAP;
         }
+    }
+
+    /// Moves everything up one line and clears the last.
+    ///
+    /// Needed before the kernel can run anywhere but QEMU: a laptop has
+    /// no serial port, so the screen is the only output there is, and a
+    /// console that wipes itself when full loses exactly the results you
+    /// booted it to see.
+    ///
+    /// A memmove of the whole framebuffer, which at 1080p is about eight
+    /// megabytes a line. Slow, and it does not matter — this happens at
+    /// human reading speed, not in a loop.
+    fn scroll(&mut self) {
+        let line = HEIGHT.val() + LINE_GAP;
+        let row = self.info.stride * self.info.bytes_per_pixel;
+        let shift = line * row;
+        let used = self.info.height * row;
+        if shift >= used {
+            self.buf.fill(0);
+            return;
+        }
+        self.buf.copy_within(shift..used, 0);
+        self.buf[used - shift..used].fill(0);
     }
 
     fn glyph(&mut self, c: char) {
@@ -125,9 +147,8 @@ pub fn _print(args: fmt::Arguments) {
 /// the screen is the proof it booted.
 #[macro_export]
 macro_rules! println {
-    () => ($crate::println!(""));
-    ($($arg:tt)*) => {{
-        $crate::screen::_print(format_args!("{}\n", format_args!($($arg)*)));
-        $crate::serial_println!($($arg)*);
-    }};
+    () => ($crate::serial::_both(format_args!("\n")));
+    ($($arg:tt)*) => (
+        $crate::serial::_both(format_args!("{}\n", format_args!($($arg)*)))
+    );
 }
