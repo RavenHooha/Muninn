@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod acpi;
 pub mod apic;
 pub mod bench;
+pub mod check;
 pub mod gdt;
 pub mod heap;
 pub mod interrupts;
@@ -92,11 +93,18 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         println!("                {} regions did not fit, {} MiB lost",
                  frames.dropped, frames.dropped_bytes / (1024 * 1024));
     }
+    check::record("memory map", frames.dropped == 0,
+                  if frames.dropped == 0 { "every region accounted" } else { "regions dropped" });
 
     match heap::init(&mut mapper, &mut frames) {
-        Ok(huge) => println!("  heap          {} KiB at {:#x}, backed by {}",
-                             heap::HEAP_SIZE / 1024, heap::HEAP_START,
-                             if huge { "a 2MiB huge page" } else { "4KiB pages" }),
+        Ok(huge) => {
+            println!("  heap          {} KiB at {:#x}, backed by {}",
+                     heap::HEAP_SIZE / 1024, heap::HEAP_START,
+                     if huge { "a 2MiB huge page" } else { "4KiB pages" });
+            check::record("heap", true, "allocates and frees");
+            check::record("huge pages", huge,
+                          if huge { "heap on a 2MiB page" } else { "fell back to 4KiB" });
+        }
         Err(e) => {
             println!("  heap          FAILED: {}", e);
             halt()
@@ -110,6 +118,15 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // was fine until the bring-up moved to the end, at which point every
     // gs: load in between was reading address zero.
     unsafe { percpu::install(percpu::alloc(0, 0)) };
+
+    let hz = time::calibrate();
+    if hz > 0 {
+        println!("  tsc           {}.{:03} GHz, measured against the PIT",
+                 hz / 1_000_000_000, (hz / 1_000_000) % 1000);
+    } else {
+        println!("  tsc           could not be calibrated - timings in cycles only");
+    }
+    check::record("tsc calibration", hz > 0, "measured against the 8254");
 
     let caps = apic::caps();
     // MMIO must not be cached, which the bootloader's blanket physical
@@ -192,27 +209,42 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // the machine, so it does not happen unless it is asked for. Left
     // alone this halts with everything still on the screen.
     println!("");
-    println!("  everything above is finished. nothing else will happen.");
+    let (good, total) = check::tally();
+    println!("  ---- verdict: {} of {} ----", good, total);
+    check::report();
     println!("");
-    println!("  press S to start the other cores.");
-    println!("  that is the only part that can reset the machine.");
-
-    keyboard::drain();
-    match keyboard::wait_for(&['s'], 0) {
-        Some(_) => {
-            println!("");
-            if let Some(rsdp) = boot_info.rsdp_addr.into_option() {
-                if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
-                    bring_up(&t, phys_offset, &mut mapper, &mut frames);
-                    parallel(percpu::installed() as u32);
-                }
-            } else {
-                println!("  firmware gave no RSDP - cannot find the other cores");
-            }
-        }
-        None => println!("  no keyboard."),
+    if good == total {
+        println!("  everything above worked.");
+    } else {
+        println!("  {} of {} did not. the FAIL lines say which.", total - good, total);
     }
 
+    // No keyboard on this machine, so the escape is the power button
+    // rather than a key. A countdown you can walk away from needs no
+    // driver at all.
+    println!("");
+    println!("  starting the other cores next. that is the only part");
+    println!("  that can reset the machine - power off now to skip it.");
+    println!("");
+    for left in (1..=30).rev() {
+        screen::overwrite(format_args!("      {:>2} ...", left));
+        pause(time::ms(1000));
+    }
+    screen::overwrite(format_args!("      going.\n"));
+
+    if let Some(rsdp) = boot_info.rsdp_addr.into_option() {
+        if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
+            bring_up(&t, phys_offset, &mut mapper, &mut frames);
+            parallel(percpu::installed() as u32);
+        }
+    } else {
+        println!("  firmware gave no RSDP - cannot find the other cores");
+    }
+
+    println!("");
+    let (good, total) = check::tally();
+    println!("  ---- verdict: {} of {} ----", good, total);
+    check::report();
     println!("");
     println!("  done. hold the power button.");
 
@@ -264,14 +296,20 @@ fn stealing(cores: u32) {
     }
     let l = lease::grant("held", lease::CoreSet::of(1)).ok();
     println!("  cpu 1 holds 100 items and is leased.");
+    let while_leased = runqueue::take(0, cores).is_some();
     println!("  cpu 0 looking for work finds: {}",
-             if runqueue::take(0, cores).is_some() { "something" } else { "nothing" });
+             if while_leased { "something" } else { "nothing" });
+    check::record("lease protects a queue", !while_leased, "leased work is untouchable");
     println!("  a lease is not a hint - its queue is not ours to touch.");
     if let Some(l) = l {
         lease::revoke(l.id);
     }
+    let after_revoke = runqueue::take(0, cores).is_some();
     println!("  after revoking, cpu 0 finds: {}",
-             if runqueue::take(0, cores).is_some() { "something" } else { "nothing" });
+             if after_revoke { "something" } else { "nothing" });
+    check::record("work stealing", after_revoke || cores < 2,
+                  if cores < 2 { "only one core - nothing to steal from" }
+                  else { "steals once the lease is gone" });
     runqueue::clear();
 }
 
@@ -437,7 +475,10 @@ fn leases() {
             // Overlapping grants are refused rather than resolved. A
             // dispute that cannot be expressed cannot be arbitrated badly.
             let clash = lease::grant("someone-else", lease::CoreSet::of(1));
-            serial_println!("  a second claim on cpu 1: {:?}", clash.err());
+            let refused = clash.is_err();
+            serial_println!("  a second claim on cpu 1: {}",
+                            if refused { "refused" } else { "GRANTED - wrong" });
+            check::record("lease exclusivity", refused, "overlapping claim refused");
 
             lease::revoke(l.id);
             serial_println!("  revoked. cpu 1 free again: {}", lease::is_free(1));
@@ -512,6 +553,7 @@ fn threads() {
     let did = thread::switches() - before;
     serial_println!("  {} switches in {} cycles", did, took);
     serial_println!("  context switch                  {} cycles", took / did.max(1));
+    check::record("threads", did >= N, "switch and resume");
     serial_println!("  for scale, a DRAM miss is 266 and an L1 hit is 4");
 }
 
@@ -526,6 +568,7 @@ fn irq_check(mode: apic::Mode) {
     interrupts::EXPECT_BREAKPOINT.store(1, Ordering::SeqCst);
     x86_64::instructions::interrupts::int3();
     serial_println!("  int3 handled and returned - the IDT is live");
+    check::record("interrupt table", true, "int3 handled and returned");
 
     bench::bench("interrupt: int3 round trip", 1, || {
         interrupts::EXPECT_BREAKPOINT.store(1, Ordering::SeqCst);
@@ -563,6 +606,7 @@ fn irq_check(mode: apic::Mode) {
     let ticks = interrupts::TICKS.load(Ordering::Relaxed);
     serial_println!("  timer fired {} times in {} cycles ({} per tick)",
                     ticks, took, took / ticks);
+    check::record("timer", ticks >= 20, "one-shot deadline re-arms");
 
     // And now the point of one-shot: stop arming it and the core goes
     // genuinely quiet.
@@ -575,6 +619,9 @@ fn irq_check(mode: apic::Mode) {
     let after = interrupts::TICKS.load(Ordering::Relaxed);
     serial_println!("  disarmed: {} interrupts in the next 3 billion cycles",
                     after - before);
+    check::record("tickless", after == before,
+                  if after == before { "zero interrupts when disarmed" }
+                  else { "something still ticking" });
     x86_64::instructions::interrupts::disable();
 }
 
@@ -687,7 +734,10 @@ fn measurements(
     // --- the cache hierarchy ------------------------------------------
     serial_println!("");
     let mut buf: Vec<usize> = vec![0; 512 * 1024];
-    bench::latency_sweep(&mut buf);
+    let (near, far) = bench::latency_sweep(&mut buf);
+    crate::check::record("cache hierarchy", far > near * 2,
+                         if far > near * 2 { "latency rises with working set" }
+                         else { "flat - no real cache here" });
 }
 
 /// Exercises the allocator hard enough that a broken one shows up here

@@ -83,7 +83,7 @@ pub fn bench_pmu<F: FnMut()>(label: &str, n: u64, caps: pmu::Caps, a: pmu::Event
 /// L1, L2, L3 and memory using nothing but a cycle counter. On hardware.
 /// Under emulation there is no cache being modelled and the curve is flat,
 /// which is itself worth seeing printed.
-pub fn latency_sweep(buf: &mut [usize]) {
+pub fn latency_sweep(buf: &mut [usize]) -> (u64, u64) {
     use alloc::vec::Vec;
 
     serial_println!("  pointer chase - latency by working set");
@@ -98,6 +98,8 @@ pub fn latency_sweep(buf: &mut [usize]) {
     // One slot per cache line, so each hop is a separate line.
     let stride = 64 / core::mem::size_of::<usize>();
     let mut bytes = 4 * 1024usize;
+    let mut first = 0u64;
+    let mut last = 0u64;
 
     while bytes <= buf.len() * core::mem::size_of::<usize>() {
         let slots = bytes / 64;
@@ -137,11 +139,13 @@ pub fn latency_sweep(buf: &mut [usize]) {
         let took = cycles() - a;
         core::hint::black_box(p);
 
-        serial_println!(
-            "    {:>6} KiB   {:>5} cycles per access",
-            bytes / 1024,
-            took / HOPS
-        );
+        let per = took / HOPS;
+        if first == 0 {
+            first = per;
+        }
+        last = per;
+        serial_println!("    {:>6} KiB   {:>5} cycles per access", bytes / 1024, per);
         bytes *= 4;
     }
+    (first, last)
 }

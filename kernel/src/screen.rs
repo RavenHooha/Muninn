@@ -9,7 +9,9 @@ use core::fmt::{self, Write};
 use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
 use spin::Mutex;
 
-const HEIGHT: RasterHeight = RasterHeight::Size16;
+// Big enough to read from across the room, which is the only way this
+// gets read on a machine with no serial port.
+const HEIGHT: RasterHeight = RasterHeight::Size24;
 const WEIGHT: FontWeight = FontWeight::Regular;
 const LINE_GAP: usize = 2;
 const MARGIN: usize = 8;
@@ -57,6 +59,21 @@ impl Screen {
             _ => [v, v, v, 0],
         };
         self.buf[off..off + bpp].copy_from_slice(&px[..bpp]);
+    }
+
+    /// Blanks the line being written and returns to its start, so the
+    /// same line can be redrawn. There is no cursor control here and no
+    /// terminal underneath — we own the pixels, so a countdown that sits
+    /// still is a rectangle fill and a reset of x.
+    pub fn restart_line(&mut self) {
+        let h = HEIGHT.val();
+        let row = self.info.stride * self.info.bytes_per_pixel;
+        let from = self.y * row;
+        let to = ((self.y + h).min(self.info.height)) * row;
+        if to <= self.buf.len() && from < to {
+            self.buf[from..to].fill(0);
+        }
+        self.x = MARGIN;
     }
 
     fn newline(&mut self) {
@@ -141,6 +158,16 @@ pub fn _print(args: fmt::Arguments) {
     if let Some(s) = SCREEN.lock().as_mut() {
         s.write_fmt(args).ok();
     }
+}
+
+/// Redraws the current line in place. Serial gets a carriage return,
+/// which is the same idea in a terminal.
+pub fn overwrite(args: fmt::Arguments) {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        s.restart_line();
+        s.write_fmt(args).ok();
+    }
+    crate::serial::_print(format_args!("\r{}", args));
 }
 
 /// Writes to the screen and the serial port at once. Serial is the record,
