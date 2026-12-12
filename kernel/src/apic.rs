@@ -1,0 +1,202 @@
+//! The local APIC, in one-shot mode.
+//!
+//! No periodic tick. The design commits to tickless, and building a
+//! periodic timer first means building the exact thing we have already
+//! decided to remove — which is how `nohz_full` became a decade of work on
+//! Linux rather than a design decision.
+//!
+//! So: one-shot from the beginning. Each interrupt arms the next deadline,
+//! and a core with nothing to wait for arms nothing and is never
+//! interrupted at all. TSC-deadline mode where the CPU has it, because
+//! then the deadline is a timestamp rather than a countdown and there is
+//! no divider to get wrong.
+
+use core::arch::x86_64::__cpuid_count;
+use core::sync::atomic::{AtomicU64, Ordering};
+use x86_64::instructions::port::Port;
+use x86_64::registers::model_specific::Msr;
+
+use crate::interrupts::{SPURIOUS_VECTOR, TIMER_VECTOR};
+
+const IA32_APIC_BASE: u32 = 0x1B;
+const X2APIC_SVR: u32 = 0x80F;
+const X2APIC_EOI: u32 = 0x80B;
+const X2APIC_LVT_TIMER: u32 = 0x832;
+const IA32_TSC_DEADLINE: u32 = 0x6E0;
+
+const APIC_GLOBAL_ENABLE: u64 = 1 << 11;
+const X2APIC_ENABLE: u64 = 1 << 10;
+const SVR_ENABLE: u64 = 1 << 8;
+/// LVT timer mode bits 18:17. 10b is TSC-deadline.
+const TIMER_TSC_DEADLINE: u64 = 0b10 << 17;
+
+/// How far ahead to set each deadline, in TSC ticks. Set once the TSC
+/// frequency is known; until then a fixed interval that is roughly a
+/// millisecond on anything modern.
+static INTERVAL: AtomicU64 = AtomicU64::new(3_000_000);
+
+#[derive(Clone, Copy, Default)]
+pub struct Caps {
+    pub apic: bool,
+    pub x2apic: bool,
+    pub deadline: bool,
+}
+
+pub fn caps() -> Caps {
+    let r = unsafe { __cpuid_count(1, 0) };
+    Caps {
+        apic: r.edx & (1 << 9) != 0,
+        x2apic: r.ecx & (1 << 21) != 0,
+        deadline: r.ecx & (1 << 24) != 0,
+    }
+}
+
+/// Which interface we ended up on.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Mode {
+    #[default]
+    None,
+    /// MSR interface, deadline is an absolute TSC value.
+    X2ApicDeadline,
+    /// MMIO interface, deadline is a countdown in APIC ticks.
+    XApicOneShot,
+}
+
+static MODE: spin::Mutex<Mode> = spin::Mutex::new(Mode::None);
+/// Virtual address of the xAPIC MMIO page, once mapped.
+static MMIO: AtomicU64 = AtomicU64::new(0);
+
+const LVT_TIMER: usize = 0x320;
+const INITIAL_COUNT: usize = 0x380;
+const DIVIDE_CONFIG: usize = 0x3E0;
+const SVR: usize = 0x0F0;
+const EOI_OFF: usize = 0x0B0;
+/// Divide by one. The timer then counts the bus clock directly.
+const DIVIDE_BY_1: u32 = 0b1011;
+
+#[inline]
+fn reg(off: usize) -> *mut u32 {
+    (MMIO.load(Ordering::Relaxed) as usize + off) as *mut u32
+}
+
+#[inline]
+unsafe fn rd(off: usize) -> u32 {
+    unsafe { core::ptr::read_volatile(reg(off)) }
+}
+
+#[inline]
+unsafe fn wr(off: usize, v: u32) {
+    unsafe { core::ptr::write_volatile(reg(off), v) }
+}
+
+/// Shut the legacy 8259s up completely.
+///
+/// They are not merely unused — if left unmasked they deliver spurious
+/// interrupts on vectors that mean something else entirely, which is a
+/// genuinely horrible thing to debug.
+pub fn mask_pic() {
+    unsafe {
+        Port::<u8>::new(0x21).write(0xFF);
+        Port::<u8>::new(0xA1).write(0xFF);
+    }
+}
+
+/// `map` turns a physical address into a usable virtual one with caching
+/// disabled, which MMIO requires and the bootloader's blanket physical
+/// mapping does not provide.
+pub fn init(map: impl FnOnce(u64) -> Option<u64>) -> Mode {
+    mask_pic();
+    let c = caps();
+
+    if c.x2apic && c.deadline {
+        unsafe {
+            let mut base = Msr::new(IA32_APIC_BASE);
+            let v = base.read();
+            base.write(v | APIC_GLOBAL_ENABLE | X2APIC_ENABLE);
+            // Spurious interrupts must land somewhere harmless, and the
+            // APIC is not enabled at all until this bit is set.
+            Msr::new(X2APIC_SVR).write(SVR_ENABLE | SPURIOUS_VECTOR as u64);
+            Msr::new(X2APIC_LVT_TIMER).write(TIMER_TSC_DEADLINE | TIMER_VECTOR as u64);
+        }
+        *MODE.lock() = Mode::X2ApicDeadline;
+        return Mode::X2ApicDeadline;
+    }
+
+    if !c.apic {
+        return Mode::None;
+    }
+
+    // xAPIC. Same idea through a different window: one-shot still, just
+    // counted down in APIC ticks instead of named as a TSC timestamp.
+    let phys = unsafe { Msr::new(IA32_APIC_BASE).read() } & 0x_FFFF_F000;
+    let Some(virt) = map(phys) else { return Mode::None };
+    MMIO.store(virt, Ordering::Relaxed);
+
+    unsafe {
+        let mut base = Msr::new(IA32_APIC_BASE);
+        let v = base.read();
+        base.write(v | APIC_GLOBAL_ENABLE);
+        wr(SVR, SVR_ENABLE as u32 | SPURIOUS_VECTOR as u32);
+        wr(DIVIDE_CONFIG, DIVIDE_BY_1);
+        // Mode bits 18:17 left at zero: one-shot.
+        wr(LVT_TIMER, TIMER_VECTOR as u32);
+        wr(INITIAL_COUNT, 0);
+    }
+    *MODE.lock() = Mode::XApicOneShot;
+    Mode::XApicOneShot
+}
+
+/// How many APIC ticks pass in a given number of TSC cycles. The two
+/// clocks are unrelated, so the interval has to be converted.
+pub fn calibrate(tsc_window: u64) -> u64 {
+    if *MODE.lock() != Mode::XApicOneShot {
+        return 0;
+    }
+    unsafe {
+        wr(INITIAL_COUNT, u32::MAX);
+        let start = crate::time::cycles();
+        while crate::time::cycles() - start < tsc_window {
+            core::hint::spin_loop();
+        }
+        let left = rd(0x390);
+        wr(INITIAL_COUNT, 0);
+        (u32::MAX - left) as u64
+    }
+}
+
+pub fn set_interval(ticks: u64) {
+    INTERVAL.store(ticks, Ordering::Relaxed);
+}
+
+/// Arms the next deadline. Called from the timer handler, so the cost of
+/// this is paid on every tick.
+#[inline]
+pub fn rearm() {
+    let n = INTERVAL.load(Ordering::Relaxed);
+    match *MODE.lock() {
+        Mode::X2ApicDeadline => unsafe {
+            Msr::new(IA32_TSC_DEADLINE).write(crate::time::cycles() + n)
+        },
+        Mode::XApicOneShot => unsafe { wr(INITIAL_COUNT, n as u32) },
+        Mode::None => {}
+    }
+}
+
+/// Stops the timer entirely. A core with no deadline armed takes no timer
+/// interrupt at all — which is the whole point of one-shot.
+pub fn disarm() {
+    match *MODE.lock() {
+        Mode::X2ApicDeadline => unsafe { Msr::new(IA32_TSC_DEADLINE).write(0) },
+        Mode::XApicOneShot => unsafe { wr(INITIAL_COUNT, 0) },
+        Mode::None => {}
+    }
+}
+
+#[inline]
+pub fn eoi() {
+    match *MODE.lock() {
+        Mode::X2ApicDeadline => unsafe { Msr::new(X2APIC_EOI).write(0) },
+        Mode::XApicOneShot => unsafe { wr(EOI_OFF, 0) },
+        Mode::None => {}
+    }
+}

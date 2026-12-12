@@ -5,11 +5,17 @@
 
 #![no_std]
 #![no_main]
+// Interrupt handlers need a calling convention that preserves every
+// register and returns with iretq. There is no stable way to write one.
+#![feature(abi_x86_interrupt)]
 
 extern crate alloc;
 
+pub mod apic;
 pub mod bench;
+pub mod gdt;
 pub mod heap;
+pub mod interrupts;
 pub mod memory;
 pub mod pmu;
 pub mod screen;
@@ -86,6 +92,33 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         }
     }
 
+    gdt::init();
+    interrupts::init();
+    let caps = apic::caps();
+    // MMIO must not be cached, which the bootloader's blanket physical
+    // mapping does not arrange, so the APIC page gets its own mapping.
+    let mode = apic::init(|phys| {
+        use x86_64::structures::paging::{Mapper, Page, PageTableFlags, PhysFrame, Size4KiB};
+        let virt = 0x_6666_0000_0000u64;
+        let page: Page<Size4KiB> = Page::containing_address(x86_64::VirtAddr::new(virt));
+        let frame: PhysFrame<Size4KiB> =
+            PhysFrame::containing_address(x86_64::PhysAddr::new(phys));
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_CACHE
+            | PageTableFlags::WRITE_THROUGH;
+        unsafe { mapper.map_to(page, frame, flags, &mut frames).ok()?.flush() };
+        Some(virt)
+    });
+    println!("  cpu           apic={} x2apic={} tsc-deadline={}",
+             caps.apic, caps.x2apic, caps.deadline);
+    println!("  interrupts    GDT, IDT, and the timer on {}",
+             match mode {
+                 apic::Mode::X2ApicDeadline => "x2APIC / TSC deadline",
+                 apic::Mode::XApicOneShot => "xAPIC one-shot",
+                 apic::Mode::None => "nothing - no APIC available",
+             });
+
     println!("");
     prove();
 
@@ -103,9 +136,75 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     measurements(caps, &mut frames, &mut mapper);
 
     println!("");
-    println!("  phase 2 complete. memory works.");
+    irq_check(mode);
+
+    println!("");
+    println!("  phase 3a complete. faults are survivable and time passes.");
 
     halt()
+}
+
+/// Proves the IDT is live and measures what an interrupt costs.
+fn irq_check(mode: apic::Mode) {
+    use core::sync::atomic::Ordering;
+
+    serial_println!("  ---- interrupts ----");
+
+    // int3 round trip. The handler returns rather than halting when this
+    // flag is set, so a working IDT is proven by *continuing*.
+    interrupts::EXPECT_BREAKPOINT.store(1, Ordering::SeqCst);
+    x86_64::instructions::interrupts::int3();
+    serial_println!("  int3 handled and returned - the IDT is live");
+
+    bench::bench("interrupt: int3 round trip", 1, || {
+        interrupts::EXPECT_BREAKPOINT.store(1, Ordering::SeqCst);
+        x86_64::instructions::interrupts::int3();
+    });
+
+    if mode == apic::Mode::None {
+        serial_println!("  no local APIC available - no timer");
+        return;
+    }
+
+    // The two clocks are unrelated, so the one-shot interval has to be
+    // expressed in whichever unit this interface counts in.
+    let interval = if mode == apic::Mode::XApicOneShot {
+        let per = apic::calibrate(30_000_000);
+        serial_println!("  apic clock    {} ticks per 30M TSC cycles", per);
+        (per / 30).max(1_000)
+    } else {
+        3_000_000
+    };
+    apic::set_interval(interval);
+    apic::rearm();
+    x86_64::instructions::interrupts::enable();
+
+    let start = time::cycles();
+    while interrupts::TICKS.load(Ordering::Relaxed) < 20 {
+        if time::cycles() - start > 20_000_000_000 {
+            serial_println!("  timer armed but never fired - check the LVT");
+            x86_64::instructions::interrupts::disable();
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    let took = time::cycles() - start;
+    let ticks = interrupts::TICKS.load(Ordering::Relaxed);
+    serial_println!("  timer fired {} times in {} cycles ({} per tick)",
+                    ticks, took, took / ticks);
+
+    // And now the point of one-shot: stop arming it and the core goes
+    // genuinely quiet.
+    apic::disarm();
+    let before = interrupts::TICKS.load(Ordering::Relaxed);
+    let t = time::cycles();
+    while time::cycles() - t < 3_000_000_000 {
+        core::hint::spin_loop();
+    }
+    let after = interrupts::TICKS.load(Ordering::Relaxed);
+    serial_println!("  disarmed: {} interrupts in the next 3 billion cycles",
+                    after - before);
+    x86_64::instructions::interrupts::disable();
 }
 
 fn measurements(
