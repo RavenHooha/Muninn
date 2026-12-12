@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod acpi;
 pub mod apic;
 pub mod bench;
 pub mod gdt;
@@ -138,6 +139,24 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
     println!("");
     irq_check(mode);
+
+    match boot_info.rsdp_addr.into_option() {
+        Some(rsdp) => match unsafe { acpi::topology(phys_offset, rsdp) } {
+            Some(t) => {
+                let usable = t.cpus.iter().filter(|c| c.enabled || c.online_capable).count();
+                println!("  processors    {} in the MADT, {} startable, we are apic {}",
+                         t.cpus.len(), usable, t.bsp);
+                for c in t.cpus.iter() {
+                    serial_println!("      apic {:<3} acpi {:<3} {}", c.apic_id, c.acpi_id,
+                                    if c.enabled { "enabled" }
+                                    else if c.online_capable { "online-capable" }
+                                    else { "unusable" });
+                }
+            }
+            None => println!("  processors    no MADT found"),
+        },
+        None => println!("  processors    firmware gave no RSDP"),
+    }
 
     println!("");
     threads();

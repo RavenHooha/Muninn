@@ -72,6 +72,11 @@ fn main() {
                 "stdio",
                 "-m",
                 "256M",
+                // Four cores. Until there is more than one, a lease over
+                // cores means nothing and work stealing has nobody to
+                // steal from.
+                "-smp",
+                "4",
                 // Triple faults print a register dump instead of silently
                 // rebooting in a loop.
                 "-no-reboot",

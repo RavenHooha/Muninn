@@ -192,6 +192,16 @@ pub fn disarm() {
     }
 }
 
+/// This core's local APIC id. The only way to know which core we are.
+pub fn id() -> u32 {
+    match *MODE.lock() {
+        Mode::X2ApicDeadline => unsafe { Msr::new(0x802).read() as u32 },
+        // xAPIC keeps it in the top eight bits of the ID register.
+        Mode::XApicOneShot => unsafe { rd(0x20) >> 24 },
+        Mode::None => 0,
+    }
+}
+
 #[inline]
 pub fn eoi() {
     match *MODE.lock() {
