@@ -248,3 +248,60 @@ for conflict rather than arbitrate it well.**
 
 A kernel that arbitrates conflict well is still a kernel where conflict
 happens. The goal is a machine where the question does not come up.
+
+---
+
+# What the numbers actually are
+
+Everything above was argued from first principles. These are measured, on
+a ROG Zephyrus G15 — Zen 3, eight cores, sixteen threads — booted from
+USB with no hypervisor in the way.
+
+```
+L1 hit                           3 cycles
+L2 hit                           9 cycles
+L3 hit                          28-32 cycles
+DRAM                            not yet measured
+context switch                  53-62 cycles      (under a hypervisor)
+map one 4KiB page              132 cycles
+int3 round trip                263 cycles
+heap alloc+free                 27 cycles
+physical frame, bump path        2 cycles
+memcpy                           8.3 bytes/cycle
+```
+
+## Where this leaves the argument
+
+**The cache spread is 11x, not the 66x taken from a hypervisor.** The
+sweep never left cache: a Zen 3 CCX has 16 MiB of L3 and the largest
+working set tested was 4 MiB. DRAM is still unmeasured and needs a heap
+larger than the last level cache to reach.
+
+Eleven is enough. A context switch is roughly two L3 misses, so the cost
+of letting another thread touch a core is still dominated by what it
+evicts rather than by the switch itself, and that is the whole premise.
+But the margin is narrower than it looked, and the number that would
+settle it — DRAM latency — is the one still missing.
+
+**Fragmentation is not a problem.** 27,192 cycles clean against 27,720
+with five hundred live blocks. Under emulation the same test reported a
+2x penalty and justified replacing the allocator. It was an artifact.
+
+## What emulation got wrong, and how
+
+Worth recording, because every one of these looked like a result.
+
+- **A cursor bump appeared to cost 250 cycles.** It costs 2. The floor of
+  TCG's interpreter was in the hundreds, so everything near it was the
+  emulator.
+- **The latency curve was flat, then wrong.** Flat under TCG, which models
+  no cache. Then flat *under the hypervisor too*, which is what revealed
+  a bug of our own rather than the emulator's.
+- **DRAM at 266 cycles.** There is no DRAM in that measurement.
+- **The heap looked ten times worse than it is**, and nearly bought a
+  rewrite it did not need.
+
+The pattern: emulated numbers are not merely imprecise, they are
+plausible. Each of these was the right order of magnitude for the thing
+it claimed to measure, which is exactly why none of them were questioned
+until the kernel ran on hardware.
