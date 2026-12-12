@@ -34,6 +34,8 @@ const OFF_STACK: u64 = 0x388;
 const OFF_ENTRY: u64 = 0x390;
 /// Written by the AP at each stage, so a core that dies says where.
 const OFF_PROGRESS: u64 = 0x398;
+/// This core's per-CPU block, handed over the same way as its stack.
+const OFF_CPUBLOCK: u64 = 0x3A0;
 
 core::arch::global_asm!(
     r#"
@@ -99,6 +101,7 @@ HEKA_TRAMPOLINE:
     mov  es, ax
     mov  ss, ax
     mov  rsp, [0x8388]
+    mov  rdi, [0x83A0]             // per-cpu block, first argument
     mov  rax, [0x8390]
     jmp  rax
 
@@ -132,11 +135,14 @@ pub static ONLINE: AtomicU32 = AtomicU32::new(1);
 static NEXT_STACK: AtomicU32 = AtomicU32::new(0);
 
 /// Where an application processor lands once it is in long mode.
-extern "C" fn ap_main() -> ! {
+///
+/// It arrives on the trampoline's GDT, with no IDT and no GS, which means
+/// any fault here is a triple fault with nothing to say. Installing its
+/// own block is therefore the first thing it does and the only thing it
+/// does before it is safe.
+extern "C" fn ap_main(block: *mut crate::percpu::CpuLocal) -> ! {
+    unsafe { crate::percpu::install(block) };
     ONLINE.fetch_add(1, Ordering::SeqCst);
-    // Nothing per-core exists yet — no GDT, no IDT, no lease. Those are
-    // the next commit. For now a core that is awake and counted is the
-    // whole claim.
     loop {
         x86_64::instructions::hlt();
     }
@@ -173,13 +179,18 @@ fn set_stack(phys_offset: VirtAddr, rsp: u64) {
     unsafe { (poke(phys_offset, OFF_STACK) as *mut u64).write_volatile(rsp) }
 }
 
+fn set_block(phys_offset: VirtAddr, block: u64) {
+    unsafe { (poke(phys_offset, OFF_CPUBLOCK) as *mut u64).write_volatile(block) }
+}
+
 /// INIT, pause, SIPI, pause, SIPI again.
 ///
 /// The second startup interrupt is in the specification and is not
 /// superstition: a core that took the first one ignores the second, and a
 /// core that missed it gets another chance.
-pub fn start(phys_offset: VirtAddr, apic_id: u32, rsp: u64) -> bool {
+pub fn start(phys_offset: VirtAddr, apic_id: u32, rsp: u64, block: u64) -> bool {
     set_stack(phys_offset, rsp);
+    set_block(phys_offset, block);
     unsafe { poke(phys_offset, OFF_PROGRESS).write_volatile(0) };
     let before = ONLINE.load(Ordering::SeqCst);
 

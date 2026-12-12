@@ -17,7 +17,9 @@ pub mod bench;
 pub mod gdt;
 pub mod heap;
 pub mod interrupts;
+pub mod lease;
 pub mod memory;
+pub mod percpu;
 pub mod pmu;
 pub mod screen;
 pub mod smp;
@@ -185,6 +187,10 @@ fn bring_up(
     println!("");
     serial_println!("  ---- bringing up the other cores ----");
 
+    // The boot processor gets a block of its own first, so that `this()`
+    // works everywhere rather than on three cores out of four.
+    unsafe { percpu::install(percpu::alloc(0, t.bsp)) };
+
     let (pml4, _) = x86_64::registers::control::Cr3::read();
 
     // The trampoline must be identity-mapped before any of this works.
@@ -216,7 +222,11 @@ fn bring_up(
     for c in t.cpus.iter().filter(|c| c.apic_id != t.bsp && (c.enabled || c.online_capable)) {
         let i = smp::next_stack_index();
         let rsp = smp::stack_for(i);
-        let ok = smp::start(phys_offset, c.apic_id, rsp);
+        // Built here, on a core that has a working heap, rather than on
+        // the AP — which arrives with no allocator and no way to report
+        // a failure.
+        let block = percpu::alloc((i + 1) as u32, c.apic_id);
+        let ok = smp::start(phys_offset, c.apic_id, rsp, block as u64);
         let stage = smp::progress(phys_offset);
         serial_println!(
             "  apic {:<3} {}  (got as far as {})",
@@ -231,8 +241,71 @@ fn bring_up(
             }
         );
     }
-    serial_println!("  {} of {} cores online",
-                    smp::ONLINE.load(Ordering::SeqCst), t.cpus.len());
+    serial_println!("  {} of {} cores online, {} with per-cpu state",
+                    smp::ONLINE.load(Ordering::SeqCst), t.cpus.len(),
+                    percpu::installed());
+    for c in percpu::all() {
+        serial_println!("      cpu {} is apic {}", c.index, c.apic_id);
+    }
+
+    leases();
+}
+
+fn leases() {
+    serial_println!("");
+    serial_println!("  ---- leases ----");
+
+    let total = percpu::installed() as u32;
+    serial_println!("  every core starts in the free pool");
+
+    // Hand three of four cores to one holder, which is the shape of
+    // "give this thing the machine" on a four-core box: everything else
+    // consolidated onto what is left.
+    let mut want = lease::CoreSet::empty();
+    for cpu in 1..total {
+        want = want.with(cpu);
+    }
+    match lease::grant("the-thing-you-are-running", want) {
+        Ok(l) => {
+            serial_println!("  granted lease {} ({}) over {} cores",
+                            l.id, l.name, l.cores().count());
+            for cpu in 0..total {
+                serial_println!("      cpu {}  owner {}  {}", cpu, lease::owner(cpu),
+                                if lease::is_free(cpu) { "free pool" } else { "leased" });
+            }
+            serial_println!("  may_run on cpu 0: {}, on cpu 1: {}",
+                            l.may_run(0), l.may_run(1));
+            serial_println!("  watts {:?}, cache ways {:?}, deadline {:?}  (phase 8)",
+                            l.watts(), l.cache_ways(), l.deadline());
+
+            // Overlapping grants are refused rather than resolved. A
+            // dispute that cannot be expressed cannot be arbitrated badly.
+            let clash = lease::grant("someone-else", lease::CoreSet::of(1));
+            serial_println!("  a second claim on cpu 1: {:?}", clash.err());
+
+            lease::revoke(l.id);
+            serial_println!("  revoked. cpu 1 free again: {}", lease::is_free(1));
+        }
+        Err(e) => serial_println!("  grant failed: {:?}", e),
+    }
+
+    // The reason per-cpu state is reached through GS rather than by
+    // reading the APIC id.
+    bench::bench("percpu: this() via gs", 1000, || {
+        for _ in 0..1000 {
+            core::hint::black_box(percpu::this().index);
+        }
+    });
+    bench::bench("percpu: apic::id() via mmio", 1000, || {
+        for _ in 0..1000 {
+            core::hint::black_box(apic::id());
+        }
+    });
+    bench::bench("lease: owner() on the fast path", 1000, || {
+        for _ in 0..1000 {
+            core::hint::black_box(lease::owner(0));
+        }
+    });
 }
 
 static PING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

@@ -1,0 +1,142 @@
+//! Per-core state.
+//!
+//! The design's first rule is that nothing fights anything else, and the
+//! cheapest way to achieve that is for there to be nothing shared to
+//! fight over. Everything a core needs to make a scheduling decision
+//! lives in its own block, read without a lock, written by nobody else.
+//!
+//! Found through GS. The segment base holds a pointer to this core's
+//! block, so reaching it is a single `gs:` prefixed load rather than
+//! reading an APIC id — which on xAPIC is an uncached MMIO access, and
+//! would be paid on every scheduling decision forever.
+//!
+//! Aligned to a cache line, because two cores writing adjacent bytes that
+//! share a line is the same contention as sharing a lock, costs the same
+//! 66x on every bounce, and is invisible in a profile.
+
+use alloc::boxed::Box;
+use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
+use spin::Lazy;
+use x86_64::instructions::segmentation::{Segment, CS, SS};
+use x86_64::instructions::tables::load_tss;
+use x86_64::registers::model_specific::{GsBase, Msr};
+use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
+use x86_64::structures::tss::TaskStateSegment;
+use x86_64::VirtAddr;
+
+pub const MAX_CPUS: usize = 64;
+const IST_STACK: usize = 4096 * 5;
+
+#[repr(C, align(64))]
+pub struct CpuLocal {
+    /// Must stay at offset zero: `gs:[0]` is how a core finds itself.
+    pub self_ptr: u64,
+    pub index: u32,
+    pub apic_id: u32,
+    /// Timer interrupts taken on this core.
+    pub ticks: AtomicU64,
+    /// Work stolen from this core by others, and by this core from others.
+    pub stolen_from: AtomicU64,
+    pub stolen_by: AtomicU64,
+
+    gdt: GlobalDescriptorTable,
+    code: SegmentSelector,
+    data: SegmentSelector,
+    tss_sel: SegmentSelector,
+    tss: TaskStateSegment,
+    _ist: Box<[u8]>,
+}
+
+static COUNT: AtomicU64 = AtomicU64::new(0);
+static mut BLOCKS: [*mut CpuLocal; MAX_CPUS] = [core::ptr::null_mut(); MAX_CPUS];
+
+/// Builds a block for one core. Leaked on purpose: the GDT's address is
+/// recorded in the CPU when it is loaded, so it can never move.
+pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
+    let ist = alloc::vec![0u8; IST_STACK].into_boxed_slice();
+    let ist_top = VirtAddr::from_ptr(ist.as_ptr()) + IST_STACK as u64;
+
+    let mut tss = TaskStateSegment::new();
+    tss.interrupt_stack_table[crate::gdt::DOUBLE_FAULT_IST as usize] = ist_top;
+
+    let b = Box::new(CpuLocal {
+        self_ptr: 0,
+        index,
+        apic_id,
+        ticks: AtomicU64::new(0),
+        stolen_from: AtomicU64::new(0),
+        stolen_by: AtomicU64::new(0),
+        gdt: GlobalDescriptorTable::new(),
+        code: SegmentSelector(0),
+        data: SegmentSelector(0),
+        tss_sel: SegmentSelector(0),
+        tss,
+        _ist: ist,
+    });
+    let p = Box::into_raw(b);
+
+    unsafe {
+        (*p).self_ptr = p as u64;
+        // The TSS descriptor records an address, so the TSS has to be at
+        // its final location before the descriptor is built.
+        let tss_ref: &'static TaskStateSegment = &*(&raw const (*p).tss);
+        (*p).code = (*p).gdt.append(Descriptor::kernel_code_segment());
+        (*p).data = (*p).gdt.append(Descriptor::kernel_data_segment());
+        (*p).tss_sel = (*p).gdt.append(Descriptor::tss_segment(tss_ref));
+        if (index as usize) < MAX_CPUS {
+            (*(&raw mut BLOCKS))[index as usize] = p;
+        }
+    }
+    p
+}
+
+/// Loads this core's descriptors and points GS at its block.
+///
+/// # Safety
+/// `block` must have come from `alloc` and belong to the calling core.
+pub unsafe fn install(block: *mut CpuLocal) {
+    unsafe {
+        let b = &*block;
+        b.gdt.load();
+        CS::set_reg(b.code);
+        SS::set_reg(b.data);
+        load_tss(b.tss_sel);
+        GsBase::write(VirtAddr::new(block as u64));
+        // KERNEL_GS_BASE too, so a future swapgs from user mode finds the
+        // same block rather than whatever was left there.
+        Msr::new(0xC000_0102).write(block as u64);
+        crate::interrupts::init();
+        COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// This core's block. One load, no lock, no contention.
+#[inline(always)]
+pub fn this() -> &'static CpuLocal {
+    unsafe {
+        let p: u64;
+        asm!("mov {}, gs:[0]", out(reg) p, options(nostack, preserves_flags, readonly));
+        &*(p as *const CpuLocal)
+    }
+}
+
+pub fn installed() -> u64 {
+    COUNT.load(Ordering::SeqCst)
+}
+
+pub fn get(index: usize) -> Option<&'static CpuLocal> {
+    unsafe {
+        let p = (*(&raw const BLOCKS))[index];
+        if p.is_null() { None } else { Some(&*p) }
+    }
+}
+
+/// Every block that has been built, in index order.
+pub fn all() -> impl Iterator<Item = &'static CpuLocal> {
+    (0..MAX_CPUS).filter_map(get)
+}
+
+static _ASSERT: Lazy<()> = Lazy::new(|| {
+    assert_eq!(core::mem::offset_of!(CpuLocal, self_ptr), 0);
+});
