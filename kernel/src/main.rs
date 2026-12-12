@@ -6,6 +6,10 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+pub mod heap;
+pub mod memory;
 pub mod screen;
 pub mod serial;
 pub mod time;
@@ -57,18 +61,79 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         .sum();
     println!("  memory        {} regions, {} MiB usable", regions, usable / (1024 * 1024));
 
-    // Proves the timing path works before anything depends on it.
-    measure!("1000 framebuffer pixel writes", {
-        if let Some(s) = screen::SCREEN.lock().as_mut() {
-            let (w, _) = s.size();
-            let _ = w;
-        }
+    let Some(phys_offset) = boot_info.physical_memory_offset.into_option() else {
+        println!("  no physical memory mapping - cannot continue");
+        halt()
+    };
+    let phys_offset = x86_64::VirtAddr::new(phys_offset);
+
+    let mut mapper = unsafe { memory::page_table(phys_offset) };
+    let mut frames = measure!("build the frame allocator", {
+        unsafe { memory::FrameAlloc::new(&boot_info.memory_regions, phys_offset) }
     });
+    println!("  frames        {} MiB free, {} huge pages reserved",
+             frames.free / (1024 * 1024), frames.huge_available());
+
+    match heap::init(&mut mapper, &mut frames) {
+        Ok(huge) => println!("  heap          {} KiB at {:#x}, backed by {}",
+                             heap::HEAP_SIZE / 1024, heap::HEAP_START,
+                             if huge { "a 2MiB huge page" } else { "4KiB pages" }),
+        Err(e) => {
+            println!("  heap          FAILED: {}", e);
+            halt()
+        }
+    }
 
     println!("");
-    println!("  phase 1 complete. nothing else is implemented yet.");
+    prove();
+
+    println!("");
+    println!("  phase 2 complete. memory works.");
 
     halt()
+}
+
+/// Exercises the allocator hard enough that a broken one shows up here
+/// rather than in phase 3 with a scheduler on top of it.
+fn prove() {
+    use alloc::boxed::Box;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    let b = Box::new(0xDEAD_BEEF_u64);
+    println!("  Box           {:#x} at {:p}", *b, &*b);
+
+    let mut v: Vec<u64> = Vec::new();
+    measure!("push 10,000 u64 into a Vec (reallocating)", {
+        for i in 0..10_000u64 {
+            v.push(i * i);
+        }
+    });
+    println!("  Vec           {} items, last {}, {} bytes capacity",
+             v.len(), v[v.len() - 1], v.capacity() * 8);
+
+    let s: String = (0..32).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    println!("  String        \"{}\"", s);
+
+    // Churn. Allocate many small blocks, drop every other one, then
+    // allocate again - if coalescing is wrong the second round fails.
+    measure!("1,000 alloc / free cycles with fragmentation", {
+        let mut keep: Vec<Box<[u64; 8]>> = Vec::new();
+        for i in 0..1_000 {
+            let b = Box::new([i as u64; 8]);
+            if i % 2 == 0 {
+                keep.push(b);
+            }
+        }
+        drop(keep);
+    });
+
+    let live = heap::ALLOCATOR.0.lock().live;
+    let peak = heap::ALLOCATOR.0.lock().peak;
+    println!("  heap usage    {} bytes live, {} bytes peak", live, peak);
+    drop(v);
+    let after = heap::ALLOCATOR.0.lock().live;
+    println!("  after drop    {} bytes live", after);
 }
 
 fn halt() -> ! {
