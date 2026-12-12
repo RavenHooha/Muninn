@@ -15,6 +15,24 @@ pub mod acpi;
 pub mod apic;
 pub mod bench;
 pub mod check;
+
+/// The latency sweep's endpoints, so other output can be stated against
+/// what this machine actually does rather than a remembered number.
+pub struct Latency(core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU64);
+impl Latency {
+    pub fn store(&self, near: u64, far: u64) {
+        self.0.store(near, core::sync::atomic::Ordering::Relaxed);
+        self.1.store(far, core::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn load(&self) -> (u64, u64) {
+        (self.0.load(core::sync::atomic::Ordering::Relaxed),
+         self.1.load(core::sync::atomic::Ordering::Relaxed))
+    }
+}
+pub static LATENCY: Latency = Latency(
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+);
 pub mod gdt;
 pub mod heap;
 pub mod interrupts;
@@ -415,7 +433,7 @@ fn bring_up(
 
     for c in t.cpus.iter().filter(|c| c.apic_id != t.bsp && (c.enabled || c.online_capable)) {
         let i = smp::next_stack_index();
-        let rsp = smp::stack_for(i);
+        let rsp = smp::alloc_stack();
         // Built here, on a core that has a working heap, rather than on
         // the AP — which arrives with no allocator and no way to report
         // a failure.
@@ -554,7 +572,19 @@ fn threads() {
     serial_println!("  {} switches in {} cycles", did, took);
     serial_println!("  context switch                  {} cycles", took / did.max(1));
     check::record("threads", did >= N, "switch and resume");
-    serial_println!("  for scale, a DRAM miss is 266 and an L1 hit is 4");
+    // Against the sweep this machine actually produced, not a number
+    // carried over from a hypervisor. The first version of this line
+    // printed "a DRAM miss is 266", which came from WHPX and was wrong.
+    let (near, far) = LATENCY.load();
+    if near > 0 {
+        serial_println!("  for scale, on this machine an L1 hit is {} and the",
+                        near);
+        serial_println!("  furthest point measured is {} - so a switch is about",
+                        far);
+        serial_println!("  {} of those.", if far > 0 && took / did.max(1) > 0 {
+            (took / did.max(1)) * 10 / far
+        } else { 0 });
+    }
 }
 
 /// Proves the IDT is live and measures what an interrupt costs.
@@ -735,6 +765,7 @@ fn measurements(
     serial_println!("");
     let mut buf: Vec<usize> = vec![0; 512 * 1024];
     let (near, far) = bench::latency_sweep(&mut buf);
+    crate::LATENCY.store(near, far);
     crate::check::record("cache hierarchy", far > near * 2,
                          if far > near * 2 { "latency rises with working set" }
                          else { "flat - no real cache here" });

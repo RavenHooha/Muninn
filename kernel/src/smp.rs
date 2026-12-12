@@ -242,16 +242,23 @@ fn spin(cycles: u64) {
     }
 }
 
-/// Stack space for the other cores, carved out of the kernel image so it
-/// exists before the heap does on their side.
-pub const AP_STACK: usize = 16 * 1024;
-pub static mut AP_STACKS: [[u8; AP_STACK]; 8] = [[0; AP_STACK]; 8];
+/// Stack space for the other cores.
+///
+/// Allocated from the heap rather than reserved in the kernel image. The
+/// first version was a fixed `[[u8; 16384]; 8]` — eight stacks, which was
+/// plenty for a four-core virtual machine and silently handed out
+/// addresses past the end of the array on a sixteen-core laptop. Six or
+/// seven cores would come up and the next would land on whatever
+/// followed it in .bss.
+///
+/// Leaked on purpose: a core is still standing on this.
+pub const AP_STACK: usize = 32 * 1024;
 
-pub fn stack_for(i: usize) -> u64 {
-    unsafe {
-        let base = (&raw const AP_STACKS) as u64;
-        base + ((i + 1) * AP_STACK) as u64
-    }
+pub fn alloc_stack() -> u64 {
+    let mem = alloc::vec![0u8; AP_STACK].into_boxed_slice();
+    let base = alloc::boxed::Box::leak(mem).as_ptr() as u64;
+    // Stacks grow down from the top, and the ABI wants it aligned.
+    (base + AP_STACK as u64) & !0xF
 }
 
 pub fn next_stack_index() -> usize {
