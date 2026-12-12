@@ -55,8 +55,16 @@ fn main() {
     if run {
         let qemu = find_qemu();
         println!("running:    {}", qemu.display());
+        // Run on the real CPU where the host allows it. Under pure
+        // emulation there is no cache being modelled, so every latency
+        // number is fiction - the pointer-chase curve came out flat at
+        // every working set size until this was turned on.
+        let accel = if std::env::args().any(|a| a == "tcg") { "tcg" } else { "whpx" };
+        println!("accel:      {}", accel);
         let status = Command::new(&qemu)
             .args([
+                "-accel",
+                accel,
                 "-drive",
                 &format!("format=raw,file={}", bios.display()),
                 // Serial to this terminal. The whole debugging story.

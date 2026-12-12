@@ -8,8 +8,10 @@
 
 extern crate alloc;
 
+pub mod bench;
 pub mod heap;
 pub mod memory;
+pub mod pmu;
 pub mod screen;
 pub mod serial;
 pub mod time;
@@ -88,9 +90,134 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     prove();
 
     println!("");
+    serial_println!("  ---- measurements ----");
+    let caps = pmu::detect();
+    if caps.version == 0 {
+        serial_println!("  no architectural PMU. cache numbers below mean nothing;");
+        serial_println!("  QEMU models no cache, so this is expected here.");
+    } else {
+        serial_println!("  PMU v{}, {} counters, {} bits wide",
+                        caps.version, caps.counters, caps.width);
+    }
+    serial_println!("");
+    measurements(caps, &mut frames, &mut mapper);
+
+    println!("");
     println!("  phase 2 complete. memory works.");
 
     halt()
+}
+
+fn measurements(
+    caps: pmu::Caps,
+    frames: &mut memory::FrameAlloc,
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+) {
+    use alloc::boxed::Box;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
+
+    // --- calibration --------------------------------------------------
+    // Before trusting any small number, find the floor. If an empty loop
+    // costs hundreds of cycles then every result above is emulator
+    // overhead and none of them mean what they appear to.
+    bench::bench("calibrate: empty 1000-iteration loop", 1000, || {
+        for i in 0..1000u64 { core::hint::black_box(i); }
+    });
+
+    bench::bench("calibrate: 1000 integer adds", 1000, || {
+        let mut x = 0u64;
+        for i in 0..1000u64 { x = x.wrapping_add(i); }
+        core::hint::black_box(x);
+    });
+
+    bench::bench("calibrate: 1000 black_box(Option<u64>)", 1000, || {
+        for i in 0..1000u64 { core::hint::black_box(Some(i)); }
+    });
+
+    #[inline(never)]
+    fn opaque(x: u64) -> Option<u64> { Some(x.wrapping_mul(3)) }
+    bench::bench("calibrate: 1000 non-inlined calls", 1000, || {
+        for i in 0..1000u64 { core::hint::black_box(opaque(i)); }
+    });
+
+    // The bump path with nothing else in the way: no trait dispatch, no
+    // Option, no black_box on a 16-byte value.
+    bench::bench("frames: 1000 bumps, direct, no black_box", 1000, || {
+        let mut acc = 0u64;
+        for _ in 0..1000 {
+            acc ^= frames.bump_raw().unwrap_or(0);
+        }
+        core::hint::black_box(acc);
+    });
+
+    // --- the heap -----------------------------------------------------
+    bench::bench_pmu("heap: 1000 alloc+free, 64 bytes, clean", 1000, caps,
+        pmu::Event::Instructions, pmu::Event::LlcMisses, || {
+        for _ in 0..1000 {
+            core::hint::black_box(Box::new([0u8; 64]));
+        }
+    });
+
+    bench::bench("heap: 1000 alloc+free, 64 bytes, 500 blocks held", 1000, || {
+        let mut held: Vec<Box<[u8; 64]>> = Vec::with_capacity(500);
+        for i in 0..1000 {
+            let b = Box::new([0u8; 64]);
+            if i % 2 == 0 { held.push(b); }
+        }
+        core::hint::black_box(&held);
+    });
+
+    bench::bench("heap: Vec push to 10,000 (reallocating)", 10_000, || {
+        let mut v: Vec<u64> = Vec::new();
+        for i in 0..10_000u64 { v.push(i); }
+        core::hint::black_box(&v);
+    });
+
+    bench::bench("heap: Vec push to 10,000 (preallocated)", 10_000, || {
+        let mut v: Vec<u64> = Vec::with_capacity(10_000);
+        for i in 0..10_000u64 { v.push(i); }
+        core::hint::black_box(&v);
+    });
+
+    // --- frames and mapping -------------------------------------------
+    bench::bench("frames: 1000 allocate (bump path)", 1000, || {
+        use x86_64::structures::paging::FrameAllocator;
+        for _ in 0..1000 { core::hint::black_box(frames.allocate_frame()); }
+    });
+
+    {
+        use x86_64::structures::paging::FrameAllocator;
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+        let base = 0x_5555_0000_0000u64;
+        let mut i = 0u64;
+        bench::bench("paging: map one 4KiB page", 1, || {
+            let frame = frames.allocate_frame().unwrap();
+            let page: Page<Size4KiB> =
+                Page::containing_address(x86_64::VirtAddr::new(base + i * 4096));
+            i += 1;
+            unsafe { mapper.map_to(page, frame, flags, frames).unwrap().flush() };
+        });
+    }
+
+    // --- memory bandwidth ---------------------------------------------
+    {
+        let mut src: Vec<u64> = vec![1; 64 * 1024];
+        let mut dst: Vec<u64> = vec![0; 64 * 1024];
+        let bytes = 64 * 1024 * 8;
+        bench::bench("memory: copy 512 KiB", (bytes / 1024) as u64, || {
+            dst.copy_from_slice(&src);
+            core::hint::black_box(&dst);
+        });
+        src[0] = 2;
+        core::hint::black_box(&src);
+    }
+
+    // --- the cache hierarchy ------------------------------------------
+    serial_println!("");
+    let mut buf: Vec<usize> = vec![0; 512 * 1024];
+    bench::latency_sweep(&mut buf);
 }
 
 /// Exercises the allocator hard enough that a broken one shows up here

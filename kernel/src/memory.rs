@@ -136,6 +136,23 @@ impl FrameAlloc {
         self.free += PAGE;
     }
 
+    /// The bump path with nothing wrapped around it, for isolating what
+    /// the benchmark is actually measuring.
+    #[inline]
+    pub fn bump_raw(&mut self) -> Option<u64> {
+        while self.cursor < self.runs {
+            let run = &mut self.regions[self.cursor];
+            if run.next + PAGE <= run.end {
+                let addr = run.next;
+                run.next += PAGE;
+                self.free -= PAGE;
+                return Some(addr);
+            }
+            self.cursor += 1;
+        }
+        None
+    }
+
     /// A 2MiB frame out of the reserved aligned run.
     pub fn allocate_huge(&mut self) -> Option<PhysFrame<Size2MiB>> {
         if self.huge_left == 0 {
