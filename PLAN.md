@@ -79,29 +79,30 @@ This is the phase that teaches you what an OS actually is.
   prints. And the APIC's mode moved off a mutex, because `rearm` and
   `eoi` both read it from inside the timer handler.
 
-## Phase 4 — Userland — the deliverable is met, the phase is not
+## Phase 4 — Userland — done
 
 **Deliverable: an unprivileged program runs, and cannot crash the kernel.**
 
-Both clauses hold. A program runs in ring 3, asks the kernel for things
-and exits; a program that reads kernel memory is stopped while the
-kernel keeps the machine.
+- Ring 3, TSS, separate address spaces per process — done. Entered both
+  by `iret` and by `sysret`. Each process gets its own top-level page
+  table with the kernel's slots copied in and one slot of its own, and
+  the address its code sits at translates to nothing in the kernel's
+  tables.
+- `syscall`/`sysret` — done, with per-core state reached through GS
+  behind `swapgs`, because ring 3 can zero the GS base just by loading
+  a selector.
+- A tiny syscall set — write, exit, yield and uptime. `alloc` is still a
+  stub that returns zero; a program can use what it was given and
+  cannot ask for more.
+- A loader for our own executable format — done. `userland/hello`
+  compiles on its own, is linked for the address it is mapped at, and
+  is read off FAT32 at boot. A segment that points past the end of the
+  file, outside user space, or asks to be writable and executable at
+  once is refused by name.
 
-- Ring 3, TSS — done, entered both by `iret` and by `sysret`
-- `syscall`/`sysret` — done
-- A tiny syscall set — write, exit, yield and uptime work. `alloc` is a
-  stub that returns zero.
-- **Separate address spaces per process** — not done. Ring 3 runs in the
-  kernel's page tables with its own pages marked user-accessible, which
-  means it cannot read kernel memory but is not isolated from the
-  kernel's layout. This is the next thing.
-- **A loader for our own executable format** — not done. The program is
-  copied out of the kernel binary, position-independent, with its one
-  argument handed to it in a register so nothing needs relocating.
-- **Per-core syscall stacks** — not done. The stack the syscall stub
-  switches to is a single static found through a static rather than
-  through `swapgs` and GS. Sound for one core running one program; a
-  corruption bug the moment there are two of either.
+A program that faults is stopped; the kernel keeps the machine. Proved
+by a program handed the address of the kernel's own instructions and
+told to read them.
 
 ## Phase 5 — Storage
 
@@ -220,25 +221,27 @@ worth having on its own, so stopping anywhere still leaves something real.
 
 ## Next action
 
-Phases 1, 2, 3, 5 and 5b are done and measured — see DESIGN.md for the numbers
-that came off real hardware rather than out of an emulator. It boots on the
-laptop, finds its disk, reads and writes files, brings up every core, leases
-them, preempts them, and takes keystrokes from a USB keyboard.
+Phases 1 through 5b are done and measured — see DESIGN.md for the
+numbers that came off real hardware rather than out of an emulator.
 
-Phase 4 has its deliverable and not its parts. In order:
+Phase 6, the Win32 personality, is next and is the milestone that makes
+the project feel real: a PE loader, an ntdll shim over these syscalls,
+and about thirty kernel32 functions. The machinery underneath it has
+now been proven against a format simple enough to debug.
 
-1. **Processes with their own address spaces.** One page table per
-   process rather than a hole in the kernel's. This is what makes a
-   second program possible, and it is where PCID stops being a note in
-   the performance section and starts being code.
-2. **Per-core syscall state**, through GS rather than a static.
-3. **A loader**, so a program is a file on the disk rather than bytes
-   inside the kernel. The filesystem to read it from already works.
+Three things are owed first, none of them large:
+
+1. **More than one program at a time.** The boundary and the address
+   space are per-process; the scheduler is not. Nothing yet decides
+   which of several programs holds a core.
+2. **`alloc`.** A program cannot ask for memory.
+3. **PCID.** Every address-space switch flushes the TLB. It is in the
+   performance section as a decision that cannot be walked back, and
+   now there are address spaces to switch between.
 
 Still open from phase 5b: hubs, and the I2C-HID touchpad, which is
-described but not driven.
-
----
+described but not driven. Still open on hardware: whether the USB 2
+port reset fixed the two ports that needed a forced reset.
 
 # Performance
 

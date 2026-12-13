@@ -44,6 +44,8 @@ QEMU on PATH or in Program Files.
 
 ```
 cargo run -p xtask        # build the kernel and the disk images
+python tools/mkprog.py    # build the user program into HELLO.HK
+python tools/mkfat32.py   # make the disk image, HELLO.HK included
 cargo run -p xtask run    # the above, then boot it in QEMU
 ```
 
