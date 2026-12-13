@@ -788,8 +788,27 @@ impl Xhci {
     /// Bring a port up far enough to talk to what is on it.
     ///
     /// USB 3 ports train themselves and arrive already enabled; USB 2
-    /// ports need the reset driven by hand. Asking which kind it is is
-    /// more fragile than just looking at whether it enabled itself.
+    /// ports need the reset driven by hand.
+    ///
+    /// "Already enabled" used to be the whole test, on the reasoning
+    /// that a port nobody had to reset was a port that trained itself.
+    /// That reads a USB 2 port wrong. Firmware enumerates the stick it
+    /// booted from and leaves it enabled, addressed and configured - so
+    /// the port looks exactly like a trained USB 3 port, while the
+    /// device behind it is answering on an address of firmware's
+    /// choosing and is deaf to anything sent to address 0. Address
+    /// Device then never completes, because there is nothing listening
+    /// for it.
+    ///
+    /// On this laptop that was both high-speed ports of 06:00.4: the
+    /// boot stick and the bluetooth radio. Each cost two seconds of
+    /// timeout before a forced reset rescued it.
+    ///
+    /// So the early-out is now the narrow claim it was always meant to
+    /// be - SuperSpeed trains itself, and nothing else does. Resetting
+    /// a USB 2 port that happens to be in good order costs a few
+    /// milliseconds and returns it to the Default state the next step
+    /// requires.
     pub fn reset_port(&mut self, port: u8) -> bool {
         let sc = self.port_status(port);
         if sc & 1 == 0 {
@@ -798,7 +817,8 @@ impl Xhci {
         // Acknowledge the connect first, or the change bit masks the
         // reset-complete we are about to wait for.
         self.port_ack(port, 1 << 17);
-        if sc & PORTSC_PED != 0 {
+        let speed = ((sc >> 10) & 0xF) as u8;
+        if sc & PORTSC_PED != 0 && speed >= 4 {
             return true;
         }
         self.port_set(port, 1 << 4); // PR
