@@ -1,0 +1,37 @@
+[unstable]
+build-std = ["core", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]
+
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "link-arg=-T", "-C", "link-arg=link.ld",
+    "-C", "relocation-model=static",
+    "-C", "code-model=large",
+    # Nothing in this image calls these - the whole point is that
+    # somebody else will, through a table - so the linker drops every
+    # one of them as unreachable. Named as roots, so they survive.
+    # tools/mkshim.py checks the same list and fails the build if one
+    # of them is missing, which is how a typo here becomes an error
+    # rather than an import that quietly resolves to nothing.
+    "-C", "link-arg=--undefined=GetStdHandle",
+    "-C", "link-arg=--undefined=WriteConsoleA",
+    "-C", "link-arg=--undefined=WriteConsoleW",
+    "-C", "link-arg=--undefined=CreateFileW",
+    "-C", "link-arg=--undefined=ReadFile",
+    "-C", "link-arg=--undefined=GetFileSize",
+    "-C", "link-arg=--undefined=CloseHandle",
+    "-C", "link-arg=--undefined=GetProcessHeap",
+    "-C", "link-arg=--undefined=HeapAlloc",
+    "-C", "link-arg=--undefined=HeapFree",
+    "-C", "link-arg=--undefined=VirtualAlloc",
+    "-C", "link-arg=--undefined=ExitProcess",
+    "-C", "link-arg=--undefined=GetLastError",
+    "-C", "link-arg=--undefined=SetLastError",
+    "-C", "link-arg=--undefined=GetTickCount",
+    "-C", "link-arg=--undefined=GetCommandLineW",
+    "-C", "link-arg=--undefined=GetCurrentProcessId",
+    "-C", "link-arg=--undefined=Sleep",
+]

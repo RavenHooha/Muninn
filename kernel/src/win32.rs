@@ -1,4 +1,4 @@
-//! The thinnest possible kernel32.
+//! kernel32, loaded rather than compiled in.
 //!
 //! A Windows program calls `WriteConsoleA`. Something has to be at
 //! that address, and it cannot be kernel code: the program runs in
@@ -6,116 +6,101 @@
 //! into one faults before it does anything. Whatever the import table
 //! points at has to be ring 3 code that makes a system call.
 //!
-//! So: a page in the process's own address space, holding one small
-//! thunk per function. Each takes arguments in the Windows x64
-//! convention - rcx, rdx, r8, r9 - moves them into the register
-//! positions this kernel's system calls use, and asks.
+//! The first version of this was three naked functions here, copied
+//! into a user page. That is the right shape for moving registers from
+//! where Windows puts them to where a system call wants them, and the
+//! wrong shape for anything with logic in it - `CreateFileW` takes a
+//! UTF-16 path and has to narrow it, `HeapAlloc` has flags,
+//! `GetLastError` has state. Those are programs, not thunks, and
+//! hand-assembling thirty of them was never going to happen.
 //!
-//! They are written here as naked functions and copied into that page,
-//! the same way the built-in ring 3 programs are. That means they must
-//! refer to nothing by address: no strings, no statics, no calls. Each
-//! is a handful of instructions and a `syscall`, which is all a thunk
-//! should ever be.
-//!
-//! This is thirty functions short of running anything real. It is
-//! three functions long because three is what proves the mechanism,
-//! and the mechanism is the part that was uncertain.
+//! So the shim is `userland/kernel32`, compiled, linked for the
+//! address it is mapped at, and read off a disk like anything else.
+//! What is left here is reading the table at the front of that image,
+//! which says where each function ended up. The kernel does not know
+//! the list and does not need rebuilding when it changes.
 
-use crate::syscall::{SYS_EXIT, SYS_WRITE};
+use alloc::string::String;
+use alloc::vec::Vec;
 
-/// Bytes reserved for each thunk in the shim page. Generous: the
-/// longest of these is under forty.
-pub const SLOT: u64 = 64;
-
-/// A made-up console handle.
-///
-/// Windows programs pass whatever `GetStdHandle` returned straight
-/// back in, and this kernel has exactly one place for text to go, so
-/// the value only has to be distinguishable from null.
-const CONSOLE: u64 = 1;
-
-/// `GetStdHandle(which)` - the same handle whatever is asked for.
-#[unsafe(naked)]
-unsafe extern "C" fn get_std_handle() {
-    core::arch::naked_asm!("mov eax, {h}", "ret", h = const CONSOLE as u32)
+/// One function the shim provides, as its table says.
+pub struct Export {
+    pub name: String,
+    pub address: u64,
 }
 
-/// `WriteConsoleA(handle, buffer, length, written, reserved)`.
-///
-/// Windows puts the buffer in rdx and the length in r8; the write
-/// system call wants them in rdi and rsi. `written` is an out
-/// parameter the caller may or may not have provided, and a program
-/// that passes null for it is within its rights, so it is checked.
-#[unsafe(naked)]
-unsafe extern "C" fn write_console() {
-    core::arch::naked_asm!(
-        "mov rdi, rdx",
-        "mov rsi, r8",
-        "mov rax, {write}",
-        "syscall",
-        // rsi still holds the length: the system call stub restores
-        // every register but rax from the frame it saved.
-        "test r9, r9",
-        "jz 2f",
-        "mov [r9], esi",
-        "2:",
-        // TRUE. A Windows program checks this and gives up if it is
-        // zero, which would be a confusing way to find out that a
-        // thunk forgot to set it.
-        "mov eax, 1",
-        "ret",
-        write = const SYS_WRITE,
-    )
+/// The shim image, as read off a disk.
+pub struct Shim {
+    pub exports: Vec<Export>,
+    pub bytes: Vec<u8>,
 }
 
-/// `ExitProcess(code)`. Does not return, and says so by faulting if it
-/// somehow does.
-#[unsafe(naked)]
-unsafe extern "C" fn exit_process() {
-    core::arch::naked_asm!(
-        "mov rdi, rcx",
-        "mov rax, {exit}",
-        "syscall",
-        "ud2",
-        exit = const SYS_EXIT,
-    )
-}
-
-/// What this kernel provides, in the order they are laid out in the
-/// shim page.
-pub const PROVIDED: &[(&str, unsafe extern "C" fn())] = &[
-    ("GetStdHandle", get_std_handle),
-    ("WriteConsoleA", write_console),
-    ("ExitProcess", exit_process),
-];
-
-/// Where a function's thunk sits, as an offset into the shim page.
-pub fn offset_of(name: &str) -> Option<u64> {
-    PROVIDED
-        .iter()
-        .position(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|i| i as u64 * SLOT)
-}
-
-/// How much room the whole shim needs.
-pub fn size() -> u64 {
-    (PROVIDED.len() as u64 * SLOT).next_multiple_of(0x1000)
-}
-
-/// Copies every thunk into a page the process can execute.
-///
-/// # Safety
-/// `at` must be a mapped, writable, user-accessible address with
-/// `size()` bytes behind it, in the address space currently loaded.
-pub unsafe fn install(at: u64) {
-    unsafe {
-        core::ptr::write_bytes(at as *mut u8, 0xCC, size() as usize);
-        for (i, (_, f)) in PROVIDED.iter().enumerate() {
-            core::ptr::copy_nonoverlapping(
-                *f as *const u8,
-                (at + i as u64 * SLOT) as *mut u8,
-                SLOT as usize,
-            );
-        }
+impl Shim {
+    pub fn find(&self, name: &str) -> Option<u64> {
+        self.exports
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| e.address)
     }
+}
+
+const MAGIC: &[u8; 4] = b"SHIM";
+const HEADER: usize = 8;
+const ENTRY: usize = 40;
+
+/// Reads the table at the front of the image.
+///
+/// The table says where each function ended up, because only the
+/// linker knows that and it is written in by the build tool from the
+/// symbols the link actually produced. Reading it here rather than
+/// compiling the addresses into the kernel means a function can be
+/// added to the shim without the kernel knowing it happened.
+pub fn parse(bytes: Vec<u8>) -> Option<Shim> {
+    if bytes.len() < HEADER || &bytes[0..4] != MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if count == 0 || count > 256 || bytes.len() < HEADER + count * ENTRY {
+        return None;
+    }
+    let mut exports = Vec::new();
+    for i in 0..count {
+        let at = HEADER + i * ENTRY;
+        let raw = &bytes[at..at + 32];
+        let end = raw.iter().position(|c| *c == 0).unwrap_or(32);
+        let name = core::str::from_utf8(&raw[..end]).ok()?;
+        let mut addr = [0u8; 8];
+        addr.copy_from_slice(&bytes[at + 32..at + 40]);
+        exports.push(Export {
+            name: String::from(name),
+            address: u64::from_le_bytes(addr),
+        });
+    }
+    Some(Shim { exports, bytes })
+}
+
+/// The one loaded this boot.
+static LOADED: spin::Mutex<Option<Shim>> = spin::Mutex::new(None);
+
+pub fn load() -> bool {
+    let Some(bytes) = crate::vfs::read("KERNEL32.SHM") else {
+        return false;
+    };
+    match parse(bytes) {
+        Some(shim) => {
+            *LOADED.lock() = Some(shim);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Runs `f` with the loaded shim, if there is one.
+pub fn with<T>(f: impl FnOnce(&Shim) -> T) -> Option<T> {
+    let held = LOADED.lock();
+    held.as_ref().map(f)
+}
+
+pub fn provides() -> usize {
+    LOADED.lock().as_ref().map_or(0, |s| s.exports.len())
 }

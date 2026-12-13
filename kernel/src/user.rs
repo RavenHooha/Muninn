@@ -599,7 +599,12 @@ pub fn run_pe(
     // Writable everywhere first. The loader has to put the image
     // there, fix addresses in it and fill in an import table, and all
     // three write to pages the program will not be allowed to.
-    let shim_pages = crate::win32::size();
+    // However big the shim image is, rounded up. It is read off a
+    // disk, so the kernel finds out rather than being told.
+    let shim_pages = crate::win32::with(|s| s.bytes.len() as u64)
+        .unwrap_or(0)
+        .next_multiple_of(0x1000)
+        .max(0x1000);
     {
         let mut m = unsafe { space.mapper() };
         let mut at = PE_BASE;
@@ -656,14 +661,20 @@ pub fn run_pe(
     });
 
     // The thunks, and then the import table pointed at them.
-    unsafe { crate::win32::install(PE_SHIM) };
     let mut resolved = 0usize;
     let mut missing: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    crate::win32::with(|shim| unsafe {
+        core::ptr::copy_nonoverlapping(
+            shim.bytes.as_ptr(),
+            PE_SHIM as *mut u8,
+            shim.bytes.len(),
+        );
+    });
     for imp in image.imports.iter() {
-        match crate::win32::offset_of(&imp.name) {
-            Some(off) => {
+        match crate::win32::with(|s| s.find(&imp.name)).flatten() {
+            Some(address) => {
                 let slot = (PE_BASE + imp.slot_rva as u64) as *mut u64;
-                unsafe { slot.write_unaligned(PE_SHIM + off) };
+                unsafe { slot.write_unaligned(address) };
                 resolved += 1;
             }
             None => {

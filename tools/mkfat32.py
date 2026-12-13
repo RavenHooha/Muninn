@@ -66,6 +66,10 @@ exe = os.path.join(root, "userland", "win", "target",
 if os.path.exists(exe):
     files.append(("WINHELLO", "EXE", io.open(exe, "rb").read()))
 
+shim = os.path.join(root, "target", "KERNEL32.SHM")
+if os.path.exists(shim):
+    files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))
+
 def put_fat(i, v):
     for n in range(FATS):
         at = (RESERVED + n * fat_sectors) * SECTOR + i * 4

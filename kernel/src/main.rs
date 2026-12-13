@@ -1159,6 +1159,13 @@ fn windows(frames: &mut memory::FrameAlloc) {
         return;
     };
 
+    if !win32::load() {
+        serial_println!("  no KERNEL32.SHM on any volume - nothing to resolve against");
+        check::absent("runs a windows binary", "no shim to resolve imports against");
+        return;
+    }
+    serial_println!("  kernel32 shim loaded, {} functions", win32::provides());
+
     let image = match pe::parse(&bytes) {
         Ok(i) => i,
         Err(why) => {
