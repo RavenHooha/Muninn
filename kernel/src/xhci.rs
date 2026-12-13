@@ -320,7 +320,15 @@ impl Xhci {
                 | PageTableFlags::WRITABLE
                 | PageTableFlags::NO_CACHE
                 | PageTableFlags::WRITE_THROUGH;
-            unsafe { mapper.map_to(page, f, flags, frames).ok()?.flush() };
+            match unsafe { mapper.map_to(page, f, flags, frames) } {
+                Ok(f) => f.flush(),
+                Err(_) => {
+                    crate::diag!("xhci {:02x}:{:02x}.{} could not map {:#x} -> {:#x}",
+                                 at.bus, at.device, at.function,
+                                 bar + i * 4096, window + i * 4096);
+                    return None;
+                }
+            }
         }
 
         let cap = window;
@@ -331,8 +339,19 @@ impl Xhci {
         let dboff = unsafe { core::ptr::read_volatile((cap + DBOFF as u64) as *const u32) } as u64;
         let rtsoff = unsafe { core::ptr::read_volatile((cap + RTSOFF as u64) as *const u32) } as u64;
 
+        // The whole first dword, not a decoded field: CAPLENGTH is its
+        // low byte and HCIVERSION its high half, and seeing it raw tells
+        // the difference between a register that answered oddly and one
+        // that did not answer at all.
+        let first = unsafe { core::ptr::read_volatile(cap as *const u32) };
+        crate::diag!("xhci {:02x}:{:02x}.{} bar {:#x} dw0 {:08x} hcs1 {:08x} hcc1 {:08x}",
+                     at.bus, at.device, at.function, bar, first, hcs1, hcc1);
         if caplen == 0 || caplen > 0x80 {
-            return None; // not an xHCI controller, or not mapped
+            // All ones is what an unmapped read returns. A controller
+            // answering that way has not been reached, which is a
+            // different problem from one that will not start.
+            crate::diag!("xhci registers do not answer - the window is wrong");
+            return None;
         }
 
         let mut d = Xhci {
@@ -363,8 +382,12 @@ impl Xhci {
         // undefined, and this one may well be running: the firmware has
         // been using it to read the keyboard in the boot menu.
         let cmd_now = d.r32(d.op + USBCMD as u64);
+        crate::diag!("xhci usbcmd {:#x} usbsts {:#x} before reset",
+                     cmd_now, d.r32(d.op + USBSTS as u64));
         d.w32(d.op + USBCMD as u64, cmd_now & !CMD_RUN);
         if !d.wait_for(|x| x.r32(x.op + USBSTS as u64) & STS_HALTED != 0, 100) {
+            crate::diag!("xhci would not halt: usbsts {:#x}",
+                         d.r32(d.op + USBSTS as u64));
             return None;
         }
         d.w32(d.op + USBCMD as u64, CMD_RESET);
@@ -372,15 +395,22 @@ impl Xhci {
         // is ready. Both, because the first can clear while the second
         // is still set and writes in that window are dropped.
         if !d.wait_for(|x| x.r32(x.op + USBCMD as u64) & CMD_RESET == 0, 1000) {
+            crate::diag!("xhci reset bit never cleared: usbcmd {:#x}",
+                         d.r32(d.op + USBCMD as u64));
             return None;
         }
         if !d.wait_for(|x| x.r32(x.op + USBSTS as u64) & STS_NOT_READY == 0, 1000) {
+            crate::diag!("xhci stayed not-ready: usbsts {:#x}",
+                         d.r32(d.op + USBSTS as u64));
             return None;
         }
 
         // Device context base address array: one 64-bit pointer per slot,
         // which the controller reads to find each device's state.
-        let (dcbaa, dcbaa_phys) = d.page(mapper, frames)?;
+        let Some((dcbaa, dcbaa_phys)) = d.page(mapper, frames) else {
+            crate::diag!("xhci could not allocate its device context array");
+            return None;
+        };
         d.dcbaa = dcbaa;
 
         // Scratchpad. The controller asks for however many pages it wants
@@ -429,6 +459,8 @@ impl Xhci {
 
         d.w32(d.op + USBCMD as u64, CMD_RUN);
         if !d.wait_for(|x| x.r32(x.op + USBSTS as u64) & STS_HALTED == 0, 100) {
+            crate::diag!("xhci would not run: usbsts {:#x}",
+                         d.r32(d.op + USBSTS as u64));
             return None;
         }
 

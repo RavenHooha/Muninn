@@ -116,10 +116,77 @@ impl Device {
     /// Lets the device write to memory and respond to its addresses.
     /// Firmware usually leaves this on, but it costs nothing to be sure
     /// and a driver that assumes it is silently broken when it is not.
+    ///
+    /// The high half of this register is status, and those bits are
+    /// write-one-to-clear, so only the command half is written back.
+    /// Writing a read value whole acknowledges errors nobody has looked
+    /// at.
     pub fn enable(&self) {
-        let cmd = self.at.read(0x04);
+        self.wake();
+        let cmd = self.at.read(0x04) & 0xFFFF;
         // bit 1 memory space, bit 2 bus master.
         self.at.write(0x04, cmd | (1 << 1) | (1 << 2));
+    }
+
+    /// Put the device in D0, the state in which it answers at all.
+    ///
+    /// Firmware hands the machine over with devices it is no longer
+    /// using parked in D3, where the registers are powered down and
+    /// every read returns all ones. Nothing about that looks like a
+    /// power state from a driver's side: NVMe reads a status register of
+    /// 0xFFFFFFFF and concludes the controller is busy forever, xHCI
+    /// reads a capability length of 0xFF and concludes this is not an
+    /// xHCI controller. Two unrelated drivers, the same cause, and
+    /// neither of them says "power".
+    pub fn wake(&self) {
+        // Bit 4 of the status half says there is a capability list.
+        if self.at.read(0x04) & (1 << 20) == 0 {
+            return;
+        }
+        let mut off = (self.at.read(0x34) & 0xFC) as u8;
+        for _ in 0..48 {
+            if off < 0x40 {
+                return;
+            }
+            let word = self.at.read(off);
+            // Capability 0x01 is power management; the control and
+            // status register is one dword further in, and the state
+            // lives in its bottom two bits.
+            if word & 0xFF == 0x01 {
+                let pmcsr = self.at.read(off + 4);
+                if pmcsr & 0b11 != 0 {
+                    self.at.write(off + 4, pmcsr & !0b11);
+                    // Coming out of D3hot takes 10ms before any other
+                    // access is allowed to mean anything.
+                    let until = crate::time::cycles() + crate::time::ms(20);
+                    while crate::time::cycles() < until {
+                        core::hint::spin_loop();
+                    }
+                }
+                return;
+            }
+            off = ((word >> 8) & 0xFC) as u8;
+        }
+    }
+
+    /// The power state the device reports, or None if it has no power
+    /// management capability.
+    pub fn power_state(&self) -> Option<u8> {
+        if self.at.read(0x04) & (1 << 20) == 0 {
+            return None;
+        }
+        let mut off = (self.at.read(0x34) & 0xFC) as u8;
+        for _ in 0..48 {
+            if off < 0x40 {
+                return None;
+            }
+            let word = self.at.read(off);
+            if word & 0xFF == 0x01 {
+                return Some((self.at.read(off + 4) & 0b11) as u8);
+            }
+            off = ((word >> 8) & 0xFC) as u8;
+        }
+        None
     }
 }
 

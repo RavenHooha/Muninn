@@ -39,6 +39,7 @@ pub static LATENCY: Latency = Latency(
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
 );
+pub mod diag;
 pub mod fat;
 pub mod gdt;
 pub mod heap;
@@ -301,6 +302,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     contention(percpu::installed() as u32);
+
+    diag::report();
 
     println!("");
     let (good, total) = check::tally();
@@ -719,6 +722,10 @@ fn usb_bringup(
         println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}  {:<5} bar0 {:#x}",
                  d.at.bus, d.at.device, d.at.function, d.vendor, d.id, kind,
                  d.bar(0).unwrap_or(0));
+        diag!("usb {:02x}:{:02x}.{} {} bar {:08x}/{:08x} cmd {:04x} pwr {:?}",
+              d.at.bus, d.at.device, d.at.function, kind,
+              d.at.read(0x10), d.at.read(0x14),
+              d.at.read(0x04) & 0xFFFF, d.power_state());
     }
     if usb.is_empty() {
         println!("  no USB controller on the bus at all.");
@@ -734,6 +741,9 @@ fn usb_bringup(
 
     for d in usb.iter().filter(|d| d.prog_if == 0x30) {
         d.enable();
+        diag!("usb {:02x}:{:02x}.{} after wake: cmd {:04x} pwr {:?}",
+              d.at.bus, d.at.device, d.at.function,
+              d.at.read(0x04) & 0xFFFF, d.power_state());
         let Some(bar) = d.bar(0) else {
             println!("  {:02x}:{:02x}.{} has no register window.",
                      d.at.bus, d.at.device, d.at.function);
@@ -852,7 +862,13 @@ fn devices(
         println!("  no NVMe controller here.");
         return None;
     };
+    diag!("nvme {:02x}:{:02x}.{} bar {:08x}/{:08x} cmd {:04x} pwr {:?}",
+          d.at.bus, d.at.device, d.at.function,
+          d.at.read(0x10), d.at.read(0x14),
+          d.at.read(0x04) & 0xFFFF, d.power_state());
     d.enable();
+    diag!("nvme after wake: cmd {:04x} pwr {:?}",
+          d.at.read(0x04) & 0xFFFF, d.power_state());
     let bar = d.bar(0)?;
 
     let Some(mut c) = (unsafe { nvme::Nvme::new(bar, mapper, frames) }) else {

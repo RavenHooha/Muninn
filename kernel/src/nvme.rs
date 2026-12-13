@@ -136,6 +136,16 @@ impl Nvme {
         let cap = unsafe {
             core::ptr::read_volatile((regs.as_u64() as usize + CAP) as *const u64)
         };
+        let vs = d.reg32(0x08);
+        crate::diag!("nvme bar {:#x} cap {:#x} vs {:#x} csts {:#x}",
+                     bar0, cap, vs, d.reg32(CSTS));
+        // All ones is what an unmapped read returns, and a controller
+        // that answers that way has not been reached at all - which is a
+        // different problem from one that will not start.
+        if cap == u64::MAX || cap == 0 {
+            crate::diag!("nvme registers do not answer - the window is wrong");
+            return None;
+        }
         // Doorbell stride is 4 << CAP[35:32].
         d.doorbell_stride = 4u64 << ((cap >> 32) & 0xF);
 
@@ -143,6 +153,8 @@ impl Nvme {
         // take a new queue address.
         d.set32(CC, d.reg32(CC) & !1);
         if !d.wait_ready(false) {
+            crate::diag!("nvme would not go idle: cc {:#x} csts {:#x}",
+                         d.reg32(CC), d.reg32(CSTS));
             return None;
         }
 
@@ -156,6 +168,8 @@ impl Nvme {
         let cc = (6 << 16) | (4 << 20) | 1;
         d.set32(CC, cc);
         if !d.wait_ready(true) {
+            crate::diag!("nvme would not go ready: cc {:#x} csts {:#x} aqa {:#x}",
+                         d.reg32(CC), d.reg32(CSTS), d.reg32(AQA));
             return None;
         }
         Some(d)
