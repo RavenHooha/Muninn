@@ -289,6 +289,13 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     let (good, total) = check::tally();
     println!("  ---- verdict: {} of {} ----", good, total);
     check::report();
+    // Written before the prompt, not at it. There is no keyboard on the
+    // laptop this is really for, so a result that has to be asked for
+    // is a result that dies with the power there.
+    if let Some(n) = disk.as_mut() {
+        save_verdict(n, &mut mapper, &mut frames);
+    }
+
     println!("");
     println!("  type help. escape or exit leaves.");
     let mut sh = shell::Shell::new();
@@ -813,6 +820,29 @@ fn mount(
 
 /// Nothing to read the screen with yet, so results have to sit there long
 /// enough to photograph.
+/// Puts the verdict on the disk unasked.
+fn save_verdict(
+    n: &mut nvme::Nvme,
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+    frames: &mut memory::FrameAlloc,
+) {
+    let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 7) else { return };
+    let text = check::as_text();
+    let bytes = text.as_bytes();
+    let page = 4096.min(bytes.len());
+    unsafe {
+        core::ptr::write_bytes(buf.as_mut_ptr::<u8>(), 0, 4096);
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr::<u8>(), page);
+    }
+    let bs = n.block_size.max(512);
+    let lba = n.max_lba.saturating_sub(8);
+    let blocks = (4096 / bs).max(1) as u16;
+    match n.write(lba, blocks, phys) {
+        Some(_) => println!("  saved {} bytes of verdict at block {}", page, lba),
+        None => println!("  could not save the verdict"),
+    }
+}
+
 pub fn wait(cycles: u64) {
     pause(cycles)
 }
