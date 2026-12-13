@@ -188,8 +188,12 @@ fn fetch_string(c: &mut Xhci, dev: &mut Device, index: u8) -> String {
 /// descriptor has the same problem one level up: its header says how
 /// long the whole tree is, and the tree is what names the endpoints.
 pub fn enumerate(c: &mut Xhci, dev: &mut Device) -> Option<Info> {
-    let head = fetch(c, dev, DESC_DEVICE, 0, 8)?;
+    let Some(head) = fetch(c, dev, DESC_DEVICE, 0, 8) else {
+        crate::diag!("port {}: no answer to the first descriptor read", dev.port);
+        return None;
+    };
     if head.len() < 8 {
+        crate::diag!("port {}: device descriptor came back {} bytes", dev.port, head.len());
         return None;
     }
     // Byte 7 is bMaxPacketSize0. On super speed it is an exponent
@@ -197,8 +201,13 @@ pub fn enumerate(c: &mut Xhci, dev: &mut Device) -> Option<Info> {
     let packet0 = if dev.speed >= 4 { 1u16 << head[7] } else { head[7] as u16 };
     c.set_packet0(dev, packet0);
 
-    let full = fetch(c, dev, DESC_DEVICE, 0, 18)?;
+    let Some(full) = fetch(c, dev, DESC_DEVICE, 0, 18) else {
+        crate::diag!("port {}: full device descriptor refused (packet0 {})",
+                     dev.port, packet0);
+        return None;
+    };
     if full.len() < 18 {
+        crate::diag!("port {}: device descriptor short, {} bytes", dev.port, full.len());
         return None;
     }
     let vendor = u16::from_le_bytes([full[8], full[9]]);
@@ -206,7 +215,11 @@ pub fn enumerate(c: &mut Xhci, dev: &mut Device) -> Option<Info> {
     let class = full[4];
     let name_index = full[15];
 
-    let head = fetch(c, dev, DESC_CONFIG, 0, 9)?;
+    let Some(head) = fetch(c, dev, DESC_CONFIG, 0, 9) else {
+        crate::diag!("port {}: {:04x}:{:04x} refused its configuration descriptor",
+                     dev.port, vendor, product);
+        return None;
+    };
     if head.len() < 9 {
         return None;
     }
@@ -286,7 +299,13 @@ pub fn enumerate(c: &mut Xhci, dev: &mut Device) -> Option<Info> {
     // Put the device into its configuration. Until this lands its
     // endpoints do not exist as far as the device is concerned, however
     // thoroughly the controller has been told about them.
-    c.control(dev, [0x00, SET_CONFIGURATION, configuration, 0, 0, 0, 0, 0], 0)?;
+    if c.control(dev, [0x00, SET_CONFIGURATION, configuration, 0, 0, 0, 0, 0], 0)
+        .is_none()
+    {
+        crate::diag!("port {}: {:04x}:{:04x} refused set-configuration {}",
+                     dev.port, vendor, product, configuration);
+        return None;
+    }
 
     Some(Info { vendor, product, class, packet0, configuration, interfaces, name })
 }
@@ -297,9 +316,17 @@ pub struct Keyboard {
     dci: u8,
     report_phys: u64,
     report: x86_64::VirtAddr,
+    /// How many bytes to ask for. The boot report is eight, but the
+    /// endpoint is allowed to be wider and a device that sends more
+    /// than was asked for is a babble error, which halts the endpoint.
+    /// Asking for the endpoint's full size costs nothing and a halt
+    /// costs the keyboard.
+    len: u32,
     /// What was held down last time, so that a key held is not a key
     /// pressed again. USB reports state, not events.
     last: [u8; 8],
+    /// Halts recovered from, for saying whether this is happening.
+    pub stalls: u32,
 }
 
 /// The interval an interrupt endpoint is polled at, in the controller's
@@ -361,7 +388,16 @@ impl Keyboard {
         let report = dev.buf + 2048u64;
         let report_phys = dev.buf_phys + 2048;
 
-        let mut k = Keyboard { dev, dci, report_phys, report, last: [0; 8] };
+        let len = (iface.packet.max(8) as u32).min(64);
+        let mut k = Keyboard {
+            dev,
+            dci,
+            report_phys,
+            report,
+            len,
+            last: [0; 8],
+            stalls: 0,
+        };
         k.arm(c);
         Some(k)
     }
@@ -369,8 +405,8 @@ impl Keyboard {
     /// Queue the next read. An interrupt endpoint with nothing queued is
     /// an endpoint that drops what the device sends.
     fn arm(&mut self, c: &mut Xhci) {
-        unsafe { core::ptr::write_bytes(self.report.as_mut_ptr::<u8>(), 0, 8) };
-        c.queue_in(&mut self.dev, self.dci, self.report_phys, 8);
+        unsafe { core::ptr::write_bytes(self.report.as_mut_ptr::<u8>(), 0, self.len as usize) };
+        c.queue_in(&mut self.dev, self.dci, self.report_phys, self.len);
     }
 
     /// The next character typed, if one has been.
@@ -386,14 +422,25 @@ impl Keyboard {
                     core::ptr::read_volatile((self.report.as_u64() as usize + i) as *const u8)
                 };
             }
-            // Re-arm before deciding whether the report was interesting.
-            // A report that produced no character still has to be
-            // followed by another queued read, or the keyboard goes
-            // quiet the first time a key is released.
-            self.arm(c);
+            // A halted endpoint ignores everything queued on it, so
+            // re-arming without clearing the halt queues reads that
+            // will never run - the keyboard works until the first error
+            // and is dead afterwards, which is what it did.
+            //
+            // 1 is success and 13 a short packet, which for a report is
+            // the device saying it had less to say. Anything else means
+            // the endpoint needs picking up off the floor first.
             if e.code() != 1 && e.code() != 13 {
+                self.stalls += 1;
+                c.reset_endpoint(&mut self.dev, self.dci);
+                self.arm(c);
                 continue;
             }
+            // Re-arm before deciding whether the report was
+            // interesting. A report that produced no character still
+            // has to be followed by another queued read, or the
+            // keyboard goes quiet the first time a key is released.
+            self.arm(c);
             if let Some(ch) = self.decode(r) {
                 return Some(ch);
             }

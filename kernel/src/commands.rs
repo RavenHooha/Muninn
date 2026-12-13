@@ -256,8 +256,8 @@ fn usb(_: &[&str], _ctx: &mut Ctx) {
                 });
         }
         if let Some(k) = stack.kbd.as_ref() {
-            crate::serial_println!("    keyboard on slot {}, port {}",
-                                   k.dev.slot, k.dev.port);
+            crate::serial_println!("    keyboard on slot {}, port {}, {} halts recovered",
+                                   k.dev.slot, k.dev.port, k.stalls);
         }
         if let Some(d) = stack.disk.as_ref() {
             crate::serial_println!("    disk {} blocks of {}", d.blocks, d.block_size);
