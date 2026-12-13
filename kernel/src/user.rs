@@ -76,6 +76,44 @@ pub fn readable(start: u64, len: u64) -> bool {
     true
 }
 
+/// Whether the kernel can safely *write* a range ring 3 handed it.
+///
+/// Stricter than `readable`, and it has to be. CR0.WP is set, so a
+/// write from ring 0 to a page marked read-only faults exactly as a
+/// ring 3 write would - and that fault happens at ring 0, which halts.
+/// A program could otherwise stop the machine by asking the kernel to
+/// read a file into its own instructions.
+///
+/// The flags are checked and not just the mapping: present, writable,
+/// and user-accessible. The last matters even though the range is
+/// already known to be inside user space, because a kernel bug that
+/// mapped something of its own there would otherwise be a hole with
+/// no symptom.
+pub fn writable(start: u64, len: u64) -> bool {
+    use x86_64::structures::paging::mapper::TranslateResult;
+    use x86_64::structures::paging::{PageTableFlags, Translate};
+
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    if !is_user_range(start, end) {
+        return false;
+    }
+    let want = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE;
+    let m = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
+    let mut at = start & !0xFFF;
+    while at < end {
+        match m.translate(VirtAddr::new(at)) {
+            TranslateResult::Mapped { flags, .. } if flags.contains(want) => {}
+            _ => return false,
+        }
+        at += 0x1000;
+    }
+    true
+}
+
 /// The program. Position-independent on purpose: it is copied to an
 /// address it was not linked for, so it may not refer to anything by a
 /// name the linker would have had to fill in.

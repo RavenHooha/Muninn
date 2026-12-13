@@ -60,6 +60,20 @@ pub const SYS_WRITE: u64 = 1;
 pub const SYS_YIELD: u64 = 2;
 pub const SYS_ALLOC: u64 = 3;
 pub const SYS_UPTIME: u64 = 4;
+pub const SYS_OPEN: u64 = 5;
+pub const SYS_READ: u64 = 6;
+pub const SYS_CLOSE: u64 = 7;
+pub const SYS_SIZE: u64 = 8;
+
+/// What a call returns when it will not do what was asked. Not an
+/// errno - there is no errno yet, and inventing one before anything
+/// needs to tell two failures apart is inventing it in the dark.
+pub const REFUSED: u64 = u64::MAX;
+
+/// The longest name a program may pass. Long enough for anything FAT32
+/// can hold, short enough that a bad length is refused rather than
+/// walked.
+const NAME_MAX: u64 = 64;
 
 /// Set when a program calls exit, read by the kernel that launched it.
 pub static EXITED: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -116,7 +130,13 @@ extern "C" fn dispatch(r: &mut Regs) {
         }
         SYS_ALLOC => crate::user::alloc(r.rdi),
         SYS_UPTIME => crate::time::cycles(),
-        _ => u64::MAX,
+        SYS_OPEN => open(r.rdi, r.rsi),
+        SYS_READ => read(r.rdi, r.rsi, r.rdx),
+        SYS_CLOSE => {
+            if crate::vfs::close(r.rdi) { 0 } else { REFUSED }
+        }
+        SYS_SIZE => crate::vfs::size(r.rdi).map_or(REFUSED, |n| n as u64),
+        _ => REFUSED,
     };
 }
 
@@ -144,6 +164,57 @@ fn write(ptr: u64, len: u64) -> u64 {
     // that it had and nothing on screen to show for it.
     crate::serial::_both(format_args!("{}", text));
     len
+}
+
+/// `open(name, len)` - a handle, or zero.
+///
+/// Zero rather than REFUSED, because a handle is a small number and
+/// zero is the one value that can never be a valid one. A program
+/// checking `if handle == 0` is checking the right thing without
+/// having to be told a convention.
+fn open(ptr: u64, len: u64) -> u64 {
+    match name_from_user(ptr, len) {
+        Some(name) => crate::vfs::open(&name).unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// `read(handle, into, len)` - how many bytes, or REFUSED.
+///
+/// Zero means the end of the file and not a failure, which is why the
+/// two have different values. A short read is not an error either: it
+/// means the file ended inside the buffer.
+fn read(handle: u64, into: u64, len: u64) -> u64 {
+    const MAX: u64 = 64 * 1024;
+    if len == 0 || len > MAX {
+        return REFUSED;
+    }
+    // Writable, not merely mapped. CR0.WP means a read-only page
+    // faults under ring 0 just as it would under ring 3 - and that
+    // fault halts the machine.
+    if !crate::user::writable(into, len) {
+        return REFUSED;
+    }
+    let buf = unsafe { core::slice::from_raw_parts_mut(into as *mut u8, len as usize) };
+    crate::vfs::read_handle(handle, buf).map_or(REFUSED, |n| n as u64)
+}
+
+/// A name from ring 3, checked before it is believed.
+fn name_from_user(ptr: u64, len: u64) -> Option<alloc::string::String> {
+    if len == 0 || len > NAME_MAX {
+        return None;
+    }
+    if !crate::user::readable(ptr, len) {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    // A separator is asking for something this kernel does not have,
+    // and letting it through to a layer that ignores separators is how
+    // "../" becomes a surprise in a later version.
+    if bytes.iter().any(|b| matches!(b, b'/' | b'\\' | 0)) {
+        return None;
+    }
+    core::str::from_utf8(bytes).ok().map(alloc::string::String::from)
 }
 
 /// The kernel stack pointer to go back to when ring 3 is finished,

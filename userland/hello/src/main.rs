@@ -11,10 +11,31 @@ const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_ALLOC: u64 = 3;
 const SYS_UPTIME: u64 = 4;
+const SYS_OPEN: u64 = 5;
+const SYS_READ: u64 = 6;
+const SYS_CLOSE: u64 = 7;
 
 /// rax carries the number in and the answer out. rcx and r11 belong to
 /// the instruction - it puts the return address and the flags there -
 /// so they are declared clobbered and never used for arguments.
+#[inline(always)]
+unsafe fn call3(n: u64, a: u64, b: u64, c: u64) -> u64 {
+    let out: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => out,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    out
+}
+
 #[inline(always)]
 unsafe fn call(n: u64, a: u64, b: u64) -> u64 {
     let out: u64;
@@ -68,9 +89,35 @@ pub extern "C" fn _start() -> ! {
         };
         call(SYS_WRITE, line.as_ptr() as u64, line.len() as u64);
 
+        // A file, by name, from a program that was handed nothing but
+        // a stack. It does not know which disk this is on, what a
+        // cluster is, or that the filesystem is FAT32 - which is the
+        // whole point of there being a layer.
+        let want = b"HELLO.TXT";
+        let handle = call(SYS_OPEN, want.as_ptr() as u64, want.len() as u64);
+        let file_ok = if handle == 0 {
+            let m = &b"  it could not open HELLO.TXT\n"[..];
+            call(SYS_WRITE, m.as_ptr() as u64, m.len() as u64);
+            false
+        } else {
+            let buf = call(SYS_ALLOC, 512, 0);
+            let n = call3(SYS_READ, handle, buf, 512);
+            call(SYS_CLOSE, handle, 0);
+            if n == u64::MAX || n == 0 {
+                let m = &b"  it opened HELLO.TXT and read nothing\n"[..];
+                call(SYS_WRITE, m.as_ptr() as u64, m.len() as u64);
+                false
+            } else {
+                let m = &b"  it opened HELLO.TXT and read it:\n"[..];
+                call(SYS_WRITE, m.as_ptr() as u64, m.len() as u64);
+                call(SYS_WRITE, buf, n);
+                true
+            }
+        };
+
         // An answer coming back the other way.
         let up = call(SYS_UPTIME, 0, 0);
-        let status = if up > 0 && heap_ok { 7 } else { 1 };
+        let status = if up > 0 && heap_ok && file_ok { 7 } else { 1 };
         call(SYS_EXIT, status, 0);
     }
     // exit does not return. If it ever does, stop rather than wander.
