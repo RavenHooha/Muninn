@@ -421,3 +421,58 @@ unused.
 That makes CAT the next thing worth building — ahead of userland, ahead
 of storage. A 45x effect with a hardware remedy available is not a
 future dimension of the design. It is the design.
+
+---
+
+# Dividing the cache, and what is left over
+
+```
+                         loud / alone     against shared
+cache shared                  4970%              —
+8 of 16 ways (bad masks)      2232%             49%
+9 of 12 ways (correct)        2594%             52%
+```
+
+Partitioning removes **about half** the penalty, and giving the victim
+more ways does not improve on that. Two runs with different splits land
+within three points of each other, which is the useful part: this is the
+shape of the problem rather than a tuning result.
+
+The penalty has two halves and only one of them is a cache problem.
+
+**Eviction, roughly half.** Neighbours throwing the victim's lines out of
+L3. A capacity bitmask fixes this and now does.
+
+**Bandwidth, the other half.** Neighbours saturating the path to memory.
+The victim's lines survive in cache and it still queues behind fifteen
+cores streaming. `CPUID 8000_0020.0 EBX` bit 0 is clear on this part:
+**no memory bandwidth enforcement.** There is no register here that will
+help.
+
+## What that settles
+
+Scheduling is not the weaker alternative to hardware partitioning. For
+the bandwidth half, on this machine, it is the **only** lever that
+exists — and its cost is explicit: you buy bandwidth back by not running
+the neighbours, which means idling cores on purpose.
+
+So a lease on this hardware is three things, not one:
+
+- **cores** — stops interruption. Measured: worth little on its own.
+- **cache ways** — stops eviction. Measured: worth about half.
+- **concurrency** — refusing to run noisy work alongside. The only thing
+  left for the rest, and the only one that costs throughput.
+
+That last one is what `Lease` has no representation for yet, and it is
+now the gap rather than `bandwidth()` — because `bandwidth()` cannot be
+implemented on a part that does not have MBA, and refusing to co-schedule
+can be implemented anywhere.
+
+## On the detection
+
+The first attempt read Intel's leaf 0x10 on an AMD part and got 16 ways
+where the chip has 12 — plausible enough to use, wrong enough that the
+masks set bits for ways that do not exist. It was caught only because
+the raw CPUID words were printed next to the conclusion drawn from them.
+Worth keeping as a habit: print what the hardware said, not just what
+was concluded.
