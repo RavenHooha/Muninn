@@ -28,10 +28,26 @@ use x86_64::VirtAddr;
 pub const MAX_CPUS: usize = 64;
 const IST_STACK: usize = 4096 * 5;
 
+/// Offsets the system call stub reaches through GS. It is written in
+/// assembly and cannot ask Rust where a field is, so the numbers are
+/// here and checked below rather than guessed at the call site.
+pub const OFF_KERNEL_RSP: usize = 8;
+pub const OFF_USER_RSP: usize = 16;
+
+const _: () = {
+    assert!(core::mem::offset_of!(CpuLocal, self_ptr) == 0);
+    assert!(core::mem::offset_of!(CpuLocal, kernel_rsp) == OFF_KERNEL_RSP);
+    assert!(core::mem::offset_of!(CpuLocal, user_rsp) == OFF_USER_RSP);
+};
+
 #[repr(C, align(64))]
 pub struct CpuLocal {
     /// Must stay at offset zero: `gs:[0]` is how a core finds itself.
     pub self_ptr: u64,
+    /// The stack the system call stub switches to, at offset 8.
+    pub kernel_rsp: u64,
+    /// Where it parks the caller's stack pointer, at offset 16.
+    pub user_rsp: u64,
     pub index: u32,
     pub apic_id: u32,
     /// Timer interrupts taken on this core.
@@ -89,6 +105,8 @@ pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
 
     let b = Box::new(CpuLocal {
         self_ptr: 0,
+        kernel_rsp: privilege_top.as_u64() & !0xF,
+        user_rsp: 0,
         index,
         apic_id,
         ticks: AtomicU64::new(0),

@@ -10,24 +10,16 @@
 //! Two things are deliberately not done yet, and both arrive with real
 //! processes rather than one program:
 //!
-//! - The kernel stack is a single static rather than per-CPU, found
-//!   through a static rather than through `swapgs` and GS. One core and
-//!   one user program make that sound; a second of either makes it a
-//!   corruption bug, so this is the first thing to change.
-//! - No address space switch. User code runs in the kernel's page
-//!   tables with its own pages marked user-accessible, which means a
-//!   program cannot *read* kernel memory but is not isolated from the
-//!   kernel's layout the way a separate address space would make it.
+//! - One program at a time. The boundary and the address space are
+//!   per-process; the scheduler is not, so nothing yet decides which
+//!   of several programs holds a core.
+//! - `alloc` returns zero. A program cannot ask for memory, only use
+//!   what it was given.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 use x86_64::VirtAddr;
-
-/// Where the stub parks the user stack pointer while it runs, and where
-/// it finds the kernel stack to switch to.
-static USER_RSP: AtomicU64 = AtomicU64::new(0);
-static KERNEL_RSP: AtomicU64 = AtomicU64::new(0);
 
 /// How many calls have come across the boundary.
 pub static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -72,10 +64,15 @@ pub static EXITED: AtomicU64 = AtomicU64::new(u64::MAX);
 #[unsafe(naked)]
 unsafe extern "C" fn entry() {
     core::arch::naked_asm!(
+        // GS is the first thing, because everything after it is read
+        // through GS and ring 3 can set the GS base to zero just by
+        // loading a selector into it. `swapgs` brings back the value
+        // parked in KERNEL_GS_BASE, which ring 3 cannot reach at all.
+        "swapgs",
         // The user's stack is not to be trusted and not to be used.
-        // Park it and move to one of ours before touching memory.
-        "mov [rip + {user_rsp}], rsp",
-        "mov rsp, [rip + {kernel_rsp}]",
+        // Park it and move to this core's before touching memory.
+        "mov gs:[{user_rsp}], rsp",
+        "mov rsp, gs:[{kernel_rsp}]",
         "push rax", "push rbx", "push rcx", "push rdx",
         "push rsi", "push rdi", "push rbp",
         "push r8", "push r9", "push r10", "push r11",
@@ -90,10 +87,11 @@ unsafe extern "C" fn entry() {
         "pop r11", "pop r10", "pop r9", "pop r8",
         "pop rbp", "pop rdi", "pop rsi", "pop rdx",
         "pop rcx", "pop rbx", "pop rax",
-        "mov rsp, [rip + {user_rsp}]",
+        "mov rsp, gs:[{user_rsp}]",
+        "swapgs",
         "sysretq",
-        user_rsp = sym USER_RSP,
-        kernel_rsp = sym KERNEL_RSP,
+        user_rsp = const crate::percpu::OFF_USER_RSP,
+        kernel_rsp = const crate::percpu::OFF_KERNEL_RSP,
         dispatch = sym dispatch,
     )
 }
@@ -196,7 +194,6 @@ pub fn init_for_this_core(
 /// The first core, before there is any per-core state to read.
 pub fn init() {
     let sel = crate::gdt::selectors();
-    KERNEL_RSP.store(crate::gdt::kernel_stack_top() & !0xF, Ordering::Release);
     init_for_this_core(sel.user_code, sel.user_data, sel.code, sel.data);
 }
 
