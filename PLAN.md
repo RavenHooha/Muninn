@@ -62,24 +62,46 @@ Weeks. The hard part is the build plumbing, not the code.
 
 This is the phase that teaches you what an OS actually is.
 
-## Phase 3 — Interrupts and time
+## Phase 3 — Interrupts and time — done
 
 **Deliverable: two things run at once.**
 
-- IDT, exception handlers that print a useful register dump
-- PIC or APIC, timer interrupt
-- Context switching, then a preemptive round-robin scheduler
+- IDT, exception handlers that print a useful register dump — done. All
+  sixteen registers, cr3, the ring the fault came from, and the top of
+  the stack. `crash` at the prompt faults on purpose, because a
+  debugger nobody has run is a debugger that does not work.
+- PIC or APIC, timer interrupt — done
+- Context switching, then a preemptive round-robin scheduler — done. A
+  thread that spins and never yields is taken off the core anyway.
 - Spinlocks, and the first real lesson in what "interrupt safety" means
+  — learned the hard way, twice. A preempt count, because switching away
+  from a thread holding the screen lock deadlocks the next thread that
+  prints. And the APIC's mode moved off a mutex, because `rearm` and
+  `eoi` both read it from inside the timer handler.
 
-## Phase 4 — Userland
+## Phase 4 — Userland — the deliverable is met, the phase is not
 
 **Deliverable: an unprivileged program runs, and cannot crash the kernel.**
 
-- Ring 3, TSS, separate address spaces per process
-- `syscall`/`sysret`
-- A tiny syscall set: write, exit, yield, alloc
-- A loader for our own executable format first — simpler than PE, and it proves
-  the machinery before adding format complexity
+Both clauses hold. A program runs in ring 3, asks the kernel for things
+and exits; a program that reads kernel memory is stopped while the
+kernel keeps the machine.
+
+- Ring 3, TSS — done, entered both by `iret` and by `sysret`
+- `syscall`/`sysret` — done
+- A tiny syscall set — write, exit, yield and uptime work. `alloc` is a
+  stub that returns zero.
+- **Separate address spaces per process** — not done. Ring 3 runs in the
+  kernel's page tables with its own pages marked user-accessible, which
+  means it cannot read kernel memory but is not isolated from the
+  kernel's layout. This is the next thing.
+- **A loader for our own executable format** — not done. The program is
+  copied out of the kernel binary, position-independent, with its one
+  argument handed to it in a register so nothing needs relocating.
+- **Per-core syscall stacks** — not done. The stack the syscall stub
+  switches to is a single static found through a static rather than
+  through `swapgs` and GS. Sound for one core running one program; a
+  corruption bug the moment there are two of either.
 
 ## Phase 5 — Storage
 
@@ -201,10 +223,20 @@ worth having on its own, so stopping anywhere still leaves something real.
 Phases 1, 2, 3, 5 and 5b are done and measured — see DESIGN.md for the numbers
 that came off real hardware rather than out of an emulator. It boots on the
 laptop, finds its disk, reads and writes files, brings up every core, leases
-them, and takes keystrokes from a USB keyboard.
+them, preempts them, and takes keystrokes from a USB keyboard.
 
-Phase 4 — userland — is next and is untouched. Ring 3, a system call
-boundary, and processes. Everything above it in the plan assumes it.
+Phase 4 has its deliverable and not its parts. In order:
+
+1. **Processes with their own address spaces.** One page table per
+   process rather than a hole in the kernel's. This is what makes a
+   second program possible, and it is where PCID stops being a note in
+   the performance section and starts being code.
+2. **Per-core syscall state**, through GS rather than a static.
+3. **A loader**, so a program is a file on the disk rather than bytes
+   inside the kernel. The filesystem to read it from already works.
+
+Still open from phase 5b: hubs, and the I2C-HID touchpad, which is
+described but not driven.
 
 ---
 
