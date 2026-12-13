@@ -201,6 +201,83 @@ pub fn init() -> State {
     s
 }
 
+/// Wake the keyboard without disturbing anything else.
+///
+/// The firmware had this keyboard working minutes ago - it is how the
+/// boot menu was navigated. So the least invasive thing that can
+/// possibly work is to leave its configuration alone and ask the device
+/// to start reporting again, which is the one thing ExitBootServices is
+/// likely to have stopped.
+///
+/// The full sequence below does the opposite: it disables both ports,
+/// resets the controller and runs its self test. That is correct by the
+/// book and the book was written for a discrete 8042. Here the chip is
+/// emulated by the laptop's embedded controller, and a controller self
+/// test is exactly the kind of thing an emulation gets wrong - it
+/// answers 0x55 because it must, and quietly stops forwarding keys.
+pub fn gentle() -> State {
+    let first = unsafe { Port::<u8>::new(STATUS).read() };
+    if first == 0xFF {
+        unsafe { STATE = State::Missing };
+        return State::Missing;
+    }
+    drain();
+    // Enable the first port and turn off its interrupt, leaving every
+    // other bit of the configuration as the firmware left it.
+    command(0xAE);
+    command(0x20);
+    let config = read_data().unwrap_or(0);
+    let wanted = (config & !0b0001_0001) | 0b0100_0000;
+    command(0x60);
+    write_data(wanted);
+    let scanning = to_device(0xF4);
+    drain();
+    crate::diag!("i8042 gentle: config {:02x} -> {:02x}, scanning {}",
+                 config, wanted, scanning);
+    let s = if scanning { State::Ready } else { State::Empty };
+    unsafe { STATE = s };
+    s
+}
+
+/// Collect whatever arrives for a while. Returns how many bytes did.
+fn collect(seconds: u64, seen: &mut [u8]) -> (usize, u8) {
+    let deadline = crate::time::cycles() + crate::time::ms(seconds * 1000);
+    let mut n = 0usize;
+    let mut status_seen = 0u8;
+    while crate::time::cycles() < deadline {
+        let st = unsafe { Port::<u8>::new(STATUS).read() };
+        if st == 0xFF {
+            continue;
+        }
+        status_seen |= st;
+        if st & OUTPUT_FULL != 0 {
+            let b = unsafe { Port::<u8>::new(DATA).read() };
+            if n < seen.len() {
+                seen[n] = b;
+                n += 1;
+            }
+        }
+        core::hint::spin_loop();
+    }
+    (n, status_seen)
+}
+
+fn show(label: &str, seen: &[u8], n: usize, status: u8) {
+    if n == 0 {
+        crate::println!("  {}: nothing. status bits {:02x}", label, status);
+        crate::diag!("i8042 {}: nothing, status {:02x}", label, status);
+        return;
+    }
+    let mut d = alloc::string::String::new();
+    for b in seen[..n].iter() {
+        use core::fmt::Write;
+        let _ = write!(d, "{:02x} ", b);
+    }
+    crate::println!("  {}: {} bytes", label, n);
+    crate::println!("    {}", d);
+    crate::diag!("i8042 {}: {}", label, d);
+}
+
 /// Watch the port and report what actually arrives.
 ///
 /// The init sequence can pass every step it knows how to check and the
@@ -210,50 +287,33 @@ pub fn init() -> State {
 /// wait and see, which cannot be a shell command on a machine where the
 /// reason you are asking is that the shell takes no input.
 pub fn watch(seconds: u64) {
+    let mut seen = [0u8; 24];
+
+    // The gentle path first, because if it works the other one is
+    // damage. Both get a turn in one boot: a reboot per experiment is
+    // the expensive part of working on this machine.
     crate::println!("");
     crate::println!("  ---- keyboard ----");
-    crate::println!("  {}", describe());
-    crate::println!("  press some keys for {} seconds...", seconds);
-
-    let deadline = crate::time::cycles() + crate::time::ms(seconds * 1000);
-    let mut seen: [u8; 24] = [0; 24];
-    let mut n = 0usize;
-    let mut status_seen = 0u8;
-    while crate::time::cycles() < deadline {
-        let st = unsafe { Port::<u8>::new(STATUS).read() };
-        status_seen |= st;
-        if st != 0xFF && st & OUTPUT_FULL != 0 {
-            let b = unsafe { Port::<u8>::new(DATA).read() };
-            if n < seen.len() {
-                seen[n] = b;
-                n += 1;
-            }
-        }
-        core::hint::spin_loop();
-    }
-
-    if n == 0 {
-        crate::println!("  nothing arrived. status bits seen: {:02x}", status_seen);
-        crate::diag!("i8042 watch: no bytes, status {:02x}", status_seen);
+    let g = gentle();
+    crate::println!("  gentle wake: {}", describe());
+    crate::println!("  press keys for {} seconds...", seconds);
+    let (n, status) = collect(seconds, &mut seen);
+    show("gentle", &seen, n, status);
+    if n > 0 {
+        crate::check::record("keyboard delivers keys", true, "without resetting the controller");
         return;
     }
-    // Printed raw. Whether these are set 1 or set 2 is the next
-    // question and the bytes themselves are the only way to tell.
-    crate::println!("  {} bytes arrived:", n);
-    for chunk in seen[..n].chunks(12) {
-        let mut line = alloc::string::String::new();
-        for b in chunk {
-            use core::fmt::Write;
-            let _ = write!(line, "{:02x} ", b);
-        }
-        crate::println!("    {}", line);
-    }
-    let mut d = alloc::string::String::new();
-    for b in seen[..n].iter() {
-        use core::fmt::Write;
-        let _ = write!(d, "{:02x} ", b);
-    }
-    crate::diag!("i8042 watch: {}", d);
+    let _ = g;
+
+    crate::println!("  nothing. trying the full reset...");
+    init();
+    crate::println!("  full init: {}", describe());
+    crate::println!("  press keys again for {} seconds...", seconds);
+    let (n2, status2) = collect(seconds, &mut seen);
+    show("full", &seen, n2, status2);
+    crate::check::record("keyboard delivers keys", n2 > 0,
+                         if n2 > 0 { "after a full controller reset" }
+                         else { "the device acks everything and sends nothing" });
 }
 
 /// A scancode if one is waiting, otherwise nothing. Never blocks.

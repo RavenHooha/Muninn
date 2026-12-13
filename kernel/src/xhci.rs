@@ -491,11 +491,19 @@ impl Xhci {
     pub fn complain(&mut self) {
         let sts = self.r32(self.op + USBSTS as u64);
         let first = unsafe { core::ptr::read_volatile(self.events.as_ptr::<[u32; 4]>()) };
-        crate::diag!("  usbsts {:08x}{} crcr {:08x}/{:08x} event0 {:08x} {:08x} {:08x} {:08x}",
+        // Where our reader thinks it is, which is the difference between
+        // "the event was never seen" and "it was seen and rejected".
+        // Without it the same picture - a correct event sitting in the
+        // ring after a timeout - fits both, and they need opposite
+        // fixes.
+        crate::diag!("  usbsts {:08x}{} crcr {:08x}/{:08x} idx {} cyc {} cmd {:08x}",
                      sts,
                      if sts & (1 << 2) != 0 { " HOST SYSTEM ERROR" } else { "" },
                      self.r32(self.op + CRCR as u64),
                      self.r32(self.op + CRCR as u64 + 4),
+                     self.event_index, self.event_cycle as u32,
+                     self.cmd.phys as u32);
+        crate::diag!("  event0 {:08x} {:08x} {:08x} {:08x}",
                      first[0], first[1], first[2], first[3]);
     }
 

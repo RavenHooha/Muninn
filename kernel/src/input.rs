@@ -129,7 +129,10 @@ pub fn survey(
     });
 
     // PS/2, brought up properly rather than read and hoped at.
-    let ps2 = crate::i8042::init();
+    // Probed, not reset. The full init happens later, once the gentle
+    // path has had its chance - doing it here would spend the only
+    // undisturbed shot at the controller before the experiment runs.
+    let ps2 = crate::i8042::gentle();
     crate::println!("  ps/2   {}", crate::i8042::describe());
 
     let found = scan_i2c(mapper, frames);
