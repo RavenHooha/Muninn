@@ -268,6 +268,25 @@ pub fn preempt() -> bool {
     if runnable() < 2 {
         return false;
     }
+    // Not while ring 3 holds the core.
+    //
+    // A context switch here saves the callee-saved registers and
+    // nothing else, because that is all a kernel thread has. A user
+    // program has vector registers too - SSE is enabled for it, and a
+    // Windows compiler uses it to move a pair of integers - and
+    // switching away from one would resume it with another program's
+    // XMM state.
+    //
+    // Nothing arms the timer while a program runs, so this cannot
+    // happen today. It would start happening the moment a scheduler
+    // did, silently and as wrong answers rather than as a fault, so
+    // the refusal is written down here instead of in a comment
+    // somewhere about what has not been built yet. Whoever arms that
+    // timer will find this and have to deal with it.
+    if crate::user::running() {
+        DECLINED_FOR_USER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
     let before = switches();
     yield_now();
     let after = switches();
@@ -277,6 +296,16 @@ pub fn preempt() -> bool {
     } else {
         false
     }
+}
+
+/// Times the timer wanted the core back while ring 3 had it. Any
+/// number above zero here means somebody armed the timer during a user
+/// program and the vector registers now need saving for real.
+static DECLINED_FOR_USER: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn declined_for_user() -> u64 {
+    DECLINED_FOR_USER.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Switches the timer took by force rather than by invitation.

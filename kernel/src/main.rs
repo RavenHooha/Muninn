@@ -315,6 +315,15 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     } else {
         println!("  {} of {} did not. the FAIL lines say which.", total - good, total);
     }
+    // Zero unless somebody armed the timer during a user program, in
+    // which case the vector registers are being switched without being
+    // saved and the number says how often.
+    let declined = thread::declined_for_user();
+    if declined > 0 {
+        println!("  the timer wanted the core back from ring 3 {} times -", declined);
+        println!("  vector register state is not saved across a switch yet.");
+    }
+
     let skipped = check::absences();
     if skipped > 0 {
         println!("  {} more this machine cannot do - the n/a lines.", skipped);
