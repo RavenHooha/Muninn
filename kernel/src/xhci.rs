@@ -396,6 +396,15 @@ impl Xhci {
             return None;
         }
         d.w32(d.op + USBCMD as u64, CMD_RESET);
+        // A warm reboot hands this back still running, with whatever the
+        // last kernel left in it. The first reset can be refused; asking
+        // twice costs a millisecond and the alternative is a controller
+        // that is unusable until the machine is powered off.
+        if !d.wait_for(|x| x.r32(x.op + USBCMD as u64) & CMD_RESET == 0, 100) {
+            crate::diag!("xhci first reset refused, retrying: usbcmd {:#x} usbsts {:#x}",
+                         d.r32(d.op + USBCMD as u64), d.r32(d.op + USBSTS as u64));
+            d.w32(d.op + USBCMD as u64, CMD_RESET);
+        }
         // Reset is done when the bit clears *and* the controller says it
         // is ready. Both, because the first can clear while the second
         // is still set and writes in that window are dropped.
@@ -479,6 +488,19 @@ impl Xhci {
                      d.r32(d.run + 0x20 + 0x18),
                      d.r32(d.op + CONFIG as u64));
         Some(d)
+    }
+
+    /// Stop the controller and leave it stopped.
+    ///
+    /// Whatever runs next inherits this machine, and a controller still
+    /// running with rings pointing into memory that is about to belong
+    /// to somebody else is a bad thing to hand over. It is also what
+    /// made a warm reboot fail: the next boot found controllers in a
+    /// state their reset would not clear.
+    pub fn quiesce(&mut self) {
+        let cmd = self.r32(self.op + USBCMD as u64);
+        self.w32(self.op + USBCMD as u64, cmd & !CMD_RUN);
+        let _ = self.wait_for(|x| x.r32(x.op + USBSTS as u64) & STS_HALTED != 0, 100);
     }
 
     /// What the controller says went wrong, after something did.

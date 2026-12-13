@@ -153,9 +153,18 @@ impl Nvme {
         // take a new queue address.
         d.set32(CC, d.reg32(CC) & !1);
         if !d.wait_ready(false) {
-            crate::diag!("nvme would not go idle: cc {:#x} csts {:#x}",
+            // A controller left enabled by a previous boot can sit with
+            // ready still asserted. Clearing the whole register rather
+            // than just the enable bit is the bigger hammer, and it is
+            // the only one there is short of a function level reset.
+            crate::diag!("nvme would not go idle: cc {:#x} csts {:#x} - clearing it whole",
                          d.reg32(CC), d.reg32(CSTS));
-            return None;
+            d.set32(CC, 0);
+            if !d.wait_ready(false) {
+                crate::diag!("nvme still busy: cc {:#x} csts {:#x}",
+                             d.reg32(CC), d.reg32(CSTS));
+                return None;
+            }
         }
 
         // Queue sizes are zero-based, so a 64-entry queue is written 63.
@@ -353,6 +362,16 @@ impl Nvme {
             ..Default::default()
         })?;
         Some(())
+    }
+
+    /// Stop the controller, so the next boot does not find it running.
+    ///
+    /// A warm reboot out of a kernel that left this enabled comes back
+    /// to a drive whose ready bit will not clear, and that reads from
+    /// the next boot as hardware that has broken.
+    pub fn quiesce(&mut self) {
+        self.set32(CC, 0);
+        let _ = self.wait_ready(false);
     }
 
     pub fn scratch_frame(

@@ -331,6 +331,12 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     sh.run(commands::TABLE, &mut ctx);
 
     println!("");
+    // Hand the machine over the way we would like to find it. A warm
+    // reboot out of here used to leave the disk enabled and five USB
+    // controllers running, and the next boot could not reset any of
+    // them - which looked exactly like hardware that had broken.
+    quiesce(disk.as_mut());
+
     println!("  done. hold the power button.");
 
     halt()
@@ -753,13 +759,21 @@ fn usb_bringup(
                      d.at.bus, d.at.device, d.at.function);
             continue;
         };
-        let Some(mut c) = (unsafe { xhci::Xhci::new(bar, d.at, index, mapper, frames) })
+        // The window index is spent whether or not the controller
+        // comes up, because a failed attempt has already mapped its
+        // registers and nothing here unmaps them. Advancing only on
+        // success made one controller's failure take out every
+        // controller after it: each one tried to map over the window
+        // the failure left behind, failed to map, and reported itself
+        // absent. One broken controller, five broken controllers.
+        let at = index;
+        index += 1;
+        let Some(mut c) = (unsafe { xhci::Xhci::new(bar, d.at, at, mapper, frames) })
         else {
             println!("  {:02x}:{:02x}.{} never came out of reset.",
                      d.at.bus, d.at.device, d.at.function);
             continue;
         };
-        index += 1;
         any_up = true;
 
         // A no-op proves the whole path at once: the command ring is
@@ -1551,6 +1565,21 @@ fn prove() {
     drop(v);
     let after = heap::ALLOCATOR.0.lock().live;
     println!("  after drop    {} bytes live", after);
+}
+
+/// Stop every controller we started.
+fn quiesce(disk: Option<&mut nvme::Nvme>) {
+    let mut stopped = 0;
+    if let Some(mut held) = usb::STACK.try_lock() {
+        for stack in held.iter_mut() {
+            stack.c.quiesce();
+            stopped += 1;
+        }
+    }
+    if let Some(n) = disk {
+        n.quiesce();
+    }
+    println!("  stopped {} usb controller(s) and the disk.", stopped);
 }
 
 fn halt() -> ! {
