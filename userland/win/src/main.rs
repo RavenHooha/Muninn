@@ -18,6 +18,9 @@ type Handle = *mut c_void;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn QueryPerformanceCounter(out: *mut u64) -> i32;
+    fn GetSystemTimeAsFileTime(out: *mut u64);
+    fn GetCurrentThreadId() -> u32;
     fn GetStdHandle(which: u32) -> Handle;
     fn WriteConsoleA(
         handle: Handle,
@@ -50,6 +53,23 @@ pub extern "system" fn start() -> ! {
         let out = GetStdHandle(STD_OUTPUT_HANDLE);
         say(out, b"  hello from a windows binary\n");
         say(out, b"  nothing here was compiled for heka\n");
+
+        // The same four calls the C runtime makes before it reaches
+        // main, in the same order, in a binary small enough to read
+        // end to end. If this breaks the way the big one does, the
+        // fault is in something these touch rather than in anything a
+        // runtime does.
+        let mut filetime: u64 = 0;
+        GetSystemTimeAsFileTime(&mut filetime);
+        say(out, b"  survived GetSystemTimeAsFileTime\n");
+
+        let _ = GetCurrentThreadId();
+        say(out, b"  survived GetCurrentThreadId\n");
+
+        let mut counter: u64 = 0;
+        QueryPerformanceCounter(&mut counter);
+        say(out, b"  survived QueryPerformanceCounter\n");
+
         ExitProcess(7)
     }
 }

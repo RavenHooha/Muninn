@@ -1,27 +1,38 @@
-//! kernel32, as much of it as this kernel can honestly provide.
+//! kernel32, ntdll and the C runtime, as far as this kernel can
+//! honestly go.
 //!
-//! Compiled rather than hand-assembled. The first version of this was
-//! three naked functions in the kernel, copied into a user page - fine
-//! for moving registers from where Windows puts them to where a system
-//! call wants them, and not fine for anything with logic in it.
-//! `CreateFileW` takes a UTF-16 path and has to narrow it; `HeapAlloc`
-//! has flags; `GetLastError` has state. Those are programs, not
-//! thunks.
+//! Compiled, linked for the address it is mapped at, and read off a
+//! disk. The loader reads the table at the front and resolves a PE's
+//! imports against it by name, so the kernel does not know this list
+//! and does not get rebuilt when it changes.
 //!
-//! It is linked for the address it is mapped at and refers to nothing
-//! outside itself, so the loader copies it in and does no relocation.
-//! The table at the front names every function and where it starts, so
-//! an import can be resolved by name without the kernel being
-//! recompiled when this changes.
+//! The import table of an ordinary Rust program built for Windows
+//! names eighty-two functions across nine libraries. Resolution here
+//! is by name alone and ignores which library asked, which is wrong in
+//! general - two DLLs may export the same name - and is right for this
+//! set, where none of them collide.
 //!
-//! What a Windows program expects of kernel32 is enormous. This is the
-//! part a console program touches on its way to printing something and
-//! exiting, and the shape of the rest.
+//! Three kinds of thing live here, and the difference matters:
+//!
+//! - Real implementations. `memcpy`, `_initterm`, `MultiByteToWideChar`.
+//!   These do the thing.
+//! - Honest answers. `GetEnvironmentVariableW` returns zero because
+//!   there is no environment, not because it failed.
+//! - Stubs that are only correct while nothing exercises them. The
+//!   structured-exception functions are here so the runtime can take
+//!   their addresses during startup; if anything ever throws, they
+//!   will not save it. Each one says so.
+//!
+//! What is not here is anything that pretends. A function that cannot
+//! do its job reports failure in the way its caller expects rather
+//! than returning success and leaving the damage downstream.
 
 #![no_std]
 #![no_main]
+#![allow(non_snake_case)]
 
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 // ---- the system calls underneath ------------------------------------
 
@@ -67,33 +78,31 @@ unsafe fn call(n: u64, a: u64, b: u64, c: u64) -> u64 {
 
 type Handle = *mut c_void;
 
-/// Distinguishable from null and from each other. A Windows program
-/// passes these back in and never looks inside one.
 const HANDLE_STDOUT: u64 = 1;
 const HANDLE_STDERR: u64 = 2;
 const HANDLE_INVALID: u64 = u64::MAX;
 
-/// The last error, which Windows keeps per thread and this keeps once,
-/// because there is one thread.
-static LAST_ERROR: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
+static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 
 fn set_error(code: u32) {
-    LAST_ERROR.store(code, core::sync::atomic::Ordering::Relaxed);
+    LAST_ERROR.store(code, Ordering::Relaxed);
+}
+
+fn say(text: &[u8]) {
+    unsafe { call(SYS_WRITE, text.as_ptr() as u64, text.len() as u64, 0) };
 }
 
 // ---- console --------------------------------------------------------
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetStdHandle(which: u32) -> Handle {
-    // -11 is stdout, -12 is stderr. Anything else gets stdout, because
-    // this kernel has one place for text to go and refusing would be a
-    // lie about why.
     match which {
         0xFFFF_FFF4 => HANDLE_STDERR as Handle,
         _ => HANDLE_STDOUT as Handle,
@@ -120,12 +129,10 @@ pub extern "win64" fn WriteConsoleA(
     }
 }
 
-/// The wide one, which is what a Rust or C++ program actually calls.
-///
-/// Narrowed a character at a time into a small buffer and written in
-/// pieces. Anything outside ASCII becomes a question mark: this kernel
-/// has a bitmap font with 128 glyphs in it and pretending otherwise
-/// would put mojibake on the screen rather than an honest substitute.
+/// Narrowed a character at a time. Anything outside ASCII becomes a
+/// question mark: this kernel's font has 128 glyphs and pretending
+/// otherwise puts mojibake on the screen rather than an honest
+/// substitute.
 #[unsafe(no_mangle)]
 pub extern "win64" fn WriteConsoleW(
     _handle: Handle,
@@ -137,36 +144,269 @@ pub extern "win64" fn WriteConsoleW(
     const CHUNK: usize = 256;
     let mut buf = [0u8; CHUNK];
     let mut held = 0usize;
-    let mut done = 0u32;
-
     for i in 0..to_write as usize {
         let wide = unsafe { *buffer.add(i) };
         buf[held] = if wide < 0x80 { wide as u8 } else { b'?' };
         held += 1;
-        done += 1;
         if held == CHUNK {
-            unsafe { call(SYS_WRITE, buf.as_ptr() as u64, held as u64, 0) };
+            say(&buf[..held]);
             held = 0;
         }
     }
     if held > 0 {
-        unsafe { call(SYS_WRITE, buf.as_ptr() as u64, held as u64, 0) };
+        say(&buf[..held]);
     }
     if !written.is_null() {
-        unsafe { *written = done };
+        unsafe { *written = to_write };
     }
     1
 }
 
-// ---- files ----------------------------------------------------------
+/// Rust's standard library writes to stdout through this rather than
+/// WriteFile. The status is NTSTATUS, where zero is success.
+#[unsafe(no_mangle)]
+pub extern "win64" fn NtWriteFile(
+    _file: Handle,
+    _event: Handle,
+    _apc: *mut c_void,
+    _apc_context: *mut c_void,
+    status_block: *mut u64,
+    buffer: *const u8,
+    length: u32,
+    _offset: *mut u64,
+    _key: *mut u32,
+) -> i32 {
+    let n = unsafe { call(SYS_WRITE, buffer as u64, length as u64, 0) };
+    if !status_block.is_null() {
+        unsafe {
+            // IO_STATUS_BLOCK is a status and an "information" count.
+            *status_block = 0;
+            *status_block.add(1) = if n == REFUSED { 0 } else { n };
+        }
+    }
+    if n == REFUSED { -1 } else { 0 }
+}
+
+/// Asked about the device behind a handle. Refused, and the caller
+/// falls back to treating it as a console, which it is.
+#[unsafe(no_mangle)]
+pub extern "win64" fn NtQueryVolumeInformationFile(
+    _file: Handle,
+    _status: *mut u64,
+    _buffer: *mut c_void,
+    _length: u32,
+    _class: u32,
+) -> i32 {
+    // STATUS_NOT_IMPLEMENTED
+    0xC000_0002u32 as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn RtlNtStatusToDosError(status: i32) -> u32 {
+    if status == 0 { ERROR_SUCCESS } else { ERROR_NOT_SUPPORTED }
+}
+
+// ---- text conversion -------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn MultiByteToWideChar(
+    _code_page: u32,
+    _flags: u32,
+    narrow: *const u8,
+    narrow_len: i32,
+    wide: *mut u16,
+    wide_len: i32,
+) -> i32 {
+    let n = if narrow_len < 0 {
+        let mut i = 0usize;
+        while unsafe { *narrow.add(i) } != 0 {
+            i += 1;
+        }
+        i + 1
+    } else {
+        narrow_len as usize
+    };
+    if wide_len == 0 || wide.is_null() {
+        return n as i32;
+    }
+    let room = (wide_len as usize).min(n);
+    for i in 0..room {
+        let c = unsafe { *narrow.add(i) };
+        unsafe { *wide.add(i) = if c < 0x80 { c as u16 } else { b'?' as u16 } };
+    }
+    room as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WideCharToMultiByte(
+    _code_page: u32,
+    _flags: u32,
+    wide: *const u16,
+    wide_len: i32,
+    narrow: *mut u8,
+    narrow_len: i32,
+    _default: *const u8,
+    used_default: *mut i32,
+) -> i32 {
+    let n = if wide_len < 0 {
+        let mut i = 0usize;
+        while unsafe { *wide.add(i) } != 0 {
+            i += 1;
+        }
+        i + 1
+    } else {
+        wide_len as usize
+    };
+    if !used_default.is_null() {
+        unsafe { *used_default = 0 };
+    }
+    if narrow_len == 0 || narrow.is_null() {
+        return n as i32;
+    }
+    let room = (narrow_len as usize).min(n);
+    for i in 0..room {
+        let c = unsafe { *wide.add(i) };
+        unsafe { *narrow.add(i) = if c < 0x80 { c as u8 } else { b'?' } };
+    }
+    room as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn lstrlenW(s: *const u16) -> i32 {
+    wcslen(s) as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn wcslen(s: *const u16) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    let mut i = 0usize;
+    while unsafe { *s.add(i) } != 0 {
+        i += 1;
+    }
+    i
+}
+
+// ---- memory, the real ones -------------------------------------------
+
+// Named `win_` here and exported as `memcpy` in the table.
+//
+// Rust reserves these four names for the ones the compiler emits calls
+// to, with the SysV signature, and refuses to let them be defined
+// another way. The Windows caller passes arguments in different
+// registers, so a win64 version is exactly what is needed and exactly
+// what cannot be called `memcpy` in this file. The table maps a name
+// to an address and does not care what the symbol was called, so the
+// import resolves and the compiler keeps its own.
+#[unsafe(no_mangle)]
+pub extern "win64" fn win_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn win_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    unsafe { core::ptr::copy(src, dst, n) };
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn win_memset(dst: *mut u8, value: i32, n: usize) -> *mut u8 {
+    unsafe { core::ptr::write_bytes(dst, value as u8, n) };
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn win_memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    for i in 0..n {
+        let (x, y) = unsafe { (*a.add(i), *b.add(i)) };
+        if x != y {
+            return x as i32 - y as i32;
+        }
+    }
+    0
+}
+
+// ---- the heap --------------------------------------------------------
+
+const HEAP: u64 = 0x48_4541_5000;
+const HEAP_ZERO_MEMORY: u32 = 0x08;
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetProcessHeap() -> Handle {
+    HEAP as Handle
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn HeapAlloc(_heap: Handle, flags: u32, bytes: usize) -> *mut c_void {
+    let p = unsafe { call(SYS_ALLOC, bytes as u64, 0, 0) };
+    if p == 0 {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return core::ptr::null_mut();
+    }
+    if flags & HEAP_ZERO_MEMORY != 0 {
+        unsafe { core::ptr::write_bytes(p as *mut u8, 0, bytes) };
+    }
+    p as *mut c_void
+}
+
+/// Allocate, copy, abandon the old block.
+///
+/// Without a `free` underneath, growing a block costs the old one. A
+/// program that grows a buffer repeatedly will run out sooner than it
+/// should, which is a real limit and better than returning null and
+/// breaking it now.
+#[unsafe(no_mangle)]
+pub extern "win64" fn HeapReAlloc(
+    heap: Handle,
+    flags: u32,
+    mem: *mut c_void,
+    bytes: usize,
+) -> *mut c_void {
+    if mem.is_null() {
+        return HeapAlloc(heap, flags, bytes);
+    }
+    let fresh = HeapAlloc(heap, flags, bytes);
+    if fresh.is_null() {
+        return fresh;
+    }
+    // The old size is not knowable from here, so the copy is bounded by
+    // the new one. Growing is safe; shrinking copies no more than asked.
+    unsafe { core::ptr::copy_nonoverlapping(mem as *const u8, fresh as *mut u8, bytes) };
+    fresh
+}
+
+/// There is no free. Reporting failure would break programs that are
+/// behaving correctly, so this succeeds, and the memory is gone until
+/// the process ends.
+#[unsafe(no_mangle)]
+pub extern "win64" fn HeapFree(_heap: Handle, _flags: u32, _mem: *mut c_void) -> i32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn free(_mem: *mut c_void) {}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn VirtualAlloc(
+    _at: *mut c_void,
+    bytes: usize,
+    _kind: u32,
+    _protect: u32,
+) -> *mut c_void {
+    HeapAlloc(HEAP as Handle, 0, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _set_new_mode(_mode: i32) -> i32 {
+    0
+}
+
+// ---- files -----------------------------------------------------------
 
 const GENERIC_READ: u32 = 0x8000_0000;
 
-/// `CreateFileW(name, access, ...)`.
-///
-/// Read-only: this kernel's filesystem layer writes whole files and
-/// has no notion of a file open for writing, so claiming to support it
-/// would be a lie that fails later rather than now.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateFileW(
     name: *const u16,
@@ -188,8 +428,6 @@ pub extern "win64" fn CreateFileW(
         if wide == 0 || n == narrow.len() {
             break;
         }
-        // A path this kernel cannot represent is refused rather than
-        // silently flattened into a name that means something else.
         if wide >= 0x80 || wide == b'\\' as u16 || wide == b'/' as u16 {
             set_error(ERROR_FILE_NOT_FOUND);
             return HANDLE_INVALID as Handle;
@@ -243,9 +481,6 @@ pub extern "win64" fn GetFileSize(handle: Handle, high: *mut u32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
-    // The console handles are not files and closing one is not an
-    // error - a program that closes stdout on its way out is doing
-    // something ordinary.
     let h = handle as u64;
     if h == HANDLE_STDOUT || h == HANDLE_STDERR {
         return 1;
@@ -253,67 +488,47 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     if unsafe { call(SYS_CLOSE, h, 0, 0) } == REFUSED { 0 } else { 1 }
 }
 
-// ---- memory ---------------------------------------------------------
+// ---- process, thread, module -----------------------------------------
 
-/// A process heap handle. There is one heap and it is the kernel's, so
-/// the value only has to be something to pass back in.
-const HEAP: u64 = 0x48_4541_5000;
-
+/// Where the image was mapped. The loader writes it here before the
+/// program starts, because a program asking for its own module handle
+/// is asking for this and there is no other way to know it.
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetProcessHeap() -> Handle {
-    HEAP as Handle
-}
-
-const HEAP_ZERO_MEMORY: u32 = 0x08;
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn HeapAlloc(_heap: Handle, flags: u32, bytes: usize) -> *mut c_void {
-    let p = unsafe { call(SYS_ALLOC, bytes as u64, 0, 0) };
-    if p == 0 {
-        set_error(ERROR_NOT_ENOUGH_MEMORY);
-        return core::ptr::null_mut();
-    }
-    // The kernel hands out pages it has already zeroed, so this flag
-    // costs nothing to honour and is honoured rather than ignored.
-    if flags & HEAP_ZERO_MEMORY != 0 {
-        unsafe { core::ptr::write_bytes(p as *mut u8, 0, bytes) };
-    }
-    p as *mut c_void
-}
-
-/// There is no free. Saying so by returning success would be a lie
-/// that shows up as a leak; saying so by failing would break programs
-/// that are behaving correctly. Success, and the comment is the
-/// honesty.
-#[unsafe(no_mangle)]
-pub extern "win64" fn HeapFree(_heap: Handle, _flags: u32, _mem: *mut c_void) -> i32 {
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn VirtualAlloc(
-    _at: *mut c_void,
-    bytes: usize,
-    _kind: u32,
-    _protect: u32,
-) -> *mut c_void {
-    HeapAlloc(HEAP as Handle, 0, bytes)
-}
-
-// ---- process and time ------------------------------------------------
+pub static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn ExitProcess(code: u32) -> ! {
     unsafe { call(SYS_EXIT, code as u64, 0, 0) };
-    // Not reached. If it ever is, stop rather than wander.
     loop {
         core::hint::spin_loop();
     }
 }
 
 #[unsafe(no_mangle)]
+pub extern "win64" fn exit(code: i32) -> ! {
+    ExitProcess(code as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _exit(code: i32) -> ! {
+    ExitProcess(code as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _cexit() {}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _c_exit() {}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn terminate() -> ! {
+    say(b"  the runtime called terminate\n");
+    ExitProcess(3)
+}
+
+#[unsafe(no_mangle)]
 pub extern "win64" fn GetLastError() -> u32 {
-    LAST_ERROR.load(core::sync::atomic::Ordering::Relaxed)
+    LAST_ERROR.load(Ordering::Relaxed)
 }
 
 #[unsafe(no_mangle)]
@@ -321,28 +536,372 @@ pub extern "win64" fn SetLastError(code: u32) {
     set_error(code);
 }
 
-/// Milliseconds since boot, which is what the only caller of this ever
-/// wants it for.
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetTickCount() -> u32 {
-    // The system call returns cycles; a program wanting a clock wants
-    // something monotonic more than it wants a unit, and this is both.
-    let cycles = unsafe { call(SYS_UPTIME, 0, 0, 0) };
-    (cycles / 3_000_000) as u32
+pub extern "win64" fn GetCurrentProcess() -> Handle {
+    // Windows returns a pseudo-handle meaning "me". So does this.
+    (-1i64) as u64 as Handle
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetCommandLineW() -> *const u16 {
-    // One argument, the program's own name, which is what a program
-    // with no arguments sees on Windows too.
-    static ARGV: [u16; 8] = [b'h' as u16, b'e' as u16, b'k' as u16, b'a' as u16, 0, 0, 0, 0];
-    ARGV.as_ptr()
+pub extern "win64" fn GetCurrentThread() -> Handle {
+    (-2i64) as u64 as Handle
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetCurrentProcessId() -> u32 {
     1
 }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetCurrentThreadId() -> u32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsThreadAFiber() -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetThreadStackGuarantee(bytes: *mut u32) -> i32 {
+    if !bytes.is_null() {
+        unsafe { *bytes = 0 };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetModuleHandleA(name: *const u8) -> Handle {
+    // Null means "the running image", which is the only module there
+    // is. Any other name is a library this kernel does not have.
+    if name.is_null() {
+        IMAGE_BASE.load(Ordering::Relaxed) as Handle
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetModuleHandleW(name: *const u16) -> Handle {
+    if name.is_null() {
+        IMAGE_BASE.load(Ordering::Relaxed) as Handle
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetModuleHandleExW(
+    _flags: u32,
+    name: *const u16,
+    out: *mut Handle,
+) -> i32 {
+    let h = GetModuleHandleW(name);
+    if !out.is_null() {
+        unsafe { *out = h };
+    }
+    if h.is_null() { 0 } else { 1 }
+}
+
+/// Nothing is loaded at runtime, so nothing can be found at runtime.
+///
+/// Reporting failure matters here: a program that looks a function up
+/// and gets a plausible wrong address calls it, and the fault is a
+/// long way from the cause. Null is checked by every caller.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetProcAddress(_module: Handle, _name: *const u8) -> *mut c_void {
+    set_error(ERROR_NOT_SUPPORTED);
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn LoadLibraryA(_name: *const u8) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    core::ptr::null_mut()
+}
+
+// ---- environment and the command line --------------------------------
+
+static ARGV0: [u16; 5] = [b'h' as u16, b'e' as u16, b'k' as u16, b'a' as u16, 0];
+static ARGV0_NARROW: [u8; 5] = *b"heka\0";
+static ARGC: i32 = 1;
+static mut ARGV_PTRS: [*const u8; 2] = [core::ptr::null(), core::ptr::null()];
+/// An environment block is a run of NUL-terminated strings ending in
+/// an empty one. This is the empty one.
+static EMPTY_ENVIRONMENT: [u8; 2] = [0, 0];
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetCommandLineW() -> *const u16 {
+    ARGV0.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetEnvironmentVariableW(
+    _name: *const u16,
+    _buffer: *mut u16,
+    _size: u32,
+) -> u32 {
+    set_error(ERROR_ENVVAR_NOT_FOUND);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetCurrentDirectoryW(_size: u32, _buffer: *mut u16) -> u32 {
+    // Zero with an error set is "I could not tell you", which is true:
+    // there are no directories.
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn FormatMessageW(
+    _flags: u32,
+    _source: *const c_void,
+    _id: u32,
+    _language: u32,
+    buffer: *mut u16,
+    size: u32,
+    _args: *mut c_void,
+) -> u32 {
+    if !buffer.is_null() && size > 0 {
+        unsafe { *buffer = 0 };
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _configure_narrow_argv(_mode: u32) -> i32 {
+    unsafe {
+        ARGV_PTRS[0] = ARGV0_NARROW.as_ptr();
+        ARGV_PTRS[1] = core::ptr::null();
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _initialize_narrow_environment() -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _get_initial_narrow_environment() -> *const u8 {
+    EMPTY_ENVIRONMENT.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn __p___argc() -> *const i32 {
+    &ARGC
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn __p___argv() -> *mut *const u8 {
+    core::ptr::addr_of_mut!(ARGV_PTRS) as *mut *const u8
+}
+
+static COMMODE: i32 = 0;
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn __p__commode() -> *const i32 {
+    &COMMODE
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _set_fmode(_mode: i32) -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _set_app_type(_kind: i32) {}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _configthreadlocale(_mode: i32) -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn __setusermatherr(_handler: *mut c_void) {}
+
+// ---- runtime startup --------------------------------------------------
+
+/// Calls every initialiser between two pointers.
+///
+/// This is how a C++ runtime runs static constructors, and it is the
+/// one function in this file whose absence stops a program before it
+/// starts. The table holds null entries where the linker left gaps and
+/// they are skipped rather than called.
+#[unsafe(no_mangle)]
+pub extern "win64" fn _initterm(first: *const usize, last: *const usize) {
+    let mut at = first;
+    while at < last {
+        let f = unsafe { *at };
+        if f != 0 {
+            let f: extern "win64" fn() = unsafe { core::mem::transmute(f) };
+            f();
+        }
+        at = unsafe { at.add(1) };
+    }
+}
+
+/// The same, for initialisers that can fail. Stops at the first that
+/// does and reports it, which is what the runtime expects.
+#[unsafe(no_mangle)]
+pub extern "win64" fn _initterm_e(first: *const usize, last: *const usize) -> i32 {
+    let mut at = first;
+    while at < last {
+        let f = unsafe { *at };
+        if f != 0 {
+            let f: extern "win64" fn() -> i32 = unsafe { core::mem::transmute(f) };
+            let e = f();
+            if e != 0 {
+                return e;
+            }
+        }
+        at = unsafe { at.add(1) };
+    }
+    0
+}
+
+/// The at-exit table. Entries are recorded and never called: this
+/// process ends by `ExitProcess`, which does not come back here.
+/// Recording them rather than refusing keeps the runtime happy during
+/// startup, and what they would have done is flush buffers that have
+/// already been written straight to the console.
+static ONEXIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _initialize_onexit_table(_table: *mut c_void) -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _register_onexit_function(
+    _table: *mut c_void,
+    _f: *mut c_void,
+) -> i32 {
+    ONEXIT_COUNT.fetch_add(1, Ordering::Relaxed);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _crt_atexit(_f: *mut c_void) -> i32 {
+    ONEXIT_COUNT.fetch_add(1, Ordering::Relaxed);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _register_thread_local_exe_atexit_callback(_f: *mut c_void) {}
+
+// ---- fibre-local storage ----------------------------------------------
+//
+// The runtime uses these for thread-local state. There is one thread,
+// so the slots are a small array and every lookup is that thread's.
+
+const FLS_SLOTS: usize = 128;
+static FLS: [AtomicUsize; FLS_SLOTS] = [const { AtomicUsize::new(0) }; FLS_SLOTS];
+static FLS_NEXT: AtomicUsize = AtomicUsize::new(1);
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn FlsAlloc(_callback: *mut c_void) -> u32 {
+    let slot = FLS_NEXT.fetch_add(1, Ordering::Relaxed);
+    if slot >= FLS_SLOTS {
+        // FLS_OUT_OF_INDEXES. Reporting it matters: a runtime that
+        // gets a bad slot writes through it.
+        return u32::MAX;
+    }
+    slot as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn FlsSetValue(slot: u32, value: *mut c_void) -> i32 {
+    if (slot as usize) >= FLS_SLOTS {
+        return 0;
+    }
+    FLS[slot as usize].store(value as usize, Ordering::Relaxed);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn FlsGetValue(slot: u32) -> *mut c_void {
+    if (slot as usize) >= FLS_SLOTS {
+        return core::ptr::null_mut();
+    }
+    FLS[slot as usize].load(Ordering::Relaxed) as *mut c_void
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn FlsFree(slot: u32) -> i32 {
+    if (slot as usize) >= FLS_SLOTS {
+        return 0;
+    }
+    FLS[slot as usize].store(0, Ordering::Relaxed);
+    1
+}
+
+// ---- synchronisation ---------------------------------------------------
+//
+// One thread. A lock that nobody contends is a lock that is always
+// free, and a wait for something only this thread could change would
+// wait forever - so the waits return rather than spin, which is the
+// correct answer for a single thread and a lie the moment there are
+// two. When there are two, these are the first things to rewrite.
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn InitializeSListHead(head: *mut u64) {
+    if !head.is_null() {
+        unsafe {
+            *head = 0;
+            *head.add(1) = 0;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateMutexA(
+    _security: *mut c_void,
+    _owned: i32,
+    _name: *const u8,
+) -> Handle {
+    3 as Handle
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn ReleaseMutex(_handle: Handle) -> i32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WaitForSingleObject(_handle: Handle, _ms: u32) -> u32 {
+    // WAIT_OBJECT_0: it is available, because nothing else can hold it.
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WaitForSingleObjectEx(
+    _handle: Handle,
+    _ms: u32,
+    _alertable: i32,
+) -> u32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WaitOnAddress(
+    _address: *mut c_void,
+    _compare: *mut c_void,
+    _size: usize,
+    _ms: u32,
+) -> i32 {
+    // Returning success says the value changed. With one thread it
+    // cannot have, and waiting would never end - so the caller
+    // re-checks and carries on, which is the only way out of here.
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WakeByAddressSingle(_address: *mut c_void) {}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WakeByAddressAll(_address: *mut c_void) {}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn Sleep(ms: u32) {
@@ -353,15 +912,157 @@ pub extern "win64" fn Sleep(ms: u32) {
     }
 }
 
+// ---- time ---------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetTickCount() -> u32 {
+    (unsafe { call(SYS_UPTIME, 0, 0, 0) } / 3_000_000) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn QueryPerformanceCounter(out: *mut u64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe { *out = call(SYS_UPTIME, 0, 0, 0) };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn QueryPerformanceFrequency(out: *mut u64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    // The counter is TSC cycles, so the frequency is the TSC's. Three
+    // gigahertz is near enough on everything this runs on, and a clock
+    // that is slightly wrong beats one that claims to be exact.
+    unsafe { *out = 3_000_000_000 };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
+    if out.is_null() {
+        return;
+    }
+    // FILETIME counts hundred-nanosecond intervals since 1601. There
+    // is no real-time clock here, so this is time since boot offset
+    // from that epoch: monotonic, and honestly wrong about the date
+    // rather than dishonestly right.
+    const EPOCH_1601_TO_1970: u64 = 116_444_736_000_000_000;
+    let cycles = unsafe { call(SYS_UPTIME, 0, 0, 0) };
+    unsafe { *out = EPOCH_1601_TO_1970 + cycles / 300 };
+}
+
+// ---- structured exception handling ---------------------------------------
+//
+// Present so the runtime can take their addresses during startup, and
+// no further. A program that throws, faults, or unwinds will not be
+// saved by any of this - it will be stopped by the kernel, which is a
+// worse outcome than Windows gives and a better one than a stub that
+// pretends to have handled it and returns into a corrupted frame.
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetUnhandledExceptionFilter(_filter: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn AddVectoredExceptionHandler(
+    _first: u32,
+    _handler: *mut c_void,
+) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn RtlCaptureContext(_context: *mut c_void) {}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn RtlLookupFunctionEntry(
+    _pc: u64,
+    base: *mut u64,
+    _history: *mut c_void,
+) -> *mut c_void {
+    if !base.is_null() {
+        unsafe { *base = IMAGE_BASE.load(Ordering::Relaxed) as u64 };
+    }
+    // No entry found. An unwinder that is told this stops walking,
+    // which is where it should stop.
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn RtlVirtualUnwind(
+    _flags: u32,
+    _base: u64,
+    _pc: u64,
+    _entry: *mut c_void,
+    _context: *mut c_void,
+    _handler_data: *mut *mut c_void,
+    _establisher: *mut u64,
+    _context_pointers: *mut c_void,
+) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn __C_specific_handler(
+    _record: *mut c_void,
+    _frame: *mut c_void,
+    _context: *mut c_void,
+    _dispatch: *mut c_void,
+) -> i32 {
+    // ExceptionContinueSearch: not mine, keep looking. Nothing else is
+    // looking, so this ends in the kernel stopping the program - which
+    // is the honest end for an exception nothing here can handle.
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn __CxxFrameHandler3(
+    _record: *mut c_void,
+    _frame: *mut c_void,
+    _context: *mut c_void,
+    _dispatch: *mut c_void,
+) -> i32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _CxxThrowException(
+    _object: *mut c_void,
+    _type: *mut c_void,
+) -> ! {
+    say(b"  a c++ exception was thrown and there is nothing here to catch it\n");
+    ExitProcess(3)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn __current_exception() -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn __current_exception_context() -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _seh_filter_exe(_code: u32, _info: *mut c_void) -> i32 {
+    // EXCEPTION_EXECUTE_HANDLER, which lets the runtime's own top-level
+    // handler run and report rather than returning into the fault.
+    1
+}
+
 // The table the loader reads is not here. A `const` cannot hold a
 // function's address - at compile time a pointer has no integer value -
 // so it is generated by tools/mkshim.py from the symbols the linker
 // actually produced, and written into the space link.ld reserves at the
-// front of the image. Which is better anyway: nothing has to agree with
-// anything by hand, and adding a function here is one line rather than
-// two in two places.
+// front of the image.
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    ExitProcess(101)
+    say(b"  the shim itself panicked\n");
+    ExitProcess(102)
 }

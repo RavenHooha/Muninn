@@ -70,6 +70,8 @@ pub struct Image {
     pub imports: Vec<Import>,
     pub relocations_rva: u32,
     pub relocations_size: u32,
+    /// Where the thread-local storage directory is, if there is one.
+    pub tls_rva: u32,
 }
 
 pub enum Rejected {
@@ -175,6 +177,7 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
     };
     let (import_rva, _) = dir(1);
     let (relocations_rva, relocations_size) = dir(5);
+    let (tls_rva, _) = dir(9);
 
     if section_count == 0 {
         return Err(Rejected::NoSections);
@@ -222,6 +225,7 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
         imports,
         relocations_rva,
         relocations_size,
+        tls_rva,
     })
 }
 

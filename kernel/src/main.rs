@@ -155,6 +155,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     gdt::init();
+    percpu::enable_vector_instructions();
     syscall::init();
     interrupts::init();
     // The boot processor needs its block before anything calls this(),
@@ -1240,6 +1241,9 @@ fn windows_for_real(frames: &mut memory::FrameAlloc) {
     serial_println!("  {} KiB, {} sections, {} imports: {} provided, {} not",
                     image.size_in_memory / 1024, image.sections.len(),
                     image.imports.len(), have, missing.len());
+    serial_println!("  entry at {:#x}, tls directory {}",
+                    image.entry_rva,
+                    if image.tls_rva != 0 { "present" } else { "none" });
 
     // The relocation table this kernel has never had to use.
     let (fixups, odd) = pe::relocations(&bytes, &image, |_| {});
@@ -1263,16 +1267,28 @@ fn windows_for_real(frames: &mut memory::FrameAlloc) {
         serial_println!("      ... and {} more", missing.len() - shown);
     }
 
-    // And then run it anyway. It will call something that is not
-    // there, fault, and be stopped - which is worth doing once,
-    // because a kernel that survives a 140 KiB binary built by
-    // somebody else failing inside it is the claim phase 4 made.
-    serial_println!("  running it, to see where it stops:");
+    serial_println!("  running it:");
+    user::explain_faults(true);
     let phys_offset = memory::phys_offset();
-    match user::run_pe(phys_offset, frames, &image, &bytes) {
-        Some(user::FAULTED) => serial_println!("  it faulted, and the kernel is still here"),
-        Some(code) => serial_println!("  it exited with {}", code),
-        None => serial_println!("  it never reached an exit"),
+    let outcome = user::run_pe(phys_offset, frames, &image, &bytes);
+    user::explain_faults(false);
+
+    match outcome {
+        Some(7) => {
+            serial_println!("  it exited with 7");
+            check::record("runs a real windows program", true,
+                          "an msvc binary with its whole c runtime ran and finished");
+        }
+        Some(user::FAULTED) => {
+            serial_println!("  it faulted, and the kernel is still here");
+            check::record("runs a real windows program", false,
+                          "it faulted part way through");
+        }
+        other => {
+            serial_println!("  it ended as {:?}", other);
+            check::record("runs a real windows program", false,
+                          "it ran but did not finish the way it said it would");
+        }
     }
 }
 

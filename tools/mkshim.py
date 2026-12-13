@@ -32,20 +32,47 @@ OBJCOPY = os.path.join(TOOLS, "llvm-objcopy.exe")
 # build failure rather than an import that silently resolves to
 # nothing.
 WANTED = [
-    "GetStdHandle", "WriteConsoleA", "WriteConsoleW",
-    "CreateFileW", "ReadFile", "GetFileSize", "CloseHandle",
-    "GetProcessHeap", "HeapAlloc", "HeapFree", "VirtualAlloc",
-    "ExitProcess", "GetLastError", "SetLastError",
-    "GetTickCount", "GetCommandLineW", "GetCurrentProcessId", "Sleep",
+    "GetStdHandle", "WriteConsoleA", "WriteConsoleW", "NtWriteFile",
+    "NtQueryVolumeInformationFile", "RtlNtStatusToDosError", "MultiByteToWideChar", "WideCharToMultiByte",
+    "lstrlenW", "wcslen", ("memcpy", "win_memcpy"), ("memmove", "win_memmove"),
+    ("memset", "win_memset"), ("memcmp", "win_memcmp"), "GetProcessHeap", "HeapAlloc",
+    "HeapReAlloc", "HeapFree", "free", "VirtualAlloc",
+    "_set_new_mode", "CreateFileW", "ReadFile", "GetFileSize",
+    "CloseHandle", "ExitProcess", "exit", "_exit",
+    "_cexit", "_c_exit", "terminate", "GetLastError",
+    "SetLastError", "GetCurrentProcess", "GetCurrentThread", "GetCurrentProcessId",
+    "GetCurrentThreadId", "IsThreadAFiber", "SetThreadStackGuarantee", "GetModuleHandleA",
+    "GetModuleHandleW", "GetModuleHandleExW", "GetProcAddress", "LoadLibraryA",
+    "GetCommandLineW", "GetEnvironmentVariableW", "GetCurrentDirectoryW", "FormatMessageW",
+    "_configure_narrow_argv", "_initialize_narrow_environment", "_get_initial_narrow_environment", "__p___argc",
+    "__p___argv", "__p__commode", "_set_fmode", "_set_app_type",
+    "_configthreadlocale", "__setusermatherr", "_initterm", "_initterm_e",
+    "_initialize_onexit_table", "_register_onexit_function", "_crt_atexit", "_register_thread_local_exe_atexit_callback",
+    "FlsAlloc", "FlsSetValue", "FlsGetValue", "FlsFree",
+    "InitializeSListHead", "CreateMutexA", "ReleaseMutex", "WaitForSingleObject",
+    "WaitForSingleObjectEx", "WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll",
+    "Sleep", "GetTickCount", "QueryPerformanceCounter", "QueryPerformanceFrequency",
+    "GetSystemTimeAsFileTime", "SetUnhandledExceptionFilter", "AddVectoredExceptionHandler", "RtlCaptureContext",
+    "RtlLookupFunctionEntry", "RtlVirtualUnwind", "__C_specific_handler", "__CxxFrameHandler3",
+    "_CxxThrowException", "__current_exception", "__current_exception_context", "_seh_filter_exe", "IMAGE_BASE",
+    "__shim_end",
 ]
 
 TABLE_AT = 0
-TABLE_SIZE = 0x800
+TABLE_SIZE = 0x2000
 HEADER = struct.Struct("<4sI")
-ENTRY = struct.Struct("<32sQ")
+ENTRY = struct.Struct("<64sQ")
 
 
 def main():
+    # cargo does not know link.ld exists, so a change to the space it
+    # reserves for the table does not trigger a relink - and the table
+    # then gets written over the first page of code, which resolves
+    # perfectly and faults the moment anything is called. Touching the
+    # source every time costs a rebuild of one small crate.
+    src = os.path.join(CRATE, "src", "main.rs")
+    os.utime(src, None)
+
     r = subprocess.run(["cargo", "+nightly", "build", "--release"], cwd=CRATE)
     if r.returncode != 0:
         sys.exit("the shim did not build")
@@ -59,11 +86,22 @@ def main():
         if len(parts) == 3:
             symbols[parts[2]] = int(parts[0], 16)
 
-    missing = [w for w in WANTED if w not in symbols]
+    # An entry is either a name, or the name a program imports paired
+    # with the symbol that implements it - the two differ where Rust
+    # reserves a name for its own use.
+    wanted = [(w, w) if isinstance(w, str) else w for w in WANTED]
+
+    too_long = [n for n, _ in wanted if len(n) >= 64]
+    if too_long:
+        sys.exit(f"names too long for the table: {', '.join(too_long)}")
+
+    missing = [sym for _, sym in wanted if sym not in symbols]
     if missing:
         sys.exit(f"the shim does not export: {', '.join(missing)}")
     if "__shim_table" not in symbols:
         sys.exit("link.ld reserved no room for the table")
+    if "__shim_end" not in symbols:
+        sys.exit("link.ld does not say where the image ends")
 
     flat = os.path.join(ROOT, "target", "kernel32.bin")
     subprocess.run([OBJCOPY, "-O", "binary", elf, flat], check=True)
@@ -76,22 +114,27 @@ def main():
     # the first call into the shim executes it.
     image = bytearray(b"\0" * TABLE_SIZE) + bytearray(io.open(flat, "rb").read())
 
-    need = HEADER.size + len(WANTED) * ENTRY.size
+    need = HEADER.size + len(wanted) * ENTRY.size
     if need > TABLE_SIZE:
-        sys.exit(f"{len(WANTED)} exports need {need} bytes, link.ld reserves {TABLE_SIZE}")
+        sys.exit(f"{len(wanted)} exports need {need} bytes, link.ld reserves {TABLE_SIZE}")
 
-    HEADER.pack_into(image, TABLE_AT, b"SHIM", len(WANTED))
+    HEADER.pack_into(image, TABLE_AT, b"SHIM", len(wanted))
     at = TABLE_AT + HEADER.size
-    for w in WANTED:
-        ENTRY.pack_into(image, at, w.encode(), symbols[w])
+    for name_, sym in wanted:
+        ENTRY.pack_into(image, at, name_.encode(), symbols[sym])
         at += ENTRY.size
 
-    io.open(OUT, "wb").write(image)
     base = symbols["__shim_table"]
-    first = min(symbols[w] for w in WANTED)
+    first = min(symbols[sym] for _, sym in wanted)
     if first < base + TABLE_SIZE:
         sys.exit(f"a function at {first:#x} is inside the table space at {base:#x}")
-    print(f"{OUT}: {len(WANTED)} exports, {len(image)} bytes, based at {base:#x}")
+
+    io.open(OUT, "wb").write(image)
+    extent = symbols["__shim_end"] - base
+    if extent > len(image):
+        print(f"  (and {extent - len(image)} bytes of zero-initialised state "
+              f"past the end of the file, which the loader has to make room for)")
+    print(f"{OUT}: {len(wanted)} exports, {len(image)} bytes, based at {base:#x}")
 
 
 if __name__ == "__main__":

@@ -186,6 +186,22 @@ pub fn stopped() {
     RUNNING.store(false, core::sync::atomic::Ordering::Release);
 }
 
+/// Whether a ring 3 fault should print everything it knows.
+///
+/// Off for the programs this kernel ships, which fault on purpose and
+/// would bury the boot in registers. On while running somebody else's
+/// binary, where the one line is never the answer.
+static VERBOSE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub fn verbose_faults() -> bool {
+    VERBOSE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn explain_faults(on: bool) {
+    VERBOSE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn running() -> bool {
     RUNNING.load(core::sync::atomic::Ordering::Acquire)
 }
@@ -400,7 +416,7 @@ pub const LOADED_STACK_TOP: u64 = LOADED_STACK + 0x1000;
 /// moves one way. `free` is not implemented, and a program that
 /// exhausts this gets zero rather than more. Honest about what it is.
 pub const HEAP: u64 = crate::process::USER_BASE + 0x0020_0000;
-pub const HEAP_SIZE: u64 = 256 * 1024;
+pub const HEAP_SIZE: u64 = 2 * 1024 * 1024;
 
 /// How much of it has been handed out, reset for each program.
 static HEAP_USED: core::sync::atomic::AtomicU64 =
@@ -575,8 +591,57 @@ pub const PE_WINDOW: u64 = 0x0008_0000;
 /// 0x140000000, which is in the slot the kernel occupies, and the
 /// image is relocated or RIP-relative enough not to mind.
 pub const PE_BASE: u64 = crate::process::USER_BASE;
-/// The kernel32 thunks, just above the image.
+/// The kernel32 shim, just above the image.
 pub const PE_SHIM: u64 = PE_BASE + PE_WINDOW;
+
+/// The thread and process blocks every Windows program assumes.
+///
+/// A Windows binary reaches its own state through GS: `gs:[0x30]` is
+/// the thread block's own address, and everything else is found from
+/// there. Not a convention the program can be talked out of - it is
+/// compiled into the first instructions of the C runtime, which reads
+/// `gs:[0x30]` and dereferences what it finds. With GS pointing at the
+/// kernel's per-core block, that is a kernel pointer read as a thread
+/// block, and the second instruction faults.
+///
+/// So ring 3 gets a GS of its own. This is what `swapgs` in the system
+/// call stub has always been for: the kernel's block lives in
+/// KERNEL_GS_BASE, which ring 3 has no instruction to reach, and is
+/// swapped in on the way through the boundary.
+pub const PE_TEB: u64 = crate::process::USER_BASE + 0x0050_0000;
+pub const PE_PEB: u64 = PE_TEB + 0x1000;
+pub const PE_TLS: u64 = PE_TEB + 0x2000;
+/// Room for the thread block, the process block, the thread-local
+/// storage array and the storage itself.
+pub const PE_BLOCKS: u64 = 0x8000;
+/// Where in that the storage block starts, past the array of slots.
+pub const PE_TLS_BLOCK: u64 = PE_TLS + 0x200;
+
+// The layout of a process's slot, so the next thing added to it goes
+// somewhere free rather than on top of something:
+//
+//   +0x000000  image            512 KiB
+//   +0x080000  kernel32 shim     12 KiB
+//   +0x100000  loaded-program stack
+//   +0x200000  heap               2 MiB
+//   +0x400000  PE stack         256 KiB
+//   +0x500000  thread blocks     12 KiB
+//
+// Written down because the thread blocks went in at +0x300000 first,
+// which was inside the heap the moment the heap grew to two megabytes.
+// Mapping refused the overlap and the loader returned before printing
+// anything, which reads exactly like the image being rejected.
+
+/// A stack a C runtime can start on.
+///
+/// The first version gave a PE one page, which is what a program that
+/// does nothing needs. A runtime that sets up locales, argv, an
+/// environment, thread-local storage and a formatted print goes a long
+/// way deeper than four kilobytes before it reaches main, and runs off
+/// the bottom into whatever is below.
+pub const PE_STACK: u64 = crate::process::USER_BASE + 0x0040_0000;
+pub const PE_STACK_SIZE: u64 = 256 * 1024;
+pub const PE_STACK_TOP: u64 = PE_STACK + PE_STACK_SIZE;
 
 /// Loads a Windows executable and runs it.
 ///
@@ -601,27 +666,54 @@ pub fn run_pe(
     // three write to pages the program will not be allowed to.
     // However big the shim image is, rounded up. It is read off a
     // disk, so the kernel finds out rather than being told.
-    let shim_pages = crate::win32::with(|s| s.bytes.len() as u64)
-        .unwrap_or(0)
-        .next_multiple_of(0x1000)
-        .max(0x1000);
+    // How much room the shim needs, which is not how big its file is.
+    //
+    // Everything the shim zero-initialises - the last error, the
+    // fibre-local slots, where the image landed - is in .bss, and .bss
+    // is not in the file. Sizing this by the file leaves the slots
+    // partly unmapped and the rest holding whatever the frame held
+    // before, which is a fault in one direction and the previous
+    // process's memory in the other. The linker says where the image
+    // really ends and the table carries it.
+    let shim_pages = crate::win32::with(|s| {
+        let file = s.bytes.len() as u64;
+        let extent = s.find("__shim_end").map_or(file, |e| e - PE_SHIM);
+        extent.max(file)
+    })
+    .unwrap_or(0)
+    .next_multiple_of(0x1000)
+    .max(0x1000);
+    // Four regions, not one run: the image, the shim above it, the
+    // heap `alloc` hands out of, and a stack worth the name. They are
+    // far enough apart that running off the end of one lands in
+    // nothing mapped, which is a fault that says where rather than
+    // quiet corruption of the next.
     {
         let mut m = unsafe { space.mapper() };
-        let mut at = PE_BASE;
-        let top = PE_BASE + PE_WINDOW + shim_pages + 0x1000;
-        while at < top {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
-            let frame = frames.allocate_frame()?;
-            unsafe {
-                m.map_to_with_table_flags(
-                    page, frame, rw, AddressSpace::parent_flags(), frames,
-                )
-                .ok()?
-                .ignore()
-            };
-            at += 0x1000;
+        let regions = [
+            (PE_BASE, PE_WINDOW),
+            (PE_SHIM, shim_pages),
+            (HEAP, HEAP_SIZE),
+            (PE_STACK, PE_STACK_SIZE),
+            (PE_TEB, PE_BLOCKS),
+        ];
+        for (start, len) in regions {
+            let mut at = start;
+            while at < start + len {
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+                let frame = frames.allocate_frame()?;
+                unsafe {
+                    m.map_to_with_table_flags(
+                        page, frame, rw, AddressSpace::parent_flags(), frames,
+                    )
+                    .ok()?
+                    .ignore()
+                };
+                at += 0x1000;
+            }
         }
     }
+    HEAP_USED.store(0, core::sync::atomic::Ordering::Release);
 
     let kernel_space = unsafe { space.activate() };
     LAST_CR3.store(
@@ -629,8 +721,25 @@ pub fn run_pe(
         core::sync::atomic::Ordering::Release,
     );
 
+    // Every page the process can see, before it can see any of it.
+    //
+    // The frame allocator hands out whatever was last in a frame, and
+    // what was last in one is the previous process or the kernel. A
+    // stack that arrives holding kernel addresses is a leak across the
+    // boundary this whole phase is about, and it showed up as exactly
+    // that: a kernel pointer visible in a user stack frame in a fault
+    // dump. It was not being read, and that is luck rather than
+    // design.
     unsafe {
-        core::ptr::write_bytes(PE_BASE as *mut u8, 0, PE_WINDOW as usize);
+        for (start, len) in [
+            (PE_BASE, PE_WINDOW),
+            (HEAP, HEAP_SIZE),
+            (PE_STACK, PE_STACK_SIZE),
+            (PE_TEB, PE_BLOCKS),
+            (PE_SHIM, shim_pages),
+        ] {
+            core::ptr::write_bytes(start as *mut u8, 0, len as usize);
+        }
 
         // The headers, because a program is entitled to read its own.
         let n = (image.headers_size as usize).min(bytes.len());
@@ -670,6 +779,84 @@ pub fn run_pe(
             shim.bytes.len(),
         );
     });
+    // The thread block, laid out where the processor will be told to
+    // look for it. Only the fields something actually reads are
+    // filled; the rest stays zero, which is a valid value for every
+    // one of them and more honest than inventing numbers.
+    unsafe {
+        core::ptr::write_bytes(PE_TEB as *mut u8, 0, PE_BLOCKS as usize);
+        let teb = PE_TEB as *mut u64;
+        teb.add(1).write(PE_STACK_TOP);          // 0x08 StackBase
+        teb.add(2).write(PE_STACK);              // 0x10 StackLimit
+        teb.add(6).write(PE_TEB);                // 0x30 Self
+        teb.add(8).write(1);                     // 0x40 process id
+        teb.add(9).write(1);                     // 0x48 thread id
+        teb.add(11).write(PE_TLS);               // 0x58 thread-local storage
+        teb.add(12).write(PE_PEB);               // 0x60 process block
+
+        let peb = PE_PEB as *mut u64;
+        peb.add(2).write(PE_BASE);               // 0x10 image base
+    }
+
+    // Thread-local storage, which is not optional the moment a C
+    // runtime is involved.
+    //
+    // The program holds an index, the thread block holds an array, and
+    // a variable is `array[index]`. With the array empty that is a
+    // null pointer dereferenced one instruction later - which is where
+    // this stopped before the directory was read.
+    //
+    // The addresses in the directory are absolute and were in the
+    // relocation table, so by now they point where the image actually
+    // landed and can simply be followed.
+    if image.tls_rva != 0 {
+        unsafe {
+            let dir = (PE_BASE + image.tls_rva as u64) as *const u64;
+            let start = dir.read_unaligned();
+            let end = dir.add(1).read_unaligned();
+            let index_at = dir.add(2).read_unaligned();
+            let callbacks = dir.add(3).read_unaligned();
+            let zero_fill = (dir as *const u32).add(8).read_unaligned() as u64;
+
+            let raw = end.saturating_sub(start);
+            let total = raw + zero_fill;
+            if total <= PE_BLOCKS - 0x200 && start >= PE_BASE {
+                core::ptr::write_bytes(PE_TLS_BLOCK as *mut u8, 0, total as usize);
+                core::ptr::copy_nonoverlapping(
+                    start as *const u8,
+                    PE_TLS_BLOCK as *mut u8,
+                    raw as usize,
+                );
+                // One index, because there is one thread and one module
+                // with storage in it.
+                if index_at >= PE_BASE {
+                    (index_at as *mut u32).write_unaligned(0);
+                }
+                (PE_TLS as *mut u64).write(PE_TLS_BLOCK);
+            }
+
+            // Callbacks run before the entry point on Windows, and
+            // anything registering one expects to be called.
+            if callbacks >= PE_BASE {
+                let mut at = callbacks as *const u64;
+                for _ in 0..16 {
+                    let f = at.read_unaligned();
+                    if f == 0 {
+                        break;
+                    }
+                    crate::serial_println!("  a tls callback at {:#x} - not called", f);
+                    at = at.add(1);
+                }
+            }
+        }
+    }
+
+    // A program asking for its own module handle is asking for this,
+    // and the shim has no other way to know it.
+    if let Some(at) = crate::win32::with(|s| s.find("IMAGE_BASE")).flatten() {
+        unsafe { (at as *mut u64).write_unaligned(PE_BASE) };
+    }
+
     for imp in image.imports.iter() {
         match crate::win32::with(|s| s.find(&imp.name)).flatten() {
             Some(address) => {
@@ -692,6 +879,29 @@ pub fn run_pe(
                            PE_BASE, image.preferred_base, fixed,
                            if skipped > 0 { ", some of a kind we do not apply" } else { "" });
     crate::serial_println!("  {} imports resolved against the shim", resolved);
+
+    // Read back what was written, rather than trusting that writing it
+    // worked. A slot that still holds a file offset, or zero, is an
+    // import that resolved in the log and will not resolve in the
+    // processor - and the fault it produces is a jump to an address
+    // with no relationship to the function that was wanted.
+    let mut wrong = 0usize;
+    for imp in image.imports.iter() {
+        let slot = (PE_BASE + imp.slot_rva as u64) as *const u64;
+        let value = unsafe { slot.read_unaligned() };
+        let inside = value >= PE_SHIM && value < PE_SHIM + shim_pages;
+        if !inside {
+            if wrong < 6 {
+                crate::serial_println!("  slot for {} holds {:#x}, which is not in the shim",
+                                       imp.name, value);
+            }
+            wrong += 1;
+        }
+    }
+    if wrong > 0 {
+        crate::serial_println!("  {} of {} slots did not take",
+                               wrong, image.imports.len());
+    }
     for m in missing.iter() {
         crate::serial_println!("  no shim for {}", m);
     }
@@ -715,27 +925,78 @@ pub fn run_pe(
                 at += 0x1000;
             }
         }
-        // The shim is executable and nothing else. The stack is data.
-        let exec = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        let mut at = PE_SHIM;
-        while at < PE_SHIM + shim_pages {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
-            unsafe { m.update_flags(page, exec).ok()?.flush() };
-            at += 0x1000;
+        // The shim keeps state - the last error, the fibre-local
+        // slots, where the image landed - so it is left writable.
+        // Splitting its code from its data would be right and needs
+        // the build tool to say where the boundary is; until then this
+        // is one region that is both, and that is a weaker position
+        // than the program's own sections get.
+        //
+        // The heap and the stack are data and never executable.
+        let data = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE;
+        for (start, len) in [(HEAP, HEAP_SIZE), (PE_STACK, PE_STACK_SIZE)] {
+            let mut at = start;
+            while at < start + len {
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+                unsafe { m.update_flags(page, data).ok()?.flush() };
+                at += 0x1000;
+            }
         }
     }
 
-    let stack_top = PE_SHIM + shim_pages + 0x1000;
+    let stack_top = PE_STACK_TOP;
     crate::syscall::EXITED.store(u64::MAX, core::sync::atomic::Ordering::Release);
     RUNNING.store(true, core::sync::atomic::Ordering::Release);
+
+    // Hand GS over to the program. KERNEL_GS_BASE still holds this
+    // core's block, so the system call stub's `swapgs` brings the
+    // kernel's back and swaps this out again on the way home.
+    let kernel_gs = x86_64::registers::model_specific::GsBase::read();
     unsafe {
-        // Windows passes its entry point a 16-byte-aligned stack with
-        // room above it for the callee to spill the four register
-        // arguments. Giving it that costs thirty-two bytes and saves
-        // finding out the hard way.
-        enter(PE_BASE + image.entry_rva as u64, (stack_top - 64) & !0xF, 0)
+        x86_64::registers::model_specific::GsBase::write(VirtAddr::new(PE_TEB));
+    }
+
+    unsafe {
+        // The entry point is entered as though it were called, so the
+        // stack pointer has to look like a call just happened:
+        // sixteen-byte aligned at the call, which is eight past a
+        // boundary at the callee. Handing it a sixteen-byte-aligned
+        // pointer instead puts every frame in the program eight bytes
+        // out, and the first thing that stores a vector to a local
+        // finds out about it.
+        //
+        // Thirty-two bytes of room above it as well, which is the
+        // shadow space the convention says a caller leaves for its
+        // callee to spill the four register arguments into.
+        let rsp = ((stack_top - 64) & !0xF) - 8;
+        enter(PE_BASE + image.entry_rva as u64, rsp, 0)
     };
     RUNNING.store(false, core::sync::atomic::Ordering::Release);
+
+    // Both of them, and this is not belt and braces.
+    //
+    // The system call stub swaps GS on the way in and back on the way
+    // out. `exit` has no way out: it stores the status and jumps to
+    // where the kernel entered ring 3, so the trailing `swapgs` never
+    // runs and KERNEL_GS_BASE is left holding the dead program's
+    // thread block. Nothing notices, because nothing reads it again -
+    // until the *next* program makes its first system call, `swapgs`
+    // hands back a thread block where the kernel's own block should
+    // be, and the stub reads its kernel stack pointer out of the
+    // thread block's StackBase field. Which is the top of the user
+    // stack. So it saves fifteen registers onto the stack of the
+    // program it is serving, over the return address that program is
+    // about to use.
+    //
+    // It needs two Windows binaries in one boot to appear, which is
+    // why it arrived the moment there were two.
+    unsafe {
+        x86_64::registers::model_specific::GsBase::write(kernel_gs);
+        x86_64::registers::model_specific::KernelGsBase::write(kernel_gs);
+    }
 
     unsafe {
         AddressSpace::restore(kernel_space);

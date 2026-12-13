@@ -46,7 +46,11 @@ impl Shim {
 
 const MAGIC: &[u8; 4] = b"SHIM";
 const HEADER: usize = 8;
-const ENTRY: usize = 40;
+/// A name and an address. Sixty-four bytes for the name, because the
+/// C runtime exports `_register_thread_local_exe_atexit_callback` and
+/// thirty-two silently truncated it into an import that never matched
+/// anything.
+const ENTRY: usize = 72;
 
 /// Reads the table at the front of the image.
 ///
@@ -66,11 +70,11 @@ pub fn parse(bytes: Vec<u8>) -> Option<Shim> {
     let mut exports = Vec::new();
     for i in 0..count {
         let at = HEADER + i * ENTRY;
-        let raw = &bytes[at..at + 32];
-        let end = raw.iter().position(|c| *c == 0).unwrap_or(32);
+        let raw = &bytes[at..at + 64];
+        let end = raw.iter().position(|c| *c == 0).unwrap_or(64);
         let name = core::str::from_utf8(&raw[..end]).ok()?;
         let mut addr = [0u8; 8];
-        addr.copy_from_slice(&bytes[at + 32..at + 40]);
+        addr.copy_from_slice(&bytes[at + 64..at + 72]);
         exports.push(Export {
             name: String::from(name),
             address: u64::from_le_bytes(addr),

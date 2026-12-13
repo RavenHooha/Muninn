@@ -155,6 +155,41 @@ pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
 ///
 /// # Safety
 /// `block` must have come from `alloc` and belong to the calling core.
+/// Lets this core execute SSE instructions.
+///
+/// Not needed by the kernel, which is built soft-float and never
+/// touches a vector register. Needed by everything else: SSE2 is part
+/// of the base x86-64 instruction set, and a compiler targeting
+/// Windows uses it to move a pair of integers around. With OSFXSR
+/// clear the processor treats every one of those as an invalid
+/// opcode, which is a confusing way to be told the operating system
+/// never said it could handle the registers.
+///
+/// Per core, because these are per-core registers.
+pub fn enable_vector_instructions() {
+    use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+    unsafe {
+        Cr0::update(|f| {
+            // Not emulated, and the processor should trap on a task
+            // switch so that whoever adds one later has to think about
+            // saving these registers.
+            f.remove(Cr0Flags::EMULATE_COPROCESSOR);
+            f.insert(Cr0Flags::MONITOR_COPROCESSOR);
+        });
+        Cr4::update(|f| {
+            // The operating system will save and restore the vector
+            // registers, and will handle the exceptions they raise.
+            // Both are claims, and the second one is honest - an
+            // unmasked exception arrives as a fault with a register
+            // dump. The first is true only because nothing is
+            // preempted while it holds vector state, which stops being
+            // true the moment two programs run at once.
+            f.insert(Cr4Flags::OSFXSR);
+            f.insert(Cr4Flags::OSXMMEXCPT_ENABLE);
+        });
+    }
+}
+
 pub unsafe fn install(block: *mut CpuLocal) {
     unsafe {
         let b = &*block;
@@ -167,6 +202,7 @@ pub unsafe fn install(block: *mut CpuLocal) {
         // same block rather than whatever was left there.
         Msr::new(0xC000_0102).write(block as u64);
         crate::interrupts::init();
+        enable_vector_instructions();
         // STAR, LSTAR and the SCE bit are per-core registers, so every
         // core has to be told again. A core that skipped this treats
         // `syscall` as an invalid opcode.

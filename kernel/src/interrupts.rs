@@ -167,6 +167,28 @@ extern "C" fn on_double_fault(f: &Frame) -> ! {
 }
 
 extern "C" fn on_page_fault(f: &Frame) -> ! {
+    // Decoded before the ring 3 path can take the fault away, because
+    // "page fault in ring 3 at 0" was being read as the address and is
+    // the instruction pointer. They are different numbers and only one
+    // of them was ever printed.
+    if f.cs & 3 == 3 && crate::user::running() && crate::user::verbose_faults() {
+        open_the_output();
+        let code = PageFaultErrorCode::from_bits_truncate(f.error);
+        match x86_64::registers::control::Cr2::read() {
+            Ok(addr) => serial_println!("  touching   {:?}", addr),
+            Err(_) => serial_println!("  touching   (non-canonical address)"),
+        }
+        serial_println!(
+            "  because    {}{}{}",
+            if code.contains(PageFaultErrorCode::PROTECTION_VIOLATION) {
+                "protection violation"
+            } else {
+                "page not present"
+            },
+            if code.contains(PageFaultErrorCode::CAUSED_BY_WRITE) { ", on a write" } else { ", on a read" },
+            if code.contains(PageFaultErrorCode::INSTRUCTION_FETCH) { ", fetching an instruction" } else { "" },
+        );
+    }
     user_fault_returns("page fault", f);
     open_the_output();
     let code = PageFaultErrorCode::from_bits_truncate(f.error);
@@ -246,6 +268,14 @@ fn user_fault_returns(what: &str, f: &Frame) {
         open_the_output();
         crate::serial_println!("");
         crate::serial_println!("  {} in ring 3 at {:#x}", what, f.rip);
+        // The registers too, when something asks for them. A ring 3
+        // fault used to be one line, which is enough when the program
+        // is ours and nowhere near enough when it is a C runtime
+        // calling through a pointer somebody else filled in - the
+        // faulting address says nothing, and the stack says who called.
+        if crate::user::verbose_faults() {
+            registers(f);
+        }
         unsafe { crate::user::kill(what) }
     }
 }
@@ -301,10 +331,16 @@ fn flag_names(rflags: u64) -> &'static str {
 /// machine. Return addresses are recognisable by eye once you have the
 /// kernel's address range, and that has been enough every time so far.
 fn stack_trace(f: &Frame) {
-    // Only when the fault came from the kernel. A ring 3 stack pointer
-    // is not ours to dereference, and chasing it is how a fault handler
-    // becomes a double fault.
-    if f.cs & 3 != 0 {
+    // A ring 3 stack pointer is a claim, and chasing one is how a fault
+    // handler becomes a double fault - so it is walked only when it is
+    // checked first, and only when somebody asked.
+    // How far it is safe to look. Checked for the whole depth, not a
+    // sample of it: checking sixty-four bytes and then reading three
+    // hundred is a kernel page fault inside the handler for a user
+    // one, which halts the machine while reporting that it did not
+    // have to.
+    let user = f.cs & 3 == 3;
+    if user && !crate::user::verbose_faults() {
         serial_println!("  stack      (user stack, not walked)");
         return;
     }
@@ -312,11 +348,35 @@ fn stack_trace(f: &Frame) {
         serial_println!("  stack      (rsp unusable)");
         return;
     }
+    // Deeper for a ring 3 fault, and only the words that are not
+    // zero. The stack is handed over zeroed, so every non-zero word on
+    // it was put there - which makes the call chain readable without
+    // unwind information this kernel does not have.
+    // From a little below the stack pointer to a fair way above it,
+    // one word at a time, each checked before it is read. A word below
+    // rsp is what a `ret` just took, and that is the whole question
+    // when the instruction pointer is zero.
+    //
+    // Checked per word rather than for the whole span: a span that
+    // runs past the top of the stack is refused entirely, and the top
+    // of the stack is exactly where an early fault happens.
     serial_println!("  stack");
-    for i in 0..8 {
-        let at = f.rsp + i * 8;
+    let mut shown = 0;
+    for i in -2i64..40 {
+        let at = (f.rsp as i64 + i * 8) as u64;
+        if user && !crate::user::readable(at, 8) {
+            continue;
+        }
         let v = unsafe { core::ptr::read_volatile(at as *const u64) };
-        serial_println!("    {:#018x}  {:#018x}", at, v);
+        if user && v == 0 && i > 0 {
+            continue;
+        }
+        serial_println!("    {:#018x}  {:#018x}{}", at, v,
+                        if at == f.rsp { "  <- rsp" } else { "" });
+        shown += 1;
+        if shown == 14 {
+            break;
+        }
     }
 }
 
