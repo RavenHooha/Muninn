@@ -364,7 +364,16 @@ fn parallel(cores: u32) {
                     me.ran.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            None => core::hint::spin_loop(),
+            None => {
+                let hungry = runqueue::outstanding() > 0;
+                let t0 = time::cycles();
+                core::hint::spin_loop();
+                if hungry {
+                    if let Some(me) = percpu::get(0) {
+                        me.starved.fetch_add(time::cycles() - t0, Ordering::Relaxed);
+                    }
+                }
+            }
         }
     }
     let took = time::cycles() - start;
@@ -372,15 +381,30 @@ fn parallel(cores: u32) {
 
     println!("  drained in {} cycles", took);
     let mut total = 0u64;
+    let mut worst = 0u64;
     for c in percpu::all() {
         let ran = c.ran.load(Ordering::Relaxed);
+        let starved = c.starved.load(Ordering::Relaxed);
         total += ran;
-        println!("      cpu {}  ran {:>6}   stole {:>4}   lost {:>4}",
+        worst = worst.max(starved);
+        // "starved" is cycles this core had nothing to do while work
+        // still existed somewhere. Not the same as idle: a core that
+        // finished because the queue was empty is behaving correctly.
+        println!("      cpu {:<2} ran {:>6}  stole {:>5}  lost {:>5}  starved {}%",
                  c.index, ran,
                  c.stolen_by.load(Ordering::Relaxed),
-                 c.stolen_from.load(Ordering::Relaxed));
+                 c.stolen_from.load(Ordering::Relaxed),
+                 if took > 0 { starved * 100 / took } else { 0 });
     }
     println!("  {} items across {} cores, arranged by nobody", total, cores);
+
+    // The question items-per-core cannot answer. Uneven counts are fine;
+    // a core sitting still while work existed is not.
+    let pct = if took > 0 { worst * 100 / took } else { 0 };
+    println!("  worst core spent {}% of the run idle with work available", pct);
+    check::record("stealing keeps up", pct < 25,
+                  if pct < 25 { "no core starved while work existed" }
+                  else { "a core sat idle while work was available" });
 }
 
 /// Nothing to read the screen with yet, so results have to sit there long

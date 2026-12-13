@@ -42,8 +42,23 @@ struct Queue(Mutex<VecDeque<Work>>);
 /// which is contention invented out of nothing but layout.
 static QUEUES: [Queue; MAX_CPUS] = [const { Queue(Mutex::new(VecDeque::new())) }; MAX_CPUS];
 
+/// How much work exists anywhere, as one counter.
+///
+/// Needed on the hot path to answer "is this core idle because there is
+/// nothing to do, or idle because stealing failed?" — and those are
+/// completely different, one being correct and the other a bug. Summing
+/// the queues would mean taking sixteen locks to ask, which is the
+/// contention this design exists to avoid. One relaxed load instead.
+static OUTSTANDING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub fn outstanding() -> u64 {
+    OUTSTANDING.load(Ordering::Relaxed)
+}
+
 /// The owner's end.
 pub fn push(cpu: u32, w: Work) {
+    OUTSTANDING.fetch_add(1, Ordering::Relaxed);
     QUEUES[cpu as usize].0.lock().push_back(w);
 }
 
@@ -76,6 +91,7 @@ fn steal_from(victim: u32) -> Option<Work> {
 /// coordinates this; the offset is enough.
 pub fn take(cpu: u32, cores: u32) -> Option<Work> {
     if let Some(w) = pop(cpu) {
+        OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
         return Some(w);
     }
     if !crate::lease::is_free(cpu) {
@@ -98,6 +114,7 @@ pub fn take(cpu: u32, cores: u32) -> Option<Work> {
             if let Some(them) = crate::percpu::get(victim as usize) {
                 them.stolen_from.fetch_add(1, Ordering::Relaxed);
             }
+            OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
             return Some(w);
         }
     }
@@ -123,12 +140,26 @@ pub fn run_loop(cpu: u32, cores: u32, stop: &core::sync::atomic::AtomicBool) {
                 }
             }
             None => {
+                // Idle while work exists somewhere is the number that
+                // says whether stealing is doing its job. Items per core
+                // cannot: a core that ran few because it arrived late
+                // and a core that ran few because it could not find work
+                // look identical in that column.
+                let hungry = outstanding() > 0;
+                let t0 = crate::time::cycles();
+
                 // Back off rather than hammering neighbours' locks. A
                 // core with nothing to do that spends its time taking
                 // other cores' locks is worse than a core that sleeps.
                 idle = idle.saturating_add(1);
                 for _ in 0..idle.min(1000) {
                     core::hint::spin_loop();
+                }
+
+                if hungry {
+                    if let Some(me) = crate::percpu::get(cpu as usize) {
+                        me.starved.fetch_add(crate::time::cycles() - t0, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -143,4 +174,5 @@ pub fn clear() {
     for q in QUEUES.iter() {
         q.0.lock().clear();
     }
+    OUTSTANDING.store(0, Ordering::Relaxed);
 }
