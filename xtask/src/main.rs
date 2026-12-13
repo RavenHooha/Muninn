@@ -105,6 +105,14 @@ fn main() {
                 &drive,
                 "-device",
                 "nvme,serial=heka0,drive=nvm",
+                // A USB controller and a keyboard on it. The laptop this
+                // is really for has no PS/2 controller behind its keys,
+                // so xHCI is not a feature here - it is the only input
+                // path, and it has to be testable without the laptop.
+                "-device",
+                "qemu-xhci,id=xhci",
+                "-device",
+                "usb-kbd,bus=xhci.0",
                 // Triple faults print a register dump instead of silently
                 // rebooting in a loop.
                 "-no-reboot",

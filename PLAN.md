@@ -90,6 +90,22 @@ This is the phase that teaches you what an OS actually is.
 - FAT32 to start — ugly, documented, and every machine can read it
 - A virtual filesystem layer so the ugly part is replaceable later
 
+## Phase 5b — Input
+
+**Deliverable: you can type at it on the laptop.**
+
+Not in the original plan, and it should have been. Everything through phase 5
+was readable only off the screen or out of a serial port, and the machine this
+is really for has no serial port and no PS/2 controller behind its keys. A
+kernel you cannot type at is a kernel that prints at you.
+
+- xHCI: BIOS handoff, reset, command and event rings, device slots — done
+- USB enumeration: descriptors, configurations, endpoints — done
+- HID boot protocol keyboards — done
+- Still open: hubs (a keyboard behind one is invisible today), USB mass
+  storage, and laptops whose built-in keyboard is on an I2C bus rather than
+  this one
+
 ## Phase 6 — The Win32 personality
 
 **Deliverable: a Windows `.exe` we did not compile, running on our kernel.**
@@ -182,8 +198,13 @@ worth having on its own, so stopping anywhere still leaves something real.
 
 ## Next action
 
-Phase 1, stage 1: boot in QEMU and print over serial. The scaffold is already in
-this repo. QEMU needs installing before any of it can be seen.
+Phases 1, 2, 3, 5 and 5b are done and measured — see DESIGN.md for the numbers
+that came off real hardware rather than out of an emulator. It boots on the
+laptop, finds its disk, reads and writes files, brings up every core, leases
+them, and takes keystrokes from a USB keyboard.
+
+Phase 4 — userland — is next and is untouched. Ring 3, a system call
+boundary, and processes. Everything above it in the plan assumes it.
 
 ---
 

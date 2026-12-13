@@ -58,6 +58,8 @@ pub mod smp;
 pub mod thread;
 pub mod serial;
 pub mod time;
+pub mod usb;
+pub mod xhci;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};
 use bootloader_api::{entry_point, BootInfo};
@@ -241,6 +243,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         .unwrap_or(1);
 
     let mut disk = devices(&mut mapper, &mut frames);
+
+    usb_bringup(&mut mapper, &mut frames);
 
     println!("");
     threads();
@@ -663,6 +667,89 @@ fn levers(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
     println!("  it is the only lever left on a part with no bandwidth");
     println!("  control, and the cost is the point rather than a flaw.");
     let _ = bufs;
+}
+
+/// Bring up the USB controller and whatever is on it.
+///
+/// This is the piece that turns the laptop from a machine that prints at
+/// you into one you can type at. There is no PS/2 controller behind its
+/// keyboard and no serial port on its side, so until xHCI works every
+/// result this kernel produces has to be read off the screen and written
+/// to disk unasked.
+fn usb_bringup(
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+    frames: &mut memory::FrameAlloc,
+) {
+    println!("");
+    println!("  ---- usb ----");
+    let all = pci::scan();
+    // Class 0x0C subclass 0x03 is USB; programming interface 0x30 is
+    // xHCI specifically. The older interfaces are different controllers
+    // with different registers, and a machine can have both.
+    let Some(d) = all
+        .iter()
+        .find(|d| d.class == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30)
+    else {
+        println!("  no xHCI controller here.");
+        return;
+    };
+    d.enable();
+    let Some(bar) = d.bar(0) else {
+        println!("  controller has no register window.");
+        return;
+    };
+    println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}  xHCI at {:#x}",
+             d.at.bus, d.at.device, d.at.function, d.vendor, d.id, bar);
+
+    let Some(mut c) = (unsafe { xhci::Xhci::new(bar, d.at, mapper, frames) }) else {
+        println!("  controller never came out of reset.");
+        check::record("xhci controller", false, "did not reset");
+        return;
+    };
+    println!("  {} ports, {} device slots, {}-byte contexts",
+             c.ports, c.slots, c.context_size());
+    check::record("xhci controller", true, "reset, configured and running");
+
+    // A no-op command proves the whole path at once: the command ring is
+    // where the controller thinks it is, the cycle bit agrees, the event
+    // ring is readable, and the doorbell rang. If this fails nothing
+    // after it is worth trying.
+    let alive = c.noop();
+    check::record("xhci command ring", alive,
+                  if alive { "no-op completed" } else { "no-op never completed" });
+    if !alive {
+        println!("  the command ring is not answering.");
+        return;
+    }
+
+    let connected = c.connected();
+    println!("  {} of {} ports have something on them", connected.len(), c.ports);
+
+    let (devices, kbd) = usb::scan(&mut c, mapper, frames);
+    for (port, info) in devices.iter() {
+        let speed = xhci::Xhci::speed_name(c.port_speed(*port));
+        println!("  port {:<2} {:<5} {:04x}:{:04x}  {:<9} {}",
+                 port, speed, info.vendor, info.product, info.what(), info.name);
+    }
+    check::record("usb enumeration", !devices.is_empty(),
+                  if devices.is_empty() { "nothing answered" } else { "devices described themselves" });
+
+    match kbd.is_some() {
+        true => {
+            println!("  keyboard attached - the shell will take input from it.");
+            check::record("usb keyboard", true, "boot protocol, interrupt endpoint armed");
+        }
+        false => {
+            // Worth saying plainly rather than leaving as silence. On a
+            // laptop whose keyboard hangs off an I2C bus instead of USB
+            // there is nothing here to find, and that is a different
+            // problem from a driver that failed.
+            println!("  no usb keyboard found. plug one in, or the");
+            println!("  built-in one is not on this bus.");
+        }
+    }
+
+    *usb::STACK.lock() = Some(usb::Stack { c, kbd, devices });
 }
 
 /// What is actually plugged in.

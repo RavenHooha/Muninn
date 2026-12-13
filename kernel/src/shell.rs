@@ -50,17 +50,25 @@ impl Shell {
         crate::screen::_print(format_args!("{}", PROMPT));
 
         loop {
-            // Either source. The keyboard is nothing on a laptop with
-            // no PS/2 emulation; serial is nothing on a machine with no
-            // port. Taking both means one shell works everywhere.
+            // Three sources. Serial is nothing on a machine with no
+            // port; the PS/2 controller is nothing on a laptop whose
+            // firmware does not emulate one; USB is nothing until the
+            // controller comes up. Taking all three means one shell
+            // works everywhere, and on the laptop this is really for,
+            // USB is the only one of them that answers.
             let ch = match crate::serial::poll() {
                 Some(c) => c,
-                None => match crate::keyboard::poll_press().and_then(crate::keyboard::to_char) {
+                None => match crate::usb::poll_char() {
                     Some(c) => c,
-                    None => {
-                        core::hint::spin_loop();
-                        continue;
-                    }
+                    None => match crate::keyboard::poll_press()
+                        .and_then(crate::keyboard::to_char)
+                    {
+                        Some(c) => c,
+                        None => {
+                            core::hint::spin_loop();
+                            continue;
+                        }
+                    },
                 },
             };
 

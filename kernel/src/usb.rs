@@ -1,0 +1,460 @@
+//! What is on the other end of the wire.
+//!
+//! The controller gets a device as far as answering to an address. Past
+//! that point it is USB's own protocol: ask the device to describe
+//! itself, read a tree of descriptors out of it, pick a configuration,
+//! and configure the endpoints that configuration names.
+//!
+//! A keyboard is the easy case and deliberately so. Every USB keyboard
+//! made supports the HID boot protocol, which exists for exactly this
+//! situation: a fixed eight-byte report, one modifier byte and six
+//! keycodes, with no report descriptor to parse. Put the device in boot
+//! protocol and an interrupt endpoint hands you keys.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use spin::Mutex;
+use x86_64::structures::paging::{FrameAllocator, Mapper, Size4KiB};
+
+use crate::xhci::{Device, Xhci};
+
+const GET_DESCRIPTOR: u8 = 6;
+const SET_CONFIGURATION: u8 = 9;
+const DESC_DEVICE: u8 = 1;
+const DESC_CONFIG: u8 = 2;
+const DESC_STRING: u8 = 3;
+
+/// An interface worth driving, and the endpoint it reads from.
+#[derive(Clone, Copy)]
+pub struct Interface {
+    pub number: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    pub endpoint: u8,
+    pub packet: u16,
+    pub interval: u8,
+}
+
+pub struct Info {
+    pub vendor: u16,
+    pub product: u16,
+    pub class: u8,
+    pub packet0: u16,
+    pub configuration: u8,
+    pub interfaces: Vec<Interface>,
+    pub name: String,
+}
+
+impl Info {
+    /// A boot-protocol keyboard, if this device has one.
+    ///
+    /// Class 3 is HID, subclass 1 is the boot subclass, protocol 1 is a
+    /// keyboard. A device that reports the boot subclass is promising
+    /// that the fixed report layout works, which is what lets this skip
+    /// report descriptors entirely.
+    pub fn keyboard(&self) -> Option<Interface> {
+        self.interfaces
+            .iter()
+            .copied()
+            .find(|i| i.class == 3 && i.subclass == 1 && i.protocol == 1 && i.endpoint != 0)
+    }
+
+    pub fn what(&self) -> &'static str {
+        if self.keyboard().is_some() {
+            return "keyboard";
+        }
+        let c = if self.class != 0 {
+            self.class
+        } else {
+            self.interfaces.first().map(|i| i.class).unwrap_or(0)
+        };
+        match c {
+            1 => "audio",
+            3 => "input",
+            7 => "printer",
+            8 => "storage",
+            9 => "hub",
+            0x0E => "camera",
+            0xE0 => "wireless",
+            _ => "device",
+        }
+    }
+}
+
+fn get_descriptor(kind: u8, index: u8, length: u16) -> [u8; 8] {
+    [
+        0x80,
+        GET_DESCRIPTOR,
+        index,
+        kind,
+        0,
+        0,
+        length as u8,
+        (length >> 8) as u8,
+    ]
+}
+
+/// Read a descriptor into the device's buffer and copy it out.
+fn fetch(c: &mut Xhci, dev: &mut Device, kind: u8, index: u8, length: u16) -> Option<Vec<u8>> {
+    let got = c.control(dev, get_descriptor(kind, index, length), length)?;
+    let n = got.min(length as u32) as usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(unsafe { core::ptr::read_volatile((dev.buf.as_u64() as usize + i) as *const u8) });
+    }
+    Some(out)
+}
+
+/// USB strings are UTF-16 with a two-byte header. Nothing here needs
+/// more than the ASCII subset, and a name is a convenience rather than
+/// something to be correct about.
+fn fetch_string(c: &mut Xhci, dev: &mut Device, index: u8) -> String {
+    let mut s = String::new();
+    if index == 0 {
+        return s;
+    }
+    let Some(d) = fetch(c, dev, DESC_STRING, index, 64) else { return s };
+    if d.len() < 4 {
+        return s;
+    }
+    let mut i = 2;
+    while i + 1 < d.len() {
+        let ch = u16::from_le_bytes([d[i], d[i + 1]]);
+        if ch == 0 {
+            break;
+        }
+        s.push(if (0x20..0x7F).contains(&ch) { ch as u8 as char } else { '?' });
+        i += 2;
+    }
+    s
+}
+
+/// Walk a device's descriptors and configure it.
+///
+/// The order matters. The device descriptor has to be read in two bites
+/// because its own first byte says how big it is and the control
+/// endpoint's packet size is a guess until then. The configuration
+/// descriptor has the same problem one level up: its header says how
+/// long the whole tree is, and the tree is what names the endpoints.
+pub fn enumerate(c: &mut Xhci, dev: &mut Device) -> Option<Info> {
+    let head = fetch(c, dev, DESC_DEVICE, 0, 8)?;
+    if head.len() < 8 {
+        return None;
+    }
+    // Byte 7 is bMaxPacketSize0. On super speed it is an exponent
+    // rather than a size, because 512 does not fit in a byte.
+    let packet0 = if dev.speed >= 4 { 1u16 << head[7] } else { head[7] as u16 };
+    c.set_packet0(dev, packet0);
+
+    let full = fetch(c, dev, DESC_DEVICE, 0, 18)?;
+    if full.len() < 18 {
+        return None;
+    }
+    let vendor = u16::from_le_bytes([full[8], full[9]]);
+    let product = u16::from_le_bytes([full[10], full[11]]);
+    let class = full[4];
+    let name_index = full[15];
+
+    let head = fetch(c, dev, DESC_CONFIG, 0, 9)?;
+    if head.len() < 9 {
+        return None;
+    }
+    let total = u16::from_le_bytes([head[2], head[3]]).min(2048);
+    let tree = fetch(c, dev, DESC_CONFIG, 0, total)?;
+    if tree.len() < 9 {
+        return None;
+    }
+    let configuration = tree[5];
+
+    // The tree is a flat run of length-prefixed records: interfaces,
+    // each followed by the endpoints that belong to it. Nothing says
+    // where one interface's endpoints end except the next interface.
+    let mut interfaces: Vec<Interface> = Vec::new();
+    let mut i = 0usize;
+    let mut current: Option<Interface> = None;
+    while i + 1 < tree.len() {
+        let len = tree[i] as usize;
+        let kind = tree[i + 1];
+        if len < 2 || i + len > tree.len() {
+            break;
+        }
+        if kind == 4 && len >= 9 {
+            if let Some(f) = current.take() {
+                interfaces.push(f);
+            }
+            current = Some(Interface {
+                number: tree[i + 2],
+                class: tree[i + 5],
+                subclass: tree[i + 6],
+                protocol: tree[i + 7],
+                endpoint: 0,
+                packet: 0,
+                interval: 0,
+            });
+        } else if kind == 5 && len >= 7 {
+            // An endpoint. Take the first interrupt IN one for this
+            // interface and ignore the rest; a keyboard has exactly one
+            // and anything with more is not a keyboard.
+            if let Some(f) = current.as_mut() {
+                let address = tree[i + 2];
+                let attributes = tree[i + 3];
+                if f.endpoint == 0 && address & 0x80 != 0 && attributes & 0x03 == 0x03 {
+                    f.endpoint = address;
+                    f.packet = u16::from_le_bytes([tree[i + 4], tree[i + 5]]) & 0x07FF;
+                    f.interval = tree[i + 6];
+                }
+            }
+        }
+        i += len;
+    }
+    if let Some(f) = current.take() {
+        interfaces.push(f);
+    }
+
+    let name = fetch_string(c, dev, name_index);
+
+    // Put the device into its configuration. Until this lands its
+    // endpoints do not exist as far as the device is concerned, however
+    // thoroughly the controller has been told about them.
+    c.control(dev, [0x00, SET_CONFIGURATION, configuration, 0, 0, 0, 0, 0], 0)?;
+
+    Some(Info { vendor, product, class, packet0, configuration, interfaces, name })
+}
+
+/// A keyboard, configured and reporting.
+pub struct Keyboard {
+    pub dev: Device,
+    dci: u8,
+    report_phys: u64,
+    report: x86_64::VirtAddr,
+    /// What was held down last time, so that a key held is not a key
+    /// pressed again. USB reports state, not events.
+    last: [u8; 8],
+}
+
+/// The interval an interrupt endpoint is polled at, in the controller's
+/// units.
+///
+/// xHCI wants an exponent: the endpoint is polled every 2^interval
+/// microframes. High speed devices report an exponent too, offset by
+/// one. Full and low speed devices report a plain millisecond count, so
+/// the two have to be reconciled or the controller polls thousands of
+/// times more often than the device asked for.
+fn interval_exponent(speed: u8, raw: u8) -> u8 {
+    if speed >= 3 {
+        raw.saturating_sub(1).min(15)
+    } else {
+        // One millisecond is eight microframes, so the exponent is three
+        // plus log2 of the count.
+        let ms = raw.max(1) as u32;
+        let mut e = 3u8;
+        let mut v = 1u32;
+        while v * 2 <= ms && e < 15 {
+            v *= 2;
+            e += 1;
+        }
+        e
+    }
+}
+
+impl Keyboard {
+    pub fn attach(
+        c: &mut Xhci,
+        mut dev: Device,
+        iface: Interface,
+        mapper: &mut impl Mapper<Size4KiB>,
+        frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
+    ) -> Option<Self> {
+        let interval = interval_exponent(dev.speed, iface.interval);
+        // Endpoint type 3 is interrupt; configure_endpoint turns that
+        // into the IN flavour from the address.
+        let dci = c.configure_endpoint(
+            &mut dev,
+            iface.endpoint,
+            3,
+            iface.packet.max(8),
+            interval,
+            mapper,
+            frames,
+        )?;
+
+        // Boot protocol, and no idle rate limiting. SET_PROTOCOL is what
+        // makes the eight-byte layout a promise; a device left in report
+        // protocol sends whatever its report descriptor says, which we
+        // are not parsing.
+        c.control(&mut dev, hid_request(0x0B, 0, iface.number), 0);
+        c.control(&mut dev, hid_request(0x0A, 0, iface.number), 0);
+
+        // Reports land in the second half of the device's page. The
+        // first half is still holding its descriptors, and overwriting
+        // those while reading keys makes both wrong.
+        let report = dev.buf + 2048u64;
+        let report_phys = dev.buf_phys + 2048;
+
+        let mut k = Keyboard { dev, dci, report_phys, report, last: [0; 8] };
+        k.arm(c);
+        Some(k)
+    }
+
+    /// Queue the next read. An interrupt endpoint with nothing queued is
+    /// an endpoint that drops what the device sends.
+    fn arm(&mut self, c: &mut Xhci) {
+        unsafe { core::ptr::write_bytes(self.report.as_mut_ptr::<u8>(), 0, 8) };
+        c.queue_in(&mut self.dev, self.dci, self.report_phys, 8);
+    }
+
+    /// The next character typed, if one has been.
+    pub fn poll(&mut self, c: &mut Xhci) -> Option<char> {
+        loop {
+            let e = c.poll_transfer()?;
+            if e.slot() != self.dev.slot || e.endpoint() != self.dci {
+                continue;
+            }
+            let mut r = [0u8; 8];
+            for i in 0..8 {
+                r[i] = unsafe {
+                    core::ptr::read_volatile((self.report.as_u64() as usize + i) as *const u8)
+                };
+            }
+            // Re-arm before deciding whether the report was interesting.
+            // A report that produced no character still has to be
+            // followed by another queued read, or the keyboard goes
+            // quiet the first time a key is released.
+            self.arm(c);
+            if e.code() != 1 && e.code() != 13 {
+                continue;
+            }
+            if let Some(ch) = self.decode(r) {
+                return Some(ch);
+            }
+        }
+    }
+
+    /// Turn a report into a character, if it is a new press.
+    fn decode(&mut self, report: [u8; 8]) -> Option<char> {
+        let shift = report[0] & 0x22 != 0;
+        let mut out = None;
+        for &key in &report[2..8] {
+            if key == 0 || key == 1 {
+                continue;
+            }
+            // A key present in both reports is a key still held, not a
+            // key pressed. Without this one keystroke repeats for as
+            // long as a finger stays on it.
+            if self.last[2..8].contains(&key) {
+                continue;
+            }
+            if out.is_none() {
+                out = translate(key, shift);
+            }
+        }
+        self.last = report;
+        out
+    }
+}
+
+/// A HID class request on an interface. Direction out, type class,
+/// recipient interface.
+fn hid_request(request: u8, value: u16, interface: u8) -> [u8; 8] {
+    [0x21, request, value as u8, (value >> 8) as u8, interface, 0, 0, 0]
+}
+
+/// HID usage codes to characters.
+///
+/// The table is the US layout because that is what the keyboard in front
+/// of this is. A layout is a lookup, not a design problem, and swapping
+/// it later costs one array.
+fn translate(key: u8, shift: bool) -> Option<char> {
+    let c = match key {
+        0x04..=0x1D => {
+            let base = b'a' + (key - 0x04);
+            if shift { (base - 32) as char } else { base as char }
+        }
+        0x1E..=0x26 => {
+            let n = key - 0x1E;
+            if shift {
+                [b'!', b'@', b'#', b'$', b'%', b'^', b'&', b'*', b'('][n as usize] as char
+            } else {
+                (b'1' + n) as char
+            }
+        }
+        0x27 => if shift { ')' } else { '0' },
+        0x28 => '\n',
+        0x29 => '\x1b', // escape
+        0x2A => '\x08', // backspace
+        0x2B => '\t',
+        0x2C => ' ',
+        0x2D => if shift { '_' } else { '-' },
+        0x2E => if shift { '+' } else { '=' },
+        0x2F => if shift { '{' } else { '[' },
+        0x30 => if shift { '}' } else { ']' },
+        0x31 => if shift { '|' } else { '\\' },
+        0x33 => if shift { ':' } else { ';' },
+        0x34 => if shift { '"' } else { '\'' },
+        0x35 => if shift { '~' } else { '`' },
+        0x36 => if shift { '<' } else { ',' },
+        0x37 => if shift { '>' } else { '.' },
+        0x38 => if shift { '?' } else { '/' },
+        // The keypad. On a laptop with number lock on it is the only way
+        // to type a digit at all.
+        0x54 => '/',
+        0x55 => '*',
+        0x56 => '-',
+        0x57 => '+',
+        0x58 => '\n',
+        0x59..=0x61 => (b'1' + (key - 0x59)) as char,
+        0x62 => '0',
+        0x63 => '.',
+        _ => return None,
+    };
+    Some(c)
+}
+
+/// Bring up everything attached and return the keyboards among them.
+pub fn scan(
+    c: &mut Xhci,
+    mapper: &mut impl Mapper<Size4KiB>,
+    frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
+) -> (Vec<(u8, Info)>, Option<Keyboard>) {
+    let mut found = Vec::new();
+    let mut keyboard = None;
+    for port in c.connected() {
+        if !c.reset_port(port) {
+            continue;
+        }
+        let Some(mut dev) = c.address_device(port, mapper, frames) else { continue };
+        let Some(info) = enumerate(c, &mut dev) else { continue };
+        let iface = info.keyboard();
+        found.push((port, info));
+        match iface {
+            Some(f) if keyboard.is_none() => {
+                keyboard = Keyboard::attach(c, dev, f, mapper, frames);
+            }
+            _ => {}
+        }
+    }
+    (found, keyboard)
+}
+
+/// The live stack.
+///
+/// The shell reads characters from three places and none of them should
+/// have to be threaded through its context as a borrow. A keyboard that
+/// has to be lent to the thing reading it is a keyboard that cannot also
+/// be listed by a command, so this lives in one place and both ask.
+pub struct Stack {
+    pub c: Xhci,
+    pub kbd: Option<Keyboard>,
+    pub devices: Vec<(u8, Info)>,
+}
+
+pub static STACK: Mutex<Option<Stack>> = Mutex::new(None);
+
+/// A character from a USB keyboard, if one is attached and a key moved.
+pub fn poll_char() -> Option<char> {
+    let mut held = STACK.try_lock()?;
+    let stack = held.as_mut()?;
+    let Stack { c, kbd, .. } = stack;
+    kbd.as_mut()?.poll(c)
+}

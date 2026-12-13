@@ -10,7 +10,11 @@ import socket, subprocess, sys, time, os
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU = r"C:\Program Files\qemu\qemu-system-x86_64.exe"
 PORT = 4555
+MONITOR = 4556
 
+# A command of the form key:a,b,enter is typed on the emulated USB
+# keyboard through QEMU's monitor instead of sent down the serial line.
+# Serial proves the shell works; only this proves the keyboard does.
 cmds = sys.argv[1:] or ["help", "exit"]
 
 args = [
@@ -18,7 +22,10 @@ args = [
     "-drive", f"format=raw,file={ROOT}/target/heka-bios.img",
     "-drive", f"file={ROOT}/target/heka-disk.img,if=none,id=nvm,format=raw",
     "-device", "nvme,serial=heka0,drive=nvm",
+    "-device", "qemu-xhci,id=xhci",
+    "-device", "usb-kbd,bus=xhci.0",
     "-serial", f"tcp:127.0.0.1:{PORT},server,nowait",
+    "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait",
     "-m", "4096M", "-no-reboot", "-display", "none",
 ]
 qemu = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -53,7 +60,29 @@ end = time.time() + 180
 while b"heka>" not in out and time.time() < end:
     pump(0.5)
 
+def sendkeys(spec):
+    """Type on the emulated keyboard, one key name at a time."""
+    try:
+        m = socket.create_connection(("127.0.0.1", MONITOR), timeout=2)
+    except OSError:
+        out.extend(b"\n[monitor unreachable]\n")
+        return
+    m.settimeout(1)
+    time.sleep(0.2)
+    for name in spec.split(","):
+        name = name.strip()
+        if not name:
+            continue
+        m.sendall(f"sendkey {name}\n".encode())
+        time.sleep(0.15)
+        pump(0.15)
+    m.close()
+
 for c in cmds:
+    if c.startswith("key:"):
+        sendkeys(c[4:])
+        pump(1)
+        continue
     s.sendall(c.encode() + b"\r")
     pump(6 if c.startswith(("contend", "chase")) else 2)
 

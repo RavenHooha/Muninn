@@ -21,6 +21,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "save", help: "write the verdict to the end of the disk", run: save },
     Command { name: "write", help: "write <NAME.EXT> <text> - make a file", run: write_cmd },
     Command { name: "report", help: "write the verdict to VERDICT.TXT", run: report },
+    Command { name: "usb", help: "the usb bus, port by port", run: usb },
 ];
 
 fn mem(_: &[&str], ctx: &mut Ctx) {
@@ -247,4 +248,42 @@ fn put(ctx: &mut Ctx, name: &str, data: &[u8]) {
         Some(n) => crate::serial_println!("  {} - {} bytes in {} cluster(s)", name, len, n),
         None => crate::serial_println!("  could not write {}", name),
     });
+}
+
+/// The USB bus as the controller sees it right now.
+///
+/// Printed from the live controller rather than from what boot found, so
+/// a device unplugged since then shows as a port that has gone quiet
+/// instead of as a device that is still there.
+fn usb(_: &[&str], _ctx: &mut Ctx) {
+    let Some(mut held) = crate::usb::STACK.try_lock() else {
+        crate::serial_println!("  the usb stack is busy.");
+        return;
+    };
+    let Some(stack) = held.as_mut() else {
+        crate::serial_println!("  no usb controller came up.");
+        return;
+    };
+    crate::serial_println!("  {} ports, {} slots, {}-byte contexts",
+        stack.c.ports, stack.c.slots, stack.c.context_size());
+    for port in 1..=stack.c.ports {
+        let sc = stack.c.port_status(port);
+        let connected = sc & 1 != 0;
+        let enabled = sc & 2 != 0;
+        let named = stack.devices.iter().find(|(p, _)| *p == port);
+        crate::serial_println!("  port {:<2} {:<9} {:<8} {:<6} {}",
+            port,
+            if connected { "connected" } else { "empty" },
+            if enabled { "enabled" } else { "" },
+            if connected { crate::xhci::Xhci::speed_name((sc >> 10) as u8 & 0xF) } else { "" },
+            match named {
+                Some((_, i)) => i.what(),
+                None => "",
+            });
+    }
+    match stack.kbd.as_ref() {
+        Some(k) => crate::serial_println!("  keyboard on slot {}, port {}",
+                                          k.dev.slot, k.dev.port),
+        None => crate::serial_println!("  no keyboard attached."),
+    }
 }
