@@ -42,3 +42,17 @@ pub fn report() {
         );
     }
 }
+
+/// The report as text, for writing somewhere that survives a reboot.
+pub fn as_text() -> alloc::string::String {
+    use core::fmt::Write;
+    let mut out = alloc::string::String::new();
+    let (good, total) = tally();
+    let _ = writeln!(out, "heka verdict: {} of {}", good, total);
+    let l = LOG.lock();
+    for c in l.iter().flatten() {
+        let _ = writeln!(out, "[{}] {:<26} {}",
+            if c.ok { "ok  " } else { "FAIL" }, c.name, c.note);
+    }
+    out
+}

@@ -18,6 +18,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "cat", help: "cat <name> - print a file", run: cat_cmd },
     Command { name: "disk", help: "the controller and its geometry", run: disk },
     Command { name: "uptime", help: "how long since boot", run: uptime },
+    Command { name: "save", help: "write the verdict to the end of the disk", run: save },
 ];
 
 fn mem(_: &[&str], ctx: &mut Ctx) {
@@ -175,5 +176,46 @@ fn uptime(_: &[&str], _ctx: &mut Ctx) {
     } else {
         crate::serial_println!("  {}.{:03} seconds, {} cycles",
             c / hz, (c % hz) * 1000 / hz, c);
+    }
+}
+
+/// Writes the verdict to the last sectors of the disk.
+///
+/// Not a file, because writing FAT32 means allocating clusters and
+/// keeping two copies of the table honest, and that is a bigger job
+/// than this. The end of the disk is past anything the filesystem will
+/// hand out for a long time, and tools/readlog.py pulls it back out.
+/// The point is only that a measurement stops dying with the power.
+fn save(_: &[&str], ctx: &mut Ctx) {
+    if ctx.scratch.is_none() {
+        ctx.scratch = crate::nvme::Nvme::scratch_frame(ctx.mapper, ctx.frames, 6);
+    }
+    let Some((buf, phys)) = ctx.scratch else {
+        crate::serial_println!("  no scratch frame");
+        return;
+    };
+    let Some(n) = ctx.nvme.as_deref_mut() else {
+        crate::serial_println!("  no disk");
+        return;
+    };
+
+    let text = crate::check::as_text();
+    let bytes = text.as_bytes();
+    let page = 4096.min(bytes.len());
+    unsafe {
+        core::ptr::write_bytes(buf.as_mut_ptr::<u8>(), 0, 4096);
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr::<u8>(), page);
+    }
+
+    // Last eight sectors, counted back from the end the controller
+    // reported rather than from a size assumed here.
+    let bs = n.block_size.max(512);
+    let lba = n.max_lba.saturating_sub(8);
+    let blocks = (4096 / bs).max(1) as u16;
+    match n.write(lba, blocks, phys) {
+        Some(_) => crate::serial_println!(
+            "  {} bytes at block {}. tools/readlog.py reads it back.",
+            page, lba),
+        None => crate::serial_println!("  the write failed"),
     }
 }
