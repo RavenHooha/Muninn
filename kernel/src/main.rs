@@ -1338,6 +1338,83 @@ fn threads() {
             (took / did.max(1)) * 10 / far
         } else { 0 });
     }
+
+    preemption();
+}
+
+/// Takes the core away from a thread that will not give it up.
+///
+/// Every switch measured above was asked for. A cooperative scheduler
+/// is a scheduler that any one thread can stop, which is fine while
+/// every thread is ours and is fatal the moment one is not - and phase
+/// 4 is about running code that is not ours. So: a thread that calls
+/// nothing, yields never, and simply spins. If control comes back at
+/// all, something took it.
+fn preemption() {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static SPUN: AtomicU64 = AtomicU64::new(0);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static GONE: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn greedy() -> ! {
+        while !STOP.load(Ordering::Relaxed) {
+            SPUN.fetch_add(1, Ordering::Relaxed);
+            core::hint::spin_loop();
+        }
+        GONE.store(true, Ordering::Relaxed);
+        thread::finish()
+    }
+
+    serial_println!("");
+    serial_println!("  ---- preemption ----");
+    if !apic::has_timer() {
+        serial_println!("  no timer on this machine - nothing can preempt");
+        check::absent("preemption", "no timer to preempt with");
+        return;
+    }
+
+    thread::spawn("greedy", greedy);
+    thread::allow_preemption();
+    apic::rearm();
+    x86_64::instructions::interrupts::enable();
+
+    // Both threads now spin and neither yields. Any switch that happens
+    // in this window was taken, not given.
+    let before = thread::forced();
+    let start = time::cycles();
+    while time::cycles() - start < time::ms(200) {
+        core::hint::spin_loop();
+    }
+    let forced = thread::forced() - before;
+    let spun = SPUN.load(Ordering::Relaxed);
+
+    // Wait for this thread specifically, not for the run queue to
+    // empty. One of the workers above loops forever on purpose, so
+    // `runnable() > 1` is a condition that never clears.
+    STOP.store(true, Ordering::Relaxed);
+    while !GONE.load(Ordering::Relaxed) {
+        thread::yield_now();
+    }
+    // Interrupts off first. `disarm` and the handler both touch the
+    // APIC, and being interrupted halfway through stopping the timer is
+    // exactly the window not to be in.
+    x86_64::instructions::interrupts::disable();
+    apic::disarm();
+
+    serial_println!("  the greedy thread spun {} times without ever yielding",
+                    spun);
+    serial_println!("  the timer took the core from it {} times", forced);
+    let deferred = thread::deferred();
+    if deferred > 0 {
+        serial_println!("  {} more declined - a lock was held", deferred);
+    }
+    check::record("preemption", forced >= 2 && spun > 0,
+                  if forced >= 2 && spun > 0 {
+                      "a thread that never yields is switched out anyway"
+                  } else {
+                      "the timer never took the core back"
+                  });
 }
 
 /// Proves the IDT is live and measures what an interrupt costs.

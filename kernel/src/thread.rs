@@ -34,9 +34,23 @@ impl Context {
 /// *new* stack has at the top, which for a thread that has run before is
 /// the point it called switch from, and for a fresh one is whatever
 /// `Thread::new` put there.
+///
+/// `flags` is the RFLAGS image to restore when this thread is resumed,
+/// and it is passed in rather than read with `pushfq` on purpose. The
+/// bookkeeping above runs with interrupts off, so `pushfq` here would
+/// capture IF=0 and every thread that yielded voluntarily would come
+/// back with interrupts disabled forever. The caller knows what the
+/// interrupted code was actually running with; it says so.
+///
+/// It falls out of that: a thread preempted inside the timer handler
+/// passes IF=0, resumes with IF=0, and returns into the handler whose
+/// `iret` restores the real flags. A thread that called `yield_now`
+/// with interrupts on passes IF=1 and gets them back. One mechanism,
+/// both paths.
 #[unsafe(naked)]
-unsafe extern "C" fn switch(save: *mut Context, load: *const Context) {
+unsafe extern "C" fn switch(save: *mut Context, load: *const Context, flags: u64) {
     naked_asm!(
+        "push rdx",
         "push rbp",
         "push rbx",
         "push r12",
@@ -51,9 +65,14 @@ unsafe extern "C" fn switch(save: *mut Context, load: *const Context) {
         "pop r12",
         "pop rbx",
         "pop rbp",
+        "popfq",
         "ret",
     )
 }
+
+/// Interrupts enabled, bit 1 set because the processor requires it.
+/// What a thread that has never run should wake up holding.
+const FRESH_FLAGS: u64 = 0x202;
 
 const STACK: usize = 16 * 1024;
 
@@ -85,6 +104,9 @@ impl Thread {
             // The address `ret` will jump to.
             p -= 8;
             (p as *mut u64).write(entry as usize as u64);
+            // What `popfq` will consume, just below it.
+            p -= 8;
+            (p as *mut u64).write(FRESH_FLAGS);
             // Six zeroed callee-saved registers for the pops to consume.
             for _ in 0..6 {
                 p -= 8;
@@ -129,11 +151,24 @@ pub fn spawn(name: &'static str, entry: extern "C" fn() -> !) {
 
 /// Hands the core to the next runnable thread. Returns once something
 /// hands it back.
+///
+/// Called from ordinary code and from the timer handler both. The
+/// bookkeeping runs with interrupts off, which is what makes the second
+/// caller safe: the timer cannot fire partway through the list walk and
+/// find `current` pointing at a thread it has already switched away
+/// from.
 pub fn yield_now() {
+    let was_on = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::disable();
+    let flags = if was_on { FRESH_FLAGS } else { 0x002 };
+
     unsafe {
         let t = threads();
         let n = t.list.len();
         if n < 2 {
+            if was_on {
+                x86_64::instructions::interrupts::enable();
+            }
             return;
         }
         let from = t.current;
@@ -146,6 +181,9 @@ pub fn yield_now() {
             }
         }
         if to == from {
+            if was_on {
+                x86_64::instructions::interrupts::enable();
+            }
             return;
         }
         t.current = to;
@@ -155,8 +193,110 @@ pub fn yield_now() {
         // and one of them is on a stack that is about to stop existing.
         let save: *mut Context = &mut t.list[from].ctx;
         let load: *const Context = &t.list[to].ctx;
-        switch(save, load);
+        switch(save, load, flags);
     }
+    // Interrupts are back to whatever `flags` promised: `popfq` on the
+    // way back in restored them. Nothing to do here.
+}
+
+// ---- preemption -----------------------------------------------------
+
+/// How many reasons there are not to switch right now.
+///
+/// A spinlock on one core and a preemptive scheduler are a deadlock
+/// looking for a place to happen: preempt a thread holding the screen
+/// lock, schedule a thread that prints, and the second one spins on a
+/// lock the first will never get back to release. So code that holds a
+/// lock raises this, and the timer declines.
+///
+/// One core's worth of state. It becomes per-CPU with the run queues.
+static PREEMPT_OFF: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Set once the scheduler is ready to be interrupted into. Until then
+/// the timer is just a clock.
+static PREEMPTIBLE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Raised while a lock is held. Drop it and preemption resumes.
+pub struct NoPreempt;
+
+impl NoPreempt {
+    pub fn new() -> Self {
+        PREEMPT_OFF.fetch_add(1, core::sync::atomic::Ordering::Acquire);
+        Self
+    }
+}
+
+impl Default for NoPreempt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for NoPreempt {
+    fn drop(&mut self) {
+        PREEMPT_OFF.fetch_sub(1, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Turns preemption on. Separate from `init` because the kernel spends
+/// its whole bring-up single-threaded and holding locks, and a timer
+/// that started switching stacks halfway through that would be a very
+/// confusing fault.
+pub fn allow_preemption() {
+    PREEMPTIBLE.store(true, core::sync::atomic::Ordering::Release);
+}
+
+pub fn preemption_allowed() -> bool {
+    PREEMPTIBLE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// The timer's way in. Switches only if it is safe to and there is
+/// somebody else to switch to.
+///
+/// Returns whether it actually switched, which is what the check at
+/// boot measures.
+pub fn preempt() -> bool {
+    if !PREEMPTIBLE.load(core::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    if PREEMPT_OFF.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        PREEMPTED_LATE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    if runnable() < 2 {
+        return false;
+    }
+    let before = switches();
+    yield_now();
+    let after = switches();
+    if after != before {
+        FORCED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// Switches the timer took by force rather than by invitation.
+static FORCED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Times the timer wanted to switch and a held lock said no. Worth
+/// watching: if this is large, something holds a lock far too long.
+static PREEMPTED_LATE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn forced() -> u64 {
+    FORCED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn deferred() -> u64 {
+    PREEMPTED_LATE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Threads that still want the core.
+pub fn runnable() -> usize {
+    unsafe { threads().list.iter().filter(|t| !t.done).count() }
 }
 
 pub fn finish() -> ! {

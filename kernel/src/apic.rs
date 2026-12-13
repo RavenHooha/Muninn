@@ -62,7 +62,40 @@ pub enum Mode {
     XApicOneShot,
 }
 
-static MODE: spin::Mutex<Mode> = spin::Mutex::new(Mode::None);
+impl Mode {
+    fn code(self) -> u8 {
+        match self {
+            Mode::None => 0,
+            Mode::X2ApicDeadline => 1,
+            Mode::XApicOneShot => 2,
+        }
+    }
+
+    fn from_code(v: u8) -> Self {
+        match v {
+            1 => Mode::X2ApicDeadline,
+            2 => Mode::XApicOneShot,
+            _ => Mode::None,
+        }
+    }
+}
+
+/// An atomic and not a lock, because `rearm` and `eoi` read it from
+/// inside the timer handler. A mutex here is a deadlock with a delay
+/// fuse: the handler interrupts whatever held it, spins waiting for a
+/// thread that cannot run until the handler returns, and the core is
+/// gone. Nothing was wrong with it while the timer only counted; the
+/// moment it started switching stacks it had to go.
+static MODE_CODE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+fn mode() -> Mode {
+    Mode::from_code(MODE_CODE.load(Ordering::Relaxed))
+}
+
+fn set_mode(m: Mode) {
+    MODE_CODE.store(m.code(), Ordering::Relaxed);
+}
 /// Virtual address of the xAPIC MMIO page, once mapped.
 static MMIO: AtomicU64 = AtomicU64::new(0);
 
@@ -118,7 +151,7 @@ pub fn init(map: impl FnOnce(u64) -> Option<u64>) -> Mode {
             Msr::new(X2APIC_SVR).write(SVR_ENABLE | SPURIOUS_VECTOR as u64);
             Msr::new(X2APIC_LVT_TIMER).write(TIMER_TSC_DEADLINE | TIMER_VECTOR as u64);
         }
-        *MODE.lock() = Mode::X2ApicDeadline;
+        set_mode(Mode::X2ApicDeadline);
         return Mode::X2ApicDeadline;
     }
 
@@ -142,14 +175,14 @@ pub fn init(map: impl FnOnce(u64) -> Option<u64>) -> Mode {
         wr(LVT_TIMER, TIMER_VECTOR as u32);
         wr(INITIAL_COUNT, 0);
     }
-    *MODE.lock() = Mode::XApicOneShot;
+    set_mode(Mode::XApicOneShot);
     Mode::XApicOneShot
 }
 
 /// How many APIC ticks pass in a given number of TSC cycles. The two
 /// clocks are unrelated, so the interval has to be converted.
 pub fn calibrate(tsc_window: u64) -> u64 {
-    if *MODE.lock() != Mode::XApicOneShot {
+    if mode() != Mode::XApicOneShot {
         return 0;
     }
     unsafe {
@@ -173,7 +206,7 @@ pub fn set_interval(ticks: u64) {
 #[inline]
 pub fn rearm() {
     let n = INTERVAL.load(Ordering::Relaxed);
-    match *MODE.lock() {
+    match mode() {
         Mode::X2ApicDeadline => unsafe {
             Msr::new(IA32_TSC_DEADLINE).write(crate::time::cycles() + n)
         },
@@ -184,8 +217,15 @@ pub fn rearm() {
 
 /// Stops the timer entirely. A core with no deadline armed takes no timer
 /// interrupt at all — which is the whole point of one-shot.
+/// Whether this machine gave us a timer at all. A core with no local
+/// APIC cannot be preempted, and saying so is better than reporting a
+/// scheduler failure.
+pub fn has_timer() -> bool {
+    mode() != Mode::None
+}
+
 pub fn disarm() {
-    match *MODE.lock() {
+    match mode() {
         Mode::X2ApicDeadline => unsafe { Msr::new(IA32_TSC_DEADLINE).write(0) },
         Mode::XApicOneShot => unsafe { wr(INITIAL_COUNT, 0) },
         Mode::None => {}
@@ -204,7 +244,7 @@ const LEVEL_ASSERT: u32 = 1 << 14;
 const DELIVERY_PENDING: u32 = 1 << 12;
 
 fn send_ipi(apic_id: u32, low: u32) {
-    match *MODE.lock() {
+    match mode() {
         Mode::X2ApicDeadline => unsafe {
             Msr::new(X2APIC_ICR).write(((apic_id as u64) << 32) | low as u64)
         },
@@ -242,7 +282,7 @@ pub fn ipi_startup(apic_id: u32, vector: u8) {
 
 /// This core's local APIC id. The only way to know which core we are.
 pub fn id() -> u32 {
-    match *MODE.lock() {
+    match mode() {
         Mode::X2ApicDeadline => unsafe { Msr::new(0x802).read() as u32 },
         // xAPIC keeps it in the top eight bits of the ID register.
         Mode::XApicOneShot => unsafe { rd(0x20) >> 24 },
@@ -252,7 +292,7 @@ pub fn id() -> u32 {
 
 #[inline]
 pub fn eoi() {
-    match *MODE.lock() {
+    match mode() {
         Mode::X2ApicDeadline => unsafe { Msr::new(X2APIC_EOI).write(0) },
         Mode::XApicOneShot => unsafe { wr(EOI_OFF, 0) },
         Mode::None => {}

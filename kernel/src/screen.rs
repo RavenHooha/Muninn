@@ -361,6 +361,7 @@ pub fn init(buf: &'static mut [u8], info: FrameBufferInfo) {
 /// Once there is a heap, stop touching video memory for anything but
 /// the final copy out.
 pub fn enable_shadow() {
+    let _np = crate::thread::NoPreempt::new();
     if let Some(s) = SCREEN.lock().as_mut() {
         s.enable_shadow();
     }
@@ -368,6 +369,7 @@ pub fn enable_shadow() {
 
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
+    let _np = crate::thread::NoPreempt::new();
     if let Some(s) = SCREEN.lock().as_mut() {
         s.write_fmt(args).ok();
         // Once per call rather than once per glyph: a line of text is
@@ -381,6 +383,7 @@ pub fn _print(args: fmt::Arguments) {
 /// Locking per primitive would be correct and would also mean taking
 /// the lock a few thousand times to paint one screen.
 pub fn draw(f: impl FnOnce(&mut Screen)) {
+    let _np = crate::thread::NoPreempt::new();
     if let Some(s) = SCREEN.lock().as_mut() {
         f(s);
         s.flush();
@@ -389,12 +392,14 @@ pub fn draw(f: impl FnOnce(&mut Screen)) {
 
 /// The screen's size, for a layout that has to fit in it.
 pub fn dimensions() -> (usize, usize) {
+    let _np = crate::thread::NoPreempt::new();
     SCREEN.lock().as_ref().map(|s| s.size()).unwrap_or((0, 0))
 }
 
 /// Rubs out the last character on screen, and sends the terminal dance
 /// down the serial port so both ends agree.
 pub fn backspace() {
+    let _np = crate::thread::NoPreempt::new();
     if let Some(s) = SCREEN.lock().as_mut() {
         s.backspace();
         s.flush();
@@ -405,6 +410,7 @@ pub fn backspace() {
 /// Redraws the current line in place. Serial gets a carriage return,
 /// which is the same idea in a terminal.
 pub fn overwrite(args: fmt::Arguments) {
+    let _np = crate::thread::NoPreempt::new();
     if let Some(s) = SCREEN.lock().as_mut() {
         s.restart_line();
         s.write_fmt(args).ok();

@@ -18,9 +18,11 @@ pub fn init() {
 
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
-    // Interrupts are not enabled yet. Once they are, this needs to be
-    // interrupt-free or a handler that prints will deadlock against a
-    // print it interrupted.
+    // Held against the scheduler, not against interrupts. A handler
+    // that prints while this lock is held still deadlocks; what this
+    // stops is the other half of the problem, a *thread* switched out
+    // holding it and never scheduled back before someone else prints.
+    let _np = crate::thread::NoPreempt::new();
     COM1.lock().write_fmt(args).ok();
 }
 

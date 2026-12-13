@@ -97,8 +97,13 @@ extern "x86-interrupt" fn double_fault(f: InterruptStackFrame, _code: u64) -> ! 
 
 extern "x86-interrupt" fn timer(_f: InterruptStackFrame) {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    // Re-arm and acknowledge *before* the switch. Both of those are
+    // this core's business and the thread we are about to leave may not
+    // run again for a long time - re-arming on the way back would mean
+    // the timer stops the moment it does its job.
     apic::rearm();
     apic::eoi();
+    crate::thread::preempt();
 }
 
 extern "x86-interrupt" fn spurious(_f: InterruptStackFrame) {

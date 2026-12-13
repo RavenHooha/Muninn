@@ -204,10 +204,16 @@ pub struct Locked(pub Mutex<Heap>);
 
 unsafe impl GlobalAlloc for Locked {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // Not preemptible. A thread switched out mid-allocation leaves
+        // the free list locked, and the next thread to allocate - which
+        // on this kernel is the next thread to do almost anything -
+        // spins on it forever.
+        let _np = crate::thread::NoPreempt::new();
         unsafe { self.0.lock().take(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _np = crate::thread::NoPreempt::new();
         let (size, _) = adjust(layout);
         let mut h = self.0.lock();
         h.live -= size;
