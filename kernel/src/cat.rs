@@ -29,8 +29,14 @@ pub struct Cat {
     pub ways: u32,
     /// Highest class of service that may be used.
     pub cos_max: u32,
-    /// Which CPUID sub-leaf the answer came from, for the record.
+    /// Which CPUID leaf and sub-leaf the answer came from, for the
+    /// record — reading the wrong one is how 12 ways became 16.
     pub from: u32,
+    pub sub: u32,
+    /// Memory bandwidth enforcement. Cache partitioning stops a
+    /// neighbour evicting your lines; it does nothing about one taking
+    /// the whole path to memory, and that needs this.
+    pub mba: bool,
 }
 
 impl Cat {
@@ -56,7 +62,38 @@ impl Cat {
 /// taken — and which one it was gets printed, because guessing silently
 /// is how a wrong mask ends up in a register.
 pub fn detect() -> Cat {
-    // Intel RDT: leaf 0x10, sub-leaf 1 is L3.
+    let v = unsafe { __cpuid_count(0, 0) };
+    let amd = v.ebx == 0x6874_7541 && v.ecx == 0x444D_4163;
+
+    // Ask the vendor's own leaf first. Probing Intel's 0x10 on an AMD
+    // part returned plausible numbers — 16 ways where the chip has 12 —
+    // and plausible is the dangerous kind of wrong: the masks programmed
+    // from it set bits for ways that do not exist.
+    if amd {
+        let ext = unsafe { __cpuid_count(0x8000_0000, 0) }.eax;
+        if ext >= 0x8000_0020 {
+            // Sub-leaf 0 EBX bit 1 says L3 allocation is implemented at
+            // all; without it the capability sub-leaves are meaningless.
+            let f = unsafe { __cpuid_count(0x8000_0020, 0) }.ebx;
+            if f & (1 << 1) != 0 {
+                for sub in [1u32, 3, 2, 4] {
+                    let r = unsafe { __cpuid_count(0x8000_0020, sub) };
+                    let c = Cat {
+                        ways: (r.eax & 0xFFF) + 1,
+                        cos_max: r.edx & 0xFFFF,
+                        from: 0x8000_0020,
+                        sub,
+                        mba: f & 1 != 0,
+                    };
+                    if c.usable() {
+                        return c;
+                    }
+                }
+            }
+        }
+        return Cat::default();
+    }
+
     let root = unsafe { __cpuid_count(0, 0) }.eax;
     if root >= 0x10 {
         let r = unsafe { __cpuid_count(0x10, 1) };
@@ -64,25 +101,11 @@ pub fn detect() -> Cat {
             ways: (r.eax & 0x1F) + 1,
             cos_max: r.edx & 0xFFFF,
             from: 0x10,
+            sub: 1,
+            mba: false,
         };
         if c.usable() {
             return c;
-        }
-    }
-
-    // AMD: 0x8000_0020. Try each sub-leaf that could carry it.
-    let ext = unsafe { __cpuid_count(0x8000_0000, 0) }.eax;
-    if ext >= 0x8000_0020 {
-        for sub in [1u32, 3, 2, 4] {
-            let r = unsafe { __cpuid_count(0x8000_0020, sub) };
-            let c = Cat {
-                ways: (r.eax & 0xFFF) + 1,
-                cos_max: r.edx & 0xFFFF,
-                from: 0x8000_0020 | (sub << 24),
-            };
-            if c.usable() {
-                return c;
-            }
         }
     }
     Cat::default()
