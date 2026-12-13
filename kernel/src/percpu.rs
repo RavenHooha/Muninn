@@ -54,10 +54,19 @@ pub struct CpuLocal {
     gdt: GlobalDescriptorTable,
     code: SegmentSelector,
     data: SegmentSelector,
+    user_code: SegmentSelector,
+    user_data: SegmentSelector,
     tss_sel: SegmentSelector,
     tss: TaskStateSegment,
     _ist: Box<[u8]>,
+    /// Where this core lands when it comes back from ring 3. Separate
+    /// from the IST stack, which is for the fault that happens when the
+    /// stack itself is the problem.
+    _privilege: Box<[u8]>,
 }
+
+/// Big enough for a fault handler and whatever it calls to report.
+const PRIVILEGE_STACK: usize = 4096 * 5;
 
 static COUNT: AtomicU64 = AtomicU64::new(0);
 static mut BLOCKS: [*mut CpuLocal; MAX_CPUS] = [core::ptr::null_mut(); MAX_CPUS];
@@ -68,8 +77,15 @@ pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
     let ist = alloc::vec![0u8; IST_STACK].into_boxed_slice();
     let ist_top = VirtAddr::from_ptr(ist.as_ptr()) + IST_STACK as u64;
 
+    let privilege = alloc::vec![0u8; PRIVILEGE_STACK].into_boxed_slice();
+    let privilege_top =
+        VirtAddr::from_ptr(privilege.as_ptr()) + PRIVILEGE_STACK as u64;
+
     let mut tss = TaskStateSegment::new();
     tss.interrupt_stack_table[crate::gdt::DOUBLE_FAULT_IST as usize] = ist_top;
+    // An interrupt that arrives while this core is in ring 3 takes its
+    // stack from here. Without it the first one is fatal.
+    tss.privilege_stack_table[0] = privilege_top;
 
     let b = Box::new(CpuLocal {
         self_ptr: 0,
@@ -85,9 +101,12 @@ pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
         gdt: GlobalDescriptorTable::new(),
         code: SegmentSelector(0),
         data: SegmentSelector(0),
+        user_code: SegmentSelector(0),
+        user_data: SegmentSelector(0),
         tss_sel: SegmentSelector(0),
         tss,
         _ist: ist,
+        _privilege: privilege,
     });
     let p = Box::into_raw(b);
 
@@ -96,8 +115,16 @@ pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
         // The TSS descriptor records an address, so the TSS has to be at
         // its final location before the descriptor is built.
         let tss_ref: &'static TaskStateSegment = &*(&raw const (*p).tss);
+        // The same five, in the same order, as the table in `gdt`.
+        // This one is what actually ends up in the register - it is
+        // loaded after that one and replaces it - so anything missing
+        // here is missing everywhere, however carefully the other table
+        // was built. Ring 3 was unreachable for exactly that reason:
+        // the user descriptors existed in a GDT no core had loaded.
         (*p).code = (*p).gdt.append(Descriptor::kernel_code_segment());
         (*p).data = (*p).gdt.append(Descriptor::kernel_data_segment());
+        (*p).user_data = (*p).gdt.append(Descriptor::user_data_segment());
+        (*p).user_code = (*p).gdt.append(Descriptor::user_code_segment());
         (*p).tss_sel = (*p).gdt.append(Descriptor::tss_segment(tss_ref));
         if (index as usize) < MAX_CPUS {
             (*(&raw mut BLOCKS))[index as usize] = p;
@@ -122,6 +149,10 @@ pub unsafe fn install(block: *mut CpuLocal) {
         // same block rather than whatever was left there.
         Msr::new(0xC000_0102).write(block as u64);
         crate::interrupts::init();
+        // STAR, LSTAR and the SCE bit are per-core registers, so every
+        // core has to be told again. A core that skipped this treats
+        // `syscall` as an invalid opcode.
+        crate::syscall::init_for_this_core(b.user_code, b.user_data, b.code, b.data);
         COUNT.fetch_add(1, Ordering::SeqCst);
     }
 }

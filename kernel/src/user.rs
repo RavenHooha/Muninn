@@ -1,0 +1,271 @@
+//! Ring 3: a program the kernel cannot be hurt by.
+//!
+//! Everything up to here has run at the highest privilege the processor
+//! offers, which means every bug has been free to scribble on anything.
+//! What makes a program *unprivileged* is not that we ask it nicely. It
+//! is that the hardware refuses on our behalf: a page it may read, a
+//! page it may not, one instruction it is allowed to use to ask for
+//! anything else, and a fault if it tries any other way.
+//!
+//! The window is fixed and small. A real process gets its own address
+//! space; this gets a hole in the kernel's, marked user-accessible,
+//! which is enough to prove the boundary works and is honestly less
+//! than isolation.
+
+use x86_64::structures::paging::{
+    FrameAllocator, Mapper, Page, PageTableFlags, Size4KiB, Translate,
+};
+use x86_64::VirtAddr;
+
+use crate::memory::FrameAlloc;
+
+/// Where ring 3 lives. Clear of both the kernel's image and the
+/// physical-memory window, with room to grow downward from the stack
+/// and upward from the code without meeting.
+pub const CODE: u64 = 0x4000_0000;
+pub const DATA: u64 = 0x4000_1000;
+pub const STACK: u64 = 0x4000_2000;
+pub const STACK_TOP: u64 = STACK + 0x1000;
+
+/// Selector values with the requested privilege level already in them.
+const USER_CS: u64 = 0x23;
+const USER_SS: u64 = 0x1b;
+
+/// Whether an address range is inside the window ring 3 was given.
+///
+/// Every pointer that arrives from a system call goes through here
+/// before anything dereferences it. A user program that passes a kernel
+/// address is not making a mistake to be forgiven; it is asking the
+/// kernel to read its own memory on its behalf, which is the oldest
+/// hole there is.
+pub fn is_user_range(start: u64, end: u64) -> bool {
+    start >= CODE && end <= STACK_TOP && start < end
+}
+
+/// The program. Position-independent on purpose: it is copied to an
+/// address it was not linked for, so it may not refer to anything by a
+/// name the linker would have had to fill in.
+///
+/// It is handed the address of its message in rdi, because working out
+/// where its own data landed would mean exactly the relocation this
+/// avoids.
+#[unsafe(naked)]
+unsafe extern "C" fn program() {
+    core::arch::naked_asm!(
+        // write(message, len)
+        "mov rsi, {len}",
+        "mov rax, {write}",
+        "syscall",
+        // uptime() - a call that returns something, to prove the answer
+        // comes back across as well as the request going out
+        "mov rax, {uptime}",
+        "syscall",
+        // exit(7)
+        "mov rdi, 7",
+        "mov rax, {exit}",
+        "syscall",
+        // Unreachable. If exit ever returns, fault rather than wander.
+        "ud2",
+        len = const MESSAGE.len() as u64,
+        write = const crate::syscall::SYS_WRITE,
+        uptime = const crate::syscall::SYS_UPTIME,
+        exit = const crate::syscall::SYS_EXIT,
+    )
+}
+
+/// How much of `program` to copy. It is a naked function, so this is
+/// just its instructions; sixty-four bytes is comfortably more than
+/// they occupy and copying spare bytes costs nothing.
+const PROGRAM_BYTES: usize = 64;
+
+const MESSAGE: &[u8] = b"  hello from ring 3\n";
+
+/// Hands the core to ring 3 and takes it back when the program exits.
+///
+/// Returns what the program passed to `exit`.
+/// Which instruction to leave ring 0 with.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Door {
+    Iret,
+    Sysret,
+}
+
+pub fn run(
+    mapper: &mut impl Mapper<Size4KiB>,
+    frames: &mut FrameAlloc,
+    door: Door,
+) -> Option<u64> {
+    // Writable first, because the kernel has to put the program there.
+    let rw = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE;
+
+    // Every level of the walk needs the user bit, not only the last
+    // one. The processor ANDs the bit down the hierarchy, so a page
+    // marked user-accessible under a table that is not might as well
+    // not be - and the fault it produces says "protection violation"
+    // with no hint that the entry three levels up is the problem.
+    let parents = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE;
+
+    for addr in [CODE, DATA, STACK] {
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+        // Already there from a previous run: make it writable again so
+        // the program can be laid down over the top, and move on.
+        if mapper.translate_page(page).is_ok() {
+            unsafe { mapper.update_flags(page, rw).ok()?.flush() };
+            continue;
+        }
+        let frame = frames.allocate_frame()?;
+        unsafe {
+            mapper
+                .map_to_with_table_flags(page, frame, rw, parents, frames)
+                .ok()?
+                .flush()
+        };
+    }
+
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            program as *const u8,
+            CODE as *mut u8,
+            PROGRAM_BYTES,
+        );
+        core::ptr::copy_nonoverlapping(
+            MESSAGE.as_ptr(),
+            DATA as *mut u8,
+            MESSAGE.len(),
+        );
+    }
+
+    // Now take the write permission off the code. A program that can
+    // rewrite its own instructions is a program whose instructions are
+    // whatever anyone who can reach its input decides.
+    let code = Page::<Size4KiB>::containing_address(VirtAddr::new(CODE));
+    unsafe {
+        mapper
+            .update_flags(
+                code,
+                PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+            )
+            .ok()?
+            .flush()
+    };
+
+    crate::syscall::EXITED.store(u64::MAX, core::sync::atomic::Ordering::Release);
+    unsafe {
+        match door {
+            Door::Iret => enter(CODE, STACK_TOP, DATA),
+            Door::Sysret => enter_via_sysret(CODE, STACK_TOP, DATA),
+        }
+    };
+
+    match crate::syscall::EXITED.load(core::sync::atomic::Ordering::Acquire) {
+        u64::MAX => None,
+        status => Some(status),
+    }
+}
+
+/// The other way down.
+///
+/// `sysret` exists to return from a system call, but nothing requires
+/// that a call actually happened - it loads CS and SS from STAR, rip
+/// from rcx and flags from r11, and drops to ring 3. Which makes it a
+/// second, independent route to the same place, built on different
+/// machinery: STAR rather than the stack frame, and the processor's own
+/// idea of the user selectors rather than ours.
+///
+/// Both exist because when one of them is refused, the other says
+/// whether the problem is the descriptors or the descent.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_via_sysret(rip: u64, rsp: u64, arg: u64) {
+    core::arch::naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "lea rax, [rip + 2f]",
+        "push rax",
+        "mov [rip + {ret_rsp}], rsp",
+
+        "mov r8, rsi",           // user rsp, out of the way
+        "mov rcx, rdi",          // sysret takes the target rip here
+        "mov rdi, rdx",          // the program's argument
+        "mov r11, 0x202",        // and the flags here
+        "mov rsp, r8",           // onto the user stack
+
+        "xor rax, rax", "xor rbx, rbx", "xor rdx, rdx",
+        "xor rsi, rsi", "xor rbp, rbp",
+        "xor r8, r8", "xor r9, r9", "xor r10, r10",
+        "xor r12, r12", "xor r13, r13", "xor r14, r14", "xor r15, r15",
+        "sysretq",
+
+        "2:",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+        ret_rsp = sym crate::syscall::RETURN_RSP,
+    )
+}
+
+/// Drops to ring 3, and is returned to by `syscall::leave_user`.
+///
+/// There is no instruction for "call this at a lower privilege". The
+/// way down is to build the stack frame an interrupt *return* expects -
+/// ss, rsp, rflags, cs, rip - and then return from an interrupt that
+/// never happened. The processor does not check that it did.
+///
+/// Coming back is not a return. The user stack is simply abandoned:
+/// `leave_user` restores the kernel rsp parked below and executes the
+/// `ret` that was pushed before the descent.
+#[unsafe(naked)]
+unsafe extern "C" fn enter(rip: u64, rsp: u64, arg: u64) {
+    core::arch::naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        // Where to resume, left on the stack for `leave_user`'s `ret`.
+        "lea rax, [rip + 2f]",
+        "push rax",
+        "mov [rip + {ret_rsp}], rsp",
+
+        "mov rcx, rdx",          // the program's argument, out of the way
+        "push {uss}",
+        "push rsi",              // user rsp
+        "push 0x202",            // rflags: interrupts on, nothing else
+        "push {ucs}",
+        "push rdi",              // user rip
+        "mov rdi, rcx",          // and into the register it will read
+
+        // Nothing the kernel was holding goes down with us. Every one
+        // of these would otherwise be a kernel address ring 3 could
+        // read straight out of a register.
+        "xor rax, rax", "xor rbx, rbx", "xor rcx, rcx", "xor rdx, rdx",
+        "xor rsi, rsi", "xor rbp, rbp",
+        "xor r8, r8", "xor r9, r9", "xor r10, r10", "xor r11, r11",
+        "xor r12, r12", "xor r13, r13", "xor r14, r14", "xor r15, r15",
+        "iretq",
+
+        "2:",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+        ret_rsp = sym crate::syscall::RETURN_RSP,
+        uss = const USER_SS,
+        ucs = const USER_CS,
+    )
+}

@@ -59,11 +59,13 @@ pub mod runqueue;
 pub mod screen;
 pub mod shell;
 pub mod smp;
-pub mod thread;
+pub mod syscall;
+mod thread;
 pub mod serial;
 pub mod time;
 pub mod ui;
 pub mod usb;
+mod user;
 pub mod xhci;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};
@@ -148,6 +150,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     gdt::init();
+    syscall::init();
     interrupts::init();
     // The boot processor needs its block before anything calls this(),
     // and that is almost everything. Doing it inside the SMP bring-up
@@ -259,6 +262,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
     println!("");
     threads();
+
+    ring_three(&mut mapper, &mut frames);
 
     stealing(ncpus);
 
@@ -1340,6 +1345,53 @@ fn threads() {
     }
 
     preemption();
+}
+
+/// Runs a program the kernel is not allowed to trust.
+///
+/// Everything before this ran at ring 0, which is to say that every
+/// bug so far has been free to write anywhere. This is the first code
+/// the processor itself holds back.
+fn ring_three(
+    mapper: &mut impl x86_64::structures::paging::Mapper<x86_64::structures::paging::Size4KiB>,
+    frames: &mut memory::FrameAlloc,
+) {
+    use core::sync::atomic::Ordering;
+
+    serial_println!("");
+    serial_println!("  ---- ring 3 ----");
+
+    // Both ways down, because they share nothing but the destination.
+    // `iret` builds the frame by hand and trusts the GDT; `sysret`
+    // takes the selectors from STAR and the address from a register.
+    // One of them working proved the descriptors; both of them working
+    // proves the descriptors *and* that STAR agrees with them.
+    let mut ok = true;
+    for door in [user::Door::Iret, user::Door::Sysret] {
+        let name = match door {
+            user::Door::Iret => "iret",
+            user::Door::Sysret => "sysret",
+        };
+        let before = syscall::CALLS.load(Ordering::Relaxed);
+        match user::run(mapper, frames, door) {
+            Some(status) => {
+                let calls = syscall::CALLS.load(Ordering::Relaxed) - before;
+                serial_println!("  via {}: exited with {} after {} system calls",
+                                name, status, calls);
+                ok &= status == 7 && calls == 3;
+            }
+            None => {
+                serial_println!("  via {}: the program never reached exit", name);
+                ok = false;
+            }
+        }
+    }
+    check::record("ring 3", ok,
+                  if ok {
+                      "an unprivileged program ran and came back"
+                  } else {
+                      "the program did not finish the way it said it would"
+                  });
 }
 
 /// Takes the core away from a thread that will not give it up.

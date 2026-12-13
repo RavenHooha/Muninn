@@ -1,0 +1,215 @@
+//! The boundary. Ring 3 asks, ring 0 decides.
+//!
+//! `syscall` is a deliberately thin instruction: it loads CS and SS
+//! from a register, puts the return address in rcx and the flags in
+//! r11, and jumps. It does not switch stacks, it does not save
+//! anything, and it does not touch the page tables. Everything that
+//! makes the transition safe is in the stub below, and anything the
+//! stub forgets is a hole straight into the kernel.
+//!
+//! Two things are deliberately not done yet, and both arrive with real
+//! processes rather than one program:
+//!
+//! - The kernel stack is a single static rather than per-CPU, found
+//!   through a static rather than through `swapgs` and GS. One core and
+//!   one user program make that sound; a second of either makes it a
+//!   corruption bug, so this is the first thing to change.
+//! - No address space switch. User code runs in the kernel's page
+//!   tables with its own pages marked user-accessible, which means a
+//!   program cannot *read* kernel memory but is not isolated from the
+//!   kernel's layout the way a separate address space would make it.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
+use x86_64::registers::rflags::RFlags;
+use x86_64::VirtAddr;
+
+/// Where the stub parks the user stack pointer while it runs, and where
+/// it finds the kernel stack to switch to.
+static USER_RSP: AtomicU64 = AtomicU64::new(0);
+static KERNEL_RSP: AtomicU64 = AtomicU64::new(0);
+
+/// How many calls have come across the boundary.
+pub static CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// What ring 3 pushes before the jump, as the stub leaves it.
+///
+/// Same shape and order as the fault frame, minus the words the
+/// processor pushes for an interrupt - `syscall` pushes nothing.
+#[repr(C)]
+pub struct Regs {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    /// The flags to restore. `syscall` put them here; `sysret` takes
+    /// them back out.
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    /// The address to return to, for the same reason.
+    pub rcx: u64,
+    pub rbx: u64,
+    /// In on the way across: which call. Out: the answer.
+    pub rax: u64,
+}
+
+/// The numbers. Small and stable; this is an interface.
+pub const SYS_EXIT: u64 = 0;
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_YIELD: u64 = 2;
+pub const SYS_ALLOC: u64 = 3;
+pub const SYS_UPTIME: u64 = 4;
+
+/// Set when a program calls exit, read by the kernel that launched it.
+pub static EXITED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[unsafe(naked)]
+unsafe extern "C" fn entry() {
+    core::arch::naked_asm!(
+        // The user's stack is not to be trusted and not to be used.
+        // Park it and move to one of ours before touching memory.
+        "mov [rip + {user_rsp}], rsp",
+        "mov rsp, [rip + {kernel_rsp}]",
+        "push rax", "push rbx", "push rcx", "push rdx",
+        "push rsi", "push rdi", "push rbp",
+        "push r8", "push r9", "push r10", "push r11",
+        "push r12", "push r13", "push r14", "push r15",
+        "mov rdi, rsp",
+        // Fifteen pushes off a 16-aligned top leaves rsp 8 past a
+        // boundary, and the ABI wants the call made from one.
+        "sub rsp, 8",
+        "call {dispatch}",
+        "add rsp, 8",
+        "pop r15", "pop r14", "pop r13", "pop r12",
+        "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rbp", "pop rdi", "pop rsi", "pop rdx",
+        "pop rcx", "pop rbx", "pop rax",
+        "mov rsp, [rip + {user_rsp}]",
+        "sysretq",
+        user_rsp = sym USER_RSP,
+        kernel_rsp = sym KERNEL_RSP,
+        dispatch = sym dispatch,
+    )
+}
+
+extern "C" fn dispatch(r: &mut Regs) {
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    r.rax = match r.rax {
+        SYS_EXIT => {
+            EXITED.store(r.rdi, Ordering::Release);
+            // Nothing to return to. The program is over, and the kernel
+            // picks up where it dropped into ring 3.
+            unsafe { leave_user() }
+        }
+        SYS_WRITE => write(r.rdi, r.rsi),
+        SYS_YIELD => {
+            crate::thread::yield_now();
+            0
+        }
+        SYS_ALLOC => 0,
+        SYS_UPTIME => crate::time::cycles(),
+        _ => u64::MAX,
+    };
+}
+
+/// `write(ptr, len)` - the one call that proves the whole path.
+///
+/// The pointer comes from ring 3 and is therefore a claim, not a fact.
+/// It gets bounded before it is read: a length that is absurd, or a
+/// range that leaves the window user code is allowed, is refused rather
+/// than followed.
+fn write(ptr: u64, len: u64) -> u64 {
+    const MAX: u64 = 4096;
+    if len == 0 || len > MAX {
+        return u64::MAX;
+    }
+    let Some(end) = ptr.checked_add(len) else {
+        return u64::MAX;
+    };
+    if !crate::user::is_user_range(ptr, end) {
+        return u64::MAX;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return u64::MAX;
+    };
+    crate::serial_print!("{}", text);
+    len
+}
+
+/// The kernel stack pointer to go back to when ring 3 is finished,
+/// parked by `user::enter` on the way down. The word it points at is
+/// the address to resume at, so getting back is a `ret`.
+pub static RETURN_RSP: AtomicU64 = AtomicU64::new(0);
+
+/// Abandons the user program and goes back to where the kernel entered
+/// it. Not a return from anything - the ring 3 stack is dropped where
+/// it lies, because nothing on it is ours and nothing on it matters.
+unsafe fn leave_user() -> ! {
+    let rsp = RETURN_RSP.load(Ordering::Acquire);
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {rsp}",
+            "ret",
+            rsp = in(reg) rsp,
+            options(noreturn),
+        )
+    }
+}
+
+/// Turns the instruction on and tells it where to go.
+///
+/// Called once for the first core from `init`, and again by every core
+/// that comes up afterwards. EFER, STAR and LSTAR are per-core
+/// registers: a core that never ran this treats `syscall` as an
+/// invalid opcode, and one that ran it against a GDT laid out
+/// differently returns to ring 3 through whatever happens to sit at
+/// those indices.
+pub fn init_for_this_core(
+    user_code: x86_64::structures::gdt::SegmentSelector,
+    user_data: x86_64::structures::gdt::SegmentSelector,
+    code: x86_64::structures::gdt::SegmentSelector,
+    data: x86_64::structures::gdt::SegmentSelector,
+) {
+    unsafe {
+        // Without this, `syscall` is an invalid opcode.
+        Efer::update(|f| f.insert(EferFlags::SYSTEM_CALL_EXTENSIONS));
+    }
+
+    // The crate checks the ordering this way round, which is the same
+    // constraint the manual states and the reason both GDTs are built
+    // as they are.
+    Star::write(user_code, user_data, code, data)
+        .expect("the GDT is not laid out the way sysret needs");
+
+    LStar::write(VirtAddr::new(entry as usize as u64));
+    mask();
+}
+
+/// The first core, before there is any per-core state to read.
+pub fn init() {
+    let sel = crate::gdt::selectors();
+    KERNEL_RSP.store(crate::gdt::kernel_stack_top() & !0xF, Ordering::Release);
+    init_for_this_core(sel.user_code, sel.user_data, sel.code, sel.data);
+}
+
+fn mask() {
+
+    // Cleared from RFLAGS on the way in. Interrupts first: the stub
+    // runs several instructions on the user's stack pointer before it
+    // has one of its own, and an interrupt in that window would push
+    // the kernel's state onto a stack ring 3 chose.
+    SFMask::write(
+        RFlags::INTERRUPT_FLAG
+            | RFlags::DIRECTION_FLAG
+            | RFlags::TRAP_FLAG
+            | RFlags::ALIGNMENT_CHECK
+            | RFlags::NESTED_TASK,
+    );
+}
