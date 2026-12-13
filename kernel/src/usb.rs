@@ -68,22 +68,39 @@ pub struct Info {
 }
 
 impl Info {
-    /// A boot-protocol keyboard, if this device has one.
+    /// A keyboard, if this device has one.
     ///
-    /// Class 3 is HID, subclass 1 is the boot subclass, protocol 1 is a
-    /// keyboard. A device that reports the boot subclass is promising
-    /// that the fixed report layout works, which is what lets this skip
+    /// Class 3 is HID and protocol 1 is a keyboard. Subclass 1 is the
+    /// boot subclass, and a device that reports it is promising the
+    /// fixed eight-byte layout works - which is what lets this skip
     /// report descriptors entirely.
+    ///
+    /// The boot subclass is preferred and not required. A laptop that
+    /// puts its own keyboard on USB for n-key rollover may describe the
+    /// interface without it while still answering SET_PROTOCOL, because
+    /// the firmware needs the same thing we do to run a boot menu.
+    /// Insisting on the subclass would skip the one keyboard this
+    /// machine has.
     pub fn keyboard(&self) -> Option<Interface> {
+        let usable = |i: &Interface| i.class == 3 && i.protocol == 1 && i.endpoint != 0;
         self.interfaces
             .iter()
             .copied()
-            .find(|i| i.class == 3 && i.subclass == 1 && i.protocol == 1 && i.endpoint != 0)
+            .find(|i| usable(i) && i.subclass == 1)
+            .or_else(|| self.interfaces.iter().copied().find(usable))
     }
 
     /// A bulk-only mass storage interface, if this device has one.
     pub fn storage(&self) -> Option<Interface> {
         self.interfaces.iter().copied().find(|i| i.is_storage())
+    }
+
+    /// A HID interface we are not driving, for saying so.
+    pub fn unclaimed_hid(&self) -> Option<Interface> {
+        if self.keyboard().is_some() {
+            return None;
+        }
+        self.interfaces.iter().copied().find(|i| i.class == 3)
     }
 
     pub fn what(&self) -> &'static str {

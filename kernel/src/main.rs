@@ -789,6 +789,14 @@ fn usb_bringup(
             println!("    port {:<2} {:<5} {:04x}:{:04x}  {:<9} {}",
                      port, xhci::Xhci::speed_name(c.port_speed(*port)),
                      info.vendor, info.product, info.what(), info.name);
+            // A HID device we looked at and did not take is worth one
+            // line. On a laptop whose only keyboard might be on this
+            // bus, "input" and nothing further is the wrong amount to
+            // say about it.
+            if let Some(f) = info.unclaimed_hid() {
+                println!("           hid iface {} class {} sub {} proto {} ep {:#04x}",
+                         f.number, f.class, f.subclass, f.protocol, f.endpoint);
+            }
         }
         // A port with something on it that produced no description is the
         // interesting failure, and silence about it is the one thing
