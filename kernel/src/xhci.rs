@@ -526,21 +526,36 @@ impl Xhci {
                      self.event_index, self.event_cycle as u32,
                      self.cmd.phys as u32);
         let _ = first;
-        // Four entries, because an event landing somewhere other than
-        // where the reader is looking is one of the two explanations
-        // left and a single entry cannot distinguish them.
-        for i in 0..4usize {
+        // Around the reader, not the start of the ring. The first four
+        // entries are whatever happened at boot and say nothing about a
+        // command that failed seventeen events later - which is what
+        // they did say, at length, while the interesting entries sat
+        // unlooked at.
+        let from = self.event_index.saturating_sub(4);
+        for i in from..(from + 8).min(RING_TRBS) {
             let e = unsafe {
                 core::ptr::read_volatile(
                     (self.events.as_u64() as usize + i * 16) as *const [u32; 4])
             };
+            let here = if i == self.event_index { " <-- reader" } else { "" };
             if e == [0; 4] {
-                crate::diag!("  event{} empty", i);
+                crate::diag!("  ev{} empty{}", i, here);
                 continue;
             }
-            crate::diag!("  event{} {:08x} {:08x} {:08x} {:08x} type {} code {} cyc {}",
-                         i, e[0], e[1], e[2], e[3],
-                         (e[3] >> 10) & 0x3F, e[2] >> 24, e[3] & 1);
+            crate::diag!("  ev{} {:08x} {:08x} ty {} code {} cyc {} slot {}{}",
+                         i, e[0], e[2], (e[3] >> 10) & 0x3F, e[2] >> 24,
+                         e[3] & 1, e[3] >> 24, here);
+        }
+        // And the command ring, which is where the controller stopped
+        // if it stopped.
+        crate::diag!("  cmd ring idx {} cyc {}", self.cmd.index, self.cmd.cycle as u32);
+        for i in self.cmd.index.saturating_sub(3)..(self.cmd.index + 2).min(RING_TRBS) {
+            let t = unsafe {
+                core::ptr::read_volatile(
+                    (self.cmd.base.as_u64() as usize + i * 16) as *const [u32; 4])
+            };
+            crate::diag!("  cmd{} {:08x} ty {} cyc {}",
+                         i, t[0], (t[3] >> 10) & 0x3F, t[3] & 1);
         }
     }
 
@@ -761,6 +776,30 @@ impl Xhci {
             core::hint::spin_loop();
         }
         self.port_status(port) & PORTSC_PED != 0
+    }
+
+    /// Drive a port reset whether or not the port looks enabled.
+    ///
+    /// reset_port returns early when the port is already enabled, which
+    /// is right for a USB 3 port that trained itself and is a guess
+    /// everywhere else. These two ports came up enabled without this
+    /// driver having reset them, which is not how a USB 2 port is
+    /// supposed to reach that state - so when addressing one fails,
+    /// put it through a real reset and ask again.
+    pub fn force_reset_port(&mut self, port: u8) -> bool {
+        if self.port_status(port) & 1 == 0 {
+            return false;
+        }
+        self.port_set(port, 1 << 4); // PR
+        let got = self.wait_for(|x| x.port_status(port) & (1 << 21) != 0, 500);
+        self.port_ack(port, (1 << 21) | (1 << 17));
+        let until = time::cycles() + time::ms(50);
+        while time::cycles() < until {
+            core::hint::spin_loop();
+        }
+        let sc = self.port_status(port);
+        crate::diag!("port {} forced reset: prc {} sc {:#x}", port, got, sc);
+        sc & PORTSC_PED != 0
     }
 
     /// The speed the port trained at, as the controller reports it.

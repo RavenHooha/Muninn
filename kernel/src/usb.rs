@@ -571,7 +571,20 @@ pub fn scan(
         if !c.reset_port(port) {
             continue;
         }
-        let Some(mut dev) = c.address_device(port, mapper, frames) else { continue };
+        // One retry behind a real port reset. A device that will not
+        // address on a port this driver never reset is worth asking
+        // twice, and the second ask costs nothing when the first works.
+        let addressed = match c.address_device(port, mapper, frames) {
+            Some(d) => Some(d),
+            None => {
+                if c.force_reset_port(port) {
+                    c.address_device(port, mapper, frames)
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(mut dev) = addressed else { continue };
         let Some(info) = enumerate(c, &mut dev) else { continue };
         let as_keyboard = info.keyboard();
         let as_disk = info.storage();
