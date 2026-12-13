@@ -38,6 +38,7 @@ pub static LATENCY: Latency = Latency(
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
 );
+pub mod fat;
 pub mod gdt;
 pub mod heap;
 pub mod interrupts;
@@ -718,11 +719,81 @@ fn devices(
     let back = unsafe { core::slice::from_raw_parts(buf.as_ptr::<u8>(), msg.len()) };
     let same = back == msg;
 
+    mount(&mut c, mapper, frames);
+
     println!("  wrote {} and read {} at block 1000: [{}]",
              wrote, read,
              core::str::from_utf8(back).unwrap_or("<not text>"));
     check::record("nvme read/write", wrote && read && same,
                   if same { "what went in came back" } else { "it did not come back" });
+}
+
+/// Gives the FAT code a way to ask for sectors.
+///
+/// The driver reads whole pages by DMA into a frame it owns; the
+/// filesystem wants 512 bytes at an arbitrary offset. This sits between
+/// them and does not pretend to be efficient — one page read per sector
+/// is wasteful and correct, and nothing here is in a hot path yet.
+struct Disk<'a> {
+    nvme: &'a mut nvme::Nvme,
+    buf: x86_64::VirtAddr,
+    phys: u64,
+}
+
+impl fat::Blocks for Disk<'_> {
+    fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        let bs = self.nvme.block_size.max(512);
+        let per_page = (4096 / bs).max(1) as u16;
+        if self.nvme.read(lba, per_page, self.phys).is_none() {
+            return false;
+        }
+        let n = into.len().min(bs as usize);
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.buf.as_ptr::<u8>(), into.as_mut_ptr(), n);
+        }
+        true
+    }
+    fn block_size(&self) -> u32 {
+        self.nvme.block_size.max(512)
+    }
+}
+
+fn mount(
+    c: &mut nvme::Nvme,
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+    frames: &mut memory::FrameAlloc,
+) {
+    let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 4) else { return };
+    let mut disk = Disk { nvme: c, buf, phys };
+
+    let Some(fs) = fat::Fat::mount(&mut disk) else {
+        println!("  no FAT32 volume on this disk.");
+        check::record("filesystem", false, "nothing mountable found");
+        return;
+    };
+    println!("  fat32 [{}]  {} bytes per cluster, root at cluster {}",
+             fs.label, fs.cluster_bytes(), fs.root_cluster);
+
+    let root = fs.list(&mut disk, fs.root_cluster);
+    for e in root.iter() {
+        println!("      {:<14} {:>8} bytes  {}",
+                 e.name, e.size, if e.directory { "dir" } else { "" });
+    }
+    check::record("filesystem", !root.is_empty(),
+                  if root.is_empty() { "mounted but the root was empty" }
+                  else { "mounted and listed the root" });
+
+    // And actually read one, by walking its chain.
+    if let Some(e) = root.iter().find(|e| !e.directory && e.size > 0) {
+        let data = fs.read_file(&mut disk, e);
+        let text = core::str::from_utf8(&data).unwrap_or("<not text>");
+        println!("  {} says:", e.name);
+        for line in text.lines() {
+            println!("      {}", line);
+        }
+        check::record("read a file", data.len() == e.size as usize,
+                      "contents came back at the right length");
+    }
 }
 
 /// Nothing to read the screen with yet, so results have to sit there long

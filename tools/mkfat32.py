@@ -1,0 +1,78 @@
+"""Writes a small FAT32 volume with one file in it.
+
+A fixture for the kernel's reader. Deliberately boring: 512-byte
+sectors, 8 sectors to a cluster, two copies of the table like every
+other FAT volume, so that anything able to read FAT32 can read this —
+including the laptop it will eventually be carried to.
+"""
+import io, struct, sys
+
+PATH = sys.argv[1] if len(sys.argv) > 1 else "target/heka-disk.img"
+SECTOR, SPC, RESERVED, FATS = 512, 8, 32, 2
+TOTAL = 64 * 1024 * 1024 // SECTOR
+
+clusters = (TOTAL - RESERVED) // SPC
+fat_sectors = (clusters * 4 + SECTOR - 1) // SECTOR
+data_start = RESERVED + FATS * fat_sectors
+
+img = bytearray(TOTAL * SECTOR)
+
+bs = bytearray(SECTOR)
+bs[0:3] = b"\xEB\x58\x90"
+bs[3:11] = b"HEKA    "
+struct.pack_into("<H", bs, 11, SECTOR)
+bs[13] = SPC
+struct.pack_into("<H", bs, 14, RESERVED)
+bs[16] = FATS
+struct.pack_into("<H", bs, 17, 0)      # FAT32 keeps root in a cluster
+struct.pack_into("<H", bs, 19, 0)      # and the count in the 32-bit field
+bs[21] = 0xF8
+struct.pack_into("<H", bs, 22, 0)
+struct.pack_into("<H", bs, 24, 63)
+struct.pack_into("<H", bs, 26, 255)
+struct.pack_into("<I", bs, 32, TOTAL)
+struct.pack_into("<I", bs, 36, fat_sectors)
+struct.pack_into("<I", bs, 44, 2)      # root directory cluster
+struct.pack_into("<H", bs, 48, 1)      # fsinfo
+struct.pack_into("<H", bs, 52, 6)      # backup boot sector
+bs[64] = 0x80
+bs[66] = 0x29
+struct.pack_into("<I", bs, 67, 0x4845_4B41)
+bs[71:82] = b"HEKA       "
+bs[82:90] = b"FAT32   "
+struct.pack_into("<H", bs, 510, 0xAA55)
+img[0:SECTOR] = bs
+img[6 * SECTOR:7 * SECTOR] = bs        # the backup
+
+payload = (b"Heka read this off the disk.\n"
+           b"Written by tools/mkfat32.py, read by kernel/src/fat.rs.\n")
+
+def put_fat(i, v):
+    for n in range(FATS):
+        at = (RESERVED + n * fat_sectors) * SECTOR + i * 4
+        struct.pack_into("<I", img, at, v)
+
+put_fat(0, 0x0FFFFFF8)   # media descriptor
+put_fat(1, 0x0FFFFFFF)   # end of chain marker
+put_fat(2, 0x0FFFFFFF)   # root directory, one cluster
+put_fat(3, 0x0FFFFFFF)   # the file, one cluster
+
+def entry(name, ext, cluster, size, attr=0x20):
+    e = bytearray(32)
+    e[0:8] = name.ljust(8).encode()
+    e[8:11] = ext.ljust(3).encode()
+    e[11] = attr
+    struct.pack_into("<H", e, 20, cluster >> 16)
+    struct.pack_into("<H", e, 26, cluster & 0xFFFF)
+    struct.pack_into("<I", e, 28, size)
+    return e
+
+root = data_start * SECTOR
+img[root:root + 32] = entry("HELLO", "TXT", 3, len(payload))
+
+file_at = (data_start + SPC) * SECTOR
+img[file_at:file_at + len(payload)] = payload
+
+io.open(PATH, "wb").write(img)
+print(f"{PATH}: {TOTAL} sectors, {clusters} clusters, "
+      f"fat at {RESERVED}, data at {data_start}, HELLO.TXT = {len(payload)} bytes")
