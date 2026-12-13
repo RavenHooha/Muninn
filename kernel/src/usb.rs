@@ -412,6 +412,22 @@ impl Keyboard {
     /// The next character typed, if one has been.
     pub fn poll(&mut self, c: &mut Xhci) -> Option<char> {
         loop {
+            let (r, _) = self.next_report(c)?;
+            if let Some(ch) = self.decode(r) {
+                return Some(ch);
+            }
+        }
+    }
+
+    /// The next raw report and how many bytes of it the device sent.
+    ///
+    /// Separate from decoding so that the reports can be looked at
+    /// without being interpreted. Every theory about why a keystroke
+    /// arrives twice is a theory about what is in here, and guessing at
+    /// it from the characters that come out the other end has already
+    /// cost one boot.
+    pub fn next_report(&mut self, c: &mut Xhci) -> Option<([u8; 8], u32)> {
+        loop {
             let e = c.poll_transfer()?;
             if e.slot() != self.dev.slot || e.endpoint() != self.dci {
                 continue;
@@ -440,10 +456,9 @@ impl Keyboard {
             // interesting. A report that produced no character still
             // has to be followed by another queued read, or the
             // keyboard goes quiet the first time a key is released.
+            let got = self.len - e.residue().min(self.len);
             self.arm(c);
-            if let Some(ch) = self.decode(r) {
-                return Some(ch);
-            }
+            return Some((r, got));
         }
     }
 

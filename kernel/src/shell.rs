@@ -93,9 +93,9 @@ impl Shell {
                 }
                 '\x08' => {
                     if self.line.pop().is_some() {
-                        // Back up, overwrite, back up again — there is
-                        // no terminal underneath doing this for us.
-                        crate::serial_print!("\x08 \x08");
+                        // Both outputs. The screen is the only one that
+                        // exists on the machine this is for.
+                        crate::screen::backspace();
                     }
                 }
                 c if self.line.len() < MAX => {

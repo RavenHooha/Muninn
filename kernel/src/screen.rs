@@ -216,6 +216,28 @@ impl Screen {
         self.touch(0, self.info.height);
     }
 
+    /// Rub out the last glyph.
+    ///
+    /// There is no terminal underneath this, so backspace is not a
+    /// character to send - it is a rectangle to blank and a cursor to
+    /// move. The shell was sending the usual "\x08 \x08" dance to the
+    /// serial port alone, which on a laptop with no serial port erased
+    /// nothing: the line buffer shrank and the screen did not, so the
+    /// text on screen stopped being the text being edited.
+    pub fn backspace(&mut self) {
+        let w = get_raster_width(WEIGHT, HEIGHT);
+        if self.x < MARGIN + w {
+            return;
+        }
+        self.x -= w;
+        for dy in 0..HEIGHT.val() {
+            for dx in 0..w {
+                self.pixel(self.x + dx, self.y + dy, 0);
+            }
+        }
+        self.touch(self.y, self.y + HEIGHT.val());
+    }
+
     fn glyph(&mut self, c: char) {
         match c {
             '\n' => return self.newline(),
@@ -278,6 +300,16 @@ pub fn _print(args: fmt::Arguments) {
         // one trip across the bus instead of twenty thousand.
         s.flush();
     }
+}
+
+/// Rubs out the last character on screen, and sends the terminal dance
+/// down the serial port so both ends agree.
+pub fn backspace() {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        s.backspace();
+        s.flush();
+    }
+    crate::serial::_print(format_args!("\x08 \x08"));
 }
 
 /// Redraws the current line in place. Serial gets a carriage return,

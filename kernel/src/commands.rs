@@ -23,6 +23,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "usb", help: "the usb bus, port by port", run: usb },
     Command { name: "input", help: "every bus a keyboard can be on", run: input },
     Command { name: "verdict", help: "write VERDICT.TXT to the stick again", run: verdict },
+    Command { name: "keys", help: "dump raw keyboard reports for 10 seconds", run: keys },
 ];
 
 fn mem(_: &[&str], ctx: &mut Ctx) {
@@ -309,4 +310,46 @@ fn verdict(_: &[&str], _ctx: &mut Ctx) {
     if tried == 0 {
         crate::serial_println!("  no usb disk on any controller.");
     }
+}
+
+/// Print HID reports as they arrive, without interpreting them.
+///
+/// A key that registers twice is a claim about what the device sends,
+/// and the characters coming out the far end cannot settle it - a
+/// decoder bug and a device sending two reports look identical from
+/// there. This shows the reports.
+///
+/// Escape stops it early; otherwise it runs for ten seconds.
+fn keys(_: &[&str], _ctx: &mut Ctx) {
+    let Some(mut held) = crate::usb::STACK.try_lock() else {
+        crate::serial_println!("  the usb stack is busy.");
+        return;
+    };
+    let Some(stack) = held.iter_mut().find(|s| s.kbd.is_some()) else {
+        crate::serial_println!("  no usb keyboard.");
+        return;
+    };
+    let crate::usb::Stack { c, kbd, .. } = stack;
+    let Some(k) = kbd.as_mut() else { return };
+
+    crate::serial_println!("  type - each report is one line, 10 seconds:");
+    let deadline = crate::time::cycles() + crate::time::ms(10_000);
+    let mut n = 0u32;
+    while crate::time::cycles() < deadline {
+        let Some((r, got)) = k.next_report(c) else {
+            core::hint::spin_loop();
+            continue;
+        };
+        n += 1;
+        crate::serial_println!(
+            "   {:>3} [{} bytes] {:02x} {:02x} | {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
+            n, got, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        // A keyboard held down can fill the screen faster than it can be
+        // read, and the point is to see the first few clearly.
+        if n >= 24 {
+            crate::serial_println!("  stopping at 24.");
+            return;
+        }
+    }
+    crate::serial_println!("  {} reports in 10 seconds.", n);
 }
