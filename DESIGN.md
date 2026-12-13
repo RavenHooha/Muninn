@@ -476,3 +476,48 @@ masks set bits for ways that do not exist. It was caught only because
 the raw CPUID words were printed next to the conclusion drawn from them.
 Worth keeping as a habit: print what the hardware said, not just what
 was concluded.
+
+---
+
+# Ask for the machine, and get it
+
+All three levers, granted through `lease::grant`, measured on the laptop
+with fifteen cores streaming memory as hard as they can.
+
+```
+undisturbed                        35
+with neighbours, no lease        1743   4980%
+lease: cores                     1749   4997%
+lease: cores + 9 of 12 ways       890   2542%
+lease: cores + cache + quiet       34     97%
+```
+
+Thirty-four against an undisturbed thirty-five.
+
+## What each lever is worth
+
+**Cores: nothing.** 4997% against 4980%. The resource every operating
+system in existence allocates — priorities, nice values, affinity,
+Game Mode — and on this workload it bought precisely zero. The victim
+already had its whole core and was never descheduled. It was never
+short of CPU time; CPU time was never the scarce thing.
+
+**Cache ways: half.** A class of service with a mask nobody else holds.
+The hardware then refuses the neighbours the ways they do not own, and
+half the damage disappears.
+
+**Quiet: the rest.** Nothing else runs. This is the only answer to
+memory bandwidth on a part with no MBA, and it is expensive on purpose —
+fifteen cores idle so that one can have the bus.
+
+## What this settles
+
+The thing worth distributing is not processor time. It is **cache and
+memory bandwidth**, and no desktop operating system distributes either.
+Linux has the mechanism in `resctrl` and nothing drives it. Windows does
+not expose it. Both schedulers allocate the one resource that turned out
+not to matter.
+
+A lease is therefore three grants, not one, and the right question to
+ask of any resource is not "how much time does it get" but "what is
+actually scarce here".
