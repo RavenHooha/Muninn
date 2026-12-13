@@ -25,7 +25,17 @@ pub const TABLE: &[Command] = &[
     Command { name: "verdict", help: "write VERDICT.TXT to the stick again", run: verdict },
     Command { name: "keys", help: "dump raw keyboard reports for 10 seconds", run: keys },
     Command { name: "ui", help: "watch the machine - escape returns", run: ui },
+    Command { name: "diag", help: "the hardware dump again, a page at a time", run: diag },
 ];
+
+/// The boot-time dump, on demand.
+///
+/// It is printed once, during boot, and on a machine with five
+/// controllers it is longer than the screen. Paging it there helps only
+/// if someone is watching; this is for the times they were not.
+fn diag(_: &[&str], _: &mut Ctx) {
+    crate::diag::report();
+}
 
 fn mem(_: &[&str], ctx: &mut Ctx) {
     let h = crate::heap::ALLOCATOR.0.lock();
