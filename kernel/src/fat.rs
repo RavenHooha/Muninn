@@ -20,6 +20,7 @@ pub const END: u32 = 0x0FFF_FFF8;
 /// Whatever can hand us 512-byte sectors.
 pub trait Blocks {
     fn read(&mut self, lba: u64, into: &mut [u8]) -> bool;
+    fn write(&mut self, lba: u64, from: &[u8]) -> bool;
     fn block_size(&self) -> u32;
 }
 
@@ -190,4 +191,176 @@ impl Fat {
         }
         out
     }
+}
+
+// ---- writing ---------------------------------------------------------
+//
+// Three things have to agree or the volume is corrupt: the table says
+// which clusters a file occupies, the data region holds the bytes, and
+// the directory record says where the chain starts and how long it is.
+// Writing any one without the others leaves something that mounts and
+// then lies.
+
+impl Fat {
+    /// Sets a cluster's entry in **every** copy of the table.
+    ///
+    /// There are two, and they are supposed to match. Updating only the
+    /// first produces a volume that works until something consults the
+    /// other one, which is the worst kind of broken — it passes every
+    /// test you thought to run.
+    fn set_entry(&self, dev: &mut impl Blocks, cluster: u32, value: u32) -> bool {
+        let per_sector = self.bytes_per_sector / 4;
+        let within = ((cluster % per_sector) * 4) as usize;
+        for copy in 0..2u64 {
+            let sector = self.fat_start + copy * self.fat_sectors as u64
+                + (cluster / per_sector) as u64;
+            let mut b = [0u8; 512];
+            if !dev.read(sector, &mut b) {
+                return false;
+            }
+            // The top four bits belong to the filesystem; preserve them.
+            let old = le32(&b, within) & 0xF000_0000;
+            b[within..within + 4].copy_from_slice(&(old | (value & 0x0FFF_FFFF)).to_le_bytes());
+            if !dev.write(sector, &b) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Finds a cluster nobody is using.
+    ///
+    /// A linear scan from the start. A real filesystem keeps a hint of
+    /// where it last looked; this one has nothing to gain from that yet
+    /// and everything to gain from being obviously correct.
+    fn find_free(&self, dev: &mut impl Blocks, after: u32) -> Option<u32> {
+        let per_sector = self.bytes_per_sector / 4;
+        let total = self.fat_sectors * per_sector;
+        let mut b = [0u8; 512];
+        let mut sector = u32::MAX;
+        for c in after.max(2)..total {
+            let want = self.fat_start + (c / per_sector) as u64;
+            if want as u32 != sector {
+                if !dev.read(want, &mut b) {
+                    return None;
+                }
+                sector = want as u32;
+            }
+            if le32(&b, ((c % per_sector) * 4) as usize) & 0x0FFF_FFFF == 0 {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    fn write_cluster(&self, dev: &mut impl Blocks, cluster: u32, from: &[u8]) -> bool {
+        let lba = self.cluster_lba(cluster);
+        let per = self.bytes_per_sector as usize;
+        let mut sec = alloc::vec![0u8; per];
+        for i in 0..self.sectors_per_cluster as usize {
+            let at = i * per;
+            sec.fill(0);
+            if at < from.len() {
+                let n = (from.len() - at).min(per);
+                sec[..n].copy_from_slice(&from[at..at + n]);
+            }
+            if !dev.write(lba + i as u64, &sec) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Writes a file into the root directory, replacing any file of the
+    /// same name. Returns the number of clusters it took.
+    ///
+    /// Short names only, upper case, 8.3 — which is all the reader
+    /// understands and all anything here needs to write.
+    pub fn create(&self, dev: &mut impl Blocks, name: &str, data: &[u8]) -> Option<u32> {
+        let (base, ext) = split83(name)?;
+
+        // The chain first, so that if anything fails the directory has
+        // not yet been told about a file that does not exist.
+        let per_cluster = self.cluster_bytes();
+        let needed = data.len().div_ceil(per_cluster).max(1);
+        let mut chain = Vec::with_capacity(needed);
+        let mut search = 2;
+        for _ in 0..needed {
+            let c = self.find_free(dev, search)?;
+            // Claim it immediately, or the next search finds it again.
+            if !self.set_entry(dev, c, END) {
+                return None;
+            }
+            chain.push(c);
+            search = c + 1;
+        }
+        for (i, c) in chain.iter().enumerate() {
+            let at = i * per_cluster;
+            let end = (at + per_cluster).min(data.len());
+            let slice = if at < data.len() { &data[at..end] } else { &[][..] };
+            if !self.write_cluster(dev, *c, slice) {
+                return None;
+            }
+            let next = if i + 1 < chain.len() { chain[i + 1] } else { END };
+            if !self.set_entry(dev, *c, next) {
+                return None;
+            }
+        }
+
+        // And only now the record that makes it visible.
+        self.put_entry(dev, &base, &ext, chain[0], data.len() as u32)?;
+        Some(chain.len() as u32)
+    }
+
+    fn put_entry(&self, dev: &mut impl Blocks, base: &[u8; 8], ext: &[u8; 3],
+                 cluster: u32, size: u32) -> Option<()> {
+        let mut buf = alloc::vec![0u8; self.cluster_bytes()];
+        let mut c = self.root_cluster;
+        loop {
+            if !self.read_cluster(dev, c, &mut buf) {
+                return None;
+            }
+            for i in 0..buf.len() / 32 {
+                let r = &buf[i * 32..i * 32 + 32];
+                let free = r[0] == 0x00 || r[0] == 0xE5;
+                let same = r[0..8] == base[..] && r[8..11] == ext[..];
+                if !free && !same {
+                    continue;
+                }
+                let e = &mut buf[i * 32..i * 32 + 32];
+                e.fill(0);
+                e[0..8].copy_from_slice(base);
+                e[8..11].copy_from_slice(ext);
+                e[11] = 0x20; // an ordinary file
+                e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+                e[26..28].copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
+                e[28..32].copy_from_slice(&size.to_le_bytes());
+                return self.write_cluster(dev, c, &buf).then_some(());
+            }
+            match self.next(dev, c) {
+                Some(n) => c = n,
+                // The root is full and extending it is another job.
+                None => return None,
+            }
+        }
+    }
+}
+
+fn split83(name: &str) -> Option<([u8; 8], [u8; 3])> {
+    let (b, e) = match name.split_once('.') {
+        Some((b, e)) => (b, e),
+        None => (name, ""),
+    };
+    if b.is_empty() || b.len() > 8 || e.len() > 3 {
+        return None;
+    }
+    let mut base = [b' '; 8];
+    let mut ext = [b' '; 3];
+    for (i, c) in b.bytes().take(8).enumerate() {
+        base[i] = c.to_ascii_uppercase();
+    }
+    for (i, c) in e.bytes().take(3).enumerate() {
+        ext[i] = c.to_ascii_uppercase();
+    }
+    Some((base, ext))
 }

@@ -775,6 +775,23 @@ impl fat::Blocks for DiskShim<'_> {
         }
         true
     }
+    fn write(&mut self, lba: u64, from: &[u8]) -> bool {
+        let bs = self.nvme.block_size.max(512) as usize;
+        // Read, patch, write back. The controller moves whole pages and
+        // the filesystem thinks in sectors, so the rest of the page has
+        // to survive the trip — writing a page of mostly zeros over four
+        // sectors is how a filesystem loses three of them.
+        let per_page = (4096 / bs).max(1) as u16;
+        if self.nvme.read(lba, per_page, self.phys).is_none() {
+            return false;
+        }
+        let n = from.len().min(bs);
+        unsafe {
+            core::ptr::copy_nonoverlapping(from.as_ptr(), self.buf.as_mut_ptr::<u8>(), n);
+        }
+        self.nvme.write(lba, per_page, self.phys).is_some()
+    }
+
     fn block_size(&self) -> u32 {
         self.nvme.block_size.max(512)
     }

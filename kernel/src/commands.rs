@@ -19,6 +19,8 @@ pub const TABLE: &[Command] = &[
     Command { name: "disk", help: "the controller and its geometry", run: disk },
     Command { name: "uptime", help: "how long since boot", run: uptime },
     Command { name: "save", help: "write the verdict to the end of the disk", run: save },
+    Command { name: "write", help: "write <NAME.EXT> <text> - make a file", run: write_cmd },
+    Command { name: "report", help: "write the verdict to VERDICT.TXT", run: report },
 ];
 
 fn mem(_: &[&str], ctx: &mut Ctx) {
@@ -218,4 +220,31 @@ fn save(_: &[&str], ctx: &mut Ctx) {
             page, lba),
         None => crate::serial_println!("  the write failed"),
     }
+}
+
+fn write_cmd(args: &[&str], ctx: &mut Ctx) {
+    let Some(name) = args.first() else {
+        crate::serial_println!("  write <NAME.EXT> <text>");
+        return;
+    };
+    let name = alloc::string::String::from(*name);
+    let mut text = args[1..].join(" ");
+    text.push('\n');
+    put(ctx, &name, text.as_bytes());
+}
+
+fn report(_: &[&str], ctx: &mut Ctx) {
+    let text = crate::check::as_text();
+    put(ctx, "VERDICT.TXT", text.as_bytes());
+}
+
+fn put(ctx: &mut Ctx, name: &str, data: &[u8]) {
+    let name = alloc::string::String::from(name);
+    let len = data.len();
+    // Copied because the closure cannot borrow data and ctx together.
+    let owned: Vec<u8> = data.to_vec();
+    with_disk(ctx, |fs, d| match fs.create(d, &name, &owned) {
+        Some(n) => crate::serial_println!("  {} - {} bytes in {} cluster(s)", name, len, n),
+        None => crate::serial_println!("  could not write {}", name),
+    });
 }
