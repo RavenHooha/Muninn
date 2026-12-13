@@ -57,6 +57,45 @@ macro_rules! serial_raw {
 pub fn _both(args: fmt::Arguments) {
     crate::screen::_print(args);
     _print(args);
+    log(args);
+}
+
+/// Everything the boot said, kept so it can be written to a disk.
+///
+/// The machine this is for has no serial port, so the only record of a
+/// boot has been a photograph of a screen that scrolls - which costs a
+/// reboot per question and loses whatever went past. The screen is
+/// still the thing you watch. This is the thing you read afterwards.
+static LOG: spin::Mutex<Option<alloc::string::String>> = spin::Mutex::new(None);
+
+/// Half a megabyte, after which it stops rather than grows. A boot
+/// says perhaps thirty kilobytes; a boot that has started looping says
+/// as much as you let it, and taking the heap down to record that is
+/// not a trade worth making.
+const LOG_LIMIT: usize = 512 * 1024;
+
+/// Begins keeping it. Not from the first line: there is no heap yet
+/// when the first lines are printed.
+pub fn start_log() {
+    *LOG.lock() = Some(alloc::string::String::with_capacity(32 * 1024));
+}
+
+fn log(args: fmt::Arguments) {
+    use core::fmt::Write;
+    // `try_lock`, because this is reached from the fault handler, which
+    // arrives by breaking the other output locks and would deadlock on
+    // one it did not know to break. A line lost from a dying machine is
+    // better than a machine that dies quietly.
+    let Some(mut held) = LOG.try_lock() else { return };
+    if let Some(s) = held.as_mut() {
+        if s.len() < LOG_LIMIT {
+            let _ = s.write_fmt(args);
+        }
+    }
+}
+
+pub fn log_text() -> alloc::string::String {
+    LOG.lock().clone().unwrap_or_default()
 }
 
 /// Both outputs.

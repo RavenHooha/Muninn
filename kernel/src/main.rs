@@ -161,6 +161,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // The heap exists now, so the console can stop writing one pixel at
     // a time across the video bus.
     screen::enable_shadow();
+    // Keep a transcript now that there is a heap to keep it in.
+    serial::start_log();
 
     unsafe { percpu::install(percpu::alloc(0, 0)) };
 
@@ -1150,7 +1152,15 @@ fn save_verdict(
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frames: &mut memory::FrameAlloc,
 ) {
-    let text = check::as_text();
+    // The checks, and underneath them the registers the hardware
+    // reported. The dump was photographable and nothing more; this
+    // makes it quotable.
+    let mut text = check::as_text();
+    let hardware = diag::as_text();
+    if !hardware.is_empty() {
+        text.push_str("\n---- hardware ----\n");
+        text.push_str(&hardware);
+    }
 
     if let Some(mut held) = usb::STACK.try_lock() {
         if held.is_empty() {
@@ -1163,6 +1173,16 @@ fn save_verdict(
             let Some(d) = disk.as_mut() else { continue };
             let mut shim = msc::UsbDisk { c, s: d };
             let Some(fs) = fat::Fat::mount(&mut shim) else { continue };
+            // The whole transcript first, then the verdict. If the
+            // disk only has room for one of them, the verdict is the
+            // one worth keeping - so it goes last and wins.
+            let log = serial::log_text();
+            if !log.is_empty() {
+                match fs.create(&mut shim, "BOOT.LOG", log.as_bytes()) {
+                    Some(_) => println!("  boot log saved to BOOT.LOG ({} bytes)", log.len()),
+                    None => println!("  could not write BOOT.LOG"),
+                }
+            }
             match fs.create(&mut shim, "VERDICT.TXT", text.as_bytes()) {
                 Some(_) => {
                     println!("  verdict saved to VERDICT.TXT on the stick ({})", fs.label);
@@ -1192,6 +1212,13 @@ fn save_verdict(
     if fs.label != "HEKA" {
         println!("  internal disk holds {} - not ours, leaving it alone.", fs.label);
         return;
+    }
+    let log = serial::log_text();
+    if !log.is_empty() {
+        match fs.create(&mut disk, "BOOT.LOG", log.as_bytes()) {
+            Some(_) => println!("  boot log saved to BOOT.LOG ({} bytes)", log.len()),
+            None => println!("  could not write BOOT.LOG"),
+        }
     }
     match fs.create(&mut disk, "VERDICT.TXT", text.as_bytes()) {
         Some(_) => println!("  verdict saved to VERDICT.TXT on {}", fs.label),
