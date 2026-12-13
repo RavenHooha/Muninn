@@ -45,7 +45,7 @@ impl Shell {
     /// Runs until told to stop. Polls rather than waits on an interrupt,
     /// which is the same bargain the keyboard driver already made.
     pub fn run(&mut self, table: &[Command], ctx: &mut Ctx) {
-        crate::keyboard::drain();
+        crate::i8042::drain();
         crate::serial_print!("\n{}", PROMPT);
         crate::screen::_print(format_args!("{}", PROMPT));
 
@@ -60,8 +60,8 @@ impl Shell {
                 Some(c) => c,
                 None => match crate::usb::poll_char() {
                     Some(c) => c,
-                    None => match crate::keyboard::poll_press()
-                        .and_then(crate::keyboard::to_char)
+                    None => match crate::i8042::poll_press()
+                        .and_then(crate::i8042::to_char)
                     {
                         Some(c) => c,
                         None => {

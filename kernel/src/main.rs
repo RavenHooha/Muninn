@@ -43,7 +43,9 @@ pub mod fat;
 pub mod gdt;
 pub mod heap;
 pub mod interrupts;
-pub mod keyboard;
+pub mod i2c;
+pub mod i8042;
+pub mod input;
 pub mod lease;
 pub mod memory;
 pub mod noise;
@@ -185,9 +187,14 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     println!("  cache qos     partition={} bandwidth={} monitor={}",
              q.can_partition(), q.can_limit_bandwidth(),
              q.rdt_mon || q.amd_l3_mon);
-    check::record("cache partitioning", q.can_partition(),
-                  if q.can_partition() { "the hardware can enforce a share" }
-                  else { "not available - scheduling is the only lever" });
+    // A chip without CAT has not failed a test. It is reported apart
+    // from both the passes and the failures so that a failure count
+    // means something is broken.
+    if q.can_partition() {
+        check::record("cache partitioning", true, "the hardware can enforce a share");
+    } else {
+        check::absent("cache partitioning", "no CAT here - scheduling is the only lever");
+    }
     println!("  interrupts    GDT, IDT, and the timer on {}",
              match mode {
                  apic::Mode::X2ApicDeadline => "x2APIC / TSC deadline",
@@ -245,6 +252,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     let mut disk = devices(&mut mapper, &mut frames);
 
     usb_bringup(&mut mapper, &mut frames);
+    input::survey(&mut mapper, &mut frames);
 
     println!("");
     threads();
@@ -260,9 +268,13 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     check::report();
     println!("");
     if good == total {
-        println!("  everything above worked.");
+        println!("  everything testable on this machine worked.");
     } else {
         println!("  {} of {} did not. the FAIL lines say which.", total - good, total);
+    }
+    let skipped = check::absences();
+    if skipped > 0 {
+        println!("  {} more this machine cannot do - the n/a lines.", skipped);
     }
 
     // No keyboard on this machine, so the escape is the power button

@@ -22,6 +22,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "write", help: "write <NAME.EXT> <text> - make a file", run: write_cmd },
     Command { name: "report", help: "write the verdict to VERDICT.TXT", run: report },
     Command { name: "usb", help: "the usb bus, port by port", run: usb },
+    Command { name: "input", help: "every bus a keyboard can be on", run: input },
 ];
 
 fn mem(_: &[&str], ctx: &mut Ctx) {
@@ -286,4 +287,12 @@ fn usb(_: &[&str], _ctx: &mut Ctx) {
                                           k.dev.slot, k.dev.port),
         None => crate::serial_println!("  no keyboard attached."),
     }
+}
+
+/// Ask all three buses again.
+///
+/// Useful after plugging something in, and useful on a machine where the
+/// boot survey scrolled past before it could be read.
+fn input(_: &[&str], ctx: &mut Ctx) {
+    crate::input::survey(ctx.mapper, ctx.frames);
 }
