@@ -155,7 +155,14 @@ extern "C" fn ap_main(block: *mut crate::percpu::CpuLocal) -> ! {
     // Then stand by to be hostile, for the contention measurement.
     loop {
         if crate::noise::wanted(cpu) {
-            let buf = crate::percpu::this().noise_buf.load(Ordering::Relaxed);
+            let me = crate::percpu::this();
+            // Apply our cache class before touching anything, so the
+            // hardware is already refusing us the ways we do not own.
+            let want = me.want_class.load(Ordering::Relaxed) as u32;
+            if crate::cat::current_class() != want {
+                unsafe { crate::cat::assign(want) };
+            }
+            let buf = me.noise_buf.load(Ordering::Relaxed);
             if buf != 0 {
                 unsafe { crate::noise::hammer(buf as *mut u8) };
             }

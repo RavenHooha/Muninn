@@ -46,6 +46,10 @@ pub struct CpuLocal {
     pub starved: AtomicU64,
     /// A buffer this core thrashes when asked to be a noisy neighbour.
     pub noise_buf: AtomicU64,
+    /// Cache class this core should put itself in. Set by whoever grants
+    /// the lease; applied by the core itself, because the register that
+    /// carries it is per core and cannot be written from outside.
+    pub want_class: AtomicU64,
 
     gdt: GlobalDescriptorTable,
     code: SegmentSelector,
@@ -77,6 +81,7 @@ pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
         ran: AtomicU64::new(0),
         starved: AtomicU64::new(0),
         noise_buf: AtomicU64::new(0),
+        want_class: AtomicU64::new(0),
         gdt: GlobalDescriptorTable::new(),
         code: SegmentSelector(0),
         data: SegmentSelector(0),

@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod acpi;
 pub mod apic;
 pub mod bench;
+pub mod cat;
 pub mod check;
 
 /// The latency sweep's endpoints, so other output can be stated against
@@ -381,6 +382,8 @@ fn contention(cores: u32) {
     check::record("contention measured", any,
                   if any { "a neighbour measurably slowed shared-cache work" }
                   else { "no size showed a difference beyond the spread" });
+
+    partitioned(cores, &mut bufs);
     println!("");
     println!("  a lease over cores would not change this. nothing ran on");
     println!("  the victim's core either way.");
@@ -523,6 +526,93 @@ fn parallel(cores: u32) {
     check::record("stealing keeps up", pct < 25,
                   if pct < 25 { "no core starved while work existed" }
                   else { "a core sat idle while work was available" });
+}
+
+/// The same experiment, with the cache divided.
+///
+/// Everything measured so far says a lease over cores cannot defend
+/// shared L3 — 45x on the laptop, with nothing scheduled on the victim's
+/// core. This is the layer that can: give the victim a set of ways that
+/// belong to it, give the neighbours the rest, and let the hardware
+/// refuse them.
+fn partitioned(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::sync::atomic::Ordering;
+
+    println!("");
+    println!("  ---- with the cache divided ----");
+    let c = cat::detect();
+    serial_println!("  cpuid:");
+    cat::dump();
+
+    if !c.usable() {
+        println!("  no usable allocation parameters. nothing to divide.");
+        check::record("cache partitioning works", false, "parameters not readable");
+        return;
+    }
+    println!("  {} ways, {} classes, from leaf {:#x}",
+             c.ways, c.cos_max + 1, c.from & 0xFFFF_FFF);
+
+    // Half each. Not a tuned split — the question is whether the
+    // hardware enforces one at all, and an even cut answers that.
+    let half = c.ways / 2;
+    let mine = c.mask(0, half);
+    let theirs = c.mask(half, c.ways - half);
+    unsafe {
+        cat::set_mask(0, mine);
+        cat::set_mask(1, theirs);
+        cat::assign(0);
+    }
+    println!("  victim class 0 mask {:#x}, neighbours class 1 mask {:#x}",
+             cat::read_mask(0), cat::read_mask(1));
+
+    for cpu in percpu::all() {
+        if cpu.index != 0 {
+            cpu.want_class.store(1, Ordering::Relaxed);
+        }
+    }
+
+    // The size that got destroyed. If partitioning does anything, it
+    // does it here.
+    const SIZE: usize = 4 * 1024 * 1024;
+    const ROUNDS: usize = 5;
+    let mut victim: Vec<usize> = vec![0; SIZE / core::mem::size_of::<usize>()];
+    let mut quiet = [0u64; ROUNDS];
+    let mut loud = [0u64; ROUNDS];
+    bench::chase(&mut victim);
+
+    for r in 0..ROUNDS {
+        quiet[r] = bench::chase(&mut victim);
+        noise::HOW_MANY.store(cores as u64, Ordering::Relaxed);
+        noise::RUNNING.store(true, Ordering::Release);
+        pause(time::ms(50));
+        loud[r] = bench::chase(&mut victim);
+        noise::RUNNING.store(false, Ordering::Release);
+        pause(time::ms(50));
+    }
+    quiet.sort_unstable();
+    loud.sort_unstable();
+    let q = quiet[ROUNDS / 2];
+    let l = loud[ROUNDS / 2];
+
+    println!("  4096 KiB   alone {:>5}   loud {:>5}   {}%",
+             q, l, if q > 0 { l * 100 / q } else { 0 });
+    println!("  the same row was 4539% with the cache shared.");
+
+    // Put everyone back where they were.
+    for cpu in percpu::all() {
+        cpu.want_class.store(0, Ordering::Relaxed);
+    }
+    unsafe {
+        cat::set_mask(0, c.mask(0, c.ways));
+        cat::set_mask(1, c.mask(0, c.ways));
+    }
+    let helped = q > 0 && l * 100 / q < 1000;
+    check::record("cache partitioning works", helped,
+                  if helped { "a divided cache held the neighbours off" }
+                  else { "the division did not change the outcome" });
+    let _ = bufs;
 }
 
 /// Nothing to read the screen with yet, so results have to sit there long
