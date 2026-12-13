@@ -43,15 +43,36 @@ fn le32(b: &[u8], at: usize) -> u32 {
 
 impl Fat {
     /// Reads the boot sector and works out where everything is.
-    pub fn mount(dev: &mut impl Blocks) -> Option<Fat> {
+    /// Mount the volume starting at `base`.
+    ///
+    /// The checks here are deliberately paranoid. The old version looked
+    /// only for 0xAA55 at the end of the sector, which every bootable
+    /// sector ever written also has - including the protective MBR on a
+    /// GPT disk. A mount that succeeds on a disk holding someone else's
+    /// partition table computes plausible-looking addresses inside their
+    /// data, and the first write goes straight into it. A filesystem
+    /// driver that is merely probably right about what it mounted is a
+    /// disk eraser with extra steps.
+    pub fn mount_at(dev: &mut impl Blocks, base: u64) -> Option<Fat> {
         let mut b = [0u8; 512];
-        if !dev.read(0, &mut b) {
+        if !dev.read(base, &mut b) {
             return None;
         }
-        // The last two bytes of a boot sector are always this. Checking
-        // saves a long and confusing failure on a disk that holds
-        // something else entirely.
         if le16(&b, 510) != 0xAA55 {
+            return None;
+        }
+        // A boot sector begins with a jump over the parameter block -
+        // a short jump and a nop, or a near jump. An MBR begins with
+        // whatever the bootloader author felt like.
+        if !(b[0] == 0xEB && b[2] == 0x90) && b[0] != 0xE9 {
+            return None;
+        }
+        // Media descriptor: 0xF8 for a fixed disk, 0xF0 for removable.
+        if b[21] < 0xF0 {
+            return None;
+        }
+        // And FAT32 says so about itself, in ASCII, at offset 82.
+        if &b[82..87] != b"FAT32" {
             return None;
         }
         let bytes_per_sector = le16(&b, 11) as u32;
@@ -66,16 +87,54 @@ impl Fat {
         let fat_sectors = le32(&b, 36);
         let root_cluster = le32(&b, 44);
         let label = String::from_utf8_lossy(&b[71..82]).trim().into();
+        if fat_sectors == 0 || root_cluster < 2 {
+            return None;
+        }
 
         Some(Fat {
             bytes_per_sector,
             sectors_per_cluster,
-            fat_start: reserved as u64,
+            fat_start: base + reserved as u64,
             fat_sectors,
-            data_start: (reserved + fats * fat_sectors) as u64,
+            data_start: base + (reserved + fats * fat_sectors) as u64,
             root_cluster,
             label,
         })
+    }
+
+    /// Find a FAT32 volume on a disk, partitioned or not.
+    ///
+    /// A bare volume starts at sector zero. A real USB stick does not -
+    /// it has a partition table there, and the filesystem begins
+    /// wherever that table says. Both are tried, the whole volume first,
+    /// because the strict checks above make a wrong guess fail rather
+    /// than mount something else.
+    pub fn mount(dev: &mut impl Blocks) -> Option<Fat> {
+        if let Some(f) = Fat::mount_at(dev, 0) {
+            return Some(f);
+        }
+        let mut b = [0u8; 512];
+        if !dev.read(0, &mut b) || le16(&b, 510) != 0xAA55 {
+            return None;
+        }
+        // Four sixteen-byte entries at 0x1BE. Byte 4 is the type and
+        // bytes 8..12 are the first sector. Type 0x0B and 0x0C are
+        // FAT32; 0xEF is an EFI system partition, which is also FAT.
+        for i in 0..4 {
+            let e = 0x1BE + i * 16;
+            let kind = b[e + 4];
+            if !matches!(kind, 0x0B | 0x0C | 0xEF) {
+                continue;
+            }
+            let start = le32(&b, e + 8) as u64;
+            if start == 0 {
+                continue;
+            }
+            if let Some(f) = Fat::mount_at(dev, start) {
+                return Some(f);
+            }
+        }
+        None
     }
 
     pub fn cluster_bytes(&self) -> usize {

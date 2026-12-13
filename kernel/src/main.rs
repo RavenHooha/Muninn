@@ -937,25 +937,35 @@ fn mount(
 /// Nothing to read the screen with yet, so results have to sit there long
 /// enough to photograph.
 /// Puts the verdict on the disk unasked.
+/// Write the verdict somewhere it survives a reboot.
+///
+/// Through the filesystem, as a file, and never at raw block addresses.
+/// The first version of this wrote to `max_lba - 8` on the first NVMe
+/// controller it found, which under the emulator was the end of a
+/// scratch image and on a real machine is the end of the boot disk -
+/// where a GPT keeps its backup header and partition table. It would
+/// have quietly corrupted the backup copy of a real partition table
+/// while reporting success, and nothing would have gone wrong until the
+/// day the primary copy was needed.
+///
+/// Writing a file cannot do that. A disk we cannot mount is a disk we
+/// do not touch.
 fn save_verdict(
     n: &mut nvme::Nvme,
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frames: &mut memory::FrameAlloc,
 ) {
     let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 7) else { return };
+    let mut disk = DiskShim { nvme: n, buf, phys };
+    let Some(fs) = fat::Fat::mount(&mut disk) else {
+        println!("  no filesystem we can write - verdict not saved.");
+        println!("  (this disk is not ours. nothing was written to it.)");
+        return;
+    };
     let text = check::as_text();
-    let bytes = text.as_bytes();
-    let page = 4096.min(bytes.len());
-    unsafe {
-        core::ptr::write_bytes(buf.as_mut_ptr::<u8>(), 0, 4096);
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr::<u8>(), page);
-    }
-    let bs = n.block_size.max(512);
-    let lba = n.max_lba.saturating_sub(8);
-    let blocks = (4096 / bs).max(1) as u16;
-    match n.write(lba, blocks, phys) {
-        Some(_) => println!("  saved {} bytes of verdict at block {}", page, lba),
-        None => println!("  could not save the verdict"),
+    match fs.create(&mut disk, "VERDICT.TXT", text.as_bytes()) {
+        Some(_) => println!("  verdict saved to VERDICT.TXT on {}", fs.label),
+        None => println!("  could not write VERDICT.TXT"),
     }
 }
 
