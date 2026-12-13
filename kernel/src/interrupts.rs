@@ -22,16 +22,22 @@ pub static EXPECT_BREAKPOINT: AtomicU64 = AtomicU64::new(0);
 
 static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     let mut idt = InterruptDescriptorTable::new();
-    idt.divide_error.set_handler_fn(divide_error);
-    idt.invalid_opcode.set_handler_fn(invalid_opcode);
-    idt.breakpoint.set_handler_fn(breakpoint);
-    idt.general_protection_fault.set_handler_fn(general_protection);
-    idt.page_fault.set_handler_fn(page_fault);
+    // The fatal ones go through assembly stubs that save all sixteen
+    // registers first. `set_handler_addr` rather than `set_handler_fn`
+    // because a naked stub has no Rust signature to match against.
     unsafe {
+        idt.divide_error.set_handler_addr(stub_addr(stub_divide_error));
+        idt.invalid_opcode.set_handler_addr(stub_addr(stub_invalid_opcode));
+        idt.general_protection_fault
+            .set_handler_addr(stub_addr(stub_general_protection));
+        idt.page_fault.set_handler_addr(stub_addr(stub_page_fault));
         idt.double_fault
-            .set_handler_fn(double_fault)
+            .set_handler_addr(stub_addr(stub_double_fault))
             .set_stack_index(gdt::DOUBLE_FAULT_IST);
     }
+    // These three return, and the compiler's own interrupt ABI does
+    // that correctly. Nothing here needs a register dump.
+    idt.breakpoint.set_handler_fn(breakpoint);
     idt[TIMER_VECTOR].set_handler_fn(timer);
     idt[SPURIOUS_VECTOR].set_handler_fn(spurious);
     idt
@@ -41,32 +47,130 @@ pub fn init() {
     IDT.load();
 }
 
-// ---- handlers -------------------------------------------------------
+// ---- the register frame ---------------------------------------------
 
-extern "x86-interrupt" fn breakpoint(f: InterruptStackFrame) {
-    if EXPECT_BREAKPOINT.swap(0, Ordering::SeqCst) != 0 {
-        return;
+/// Everything the processor and the stub between them know about the
+/// moment a fault happened.
+///
+/// Laid out so that the stub can build it with nothing but pushes: the
+/// first field sits at the lowest address, which is where `rsp` points
+/// once the last push has landed. The CPU's own five words are already
+/// above that, in the order it put them.
+#[repr(C)]
+pub struct Frame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    /// The processor pushes this for some vectors and not others. The
+    /// stubs for the others push a zero so the shape is always the same.
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+fn stub_addr(f: unsafe extern "C" fn()) -> x86_64::VirtAddr {
+    x86_64::VirtAddr::new(f as usize as u64)
+}
+
+/// A stub for a vector the processor does not give an error code to.
+/// Pushes a zero in its place so every handler sees the same frame.
+macro_rules! fault_stub {
+    ($stub:ident -> $handler:ident, no_error) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $stub() {
+            core::arch::naked_asm!(
+                "push 0",
+                "push rax", "push rbx", "push rcx", "push rdx",
+                "push rsi", "push rdi", "push rbp",
+                "push r8", "push r9", "push r10", "push r11",
+                "push r12", "push r13", "push r14", "push r15",
+                "mov rdi, rsp",
+                // Align for the call. We never come back, so losing the
+                // old rsp costs nothing and rdi already holds the frame.
+                "and rsp, -16",
+                "call {h}",
+                "ud2",
+                h = sym $handler,
+            )
+        }
+    };
+    ($stub:ident -> $handler:ident, error) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $stub() {
+            core::arch::naked_asm!(
+                "push rax", "push rbx", "push rcx", "push rdx",
+                "push rsi", "push rdi", "push rbp",
+                "push r8", "push r9", "push r10", "push r11",
+                "push r12", "push r13", "push r14", "push r15",
+                "mov rdi, rsp",
+                "and rsp, -16",
+                "call {h}",
+                "ud2",
+                h = sym $handler,
+            )
+        }
+    };
+}
+
+fault_stub!(stub_divide_error -> on_divide_error, no_error);
+fault_stub!(stub_invalid_opcode -> on_invalid_opcode, no_error);
+fault_stub!(stub_general_protection -> on_general_protection, error);
+fault_stub!(stub_page_fault -> on_page_fault, error);
+fault_stub!(stub_double_fault -> on_double_fault, error);
+
+extern "C" fn on_divide_error(f: &Frame) -> ! {
+    fault("divide error", f, false)
+}
+
+extern "C" fn on_invalid_opcode(f: &Frame) -> ! {
+    fault("invalid opcode", f, false)
+}
+
+extern "C" fn on_general_protection(f: &Frame) -> ! {
+    open_the_output();
+    serial_println!("");
+    serial_println!("  === GENERAL PROTECTION FAULT ===");
+    // The error code names a selector when the fault came from loading
+    // one, and is zero when the instruction was simply not allowed.
+    if f.error != 0 {
+        serial_println!("  blamed on selector {:#x}", f.error);
+    } else {
+        serial_println!("  no selector named - the instruction itself was refused");
     }
-    serial_println!("  int3 at {:?}", f.instruction_pointer);
+    registers(f);
+    halt();
 }
 
-extern "x86-interrupt" fn divide_error(f: InterruptStackFrame) {
-    fault("divide error", &f, None);
+extern "C" fn on_double_fault(f: &Frame) -> ! {
+    open_the_output();
+    serial_println!("");
+    serial_println!("  === DOUBLE FAULT ===");
+    serial_println!("  the handler for the first fault faulted too.");
+    registers(f);
+    halt();
 }
 
-extern "x86-interrupt" fn invalid_opcode(f: InterruptStackFrame) {
-    fault("invalid opcode", &f, None);
-}
-
-extern "x86-interrupt" fn general_protection(f: InterruptStackFrame, code: u64) {
-    fault("general protection fault", &f, Some(code));
-}
-
-extern "x86-interrupt" fn page_fault(f: InterruptStackFrame, code: PageFaultErrorCode) {
-    let cr2 = x86_64::registers::control::Cr2::read();
+extern "C" fn on_page_fault(f: &Frame) -> ! {
+    open_the_output();
+    let code = PageFaultErrorCode::from_bits_truncate(f.error);
     serial_println!("");
     serial_println!("  === PAGE FAULT ===");
-    match cr2 {
+    match x86_64::registers::control::Cr2::read() {
         Ok(addr) => serial_println!("  touching   {:?}", addr),
         Err(_) => serial_println!("  touching   (non-canonical address)"),
     }
@@ -81,18 +185,17 @@ extern "x86-interrupt" fn page_fault(f: InterruptStackFrame, code: PageFaultErro
         if code.contains(PageFaultErrorCode::USER_MODE) { ", from user mode" } else { "" },
         if code.contains(PageFaultErrorCode::INSTRUCTION_FETCH) { ", fetching an instruction" } else { "" },
     );
-    frame(&f);
+    registers(f);
     halt();
 }
 
-extern "x86-interrupt" fn double_fault(f: InterruptStackFrame, _code: u64) -> ! {
-    // Running on the IST stack, so this works even when the kernel stack
-    // is the thing that broke.
-    serial_println!("");
-    serial_println!("  === DOUBLE FAULT ===");
-    serial_println!("  the handler for the first fault faulted too.");
-    frame(&f);
-    halt();
+// ---- handlers -------------------------------------------------------
+
+extern "x86-interrupt" fn breakpoint(f: InterruptStackFrame) {
+    if EXPECT_BREAKPOINT.swap(0, Ordering::SeqCst) != 0 {
+        return;
+    }
+    serial_println!("  int3 at {:?}", f.instruction_pointer);
 }
 
 extern "x86-interrupt" fn timer(_f: InterruptStackFrame) {
@@ -112,21 +215,87 @@ extern "x86-interrupt" fn spurious(_f: InterruptStackFrame) {
 
 // ---- reporting ------------------------------------------------------
 
-fn fault(what: &str, f: &InterruptStackFrame, code: Option<u64>) {
+/// Takes the screen and the serial port back before saying anything.
+///
+/// A fault can land on a thread that is halfway through printing, and
+/// then the handler trying to report it blocks on a lock whose owner is
+/// never scheduled again. The failure mode is a machine that locks up
+/// with nothing on the screen, which is the one outcome worse than the
+/// fault. We are halting either way.
+fn open_the_output() {
+    unsafe {
+        crate::screen::break_lock();
+        crate::serial::break_lock();
+    }
+}
+
+fn fault(what: &str, f: &Frame, has_error: bool) -> ! {
+    open_the_output();
     serial_println!("");
     serial_println!("  === {} ===", what.to_uppercase());
-    if let Some(c) = code {
-        serial_println!("  error code {:#x}", c);
+    if has_error {
+        serial_println!("  error code {:#x}", f.error);
     }
-    frame(f);
+    registers(f);
     halt();
 }
 
-fn frame(f: &InterruptStackFrame) {
-    serial_println!("  rip        {:?}", f.instruction_pointer);
-    serial_println!("  cs         {:#x}", f.code_segment.0);
-    serial_println!("  rflags     {:#x}", f.cpu_flags.bits());
-    serial_println!("  rsp        {:?}", f.stack_pointer);
+/// Everything, because the next thing that happens is a halt and there
+/// is no second chance to ask.
+///
+/// A fault that prints only `rip` tells you where the machine stopped
+/// and nothing about why. Which register held the null, what the loop
+/// counter had reached, whether the stack pointer was still somewhere
+/// sane - that is the part that identifies the bug, and it is gone the
+/// moment this returns.
+fn registers(f: &Frame) {
+    serial_println!("  rip        {:#018x}   cs  {:#x}", f.rip, f.cs);
+    serial_println!("  rsp        {:#018x}   ss  {:#x}", f.rsp, f.ss);
+    serial_println!("  rflags     {:#018x}{}", f.rflags, flag_names(f.rflags));
+    serial_println!("");
+    serial_println!("  rax {:#018x}  rbx {:#018x}", f.rax, f.rbx);
+    serial_println!("  rcx {:#018x}  rdx {:#018x}", f.rcx, f.rdx);
+    serial_println!("  rsi {:#018x}  rdi {:#018x}", f.rsi, f.rdi);
+    serial_println!("  rbp {:#018x}  r8  {:#018x}", f.rbp, f.r8);
+    serial_println!("  r9  {:#018x}  r10 {:#018x}", f.r9, f.r10);
+    serial_println!("  r11 {:#018x}  r12 {:#018x}", f.r11, f.r12);
+    serial_println!("  r13 {:#018x}  r14 {:#018x}", f.r13, f.r14);
+    serial_println!("  r15 {:#018x}", f.r15);
+    serial_println!("");
+    let (cr3, _) = x86_64::registers::control::Cr3::read();
+    serial_println!("  cr3        {:#018x}", cr3.start_address().as_u64());
+    serial_println!("  ring       {}", f.cs & 3);
+    stack_trace(f);
+}
+
+fn flag_names(rflags: u64) -> &'static str {
+    // Only the bit anyone reads off a fault dump by eye.
+    if rflags & (1 << 9) != 0 { "   (interrupts on)" } else { "   (interrupts off)" }
+}
+
+/// The top of the faulting stack, as raw words.
+///
+/// Not a symbolised backtrace - there is no symbol table on this
+/// machine. Return addresses are recognisable by eye once you have the
+/// kernel's address range, and that has been enough every time so far.
+fn stack_trace(f: &Frame) {
+    // Only when the fault came from the kernel. A ring 3 stack pointer
+    // is not ours to dereference, and chasing it is how a fault handler
+    // becomes a double fault.
+    if f.cs & 3 != 0 {
+        serial_println!("  stack      (user stack, not walked)");
+        return;
+    }
+    if f.rsp == 0 || f.rsp & 7 != 0 {
+        serial_println!("  stack      (rsp unusable)");
+        return;
+    }
+    serial_println!("  stack");
+    for i in 0..8 {
+        let at = f.rsp + i * 8;
+        let v = unsafe { core::ptr::read_volatile(at as *const u64) };
+        serial_println!("    {:#018x}  {:#018x}", at, v);
+    }
 }
 
 fn halt() -> ! {

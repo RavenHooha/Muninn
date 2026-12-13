@@ -26,7 +26,40 @@ pub const TABLE: &[Command] = &[
     Command { name: "keys", help: "dump raw keyboard reports for 10 seconds", run: keys },
     Command { name: "ui", help: "watch the machine - escape returns", run: ui },
     Command { name: "diag", help: "the hardware dump again, a page at a time", run: diag },
+    Command { name: "crash", help: "crash <pf|gp|ud|div> - fault on purpose", run: crash },
 ];
+
+/// Faults deliberately, to see what the handler says about it.
+///
+/// The register dump is the only debugger this kernel has, and a
+/// debugger nobody has ever run is a debugger that does not work. This
+/// is how it gets run. Each of these halts the machine, which is the
+/// point.
+fn crash(args: &[&str], _: &mut Ctx) {
+    let which = args.first().copied().unwrap_or("");
+    crate::serial_println!("  faulting on purpose: {}", which);
+    match which {
+        "pf" => {
+            // A canonical address nothing is mapped at.
+            let p = 0x0000_dead_0000_usize as *mut u64;
+            unsafe { core::ptr::write_volatile(p, 0x1234_5678) };
+        }
+        "gp" => {
+            // A segment selector that is not in the GDT.
+            unsafe { core::arch::asm!("mov ss, {0:x}", in(reg) 0x30u16) };
+        }
+        "ud" => unsafe { core::arch::asm!("ud2") },
+        "div" => {
+            // Written through a volatile read so the compiler cannot
+            // fold it into a constant and refuse to emit the divide.
+            let zero = unsafe { core::ptr::read_volatile(&0u64 as *const u64) };
+            let n = unsafe { core::ptr::read_volatile(&1u64 as *const u64) };
+            let r = n / zero;
+            crate::serial_println!("  no fault, got {}", r);
+        }
+        _ => crate::serial_println!("  crash <pf|gp|ud|div>"),
+    }
+}
 
 /// The boot-time dump, on demand.
 ///

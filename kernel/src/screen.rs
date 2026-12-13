@@ -358,6 +358,21 @@ pub fn init(buf: &'static mut [u8], info: FrameBufferInfo) {
     *SCREEN.lock() = Some(Screen::new(buf, info));
 }
 
+/// Takes the screen lock back from whoever holds it.
+///
+/// For the fault and panic paths only. The machine this is really for
+/// has no serial port, so the screen is the whole debugger - and a
+/// fault that happens while something else holds this lock would
+/// otherwise print nothing at all, anywhere. We are about to halt; the
+/// thread we are stealing from is not going to run again and does not
+/// need its invariants. A half-drawn glyph beats silence.
+///
+/// # Safety
+/// Call this only on a path that ends in `halt`.
+pub unsafe fn break_lock() {
+    unsafe { SCREEN.force_unlock() };
+}
+
 /// Once there is a heap, stop touching video memory for anything but
 /// the final copy out.
 pub fn enable_shadow() {

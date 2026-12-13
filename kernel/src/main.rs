@@ -1668,8 +1668,14 @@ fn halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    // Serial first: if the panic happened inside the screen code, the
-    // screen write will deadlock or fault and we would lose the message.
+    // Take both locks back first. A panic raised while something held
+    // one would otherwise block here, and on the laptop - which has no
+    // serial port - that means a dead machine with a blank screen and
+    // no way to find out why.
+    unsafe {
+        screen::break_lock();
+        serial::break_lock();
+    }
     serial_raw!("heka: PANIC");
     serial_raw!("{}", info);
     screen::_print(format_args!("\n  PANIC: {}\n", info));

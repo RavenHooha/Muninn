@@ -16,6 +16,14 @@ pub fn init() {
     COM1.lock().init();
 }
 
+/// As `screen::break_lock`, for the port.
+///
+/// # Safety
+/// Call this only on a path that ends in `halt`.
+pub unsafe fn break_lock() {
+    unsafe { COM1.force_unlock() };
+}
+
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     // Held against the scheduler, not against interrupts. A handler
