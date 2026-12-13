@@ -195,6 +195,8 @@ fn dma(
 }
 
 pub struct Xhci {
+    /// How long to wait for a command completion, in milliseconds.
+    patience: u64,
     /// This controller's own slice of the driver window.
     window: u64,
     /// Where it sits on the bus, for saying which one is being talked
@@ -360,6 +362,7 @@ impl Xhci {
         }
 
         let mut d = Xhci {
+            patience: Self::PATIENT,
             window,
             at,
             cap,
@@ -758,7 +761,7 @@ impl Xhci {
         // The ring is in order, so a completion for an older TRB is
         // always stale and always safe to drop.
         let began = time::cycles();
-        let deadline = began + time::ms(2000);
+        let deadline = began + time::ms(self.patience);
         while time::cycles() < deadline {
             let Some(done) = self.await_event(TRB_COMMAND_COMPLETE, 100) else {
                 continue;
@@ -777,8 +780,32 @@ impl Xhci {
             crate::diag!("  dropped a stale completion for {:08x} after {} ms, code {}, waiting on {:08x}",
                          done.param as u32, took, done.code(), where_ as u32);
         }
-        crate::diag!("  nothing answered for {:08x} in 2000 ms", where_ as u32);
+        crate::diag!("  nothing answered for {:08x} in {} ms", where_ as u32, self.patience);
         None
+    }
+
+    /// How long to wait for a command, in milliseconds.
+    ///
+    /// Two seconds by default, which is generous and meant to be. The
+    /// one command that gets less is Address Device, and only because
+    /// there is a retry behind it.
+    ///
+    /// The number comes off this machine rather than out of the air:
+    /// across a five-controller boot, not one command that succeeded
+    /// took longer than a hundred milliseconds. Five hundred is five
+    /// times the headroom anything has ever needed here, and it turns
+    /// the cost of the port that always fails from two seconds into
+    /// half of one.
+    const PATIENT: u64 = 2000;
+    const BRIEF: u64 = 500;
+
+    /// Runs `f` with a shorter fuse.
+    fn in_a_hurry<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = self.patience;
+        self.patience = Self::BRIEF;
+        let out = f(self);
+        self.patience = was;
+        out
     }
 
     pub fn noop(&mut self) -> bool {
@@ -994,11 +1021,17 @@ impl Xhci {
             );
         }
 
-        let Some(done) = self.command(Trb {
+        // The short fuse. This is the one command on this machine that
+        // is ever refused, it is refused with a transaction error that
+        // takes longer to arrive than a working command ever does, and
+        // there is a reset-and-retry waiting behind it. Waiting the
+        // full two seconds to be told what the retry already assumes
+        // is two seconds of a boot spent on nothing.
+        let Some(done) = self.in_a_hurry(|c| c.command(Trb {
             param: input_phys,
             status: 0,
             control: (TRB_ADDRESS_DEVICE << 10) | ((slot as u32) << 24),
-        }) else {
+        })) else {
             crate::diag!("port {} slot {}: address device never completed", port, slot);
             self.complain();
             return None;

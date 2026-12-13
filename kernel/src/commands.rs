@@ -27,7 +27,17 @@ pub const TABLE: &[Command] = &[
     Command { name: "ui", help: "watch the machine - escape returns", run: ui },
     Command { name: "diag", help: "the hardware dump again, a page at a time", run: diag },
     Command { name: "crash", help: "crash <pf|gp|ud|div> - fault on purpose", run: crash },
+    Command { name: "ps2", help: "ps2 [seconds] - does the legacy port deliver keys", run: ps2 },
 ];
+
+/// Asks whether the legacy keyboard controller delivers anything.
+///
+/// Two windows: one that only enables the port, and if that is silent,
+/// one after a full controller reset. Press keys during both.
+fn ps2(args: &[&str], _: &mut Ctx) {
+    let seconds = args.first().and_then(|a| number(a)).unwrap_or(8);
+    crate::i8042::watch(seconds.clamp(1, 60));
+}
 
 /// Faults deliberately, to see what the handler says about it.
 ///

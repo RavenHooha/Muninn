@@ -240,7 +240,21 @@ pub fn gentle() -> State {
 }
 
 /// Collect whatever arrives for a while. Returns how many bytes did.
+/// Bytes the keyboard says in answer to the kernel rather than to a
+/// finger. An acknowledgement is not a keystroke, and counting it as
+/// one is how a port that has never delivered a key gets reported as
+/// working.
+fn is_chatter(b: u8) -> bool {
+    matches!(b, 0xFA | 0xFE | 0xEE | 0xAA | 0x00 | 0xFF)
+}
+
 fn collect(seconds: u64, seen: &mut [u8]) -> (usize, u8) {
+    // Whatever is already in the buffer is the tail of the
+    // conversation that just happened, not something anybody typed.
+    // This is why the first window used to show a byte and the second
+    // never did: the first was reading its own acknowledgements back.
+    drain();
+
     let deadline = crate::time::cycles() + crate::time::ms(seconds * 1000);
     let mut n = 0usize;
     let mut status_seen = 0u8;
@@ -252,6 +266,9 @@ fn collect(seconds: u64, seen: &mut [u8]) -> (usize, u8) {
         status_seen |= st;
         if st & OUTPUT_FULL != 0 {
             let b = unsafe { Port::<u8>::new(DATA).read() };
+            if is_chatter(b) {
+                continue;
+            }
             if n < seen.len() {
                 seen[n] = b;
                 n += 1;
@@ -288,6 +305,10 @@ fn show(label: &str, seen: &[u8], n: usize, status: u8) {
 /// reason you are asking is that the shell takes no input.
 pub fn watch(seconds: u64) {
     let mut seen = [0u8; 24];
+    // Cleared between the two windows as well, further down. Carrying
+    // the first window's bytes into the second's report is the same
+    // mistake one level up.
+    seen.fill(0);
 
     // The gentle path first, because if it works the other one is
     // damage. Both get a turn in one boot: a reboot per experiment is
@@ -306,6 +327,7 @@ pub fn watch(seconds: u64) {
     let _ = g;
 
     crate::println!("  nothing. trying the full reset...");
+    seen.fill(0);
     init();
     crate::println!("  full init: {}", describe());
     crate::println!("  press keys again for {} seconds...", seconds);

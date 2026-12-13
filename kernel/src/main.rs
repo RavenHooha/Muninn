@@ -292,15 +292,12 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // No keyboard on this machine, so the escape is the power button
     // rather than a key. A countdown you can walk away from needs no
     // driver at all.
+    // There was a three-second countdown here, so that a machine about
+    // to be reset by its own SMP bring-up could be powered off first.
+    // It has not reset once in a long time, and three seconds a boot
+    // spent waiting for a decision nobody makes is three seconds.
     println!("");
-    println!("  starting the other cores next. that is the only part");
-    println!("  that can reset the machine - power off now to skip it.");
-    println!("");
-    for left in (1..=3).rev() {
-        screen::overwrite(format_args!("      {:>2} ...", left));
-        pause(time::ms(1000));
-    }
-    screen::overwrite(format_args!("      going.\n"));
+    println!("  starting the other cores.");
 
     if let Some(rsdp) = boot_info.rsdp_addr.into_option() {
         if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
@@ -317,16 +314,39 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
     println!("");
     let (good, total) = check::tally();
+    // Recorded before the verdict is printed, so there is one verdict
+    // at the end of a boot and not two.
+    //
+    // Before the verdict is written, not after. This ran last for a
+    // while, on the reasoning that it was the thing we were trying to
+    // find out and the screen scrolls - which was true when a
+    // photograph was the only record. Now there is a log, and anything
+    // printed after it is written might as well not have happened.
+    //
+    // Four seconds a window rather than fifteen. The question it asks
+    // has been answered the same way on every boot of this machine for
+    // a day: the controller identifies as a keyboard, acknowledges
+    // every command, and delivers nothing. Thirty seconds a boot to be
+    // told that again is thirty seconds. `keys` at the prompt digs
+    // properly when there is a reason to.
+    // The PS/2 watch used to sit here, two windows of fifteen seconds
+    // waiting for a key. It cannot pass without somebody pressing one,
+    // which is not something a boot can arrange, and on this machine
+    // it has reported the same thing every time: the controller
+    // identifies as a keyboard, acknowledges every command, and
+    // delivers nothing. `ps2` at the prompt runs it when there is a
+    // reason to.
+    check::absent("keyboard delivers keys",
+                  "needs a key pressed - `ps2` at the prompt");
+
+    let (good, total) = check::tally();
+    println!("");
     println!("  ---- verdict: {} of {} ----", good, total);
     check::report();
     // Written before the prompt, not at it. There is no keyboard on the
     // laptop this is really for, so a result that has to be asked for
     // is a result that dies with the power there.
     save_verdict(disk.as_mut(), &mut mapper, &mut frames);
-
-    // Last thing before the prompt, because it is the thing we are
-    // trying to find out and the screen scrolls.
-    i8042::watch(15);
 
     println!("");
     println!("  type help. escape or exit leaves.");
@@ -1669,11 +1689,15 @@ fn irq_check(mode: apic::Mode) {
     apic::disarm();
     let before = interrupts::TICKS.load(Ordering::Relaxed);
     let t = time::cycles();
-    while time::cycles() - t < 3_000_000_000 {
+    // A billion rather than three. The claim is that a disarmed core
+    // takes *no* interrupts, and a third of a second of silence says
+    // that as well as a whole one - the timer was firing every
+    // millisecond before it was disarmed.
+    while time::cycles() - t < 1_000_000_000 {
         core::hint::spin_loop();
     }
     let after = interrupts::TICKS.load(Ordering::Relaxed);
-    serial_println!("  disarmed: {} interrupts in the next 3 billion cycles",
+    serial_println!("  disarmed: {} interrupts in the next billion cycles",
                     after - before);
     check::record("tickless", after == before,
                   if after == before { "zero interrupts when disarmed" }
