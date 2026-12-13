@@ -36,6 +36,9 @@ use crate::memory::FrameAlloc;
 /// that one without splitting it. It gets a different slot entirely.
 pub const USER_SLOT: usize = 16;
 
+/// How much one top-level slot covers.
+pub const SLOT_SIZE: u64 = 1 << 39;
+
 /// The first address in that slot: slot number times 512 GiB.
 pub const USER_BASE: u64 = (USER_SLOT as u64) << 39;
 

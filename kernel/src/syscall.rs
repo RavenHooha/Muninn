@@ -128,10 +128,7 @@ fn write(ptr: u64, len: u64) -> u64 {
     if len == 0 || len > MAX {
         return u64::MAX;
     }
-    let Some(end) = ptr.checked_add(len) else {
-        return u64::MAX;
-    };
-    if !crate::user::is_user_range(ptr, end) {
+    if !crate::user::readable(ptr, len) {
         return u64::MAX;
     }
     let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };

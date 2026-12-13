@@ -1,0 +1,69 @@
+//! A program. Not part of the kernel: compiled on its own, linked for
+//! the address the loader puts it at, and read off a disk at boot.
+//!
+//! It knows five numbers and one instruction. That is the whole of
+//! what a program is allowed to know about the machine it runs on.
+
+#![no_std]
+#![no_main]
+
+const SYS_EXIT: u64 = 0;
+const SYS_WRITE: u64 = 1;
+const SYS_UPTIME: u64 = 4;
+
+/// rax carries the number in and the answer out. rcx and r11 belong to
+/// the instruction - it puts the return address and the flags there -
+/// so they are declared clobbered and never used for arguments.
+#[inline(always)]
+unsafe fn call(n: u64, a: u64, b: u64) -> u64 {
+    let out: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => out,
+            in("rdi") a,
+            in("rsi") b,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    out
+}
+
+/// Proves the writable half of the image is actually writable, and
+/// that it arrived with the value it was built with rather than zeroed.
+static mut COUNT: u64 = 1;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start() -> ! {
+    let hello = b"  hello from a file on the disk\n";
+    unsafe {
+        call(SYS_WRITE, hello.as_ptr() as u64, hello.len() as u64);
+
+        COUNT += 1;
+        let line = if COUNT == 2 {
+            &b"  its data arrived intact and is writable\n"[..]
+        } else {
+            &b"  its data did not survive the trip\n"[..]
+        };
+        call(SYS_WRITE, line.as_ptr() as u64, line.len() as u64);
+
+        // An answer coming back the other way.
+        let up = call(SYS_UPTIME, 0, 0);
+        let status = if up > 0 { 7 } else { 1 };
+        call(SYS_EXIT, status, 0);
+    }
+    // exit does not return. If it ever does, stop rather than wander.
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { call(SYS_EXIT, 101, 0) };
+    loop {
+        core::hint::spin_loop();
+    }
+}

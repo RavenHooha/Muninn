@@ -40,7 +40,8 @@ pub static LATENCY: Latency = Latency(
     core::sync::atomic::AtomicU64::new(0),
 );
 pub mod diag;
-pub mod fat;
+pub mod exec;
+mod fat;
 pub mod gdt;
 pub mod heap;
 pub mod interrupts;
@@ -1065,8 +1066,59 @@ fn mount(
                       "contents came back at the right length");
     }
 
+    // And the last thing phase 4 wanted: a program that is a file.
+    if let Some(e) = root.iter().find(|e| e.name.eq_ignore_ascii_case("HELLO.HK")) {
+        let bytes = fs.read_file(&mut disk, e);
+        from_disk(&bytes, frames);
+    } else {
+        println!("  no HELLO.HK on this disk - nothing to load");
+        check::absent("loads a program off the disk", "no program on this disk");
+    }
+
     // The fixture names itself. Anything else is somebody's disk.
     fs.label == "HEKA"
+}
+
+/// Runs an image that came off a disk.
+///
+/// Everything ring 3 has run so far was copied out of the kernel's own
+/// binary. This one the kernel has never seen before: compiled
+/// separately, linked for the address it is mapped at, and handed over
+/// as bytes that might be anything. So it is checked before it is
+/// believed - a loader that trusts a file maps a segment over the
+/// kernel the first time one is corrupt.
+fn from_disk(bytes: &[u8], frames: &mut memory::FrameAlloc) {
+    let image = match exec::parse(bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            println!("  HELLO.HK refused: {}", why.why());
+            check::record("loads a program off the disk", false, "the image was refused");
+            return;
+        }
+    };
+    println!("  HELLO.HK: {} segments, entry {:#x}",
+             image.segments.len(), image.entry);
+    for seg in image.segments.iter() {
+        println!("      {:#x}  {} bytes of {}  {}{}{}",
+                 seg.vaddr, seg.file_size, seg.mem_size,
+                 if seg.flags & exec::READ != 0 { "r" } else { "-" },
+                 if seg.writable() { "w" } else { "-" },
+                 if seg.executable() { "x" } else { "-" });
+    }
+
+    let phys_offset = memory::phys_offset();
+    match user::run_image(phys_offset, frames, user::Door::Iret, &image, bytes) {
+        Some(7) => {
+            println!("  it ran, and exited with 7");
+            check::record("loads a program off the disk", true,
+                          "a separately compiled program ran from a file");
+        }
+        other => {
+            println!("  it did not finish the way it said it would: {:?}", other);
+            check::record("loads a program off the disk", false,
+                          "the program ran but did not finish properly");
+        }
+    }
 }
 
 /// Nothing to read the screen with yet, so results have to sit there long

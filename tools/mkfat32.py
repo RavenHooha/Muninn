@@ -5,7 +5,8 @@ sectors, 8 sectors to a cluster, two copies of the table like every
 other FAT volume, so that anything able to read FAT32 can read this —
 including the laptop it will eventually be carried to.
 """
-import io, struct, sys
+import io
+import os, struct, sys
 
 PATH = sys.argv[1] if len(sys.argv) > 1 else "target/heka-disk.img"
 SECTOR, SPC, RESERVED, FATS = 512, 8, 32, 2
@@ -47,6 +48,16 @@ img[6 * SECTOR:7 * SECTOR] = bs        # the backup
 payload = (b"Heka read this off the disk.\n"
            b"Written by tools/mkfat32.py, read by kernel/src/fat.rs.\n")
 
+files = [("HELLO", "TXT", payload)]
+
+# The program, if it has been built. Not an error when it has not:
+# the filesystem checks do not depend on it, and the loader says so
+# for itself when it looks and finds nothing.
+prog = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "target", "HELLO.HK")
+if os.path.exists(prog):
+    files.append(("HELLO", "HK", io.open(prog, "rb").read()))
+
 def put_fat(i, v):
     for n in range(FATS):
         at = (RESERVED + n * fat_sectors) * SECTOR + i * 4
@@ -55,7 +66,6 @@ def put_fat(i, v):
 put_fat(0, 0x0FFFFFF8)   # media descriptor
 put_fat(1, 0x0FFFFFFF)   # end of chain marker
 put_fat(2, 0x0FFFFFFF)   # root directory, one cluster
-put_fat(3, 0x0FFFFFFF)   # the file, one cluster
 
 def entry(name, ext, cluster, size, attr=0x20):
     e = bytearray(32)
@@ -67,12 +77,28 @@ def entry(name, ext, cluster, size, attr=0x20):
     struct.pack_into("<I", e, 28, size)
     return e
 
+CLUSTER = SPC * SECTOR
 root = data_start * SECTOR
-img[root:root + 32] = entry("HELLO", "TXT", 3, len(payload))
 
-file_at = (data_start + SPC) * SECTOR
-img[file_at:file_at + len(payload)] = payload
+# Cluster 2 is the root directory; everything else is laid down after
+# it, each file taking as many clusters as it needs and chained through
+# the FAT the way a reader will follow it.
+next_cluster = 3
+listed = []
+for i, (name, ext, data) in enumerate(files):
+    need = max(1, (len(data) + CLUSTER - 1) // CLUSTER)
+    first = next_cluster
+    for n in range(need):
+        c = first + n
+        put_fat(c, 0x0FFFFFFF if n == need - 1 else c + 1)
+        at = (data_start + (c - 2) * SPC) * SECTOR
+        img[at:at + CLUSTER] = data[n * CLUSTER:(n + 1) * CLUSTER].ljust(CLUSTER, b"\0")
+    img[root + i * 32:root + (i + 1) * 32] = entry(name, ext, first, len(data))
+    listed.append(f"{name}.{ext} = {len(data)} bytes over {need} cluster(s)")
+    next_cluster += need
 
 io.open(PATH, "wb").write(img)
 print(f"{PATH}: {TOTAL} sectors, {clusters} clusters, "
-      f"fat at {RESERVED}, data at {data_start}, HELLO.TXT = {len(payload)} bytes")
+      f"fat at {RESERVED}, data at {data_start}")
+for line in listed:
+    print(f"  {line}")

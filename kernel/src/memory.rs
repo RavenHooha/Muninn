@@ -20,7 +20,17 @@ pub const LOW_RESERVED: u64 = 1024 * 1024;
 /// # Safety
 /// `phys_offset` must be where the bootloader mapped all of physical memory,
 /// and this must be called once.
+/// Where the bootloader mapped physical memory, kept for the paths
+/// that need to walk the page tables and were not handed it.
+pub static PHYS_OFFSET: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn phys_offset() -> VirtAddr {
+    VirtAddr::new(PHYS_OFFSET.load(core::sync::atomic::Ordering::Relaxed))
+}
+
 pub unsafe fn page_table(phys_offset: VirtAddr) -> OffsetPageTable<'static> {
+    PHYS_OFFSET.store(phys_offset.as_u64(), core::sync::atomic::Ordering::Relaxed);
     let (frame, _) = x86_64::registers::control::Cr3::read();
     let virt = phys_offset + frame.start_address().as_u64();
     let table: *mut PageTable = virt.as_mut_ptr();

@@ -43,7 +43,37 @@ const USER_SS: u64 = 0x1b;
 /// kernel to read its own memory on its behalf, which is the oldest
 /// hole there is.
 pub fn is_user_range(start: u64, end: u64) -> bool {
-    start >= CODE && end <= STACK_TOP && start < end
+    start >= crate::process::USER_BASE
+        && end <= crate::process::USER_BASE + crate::process::SLOT_SIZE
+        && start < end
+}
+
+/// Whether the kernel can safely read a range ring 3 handed it.
+///
+/// Being inside user space is not enough. An address in the slot that
+/// nothing is mapped at faults when the kernel dereferences it - and
+/// that fault is a ring 0 fault, which halts the machine. So a program
+/// could stop the kernel by passing a pointer to a page it never had,
+/// which is precisely the thing phase 4 claims cannot happen.
+///
+/// Every page in the range is walked before anything reads it.
+pub fn readable(start: u64, len: u64) -> bool {
+    use x86_64::structures::paging::Translate;
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    if !is_user_range(start, end) {
+        return false;
+    }
+    let m = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
+    let mut at = start & !0xFFF;
+    while at < end {
+        if m.translate_addr(VirtAddr::new(at)).is_none() {
+            return false;
+        }
+        at += 0x1000;
+    }
+    true
 }
 
 /// The program. Position-independent on purpose: it is copied to an
@@ -312,6 +342,139 @@ unsafe extern "C" fn enter_via_sysret(rip: u64, rsp: u64, arg: u64) {
         "ret",
         ret_rsp = sym crate::syscall::RETURN_RSP,
     )
+}
+
+/// Where a loaded program's stack goes: a megabyte above its image,
+/// which no program this kernel will load is anywhere near filling.
+pub const LOADED_STACK: u64 = crate::process::USER_BASE + 0x0010_0000;
+pub const LOADED_STACK_TOP: u64 = LOADED_STACK + 0x1000;
+
+/// Loads a program from an image and runs it.
+///
+/// The difference from `run` is the whole of this phase's last item:
+/// the program is not in the kernel. It was compiled on its own,
+/// linked for the address it is mapped at, and read off a disk.
+pub fn run_image(
+    phys_offset: VirtAddr,
+    frames: &mut FrameAlloc,
+    door: Door,
+    image: &crate::exec::Image,
+    bytes: &[u8],
+) -> Option<u64> {
+    let mut space = AddressSpace::new(phys_offset, frames)?;
+
+    let rw = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE;
+
+    // Everything writable to begin with, because the kernel has to put
+    // the program there. The permissions the image asked for go on
+    // afterwards, once there is nothing left to write.
+    {
+        let mut m = unsafe { space.mapper() };
+        for seg in image.segments.iter() {
+            let mut at = seg.vaddr & !0xFFF;
+            let end = seg.vaddr + seg.mem_size;
+            while at < end {
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+                let frame = frames.allocate_frame()?;
+                unsafe {
+                    m.map_to_with_table_flags(
+                        page, frame, rw, AddressSpace::parent_flags(), frames,
+                    )
+                    .ok()?
+                    .ignore()
+                };
+                at += 0x1000;
+            }
+        }
+        let page =
+            Page::<Size4KiB>::containing_address(VirtAddr::new(LOADED_STACK));
+        let frame = frames.allocate_frame()?;
+        unsafe {
+            m.map_to_with_table_flags(
+                page, frame, rw, AddressSpace::parent_flags(), frames,
+            )
+            .ok()?
+            .ignore()
+        };
+    }
+
+    let kernel_space = unsafe { space.activate() };
+    LAST_CR3.store(
+        x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
+        core::sync::atomic::Ordering::Release,
+    );
+
+    for seg in image.segments.iter() {
+        let from = seg.file_offset as usize;
+        let n = seg.file_size as usize;
+        unsafe {
+            core::ptr::write_bytes(seg.vaddr as *mut u8, 0, seg.mem_size as usize);
+            core::ptr::copy_nonoverlapping(
+                bytes[from..from + n].as_ptr(),
+                seg.vaddr as *mut u8,
+                n,
+            );
+        }
+    }
+
+    // And now what the image actually asked for. A segment is never
+    // given both WRITE and EXECUTE - `exec::parse` refuses an image
+    // that asks - so this can only ever narrow what was granted above.
+    {
+        let mut m = unsafe { space.mapper() };
+        for seg in image.segments.iter() {
+            let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if seg.writable() {
+                flags |= PageTableFlags::WRITABLE;
+            }
+            if !seg.executable() {
+                flags |= PageTableFlags::NO_EXECUTE;
+            }
+            let mut at = seg.vaddr & !0xFFF;
+            let end = seg.vaddr + seg.mem_size;
+            while at < end {
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+                unsafe { m.update_flags(page, flags).ok()?.flush() };
+                at += 0x1000;
+            }
+        }
+        // The stack is data. Nothing is ever executed from it.
+        let page =
+            Page::<Size4KiB>::containing_address(VirtAddr::new(LOADED_STACK));
+        unsafe {
+            m.update_flags(
+                page,
+                PageTableFlags::PRESENT
+                    | PageTableFlags::WRITABLE
+                    | PageTableFlags::USER_ACCESSIBLE
+                    | PageTableFlags::NO_EXECUTE,
+            )
+            .ok()?
+            .flush()
+        };
+    }
+
+    crate::syscall::EXITED.store(u64::MAX, core::sync::atomic::Ordering::Release);
+    RUNNING.store(true, core::sync::atomic::Ordering::Release);
+    unsafe {
+        match door {
+            Door::Iret => enter(image.entry, LOADED_STACK_TOP, 0),
+            Door::Sysret => enter_via_sysret(image.entry, LOADED_STACK_TOP, 0),
+        }
+    };
+    RUNNING.store(false, core::sync::atomic::Ordering::Release);
+
+    unsafe {
+        AddressSpace::restore(kernel_space);
+        space.release(frames);
+    }
+
+    match crate::syscall::EXITED.load(core::sync::atomic::Ordering::Acquire) {
+        u64::MAX => None,
+        status => Some(status),
+    }
 }
 
 /// Drops to ring 3, and is returned to by `syscall::leave_user`.

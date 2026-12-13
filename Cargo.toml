@@ -4,4 +4,7 @@
 [workspace]
 resolver = "2"
 members = ["xtask"]
-exclude = ["kernel"]
+# Same again for the user programs: they build for bare metal too,
+# and are not part of the kernel in any sense - that is the point
+# of them.
+exclude = ["kernel", "userland/hello"]
