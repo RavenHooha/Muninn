@@ -349,6 +349,53 @@ unsafe extern "C" fn enter_via_sysret(rip: u64, rsp: u64, arg: u64) {
 pub const LOADED_STACK: u64 = crate::process::USER_BASE + 0x0010_0000;
 pub const LOADED_STACK_TOP: u64 = LOADED_STACK + 0x1000;
 
+/// Memory a program can ask for, and how much of it there is.
+///
+/// Mapped when the program is loaded rather than when it asks. The
+/// alternative is allocating frames inside the system call, which
+/// needs the frame allocator reachable from there, which means it
+/// stops being something passed down the boot and becomes global
+/// state. That is a real change and worth making deliberately rather
+/// than as a side effect of wanting `alloc` to work.
+///
+/// So: a region, mapped up front, handed out by a pointer that only
+/// moves one way. `free` is not implemented, and a program that
+/// exhausts this gets zero rather than more. Honest about what it is.
+pub const HEAP: u64 = crate::process::USER_BASE + 0x0020_0000;
+pub const HEAP_SIZE: u64 = 256 * 1024;
+
+/// How much of it has been handed out, reset for each program.
+static HEAP_USED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// `alloc(bytes)` - an address, or zero.
+///
+/// Rounded to sixteen, which is what the ABI wants for anything that
+/// might hold a type with an alignment, and cheap enough not to think
+/// about.
+pub fn alloc(bytes: u64) -> u64 {
+    if bytes == 0 || bytes > HEAP_SIZE {
+        return 0;
+    }
+    let want = (bytes + 15) & !15;
+    let mut used = HEAP_USED.load(core::sync::atomic::Ordering::Relaxed);
+    loop {
+        let Some(end) = used.checked_add(want) else { return 0 };
+        if end > HEAP_SIZE {
+            return 0;
+        }
+        match HEAP_USED.compare_exchange_weak(
+            used,
+            end,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return HEAP + used,
+            Err(now) => used = now,
+        }
+    }
+}
+
 /// Loads a program from an image and runs it.
 ///
 /// The difference from `run` is the whole of this phase's last item:
@@ -388,17 +435,21 @@ pub fn run_image(
                 at += 0x1000;
             }
         }
-        let page =
-            Page::<Size4KiB>::containing_address(VirtAddr::new(LOADED_STACK));
-        let frame = frames.allocate_frame()?;
-        unsafe {
-            m.map_to_with_table_flags(
-                page, frame, rw, AddressSpace::parent_flags(), frames,
-            )
-            .ok()?
-            .ignore()
-        };
+        for at in core::iter::once(LOADED_STACK)
+            .chain((0..HEAP_SIZE).step_by(0x1000).map(|o| HEAP + o))
+        {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+            let frame = frames.allocate_frame()?;
+            unsafe {
+                m.map_to_with_table_flags(
+                    page, frame, rw, AddressSpace::parent_flags(), frames,
+                )
+                .ok()?
+                .ignore()
+            };
+        }
     }
+    HEAP_USED.store(0, core::sync::atomic::Ordering::Release);
 
     let kernel_space = unsafe { space.activate() };
     LAST_CR3.store(
@@ -440,20 +491,20 @@ pub fn run_image(
                 at += 0x1000;
             }
         }
-        // The stack is data. Nothing is ever executed from it.
-        let page =
-            Page::<Size4KiB>::containing_address(VirtAddr::new(LOADED_STACK));
-        unsafe {
-            m.update_flags(
-                page,
-                PageTableFlags::PRESENT
-                    | PageTableFlags::WRITABLE
-                    | PageTableFlags::USER_ACCESSIBLE
-                    | PageTableFlags::NO_EXECUTE,
-            )
-            .ok()?
-            .flush()
-        };
+        // The stack and the heap are data. Nothing is ever executed
+        // from either, and a program that wants to run what it just
+        // wrote is a program doing the thing this kernel refuses to
+        // let an image ask for either.
+        let data = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE;
+        for at in core::iter::once(LOADED_STACK)
+            .chain((0..HEAP_SIZE).step_by(0x1000).map(|o| HEAP + o))
+        {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+            unsafe { m.update_flags(page, data).ok()?.flush() };
+        }
     }
 
     crate::syscall::EXITED.store(u64::MAX, core::sync::atomic::Ordering::Release);

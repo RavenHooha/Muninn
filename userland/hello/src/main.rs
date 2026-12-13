@@ -9,6 +9,7 @@
 
 const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
+const SYS_ALLOC: u64 = 3;
 const SYS_UPTIME: u64 = 4;
 
 /// rax carries the number in and the answer out. rcx and r11 belong to
@@ -49,9 +50,27 @@ pub extern "C" fn _start() -> ! {
         };
         call(SYS_WRITE, line.as_ptr() as u64, line.len() as u64);
 
+        // Memory the program did not start with. Written to and read
+        // back, because an address the kernel returns and a page the
+        // program can actually use are two different claims.
+        let p = call(SYS_ALLOC, 64, 0) as *mut u64;
+        let heap_ok = if p.is_null() {
+            false
+        } else {
+            p.write_volatile(0x0123_4567_89AB_CDEF);
+            p.add(7).write_volatile(1);
+            p.read_volatile() == 0x0123_4567_89AB_CDEF && p.add(7).read_volatile() == 1
+        };
+        let line = if heap_ok {
+            &b"  it asked for memory and got some it can write\n"[..]
+        } else {
+            &b"  it asked for memory and did not get any\n"[..]
+        };
+        call(SYS_WRITE, line.as_ptr() as u64, line.len() as u64);
+
         // An answer coming back the other way.
         let up = call(SYS_UPTIME, 0, 0);
-        let status = if up > 0 { 7 } else { 1 };
+        let status = if up > 0 && heap_ok { 7 } else { 1 };
         call(SYS_EXIT, status, 0);
     }
     // exit does not return. If it ever does, stop rather than wander.

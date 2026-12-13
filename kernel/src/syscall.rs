@@ -13,8 +13,11 @@
 //! - One program at a time. The boundary and the address space are
 //!   per-process; the scheduler is not, so nothing yet decides which
 //!   of several programs holds a core.
-//! - `alloc` returns zero. A program cannot ask for memory, only use
-//!   what it was given.
+//! - `alloc` hands out of a region mapped when the program was
+//!   loaded, and there is no `free`. Allocating a frame inside a
+//!   system call needs the frame allocator reachable from one, which
+//!   means making it global - a real change, and not one to make as a
+//!   side effect of wanting `alloc` to work.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
@@ -111,7 +114,7 @@ extern "C" fn dispatch(r: &mut Regs) {
             crate::thread::yield_now();
             0
         }
-        SYS_ALLOC => 0,
+        SYS_ALLOC => crate::user::alloc(r.rdi),
         SYS_UPTIME => crate::time::cycles(),
         _ => u64::MAX,
     };
