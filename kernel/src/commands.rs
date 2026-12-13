@@ -1,0 +1,179 @@
+//! What the prompt can do.
+//!
+//! Each of these was an edit-rebuild-reboot cycle an hour ago.
+
+use crate::shell::{number, Command, Ctx};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+
+pub const TABLE: &[Command] = &[
+    Command { name: "mem", help: "memory and the heap", run: mem },
+    Command { name: "cpus", help: "cores, and who holds them", run: cpus },
+    Command { name: "lease", help: "lease <cores> [ways] [quiet]", run: lease_cmd },
+    Command { name: "free", help: "release every lease", run: free_cmd },
+    Command { name: "chase", help: "chase <KiB> - latency of a working set", run: chase },
+    Command { name: "contend", help: "contend <KiB> - the same, with neighbours", run: contend },
+    Command { name: "ls", help: "list the disk's root", run: ls },
+    Command { name: "cat", help: "cat <name> - print a file", run: cat_cmd },
+    Command { name: "disk", help: "the controller and its geometry", run: disk },
+    Command { name: "uptime", help: "how long since boot", run: uptime },
+];
+
+fn mem(_: &[&str], ctx: &mut Ctx) {
+    let h = crate::heap::ALLOCATOR.0.lock();
+    crate::serial_println!("  heap   {} KiB live, {} KiB peak, {} KiB total",
+        h.live / 1024, h.peak / 1024, crate::heap::HEAP_SIZE / 1024);
+    drop(h);
+    crate::serial_println!("  frames {} MiB free of {} MiB, {} huge pages left",
+        ctx.frames.free / (1024 * 1024),
+        ctx.frames.total / (1024 * 1024),
+        ctx.frames.huge_available());
+}
+
+fn cpus(_: &[&str], _ctx: &mut Ctx) {
+    for c in crate::percpu::all() {
+        let owner = crate::lease::owner(c.index);
+        crate::serial_println!("  cpu {:<2} apic {:<3} class {}  {}  ran {}",
+            c.index, c.apic_id,
+            c.want_class.load(Ordering::Relaxed),
+            if owner == crate::lease::FREE_POOL { "free " } else { "leased" },
+            c.ran.load(Ordering::Relaxed));
+    }
+}
+
+fn lease_cmd(args: &[&str], ctx: &mut Ctx) {
+    let n = args.first().and_then(|s| number(s)).unwrap_or(1) as u32;
+    let ways = args.get(1).and_then(|s| number(s)).map(|v| v as u32);
+    let quiet = args.iter().any(|a| *a == "quiet");
+
+    let mut set = crate::lease::CoreSet::empty();
+    for i in 0..n.min(ctx.cores) {
+        set = set.with(i);
+    }
+    match crate::lease::grant("shell", crate::lease::Request {
+        cores: set, cache_ways: ways, quiet,
+    }) {
+        Ok(l) => crate::serial_println!(
+            "  lease {} over {} cores, ways {:?}, quiet {}",
+            l.id, l.cores().count(), l.cache_ways(), l.is_quiet()),
+        Err(e) => crate::serial_println!("  refused: {:?}", e),
+    }
+}
+
+fn free_cmd(_: &[&str], _ctx: &mut Ctx) {
+    let ids: Vec<u64> = crate::lease::held().map(|l| l.id).collect();
+    for id in &ids {
+        crate::lease::revoke(*id);
+    }
+    crate::serial_println!("  released {}", ids.len());
+}
+
+fn chase(args: &[&str], _ctx: &mut Ctx) {
+    let kib = args.first().and_then(|s| number(s)).unwrap_or(4096) as usize;
+    let mut buf: Vec<usize> = vec![0; kib * 1024 / core::mem::size_of::<usize>()];
+    let c = crate::bench::chase(&mut buf);
+    crate::serial_println!("  {} KiB   {} cycles per access", kib, c);
+}
+
+fn contend(args: &[&str], ctx: &mut Ctx) {
+    let kib = args.first().and_then(|s| number(s)).unwrap_or(4096) as usize;
+    let mut buf: Vec<usize> = vec![0; kib * 1024 / core::mem::size_of::<usize>()];
+
+    // Give every other core something to thrash.
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    for c in crate::percpu::all() {
+        if c.index == 0 {
+            continue;
+        }
+        let mut b = vec![0u8; crate::noise::BUF];
+        c.noise_buf.store(b.as_mut_ptr() as u64, Ordering::Relaxed);
+        held.push(b);
+    }
+
+    let quiet = crate::bench::chase(&mut buf);
+    crate::noise::HOW_MANY.store(ctx.cores as u64, Ordering::Relaxed);
+    crate::noise::RUNNING.store(true, Ordering::Release);
+    crate::wait(crate::time::ms(60));
+    let loud = crate::bench::chase(&mut buf);
+    crate::noise::RUNNING.store(false, Ordering::Release);
+
+    crate::serial_println!("  {} KiB   alone {}   with {} neighbours {}   {}%",
+        kib, quiet, held.len(), loud,
+        if quiet > 0 { loud * 100 / quiet } else { 0 });
+}
+
+fn with_disk(ctx: &mut Ctx, f: impl FnOnce(&crate::fat::Fat, &mut crate::DiskShim)) {
+    if ctx.scratch.is_none() {
+        ctx.scratch = crate::nvme::Nvme::scratch_frame(ctx.mapper, ctx.frames, 5);
+    }
+    let Some((buf, phys)) = ctx.scratch else {
+        crate::serial_println!("  no scratch frame");
+        return;
+    };
+    let Some(n) = ctx.nvme.as_deref_mut() else {
+        crate::serial_println!("  no disk");
+        return;
+    };
+    let mut d = crate::DiskShim { nvme: n, buf, phys };
+    match crate::fat::Fat::mount(&mut d) {
+        Some(fs) => f(&fs, &mut d),
+        None => crate::serial_println!("  nothing mountable"),
+    }
+}
+
+fn ls(_: &[&str], ctx: &mut Ctx) {
+    with_disk(ctx, |fs, d| {
+        for e in fs.list(d, fs.root_cluster) {
+            crate::serial_println!("  {:<14} {:>9} {}",
+                e.name, e.size, if e.directory { "dir" } else { "" });
+        }
+    });
+}
+
+fn cat_cmd(args: &[&str], ctx: &mut Ctx) {
+    let Some(want) = args.first() else {
+        crate::serial_println!("  cat <name>");
+        return;
+    };
+    // Copied, because the closure cannot borrow args and ctx at once.
+    let want = alloc::string::String::from(*want);
+    with_disk(ctx, |fs, d| {
+        let root = fs.list(d, fs.root_cluster);
+        match root.iter().find(|e| e.name.eq_ignore_ascii_case(&want)) {
+            Some(e) => {
+                let data = fs.read_file(d, e);
+                match core::str::from_utf8(&data) {
+                    Ok(t) => for line in t.lines() {
+                        crate::serial_println!("  {}", line);
+                    },
+                    Err(_) => crate::serial_println!("  {} bytes, not text", data.len()),
+                }
+            }
+            None => crate::serial_println!("  no such file"),
+        }
+    });
+}
+
+fn disk(_: &[&str], ctx: &mut Ctx) {
+    match ctx.nvme.as_deref() {
+        Some(n) => {
+            let model = core::str::from_utf8(&n.model).unwrap_or("?").trim();
+            crate::serial_println!("  {}  {} blocks of {} bytes = {} MiB",
+                model, n.max_lba, n.block_size,
+                n.max_lba * n.block_size as u64 / (1024 * 1024));
+        }
+        None => crate::serial_println!("  no disk"),
+    }
+}
+
+fn uptime(_: &[&str], _ctx: &mut Ctx) {
+    let hz = crate::time::hz();
+    let c = crate::time::cycles();
+    if hz == 0 {
+        crate::serial_println!("  {} cycles (clock not calibrated)", c);
+    } else {
+        crate::serial_println!("  {}.{:03} seconds, {} cycles",
+            c / hz, (c % hz) * 1000 / hz, c);
+    }
+}

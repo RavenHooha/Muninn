@@ -20,6 +20,7 @@ pub mod cat;
 /// something real to be compared against.
 static SHARED_4M: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub mod check;
+pub mod commands;
 
 /// The latency sweep's endpoints, so other output can be stated against
 /// what this machine actually does rather than a remembered number.
@@ -52,6 +53,7 @@ pub mod percpu;
 pub mod pmu;
 pub mod runqueue;
 pub mod screen;
+pub mod shell;
 pub mod smp;
 pub mod thread;
 pub mod serial;
@@ -238,7 +240,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         })
         .unwrap_or(1);
 
-    devices(&mut mapper, &mut frames);
+    let mut disk = devices(&mut mapper, &mut frames);
 
     println!("");
     threads();
@@ -287,6 +289,18 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     let (good, total) = check::tally();
     println!("  ---- verdict: {} of {} ----", good, total);
     check::report();
+    println!("");
+    println!("  type help. escape or exit leaves.");
+    let mut sh = shell::Shell::new();
+    let mut ctx = shell::Ctx {
+        mapper: &mut mapper,
+        frames: &mut frames,
+        nvme: disk.as_mut(),
+        cores: percpu::installed() as u32,
+        scratch: None,
+    };
+    sh.run(commands::TABLE, &mut ctx);
+
     println!("");
     println!("  done. hold the power button.");
 
@@ -648,7 +662,7 @@ fn levers(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
 fn devices(
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frames: &mut memory::FrameAlloc,
-) {
+) -> Option<nvme::Nvme> {
     println!("");
     println!("  ---- the bus ----");
     let all = pci::scan();
@@ -674,21 +688,21 @@ fn devices(
 
     let Some(d) = all.iter().find(|d| d.is_nvme()) else {
         println!("  no NVMe controller here.");
-        return;
+        return None;
     };
     d.enable();
-    let Some(bar) = d.bar(0) else { return };
+    let bar = d.bar(0)?;
 
     let Some(mut c) = (unsafe { nvme::Nvme::new(bar, mapper, frames) }) else {
         println!("  NVMe at {:#x} did not come ready.", bar);
         check::record("nvme controller", false, "never reported ready");
-        return;
+        return None;
     };
     check::record("nvme controller", true, "reset and enabled");
 
     if c.identify(mapper, frames).is_none() {
         println!("  identify failed.");
-        return;
+        return None;
     }
     let model = core::str::from_utf8(&c.model).unwrap_or("?").trim();
     println!("  nvme: {}", model);
@@ -699,13 +713,13 @@ fn devices(
 
     if c.create_io_queue(mapper, frames).is_none() {
         println!("  could not create an I/O queue.");
-        return;
+        return None;
     }
 
     // Write a sentence to a block and read it back from the disk. The
     // only honest test of a storage driver is whether what comes back
     // is what went in.
-    let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 0) else { return };
+    let (buf, phys) = nvme::Nvme::scratch_frame(mapper, frames, 0)?;
     let msg = b"heka wrote this";
     unsafe {
         core::ptr::write_bytes(buf.as_mut_ptr::<u8>(), 0, 4096);
@@ -726,6 +740,7 @@ fn devices(
              core::str::from_utf8(back).unwrap_or("<not text>"));
     check::record("nvme read/write", wrote && read && same,
                   if same { "what went in came back" } else { "it did not come back" });
+    Some(c)
 }
 
 /// Gives the FAT code a way to ask for sectors.
@@ -734,13 +749,13 @@ fn devices(
 /// filesystem wants 512 bytes at an arbitrary offset. This sits between
 /// them and does not pretend to be efficient — one page read per sector
 /// is wasteful and correct, and nothing here is in a hot path yet.
-struct Disk<'a> {
+pub struct DiskShim<'a> {
     nvme: &'a mut nvme::Nvme,
     buf: x86_64::VirtAddr,
     phys: u64,
 }
 
-impl fat::Blocks for Disk<'_> {
+impl fat::Blocks for DiskShim<'_> {
     fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
         let bs = self.nvme.block_size.max(512);
         let per_page = (4096 / bs).max(1) as u16;
@@ -764,7 +779,7 @@ fn mount(
     frames: &mut memory::FrameAlloc,
 ) {
     let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 4) else { return };
-    let mut disk = Disk { nvme: c, buf, phys };
+    let mut disk = DiskShim { nvme: c, buf, phys };
 
     let Some(fs) = fat::Fat::mount(&mut disk) else {
         println!("  no FAT32 volume on this disk.");
@@ -798,6 +813,10 @@ fn mount(
 
 /// Nothing to read the screen with yet, so results have to sit there long
 /// enough to photograph.
+pub fn wait(cycles: u64) {
+    pause(cycles)
+}
+
 fn pause(cycles: u64) {
     let t = time::cycles();
     while time::cycles() - t < cycles {

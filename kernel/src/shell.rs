@@ -1,0 +1,146 @@
+//! A prompt.
+//!
+//! The point is not that a kernel should have a command line. It is
+//! that every measurement so far cost an edit, a rebuild, a copy to a
+//! USB stick, a reboot and a photograph. A command that runs on demand
+//! turns that loop from minutes into a keystroke, and everything after
+//! this gets cheaper for it.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+const PROMPT: &str = "heka> ";
+const MAX: usize = 120;
+
+pub struct Shell {
+    line: String,
+    /// What has been typed before, newest last.
+    history: Vec<String>,
+}
+
+/// What a command is given and what it may use.
+pub struct Ctx<'a> {
+    pub mapper: &'a mut x86_64::structures::paging::OffsetPageTable<'static>,
+    pub frames: &'a mut crate::memory::FrameAlloc,
+    pub nvme: Option<&'a mut crate::nvme::Nvme>,
+    pub cores: u32,
+    /// A page for disk transfers, mapped once. Mapping it per command
+    /// fails the second time, because the address is already taken —
+    /// which is why `cat` worked exactly as often as it was the first
+    /// disk command of a session.
+    pub scratch: Option<(x86_64::VirtAddr, u64)>,
+}
+
+pub struct Command {
+    pub name: &'static str,
+    pub help: &'static str,
+    pub run: fn(&[&str], &mut Ctx),
+}
+
+impl Shell {
+    pub fn new() -> Self {
+        Self { line: String::new(), history: Vec::new() }
+    }
+
+    /// Runs until told to stop. Polls rather than waits on an interrupt,
+    /// which is the same bargain the keyboard driver already made.
+    pub fn run(&mut self, table: &[Command], ctx: &mut Ctx) {
+        crate::keyboard::drain();
+        crate::serial_print!("\n{}", PROMPT);
+        crate::screen::_print(format_args!("{}", PROMPT));
+
+        loop {
+            // Either source. The keyboard is nothing on a laptop with
+            // no PS/2 emulation; serial is nothing on a machine with no
+            // port. Taking both means one shell works everywhere.
+            let ch = match crate::serial::poll() {
+                Some(c) => c,
+                None => match crate::keyboard::poll_press().and_then(crate::keyboard::to_char) {
+                    Some(c) => c,
+                    None => {
+                        core::hint::spin_loop();
+                        continue;
+                    }
+                },
+            };
+
+            match ch {
+                '\n' => {
+                    crate::serial_println!("");
+                    let line = core::mem::take(&mut self.line);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        self.history.push(String::from(trimmed));
+                        if self.dispatch(trimmed, table, ctx) {
+                            return;
+                        }
+                    }
+                    crate::serial_print!("{}", PROMPT);
+                    crate::screen::_print(format_args!("{}", PROMPT));
+                }
+                '\x1b' => {
+                    crate::serial_println!("");
+                    crate::serial_println!("  bye.");
+                    return;
+                }
+                '\x08' => {
+                    if self.line.pop().is_some() {
+                        // Back up, overwrite, back up again — there is
+                        // no terminal underneath doing this for us.
+                        crate::serial_print!("\x08 \x08");
+                    }
+                }
+                c if self.line.len() < MAX => {
+                    self.line.push(c);
+                    // Echo, because nothing else will. There is no line
+                    // discipline underneath this.
+                    crate::serial_print!("{}", c);
+                    crate::screen::_print(format_args!("{}", c));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns true if the shell should exit.
+    fn dispatch(&mut self, line: &str, table: &[Command], ctx: &mut Ctx) -> bool {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let Some(&name) = parts.first() else { return false };
+
+        if name == "exit" || name == "quit" {
+            return true;
+        }
+        if name == "help" || name == "?" {
+            crate::serial_println!("  commands:");
+            for c in table {
+                crate::serial_println!("    {:<10} {}", c.name, c.help);
+            }
+            crate::serial_println!("    {:<10} {}", "help", "this");
+            crate::serial_println!("    {:<10} {}", "exit", "leave the shell");
+            return false;
+        }
+        if name == "history" {
+            for (i, h) in self.history.iter().enumerate() {
+                crate::serial_println!("    {:>3}  {}", i + 1, h);
+            }
+            return false;
+        }
+
+        match table.iter().find(|c| c.name == name) {
+            Some(c) => (c.run)(&parts[1..], ctx),
+            None => crate::serial_println!("  no such command: {}. try help.", name),
+        }
+        false
+    }
+}
+
+/// Parses a number, accepting 0x for hex because half of what gets
+/// typed at a kernel prompt is an address.
+pub fn number(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if let Some(h) = s.strip_prefix("0x") {
+        u64::from_str_radix(h, 16).ok()
+    } else {
+        s.parse().ok()
+    }
+}

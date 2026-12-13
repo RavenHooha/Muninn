@@ -1,0 +1,62 @@
+"""Boots Heka and talks to its shell over a socket.
+
+QEMU's stdio character device does not forward piped input on Windows,
+so the guest's serial port is exposed as a TCP socket instead. That also
+makes a shell session scriptable: boot, wait for the prompt, send
+commands, keep everything that came back.
+"""
+import socket, subprocess, sys, time, os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+QEMU = r"C:\Program Files\qemu\qemu-system-x86_64.exe"
+PORT = 4555
+
+cmds = sys.argv[1:] or ["help", "exit"]
+
+args = [
+    QEMU, "-accel", "whpx", "-smp", "4",
+    "-drive", f"format=raw,file={ROOT}/target/heka-bios.img",
+    "-drive", f"file={ROOT}/target/heka-disk.img,if=none,id=nvm,format=raw",
+    "-device", "nvme,serial=heka0,drive=nvm",
+    "-serial", f"tcp:127.0.0.1:{PORT},server,nowait",
+    "-m", "4096M", "-no-reboot", "-display", "none",
+]
+qemu = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+s = None
+for _ in range(100):
+    try:
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=2)
+        break
+    except OSError:
+        time.sleep(0.1)
+if s is None:
+    qemu.kill()
+    sys.exit("could not reach the guest's serial port")
+
+s.settimeout(0.5)
+out = bytearray()
+
+def pump(seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            b = s.recv(4096)
+            if not b:
+                return
+            out.extend(b)
+        except socket.timeout:
+            pass
+
+# Wait for the prompt rather than guessing how long boot takes.
+end = time.time() + 180
+while b"heka>" not in out and time.time() < end:
+    pump(0.5)
+
+for c in cmds:
+    s.sendall(c.encode() + b"\r")
+    pump(6 if c.startswith(("contend", "chase")) else 2)
+
+pump(2)
+qemu.terminate()
+sys.stdout.write(out.decode("utf-8", "replace"))

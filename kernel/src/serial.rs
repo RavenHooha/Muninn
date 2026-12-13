@@ -62,3 +62,28 @@ macro_rules! serial_println {
         $crate::serial::_both(format_args!("{}\n", format_args!($($arg)*)))
     );
 }
+
+/// A character typed at the serial port, if one is waiting.
+///
+/// The shell reads the PS/2 keyboard, which does not exist on the
+/// laptop and is not where input comes from in a headless emulator
+/// either. Reading both means one shell works in both places — and a
+/// machine with a real serial port gets a console for free.
+pub fn poll() -> Option<char> {
+    use x86_64::instructions::port::Port;
+    unsafe {
+        // Line status register, bit 0: a byte has arrived.
+        if Port::<u8>::new(0x3FD).read() & 1 == 0 {
+            return None;
+        }
+        let b = Port::<u8>::new(0x3F8).read();
+        match b {
+            // Terminals send carriage return for the enter key.
+            b'\r' | b'\n' => Some('\n'),
+            0x7F | 0x08 => Some('\x08'),
+            0x1B => Some('\x1b'),
+            0x20..=0x7E => Some(b as char),
+            _ => None,
+        }
+    }
+}
