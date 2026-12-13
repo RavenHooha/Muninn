@@ -5,8 +5,9 @@
 //! and this builds for the host, and one workspace cannot hold two default
 //! targets without a fight. So this shells out to a second cargo.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{exit, Command};
+use std::process::{exit, Command, Stdio};
 
 fn main() {
     let run = std::env::args().any(|a| a == "run");
@@ -61,7 +62,20 @@ fn main() {
         // every working set size until this was turned on.
         let accel = if std::env::args().any(|a| a == "tcg") { "tcg" } else { "whpx" };
         println!("accel:      {}", accel);
-        let status = Command::new(&qemu)
+        // Kept, rather than scrolling past in a terminal. Hardware runs
+        // leave no trace at all — no disk driver, no network — so the
+        // emulated ones are the only history there is, and a run you
+        // cannot diff against the last one is not a measurement.
+        let logs = root.join("runs");
+        std::fs::create_dir_all(&logs).ok();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = logs.join(format!("{stamp}-{accel}.log"));
+        let mut file = std::fs::File::create(&path).ok();
+
+        let mut child = Command::new(&qemu)
             .args([
                 "-accel",
                 accel,
@@ -83,8 +97,20 @@ fn main() {
                 "-d",
                 "guest_errors",
             ])
-            .status()
+            .stdout(Stdio::piped())
+            .spawn()
             .expect("failed to launch qemu");
+
+        if let Some(out) = child.stdout.take() {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                println!("{line}");
+                if let Some(f) = file.as_mut() {
+                    writeln!(f, "{line}").ok();
+                }
+            }
+        }
+        let status = child.wait().expect("qemu did not exit cleanly");
+        println!("log:        {}", path.display());
         exit(status.code().unwrap_or(0));
     }
 }
