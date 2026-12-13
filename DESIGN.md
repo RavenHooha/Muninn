@@ -374,3 +374,50 @@ victim that fits in L2, and the reason the size sweep exists at all.
 
 Single run of the corrected method. The shape matches what the cache
 hierarchy predicts, which is the main reason to believe it.
+
+
+---
+
+# On the hardware, with fifteen neighbours
+
+Same experiment on the laptop — sixteen cores, 16 MiB of L3, no
+hypervisor — with every other core streaming rather than three.
+
+```
+victim size    alone    loud    effect
+    128 KiB      10      12      120%
+    512 KiB      10     480      within noise, spread 1123
+   4096 KiB      38    1725     4539%
+  24576 KiB     195    1750      897%
+```
+
+**Forty-five times.** Work that depends on shared L3 takes 45x longer
+when the rest of the machine is busy, and nothing ran on its core. At
+sixty frames a second that band is the difference between a frame and a
+slideshow.
+
+The L2 boundary is worse than slow, it is unstable: a spread of 1123
+cycles on a median of 10. Sometimes the working set fits and sometimes
+it has been evicted, and nothing in software decides which.
+
+Even past L3, where the work was already going to memory, it is 9x
+worse — that is the memory bus itself being taken, not the cache.
+
+## The hardware can fix it
+
+```
+[ok]  cache partitioning   the hardware can enforce a share
+```
+
+CPUID 8000_0020 reports L3 allocation enforcement on this part. AMD's
+L3 QoS has historically been an EPYC feature and the expectation here
+was that a mobile Ryzen would not have it. It does.
+
+So `Lease::cache_ways()` can stop returning None. The gap between what a
+lease claims and what it enforces is closable on the machine this is
+being built for, and the thing that closes it is sitting in the silicon
+unused.
+
+That makes CAT the next thing worth building — ahead of userland, ahead
+of storage. A 45x effect with a hardware remedy available is not a
+future dimension of the design. It is the design.
