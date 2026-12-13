@@ -169,6 +169,48 @@ impl Device {
         }
     }
 
+    /// Puts the device into D3hot and brings it straight back.
+    ///
+    /// The last lever when a controller will not reset itself. A
+    /// function level reset is the clean way, and on this laptop's
+    /// xHCI controllers Device Capabilities says there is not one. The
+    /// power transition is the older way: on the move out of D3hot a
+    /// device is required to reinitialise its internal state, which is
+    /// most of what a reset was for.
+    ///
+    /// It is not free. The device forgets everything, including its
+    /// BARs on some hardware, so the caller re-enables it afterwards.
+    /// Only worth reaching for when the alternative is a controller
+    /// that is not going to work at all.
+    ///
+    /// Returns false when there is no power management capability to
+    /// use, which is the one case where this cannot be attempted.
+    pub fn power_cycle(&self) -> bool {
+        let Some(pm) = self.capability(0x01) else { return false };
+
+        let pmcsr = self.at.read(pm + 4);
+        // Into D3hot. The spec allows 10ms to get there.
+        self.at.write(pm + 4, (pmcsr & !0b11) | 0b11);
+        let until = crate::time::cycles() + crate::time::ms(20);
+        while crate::time::cycles() < until {
+            core::hint::spin_loop();
+        }
+
+        // And back to D0. Coming out of D3hot, nothing else may be
+        // touched for 10ms; twenty, because this path exists for
+        // hardware that has already been difficult.
+        let pmcsr = self.at.read(pm + 4);
+        self.at.write(pm + 4, pmcsr & !0b11);
+        let until = crate::time::cycles() + crate::time::ms(20);
+        while crate::time::cycles() < until {
+            core::hint::spin_loop();
+        }
+
+        // Bus mastering and memory decoding do not survive it.
+        self.enable();
+        true
+    }
+
     /// Find a capability by id, returning its offset in config space.
     fn capability(&self, id: u8) -> Option<u8> {
         if self.at.read(0x04) & (1 << 20) == 0 {

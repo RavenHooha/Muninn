@@ -97,6 +97,212 @@ pub unsafe fn topology(phys_offset: VirtAddr, rsdp: u64) -> Option<Topology> {
     None
 }
 
+// ---- turning the machine off ----------------------------------------
+
+/// What the firmware says is needed to reach S5, soft off.
+#[derive(Clone, Copy)]
+pub struct PowerOff {
+    pm1a: u16,
+    pm1b: u16,
+    slp_typ_a: u16,
+    slp_typ_b: u16,
+    smi_cmd: u16,
+    acpi_enable: u8,
+}
+
+/// Finds the registers and the magic numbers for soft off.
+///
+/// This exists because of a loop. A boot where no keyboard comes up -
+/// and on this machine that is a boot where the USB controllers would
+/// not reset - has no way to reach the shell, so no way to run the
+/// command that stops the controllers before the power goes. The only
+/// way out is holding the button, which drops the power with every
+/// controller still running, which is the leading suspect for why the
+/// *next* boot comes up with controllers that will not reset.
+///
+/// A kernel that can turn the machine off itself does not have that
+/// loop. It is also the correct thing for a kernel to be able to do.
+///
+/// # Safety
+/// `rsdp` must be what the firmware reported and physical memory must
+/// be mapped at `phys_offset`.
+pub unsafe fn power_off_method(phys_offset: VirtAddr, rsdp: u64) -> Option<PowerOff> {
+    let fadt = unsafe { find_table(phys_offset, rsdp, b"FACP")? };
+    let f = fadt as *const u8;
+
+    let smi_cmd = unsafe { (f.add(48) as *const u32).read_unaligned() } as u16;
+    let acpi_enable = unsafe { *f.add(52) };
+    let pm1a = unsafe { (f.add(64) as *const u32).read_unaligned() } as u16;
+    let pm1b = unsafe { (f.add(68) as *const u32).read_unaligned() } as u16;
+    if pm1a == 0 {
+        return None;
+    }
+
+    // The DSDT, where the firmware keeps what S5 actually means on this
+    // board. Prefer the 64-bit pointer; fall back to the 32-bit one.
+    let x_dsdt = unsafe { (f.add(140) as *const u64).read_unaligned() };
+    let dsdt_phys = if unsafe { (*fadt).length } >= 148 && x_dsdt != 0 {
+        x_dsdt
+    } else {
+        (unsafe { (f.add(40) as *const u32).read_unaligned() }) as u64
+    };
+    let dsdt: *const Sdt = unsafe { at(phys_offset, dsdt_phys) };
+    if unsafe { (*dsdt).signature } != *b"DSDT" {
+        return None;
+    }
+    let (slp_typ_a, slp_typ_b) = unsafe { find_s5(dsdt)? };
+
+    Some(PowerOff { pm1a, pm1b, slp_typ_a, slp_typ_b, smi_cmd, acpi_enable })
+}
+
+unsafe fn find_table(
+    phys_offset: VirtAddr,
+    rsdp: u64,
+    want: &[u8; 4],
+) -> Option<*const Sdt> {
+    let p: *const u8 = unsafe { at(phys_offset, rsdp) };
+    if unsafe { core::slice::from_raw_parts(p, 8) } != b"RSD PTR " {
+        return None;
+    }
+    let revision = unsafe { *p.add(15) };
+    let (sdt_phys, wide) = if revision >= 2 {
+        (unsafe { (p.add(24) as *const u64).read_unaligned() }, true)
+    } else {
+        (unsafe { (p.add(16) as *const u32).read_unaligned() } as u64, false)
+    };
+    let root: *const Sdt = unsafe { at(phys_offset, sdt_phys) };
+    let len = unsafe { (*root).length } as usize;
+    if len <= core::mem::size_of::<Sdt>() {
+        return None;
+    }
+    let entries = (len - core::mem::size_of::<Sdt>()) / if wide { 8 } else { 4 };
+    let table_base = unsafe { (root as *const u8).add(core::mem::size_of::<Sdt>()) };
+    for i in 0..entries {
+        let child_phys = unsafe {
+            if wide {
+                (table_base.add(i * 8) as *const u64).read_unaligned()
+            } else {
+                (table_base.add(i * 4) as *const u32).read_unaligned() as u64
+            }
+        };
+        let child: *const Sdt = unsafe { at(phys_offset, child_phys) };
+        if unsafe { (*child).signature } == *want {
+            return Some(child);
+        }
+    }
+    None
+}
+
+/// Digs the two sleep-type values out of the DSDT.
+///
+/// Properly this means interpreting AML, which is a bytecode with a
+/// namespace and an interpreter behind it, and writing one of those to
+/// find four bits is not a trade worth making. The `_S5_` object has a
+/// fixed shape wherever it appears: the name, a package, and two small
+/// integers. Finding the name and decoding what follows is a dozen
+/// lines and has been how small kernels do this for twenty years.
+///
+/// It is a parser for one shape and not a general one. If the shape is
+/// not there, this says so rather than guessing - a wrong sleep type
+/// does not turn the machine off, it does something else.
+unsafe fn find_s5(dsdt: *const Sdt) -> Option<(u16, u16)> {
+    let len = unsafe { (*dsdt).length } as usize;
+    let body = unsafe {
+        core::slice::from_raw_parts(dsdt as *const u8, len)
+    };
+    let mut i = 36;
+    while i + 8 < len {
+        if &body[i..i + 4] == b"_S5_" {
+            let mut j = i + 4;
+            // NameOp may precede the name; what follows it is a package.
+            if body[j] != 0x12 {
+                // Skip a possible preceding byte pattern and look ahead
+                // a little for the PackageOp.
+                let limit = (j + 4).min(len);
+                while j < limit && body[j] != 0x12 {
+                    j += 1;
+                }
+                if j >= limit {
+                    i += 1;
+                    continue;
+                }
+            }
+            j += 1; // past PackageOp
+            // PkgLength: the top two bits say how many extra bytes it
+            // uses. We do not need the value, only its width.
+            let extra = (body[j] >> 6) as usize;
+            j += 1 + extra;
+            j += 1; // NumElements
+            let a = unsafe { small_int(body, &mut j)? };
+            let b = unsafe { small_int(body, &mut j).unwrap_or(0) };
+            return Some((a, b));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// One AML integer, in the only encodings `_S5_` ever uses.
+unsafe fn small_int(body: &[u8], j: &mut usize) -> Option<u16> {
+    let v = match *body.get(*j)? {
+        0x00 => { *j += 1; 0 }            // ZeroOp
+        0x01 => { *j += 1; 1 }            // OneOp
+        0x0A => { let v = *body.get(*j + 1)? as u16; *j += 2; v }  // BytePrefix
+        0x0B => {
+            let v = u16::from_le_bytes([*body.get(*j + 1)?, *body.get(*j + 2)?]);
+            *j += 3;
+            v
+        }
+        _ => return None,
+    };
+    Some(v)
+}
+
+impl PowerOff {
+    /// Turns the machine off. Does not return if it works.
+    ///
+    /// # Safety
+    /// Everything that needed stopping should already be stopped. The
+    /// power goes without further notice.
+    pub unsafe fn now(&self) -> ! {
+        use x86_64::instructions::port::Port;
+
+        unsafe {
+            // ACPI mode has to be on, or the sleep registers are not
+            // listening. Firmware that booted us through UEFI has
+            // usually done this already; one that has not needs asking,
+            // and asking twice is harmless.
+            let mut pm1a: Port<u16> = Port::new(self.pm1a);
+            if pm1a.read() & 1 == 0 && self.smi_cmd != 0 {
+                let mut smi: Port<u8> = Port::new(self.smi_cmd);
+                smi.write(self.acpi_enable);
+                // It can take a moment to take effect.
+                let until = crate::time::cycles() + crate::time::ms(100);
+                while crate::time::cycles() < until {
+                    core::hint::spin_loop();
+                }
+            }
+
+            const SLP_EN: u16 = 1 << 13;
+            pm1a.write((self.slp_typ_a << 10) | SLP_EN);
+            if self.pm1b != 0 {
+                let mut pm1b: Port<u16> = Port::new(self.pm1b);
+                pm1b.write((self.slp_typ_b << 10) | SLP_EN);
+            }
+        }
+
+        // Still here: the firmware did not take it.
+        crate::serial_println!("  the firmware would not turn the machine off.");
+        loop {
+            x86_64::instructions::hlt();
+        }
+    }
+
+    pub fn describe(&self) -> (u16, u16, u16) {
+        (self.pm1a, self.slp_typ_a, self.slp_typ_b)
+    }
+}
+
 /// Walks the MADT's variable-length entry list.
 unsafe fn madt(t: *const Sdt, _phys_offset: VirtAddr) -> Topology {
     let base = t as *const u8;
@@ -145,4 +351,16 @@ unsafe fn madt(t: *const Sdt, _phys_offset: VirtAddr) -> Topology {
 
     let bsp = crate::apic::id();
     Topology { cpus, lapic_phys, bsp }
+}
+
+/// The method, kept for whoever asks later. The shell has no boot
+/// information and the kernel only walks the tables once.
+static METHOD: spin::Mutex<Option<PowerOff>> = spin::Mutex::new(None);
+
+pub fn remember_power_off(m: PowerOff) {
+    *METHOD.lock() = Some(m);
+}
+
+pub fn power_off() -> Option<PowerOff> {
+    *METHOD.lock()
 }

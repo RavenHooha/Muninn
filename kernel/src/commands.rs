@@ -28,7 +28,25 @@ pub const TABLE: &[Command] = &[
     Command { name: "diag", help: "the hardware dump again, a page at a time", run: diag },
     Command { name: "crash", help: "crash <pf|gp|ud|div> - fault on purpose", run: crash },
     Command { name: "ps2", help: "ps2 [seconds] - does the legacy port deliver keys", run: ps2 },
+    Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
+
+/// Turns the machine off, properly.
+///
+/// Holding the button cuts the power with everything still running.
+/// This stops the controllers and the disk first and then asks the
+/// firmware, which is what an operating system is supposed to do and
+/// also removes a variable from a problem we have not solved.
+fn poweroff(_: &[&str], ctx: &mut Ctx) {
+    let Some(off) = crate::acpi::power_off() else {
+        crate::serial_println!("  no acpi power-off method on this machine.");
+        return;
+    };
+    crate::serial_println!("  stopping everything...");
+    crate::quiesce(ctx.nvme.as_deref_mut());
+    crate::serial_println!("  off.");
+    unsafe { off.now() }
+}
 
 /// Asks whether the legacy keyboard controller delivers anything.
 ///

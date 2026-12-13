@@ -56,6 +56,10 @@ def pump(seconds):
             out.extend(b)
         except socket.timeout:
             pass
+        except OSError:
+            # The guest turned the machine off and qemu went with it.
+            # That is a result, not a crash.
+            return
 
 # Wait for the prompt rather than guessing how long boot takes.
 end = time.time() + 180

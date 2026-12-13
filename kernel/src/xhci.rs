@@ -421,18 +421,32 @@ impl Xhci {
                 at, vendor: 0, id: 0, class: 0x0C, subclass: 0x03,
                 prog_if: 0x30, header: 0,
             };
+            // Two levers, in order of how much they cost. A function
+            // level reset is the clean one and these controllers do
+            // not have it; the power transition is the old one and
+            // every device with power management does.
+            let mut how = "function reset";
             if !device.flr() {
-                crate::diag!("xhci {:02x}:{:02x}.{} has no function level reset",
+                crate::diag!("xhci {:02x}:{:02x}.{} has no function level reset - power cycling",
                              at.bus, at.device, at.function);
-                return None;
+                if !device.power_cycle() {
+                    crate::diag!("xhci {:02x}:{:02x}.{} has no power management either",
+                                 at.bus, at.device, at.function);
+                    return None;
+                }
+                how = "a trip through D3";
+                // The window may not survive the device forgetting its
+                // BARs, so the operational base is re-read rather than
+                // assumed.
+                d.caplength_again();
             }
             d.w32(d.op + USBCMD as u64, CMD_RESET);
             if !d.wait_for(|x| x.r32(x.op + USBCMD as u64) & CMD_RESET == 0, 1000) {
-                crate::diag!("xhci still will not reset after a function reset: usbcmd {:#x}",
-                             d.r32(d.op + USBCMD as u64));
+                crate::diag!("xhci still will not reset after {}: usbcmd {:#x}",
+                             how, d.r32(d.op + USBCMD as u64));
                 return None;
             }
-            crate::diag!("xhci recovered by function reset");
+            crate::diag!("xhci recovered by {}", how);
         }
         if !d.wait_for(|x| x.r32(x.op + USBSTS as u64) & STS_NOT_READY == 0, 1000) {
             crate::diag!("xhci stayed not-ready: usbsts {:#x}",
@@ -806,6 +820,20 @@ impl Xhci {
         let out = f(self);
         self.patience = was;
         out
+    }
+
+    /// Re-reads the capability length and recomputes where the
+    /// operational registers start.
+    ///
+    /// A device that has just been through D3 has reinitialised, and
+    /// anything cached from before it went is a guess. This is cheap
+    /// and the alternative is reading registers at an offset the
+    /// controller no longer agrees with.
+    fn caplength_again(&mut self) {
+        let len = (self.r32(self.cap) & 0xFF) as u64;
+        if len != 0 {
+            self.op = self.cap + len;
+        }
     }
 
     pub fn noop(&mut self) -> bool {

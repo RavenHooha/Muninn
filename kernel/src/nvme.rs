@@ -172,16 +172,21 @@ impl Nvme {
                     at, vendor: 0, id: 0, class: 0x01, subclass: 0x08,
                     prog_if: 0x02, header: 0,
                 };
+                let mut how = "function reset";
                 if !device.flr() {
-                    crate::diag!("nvme has no function level reset");
-                    return None;
+                    crate::diag!("nvme has no function level reset - power cycling");
+                    if !device.power_cycle() {
+                        crate::diag!("nvme has no power management either");
+                        return None;
+                    }
+                    how = "a trip through D3";
                 }
                 if !d.wait_ready(false) {
-                    crate::diag!("nvme still busy after a function reset: csts {:#x}",
-                                 d.reg32(CSTS));
+                    crate::diag!("nvme still busy after {}: csts {:#x}",
+                                 how, d.reg32(CSTS));
                     return None;
                 }
-                crate::diag!("nvme recovered by function reset");
+                crate::diag!("nvme recovered by {}", how);
             }
         }
 

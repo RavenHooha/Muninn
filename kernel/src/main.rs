@@ -300,6 +300,16 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     println!("  starting the other cores.");
 
     if let Some(rsdp) = boot_info.rsdp_addr.into_option() {
+        // Found now and kept, because the shell has no boot_info and a
+        // machine that cannot turn itself off is a machine somebody has
+        // to hold a button on.
+        if let Some(off) = unsafe { acpi::power_off_method(phys_offset, rsdp) } {
+            let (port, a, b) = off.describe();
+            serial_println!("  power off: pm1a {:#x}, sleep type {} / {}", port, a, b);
+            acpi::remember_power_off(off);
+        } else {
+            serial_println!("  no acpi power-off method - the button is the only way");
+        }
         if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
             bring_up(&t, phys_offset, &mut mapper, &mut frames);
             parallel(percpu::installed() as u32);
@@ -1882,7 +1892,7 @@ fn prove() {
 }
 
 /// Stop every controller we started.
-fn quiesce(disk: Option<&mut nvme::Nvme>) {
+pub fn quiesce(disk: Option<&mut nvme::Nvme>) {
     let mut stopped = 0;
     if let Some(mut held) = usb::STACK.try_lock() {
         for stack in held.iter_mut() {
