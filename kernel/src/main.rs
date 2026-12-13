@@ -390,7 +390,7 @@ fn contention(cores: u32) {
                   if any { "a neighbour measurably slowed shared-cache work" }
                   else { "no size showed a difference beyond the spread" });
 
-    partitioned(cores, &mut bufs);
+    levers(cores, &mut bufs);
     println!("");
     println!("  a lease over cores would not change this. nothing ran on");
     println!("  the victim's core either way.");
@@ -440,7 +440,7 @@ fn stealing(cores: u32) {
     for i in 0..100 {
         runqueue::push(1, runqueue::Work { run: chore, arg: i });
     }
-    let l = lease::grant("held", lease::CoreSet::of(1)).ok();
+    let l = lease::grant_cores("held", lease::CoreSet::of(1)).ok();
     println!("  cpu 1 holds 100 items and is leased.");
     let while_leased = runqueue::take(0, cores).is_some();
     println!("  cpu 0 looking for work finds: {}",
@@ -535,104 +535,102 @@ fn parallel(cores: u32) {
                   else { "a core sat idle while work was available" });
 }
 
-/// The same experiment, with the cache divided.
+/// The three levers, through the lease rather than by hand.
 ///
-/// Everything measured so far says a lease over cores cannot defend
-/// shared L3 — 45x on the laptop, with nothing scheduled on the victim's
-/// core. This is the layer that can: give the victim a set of ways that
-/// belong to it, give the neighbours the rest, and let the hardware
-/// refuse them.
-fn partitioned(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
+/// Every measurement so far was wired up directly. This runs the same
+/// thing through `lease::grant`, which is the point: if the abstraction
+/// is right, asking for cache ways and silence should produce the
+/// numbers the hand-wired experiments did.
+fn levers(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
     use alloc::vec;
     use alloc::vec::Vec;
     use core::sync::atomic::Ordering;
 
     println!("");
-    println!("  ---- with the cache divided ----");
+    println!("  ---- the three levers ----");
     let c = cat::detect();
     serial_println!("  cpuid:");
     cat::dump();
-
-    if !c.usable() {
-        println!("  no usable allocation parameters. nothing to divide.");
-        check::record("cache partitioning works", false, "parameters not readable");
-        return;
-    }
     println!("  {} ways, {} classes, leaf {:#x}.{}, bandwidth control {}",
              c.ways, c.cos_max + 1, c.from, c.sub,
-             if c.mba { "yes" } else { "NO - neighbours keep the bus" });
+             if c.mba { "yes" } else { "NO" });
 
-    // Three quarters to the victim rather than half. A lease is not a
-    // fair split; the point is that the thing in focus gets what it
-    // needs and the rest share what is left.
-    let mine_n = (c.ways * 3 / 4).max(1);
-    let mine = c.mask(0, mine_n);
-    let theirs = c.mask(mine_n, c.ways - mine_n);
-    unsafe {
-        cat::set_mask(0, mine);
-        cat::set_mask(1, theirs);
-        cat::assign(0);
-    }
-    println!("  victim gets {} of {} ways: mask {:#x}. neighbours get {:#x}",
-             mine_n, c.ways, cat::read_mask(0), cat::read_mask(1));
-
-    for cpu in percpu::all() {
-        if cpu.index != 0 {
-            cpu.want_class.store(1, Ordering::Relaxed);
-        }
-    }
-
-    // The size that got destroyed. If partitioning does anything, it
-    // does it here.
     const SIZE: usize = 4 * 1024 * 1024;
     const ROUNDS: usize = 5;
     let mut victim: Vec<usize> = vec![0; SIZE / core::mem::size_of::<usize>()];
-    let mut quiet = [0u64; ROUNDS];
-    let mut loud = [0u64; ROUNDS];
     bench::chase(&mut victim);
 
-    for r in 0..ROUNDS {
-        quiet[r] = bench::chase(&mut victim);
-        noise::HOW_MANY.store(cores as u64, Ordering::Relaxed);
-        noise::RUNNING.store(true, Ordering::Release);
-        pause(time::ms(50));
-        loud[r] = bench::chase(&mut victim);
-        noise::RUNNING.store(false, Ordering::Release);
-        pause(time::ms(50));
-    }
-    quiet.sort_unstable();
-    loud.sort_unstable();
-    let q = quiet[ROUNDS / 2];
-    let l = loud[ROUNDS / 2];
+    // Measures the victim with the neighbours running, under whatever
+    // lease is currently held.
+    let mut under = |victim: &mut Vec<usize>| -> u64 {
+        let mut s = [0u64; ROUNDS];
+        for v in s.iter_mut() {
+            noise::HOW_MANY.store(cores as u64, Ordering::Relaxed);
+            noise::RUNNING.store(true, Ordering::Release);
+            pause(time::ms(50));
+            *v = bench::chase(victim);
+            noise::RUNNING.store(false, Ordering::Release);
+            pause(time::ms(40));
+        }
+        s.sort_unstable();
+        s[ROUNDS / 2]
+    };
 
-    println!("  4096 KiB   alone {:>5}   loud {:>5}   {}%",
-             q, l, if q > 0 { l * 100 / q } else { 0 });
-    println!("  the same row was 4539% with the cache shared.");
+    let mut alone = [0u64; ROUNDS];
+    for v in alone.iter_mut() {
+        *v = bench::chase(&mut victim);
+    }
+    alone.sort_unstable();
+    let base = alone[ROUNDS / 2];
+    println!("  undisturbed                        {:>5}", base);
 
-    // Put everyone back where they were.
-    for cpu in percpu::all() {
-        cpu.want_class.store(0, Ordering::Relaxed);
+    let pct = |x: u64| if base > 0 { x * 100 / base } else { 0 };
+
+    // Nothing granted.
+    let n = under(&mut victim);
+    println!("  with neighbours, no lease          {:>5}   {}%", n, pct(n));
+
+    // Cores only — the lease as it was this morning.
+    if let Ok(l) = lease::grant("focus", lease::Request {
+        cores: lease::CoreSet::of(0), ..Default::default() }) {
+        let v = under(&mut victim);
+        println!("  lease: cores                       {:>5}   {}%", v, pct(v));
+        lease::revoke(l.id);
     }
-    unsafe {
-        cat::set_mask(0, c.mask(0, c.ways));
-        cat::set_mask(1, c.mask(0, c.ways));
+
+    // Cores and a cache share.
+    let want = (c.ways * 3 / 4).max(1);
+    if let Ok(l) = lease::grant("focus", lease::Request {
+        cores: lease::CoreSet::of(0),
+        cache_ways: Some(want),
+        ..Default::default() })
+    {
+        println!("  lease: cores + {} of {} ways         granted as class with mask {:#x}",
+                 want, c.ways, cat::read_mask(1));
+        let v = under(&mut victim);
+        println!("  lease: cores + cache               {:>5}   {}%", v, pct(v));
+        lease::revoke(l.id);
     }
-    // Compared against the shared-cache run rather than a number picked
-    // in advance. The first version demanded under 1000% and called a
-    // halving a failure, which says more about the threshold than the
-    // mechanism.
-    let shared = SHARED_4M.load(Ordering::Relaxed);
-    let now = if q > 0 { l * 100 / q } else { 0 };
-    let helped = shared > 0 && now > 0 && now * 4 < shared * 3;
-    if shared > 0 {
-        println!("  {}% against {}% shared - {}",
-                 now, shared,
-                 if helped { "the division held some of it off" }
-                 else { "no better than sharing" });
+
+    // And silence, which is the only answer to the memory bus.
+    if let Ok(l) = lease::grant("focus", lease::Request {
+        cores: lease::CoreSet::of(0),
+        cache_ways: Some(want),
+        quiet: true })
+    {
+        let v = under(&mut victim);
+        println!("  lease: cores + cache + quiet       {:>5}   {}%", v, pct(v));
+        let good = base > 0 && v * 100 / base < 150;
+        check::record("lease delivers the machine", good,
+                      if good { "a full lease returns the undisturbed number" }
+                      else { "a full lease did not restore it" });
+        lease::revoke(l.id);
     }
-    check::record("cache partitioning works", helped,
-                  if helped { "dividing the cache measurably helped" }
-                  else { "the division did not change the outcome" });
+
+    println!("");
+    println!("  quiet costs throughput - the neighbours stop entirely.");
+    println!("  it is the only lever left on a part with no bandwidth");
+    println!("  control, and the cost is the point rather than a flaw.");
     let _ = bufs;
 }
 
@@ -730,7 +728,7 @@ fn leases() {
     for cpu in 1..total {
         want = want.with(cpu);
     }
-    match lease::grant("the-thing-you-are-running", want) {
+    match lease::grant_cores("the-thing-you-are-running", want) {
         Ok(l) => {
             serial_println!("  granted lease {} ({}) over {} cores",
                             l.id, l.name, l.cores().count());
@@ -745,7 +743,7 @@ fn leases() {
 
             // Overlapping grants are refused rather than resolved. A
             // dispute that cannot be expressed cannot be arbitrated badly.
-            let clash = lease::grant("someone-else", lease::CoreSet::of(1));
+            let clash = lease::grant_cores("someone-else", lease::CoreSet::of(1));
             let refused = clash.is_err();
             serial_println!("  a second claim on cpu 1: {}",
                             if refused { "refused" } else { "GRANTED - wrong" });

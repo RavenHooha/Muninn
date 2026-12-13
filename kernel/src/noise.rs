@@ -23,7 +23,12 @@ pub static HOW_MANY: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn wanted(cpu: u32) -> bool {
-    RUNNING.load(Ordering::Relaxed) && (cpu as u64) <= HOW_MANY.load(Ordering::Relaxed)
+    // Background work is exactly what a quiet lease exists to stop. On
+    // hardware with no bandwidth enforcement this is the only thing that
+    // can: not running is the control.
+    !crate::lease::quiet_held()
+        && RUNNING.load(Ordering::Relaxed)
+        && (cpu as u64) <= HOW_MANY.load(Ordering::Relaxed)
 }
 /// Bytes touched by every noise core together, so the noise can be shown
 /// to have actually happened rather than assumed.

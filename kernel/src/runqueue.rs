@@ -94,6 +94,12 @@ pub fn take(cpu: u32, cores: u32) -> Option<Work> {
         OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
         return Some(w);
     }
+    // Nothing in the free pool runs while something holds silence. This
+    // is the expensive lever and the honest one: cores idle on purpose,
+    // and the memory bus belongs to whoever asked for it.
+    if crate::lease::quiet_held() && crate::lease::is_free(cpu) {
+        return None;
+    }
     if !crate::lease::is_free(cpu) {
         // A leased core does not go hunting. Its holder decides what it
         // runs, and wandering off to help the free pool is exactly the

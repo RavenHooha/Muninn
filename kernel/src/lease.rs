@@ -52,14 +52,32 @@ impl CoreSet {
     }
 }
 
-/// What a lease grants. Every field beyond `cores` is here so that the
-/// callers exist before the implementations do — adding a dimension later
-/// then touches one file instead of every subsystem that forgot to ask.
+/// What is being asked for.
+///
+/// Three levers, because the measurements say three things are needed
+/// and that one of them is not CPU time. Cores stop interruption and are
+/// worth little alone. Cache ways stop eviction and are worth about half
+/// the damage. Silence is the only answer to the other half, because
+/// this hardware cannot limit memory bandwidth and no software can.
+#[derive(Clone, Copy, Default)]
+pub struct Request {
+    pub cores: CoreSet,
+    /// Ways of the last-level cache, reserved for this holder alone.
+    pub cache_ways: Option<u32>,
+    /// Nothing else may run while this is held. The expensive one: it
+    /// buys the memory bus back by leaving cores idle on purpose.
+    pub quiet: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct Lease {
     pub id: LeaseId,
     pub name: &'static str,
     cores: CoreSet,
+    ways: Option<u32>,
+    /// Cache class this lease was given, if any.
+    cos: u32,
+    quiet: bool,
 }
 
 impl Lease {
@@ -78,9 +96,14 @@ impl Lease {
         None
     }
 
-    /// L3 ways, through CAT. There is no CAT driver yet.
-    pub fn cache_ways(&self) -> Option<u8> {
-        None
+    /// L3 ways, reserved in hardware. No longer a promise for later.
+    pub fn cache_ways(&self) -> Option<u32> {
+        self.ways
+    }
+
+    /// Whether anything else is permitted to run alongside.
+    pub fn is_quiet(&self) -> bool {
+        self.quiet
     }
 
     /// Memory bandwidth share, through MBA. Not yet.
@@ -109,6 +132,17 @@ static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { next_id: 1, held: [None; 32] 
 static OWNER: [AtomicU64; crate::percpu::MAX_CPUS] =
     [const { AtomicU64::new(FREE_POOL) }; crate::percpu::MAX_CPUS];
 
+/// Set while a lease demands silence. Read on the fast path by anything
+/// about to start background work, which is why it is one relaxed load
+/// rather than a walk of the ledger.
+static QUIET: AtomicU64 = AtomicU64::new(0);
+
+/// Whether anything is currently entitled to an undisturbed machine.
+#[inline(always)]
+pub fn quiet_held() -> bool {
+    QUIET.load(Ordering::Acquire) != 0
+}
+
 #[derive(Debug, PartialEq)]
 pub enum GrantError {
     AlreadyLeased,
@@ -121,7 +155,8 @@ pub enum GrantError {
 /// holder's permission or requires it to cooperate, because most of what
 /// will eventually run here is a Windows binary compiled years ago that
 /// has never heard of Heka.
-pub fn grant(name: &'static str, cores: CoreSet) -> Result<Lease, GrantError> {
+pub fn grant(name: &'static str, req: Request) -> Result<Lease, GrantError> {
+    let cores = req.cores;
     let mut l = LEDGER.lock();
 
     for held in l.held.iter().flatten() {
@@ -133,9 +168,38 @@ pub fn grant(name: &'static str, cores: CoreSet) -> Result<Lease, GrantError> {
         return Err(GrantError::NoRoom);
     };
 
-    let lease = Lease { id: l.next_id, name, cores };
+    // Cache, if the hardware can enforce it and ways were asked for.
+    // Class 0 is everyone else; this lease gets its own, and the two
+    // masks are built not to overlap — a share nobody else can evict
+    // from is the only kind worth granting.
+    let cat = crate::cat::detect();
+    let mut cos = 0;
+    let mut ways = None;
+    if let Some(want) = req.cache_ways {
+        if cat.usable() && want > 0 && want < cat.ways {
+            cos = (slot as u32 + 1).min(cat.cos_max);
+            let mine = cat.mask(0, want);
+            let rest = cat.mask(want, cat.ways - want);
+            unsafe {
+                crate::cat::set_mask(cos, mine);
+                crate::cat::set_mask(0, rest);
+            }
+            ways = Some(want);
+            for cpu in cores.iter() {
+                if let Some(c) = crate::percpu::get(cpu as usize) {
+                    c.want_class.store(cos as u64, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    let lease = Lease { id: l.next_id, name, cores, ways, cos, quiet: req.quiet };
     l.next_id += 1;
     l.held[slot] = Some(lease);
+
+    if req.quiet {
+        QUIET.fetch_add(1, Ordering::Release);
+    }
 
     // Publish last. A core must never see itself owned by a lease the
     // ledger does not yet know about.
@@ -143,6 +207,11 @@ pub fn grant(name: &'static str, cores: CoreSet) -> Result<Lease, GrantError> {
         OWNER[cpu as usize].store(lease.id, Ordering::Release);
     }
     Ok(lease)
+}
+
+/// Shorthand for the common case: cores and nothing else.
+pub fn grant_cores(name: &'static str, cores: CoreSet) -> Result<Lease, GrantError> {
+    grant(name, Request { cores, ..Default::default() })
 }
 
 /// Hands the cores back.
@@ -159,6 +228,23 @@ pub fn revoke(id: LeaseId) {
         if let Some(lease) = l.held[slot].take() {
             for cpu in lease.cores().iter() {
                 OWNER[cpu as usize].store(FREE_POOL, Ordering::Release);
+                if let Some(c) = crate::percpu::get(cpu as usize) {
+                    c.want_class.store(0, Ordering::Relaxed);
+                }
+            }
+            if lease.ways.is_some() {
+                // Everything back to the whole cache.
+                let cat = crate::cat::detect();
+                if cat.usable() {
+                    let all = cat.mask(0, cat.ways);
+                    unsafe {
+                        crate::cat::set_mask(0, all);
+                        crate::cat::set_mask(lease.cos, all);
+                    }
+                }
+            }
+            if lease.quiet {
+                QUIET.fetch_sub(1, Ordering::Release);
             }
         }
     }
