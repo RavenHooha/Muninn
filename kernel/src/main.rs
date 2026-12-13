@@ -1598,6 +1598,7 @@ fn preemption() {
     // Both threads now spin and neither yields. Any switch that happens
     // in this window was taken, not given.
     let before = thread::forced();
+    let ticks_before = interrupts::TICKS.load(Ordering::Relaxed);
     let start = time::cycles();
     while time::cycles() - start < time::ms(200) {
         core::hint::spin_loop();
@@ -1624,6 +1625,21 @@ fn preemption() {
     let deferred = thread::deferred();
     if deferred > 0 {
         serial_println!("  {} more declined - a lock was held", deferred);
+    }
+    // When it fails, say which way it failed. "The timer never took the
+    // core back" covers a timer that never fired, a thread that was
+    // never scheduled, and a lock held across the whole window - three
+    // different problems wearing one sentence. This costs four numbers
+    // and saves a boot.
+    if forced < 2 || spun == 0 {
+        let ticks = interrupts::TICKS.load(Ordering::Relaxed) - ticks_before;
+        serial_println!("  it did not: {} timer interrupts in the window, {} threads runnable,",
+                        ticks, thread::runnable());
+        serial_println!("  preemption {}, {} declined for a held lock",
+                        if thread::preemption_allowed() { "allowed" } else { "NOT ALLOWED" },
+                        deferred);
+        crate::diag!("preemption failed: ticks {} spun {} forced {} runnable {} deferred {}",
+                     ticks, spun, forced, thread::runnable(), deferred);
     }
     check::record("preemption", forced >= 2 && spun > 0,
                   if forced >= 2 && spun > 0 {
