@@ -75,6 +75,16 @@ fn main() {
         let path = logs.join(format!("{stamp}-{accel}.log"));
         let mut file = std::fs::File::create(&path).ok();
 
+        // A disk of our own. The guest's default machine has a PIIX3 IDE
+        // controller from 1996 and nothing else; the laptop has NVMe, so
+        // the emulator gets NVMe too and one driver serves both.
+        let disk = root.join("target/heka-disk.img");
+        if !disk.exists() {
+            let f = std::fs::File::create(&disk).expect("could not create the disk image");
+            f.set_len(64 * 1024 * 1024).expect("could not size the disk image");
+        }
+        let drive = format!("file={},if=none,id=nvm,format=raw", disk.display());
+
         let mut child = Command::new(&qemu)
             .args([
                 "-accel",
@@ -91,6 +101,10 @@ fn main() {
                 // steal from.
                 "-smp",
                 "4",
+                "-drive",
+                &drive,
+                "-device",
+                "nvme,serial=heka0,drive=nvm",
                 // Triple faults print a register dump instead of silently
                 // rebooting in a loop.
                 "-no-reboot",

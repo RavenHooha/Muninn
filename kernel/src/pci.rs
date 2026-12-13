@@ -1,0 +1,174 @@
+//! Finding the hardware.
+//!
+//! Nothing else discovers devices. There is no register that lists what
+//! is plugged in — there is a configuration space, addressed by bus,
+//! device and function, and you walk it asking each slot whether anything
+//! answers.
+//!
+//! This uses the legacy port pair at 0xCF8/0xCFC rather than the memory
+//! mapped extended space. The ports reach the first 256 bytes of every
+//! device's configuration, which holds the identity, the class and the
+//! base addresses — everything needed to find a disk and talk to it.
+//! Extended space matters for PCIe capabilities we do not use yet.
+
+use alloc::vec::Vec;
+use x86_64::instructions::port::Port;
+
+const ADDRESS: u16 = 0xCF8;
+const DATA: u16 = 0xCFC;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Address {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+impl Address {
+    fn encode(&self, offset: u8) -> u32 {
+        // Bit 31 enables the access; the offset's low two bits are always
+        // zero because configuration space is read a dword at a time.
+        1 << 31
+            | (self.bus as u32) << 16
+            | (self.device as u32) << 11
+            | (self.function as u32) << 8
+            | (offset as u32 & 0xFC)
+    }
+
+    pub fn read(&self, offset: u8) -> u32 {
+        unsafe {
+            Port::<u32>::new(ADDRESS).write(self.encode(offset));
+            Port::<u32>::new(DATA).read()
+        }
+    }
+
+    pub fn write(&self, offset: u8, value: u32) {
+        unsafe {
+            Port::<u32>::new(ADDRESS).write(self.encode(offset));
+            Port::<u32>::new(DATA).write(value);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Device {
+    pub at: Address,
+    pub vendor: u16,
+    pub id: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub header: u8,
+}
+
+impl Device {
+    /// Mass storage, NVM subsystem, NVM Express programming interface.
+    pub fn is_nvme(&self) -> bool {
+        self.class == 0x01 && self.subclass == 0x08 && self.prog_if == 0x02
+    }
+
+    pub fn is_ahci(&self) -> bool {
+        self.class == 0x01 && self.subclass == 0x06
+    }
+
+    pub fn what(&self) -> &'static str {
+        match (self.class, self.subclass) {
+            (0x01, 0x01) => "IDE",
+            (0x01, 0x06) => "SATA / AHCI",
+            (0x01, 0x08) => "NVMe",
+            (0x01, _) => "storage",
+            (0x02, _) => "network",
+            (0x03, _) => "display",
+            (0x04, _) => "multimedia",
+            (0x06, 0x00) => "host bridge",
+            (0x06, 0x04) => "PCI bridge",
+            (0x06, _) => "bridge",
+            (0x0C, 0x03) => "USB",
+            (0x0C, _) => "serial bus",
+            _ => "other",
+        }
+    }
+
+    /// A base address register, resolved.
+    ///
+    /// Bit 0 says whether it is memory or I/O space. For memory, bits
+    /// 2:1 say whether it is 64-bit, in which case the next register is
+    /// the high half and must be folded in — a 64-bit BAR read as 32
+    /// gives an address that is wrong rather than merely truncated.
+    pub fn bar(&self, n: u8) -> Option<u64> {
+        let off = 0x10 + n * 4;
+        let lo = self.at.read(off);
+        if lo == 0 {
+            return None;
+        }
+        if lo & 1 == 1 {
+            return Some((lo & !0x3) as u64); // I/O space
+        }
+        let addr = (lo & !0xF) as u64;
+        if (lo >> 1) & 0b11 == 0b10 {
+            let hi = self.at.read(off + 4) as u64;
+            Some(addr | (hi << 32))
+        } else {
+            Some(addr)
+        }
+    }
+
+    /// Lets the device write to memory and respond to its addresses.
+    /// Firmware usually leaves this on, but it costs nothing to be sure
+    /// and a driver that assumes it is silently broken when it is not.
+    pub fn enable(&self) {
+        let cmd = self.at.read(0x04);
+        // bit 1 memory space, bit 2 bus master.
+        self.at.write(0x04, cmd | (1 << 1) | (1 << 2));
+    }
+}
+
+fn probe(at: Address) -> Option<Device> {
+    let id = at.read(0x00);
+    let vendor = (id & 0xFFFF) as u16;
+    // An absent slot reads as all ones — the bus is pulled high and
+    // nothing drove it low.
+    if vendor == 0xFFFF {
+        return None;
+    }
+    let class = at.read(0x08);
+    Some(Device {
+        at,
+        vendor,
+        id: (id >> 16) as u16,
+        class: (class >> 24) as u8,
+        subclass: (class >> 16) as u8,
+        prog_if: (class >> 8) as u8,
+        header: (at.read(0x0C) >> 16) as u8 & 0x7F,
+    })
+}
+
+/// Everything on the bus.
+///
+/// Brute force over every bus rather than following bridges. Sixty-five
+/// thousand configuration reads sounds expensive and takes a few tens of
+/// milliseconds once, which is cheaper than the bridge-walking code it
+/// replaces and cannot miss a device behind a bridge the firmware set up
+/// in a way we did not expect.
+pub fn scan() -> Vec<Device> {
+    let mut found = Vec::new();
+    for bus in 0..=255u8 {
+        for device in 0..32u8 {
+            let zero = Address { bus, device, function: 0 };
+            let Some(d) = probe(zero) else { continue };
+            found.push(d);
+            // Bit 7 of the header type says there are more functions
+            // here; without it, asking is wasted time.
+            let multi = (zero.read(0x0C) >> 16) & 0x80 != 0;
+            if !multi {
+                continue;
+            }
+            for function in 1..8u8 {
+                if let Some(d) = probe(Address { bus, device, function }) {
+                    found.push(d);
+                }
+            }
+        }
+    }
+    found
+}

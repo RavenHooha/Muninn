@@ -17,23 +17,111 @@ const LINE_GAP: usize = 2;
 const MARGIN: usize = 8;
 
 pub struct Screen {
-    buf: &'static mut [u8],
+    /// The real framebuffer. Written to, never read from.
+    fb: &'static mut [u8],
+    /// A copy in ordinary memory, which is where all the work happens.
+    ///
+    /// Video memory is mapped uncached or write-combining. Writes to it
+    /// are merely slow; *reads* are glacial, often a hundred times worse
+    /// than RAM. Scrolling with `copy_within` over the framebuffer read
+    /// eleven megabytes back across that bus for every line, which is
+    /// what made the console tick rather than flow.
+    ///
+    /// So: draw here, scroll here, and push out only what changed.
+    shadow: alloc::vec::Vec<u8>,
     info: FrameBufferInfo,
     x: usize,
     y: usize,
+    /// Rows of the shadow that differ from the screen, as a half-open
+    /// range. Nothing is sent until something asks.
+    dirty: Option<(usize, usize)>,
 }
 
 impl Screen {
-    pub fn new(buf: &'static mut [u8], info: FrameBufferInfo) -> Self {
-        let mut s = Self { buf, info, x: MARGIN, y: MARGIN };
+    /// Starts without a shadow, because the screen has to work before
+    /// there is a heap to allocate one from — the memory manager's own
+    /// output goes through here. Writes go straight to the framebuffer
+    /// until `enable_shadow` is called, which is slow and correct.
+    pub fn new(fb: &'static mut [u8], info: FrameBufferInfo) -> Self {
+        let mut s = Self {
+            fb,
+            shadow: alloc::vec::Vec::new(),
+            info,
+            x: MARGIN,
+            y: MARGIN,
+            dirty: None,
+        };
         s.clear();
+        s.flush();
         s
     }
 
+    fn shadowed(&self) -> bool {
+        !self.shadow.is_empty()
+    }
+
+    /// Takes a copy of what is on screen and works from it thereafter.
+    pub fn enable_shadow(&mut self) {
+        if self.shadowed() {
+            return;
+        }
+        let mut v = alloc::vec![0u8; self.fb.len()];
+        // Read the framebuffer exactly once, ever, so the shadow starts
+        // out matching what is already displayed.
+        v.copy_from_slice(self.fb);
+        self.shadow = v;
+    }
+
     pub fn clear(&mut self) {
-        self.buf.fill(0);
+        if self.shadowed() {
+            self.shadow.fill(0);
+        } else {
+            self.fb.fill(0);
+        }
         self.x = MARGIN;
         self.y = MARGIN;
+        self.touch(0, self.info.height);
+    }
+
+    /// Marks rows `from..to` as needing to be sent.
+    fn touch(&mut self, from: usize, to: usize) {
+        let to = to.min(self.info.height);
+        self.dirty = Some(match self.dirty {
+            None => (from, to),
+            Some((a, b)) => (a.min(from), b.max(to)),
+        });
+    }
+
+    /// Sends the changed rows to the screen.
+    ///
+    /// The only place the framebuffer is touched at all, and only ever
+    /// written. Copied in `usize` chunks rather than bytes, because a
+    /// write-combining buffer fills far better with wide stores.
+    pub fn flush(&mut self) {
+        let Some((from, to)) = self.dirty.take() else { return };
+        if !self.shadowed() {
+            return; // already written straight through
+        }
+        let row = self.info.stride * self.info.bytes_per_pixel;
+        let a = from * row;
+        let b = (to * row).min(self.fb.len()).min(self.shadow.len());
+        if a >= b {
+            return;
+        }
+        let src = &self.shadow[a..b];
+        let dst = &mut self.fb[a..b];
+        let n = (b - a) / core::mem::size_of::<usize>();
+        unsafe {
+            let s = src.as_ptr() as *const usize;
+            let d = dst.as_mut_ptr() as *mut usize;
+            for i in 0..n {
+                d.add(i).write_volatile(s.add(i).read());
+            }
+        }
+        let tail = a + n * core::mem::size_of::<usize>();
+        for i in tail..b {
+            self.fb[i] = self.shadow[i];
+        }
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -48,7 +136,8 @@ impl Screen {
         }
         let bpp = self.info.bytes_per_pixel;
         let off = (y * self.info.stride + x) * bpp;
-        if off + bpp > self.buf.len() {
+        let limit = if self.shadowed() { self.shadow.len() } else { self.fb.len() };
+        if off + bpp > limit {
             return;
         }
         let px = match self.info.pixel_format {
@@ -58,7 +147,11 @@ impl Screen {
             PixelFormat::U8 => [v, 0, 0, 0],
             _ => [v, v, v, 0],
         };
-        self.buf[off..off + bpp].copy_from_slice(&px[..bpp]);
+        if self.shadowed() {
+            self.shadow[off..off + bpp].copy_from_slice(&px[..bpp]);
+        } else {
+            self.fb[off..off + bpp].copy_from_slice(&px[..bpp]);
+        }
     }
 
     /// Blanks the line being written and returns to its start, so the
@@ -70,9 +163,14 @@ impl Screen {
         let row = self.info.stride * self.info.bytes_per_pixel;
         let from = self.y * row;
         let to = ((self.y + h).min(self.info.height)) * row;
-        if to <= self.buf.len() && from < to {
-            self.buf[from..to].fill(0);
+        if self.shadowed() {
+            if to <= self.shadow.len() && from < to {
+                self.shadow[from..to].fill(0);
+            }
+        } else if to <= self.fb.len() && from < to {
+            self.fb[from..to].fill(0);
         }
+        self.touch(self.y, self.y + h);
         self.x = MARGIN;
     }
 
@@ -105,12 +203,17 @@ impl Screen {
         let row = self.info.stride * self.info.bytes_per_pixel;
         let shift = line * row;
         let used = self.info.height * row;
-        if shift >= used {
-            self.buf.fill(0);
+        let surface: &mut [u8] = if self.shadowed() { &mut self.shadow } else { self.fb };
+        if shift >= used || used > surface.len() {
+            surface.fill(0);
+            self.touch(0, self.info.height);
             return;
         }
-        self.buf.copy_within(shift..used, 0);
-        self.buf[used - shift..used].fill(0);
+        // In cached memory once shadowed, so this is an ordinary memmove
+        // rather than a trip across the video bus and back.
+        surface.copy_within(shift..used, 0);
+        surface[used - shift..used].fill(0);
+        self.touch(0, self.info.height);
     }
 
     fn glyph(&mut self, c: char) {
@@ -139,6 +242,7 @@ impl Screen {
                 self.pixel(self.x + dx, self.y + dy, v);
             }
         }
+        self.touch(self.y, self.y + HEIGHT.val());
         self.x += w;
     }
 }
@@ -158,10 +262,21 @@ pub fn init(buf: &'static mut [u8], info: FrameBufferInfo) {
     *SCREEN.lock() = Some(Screen::new(buf, info));
 }
 
+/// Once there is a heap, stop touching video memory for anything but
+/// the final copy out.
+pub fn enable_shadow() {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        s.enable_shadow();
+    }
+}
+
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     if let Some(s) = SCREEN.lock().as_mut() {
         s.write_fmt(args).ok();
+        // Once per call rather than once per glyph: a line of text is
+        // one trip across the bus instead of twenty thousand.
+        s.flush();
     }
 }
 
@@ -171,6 +286,7 @@ pub fn overwrite(args: fmt::Arguments) {
     if let Some(s) = SCREEN.lock().as_mut() {
         s.restart_line();
         s.write_fmt(args).ok();
+        s.flush();
     }
     crate::serial::_print(format_args!("\r{}", args));
 }

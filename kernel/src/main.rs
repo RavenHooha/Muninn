@@ -45,6 +45,7 @@ pub mod keyboard;
 pub mod lease;
 pub mod memory;
 pub mod noise;
+pub mod pci;
 pub mod percpu;
 pub mod pmu;
 pub mod runqueue;
@@ -141,6 +142,10 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // and that is almost everything. Doing it inside the SMP bring-up
     // was fine until the bring-up moved to the end, at which point every
     // gs: load in between was reading address zero.
+    // The heap exists now, so the console can stop writing one pixel at
+    // a time across the video bus.
+    screen::enable_shadow();
+
     unsafe { percpu::install(percpu::alloc(0, 0)) };
 
     let hz = time::calibrate();
@@ -230,6 +235,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
             t.cpus.len() as u32
         })
         .unwrap_or(1);
+
+    devices();
 
     println!("");
     threads();
@@ -633,6 +640,32 @@ fn levers(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
     println!("  it is the only lever left on a part with no bandwidth");
     println!("  control, and the cost is the point rather than a flaw.");
     let _ = bufs;
+}
+
+/// What is actually plugged in.
+fn devices() {
+    println!("");
+    println!("  ---- the bus ----");
+    let all = pci::scan();
+    let mut storage = 0;
+    for d in all.iter() {
+        // Bridges and host controllers are noise here; what matters is
+        // whether there is a disk and what kind.
+        let interesting = d.class == 0x01 || d.class == 0x0C || d.class == 0x02;
+        if !interesting {
+            continue;
+        }
+        if d.class == 0x01 {
+            storage += 1;
+        }
+        println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}  {:<12} bar0 {:#x}",
+                 d.at.bus, d.at.device, d.at.function, d.vendor, d.id,
+                 d.what(), d.bar(0).unwrap_or(0));
+    }
+    println!("  {} devices on the bus, {} of them storage", all.len(), storage);
+    check::record("pci enumeration", !all.is_empty(),
+                  if all.is_empty() { "found nothing - the bus did not answer" }
+                  else { "the bus answered" });
 }
 
 /// Nothing to read the screen with yet, so results have to sit there long

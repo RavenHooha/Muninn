@@ -2,3 +2,4 @@ target/
 kernel/target/
 *.img
 runs/
+target/heka-disk.img
