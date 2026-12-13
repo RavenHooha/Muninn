@@ -25,6 +25,9 @@ pub trait Blocks {
 }
 
 pub struct Fat {
+    /// The volume's first sector on the disk. Zero for a bare volume,
+    /// and whatever the partition table said otherwise.
+    pub base: u64,
     pub bytes_per_sector: u32,
     pub sectors_per_cluster: u32,
     pub fat_start: u64,
@@ -92,6 +95,7 @@ impl Fat {
         }
 
         Some(Fat {
+            base,
             bytes_per_sector,
             sectors_per_cluster,
             fat_start: base + reserved as u64,
@@ -292,6 +296,31 @@ impl Fat {
     /// A linear scan from the start. A real filesystem keeps a hint of
     /// where it last looked; this one has nothing to gain from that yet
     /// and everything to gain from being obviously correct.
+    /// The volume's own hint about where free space starts.
+    ///
+    /// Without it the search begins at cluster two and walks the table.
+    /// On a 64 MiB fixture that is instant; on a 7 GB stick with 6 GB
+    /// used it is one and a half million table entries read a sector at
+    /// a time over USB, which is not a hang but is long enough to be
+    /// mistaken for one.
+    fn free_hint(&self, dev: &mut impl Blocks) -> u32 {
+        let mut b = [0u8; 512];
+        // FSInfo sits one sector into the volume on every FAT32 volume
+        // Windows has ever made.
+        let where_ = self.base + 1;
+        if !dev.read(where_, &mut b) {
+            return 2;
+        }
+        if le32(&b, 0) != 0x4161_5252 || le32(&b, 484) != 0x6141_7272 {
+            return 2;
+        }
+        let hint = le32(&b, 492);
+        if hint < 2 || hint == 0xFFFF_FFFF {
+            return 2;
+        }
+        hint
+    }
+
     fn find_free(&self, dev: &mut impl Blocks, after: u32) -> Option<u32> {
         let per_sector = self.bytes_per_sector / 4;
         let total = self.fat_sectors * per_sector;
@@ -308,6 +337,12 @@ impl Fat {
             if le32(&b, ((c % per_sector) * 4) as usize) & 0x0FFF_FFFF == 0 {
                 return Some(c);
             }
+        }
+        // The hint is a hint. A stale one points past the last free
+        // cluster, and giving up there would report a full disk with
+        // gigabytes free on it.
+        if after > 2 {
+            return self.find_free(dev, 2);
         }
         None
     }
@@ -343,7 +378,7 @@ impl Fat {
         let per_cluster = self.cluster_bytes();
         let needed = data.len().div_ceil(per_cluster).max(1);
         let mut chain = Vec::with_capacity(needed);
-        let mut search = 2;
+        let mut search = self.free_hint(dev);
         for _ in 0..needed {
             let c = self.find_free(dev, search)?;
             // Claim it immediately, or the next search finds it again.
@@ -367,12 +402,38 @@ impl Fat {
         }
 
         // And only now the record that makes it visible.
-        self.put_entry(dev, &base, &ext, chain[0], data.len() as u32)?;
+        let displaced = self.put_entry(dev, &base, &ext, chain[0], data.len() as u32)?;
+
+        // The clusters the old copy of this file used are nobody's now.
+        // Without this, rewriting the same file every boot leaks a
+        // cluster a boot - slowly, silently, on the one disk we write to.
+        if displaced >= 2 && displaced != chain[0] {
+            self.release(dev, displaced);
+        }
         Some(chain.len() as u32)
     }
 
+    /// Mark a cluster chain free.
+    fn release(&self, dev: &mut impl Blocks, first: u32) {
+        let mut c = first;
+        // Bounded: a corrupt chain that loops would otherwise never end,
+        // and clearing the table forever is worse than leaking.
+        for _ in 0..4096 {
+            let next = self.next(dev, c);
+            if !self.set_entry(dev, c, 0) {
+                return;
+            }
+            match next {
+                Some(n) => c = n,
+                None => return,
+            }
+        }
+    }
+
+    /// Place a directory record, returning the first cluster of whatever
+    /// file it replaced, or zero if it replaced nothing.
     fn put_entry(&self, dev: &mut impl Blocks, base: &[u8; 8], ext: &[u8; 3],
-                 cluster: u32, size: u32) -> Option<()> {
+                 cluster: u32, size: u32) -> Option<u32> {
         let mut buf = alloc::vec![0u8; self.cluster_bytes()];
         let mut c = self.root_cluster;
         loop {
@@ -381,11 +442,26 @@ impl Fat {
             }
             for i in 0..buf.len() / 32 {
                 let r = &buf[i * 32..i * 32 + 32];
+                // Long-name entries hold UTF-16 fragments where a name
+                // would be. Comparing against them is comparing against
+                // noise.
+                if r[11] & 0x0F == 0x0F && r[0] != 0x00 && r[0] != 0xE5 {
+                    continue;
+                }
                 let free = r[0] == 0x00 || r[0] == 0xE5;
                 let same = r[0..8] == base[..] && r[8..11] == ext[..];
                 if !free && !same {
                     continue;
                 }
+                // What this entry displaced, so the caller can release
+                // the clusters it used to point at.
+                let displaced = if same {
+                    ((le16(r, 20) as u32) << 16) | le16(r, 26) as u32
+                } else {
+                    0
+                };
+                let was_end = r[0] == 0x00;
+
                 let e = &mut buf[i * 32..i * 32 + 32];
                 e.fill(0);
                 e[0..8].copy_from_slice(base);
@@ -394,7 +470,17 @@ impl Fat {
                 e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
                 e[26..28].copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
                 e[28..32].copy_from_slice(&size.to_le_bytes());
-                return self.write_cluster(dev, c, &buf).then_some(());
+
+                // A zero first byte is not a free slot - it is the end
+                // of the directory, and everything past it is ignored
+                // rather than empty. Filling it without putting the
+                // marker back makes whatever stale bytes sit behind it
+                // into the next directory entry, on a stick that has
+                // had files deleted from it.
+                if was_end && (i + 1) * 32 + 32 <= buf.len() {
+                    buf[(i + 1) * 32..(i + 1) * 32 + 32].fill(0);
+                }
+                return self.write_cluster(dev, c, &buf).then(|| displaced);
             }
             match self.next(dev, c) {
                 Some(n) => c = n,
