@@ -83,6 +83,48 @@ pub fn bench_pmu<F: FnMut()>(label: &str, n: u64, caps: pmu::Caps, a: pmu::Event
 /// L1, L2, L3 and memory using nothing but a cycle counter. On hardware.
 /// Under emulation there is no cache being modelled and the curve is flat,
 /// which is itself worth seeing printed.
+/// One pointer-chase measurement over a buffer. Cycles per access.
+///
+/// Split out of the sweep so the same probe can be used to compare a
+/// core on its own against the same core with neighbours.
+pub fn chase(buf: &mut [usize]) -> u64 {
+    use alloc::vec::Vec;
+    let stride = 64 / core::mem::size_of::<usize>();
+    let slots = buf.len() / stride;
+    if slots < 8 {
+        return 0;
+    }
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut perm: Vec<usize> = (0..slots).collect();
+    for i in (1..slots).rev() {
+        let j = (rand() as usize) % i;
+        perm.swap(i, j);
+    }
+    for k in 0..slots {
+        buf[perm[k] * stride] = perm[(k + 1) % slots] * stride;
+    }
+    drop(perm);
+
+    const HOPS: u64 = 300_000;
+    let mut p = 0usize;
+    for _ in 0..slots {
+        p = buf[p];
+    }
+    let a = cycles();
+    for _ in 0..HOPS {
+        p = buf[p];
+    }
+    let took = cycles() - a;
+    core::hint::black_box(p);
+    took / HOPS
+}
+
 pub fn latency_sweep(buf: &mut [usize]) -> (u64, u64) {
     use alloc::vec::Vec;
 

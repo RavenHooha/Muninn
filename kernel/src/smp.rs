@@ -152,8 +152,15 @@ extern "C" fn ap_main(block: *mut crate::percpu::CpuLocal) -> ! {
     }
     crate::runqueue::run_loop(cpu, CORES.load(Ordering::Relaxed), &STOP);
 
+    // Then stand by to be hostile, for the contention measurement.
     loop {
-        x86_64::instructions::hlt();
+        if crate::noise::RUNNING.load(Ordering::Relaxed) {
+            let buf = crate::percpu::this().noise_buf.load(Ordering::Relaxed);
+            if buf != 0 {
+                unsafe { crate::noise::hammer(buf as *mut u8) };
+            }
+        }
+        core::hint::spin_loop();
     }
 }
 

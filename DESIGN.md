@@ -305,3 +305,55 @@ The pattern: emulated numbers are not merely imprecise, they are
 plausible. Each of these was the right order of magnitude for the thing
 it claimed to measure, which is exactly why none of them were questioned
 until the kernel ran on hardware.
+
+---
+
+# The measurement this was all for
+
+One core does a cache-sensitive job and is timed. Then every other core
+streams through memory as hard as it can and the same job is timed again.
+Nothing is scheduled on the victim's core in either run.
+
+```
+victim alone                    15 cycles per access
+victim with 3 noisy neighbours  26 cycles per access
+                                173% of what it cost alone
+```
+
+Three neighbours, 34 GiB moved while the victim ran, and a working set of
+256 KiB — small enough to live in private L2. It still got 73% slower.
+
+## What this confirms
+
+Neighbours are expensive, and the premise of the whole design holds. The
+cost of sharing a machine is not the scheduling, it is the damage done to
+the caches, and it reaches work that never gave up its core.
+
+## What this refutes
+
+**A lease over cores does not prevent it.** Core isolation is the only
+thing a lease grants today, and here it bought nothing at all — nothing
+ran on the victim's core in either measurement. The damage arrives
+through shared L3 and memory bandwidth, underneath the scheduler
+entirely, where no amount of not-being-scheduled helps.
+
+So the lease as implemented is necessary and not sufficient. The
+dimensions that would close this gap are the ones already declared and
+returning None:
+
+- `cache_ways()` — L3 partitioning through CAT, so a neighbour cannot
+  evict what it does not own.
+- `bandwidth()` — memory bandwidth share through MBA, so a streaming
+  neighbour cannot take the whole bus.
+
+Those stop being optional. They were listed as later work on the grounds
+that the interface is expensive to change and the policy is not; that
+reasoning holds, but the policy now has a measured reason to exist rather
+than an assumed one.
+
+## The honest caveat
+
+Three neighbours on four cores, under a hypervisor, with a synthetic
+streaming workload chosen to be as hostile as possible. A real workload
+is less hostile and sixteen cores are more. The direction is certain, the
+magnitude is not, and the number to trust is the one from the laptop.

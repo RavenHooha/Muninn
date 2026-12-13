@@ -107,7 +107,7 @@ impl FrameAlloc {
         if let Some((start, len)) = best {
             let aligned = (start + HUGE - 1) & !(HUGE - 1);
             let avail = (start + len).saturating_sub(aligned);
-            let take = (avail / HUGE).min(8) * HUGE;
+            let take = (avail / HUGE).min(80) * HUGE;
             if take > 0 && len - (aligned - start) - take > 8 * 1024 * 1024 {
                 reserved = Some((aligned, take));
                 a.huge_head = Some(PhysFrame::containing_address(PhysAddr::new(aligned)));

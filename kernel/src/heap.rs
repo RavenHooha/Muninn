@@ -21,7 +21,11 @@ use crate::memory::{FrameAlloc, HUGE};
 /// maps the page below this or above the end, so running off either edge
 /// faults instead of quietly corrupting whatever was next door.
 pub const HEAP_START: usize = 0x_4444_4440_0000;
-pub const HEAP_SIZE: usize = 8 * 1024 * 1024;
+/// Large enough for a working set past the last-level cache. A 16 MiB
+/// L3 means an 8 MiB heap could never produce a DRAM measurement, which
+/// is why the latency sweep topped out in cache and the spread was
+/// reported as 11x rather than whatever it really is.
+pub const HEAP_SIZE: usize = 128 * 1024 * 1024;
 
 pub fn init(mapper: &mut OffsetPageTable<'static>, frames: &mut FrameAlloc) -> Result<bool, &'static str> {
     // NO_EXECUTE is ignored — and setting it is an error — unless this is

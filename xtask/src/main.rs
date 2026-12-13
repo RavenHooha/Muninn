@@ -85,7 +85,7 @@ fn main() {
                 "-serial",
                 "stdio",
                 "-m",
-                "256M",
+                "4096M",
                 // Four cores. Until there is more than one, a lease over
                 // cores means nothing and work stealing has nobody to
                 // steal from.

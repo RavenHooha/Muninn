@@ -39,6 +39,7 @@ pub mod interrupts;
 pub mod keyboard;
 pub mod lease;
 pub mod memory;
+pub mod noise;
 pub mod percpu;
 pub mod pmu;
 pub mod runqueue;
@@ -259,6 +260,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         println!("  firmware gave no RSDP - cannot find the other cores");
     }
 
+    contention(percpu::installed() as u32);
+
     println!("");
     let (good, total) = check::tally();
     println!("  ---- verdict: {} of {} ----", good, total);
@@ -267,6 +270,84 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     println!("  done. hold the power button.");
 
     halt()
+}
+
+/// What isolation is actually worth.
+///
+/// The whole architecture rests on one claim: that keeping other work off
+/// your cores matters more than scheduling it less often. That has been
+/// argued from a latency curve. This measures it.
+///
+/// One core does a cache-sensitive job and is timed. Then every other
+/// core streams through memory as hard as it can and the same job is
+/// timed again. The difference is the cost of having neighbours.
+fn contention(cores: u32) {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::sync::atomic::Ordering;
+
+    println!("");
+    println!("  ---- what a neighbour costs ----");
+
+    if cores < 2 {
+        println!("  only one core - nothing to be a neighbour.");
+        return;
+    }
+
+    // Sized to live in L2 on this machine. If a neighbour can reach in
+    // and hurt a working set this small, it can hurt anything.
+    const VICTIM: usize = 256 * 1024;
+    let mut victim: Vec<usize> = vec![0; VICTIM / core::mem::size_of::<usize>()];
+    let quiet = bench::chase(&mut victim);
+    println!("  victim alone                    {} cycles per access", quiet);
+
+    // Hand every other core a buffer of its own. Sharing one would
+    // measure them fighting each other rather than crowding the victim.
+    let mut bufs: Vec<Vec<u8>> = Vec::new();
+    for c in percpu::all() {
+        if c.index == 0 {
+            continue;
+        }
+        let mut b = vec![0u8; noise::BUF];
+        c.noise_buf.store(b.as_mut_ptr() as u64, Ordering::Relaxed);
+        bufs.push(b);
+    }
+    println!("  {} cores standing by with {} KiB each",
+             bufs.len(), noise::BUF / 1024);
+
+    noise::TOUCHED.store(0, Ordering::Relaxed);
+    noise::RUNNING.store(true, Ordering::Release);
+    // Let them get going before timing anything.
+    pause(time::ms(200));
+
+    let loud = bench::chase(&mut victim);
+    let touched = noise::TOUCHED.load(Ordering::Relaxed);
+    noise::RUNNING.store(false, Ordering::Release);
+    pause(time::ms(50));
+
+    println!("  victim with {} noisy neighbours  {} cycles per access",
+             bufs.len(), loud);
+    println!("  they moved {} MiB while it ran", touched / (1024 * 1024));
+
+    if quiet > 0 {
+        let pct = (loud * 100) / quiet;
+        println!("");
+        println!("  the same work costs {}% of what it did alone.", pct);
+        if pct >= 150 {
+            println!("  neighbours are expensive. isolation is worth having.");
+        } else if pct >= 110 {
+            println!("  measurable, not dramatic. the victim fits in private cache.");
+        } else {
+            println!("  no measurable cost. a private working set is private.");
+        }
+        println!("");
+        println!("  note: a lease over cores does not stop this. nothing ran");
+        println!("  on the victim's core either way - the damage is through");
+        println!("  shared L3 and memory bandwidth, which needs CAT and MBA.");
+        println!("  that is why Lease::cache_ways() exists and returns None.");
+        check::record("contention measured", true, "quiet vs noisy compared");
+    }
+    let _ = bufs;
 }
 
 /// Something for a core to do. Deliberately small and arithmetic — the
@@ -787,7 +868,8 @@ fn measurements(
 
     // --- the cache hierarchy ------------------------------------------
     serial_println!("");
-    let mut buf: Vec<usize> = vec![0; 512 * 1024];
+    // 32 MiB, so the sweep passes a 16 MiB L3 and lands in memory.
+    let mut buf: Vec<usize> = vec![0; 4 * 1024 * 1024];
     let (near, far) = bench::latency_sweep(&mut buf);
     crate::LATENCY.store(near, far);
     crate::check::record("cache hierarchy", far > near * 2,

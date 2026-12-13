@@ -44,6 +44,8 @@ pub struct CpuLocal {
     /// Cycles spent with nothing to do *while work existed somewhere*.
     /// The measure of whether stealing is working; items-per-core is not.
     pub starved: AtomicU64,
+    /// A buffer this core thrashes when asked to be a noisy neighbour.
+    pub noise_buf: AtomicU64,
 
     gdt: GlobalDescriptorTable,
     code: SegmentSelector,
@@ -74,6 +76,7 @@ pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
         stolen_by: AtomicU64::new(0),
         ran: AtomicU64::new(0),
         starved: AtomicU64::new(0),
+        noise_buf: AtomicU64::new(0),
         gdt: GlobalDescriptorTable::new(),
         code: SegmentSelector(0),
         data: SegmentSelector(0),
