@@ -45,6 +45,7 @@ pub mod keyboard;
 pub mod lease;
 pub mod memory;
 pub mod noise;
+pub mod nvme;
 pub mod pci;
 pub mod percpu;
 pub mod pmu;
@@ -236,7 +237,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         })
         .unwrap_or(1);
 
-    devices();
+    devices(&mut mapper, &mut frames);
 
     println!("");
     threads();
@@ -643,7 +644,10 @@ fn levers(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
 }
 
 /// What is actually plugged in.
-fn devices() {
+fn devices(
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+    frames: &mut memory::FrameAlloc,
+) {
     println!("");
     println!("  ---- the bus ----");
     let all = pci::scan();
@@ -666,6 +670,59 @@ fn devices() {
     check::record("pci enumeration", !all.is_empty(),
                   if all.is_empty() { "found nothing - the bus did not answer" }
                   else { "the bus answered" });
+
+    let Some(d) = all.iter().find(|d| d.is_nvme()) else {
+        println!("  no NVMe controller here.");
+        return;
+    };
+    d.enable();
+    let Some(bar) = d.bar(0) else { return };
+
+    let Some(mut c) = (unsafe { nvme::Nvme::new(bar, mapper, frames) }) else {
+        println!("  NVMe at {:#x} did not come ready.", bar);
+        check::record("nvme controller", false, "never reported ready");
+        return;
+    };
+    check::record("nvme controller", true, "reset and enabled");
+
+    if c.identify(mapper, frames).is_none() {
+        println!("  identify failed.");
+        return;
+    }
+    let model = core::str::from_utf8(&c.model).unwrap_or("?").trim();
+    println!("  nvme: {}", model);
+    println!("  {} blocks of {} bytes = {} MiB",
+             c.max_lba, c.block_size,
+             c.max_lba * c.block_size as u64 / (1024 * 1024));
+    check::record("nvme identify", c.block_size > 0, "reported its geometry");
+
+    if c.create_io_queue(mapper, frames).is_none() {
+        println!("  could not create an I/O queue.");
+        return;
+    }
+
+    // Write a sentence to a block and read it back from the disk. The
+    // only honest test of a storage driver is whether what comes back
+    // is what went in.
+    let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 0) else { return };
+    let msg = b"heka wrote this";
+    unsafe {
+        core::ptr::write_bytes(buf.as_mut_ptr::<u8>(), 0, 4096);
+        core::ptr::copy_nonoverlapping(msg.as_ptr(), buf.as_mut_ptr::<u8>(), msg.len());
+    }
+    let blocks = (4096 / c.block_size.max(1)) as u16;
+    let wrote = c.write(1000, blocks, phys).is_some();
+
+    unsafe { core::ptr::write_bytes(buf.as_mut_ptr::<u8>(), 0, 4096) };
+    let read = c.read(1000, blocks, phys).is_some();
+    let back = unsafe { core::slice::from_raw_parts(buf.as_ptr::<u8>(), msg.len()) };
+    let same = back == msg;
+
+    println!("  wrote {} and read {} at block 1000: [{}]",
+             wrote, read,
+             core::str::from_utf8(back).unwrap_or("<not text>"));
+    check::record("nvme read/write", wrote && read && same,
+                  if same { "what went in came back" } else { "it did not come back" });
 }
 
 /// Nothing to read the screen with yet, so results have to sit there long
