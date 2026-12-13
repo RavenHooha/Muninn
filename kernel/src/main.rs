@@ -257,7 +257,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     println!("  starting the other cores next. that is the only part");
     println!("  that can reset the machine - power off now to skip it.");
     println!("");
-    for left in (1..=30).rev() {
+    for left in (1..=3).rev() {
         screen::overwrite(format_args!("      {:>2} ...", left));
         pause(time::ms(1000));
     }
