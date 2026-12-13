@@ -412,7 +412,23 @@ impl Keyboard {
     /// The next character typed, if one has been.
     pub fn poll(&mut self, c: &mut Xhci) -> Option<char> {
         loop {
-            let (r, _) = self.next_report(c)?;
+            let (r, got) = self.next_report(c)?;
+            // Only the boot report, which is exactly eight bytes.
+            //
+            // This endpoint carries more than one kind. A laptop
+            // keyboard also sends 33-byte reports starting 5d 0a and
+            // 2-byte ones, whatever they are for, and the first eight
+            // bytes of those are not a keyboard report. Reading them as
+            // one says no keys are held, which wipes the record of what
+            // is down - and then the next report for a key still held
+            // looks like a fresh press and types the character again.
+            //
+            // That was the doubling. Not the decoder, and not the
+            // keyboard sending twice: a third kind of report in between
+            // two halves of one keystroke.
+            if got != 8 {
+                continue;
+            }
             if let Some(ch) = self.decode(r) {
                 return Some(ch);
             }
