@@ -741,15 +741,34 @@ impl Xhci {
     pub fn command(&mut self, trb: Trb) -> Option<Trb> {
         let where_ = self.cmd.push(trb);
         self.doorbell(0, 0);
-        let done = self.await_event(TRB_COMMAND_COMPLETE, 1000)?;
-        // The event names the TRB it finished. A completion for someone
-        // else's command looks exactly like success for ours.
-        if done.param != where_ {
-            crate::diag!("  completion for {:08x}, expected {:08x}",
+
+        // Wait for the completion that names *this* TRB, discarding any
+        // that name an older one.
+        //
+        // Giving up on the first mismatch was wrong in a way that
+        // compounds. A command that fails slowly - Address Device on an
+        // unresponsive device takes longer than a second to come back
+        // with a transaction error - times out here, and its completion
+        // arrives afterwards with nobody waiting for it. The next
+        // command then collects that stale answer, decides it belongs
+        // to somebody else, and gives up too. From there every command
+        // receives its predecessor's completion and nothing on the
+        // controller can succeed again.
+        //
+        // The ring is in order, so a completion for an older TRB is
+        // always stale and always safe to drop.
+        let deadline = time::cycles() + time::ms(2000);
+        while time::cycles() < deadline {
+            let Some(done) = self.await_event(TRB_COMMAND_COMPLETE, 100) else {
+                continue;
+            };
+            if done.param == where_ {
+                return Some(done);
+            }
+            crate::diag!("  dropped a stale completion for {:08x}, waiting on {:08x}",
                          done.param as u32, where_ as u32);
-            return None;
         }
-        Some(done)
+        None
     }
 
     pub fn noop(&mut self) -> bool {
