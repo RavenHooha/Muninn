@@ -13,18 +13,22 @@
 //! than isolation.
 
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, Page, PageTableFlags, Size4KiB, Translate,
+    FrameAllocator, Mapper, Page, PageTableFlags, Size4KiB,
 };
 use x86_64::VirtAddr;
 
 use crate::memory::FrameAlloc;
+use crate::process::AddressSpace;
 
-/// Where ring 3 lives. Clear of both the kernel's image and the
-/// physical-memory window, with room to grow downward from the stack
-/// and upward from the code without meeting.
-pub const CODE: u64 = 0x4000_0000;
-pub const DATA: u64 = 0x4000_1000;
-pub const STACK: u64 = 0x4000_2000;
+/// Where ring 3 lives: the bottom of the top-level slot that belongs
+/// to the process and to nothing else.
+///
+/// These were low addresses in the kernel's own tables once, which
+/// worked for exactly one program at exactly one place. A slot of its
+/// own is what makes a second one possible.
+pub const CODE: u64 = crate::process::USER_BASE;
+pub const DATA: u64 = CODE + 0x1000;
+pub const STACK: u64 = CODE + 0x2000;
 pub const STACK_TOP: u64 = STACK + 0x1000;
 
 /// Selector values with the requested privilege level already in them.
@@ -118,6 +122,15 @@ pub fn running() -> bool {
     RUNNING.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// The top-level table the last program ran under, so the kernel can
+/// say whether it was actually a different one.
+static LAST_CR3: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn last_cr3() -> u64 {
+    LAST_CR3.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// What `run` reports when the processor stopped the program.
 pub const FAULTED: u64 = u64::MAX - 1;
 
@@ -155,50 +168,57 @@ pub enum Door {
 }
 
 pub fn run(
-    mapper: &mut impl Mapper<Size4KiB>,
+    phys_offset: VirtAddr,
     frames: &mut FrameAlloc,
     door: Door,
     which: Program,
 ) -> Option<u64> {
+    let mut space = AddressSpace::new(phys_offset, frames)?;
+
     // Writable first, because the kernel has to put the program there.
     let rw = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
         | PageTableFlags::USER_ACCESSIBLE;
 
-    // Every level of the walk needs the user bit, not only the last
-    // one. The processor ANDs the bit down the hierarchy, so a page
-    // marked user-accessible under a table that is not might as well
-    // not be - and the fault it produces says "protection violation"
-    // with no hint that the entry three levels up is the problem.
-    let parents = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::USER_ACCESSIBLE;
-
-    for addr in [CODE, DATA, STACK] {
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
-        // Already there from a previous run: make it writable again so
-        // the program can be laid down over the top, and move on.
-        if mapper.translate_page(page).is_ok() {
-            unsafe { mapper.update_flags(page, rw).ok()?.flush() };
-            continue;
-        }
-        let frame = frames.allocate_frame()?;
-        unsafe {
-            mapper
-                .map_to_with_table_flags(page, frame, rw, parents, frames)
+    {
+        let mut m = unsafe { space.mapper() };
+        for addr in [CODE, DATA, STACK] {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+            let frame = frames.allocate_frame()?;
+            unsafe {
+                m.map_to_with_table_flags(
+                    page,
+                    frame,
+                    rw,
+                    AddressSpace::parent_flags(),
+                    frames,
+                )
                 .ok()?
-                .flush()
-        };
+                // Nothing to invalidate: this space has never been
+                // loaded, so nothing of it is in the TLB.
+                .ignore()
+            };
+        }
     }
 
-    let (code, arg) = match which {
+    let (code_from, arg) = match which {
         Program::Hello => (program as *const u8, DATA),
         // Somewhere certainly mapped and certainly not ours to read:
         // the kernel's own instructions.
         Program::Trespasser => (trespasser as *const u8, program as usize as u64),
     };
+
+    // From here the process's tables are the ones loaded. The kernel is
+    // in them too - every slot but one was copied - so the code doing
+    // the copying carries on working.
+    let kernel_space = unsafe { space.activate() };
+    LAST_CR3.store(
+        x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
+        core::sync::atomic::Ordering::Release,
+    );
+
     unsafe {
-        core::ptr::copy_nonoverlapping(code, CODE as *mut u8, PROGRAM_BYTES);
+        core::ptr::copy_nonoverlapping(code_from, CODE as *mut u8, PROGRAM_BYTES);
         core::ptr::copy_nonoverlapping(
             MESSAGE.as_ptr(),
             DATA as *mut u8,
@@ -209,16 +229,18 @@ pub fn run(
     // Now take the write permission off the code. A program that can
     // rewrite its own instructions is a program whose instructions are
     // whatever anyone who can reach its input decides.
-    let code = Page::<Size4KiB>::containing_address(VirtAddr::new(CODE));
-    unsafe {
-        mapper
-            .update_flags(
-                code,
+    {
+        let mut m = unsafe { space.mapper() };
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(CODE));
+        unsafe {
+            m.update_flags(
+                page,
                 PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
             )
             .ok()?
             .flush()
-    };
+        };
+    }
 
     crate::syscall::EXITED.store(u64::MAX, core::sync::atomic::Ordering::Release);
     RUNNING.store(true, core::sync::atomic::Ordering::Release);
@@ -229,6 +251,14 @@ pub fn run(
         }
     };
     RUNNING.store(false, core::sync::atomic::Ordering::Release);
+
+    // Back in the kernel's own tables before anything else happens,
+    // and then the process's pages go back to the pool. Its frames,
+    // its tables, and nothing shared.
+    unsafe {
+        AddressSpace::restore(kernel_space);
+        space.release(frames);
+    }
 
     match crate::syscall::EXITED.load(core::sync::atomic::Ordering::Acquire) {
         u64::MAX => None,

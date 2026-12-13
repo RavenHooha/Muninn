@@ -53,6 +53,7 @@ pub mod msc;
 pub mod noise;
 pub mod nvme;
 pub mod pci;
+mod process;
 pub mod percpu;
 pub mod pmu;
 pub mod runqueue;
@@ -263,7 +264,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     println!("");
     threads();
 
-    ring_three(&mut mapper, &mut frames);
+    ring_three(phys_offset, &mut frames);
 
     stealing(ncpus);
 
@@ -1352,10 +1353,7 @@ fn threads() {
 /// Everything before this ran at ring 0, which is to say that every
 /// bug so far has been free to write anywhere. This is the first code
 /// the processor itself holds back.
-fn ring_three(
-    mapper: &mut impl x86_64::structures::paging::Mapper<x86_64::structures::paging::Size4KiB>,
-    frames: &mut memory::FrameAlloc,
-) {
+fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
     use core::sync::atomic::Ordering;
 
     serial_println!("");
@@ -1373,7 +1371,7 @@ fn ring_three(
             user::Door::Sysret => "sysret",
         };
         let before = syscall::CALLS.load(Ordering::Relaxed);
-        match user::run(mapper, frames, door, user::Program::Hello) {
+        match user::run(phys_offset, frames, door, user::Program::Hello) {
             Some(status) => {
                 let calls = syscall::CALLS.load(Ordering::Relaxed) - before;
                 serial_println!("  via {}: exited with {} after {} system calls",
@@ -1396,7 +1394,7 @@ fn ring_three(
     // And the half that matters more: a program that misbehaves is the
     // one that stops, and the kernel keeps the machine.
     serial_println!("");
-    let held = match user::run(mapper, frames, user::Door::Iret,
+    let held = match user::run(phys_offset, frames, user::Door::Iret,
                                user::Program::Trespasser) {
         Some(user::FAULTED) => {
             serial_println!("  the kernel survived it and is still here");
@@ -1411,6 +1409,32 @@ fn ring_three(
             false
         }
     };
+    // Its own tables, not a hole in ours. Two things have to be true:
+    // the program ran under a different top-level table, and the one
+    // the kernel is using has nothing at those addresses at all - not
+    // a page it may not touch, nothing.
+    let kernel_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    let ran_under = user::last_cr3();
+    let kernel_view = {
+        use x86_64::structures::paging::Translate;
+        let m = unsafe { memory::page_table(phys_offset) };
+        m.translate_addr(x86_64::VirtAddr::new(user::CODE))
+    };
+    serial_println!("  the kernel's tables are at {:#x}, the program's were at {:#x}",
+                    kernel_cr3, ran_under);
+    let separate = ran_under != 0 && ran_under != kernel_cr3 && kernel_view.is_none();
+    if kernel_view.is_some() {
+        serial_println!("  but user memory is still mapped in the kernel's own tables");
+    } else {
+        serial_println!("  and user memory does not exist in the kernel's");
+    }
+    check::record("a process has its own tables", separate,
+                  if separate {
+                      "ring 3 ran under its own page table, unmapped in the kernel's"
+                  } else {
+                      "user memory is still part of the kernel's address space"
+                  });
+
     check::record("ring 3 is walled in", held,
                   if held {
                       "a program that read kernel memory was stopped, the kernel was not"
