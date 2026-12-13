@@ -314,6 +314,10 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // is a result that dies with the power there.
     save_verdict(disk.as_mut(), &mut mapper, &mut frames);
 
+    // Last thing before the prompt, because it is the thing we are
+    // trying to find out and the screen scrolls.
+    i8042::watch(15);
+
     println!("");
     println!("  type help. escape or exit leaves.");
     let mut sh = shell::Shell::new();

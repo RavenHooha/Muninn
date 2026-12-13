@@ -134,13 +134,17 @@ pub fn init() -> State {
     command(0xA7);
     drain();
 
-    // The configuration byte, with both interrupts off — this kernel
-    // polls — and translation left alone.
+    // The configuration byte. Interrupts off because this kernel polls,
+    // translation on so the controller hands us set 1, and the clock
+    // enabled - bit 4 is "first port clock disabled" and the 0xAD above
+    // just set it, so preserving what was read would write the port
+    // back off every time.
     command(0x20);
     let config = read_data().unwrap_or(0);
-    let wanted = (config & !0b0100_0011) | 0b0100_0000; // no IRQs, translation on
+    let wanted = (config & !0b0101_0011) | 0b0100_0000;
     command(0x60);
     write_data(wanted);
+    crate::diag!("i8042 config {:02x} -> {:02x}", config, wanted);
 
     // Self test. The controller answers 0x55, and on some parts it
     // forgets its configuration doing so, which is why it is written
@@ -158,7 +162,9 @@ pub fn init() -> State {
 
     // Test the first port specifically. Zero means the lines are good.
     command(0xAB);
-    let port_ok = matches!(read_data(), Some(0x00));
+    let port_test = read_data();
+    let port_ok = matches!(port_test, Some(0x00));
+    crate::diag!("i8042 self test ok, port test {:?}", port_test);
 
     command(0xAE); // enable port 1
     drain();
@@ -171,15 +177,83 @@ pub fn init() -> State {
     // Reset the keyboard. It answers the acknowledgement first and its
     // power-on self test result second, and the second one can be slow
     // enough that a tighter timeout reads it as nothing there.
-    let reset = to_device(0xFF) && matches!(read_data(), Some(0xAA));
+    let acked = to_device(0xFF);
+    let post = read_data();
+    let reset = acked && matches!(post, Some(0xAA));
     // Scanning on. Without this the keyboard is awake and reporting
     // nothing, which looks exactly like a keyboard that is not there.
     let scanning = to_device(0xF4);
+    // What kind of device it is. A keyboard answers 0xAB followed by a
+    // second byte; a mouse answers 0x00. Asking is how we learn whether
+    // the thing that acknowledged a reset is the thing we want.
+    let id = if to_device(0xF2) { (read_data(), read_data()) } else { (None, None) };
+    crate::diag!("i8042 reset ack {} post {:?} scanning {} id {:?}",
+                 acked, post, scanning, id);
+    // Scanning has to be turned back on after an identify: the device
+    // stops reporting to answer it, and nothing turns it back on.
+    let rescan = to_device(0xF4);
     drain();
+    crate::diag!("i8042 rescan {} status {:02x}", rescan,
+                 unsafe { Port::<u8>::new(STATUS).read() });
 
     let s = if reset && scanning { State::Ready } else { State::Empty };
     unsafe { STATE = s };
     s
+}
+
+/// Watch the port and report what actually arrives.
+///
+/// The init sequence can pass every step it knows how to check and the
+/// keyboard can still deliver nothing - the controller answering its own
+/// self test says nothing about whether keystrokes reach us. This is the
+/// only question that matters and there is no way to ask it except to
+/// wait and see, which cannot be a shell command on a machine where the
+/// reason you are asking is that the shell takes no input.
+pub fn watch(seconds: u64) {
+    crate::println!("");
+    crate::println!("  ---- keyboard ----");
+    crate::println!("  {}", describe());
+    crate::println!("  press some keys for {} seconds...", seconds);
+
+    let deadline = crate::time::cycles() + crate::time::ms(seconds * 1000);
+    let mut seen: [u8; 24] = [0; 24];
+    let mut n = 0usize;
+    let mut status_seen = 0u8;
+    while crate::time::cycles() < deadline {
+        let st = unsafe { Port::<u8>::new(STATUS).read() };
+        status_seen |= st;
+        if st != 0xFF && st & OUTPUT_FULL != 0 {
+            let b = unsafe { Port::<u8>::new(DATA).read() };
+            if n < seen.len() {
+                seen[n] = b;
+                n += 1;
+            }
+        }
+        core::hint::spin_loop();
+    }
+
+    if n == 0 {
+        crate::println!("  nothing arrived. status bits seen: {:02x}", status_seen);
+        crate::diag!("i8042 watch: no bytes, status {:02x}", status_seen);
+        return;
+    }
+    // Printed raw. Whether these are set 1 or set 2 is the next
+    // question and the bytes themselves are the only way to tell.
+    crate::println!("  {} bytes arrived:", n);
+    for chunk in seen[..n].chunks(12) {
+        let mut line = alloc::string::String::new();
+        for b in chunk {
+            use core::fmt::Write;
+            let _ = write!(line, "{:02x} ", b);
+        }
+        crate::println!("    {}", line);
+    }
+    let mut d = alloc::string::String::new();
+    for b in seen[..n].iter() {
+        use core::fmt::Write;
+        let _ = write!(d, "{:02x} ", b);
+    }
+    crate::diag!("i8042 watch: {}", d);
 }
 
 /// A scancode if one is waiting, otherwise nothing. Never blocks.
