@@ -14,13 +14,26 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub static RUNNING: AtomicBool = AtomicBool::new(false);
+/// How many cores should be making noise. A core whose index exceeds
+/// this stays quiet, so the cost of one neighbour can be separated from
+/// the cost of fifteen — which is the difference between "the system is
+/// busy" and "the machine is loaded", and they are not the same
+/// question.
+pub static HOW_MANY: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn wanted(cpu: u32) -> bool {
+    RUNNING.load(Ordering::Relaxed) && (cpu as u64) <= HOW_MANY.load(Ordering::Relaxed)
+}
 /// Bytes touched by every noise core together, so the noise can be shown
 /// to have actually happened rather than assumed.
 pub static TOUCHED: AtomicU64 = AtomicU64::new(0);
 
 /// Per core, so nobody is accidentally sharing a line with a neighbour
 /// and measuring that instead.
-pub const BUF: usize = 2 * 1024 * 1024;
+/// Big enough that a handful of these together exceed any last-level
+/// cache. Noise that fits in L3 alongside the victim is not noise.
+pub const BUF: usize = 4 * 1024 * 1024;
 
 /// Walks a buffer writing as it goes, until told to stop.
 ///
@@ -28,7 +41,8 @@ pub const BUF: usize = 2 * 1024 * 1024;
 /// `buf` must be `BUF` bytes this core owns alone.
 pub unsafe fn hammer(buf: *mut u8) {
     let mut n: u64 = 0;
-    while RUNNING.load(Ordering::Relaxed) {
+    let me = crate::percpu::this().index;
+    while wanted(me) {
         // 64-byte stride: one write per cache line, no line touched
         // twice, nothing the prefetcher can usefully predict past.
         let mut i = 0usize;

@@ -312,48 +312,65 @@ until the kernel ran on hardware.
 
 One core does a cache-sensitive job and is timed. Then every other core
 streams through memory as hard as it can and the same job is timed again.
-Nothing is scheduled on the victim's core in either run.
+Nothing is scheduled on the victim's core in either case.
 
 ```
-victim alone                    15 cycles per access
-victim with 3 noisy neighbours  26 cycles per access
-                                173% of what it cost alone
+victim size    alone    loud    effect
+    128 KiB      11      12     within noise
+    512 KiB      15      59     within noise, spread 52
+   4096 KiB      82     422     514%
+  24576 KiB     347     454     130%
 ```
 
-Three neighbours, 34 GiB moved while the victim ran, and a working set of
-256 KiB — small enough to live in private L2. It still got 73% slower.
+## It is a band, not a number
 
-## What this confirms
+**Fits private cache — immune.** 128 KiB lives in L1 and L2, which belong
+to one core. No neighbour can reach it however hard it tries.
 
-Neighbours are expensive, and the premise of the whole design holds. The
-cost of sharing a machine is not the scheduling, it is the damage done to
-the caches, and it reaches work that never gave up its core.
+**At the L2 boundary — unpredictable.** 512 KiB is exactly this part's L2.
+The spread of 52 cycles *is* the finding: sometimes it fits, sometimes it
+does not, and which one depends on what else is running. For anything
+with a deadline, unpredictable is worse than slow.
+
+**Depends on shared L3 — destroyed.** 4 MiB gets five times slower.
+Neighbours evict it and every access falls through to memory.
+
+**Exceeds L3 — already paying.** 24 MiB was going to memory anyway, so
+there was less left to lose.
+
+So contention is not a constant tax. It is a band, and the band is
+exactly the work that depends on the shared last level.
 
 ## What this refutes
 
-**A lease over cores does not prevent it.** Core isolation is the only
-thing a lease grants today, and here it bought nothing at all — nothing
-ran on the victim's core in either measurement. The damage arrives
-through shared L3 and memory bandwidth, underneath the scheduler
-entirely, where no amount of not-being-scheduled helps.
+**A lease over cores does not prevent any of it.** Nothing ran on the
+victim's core in any row. Core isolation is the only thing a lease grants
+today and it bought nothing, because the damage arrives through shared L3
+and the memory bus, underneath the scheduler entirely.
 
-So the lease as implemented is necessary and not sufficient. The
-dimensions that would close this gap are the ones already declared and
-returning None:
+The dimensions that would close the gap are the ones already declared and
+returning None: `cache_ways()` for L3 partitioning, `bandwidth()` for the
+memory bus. They stop being speculative. A 5x effect on exactly the band
+CAT partitions is a measured reason for them to exist.
 
-- `cache_ways()` — L3 partitioning through CAT, so a neighbour cannot
-  evict what it does not own.
-- `bandwidth()` — memory bandwidth share through MBA, so a streaming
-  neighbour cannot take the whole bus.
+## How this was got wrong first
 
-Those stop being optional. They were listed as later work on the grounds
-that the interface is expensive to change and the policy is not; that
-reasoning holds, but the policy now has a measured reason to exist rather
-than an assumed one.
+The first version ran the quiet case once, then the noisy case once, and
+reported the ratio. It said 173%, which was committed here as a result.
+Run again it said 82% — the victim apparently going *faster* with three
+cores hammering memory.
 
-## The honest caveat
+The cause was frequency scaling against an invariant TSC. The counter
+ticks at a fixed rate whatever the core clock does, so identical work
+takes fewer ticks once the part boosts. The quiet measurement ran first,
+straight off idle, at a low clock. The order of the experiment was the
+experiment.
 
-Three neighbours on four cores, under a hypervisor, with a synthetic
-streaming workload chosen to be as hostile as possible. A real workload
-is less hostile and sixteen cores are more. The direction is certain, the
-magnitude is not, and the number to trust is the one from the laptop.
+Fixed by interleaving the conditions, repeating, taking medians, warming
+the clock before the first sample, and refusing to report a difference
+smaller than the run-to-run spread. That last rule is what turned the
+original 173% into "nothing shown" — which was the correct answer for a
+victim that fits in L2, and the reason the size sweep exists at all.
+
+Single run of the corrected method. The shape matches what the cache
+hierarchy predicts, which is the main reason to believe it.

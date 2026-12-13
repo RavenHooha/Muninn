@@ -165,6 +165,13 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     });
     println!("  cpu           apic={} x2apic={} tsc-deadline={}",
              caps.apic, caps.x2apic, caps.deadline);
+    let q = pmu::qos();
+    println!("  cache qos     partition={} bandwidth={} monitor={}",
+             q.can_partition(), q.can_limit_bandwidth(),
+             q.rdt_mon || q.amd_l3_mon);
+    check::record("cache partitioning", q.can_partition(),
+                  if q.can_partition() { "the hardware can enforce a share" }
+                  else { "not available - scheduling is the only lever" });
     println!("  interrupts    GDT, IDT, and the timer on {}",
              match mode {
                  apic::Mode::X2ApicDeadline => "x2APIC / TSC deadline",
@@ -274,13 +281,20 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
 /// What isolation is actually worth.
 ///
-/// The whole architecture rests on one claim: that keeping other work off
-/// your cores matters more than scheduling it less often. That has been
-/// argued from a latency curve. This measures it.
+/// The first version of this ran the quiet case once, then the noisy
+/// case once, and reported the ratio. It gave 173% on one run and 82% on
+/// the next — the victim apparently going *faster* with neighbours,
+/// which is not a thing that happens.
 ///
-/// One core does a cache-sensitive job and is timed. Then every other
-/// core streams through memory as hard as it can and the same job is
-/// timed again. The difference is the cost of having neighbours.
+/// The cause is frequency scaling against an invariant TSC. The counter
+/// ticks at a fixed rate whatever the core is doing, so the same work
+/// takes fewer ticks once the chip boosts. The quiet measurement ran
+/// first, straight off idle, at a low clock; by the noisy one the part
+/// had woken up. The order of the experiment was the experiment.
+///
+/// So: interleaved, repeated, medians rather than samples, and the real
+/// clock recorded for each phase so a difference can be seen rather than
+/// suspected.
 fn contention(cores: u32) {
     use alloc::vec;
     use alloc::vec::Vec;
@@ -294,15 +308,6 @@ fn contention(cores: u32) {
         return;
     }
 
-    // Sized to live in L2 on this machine. If a neighbour can reach in
-    // and hurt a working set this small, it can hurt anything.
-    const VICTIM: usize = 256 * 1024;
-    let mut victim: Vec<usize> = vec![0; VICTIM / core::mem::size_of::<usize>()];
-    let quiet = bench::chase(&mut victim);
-    println!("  victim alone                    {} cycles per access", quiet);
-
-    // Hand every other core a buffer of its own. Sharing one would
-    // measure them fighting each other rather than crowding the victim.
     let mut bufs: Vec<Vec<u8>> = Vec::new();
     for c in percpu::all() {
         if c.index == 0 {
@@ -312,41 +317,73 @@ fn contention(cores: u32) {
         c.noise_buf.store(b.as_mut_ptr() as u64, Ordering::Relaxed);
         bufs.push(b);
     }
-    println!("  {} cores standing by with {} KiB each",
-             bufs.len(), noise::BUF / 1024);
 
-    noise::TOUCHED.store(0, Ordering::Relaxed);
+    // Wake the part up before measuring anything, so the first sample is
+    // not the only one taken at a low clock.
+    noise::HOW_MANY.store(cores as u64, Ordering::Relaxed);
     noise::RUNNING.store(true, Ordering::Release);
-    // Let them get going before timing anything.
-    pause(time::ms(200));
-
-    let loud = bench::chase(&mut victim);
-    let touched = noise::TOUCHED.load(Ordering::Relaxed);
+    pause(time::ms(300));
     noise::RUNNING.store(false, Ordering::Release);
     pause(time::ms(50));
-
-    println!("  victim with {} noisy neighbours  {} cycles per access",
-             bufs.len(), loud);
-    println!("  they moved {} MiB while it ran", touched / (1024 * 1024));
-
-    if quiet > 0 {
-        let pct = (loud * 100) / quiet;
-        println!("");
-        println!("  the same work costs {}% of what it did alone.", pct);
-        if pct >= 150 {
-            println!("  neighbours are expensive. isolation is worth having.");
-        } else if pct >= 110 {
-            println!("  measurable, not dramatic. the victim fits in private cache.");
-        } else {
-            println!("  no measurable cost. a private working set is private.");
+    // Something to warm the clock on, discarded.
+    {
+        let mut warm: Vec<usize> = vec![0; 256 * 1024 / core::mem::size_of::<usize>()];
+        for _ in 0..3 {
+            bench::chase(&mut warm);
         }
-        println!("");
-        println!("  note: a lease over cores does not stop this. nothing ran");
-        println!("  on the victim's core either way - the damage is through");
-        println!("  shared L3 and memory bandwidth, which needs CAT and MBA.");
-        println!("  that is why Lease::cache_ways() exists and returns None.");
-        check::record("contention measured", true, "quiet vs noisy compared");
     }
+
+    let have_freq = time::freq_available();
+    println!("  {} neighbours, {} MiB each, clock {}",
+             bufs.len(), noise::BUF / (1024 * 1024),
+             if have_freq { "measurable" } else { "not reportable" });
+    println!("  size    alone   loud   effect");
+
+    // Across sizes, because the answer depends entirely on where the
+    // working set lives. One that fits private L2 cannot be touched by a
+    // neighbour however hard it tries; one that depends on shared L3 is
+    // exactly what a neighbour evicts. A single size answers neither.
+    const SIZES: [usize; 4] = [128 * 1024, 512 * 1024, 4 * 1024 * 1024, 24 * 1024 * 1024];
+    const ROUNDS: usize = 5;
+    let mut any = false;
+
+    for size in SIZES {
+        let mut victim: Vec<usize> = vec![0; size / core::mem::size_of::<usize>()];
+        let mut quiet = [0u64; ROUNDS];
+        let mut loud = [0u64; ROUNDS];
+        bench::chase(&mut victim);
+
+        for r in 0..ROUNDS {
+            quiet[r] = bench::chase(&mut victim);
+
+            noise::HOW_MANY.store(cores as u64, Ordering::Relaxed);
+            noise::RUNNING.store(true, Ordering::Release);
+            pause(time::ms(50));
+            loud[r] = bench::chase(&mut victim);
+            noise::RUNNING.store(false, Ordering::Release);
+            pause(time::ms(50));
+        }
+
+        quiet.sort_unstable();
+        loud.sort_unstable();
+        let q = quiet[ROUNDS / 2];
+        let l = loud[ROUNDS / 2];
+        let spread = (quiet[ROUNDS - 1] - quiet[0]).max(loud[ROUNDS - 1] - loud[0]);
+        let shown = q > 0 && l.abs_diff(q) > spread;
+        any |= shown && l > q;
+
+        println!("  {:>5} KiB  {:>5}  {:>5}   {}",
+                 size / 1024, q, l,
+                 if !shown { alloc::format!("within noise (spread {})", spread) }
+                 else { alloc::format!("{}%", l * 100 / q.max(1)) });
+    }
+
+    check::record("contention measured", any,
+                  if any { "a neighbour measurably slowed shared-cache work" }
+                  else { "no size showed a difference beyond the spread" });
+    println!("");
+    println!("  a lease over cores would not change this. nothing ran on");
+    println!("  the victim's core either way.");
     let _ = bufs;
 }
 

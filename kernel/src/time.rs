@@ -97,3 +97,51 @@ pub fn ms(n: u64) -> u64 {
     let hz = HZ.load(Ordering::Relaxed);
     if hz == 0 { n * 3_000_000 } else { hz / 1000 * n }
 }
+
+/// Actual versus reference cycles, from APERF and MPERF.
+///
+/// The timestamp counter is invariant: it ticks at a fixed rate whatever
+/// the core clock is doing. That is what makes it a clock and what makes
+/// it useless for saying how much work a core did — the same instructions
+/// take fewer TSC ticks when the core boosts.
+///
+/// APERF counts cycles the core actually ran; MPERF counts them at the
+/// base rate. Their ratio over a window is the real frequency multiplier,
+/// which turns "did the clock move?" from a suspicion into a number.
+pub struct Freq {
+    aperf: u64,
+    mperf: u64,
+}
+
+const IA32_MPERF: u32 = 0xE7;
+const IA32_APERF: u32 = 0xE8;
+
+/// Whether this part has them. Intel reports it in CPUID.06H:ECX[0], and
+/// AMD has implemented them since family 10h.
+pub fn freq_available() -> bool {
+    let r = unsafe { core::arch::x86_64::__cpuid_count(6, 0) };
+    r.ecx & 1 != 0
+}
+
+impl Freq {
+    pub fn start() -> Self {
+        use x86_64::registers::model_specific::Msr;
+        unsafe {
+            Self {
+                aperf: Msr::new(IA32_APERF).read(),
+                mperf: Msr::new(IA32_MPERF).read(),
+            }
+        }
+    }
+
+    /// Multiplier against base clock, in hundredths. 100 is base speed,
+    /// 150 is one and a half times it.
+    pub fn ratio(&self) -> u64 {
+        use x86_64::registers::model_specific::Msr;
+        unsafe {
+            let a = Msr::new(IA32_APERF).read().wrapping_sub(self.aperf);
+            let m = Msr::new(IA32_MPERF).read().wrapping_sub(self.mperf);
+            if m == 0 { 100 } else { a * 100 / m }
+        }
+    }
+}

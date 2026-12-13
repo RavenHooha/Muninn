@@ -154,7 +154,7 @@ extern "C" fn ap_main(block: *mut crate::percpu::CpuLocal) -> ! {
 
     // Then stand by to be hostile, for the contention measurement.
     loop {
-        if crate::noise::RUNNING.load(Ordering::Relaxed) {
+        if crate::noise::wanted(cpu) {
             let buf = crate::percpu::this().noise_buf.load(Ordering::Relaxed);
             if buf != 0 {
                 unsafe { crate::noise::hammer(buf as *mut u8) };

@@ -126,3 +126,62 @@ pub unsafe fn stop() {
 pub unsafe fn read(i: u8) -> u64 {
     unsafe { Msr::new(PMC0 + i as u32).read() }
 }
+
+/// Whether this machine can partition the shared cache.
+///
+/// The contention measurement showed a lease over cores buying nothing —
+/// the damage comes through shared L3 and the memory bus, underneath the
+/// scheduler. Hardware can fix that: Intel calls it CAT and MBA under the
+/// RDT umbrella, AMD calls it L3 QoS. Whether a given part exposes it is
+/// another matter entirely, and AMD has historically kept it to EPYC.
+///
+/// This decides which design is even available. With partitioning, a
+/// lease can mean what it claims. Without it, the only lever left is
+/// refusing to run things at the same time, which costs throughput to
+/// buy cache back.
+#[derive(Clone, Copy, Default)]
+pub struct Qos {
+    pub vendor_amd: bool,
+    /// Intel RDT allocation, CPUID.07H:EBX[15].
+    pub rdt_alloc: bool,
+    /// Intel RDT monitoring, CPUID.07H:EBX[12].
+    pub rdt_mon: bool,
+    /// AMD L3 allocation enforcement, CPUID.8000_0020:EBX[1].
+    pub amd_l3_alloc: bool,
+    /// AMD memory bandwidth enforcement, CPUID.8000_0020:EBX[0].
+    pub amd_mba: bool,
+    /// AMD L3 monitoring, CPUID.8000_0020:EBX[2].
+    pub amd_l3_mon: bool,
+}
+
+impl Qos {
+    /// Can we partition the last-level cache on this machine at all?
+    pub fn can_partition(&self) -> bool {
+        self.rdt_alloc || self.amd_l3_alloc
+    }
+    pub fn can_limit_bandwidth(&self) -> bool {
+        self.amd_mba || self.rdt_alloc
+    }
+}
+
+pub fn qos() -> Qos {
+    let mut q = Qos::default();
+    let v = unsafe { __cpuid_count(0, 0) };
+    // "AuthenticAMD" is ebx="Auth", edx="enti", ecx="cAMD".
+    q.vendor_amd = v.ebx == 0x6874_7541 && v.ecx == 0x444D_4163;
+
+    if v.eax >= 7 {
+        let r = unsafe { __cpuid_count(7, 0) };
+        q.rdt_mon = r.ebx & (1 << 12) != 0;
+        q.rdt_alloc = r.ebx & (1 << 15) != 0;
+    }
+
+    let ext = unsafe { __cpuid_count(0x8000_0000, 0) }.eax;
+    if ext >= 0x8000_0020 {
+        let r = unsafe { __cpuid_count(0x8000_0020, 0) };
+        q.amd_mba = r.ebx & (1 << 0) != 0;
+        q.amd_l3_alloc = r.ebx & (1 << 1) != 0;
+        q.amd_l3_mon = r.ebx & (1 << 2) != 0;
+    }
+    q
+}
