@@ -619,12 +619,36 @@ impl Xhci {
     }
 
     /// Take one event off the ring, if the controller has written one.
+    /// Take one event off the ring, if the controller has written one.
+    ///
+    /// The cycle bit is the commit flag and it lives in the last dword
+    /// of the TRB, so it has to be read first and everything else only
+    /// after. Reading the whole structure at once does the opposite: it
+    /// compiles to a load of the parameter at offset zero followed by a
+    /// load of status and control at offset eight, and if the
+    /// controller's write lands between the two you get the old
+    /// parameter beside the new cycle bit.
+    ///
+    /// That is not a theoretical ordering concern. It is what this did.
+    /// Command completions arrived with the right type, the right
+    /// completion code and a parameter of zero, so every command was
+    /// rejected as somebody else's - on hardware, while the emulator,
+    /// which writes the whole TRB where the guest cannot see it happen,
+    /// passed every time.
     fn next_event(&mut self) -> Option<Trb> {
-        let at = (self.events.as_u64() as usize + self.event_index * 16) as *const Trb;
-        let trb = unsafe { core::ptr::read_volatile(at) };
-        if (trb.control & 1 != 0) != self.event_cycle {
+        let base = self.events.as_u64() as usize + self.event_index * 16;
+        let control = unsafe { core::ptr::read_volatile((base + 12) as *const u32) };
+        if (control & 1 != 0) != self.event_cycle {
             return None;
         }
+        // Nothing read after this point may be hoisted above the cycle
+        // check, which is the whole guarantee being relied on.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let trb = Trb {
+            param: unsafe { core::ptr::read_volatile(base as *const u64) },
+            status: unsafe { core::ptr::read_volatile((base + 8) as *const u32) },
+            control,
+        };
         self.event_index += 1;
         if self.event_index == RING_TRBS {
             self.event_index = 0;
