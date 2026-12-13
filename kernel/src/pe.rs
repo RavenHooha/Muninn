@@ -1,0 +1,340 @@
+//! Reading a Windows executable.
+//!
+//! The format is thirty years old and most of it is for things this
+//! kernel does not do: resources, exception tables, debug directories,
+//! certificates, delay loading, COM. What a loader actually needs is
+//! four things - where the sections go, what permissions they want,
+//! which addresses need fixing up if it lands somewhere other than
+//! where it was linked, and which functions it expects somebody else
+//! to provide. Everything else is skipped on purpose and said so.
+//!
+//! Checked rather than believed, like `exec`. A file on a disk is a
+//! claim; a loader that maps what a claim tells it to is a loader that
+//! writes over the kernel the first time one is wrong.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+pub const MACHINE_X64: u16 = 0x8664;
+pub const PE32PLUS: u16 = 0x20B;
+pub const SUBSYSTEM_CONSOLE: u16 = 3;
+
+/// Section characteristics, the three that decide a page's permissions.
+const SCN_EXECUTE: u32 = 0x2000_0000;
+const SCN_READ: u32 = 0x4000_0000;
+const SCN_WRITE: u32 = 0x8000_0000;
+/// A section with no file content - .bss by another name.
+const SCN_UNINITIALISED: u32 = 0x0000_0080;
+
+#[derive(Clone)]
+pub struct Section {
+    pub name: String,
+    pub rva: u32,
+    pub virtual_size: u32,
+    pub file_offset: u32,
+    pub file_size: u32,
+    pub flags: u32,
+}
+
+impl Section {
+    pub fn readable(&self) -> bool {
+        self.flags & SCN_READ != 0
+    }
+    pub fn writable(&self) -> bool {
+        self.flags & SCN_WRITE != 0
+    }
+    pub fn executable(&self) -> bool {
+        self.flags & SCN_EXECUTE != 0
+    }
+    pub fn zero_filled(&self) -> bool {
+        self.flags & SCN_UNINITIALISED != 0
+    }
+}
+
+/// One function a program expects somebody to provide.
+#[derive(Clone)]
+pub struct Import {
+    pub library: String,
+    pub name: String,
+    /// Where in the image to write the address, once there is one.
+    pub slot_rva: u32,
+}
+
+pub struct Image {
+    pub preferred_base: u64,
+    pub entry_rva: u32,
+    pub size_in_memory: u32,
+    pub headers_size: u32,
+    pub section_alignment: u32,
+    pub sections: Vec<Section>,
+    pub imports: Vec<Import>,
+    pub relocations_rva: u32,
+    pub relocations_size: u32,
+}
+
+pub enum Rejected {
+    TooSmall,
+    NotMZ,
+    NotPE,
+    NotX64,
+    Not64Bit,
+    NotConsole,
+    NoSections,
+    SectionOutsideFile,
+    SectionOutsideImage,
+    ImageTooBig,
+    BadImportTable,
+}
+
+impl Rejected {
+    pub fn why(&self) -> &'static str {
+        match self {
+            Rejected::TooSmall => "too short to hold a header",
+            Rejected::NotMZ => "does not begin with MZ",
+            Rejected::NotPE => "the PE signature is not where the DOS header says",
+            Rejected::NotX64 => "built for another processor",
+            Rejected::Not64Bit => "a 32-bit image, and this kernel is not",
+            Rejected::NotConsole => "not a console program",
+            Rejected::NoSections => "nothing to load",
+            Rejected::SectionOutsideFile => "a section points past the end of the file",
+            Rejected::SectionOutsideImage => "a section lies outside the image it declares",
+            Rejected::ImageTooBig => "larger than the window a process gets",
+            Rejected::BadImportTable => "the import table does not parse",
+        }
+    }
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    let mut v = [0u8; 4];
+    v.copy_from_slice(b.get(at..at + 4)?);
+    Some(u32::from_le_bytes(v))
+}
+
+fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+    let mut v = [0u8; 8];
+    v.copy_from_slice(b.get(at..at + 8)?);
+    Some(u64::from_le_bytes(v))
+}
+
+/// A NUL-terminated name, bounded so a missing terminator cannot walk
+/// off the end of the file.
+fn cstr_at(b: &[u8], at: usize, max: usize) -> Option<String> {
+    let slice = b.get(at..)?;
+    let end = slice.iter().take(max).position(|c| *c == 0)?;
+    core::str::from_utf8(&slice[..end]).ok().map(String::from)
+}
+
+pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
+    if b.len() < 0x40 {
+        return Err(Rejected::TooSmall);
+    }
+    if &b[0..2] != b"MZ" {
+        return Err(Rejected::NotMZ);
+    }
+    let pe_at = u32_at(b, 0x3C).ok_or(Rejected::TooSmall)? as usize;
+    if b.get(pe_at..pe_at + 4) != Some(b"PE\0\0") {
+        return Err(Rejected::NotPE);
+    }
+
+    let coff = pe_at + 4;
+    if u16_at(b, coff).ok_or(Rejected::TooSmall)? != MACHINE_X64 {
+        return Err(Rejected::NotX64);
+    }
+    let section_count = u16_at(b, coff + 2).ok_or(Rejected::TooSmall)? as usize;
+    let optional_size = u16_at(b, coff + 16).ok_or(Rejected::TooSmall)? as usize;
+
+    let opt = coff + 20;
+    if u16_at(b, opt).ok_or(Rejected::TooSmall)? != PE32PLUS {
+        return Err(Rejected::Not64Bit);
+    }
+    let entry_rva = u32_at(b, opt + 16).ok_or(Rejected::TooSmall)?;
+    let preferred_base = u64_at(b, opt + 24).ok_or(Rejected::TooSmall)?;
+    let section_alignment = u32_at(b, opt + 32).ok_or(Rejected::TooSmall)?;
+    let size_in_memory = u32_at(b, opt + 56).ok_or(Rejected::TooSmall)?;
+    let headers_size = u32_at(b, opt + 60).ok_or(Rejected::TooSmall)?;
+    let subsystem = u16_at(b, opt + 68).ok_or(Rejected::TooSmall)?;
+    if subsystem != SUBSYSTEM_CONSOLE {
+        return Err(Rejected::NotConsole);
+    }
+
+    // The data directories, of which two matter here.
+    let dir_count = u32_at(b, opt + 108).ok_or(Rejected::TooSmall)? as usize;
+    let dirs = opt + 112;
+    let dir = |i: usize| -> (u32, u32) {
+        if i >= dir_count {
+            return (0, 0);
+        }
+        (
+            u32_at(b, dirs + i * 8).unwrap_or(0),
+            u32_at(b, dirs + i * 8 + 4).unwrap_or(0),
+        )
+    };
+    let (import_rva, _) = dir(1);
+    let (relocations_rva, relocations_size) = dir(5);
+
+    if section_count == 0 {
+        return Err(Rejected::NoSections);
+    }
+    if size_in_memory as u64 > crate::user::PE_WINDOW {
+        return Err(Rejected::ImageTooBig);
+    }
+
+    let table = coff + 20 + optional_size;
+    let mut sections = Vec::new();
+    for i in 0..section_count {
+        let at = table + i * 40;
+        let raw = b.get(at..at + 8).ok_or(Rejected::TooSmall)?;
+        let end = raw.iter().position(|c| *c == 0).unwrap_or(8);
+        let name = core::str::from_utf8(&raw[..end]).unwrap_or("?");
+        let s = Section {
+            name: String::from(name),
+            virtual_size: u32_at(b, at + 8).ok_or(Rejected::TooSmall)?,
+            rva: u32_at(b, at + 12).ok_or(Rejected::TooSmall)?,
+            file_size: u32_at(b, at + 16).ok_or(Rejected::TooSmall)?,
+            file_offset: u32_at(b, at + 20).ok_or(Rejected::TooSmall)?,
+            flags: u32_at(b, at + 36).ok_or(Rejected::TooSmall)?,
+        };
+        if !s.zero_filled()
+            && s.file_size > 0
+            && (s.file_offset as usize + s.file_size as usize) > b.len()
+        {
+            return Err(Rejected::SectionOutsideFile);
+        }
+        if s.rva as u64 + s.virtual_size as u64 > size_in_memory as u64 {
+            return Err(Rejected::SectionOutsideImage);
+        }
+        sections.push(s);
+    }
+
+    let imports = read_imports(b, &sections, import_rva).ok_or(Rejected::BadImportTable)?;
+
+    Ok(Image {
+        preferred_base,
+        entry_rva,
+        size_in_memory,
+        headers_size,
+        section_alignment,
+        sections,
+        imports,
+        relocations_rva,
+        relocations_size,
+    })
+}
+
+/// Turns an address-in-memory into an offset-in-file.
+///
+/// The two differ because sections are aligned one way on disk and
+/// another in memory, and the import table is described entirely in
+/// memory addresses for a file nobody has loaded yet.
+pub fn file_offset(sections: &[Section], rva: u32) -> Option<usize> {
+    for s in sections {
+        if rva >= s.rva && (rva as u64) < s.rva as u64 + s.virtual_size.max(s.file_size) as u64 {
+            let within = rva - s.rva;
+            if within >= s.file_size {
+                return None;
+            }
+            return Some((s.file_offset + within) as usize);
+        }
+    }
+    None
+}
+
+fn read_imports(b: &[u8], sections: &[Section], rva: u32) -> Option<Vec<Import>> {
+    let mut out = Vec::new();
+    if rva == 0 {
+        return Some(out);
+    }
+    let mut at = file_offset(sections, rva)?;
+
+    // Each descriptor is twenty bytes and the list ends with a zeroed
+    // one. Bounded, because a file without the terminator should be
+    // refused rather than read until something faults.
+    for _ in 0..64 {
+        let lookup = u32_at(b, at)?;
+        let name_rva = u32_at(b, at + 12)?;
+        let first_thunk = u32_at(b, at + 16)?;
+        if lookup == 0 && name_rva == 0 && first_thunk == 0 {
+            return Some(out);
+        }
+
+        let library = cstr_at(b, file_offset(sections, name_rva)?, 64)?;
+        // The lookup table names the functions; the first-thunk table
+        // is where their addresses go. They are the same shape, and on
+        // a file that has not been bound they hold the same values -
+        // but only the second is the one to write into.
+        let names_rva = if lookup != 0 { lookup } else { first_thunk };
+        let mut names = file_offset(sections, names_rva)?;
+        let mut slot = first_thunk;
+
+        for _ in 0..256 {
+            let thunk = u64_at(b, names)?;
+            if thunk == 0 {
+                break;
+            }
+            // The top bit means imported by ordinal. We do not do
+            // ordinals: a name is what a shim can be looked up by, and
+            // a number is a promise about a DLL we do not have.
+            if thunk & (1 << 63) == 0 {
+                let hint = file_offset(sections, thunk as u32)?;
+                let name = cstr_at(b, hint + 2, 128)?;
+                out.push(Import { library: library.clone(), name, slot_rva: slot });
+            }
+            names += 8;
+            slot += 8;
+        }
+
+        at += 20;
+    }
+    None
+}
+
+/// Walks the base relocation table, calling `f` with each address that
+/// needs the load delta added to it.
+///
+/// Only one kind is handled, and it is the only kind an x64 image
+/// produces: a full 64-bit address in place. The absolutes are padding
+/// and are skipped; anything else is from a different architecture and
+/// is refused by being counted and reported rather than quietly
+/// ignored.
+pub fn relocations(b: &[u8], image: &Image, mut f: impl FnMut(u32)) -> (usize, usize) {
+    const ABSOLUTE: u16 = 0;
+    const DIR64: u16 = 10;
+
+    let (mut applied, mut skipped) = (0, 0);
+    if image.relocations_rva == 0 || image.relocations_size == 0 {
+        return (0, 0);
+    }
+    let Some(start) = file_offset(&image.sections, image.relocations_rva) else {
+        return (0, 0);
+    };
+    let end = start + image.relocations_size as usize;
+
+    let mut at = start;
+    while at + 8 <= end {
+        let Some(page) = u32_at(b, at) else { break };
+        let Some(size) = u32_at(b, at + 4) else { break };
+        if size < 8 {
+            break;
+        }
+        let entries = (size as usize - 8) / 2;
+        for i in 0..entries {
+            let Some(e) = u16_at(b, at + 8 + i * 2) else { break };
+            let kind = e >> 12;
+            let offset = (e & 0xFFF) as u32;
+            match kind {
+                ABSOLUTE => {}
+                DIR64 => {
+                    f(page + offset);
+                    applied += 1;
+                }
+                _ => skipped += 1,
+            }
+        }
+        at += size as usize;
+    }
+    (applied, skipped)
+}

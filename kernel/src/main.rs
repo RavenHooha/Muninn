@@ -55,7 +55,8 @@ pub mod noise;
 pub mod nvme;
 pub mod pci;
 mod process;
-pub mod percpu;
+pub mod pe;
+mod percpu;
 pub mod pmu;
 pub mod runqueue;
 pub mod screen;
@@ -68,6 +69,7 @@ pub mod time;
 pub mod ui;
 pub mod usb;
 mod vfs;
+mod win32;
 mod user;
 pub mod xhci;
 
@@ -1143,6 +1145,57 @@ fn mount(
     fs.label == "HEKA"
 }
 
+/// Runs a Windows executable.
+///
+/// Phase 6, and the reason the plan calls it the milestone that makes
+/// the project feel real: a binary built by a toolchain that has never
+/// heard of this kernel, loaded and run by it.
+fn windows(frames: &mut memory::FrameAlloc) {
+    serial_println!("");
+    serial_println!("  ---- a windows binary ----");
+    let Some(bytes) = vfs::read("WINHELLO.EXE") else {
+        serial_println!("  no WINHELLO.EXE on any volume");
+        check::absent("runs a windows binary", "no .exe to run");
+        return;
+    };
+
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record("runs a windows binary", false, "the image was refused");
+            return;
+        }
+    };
+    serial_println!("  {} bytes, {} sections, entry {:#x}, {} imports",
+                    bytes.len(), image.sections.len(), image.entry_rva,
+                    image.imports.len());
+    for sec in image.sections.iter() {
+        serial_println!("      {:<8} {:#07x} {:>6} bytes  {}{}{}",
+                        sec.name, sec.rva, sec.virtual_size,
+                        if sec.readable() { "r" } else { "-" },
+                        if sec.writable() { "w" } else { "-" },
+                        if sec.executable() { "x" } else { "-" });
+    }
+    for imp in image.imports.iter() {
+        serial_println!("      wants {}!{}", imp.library, imp.name);
+    }
+
+    let phys_offset = memory::phys_offset();
+    match user::run_pe(phys_offset, frames, &image, &bytes) {
+        Some(7) => {
+            serial_println!("  it ran, and exited with 7");
+            check::record("runs a windows binary", true,
+                          "a PE this project did not compile ran in ring 3");
+        }
+        other => {
+            serial_println!("  it did not finish the way it said it would: {:?}", other);
+            check::record("runs a windows binary", false,
+                          "the binary ran but did not finish properly");
+        }
+    }
+}
+
 /// Runs an image that came off a disk.
 ///
 /// Everything ring 3 has run so far was copied out of the kernel's own
@@ -1532,6 +1585,8 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
                   } else {
                       "user memory is still part of the kernel's address space"
                   });
+
+    windows(frames);
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),

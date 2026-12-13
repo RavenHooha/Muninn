@@ -566,6 +566,177 @@ pub fn run_image(
     }
 }
 
+// ---- windows ---------------------------------------------------------
+
+/// How much room a PE gets. Its own megabyte, clear of the stack and
+/// the heap above it.
+pub const PE_WINDOW: u64 = 0x0008_0000;
+/// Where a PE is mapped. Not where it was linked - these images want
+/// 0x140000000, which is in the slot the kernel occupies, and the
+/// image is relocated or RIP-relative enough not to mind.
+pub const PE_BASE: u64 = crate::process::USER_BASE;
+/// The kernel32 thunks, just above the image.
+pub const PE_SHIM: u64 = PE_BASE + PE_WINDOW;
+
+/// Loads a Windows executable and runs it.
+///
+/// Phase 6's milestone, which is also the point at which "it is an
+/// operating system" stops being a claim about the code and becomes
+/// something anybody can check: a binary this project did not compile,
+/// built by a toolchain that has never heard of it, running.
+pub fn run_pe(
+    phys_offset: VirtAddr,
+    frames: &mut FrameAlloc,
+    image: &crate::pe::Image,
+    bytes: &[u8],
+) -> Option<u64> {
+    let mut space = AddressSpace::new(phys_offset, frames)?;
+
+    let rw = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE;
+
+    // Writable everywhere first. The loader has to put the image
+    // there, fix addresses in it and fill in an import table, and all
+    // three write to pages the program will not be allowed to.
+    let shim_pages = crate::win32::size();
+    {
+        let mut m = unsafe { space.mapper() };
+        let mut at = PE_BASE;
+        let top = PE_BASE + PE_WINDOW + shim_pages + 0x1000;
+        while at < top {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+            let frame = frames.allocate_frame()?;
+            unsafe {
+                m.map_to_with_table_flags(
+                    page, frame, rw, AddressSpace::parent_flags(), frames,
+                )
+                .ok()?
+                .ignore()
+            };
+            at += 0x1000;
+        }
+    }
+
+    let kernel_space = unsafe { space.activate() };
+    LAST_CR3.store(
+        x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
+        core::sync::atomic::Ordering::Release,
+    );
+
+    unsafe {
+        core::ptr::write_bytes(PE_BASE as *mut u8, 0, PE_WINDOW as usize);
+
+        // The headers, because a program is entitled to read its own.
+        let n = (image.headers_size as usize).min(bytes.len());
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), PE_BASE as *mut u8, n);
+
+        for sec in image.sections.iter() {
+            if sec.zero_filled() || sec.file_size == 0 {
+                continue;
+            }
+            let from = sec.file_offset as usize;
+            let len = (sec.file_size as usize).min(bytes.len().saturating_sub(from));
+            core::ptr::copy_nonoverlapping(
+                bytes[from..from + len].as_ptr(),
+                (PE_BASE + sec.rva as u64) as *mut u8,
+                len,
+            );
+        }
+    }
+
+    // Everything the image expects to be at its linked address, moved
+    // by however far it actually landed.
+    let delta = PE_BASE.wrapping_sub(image.preferred_base);
+    let (fixed, skipped) = crate::pe::relocations(bytes, image, |rva| {
+        if (rva as u64) < PE_WINDOW {
+            let at = (PE_BASE + rva as u64) as *mut u64;
+            unsafe { at.write_unaligned(at.read_unaligned().wrapping_add(delta)) };
+        }
+    });
+
+    // The thunks, and then the import table pointed at them.
+    unsafe { crate::win32::install(PE_SHIM) };
+    let mut resolved = 0usize;
+    let mut missing: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    for imp in image.imports.iter() {
+        match crate::win32::offset_of(&imp.name) {
+            Some(off) => {
+                let slot = (PE_BASE + imp.slot_rva as u64) as *mut u64;
+                unsafe { slot.write_unaligned(PE_SHIM + off) };
+                resolved += 1;
+            }
+            None => {
+                // Left as whatever the file had, which is a file
+                // offset and will fault the moment it is called. That
+                // is the right outcome: a program calling something
+                // this kernel does not provide should stop, and the
+                // fault says where.
+                missing.push(alloc::format!("{}!{}", imp.library, imp.name));
+            }
+        }
+    }
+
+    crate::serial_println!("  mapped at {:#x} (linked for {:#x}), {} fixups{}",
+                           PE_BASE, image.preferred_base, fixed,
+                           if skipped > 0 { ", some of a kind we do not apply" } else { "" });
+    crate::serial_println!("  {} imports resolved against the shim", resolved);
+    for m in missing.iter() {
+        crate::serial_println!("  no shim for {}", m);
+    }
+
+    // Now the permissions the image asked for.
+    {
+        let mut m = unsafe { space.mapper() };
+        for sec in image.sections.iter() {
+            let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if sec.writable() {
+                flags |= PageTableFlags::WRITABLE;
+            }
+            if !sec.executable() {
+                flags |= PageTableFlags::NO_EXECUTE;
+            }
+            let mut at = PE_BASE + (sec.rva as u64 & !0xFFF);
+            let end = PE_BASE + sec.rva as u64 + sec.virtual_size.max(1) as u64;
+            while at < end {
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+                unsafe { m.update_flags(page, flags).ok()?.flush() };
+                at += 0x1000;
+            }
+        }
+        // The shim is executable and nothing else. The stack is data.
+        let exec = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let mut at = PE_SHIM;
+        while at < PE_SHIM + shim_pages {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+            unsafe { m.update_flags(page, exec).ok()?.flush() };
+            at += 0x1000;
+        }
+    }
+
+    let stack_top = PE_SHIM + shim_pages + 0x1000;
+    crate::syscall::EXITED.store(u64::MAX, core::sync::atomic::Ordering::Release);
+    RUNNING.store(true, core::sync::atomic::Ordering::Release);
+    unsafe {
+        // Windows passes its entry point a 16-byte-aligned stack with
+        // room above it for the callee to spill the four register
+        // arguments. Giving it that costs thirty-two bytes and saves
+        // finding out the hard way.
+        enter(PE_BASE + image.entry_rva as u64, (stack_top - 64) & !0xF, 0)
+    };
+    RUNNING.store(false, core::sync::atomic::Ordering::Release);
+
+    unsafe {
+        AddressSpace::restore(kernel_space);
+        space.release(frames);
+    }
+
+    match crate::syscall::EXITED.load(core::sync::atomic::Ordering::Acquire) {
+        u64::MAX => None,
+        status => Some(status),
+    }
+}
+
 /// Drops to ring 3, and is returned to by `syscall::leave_user`.
 ///
 /// There is no instruction for "call this at a lower privilege". The

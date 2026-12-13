@@ -58,6 +58,14 @@ prog = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 if os.path.exists(prog):
     files.append(("HELLO", "HK", io.open(prog, "rb").read()))
 
+# And the Windows binary, built by a toolchain that has never heard of
+# this kernel.
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+exe = os.path.join(root, "userland", "win", "target",
+                   "x86_64-pc-windows-msvc", "release", "winhello.exe")
+if os.path.exists(exe):
+    files.append(("WINHELLO", "EXE", io.open(exe, "rb").read()))
+
 def put_fat(i, v):
     for n in range(FATS):
         at = (RESERVED + n * fat_sectors) * SECTOR + i * 4
