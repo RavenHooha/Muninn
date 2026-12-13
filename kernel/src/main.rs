@@ -1232,6 +1232,16 @@ fn from_disk(bytes: &[u8], frames: &mut memory::FrameAlloc) {
             check::record("loads a program off the disk", true,
                           "a separately compiled program ran from a file");
         }
+        Some(2) => {
+            println!("  it ran, but could not get memory");
+            check::record("loads a program off the disk", false,
+                          "the program ran but alloc gave it nothing");
+        }
+        Some(3) => {
+            println!("  it ran, but the file it wanted is not on this disk");
+            check::absent("loads a program off the disk",
+                          "the program ran - HELLO.TXT is not on this disk to read");
+        }
         other => {
             println!("  it did not finish the way it said it would: {:?}", other);
             check::record("loads a program off the disk", false,

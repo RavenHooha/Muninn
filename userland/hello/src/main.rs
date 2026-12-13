@@ -117,7 +117,21 @@ pub extern "C" fn _start() -> ! {
 
         // An answer coming back the other way.
         let up = call(SYS_UPTIME, 0, 0);
-        let status = if up > 0 && heap_ok && file_ok { 7 } else { 1 };
+
+        // One code per thing that can go wrong. Exiting 1 for any of
+        // them means the kernel reports "did not finish properly" and
+        // the reader has to guess which half failed - which is exactly
+        // what happened the first time this ran on real hardware, where
+        // the file it wanted was not on the disk.
+        let status = if !heap_ok {
+            2
+        } else if !file_ok {
+            3
+        } else if up == 0 {
+            4
+        } else {
+            7
+        };
         call(SYS_EXIT, status, 0);
     }
     // exit does not return. If it ever does, stop rather than wander.
