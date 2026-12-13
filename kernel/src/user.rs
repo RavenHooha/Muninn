@@ -73,6 +73,70 @@ unsafe extern "C" fn program() {
     )
 }
 
+/// A program that reaches for something that is not its.
+///
+/// Handed a kernel address in rdi and told to read it. The page is
+/// mapped and perfectly readable - from ring 0. From here the
+/// processor should refuse, and if it does this program never reaches
+/// its next instruction.
+///
+/// If it does reach it, it says so, and the check fails. A boundary
+/// that is only believed in is not a boundary.
+#[unsafe(naked)]
+unsafe extern "C" fn trespasser() {
+    core::arch::naked_asm!(
+        "mov rax, [rdi]",
+        // Still here: the read was allowed, which it must not be.
+        "mov rdi, 99",
+        "mov rax, {exit}",
+        "syscall",
+        "ud2",
+        exit = const crate::syscall::SYS_EXIT,
+    )
+}
+
+/// Which program to load.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Program {
+    /// Says hello, asks the time, exits with 7.
+    Hello,
+    /// Tries to read the kernel.
+    Trespasser,
+}
+
+/// Set while ring 3 has the core, so a fault handler knows there is
+/// somewhere to go back to other than a halt.
+static RUNNING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Called when a program exits of its own accord.
+pub fn stopped() {
+    RUNNING.store(false, core::sync::atomic::Ordering::Release);
+}
+
+pub fn running() -> bool {
+    RUNNING.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// What `run` reports when the processor stopped the program.
+pub const FAULTED: u64 = u64::MAX - 1;
+
+/// Ends a user program that faulted, and returns to the kernel.
+///
+/// This is what "cannot crash the kernel" actually means. Up to here a
+/// fault halted the machine, which is the correct response to a kernel
+/// bug and the wrong one to a user program doing what user programs
+/// do. The program is over; the kernel is not.
+///
+/// # Safety
+/// Only from a fault handler, and only when `running` is true.
+pub unsafe fn kill(what: &str) -> ! {
+    RUNNING.store(false, core::sync::atomic::Ordering::Release);
+    crate::serial_println!("  ring 3 stopped: {}", what);
+    crate::syscall::EXITED.store(FAULTED, core::sync::atomic::Ordering::Release);
+    unsafe { crate::syscall::leave_user() }
+}
+
 /// How much of `program` to copy. It is a naked function, so this is
 /// just its instructions; sixty-four bytes is comfortably more than
 /// they occupy and copying spare bytes costs nothing.
@@ -94,6 +158,7 @@ pub fn run(
     mapper: &mut impl Mapper<Size4KiB>,
     frames: &mut FrameAlloc,
     door: Door,
+    which: Program,
 ) -> Option<u64> {
     // Writable first, because the kernel has to put the program there.
     let rw = PageTableFlags::PRESENT
@@ -126,12 +191,14 @@ pub fn run(
         };
     }
 
+    let (code, arg) = match which {
+        Program::Hello => (program as *const u8, DATA),
+        // Somewhere certainly mapped and certainly not ours to read:
+        // the kernel's own instructions.
+        Program::Trespasser => (trespasser as *const u8, program as usize as u64),
+    };
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            program as *const u8,
-            CODE as *mut u8,
-            PROGRAM_BYTES,
-        );
+        core::ptr::copy_nonoverlapping(code, CODE as *mut u8, PROGRAM_BYTES);
         core::ptr::copy_nonoverlapping(
             MESSAGE.as_ptr(),
             DATA as *mut u8,
@@ -154,12 +221,14 @@ pub fn run(
     };
 
     crate::syscall::EXITED.store(u64::MAX, core::sync::atomic::Ordering::Release);
+    RUNNING.store(true, core::sync::atomic::Ordering::Release);
     unsafe {
         match door {
-            Door::Iret => enter(CODE, STACK_TOP, DATA),
-            Door::Sysret => enter_via_sysret(CODE, STACK_TOP, DATA),
+            Door::Iret => enter(CODE, STACK_TOP, arg),
+            Door::Sysret => enter_via_sysret(CODE, STACK_TOP, arg),
         }
     };
+    RUNNING.store(false, core::sync::atomic::Ordering::Release);
 
     match crate::syscall::EXITED.load(core::sync::atomic::Ordering::Acquire) {
         u64::MAX => None,

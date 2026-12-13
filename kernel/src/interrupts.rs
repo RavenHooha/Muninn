@@ -142,6 +142,7 @@ extern "C" fn on_invalid_opcode(f: &Frame) -> ! {
 }
 
 extern "C" fn on_general_protection(f: &Frame) -> ! {
+    user_fault_returns("general protection fault", f);
     open_the_output();
     serial_println!("");
     serial_println!("  === GENERAL PROTECTION FAULT ===");
@@ -166,6 +167,7 @@ extern "C" fn on_double_fault(f: &Frame) -> ! {
 }
 
 extern "C" fn on_page_fault(f: &Frame) -> ! {
+    user_fault_returns("page fault", f);
     open_the_output();
     let code = PageFaultErrorCode::from_bits_truncate(f.error);
     serial_println!("");
@@ -229,7 +231,27 @@ fn open_the_output() {
     }
 }
 
+/// A fault that came from ring 3 ends the program, not the machine.
+///
+/// The whole claim of phase 4 is that an unprivileged program cannot
+/// take the kernel down. A handler that halts on every fault makes that
+/// claim false by construction: any user program could stop the machine
+/// by dividing by zero. So a fault from ring 3, while a program is
+/// running, kills the program and returns to whoever started it.
+///
+/// A fault from ring 0 still halts. That one is ours, and continuing
+/// past a kernel bug is how a diagnosable fault becomes a mystery.
+fn user_fault_returns(what: &str, f: &Frame) {
+    if f.cs & 3 == 3 && crate::user::running() {
+        open_the_output();
+        crate::serial_println!("");
+        crate::serial_println!("  {} in ring 3 at {:#x}", what, f.rip);
+        unsafe { crate::user::kill(what) }
+    }
+}
+
 fn fault(what: &str, f: &Frame, has_error: bool) -> ! {
+    user_fault_returns(what, f);
     open_the_output();
     serial_println!("");
     serial_println!("  === {} ===", what.to_uppercase());

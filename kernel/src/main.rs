@@ -1373,7 +1373,7 @@ fn ring_three(
             user::Door::Sysret => "sysret",
         };
         let before = syscall::CALLS.load(Ordering::Relaxed);
-        match user::run(mapper, frames, door) {
+        match user::run(mapper, frames, door, user::Program::Hello) {
             Some(status) => {
                 let calls = syscall::CALLS.load(Ordering::Relaxed) - before;
                 serial_println!("  via {}: exited with {} after {} system calls",
@@ -1391,6 +1391,31 @@ fn ring_three(
                       "an unprivileged program ran and came back"
                   } else {
                       "the program did not finish the way it said it would"
+                  });
+
+    // And the half that matters more: a program that misbehaves is the
+    // one that stops, and the kernel keeps the machine.
+    serial_println!("");
+    let held = match user::run(mapper, frames, user::Door::Iret,
+                               user::Program::Trespasser) {
+        Some(user::FAULTED) => {
+            serial_println!("  the kernel survived it and is still here");
+            true
+        }
+        Some(99) => {
+            serial_println!("  the read was ALLOWED - ring 3 can see kernel memory");
+            false
+        }
+        other => {
+            serial_println!("  unexpected end: {:?}", other);
+            false
+        }
+    };
+    check::record("ring 3 is walled in", held,
+                  if held {
+                      "a program that read kernel memory was stopped, the kernel was not"
+                  } else {
+                      "the boundary did not hold"
                   });
 }
 

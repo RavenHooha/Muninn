@@ -103,6 +103,7 @@ extern "C" fn dispatch(r: &mut Regs) {
     r.rax = match r.rax {
         SYS_EXIT => {
             EXITED.store(r.rdi, Ordering::Release);
+            crate::user::stopped();
             // Nothing to return to. The program is over, and the kernel
             // picks up where it dropped into ring 3.
             unsafe { leave_user() }
@@ -151,7 +152,7 @@ pub static RETURN_RSP: AtomicU64 = AtomicU64::new(0);
 /// Abandons the user program and goes back to where the kernel entered
 /// it. Not a return from anything - the ring 3 stack is dropped where
 /// it lies, because nothing on it is ours and nothing on it matters.
-unsafe fn leave_user() -> ! {
+pub unsafe fn leave_user() -> ! {
     let rsp = RETURN_RSP.load(Ordering::Acquire);
     unsafe {
         core::arch::asm!(
