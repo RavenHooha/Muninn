@@ -18,6 +18,11 @@ use alloc::vec::Vec;
 pub const END: u32 = 0x0FFF_FFF8;
 
 /// Whatever can hand us 512-byte sectors.
+///
+/// Taken as `&mut (impl Blocks + ?Sized)` everywhere below, so that a
+/// `&mut dyn Blocks` works as well as a concrete device. The VFS needs
+/// that: it holds two kinds of disk and cannot name both in one type
+/// without erasing one of them.
 pub trait Blocks {
     fn read(&mut self, lba: u64, into: &mut [u8]) -> bool;
     fn write(&mut self, lba: u64, from: &[u8]) -> bool;
@@ -56,7 +61,7 @@ impl Fat {
     /// data, and the first write goes straight into it. A filesystem
     /// driver that is merely probably right about what it mounted is a
     /// disk eraser with extra steps.
-    pub fn mount_at(dev: &mut impl Blocks, base: u64) -> Option<Fat> {
+    pub fn mount_at(dev: &mut (impl Blocks + ?Sized), base: u64) -> Option<Fat> {
         let mut b = [0u8; 512];
         if !dev.read(base, &mut b) {
             return None;
@@ -113,7 +118,7 @@ impl Fat {
     /// wherever that table says. Both are tried, the whole volume first,
     /// because the strict checks above make a wrong guess fail rather
     /// than mount something else.
-    pub fn mount(dev: &mut impl Blocks) -> Option<Fat> {
+    pub fn mount(dev: &mut (impl Blocks + ?Sized)) -> Option<Fat> {
         if let Some(f) = Fat::mount_at(dev, 0) {
             return Some(f);
         }
@@ -152,7 +157,7 @@ impl Fat {
     }
 
     /// The next cluster of a file, or None at the end of the chain.
-    pub fn next(&self, dev: &mut impl Blocks, cluster: u32) -> Option<u32> {
+    pub fn next(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32) -> Option<u32> {
         let per_sector = self.bytes_per_sector / 4;
         let sector = self.fat_start + (cluster / per_sector) as u64;
         let mut b = [0u8; 512];
@@ -168,7 +173,7 @@ impl Fat {
         }
     }
 
-    pub fn read_cluster(&self, dev: &mut impl Blocks, cluster: u32, into: &mut [u8]) -> bool {
+    pub fn read_cluster(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32, into: &mut [u8]) -> bool {
         let lba = self.cluster_lba(cluster);
         let per = self.bytes_per_sector as usize;
         for i in 0..self.sectors_per_cluster as usize {
@@ -196,7 +201,7 @@ impl Fat {
     /// Lists a directory. Short names only — long filenames are stored
     /// as extra records before the real one, and skipping them loses
     /// nothing for files we wrote ourselves.
-    pub fn list(&self, dev: &mut impl Blocks, cluster: u32) -> Vec<Entry> {
+    pub fn list(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32) -> Vec<Entry> {
         let mut out = Vec::new();
         let mut buf = alloc::vec![0u8; self.cluster_bytes()];
         let mut c = cluster;
@@ -237,7 +242,7 @@ impl Fat {
     }
 
     /// Reads a whole file by walking its chain.
-    pub fn read_file(&self, dev: &mut impl Blocks, e: &Entry) -> Vec<u8> {
+    pub fn read_file(&self, dev: &mut (impl Blocks + ?Sized), e: &Entry) -> Vec<u8> {
         let mut out = Vec::new();
         let mut buf = alloc::vec![0u8; self.cluster_bytes()];
         let mut c = e.cluster;
@@ -271,7 +276,7 @@ impl Fat {
     /// first produces a volume that works until something consults the
     /// other one, which is the worst kind of broken — it passes every
     /// test you thought to run.
-    fn set_entry(&self, dev: &mut impl Blocks, cluster: u32, value: u32) -> bool {
+    fn set_entry(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32, value: u32) -> bool {
         let per_sector = self.bytes_per_sector / 4;
         let within = ((cluster % per_sector) * 4) as usize;
         for copy in 0..2u64 {
@@ -303,7 +308,7 @@ impl Fat {
     /// used it is one and a half million table entries read a sector at
     /// a time over USB, which is not a hang but is long enough to be
     /// mistaken for one.
-    fn free_hint(&self, dev: &mut impl Blocks) -> u32 {
+    fn free_hint(&self, dev: &mut (impl Blocks + ?Sized)) -> u32 {
         let mut b = [0u8; 512];
         // FSInfo sits one sector into the volume on every FAT32 volume
         // Windows has ever made.
@@ -321,7 +326,7 @@ impl Fat {
         hint
     }
 
-    fn find_free(&self, dev: &mut impl Blocks, after: u32) -> Option<u32> {
+    fn find_free(&self, dev: &mut (impl Blocks + ?Sized), after: u32) -> Option<u32> {
         let per_sector = self.bytes_per_sector / 4;
         let total = self.fat_sectors * per_sector;
         let mut b = [0u8; 512];
@@ -347,7 +352,7 @@ impl Fat {
         None
     }
 
-    fn write_cluster(&self, dev: &mut impl Blocks, cluster: u32, from: &[u8]) -> bool {
+    fn write_cluster(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32, from: &[u8]) -> bool {
         let lba = self.cluster_lba(cluster);
         let per = self.bytes_per_sector as usize;
         let mut sec = alloc::vec![0u8; per];
@@ -370,7 +375,7 @@ impl Fat {
     ///
     /// Short names only, upper case, 8.3 — which is all the reader
     /// understands and all anything here needs to write.
-    pub fn create(&self, dev: &mut impl Blocks, name: &str, data: &[u8]) -> Option<u32> {
+    pub fn create(&self, dev: &mut (impl Blocks + ?Sized), name: &str, data: &[u8]) -> Option<u32> {
         let (base, ext) = split83(name)?;
 
         // The chain first, so that if anything fails the directory has
@@ -414,7 +419,7 @@ impl Fat {
     }
 
     /// Mark a cluster chain free.
-    fn release(&self, dev: &mut impl Blocks, first: u32) {
+    fn release(&self, dev: &mut (impl Blocks + ?Sized), first: u32) {
         let mut c = first;
         // Bounded: a corrupt chain that loops would otherwise never end,
         // and clearing the table forever is worse than leaking.
@@ -432,7 +437,7 @@ impl Fat {
 
     /// Place a directory record, returning the first cluster of whatever
     /// file it replaced, or zero if it replaced nothing.
-    fn put_entry(&self, dev: &mut impl Blocks, base: &[u8; 8], ext: &[u8; 3],
+    fn put_entry(&self, dev: &mut (impl Blocks + ?Sized), base: &[u8; 8], ext: &[u8; 3],
                  cluster: u32, size: u32) -> Option<u32> {
         let mut buf = alloc::vec![0u8; self.cluster_bytes()];
         let mut c = self.root_cluster;

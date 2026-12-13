@@ -43,7 +43,7 @@ fn poweroff(_: &[&str], ctx: &mut Ctx) {
         return;
     };
     crate::serial_println!("  stopping everything...");
-    crate::quiesce(ctx.nvme.as_deref_mut());
+    crate::quiesce();
     crate::serial_println!("  off.");
     unsafe { off.now() }
 }
@@ -181,60 +181,42 @@ fn contend(args: &[&str], ctx: &mut Ctx) {
         if quiet > 0 { loud * 100 / quiet } else { 0 });
 }
 
-fn with_disk(ctx: &mut Ctx, f: impl FnOnce(&crate::fat::Fat, &mut crate::DiskShim)) {
-    if ctx.scratch.is_none() {
-        ctx.scratch = crate::nvme::Nvme::scratch_frame(ctx.mapper, ctx.frames, 5);
-    }
-    let Some((buf, phys)) = ctx.scratch else {
-        crate::serial_println!("  no scratch frame");
-        return;
-    };
-    let Some(n) = ctx.nvme.as_deref_mut() else {
-        crate::serial_println!("  no disk");
-        return;
-    };
-    let mut d = crate::DiskShim { nvme: n, buf, phys };
-    match crate::fat::Fat::mount(&mut d) {
-        Some(fs) => f(&fs, &mut d),
-        None => crate::serial_println!("  nothing mountable"),
-    }
-}
-
-fn ls(_: &[&str], ctx: &mut Ctx) {
-    with_disk(ctx, |fs, d| {
-        for e in fs.list(d, fs.root_cluster) {
-            crate::serial_println!("  {:<14} {:>9} {}",
-                e.name, e.size, if e.directory { "dir" } else { "" });
-        }
-    });
-}
-
-fn cat_cmd(args: &[&str], ctx: &mut Ctx) {
+fn cat_cmd(args: &[&str], _: &mut Ctx) {
     let Some(want) = args.first() else {
         crate::serial_println!("  cat <name>");
         return;
     };
-    // Copied, because the closure cannot borrow args and ctx at once.
-    let want = alloc::string::String::from(*want);
-    with_disk(ctx, |fs, d| {
-        let root = fs.list(d, fs.root_cluster);
-        match root.iter().find(|e| e.name.eq_ignore_ascii_case(&want)) {
-            Some(e) => {
-                let data = fs.read_file(d, e);
-                match core::str::from_utf8(&data) {
-                    Ok(t) => for line in t.lines() {
-                        crate::serial_println!("  {}", line);
-                    },
-                    Err(_) => crate::serial_println!("  {} bytes, not text", data.len()),
+    match crate::vfs::read(want) {
+        Some(data) => match core::str::from_utf8(&data) {
+            Ok(t) => {
+                for line in t.lines() {
+                    crate::serial_println!("  {}", line);
                 }
             }
-            None => crate::serial_println!("  no such file"),
-        }
-    });
+            Err(_) => crate::serial_println!("  {} bytes, not text", data.len()),
+        },
+        None => crate::serial_println!("  no such file on any volume"),
+    }
 }
 
-fn disk(_: &[&str], ctx: &mut Ctx) {
-    match ctx.nvme.as_deref() {
+/// Every file on every volume.
+///
+/// It used to mount the internal disk by hand, which is why it only
+/// ever listed that one - the stick the results are written to was
+/// invisible to the command that lists files.
+fn ls(_: &[&str], _: &mut Ctx) {
+    let files = crate::vfs::list();
+    if files.is_empty() {
+        crate::serial_println!("  nothing mounted, or nothing on it");
+        return;
+    }
+    for (volume, name, size) in files {
+        crate::serial_println!("  {:<12} {:<14} {:>8} bytes", volume, name, size);
+    }
+}
+
+fn disk(_: &[&str], _: &mut Ctx) {
+    match crate::nvme::DISK.lock().as_ref() {
         Some(n) => {
             let model = core::str::from_utf8(&n.model).unwrap_or("?").trim();
             crate::serial_println!("  {}  {} blocks of {} bytes = {} MiB",
@@ -242,6 +224,10 @@ fn disk(_: &[&str], ctx: &mut Ctx) {
                 n.max_lba * n.block_size as u64 / (1024 * 1024));
         }
         None => crate::serial_println!("  no disk"),
+    }
+    for (label, internal) in crate::vfs::volumes() {
+        crate::serial_println!("  mounted {:<12} {}", label,
+            if internal { "the internal disk" } else { "a usb disk" });
     }
 }
 
@@ -280,15 +266,11 @@ fn report(_: &[&str], ctx: &mut Ctx) {
     put(ctx, "VERDICT.TXT", text.as_bytes());
 }
 
-fn put(ctx: &mut Ctx, name: &str, data: &[u8]) {
-    let name = alloc::string::String::from(name);
-    let len = data.len();
-    // Copied because the closure cannot borrow data and ctx together.
-    let owned: Vec<u8> = data.to_vec();
-    with_disk(ctx, |fs, d| match fs.create(d, &name, &owned) {
-        Some(n) => crate::serial_println!("  {} - {} bytes in {} cluster(s)", name, len, n),
+fn put(_: &mut Ctx, name: &str, data: &[u8]) {
+    match crate::vfs::write(name, data) {
+        Some(on) => crate::serial_println!("  {} - {} bytes on {}", name, data.len(), on),
         None => crate::serial_println!("  could not write {}", name),
-    });
+    }
 }
 
 /// The USB bus as the controller sees it right now.

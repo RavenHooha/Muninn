@@ -405,3 +405,85 @@ impl Nvme {
         frame(mapper, frames, SCRATCH + 0x20000 + n * 4096)
     }
 }
+
+// ---- the one disk, where anyone can reach it ------------------------
+
+/// The internal disk, after bring-up.
+///
+/// It used to be a local in `main`, passed down by reference to
+/// everything that wanted it. That works for code the boot calls and
+/// not at all for a system call, which arrives from ring 3 with no
+/// borrow of anything. A file system call cannot be written against a
+/// disk that only `main` can name.
+///
+/// So it lives here, with the scratch page it needs for transfers,
+/// and the boot hands it over once it is working.
+pub static DISK: spin::Mutex<Option<Nvme>> = spin::Mutex::new(None);
+static SCRATCH_AT: spin::Mutex<Option<(VirtAddr, u64)>> = spin::Mutex::new(None);
+
+pub fn install(disk: Nvme, scratch: (VirtAddr, u64)) {
+    *DISK.lock() = Some(disk);
+    *SCRATCH_AT.lock() = Some(scratch);
+}
+
+pub fn present() -> bool {
+    DISK.lock().is_some()
+}
+
+/// Runs `f` with block access to the internal disk, if there is one.
+///
+/// The lock is held for the whole of `f`, which is what makes a
+/// multi-sector read safe against anything else touching the queue.
+pub fn with_blocks<T>(f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    let mut held = DISK.lock();
+    let disk = held.as_mut()?;
+    let (buf, phys) = (*SCRATCH_AT.lock())?;
+    let mut shim = Shim { nvme: disk, buf, phys };
+    Some(f(&mut shim))
+}
+
+/// Block access over the controller, through one page of scratch.
+///
+/// The same shim `main` had, moved here so the disk and the thing that
+/// knows how to talk to it are in one place.
+pub struct Shim<'a> {
+    pub nvme: &'a mut Nvme,
+    pub buf: VirtAddr,
+    pub phys: u64,
+}
+
+impl crate::fat::Blocks for Shim<'_> {
+    fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        let bs = self.nvme.block_size.max(512);
+        let per_page = (4096 / bs).max(1) as u16;
+        if self.nvme.read(lba, per_page, self.phys).is_none() {
+            return false;
+        }
+        let n = into.len().min(bs as usize);
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.buf.as_ptr::<u8>(), into.as_mut_ptr(), n);
+        }
+        true
+    }
+
+    fn block_size(&self) -> u32 {
+        self.nvme.block_size.max(512)
+    }
+
+    fn write(&mut self, lba: u64, from: &[u8]) -> bool {
+        let bs = self.nvme.block_size.max(512) as usize;
+        // Read, patch, write back. The controller moves whole pages and
+        // the filesystem thinks in sectors, so the rest of the page has
+        // to survive the trip - writing a page of mostly zeros over
+        // four sectors is how a filesystem loses three of them.
+        let per_page = (4096 / bs).max(1) as u16;
+        if self.nvme.read(lba, per_page, self.phys).is_none() {
+            return false;
+        }
+        let n = from.len().min(bs);
+        unsafe {
+            core::ptr::copy_nonoverlapping(from.as_ptr(), self.buf.as_mut_ptr::<u8>(), n);
+        }
+        self.nvme.write(lba, per_page, self.phys).is_some()
+    }
+}

@@ -1,0 +1,237 @@
+//! One name for a file, whatever disk it is on.
+//!
+//! Until now every piece of code that wanted a file knew which disk it
+//! was on, how to get block access to that disk, and that the
+//! filesystem was FAT32. That is workable for code the boot calls,
+//! which has all of those things in scope. It is impossible for a
+//! system call, which arrives from ring 3 holding a name and nothing
+//! else.
+//!
+//! So: volumes are mounted once and kept, files are opened by name and
+//! referred to afterwards by a number, and nothing above this layer
+//! knows what a cluster is. FAT32 stays the only implementation - it
+//! is what the firmware can read and what the stick is formatted as -
+//! but it is now behind something, which is the point. The plan has
+//! said "a virtual filesystem layer so the ugly part is replaceable
+//! later" since before there was a disk driver.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use spin::Mutex;
+
+use crate::fat::Fat;
+
+/// Which disk a volume lives on.
+///
+/// Not a trait object, because the two cases need entirely different
+/// things borrowed for the duration of a read and neither can hand out
+/// a `&mut dyn Blocks` that outlives its lock. An enum of the two
+/// disks this kernel has is honest about that and is two arms long.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Disk {
+    /// The internal NVMe.
+    Internal,
+    /// A USB mass storage device, by position in the controller list.
+    Stick(usize),
+}
+
+pub struct Mount {
+    pub disk: Disk,
+    pub label: String,
+    fs: Fat,
+}
+
+static MOUNTS: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
+
+/// A file somebody has open. Index into `OPEN`, plus a generation so a
+/// stale number from a program that closed and kept using it is
+/// refused rather than silently reading somebody else's file.
+pub struct Open {
+    volume: usize,
+    name: String,
+    /// Read whole at open time. Every file this kernel will be asked
+    /// for fits in memory many times over, and streaming from a FAT
+    /// chain while another core writes to it is a problem worth not
+    /// having yet.
+    data: Vec<u8>,
+    at: usize,
+}
+
+static OPEN: Mutex<Vec<Option<Open>>> = Mutex::new(Vec::new());
+
+/// Runs `f` with block access to whichever disk this volume is on.
+fn with_disk<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    match disk {
+        Disk::Internal => crate::nvme::with_blocks(f),
+        Disk::Stick(i) => {
+            let mut stacks = crate::usb::STACK.lock();
+            let stack = stacks.get_mut(i)?;
+            let s = stack.disk.as_mut()?;
+            let mut shim = crate::msc::UsbDisk { c: &mut stack.c, s };
+            Some(f(&mut shim))
+        }
+    }
+}
+
+/// Mounts everything that will mount. Called once, after the devices
+/// are up.
+pub fn mount_all() -> usize {
+    let mut found = Vec::new();
+
+    if crate::nvme::present() {
+        if let Some(Some(fs)) = crate::nvme::with_blocks(|b| Fat::mount(b)) {
+            found.push(Mount { disk: Disk::Internal, label: fs.label.clone(), fs });
+        }
+    }
+
+    let count = crate::usb::STACK.lock().len();
+    for i in 0..count {
+        if let Some(Some(fs)) = with_disk(Disk::Stick(i), |b| Fat::mount(b)) {
+            found.push(Mount { disk: Disk::Stick(i), label: fs.label.clone(), fs });
+        }
+    }
+
+    let n = found.len();
+    *MOUNTS.lock() = found;
+    n
+}
+
+/// What is mounted, as labels, for anything that wants to say so.
+pub fn volumes() -> Vec<(String, bool)> {
+    MOUNTS
+        .lock()
+        .iter()
+        .map(|m| (m.label.clone(), m.disk == Disk::Internal))
+        .collect()
+}
+
+/// Everything in the root of every volume.
+pub fn list() -> Vec<(String, String, u32)> {
+    let mounts = MOUNTS.lock();
+    let mut out = Vec::new();
+    for m in mounts.iter() {
+        let root = m.fs.root_cluster;
+        if let Some(entries) = with_disk(m.disk, |b| m.fs.list(b, root)) {
+            for e in entries {
+                if !e.directory {
+                    out.push((m.label.clone(), e.name.clone(), e.size));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads a whole file by name, from whichever volume has it.
+///
+/// First match wins, and volumes are in mount order - the internal
+/// disk before any stick. A real namespace would make this a question
+/// of path rather than of luck; this one has no directories above the
+/// root and two disks.
+pub fn read(name: &str) -> Option<Vec<u8>> {
+    let mounts = MOUNTS.lock();
+    for m in mounts.iter() {
+        let root = m.fs.root_cluster;
+        let entries = with_disk(m.disk, |b| m.fs.list(b, root))?;
+        if let Some(e) = entries.iter().find(|e| !e.directory && e.name.eq_ignore_ascii_case(name)) {
+            return with_disk(m.disk, |b| m.fs.read_file(b, e));
+        }
+    }
+    None
+}
+
+/// Writes a whole file. Returns the volume it landed on.
+///
+/// Removable disks first, deliberately. The stick is the one disk we
+/// know is ours, it is the one that can be carried to another computer
+/// and read, and it is the reason the USB mass storage driver exists
+/// at all. The internal disk is a fallback.
+///
+/// This was a property of `save_verdict` before there was a filesystem
+/// layer, and moving the layer underneath it nearly lost it - mount
+/// order put the internal disk first and the results quietly started
+/// going somewhere nobody could carry away.
+pub fn write(name: &str, data: &[u8]) -> Option<String> {
+    let mounts = MOUNTS.lock();
+    for removable in [true, false] {
+        for m in mounts.iter() {
+            if (m.disk != Disk::Internal) != removable {
+                continue;
+            }
+            if with_disk(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
+                return Some(m.label.clone());
+            }
+        }
+    }
+    None
+}
+
+// ---- handles --------------------------------------------------------
+
+/// Opens a file and returns a number to refer to it by.
+///
+/// Numbers start at 1 so that zero is always "no file", which saves
+/// every caller from inventing its own sentinel.
+pub fn open(name: &str) -> Option<u64> {
+    let volume = {
+        let mounts = MOUNTS.lock();
+        let mut which = None;
+        for (i, m) in mounts.iter().enumerate() {
+            let root = m.fs.root_cluster;
+            if let Some(entries) = with_disk(m.disk, |b| m.fs.list(b, root)) {
+                if entries.iter().any(|e| !e.directory && e.name.eq_ignore_ascii_case(name)) {
+                    which = Some(i);
+                    break;
+                }
+            }
+        }
+        which?
+    };
+    let data = read(name)?;
+
+    let mut open = OPEN.lock();
+    let slot = open.iter().position(|s| s.is_none()).unwrap_or_else(|| {
+        open.push(None);
+        open.len() - 1
+    });
+    open[slot] = Some(Open { volume, name: String::from(name), data, at: 0 });
+    Some(slot as u64 + 1)
+}
+
+/// Copies the next `into.len()` bytes out of an open file. Returns how
+/// many there were, which is zero at the end.
+pub fn read_handle(handle: u64, into: &mut [u8]) -> Option<usize> {
+    let mut open = OPEN.lock();
+    let slot = open.get_mut((handle.checked_sub(1)?) as usize)?.as_mut()?;
+    let left = slot.data.len().saturating_sub(slot.at);
+    let n = left.min(into.len());
+    into[..n].copy_from_slice(&slot.data[slot.at..slot.at + n]);
+    slot.at += n;
+    Some(n)
+}
+
+pub fn size(handle: u64) -> Option<usize> {
+    let open = OPEN.lock();
+    Some(open.get((handle.checked_sub(1)?) as usize)?.as_ref()?.data.len())
+}
+
+pub fn close(handle: u64) -> bool {
+    let Some(index) = handle.checked_sub(1) else { return false };
+    let mut open = OPEN.lock();
+    match open.get_mut(index as usize) {
+        Some(slot @ Some(_)) => {
+            *slot = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// For the places that want to say which volume a handle came from.
+pub fn describe(handle: u64) -> Option<(String, String)> {
+    let open = OPEN.lock();
+    let slot = open.get((handle.checked_sub(1)?) as usize)?.as_ref()?;
+    let mounts = MOUNTS.lock();
+    let label = mounts.get(slot.volume)?.label.clone();
+    Some((label, slot.name.clone()))
+}

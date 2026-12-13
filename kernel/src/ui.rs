@@ -79,9 +79,13 @@ fn gather(ctx: &mut Ctx) -> Snapshot {
         (h.live, h.peak)
     };
 
-    let disk = ctx.nvme.as_deref().map(|n| {
-        let model = core::str::from_utf8(&n.model).unwrap_or("?").trim();
-        format!("{}  {} MiB", model, n.max_lba * n.block_size as u64 / (1024 * 1024))
+    // `try_lock`: the pane redraws eight times a second and is never
+    // worth blocking a disk operation for.
+    let disk = crate::nvme::DISK.try_lock().and_then(|held| {
+        held.as_ref().map(|n| {
+            let model = core::str::from_utf8(&n.model).unwrap_or("?").trim();
+            format!("{}  {} MiB", model, n.max_lba * n.block_size as u64 / (1024 * 1024))
+        })
     });
 
     let mut devices = Vec::new();

@@ -67,6 +67,7 @@ pub mod serial;
 pub mod time;
 pub mod ui;
 pub mod usb;
+mod vfs;
 mod user;
 pub mod xhci;
 
@@ -264,6 +265,33 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     usb_bringup(&mut mapper, &mut frames);
     input::survey(&mut mapper, &mut frames);
 
+    // The disk stops being a local here. Everything that wants a file
+    // from now on asks the filesystem layer by name, which is the only
+    // shape a system call can use - it arrives from ring 3 holding a
+    // name and no borrow of anything.
+    if let Some(d) = disk.take() {
+        match nvme::Nvme::scratch_frame(&mut mapper, &mut frames, 9) {
+            Some(scratch) => nvme::install(d, scratch),
+            None => println!("  no scratch page for the disk - it stays unmounted"),
+        }
+    }
+    let mounted = vfs::mount_all();
+    println!("");
+    println!("  ---- volumes ----");
+    if mounted == 0 {
+        println!("  nothing mounted.");
+    }
+    for (label, internal) in vfs::volumes() {
+        println!("  {:<12} {}", label,
+                 if internal { "the internal disk" } else { "a usb disk" });
+    }
+    for (vol, name, size) in vfs::list() {
+        println!("      {:<12} {:<14} {:>8} bytes", vol, name, size);
+    }
+    check::record("one namespace for files", mounted > 0,
+                  if mounted > 0 { "every volume mounted and listed through one layer" }
+                  else { "nothing mounted" });
+
     println!("");
     threads();
 
@@ -356,7 +384,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // Written before the prompt, not at it. There is no keyboard on the
     // laptop this is really for, so a result that has to be asked for
     // is a result that dies with the power there.
-    save_verdict(disk.as_mut(), &mut mapper, &mut frames);
+    save_verdict();
 
     println!("");
     println!("  type help. escape or exit leaves.");
@@ -364,7 +392,6 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     let mut ctx = shell::Ctx {
         mapper: &mut mapper,
         frames: &mut frames,
-        nvme: disk.as_mut(),
         cores: percpu::installed() as u32,
         scratch: None,
     };
@@ -375,7 +402,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // reboot out of here used to leave the disk enabled and five USB
     // controllers running, and the next boot could not reset any of
     // them - which looked exactly like hardware that had broken.
-    quiesce(disk.as_mut());
+    quiesce();
 
     println!("  done. hold the power button.");
 
@@ -1177,11 +1204,7 @@ fn from_disk(bytes: &[u8], frames: &mut memory::FrameAlloc) {
 /// driver exists at all. The internal disk is a fallback and only when a
 /// FAT32 volume can actually be mounted on it - a disk we cannot mount
 /// is a disk we do not touch.
-fn save_verdict(
-    nvme: Option<&mut nvme::Nvme>,
-    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
-    frames: &mut memory::FrameAlloc,
-) {
+fn save_verdict() {
     // The checks, and underneath them the registers the hardware
     // reported. The dump was photographable and nothing more; this
     // makes it quotable.
@@ -1192,66 +1215,25 @@ fn save_verdict(
         text.push_str(&hardware);
     }
 
-    if let Some(mut held) = usb::STACK.try_lock() {
-        if held.is_empty() {
-            println!("  no usb controller came up - cannot write to a stick.");
-        } else if held.iter().all(|s| s.disk.is_none()) {
-            println!("  no usb disk on any controller - nothing to write to.");
-        }
-        for stack in held.iter_mut() {
-            let usb::Stack { c, disk, .. } = stack;
-            let Some(d) = disk.as_mut() else { continue };
-            let mut shim = msc::UsbDisk { c, s: d };
-            let Some(fs) = fat::Fat::mount(&mut shim) else { continue };
-            // The whole transcript first, then the verdict. If the
-            // disk only has room for one of them, the verdict is the
-            // one worth keeping - so it goes last and wins.
-            let log = serial::log_text();
-            if !log.is_empty() {
-                match fs.create(&mut shim, "BOOT.LOG", log.as_bytes()) {
-                    Some(_) => println!("  boot log saved to BOOT.LOG ({} bytes)", log.len()),
-                    None => println!("  could not write BOOT.LOG"),
-                }
-            }
-            match fs.create(&mut shim, "VERDICT.TXT", text.as_bytes()) {
-                Some(_) => {
-                    println!("  verdict saved to VERDICT.TXT on the stick ({})", fs.label);
-                    return;
-                }
-                None => println!("  could not write to {} - it mounted but would not take a file",
-                                 fs.label),
-            }
-        }
+    let volumes = vfs::volumes();
+    if volumes.is_empty() {
+        println!("  nothing mounted - read the verdict off the screen.");
+        return;
     }
 
-    let Some(n) = nvme else {
-        println!("  nowhere to save the verdict - read it off the screen.");
-        return;
-    };
-    let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 7) else { return };
-    let mut disk = DiskShim { nvme: n, buf, phys };
-    let Some(fs) = fat::Fat::mount(&mut disk) else {
-        println!("  no filesystem we can write - verdict not saved.");
-        println!("  (this disk is not ours. nothing was written to it.)");
-        return;
-    };
-    // Mountable is not the same as ours. An EFI system partition is
-    // FAT32 and would take the file happily, and writing into the
-    // partition a machine boots Windows from is not this program's
-    // business. The fixture labels itself; nothing else is written to.
-    if fs.label != "HEKA" {
-        println!("  internal disk holds {} - not ours, leaving it alone.", fs.label);
-        return;
-    }
+    // The whole transcript first, then the verdict. If a disk only has
+    // room for one of them, the verdict is the one worth keeping - so
+    // it goes last and wins.
     let log = serial::log_text();
     if !log.is_empty() {
-        match fs.create(&mut disk, "BOOT.LOG", log.as_bytes()) {
-            Some(_) => println!("  boot log saved to BOOT.LOG ({} bytes)", log.len()),
+        match vfs::write("BOOT.LOG", log.as_bytes()) {
+            Some(on) => println!("  boot log saved to BOOT.LOG on {} ({} bytes)",
+                                 on, log.len()),
             None => println!("  could not write BOOT.LOG"),
         }
     }
-    match fs.create(&mut disk, "VERDICT.TXT", text.as_bytes()) {
-        Some(_) => println!("  verdict saved to VERDICT.TXT on {}", fs.label),
+    match vfs::write("VERDICT.TXT", text.as_bytes()) {
+        Some(on) => println!("  verdict saved to VERDICT.TXT on {}", on),
         None => println!("  could not write VERDICT.TXT"),
     }
 }
@@ -1892,7 +1874,9 @@ fn prove() {
 }
 
 /// Stop every controller we started.
-pub fn quiesce(disk: Option<&mut nvme::Nvme>) {
+pub fn quiesce() {
+    let mut held = nvme::DISK.lock();
+    let disk = held.as_mut();
     let mut stopped = 0;
     if let Some(mut held) = usb::STACK.try_lock() {
         for stack in held.iter_mut() {

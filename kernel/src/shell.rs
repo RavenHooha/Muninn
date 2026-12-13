@@ -22,7 +22,6 @@ pub struct Shell {
 pub struct Ctx<'a> {
     pub mapper: &'a mut x86_64::structures::paging::OffsetPageTable<'static>,
     pub frames: &'a mut crate::memory::FrameAlloc,
-    pub nvme: Option<&'a mut crate::nvme::Nvme>,
     pub cores: u32,
     /// A page for disk transfers, mapped once. Mapping it per command
     /// fails the second time, because the address is already taken —
