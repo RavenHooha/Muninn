@@ -81,7 +81,12 @@ impl Screen {
         self.y += HEIGHT.val() + LINE_GAP;
         if self.y + HEIGHT.val() + MARGIN >= self.info.height {
             self.scroll();
-            self.y -= HEIGHT.val() + LINE_GAP;
+            // Land in the band `scroll` just blanked, which is the last
+            // line height of the screen. Stepping back by one line
+            // instead only lands there when the previous line happened
+            // to end flush with the bottom, and otherwise writes on top
+            // of text that is still there — two lines superimposed.
+            self.y = self.info.height.saturating_sub(HEIGHT.val() + LINE_GAP);
         }
     }
 
