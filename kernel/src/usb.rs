@@ -505,12 +505,20 @@ pub struct Stack {
     pub devices: Vec<(u8, Info)>,
 }
 
-pub static STACK: Mutex<Option<Stack>> = Mutex::new(None);
+/// Every controller that came up. There is more than one on a laptop
+/// and the thing you are looking for is not always on the first.
+pub static STACK: Mutex<Vec<Stack>> = Mutex::new(Vec::new());
 
 /// A character from a USB keyboard, if one is attached and a key moved.
 pub fn poll_char() -> Option<char> {
     let mut held = STACK.try_lock()?;
-    let stack = held.as_mut()?;
-    let Stack { c, kbd, .. } = stack;
-    kbd.as_mut()?.poll(c)
+    for stack in held.iter_mut() {
+        let Stack { c, kbd, .. } = stack;
+        if let Some(k) = kbd.as_mut() {
+            if let Some(ch) = k.poll(c) {
+                return Some(ch);
+            }
+        }
+    }
+    None
 }

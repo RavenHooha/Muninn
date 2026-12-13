@@ -680,13 +680,17 @@ fn levers(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
     let _ = bufs;
 }
 
-/// Bring up the USB controller and whatever is on it.
+/// Bring up every USB controller and whatever is on them.
 ///
 /// This is the piece that turns the laptop from a machine that prints at
 /// you into one you can type at. There is no PS/2 controller behind its
-/// keyboard and no serial port on its side, so until xHCI works every
-/// result this kernel produces has to be read off the screen and written
-/// to disk unasked.
+/// keyboard and no serial port on its side.
+///
+/// Every xHCI controller, not the first one. A laptop has several - the
+/// Type-C ports are usually on their own - and which one a given socket
+/// belongs to is not knowable from here. Bringing up one and reporting
+/// "no keyboard" when the keyboard is plugged into the other is a driver
+/// that is wrong and sounds certain.
 fn usb_bringup(
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frames: &mut memory::FrameAlloc,
@@ -694,86 +698,126 @@ fn usb_bringup(
     println!("");
     println!("  ---- usb ----");
     let all = pci::scan();
-    // Class 0x0C subclass 0x03 is USB; programming interface 0x30 is
-    // xHCI specifically. The older interfaces are different controllers
-    // with different registers, and a machine can have both.
-    let Some(d) = all
+
+    // Every USB controller, whatever kind. The older interfaces are
+    // different hardware with different registers and we do not drive
+    // them, but a port that belongs to one is a port we will not find
+    // anything on, and that is worth knowing rather than guessing.
+    let usb: alloc::vec::Vec<_> = all
         .iter()
-        .find(|d| d.class == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30)
-    else {
-        println!("  no xHCI controller here.");
-        return;
-    };
-    d.enable();
-    let Some(bar) = d.bar(0) else {
-        println!("  controller has no register window.");
-        return;
-    };
-    println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}  xHCI at {:#x}",
-             d.at.bus, d.at.device, d.at.function, d.vendor, d.id, bar);
-
-    let Some(mut c) = (unsafe { xhci::Xhci::new(bar, d.at, mapper, frames) }) else {
-        println!("  controller never came out of reset.");
-        check::record("xhci controller", false, "did not reset");
-        return;
-    };
-    println!("  {} ports, {} device slots, {}-byte contexts",
-             c.ports, c.slots, c.context_size());
-    check::record("xhci controller", true, "reset, configured and running");
-
-    // A no-op command proves the whole path at once: the command ring is
-    // where the controller thinks it is, the cycle bit agrees, the event
-    // ring is readable, and the doorbell rang. If this fails nothing
-    // after it is worth trying.
-    let alive = c.noop();
-    check::record("xhci command ring", alive,
-                  if alive { "no-op completed" } else { "no-op never completed" });
-    if !alive {
-        println!("  the command ring is not answering.");
+        .filter(|d| d.class == 0x0C && d.subclass == 0x03)
+        .collect();
+    for d in usb.iter() {
+        let kind = match d.prog_if {
+            0x00 => "UHCI",
+            0x10 => "OHCI",
+            0x20 => "EHCI",
+            0x30 => "xHCI",
+            0x40 => "USB4",
+            _ => "USB",
+        };
+        println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}  {:<5} bar0 {:#x}",
+                 d.at.bus, d.at.device, d.at.function, d.vendor, d.id, kind,
+                 d.bar(0).unwrap_or(0));
+    }
+    if usb.is_empty() {
+        println!("  no USB controller on the bus at all.");
+        check::record("xhci controller", false, "nothing on the bus");
         return;
     }
 
-    let connected = c.connected();
-    println!("  {} of {} ports have something on them", connected.len(), c.ports);
+    let mut stacks = alloc::vec::Vec::new();
+    let mut index = 0u64;
+    let mut any_up = false;
+    let mut any_devices = false;
+    let mut any_keyboard = false;
 
-    let (devices, kbd, mut disk) = usb::scan(&mut c, mapper, frames);
-    for (port, info) in devices.iter() {
-        let speed = xhci::Xhci::speed_name(c.port_speed(*port));
-        println!("  port {:<2} {:<5} {:04x}:{:04x}  {:<9} {}",
-                 port, speed, info.vendor, info.product, info.what(), info.name);
-    }
-    check::record("usb enumeration", !devices.is_empty(),
-                  if devices.is_empty() { "nothing answered" } else { "devices described themselves" });
+    for d in usb.iter().filter(|d| d.prog_if == 0x30) {
+        d.enable();
+        let Some(bar) = d.bar(0) else {
+            println!("  {:02x}:{:02x}.{} has no register window.",
+                     d.at.bus, d.at.device, d.at.function);
+            continue;
+        };
+        let Some(mut c) = (unsafe { xhci::Xhci::new(bar, d.at, index, mapper, frames) })
+        else {
+            println!("  {:02x}:{:02x}.{} never came out of reset.",
+                     d.at.bus, d.at.device, d.at.function);
+            continue;
+        };
+        index += 1;
+        any_up = true;
 
-    match kbd.is_some() {
-        true => {
-            println!("  keyboard attached - the shell will take input from it.");
-            check::record("usb keyboard", true, "boot protocol, interrupt endpoint armed");
+        // A no-op proves the whole path at once: the command ring is
+        // where the controller thinks it is, the cycle bit agrees, the
+        // event ring is readable, and the doorbell rang. If this fails
+        // nothing after it is worth trying on this controller.
+        if !c.noop() {
+            println!("  {:02x}:{:02x}.{} took the reset but will not answer a no-op.",
+                     d.at.bus, d.at.device, d.at.function);
+            continue;
         }
-        false => {
-            // Worth saying plainly rather than leaving as silence. On a
-            // laptop whose keyboard hangs off an I2C bus instead of USB
-            // there is nothing here to find, and that is a different
-            // problem from a driver that failed.
-            println!("  no usb keyboard found. plug one in, or the");
-            println!("  built-in one is not on this bus.");
+
+        let connected = c.connected();
+        println!("  {:02x}:{:02x}.{}  {} ports, {} slots, {}-byte ctx, {} powered, {} in use",
+                 d.at.bus, d.at.device, d.at.function,
+                 c.ports, c.slots, c.context_size(), c.powered(), connected.len());
+        if c.powered() == 0 {
+            println!("    no port reports power (switches: {}).",
+                     c.has_port_switches());
         }
+
+        let (devices, kbd, mut disk) = usb::scan(&mut c, mapper, frames);
+        for (port, info) in devices.iter() {
+            println!("    port {:<2} {:<5} {:04x}:{:04x}  {:<9} {}",
+                     port, xhci::Xhci::speed_name(c.port_speed(*port)),
+                     info.vendor, info.product, info.what(), info.name);
+        }
+        // A port with something on it that produced no description is the
+        // interesting failure, and silence about it is the one thing
+        // that makes this unreadable from a photograph.
+        for p in connected.iter() {
+            if !devices.iter().any(|(q, _)| q == p) {
+                println!("    port {:<2} {:<5} occupied but would not enumerate (sc {:#x})",
+                         p, xhci::Xhci::speed_name(c.port_speed(*p)),
+                         c.port_status(*p));
+            }
+        }
+        if !devices.is_empty() {
+            any_devices = true;
+        }
+        if kbd.is_some() {
+            any_keyboard = true;
+            println!("    keyboard attached - the shell will take input from it.");
+        }
+        if let Some(disk) = disk.as_mut() {
+            println!("    disk {}  {} blocks of {} bytes",
+                     disk.name(), disk.blocks, disk.block_size);
+            let mut shim = msc::UsbDisk { c: &mut c, s: disk };
+            match fat::Fat::mount(&mut shim) {
+                Some(fs) => println!("    mounted {} - results can land here", fs.label),
+                None => println!("    no FAT32 volume we can mount on it."),
+            }
+        }
+        stacks.push(usb::Stack { c, kbd, disk, devices });
     }
 
-    // The stick we booted from is the right place for results. It is
-    // the one disk on this machine we know is ours.
-    if let Some(d) = disk.as_mut() {
-        println!("  disk  {}  {} blocks of {} bytes",
-                 d.name(), d.blocks, d.block_size);
-        check::record("usb mass storage", d.blocks > 0, "reported its geometry");
-        let mut shim = msc::UsbDisk { c: &mut c, s: d };
-        match fat::Fat::mount(&mut shim) {
-            Some(fs) => println!("  mounted {} off the boot stick", fs.label),
-            None => println!("  no FAT32 volume on it."),
-        }
+    check::record("xhci controller", any_up,
+                  if any_up { "reset, configured and running" }
+                  else { "no xHCI controller would start" });
+    if any_up {
+        check::record("usb enumeration", any_devices,
+                      if any_devices { "devices described themselves" }
+                      else { "every port reported empty" });
+    }
+    if any_keyboard {
+        check::record("usb keyboard", true, "boot protocol, interrupt endpoint armed");
+    } else if any_up {
+        println!("  no usb keyboard found. plug one in, or the");
+        println!("  built-in one is not on this bus.");
     }
 
-    *usb::STACK.lock() = Some(usb::Stack { c, kbd, disk, devices });
+    *usb::STACK.lock() = stacks;
 }
 
 /// What is actually plugged in.
@@ -971,20 +1015,23 @@ fn save_verdict(
     let text = check::as_text();
 
     if let Some(mut held) = usb::STACK.try_lock() {
-        if let Some(stack) = held.as_mut() {
+        if held.is_empty() {
+            println!("  no usb controller came up - cannot write to a stick.");
+        } else if held.iter().all(|s| s.disk.is_none()) {
+            println!("  no usb disk on any controller - nothing to write to.");
+        }
+        for stack in held.iter_mut() {
             let usb::Stack { c, disk, .. } = stack;
-            if let Some(d) = disk.as_mut() {
-                let mut shim = msc::UsbDisk { c, s: d };
-                if let Some(fs) = fat::Fat::mount(&mut shim) {
-                    match fs.create(&mut shim, "VERDICT.TXT", text.as_bytes()) {
-                        Some(_) => {
-                            println!("  verdict saved to VERDICT.TXT on the boot stick ({})",
-                                     fs.label);
-                            return;
-                        }
-                        None => println!("  could not write to the boot stick"),
-                    }
+            let Some(d) = disk.as_mut() else { continue };
+            let mut shim = msc::UsbDisk { c, s: d };
+            let Some(fs) = fat::Fat::mount(&mut shim) else { continue };
+            match fs.create(&mut shim, "VERDICT.TXT", text.as_bytes()) {
+                Some(_) => {
+                    println!("  verdict saved to VERDICT.TXT on the stick ({})", fs.label);
+                    return;
                 }
+                None => println!("  could not write to {} - it mounted but would not take a file",
+                                 fs.label),
             }
         }
     }
@@ -1000,6 +1047,14 @@ fn save_verdict(
         println!("  (this disk is not ours. nothing was written to it.)");
         return;
     };
+    // Mountable is not the same as ours. An EFI system partition is
+    // FAT32 and would take the file happily, and writing into the
+    // partition a machine boots Windows from is not this program's
+    // business. The fixture labels itself; nothing else is written to.
+    if fs.label != "HEKA" {
+        println!("  internal disk holds {} - not ours, leaving it alone.", fs.label);
+        return;
+    }
     match fs.create(&mut disk, "VERDICT.TXT", text.as_bytes()) {
         Some(_) => println!("  verdict saved to VERDICT.TXT on {}", fs.label),
         None => println!("  could not write VERDICT.TXT"),

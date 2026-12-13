@@ -120,7 +120,7 @@ pub fn survey(
     // and the answer is known.
     let usb_keyboard = crate::usb::STACK
         .try_lock()
-        .map(|s| s.as_ref().map(|s| s.kbd.is_some()).unwrap_or(false))
+        .map(|s| s.iter().any(|s| s.kbd.is_some()))
         .unwrap_or(false);
     crate::println!("  usb    {}", if usb_keyboard {
         "keyboard attached"

@@ -22,6 +22,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "report", help: "write the verdict to VERDICT.TXT", run: report },
     Command { name: "usb", help: "the usb bus, port by port", run: usb },
     Command { name: "input", help: "every bus a keyboard can be on", run: input },
+    Command { name: "verdict", help: "write VERDICT.TXT to the stick again", run: verdict },
 ];
 
 fn mem(_: &[&str], ctx: &mut Ctx) {
@@ -227,31 +228,40 @@ fn usb(_: &[&str], _ctx: &mut Ctx) {
         crate::serial_println!("  the usb stack is busy.");
         return;
     };
-    let Some(stack) = held.as_mut() else {
+    if held.is_empty() {
         crate::serial_println!("  no usb controller came up.");
         return;
-    };
-    crate::serial_println!("  {} ports, {} slots, {}-byte contexts",
-        stack.c.ports, stack.c.slots, stack.c.context_size());
-    for port in 1..=stack.c.ports {
-        let sc = stack.c.port_status(port);
-        let connected = sc & 1 != 0;
-        let enabled = sc & 2 != 0;
-        let named = stack.devices.iter().find(|(p, _)| *p == port);
-        crate::serial_println!("  port {:<2} {:<9} {:<8} {:<6} {}",
-            port,
-            if connected { "connected" } else { "empty" },
-            if enabled { "enabled" } else { "" },
-            if connected { crate::xhci::Xhci::speed_name((sc >> 10) as u8 & 0xF) } else { "" },
-            match named {
-                Some((_, i)) => i.what(),
-                None => "",
-            });
     }
-    match stack.kbd.as_ref() {
-        Some(k) => crate::serial_println!("  keyboard on slot {}, port {}",
-                                          k.dev.slot, k.dev.port),
-        None => crate::serial_println!("  no keyboard attached."),
+    for stack in held.iter_mut() {
+        crate::serial_println!("  {:02x}:{:02x}.{}  {} ports, {} slots, {}-byte contexts",
+            stack.c.at.bus, stack.c.at.device, stack.c.at.function,
+            stack.c.ports, stack.c.slots, stack.c.context_size());
+        for port in 1..=stack.c.ports {
+            let sc = stack.c.port_status(port);
+            let connected = sc & 1 != 0;
+            let enabled = sc & 2 != 0;
+            // An empty port is the common case on a laptop and printing
+            // twenty of them buries the one that matters.
+            if !connected {
+                continue;
+            }
+            let named = stack.devices.iter().find(|(p, _)| *p == port);
+            crate::serial_println!("    port {:<2} connected {:<8} {:<6} {}",
+                port,
+                if enabled { "enabled" } else { "not enabled" },
+                crate::xhci::Xhci::speed_name((sc >> 10) as u8 & 0xF),
+                match named {
+                    Some((_, i)) => i.what(),
+                    None => "not enumerated",
+                });
+        }
+        if let Some(k) = stack.kbd.as_ref() {
+            crate::serial_println!("    keyboard on slot {}, port {}",
+                                   k.dev.slot, k.dev.port);
+        }
+        if let Some(d) = stack.disk.as_ref() {
+            crate::serial_println!("    disk {} blocks of {}", d.blocks, d.block_size);
+        }
     }
 }
 
@@ -261,4 +271,42 @@ fn usb(_: &[&str], _ctx: &mut Ctx) {
 /// boot survey scrolled past before it could be read.
 fn input(_: &[&str], ctx: &mut Ctx) {
     crate::input::survey(ctx.mapper, ctx.frames);
+}
+
+/// Try the verdict write again, by hand, and say what happened.
+///
+/// The boot-time write scrolls past on a machine with no serial port.
+/// This is the same work with the reason printed where it can be read.
+fn verdict(_: &[&str], _ctx: &mut Ctx) {
+    let Some(mut held) = crate::usb::STACK.try_lock() else {
+        crate::serial_println!("  the usb stack is busy.");
+        return;
+    };
+    if held.is_empty() {
+        crate::serial_println!("  no usb controller came up.");
+        return;
+    }
+    let text = crate::check::as_text();
+    let mut tried = 0;
+    for stack in held.iter_mut() {
+        let crate::usb::Stack { c, disk, .. } = stack;
+        let Some(d) = disk.as_mut() else { continue };
+        tried += 1;
+        let mut shim = crate::msc::UsbDisk { c, s: d };
+        let Some(fs) = crate::fat::Fat::mount(&mut shim) else {
+            crate::serial_println!("  disk found, no FAT32 volume we can mount.");
+            continue;
+        };
+        match fs.create(&mut shim, "VERDICT.TXT", text.as_bytes()) {
+            Some(n) => {
+                crate::serial_println!("  wrote VERDICT.TXT to {} - {} bytes, {} cluster(s)",
+                                       fs.label, text.len(), n);
+                return;
+            }
+            None => crate::serial_println!("  {} mounted but would not take the file.", fs.label),
+        }
+    }
+    if tried == 0 {
+        crate::serial_println!("  no usb disk on any controller.");
+    }
 }

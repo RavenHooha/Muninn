@@ -80,7 +80,13 @@ const TRB_PORT_STATUS: u32 = 34;
 const RING_TRBS: usize = 256;
 
 /// Where the driver's own mappings live. Clear of NVMe's window.
+///
+/// One controller per 256 MiB slice. A laptop has more than one xHCI
+/// controller and the stick is not always on the first - mapping them
+/// all at one fixed address means the second fails to map and reads as
+/// a controller that is not there.
 const WINDOW: u64 = 0x_7778_0000_0000;
+const WINDOW_STRIDE: u64 = 0x1000_0000;
 
 /// A 16-byte transfer request block, as the controller sees it.
 #[derive(Clone, Copy, Default)]
@@ -189,6 +195,11 @@ fn dma(
 }
 
 pub struct Xhci {
+    /// This controller's own slice of the driver window.
+    window: u64,
+    /// Where it sits on the bus, for saying which one is being talked
+    /// about when there are several.
+    pub at: crate::pci::Address,
     cap: u64,
     op: u64,
     run: u64,
@@ -268,7 +279,13 @@ impl Xhci {
     ) -> Option<(VirtAddr, u64)> {
         let n = self.next_page;
         self.next_page += 1;
-        dma(mapper, frames, WINDOW + 0x20000 + n * 4096)
+        // Eight pages of registers come first; everything past that is
+        // ours, and a controller that needs more than this many device
+        // contexts has more devices than ports.
+        if n >= (WINDOW_STRIDE / 4096) - 16 {
+            return None;
+        }
+        dma(mapper, frames, self.window + 0x20000 + n * 4096)
     }
 
     /// A page of uncached memory with its physical address, for a driver
@@ -286,15 +303,17 @@ impl Xhci {
     pub unsafe fn new(
         bar: u64,
         at: crate::pci::Address,
+        index: u64,
         mapper: &mut impl Mapper<Size4KiB>,
         frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
     ) -> Option<Self> {
+        let window = WINDOW + index * WINDOW_STRIDE;
         // The register window. Eight pages covers the capability,
         // operational, runtime and doorbell blocks on everything real;
         // the port array alone can reach past four on a big controller.
         for i in 0..8u64 {
             let page: Page<Size4KiB> =
-                Page::containing_address(VirtAddr::new(WINDOW + i * 4096));
+                Page::containing_address(VirtAddr::new(window + i * 4096));
             let f: PhysFrame<Size4KiB> =
                 PhysFrame::containing_address(PhysAddr::new(bar + i * 4096));
             let flags = PageTableFlags::PRESENT
@@ -304,7 +323,7 @@ impl Xhci {
             unsafe { mapper.map_to(page, f, flags, frames).ok()?.flush() };
         }
 
-        let cap = WINDOW;
+        let cap = window;
         let caplen = unsafe { core::ptr::read_volatile(cap as *const u8) } as u64;
         let hcs1 = unsafe { core::ptr::read_volatile((cap + HCSPARAMS1 as u64) as *const u32) };
         let hcs2 = unsafe { core::ptr::read_volatile((cap + HCSPARAMS2 as u64) as *const u32) };
@@ -317,6 +336,8 @@ impl Xhci {
         }
 
         let mut d = Xhci {
+            window,
+            at,
             cap,
             op: cap + caplen,
             run: cap + (rtsoff & !0x1F),
@@ -411,7 +432,56 @@ impl Xhci {
             return None;
         }
 
+        d.power_ports();
         Some(d)
+    }
+
+    /// Turn the ports on, then wait for anything on them to be noticed.
+    ///
+    /// A controller with port power switches comes out of reset with
+    /// them off, and a port with no power detects nothing on it. The
+    /// emulator has no switches and reports every port powered from the
+    /// start, so this costs nothing there and is the difference between
+    /// finding devices and finding none on hardware that has them.
+    ///
+    /// Then the wait, which is not politeness either. Port power needs
+    /// 20 ms to come up before the port means anything, a USB 2 device
+    /// has to be debounced for 100 ms after it is seen, and a USB 3 link
+    /// trains itself over a comparable stretch. Asking which ports are
+    /// occupied immediately after starting the controller asks before
+    /// any of that has happened, and gets the honest answer: none yet.
+    fn power_ports(&self) {
+        for port in 1..=self.ports {
+            let sc = self.port_status(port);
+            if sc & (1 << 9) == 0 {
+                self.w32(self.portsc(port),
+                         (sc & !PORTSC_RW1C & !PORTSC_PED) | (1 << 9));
+            }
+        }
+        let until = time::cycles() + time::ms(20);
+        while time::cycles() < until {
+            core::hint::spin_loop();
+        }
+        // Settle. Long enough for debounce and link training, and short
+        // enough that a machine with nothing plugged in does not feel
+        // like it has stopped.
+        let until = time::cycles() + time::ms(200);
+        while time::cycles() < until {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Whether this controller switches port power at all.
+    pub fn has_port_switches(&self) -> bool {
+        let hcc1 = self.r32(self.cap + HCCPARAMS1 as u64);
+        hcc1 & (1 << 3) != 0
+    }
+
+    /// Ports reporting power, for saying so when none are.
+    pub fn powered(&self) -> usize {
+        (1..=self.ports)
+            .filter(|&p| self.port_status(p) & (1 << 9) != 0)
+            .count()
     }
 
     /// Take the controller from the firmware.
