@@ -1203,6 +1203,79 @@ fn windows(frames: &mut memory::FrameAlloc) {
     }
 }
 
+/// Takes the measure of a program nobody designed to be easy.
+///
+/// WINHELLO.EXE is a fair test of the mechanism and an unfair one of
+/// the scale: it was written to link against nothing, so it asks for
+/// three functions and brings no runtime with it. This is an ordinary
+/// Rust program built for Windows, which drags in the whole C runtime
+/// - startup code, thread-local storage, structured exception
+/// handling, a heap - and asks for everything that implies.
+///
+/// It is not expected to run. It is expected to say what running it
+/// would take, which is the thing that cannot be guessed.
+fn windows_for_real(frames: &mut memory::FrameAlloc) {
+    let Some(bytes) = vfs::read("REALWIN.EXE") else { return };
+    serial_println!("");
+    serial_println!("  ---- what a real one asks for ----");
+
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            return;
+        }
+    };
+
+    let mut missing: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    let mut have = 0usize;
+    for imp in image.imports.iter() {
+        if win32::with(|s| s.find(&imp.name)).flatten().is_some() {
+            have += 1;
+        } else {
+            missing.push(&imp.name);
+        }
+    }
+
+    serial_println!("  {} KiB, {} sections, {} imports: {} provided, {} not",
+                    image.size_in_memory / 1024, image.sections.len(),
+                    image.imports.len(), have, missing.len());
+
+    // The relocation table this kernel has never had to use.
+    let (fixups, odd) = pe::relocations(&bytes, &image, |_| {});
+    serial_println!("  {} relocations to apply{}", fixups,
+                    if odd > 0 { ", some of a kind we do not" } else { "" });
+
+    // By library, because which ones are missing matters more than how
+    // many: kernel32 is work, and a C runtime DLL is a different
+    // question entirely.
+    let mut shown = 0;
+    for imp in image.imports.iter() {
+        if win32::with(|s| s.find(&imp.name)).flatten().is_some() {
+            continue;
+        }
+        if shown < 12 {
+            serial_println!("      {}!{}", imp.library, imp.name);
+            shown += 1;
+        }
+    }
+    if missing.len() > shown {
+        serial_println!("      ... and {} more", missing.len() - shown);
+    }
+
+    // And then run it anyway. It will call something that is not
+    // there, fault, and be stopped - which is worth doing once,
+    // because a kernel that survives a 140 KiB binary built by
+    // somebody else failing inside it is the claim phase 4 made.
+    serial_println!("  running it, to see where it stops:");
+    let phys_offset = memory::phys_offset();
+    match user::run_pe(phys_offset, frames, &image, &bytes) {
+        Some(user::FAULTED) => serial_println!("  it faulted, and the kernel is still here"),
+        Some(code) => serial_println!("  it exited with {}", code),
+        None => serial_println!("  it never reached an exit"),
+    }
+}
+
 /// Runs an image that came off a disk.
 ///
 /// Everything ring 3 has run so far was copied out of the kernel's own
@@ -1604,6 +1677,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
                   });
 
     windows(frames);
+    windows_for_real(frames);
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),

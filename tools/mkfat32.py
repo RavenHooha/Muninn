@@ -66,6 +66,10 @@ exe = os.path.join(root, "userland", "win", "target",
 if os.path.exists(exe):
     files.append(("WINHELLO", "EXE", io.open(exe, "rb").read()))
 
+real = os.path.join(root, "userland", "realwin", "target", "release", "realwin.exe")
+if os.path.exists(real):
+    files.append(("REALWIN", "EXE", io.open(real, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))
