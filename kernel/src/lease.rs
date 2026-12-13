@@ -190,6 +190,10 @@ pub fn grant(name: &'static str, req: Request) -> Result<Lease, GrantError> {
                     c.want_class.store(cos as u64, Ordering::Relaxed);
                 }
             }
+            // And apply it here, in case the core asking for the lease
+            // is one of the cores in it. Nothing else will do that for
+            // the caller.
+            crate::percpu::apply_class();
         }
     }
 
@@ -232,6 +236,7 @@ pub fn revoke(id: LeaseId) {
                     c.want_class.store(0, Ordering::Relaxed);
                 }
             }
+            crate::percpu::apply_class();
             if lease.ways.is_some() {
                 // Everything back to the whole cache.
                 let cat = crate::cat::detect();

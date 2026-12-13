@@ -136,6 +136,21 @@ pub fn this() -> &'static CpuLocal {
     }
 }
 
+/// Puts this core into the cache class it has been assigned.
+///
+/// PQR_ASSOC is per core and cannot be written from outside, so a grant
+/// can only record an intent — the core has to pick it up. The other
+/// cores do that in their work loop; the one calling `grant` has to be
+/// told explicitly, and forgetting that left the victim in class 0 with
+/// the *neighbours'* narrow mask. It got three ways instead of nine and
+/// came out worse than sharing.
+pub fn apply_class() {
+    let want = this().want_class.load(Ordering::Relaxed) as u32;
+    if crate::cat::current_class() != want {
+        unsafe { crate::cat::assign(want) };
+    }
+}
+
 pub fn installed() -> u64 {
     COUNT.load(Ordering::SeqCst)
 }

@@ -605,8 +605,9 @@ fn levers(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
         cache_ways: Some(want),
         ..Default::default() })
     {
-        println!("  lease: cores + {} of {} ways         granted as class with mask {:#x}",
-                 want, c.ways, cat::read_mask(1));
+        println!("  lease: cores + {} of {} ways        victim in class {} mask {:#x}, others {:#x}",
+                 want, c.ways, cat::current_class(),
+                 cat::read_mask(cat::current_class()), cat::read_mask(0));
         let v = under(&mut victim);
         println!("  lease: cores + cache               {:>5}   {}%", v, pct(v));
         lease::revoke(l.id);
