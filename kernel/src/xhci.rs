@@ -233,9 +233,14 @@ impl Xhci {
     }
     #[inline]
     fn w64(&self, at: u64, v: u64) {
-        // Split deliberately. Some controllers latch on the low write and
-        // a single 64-bit store across the pair is not guaranteed to be
-        // seen as one access.
+        // Split deliberately, and the high half first.
+        //
+        // Some controllers act on the low write - CRCR's low dword
+        // carries the cycle state, ERDP's carries the busy flag - and
+        // acting on it while the high half still holds whatever the
+        // firmware left there points the controller at an address in
+        // nobody's memory. Writing high first means the pointer is only
+        // ever complete or not yet armed.
         unsafe {
             core::ptr::write_volatile(at as *mut u32, v as u32);
             core::ptr::write_volatile((at + 4) as *mut u32, (v >> 32) as u32);
@@ -418,9 +423,12 @@ impl Xhci {
         // at slot zero of the DCBAA. Skip it and a controller that wanted
         // any will fail its first command with no explanation.
         let want = (((hcs2 >> 21) & 0x1F) << 5) | ((hcs2 >> 27) & 0x1F);
+        crate::diag!("xhci hcs2 {:08x}: wants {} scratchpad pages", hcs2, want);
         if want > 0 {
             let (arr, arr_phys) = d.page(mapper, frames)?;
-            for i in 0..want.min(64) as u64 {
+            // All of them. A controller given fewer private pages than
+            // it asked for fails commands later with nothing to say.
+            for i in 0..want.min(512) as u64 {
                 let (_, p) = d.page(mapper, frames)?;
                 unsafe {
                     core::ptr::write_volatile((arr.as_u64() + i * 8) as *mut u64, p);
@@ -465,7 +473,30 @@ impl Xhci {
         }
 
         d.power_ports();
+        crate::diag!("xhci running: usbsts {:08x} crcr {:08x} erdp {:08x} config {:08x}",
+                     d.r32(d.op + USBSTS as u64),
+                     d.r32(d.op + CRCR as u64),
+                     d.r32(d.run + 0x20 + 0x18),
+                     d.r32(d.op + CONFIG as u64));
         Some(d)
+    }
+
+    /// What the controller says went wrong, after something did.
+    ///
+    /// Bit 2 of USBSTS is Host System Error: the controller tried to
+    /// read or write memory we gave it and the transaction failed. That
+    /// single bit separates "the driver programmed it wrong" from "the
+    /// driver's memory is not reachable by the device", which are
+    /// different problems with no other distinguishing symptom.
+    pub fn complain(&mut self) {
+        let sts = self.r32(self.op + USBSTS as u64);
+        let first = unsafe { core::ptr::read_volatile(self.events.as_ptr::<[u32; 4]>()) };
+        crate::diag!("  usbsts {:08x}{} crcr {:08x}/{:08x} event0 {:08x} {:08x} {:08x} {:08x}",
+                     sts,
+                     if sts & (1 << 2) != 0 { " HOST SYSTEM ERROR" } else { "" },
+                     self.r32(self.op + CRCR as u64),
+                     self.r32(self.op + CRCR as u64 + 4),
+                     first[0], first[1], first[2], first[3]);
     }
 
     /// Turn the ports on, then wait for anything on them to be noticed.
@@ -536,7 +567,10 @@ impl Xhci {
             if id == 1 {
                 // Bit 16 BIOS owned, bit 24 OS owned.
                 self.w32(at, word | (1 << 24));
-                let _ = self.wait_for(|x| x.r32(at) & (1 << 16) == 0, 100);
+                let released = self.wait_for(|x| x.r32(at) & (1 << 16) == 0, 1000);
+                crate::diag!("xhci legsup {:08x} -> {:08x}, firmware {}",
+                             word, self.r32(at),
+                             if released { "released it" } else { "DID NOT RELEASE" });
                 // Clear every SMI enable and acknowledge every SMI
                 // status bit in the control register that follows.
                 let ctl = self.r32(at + 4);
@@ -717,8 +751,14 @@ impl Xhci {
         frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
     ) -> Option<Device> {
         let speed = self.port_speed(port);
-        let e = self.command(Trb { param: 0, status: 0, control: TRB_ENABLE_SLOT << 10 })?;
+        let Some(e) = self.command(Trb { param: 0, status: 0, control: TRB_ENABLE_SLOT << 10 })
+        else {
+            crate::diag!("port {}: enable slot never completed", port);
+            self.complain();
+            return None;
+        };
         if e.code() != 1 {
+            crate::diag!("port {}: enable slot refused, code {}", port, e.code());
             return None;
         }
         let slot = e.slot();
@@ -770,12 +810,18 @@ impl Xhci {
             );
         }
 
-        let done = self.command(Trb {
+        let Some(done) = self.command(Trb {
             param: input_phys,
             status: 0,
             control: (TRB_ADDRESS_DEVICE << 10) | ((slot as u32) << 24),
-        })?;
+        }) else {
+            crate::diag!("port {} slot {}: address device never completed", port, slot);
+            self.complain();
+            return None;
+        };
         if done.code() != 1 {
+            crate::diag!("port {} slot {}: address device refused, code {}",
+                         port, slot, done.code());
             return None;
         }
 

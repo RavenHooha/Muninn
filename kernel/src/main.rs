@@ -765,6 +765,9 @@ fn usb_bringup(
         if !c.noop() {
             println!("  {:02x}:{:02x}.{} took the reset but will not answer a no-op.",
                      d.at.bus, d.at.device, d.at.function);
+            diag!("xhci {:02x}:{:02x}.{} no-op never completed",
+                  d.at.bus, d.at.device, d.at.function);
+            c.complain();
             continue;
         }
 
@@ -897,6 +900,25 @@ fn devices(
     // Write a sentence to a block and read it back from the disk. The
     // only honest test of a storage driver is whether what comes back
     // is what went in.
+    // Mount first, because whether this disk is ours decides whether
+    // the next part happens at all.
+    let ours = mount(&mut c, mapper, frames);
+
+    // The read/write test wrote four kilobytes at block 1000. Under the
+    // emulator that is the middle of a scratch image. On the laptop it
+    // was the middle of a 512 GB SSD holding an operating system, and it
+    // landed in the alignment gap a GPT leaves between its partition
+    // table and the first partition only because that is where Windows
+    // happens to start partitions. Nothing was damaged. Nothing about
+    // the code made that true.
+    //
+    // A disk whose filesystem we did not write is a disk we read.
+    if !ours {
+        println!("  not our disk - skipping the write test.");
+        check::absent("nvme read/write", "no disk of ours to write to");
+        return Some(c);
+    }
+
     let (buf, phys) = nvme::Nvme::scratch_frame(mapper, frames, 0)?;
     let msg = b"heka wrote this";
     unsafe {
@@ -910,8 +932,6 @@ fn devices(
     let read = c.read(1000, blocks, phys).is_some();
     let back = unsafe { core::slice::from_raw_parts(buf.as_ptr::<u8>(), msg.len()) };
     let same = back == msg;
-
-    mount(&mut c, mapper, frames);
 
     println!("  wrote {} and read {} at block 1000: [{}]",
              wrote, read,
@@ -968,18 +988,25 @@ impl fat::Blocks for DiskShim<'_> {
     }
 }
 
+/// Returns whether this disk carries a volume we made.
+///
+/// Not "did it mount". A disk can mount and still belong to somebody -
+/// an EFI system partition is FAT32 - and the answer this returns is
+/// what decides whether anything gets written to it.
 fn mount(
     c: &mut nvme::Nvme,
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frames: &mut memory::FrameAlloc,
-) {
-    let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 4) else { return };
+) -> bool {
+    let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 4) else { return false };
     let mut disk = DiskShim { nvme: c, buf, phys };
 
     let Some(fs) = fat::Fat::mount(&mut disk) else {
+        // An internal disk holding NTFS is the expected case, not a
+        // failure of ours.
         println!("  no FAT32 volume on this disk.");
-        check::record("filesystem", false, "nothing mountable found");
-        return;
+        check::absent("filesystem", "no FAT32 volume on the internal disk");
+        return false;
     };
     println!("  fat32 [{}]  {} bytes per cluster, root at cluster {}",
              fs.label, fs.cluster_bytes(), fs.root_cluster);
@@ -1004,6 +1031,9 @@ fn mount(
         check::record("read a file", data.len() == e.size as usize,
                       "contents came back at the right length");
     }
+
+    // The fixture names itself. Anything else is somebody's disk.
+    fs.label == "HEKA"
 }
 
 /// Nothing to read the screen with yet, so results have to sit there long
