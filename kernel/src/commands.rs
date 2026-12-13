@@ -24,6 +24,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "input", help: "every bus a keyboard can be on", run: input },
     Command { name: "verdict", help: "write VERDICT.TXT to the stick again", run: verdict },
     Command { name: "keys", help: "dump raw keyboard reports for 10 seconds", run: keys },
+    Command { name: "ui", help: "watch the machine - escape returns", run: ui },
 ];
 
 fn mem(_: &[&str], ctx: &mut Ctx) {
@@ -352,4 +353,9 @@ fn keys(_: &[&str], _ctx: &mut Ctx) {
         }
     }
     crate::serial_println!("  {} reports in 10 seconds.", n);
+}
+
+/// The screen, rather than the log.
+fn ui(_: &[&str], ctx: &mut Ctx) {
+    crate::ui::run(ctx);
 }

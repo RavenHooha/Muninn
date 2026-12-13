@@ -56,20 +56,9 @@ impl Shell {
             // controller comes up. Taking all three means one shell
             // works everywhere, and on the laptop this is really for,
             // USB is the only one of them that answers.
-            let ch = match crate::serial::poll() {
-                Some(c) => c,
-                None => match crate::usb::poll_char() {
-                    Some(c) => c,
-                    None => match crate::i8042::poll_press()
-                        .and_then(crate::i8042::to_char)
-                    {
-                        Some(c) => c,
-                        None => {
-                            core::hint::spin_loop();
-                            continue;
-                        }
-                    },
-                },
+            let Some(ch) = crate::input::key() else {
+                core::hint::spin_loop();
+                continue;
             };
 
             match ch {

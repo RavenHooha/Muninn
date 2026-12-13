@@ -23,6 +23,24 @@ use crate::i2c::{self, I2c};
 
 static RECORDED: AtomicBool = AtomicBool::new(false);
 
+/// A character from whichever bus has one.
+///
+/// Serial is nothing on a machine with no port; the PS/2 controller is
+/// nothing on a laptop whose firmware does not emulate one; USB is
+/// nothing until the controller comes up. Asking all three is how one
+/// piece of code works on every machine, and having one function do it
+/// is how the shell and the screen stay in agreement about what a key
+/// is.
+pub fn key() -> Option<char> {
+    if let Some(c) = crate::serial::poll() {
+        return Some(c);
+    }
+    if let Some(c) = crate::usb::poll_char() {
+        return Some(c);
+    }
+    crate::i8042::poll_press().and_then(crate::i8042::to_char)
+}
+
 /// An I2C device that speaks HID.
 pub struct I2cHid {
     pub controller: u64,

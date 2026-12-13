@@ -130,6 +130,17 @@ impl Screen {
 
     /// One pixel. `v` is an intensity the glyph rasteriser produced; the
     /// pixel format decides where the bytes go.
+    /// One intensity, in this framebuffer's byte order.
+    fn encode(&self, v: u8) -> [u8; 4] {
+        match self.info.pixel_format {
+            // Amber on black. Easier on the eye than white at 3am.
+            PixelFormat::Bgr => [v / 3, (v as u16 * 8 / 10) as u8, v, 0],
+            PixelFormat::Rgb => [v, (v as u16 * 8 / 10) as u8, v / 3, 0],
+            PixelFormat::U8 => [v, 0, 0, 0],
+            _ => [v, v, v, 0],
+        }
+    }
+
     fn pixel(&mut self, x: usize, y: usize, v: u8) {
         if x >= self.info.width || y >= self.info.height {
             return;
@@ -140,13 +151,7 @@ impl Screen {
         if off + bpp > limit {
             return;
         }
-        let px = match self.info.pixel_format {
-            // Amber on black. Easier on the eye than white at 3am.
-            PixelFormat::Bgr => [v / 3, (v as u16 * 8 / 10) as u8, v, 0],
-            PixelFormat::Rgb => [v, (v as u16 * 8 / 10) as u8, v / 3, 0],
-            PixelFormat::U8 => [v, 0, 0, 0],
-            _ => [v, v, v, 0],
-        };
+        let px = self.encode(v);
         if self.shadowed() {
             self.shadow[off..off + bpp].copy_from_slice(&px[..bpp]);
         } else {
@@ -214,6 +219,75 @@ impl Screen {
         surface.copy_within(shift..used, 0);
         surface[used - shift..used].fill(0);
         self.touch(0, self.info.height);
+    }
+
+    /// A solid rectangle, by rows rather than by pixels.
+    ///
+    /// Per-pixel would be three and a half million calls to clear a QHD
+    /// screen, which is the difference between a frame and a pause.
+    pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, v: u8) {
+        let bpp = self.info.bytes_per_pixel;
+        let px = self.encode(v);
+        let right = (x + w).min(self.info.width);
+        let bottom = (y + h).min(self.info.height);
+        if right <= x {
+            return;
+        }
+        let shadowed = self.shadowed();
+        for row in y..bottom {
+            let off = (row * self.info.stride + x) * bpp;
+            let len = (right - x) * bpp;
+            let surface: &mut [u8] = if shadowed { &mut self.shadow } else { self.fb };
+            if off + len > surface.len() {
+                break;
+            }
+            for cell in surface[off..off + len].chunks_exact_mut(bpp) {
+                cell.copy_from_slice(&px[..bpp]);
+            }
+        }
+        self.touch(y, bottom);
+    }
+
+    /// A one-pixel outline, which is four fills.
+    pub fn frame(&mut self, x: usize, y: usize, w: usize, h: usize, v: u8) {
+        self.fill(x, y, w, 1, v);
+        self.fill(x, y + h.saturating_sub(1), w, 1, v);
+        self.fill(x, y, 1, h, v);
+        self.fill(x + w.saturating_sub(1), y, 1, h, v);
+    }
+
+    /// Text at a position, at a given brightness, returning where it
+    /// ended. Does not touch the background: a glyph is drawn as the
+    /// pixels it covers and nothing else, so it lands on whatever is
+    /// already there.
+    pub fn text_at(&mut self, x: usize, y: usize, s: &str, v: u8) -> usize {
+        let w = get_raster_width(WEIGHT, HEIGHT);
+        let mut cx = x;
+        for c in s.chars() {
+            if cx + w > self.info.width {
+                break;
+            }
+            let r = get_raster(c, WEIGHT, HEIGHT)
+                .or_else(|| get_raster('?', WEIGHT, HEIGHT));
+            if let Some(r) = r {
+                for (dy, row) in r.raster().iter().enumerate() {
+                    for (dx, &p) in row.iter().enumerate() {
+                        if p > 0 {
+                            let lit = (p as u16 * v as u16 / 255) as u8;
+                            self.pixel(cx + dx, y + dy, lit);
+                        }
+                    }
+                }
+            }
+            cx += w;
+        }
+        self.touch(y, y + HEIGHT.val());
+        cx
+    }
+
+    /// How wide one character is, and how tall a line is.
+    pub fn cell(&self) -> (usize, usize) {
+        (get_raster_width(WEIGHT, HEIGHT), HEIGHT.val() + LINE_GAP)
     }
 
     /// Rub out the last glyph.
@@ -300,6 +374,22 @@ pub fn _print(args: fmt::Arguments) {
         // one trip across the bus instead of twenty thousand.
         s.flush();
     }
+}
+
+/// Draw a frame: lock once, draw, push what changed.
+///
+/// Locking per primitive would be correct and would also mean taking
+/// the lock a few thousand times to paint one screen.
+pub fn draw(f: impl FnOnce(&mut Screen)) {
+    if let Some(s) = SCREEN.lock().as_mut() {
+        f(s);
+        s.flush();
+    }
+}
+
+/// The screen's size, for a layout that has to fit in it.
+pub fn dimensions() -> (usize, usize) {
+    SCREEN.lock().as_ref().map(|s| s.size()).unwrap_or((0, 0))
 }
 
 /// Rubs out the last character on screen, and sends the terminal dance

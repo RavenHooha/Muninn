@@ -62,6 +62,7 @@ pub mod smp;
 pub mod thread;
 pub mod serial;
 pub mod time;
+pub mod ui;
 pub mod usb;
 pub mod xhci;
 
