@@ -48,6 +48,7 @@ pub mod i8042;
 pub mod input;
 pub mod lease;
 pub mod memory;
+pub mod msc;
 pub mod noise;
 pub mod nvme;
 pub mod pci;
@@ -308,9 +309,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // Written before the prompt, not at it. There is no keyboard on the
     // laptop this is really for, so a result that has to be asked for
     // is a result that dies with the power there.
-    if let Some(n) = disk.as_mut() {
-        save_verdict(n, &mut mapper, &mut frames);
-    }
+    save_verdict(disk.as_mut(), &mut mapper, &mut frames);
 
     println!("");
     println!("  type help. escape or exit leaves.");
@@ -737,7 +736,7 @@ fn usb_bringup(
     let connected = c.connected();
     println!("  {} of {} ports have something on them", connected.len(), c.ports);
 
-    let (devices, kbd) = usb::scan(&mut c, mapper, frames);
+    let (devices, kbd, mut disk) = usb::scan(&mut c, mapper, frames);
     for (port, info) in devices.iter() {
         let speed = xhci::Xhci::speed_name(c.port_speed(*port));
         println!("  port {:<2} {:<5} {:04x}:{:04x}  {:<9} {}",
@@ -761,7 +760,20 @@ fn usb_bringup(
         }
     }
 
-    *usb::STACK.lock() = Some(usb::Stack { c, kbd, devices });
+    // The stick we booted from is the right place for results. It is
+    // the one disk on this machine we know is ours.
+    if let Some(d) = disk.as_mut() {
+        println!("  disk  {}  {} blocks of {} bytes",
+                 d.name(), d.blocks, d.block_size);
+        check::record("usb mass storage", d.blocks > 0, "reported its geometry");
+        let mut shim = msc::UsbDisk { c: &mut c, s: d };
+        match fat::Fat::mount(&mut shim) {
+            Some(fs) => println!("  mounted {} off the boot stick", fs.label),
+            None => println!("  no FAT32 volume on it."),
+        }
+    }
+
+    *usb::STACK.lock() = Some(usb::Stack { c, kbd, disk, devices });
 }
 
 /// What is actually plugged in.
@@ -939,22 +951,48 @@ fn mount(
 /// Puts the verdict on the disk unasked.
 /// Write the verdict somewhere it survives a reboot.
 ///
-/// Through the filesystem, as a file, and never at raw block addresses.
-/// The first version of this wrote to `max_lba - 8` on the first NVMe
-/// controller it found, which under the emulator was the end of a
-/// scratch image and on a real machine is the end of the boot disk -
-/// where a GPT keeps its backup header and partition table. It would
-/// have quietly corrupted the backup copy of a real partition table
-/// while reporting success, and nothing would have gone wrong until the
-/// day the primary copy was needed.
+/// Through a filesystem, as a file, and never at raw block addresses.
+/// The first version wrote to `max_lba - 8` on the first NVMe controller
+/// it found, which under the emulator is the end of a scratch image and
+/// on a real machine is where a GPT keeps its backup partition table. It
+/// would have corrupted that while reporting success.
 ///
-/// Writing a file cannot do that. A disk we cannot mount is a disk we
-/// do not touch.
+/// First choice is the stick we booted from. That is the one disk on
+/// this machine we know is ours, it is the one that can be carried to
+/// another computer and read, and it is the reason the USB mass storage
+/// driver exists at all. The internal disk is a fallback and only when a
+/// FAT32 volume can actually be mounted on it - a disk we cannot mount
+/// is a disk we do not touch.
 fn save_verdict(
-    n: &mut nvme::Nvme,
+    nvme: Option<&mut nvme::Nvme>,
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frames: &mut memory::FrameAlloc,
 ) {
+    let text = check::as_text();
+
+    if let Some(mut held) = usb::STACK.try_lock() {
+        if let Some(stack) = held.as_mut() {
+            let usb::Stack { c, disk, .. } = stack;
+            if let Some(d) = disk.as_mut() {
+                let mut shim = msc::UsbDisk { c, s: d };
+                if let Some(fs) = fat::Fat::mount(&mut shim) {
+                    match fs.create(&mut shim, "VERDICT.TXT", text.as_bytes()) {
+                        Some(_) => {
+                            println!("  verdict saved to VERDICT.TXT on the boot stick ({})",
+                                     fs.label);
+                            return;
+                        }
+                        None => println!("  could not write to the boot stick"),
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(n) = nvme else {
+        println!("  nowhere to save the verdict - read it off the screen.");
+        return;
+    };
     let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 7) else { return };
     let mut disk = DiskShim { nvme: n, buf, phys };
     let Some(fs) = fat::Fat::mount(&mut disk) else {
@@ -962,7 +1000,6 @@ fn save_verdict(
         println!("  (this disk is not ours. nothing was written to it.)");
         return;
     };
-    let text = check::as_text();
     match fs.create(&mut disk, "VERDICT.TXT", text.as_bytes()) {
         Some(_) => println!("  verdict saved to VERDICT.TXT on {}", fs.label),
         None => println!("  could not write VERDICT.TXT"),

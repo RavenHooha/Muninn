@@ -69,6 +69,8 @@ const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_EVALUATE_CONTEXT: u32 = 13;
+const TRB_RESET_ENDPOINT: u32 = 14;
+const TRB_SET_TR_DEQUEUE: u32 = 16;
 const TRB_NOOP_CMD: u32 = 23;
 const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_COMMAND_COMPLETE: u32 = 33;
@@ -267,6 +269,16 @@ impl Xhci {
         let n = self.next_page;
         self.next_page += 1;
         dma(mapper, frames, WINDOW + 0x20000 + n * 4096)
+    }
+
+    /// A page of uncached memory with its physical address, for a driver
+    /// that needs buffers of its own.
+    pub fn alloc_page(
+        &mut self,
+        mapper: &mut impl Mapper<Size4KiB>,
+        frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
+    ) -> Option<(VirtAddr, u64)> {
+        self.page(mapper, frames)
     }
 
     /// # Safety
@@ -799,8 +811,12 @@ impl Xhci {
             // controller stops reading before it gets there.
             let sc = icc + cb;
             let w = core::ptr::read_volatile(sc as *const u32);
+            // Only ever grow. Adding a low-numbered endpoint after a high
+            // one would otherwise tell the controller to stop reading
+            // contexts before it reaches the one already there.
+            let highest = ((w >> 27) & 0x1F).max(dci as u32);
             core::ptr::write_volatile(sc as *mut u32,
-                (w & 0x07FF_FFFF) | ((dci as u32) << 27));
+                (w & 0x07FF_FFFF) | (highest << 27));
 
             let ec = icc + cb * (dci as u64 + 1);
             core::ptr::write_bytes(ec as *mut u8, 0, cb as usize);
@@ -836,6 +852,63 @@ impl Xhci {
         });
         self.doorbell(dev.slot, dci);
         true
+    }
+
+    /// Move bytes on a bulk endpoint and wait for it to finish.
+    ///
+    /// Returns how many bytes actually moved. A short transfer is not an
+    /// error here: a device answering a 36-byte inquiry with 24 bytes is
+    /// telling you how much it had, and treating that as a failure
+    /// throws away the answer.
+    pub fn bulk(&mut self, dev: &mut Device, dci: u8, phys: u64, len: u32) -> Option<u32> {
+        {
+            let r = dev.rings[dci as usize].as_mut()?;
+            r.push(Trb {
+                param: phys,
+                status: len,
+                control: (TRB_NORMAL << 10) | (1 << 5), // IOC
+            });
+        }
+        self.doorbell(dev.slot, dci);
+        let e = self.await_event(TRB_TRANSFER_EVENT, 2000)?;
+        if e.code() != 1 && e.code() != 13 {
+            return None;
+        }
+        Some(len - e.residue().min(len))
+    }
+
+    /// Clear a halted endpoint.
+    ///
+    /// A device that rejects a command halts the endpoint and then
+    /// ignores everything sent to it. Without this, one bad command ends
+    /// the conversation permanently.
+    pub fn reset_endpoint(&mut self, dev: &mut Device, dci: u8) -> bool {
+        let ok = self
+            .command(Trb {
+                param: 0,
+                status: 0,
+                control: (TRB_RESET_ENDPOINT << 10)
+                    | ((dci as u32) << 16)
+                    | ((dev.slot as u32) << 24),
+            })
+            .map(|e| e.code() == 1)
+            .unwrap_or(false);
+        if !ok {
+            return false;
+        }
+        // The ring still points wherever it stopped, and the controller
+        // has forgotten. Tell it again.
+        let Some(r) = dev.rings[dci as usize].as_ref() else { return false };
+        let at = r.next_phys() | r.cycle as u64;
+        self.command(Trb {
+            param: at,
+            status: 0,
+            control: (TRB_SET_TR_DEQUEUE << 10)
+                | ((dci as u32) << 16)
+                | ((dev.slot as u32) << 24),
+        })
+        .map(|e| e.code() == 1)
+        .unwrap_or(false)
     }
 
     /// Any completed transfer, without waiting.

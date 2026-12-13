@@ -24,6 +24,8 @@ args = [
     "-device", "nvme,serial=heka0,drive=nvm",
     "-device", "qemu-xhci,id=xhci",
     "-device", "usb-kbd,bus=xhci.0",
+    "-drive", f"file={ROOT}/target/heka-stick.img,if=none,id=stick,format=raw",
+    "-device", "usb-storage,bus=xhci.0,drive=stick",
     "-serial", f"tcp:127.0.0.1:{PORT},server,nowait",
     "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait",
     "-m", "4096M", "-no-reboot", "-display", "none",

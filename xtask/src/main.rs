@@ -84,6 +84,12 @@ fn main() {
             f.set_len(64 * 1024 * 1024).expect("could not size the disk image");
         }
         let drive = format!("file={},if=none,id=nvm,format=raw", disk.display());
+        let stick_img = disk.with_file_name("heka-stick.img");
+        if !stick_img.exists() {
+            eprintln!("note: no {} - run tools/mkfat32.py to make one",
+                      stick_img.display());
+        }
+        let stick = format!("file={},if=none,id=stick,format=raw", stick_img.display());
 
         let mut child = Command::new(&qemu)
             .args([
@@ -113,6 +119,12 @@ fn main() {
                 "qemu-xhci,id=xhci",
                 "-device",
                 "usb-kbd,bus=xhci.0",
+                // And a USB stick, because the machine this is for boots
+                // from one and that is where results have to land.
+                "-drive",
+                &stick,
+                "-device",
+                "usb-storage,bus=xhci.0,drive=stick",
                 // Triple faults print a register dump instead of silently
                 // rebooting in a loop.
                 "-no-reboot",

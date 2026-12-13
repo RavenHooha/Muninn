@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 use x86_64::structures::paging::{FrameAllocator, Mapper, Size4KiB};
 
+use crate::msc::Storage;
 use crate::xhci::{Device, Xhci};
 
 const GET_DESCRIPTOR: u8 = 6;
@@ -31,9 +32,29 @@ pub struct Interface {
     pub class: u8,
     pub subclass: u8,
     pub protocol: u8,
+    /// The first interrupt IN endpoint, which is how a keyboard talks.
     pub endpoint: u8,
     pub packet: u16,
     pub interval: u8,
+    /// The bulk pair, which is how a disk talks.
+    pub bulk_in: u8,
+    pub bulk_out: u8,
+    pub bulk_packet: u16,
+}
+
+impl Interface {
+    /// A bulk-only mass storage interface.
+    ///
+    /// Class 8 is mass storage, subclass 6 is the transparent SCSI
+    /// command set, protocol 0x50 is bulk-only transport. Every USB
+    /// stick made in twenty years is this exact triple.
+    pub fn is_storage(&self) -> bool {
+        self.class == 0x08
+            && self.subclass == 0x06
+            && self.protocol == 0x50
+            && self.bulk_in != 0
+            && self.bulk_out != 0
+    }
 }
 
 pub struct Info {
@@ -60,9 +81,17 @@ impl Info {
             .find(|i| i.class == 3 && i.subclass == 1 && i.protocol == 1 && i.endpoint != 0)
     }
 
+    /// A bulk-only mass storage interface, if this device has one.
+    pub fn storage(&self) -> Option<Interface> {
+        self.interfaces.iter().copied().find(|i| i.is_storage())
+    }
+
     pub fn what(&self) -> &'static str {
         if self.keyboard().is_some() {
             return "keyboard";
+        }
+        if self.storage().is_some() {
+            return "disk";
         }
         let c = if self.class != 0 {
             self.class
@@ -118,8 +147,12 @@ fn fetch_string(c: &mut Xhci, dev: &mut Device, index: u8) -> String {
     if d.len() < 4 {
         return s;
     }
+    // Byte 0 is the descriptor's own length. A device is free to return
+    // more than that - padding to the packet size is normal - and
+    // reading to the end of what came back prints the padding.
+    let end = (d[0] as usize).min(d.len());
     let mut i = 2;
-    while i + 1 < d.len() {
+    while i + 1 < end {
         let ch = u16::from_le_bytes([d[i], d[i + 1]]);
         if ch == 0 {
             break;
@@ -191,6 +224,9 @@ pub fn enumerate(c: &mut Xhci, dev: &mut Device) -> Option<Info> {
                 endpoint: 0,
                 packet: 0,
                 interval: 0,
+                bulk_in: 0,
+                bulk_out: 0,
+                bulk_packet: 0,
             });
         } else if kind == 5 && len >= 7 {
             // An endpoint. Take the first interrupt IN one for this
@@ -199,10 +235,26 @@ pub fn enumerate(c: &mut Xhci, dev: &mut Device) -> Option<Info> {
             if let Some(f) = current.as_mut() {
                 let address = tree[i + 2];
                 let attributes = tree[i + 3];
-                if f.endpoint == 0 && address & 0x80 != 0 && attributes & 0x03 == 0x03 {
-                    f.endpoint = address;
-                    f.packet = u16::from_le_bytes([tree[i + 4], tree[i + 5]]) & 0x07FF;
-                    f.interval = tree[i + 6];
+                let packet = u16::from_le_bytes([tree[i + 4], tree[i + 5]]) & 0x07FF;
+                let is_in = address & 0x80 != 0;
+                match attributes & 0x03 {
+                    // Interrupt. The first IN one is the keyboard's.
+                    0x03 if is_in && f.endpoint == 0 => {
+                        f.endpoint = address;
+                        f.packet = packet;
+                        f.interval = tree[i + 6];
+                    }
+                    // Bulk. A disk needs both directions.
+                    0x02 => {
+                        if is_in && f.bulk_in == 0 {
+                            f.bulk_in = address;
+                            f.bulk_packet = packet;
+                        } else if !is_in && f.bulk_out == 0 {
+                            f.bulk_out = address;
+                            f.bulk_packet = packet;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -416,25 +468,28 @@ pub fn scan(
     c: &mut Xhci,
     mapper: &mut impl Mapper<Size4KiB>,
     frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
-) -> (Vec<(u8, Info)>, Option<Keyboard>) {
+) -> (Vec<(u8, Info)>, Option<Keyboard>, Option<Storage>) {
     let mut found = Vec::new();
     let mut keyboard = None;
+    let mut disk = None;
     for port in c.connected() {
         if !c.reset_port(port) {
             continue;
         }
         let Some(mut dev) = c.address_device(port, mapper, frames) else { continue };
         let Some(info) = enumerate(c, &mut dev) else { continue };
-        let iface = info.keyboard();
+        let as_keyboard = info.keyboard();
+        let as_disk = info.storage();
         found.push((port, info));
-        match iface {
-            Some(f) if keyboard.is_none() => {
-                keyboard = Keyboard::attach(c, dev, f, mapper, frames);
-            }
-            _ => {}
+        // A device is claimed by at most one driver. Taking the keyboard
+        // first is arbitrary and nothing has both.
+        if let (Some(f), true) = (as_keyboard, keyboard.is_none()) {
+            keyboard = Keyboard::attach(c, dev, f, mapper, frames);
+        } else if let (Some(f), true) = (as_disk, disk.is_none()) {
+            disk = Storage::attach(c, dev, f, mapper, frames);
         }
     }
-    (found, keyboard)
+    (found, keyboard, disk)
 }
 
 /// The live stack.
@@ -446,6 +501,7 @@ pub fn scan(
 pub struct Stack {
     pub c: Xhci,
     pub kbd: Option<Keyboard>,
+    pub disk: Option<Storage>,
     pub devices: Vec<(u8, Info)>,
 }
 

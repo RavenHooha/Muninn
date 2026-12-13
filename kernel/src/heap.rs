@@ -154,13 +154,28 @@ impl Heap {
         while !cur.is_null() {
             let base = cur as usize;
             let avail = unsafe { (*cur).size };
-            let start = align_up(base, align);
-            let pad = start - base;
-
             // A gap too small to become a free block would be lost for
-            // good, so skip the region rather than leak it.
-            let usable = pad == 0 || pad >= MIN;
-            if usable && avail >= pad + size {
+            // good. The first version of this skipped such a region
+            // rather than leak it, which is correct about the leak and
+            // catastrophic as a policy: once the list collapses to one
+            // large block, if that block's base sits a few bytes off the
+            // requested boundary, every aligned allocation is refused
+            // while the whole heap stands free. That is what it did -
+            // 320 bytes aligned to 64 failed with 128 MiB available,
+            // because the one free block began 8 bytes off and 8 is too
+            // small to be a node.
+            //
+            // So move forward to the next boundary that leaves a gap big
+            // enough to return. That wastes up to one alignment of a
+            // block instead of refusing the block.
+            let mut start = align_up(base, align);
+            let mut pad = start - base;
+            if pad != 0 && pad < MIN {
+                start = align_up(base + MIN, align);
+                pad = start - base;
+            }
+
+            if avail >= pad + size {
                 let next = unsafe { (*cur).next };
                 if prev.is_null() {
                     self.head = next;
