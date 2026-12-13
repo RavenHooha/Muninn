@@ -102,6 +102,7 @@ impl Nvme {
     /// `bar0` must be the controller's register window.
     pub unsafe fn new(
         bar0: u64,
+        at: crate::pci::Address,
         mapper: &mut impl Mapper<Size4KiB>,
         frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
     ) -> Option<Self> {
@@ -161,9 +162,26 @@ impl Nvme {
                          d.reg32(CC), d.reg32(CSTS));
             d.set32(CC, 0);
             if !d.wait_ready(false) {
-                crate::diag!("nvme still busy: cc {:#x} csts {:#x}",
+                // The controller will not go idle on its own. Reset the
+                // function from the bus side - the one lever that does
+                // not go through the part that is stuck - and start
+                // again from the top.
+                crate::diag!("nvme still busy: cc {:#x} csts {:#x} - function reset",
                              d.reg32(CC), d.reg32(CSTS));
-                return None;
+                let device = crate::pci::Device {
+                    at, vendor: 0, id: 0, class: 0x01, subclass: 0x08,
+                    prog_if: 0x02, header: 0,
+                };
+                if !device.flr() {
+                    crate::diag!("nvme has no function level reset");
+                    return None;
+                }
+                if !d.wait_ready(false) {
+                    crate::diag!("nvme still busy after a function reset: csts {:#x}",
+                                 d.reg32(CSTS));
+                    return None;
+                }
+                crate::diag!("nvme recovered by function reset");
             }
         }
 

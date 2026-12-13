@@ -169,6 +169,59 @@ impl Device {
         }
     }
 
+    /// Find a capability by id, returning its offset in config space.
+    fn capability(&self, id: u8) -> Option<u8> {
+        if self.at.read(0x04) & (1 << 20) == 0 {
+            return None;
+        }
+        let mut off = (self.at.read(0x34) & 0xFC) as u8;
+        for _ in 0..48 {
+            if off < 0x40 {
+                return None;
+            }
+            let word = self.at.read(off);
+            if word & 0xFF == id as u32 {
+                return Some(off);
+            }
+            off = ((word >> 8) & 0xFC) as u8;
+        }
+        None
+    }
+
+    /// Reset the function at the bus level.
+    ///
+    /// A controller that will not complete its own reset cannot be
+    /// talked back into working, because every way of asking goes
+    /// through the part that is stuck. This does not ask it: PCIe
+    /// defines a reset of the whole function, driven from config space,
+    /// which is the one lever that does not depend on the device being
+    /// in a reasonable state.
+    ///
+    /// Needed because this machine sometimes hands over a disk and five
+    /// USB controllers still running from the last boot, and their own
+    /// resets are refused from there. Base addresses survive a function
+    /// level reset; the command register does not, so it is put back.
+    pub fn flr(&self) -> bool {
+        // Capability 0x10 is PCI Express. Device Capabilities is one
+        // dword in, and bit 28 says whether a function level reset is
+        // supported at all.
+        let Some(express) = self.capability(0x10) else { return false };
+        if self.at.read(express + 0x04) & (1 << 28) == 0 {
+            return false;
+        }
+        let control = self.at.read(express + 0x08);
+        self.at.write(express + 0x08, control | (1 << 15));
+        // The spec allows 100ms before the function has to respond
+        // again, and reading config space before that is not allowed to
+        // mean anything.
+        let until = crate::time::cycles() + crate::time::ms(200);
+        while crate::time::cycles() < until {
+            core::hint::spin_loop();
+        }
+        self.enable();
+        true
+    }
+
     /// The power state the device reports, or None if it has no power
     /// management capability.
     pub fn power_state(&self) -> Option<u8> {

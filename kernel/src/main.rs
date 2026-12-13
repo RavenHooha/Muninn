@@ -900,7 +900,7 @@ fn devices(
           d.at.read(0x04) & 0xFFFF, d.power_state());
     let bar = d.bar(0)?;
 
-    let Some(mut c) = (unsafe { nvme::Nvme::new(bar, mapper, frames) }) else {
+    let Some(mut c) = (unsafe { nvme::Nvme::new(bar, d.at, mapper, frames) }) else {
         println!("  NVMe at {:#x} did not come ready.", bar);
         check::record("nvme controller", false, "never reported ready");
         return None;

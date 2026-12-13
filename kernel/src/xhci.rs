@@ -409,9 +409,27 @@ impl Xhci {
         // is ready. Both, because the first can clear while the second
         // is still set and writes in that window are dropped.
         if !d.wait_for(|x| x.r32(x.op + USBCMD as u64) & CMD_RESET == 0, 1000) {
-            crate::diag!("xhci reset bit never cleared: usbcmd {:#x}",
+            // The controller will not reset itself. Reset the function
+            // from the bus side, which does not go through the part
+            // that is stuck, and then ask once more.
+            crate::diag!("xhci reset bit never cleared: usbcmd {:#x} - function reset",
                          d.r32(d.op + USBCMD as u64));
-            return None;
+            let device = crate::pci::Device {
+                at, vendor: 0, id: 0, class: 0x0C, subclass: 0x03,
+                prog_if: 0x30, header: 0,
+            };
+            if !device.flr() {
+                crate::diag!("xhci {:02x}:{:02x}.{} has no function level reset",
+                             at.bus, at.device, at.function);
+                return None;
+            }
+            d.w32(d.op + USBCMD as u64, CMD_RESET);
+            if !d.wait_for(|x| x.r32(x.op + USBCMD as u64) & CMD_RESET == 0, 1000) {
+                crate::diag!("xhci still will not reset after a function reset: usbcmd {:#x}",
+                             d.r32(d.op + USBCMD as u64));
+                return None;
+            }
+            crate::diag!("xhci recovered by function reset");
         }
         if !d.wait_for(|x| x.r32(x.op + USBSTS as u64) & STS_NOT_READY == 0, 1000) {
             crate::diag!("xhci stayed not-ready: usbsts {:#x}",
