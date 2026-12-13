@@ -822,17 +822,24 @@ impl Xhci {
             return true;
         }
         self.port_set(port, 1 << 4); // PR
-        if !self.wait_for(|x| x.port_status(port) & (1 << 21) != 0, 500) {
-            return false;
-        }
-        self.port_ack(port, 1 << 21); // PRC
+        let got = self.wait_for(|x| x.port_status(port) & (1 << 21) != 0, 500);
+        // Acknowledge the connect again as well. A reset can set it a
+        // second time, and a change bit left standing is one the next
+        // wait mistakes for its own.
+        self.port_ack(port, (1 << 21) | (1 << 17));
         // Reset takes the device to its default state; it needs a
-        // breather before it will answer, and the spec asks for 10ms.
-        let until = time::cycles() + time::ms(20);
+        // breather before it will answer. The spec asks for 10ms and
+        // this machine's high-speed ports want more than twenty - the
+        // forced-reset path, which is identical but for waiting fifty,
+        // was rescuing every one of them.
+        let until = time::cycles() + time::ms(50);
         while time::cycles() < until {
             core::hint::spin_loop();
         }
-        self.port_status(port) & PORTSC_PED != 0
+        let after = self.port_status(port);
+        crate::diag!("port {} reset: speed {} sc {:#x} -> {:#x} prc {}",
+                     port, speed, sc, after, got);
+        after & PORTSC_PED != 0
     }
 
     /// Drive a port reset whether or not the port looks enabled.

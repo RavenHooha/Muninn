@@ -135,7 +135,11 @@ fn write(ptr: u64, len: u64) -> u64 {
     let Ok(text) = core::str::from_utf8(bytes) else {
         return u64::MAX;
     };
-    crate::serial_print!("{}", text);
+    // Both, not just the port. This said `serial_print!` for its first
+    // outing, which on the laptop - no serial port at all - meant every
+    // program ran correctly and silently, with the kernel reporting
+    // that it had and nothing on screen to show for it.
+    crate::serial::_both(format_args!("{}", text));
     len
 }
 
