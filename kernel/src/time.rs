@@ -145,3 +145,16 @@ impl Freq {
         }
     }
 }
+
+/// How many milliseconds have passed since a reading of `cycles`.
+///
+/// For diagnostics, where "it took a while" is the difference between
+/// a timeout that is too short and a device that is not answering.
+pub fn ms_since(then: u64) -> u64 {
+    let now = cycles();
+    if now <= then {
+        return 0;
+    }
+    let per_ms = ms(1).max(1);
+    (now - then) / per_ms
+}

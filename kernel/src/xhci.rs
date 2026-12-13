@@ -757,17 +757,27 @@ impl Xhci {
         //
         // The ring is in order, so a completion for an older TRB is
         // always stale and always safe to drop.
-        let deadline = time::cycles() + time::ms(2000);
+        let began = time::cycles();
+        let deadline = began + time::ms(2000);
         while time::cycles() < deadline {
             let Some(done) = self.await_event(TRB_COMMAND_COMPLETE, 100) else {
                 continue;
             };
+            let took = time::ms_since(began);
             if done.param == where_ {
+                // Only worth a line when it was slow enough to matter.
+                // A command that takes most of its budget is a command
+                // that will start timing out on a different machine.
+                if took > 100 {
+                    crate::diag!("  command {:08x} took {} ms, code {}",
+                                 where_ as u32, took, done.code());
+                }
                 return Some(done);
             }
-            crate::diag!("  dropped a stale completion for {:08x}, waiting on {:08x}",
-                         done.param as u32, where_ as u32);
+            crate::diag!("  dropped a stale completion for {:08x} after {} ms, code {}, waiting on {:08x}",
+                         done.param as u32, took, done.code(), where_ as u32);
         }
+        crate::diag!("  nothing answered for {:08x} in 2000 ms", where_ as u32);
         None
     }
 
