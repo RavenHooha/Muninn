@@ -165,3 +165,25 @@ pub fn parse(bytes: &[u8]) -> Result<Image, Rejected> {
 
     Ok(Image { entry, segments })
 }
+
+/// A program found on a disk, kept until there is a good moment to run
+/// it.
+///
+/// The disks are mounted at different points in the boot and only one
+/// of them is ours on any given machine - the emulator keeps its
+/// programs on the NVMe fixture, the laptop's internal disk is NTFS and
+/// its programs are on the stick. Whichever finds one first stashes it
+/// here, and the loader runs it once the machine has settled rather
+/// than in the middle of bringing up a bus.
+static PENDING: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
+
+pub fn stash(bytes: Vec<u8>) {
+    let mut p = PENDING.lock();
+    if p.is_none() {
+        *p = Some(bytes);
+    }
+}
+
+pub fn pending() -> Option<Vec<u8>> {
+    PENDING.lock().take()
+}

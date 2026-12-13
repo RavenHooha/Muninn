@@ -842,7 +842,16 @@ fn usb_bringup(
                      disk.name(), disk.blocks, disk.block_size);
             let mut shim = msc::UsbDisk { c: &mut c, s: disk };
             match fat::Fat::mount(&mut shim) {
-                Some(fs) => println!("    mounted {} - results can land here", fs.label),
+                Some(fs) => {
+                    println!("    mounted {} - results can land here", fs.label);
+                    let root = fs.list(&mut shim, fs.root_cluster);
+                    if let Some(e) =
+                        root.iter().find(|e| e.name.eq_ignore_ascii_case("HELLO.HK"))
+                    {
+                        println!("    and a program on it: {} bytes", e.size);
+                        exec::stash(fs.read_file(&mut shim, e));
+                    }
+                }
                 None => println!("    no FAT32 volume we can mount on it."),
             }
         }
@@ -1068,11 +1077,7 @@ fn mount(
 
     // And the last thing phase 4 wanted: a program that is a file.
     if let Some(e) = root.iter().find(|e| e.name.eq_ignore_ascii_case("HELLO.HK")) {
-        let bytes = fs.read_file(&mut disk, e);
-        from_disk(&bytes, frames);
-    } else {
-        println!("  no HELLO.HK on this disk - nothing to load");
-        check::absent("loads a program off the disk", "no program on this disk");
+        exec::stash(fs.read_file(&mut disk, e));
     }
 
     // The fixture names itself. Anything else is somebody's disk.
@@ -1088,6 +1093,8 @@ fn mount(
 /// believed - a loader that trusts a file maps a segment over the
 /// kernel the first time one is corrupt.
 fn from_disk(bytes: &[u8], frames: &mut memory::FrameAlloc) {
+    println!("");
+    println!("  ---- a program off the disk ----");
     let image = match exec::parse(bytes) {
         Ok(i) => i,
         Err(why) => {
@@ -1486,6 +1493,15 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
                   } else {
                       "user memory is still part of the kernel's address space"
                   });
+
+    match exec::pending() {
+        Some(bytes) => from_disk(&bytes, frames),
+        None => {
+            serial_println!("");
+            serial_println!("  no HELLO.HK on any disk we can mount - nothing to load");
+            check::absent("loads a program off the disk", "no program on any disk");
+        }
+    }
 
     check::record("ring 3 is walled in", held,
                   if held {
