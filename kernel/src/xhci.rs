@@ -503,8 +503,23 @@ impl Xhci {
                      self.r32(self.op + CRCR as u64 + 4),
                      self.event_index, self.event_cycle as u32,
                      self.cmd.phys as u32);
-        crate::diag!("  event0 {:08x} {:08x} {:08x} {:08x}",
-                     first[0], first[1], first[2], first[3]);
+        let _ = first;
+        // Four entries, because an event landing somewhere other than
+        // where the reader is looking is one of the two explanations
+        // left and a single entry cannot distinguish them.
+        for i in 0..4usize {
+            let e = unsafe {
+                core::ptr::read_volatile(
+                    (self.events.as_u64() as usize + i * 16) as *const [u32; 4])
+            };
+            if e == [0; 4] {
+                crate::diag!("  event{} empty", i);
+                continue;
+            }
+            crate::diag!("  event{} {:08x} {:08x} {:08x} {:08x} type {} code {} cyc {}",
+                         i, e[0], e[1], e[2], e[3],
+                         (e[3] >> 10) & 0x3F, e[2] >> 24, e[3] & 1);
+        }
     }
 
     /// Turn the ports on, then wait for anything on them to be noticed.
@@ -651,6 +666,8 @@ impl Xhci {
         // The event names the TRB it finished. A completion for someone
         // else's command looks exactly like success for ours.
         if done.param != where_ {
+            crate::diag!("  completion for {:08x}, expected {:08x}",
+                         done.param as u32, where_ as u32);
             return None;
         }
         Some(done)
