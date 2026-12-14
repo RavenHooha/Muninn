@@ -77,6 +77,7 @@ def refuse_if_stale():
         ("userland/linux/target/x86_64-unknown-none/release/linuxhello",
          ("userland/linux",)),
         ("userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello", ("userland/muslhello",)),
+        ("userland/testdll/target/x86_64-pc-windows-msvc/release/muninnlib.dll", ("userland/testdll",)),
     ]
     for artifact, folders in pairs:
         at = os.path.join(ROOT, artifact)

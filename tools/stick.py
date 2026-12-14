@@ -40,6 +40,7 @@ PIECES = [
      "userland/linux/target/x86_64-unknown-none/release/linuxhello",
      ("userland/linux",)),
     ("MUSL.ELF", "userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello", ("userland/muslhello",)),
+    ("MUNINN.DLL", "userland/testdll/target/x86_64-pc-windows-msvc/release/muninnlib.dll", ("userland/testdll",)),
 ]
 
 

@@ -84,6 +84,13 @@ musl = os.path.join(root, "userland", "muslhello", "target",
 if os.path.exists(musl):
     files.append(("MUSL", "ELF", io.open(musl, "rb").read()))
 
+# A real DLL, whose export directory was laid out by MSVC rather than by
+# a tool of ours that agrees with our reader by construction.
+dll = os.path.join(root, "userland", "testdll", "target",
+                   "x86_64-pc-windows-msvc", "release", "muninnlib.dll")
+if os.path.exists(dll):
+    files.append(("MUNINN", "DLL", io.open(dll, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))

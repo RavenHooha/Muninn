@@ -1953,6 +1953,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
     windows_for_real(frames);
     two_at_once(frames);
     linux_program(frames);
+    dll_exports();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -2419,4 +2420,71 @@ fn run_elf(frames: &mut memory::FrameAlloc, file: &str, check_name: &'static str
         }
     }
     unsafe { user::release(process, frames) };
+}
+
+/// Reads a real DLL's export directory and says what it found.
+///
+/// The first step of Stage 1, and the one everything else in it needs: a
+/// loader cannot resolve an import against a library without being able
+/// to read what that library offers. Today there is one hand-built
+/// `kernel32` whose table was written by a tool of ours, which agrees
+/// with our reader by construction and therefore proves nothing about
+/// reading a real one.
+///
+/// So this reads a DLL that MSVC laid out - its name table, ordinal
+/// table and function table all produced by a toolchain that has never
+/// seen this code - and checks the exports come back with the names and
+/// in the shape they were compiled with.
+fn dll_exports() {
+    serial_println!("");
+    serial_println!("  ---- a real dll ----");
+    let Some(bytes) = vfs::read("MUNINN.DLL") else {
+        serial_println!("  no MUNINN.DLL on any volume");
+        check::absent("reads a dll's exports", "no .dll to read");
+        return;
+    };
+
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record("reads a dll's exports", false, "the library was refused");
+            return;
+        }
+    };
+
+    serial_println!("  {} bytes, calls itself {:?}, {} export(s), {} forwarder(s)",
+                    bytes.len(), image.export_name, image.exports.len(),
+                    image.forwarders.len());
+    for e in image.exports.iter() {
+        serial_println!("      ordinal {:<4} rva {:#08x}  {}",
+                        e.ordinal, e.rva,
+                        if e.name.is_empty() { "(by ordinal only)" } else { e.name.as_str() });
+    }
+    for f in image.forwarders.iter() {
+        serial_println!("      {} forwards to {}", f.name, f.target);
+    }
+
+    // The three this library is known to export. Named rather than
+    // counted, because a parser that returns the right *number* of
+    // wrong things is the failure worth catching.
+    let wanted = ["muninn_answer", "muninn_add", "muninn_length"];
+    let found = wanted
+        .iter()
+        .filter(|w| image.exports.iter().any(|e| e.name == **w))
+        .count();
+    let sane = image.exports.iter().all(|e| {
+        e.rva != 0 && (e.rva as u32) < image.size_in_memory
+    });
+
+    if found == wanted.len() && sane {
+        serial_println!("  all three are there, and every address is inside the image");
+        check::record("reads a dll's exports", true,
+                      "a real dll's export directory read by name and ordinal");
+    } else {
+        serial_println!("  found {} of {} by name, addresses {}",
+                        found, wanted.len(), if sane { "sane" } else { "OUT OF RANGE" });
+        check::record("reads a dll's exports", false,
+                      "the export directory did not read back correctly");
+    }
 }

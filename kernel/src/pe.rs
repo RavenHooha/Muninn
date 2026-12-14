@@ -72,6 +72,45 @@ pub struct Image {
     pub relocations_size: u32,
     /// Where the thread-local storage directory is, if there is one.
     pub tls_rva: u32,
+    /// Whether this is a library rather than a program. A library's
+    /// entry point is `DllMain`, which is called with a reason code
+    /// after it is loaded and is not where execution begins.
+    pub is_dll: bool,
+    /// What this image offers to others, if it is a library.
+    pub exports: Vec<Export>,
+    /// The name it calls itself in its own export directory, which is
+    /// not necessarily the name of the file it arrived in. An import
+    /// names a DLL by this, so a loader that matches on the filename
+    /// gets it wrong for any library that has been renamed.
+    pub export_name: Option<alloc::string::String>,
+    /// Exports that are really redirections to another library, as
+    /// `OTHERDLL.FunctionName`. Counted and kept separately because
+    /// resolving one means loading something else first, and a loader
+    /// that treats the forwarding string as an address jumps into text.
+    pub forwarders: Vec<Forwarder>,
+}
+
+/// One function a library offers.
+#[derive(Clone)]
+pub struct Export {
+    pub name: alloc::string::String,
+    pub ordinal: u32,
+    /// Where it is, relative to wherever the library gets loaded.
+    pub rva: u32,
+}
+
+/// An export that points at another library's function instead of code.
+///
+/// Real system libraries are full of these: much of `kernel32` forwards
+/// to `api-ms-win-core-*`, which forwards again. The target is a string
+/// in the export directory of the form `DLLNAME.FunctionName`, or
+/// `DLLNAME.#123` for an ordinal.
+#[derive(Clone)]
+pub struct Forwarder {
+    pub name: alloc::string::String,
+    pub ordinal: u32,
+    /// `OTHERDLL.FunctionName`, verbatim.
+    pub target: alloc::string::String,
 }
 
 pub enum Rejected {
@@ -158,8 +197,20 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
     let section_alignment = u32_at(b, opt + 32).ok_or(Rejected::TooSmall)?;
     let size_in_memory = u32_at(b, opt + 56).ok_or(Rejected::TooSmall)?;
     let headers_size = u32_at(b, opt + 60).ok_or(Rejected::TooSmall)?;
+    // A library is not a program and does not have to claim a subsystem
+    // the way one does - the field exists but nothing runs it directly,
+    // so toolchains fill it in inconsistently. What distinguishes a
+    // library is a bit in the COFF characteristics, and the subsystem
+    // requirement only makes sense for something meant to be started.
+    //
+    // The first attempt at reading a real DLL failed here, reporting
+    // "not a console program" about a file nobody was asking to run.
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    let characteristics = u16_at(b, coff + 18).ok_or(Rejected::TooSmall)?;
+    let is_dll = characteristics & IMAGE_FILE_DLL != 0;
+
     let subsystem = u16_at(b, opt + 68).ok_or(Rejected::TooSmall)?;
-    if subsystem != SUBSYSTEM_CONSOLE {
+    if !is_dll && subsystem != SUBSYSTEM_CONSOLE {
         return Err(Rejected::NotConsole);
     }
 
@@ -175,6 +226,7 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
             u32_at(b, dirs + i * 8 + 4).unwrap_or(0),
         )
     };
+    let (export_rva, export_size) = dir(0);
     let (import_rva, _) = dir(1);
     let (relocations_rva, relocations_size) = dir(5);
     let (tls_rva, _) = dir(9);
@@ -214,6 +266,8 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
     }
 
     let imports = read_imports(b, &sections, import_rva).ok_or(Rejected::BadImportTable)?;
+    let (exports, export_name, forwarders) =
+        read_exports(b, &sections, export_rva, export_size);
 
     Ok(Image {
         preferred_base,
@@ -223,6 +277,10 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
         section_alignment,
         sections,
         imports,
+        is_dll,
+        exports,
+        export_name,
+        forwarders,
         relocations_rva,
         relocations_size,
         tls_rva,
@@ -341,4 +399,118 @@ pub fn relocations(b: &[u8], image: &Image, mut f: impl FnMut(u32)) -> (usize, u
         at += size as usize;
     }
     (applied, skipped)
+}
+
+/// Reads the export directory: what a library offers, and under what
+/// names.
+///
+/// The shape is three parallel arrays and one level of indirection,
+/// which is worth spelling out because getting it slightly wrong
+/// produces plausible nonsense rather than an error.
+///
+///   - `AddressOfFunctions` is an array of RVAs, one per *ordinal*,
+///     starting at `Base`. This is the real table; everything else is a
+///     way of finding an index into it.
+///   - `AddressOfNames` is an array of RVAs of strings, sorted so a
+///     loader can binary-search them.
+///   - `AddressOfNameOrdinals` is an array of `u16` the same length as
+///     the names, giving the index into the function array for each
+///     name. Not the ordinal - the *index*. The ordinal is that plus
+///     `Base`, and conflating the two is the classic way to resolve
+///     every import off by one.
+///
+/// A function may also have no name at all, exported by ordinal only.
+/// Those are kept with an empty name, because an import can ask for one.
+///
+/// And an entry whose RVA falls *inside* the export directory is not
+/// code: it is a string naming another library to go and ask instead.
+/// Much of a real `kernel32` is these. Treating one as an address jumps
+/// into the middle of a string.
+fn read_exports(
+    b: &[u8],
+    sections: &[Section],
+    rva: u32,
+    size: u32,
+) -> (Vec<Export>, Option<alloc::string::String>, Vec<Forwarder>) {
+    let mut exports = Vec::new();
+    let mut forwarders = Vec::new();
+    if rva == 0 || size == 0 {
+        return (exports, None, forwarders);
+    }
+    let Some(at) = file_offset(sections, rva) else {
+        return (exports, None, forwarders);
+    };
+    if at + 40 > b.len() {
+        return (exports, None, forwarders);
+    }
+
+    let u32_from = |o: usize| u32_at(b, o).unwrap_or(0);
+    let name_rva = u32_from(at + 12);
+    let base = u32_from(at + 16);
+    let func_count = u32_from(at + 20);
+    let name_count = u32_from(at + 24);
+    let funcs_rva = u32_from(at + 28);
+    let names_rva = u32_from(at + 32);
+    let ords_rva = u32_from(at + 36);
+
+    let own_name = file_offset(sections, name_rva).and_then(|o| string_at(b, o));
+
+    // A library with a preposterous count is either corrupt or hostile;
+    // either way the loop below should not be driven by its number.
+    if func_count > 65535 || name_count > 65535 {
+        return (exports, own_name, forwarders);
+    }
+
+    // Name for each ordinal index, where there is one.
+    let mut named: Vec<Option<alloc::string::String>> = alloc::vec![None; func_count as usize];
+    if let (Some(names_at), Some(ords_at)) =
+        (file_offset(sections, names_rva), file_offset(sections, ords_rva))
+    {
+        for i in 0..name_count as usize {
+            let Some(s_rva) = u32_at(b, names_at + i * 4) else { break };
+            let Some(index) = u16_at(b, ords_at + i * 2) else { break };
+            if (index as u32) >= func_count {
+                continue;
+            }
+            if let Some(name) = file_offset(sections, s_rva).and_then(|o| string_at(b, o)) {
+                named[index as usize] = Some(name);
+            }
+        }
+    }
+
+    let Some(funcs_at) = file_offset(sections, funcs_rva) else {
+        return (exports, own_name, forwarders);
+    };
+    for i in 0..func_count as usize {
+        let Some(target) = u32_at(b, funcs_at + i * 4) else { break };
+        if target == 0 {
+            continue; // a hole in the ordinal space
+        }
+        let name = named[i].clone().unwrap_or_default();
+        let ordinal = base + i as u32;
+
+        // Inside the directory means it is a forwarding string.
+        if target >= rva && target < rva + size {
+            if let Some(to) = file_offset(sections, target).and_then(|o| string_at(b, o)) {
+                forwarders.push(Forwarder { name, ordinal, target: to });
+            }
+            continue;
+        }
+        exports.push(Export { name, ordinal, rva: target });
+    }
+
+    (exports, own_name, forwarders)
+}
+
+/// A NUL-terminated string in the file, bounded so a missing terminator
+/// cannot read to the end of the image.
+fn string_at(b: &[u8], at: usize) -> Option<alloc::string::String> {
+    if at >= b.len() {
+        return None;
+    }
+    let end = (at + 512).min(b.len());
+    let stop = b[at..end].iter().position(|&c| c == 0)? + at;
+    core::str::from_utf8(&b[at..stop])
+        .ok()
+        .map(alloc::string::String::from)
 }
