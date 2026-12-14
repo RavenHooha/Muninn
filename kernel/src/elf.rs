@@ -46,8 +46,30 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
 const PT_TLS: u32 = 7;
+
+/// Entries of the dynamic table that matter to a static position-
+/// independent executable. There is no interpreter and no library to
+/// bind against, so almost all of the table is irrelevant; what remains
+/// is the list of addresses inside the program that have to be adjusted
+/// once it is known where the program landed.
+const DT_NULL: u64 = 0;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
+
+/// `*(base + offset) = base + addend`. The only relocation a static PIE
+/// normally needs, and the only one that can be applied without running
+/// any of the program's own code.
+const R_X86_64_RELATIVE: u32 = 8;
+/// A resolver inside the program has to be *called* to find the address,
+/// which means running its code before it has been relocated. Counted
+/// and reported rather than attempted.
+const R_X86_64_IRELATIVE: u32 = 37;
+
+const RELA: u64 = 24;
 
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -83,6 +105,19 @@ pub struct Tls {
     pub align: u64,
 }
 
+/// One address inside the program that has to be adjusted.
+///
+/// Held as a plain pair rather than applied during parsing, because
+/// parsing happens before anything is mapped and the writes have to
+/// happen afterwards, under the program's own page tables.
+#[derive(Clone, Copy)]
+pub struct Relative {
+    /// Where to write, as linked.
+    pub at: u64,
+    /// What to write, before the base is added.
+    pub addend: u64,
+}
+
 pub struct Image {
     pub entry: u64,
     pub segments: Vec<Segment>,
@@ -90,6 +125,26 @@ pub struct Image {
     /// True for `ET_DYN`, which is linked against zero and expects the
     /// loader to pick a base.
     pub relocatable: bool,
+    /// Addresses to fix up once a base is chosen.
+    pub relatives: Vec<Relative>,
+    /// Relocations that need the program's own code run to resolve them.
+    /// Not applied; reported, so that a binary which needs them says so
+    /// rather than faulting in its first few instructions.
+    pub ifuncs: usize,
+    /// Relocation types this loader does not know. Same reasoning.
+    pub unknown_relocs: usize,
+    /// Where the program headers sit, as a *virtual* address once the
+    /// program is loaded, with their size and count.
+    ///
+    /// A C runtime needs these. musl's startup walks the program headers
+    /// to find its own thread-local segment and its read-only-after-
+    /// relocation range, and it finds them through the auxiliary vector
+    /// rather than by reading the file again - it has no file. Passing
+    /// zero there does not make it skip the work; it makes it walk from
+    /// a null pointer.
+    pub phdr_vaddr: u64,
+    pub phentsize: u64,
+    pub phnum: u64,
 }
 
 impl Image {
@@ -190,6 +245,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, Rejected> {
 
     let mut segments = Vec::new();
     let mut tls = None;
+    let mut dynamic = None;
     for i in 0..phnum {
         let at = phoff + i * phentsize;
         let kind = u32_at(bytes, at);
@@ -227,6 +283,15 @@ pub fn parse(bytes: &[u8]) -> Result<Image, Rejected> {
                     execute: flags & PF_X != 0,
                 });
             }
+            PT_DYNAMIC => {
+                if offset
+                    .checked_add(filesz)
+                    .is_none_or(|e| e > bytes.len() as u64)
+                {
+                    return Err(Rejected::SegmentOutOfRange);
+                }
+                dynamic = Some((offset, filesz));
+            }
             PT_TLS => {
                 if offset
                     .checked_add(filesz)
@@ -249,12 +314,97 @@ pub fn parse(bytes: &[u8]) -> Result<Image, Rejected> {
         return Err(Rejected::NoSegments);
     }
 
+    // The relocation table lives at a *virtual* address, as linked, so
+    // finding it in the file means mapping that address back through the
+    // segment that contains it. A static PIE is linked against zero, so
+    // the two differ by whatever the segment's own offset is - and
+    // assuming they are the same number is the classic way to read the
+    // wrong bytes and apply them as addresses.
+    let mut relatives = Vec::new();
+    let mut ifuncs = 0usize;
+    let mut unknown_relocs = 0usize;
+    if let Some((dyn_off, dyn_len)) = dynamic {
+        let mut rela_at = 0u64;
+        let mut rela_size = 0u64;
+        let mut rela_ent = RELA;
+        let mut at = dyn_off as usize;
+        let end = (dyn_off + dyn_len) as usize;
+        while at + 16 <= end {
+            let tag = u64_at(bytes, at);
+            let val = u64_at(bytes, at + 8);
+            match tag {
+                DT_NULL => break,
+                DT_RELA => rela_at = val,
+                DT_RELASZ => rela_size = val,
+                DT_RELAENT => rela_ent = val,
+                _ => {}
+            }
+            at += 16;
+        }
+
+        if rela_at != 0 && rela_size != 0 && rela_ent >= RELA {
+            let Some(file_at) = virt_to_file(&segments, rela_at) else {
+                return Err(Rejected::SegmentOutOfRange);
+            };
+            if file_at
+                .checked_add(rela_size)
+                .is_none_or(|e| e > bytes.len() as u64)
+            {
+                return Err(Rejected::SegmentOutOfRange);
+            }
+            let count = rela_size / rela_ent;
+            for i in 0..count {
+                let e = (file_at + i * rela_ent) as usize;
+                let r_offset = u64_at(bytes, e);
+                let r_info = u64_at(bytes, e + 8);
+                let r_addend = u64_at(bytes, e + 16);
+                match (r_info & 0xFFFF_FFFF) as u32 {
+                    R_X86_64_RELATIVE => relatives.push(Relative {
+                        at: r_offset,
+                        addend: r_addend,
+                    }),
+                    R_X86_64_IRELATIVE => ifuncs += 1,
+                    _ => unknown_relocs += 1,
+                }
+            }
+        }
+    }
+
+    // The headers are in the file at `phoff`; where that lands once
+    // loaded is whichever segment covers it. For every normal layout
+    // the first PT_LOAD starts at file offset zero and contains them.
+    let phdr_vaddr = segments
+        .iter()
+        .find(|s| {
+            (phoff as u64) >= s.file_offset
+                && (phoff as u64) < s.file_offset + s.file_size
+        })
+        .map(|s| s.vaddr + (phoff as u64 - s.file_offset))
+        .unwrap_or(0);
+
     Ok(Image {
         entry,
         segments,
         tls,
         relocatable: kind == ET_DYN,
+        relatives,
+        ifuncs,
+        unknown_relocs,
+        phdr_vaddr,
+        phentsize: phentsize as u64,
+        phnum: phnum as u64,
     })
+}
+
+/// Where a linked address lives in the file, through whichever segment
+/// contains it.
+fn virt_to_file(segments: &[Segment], vaddr: u64) -> Option<u64> {
+    for s in segments {
+        if vaddr >= s.vaddr && vaddr < s.vaddr + s.file_size {
+            return Some(s.file_offset + (vaddr - s.vaddr));
+        }
+    }
+    None
 }
 
 /// Whether a file looks like an ELF at all, for deciding which loader to

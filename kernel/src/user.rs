@@ -1339,17 +1339,45 @@ pub fn prepare_elf(
     bytes: &[u8],
 ) -> Option<u64> {
     let (low, high) = image.extent();
-    // It has to fit in the window the regions below leave for it, and it
-    // has to be linked for that window rather than somewhere else. A
-    // relocatable object linked against zero would need a base applied to
-    // every segment and its entry point, which is the next piece of work
-    // and not this one.
-    if image.relocatable || low < PE_BASE || high > PE_BASE + PE_WINDOW {
+
+    // Where it ends up, and by how much every address inside it moves.
+    //
+    // A position-independent executable is linked against zero and
+    // expects the loader to choose; adding `PE_BASE - low` puts its
+    // lowest page at the start of the window and keeps the distances
+    // between its segments exactly as linked, which matters because the
+    // program computes addresses from those distances.
+    //
+    // A fixed executable cannot be moved at all. Its absolute addresses
+    // are compiled in with no relocation entries describing them, so
+    // there is nothing to adjust and the only correct action is to map
+    // it where it asks. That works when it asks for somewhere inside the
+    // window and not otherwise - a binary linked at 0x400000, which is
+    // the old default, needs user mappings in a different top-level slot
+    // than the one an address space currently owns.
+    let base = if image.relocatable {
+        PE_BASE.wrapping_sub(low)
+    } else {
+        0
+    };
+    let span = high - low;
+    if span > PE_WINDOW {
         crate::serial_println!(
-            "  elf wants {:#x}..{:#x}, the window is {:#x}..{:#x}{}",
-            low, high, PE_BASE, PE_BASE + PE_WINDOW,
-            if image.relocatable { " (and it is relocatable)" } else { "" });
+            "  elf needs {:#x} bytes of window and there are {:#x}", span, PE_WINDOW);
         return None;
+    }
+    if !image.relocatable && (low < PE_BASE || high > PE_BASE + PE_WINDOW) {
+        crate::serial_println!(
+            "  elf is fixed at {:#x}..{:#x} and cannot be moved; the window is {:#x}..{:#x}",
+            low, high, PE_BASE, PE_BASE + PE_WINDOW);
+        crate::serial_println!(
+            "  a fixed binary outside the window needs its own top-level slot mapped");
+        return None;
+    }
+    if image.ifuncs > 0 || image.unknown_relocs > 0 {
+        crate::serial_println!(
+            "  elf has {} ifunc and {} unknown relocation(s) - it will not run correctly",
+            image.ifuncs, image.unknown_relocs);
     }
 
     let mut process = alloc::boxed::Box::new(crate::process::Process::new(
@@ -1408,9 +1436,26 @@ pub fn prepare_elf(
             let n = s.file_size as usize;
             core::ptr::copy_nonoverlapping(
                 bytes[from..from + n].as_ptr(),
-                s.vaddr as *mut u8,
+                s.vaddr.wrapping_add(base) as *mut u8,
                 n,
             );
+        }
+
+        // Then every address the program holds about itself.
+        //
+        // These are the entries a position-independent executable cannot
+        // do without: each one names a word inside the program that was
+        // written as though the program began at zero. Without them a
+        // static binary reaches its first indirect call and jumps to a
+        // small number. Applied in place, after the segments are copied
+        // and under the program's own page tables, because the words
+        // being written are in the program's memory.
+        for r in &image.relatives {
+            let at = r.at.wrapping_add(base);
+            if at < PE_BASE || at + 8 > PE_BASE + PE_WINDOW {
+                continue;
+            }
+            (at as *mut u64).write(r.addend.wrapping_add(base));
         }
 
         // The thread-local block, if it has one. Laid out the way the
@@ -1434,12 +1479,17 @@ pub fn prepare_elf(
             }
         }
 
-        build_initial_stack(image.entry)
+        build_initial_stack(
+            image.entry.wrapping_add(base),
+            image.phdr_vaddr.wrapping_add(base),
+            image.phentsize,
+            image.phnum,
+        )
     };
 
     unsafe { AddressSpace::restore(kernel_space) };
 
-    process.entry = image.entry;
+    process.entry = image.entry.wrapping_add(base);
     process.stack = stack_top;
     process.teb = 0;
     Some(alloc::boxed::Box::into_raw(process) as u64)
@@ -1450,11 +1500,21 @@ pub fn prepare_elf(
 ///
 /// # Safety
 /// The target's page tables must be active.
-unsafe fn build_initial_stack(entry: u64) -> u64 {
+unsafe fn build_initial_stack(entry: u64, phdr: u64, phent: u64, phnum: u64) -> u64 {
     const AT_NULL: u64 = 0;
     const AT_PHDR: u64 = 3;
+    const AT_PHENT: u64 = 4;
+    const AT_PHNUM: u64 = 5;
     const AT_PAGESZ: u64 = 6;
+    const AT_BASE: u64 = 7;
     const AT_ENTRY: u64 = 9;
+    const AT_UID: u64 = 11;
+    const AT_EUID: u64 = 12;
+    const AT_GID: u64 = 13;
+    const AT_EGID: u64 = 14;
+    const AT_HWCAP: u64 = 16;
+    const AT_CLKTCK: u64 = 17;
+    const AT_SECURE: u64 = 23;
     const AT_RANDOM: u64 = 25;
 
     unsafe {
@@ -1481,15 +1541,32 @@ unsafe fn build_initial_stack(entry: u64) -> u64 {
         // auxiliary pairs plus the terminator: thirteen words. Rounded
         // so that `rsp` lands on sixteen, which is what the ABI promises
         // and what a C runtime's SSE prologue assumes.
-        let words: [u64; 14] = [
+        // Everything musl's startup reads, and a few it merely prefers
+        // to find. The three header entries are the load-bearing ones:
+        // without them it cannot locate its own thread-local segment,
+        // and the first thread-local access then reads through whatever
+        // a zero pointer happened to land on.
+        // Length inferred, so that adding an entry cannot disagree with a
+        // number written beside it.
+        let words: [u64; _] = [
             1,            // argc
             name_at,      // argv[0]
             0,            // argv terminator
             0,            // envp terminator
-            AT_PHDR, 0,   // no program headers mapped; a static binary
-                          // that needs them would notice the zero
+            AT_PHDR, phdr,
+            AT_PHENT, phent,
+            AT_PHNUM, phnum,
             AT_PAGESZ, 0x1000,
+            // Zero means "no interpreter was loaded", which is true.
+            AT_BASE, 0,
             AT_ENTRY, entry,
+            AT_UID, 0,
+            AT_EUID, 0,
+            AT_GID, 0,
+            AT_EGID, 0,
+            AT_SECURE, 0,
+            AT_CLKTCK, 100,
+            AT_HWCAP, 0,
             AT_RANDOM, seed_at,
             AT_NULL, 0,
         ];

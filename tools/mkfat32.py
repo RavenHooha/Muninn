@@ -77,6 +77,13 @@ linux = os.path.join(root, "userland", "linux", "target",
 if os.path.exists(linux):
     files.append(("LINUX", "ELF", io.open(linux, "rb").read()))
 
+# And one built by a real Linux toolchain, which knows nothing of this
+# kernel and brings a whole C runtime with it.
+musl = os.path.join(root, "userland", "muslhello", "target",
+                    "x86_64-unknown-linux-musl", "release", "muslhello")
+if os.path.exists(musl):
+    files.append(("MUSL", "ELF", io.open(musl, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))

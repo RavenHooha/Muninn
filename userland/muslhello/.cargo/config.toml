@@ -1,0 +1,9 @@
+# No `cc` on a Windows host, but the toolchain ships an ELF linker and a
+# self-contained musl, so nothing external is needed to cross-compile a
+# static Linux binary from here.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]
+
+[build]
+target = "x86_64-unknown-linux-musl"

@@ -396,6 +396,25 @@ mod linux_nr {
     pub const EXIT_GROUP: u64 = 231;
     pub const OPENAT: u64 = 257;
     pub const GETRANDOM: u64 = 318;
+
+    // Everything below was added by running a real binary and reading
+    // what it asked for, which is the only honest way to find out.
+    pub const RT_SIGACTION: u64 = 13;
+    pub const RT_SIGPROCMASK: u64 = 14;
+    pub const POLL: u64 = 7;
+    pub const GETUID: u64 = 102;
+    pub const GETGID: u64 = 104;
+    pub const GETEUID: u64 = 107;
+    pub const GETEGID: u64 = 108;
+    pub const TKILL: u64 = 200;
+    pub const CLOCK_GETTIME: u64 = 228;
+    pub const SET_ROBUST_LIST: u64 = 273;
+    pub const PRLIMIT64: u64 = 302;
+    pub const SIGALTSTACK: u64 = 131;
+    pub const MADVISE: u64 = 28;
+    pub const READLINK: u64 = 89;
+    pub const SCHED_GETAFFINITY: u64 = 204;
+    pub const FUTEX: u64 = 202;
 }
 
 /// Linux reports failure as a negative errno in `rax`, not as a flag.
@@ -566,6 +585,59 @@ fn linux(r: &mut Regs) -> u64 {
             unsafe { leave_user() }
         }
 
+        // Signals, which this kernel does not have. Reporting success
+        // for installing a handler that will never fire is the right
+        // answer: a C runtime registers handlers at startup and a
+        // failure there is fatal, while a handler that is never called
+        // costs nothing on a machine that never raises anything.
+        nr::RT_SIGACTION | nr::RT_SIGPROCMASK | nr::SIGALTSTACK => 0,
+
+        // Asked at startup to find out whether the three standard
+        // descriptors are open. Leaving every `revents` zero says they
+        // are open and nothing has happened on them, which is both true
+        // and what a runtime wants to hear; reporting failure here sends
+        // it down a path that ends in `abort`.
+        nr::POLL => poll(r.rdi, r.rsi),
+
+        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
+
+        // Who the program is, and what it is allowed. One processor, no
+        // limits worth reporting.
+        nr::SCHED_GETAFFINITY => {
+            if r.rdx != 0 && crate::user::writable(r.rdx, 8) {
+                unsafe { (r.rdx as *mut u64).write_volatile(1) };
+            }
+            8
+        }
+        nr::PRLIMIT64 | nr::SET_ROBUST_LIST | nr::MADVISE => 0,
+
+        // Nothing contends for anything, so a wait would never be woken
+        // and a wake has nobody to reach. Succeeding is the honest
+        // answer for a single-threaded program and a lie for any other,
+        // which is worth remembering when threads arrive.
+        nr::FUTEX => 0,
+
+        nr::CLOCK_GETTIME => clock_gettime(r.rsi),
+
+        nr::READLINK => errno::EINVAL,
+
+        // How a C runtime spells `abort`: install a handler for signal
+        // six, unblock it, then send it to itself. There is no signal
+        // machinery to deliver it through, so the program is simply
+        // over - and saying which signal it was is the difference
+        // between "it aborted" and a fault somewhere unrelated.
+        nr::TKILL => {
+            crate::serial_println!("  the program raised signal {} on itself", r.rsi);
+            unsafe {
+                x86_64::registers::model_specific::KernelGsBase::write(
+                    x86_64::VirtAddr::new(crate::percpu::block_address()),
+                );
+            }
+            record_exit(128 + r.rsi);
+            crate::user::stopped();
+            unsafe { leave_user() }
+        }
+
         other => {
             crate::serial_println!(
                 "  linux call {} not implemented (args {:#x} {:#x} {:#x})",
@@ -617,4 +689,46 @@ fn name_length(at: u64) -> u64 {
         n += 1;
     }
     n
+}
+
+/// `poll` over a handful of descriptors, answering that nothing has
+/// happened on any of them.
+///
+/// The structure is `pollfd { fd: i32, events: i16, revents: i16 }`, and
+/// the field that matters is the last one: a runtime checks it for
+/// POLLNVAL to decide whether a descriptor is closed. Zero means open
+/// and quiet.
+fn poll(fds: u64, count: u64) -> u64 {
+    const POLLFD: u64 = 8;
+    if count > 64 {
+        return errno::EINVAL;
+    }
+    if count > 0 && !crate::user::writable(fds, count * POLLFD) {
+        return errno::EINVAL;
+    }
+    for i in 0..count {
+        unsafe { ((fds + i * POLLFD + 6) as *mut u16).write_volatile(0) };
+    }
+    0
+}
+
+/// `clock_gettime`, from the timestamp counter.
+///
+/// Monotonic and realtime are the same clock here, which is wrong in the
+/// way that matters to a calendar and right in the way that matters to
+/// measuring an interval. A machine with no battery-backed clock read
+/// yet has nothing better to offer, and inventing a date would be worse.
+fn clock_gettime(into: u64) -> u64 {
+    if !crate::user::writable(into, 16) {
+        return errno::EINVAL;
+    }
+    let hz = crate::time::hz().max(1);
+    let cycles = crate::time::cycles();
+    let secs = cycles / hz;
+    let nanos = (cycles % hz).saturating_mul(1_000_000_000) / hz;
+    unsafe {
+        (into as *mut u64).write_volatile(secs);
+        ((into + 8) as *mut u64).write_volatile(nanos);
+    }
+    0
 }

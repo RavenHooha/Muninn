@@ -39,6 +39,7 @@ PIECES = [
     ("LINUX.ELF",
      "userland/linux/target/x86_64-unknown-none/release/linuxhello",
      ("userland/linux",)),
+    ("MUSL.ELF", "userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello", ("userland/muslhello",)),
 ]
 
 

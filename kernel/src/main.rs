@@ -2358,11 +2358,19 @@ fn panic(info: &PanicInfo) -> ! {
 /// before `main` - and all of it is easier to get right once these two
 /// are known to work rather than assumed.
 fn linux_program(frames: &mut memory::FrameAlloc) {
+    run_elf(frames, "LINUX.ELF", "runs a linux binary",
+            "a static ELF ran in ring 3 against the linux call numbers");
+    run_elf(frames, "MUSL.ELF", "runs a real linux program",
+            "a static musl binary with its whole c runtime ran and finished");
+}
+
+fn run_elf(frames: &mut memory::FrameAlloc, file: &str, check_name: &'static str,
+           passed: &'static str) {
     serial_println!("");
-    serial_println!("  ---- a linux binary ----");
-    let Some(bytes) = vfs::read("LINUX.ELF") else {
-        serial_println!("  no LINUX.ELF on any volume");
-        check::absent("runs a linux binary", "no ELF to run");
+    serial_println!("  ---- {} ----", file);
+    let Some(bytes) = vfs::read(file) else {
+        serial_println!("  no {} on any volume", file);
+        check::absent(check_name, "no ELF to run");
         return;
     };
 
@@ -2370,14 +2378,19 @@ fn linux_program(frames: &mut memory::FrameAlloc) {
         Ok(i) => i,
         Err(why) => {
             serial_println!("  refused: {}", why.why());
-            check::record("runs a linux binary", false, "the image was refused");
+            check::record(check_name, false, "the image was refused");
             return;
         }
     };
     let (low, high) = image.extent();
-    serial_println!("  {} bytes, {} segments, entry {:#x}, {:#x}..{:#x}{}",
+    serial_println!("  {} bytes, {} segments, entry {:#x}, {:#x}..{:#x}{}{}",
                     bytes.len(), image.segments.len(), image.entry, low, high,
-                    if image.tls.is_some() { ", thread-local block" } else { "" });
+                    if image.tls.is_some() { ", thread-local block" } else { "" },
+                    if image.relocatable { ", position-independent" } else { "" });
+    if !image.relatives.is_empty() || image.ifuncs > 0 {
+        serial_println!("  {} relocations to apply, {} ifunc",
+                        image.relatives.len(), image.ifuncs);
+    }
     for s in image.segments.iter() {
         serial_println!("      {:#014x} {:>6} bytes  {}{}{}",
                         s.vaddr, s.mem_size,
@@ -2388,7 +2401,7 @@ fn linux_program(frames: &mut memory::FrameAlloc) {
 
     let phys_offset = memory::phys_offset();
     let Some(process) = user::prepare_elf(phys_offset, frames, &image, &bytes) else {
-        check::record("runs a linux binary", false, "could not be laid out");
+        check::record(check_name, false, "could not be laid out");
         return;
     };
     // 42 rather than 0, so that "the program set this" is distinguishable
@@ -2396,13 +2409,11 @@ fn linux_program(frames: &mut memory::FrameAlloc) {
     match unsafe { user::run_prepared(process) } {
         Some(42) => {
             serial_println!("  it ran, and exited with 42");
-            check::record("runs a linux binary", true,
-                          "a static ELF ran in ring 3 against the linux call numbers");
+            check::record(check_name, true, passed);
         }
         other => {
             serial_println!("  it did not finish the way it said it would: {:?}", other);
-            check::record("runs a linux binary", false,
-                          "the binary ran but did not finish properly");
+            check::record(check_name, false, "the binary ran but did not finish properly");
         }
     }
     unsafe { user::release(process, frames) };
