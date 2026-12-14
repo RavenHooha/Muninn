@@ -77,6 +77,27 @@ static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
     (gdt, Selectors { code, data, user_code, user_data, tss })
 });
 
+/// Points the task state segment at a different stack.
+///
+/// The processor reads this when it leaves ring 3, once, at the
+/// moment of the transition - so changing it between transitions is
+/// legitimate and is how one entry serves many threads. Every
+/// scheduler does this; it looks alarming because the structure is
+/// usually described as static.
+///
+/// # Safety
+/// `top` must be the top of a stack that is mapped and not in use.
+pub fn set_privilege_stack(top: u64) {
+    // The Lazy has handed out a shared reference, so the write goes
+    // through a raw pointer. There is one task state segment and one
+    // core writing it, and it is read by the processor rather than by
+    // other Rust.
+    let tss = &*TSS as *const TaskStateSegment as *mut TaskStateSegment;
+    unsafe {
+        (*tss).privilege_stack_table[0] = VirtAddr::new(top);
+    }
+}
+
 pub fn selectors() -> &'static Selectors {
     &GDT.1
 }

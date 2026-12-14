@@ -302,7 +302,28 @@ pub fn run(
     // From here the process's tables are the ones loaded. The kernel is
     // in them too - every slot but one was copied - so the code doing
     // the copying carries on working.
-    let kernel_space = unsafe { process.space.activate() };
+    // Before the page tables change, not after.
+    //
+    // The thread has to know which process it is running before it
+    // starts running in that process's address space. Attaching
+    // afterwards leaves a window where a timer interrupt switches
+    // away, the scheduler puts the kernel's tables back because this
+    // thread claims no process, and the loader comes back to carry on
+    // writing into an address space it no longer has. That window was
+    // nanoseconds wide and it was hit on the first boot that armed the
+    // timer.
+    let process = alloc::boxed::Box::into_raw(process);
+    unsafe {
+        crate::process::become_current(process);
+        crate::thread::attach_process(process);
+        // An interrupt from ring 3 lands on this thread's own stack
+        // rather than on whichever one the boot set up, which is the
+        // same stack for every thread.
+        crate::gdt::set_privilege_stack(crate::thread::landing_stack_top());
+        crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
+    }
+
+    let kernel_space = unsafe { (*process).space.activate() };
     LAST_CR3.store(
         x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
         core::sync::atomic::Ordering::Release,
@@ -321,7 +342,7 @@ pub fn run(
     // rewrite its own instructions is a program whose instructions are
     // whatever anyone who can reach its input decides.
     {
-        let mut m = unsafe { process.space.mapper() };
+        let mut m = unsafe { (*process).space.mapper() };
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(CODE));
         unsafe {
             m.update_flags(
@@ -339,8 +360,6 @@ pub fn run(
     // Out of the box only for the length of the descent: the system
     // call path reaches it by raw pointer and it must not move while
     // ring 3 can ask for it.
-    let process = alloc::boxed::Box::into_raw(process);
-    unsafe { crate::process::become_current(process) };
     unsafe {
         match door {
             Door::Iret => enter(CODE, STACK_TOP, arg, crate::syscall::return_slot()),
@@ -348,6 +367,7 @@ pub fn run(
         }
     };
     unsafe { crate::process::become_current(core::ptr::null_mut()) };
+    crate::thread::detach_process();
     let process = unsafe { alloc::boxed::Box::from_raw(process) };
     let finished = process.exited.load(core::sync::atomic::Ordering::Acquire);
 
@@ -531,7 +551,28 @@ pub fn run_image(
         }
     }
 
-    let kernel_space = unsafe { process.space.activate() };
+    // Before the page tables change, not after.
+    //
+    // The thread has to know which process it is running before it
+    // starts running in that process's address space. Attaching
+    // afterwards leaves a window where a timer interrupt switches
+    // away, the scheduler puts the kernel's tables back because this
+    // thread claims no process, and the loader comes back to carry on
+    // writing into an address space it no longer has. That window was
+    // nanoseconds wide and it was hit on the first boot that armed the
+    // timer.
+    let process = alloc::boxed::Box::into_raw(process);
+    unsafe {
+        crate::process::become_current(process);
+        crate::thread::attach_process(process);
+        // An interrupt from ring 3 lands on this thread's own stack
+        // rather than on whichever one the boot set up, which is the
+        // same stack for every thread.
+        crate::gdt::set_privilege_stack(crate::thread::landing_stack_top());
+        crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
+    }
+
+    let kernel_space = unsafe { (*process).space.activate() };
     LAST_CR3.store(
         x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
         core::sync::atomic::Ordering::Release,
@@ -554,7 +595,7 @@ pub fn run_image(
     // given both WRITE and EXECUTE - `exec::parse` refuses an image
     // that asks - so this can only ever narrow what was granted above.
     {
-        let mut m = unsafe { process.space.mapper() };
+        let mut m = unsafe { (*process).space.mapper() };
         for seg in image.segments.iter() {
             let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
             if seg.writable() {
@@ -593,8 +634,6 @@ pub fn run_image(
     // Out of the box only for the length of the descent: the system
     // call path reaches it by raw pointer and it must not move while
     // ring 3 can ask for it.
-    let process = alloc::boxed::Box::into_raw(process);
-    unsafe { crate::process::become_current(process) };
     unsafe {
         match door {
             Door::Iret => enter(image.entry, LOADED_STACK_TOP, 0, crate::syscall::return_slot()),
@@ -602,6 +641,7 @@ pub fn run_image(
         }
     };
     unsafe { crate::process::become_current(core::ptr::null_mut()) };
+    crate::thread::detach_process();
     let process = unsafe { alloc::boxed::Box::from_raw(process) };
     let finished = process.exited.load(core::sync::atomic::Ordering::Acquire);
 
@@ -756,7 +796,28 @@ pub fn run_pe(
         }
     }
 
-    let kernel_space = unsafe { process.space.activate() };
+    // Before the page tables change, not after.
+    //
+    // The thread has to know which process it is running before it
+    // starts running in that process's address space. Attaching
+    // afterwards leaves a window where a timer interrupt switches
+    // away, the scheduler puts the kernel's tables back because this
+    // thread claims no process, and the loader comes back to carry on
+    // writing into an address space it no longer has. That window was
+    // nanoseconds wide and it was hit on the first boot that armed the
+    // timer.
+    let process = alloc::boxed::Box::into_raw(process);
+    unsafe {
+        crate::process::become_current(process);
+        crate::thread::attach_process(process);
+        // An interrupt from ring 3 lands on this thread's own stack
+        // rather than on whichever one the boot set up, which is the
+        // same stack for every thread.
+        crate::gdt::set_privilege_stack(crate::thread::landing_stack_top());
+        crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
+    }
+
+    let kernel_space = unsafe { (*process).space.activate() };
     LAST_CR3.store(
         x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
         core::sync::atomic::Ordering::Release,
@@ -837,6 +898,13 @@ pub fn run_pe(
 
         let peb = PE_PEB as *mut u64;
         peb.add(2).write(PE_BASE);               // 0x10 image base
+
+        // And the process records where it is, because the scheduler
+        // puts GS back on every switch and a process whose thread
+        // block is zero gets the kernel's own block instead. Ring 3
+        // then reads kernel memory through GS, which faults - and
+        // faults in the program rather than anywhere near the cause.
+        (*process).teb = PE_TEB;
     }
 
     // Thread-local storage, which is not optional the moment a C
@@ -949,7 +1017,7 @@ pub fn run_pe(
 
     // Now the permissions the image asked for.
     {
-        let mut m = unsafe { process.space.mapper() };
+        let mut m = unsafe { (*process).space.mapper() };
         for sec in image.sections.iter() {
             let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
             if sec.writable() {
@@ -995,8 +1063,6 @@ pub fn run_pe(
     // Out of the box only for the length of the descent: the system
     // call path reaches it by raw pointer and it must not move while
     // ring 3 can ask for it.
-    let process = alloc::boxed::Box::into_raw(process);
-    unsafe { crate::process::become_current(process) };
 
     // Hand GS over to the program. KERNEL_GS_BASE still holds this
     // core's block, so the system call stub's `swapgs` brings the
@@ -1021,7 +1087,9 @@ pub fn run_pe(
         let rsp = ((stack_top - 64) & !0xF) - 8;
         enter(PE_BASE + image.entry_rva as u64, rsp, 0, crate::syscall::return_slot())
     };
+    crate::serial_println!("  [back in the kernel]");
     unsafe { crate::process::become_current(core::ptr::null_mut()) };
+    crate::thread::detach_process();
     let process = unsafe { alloc::boxed::Box::from_raw(process) };
     let finished = process.exited.load(core::sync::atomic::Ordering::Acquire);
 

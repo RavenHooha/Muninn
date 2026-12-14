@@ -156,6 +156,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
     gdt::init();
     percpu::enable_vector_instructions();
+    // Before anything switches away from them, so there is something
+    // to put back.
+    process::remember_kernel_tables();
     syscall::init();
     interrupts::init();
     // The boot processor needs its block before anything calls this(),
@@ -1225,6 +1228,7 @@ fn windows(frames: &mut memory::FrameAlloc) {
 /// It is not expected to run. It is expected to say what running it
 /// would take, which is the thing that cannot be guessed.
 fn windows_for_real(frames: &mut memory::FrameAlloc) {
+    use core::sync::atomic::Ordering;
     let Some(bytes) = vfs::read("REALWIN.EXE") else { return };
     serial_println!("");
     serial_println!("  ---- what a real one asks for ----");
@@ -1276,11 +1280,63 @@ fn windows_for_real(frames: &mut memory::FrameAlloc) {
         serial_println!("      ... and {} more", missing.len() - shown);
     }
 
-    serial_println!("  running it:");
+    // With the timer running and something else wanting the core.
+    //
+    // Until now a user program had the machine to itself: the timer
+    // was disarmed before it started and nothing could take the core
+    // back. This arms it and puts a thread alongside that never
+    // yields, so the program is interrupted in ring 3, switched away
+    // from, and resumed - which it can only survive if its vector
+    // registers, its landing stack and its page tables all moved with
+    // it.
+    static SPIN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static STOP: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    static RIVAL_GONE: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    extern "C" fn rival() -> ! {
+        while !STOP.load(Ordering::Relaxed) {
+            SPIN.fetch_add(1, Ordering::Relaxed);
+            core::hint::spin_loop();
+        }
+        RIVAL_GONE.store(true, Ordering::Relaxed);
+        thread::finish()
+    }
+
+    serial_println!("  running it, with the timer armed and a rival thread:");
     user::explain_faults(true);
     let phys_offset = memory::phys_offset();
+
+    thread::spawn("rival", rival);
+    let before = thread::forced();
+    apic::rearm();
+    x86_64::instructions::interrupts::enable();
+
     let outcome = user::run_pe(phys_offset, frames, &image, &bytes);
+
+    x86_64::instructions::interrupts::disable();
+    apic::disarm();
+    // Wait for this thread, not for the run queue to empty. A worker
+    // from the earlier thread check loops for ever on purpose, so
+    // `runnable() > 1` is a condition that never clears - which is the
+    // same mistake, in the same shape, as the one the loaded-program
+    // check hit this morning. Waiting on the thread you started is the
+    // only version of this that is ever right.
+    STOP.store(true, Ordering::Relaxed);
+    while !RIVAL_GONE.load(Ordering::Relaxed) {
+        thread::yield_now();
+    }
+    let forced = thread::forced() - before;
     user::explain_faults(false);
+
+    serial_println!("  it was switched away from {} times while it ran, and the",
+                    forced);
+    serial_println!("  rival got {} turns of its own", SPIN.load(Ordering::Relaxed));
+    check::record("a program survives being preempted", forced > 0,
+                  if forced > 0 { "interrupted in ring 3, switched away from, and resumed" }
+                  else { "nothing ever took the core from it" });
 
     match outcome {
         Some(7) => {

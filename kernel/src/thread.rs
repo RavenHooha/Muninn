@@ -75,11 +75,81 @@ unsafe extern "C" fn switch(save: *mut Context, load: *const Context, flags: u64
 const FRESH_FLAGS: u64 = 0x202;
 
 const STACK: usize = 16 * 1024;
+/// Enough for an interrupt frame, a fault report and whatever the
+/// handler calls to print one.
+const LANDING: usize = 16 * 1024;
+
+fn landing_stack() -> (Box<[u8]>, u64) {
+    let mut stack = alloc::vec![0u8; LANDING].into_boxed_slice();
+    let top = stack.as_mut_ptr() as usize + LANDING;
+    (stack, (top & !0xF) as u64)
+}
+
+/// Where a thread's vector registers live while it is not running.
+///
+/// `fxsave` writes five hundred and twelve bytes and faults unless the
+/// address is sixteen-byte aligned, which a `Box<[u8; 512]>` does not
+/// promise. Saying so in the type is the only way to be sure.
+#[repr(C, align(16))]
+pub struct VectorState([u8; 512]);
+
+impl VectorState {
+    /// Not zeroed. A zeroed save area is not a blank one.
+    ///
+    /// `fxrstor` reads the control words out of this image, and in a
+    /// zeroed image MXCSR is zero - which does not mean "no settings",
+    /// it means every SSE exception unmasked. A thread restored from
+    /// one raises an exception on the first inexact result, which on
+    /// this kernel is a vector with no handler, and the machine stops
+    /// with nothing printed.
+    ///
+    /// So a thread starts with what the processor starts with: all
+    /// exceptions masked, round to nearest, extended precision.
+    fn new() -> Box<Self> {
+        let mut v = Box::new(VectorState([0u8; 512]));
+        // x87 control word: mask everything, 64-bit precision.
+        v.0[0] = 0x7F;
+        v.0[1] = 0x03;
+        // MXCSR at offset 24: all six exception masks set.
+        v.0[24] = 0x80;
+        v.0[25] = 0x1F;
+        // And the mask of which MXCSR bits are writable. Zero here
+        // means "assume 0xFFBF", which is what every processor this
+        // runs on supports anyway.
+        v.0[28] = 0xBF;
+        v.0[29] = 0xFF;
+        v
+    }
+}
 
 pub struct Thread {
     pub ctx: Context,
     pub name: &'static str,
     pub done: bool,
+    /// The process this thread is running in ring 3, if any. Null for
+    /// a thread that is only ever the kernel's.
+    pub process: *mut crate::process::Process,
+    /// Where the processor lands when it leaves ring 3 on this thread,
+    /// and where the system call stub switches to.
+    ///
+    /// Per thread, not per core. The task state segment holds one
+    /// stack pointer for the whole processor, which is correct while
+    /// one thread at a time is in ring 3 and is a disaster the moment
+    /// two are: the second one's interrupt frame lands on top of the
+    /// first one's.
+    ///
+    /// A stack of its own rather than the thread's own kernel stack,
+    /// which is the part that is easy to get wrong. A thread that has
+    /// descended into ring 3 left its kernel stack in use up to the
+    /// point of the descent; landing an interrupt frame at the *top*
+    /// of that stack writes over everything it is going to return
+    /// through. A separate stack cannot be in use, because a thread
+    /// can only be in ring 3 once.
+    pub kernel_stack: u64,
+    _landing: Option<Box<[u8]>>,
+    /// Its vector registers, which the kernel never touches and a user
+    /// program uses constantly.
+    vectors: Box<VectorState>,
     _stack: Option<Box<[u8]>>,
 }
 
@@ -88,12 +158,23 @@ impl Thread {
     /// registers saved anywhere yet, which happens on the first switch
     /// away from it.
     pub fn current(name: &'static str) -> Self {
-        Self { ctx: Context::empty(), name, done: false, _stack: None }
+        let (landing, landing_top) = landing_stack();
+        Self {
+            ctx: Context::empty(),
+            name,
+            done: false,
+            process: core::ptr::null_mut(),
+            kernel_stack: landing_top,
+            vectors: VectorState::new(),
+            _landing: Some(landing),
+            _stack: None,
+        }
     }
 
     pub fn new(name: &'static str, entry: extern "C" fn() -> !) -> Self {
         let mut stack = alloc::vec![0u8; STACK].into_boxed_slice();
         let top = stack.as_mut_ptr() as usize + STACK;
+        let (landing, landing_top) = landing_stack();
 
         // Land on 16, then step back 8, so that when `ret` pops the entry
         // address the callee sees rsp ≡ 8 (mod 16) — which is what the
@@ -114,7 +195,16 @@ impl Thread {
             }
         }
 
-        Self { ctx: Context { rsp: p as u64 }, name, done: false, _stack: Some(stack) }
+        Self {
+            ctx: Context { rsp: p as u64 },
+            name,
+            done: false,
+            process: core::ptr::null_mut(),
+            kernel_stack: landing_top,
+            vectors: VectorState::new(),
+            _landing: Some(landing),
+            _stack: Some(stack),
+        }
     }
 }
 
@@ -189,6 +279,18 @@ pub fn yield_now() {
         t.current = to;
         t.switches += 1;
 
+        // Everything the processor holds that belongs to a thread
+        // rather than to the core, moved over before the stacks are.
+        //
+        // Done here rather than after the switch because a thread that
+        // has never run does not come back through this function - it
+        // lands on its entry point with whatever the processor was
+        // left holding. Setting it up for the thread we are going to,
+        // while still standing on the thread we are leaving, is the
+        // only arrangement that covers both.
+        save_vectors(&mut t.list[from]);
+        install(&t.list[to]);
+
         // Raw pointers because both borrows are live across the switch,
         // and one of them is on a stack that is about to stop existing.
         let save: *mut Context = &mut t.list[from].ctx;
@@ -197,6 +299,107 @@ pub fn yield_now() {
     }
     // Interrupts are back to whatever `flags` promised: `popfq` on the
     // way back in restored them. Nothing to do here.
+}
+
+/// Tells the scheduler which process this thread is running, so that
+/// switching away and back puts the right page tables and thread block
+/// in place.
+///
+/// # Safety
+/// `p` must stay where it is for as long as this thread runs it.
+pub unsafe fn attach_process(p: *mut crate::process::Process) {
+    unsafe {
+        let t = threads();
+        let i = t.current;
+        t.list[i].process = p;
+    }
+}
+
+pub fn detach_process() {
+    unsafe {
+        let t = threads();
+        let i = t.current;
+        t.list[i].process = core::ptr::null_mut();
+    }
+}
+
+/// The stack this thread lands on when it leaves ring 3.
+pub fn landing_stack_top() -> u64 {
+    unsafe {
+        let t = threads();
+        t.list[t.current].kernel_stack
+    }
+}
+
+/// Writes this thread's vector registers somewhere they will survive.
+fn save_vectors(t: &mut Thread) {
+    unsafe {
+        core::arch::asm!(
+            "fxsave [{at}]",
+            at = in(reg) &mut *t.vectors as *mut VectorState,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Hands the processor everything that belongs to the thread about to
+/// run.
+///
+/// Five things, and every one of them is a silent wrong answer rather
+/// than a fault if it is left behind:
+///
+/// - the vector registers, which a user program uses constantly and
+///   the kernel never touches, so nothing would notice them being
+///   another program's;
+/// - the stack the processor lands on when it leaves ring 3, which is
+///   one per core in the task state segment and has to be one per
+///   thread the moment two threads are in ring 3;
+/// - the stack the system call stub switches to, for the same reason;
+/// - the page tables, so a process reads its own memory;
+/// - and the GS base, which is the thread block a Windows program
+///   finds everything else through.
+fn install(t: &Thread) {
+    unsafe {
+        core::arch::asm!(
+            "fxrstor [{at}]",
+            at = in(reg) &*t.vectors as *const VectorState,
+            options(nostack, preserves_flags),
+        );
+    }
+
+    if t.kernel_stack != 0 {
+        crate::gdt::set_privilege_stack(t.kernel_stack);
+        crate::percpu::set_syscall_stack(t.kernel_stack);
+    }
+
+    match unsafe { t.process.as_ref() } {
+        Some(p) => unsafe {
+            crate::process::become_current(t.process);
+            x86_64::registers::control::Cr3::write(
+                p.space.frame(),
+                x86_64::registers::control::Cr3Flags::empty(),
+            );
+            if p.teb != 0 {
+                x86_64::registers::model_specific::GsBase::write(
+                    x86_64::VirtAddr::new(p.teb),
+                );
+            }
+        },
+        None => unsafe {
+            crate::process::become_current(core::ptr::null_mut());
+            if let Some(kernel) = crate::process::kernel_tables() {
+                x86_64::registers::control::Cr3::write(
+                    kernel,
+                    x86_64::registers::control::Cr3Flags::empty(),
+                );
+            }
+            // Back to this core's own block, which is what every piece
+            // of kernel code that reads gs:[0] expects to find.
+            x86_64::registers::model_specific::GsBase::write(
+                x86_64::VirtAddr::new(crate::percpu::block_address()),
+            );
+        },
+    }
 }
 
 // ---- preemption -----------------------------------------------------
@@ -268,25 +471,18 @@ pub fn preempt() -> bool {
     if runnable() < 2 {
         return false;
     }
-    // Not while ring 3 holds the core.
+    // Ring 3 is no longer exempt.
     //
-    // A context switch here saves the callee-saved registers and
-    // nothing else, because that is all a kernel thread has. A user
-    // program has vector registers too - SSE is enabled for it, and a
-    // Windows compiler uses it to move a pair of integers - and
-    // switching away from one would resume it with another program's
-    // XMM state.
+    // It used to be, because a switch saved the callee-saved registers
+    // and nothing else - and a user program has vector registers the
+    // kernel never touches, a landing stack the task state segment
+    // held one of, and page tables of its own. Switching away from one
+    // would have resumed it holding another program's XMM state, which
+    // is a wrong answer rather than a fault.
     //
-    // Nothing arms the timer while a program runs, so this cannot
-    // happen today. It would start happening the moment a scheduler
-    // did, silently and as wrong answers rather than as a fault, so
-    // the refusal is written down here instead of in a comment
-    // somewhere about what has not been built yet. Whoever arms that
-    // timer will find this and have to deal with it.
-    if crate::user::running() {
-        DECLINED_FOR_USER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return false;
-    }
+    // All three now move with the thread. The counter stays, because
+    // it costs nothing and the day one of them is missed again it will
+    // be the only thing that noticed.
     let before = switches();
     yield_now();
     let after = switches();

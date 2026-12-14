@@ -253,3 +253,30 @@ pub fn current() -> Option<&'static Process> {
 pub fn running() -> bool {
     !CURRENT.load(Ordering::Acquire).is_null()
 }
+
+/// The page tables the kernel runs under when no process does.
+///
+/// Recorded once, at boot, before anything has switched away from
+/// them. A scheduler leaving a process has to put something back and
+/// this is the only correct answer.
+static KERNEL_TABLES: AtomicU64 = AtomicU64::new(0);
+
+pub fn remember_kernel_tables() {
+    let (frame, _) = Cr3::read();
+    KERNEL_TABLES.store(frame.start_address().as_u64(), Ordering::Release);
+}
+
+pub fn kernel_tables() -> Option<PhysFrame> {
+    let at = KERNEL_TABLES.load(Ordering::Acquire);
+    if at == 0 {
+        return None;
+    }
+    Some(PhysFrame::containing_address(x86_64::PhysAddr::new(at)))
+}
+
+impl AddressSpace {
+    /// The frame its top-level table is in, for loading into CR3.
+    pub fn frame(&self) -> PhysFrame {
+        self.pml4
+    }
+}

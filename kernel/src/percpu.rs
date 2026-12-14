@@ -197,6 +197,7 @@ pub unsafe fn install(block: *mut CpuLocal) {
         CS::set_reg(b.code);
         SS::set_reg(b.data);
         load_tss(b.tss_sel);
+        BLOCK.store(block as u64, Ordering::Release);
         GsBase::write(VirtAddr::new(block as u64));
         // KERNEL_GS_BASE too, so a future swapgs from user mode finds the
         // same block rather than whatever was left there.
@@ -209,6 +210,39 @@ pub unsafe fn install(block: *mut CpuLocal) {
         crate::syscall::init_for_this_core(b.user_code, b.user_data, b.code, b.data);
         COUNT.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// This core's block, kept somewhere that does not depend on GS.
+///
+/// Reading it out of GS works for exactly as long as GS holds it,
+/// which stops being true the moment ring 3 has a thread block of its
+/// own. The scheduler then wrote a kernel stack pointer into offset
+/// eight of whatever GS pointed at - which was a Windows program's
+/// thread block, and offset eight of that is where the program keeps
+/// the top of its stack.
+///
+/// One core writes user code today. This becomes an array when more
+/// do, indexed the way `BLOCKS` already is.
+static BLOCK: AtomicU64 = AtomicU64::new(0);
+
+/// Where the system call stub will switch to next time.
+///
+/// Lives in the per-core block because that is what the stub can
+/// reach, and is written per thread because that is what it has to
+/// describe. The two are not in conflict: the block belongs to the
+/// core, and this field of it belongs to whoever is running on the
+/// core right now.
+pub fn set_syscall_stack(top: u64) {
+    let p = BLOCK.load(Ordering::Relaxed) as *mut CpuLocal;
+    if !p.is_null() {
+        unsafe { (*p).kernel_rsp = top & !0xF };
+    }
+}
+
+/// This core's block, as an address. For the places that have to put
+/// it back after somebody else has had GS.
+pub fn block_address() -> u64 {
+    BLOCK.load(Ordering::Relaxed)
 }
 
 /// This core's block. One load, no lock, no contention.
