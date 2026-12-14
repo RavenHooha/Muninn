@@ -55,6 +55,8 @@ there is a better one.
 ## Layout
 
 ```
+ARCHITECTURE.md  how it is put together, and where it is thin.
+
 kernel/     the kernel. no_std, builds for x86_64-unknown-none.
 xtask/      builds the kernel, wraps it in a bootable image, launches QEMU.
             runs on the host, which is why it is a separate crate.
