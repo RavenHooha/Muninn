@@ -44,6 +44,7 @@ const SYS_OPEN: u64 = 5;
 const SYS_READ: u64 = 6;
 const SYS_CLOSE: u64 = 7;
 const SYS_SIZE: u64 = 8;
+const SYS_SEEK: u64 = 9;
 
 const REFUSED: u64 = u64::MAX;
 
@@ -486,6 +487,192 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
         return 1;
     }
     if unsafe { call(SYS_CLOSE, h, 0, 0) } == REFUSED { 0 } else { 1 }
+}
+
+/// Rust's standard library reads through this rather than ReadFile,
+/// the same way it writes through NtWriteFile.
+///
+/// The offset argument is honoured when it is given: a read at a
+/// stated position is a seek and a read, and ignoring the position
+/// would return the right bytes from the wrong place.
+#[unsafe(no_mangle)]
+pub extern "win64" fn NtReadFile(
+    file: Handle,
+    _event: Handle,
+    _apc: *mut c_void,
+    _apc_context: *mut c_void,
+    status_block: *mut u64,
+    buffer: *mut u8,
+    length: u32,
+    offset: *mut i64,
+    _key: *mut u32,
+) -> i32 {
+    unsafe {
+        if !offset.is_null() {
+            let want = *offset;
+            // A negative offset means "wherever the file already is",
+            // which is how the current position is spelled here.
+            if want >= 0 {
+                call(SYS_SEEK, file as u64, want as u64, 0);
+            }
+        }
+        let n = call(SYS_READ, file as u64, buffer as u64, length as u64);
+        if !status_block.is_null() {
+            *status_block = 0;
+            *status_block.add(1) = if n == REFUSED { 0 } else { n };
+        }
+        if n == REFUSED {
+            // STATUS_INVALID_HANDLE
+            return 0xC000_0008u32 as i32;
+        }
+        if n == 0 {
+            // STATUS_END_OF_FILE, which the caller reads as "no more"
+            // rather than as a failure.
+            return 0xC000_0011u32 as i32;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetFilePointerEx(
+    file: Handle,
+    distance: i64,
+    new_position: *mut i64,
+    method: u32,
+) -> i32 {
+    let at = unsafe { call(SYS_SEEK, file as u64, distance as u64, method as u64) };
+    if at == REFUSED {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if !new_position.is_null() {
+        unsafe { *new_position = at as i64 };
+    }
+    1
+}
+
+/// No directories and no current directory, so a path is its own full
+/// path. Said plainly rather than by refusing: a program that asks for
+/// this is about to open the name it gets back.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetFullPathNameW(
+    name: *const u16,
+    buffer_len: u32,
+    buffer: *mut u16,
+    file_part: *mut *mut u16,
+) -> u32 {
+    let n = wcslen(name);
+    if buffer.is_null() || (buffer_len as usize) < n + 1 {
+        return (n + 1) as u32;
+    }
+    for i in 0..=n {
+        unsafe { *buffer.add(i) = *name.add(i) };
+    }
+    if !file_part.is_null() {
+        unsafe { *file_part = buffer };
+    }
+    n as u32
+}
+
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+/// Everything this kernel knows about a file, which is its length.
+///
+/// The times are zero and the volume serial is zero. A program that
+/// sorts by date will find every file equally old, which is true here
+/// - the filesystem records times and this kernel has no clock to
+/// compare them against.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetFileInformationByHandle(
+    file: Handle,
+    info: *mut u8,
+) -> i32 {
+    if info.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let size = unsafe { call(SYS_SIZE, file as u64, 0, 0) };
+    if size == REFUSED {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe {
+        core::ptr::write_bytes(info, 0, 52);
+        (info as *mut u32).write_unaligned(FILE_ATTRIBUTE_NORMAL);
+        (info.add(32) as *mut u32).write_unaligned((size >> 32) as u32);
+        (info.add(36) as *mut u32).write_unaligned(size as u32);
+        (info.add(40) as *mut u32).write_unaligned(1); // one link
+    }
+    1
+}
+
+/// The same, in whichever of several shapes was asked for.
+///
+/// Only the two classes a program reaching for a file's length
+/// actually uses. Anything else is refused by name rather than filled
+/// with zeroes, because a caller that gets a successful answer to a
+/// question this does not understand will believe it.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetFileInformationByHandleEx(
+    file: Handle,
+    class: u32,
+    info: *mut u8,
+    length: u32,
+) -> i32 {
+    const FILE_BASIC_INFO: u32 = 0;
+    const FILE_STANDARD_INFO: u32 = 1;
+
+    if info.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let size = unsafe { call(SYS_SIZE, file as u64, 0, 0) };
+    if size == REFUSED {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    match class {
+        FILE_BASIC_INFO if length >= 40 => unsafe {
+            core::ptr::write_bytes(info, 0, 40);
+            (info.add(32) as *mut u32).write_unaligned(FILE_ATTRIBUTE_NORMAL);
+            1
+        },
+        FILE_STANDARD_INFO if length >= 24 => unsafe {
+            core::ptr::write_bytes(info, 0, 24);
+            (info as *mut i64).write_unaligned(size as i64);      // allocated
+            (info.add(8) as *mut i64).write_unaligned(size as i64); // end of file
+            (info.add(16) as *mut u32).write_unaligned(1);          // links
+            1
+        },
+        _ => {
+            set_error(ERROR_NOT_SUPPORTED);
+            0
+        }
+    }
+}
+
+/// Nothing here is writable, and saying so is the point.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetFileInformationByHandle(
+    _file: Handle,
+    _class: u32,
+    _info: *mut u8,
+    _length: u32,
+) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetFileTime(
+    _file: Handle,
+    _created: *const u64,
+    _accessed: *const u64,
+    _written: *const u64,
+) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
 }
 
 // ---- process, thread, module -----------------------------------------

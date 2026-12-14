@@ -210,6 +210,30 @@ pub fn read_handle(handle: u64, into: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
+/// Moves the read position. `from` is 0 for the start of the file, 1
+/// for the current position and 2 for the end, which is what every
+/// caller of this has meant by those numbers since the 1970s.
+///
+/// Returns the new position. A seek past the end is allowed and reads
+/// nothing, which is what a file system is supposed to do; a seek
+/// before the start is refused.
+pub fn seek(handle: u64, offset: i64, from: u32) -> Option<usize> {
+    let mut open = OPEN.lock();
+    let slot = open.get_mut((handle.checked_sub(1)?) as usize)?.as_mut()?;
+    let base = match from {
+        0 => 0i64,
+        1 => slot.at as i64,
+        2 => slot.data.len() as i64,
+        _ => return None,
+    };
+    let want = base.checked_add(offset)?;
+    if want < 0 {
+        return None;
+    }
+    slot.at = want as usize;
+    Some(slot.at)
+}
+
 pub fn size(handle: u64) -> Option<usize> {
     let open = OPEN.lock();
     Some(open.get((handle.checked_sub(1)?) as usize)?.as_ref()?.data.len())

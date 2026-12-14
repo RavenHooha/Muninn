@@ -56,6 +56,7 @@ WANTED = [
     "RtlLookupFunctionEntry", "RtlVirtualUnwind", "__C_specific_handler", "__CxxFrameHandler3",
     "_CxxThrowException", "__current_exception", "__current_exception_context", "_seh_filter_exe", "IMAGE_BASE",
     "__shim_end",
+    "NtReadFile", "SetFilePointerEx", "GetFullPathNameW", "GetFileInformationByHandle", "GetFileInformationByHandleEx", "SetFileInformationByHandle", "SetFileTime",
 ]
 
 TABLE_AT = 0

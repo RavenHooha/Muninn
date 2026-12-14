@@ -64,6 +64,7 @@ pub const SYS_OPEN: u64 = 5;
 pub const SYS_READ: u64 = 6;
 pub const SYS_CLOSE: u64 = 7;
 pub const SYS_SIZE: u64 = 8;
+pub const SYS_SEEK: u64 = 9;
 
 /// What a call returns when it will not do what was asked. Not an
 /// errno - there is no errno yet, and inventing one before anything
@@ -136,6 +137,8 @@ extern "C" fn dispatch(r: &mut Regs) {
             if crate::vfs::close(r.rdi) { 0 } else { REFUSED }
         }
         SYS_SIZE => crate::vfs::size(r.rdi).map_or(REFUSED, |n| n as u64),
+        SYS_SEEK => crate::vfs::seek(r.rdi, r.rsi as i64, r.rdx as u32)
+            .map_or(REFUSED, |n| n as u64),
         _ => REFUSED,
     };
 }

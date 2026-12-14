@@ -110,4 +110,11 @@ rustflags = [
     "-C", "link-arg=--undefined=_seh_filter_exe",
     "-C", "link-arg=--undefined=IMAGE_BASE",
     "-C", "link-arg=--undefined=__shim_end",
+    "-C", "link-arg=--undefined=NtReadFile",
+    "-C", "link-arg=--undefined=SetFilePointerEx",
+    "-C", "link-arg=--undefined=GetFullPathNameW",
+    "-C", "link-arg=--undefined=GetFileInformationByHandle",
+    "-C", "link-arg=--undefined=GetFileInformationByHandleEx",
+    "-C", "link-arg=--undefined=SetFileInformationByHandle",
+    "-C", "link-arg=--undefined=SetFileTime",
 ]
