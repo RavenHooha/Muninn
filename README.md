@@ -43,11 +43,29 @@ crate compiles its own boot sector and that requires `-Z build-std`) and
 QEMU on PATH or in Program Files.
 
 ```
-cargo run -p xtask        # build the kernel and the disk images
-python tools/mkprog.py    # build the user program into HELLO.HK
-python tools/mkfat32.py   # make the disk image, HELLO.HK included
+cargo run -p xtask        # build everything, and the disk images
 cargo run -p xtask run    # the above, then boot it in QEMU
+python tools/console.py   # the same, driving the shell over the socket
+git config core.hooksPath githooks   # once per clone: refuse commits that
+                                     # do not compile
 ```
+
+`cargo run -p xtask` builds all of it: the kernel, the four user programs,
+the shim, and the images they travel in. It prints each step and ends with
+a table of every artifact and its age, and it stops at the first failure
+rather than leaving a stale image that still boots.
+
+**`cargo build` at the root builds xtask and nothing else.** The kernel and
+the user programs are excluded workspace members with their own targets, so
+the root build succeeds whatever state they are in — which makes its exit
+code worthless as evidence about a change to either, and that is not an
+abstract objection: it is how a kernel that did not compile got committed,
+and an evening then went into debugging a fault in a binary that did not
+contain the change under test. Two guards came out of it. `tools/console.py`
+refuses to boot any artifact older than its own sources, and the pre-commit
+hook in `githooks/` refuses a commit that does not build. The hook needs the
+`git config` line above, because `core.hooksPath` is local configuration and
+does not survive a clone.
 
 Serial goes to the terminal you launched from. That is the debugger until
 there is a better one.

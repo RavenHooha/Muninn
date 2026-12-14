@@ -1,0 +1,44 @@
+#!/bin/sh
+# Refuses a commit whose code does not compile.
+#
+# This is here because that happened. `cargo build --release` at the
+# workspace root builds xtask alone - the kernel and the four user
+# programs are excluded members, each with its own target - so the root
+# build succeeds no matter what state the kernel is in. Reading its exit
+# code as evidence about the kernel shipped a commit with a missing brace
+# in it, and then an evening went into debugging a fault in a binary that
+# did not contain the change being debugged.
+#
+# Compilation only. The full boot takes minutes and belongs in a run, not
+# in every commit; a syntax error is the thing that got through.
+
+set -e
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+fail() {
+    echo ""
+    echo "pre-commit: $1 does not compile - commit refused"
+    echo "  (git commit --no-verify overrides this, knowingly)"
+    exit 1
+}
+
+# Built from inside kernel/, not with --manifest-path from here. Cargo
+# looks for .cargo/config.toml by walking up from the working directory,
+# so a manifest path finds neither the target nor the build-std settings
+# the bare-metal build needs. xtask does the same thing for the same
+# reason.
+printf 'pre-commit: kernel... '
+( cd kernel && cargo build --release --target x86_64-unknown-none -q ) \
+    2>/tmp/heka-hook.$$ \
+    || { cat /tmp/heka-hook.$$; rm -f /tmp/heka-hook.$$; fail "the kernel"; }
+echo ok
+
+for dir in userland/hello userland/kernel32 userland/win userland/realwin; do
+    printf 'pre-commit: %s... ' "$dir"
+    ( cd "$dir" && cargo +nightly build --release -q ) 2>/tmp/heka-hook.$$ \
+        || { cat /tmp/heka-hook.$$; rm -f /tmp/heka-hook.$$; fail "$dir"; }
+    echo ok
+done
+
+rm -f /tmp/heka-hook.$$

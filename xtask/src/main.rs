@@ -38,6 +38,8 @@ fn main() {
         exit(1);
     }
 
+    build_programs(&root);
+
     let out = root.join("target");
     std::fs::create_dir_all(&out).ok();
     let bios = out.join("heka-bios.img");
@@ -52,6 +54,7 @@ fn main() {
 
     println!("bios image: {}", bios.display());
     println!("uefi image: {}", uefi.display());
+    report_artifacts(&root);
 
     if run {
         let qemu = find_qemu();
@@ -164,4 +167,132 @@ fn find_qemu() -> PathBuf {
     }
     eprintln!("qemu-system-x86_64 not found on PATH or in Program Files");
     exit(1);
+}
+
+/// Builds every program that ends up on a disk, and the disk images that
+/// carry them.
+///
+/// This exists because of a mistake worth describing. `cargo build` at the
+/// workspace root builds xtask and nothing else - the kernel and the four
+/// user programs are all excluded members with their own targets. So the
+/// root build always succeeds, says nothing about the kernel, and looks
+/// exactly like a build that checked something. Twice I read its exit code
+/// as evidence about kernel code I had just changed; once that shipped a
+/// commit that did not compile.
+///
+/// The same shape, one layer down: the kernel was built by xtask, the user
+/// programs by three python tools run by hand, and two of the four crates
+/// by a bare `cargo build` in their own directory with nothing to prompt
+/// it. Any subset of that could be run, each part would succeed, and the
+/// disk image would be assembled out of whatever happened to be on disk -
+/// `mkfat32.py` treats a missing program as "not an error", which is right
+/// for a missing one and silent about a stale one.
+///
+/// So: one command builds all of it, and anything that fails stops the
+/// build rather than leaving a usable-looking image behind.
+fn build_programs(root: &Path) {
+    // Order is the dependency order. The shim defines the table the
+    // Windows binaries import through, so it goes first; the disk images
+    // are assembled from the artifacts, so they go last.
+    step(
+        "kernel32 shim",
+        Command::new(python()).arg(root.join("tools/mkshim.py")).current_dir(root),
+    );
+    step(
+        "hello program",
+        Command::new(python()).arg(root.join("tools/mkprog.py")).current_dir(root),
+    );
+    // These two have no post-processing step to hide behind, which is
+    // exactly why they were the ones nothing was building.
+    for (label, dir) in [
+        ("winhello.exe", "userland/win"),
+        ("realwin.exe", "userland/realwin"),
+    ] {
+        // "cargo" off PATH rather than $CARGO: the latter is the real
+        // binary, which rejects `+nightly` because toolchain selection is
+        // the rustup proxy's job. The python tools next to this one have
+        // always called it that way.
+        step(
+            label,
+            Command::new("cargo")
+                .current_dir(root.join(dir))
+                .env_remove("CARGO_TARGET_DIR")
+                .args(["+nightly", "build", "--release"]),
+        );
+    }
+    step(
+        "disk image",
+        Command::new(python()).arg(root.join("tools/mkfat32.py")).current_dir(root),
+    );
+    step(
+        "stick image",
+        Command::new(python())
+            .arg(root.join("tools/mkstick.py"))
+            .current_dir(root),
+    );
+}
+
+fn python() -> String {
+    std::env::var("PYTHON").unwrap_or_else(|_| "python".into())
+}
+
+/// Runs one build step, or stops the build. No step is allowed to fail
+/// quietly - that is the whole point of the function.
+fn step(label: &str, cmd: &mut Command) {
+    println!("building:   {label}");
+    match cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            eprintln!("\n{label} failed (exit {})", s.code().unwrap_or(-1));
+            eprintln!("the images were not rebuilt - nothing downstream of this is current");
+            exit(s.code().unwrap_or(1));
+        }
+        Err(e) => {
+            eprintln!("\ncould not run the step for {label}: {e}");
+            exit(1);
+        }
+    }
+}
+
+/// Prints every artifact a boot depends on and how old it is.
+///
+/// A build that prints "finished" tells you a command returned zero. This
+/// tells you what is actually on disk to boot, which is the question that
+/// was being answered wrongly.
+fn report_artifacts(root: &Path) {
+    let now = std::time::SystemTime::now();
+    let items: [(&str, PathBuf); 7] = [
+        ("kernel", root.join("kernel/target/x86_64-unknown-none/release/heka-kernel")),
+        ("HELLO.HK", root.join("target/HELLO.HK")),
+        ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
+        ("WINHELLO.EXE", root.join("userland/win/target/x86_64-pc-windows-msvc/release/winhello.exe")),
+        ("REALWIN.EXE", root.join("userland/realwin/target/release/realwin.exe")),
+        ("heka-disk.img", root.join("target/heka-disk.img")),
+        ("heka-stick.img", root.join("target/heka-stick.img")),
+    ];
+    println!("artifacts:");
+    let mut missing = false;
+    for (label, path) in items {
+        match path.metadata().and_then(|m| m.modified()) {
+            Ok(when) => {
+                let age = now.duration_since(when).map(|d| d.as_secs()).unwrap_or(0);
+                let how = if age < 120 {
+                    "just now".to_string()
+                } else if age < 7200 {
+                    format!("{} min old", age / 60)
+                } else {
+                    format!("{} hours old", age / 3600)
+                };
+                println!("  {label:<16} {how}");
+            }
+            Err(_) => {
+                println!("  {label:<16} MISSING");
+                missing = true;
+            }
+        }
+    }
+    if missing {
+        eprintln!("at least one artifact is missing - a boot will not match the sources");
+        exit(1);
+    }
 }

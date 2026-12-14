@@ -30,23 +30,10 @@ args = [
     "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait",
     "-m", "4096M", "-no-reboot", "-display", "none",
 ]
-def refuse_if_stale():
-    """Stops a stale image being mistaken for a tested one.
-
-    A build that fails leaves the previous image in place, and this
-    harness will happily boot it - so a change that does not compile
-    looks exactly like a change that compiles and does nothing. That
-    cost a commit that did not build and an evening spent debugging a
-    fault in code the binary did not contain.
-
-    The check is one line of arithmetic and it is not optional.
-    """
-    image = os.path.join(ROOT, "target", "heka-bios.img")
-    if not os.path.exists(image):
-        sys.exit("no image at all - build first")
-    built = os.path.getmtime(image)
+def newest_source(*folders):
+    """The most recently touched source file under any of these, and when."""
     newest, which = 0, None
-    for folder in ("kernel/src", "userland"):
+    for folder in folders:
         for base, _, files in os.walk(os.path.join(ROOT, folder)):
             if "target" in base.split(os.sep):
                 continue
@@ -56,9 +43,59 @@ def refuse_if_stale():
                     when = os.path.getmtime(at)
                     if when > newest:
                         newest, which = when, at
-    if newest > built:
-        rel = os.path.relpath(which, ROOT)
-        sys.exit(f"the image is older than {rel} - the build did not take")
+    return newest, which
+
+
+def refuse_if_stale():
+    """Stops a stale artifact being mistaken for a tested one.
+
+    A build that fails leaves the previous artifact in place, and this
+    harness will happily boot it - so a change that does not compile
+    looks exactly like a change that compiles and does nothing. That
+    cost a commit that did not build and an evening spent debugging a
+    fault in code the binary did not contain.
+
+    The first version of this checked one thing: the kernel image
+    against every source file in the project. That is too coarse in a
+    way that matters. The kernel image does not contain the user
+    programs - they are separate crates, built by separate tools, and
+    they travel in the disk image. So editing a program, rebuilding
+    only the kernel, and booting would pass this check with a stale
+    program on the disk, which is the same bug one layer down.
+
+    So each artifact is checked against the sources that are actually
+    its own, and the disk image against the artifacts it was packed
+    from. Every entry here is a boot that could otherwise lie.
+    """
+    pairs = [
+        ("target/heka-bios.img", ("kernel/src",)),
+        ("target/HELLO.HK", ("userland/hello",)),
+        ("target/KERNEL32.SHM", ("userland/kernel32",)),
+        ("userland/win/target/x86_64-pc-windows-msvc/release/winhello.exe",
+         ("userland/win",)),
+        ("userland/realwin/target/release/realwin.exe", ("userland/realwin",)),
+    ]
+    for artifact, folders in pairs:
+        at = os.path.join(ROOT, artifact)
+        if not os.path.exists(at):
+            sys.exit(f"no {artifact} - run `cargo run -p xtask` first")
+        built = os.path.getmtime(at)
+        newest, which = newest_source(*folders)
+        if newest > built:
+            rel = os.path.relpath(which, ROOT)
+            sys.exit(f"{artifact} is older than {rel} - the build did not take")
+
+    # And the disk image against everything packed into it. A fresh
+    # program that never reached the filesystem is not on the machine.
+    disk = os.path.join(ROOT, "target", "heka-disk.img")
+    if not os.path.exists(disk):
+        sys.exit("no target/heka-disk.img - run `cargo run -p xtask` first")
+    packed = os.path.getmtime(disk)
+    for artifact, _ in pairs[1:]:
+        at = os.path.join(ROOT, artifact)
+        if os.path.getmtime(at) > packed:
+            sys.exit(f"the disk image is older than {artifact} - "
+                     "it was not packed in")
 
 
 refuse_if_stale()
