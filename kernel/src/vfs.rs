@@ -357,3 +357,19 @@ pub fn append(path: &str, data: &[u8]) -> Option<String> {
     }
     None
 }
+
+/// Whether something is there, and whether it is a directory.
+///
+/// `Some(true)` is a directory, `Some(false)` a file, `None` nothing of
+/// that name on any volume. Three answers rather than two because a
+/// program asking "does this exist" and one asking "is this a folder"
+/// are asking different questions of the same call.
+pub fn stat(path: &str) -> Option<bool> {
+    let mounts = MOUNTS.lock();
+    for m in mounts.iter() {
+        if let Some(e) = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten() {
+            return Some(e.directory);
+        }
+    }
+    None
+}

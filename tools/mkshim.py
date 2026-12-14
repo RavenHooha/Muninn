@@ -60,6 +60,9 @@ WANTED = [
     "muninn_thread", "THREAD_STARTS",
     "CreateThread", "WaitForSingleObject", "ExitThread", "CreateProcessA",
     "GetCommandLineA", "ReadConsoleA",
+    # Added because a downloaded program imported them.
+    "AreFileApisANSI", "CreateDirectoryA", "CreateFileA", "CreateFileMappingA", "CreatePipe", "CreateRemoteThread", "CreateToolhelp32Snapshot", "DeleteCriticalSection", "DeleteFileA", "DeviceIoControl", "EnterCriticalSection", "FlushFileBuffers", "GenerateConsoleCtrlEvent", "GetACP", "GetCPInfo", "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP", "GetConsoleWindow", "GetFileAttributesA", "GetFileSizeEx", "GetFileType", "GetNumberOfConsoleInputEvents", "GetOEMCP", "GetProcessAffinityMask", "GetProcessId", "GlobalFree", "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount", "IsDBCSLeadByteEx", "IsValidCodePage", "IsWow64Process", "LeaveCriticalSection", "LocalFree", "LockFileEx", "MapViewOfFile", "OpenProcess", "PeekNamedPipe", "ReadProcessMemory", "RemoveDirectoryA", "SetConsoleCP", "SetConsoleCtrlHandler", "SetConsoleMode", "SetConsoleOutputCP", "TryEnterCriticalSection", "UnmapViewOfFile",
+
     "_execute_onexit_table", "_seh_filter_dll", "__std_type_info_destroy_list",
     "DisableThreadLibraryCalls",
     "__shim_end",

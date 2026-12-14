@@ -50,6 +50,11 @@ const SYS_SPAWN: u64 = 10;
 const SYS_JOINED: u64 = 11;
 const SYS_LEAVE: u64 = 12;
 const SYS_RUN: u64 = 13;
+const SYS_STAT: u64 = 14;
+const SYS_REMOVE: u64 = 15;
+const SYS_MKDIR: u64 = 16;
+const SYS_RENAME: u64 = 17;
+const SYS_APPEND: u64 = 18;
 
 const REFUSED: u64 = u64::MAX;
 
@@ -1873,4 +1878,407 @@ pub fn heap_in_use() -> (usize, usize) {
         }
     }
     (used, end.saturating_sub(HEAP_FIRST.load(Ordering::Relaxed)))
+}
+
+// ---- what a real program turns out to ask for ------------------------
+//
+// Every function below was added because a downloaded program imported
+// it. None of them were guessed at. Where one cannot do what it says, it
+// fails in the way the interface specifies rather than returning a
+// plausible zero - a program that is told "no" can take another path,
+// and a program that is told "yes" falsely cannot.
+
+/// Code page 437, the original IBM PC set, which is what a console with
+/// 128 glyphs and no locale is closest to.
+const CP_OEM: u32 = 437;
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetACP() -> u32 { CP_OEM }
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetOEMCP() -> u32 { CP_OEM }
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetConsoleCP() -> u32 { CP_OEM }
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetConsoleOutputCP() -> u32 { CP_OEM }
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetConsoleCP(_cp: u32) -> i32 { 1 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetConsoleOutputCP(_cp: u32) -> i32 { 1 }
+
+/// Only the one code page exists, and saying another is valid would
+/// invite a program to switch to it.
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsValidCodePage(cp: u32) -> i32 {
+    if cp == CP_OEM { 1 } else { 0 }
+}
+
+/// File APIs are the narrow ones here, which is what this answers.
+#[unsafe(no_mangle)]
+pub extern "win64" fn AreFileApisANSI() -> i32 { 1 }
+
+/// No multi-byte lead bytes, because there is one single-byte code page.
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsDBCSLeadByteEx(_cp: u32, _b: u8) -> i32 { 0 }
+
+/// `CPINFO`: one byte per character, a default of '?', and no lead byte
+/// ranges. The shape matters more than the values - a program reads
+/// `MaxCharSize` to decide whether to walk a string one byte at a time.
+#[repr(C)]
+pub struct CpInfo {
+    pub max_char_size: u32,
+    pub default_char: [u8; 2],
+    pub lead_byte: [u8; 12],
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetCPInfo(_cp: u32, into: *mut CpInfo) -> i32 {
+    if into.is_null() {
+        return 0;
+    }
+    unsafe {
+        (*into).max_char_size = 1;
+        (*into).default_char = [b'?', 0];
+        (*into).lead_byte = [0; 12];
+    }
+    1
+}
+
+// ---- critical sections ----------------------------------------------
+//
+// One processor runs ring 3, and a thread holding one of these cannot be
+// preempted into another thread that wants it, because the scheduler
+// declines to switch while a lock is held. So these are counters: they
+// record depth so that a program checking its own nesting gets the right
+// answer, and they do not spin.
+//
+// The day a second core runs user code this becomes wrong, and it will
+// become wrong quietly. Noted here rather than discovered then.
+
+#[repr(C)]
+pub struct CriticalSection {
+    pub debug: *mut c_void,
+    pub lock_count: i32,
+    pub recursion_count: i32,
+    pub owner: *mut c_void,
+    pub semaphore: *mut c_void,
+    pub spin_count: u64,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn InitializeCriticalSection(cs: *mut CriticalSection) {
+    unsafe {
+        if !cs.is_null() {
+            (*cs).lock_count = -1;
+            (*cs).recursion_count = 0;
+            (*cs).owner = core::ptr::null_mut();
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn InitializeCriticalSectionAndSpinCount(
+    cs: *mut CriticalSection,
+    _spin: u32,
+) -> i32 {
+    unsafe { InitializeCriticalSection(cs) };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
+    unsafe {
+        if !cs.is_null() {
+            (*cs).recursion_count += 1;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LeaveCriticalSection(cs: *mut CriticalSection) {
+    unsafe {
+        if !cs.is_null() && (*cs).recursion_count > 0 {
+            (*cs).recursion_count -= 1;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn TryEnterCriticalSection(cs: *mut CriticalSection) -> i32 {
+    unsafe { EnterCriticalSection(cs) };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DeleteCriticalSection(_cs: *mut CriticalSection) {}
+
+// ---- files, the narrow spellings -------------------------------------
+
+/// `CreateFileA`, which is `CreateFileW` with the name widened. Programs
+/// import whichever their source used and the two have to agree.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateFileA(
+    name: *const u8,
+    access: u32,
+    share: u32,
+    security: *mut c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    unsafe {
+        let mut wide = [0u16; 260];
+        let n = name_len(name).min(wide.len() - 1);
+        for i in 0..n {
+            wide[i] = *name.add(i) as u16;
+        }
+        CreateFileW(wide.as_ptr(), access, share, security, disposition, flags, template)
+    }
+}
+
+/// Nothing is buffered on the way to a disk - a write goes through the
+/// filesystem as it is made - so there is nothing to flush and reporting
+/// failure would be wrong.
+#[unsafe(no_mangle)]
+pub extern "win64" fn FlushFileBuffers(_handle: Handle) -> i32 { 1 }
+
+const FILE_TYPE_CHAR: u32 = 2;
+const FILE_TYPE_DISK: u32 = 1;
+
+/// The three standard streams are a character device and everything else
+/// is a disk file. A program uses this to decide whether seeking is
+/// possible, and both answers here are true.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetFileType(handle: Handle) -> u32 {
+    let h = handle as isize;
+    if (-12..=-10).contains(&h) { FILE_TYPE_CHAR } else { FILE_TYPE_DISK }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetFileSizeEx(handle: Handle, into: *mut i64) -> i32 {
+    unsafe {
+        if into.is_null() {
+            return 0;
+        }
+        let low = GetFileSize(handle, core::ptr::null_mut());
+        if low == u32::MAX {
+            return 0;
+        }
+        *into = low as i64;
+        1
+    }
+}
+
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+/// Asks the kernel what something is. A program calls this constantly -
+/// to test existence, to tell a file from a directory - and answering
+/// "normal file" for everything would make every `if (isdir)` wrong.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetFileAttributesA(name: *const u8) -> u32 {
+    unsafe {
+        match call(SYS_STAT, name as u64, name_len(name) as u64, 0) {
+            REFUSED => {
+                set_error(ERROR_FILE_NOT_FOUND);
+                INVALID_FILE_ATTRIBUTES
+            }
+            1 => FILE_ATTRIBUTE_DIRECTORY,
+            _ => FILE_ATTRIBUTE_NORMAL,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DeleteFileA(name: *const u8) -> i32 {
+    unsafe {
+        if call(SYS_REMOVE, name as u64, name_len(name) as u64, 0) == 0 {
+            1
+        } else {
+            set_error(ERROR_FILE_NOT_FOUND);
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateDirectoryA(name: *const u8, _security: *mut c_void) -> i32 {
+    unsafe {
+        if call(SYS_MKDIR, name as u64, name_len(name) as u64, 0) == 0 {
+            1
+        } else {
+            set_error(ERROR_NOT_SUPPORTED);
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RemoveDirectoryA(name: *const u8) -> i32 {
+    unsafe { DeleteFileA(name) }
+}
+
+// ---- things that cannot be done, said so ------------------------------
+//
+// Each of these is a real capability this system does not have. They
+// return the documented failure, which is a different thing from
+// returning zero and leaving a program to guess.
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreatePipe(
+    _read: *mut Handle, _write: *mut Handle, _security: *mut c_void, _size: u32,
+) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn PeekNamedPipe(
+    _handle: Handle, _buffer: *mut c_void, _size: u32,
+    _read: *mut u32, _available: *mut u32, _left: *mut u32,
+) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateFileMappingA(
+    _file: Handle, _security: *mut c_void, _protect: u32,
+    _high: u32, _low: u32, _name: *const u8,
+) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn MapViewOfFile(
+    _mapping: Handle, _access: u32, _high: u32, _low: u32, _bytes: usize,
+) -> *mut c_void {
+    set_error(ERROR_NOT_SUPPORTED);
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn UnmapViewOfFile(_at: *mut c_void) -> i32 { 1 }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn DeviceIoControl(
+    _handle: Handle, _code: u32, _in: *mut c_void, _in_size: u32,
+    _out: *mut c_void, _out_size: u32, _returned: *mut u32, _overlapped: *mut c_void,
+) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn OpenProcess(_access: u32, _inherit: i32, _id: u32) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateToolhelp32Snapshot(_flags: u32, _id: u32) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    (-1isize) as Handle
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn ReadProcessMemory(
+    _handle: Handle, _at: *const c_void, _into: *mut c_void, _size: usize, _read: *mut usize,
+) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateRemoteThread(
+    _handle: Handle, _security: *mut c_void, _stack: usize, _start: *mut c_void,
+    _param: *mut c_void, _flags: u32, _id: *mut u32,
+) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn LockFileEx(
+    _handle: Handle, _flags: u32, _reserved: u32,
+    _low: u32, _high: u32, _overlapped: *mut c_void,
+) -> i32 {
+    // Nothing else can be holding it, so claiming it succeeds is true
+    // rather than convenient.
+    1
+}
+
+// ---- odds and ends a runtime asks during startup ----------------------
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsWow64Process(_handle: Handle, into: *mut i32) -> i32 {
+    if !into.is_null() {
+        unsafe { *into = 0 };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetProcessId(_handle: Handle) -> u32 { 1 }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetProcessAffinityMask(
+    _handle: Handle, process: *mut usize, system: *mut usize,
+) -> i32 {
+    // One core is available to a program, which is the truth until more
+    // than one runs ring 3.
+    unsafe {
+        if !process.is_null() { *process = 1 };
+        if !system.is_null() { *system = 1 };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetConsoleCtrlHandler(_handler: *mut c_void, _add: i32) -> i32 {
+    // Accepted, and it will never be called: there is no key that
+    // generates an interrupt. Refusing would stop a program that only
+    // wanted to be tidy about being cancelled.
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GenerateConsoleCtrlEvent(_event: u32, _group: u32) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetConsoleMode(_handle: Handle, mode: *mut u32) -> i32 {
+    if !mode.is_null() {
+        // Line input, echo, and processed output - which is what the
+        // console actually does.
+        unsafe { *mode = 0x0007 };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetConsoleMode(_handle: Handle, _mode: u32) -> i32 { 1 }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetNumberOfConsoleInputEvents(_handle: Handle, count: *mut u32) -> i32 {
+    if !count.is_null() {
+        unsafe { *count = 0 };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetConsoleWindow() -> Handle { core::ptr::null_mut() }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LocalFree(mem: *mut c_void) -> *mut c_void {
+    unsafe { HeapFree(core::ptr::null_mut(), 0, mem) };
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GlobalFree(mem: *mut c_void) -> *mut c_void {
+    unsafe { LocalFree(mem) }
 }

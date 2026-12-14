@@ -73,6 +73,23 @@ pub const SYS_JOINED: u64 = 11;
 pub const SYS_LEAVE: u64 = 12;
 /// `run(name, len)` - start another program, or REFUSED.
 pub const SYS_RUN: u64 = 13;
+/// `stat(name, len)` - 1 for a directory, 0 for a file, REFUSED if
+/// there is nothing of that name. A program uses this to test existence
+/// and to tell the two apart, and answering "file" for everything makes
+/// every check for a directory wrong.
+pub const SYS_STAT: u64 = 14;
+/// `remove(name, len)` - 0 on success.
+pub const SYS_REMOVE: u64 = 15;
+/// `mkdir(name, len)` - 0 on success.
+pub const SYS_MKDIR: u64 = 16;
+/// `rename(from, from_len, to)` - 0 on success. The new name is
+/// NUL-terminated and measured here, because three lengths will not fit
+/// alongside three pointers.
+pub const SYS_RENAME: u64 = 17;
+/// `append(name, len, data, data_len)` - adds to the end, creating the
+/// file if there is none. Four arguments, so the data pointer and its
+/// length go in the fourth and fifth registers.
+pub const SYS_APPEND: u64 = 18;
 
 /// What a call returns when it will not do what was asked. Not an
 /// errno - there is no errno yet, and inventing one before anything
@@ -227,6 +244,52 @@ extern "C" fn dispatch(r: &mut Regs) {
                 };
                 unsafe {
                     crate::user::spawn_process(&name, &line).map_or(REFUSED, |n| n as u64)
+                }
+            }
+            None => REFUSED,
+        },
+        SYS_STAT => match name_from_user(r.rdi, r.rsi) {
+            Some(name) => match crate::vfs::stat(&name) {
+                Some(true) => 1,
+                Some(false) => 0,
+                None => REFUSED,
+            },
+            None => REFUSED,
+        },
+        SYS_REMOVE => match name_from_user(r.rdi, r.rsi) {
+            Some(name) => {
+                if crate::vfs::remove(&name).is_some() { 0 } else { REFUSED }
+            }
+            None => REFUSED,
+        },
+        SYS_MKDIR => match name_from_user(r.rdi, r.rsi) {
+            Some(name) => {
+                if crate::vfs::mkdir(&name).is_some() { 0 } else { REFUSED }
+            }
+            None => REFUSED,
+        },
+        SYS_RENAME => {
+            let from = name_from_user(r.rdi, r.rsi);
+            let to = name_from_user(r.rdx, name_length(r.rdx));
+            match (from, to) {
+                (Some(a), Some(b)) => {
+                    if crate::vfs::rename(&a, &b).is_some() { 0 } else { REFUSED }
+                }
+                _ => REFUSED,
+            }
+        }
+        SYS_APPEND => match name_from_user(r.rdi, r.rsi) {
+            Some(name) => {
+                const MOST: u64 = 1024 * 1024;
+                if r.rdx == 0 || r.r10 == 0 || r.r10 > MOST
+                    || !crate::user::readable(r.rdx, r.r10)
+                {
+                    REFUSED
+                } else {
+                    let data = unsafe {
+                        core::slice::from_raw_parts(r.rdx as *const u8, r.r10 as usize)
+                    };
+                    if crate::vfs::append(&name, data).is_some() { 0 } else { REFUSED }
                 }
             }
             None => REFUSED,
