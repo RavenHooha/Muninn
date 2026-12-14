@@ -22,6 +22,13 @@
 
 #![no_std]
 #![allow(non_snake_case)]
+// Variadic functions have to be *defined* here, not only called, and
+// `printf` cannot be written any other way. On x86-64 Windows a
+// `va_list` is a plain pointer into the argument home area, which is why
+// the reader below is eight bytes at a time and works for integers,
+// pointers and doubles alike - a variadic double is passed in both the
+// vector register and the integer slot.
+#![feature(c_variadic)]
 
 use core::ffi::c_void;
 
@@ -116,10 +123,23 @@ pub unsafe extern "C" fn memchr(at: *const u8, value: i32, n: usize) -> *mut u8 
 
 // ---- strings ---------------------------------------------------------
 
+/// How long a NUL-terminated string is.
+///
+/// Read with `read_volatile`, and that is not caution - it is the
+/// difference between this working and not. An ordinary `*s.add(n)` in a
+/// loop with no bound gives the compiler a pointer offset it may assume
+/// stays inside one allocation; from that it can conclude the loop is
+/// unreachable, and LLVM did: `strlen` compiled to a single `ud2` and the
+/// linker's identical-folding then merged it with `strstr`, which had
+/// gone the same way. A program calling `strlen` jumped into a function
+/// reported as `strstr` and died on an invalid opcode with no connection
+/// to either.
+///
+/// A volatile read is a side effect, so the loop has to happen.
 unsafe fn len(s: *const u8) -> usize {
     unsafe {
         let mut n = 0;
-        while *s.add(n) != 0 {
+        while s.add(n).read_volatile() != 0 {
             n += 1;
         }
         n
@@ -754,4 +774,915 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+// ---- formatting ------------------------------------------------------
+//
+// One formatter, and everything that prints goes through it. `sprintf`,
+// `fprintf`, `_vsnprintf` and the rest differ only in where the bytes go
+// and where the arguments come from, and writing the conversion logic
+// once is the difference between one thing to get right and six.
+
+/// Where formatted bytes go, and how many there have been.
+///
+/// The count is kept even when there is nowhere to put them, because
+/// `_vscprintf` asks precisely that question - how long would this be -
+/// and answering it by formatting into nothing is cheaper than having a
+/// second implementation that only measures.
+struct Out {
+    /// Null when there is nowhere to put bytes, which is what
+    /// `_vscprintf` wants - it asks only how long the result would be.
+    into: *mut u8,
+    /// How many bytes may be written. `None` means no limit, which is
+    /// `sprintf`'s contract and the reason it is the dangerous one.
+    ///
+    /// This was a slice of `usize::MAX / 2` bytes, which is not a length
+    /// any slice may have - constructing one is undefined behaviour, and
+    /// the compiler took the invitation: the formatter produced an empty
+    /// string for `%10s` and then executed an invalid opcode. A raw
+    /// pointer and a limit say the same thing without lying to the
+    /// compiler about it.
+    limit: Option<usize>,
+    at: usize,
+    total: usize,
+    file: Option<*mut FileHandle>,
+}
+
+impl Out {
+    fn byte(&mut self, b: u8) {
+        self.total += 1;
+        if !self.into.is_null() {
+            if self.limit.is_none_or(|n| self.at < n) {
+                unsafe { *self.into.add(self.at) = b };
+                self.at += 1;
+            }
+            return;
+        }
+        if let Some(f) = self.file {
+            unsafe { file_write_byte(f, b) };
+        }
+    }
+
+    fn bytes(&mut self, s: &[u8]) {
+        for &b in s {
+            self.byte(b);
+        }
+    }
+
+    /// Padding, bounded.
+    ///
+    /// `sprintf` is given no buffer length, so nothing downstream can
+    /// stop a runaway - a width taken from a corrupt argument wrote
+    /// until it walked off the end of the stack. A real library does not
+    /// clamp and relies on the caller; this one has no way to report the
+    /// problem and a program is better served by output that is wrong in
+    /// a visible way than by a fault in a function it did not write.
+    fn pad(&mut self, with: u8, n: usize) {
+        const MOST: usize = 4096;
+        for _ in 0..n.min(MOST) {
+            self.byte(with);
+        }
+    }
+}
+
+/// The argument list, read eight bytes at a time.
+///
+/// Everything a variadic call puts in the home area occupies one slot,
+/// which is what makes this work for every type without knowing which
+/// came next - the format string is the only thing that knows, and it is
+/// the caller's job to be telling the truth about it.
+#[derive(Clone, Copy)]
+struct Args(*const u64);
+
+impl Args {
+    unsafe fn word(&mut self) -> u64 {
+        unsafe {
+            let v = *self.0;
+            self.0 = self.0.add(1);
+            v
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Width {
+    Int,
+    Long,
+    LongLong,
+    Short,
+    Char,
+    Size,
+}
+
+/// Digits for a value in a base, written backwards into a buffer and
+/// returned as a slice of it. Backwards because that is the direction
+/// division produces them, and reversing once at the end is cheaper than
+/// being clever.
+fn digits(mut value: u64, base: u64, upper: bool, into: &mut [u8; 24]) -> usize {
+    let alphabet: &[u8; 16] = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    if value == 0 {
+        into[0] = b'0';
+        return 1;
+    }
+    let mut n = 0;
+    while value > 0 {
+        into[n] = alphabet[(value % base) as usize];
+        value /= base;
+        n += 1;
+    }
+    into[..n].reverse();
+    n
+}
+
+/// Fixed-point, which is what `%f` is for. Not correctly rounded, and
+/// said so where it is written rather than discovered by someone
+/// comparing output against a real library.
+fn float_digits(value: f64, precision: usize, into: &mut [u8; 64]) -> usize {
+    let mut n = 0;
+    let mut v = value;
+    if v < 0.0 {
+        v = -v;
+    }
+    // The integer part, by repeated division, because there is no
+    // integer type guaranteed to hold it.
+    let whole = v as u64;
+    let mut buf = [0u8; 24];
+    let wn = digits(whole, 10, false, &mut buf);
+    into[..wn].copy_from_slice(&buf[..wn]);
+    n += wn;
+    if precision > 0 {
+        into[n] = b'.';
+        n += 1;
+        let mut frac = v - whole as f64;
+        for _ in 0..precision {
+            frac *= 10.0;
+            let d = frac as u64;
+            into[n] = b'0' + (d % 10) as u8;
+            n += 1;
+            frac -= d as f64;
+        }
+    }
+    n
+}
+
+unsafe fn format(out: &mut Out, fmt: *const u8, mut args: Args) -> i32 {
+    unsafe {
+        let mut i = 0usize;
+        loop {
+            let c = *fmt.add(i);
+            if c == 0 {
+                break;
+            }
+            if c != b'%' {
+                out.byte(c);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if *fmt.add(i) == b'%' {
+                out.byte(b'%');
+                i += 1;
+                continue;
+            }
+
+            // Flags, in any order and any number of times.
+            let (mut left, mut zero, mut plus, mut space, mut alt) =
+                (false, false, false, false, false);
+            loop {
+                match *fmt.add(i) {
+                    b'-' => left = true,
+                    b'0' => zero = true,
+                    b'+' => plus = true,
+                    b' ' => space = true,
+                    b'#' => alt = true,
+                    _ => break,
+                }
+                i += 1;
+            }
+
+            // Width, possibly taken from an argument.
+            let mut width = 0usize;
+            if *fmt.add(i) == b'*' {
+                i += 1;
+                // `as i32` first, and that is the whole of the bug this
+                // replaces. A variadic `int` occupies a full eight-byte
+                // slot in the home area but only its low four bytes are
+                // defined - the rest is whatever the register happened
+                // to hold. Reading all sixty-four gave a width of
+                // billions, and `sprintf` has no buffer length to check
+                // against, so it padded until it reached the top of the
+                // stack and faulted there.
+                let w = args.word() as i32;
+                if w < 0 {
+                    left = true;
+                    width = (-(w as i64)) as usize;
+                } else {
+                    width = w as usize;
+                }
+            } else {
+                while (*fmt.add(i)).is_ascii_digit() {
+                    width = width * 10 + (*fmt.add(i) - b'0') as usize;
+                    i += 1;
+                }
+            }
+
+            // Precision. Present-but-empty means zero, which is not the
+            // same as absent - "%.s" prints nothing and "%s" prints the
+            // string.
+            let mut precision: Option<usize> = None;
+            if *fmt.add(i) == b'.' {
+                i += 1;
+                if *fmt.add(i) == b'*' {
+                    i += 1;
+                    // Four bytes, for the same reason as the width.
+                    precision = Some(args.word() as i32 as usize);
+                } else {
+                    let mut p = 0usize;
+                    while (*fmt.add(i)).is_ascii_digit() {
+                        p = p * 10 + (*fmt.add(i) - b'0') as usize;
+                        i += 1;
+                    }
+                    precision = Some(p);
+                }
+            }
+
+            // Length. `I64` is Microsoft's and busybox uses it.
+            let mut size = Width::Int;
+            loop {
+                match *fmt.add(i) {
+                    b'l' => {
+                        size = if size == Width::Long { Width::LongLong } else { Width::Long };
+                        i += 1;
+                    }
+                    b'h' => {
+                        size = if size == Width::Short { Width::Char } else { Width::Short };
+                        i += 1;
+                    }
+                    b'z' => {
+                        size = Width::Size;
+                        i += 1;
+                    }
+                    b'j' | b't' => {
+                        size = Width::LongLong;
+                        i += 1;
+                    }
+                    b'I' => {
+                        if *fmt.add(i + 1) == b'6' && *fmt.add(i + 2) == b'4' {
+                            size = Width::LongLong;
+                            i += 3;
+                        } else {
+                            size = Width::Size;
+                            i += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            let conversion = *fmt.add(i);
+            i += 1;
+
+            let mut buf = [0u8; 24];
+            match conversion {
+                b'c' => {
+                    let ch = args.word() as u8;
+                    let span = 1;
+                    if !left {
+                        out.pad(b' ', width.saturating_sub(span));
+                    }
+                    out.byte(ch);
+                    if left {
+                        out.pad(b' ', width.saturating_sub(span));
+                    }
+                }
+                b's' => {
+                    let p = args.word() as *const u8;
+                    let s = if p.is_null() { b"(null)".as_ptr() } else { p };
+                    let mut n = len(s);
+                    if let Some(limit) = precision {
+                        // A precision on a string is a maximum, and it
+                        // does not require a terminator within it.
+                        n = n.min(limit);
+                    }
+                    if !left {
+                        out.pad(b' ', width.saturating_sub(n));
+                    }
+                    for k in 0..n {
+                        out.byte(*s.add(k));
+                    }
+                    if left {
+                        out.pad(b' ', width.saturating_sub(n));
+                    }
+                }
+                b'd' | b'i' => {
+                    let raw = args.word();
+                    let v = match size {
+                        Width::Char => raw as i8 as i64,
+                        Width::Short => raw as i16 as i64,
+                        Width::Int => raw as i32 as i64,
+                        _ => raw as i64,
+                    };
+                    let negative = v < 0;
+                    let magnitude = if negative { (v as i128).unsigned_abs() as u64 } else { v as u64 };
+                    let n = digits(magnitude, 10, false, &mut buf);
+                    let sign: &[u8] = if negative {
+                        b"-"
+                    } else if plus {
+                        b"+"
+                    } else if space {
+                        b" "
+                    } else {
+                        b""
+                    };
+                    emit_number(out, sign, &buf[..n], width, precision, left, zero);
+                }
+                b'u' | b'x' | b'X' | b'o' => {
+                    let raw = args.word();
+                    let v = match size {
+                        Width::Char => raw as u8 as u64,
+                        Width::Short => raw as u16 as u64,
+                        Width::Int => raw as u32 as u64,
+                        _ => raw,
+                    };
+                    let (base, upper) = match conversion {
+                        b'x' => (16, false),
+                        b'X' => (16, true),
+                        b'o' => (8, false),
+                        _ => (10, false),
+                    };
+                    let n = digits(v, base, upper, &mut buf);
+                    let prefix: &[u8] = if !alt || v == 0 {
+                        b""
+                    } else if conversion == b'x' {
+                        b"0x"
+                    } else if conversion == b'X' {
+                        b"0X"
+                    } else if conversion == b'o' {
+                        b"0"
+                    } else {
+                        b""
+                    };
+                    emit_number(out, prefix, &buf[..n], width, precision, left, zero);
+                }
+                b'p' => {
+                    let v = args.word();
+                    let n = digits(v, 16, false, &mut buf);
+                    emit_number(out, b"0x", &buf[..n], width, Some(16), left, zero);
+                }
+                b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                    let bits = args.word();
+                    let v = f64::from_bits(bits);
+                    let mut fbuf = [0u8; 64];
+                    let n = float_digits(v, precision.unwrap_or(6), &mut fbuf);
+                    let sign: &[u8] = if v < 0.0 {
+                        b"-"
+                    } else if plus {
+                        b"+"
+                    } else if space {
+                        b" "
+                    } else {
+                        b""
+                    };
+                    emit_number(out, sign, &fbuf[..n], width, None, left, zero);
+                }
+                b'n' => {
+                    // Writes back through a pointer the format string
+                    // chose, which is the conversion every security
+                    // advisory is about. Accepted and ignored: a program
+                    // that wanted it gets a zero rather than a write.
+                    let _ = args.word();
+                }
+                0 => break,
+                other => {
+                    // An unknown conversion is printed as written, which
+                    // is more use than swallowing it - the output then
+                    // shows which one was not understood.
+                    out.byte(b'%');
+                    out.byte(other);
+                }
+            }
+        }
+        out.total as i32
+    }
+}
+
+/// Width, precision and sign for a number, in the order the standard
+/// specifies: sign, then zero padding to the precision, then the digits,
+/// with space padding outside all of it.
+fn emit_number(
+    out: &mut Out,
+    sign: &[u8],
+    body: &[u8],
+    width: usize,
+    precision: Option<usize>,
+    left: bool,
+    zero: bool,
+) {
+    let zeros = precision.unwrap_or(0).saturating_sub(body.len());
+    let span = sign.len() + zeros + body.len();
+    // A precision turns off zero padding, which is specified and which
+    // nobody remembers.
+    let pad_with_zero = zero && !left && precision.is_none();
+
+    if !left && !pad_with_zero {
+        out.pad(b' ', width.saturating_sub(span));
+    }
+    out.bytes(sign);
+    if pad_with_zero {
+        out.pad(b'0', width.saturating_sub(span));
+    }
+    out.pad(b'0', zeros);
+    out.bytes(body);
+    if left {
+        out.pad(b' ', width.saturating_sub(span));
+    }
+}
+
+// ---- files -----------------------------------------------------------
+//
+// A `FILE` is this library's own structure, not a layout a program may
+// read through. That is a choice with a cost: a program compiled against
+// a real `msvcrt` header, using the macro forms of `getc` or `feof` that
+// poke at the fields directly, will read nonsense. Programs that call
+// the functions - which is what an import table shows them doing - are
+// fine, and busybox imports `_fileno`, `feof` and `ferror` rather than
+// inlining them.
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetStdHandle(which: u32) -> *mut c_void;
+    fn WriteConsoleA(
+        handle: *mut c_void,
+        buffer: *const u8,
+        to_write: u32,
+        written: *mut u32,
+        reserved: *mut c_void,
+    ) -> i32;
+    fn ReadFile(
+        handle: *mut c_void,
+        buffer: *mut u8,
+        to_read: u32,
+        read: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *mut c_void,
+        disposition: u32,
+        flags: u32,
+        template: *mut c_void,
+    ) -> *mut c_void;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn ExitProcess(code: u32) -> !;
+}
+
+const STD_INPUT: u32 = -10i32 as u32;
+const STD_OUTPUT: u32 = -11i32 as u32;
+const STD_ERROR: u32 = -12i32 as u32;
+
+const FLAG_EOF: u32 = 1;
+const FLAG_ERROR: u32 = 2;
+const FLAG_READ: u32 = 4;
+const FLAG_WRITE: u32 = 8;
+const FLAG_OPEN: u32 = 16;
+const FLAG_CONSOLE: u32 = 32;
+
+#[repr(C)]
+pub struct FileHandle {
+    handle: *mut c_void,
+    flags: u32,
+    /// What `ungetc` put back, or -1. One character is all the interface
+    /// promises and all anything uses.
+    ungot: i32,
+    descriptor: i32,
+}
+
+impl FileHandle {
+    const fn empty() -> Self {
+        Self {
+            handle: core::ptr::null_mut(),
+            flags: 0,
+            ungot: -1,
+            descriptor: -1,
+        }
+    }
+}
+
+/// The three a program is given without opening them, plus room for the
+/// ones it opens.
+///
+/// A fixed table rather than allocation, because `fopen` returning a
+/// pointer into a heap this library also hands out would mean a program
+/// freeing a `FILE` by accident could take the table with it.
+const MAX_FILES: usize = 16;
+static mut FILES: [FileHandle; MAX_FILES] = [const { FileHandle::empty() }; MAX_FILES];
+
+/// Sets up the three standard streams on first use.
+///
+/// Lazily, because there is no guarantee this library's `DllMain` runs
+/// before something asks - it does, but relying on initialisation order
+/// across a library boundary is how a program ends up writing through a
+/// null handle once somebody reorders the loader.
+unsafe fn standard_streams() -> *mut FileHandle {
+    unsafe {
+        let table = &raw mut FILES as *mut FileHandle;
+        if (*table).flags & FLAG_OPEN == 0 {
+            for (i, which) in [STD_INPUT, STD_OUTPUT, STD_ERROR].into_iter().enumerate() {
+                let f = table.add(i);
+                (*f).handle = GetStdHandle(which);
+                (*f).descriptor = i as i32;
+                (*f).ungot = -1;
+                (*f).flags = FLAG_OPEN
+                    | FLAG_CONSOLE
+                    | if i == 0 { FLAG_READ } else { FLAG_WRITE };
+            }
+        }
+        table
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __iob_func() -> *mut FileHandle {
+    unsafe { standard_streams() }
+}
+
+unsafe fn file_write_byte(f: *mut FileHandle, b: u8) {
+    unsafe {
+        if (*f).flags & FLAG_WRITE == 0 {
+            (*f).flags |= FLAG_ERROR;
+            return;
+        }
+        let mut written = 0u32;
+        // One byte at a time is slow and correct. Buffering belongs
+        // here eventually; getting the bytes in the right order first
+        // matters more than getting them there quickly.
+        if WriteConsoleA((*f).handle, &b, 1, &mut written, core::ptr::null_mut()) == 0 {
+            (*f).flags |= FLAG_ERROR;
+        }
+    }
+}
+
+unsafe fn free_slot() -> Option<*mut FileHandle> {
+    unsafe {
+        let table = standard_streams();
+        for i in 3..MAX_FILES {
+            let f = table.add(i);
+            if (*f).flags & FLAG_OPEN == 0 {
+                return Some(f);
+            }
+        }
+        None
+    }
+}
+
+/// `fopen`, for reading. Writing to a file needs a `WriteFile` the shim
+/// does not have yet, and a mode asking for it is refused rather than
+/// accepted and quietly dropped.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fopen(name: *const u8, mode: *const u8) -> *mut FileHandle {
+    unsafe {
+        let wants_write = !strpbrk(mode, b"wa+\0".as_ptr()).is_null();
+        if wants_write {
+            return core::ptr::null_mut();
+        }
+        let Some(f) = free_slot() else { return core::ptr::null_mut() };
+
+        // Widened a byte at a time. The shim takes wide names because
+        // that is what the Windows call takes; nothing above ASCII
+        // survives either way on a kernel with 128 glyphs.
+        let mut wide = [0u16; 260];
+        let n = len(name).min(wide.len() - 1);
+        for i in 0..n {
+            wide[i] = *name.add(i) as u16;
+        }
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const OPEN_EXISTING: u32 = 3;
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            1,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            core::ptr::null_mut(),
+        );
+        if handle as isize == -1 || handle.is_null() {
+            return core::ptr::null_mut();
+        }
+        (*f).handle = handle;
+        (*f).flags = FLAG_OPEN | FLAG_READ;
+        (*f).ungot = -1;
+        f
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fclose(f: *mut FileHandle) -> i32 {
+    unsafe {
+        if f.is_null() || (*f).flags & FLAG_OPEN == 0 {
+            return -1;
+        }
+        if (*f).flags & FLAG_CONSOLE == 0 {
+            CloseHandle((*f).handle);
+        }
+        (*f).flags = 0;
+        (*f).handle = core::ptr::null_mut();
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fread(into: *mut u8, size: usize, count: usize, f: *mut FileHandle) -> usize {
+    unsafe {
+        if f.is_null() || (*f).flags & FLAG_READ == 0 || size == 0 {
+            return 0;
+        }
+        let want = size * count;
+        let mut done = 0usize;
+        // Whatever `ungetc` put back comes first, or it is lost.
+        if (*f).ungot >= 0 && want > 0 {
+            *into = (*f).ungot as u8;
+            (*f).ungot = -1;
+            done = 1;
+        }
+        let mut got = 0u32;
+        if ReadFile(
+            (*f).handle,
+            into.add(done),
+            (want - done) as u32,
+            &mut got,
+            core::ptr::null_mut(),
+        ) == 0
+        {
+            (*f).flags |= FLAG_ERROR;
+            return done / size;
+        }
+        if got == 0 && want > done {
+            (*f).flags |= FLAG_EOF;
+        }
+        (done + got as usize) / size
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fwrite(from: *const u8, size: usize, count: usize, f: *mut FileHandle) -> usize {
+    unsafe {
+        if f.is_null() || size == 0 {
+            return 0;
+        }
+        for i in 0..size * count {
+            file_write_byte(f, *from.add(i));
+        }
+        if (*f).flags & FLAG_ERROR != 0 { 0 } else { count }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fgets(into: *mut u8, size: i32, f: *mut FileHandle) -> *mut u8 {
+    unsafe {
+        if f.is_null() || size <= 1 {
+            return core::ptr::null_mut();
+        }
+        let mut n = 0usize;
+        while n < size as usize - 1 {
+            let mut b = 0u8;
+            if fread(&mut b, 1, 1, f) != 1 {
+                break;
+            }
+            *into.add(n) = b;
+            n += 1;
+            // The newline is kept, which is what distinguishes this from
+            // every function people write to replace it.
+            if b == b'\n' {
+                break;
+            }
+        }
+        *into.add(n) = 0;
+        if n == 0 { core::ptr::null_mut() } else { into }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fputc(c: i32, f: *mut FileHandle) -> i32 {
+    unsafe {
+        file_write_byte(f, c as u8);
+        c
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn putc(c: i32, f: *mut FileHandle) -> i32 {
+    unsafe { fputc(c, f) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn putchar(c: i32) -> i32 {
+    unsafe { fputc(c, standard_streams().add(1)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fputs(s: *const u8, f: *mut FileHandle) -> i32 {
+    unsafe {
+        let n = len(s);
+        for i in 0..n {
+            file_write_byte(f, *s.add(i));
+        }
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ungetc(c: i32, f: *mut FileHandle) -> i32 {
+    unsafe {
+        if f.is_null() || c < 0 || (*f).ungot >= 0 {
+            return -1;
+        }
+        (*f).ungot = c;
+        // Pushing a character back clears end of file, because there is
+        // now something to read.
+        (*f).flags &= !FLAG_EOF;
+        c
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn feof(f: *mut FileHandle) -> i32 {
+    unsafe { if !f.is_null() && (*f).flags & FLAG_EOF != 0 { 1 } else { 0 } }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ferror(f: *mut FileHandle) -> i32 {
+    unsafe { if !f.is_null() && (*f).flags & FLAG_ERROR != 0 { 1 } else { 0 } }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clearerr(f: *mut FileHandle) {
+    unsafe {
+        if !f.is_null() {
+            (*f).flags &= !(FLAG_EOF | FLAG_ERROR);
+        }
+    }
+}
+
+/// Nothing is buffered, so there is nothing to flush and saying so would
+/// be a failure a correct program does not deserve.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fflush(_f: *mut FileHandle) -> i32 {
+    0
+}
+
+/// Accepted and ignored, for the same reason: a program setting a buffer
+/// on a stream that has none is not doing anything wrong.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setbuf(_f: *mut FileHandle, _buf: *mut u8) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setvbuf(_f: *mut FileHandle, _buf: *mut u8, _mode: i32, _size: usize) -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _fileno(f: *mut FileHandle) -> i32 {
+    unsafe { if f.is_null() { -1 } else { (*f).descriptor } }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _isatty(descriptor: i32) -> i32 {
+    // The three standard streams are a console and nothing else is,
+    // which is true here and is what a program uses this to decide.
+    if (0..=2).contains(&descriptor) { 1 } else { 0 }
+}
+
+// ---- the printing entry points ---------------------------------------
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _vsnprintf(
+    into: *mut u8,
+    size: usize,
+    fmt: *const u8,
+    args: *const u64,
+) -> i32 {
+    unsafe {
+        let mut out = Out {
+            into,
+            limit: Some(size),
+            at: 0,
+            total: 0,
+            file: None,
+        };
+        let n = format(&mut out, fmt, Args(args));
+        // Terminated only when it fits, which is this function's
+        // particular trap: it returns what it *would* have written and
+        // does not terminate on overflow.
+        if out.at < size {
+            *into.add(out.at) = 0;
+        }
+        if (n as usize) < size { n } else { -1 }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _vscprintf(fmt: *const u8, args: *const u64) -> i32 {
+    unsafe {
+        let mut out = Out {
+            into: core::ptr::null_mut(),
+            limit: None,
+            at: 0,
+            total: 0,
+            file: None,
+        };
+        format(&mut out, fmt, Args(args))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vfprintf(f: *mut FileHandle, fmt: *const u8, args: *const u64) -> i32 {
+    unsafe {
+        let mut out = Out {
+            into: core::ptr::null_mut(),
+            limit: None,
+            at: 0,
+            total: 0,
+            file: Some(f),
+        };
+        format(&mut out, fmt, Args(args))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sprintf(into: *mut u8, fmt: *const u8, rest: ...) -> i32 {
+    unsafe {
+        // A `va_list` on x86-64 Windows is one pointer into the home
+        // area, so reading it as such is the whole of the conversion.
+        // Nothing portable is being assumed; this library only ever
+        // builds for that target.
+        let p = &rest as *const _ as *const *const u64;
+        let mut out = Out { into, limit: None, at: 0, total: 0, file: None };
+        let n = format(&mut out, fmt, Args(*p));
+        *into.add(out.at) = 0;
+        n
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fprintf(f: *mut FileHandle, fmt: *const u8, rest: ...) -> i32 {
+    unsafe {
+        // A `va_list` on x86-64 Windows is one pointer into the home
+        // area, so reading it as such is the whole of the conversion.
+        // Nothing portable is being assumed; this library only ever
+        // builds for that target.
+        let p = &rest as *const _ as *const *const u64;
+        let mut out = Out {
+            into: core::ptr::null_mut(),
+            limit: None,
+            at: 0,
+            total: 0,
+            file: Some(f),
+        };
+        format(&mut out, fmt, Args(*p))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn printf(fmt: *const u8, rest: ...) -> i32 {
+    unsafe {
+        // A `va_list` on x86-64 Windows is one pointer into the home
+        // area, so reading it as such is the whole of the conversion.
+        // Nothing portable is being assumed; this library only ever
+        // builds for that target.
+        let p = &rest as *const _ as *const *const u64;
+        let mut out = Out {
+            into: core::ptr::null_mut(),
+            limit: None,
+            at: 0,
+            total: 0,
+            file: Some(standard_streams().add(1)),
+        };
+        format(&mut out, fmt, Args(*p))
+    }
+}
+
+// ---- leaving ---------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn exit(code: i32) -> ! {
+    unsafe { ExitProcess(code as u32) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _exit(code: i32) -> ! {
+    unsafe { ExitProcess(code as u32) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn abort() -> ! {
+    // Three is what a C runtime returns for an abort, and a program
+    // checking the code can tell it from a clean exit.
+    unsafe { ExitProcess(3) }
 }

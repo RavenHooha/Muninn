@@ -84,6 +84,7 @@ def refuse_if_stale():
         ("userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe", ("userland/launcher",)),
         ("userland/args/target/x86_64-pc-windows-msvc/release/args.exe", ("userland/args",)),
         ("userland/heaptest/target/x86_64-pc-windows-msvc/release/heaptest.exe", ("userland/heaptest",)),
+        ("userland/crttest/target/x86_64-pc-windows-msvc/release/crttest.exe", ("userland/crttest",)),
     ]
     for artifact, folders in pairs:
         at = os.path.join(ROOT, artifact)

@@ -2008,6 +2008,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     arguments_and_input(frames);
     heap_churn(frames);
     file_writes();
+    c_runtime(frames);
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -2989,4 +2990,49 @@ fn file_writes() {
 
     check::record("files can be changed", true,
                   "appended, renamed and deleted, and refused a full directory");
+}
+
+/// Checks the C runtime against what the standard says it produces.
+///
+/// Not against what it prints, against expected strings. A formatter
+/// that is subtly wrong produces output which reads fine until something
+/// depends on the column it lands in, and every case in that program is
+/// one the standard specifies and at least one of which a formatter
+/// written from memory gets wrong.
+fn c_runtime(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
+    serial_println!("");
+    serial_println!("  ---- the C runtime ----");
+    let Some(bytes) = vfs::read("CRTTEST.EXE") else {
+        check::absent("the C runtime agrees with the standard", "nothing to run");
+        return;
+    };
+    if !win32::load() {
+        check::absent("the C runtime agrees with the standard", "no shim to start it through");
+        return;
+    }
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record("the C runtime agrees with the standard", false,
+                          "the image was refused");
+            return;
+        }
+    };
+    let phys_offset = memory::phys_offset();
+    match user::run_pe(phys_offset, frames, &image, &bytes) {
+        Some(7) => {
+            check::record("the C runtime agrees with the standard", true,
+                          "every format and library function matched");
+        }
+        Some(40) => {
+            check::record("the C runtime agrees with the standard", false,
+                          "a format or a function did not match");
+        }
+        other => {
+            serial_println!("  it did not finish the way it said it would: {:?}", other);
+            check::record("the C runtime agrees with the standard", false,
+                          "the program did not finish properly");
+        }
+    }
 }

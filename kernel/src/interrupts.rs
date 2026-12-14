@@ -323,7 +323,42 @@ fn user_fault_returns(what: &str, f: &Frame) {
     if f.cs & 3 == 3 && crate::user::running() {
         open_the_output();
         crate::serial_println!("");
-        crate::serial_println!("  {} in ring 3 at {:#x}", what, f.rip);
+        // Both numbers, always. The instruction pointer says where the
+        // program was and the faulting address says what it reached for,
+        // and neither is much use alone - "a page fault at 0x...1df0"
+        // sent me looking at the wrong half twice.
+        match x86_64::registers::control::Cr2::read() {
+            Ok(addr) if what.starts_with("page fault") => crate::serial_println!(
+                "  {} in ring 3 at {:#x}, touching {:#x}", what, f.rip, addr.as_u64()),
+            _ => crate::serial_println!("  {} in ring 3 at {:#x}", what, f.rip),
+        }
+        // The instruction itself. An "invalid opcode" is usually not a
+        // corrupt jump - a Rust library built with panic=abort compiles
+        // every panic to `ud2`, which is 0f 0b, so seeing those two
+        // bytes says "a check failed" rather than "control went
+        // somewhere mad" and those want very different searches.
+        if crate::user::running() {
+            let mut bytes = [0u8; 8];
+            let mut ok = true;
+            for (i, b) in bytes.iter_mut().enumerate() {
+                if !crate::user::readable(f.rip + i as u64, 1) {
+                    ok = false;
+                    break;
+                }
+                *b = unsafe { ((f.rip + i as u64) as *const u8).read_volatile() };
+            }
+            if ok {
+                crate::serial_println!(
+                    "  instruction  {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}{}",
+                    bytes[0], bytes[1], bytes[2], bytes[3],
+                    bytes[4], bytes[5], bytes[6], bytes[7],
+                    if bytes[0] == 0x0f && bytes[1] == 0x0b {
+                        "   (ud2 - a panic, not a bad jump)"
+                    } else {
+                        ""
+                    });
+            }
+        }
         // The registers too, when something asks for them. A ring 3
         // fault used to be one line, which is enough when the program
         // is ours and nowhere near enough when it is a C runtime

@@ -143,6 +143,12 @@ msvcrt = os.path.join(root, "userland", "msvcrt", "target",
 if os.path.exists(msvcrt):
     files.append(("MSVCRT", "DLL", io.open(msvcrt, "rb").read()))
 
+# And the program that checks it against the standard.
+crttest = os.path.join(root, "userland", "crttest", "target",
+                       "x86_64-pc-windows-msvc", "release", "crttest.exe")
+if os.path.exists(crttest):
+    files.append(("CRTTEST", "EXE", io.open(crttest, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))
