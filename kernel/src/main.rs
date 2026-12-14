@@ -837,10 +837,35 @@ fn levers(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
     {
         let v = under(&mut victim);
         println!("  lease: cores + cache + quiet       {:>5}   {}%", v, pct(v));
-        let good = base > 0 && v * 100 / base < 150;
-        check::record("lease delivers the machine", good,
-                      if good { "a full lease returns the undisturbed number" }
-                      else { "a full lease did not restore it" });
+        // Judged only when the baseline is a baseline.
+        //
+        // A pointer chase over four megabytes has to miss the caches; it
+        // cannot come back in less than about a hundred cycles unless it
+        // stayed resident, in which case nothing was measured. Three runs
+        // of one build gave 75, 181 and 315 - a four-fold spread - and
+        // the check compared the lease against whichever of those turned
+        // up, so it passed or failed by luck. It had been failing
+        // consistently enough that an afternoon went into blaming a
+        // layout change for it.
+        //
+        // So: an implausible baseline is reported as not measured rather
+        // than as a failure. Saying "I could not tell" is the honest
+        // answer and the one that does not send somebody looking for a
+        // bug in the lease. This is the same lesson as the clock - a
+        // measurement nothing downstream can sanity-check will be
+        // believed, so it has to check itself.
+        const PLAUSIBLE: u64 = 120;
+        if base < PLAUSIBLE {
+            serial_println!("  the undisturbed chase came back in {} cycles, which means it", base);
+            serial_println!("  never left the cache - nothing was measured, so nothing is said");
+            check::absent("lease delivers the machine",
+                          "the baseline chase stayed in cache - not measurable here");
+        } else {
+            let good = v * 100 / base < 150;
+            check::record("lease delivers the machine", good,
+                          if good { "a full lease returns the undisturbed number" }
+                          else { "a full lease did not restore it" });
+        }
         lease::revoke(l.id);
     }
 

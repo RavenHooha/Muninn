@@ -453,7 +453,7 @@ pub const LOADED_STACK_TOP: u64 = LOADED_STACK + 0x1000;
 /// So: a region, mapped up front, handed out by a pointer that only
 /// moves one way. `free` is not implemented, and a program that
 /// exhausts this gets zero rather than more. Honest about what it is.
-pub const HEAP: u64 = crate::process::USER_BASE + 0x0020_0000;
+pub const HEAP: u64 = crate::process::USER_BASE + 0x0050_0000;
 pub const HEAP_SIZE: u64 = 2 * 1024 * 1024;
 
 /// How much of it has been handed out, reset for each program.
@@ -726,7 +726,27 @@ pub fn run_image(
 
 /// How much room a PE gets. Its own megabyte, clear of the stack and
 /// the heap above it.
-pub const PE_WINDOW: u64 = 0x0008_0000;
+/// Four megabytes, which is what a downloaded program needs.
+///
+/// It was 512 KiB, chosen when the only programs were ones written here
+/// and the largest was three kilobytes. The first real program tried -
+/// busybox-w32, 707 KB - was refused with "larger than the window a
+/// process gets", which is at least an honest refusal and was the first
+/// thing this layout had been measured against rather than guessed at.
+///
+/// Everything below moved up to make room. The addresses are one table
+/// on purpose: they have to be mutually non-overlapping and the only way
+/// to see that is to read them together.
+///
+///   0x000000  program            4 MiB
+///   0x400000  kernel32 shim      1 MiB
+///   0x500000  heap               2 MiB
+///   0x700000  stack              256 KiB
+///   0x800000  thread blocks      32 KiB  (+ command line at 4000/5000)
+///   0x900000  thread stacks      256 KiB
+///   0xa00000  loaded libraries   4 MiB
+///   0x1000000 growable heap      64 MiB
+pub const PE_WINDOW: u64 = 0x0040_0000;
 /// Where a PE is mapped. Not where it was linked - these images want
 /// 0x140000000, which is in the slot the kernel occupies, and the
 /// image is relocated or RIP-relative enough not to mind.
@@ -756,10 +776,10 @@ pub const PE_SHIM: u64 = PE_BASE + PE_WINDOW;
 /// is mapped as the libraries a program actually imports from need -
 /// unlike the heap and the stack, whose sizes are fixed in advance,
 /// this one is not known until the import table has been read.
-pub const PE_DLLS: u64 = crate::process::USER_BASE + 0x0060_0000;
+pub const PE_DLLS: u64 = crate::process::USER_BASE + 0x00a0_0000;
 pub const PE_DLL_WINDOW: u64 = 0x0040_0000;
 
-pub const PE_TEB: u64 = crate::process::USER_BASE + 0x0050_0000;
+pub const PE_TEB: u64 = crate::process::USER_BASE + 0x0080_0000;
 pub const PE_PEB: u64 = PE_TEB + 0x1000;
 pub const PE_TLS: u64 = PE_TEB + 0x2000;
 /// Room for the thread block, the process block, the thread-local
@@ -819,7 +839,7 @@ pub const PE_CMDLINE_MAX: usize = 0x1000 - 2;
 /// environment, thread-local storage and a formatted print goes a long
 /// way deeper than four kilobytes before it reaches main, and runs off
 /// the bottom into whatever is below.
-pub const PE_STACK: u64 = crate::process::USER_BASE + 0x0040_0000;
+pub const PE_STACK: u64 = crate::process::USER_BASE + 0x0070_0000;
 pub const PE_STACK_SIZE: u64 = 256 * 1024;
 pub const PE_STACK_TOP: u64 = PE_STACK + PE_STACK_SIZE;
 
@@ -832,7 +852,7 @@ pub const PE_STACK_TOP: u64 = PE_STACK + PE_STACK_SIZE;
 /// for one too many is told no rather than being handed memory that is
 /// not there. Raising the number is a constant; removing the limit means
 /// making the frame allocator reachable, which is its own piece of work.
-pub const PE_THREAD_STACKS: u64 = crate::process::USER_BASE + 0x0070_0000;
+pub const PE_THREAD_STACKS: u64 = crate::process::USER_BASE + 0x0090_0000;
 pub const PE_THREAD_STACK_SIZE: u64 = 64 * 1024;
 pub const PE_MAX_THREADS: u64 = 4;
 pub const PE_THREAD_SPAN: u64 = PE_THREAD_STACK_SIZE * PE_MAX_THREADS;
@@ -1842,6 +1862,7 @@ impl Library {
 /// same address.
 pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Library> {
     let mut out: alloc::vec::Vec<Library> = alloc::vec::Vec::new();
+    let mut missing_libraries: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     let mut next = PE_DLLS;
 
     for imp in imports {
@@ -1849,11 +1870,18 @@ pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Librar
         if lower.starts_with("kernel32") {
             continue;
         }
-        if out.iter().any(|l| l.name.eq_ignore_ascii_case(&imp.library)) {
+        if out.iter().any(|l| l.name.eq_ignore_ascii_case(&imp.library))
+            || missing_libraries.iter().any(|n| n.eq_ignore_ascii_case(&imp.library))
+        {
             continue;
         }
+        // Recorded before the read, so a library that is not there is
+        // reported once rather than once per function that wanted it -
+        // busybox asks ADVAPI32 for fifteen things and said so fifteen
+        // times, which buries the second missing library under the
+        // first.
         let Some(bytes) = crate::vfs::read(&imp.library) else {
-            crate::serial_println!("  wants {} and it is not on any volume", imp.library);
+            missing_libraries.push(imp.library.clone());
             continue;
         };
         let image = match crate::pe::parse(&bytes) {
@@ -1881,6 +1909,18 @@ pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Librar
             base: next,
         });
         next += span;
+    }
+    if !missing_libraries.is_empty() {
+        crate::serial_println!("  it wants {} librar{} that are not here:",
+                               missing_libraries.len(),
+                               if missing_libraries.len() == 1 { "y" } else { "ies" });
+        for name in missing_libraries.iter() {
+            let wanted = imports
+                .iter()
+                .filter(|i| i.library.eq_ignore_ascii_case(name))
+                .count();
+            crate::serial_println!("      {:<16} {} function(s)", name, wanted);
+        }
     }
     out
 }

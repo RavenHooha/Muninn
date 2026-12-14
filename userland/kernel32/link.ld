@@ -3,7 +3,11 @@
 ENTRY(GetStdHandle)
 
 SECTIONS {
-    . = 0x0000080000080000;
+    /* Must match PE_SHIM in kernel/src/user.rs. The program window in
+       front of this grew from 512 KiB to 4 MiB when the first real
+       downloaded program turned out not to fit, and this moved with
+       it. */
+    . = 0x0000080000400000;
 
     /* Thirty-two kilobytes at the front, left empty by the linker and
        filled in by tools/mkshim.py with the address of every exported

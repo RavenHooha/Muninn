@@ -122,6 +122,20 @@ heaptest = os.path.join(root, "userland", "heaptest", "target",
 if os.path.exists(heaptest):
     files.append(("HEAPTEST", "EXE", io.open(heaptest, "rb").read()))
 
+# Anything dropped in target/downloaded, which is where a program that
+# came from somewhere else goes. Not in the repository - it is not ours
+# to redistribute - and not required to be there, so a clone without it
+# builds the same image minus one file.
+downloaded = os.path.join(root, "target", "downloaded")
+if os.path.isdir(downloaded):
+    for entry in sorted(os.listdir(downloaded)):
+        stem, _, extension = entry.rpartition(".")
+        if not stem:
+            continue
+        name = stem.upper()[:8]
+        files.append((name, extension.upper()[:3],
+                      io.open(os.path.join(downloaded, entry), "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))

@@ -917,8 +917,8 @@ pub extern "win64" fn LoadLibraryA(_name: *const u8) -> Handle {
 /// Two places know this number and there is no third to check them
 /// against - the same arrangement as the executable magic, and worth the
 /// same wariness.
-const CMDLINE: *const u8 = 0x8_0000_504000 as *const u8;
-const CMDLINE_W: *const u16 = 0x8_0000_505000 as *const u16;
+const CMDLINE: *const u8 = 0x8_0000_804000 as *const u8;
+const CMDLINE_W: *const u16 = 0x8_0000_805000 as *const u16;
 
 /// What to say when the kernel wrote nothing - a program started by the
 /// kernel's own startup rather than by another program.

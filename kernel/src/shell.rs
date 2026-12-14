@@ -177,9 +177,12 @@ fn run_program(line: &str, name: &str, ctx: &mut Ctx) -> bool {
         // Which loader, from what the file is rather than what it is
         // called. A name is not evidence.
         if crate::elf::looks_like_elf(&bytes) {
-            let Ok(image) = crate::elf::parse(&bytes) else {
-                crate::serial_println!("  {} is an ELF this loader will not take", candidate);
-                return true;
+            let image = match crate::elf::parse(&bytes) {
+                Ok(i) => i,
+                Err(why) => {
+                    crate::serial_println!("  {} refused: {}", candidate, why.why());
+                    return true;
+                }
             };
             let phys = crate::memory::phys_offset();
             match crate::user::prepare_elf(phys, ctx.frames, &image, &bytes) {
@@ -197,9 +200,16 @@ fn run_program(line: &str, name: &str, ctx: &mut Ctx) -> bool {
             crate::serial_println!("  no kernel32 shim - a windows program cannot start");
             return true;
         }
-        let Ok(image) = crate::pe::parse(&bytes) else {
-            crate::serial_println!("  {} is not a program this loader will take", candidate);
-            return true;
+        // The reason, not just the refusal. "Not a program this loader
+        // will take" is the least useful sentence available about a
+        // program that was downloaded rather than written here - the
+        // whole point of running one is to find out what is missing.
+        let image = match crate::pe::parse(&bytes) {
+            Ok(i) => i,
+            Err(why) => {
+                crate::serial_println!("  {} refused: {}", candidate, why.why());
+                return true;
+            }
         };
         if image.is_dll {
             crate::serial_println!("  {} is a library, not a program", candidate);
