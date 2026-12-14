@@ -110,6 +110,12 @@ launcher = os.path.join(root, "userland", "launcher", "target",
 if os.path.exists(launcher):
     files.append(("LAUNCHER", "EXE", io.open(launcher, "rb").read()))
 
+# And one that reads its command line and its input.
+argsexe = os.path.join(root, "userland", "args", "target",
+                       "x86_64-pc-windows-msvc", "release", "args.exe")
+if os.path.exists(argsexe):
+    files.append(("ARGS", "EXE", io.open(argsexe, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))

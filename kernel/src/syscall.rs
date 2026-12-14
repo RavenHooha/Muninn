@@ -198,17 +198,37 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_ALLOC => crate::user::alloc(r.rdi),
         SYS_UPTIME => crate::time::cycles(),
         SYS_OPEN => open(r.rdi, r.rsi),
-        SYS_READ => read(r.rdi, r.rsi, r.rdx),
+        // Descriptor zero is the console, not a file. A program that
+        // opened nothing and reads from zero is asking for what was
+        // typed, which is what every other system means by it.
+        SYS_READ => {
+            if r.rdi == 0 {
+                unsafe { crate::user::read_console(r.rsi, r.rdx) }
+            } else {
+                read(r.rdi, r.rsi, r.rdx)
+            }
+        }
         SYS_CLOSE => {
             if crate::vfs::close(r.rdi) { 0 } else { REFUSED }
         }
         SYS_SIZE => crate::vfs::size(r.rdi).map_or(REFUSED, |n| n as u64),
         SYS_SEEK => crate::vfs::seek(r.rdi, r.rsi as i64, r.rdx as u32)
             .map_or(REFUSED, |n| n as u64),
+        // `run(name, len, line)` - the third argument is the command
+        // line, which is a separate string from the file to load because
+        // Windows treats them separately: a program can be told it was
+        // invoked as something other than its own filename.
         SYS_RUN => match name_from_user(r.rdi, r.rsi) {
-            Some(name) => unsafe {
-                crate::user::spawn_process(&name).map_or(REFUSED, |n| n as u64)
-            },
+            Some(name) => {
+                let line = if r.rdx == 0 {
+                    name.clone()
+                } else {
+                    name_from_user(r.rdx, name_length(r.rdx)).unwrap_or_else(|| name.clone())
+                };
+                unsafe {
+                    crate::user::spawn_process(&name, &line).map_or(REFUSED, |n| n as u64)
+                }
+            }
             None => REFUSED,
         },
         SYS_SPAWN => unsafe {
@@ -507,7 +527,7 @@ fn linux(r: &mut Regs) -> u64 {
 
         nr::READ => {
             if r.rdi == STDIN {
-                0
+                unsafe { crate::user::read_console(r.rsi, r.rdx) }
             } else {
                 match read(r.rdi, r.rsi, r.rdx) {
                     REFUSED => errno::EBADF,

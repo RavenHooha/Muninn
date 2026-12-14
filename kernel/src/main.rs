@@ -1980,6 +1980,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     program_threads(frames);
     launching(frames);
     directories();
+    arguments_and_input(frames);
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -2757,5 +2758,58 @@ fn directories() {
     } else {
         serial_println!("  dots {} file {} subdirectory {}", has_dots, has_file, has_dir);
         check::record("directories", false, "the directory's contents were not right");
+    }
+}
+
+/// Runs a program that is told something, and can be told more.
+///
+/// A command line and standard input are what a program needs before it
+/// can be anything but its own command. Until now a program here was
+/// started with no arguments and had nothing to read, so every program
+/// was compiled to do the one thing it did.
+///
+/// The input is injected rather than typed, because a check that needs
+/// somebody to press a key is a check that does not run. What arrives
+/// from a real keyboard is what the keyboard checks are for; this is
+/// about what happens to a character after it arrives.
+fn arguments_and_input(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
+    serial_println!("");
+    serial_println!("  ---- arguments and input ----");
+    let Some(bytes) = vfs::read("ARGS.EXE") else {
+        check::absent("a program is told things", "nothing to run");
+        return;
+    };
+    if !win32::load() {
+        check::absent("a program is told things", "no shim to start it through");
+        return;
+    }
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record("a program is told things", false, "the image was refused");
+            return;
+        }
+    };
+
+    input::inject("typed into a program\n");
+
+    let phys_offset = memory::phys_offset();
+    match user::run_pe_with(phys_offset, frames, &image, &bytes, "ARGS.EXE --prove") {
+        Some(7) => {
+            serial_println!("  it ran, and exited with 7");
+            check::record("a program is told things", true,
+                          "a command line arrived and a line was read from the console");
+        }
+        Some(code @ 60..=64) => {
+            serial_println!("  it reported {}", code);
+            check::record("a program is told things", false,
+                          "the command line or the input did not arrive");
+        }
+        other => {
+            serial_println!("  it did not finish the way it said it would: {:?}", other);
+            check::record("a program is told things", false,
+                          "the program did not finish properly");
+        }
     }
 }

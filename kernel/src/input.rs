@@ -31,7 +31,33 @@ static RECORDED: AtomicBool = AtomicBool::new(false);
 /// piece of code works on every machine, and having one function do it
 /// is how the shell and the screen stay in agreement about what a key
 /// is.
+/// Characters put there by the kernel rather than typed.
+///
+/// For testing the path a program's standard input travels, which is
+/// otherwise only reachable by somebody pressing a key - and a check
+/// that needs a person is a check that does not run. The sources below
+/// are what prove a key arrives at all; this proves what happens to it
+/// after that.
+static INJECTED: spin::Mutex<alloc::collections::VecDeque<char>> =
+    spin::Mutex::new(alloc::collections::VecDeque::new());
+
+/// Queues characters as though they had been typed.
+pub fn inject(text: &str) {
+    let mut q = INJECTED.lock();
+    for c in text.chars() {
+        q.push_back(c);
+    }
+}
+
+/// Whether anything is waiting, without taking it.
+pub fn pending() -> bool {
+    !INJECTED.lock().is_empty()
+}
+
 pub fn key() -> Option<char> {
+    if let Some(c) = INJECTED.lock().pop_front() {
+        return Some(c);
+    }
     if let Some(c) = crate::serial::poll() {
         return Some(c);
     }

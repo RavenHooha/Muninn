@@ -30,6 +30,8 @@ rustflags = [
     "-C", "link-arg=--undefined=THREAD_STARTS",
     "-C", "link-arg=--undefined=CreateThread",
     "-C", "link-arg=--undefined=CreateProcessA",
+    "-C", "link-arg=--undefined=GetCommandLineA",
+    "-C", "link-arg=--undefined=ReadConsoleA",
     "-C", "link-arg=--undefined=WaitForSingleObject",
     "-C", "link-arg=--undefined=ExitThread",
     "-C", "link-arg=--undefined=DLL_TABLE",

@@ -719,6 +719,20 @@ pub const PE_BLOCKS: u64 = 0x8000;
 /// Where in that the storage block starts, past the array of slots.
 pub const PE_TLS_BLOCK: u64 = PE_TLS + 0x200;
 
+/// Where a program's command line lives, in its own memory.
+///
+/// It has to be somewhere the program can read, which means inside its
+/// address space rather than in a kernel string it is handed a pointer
+/// to - a pointer into kernel memory is a pointer ring 3 faults on, and
+/// handing one out would be the kernel offering a program its own death.
+/// Both halves live here: the bytes, and the UTF-16 copy that a Windows
+/// program's wide entry point expects.
+pub const PE_CMDLINE: u64 = PE_TEB + 0x4000;
+pub const PE_CMDLINE_W: u64 = PE_TEB + 0x5000;
+/// A page each, so a preposterous command line is truncated rather than
+/// written past the end of the block.
+pub const PE_CMDLINE_MAX: usize = 0x1000 - 2;
+
 // The layout of a process's slot, so the next thing added to it goes
 // somewhere free rather than on top of something:
 //
@@ -1260,6 +1274,14 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
         crate::gdt::set_privilege_stack(crate::thread::landing_stack_top());
         crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
         (*process).space.activate();
+
+        // The command line, now that the program's memory is reachable.
+        // Written here rather than during layout because this is the
+        // first moment the destination exists as an address rather than
+        // as a page table entry, and because a program started twice
+        // should get the line it was started with each time.
+        write_command_line(&(*process).command_line);
+
         if (*process).teb != 0 {
             // The one place that writes the active base. `enter` crosses
             // into ring 3 without a `swapgs`, so the pair is arranged
@@ -1357,7 +1379,26 @@ pub fn run_pe(
     image: &crate::pe::Image,
     bytes: &[u8],
 ) -> Option<u64> {
+    run_pe_with(phys_offset, frames, image, bytes, "")
+}
+
+/// The same, with a command line to tell the program.
+///
+/// Separate rather than a fifth argument on `run_pe`, because most
+/// callers have nothing to say and an empty string threaded through
+/// every one of them is noise that hides the one place it matters.
+pub fn run_pe_with(
+    phys_offset: VirtAddr,
+    frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
+    image: &crate::pe::Image,
+    bytes: &[u8],
+    command_line: &str,
+) -> Option<u64> {
     let process = prepare_pe(phys_offset, frames, image, bytes)?;
+    unsafe {
+        (*(process as *mut crate::process::Process)).command_line =
+            alloc::string::String::from(command_line);
+    }
     let status = unsafe { run_prepared(process) };
     unsafe { release(process, frames) };
     status
@@ -1992,7 +2033,7 @@ extern "C" fn process_runner() -> ! {
 ///
 /// # Safety
 /// Called from a system call, with the caller's tables active.
-pub unsafe fn spawn_process(name: &str) -> Option<usize> {
+pub unsafe fn spawn_process(name: &str, command_line: &str) -> Option<usize> {
     let bytes = crate::vfs::read(name)?;
 
     // Which loader, decided by what the file actually is rather than by
@@ -2024,7 +2065,104 @@ pub unsafe fn spawn_process(name: &str) -> Option<usize> {
         )?
     };
 
+    unsafe {
+        (*(process as *mut crate::process::Process)).command_line =
+            alloc::string::String::from(command_line);
+    }
     let which = crate::thread::spawn_with("program", process_runner, process);
     crate::serial_println!("  started {} as thread {}", name, which);
     Some(which)
+}
+
+/// Copies a command line into the running process, narrow and wide.
+///
+/// Windows hands a program one string, not an argument array - splitting
+/// it is the C runtime's job, which is why `GetCommandLineA` exists at
+/// all and why two programs can disagree about how to parse the same
+/// line. Both encodings are written because a program may ask for
+/// either, and converting on demand would need somewhere to put the
+/// result.
+///
+/// # Safety
+/// The process's tables must be active and its block region mapped.
+unsafe fn write_command_line(line: &str) {
+    unsafe {
+        let bytes = line.as_bytes();
+        let n = bytes.len().min(PE_CMDLINE_MAX);
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), PE_CMDLINE as *mut u8, n);
+        (PE_CMDLINE as *mut u8).add(n).write(0);
+
+        // UTF-16, one unit per byte. Anything outside ASCII is already
+        // not representable in this kernel's font, so widening a byte at
+        // a time loses nothing it had.
+        let wide = PE_CMDLINE_W as *mut u16;
+        for i in 0..n {
+            wide.add(i).write(bytes[i] as u16);
+        }
+        wide.add(n).write(0);
+    }
+}
+
+// ---- standard input --------------------------------------------------
+
+/// Reads a line from the console into a program's buffer.
+///
+/// A line, not a character, because that is what both interfaces a
+/// program might use expect: `ReadConsole` returns when the user presses
+/// return, and a C runtime reading from descriptor zero does its own
+/// buffering on top of something that behaves the same way.
+///
+/// It yields rather than spins while waiting. A program blocked on input
+/// is a program that should not be holding the processor - and on one
+/// core, spinning for a key means spinning out whatever would have
+/// delivered it.
+///
+/// Typed characters are echoed, because nothing else will. On a system
+/// with a terminal driver the terminal does it; here the only thing
+/// between the keyboard and the screen is this.
+///
+/// # Safety
+/// `into` must be writable for `len` bytes by the running process.
+pub unsafe fn read_console(into: u64, len: u64) -> u64 {
+    if len == 0 || !writable(into, len) {
+        return 0;
+    }
+    let mut written = 0u64;
+    loop {
+        let Some(c) = crate::input::key() else {
+            // Nothing yet. Hand the core over; whatever delivers a key
+            // may be the thing that needs it.
+            crate::thread::yield_now();
+            continue;
+        };
+        match c {
+            '\n' | '\r' => {
+                crate::serial::_both(format_args!("\n"));
+                if written < len {
+                    unsafe { ((into + written) as *mut u8).write_volatile(b'\n') };
+                    written += 1;
+                }
+                return written;
+            }
+            '\u{8}' | '\u{7f}' => {
+                // Backspace, which has to undo on screen as well as in
+                // the buffer or the two disagree about what was typed.
+                if written > 0 {
+                    written -= 1;
+                    crate::screen::backspace();
+                }
+            }
+            c if (c as u32) >= 0x20 => {
+                if written < len {
+                    unsafe { ((into + written) as *mut u8).write_volatile(c as u8) };
+                    written += 1;
+                    crate::serial::_both(format_args!("{}", c));
+                }
+                if written == len {
+                    return written;
+                }
+            }
+            _ => {}
+        }
+    }
 }

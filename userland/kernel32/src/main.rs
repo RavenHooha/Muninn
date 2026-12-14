@@ -892,7 +892,21 @@ pub extern "win64" fn LoadLibraryA(_name: *const u8) -> Handle {
 
 // ---- environment and the command line --------------------------------
 
-static ARGV0: [u16; 5] = [b'h' as u16, b'e' as u16, b'k' as u16, b'a' as u16, 0];
+/// Where the kernel writes this program's command line, in both
+/// encodings, inside the program's own memory.
+///
+/// These must match PE_CMDLINE and PE_CMDLINE_W in kernel/src/user.rs.
+/// Two places know this number and there is no third to check them
+/// against - the same arrangement as the executable magic, and worth the
+/// same wariness.
+const CMDLINE: *const u8 = 0x8_0000_504000 as *const u8;
+const CMDLINE_W: *const u16 = 0x8_0000_505000 as *const u16;
+
+/// What to say when the kernel wrote nothing - a program started by the
+/// kernel's own startup rather than by another program.
+static ARGV0: [u16; 7] = [
+    b'm' as u16, b'u' as u16, b'n' as u16, b'i' as u16, b'n' as u16, b'n' as u16, 0,
+];
 static ARGV0_NARROW: [u8; 7] = *b"muninn\0";
 static ARGC: i32 = 1;
 static mut ARGV_PTRS: [*const u8; 2] = [core::ptr::null(), core::ptr::null()];
@@ -900,9 +914,29 @@ static mut ARGV_PTRS: [*const u8; 2] = [core::ptr::null(), core::ptr::null()];
 /// an empty one. This is the empty one.
 static EMPTY_ENVIRONMENT: [u8; 2] = [0, 0];
 
+/// Windows hands a program one string, not an argument array - splitting
+/// it is the runtime's job, which is why this exists at all and why two
+/// programs can disagree about how to parse the same line.
+///
+/// An empty first byte means the kernel wrote nothing, which happens for
+/// a program its own startup began rather than one a program asked for.
+/// Falling back to the name is better than handing back an empty string
+/// that a runtime will treat as "invoked with nothing, not even argv[0]"
+/// and refuse to start on.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetCommandLineA() -> *const u8 {
+    if unsafe { *CMDLINE } == 0 {
+        return ARGV0_NARROW.as_ptr();
+    }
+    CMDLINE
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetCommandLineW() -> *const u16 {
-    ARGV0.as_ptr()
+    if unsafe { *CMDLINE_W } == 0 {
+        return ARGV0.as_ptr();
+    }
+    CMDLINE_W
 }
 
 #[unsafe(no_mangle)]
@@ -1552,7 +1586,12 @@ pub unsafe extern "win64" fn CreateProcessA(
     if len == 0 {
         return 0;
     }
-    let which = unsafe { call(SYS_RUN, name as u64, len as u64, 0) };
+    // The command line goes across as well as the name, because they are
+    // different things: a program can be told it was invoked as
+    // something other than the file it was loaded from, and a runtime
+    // reads argv[0] from the line rather than from the image.
+    let line = if !command_line.is_null() { command_line } else { name };
+    let which = unsafe { call(SYS_RUN, name as u64, len as u64, line as u64) };
     if which == REFUSED {
         return 0;
     }
@@ -1563,6 +1602,37 @@ pub unsafe extern "win64" fn CreateProcessA(
             (*info).process_id = which as u32 + 1;
             (*info).thread_id = which as u32 + 1;
         }
+    }
+    1
+}
+
+// ---- standard input --------------------------------------------------
+
+const SYS_READ_IN: u64 = 6;
+
+/// `ReadConsoleA`. Returns when a line has been typed.
+///
+/// The count is in characters here and in bytes for `ReadFile`, which
+/// for this kernel's single-byte console is the same number - and would
+/// not be on a system with a wider one. Worth knowing before anybody
+/// widens it.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ReadConsoleA(
+    _handle: Handle,
+    buffer: *mut u8,
+    to_read: u32,
+    read: *mut u32,
+    _reserved: *mut c_void,
+) -> i32 {
+    if buffer.is_null() || to_read == 0 {
+        return 0;
+    }
+    let n = unsafe { call(SYS_READ_IN, 0, buffer as u64, to_read as u64) };
+    if n == REFUSED {
+        return 0;
+    }
+    if !read.is_null() {
+        unsafe { *read = n as u32 };
     }
     1
 }

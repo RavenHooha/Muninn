@@ -226,6 +226,9 @@ pub struct Process {
     pub id: u64,
     /// Which system call table this program is asking for.
     pub abi: Abi,
+    /// What it was started with, written into its own memory once its
+    /// tables are active. Empty for a program the kernel started itself.
+    pub command_line: alloc::string::String,
     /// Its own page tables. The kernel's slots are shared; this slot
     /// is the process, and it goes back to the frame pool when the
     /// process does.
@@ -274,6 +277,7 @@ impl Process {
             id,
             space,
             abi: Abi::Native,
+            command_line: alloc::string::String::new(),
             fs_base: AtomicU64::new(0),
             entry_arg: 0,
             heap_used: AtomicU64::new(0),
