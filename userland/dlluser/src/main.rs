@@ -38,6 +38,7 @@ unsafe extern "win64" {
     fn muninn_answer() -> u64;
     fn muninn_add(a: u64, b: u64) -> u64;
     fn muninn_length(s: *const u8) -> u64;
+    fn muninn_initialised() -> u64;
 }
 
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
@@ -100,6 +101,17 @@ pub extern "win64" fn start() -> ! {
             ExitProcess(72)
         }
         say(out, b"  muninn_length counted a string the program owns\n");
+
+        // And the thing none of the above proves: that the library's
+        // own DllMain ran before this program's first instruction. A
+        // library that is placed and relocated correctly but never
+        // initialised passes every other check here.
+        let ready = muninn_initialised();
+        if ready != 0xD11_1417 {
+            say(out, b"  WRONG - DllMain did not run, the library is uninitialised\n");
+            ExitProcess(73)
+        }
+        say(out, b"  and its DllMain ran before this program started\n");
 
         ExitProcess(7)
     }

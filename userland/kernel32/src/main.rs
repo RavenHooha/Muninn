@@ -683,6 +683,84 @@ pub extern "win64" fn SetFileTime(
 #[unsafe(no_mangle)]
 pub static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
+/// Libraries the kernel placed for this program, and where each one's
+/// `DllMain` is.
+///
+/// Filled in by the kernel before ring 3 starts, read by `muninn_start`
+/// below. It lives here rather than being called from the kernel
+/// because `DllMain` is a Win64 function taking three arguments in rcx,
+/// rdx and r8, and the kernel's way into ring 3 passes exactly one, in
+/// rdi. Arranging three argument registers across a privilege boundary
+/// from assembly is work; calling a function from Rust is not.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LoadedLibrary {
+    /// Where it was placed, which is also its module handle.
+    pub base: u64,
+    /// Its `DllMain`, already an absolute address. Zero if it has none.
+    pub entry: u64,
+}
+
+/// Sixteen is more libraries than anything here loads, and a fixed array
+/// means the kernel can write it without the shim having a heap.
+pub const MAX_LIBRARIES: usize = 16;
+
+#[unsafe(no_mangle)]
+pub static mut DLL_TABLE: [LoadedLibrary; MAX_LIBRARIES] =
+    [LoadedLibrary { base: 0, entry: 0 }; MAX_LIBRARIES];
+
+#[unsafe(no_mangle)]
+pub static DLL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Why `DllMain` is being called. Only attach is ever used here: there
+/// is no detach, because a program that exits takes its whole address
+/// space with it and nothing would observe the notification.
+const DLL_PROCESS_ATTACH: u32 = 1;
+
+type DllMain = unsafe extern "win64" fn(base: u64, reason: u32, reserved: u64) -> i32;
+
+/// Where ring 3 actually begins.
+///
+/// The kernel enters here rather than at the program's entry point, with
+/// that entry point as the argument, so that every library's `DllMain`
+/// has run before the program's first instruction. That is the order
+/// Windows guarantees and the order a C runtime library depends on -
+/// `ucrtbase` and `vcruntime140` do all of their setup in `DllMain`, so
+/// a program linked against them that is started without it runs with an
+/// uninitialised runtime and fails somewhere with no relationship to the
+/// cause.
+///
+/// `reserved` is non-zero to mean the library was loaded with the
+/// program rather than by a later `LoadLibrary` call, which is what
+/// Windows passes and what some libraries check.
+///
+/// Declared `sysv64` on purpose: the kernel's way into ring 3 leaves its
+/// one argument in rdi, which is the first argument in that convention
+/// and the fourth in Windows'. Saying so here is cheaper than being
+/// wrong about it later.
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn muninn_start(program_entry: u64) -> ! {
+    let count = DLL_COUNT.load(Ordering::Relaxed).min(MAX_LIBRARIES);
+    for i in 0..count {
+        let lib = unsafe { (&raw const DLL_TABLE[i]).read() };
+        if lib.entry == 0 {
+            continue;
+        }
+        let f: DllMain = unsafe { core::mem::transmute(lib.entry) };
+        let ok = unsafe { f(lib.base, DLL_PROCESS_ATTACH, 1) };
+        if ok == 0 {
+            // Windows refuses to start a program whose library said no,
+            // and so does this. Failing here names the library; failing
+            // later names nothing.
+            unsafe { ExitProcess(69) }
+        }
+    }
+
+    let entry: unsafe extern "win64" fn() -> ! =
+        unsafe { core::mem::transmute(program_entry) };
+    unsafe { entry() }
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn ExitProcess(code: u32) -> ! {
     unsafe { call(SYS_EXIT, code as u64, 0, 0) };
@@ -967,6 +1045,41 @@ pub extern "win64" fn _register_onexit_function(
 ) -> i32 {
     ONEXIT_COUNT.fetch_add(1, Ordering::Relaxed);
     0
+}
+
+/// Runs what was registered. Nothing was kept, so nothing runs.
+///
+/// A library's `DllMain` calls this on detach. Returning success is the
+/// honest answer for a table that recorded only a count: there is
+/// nothing to execute and nothing failed. What these would have done is
+/// flush buffers already written straight to the console.
+#[unsafe(no_mangle)]
+pub extern "win64" fn _execute_onexit_table(_table: *mut c_void) -> i32 {
+    0
+}
+
+/// The same filter as `_seh_filter_exe`, for a library rather than a
+/// program. A runtime takes its address during startup; if anything ever
+/// reaches it, the kernel will have stopped the program first.
+#[unsafe(no_mangle)]
+pub extern "win64" fn _seh_filter_dll(_code: u32, _info: *mut c_void) -> i32 {
+    0
+}
+
+/// C++ type information cleanup, called when a library unloads. Nothing
+/// here allocates type information, so there is nothing to destroy.
+#[unsafe(no_mangle)]
+pub extern "win64" fn __std_type_info_destroy_list(_list: *mut c_void) {}
+
+/// "Stop telling me about threads."
+///
+/// A library calls this in `DllMain` to say it does not want attach and
+/// detach notifications for every thread. Muninn sends none to begin
+/// with, so agreeing is both easy and accurate - and returning failure
+/// would make a runtime think something was wrong with it.
+#[unsafe(no_mangle)]
+pub extern "win64" fn DisableThreadLibraryCalls(_module: *mut c_void) -> i32 {
+    1
 }
 
 #[unsafe(no_mangle)]

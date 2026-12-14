@@ -234,6 +234,14 @@ pub struct Process {
     /// is laid out, used when something decides to run it - which may
     /// be a different thread at a later moment.
     pub entry: u64,
+    /// What to hand the entry point.
+    ///
+    /// For a Windows program this is the program's own entry, because
+    /// `entry` above is the shim's startup function - it runs every
+    /// library's `DllMain` and then jumps here. The indirection exists
+    /// because `DllMain` is a Win64 call taking three arguments and the
+    /// kernel's way into ring 3 passes one.
+    pub entry_arg: u64,
     pub stack: u64,
     /// The top-level page table it ran under, for saying so afterwards.
     pub cr3: u64,
@@ -246,6 +254,7 @@ impl Process {
             space,
             abi: Abi::Native,
             fs_base: AtomicU64::new(0),
+            entry_arg: 0,
             heap_used: AtomicU64::new(0),
             exited: AtomicU64::new(u64::MAX),
             return_rsp: AtomicU64::new(0),

@@ -1044,6 +1044,48 @@ pub fn prepare_pe(
                            if skipped > 0 { ", some of a kind we do not apply" } else { "" });
     crate::serial_println!("  {} imports resolved against the shim", resolved);
 
+    // Hand the shim the libraries it has to initialise, and make ring 3
+    // begin in the shim rather than in the program.
+    //
+    // Windows guarantees that every statically linked library's
+    // `DllMain` has run before the program's first instruction, and a C
+    // runtime depends on exactly that: `ucrtbase` and `vcruntime140` do
+    // all of their setup there. A program started without it runs with
+    // an uninitialised runtime and fails somewhere bearing no
+    // relationship to the cause.
+    let mut with_entry = 0usize;
+    if let (Some(table), Some(count)) = (
+        crate::win32::with(|s| s.find("DLL_TABLE")).flatten(),
+        crate::win32::with(|s| s.find("DLL_COUNT")).flatten(),
+    ) {
+        const MAX: usize = 16;
+        let n = libraries.len().min(MAX);
+        for (i, lib) in libraries.iter().take(n).enumerate() {
+            // A library need not have an entry point at all, and zero
+            // means "nothing to call" rather than "call address zero".
+            let entry = if lib.image.entry_rva == 0 {
+                0
+            } else {
+                lib.base + lib.image.entry_rva as u64
+            };
+            if entry != 0 {
+                with_entry += 1;
+            }
+            unsafe {
+                let slot = (table + (i * 16) as u64) as *mut u64;
+                slot.write_unaligned(lib.base);
+                slot.add(1).write_unaligned(entry);
+            }
+        }
+        unsafe { (count as *mut u64).write_unaligned(n as u64) };
+    }
+    if !libraries.is_empty() {
+        crate::serial_println!("  {} librar{} to initialise, {} with a DllMain",
+                               libraries.len(),
+                               if libraries.len() == 1 { "y" } else { "ies" },
+                               with_entry);
+    }
+
     // Read back what was written, rather than trusting that writing it
     // worked. A slot that still holds a file offset, or zero, is an
     // import that resolved in the log and will not resolve in the
@@ -1151,7 +1193,14 @@ pub fn prepare_pe(
         // shadow space the convention says a caller leaves for its
         // callee to spill the four register arguments into.
         let rsp = ((stack_top - 64) & !0xF) - 8;
-        (*process).entry = PE_BASE + image.entry_rva as u64;
+        // Through the shim, so that every library is initialised before
+        // the program's first instruction. If the shim has no startup
+        // function - an image built before it existed - fall back to the
+        // program's own entry rather than refusing to run.
+        (*process).entry_arg = PE_BASE + image.entry_rva as u64;
+        (*process).entry = crate::win32::with(|w| w.find("muninn_start"))
+            .flatten()
+            .unwrap_or((*process).entry_arg);
         (*process).stack = rsp;
     };
 
@@ -1236,7 +1285,7 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
         enter(
             entry,
             stack,
-            0,
+            (*process).entry_arg,
             crate::syscall::return_slot(),
         );
     }
@@ -1759,7 +1808,16 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                         slot.write_unaligned(address);
                         resolved += 1;
                     }
-                    None => missing += 1,
+                    None => {
+                        missing += 1;
+                        // Named, not counted. An unresolved slot keeps
+                        // the file offset the library was built with, so
+                        // calling it jumps to a small number - and a
+                        // fault at a small number says nothing about
+                        // which function was wanted.
+                        crate::serial_println!("    {} wants {} and the shim has no such thing",
+                                               lib.name, imp.name);
+                    }
                 }
             }
             crate::serial_println!(

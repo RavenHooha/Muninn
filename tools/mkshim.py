@@ -55,6 +55,10 @@ WANTED = [
     "GetSystemTimeAsFileTime", "SetUnhandledExceptionFilter", "AddVectoredExceptionHandler", "RtlCaptureContext",
     "RtlLookupFunctionEntry", "RtlVirtualUnwind", "__C_specific_handler", "__CxxFrameHandler3",
     "_CxxThrowException", "__current_exception", "__current_exception_context", "_seh_filter_exe", "IMAGE_BASE",
+    # Where ring 3 begins, and the table it reads first.
+    "muninn_start", "DLL_TABLE", "DLL_COUNT",
+    "_execute_onexit_table", "_seh_filter_dll", "__std_type_info_destroy_list",
+    "DisableThreadLibraryCalls",
     "__shim_end",
     "NtReadFile", "SetFilePointerEx", "GetFullPathNameW", "GetFileInformationByHandle", "GetFileInformationByHandleEx", "SetFileInformationByHandle", "SetFileTime",
 ]

@@ -33,3 +33,31 @@ pub extern "win64" fn muninn_length(s: *const u8) -> u64 {
     }
     n
 }
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Set by `DllMain`, read by `muninn_initialised`.
+///
+/// This exists so the test proves initialisation rather than inferring
+/// it. Without it, "the program did not crash" is the only evidence that
+/// `DllMain` ran - and that is equally consistent with it never being
+/// called at all, which is exactly the bug worth catching.
+static READY: AtomicU64 = AtomicU64::new(0);
+
+/// 1 is DLL_PROCESS_ATTACH. Returning zero would tell the loader to
+/// refuse the program, which is worth having a path for.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(_module: *mut core::ffi::c_void, reason: u32, _reserved: *mut core::ffi::c_void) -> i32 {
+    if reason == 1 {
+        // Not a flag but a value, so that a slot which merely happens to
+        // be non-zero cannot pass for having been written here.
+        READY.store(0xD11_1417, Ordering::Relaxed);
+    }
+    1
+}
+
+/// What `DllMain` left behind, or zero if it never ran.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_initialised() -> u64 {
+    READY.load(Ordering::Relaxed)
+}

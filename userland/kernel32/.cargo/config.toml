@@ -16,6 +16,18 @@ rustflags = [
     # tools/mkshim.py checks the same list and fails the build if one
     # of them is missing, which is how a typo here becomes an error
     # rather than an import that quietly resolves to nothing.
+    # Where ring 3 begins, and the table it reads before anything else.
+    # Not referenced from inside the shim, so without these the linker
+    # is right to drop them.
+    # What a library's DllMain asks for, as opposed to a program's
+    # startup. Found by loading one and reading what it wanted.
+    "-C", "link-arg=--undefined=_execute_onexit_table",
+    "-C", "link-arg=--undefined=_seh_filter_dll",
+    "-C", "link-arg=--undefined=__std_type_info_destroy_list",
+    "-C", "link-arg=--undefined=DisableThreadLibraryCalls",
+    "-C", "link-arg=--undefined=muninn_start",
+    "-C", "link-arg=--undefined=DLL_TABLE",
+    "-C", "link-arg=--undefined=DLL_COUNT",
     "-C", "link-arg=--undefined=GetStdHandle",
     "-C", "link-arg=--undefined=WriteConsoleA",
     "-C", "link-arg=--undefined=WriteConsoleW",
