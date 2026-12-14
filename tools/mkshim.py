@@ -58,7 +58,7 @@ WANTED = [
     # Where ring 3 begins, and the table it reads first.
     "muninn_start", "DLL_TABLE", "DLL_COUNT",
     "muninn_thread", "THREAD_STARTS",
-    "CreateThread", "WaitForSingleObject", "ExitThread",
+    "CreateThread", "WaitForSingleObject", "ExitThread", "CreateProcessA",
     "_execute_onexit_table", "_seh_filter_dll", "__std_type_info_destroy_list",
     "DisableThreadLibraryCalls",
     "__shim_end",
@@ -66,7 +66,7 @@ WANTED = [
 ]
 
 TABLE_AT = 0
-TABLE_SIZE = 0x2000
+TABLE_SIZE = 0x8000  # must match link.ld
 HEADER = struct.Struct("<4sI")
 ENTRY = struct.Struct("<64sQ")
 

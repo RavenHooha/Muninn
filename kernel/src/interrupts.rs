@@ -153,10 +153,16 @@ extern "C" fn on_general_protection(f: &Frame) -> ! {
     } else {
         serial_println!("  no selector named - the instruction itself was refused");
     }
-    registers(f);
-    // The machine is about to stop. Whatever it knew has to be written
-    // down here, because nothing can be asked of it afterwards.
+    // The timeline first, then the registers.
+    //
+    // This order matters and the other one lost an answer. `registers`
+    // walks the stack the fault came from, and a fault whose cause is
+    // the wrong page tables being loaded has a stack that is not mapped
+    // under them - so the dump faults inside the fault handler, the
+    // machine triple faults, and everything that had not been printed
+    // yet is gone. The trace is the part that says why; it goes first.
     crate::trace::dump(64);
+    registers(f);
     halt();
 }
 
@@ -212,6 +218,12 @@ extern "C" fn on_page_fault(f: &Frame) -> ! {
         if code.contains(PageFaultErrorCode::USER_MODE) { ", from user mode" } else { "" },
         if code.contains(PageFaultErrorCode::INSTRUCTION_FETCH) { ", fetching an instruction" } else { "" },
     );
+    // Before the registers, because `registers` walks the stack the
+    // fault came from - and a fault caused by the wrong page tables
+    // being loaded has a stack that is not mapped under them. The dump
+    // then faults inside the fault handler, the machine triple faults,
+    // and everything not yet printed is lost. That is what hid this.
+    crate::trace::dump(64);
     registers(f);
     halt();
 }

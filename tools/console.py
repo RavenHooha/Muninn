@@ -80,6 +80,7 @@ def refuse_if_stale():
         ("userland/testdll/target/x86_64-pc-windows-msvc/release/muninn.dll", ("userland/testdll",)),
         ("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe", ("userland/dlluser",)),
         ("userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe", ("userland/threads",)),
+        ("userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe", ("userland/launcher",)),
     ]
     for artifact, folders in pairs:
         at = os.path.join(ROOT, artifact)

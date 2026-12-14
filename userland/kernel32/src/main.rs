@@ -49,6 +49,7 @@ const SYS_YIELD: u64 = 2;
 const SYS_SPAWN: u64 = 10;
 const SYS_JOINED: u64 = 11;
 const SYS_LEAVE: u64 = 12;
+const SYS_RUN: u64 = 13;
 
 const REFUSED: u64 = u64::MAX;
 
@@ -1487,4 +1488,81 @@ pub unsafe extern "win64" fn ExitThread(_code: u32) -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+// ---- starting another program ----------------------------------------
+
+/// What `CreateProcess` fills in about what it started.
+#[repr(C)]
+pub struct ProcessInformation {
+    pub process: Handle,
+    pub thread: Handle,
+    pub process_id: u32,
+    pub thread_id: u32,
+}
+
+/// How long a NUL-terminated string from a program is, bounded.
+fn name_len(at: *const u8) -> usize {
+    if at.is_null() {
+        return 0;
+    }
+    let mut n = 0usize;
+    unsafe {
+        while n < 255 && *at.add(n) != 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// `CreateProcessA`.
+///
+/// Ten arguments, of which this honours two: what to run, and where to
+/// report what was started. The rest - security descriptors, handle
+/// inheritance, an environment block, a working directory - describe
+/// things Muninn does not have yet, and a function that accepted them
+/// silently would be claiming to have applied them.
+///
+/// The name is taken from the application argument, or from the command
+/// line when that is null, which is the order Windows uses. Arguments
+/// within the command line are not passed on: there is nowhere to put
+/// them yet, since a program here is started with no argument vector at
+/// all.
+///
+/// Both handles in the result are the same value, because there is one
+/// thread in a new process and waiting for it is waiting for the
+/// program. Windows distinguishes them; nothing here can tell them
+/// apart yet, and pretending otherwise would mean handing back a handle
+/// that nothing understands.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateProcessA(
+    application: *const u8,
+    command_line: *const u8,
+    _process_attributes: *mut c_void,
+    _thread_attributes: *mut c_void,
+    _inherit_handles: i32,
+    _flags: u32,
+    _environment: *mut c_void,
+    _directory: *const u8,
+    _startup: *mut c_void,
+    info: *mut ProcessInformation,
+) -> i32 {
+    let name = if !application.is_null() { application } else { command_line };
+    let len = name_len(name);
+    if len == 0 {
+        return 0;
+    }
+    let which = unsafe { call(SYS_RUN, name as u64, len as u64, 0) };
+    if which == REFUSED {
+        return 0;
+    }
+    if !info.is_null() {
+        unsafe {
+            (*info).process = (which as usize + 1) as Handle;
+            (*info).thread = (which as usize + 1) as Handle;
+            (*info).process_id = which as u32 + 1;
+            (*info).thread_id = which as u32 + 1;
+        }
+    }
+    1
 }

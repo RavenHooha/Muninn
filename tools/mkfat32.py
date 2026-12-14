@@ -104,6 +104,12 @@ threads = os.path.join(root, "userland", "threads", "target",
 if os.path.exists(threads):
     files.append(("THREADS", "EXE", io.open(threads, "rb").read()))
 
+# And one that starts another program.
+launcher = os.path.join(root, "userland", "launcher", "target",
+                        "x86_64-pc-windows-msvc", "release", "launcher.exe")
+if os.path.exists(launcher):
+    files.append(("LAUNCHER", "EXE", io.open(launcher, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))

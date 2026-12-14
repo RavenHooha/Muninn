@@ -57,8 +57,21 @@ impl AddressSpace {
         let table = unsafe { &mut *table_at(phys_offset, pml4) };
         table.zero();
 
-        let (active, _) = Cr3::read();
-        let kernel = unsafe { &*table_at(phys_offset, active) };
+        // The kernel's own tables, not whatever happens to be loaded.
+        //
+        // Reading the live CR3 is correct only while this is called from
+        // the kernel's own startup, where the kernel's tables are what is
+        // active. Called from a system call it is not: the loaded tables
+        // belong to the program that asked, and that program's user slot
+        // is occupied by definition - by the program itself. The symptom
+        // was "slot 16 is not free", which reads like a kernel
+        // configuration problem and is really a program being used as the
+        // template for its own child.
+        //
+        // Falling back to the live tables keeps bring-up working for the
+        // moment before the kernel's tables have been recorded.
+        let source = kernel_tables().unwrap_or_else(|| Cr3::read().0);
+        let kernel = unsafe { &*table_at(phys_offset, source) };
 
         for (i, entry) in kernel.iter().enumerate() {
             if i == USER_SLOT {

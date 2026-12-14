@@ -1978,6 +1978,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     dll_exports();
     dll_loading(frames);
     program_threads(frames);
+    launching(frames);
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -2623,6 +2624,56 @@ fn program_threads(frames: &mut (impl x86_64::structures::paging::FrameAllocator
         other => {
             serial_println!("  it did not finish the way it said it would: {:?}", other);
             check::record("a program makes a thread", false,
+                          "the program did not finish properly");
+        }
+    }
+}
+
+/// Runs a program that starts another program.
+///
+/// The line between a program loader and an operating system. Everything
+/// underneath has existed for a while - laying out a PE, resolving its
+/// imports, placing its libraries, running it in ring 3 - but only the
+/// kernel's own startup could ask for any of it, so the set of programs
+/// that could ever run was the set compiled into this file.
+fn launching(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
+    serial_println!("");
+    serial_println!("  ---- one program starts another ----");
+    let Some(bytes) = vfs::read("LAUNCHER.EXE") else {
+        serial_println!("  no LAUNCHER.EXE on any volume");
+        check::absent("a program starts a program", "nothing to run");
+        return;
+    };
+    if !win32::load() {
+        check::absent("a program starts a program", "no shim to start it through");
+        return;
+    }
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record("a program starts a program", false, "the image was refused");
+            return;
+        }
+    };
+
+    let phys_offset = memory::phys_offset();
+    match user::run_pe(phys_offset, frames, &image, &bytes) {
+        Some(7) => {
+            serial_println!("  it ran, and exited with 7");
+            check::record("a program starts a program", true,
+                          "ring 3 asked for a process and got one");
+        }
+        Some(90) => {
+            check::record("a program starts a program", false, "CreateProcess refused");
+        }
+        Some(91) => {
+            check::record("a program starts a program", false,
+                          "it claimed to start a file that does not exist");
+        }
+        other => {
+            serial_println!("  it did not finish the way it said it would: {:?}", other);
+            check::record("a program starts a program", false,
                           "the program did not finish properly");
         }
     }

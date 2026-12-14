@@ -391,6 +391,28 @@ pub unsafe fn attach_process(p: *mut crate::process::Process) {
     }
 }
 
+/// Attaches a process and hands back whatever was attached before.
+///
+/// For code that has to borrow a thread's attachment and give it back.
+/// Laying out a process does: it needs the new process attached while it
+/// writes into that address space, and the thread it runs on may already
+/// be running a program of its own - which is exactly the case when one
+/// program asks for another. Detaching unconditionally afterwards left
+/// the caller with no process, so the next switch back to it loaded the
+/// kernel's tables and it faulted in ring 3 with nothing mapped.
+///
+/// # Safety
+/// As `attach_process`.
+pub unsafe fn swap_process(p: *mut crate::process::Process) -> *mut crate::process::Process {
+    unsafe {
+        let t = threads();
+        let i = t.current;
+        let was = t.list[i].process;
+        t.list[i].process = p;
+        was
+    }
+}
+
 pub fn detach_process() {
     unsafe {
         let t = threads();

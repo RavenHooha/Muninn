@@ -863,9 +863,16 @@ pub fn prepare_pe(
     // nanoseconds wide and it was hit on the first boot that armed the
     // timer.
     let process = alloc::boxed::Box::into_raw(process);
+    // Borrowed, not taken. The thread laying a program out may already
+    // be running one - which is exactly what happens when a program asks
+    // for another program - and handing its attachment back at the end
+    // is the difference between that caller carrying on and resuming in
+    // ring 3 under the kernel's page tables with nothing of its own
+    // mapped. Detaching unconditionally here is what made the first
+    // `CreateProcess` fault in the *parent* after the child succeeded.
+    let was_current = unsafe { crate::process::become_current(process) };
+    let was_attached = unsafe { crate::thread::swap_process(process) };
     unsafe {
-        crate::process::become_current(process);
-        crate::thread::attach_process(process);
         // An interrupt from ring 3 lands on this thread's own stack
         // rather than on whichever one the boot set up, which is the
         // same stack for every thread.
@@ -1226,8 +1233,8 @@ pub fn prepare_pe(
     // several.
     unsafe {
         AddressSpace::restore(kernel_space);
-        crate::process::become_current(core::ptr::null_mut());
-        crate::thread::detach_process();
+        crate::process::become_current(was_current);
+        crate::thread::swap_process(was_attached);
     }
     Some(process as u64)
 }
@@ -1950,5 +1957,74 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64) -> Option<usize> {
     );
     crate::serial_println!("  thread {} starts at {:#x} on a stack at {:#x}",
                            which, entry, stack_top);
+    Some(which)
+}
+
+// ---- starting a program from ring 3 ----------------------------------
+
+/// Where a newly created process begins, on the kernel side.
+extern "C" fn process_runner() -> ! {
+    let process = crate::thread::start_arg();
+    let status = unsafe { run_prepared(process) };
+    crate::serial_println!("  a program started by another finished with {:?}", status);
+    unsafe { release(process, &mut crate::memory::GlobalFrames) };
+    crate::thread::finish()
+}
+
+/// Loads a program by name and starts it in a process of its own.
+///
+/// This is the call that turns a program loader into an operating
+/// system. Everything it needs has existed for a while - laying out a
+/// PE, resolving its imports, placing its libraries, running it in ring
+/// 3 - but only the kernel's own startup could ask for it, so the set of
+/// programs that could ever run was the set compiled into the check
+/// list. A program that can start another program is the difference
+/// between demonstrating a capability and having one.
+///
+/// It became possible when the frame allocator stopped being a local in
+/// `main`: laying out a process needs frames, and until there was a way
+/// to reach them from a system call there was no way to do this at all.
+///
+/// Returns which kernel thread is running it, which is what the caller
+/// waits on - the same handle `spawn_thread` gives, because from the
+/// caller's side waiting for a thread and waiting for a program are the
+/// same act.
+///
+/// # Safety
+/// Called from a system call, with the caller's tables active.
+pub unsafe fn spawn_process(name: &str) -> Option<usize> {
+    let bytes = crate::vfs::read(name)?;
+
+    // Which loader, decided by what the file actually is rather than by
+    // its name. A program asking to run something is not required to
+    // know which format it is in, and the extension is not evidence.
+    let process = if crate::elf::looks_like_elf(&bytes) {
+        let image = crate::elf::parse(&bytes).ok()?;
+        prepare_elf(
+            crate::memory::phys_offset(),
+            &mut crate::memory::GlobalFrames,
+            &image,
+            &bytes,
+        )?
+    } else {
+        if !crate::win32::load() {
+            crate::serial_println!("  no shim loaded - a PE cannot be started");
+            return None;
+        }
+        let image = crate::pe::parse(&bytes).ok()?;
+        if image.is_dll {
+            crate::serial_println!("  {} is a library, not a program", name);
+            return None;
+        }
+        prepare_pe(
+            crate::memory::phys_offset(),
+            &mut crate::memory::GlobalFrames,
+            &image,
+            &bytes,
+        )?
+    };
+
+    let which = crate::thread::spawn_with("program", process_runner, process);
+    crate::serial_println!("  started {} as thread {}", name, which);
     Some(which)
 }

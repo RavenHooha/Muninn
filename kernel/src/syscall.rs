@@ -71,6 +71,8 @@ pub const SYS_SPAWN: u64 = 10;
 pub const SYS_JOINED: u64 = 11;
 /// `leave()` - this thread is done; the process is not.
 pub const SYS_LEAVE: u64 = 12;
+/// `run(name, len)` - start another program, or REFUSED.
+pub const SYS_RUN: u64 = 13;
 
 /// What a call returns when it will not do what was asked. Not an
 /// errno - there is no errno yet, and inventing one before anything
@@ -203,6 +205,12 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_SIZE => crate::vfs::size(r.rdi).map_or(REFUSED, |n| n as u64),
         SYS_SEEK => crate::vfs::seek(r.rdi, r.rsi as i64, r.rdx as u32)
             .map_or(REFUSED, |n| n as u64),
+        SYS_RUN => match name_from_user(r.rdi, r.rsi) {
+            Some(name) => unsafe {
+                crate::user::spawn_process(&name).map_or(REFUSED, |n| n as u64)
+            },
+            None => REFUSED,
+        },
         SYS_SPAWN => unsafe {
             crate::user::spawn_thread(r.rdi, r.rsi).map_or(REFUSED, |n| n as u64)
         },
