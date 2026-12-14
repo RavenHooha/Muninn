@@ -36,6 +36,9 @@ PIECES = [
     ("REALWIN.EXE",
      "userland/realwin/target/release/realwin.exe",
      ("userland/realwin",)),
+    ("LINUX.ELF",
+     "userland/linux/target/x86_64-unknown-none/release/linuxhello",
+     ("userland/linux",)),
 ]
 
 

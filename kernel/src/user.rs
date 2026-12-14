@@ -467,6 +467,19 @@ pub const HEAP_SIZE: u64 = 2 * 1024 * 1024;
 /// Rounded to sixteen, which is what the ABI wants for anything that
 /// might hold a type with an alignment, and cheap enough not to think
 /// about.
+/// Where the program's heap currently ends.
+///
+/// `brk` asks for this and, given it unchanged, concludes that the call
+/// is not available and falls back to `mmap` - which is the behaviour
+/// wanted here, because the heap this kernel hands out is a bump
+/// allocator with no way to give the end back.
+pub fn heap_break() -> u64 {
+    match crate::process::current() {
+        Some(p) => HEAP + p.heap_used.load(core::sync::atomic::Ordering::Relaxed),
+        None => 0,
+    }
+}
+
 pub fn alloc(bytes: u64) -> u64 {
     if bytes == 0 || bytes > HEAP_SIZE {
         return 0;
@@ -1291,4 +1304,198 @@ unsafe extern "C" fn enter(rip: u64, rsp: u64, arg: u64, ret_slot: u64) {
         uss = const USER_SS,
         ucs = const USER_CS,
     )
+}
+
+// ---- Linux programs --------------------------------------------------
+
+/// Where a Linux program's thread-local block goes.
+///
+/// The same region the Windows thread block uses, because a program is
+/// one or the other and never both.
+const TLS_BLOCK: u64 = PE_TEB;
+
+/// Lays out a statically linked ELF and makes it runnable.
+///
+/// Deliberately a separate function from `prepare_pe` rather than a
+/// branch inside it. They share the region layout and nothing else: a PE
+/// needs base relocations applied, an import table filled in against a
+/// shim, and a thread block built; an ELF needs its segments copied to
+/// the addresses its own headers name and a stack laid out the way a C
+/// runtime expects to find one. Folding both into one function would
+/// mean a long sequence of `if windows` inside steps that have nothing
+/// to do with each other.
+///
+/// What a program finds at `_start`, which is the part that is easy to
+/// get subtly wrong: `rsp` points at `argc`, followed by that many
+/// argument pointers, a NULL, the environment pointers, another NULL,
+/// and then the auxiliary vector as type/value pairs ending in a zero
+/// type. A program with no C runtime ignores all of it; a static musl
+/// binary reads the auxiliary vector before it will run `main`, which is
+/// why the entries are here rather than left for later.
+pub fn prepare_elf(
+    phys_offset: VirtAddr,
+    frames: &mut FrameAlloc,
+    image: &crate::elf::Image,
+    bytes: &[u8],
+) -> Option<u64> {
+    let (low, high) = image.extent();
+    // It has to fit in the window the regions below leave for it, and it
+    // has to be linked for that window rather than somewhere else. A
+    // relocatable object linked against zero would need a base applied to
+    // every segment and its entry point, which is the next piece of work
+    // and not this one.
+    if image.relocatable || low < PE_BASE || high > PE_BASE + PE_WINDOW {
+        crate::serial_println!(
+            "  elf wants {:#x}..{:#x}, the window is {:#x}..{:#x}{}",
+            low, high, PE_BASE, PE_BASE + PE_WINDOW,
+            if image.relocatable { " (and it is relocatable)" } else { "" });
+        return None;
+    }
+
+    let mut process = alloc::boxed::Box::new(crate::process::Process::new(
+        crate::process::next_id(),
+        AddressSpace::new(phys_offset, frames)?,
+        0,
+    ));
+    process.abi = crate::process::Abi::Linux;
+
+    let rw = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE;
+
+    {
+        let mut m = unsafe { process.space.mapper() };
+        for (start, len) in [
+            (PE_BASE, PE_WINDOW),
+            (HEAP, HEAP_SIZE),
+            (PE_STACK, PE_STACK_SIZE),
+            (TLS_BLOCK, PE_BLOCKS),
+        ] {
+            let mut at = start;
+            while at < start + len {
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+                let frame = frames.allocate_frame()?;
+                unsafe {
+                    m.map_to_with_table_flags(
+                        page, frame, rw, AddressSpace::parent_flags(), frames,
+                    )
+                    .ok()?
+                    .ignore()
+                };
+                at += 0x1000;
+            }
+        }
+    }
+
+    let kernel_space = unsafe { process.space.activate() };
+
+    let stack_top = unsafe {
+        // Zeroed before the program can see any of it. A segment's
+        // memory size above its file size is `.bss` and has to read as
+        // zero; so does a stack, because a C runtime walks the auxiliary
+        // vector until it finds a zero type.
+        for (start, len) in [
+            (PE_BASE, PE_WINDOW),
+            (HEAP, HEAP_SIZE),
+            (PE_STACK, PE_STACK_SIZE),
+            (TLS_BLOCK, PE_BLOCKS),
+        ] {
+            core::ptr::write_bytes(start as *mut u8, 0, len as usize);
+        }
+
+        for s in &image.segments {
+            let from = s.file_offset as usize;
+            let n = s.file_size as usize;
+            core::ptr::copy_nonoverlapping(
+                bytes[from..from + n].as_ptr(),
+                s.vaddr as *mut u8,
+                n,
+            );
+        }
+
+        // The thread-local block, if it has one. Laid out the way the
+        // x86-64 ABI says: the block sits *below* the thread pointer and
+        // the thread pointer itself holds its own address, because
+        // thread-local variables are addressed as negative offsets from
+        // FS and the runtime reads `fs:[0]` to get the pointer back.
+        if let Some(tls) = image.tls {
+            let size = tls.mem_size.next_multiple_of(tls.align.max(16));
+            let pointer = TLS_BLOCK + size;
+            if size + 16 <= PE_BLOCKS {
+                let from = tls.file_offset as usize;
+                let n = tls.file_size as usize;
+                core::ptr::copy_nonoverlapping(
+                    bytes[from..from + n].as_ptr(),
+                    (pointer - tls.mem_size) as *mut u8,
+                    n,
+                );
+                (pointer as *mut u64).write(pointer);
+                process.fs_base.store(pointer, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        build_initial_stack(image.entry)
+    };
+
+    unsafe { AddressSpace::restore(kernel_space) };
+
+    process.entry = image.entry;
+    process.stack = stack_top;
+    process.teb = 0;
+    Some(alloc::boxed::Box::into_raw(process) as u64)
+}
+
+/// Writes argc, argv, envp and the auxiliary vector, and returns the
+/// stack pointer a program should start on.
+///
+/// # Safety
+/// The target's page tables must be active.
+unsafe fn build_initial_stack(entry: u64) -> u64 {
+    const AT_NULL: u64 = 0;
+    const AT_PHDR: u64 = 3;
+    const AT_PAGESZ: u64 = 6;
+    const AT_ENTRY: u64 = 9;
+    const AT_RANDOM: u64 = 25;
+
+    unsafe {
+        let top = PE_STACK + PE_STACK_SIZE;
+
+        // Sixteen bytes of seed for the stack guard, which AT_RANDOM
+        // points at. Not random; see `getrandom` for why saying so
+        // matters.
+        let seed_at = top - 32;
+        let mut seed = crate::time::cycles();
+        for i in 0..16u64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed_at + i) as *mut u8).write((seed >> 33) as u8);
+        }
+
+        // The program's own name, for argv[0].
+        let name = b"program\0";
+        let name_at = seed_at - name.len() as u64;
+        core::ptr::copy_nonoverlapping(name.as_ptr(), name_at as *mut u8, name.len());
+
+        // argc, one pointer, a NULL, an empty environment, and four
+        // auxiliary pairs plus the terminator: thirteen words. Rounded
+        // so that `rsp` lands on sixteen, which is what the ABI promises
+        // and what a C runtime's SSE prologue assumes.
+        let words: [u64; 14] = [
+            1,            // argc
+            name_at,      // argv[0]
+            0,            // argv terminator
+            0,            // envp terminator
+            AT_PHDR, 0,   // no program headers mapped; a static binary
+                          // that needs them would notice the zero
+            AT_PAGESZ, 0x1000,
+            AT_ENTRY, entry,
+            AT_RANDOM, seed_at,
+            AT_NULL, 0,
+        ];
+        let bytes = core::mem::size_of_val(&words) as u64;
+        let at = (name_at - bytes) & !0xF;
+        core::ptr::copy_nonoverlapping(words.as_ptr(), at as *mut u64, words.len());
+        at
+    }
 }

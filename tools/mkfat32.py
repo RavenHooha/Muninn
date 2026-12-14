@@ -70,6 +70,13 @@ real = os.path.join(root, "userland", "realwin", "target", "release", "realwin.e
 if os.path.exists(real):
     files.append(("REALWIN", "EXE", io.open(real, "rb").read()))
 
+# And a Linux one, built by a toolchain that has never heard of this
+# kernel either - but which asks for nothing except system calls.
+linux = os.path.join(root, "userland", "linux", "target",
+                     "x86_64-unknown-none", "release", "linuxhello")
+if os.path.exists(linux):
+    files.append(("LINUX", "ELF", io.open(linux, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))

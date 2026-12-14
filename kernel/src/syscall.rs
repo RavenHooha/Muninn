@@ -137,6 +137,18 @@ extern "C" fn dispatch(r: &mut Regs) {
     let called = r.rax;
     CALLS.fetch_add(1, Ordering::Relaxed);
 
+    // Which table this program is asking for. A Linux binary and one
+    // of ours both arrive here with a number in `rax`, and the numbers
+    // mean different things.
+    if matches!(
+        crate::process::current().map(|p| p.abi),
+        Some(crate::process::Abi::Linux)
+    ) {
+        r.rax = linux(r);
+        crate::trace!(CallOut, called, r.rcx, r.rax);
+        return;
+    }
+
     r.rax = match r.rax {
         SYS_EXIT => {
             // Put the kernel's own block back in KERNEL_GS_BASE before
@@ -354,4 +366,255 @@ fn mask() {
             | RFlags::ALIGNMENT_CHECK
             | RFlags::NESTED_TASK,
     );
+}
+
+// ---- the Linux interface ---------------------------------------------
+
+/// Linux x86-64 call numbers, as far as anything here answers them.
+///
+/// Only the ones that are actually reached. The list grows by running a
+/// binary and reading what it asked for, which is why an unknown call
+/// says its number rather than failing quietly - an unimplemented call
+/// that returns zero looks like a call that worked, and a C runtime will
+/// build on the lie for a while before falling over somewhere unrelated.
+mod linux_nr {
+    pub const READ: u64 = 0;
+    pub const WRITE: u64 = 1;
+    pub const OPEN: u64 = 2;
+    pub const CLOSE: u64 = 3;
+    pub const LSEEK: u64 = 8;
+    pub const MMAP: u64 = 9;
+    pub const MPROTECT: u64 = 10;
+    pub const MUNMAP: u64 = 11;
+    pub const BRK: u64 = 12;
+    pub const IOCTL: u64 = 16;
+    pub const WRITEV: u64 = 20;
+    pub const GETPID: u64 = 39;
+    pub const EXIT: u64 = 60;
+    pub const ARCH_PRCTL: u64 = 158;
+    pub const SET_TID_ADDRESS: u64 = 218;
+    pub const EXIT_GROUP: u64 = 231;
+    pub const OPENAT: u64 = 257;
+    pub const GETRANDOM: u64 = 318;
+}
+
+/// Linux reports failure as a negative errno in `rax`, not as a flag.
+/// These are the handful this kernel can honestly return.
+mod errno {
+    pub const EPERM: u64 = -1i64 as u64;
+    pub const EBADF: u64 = -9i64 as u64;
+    pub const ENOMEM: u64 = -12i64 as u64;
+    pub const EINVAL: u64 = -22i64 as u64;
+    pub const ENOTTY: u64 = -25i64 as u64;
+    pub const ENOSYS: u64 = -38i64 as u64;
+}
+
+/// `arch_prctl(ARCH_SET_FS, addr)`. Linux keeps thread-local storage
+/// behind FS where Windows keeps its thread block behind GS, so a static
+/// C runtime sets this before it does anything else and reads through it
+/// forever after.
+const ARCH_SET_FS: u64 = 0x1002;
+const ARCH_GET_FS: u64 = 0x1003;
+const IA32_FS_BASE: u32 = 0xC000_0100;
+
+/// The three descriptors a program may assume exist without opening
+/// them. Only the two output ones do anything; reading standard input
+/// reports end of file, which is true - there is no console input routed
+/// to a program yet.
+const STDIN: u64 = 0;
+const STDOUT: u64 = 1;
+const STDERR: u64 = 2;
+
+fn linux(r: &mut Regs) -> u64 {
+    use linux_nr as nr;
+    match r.rax {
+        nr::WRITE => {
+            if r.rdi == STDOUT || r.rdi == STDERR {
+                write(r.rsi, r.rdx)
+            } else {
+                errno::EBADF
+            }
+        }
+
+        // `writev` rather than `write` is what a C runtime usually
+        // reaches for, because one call can emit a format string and its
+        // arguments without joining them first.
+        nr::WRITEV => {
+            if r.rdi != STDOUT && r.rdi != STDERR {
+                return errno::EBADF;
+            }
+            writev(r.rsi, r.rdx)
+        }
+
+        nr::READ => {
+            if r.rdi == STDIN {
+                0
+            } else {
+                match read(r.rdi, r.rsi, r.rdx) {
+                    REFUSED => errno::EBADF,
+                    n => n,
+                }
+            }
+        }
+
+        nr::OPEN => match open(r.rdi, name_length(r.rdi)) {
+            0 => errno::EPERM,
+            h => h,
+        },
+        // `openat` with AT_FDCWD is how a modern libc spells `open`. The
+        // directory argument is ignored because there is one directory.
+        nr::OPENAT => match open(r.rsi, name_length(r.rsi)) {
+            0 => errno::EPERM,
+            h => h,
+        },
+
+        nr::CLOSE => {
+            if crate::vfs::close(r.rdi) { 0 } else { errno::EBADF }
+        }
+
+        nr::LSEEK => crate::vfs::seek(r.rdi, r.rsi as i64, r.rdx as u32)
+            .map_or(errno::EINVAL, |n| n as u64),
+
+        // Anonymous memory only, and served out of the same bump heap
+        // the native `alloc` uses. A file-backed mapping would need the
+        // page tables changed under a running program, which is a real
+        // piece of work and not one to fake.
+        nr::MMAP => {
+            const MAP_ANONYMOUS: u64 = 0x20;
+            if r.r10 & MAP_ANONYMOUS == 0 {
+                return errno::ENOSYS;
+            }
+            match crate::user::alloc(r.rsi) {
+                0 => errno::ENOMEM,
+                at => at,
+            }
+        }
+        // Nothing is ever handed back, so unmapping is a no-op that
+        // reports success. Saying otherwise would make a C runtime
+        // believe its own teardown failed.
+        nr::MUNMAP => 0,
+        // Every mapping a program gets is already readable and writable.
+        nr::MPROTECT => 0,
+
+        // `brk` is the older way to ask for memory. Reporting the
+        // current break unchanged is the documented way to say "no",
+        // and every libc worth the name then falls back to `mmap`.
+        nr::BRK => crate::user::heap_break(),
+
+        // A C runtime calls this to find out whether its output is a
+        // terminal. It is not one, and ENOTTY is how that is said.
+        nr::IOCTL => errno::ENOTTY,
+
+        nr::GETPID | nr::SET_TID_ADDRESS => {
+            crate::process::current().map_or(1, |p| p.id)
+        }
+
+        nr::ARCH_PRCTL => match r.rdi {
+            ARCH_SET_FS => {
+                if !crate::user::readable(r.rsi, 8) {
+                    return errno::EINVAL;
+                }
+                crate::process::set_fs_base(r.rsi);
+                unsafe {
+                    x86_64::registers::model_specific::Msr::new(IA32_FS_BASE).write(r.rsi)
+                };
+                0
+            }
+            ARCH_GET_FS => {
+                let base = crate::process::fs_base();
+                if crate::user::writable(r.rsi, 8) {
+                    unsafe { (r.rsi as *mut u64).write_volatile(base) };
+                    0
+                } else {
+                    errno::EINVAL
+                }
+            }
+            _ => errno::EINVAL,
+        },
+
+        // Not random, and labelled as such. A program that needs real
+        // entropy should fail loudly rather than be handed a pattern and
+        // told it is random; this exists so that a C runtime's stack
+        // guard setup does not stop the program before `main`.
+        nr::GETRANDOM => {
+            if !crate::user::writable(r.rdi, r.rsi) {
+                return errno::EINVAL;
+            }
+            let mut seed = crate::time::cycles();
+            for i in 0..r.rsi {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                unsafe { ((r.rdi + i) as *mut u8).write_volatile((seed >> 33) as u8) };
+            }
+            r.rsi
+        }
+
+        // `exit` and `exit_group` differ only in whether other threads
+        // in the process are taken with it, and a program here has one
+        // thread, so they are the same call.
+        //
+        // The same care as the native exit: KERNEL_GS_BASE goes back
+        // before anything else can happen, because this path does not
+        // leave through the stub whose trailing `swapgs` would do it.
+        nr::EXIT | nr::EXIT_GROUP => {
+            unsafe {
+                x86_64::registers::model_specific::KernelGsBase::write(
+                    x86_64::VirtAddr::new(crate::percpu::block_address()),
+                );
+            }
+            record_exit(r.rdi);
+            crate::user::stopped();
+            unsafe { leave_user() }
+        }
+
+        other => {
+            crate::serial_println!(
+                "  linux call {} not implemented (args {:#x} {:#x} {:#x})",
+                other, r.rdi, r.rsi, r.rdx);
+            errno::ENOSYS
+        }
+    }
+}
+
+/// Walks an array of `iovec { base, len }` and writes each in turn.
+///
+/// Bounded at a thousand entries, because the count comes from the
+/// program and a loop over a number it chose is a loop it controls.
+fn writev(iov: u64, count: u64) -> u64 {
+    const IOVEC: u64 = 16;
+    if count > 1024 {
+        return errno::EINVAL;
+    }
+    if !crate::user::readable(iov, count * IOVEC) {
+        return errno::EINVAL;
+    }
+    let mut total = 0u64;
+    for i in 0..count {
+        let at = iov + i * IOVEC;
+        let base = unsafe { (at as *const u64).read_volatile() };
+        let len = unsafe { ((at + 8) as *const u64).read_volatile() };
+        if len == 0 {
+            continue;
+        }
+        let n = write(base, len);
+        if n == REFUSED {
+            return if total > 0 { total } else { errno::EINVAL };
+        }
+        total += n;
+    }
+    total
+}
+
+/// How long a NUL-terminated path from a program is, bounded.
+fn name_length(at: u64) -> u64 {
+    let mut n = 0u64;
+    while n < 255 {
+        if !crate::user::readable(at + n, 1) {
+            break;
+        }
+        if unsafe { ((at + n) as *const u8).read_volatile() } == 0 {
+            break;
+        }
+        n += 1;
+    }
+    n
 }

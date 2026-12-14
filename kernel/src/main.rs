@@ -40,6 +40,7 @@ pub static LATENCY: Latency = Latency(
     core::sync::atomic::AtomicU64::new(0),
 );
 pub mod diag;
+pub mod elf;
 pub mod exec;
 mod fat;
 pub mod gdt;
@@ -356,6 +357,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     println!("");
     let (good, total) = check::tally();
     println!("  ---- verdict: {} of {} ----", good, total);
+    if check::lost() > 0 {
+        println!("  WARNING: {} check(s) ran and were not recorded", check::lost());
+    }
     check::report();
     println!("");
     if good == total {
@@ -440,6 +444,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     let (good, total) = check::tally();
     println!("");
     println!("  ---- verdict: {} of {} ----", good, total);
+    if check::lost() > 0 {
+        println!("  WARNING: {} check(s) ran and were not recorded", check::lost());
+    }
     check::report();
     // Written before the prompt, not at it. There is no keyboard on the
     // laptop this is really for, so a result that has to be asked for
@@ -1943,6 +1950,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
     windows(frames);
     windows_for_real(frames);
     two_at_once(frames);
+    linux_program(frames);
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -2331,4 +2339,71 @@ fn panic(info: &PanicInfo) -> ! {
     serial_raw!("{}", info);
     screen::_print(format_args!("\n  PANIC: {}\n", info));
     halt()
+}
+
+/// Runs a Linux program.
+///
+/// The second foreign interface, and much the easier one. A Windows
+/// binary needs a hundred and one hand-written functions to resolve its
+/// imports against; a statically linked ELF asks the kernel directly,
+/// with a number in `rax`, against an interface that is written down and
+/// has not moved in twenty years. There is no import table, no base
+/// relocation, and nothing to fake.
+///
+/// What this proves is the pair underneath everything else on that side:
+/// that the loader reads ELF correctly, and that `syscall` with Linux
+/// numbering reaches the handler it should. A static musl binary is the
+/// real target and needs more - an auxiliary vector it believes, a
+/// thread pointer through `arch_prctl`, and a run of startup calls made
+/// before `main` - and all of it is easier to get right once these two
+/// are known to work rather than assumed.
+fn linux_program(frames: &mut memory::FrameAlloc) {
+    serial_println!("");
+    serial_println!("  ---- a linux binary ----");
+    let Some(bytes) = vfs::read("LINUX.ELF") else {
+        serial_println!("  no LINUX.ELF on any volume");
+        check::absent("runs a linux binary", "no ELF to run");
+        return;
+    };
+
+    let image = match elf::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record("runs a linux binary", false, "the image was refused");
+            return;
+        }
+    };
+    let (low, high) = image.extent();
+    serial_println!("  {} bytes, {} segments, entry {:#x}, {:#x}..{:#x}{}",
+                    bytes.len(), image.segments.len(), image.entry, low, high,
+                    if image.tls.is_some() { ", thread-local block" } else { "" });
+    for s in image.segments.iter() {
+        serial_println!("      {:#014x} {:>6} bytes  {}{}{}",
+                        s.vaddr, s.mem_size,
+                        if s.read { "r" } else { "-" },
+                        if s.write { "w" } else { "-" },
+                        if s.execute { "x" } else { "-" });
+    }
+
+    let phys_offset = memory::phys_offset();
+    let Some(process) = user::prepare_elf(phys_offset, frames, &image, &bytes) else {
+        check::record("runs a linux binary", false, "could not be laid out");
+        return;
+    };
+    // 42 rather than 0, so that "the program set this" is distinguishable
+    // from "nothing happened".
+    match unsafe { user::run_prepared(process) } {
+        Some(42) => {
+            serial_println!("  it ran, and exited with 42");
+            check::record("runs a linux binary", true,
+                          "a static ELF ran in ring 3 against the linux call numbers");
+        }
+        other => {
+            serial_println!("  it did not finish the way it said it would: {:?}", other);
+            check::record("runs a linux binary", false,
+                          "the binary ran but did not finish properly");
+        }
+    }
+    unsafe { user::release(process, frames) };
 }

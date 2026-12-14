@@ -207,6 +207,7 @@ fn build_programs(root: &Path) {
     for (label, dir) in [
         ("winhello.exe", "userland/win"),
         ("realwin.exe", "userland/realwin"),
+        ("linuxhello", "userland/linux"),
     ] {
         // "cargo" off PATH rather than $CARGO: the latter is the real
         // binary, which rejects `+nightly` because toolchain selection is
@@ -261,12 +262,13 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 7] = [
+    let items: [(&str, PathBuf); 8] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
         ("WINHELLO.EXE", root.join("userland/win/target/x86_64-pc-windows-msvc/release/winhello.exe")),
         ("REALWIN.EXE", root.join("userland/realwin/target/release/realwin.exe")),
+        ("LINUX.ELF", root.join("userland/linux/target/x86_64-unknown-none/release/linuxhello")),
         ("muninn-disk.img", root.join("target/muninn-disk.img")),
         ("muninn-stick.img", root.join("target/muninn-stick.img")),
     ];

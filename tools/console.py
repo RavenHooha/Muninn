@@ -74,6 +74,8 @@ def refuse_if_stale():
         ("userland/win/target/x86_64-pc-windows-msvc/release/winhello.exe",
          ("userland/win",)),
         ("userland/realwin/target/release/realwin.exe", ("userland/realwin",)),
+        ("userland/linux/target/x86_64-unknown-none/release/linuxhello",
+         ("userland/linux",)),
     ]
     for artifact, folders in pairs:
         at = os.path.join(ROOT, artifact)

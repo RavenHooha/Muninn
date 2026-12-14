@@ -400,6 +400,15 @@ fn install(t: &Thread) {
                     x86_64::VirtAddr::new(p.teb),
                 );
             }
+            // And FS, which is where a Linux program keeps its
+            // thread-local storage. Written directly rather than parked,
+            // because unlike GS there is no second register holding the
+            // kernel's own value - the kernel does not use FS at all, so
+            // the program's base can simply stay in it.
+            let fs = p.fs_base.load(core::sync::atomic::Ordering::Relaxed);
+            if fs != 0 {
+                x86_64::registers::model_specific::Msr::new(0xC000_0100).write(fs);
+            }
         },
         None => unsafe {
             crate::process::become_current(core::ptr::null_mut());

@@ -31,13 +31,43 @@ pub struct Check {
     pub note: &'static str,
 }
 
-static LOG: Mutex<[Option<Check>; 32]> = Mutex::new([const { None }; 32]);
+/// Room for every check, with margin.
+///
+/// This was 32, which was exactly the number of checks there were, and
+/// the overflow was silent: `push` looked for a free slot and did
+/// nothing at all when there was none. Adding one check therefore
+/// deleted the last four from the report, and the verdict went on saying
+/// "31 of 31" - because that was the number that fit, not the number
+/// that ran. An instrument that quietly drops readings is worse than one
+/// that breaks, and this one is the instrument the whole project is
+/// judged by.
+///
+/// So: room to spare, and a count of what did not fit, reported rather
+/// than discarded. The code declares 38 distinct checks today.
+const ROOM: usize = 96;
+
+static LOG: Mutex<[Option<Check>; ROOM]> = Mutex::new([const { None }; ROOM]);
+
+/// Checks that did not fit. Never silently zero.
+static LOST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn push(name: &'static str, outcome: Outcome, note: &'static str) {
     let mut l = LOG.lock();
     if let Some(slot) = l.iter().position(|c| c.is_none()) {
         l[slot] = Some(Check { name, outcome, note });
+    } else {
+        // Said out loud, and counted, so that a full table cannot be
+        // mistaken for a complete one.
+        LOST.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        crate::serial_println!(
+            "  check table full - '{}' was not recorded (raise check::ROOM)", name);
     }
+}
+
+/// How many checks were run and thrown away. Zero unless `ROOM` is too
+/// small, and worth printing either way.
+pub fn lost() -> usize {
+    LOST.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn record(name: &'static str, ok: bool, note: &'static str) {
@@ -93,6 +123,11 @@ pub fn as_text() -> alloc::string::String {
     let (good, total) = tally();
     let skipped = absences();
     let _ = writeln!(out, "muninn verdict: {} of {}", good, total);
+    if lost() > 0 {
+        let _ = writeln!(out,
+            "WARNING: {} check(s) ran and were not recorded - the table is too small",
+            lost());
+    }
     if skipped > 0 {
         let _ = writeln!(out, "{} not available on this machine", skipped);
     }

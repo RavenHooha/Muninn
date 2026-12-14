@@ -7,4 +7,4 @@ members = ["xtask"]
 # Same again for the user programs: they build for bare metal too,
 # and are not part of the kernel in any sense - that is the point
 # of them.
-exclude = ["kernel", "userland/hello", "userland/win", "userland/kernel32", "userland/realwin"]
+exclude = ["kernel", "userland/hello", "userland/win", "userland/kernel32", "userland/realwin", "userland/linux"]

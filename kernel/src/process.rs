@@ -181,8 +181,32 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 /// return path shared between programs, and a GS base left pointing at
 /// a dead program's thread block for the next one to pick up. None of
 /// those are mistakes you make twice if the state has an owner.
+/// Which interface a program expects to call the kernel through.
+///
+/// The registers barely differ - both put the call number in `rax` and
+/// the first three arguments in `rdi`, `rsi`, `rdx`, and Linux's fourth
+/// is `r10` only because `syscall` destroys `rcx`. What differs is the
+/// numbering, and the numbering is not something that can be guessed
+/// from a call: write is 1 in Linux and 1 here by coincidence, open is 2
+/// there and 5 here, and exit is 60 or 231 there and 0 here. A program
+/// asking for the wrong table gets a plausible answer to a question it
+/// did not ask, which is worse than a refusal.
+///
+/// So each process records what it is, decided by the loader that
+/// accepted it, and the dispatcher reads the table that belongs to it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Abi {
+    /// This kernel's own numbering, used by its own programs and by the
+    /// Windows shim, which is compiled against it.
+    Native,
+    /// The Linux x86-64 numbering.
+    Linux,
+}
+
 pub struct Process {
     pub id: u64,
+    /// Which system call table this program is asking for.
+    pub abi: Abi,
     /// Its own page tables. The kernel's slots are shared; this slot
     /// is the process, and it goes back to the frame pool when the
     /// process does.
@@ -197,6 +221,15 @@ pub struct Process {
     pub return_rsp: AtomicU64,
     /// Where its thread block is, for the GS base.
     pub teb: u64,
+    /// Where its thread-local storage is, for the FS base.
+    ///
+    /// Linux keeps thread-local storage behind FS where Windows keeps
+    /// its thread block behind GS, and a static C runtime sets this
+    /// through `arch_prctl` before it does anything else. It has to be
+    /// remembered rather than only written, because a thread switch
+    /// puts another program's registers in place and this one has to
+    /// get its own back.
+    pub fs_base: AtomicU64,
     /// Where it starts, and on what stack. Recorded when the program
     /// is laid out, used when something decides to run it - which may
     /// be a different thread at a later moment.
@@ -211,6 +244,8 @@ impl Process {
         Self {
             id,
             space,
+            abi: Abi::Native,
+            fs_base: AtomicU64::new(0),
             heap_used: AtomicU64::new(0),
             exited: AtomicU64::new(u64::MAX),
             return_rsp: AtomicU64::new(0),
@@ -286,4 +321,16 @@ impl AddressSpace {
     pub fn frame(&self) -> PhysFrame {
         self.pml4
     }
+}
+
+/// Records where the running program keeps its thread-local storage.
+pub fn set_fs_base(at: u64) {
+    if let Some(p) = current() {
+        p.fs_base.store(at, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What the running program last asked for, or zero.
+pub fn fs_base() -> u64 {
+    current().map_or(0, |p| p.fs_base.load(core::sync::atomic::Ordering::Relaxed))
 }
