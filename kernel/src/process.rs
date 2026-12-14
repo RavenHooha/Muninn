@@ -168,3 +168,89 @@ fn table_at(phys_offset: VirtAddr, frame: PhysFrame<Size4KiB>) -> *mut PageTable
     (phys_offset + frame.start_address().as_u64()).as_mut_ptr()
 }
 
+
+// ---- a process, and which one is running ----------------------------
+
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+
+/// Everything that belongs to one running program.
+///
+/// All of this was static until now, one copy of each, which works
+/// exactly as long as there is one program. It is also the shape of
+/// three separate bugs in one day: a heap cursor that did not reset, a
+/// return path shared between programs, and a GS base left pointing at
+/// a dead program's thread block for the next one to pick up. None of
+/// those are mistakes you make twice if the state has an owner.
+pub struct Process {
+    pub id: u64,
+    /// How much of its heap it has been handed.
+    pub heap_used: AtomicU64,
+    /// What it passed to exit, or `u64::MAX` while it still runs.
+    pub exited: AtomicU64,
+    /// The kernel stack pointer to go back to when it is finished. The
+    /// word it points at is the address to resume at, so returning is
+    /// a `ret`.
+    pub return_rsp: AtomicU64,
+    /// Where its thread block is, for the GS base.
+    pub teb: u64,
+    /// The top-level page table it ran under, for saying so afterwards.
+    pub cr3: u64,
+}
+
+impl Process {
+    pub fn new(id: u64, teb: u64) -> Self {
+        Self {
+            id,
+            heap_used: AtomicU64::new(0),
+            exited: AtomicU64::new(u64::MAX),
+            return_rsp: AtomicU64::new(0),
+            teb,
+            cr3: 0,
+        }
+    }
+}
+
+/// The address space is still owned by whoever is running the
+/// program, not by this. That is the next step and not this one: it
+/// matters when two of these exist at once, and until then moving it
+/// would be a larger change with nothing to show for it. What is here
+/// is the state that had no owner at all.
+
+/// The one holding the core.
+///
+/// A raw pointer, because the system call path reaches it from ring 3
+/// with no borrow of anything and cannot wait on a lock the program it
+/// is serving might be holding. Null means the kernel has the core.
+///
+/// One core runs user code today, so one of these is enough. It
+/// becomes per-CPU at the same time as the run queues do, and the
+/// comment is here so that whoever does that finds this.
+static CURRENT: AtomicPtr<Process> = AtomicPtr::new(core::ptr::null_mut());
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Makes this process the running one. Returns the previous, which is
+/// null unless something has gone wrong.
+///
+/// # Safety
+/// `p` must outlive the time it is current.
+pub unsafe fn become_current(p: *mut Process) -> *mut Process {
+    CURRENT.swap(p, Ordering::AcqRel)
+}
+
+pub fn current() -> Option<&'static Process> {
+    let p = CURRENT.load(Ordering::Acquire);
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &*p })
+    }
+}
+
+pub fn running() -> bool {
+    !CURRENT.load(Ordering::Acquire).is_null()
+}

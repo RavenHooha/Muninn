@@ -76,8 +76,17 @@ pub const REFUSED: u64 = u64::MAX;
 /// walked.
 const NAME_MAX: u64 = 64;
 
-/// Set when a program calls exit, read by the kernel that launched it.
-pub static EXITED: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Records what the running program passed to exit.
+///
+/// On the process rather than in a static, so that two programs cannot
+/// read each other's. The whole class of bug that produced today -
+/// a heap cursor that did not reset, a GS base left behind - came from
+/// state with no owner.
+fn record_exit(status: u64) {
+    if let Some(p) = crate::process::current() {
+        p.exited.store(status, Ordering::Release);
+    }
+}
 
 #[unsafe(naked)]
 unsafe extern "C" fn entry() {
@@ -118,7 +127,7 @@ extern "C" fn dispatch(r: &mut Regs) {
     CALLS.fetch_add(1, Ordering::Relaxed);
     r.rax = match r.rax {
         SYS_EXIT => {
-            EXITED.store(r.rdi, Ordering::Release);
+            record_exit(r.rdi);
             crate::user::stopped();
             // Nothing to return to. The program is over, and the kernel
             // picks up where it dropped into ring 3.
@@ -220,16 +229,35 @@ fn name_from_user(ptr: u64, len: u64) -> Option<alloc::string::String> {
     core::str::from_utf8(bytes).ok().map(alloc::string::String::from)
 }
 
-/// The kernel stack pointer to go back to when ring 3 is finished,
-/// parked by `user::enter` on the way down. The word it points at is
-/// the address to resume at, so getting back is a `ret`.
-pub static RETURN_RSP: AtomicU64 = AtomicU64::new(0);
+/// Where `user::enter` parks the kernel stack pointer to come back to.
+///
+/// One word, owned by the process, reached from assembly - so it is
+/// handed out as an address rather than as a borrow. Null when nothing
+/// is running, which `leave_user` treats as a reason to stop rather
+/// than a reason to jump.
+pub fn return_slot() -> u64 {
+    match crate::process::current() {
+        Some(p) => &p.return_rsp as *const AtomicU64 as u64,
+        None => 0,
+    }
+}
 
 /// Abandons the user program and goes back to where the kernel entered
 /// it. Not a return from anything - the ring 3 stack is dropped where
 /// it lies, because nothing on it is ours and nothing on it matters.
 pub unsafe fn leave_user() -> ! {
-    let rsp = RETURN_RSP.load(Ordering::Acquire);
+    let rsp = match crate::process::current() {
+        Some(p) => p.return_rsp.load(Ordering::Acquire),
+        None => 0,
+    };
+    if rsp == 0 {
+        // Nowhere to go. Halting says so; jumping to zero would say it
+        // as a fault somewhere else entirely.
+        crate::serial_println!("  a program tried to leave with nowhere to return to");
+        loop {
+            x86_64::instructions::hlt();
+        }
+    }
     unsafe {
         core::arch::asm!(
             "mov rsp, {rsp}",

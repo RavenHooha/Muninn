@@ -176,14 +176,16 @@ pub enum Program {
     Trespasser,
 }
 
-/// Set while ring 3 has the core, so a fault handler knows there is
-/// somewhere to go back to other than a halt.
-static RUNNING: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+/// Whether ring 3 has the core, which is the same question as whether
+/// there is a process. It used to be a flag kept beside the state it
+/// described; now the state has an owner and the flag is that owner
+/// existing.
 
 /// Called when a program exits of its own accord.
 pub fn stopped() {
-    RUNNING.store(false, core::sync::atomic::Ordering::Release);
+    // Nothing to do. The process stays current until whoever started
+    // it takes it back, which is the only code that knows when the
+    // memory behind it is safe to free.
 }
 
 /// Whether a ring 3 fault should print everything it knows.
@@ -203,7 +205,7 @@ pub fn explain_faults(on: bool) {
 }
 
 pub fn running() -> bool {
-    RUNNING.load(core::sync::atomic::Ordering::Acquire)
+    crate::process::running()
 }
 
 /// The top-level table the last program ran under, so the kernel can
@@ -228,9 +230,10 @@ pub const FAULTED: u64 = u64::MAX - 1;
 /// # Safety
 /// Only from a fault handler, and only when `running` is true.
 pub unsafe fn kill(what: &str) -> ! {
-    RUNNING.store(false, core::sync::atomic::Ordering::Release);
     crate::serial_println!("  ring 3 stopped: {}", what);
-    crate::syscall::EXITED.store(FAULTED, core::sync::atomic::Ordering::Release);
+    if let Some(p) = crate::process::current() {
+        p.exited.store(FAULTED, core::sync::atomic::Ordering::Release);
+    }
     unsafe { crate::syscall::leave_user() }
 }
 
@@ -326,15 +329,24 @@ pub fn run(
         };
     }
 
-    crate::syscall::EXITED.store(u64::MAX, core::sync::atomic::Ordering::Release);
-    RUNNING.store(true, core::sync::atomic::Ordering::Release);
+    // A process, for as long as the program runs. Leaked deliberately
+    // while it is current: the system call path reaches it by raw
+    // pointer from ring 3 and must not find it moved.
+    let process = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(
+        crate::process::Process::new(crate::process::next_id(), 0),
+    ));
+    unsafe { crate::process::become_current(process) };
     unsafe {
         match door {
-            Door::Iret => enter(CODE, STACK_TOP, arg),
-            Door::Sysret => enter_via_sysret(CODE, STACK_TOP, arg),
+            Door::Iret => enter(CODE, STACK_TOP, arg, crate::syscall::return_slot()),
+            Door::Sysret => enter_via_sysret(CODE, STACK_TOP, arg, crate::syscall::return_slot()),
         }
     };
-    RUNNING.store(false, core::sync::atomic::Ordering::Release);
+    let finished = unsafe { (*process).exited.load(core::sync::atomic::Ordering::Acquire) };
+    unsafe {
+        crate::process::become_current(core::ptr::null_mut());
+        drop(alloc::boxed::Box::from_raw(process));
+    }
 
     // Back in the kernel's own tables before anything else happens,
     // and then the process's pages go back to the pool. Its frames,
@@ -344,7 +356,7 @@ pub fn run(
         space.release(frames);
     }
 
-    match crate::syscall::EXITED.load(core::sync::atomic::Ordering::Acquire) {
+    match finished {
         u64::MAX => None,
         status => Some(status),
     }
@@ -362,7 +374,7 @@ pub fn run(
 /// Both exist because when one of them is refused, the other says
 /// whether the problem is the descriptors or the descent.
 #[unsafe(naked)]
-unsafe extern "C" fn enter_via_sysret(rip: u64, rsp: u64, arg: u64) {
+unsafe extern "C" fn enter_via_sysret(rip: u64, rsp: u64, arg: u64, ret_slot: u64) {
     core::arch::naked_asm!(
         "push rbp",
         "push rbx",
@@ -372,7 +384,7 @@ unsafe extern "C" fn enter_via_sysret(rip: u64, rsp: u64, arg: u64) {
         "push r15",
         "lea rax, [rip + 2f]",
         "push rax",
-        "mov [rip + {ret_rsp}], rsp",
+        "mov [rcx], rsp",
 
         "mov r8, rsi",           // user rsp, out of the way
         "mov rcx, rdi",          // sysret takes the target rip here
@@ -394,7 +406,6 @@ unsafe extern "C" fn enter_via_sysret(rip: u64, rsp: u64, arg: u64) {
         "pop rbx",
         "pop rbp",
         "ret",
-        ret_rsp = sym crate::syscall::RETURN_RSP,
     )
 }
 
@@ -419,8 +430,10 @@ pub const HEAP: u64 = crate::process::USER_BASE + 0x0020_0000;
 pub const HEAP_SIZE: u64 = 2 * 1024 * 1024;
 
 /// How much of it has been handed out, reset for each program.
-static HEAP_USED: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+// The cursor lives on the process. It was a static, and a static
+// cursor over a per-process region is a program handed memory the
+// previous one was using - which is why both loaders had to remember
+// to reset it, and why one of them forgetting would have been silent.
 
 /// `alloc(bytes)` - an address, or zero.
 ///
@@ -431,14 +444,17 @@ pub fn alloc(bytes: u64) -> u64 {
     if bytes == 0 || bytes > HEAP_SIZE {
         return 0;
     }
+    let Some(process) = crate::process::current() else {
+        return 0;
+    };
     let want = (bytes + 15) & !15;
-    let mut used = HEAP_USED.load(core::sync::atomic::Ordering::Relaxed);
+    let mut used = process.heap_used.load(core::sync::atomic::Ordering::Relaxed);
     loop {
         let Some(end) = used.checked_add(want) else { return 0 };
         if end > HEAP_SIZE {
             return 0;
         }
-        match HEAP_USED.compare_exchange_weak(
+        match process.heap_used.compare_exchange_weak(
             used,
             end,
             core::sync::atomic::Ordering::AcqRel,
@@ -503,7 +519,6 @@ pub fn run_image(
             };
         }
     }
-    HEAP_USED.store(0, core::sync::atomic::Ordering::Release);
 
     let kernel_space = unsafe { space.activate() };
     LAST_CR3.store(
@@ -561,22 +576,31 @@ pub fn run_image(
         }
     }
 
-    crate::syscall::EXITED.store(u64::MAX, core::sync::atomic::Ordering::Release);
-    RUNNING.store(true, core::sync::atomic::Ordering::Release);
+    // A process, for as long as the program runs. Leaked deliberately
+    // while it is current: the system call path reaches it by raw
+    // pointer from ring 3 and must not find it moved.
+    let process = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(
+        crate::process::Process::new(crate::process::next_id(), 0),
+    ));
+    unsafe { crate::process::become_current(process) };
     unsafe {
         match door {
-            Door::Iret => enter(image.entry, LOADED_STACK_TOP, 0),
-            Door::Sysret => enter_via_sysret(image.entry, LOADED_STACK_TOP, 0),
+            Door::Iret => enter(image.entry, LOADED_STACK_TOP, 0, crate::syscall::return_slot()),
+            Door::Sysret => enter_via_sysret(image.entry, LOADED_STACK_TOP, 0, crate::syscall::return_slot()),
         }
     };
-    RUNNING.store(false, core::sync::atomic::Ordering::Release);
+    let finished = unsafe { (*process).exited.load(core::sync::atomic::Ordering::Acquire) };
+    unsafe {
+        crate::process::become_current(core::ptr::null_mut());
+        drop(alloc::boxed::Box::from_raw(process));
+    }
 
     unsafe {
         AddressSpace::restore(kernel_space);
         space.release(frames);
     }
 
-    match crate::syscall::EXITED.load(core::sync::atomic::Ordering::Acquire) {
+    match finished {
         u64::MAX => None,
         status => Some(status),
     }
@@ -713,7 +737,6 @@ pub fn run_pe(
             }
         }
     }
-    HEAP_USED.store(0, core::sync::atomic::Ordering::Release);
 
     let kernel_space = unsafe { space.activate() };
     LAST_CR3.store(
@@ -948,8 +971,13 @@ pub fn run_pe(
     }
 
     let stack_top = PE_STACK_TOP;
-    crate::syscall::EXITED.store(u64::MAX, core::sync::atomic::Ordering::Release);
-    RUNNING.store(true, core::sync::atomic::Ordering::Release);
+    // A process, for as long as the program runs. Leaked deliberately
+    // while it is current: the system call path reaches it by raw
+    // pointer from ring 3 and must not find it moved.
+    let process = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(
+        crate::process::Process::new(crate::process::next_id(), 0),
+    ));
+    unsafe { crate::process::become_current(process) };
 
     // Hand GS over to the program. KERNEL_GS_BASE still holds this
     // core's block, so the system call stub's `swapgs` brings the
@@ -972,9 +1000,13 @@ pub fn run_pe(
         // shadow space the convention says a caller leaves for its
         // callee to spill the four register arguments into.
         let rsp = ((stack_top - 64) & !0xF) - 8;
-        enter(PE_BASE + image.entry_rva as u64, rsp, 0)
+        enter(PE_BASE + image.entry_rva as u64, rsp, 0, crate::syscall::return_slot())
     };
-    RUNNING.store(false, core::sync::atomic::Ordering::Release);
+    let finished = unsafe { (*process).exited.load(core::sync::atomic::Ordering::Acquire) };
+    unsafe {
+        crate::process::become_current(core::ptr::null_mut());
+        drop(alloc::boxed::Box::from_raw(process));
+    }
 
     // Both of them, and this is not belt and braces.
     //
@@ -1003,7 +1035,7 @@ pub fn run_pe(
         space.release(frames);
     }
 
-    match crate::syscall::EXITED.load(core::sync::atomic::Ordering::Acquire) {
+    match finished {
         u64::MAX => None,
         status => Some(status),
     }
@@ -1020,7 +1052,7 @@ pub fn run_pe(
 /// `leave_user` restores the kernel rsp parked below and executes the
 /// `ret` that was pushed before the descent.
 #[unsafe(naked)]
-unsafe extern "C" fn enter(rip: u64, rsp: u64, arg: u64) {
+unsafe extern "C" fn enter(rip: u64, rsp: u64, arg: u64, ret_slot: u64) {
     core::arch::naked_asm!(
         "push rbp",
         "push rbx",
@@ -1031,7 +1063,10 @@ unsafe extern "C" fn enter(rip: u64, rsp: u64, arg: u64) {
         // Where to resume, left on the stack for `leave_user`'s `ret`.
         "lea rax, [rip + 2f]",
         "push rax",
-        "mov [rip + {ret_rsp}], rsp",
+        // The fourth argument is where to park this, and it arrives in
+        // rcx - so it is used before rcx is reused for the program's
+        // own argument.
+        "mov [rcx], rsp",
 
         "mov rcx, rdx",          // the program's argument, out of the way
         "push {uss}",
@@ -1058,7 +1093,6 @@ unsafe extern "C" fn enter(rip: u64, rsp: u64, arg: u64) {
         "pop rbx",
         "pop rbp",
         "ret",
-        ret_rsp = sym crate::syscall::RETURN_RSP,
         uss = const USER_SS,
         ucs = const USER_CS,
     )
