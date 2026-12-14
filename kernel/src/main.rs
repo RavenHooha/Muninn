@@ -178,9 +178,19 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         println!("  tsc           {}.{:03} GHz, measured against the PIT",
                  hz / 1_000_000_000, (hz / 1_000_000) % 1000);
     } else {
-        println!("  tsc           could not be calibrated - timings in cycles only");
+        // Worth saying loudly. Every device timeout and the preemption
+        // window are expressed in milliseconds, so an uncalibrated clock
+        // is not a missing nicety - it decides whether the next twenty
+        // checks mean anything. The guess keeps them honest to within a
+        // factor of two.
+        println!("  tsc           not calibrated - assuming 3 GHz for every timeout");
     }
     check::record("tsc calibration", hz > 0, "measured against the 8254");
+    // Into the hardware dump as well, because this number decides what
+    // every millisecond in the kernel is worth. A boot that fails on
+    // half its devices should be able to show, from its own log, whether
+    // the clock underneath them was real.
+    crate::diag!("tsc {} Hz ({} ms = {} cycles)", hz, 200, time::ms(200));
 
     let caps = apic::caps();
     // MMIO must not be cached, which the bootloader's blanket physical

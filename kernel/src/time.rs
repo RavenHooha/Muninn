@@ -29,6 +29,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 static HZ: AtomicU64 = AtomicU64::new(0);
 
+/// The range a real timestamp counter can be in.
+///
+/// This exists because a calibration that goes wrong does not return an
+/// error, it returns a number. A number poisons every timeout in the
+/// kernel silently; an implausible number can at least be caught.
+/// Nothing shipping runs its TSC below 200 MHz or above 20 GHz.
+const FLOOR: u64 = 200_000_000;
+const CEILING: u64 = 20_000_000_000;
+
+pub fn plausible(hz: u64) -> bool {
+    (FLOOR..=CEILING).contains(&hz)
+}
+
 /// Measures the timestamp counter against the 8254 PIT.
 ///
 /// Nothing else on the machine tells us how fast the TSC runs. CPUID has
@@ -40,12 +53,48 @@ static HZ: AtomicU64 = AtomicU64::new(0);
 /// 1.193182 MHz, derived from the NTSC colour burst, on every PC since
 /// 1981. Channel 2 can be read without taking an interrupt, which is why
 /// it is the one used here.
+///
+/// This was wrong for months in a way that cost four evenings. It wrote
+/// 0xB2, which is mode 1, while the comment beside it said mode 0. In
+/// mode 1 the output pin goes *high* when the control word is written
+/// and only falls once the gate's rising edge is sampled, on the next
+/// PIT clock — up to 838 ns away. The loop below polled that pin with no
+/// check that it had fallen yet, so whenever the processor got there
+/// first it saw the pin still high from its own mode write and left
+/// after one iteration. That yields a frequency of a few thousand hertz:
+/// small, but positive, so it passed a `hz > 0` check and then made
+/// `ms()` return zero for every argument. Every device that waits on a
+/// clock failed at once, on the boots where the phase happened to land
+/// wrong, which is to say randomly. Mode 0 has no such state: the
+/// control word drives the pin low and only terminal count raises it.
+///
+/// Returns 0 if it could not get a believable answer, which the callers
+/// treat as "no calibration" rather than as a measurement.
 pub fn calibrate() -> u64 {
+    // Interrupts are still off this early, so the only thing that can
+    // stretch a window is an SMI, and an SMI can only make it look
+    // longer. Three goes, keep the smallest believable one.
+    let mut best = 0u64;
+    for _ in 0..3 {
+        let hz = measure_once();
+        if plausible(hz) && (best == 0 || hz < best) {
+            best = hz;
+        }
+    }
+    HZ.store(best, Ordering::Relaxed);
+    best
+}
+
+fn measure_once() -> u64 {
     use x86_64::instructions::port::Port;
     const PIT_HZ: u64 = 1_193_182;
     /// 10ms worth of ticks. Long enough to swamp the sampling error,
     /// short enough not to be noticed.
     const TICKS: u16 = (PIT_HZ / 100) as u16;
+    /// Roughly three seconds at any clock this code can run on. A
+    /// budget in cycles, because the thing being established here is
+    /// what a cycle is worth, so nothing else can be used to bound it.
+    const BUDGET: u64 = 10_000_000_000;
 
     unsafe {
         let mut gate = Port::<u8>::new(0x61);
@@ -53,26 +102,41 @@ pub fn calibrate() -> u64 {
         let mut ch2 = Port::<u8>::new(0x42);
 
         // Gate on, speaker off - we want the counter, not the noise.
+        // In mode 0 the gate simply enables counting, so it is raised
+        // once here and left alone; the old code toggled it to retrigger
+        // a one-shot it did not mean to be using.
         let old = gate.read();
         gate.write((old & 0xFC) | 0x01);
 
-        // Channel 2, lobyte then hibyte, mode 0: count down once and
-        // raise the output pin. No interrupt involved.
-        mode.write(0xB2);
+        // Channel 2, lobyte then hibyte, mode 0, binary. Writing this
+        // drives the output pin low and leaves it there until the count
+        // runs out, which is the unambiguous start state the previous
+        // version lacked.
+        mode.write(0xB0);
+
+        // Confirm it, rather than trusting it. A machine with no channel
+        // 2 wired to port 0x61 - and laptops without a speaker are the
+        // obvious candidate - never clears this bit, and saying "no
+        // calibration" is worth more than a fabricated frequency.
+        let mut spins = 0u64;
+        while gate.read() & 0x20 != 0 {
+            spins += 1;
+            if spins > 1_000_000 {
+                gate.write(old);
+                return 0;
+            }
+            core::hint::spin_loop();
+        }
+
+        // In mode 0 the low byte halts the counter and the high byte
+        // starts it, so the clock starts the instant after this pair.
         ch2.write((TICKS & 0xFF) as u8);
         ch2.write((TICKS >> 8) as u8);
 
-        // Dropping the gate and raising it reloads the counter.
-        let g = gate.read() & 0xFE;
-        gate.write(g);
-        gate.write(g | 1);
-
         let start = cycles();
         // Bit 5 of port 0x61 follows channel 2's output.
-        let mut spins = 0u64;
         while gate.read() & 0x20 == 0 {
-            spins += 1;
-            if spins > 1_000_000_000 {
+            if cycles() - start > BUDGET {
                 gate.write(old);
                 return 0;
             }
@@ -81,9 +145,7 @@ pub fn calibrate() -> u64 {
         let took = cycles() - start;
         gate.write(old);
 
-        let hz = took * 100;
-        HZ.store(hz, Ordering::Relaxed);
-        hz
+        took * 100
     }
 }
 
@@ -93,9 +155,16 @@ pub fn hz() -> u64 {
 
 /// Cycles in a given number of milliseconds, once calibrated. Falls back
 /// to a 3 GHz guess rather than returning nonsense.
+///
+/// The guard is `plausible` and not `hz != 0` deliberately. A timeout of
+/// zero is indistinguishable from a device that answered instantly, so a
+/// bad calibration does not announce itself here - it reports healthy
+/// hardware as broken, several subsystems at a time. Guessing 3 GHz is
+/// wrong by a factor of two at worst; trusting a bad measurement is
+/// wrong by a factor of a million.
 pub fn ms(n: u64) -> u64 {
     let hz = HZ.load(Ordering::Relaxed);
-    if hz == 0 { n * 3_000_000 } else { hz / 1000 * n }
+    if plausible(hz) { hz / 1000 * n } else { n * 3_000_000 }
 }
 
 /// Actual versus reference cycles, from APERF and MPERF.
