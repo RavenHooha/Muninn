@@ -49,7 +49,10 @@ pub struct AddressSpace {
 
 impl AddressSpace {
     /// Builds one, sharing the kernel and owning nothing else.
-    pub fn new(phys_offset: VirtAddr, frames: &mut FrameAlloc) -> Option<Self> {
+    pub fn new(
+        phys_offset: VirtAddr,
+        frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
+    ) -> Option<Self> {
         let pml4 = frames.allocate_frame()?;
         let table = unsafe { &mut *table_at(phys_offset, pml4) };
         table.zero();
@@ -127,7 +130,10 @@ impl AddressSpace {
     ///
     /// # Safety
     /// The space must not be loaded on any core.
-    pub unsafe fn release(self, frames: &mut FrameAlloc) {
+    pub unsafe fn release(
+        self,
+        frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
+    ) {
         let table = unsafe { &*table_at(self.phys_offset, self.pml4) };
         let slot = &table[USER_SLOT];
         if !slot.is_unused() {
@@ -144,7 +150,7 @@ impl AddressSpace {
         &self,
         frame: Option<PhysFrame>,
         level: u8,
-        frames: &mut FrameAlloc,
+        frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     ) {
         let Some(frame) = frame else { return };
         if level > 0 {

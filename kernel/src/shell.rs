@@ -21,7 +21,7 @@ pub struct Shell {
 /// What a command is given and what it may use.
 pub struct Ctx<'a> {
     pub mapper: &'a mut x86_64::structures::paging::OffsetPageTable<'static>,
-    pub frames: &'a mut crate::memory::FrameAlloc,
+    pub frames: &'a mut crate::memory::GlobalFrames,
     pub cores: u32,
     /// A page for disk transfers, mapped once. Mapping it per command
     /// fails the second time, because the address is already taken —

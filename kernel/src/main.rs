@@ -153,6 +153,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     check::record("memory map", frames.dropped == 0,
                   if frames.dropped == 0 { "every region accounted" } else { "regions dropped" });
 
+    // The heap is the last thing that needs the allocator itself rather
+    // than a way to reach it: it asks for 2 MiB pages, which come from a
+    // path carved out before anything else and used exactly once.
     match heap::init(&mut mapper, &mut frames) {
         Ok(huge) => {
             println!("  heap          {} KiB at {:#x}, backed by {}",
@@ -167,6 +170,25 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
             halt()
         }
     }
+
+    // From here on the allocator is reachable from anywhere, including
+    // from a system call - which is the point. It used to be a local in
+    // this function, passed down by reference, and that is the tidiest
+    // arrangement right until something in ring 3 needs a frame. Three
+    // features were shaped around that wall rather than through it:
+    // thread stacks pre-mapped with a hard limit, a program heap that
+    // can never free, and no way for a program to ask for a process.
+    //
+    // `GlobalFrames` locks for one frame at a time rather than for the
+    // length of an operation. Holding it across laying out a process
+    // would mean holding it while that process runs, and the first
+    // thing the program asked for would deadlock on a lock the kernel
+    // already held.
+    let (free, total) = (frames.free, frames.total);
+    memory::adopt(frames);
+    println!("  frames        {} MiB of {} MiB free, reachable from a system call",
+             free / (1024 * 1024), total / (1024 * 1024));
+    let frames = &mut memory::GlobalFrames;
 
     gdt::init();
     percpu::enable_vector_instructions();
@@ -243,7 +265,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
             | PageTableFlags::WRITABLE
             | PageTableFlags::NO_CACHE
             | PageTableFlags::WRITE_THROUGH;
-        unsafe { mapper.map_to(page, frame, flags, &mut frames).ok()?.flush() };
+        unsafe { mapper.map_to(page, frame, flags, frames).ok()?.flush() };
         Some(virt)
     });
     println!("  cpu           apic={} x2apic={} tsc-deadline={}",
@@ -281,7 +303,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
                         caps.version, caps.counters, caps.width);
     }
     serial_println!("");
-    measurements(caps, &mut frames, &mut mapper);
+    measurements(caps, frames, &mut mapper);
 
     println!("");
     irq_check(mode);
@@ -314,17 +336,17 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         })
         .unwrap_or(1);
 
-    let mut disk = devices(&mut mapper, &mut frames);
+    let mut disk = devices(&mut mapper, frames);
 
-    usb_bringup(&mut mapper, &mut frames);
-    input::survey(&mut mapper, &mut frames);
+    usb_bringup(&mut mapper, frames);
+    input::survey(&mut mapper, frames);
 
     // The disk stops being a local here. Everything that wants a file
     // from now on asks the filesystem layer by name, which is the only
     // shape a system call can use - it arrives from ring 3 holding a
     // name and no borrow of anything.
     if let Some(d) = disk.take() {
-        match nvme::Nvme::scratch_frame(&mut mapper, &mut frames, 9) {
+        match nvme::Nvme::scratch_frame(&mut mapper, frames, 9) {
             Some(scratch) => nvme::install(d, scratch),
             None => println!("  no scratch page for the disk - it stays unmounted"),
         }
@@ -349,7 +371,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     println!("");
     threads();
 
-    ring_three(phys_offset, &mut frames);
+    ring_three(phys_offset, frames);
 
     stealing(ncpus);
 
@@ -405,7 +427,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
             serial_println!("  no acpi power-off method - the button is the only way");
         }
         if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
-            bring_up(&t, phys_offset, &mut mapper, &mut frames);
+            bring_up(&t, phys_offset, &mut mapper, frames);
             parallel(percpu::installed() as u32);
         }
     } else {
@@ -460,7 +482,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     let mut sh = shell::Shell::new();
     let mut ctx = shell::Ctx {
         mapper: &mut mapper,
-        frames: &mut frames,
+        frames,
         cores: percpu::installed() as u32,
         scratch: None,
     };
@@ -842,7 +864,7 @@ fn levers(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
 /// that is wrong and sounds certain.
 fn usb_bringup(
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
-    frames: &mut memory::FrameAlloc,
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
 ) {
     println!("");
     println!("  ---- usb ----");
@@ -1007,7 +1029,7 @@ fn usb_bringup(
 /// What is actually plugged in.
 fn devices(
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
-    frames: &mut memory::FrameAlloc,
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
 ) -> Option<nvme::Nvme> {
     println!("");
     println!("  ---- the bus ----");
@@ -1167,7 +1189,7 @@ impl fat::Blocks for DiskShim<'_> {
 fn mount(
     c: &mut nvme::Nvme,
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
-    frames: &mut memory::FrameAlloc,
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
 ) -> bool {
     let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 4) else { return false };
     let mut disk = DiskShim { nvme: c, buf, phys };
@@ -1217,7 +1239,7 @@ fn mount(
 /// Phase 6, and the reason the plan calls it the milestone that makes
 /// the project feel real: a binary built by a toolchain that has never
 /// heard of this kernel, loaded and run by it.
-fn windows(frames: &mut memory::FrameAlloc) {
+fn windows(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
     serial_println!("");
     serial_println!("  ---- a windows binary ----");
     let Some(bytes) = vfs::read("WINHELLO.EXE") else {
@@ -1281,7 +1303,7 @@ fn windows(frames: &mut memory::FrameAlloc) {
 ///
 /// It is not expected to run. It is expected to say what running it
 /// would take, which is the thing that cannot be guessed.
-fn windows_for_real(frames: &mut memory::FrameAlloc) {
+fn windows_for_real(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
     use core::sync::atomic::Ordering;
     let Some(bytes) = vfs::read("REALWIN.EXE") else { return };
     serial_println!("");
@@ -1420,7 +1442,7 @@ fn windows_for_real(frames: &mut memory::FrameAlloc) {
 /// other is that both exist at once: two address spaces, two thread
 /// blocks, two heaps, two sets of vector registers, and a scheduler
 /// that has to put the right one back every time it changes its mind.
-fn two_at_once(frames: &mut memory::FrameAlloc) {
+fn two_at_once(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     serial_println!("");
@@ -1557,7 +1579,7 @@ fn two_at_once(frames: &mut memory::FrameAlloc) {
 /// as bytes that might be anything. So it is checked before it is
 /// believed - a loader that trusts a file maps a segment over the
 /// kernel the first time one is corrupt.
-fn from_disk(bytes: &[u8], frames: &mut memory::FrameAlloc) {
+fn from_disk(bytes: &[u8], frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
     println!("");
     println!("  ---- a program off the disk ----");
     let image = match exec::parse(bytes) {
@@ -1669,7 +1691,7 @@ fn bring_up(
     t: &acpi::Topology,
     phys_offset: x86_64::VirtAddr,
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
-    frames: &mut memory::FrameAlloc,
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
 ) {
     use core::sync::atomic::Ordering;
 
@@ -1867,7 +1889,7 @@ fn threads() {
 /// Everything before this ran at ring 0, which is to say that every
 /// bug so far has been free to write anywhere. This is the first code
 /// the processor itself holds back.
-fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
+fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
     use core::sync::atomic::Ordering;
 
     serial_println!("");
@@ -2149,7 +2171,7 @@ fn irq_check(mode: apic::Mode) {
 
 fn measurements(
     caps: pmu::Caps,
-    frames: &mut memory::FrameAlloc,
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
 ) {
     use alloc::boxed::Box;
@@ -2186,7 +2208,7 @@ fn measurements(
     bench::bench("frames: 1000 bumps, direct, no black_box", 1000, || {
         let mut acc = 0u64;
         for _ in 0..1000 {
-            acc ^= frames.bump_raw().unwrap_or(0);
+            acc ^= memory::bump_raw().unwrap_or(0);
         }
         core::hint::black_box(acc);
     });
@@ -2362,14 +2384,14 @@ fn panic(info: &PanicInfo) -> ! {
 /// thread pointer through `arch_prctl`, and a run of startup calls made
 /// before `main` - and all of it is easier to get right once these two
 /// are known to work rather than assumed.
-fn linux_program(frames: &mut memory::FrameAlloc) {
+fn linux_program(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
     run_elf(frames, "LINUX.ELF", "runs a linux binary",
             "a static ELF ran in ring 3 against the linux call numbers");
     run_elf(frames, "MUSL.ELF", "runs a real linux program",
             "a static musl binary with its whole c runtime ran and finished");
 }
 
-fn run_elf(frames: &mut memory::FrameAlloc, file: &str, check_name: &'static str,
+fn run_elf(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>), file: &str, check_name: &'static str,
            passed: &'static str) {
     serial_println!("");
     serial_println!("  ---- {} ----", file);
@@ -2505,7 +2527,7 @@ fn dll_exports() {
 /// library placed at the wrong address, or an export table read off by
 /// one, returns a wrong number rather than faulting, and a wrong number
 /// is the failure that a test which only looks for output will miss.
-fn dll_loading(frames: &mut memory::FrameAlloc) {
+fn dll_loading(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
     serial_println!("");
     serial_println!("  ---- a program and its library ----");
     let Some(bytes) = vfs::read("DLLUSER.EXE") else {
@@ -2565,7 +2587,7 @@ fn dll_loading(frames: &mut memory::FrameAlloc) {
 /// return to, the thread block. Two of this project's worst bugs have
 /// been exactly that mistake, which is why the program checks a value
 /// only the second thread writes rather than trusting what it printed.
-fn program_threads(frames: &mut memory::FrameAlloc) {
+fn program_threads(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
     serial_println!("");
     serial_println!("  ---- a program with two threads ----");
     let Some(bytes) = vfs::read("THREADS.EXE") else {

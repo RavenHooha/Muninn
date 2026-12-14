@@ -114,9 +114,9 @@ fn mem(_: &[&str], ctx: &mut Ctx) {
         h.live / 1024, h.peak / 1024, crate::heap::HEAP_SIZE / 1024);
     drop(h);
     crate::serial_println!("  frames {} MiB free of {} MiB, {} huge pages left",
-        ctx.frames.free / (1024 * 1024),
-        ctx.frames.total / (1024 * 1024),
-        ctx.frames.huge_available());
+        crate::memory::frame_stats().0 / (1024 * 1024),
+        crate::memory::frame_stats().1 / (1024 * 1024),
+        crate::memory::frame_stats().2);
 }
 
 fn cpus(_: &[&str], _ctx: &mut Ctx) {

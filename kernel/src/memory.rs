@@ -459,3 +459,82 @@ unsafe fn set_attribute(phys_offset: VirtAddr, start: VirtAddr, len: usize, wc: 
     x86_64::instructions::tlb::flush_all();
     changed
 }
+
+// ---- the frame allocator, reachable from anywhere --------------------
+
+/// The one frame allocator, owned here rather than by `main`.
+///
+/// It used to be a local in `main`, passed down by reference to whatever
+/// needed it. That is the tidiest arrangement right up until something
+/// in ring 3 needs a frame, and then it is a wall: a system call has no
+/// path back to a local variable in the function that started the
+/// kernel. Three separate features were shaped around that wall rather
+/// than through it - thread stacks are pre-mapped with a hard limit of
+/// four, the program heap is a bump allocator that can never free, and
+/// nothing in ring 3 can ask for a new process at all.
+static FRAMES: spin::Mutex<Option<FrameAlloc>> = spin::Mutex::new(None);
+
+/// Hands the allocator over. Called once, during bring-up.
+pub fn adopt(frames: FrameAlloc) {
+    *FRAMES.lock() = Some(frames);
+}
+
+/// What the allocator says about itself: free, total, and how many 2 MiB
+/// runs are left. For reporting, now that the fields are not reachable
+/// directly.
+pub fn frame_stats() -> (u64, u64, u64) {
+    match FRAMES.lock().as_ref() {
+        Some(f) => (f.free, f.total, f.huge_available()),
+        None => (0, 0, 0),
+    }
+}
+
+/// One frame, as a raw address, for the allocator benchmark. Kept
+/// separate from `allocate_frame` because the benchmark wants the cost
+/// of a bump and nothing else.
+pub fn bump_raw() -> Option<u64> {
+    let _held = crate::thread::NoPreempt::new();
+    FRAMES.lock().as_mut()?.bump_raw()
+}
+
+/// A way to ask for frames that holds the lock for one frame at a time.
+///
+/// This is the whole design, and the alternative is worth stating
+/// because it is the obvious one and it deadlocks. Holding the lock
+/// across a whole operation - laying out a process, say - means holding
+/// it while that process runs in ring 3, and the moment that program
+/// asks for anything the kernel tries to take a lock it is already
+/// holding and stops forever.
+///
+/// So nothing holds it. This is an empty type whose `allocate_frame`
+/// locks, takes one frame, and unlocks. Anything that wants frames takes
+/// `&mut GlobalFrames` and is none the wiser; the page table code in
+/// `x86_64` asks for them one at a time anyway.
+///
+/// Preemption is held off for the duration of each lock. A thread
+/// preempted while holding a spin lock, with the next thread wanting the
+/// same lock, is a deadlock with a delay fuse - and the scheduler needs
+/// frames too.
+pub struct GlobalFrames;
+
+unsafe impl FrameAllocator<Size4KiB> for GlobalFrames {
+    fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        let _held = crate::thread::NoPreempt::new();
+        let mut held = FRAMES.lock();
+        let f = held.as_mut()?;
+        <FrameAlloc as FrameAllocator<Size4KiB>>::allocate_frame(f)
+    }
+}
+
+// No 2 MiB impl, because `FrameAlloc` has none: huge pages are carved
+// out before anything else and handed over by a separate path used once,
+// during bring-up, for the kernel heap. Nothing in ring 3 asks for one.
+
+impl FrameDeallocator<Size4KiB> for GlobalFrames {
+    unsafe fn deallocate_frame(&mut self, frame: PhysFrame<Size4KiB>) {
+        let _held = crate::thread::NoPreempt::new();
+        if let Some(f) = FRAMES.lock().as_mut() {
+            unsafe { f.deallocate_frame(frame) };
+        }
+    }
+}

@@ -13,7 +13,7 @@
 //! than isolation.
 
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, Page, PageTableFlags, Size4KiB,
+    FrameAllocator, FrameDeallocator, Mapper, Page, PageTableFlags, Size4KiB,
 };
 use x86_64::VirtAddr;
 
@@ -256,7 +256,7 @@ pub enum Door {
 
 pub fn run(
     phys_offset: VirtAddr,
-    frames: &mut FrameAlloc,
+    frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     door: Door,
     which: Program,
 ) -> Option<u64> {
@@ -513,7 +513,7 @@ pub fn alloc(bytes: u64) -> u64 {
 /// linked for the address it is mapped at, and read off a disk.
 pub fn run_image(
     phys_offset: VirtAddr,
-    frames: &mut FrameAlloc,
+    frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     door: Door,
     image: &crate::exec::Image,
     bytes: &[u8],
@@ -777,7 +777,7 @@ pub const PE_THREAD_SPAN: u64 = PE_THREAD_STACK_SIZE * PE_MAX_THREADS;
 /// hand to `release`.
 pub fn prepare_pe(
     phys_offset: VirtAddr,
-    frames: &mut FrameAlloc,
+    frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     image: &crate::pe::Image,
     bytes: &[u8],
 ) -> Option<u64> {
@@ -1330,7 +1330,10 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
 ///
 /// # Safety
 /// It must not be running, and must not be current on any core.
-pub unsafe fn release(process: u64, frames: &mut FrameAlloc) {
+pub unsafe fn release(
+    process: u64,
+    frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
+) {
     let process = unsafe { alloc::boxed::Box::from_raw(process as *mut crate::process::Process) };
     // Taken out of the process rather than beside it, so a process
     // that is not released is a process that is not dropped.
@@ -1343,7 +1346,7 @@ pub unsafe fn release(process: u64, frames: &mut FrameAlloc) {
 /// two.
 pub fn run_pe(
     phys_offset: VirtAddr,
-    frames: &mut FrameAlloc,
+    frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     image: &crate::pe::Image,
     bytes: &[u8],
 ) -> Option<u64> {
@@ -1438,7 +1441,7 @@ const TLS_BLOCK: u64 = PE_TEB;
 /// why the entries are here rather than left for later.
 pub fn prepare_elf(
     phys_offset: VirtAddr,
-    frames: &mut FrameAlloc,
+    frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     image: &crate::elf::Image,
     bytes: &[u8],
 ) -> Option<u64> {
