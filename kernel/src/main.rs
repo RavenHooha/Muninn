@@ -1803,6 +1803,16 @@ fn preemption() {
                         deferred);
         crate::diag!("preemption failed: ticks {} spun {} forced {} runnable {} deferred {}",
                      ticks, spun, forced, thread::runnable(), deferred);
+        // And what the timer itself says, which is the difference
+        // between a scheduler that did not switch and a timer that
+        // never fired. Masked in the LVT, an initial count of zero, or
+        // a current count that has not moved are three different
+        // answers and the tick count gives none of them.
+        let (svr, lvt, initial, current) = apic::describe();
+        serial_println!("  apic svr {:#x} lvt {:#x} initial {} current {} asked for {}",
+                        svr, lvt, initial, current, apic::interval());
+        crate::diag!("apic svr {:#x} lvt {:#x} initial {} current {} interval {}",
+                     svr, lvt, initial, current, apic::interval());
     }
     check::record("preemption", forced >= 2 && spun > 0,
                   if forced >= 2 && spun > 0 {

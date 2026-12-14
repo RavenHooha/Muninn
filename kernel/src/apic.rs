@@ -101,6 +101,7 @@ static MMIO: AtomicU64 = AtomicU64::new(0);
 
 const LVT_TIMER: usize = 0x320;
 const INITIAL_COUNT: usize = 0x380;
+const CURRENT_COUNT: usize = 0x390;
 const DIVIDE_CONFIG: usize = 0x3E0;
 const SVR: usize = 0x0F0;
 const EOI_OFF: usize = 0x0B0;
@@ -222,6 +223,32 @@ pub fn rearm() {
 /// scheduler failure.
 pub fn has_timer() -> bool {
     mode() != Mode::None
+}
+
+/// Says what state the timer is actually in.
+///
+/// For the boots where the timer fires twenty times during one check
+/// and not once during the next. The specification gives two ways for
+/// a local APIC timer to go quiet without an error: an initial count
+/// of zero, and a write to the LVT entry that changes the mode. Both
+/// are readable, and neither was being read.
+pub fn describe() -> (u32, u32, u32, u32) {
+    match mode() {
+        Mode::XApicOneShot => unsafe {
+            (rd(SVR), rd(LVT_TIMER), rd(INITIAL_COUNT), rd(CURRENT_COUNT))
+        },
+        // In deadline mode there is no count to read; the deadline
+        // itself is the state, and a deadline in the past has already
+        // fired.
+        Mode::X2ApicDeadline => (0, 0, 0, 0),
+        Mode::None => (0, 0, 0, 0),
+    }
+}
+
+/// What `describe` is counting in, so a caller can say whether the
+/// interval it asked for is the one the timer has.
+pub fn interval() -> u64 {
+    INTERVAL.load(Ordering::Relaxed)
 }
 
 pub fn disarm() {
