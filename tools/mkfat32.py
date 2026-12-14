@@ -136,6 +136,13 @@ if os.path.isdir(downloaded):
         files.append((name, extension.upper()[:3],
                       io.open(os.path.join(downloaded, entry), "rb").read()))
 
+# A C runtime, as a real library the loader finds rather than a table
+# the kernel carries.
+msvcrt = os.path.join(root, "userland", "msvcrt", "target",
+                      "x86_64-pc-windows-msvc", "release", "msvcrt.dll")
+if os.path.exists(msvcrt):
+    files.append(("MSVCRT", "DLL", io.open(msvcrt, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))

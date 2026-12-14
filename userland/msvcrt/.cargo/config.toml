@@ -1,0 +1,11 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # Nothing from a C runtime, because this is one. A library that
+    # imported from msvcrt.dll in order to be msvcrt.dll would be asking
+    # the loader to resolve it against itself.
+    "-C", "link-arg=/NODEFAULTLIB",
+    "-C", "link-arg=/ENTRY:DllMain",
+]

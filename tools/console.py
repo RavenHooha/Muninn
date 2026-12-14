@@ -78,6 +78,7 @@ def refuse_if_stale():
          ("userland/linux",)),
         ("userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello", ("userland/muslhello",)),
         ("userland/testdll/target/x86_64-pc-windows-msvc/release/muninn.dll", ("userland/testdll",)),
+        ("userland/msvcrt/target/x86_64-pc-windows-msvc/release/msvcrt.dll", ("userland/msvcrt",)),
         ("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe", ("userland/dlluser",)),
         ("userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe", ("userland/threads",)),
         ("userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe", ("userland/launcher",)),

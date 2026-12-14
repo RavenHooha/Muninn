@@ -210,6 +210,7 @@ fn build_programs(root: &Path) {
         ("linuxhello", "userland/linux"),
         ("muslhello", "userland/muslhello"),
         ("muninn.dll", "userland/testdll"),
+        ("msvcrt.dll", "userland/msvcrt"),
         ("dlluser.exe", "userland/dlluser"),
         ("threads.exe", "userland/threads"),
         ("launcher.exe", "userland/launcher"),
@@ -269,7 +270,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 15] = [
+    let items: [(&str, PathBuf); 16] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -278,6 +279,7 @@ fn report_artifacts(root: &Path) {
         ("LINUX.ELF", root.join("userland/linux/target/x86_64-unknown-none/release/linuxhello")),
         ("MUSL.ELF", root.join("userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello")),
         ("MUNINN.DLL", root.join("userland/testdll/target/x86_64-pc-windows-msvc/release/muninn.dll")),
+        ("MSVCRT.DLL", root.join("userland/msvcrt/target/x86_64-pc-windows-msvc/release/msvcrt.dll")),
         ("DLLUSER.EXE", root.join("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe")),
         ("THREADS.EXE", root.join("userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe")),
         ("LAUNCHER.EXE", root.join("userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe")),
