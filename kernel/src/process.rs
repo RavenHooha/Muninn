@@ -197,6 +197,11 @@ pub struct Process {
     pub return_rsp: AtomicU64,
     /// Where its thread block is, for the GS base.
     pub teb: u64,
+    /// Where it starts, and on what stack. Recorded when the program
+    /// is laid out, used when something decides to run it - which may
+    /// be a different thread at a later moment.
+    pub entry: u64,
+    pub stack: u64,
     /// The top-level page table it ran under, for saying so afterwards.
     pub cr3: u64,
 }
@@ -210,6 +215,8 @@ impl Process {
             exited: AtomicU64::new(u64::MAX),
             return_rsp: AtomicU64::new(0),
             teb,
+            entry: 0,
+            stack: 0,
             cr3: 0,
         }
     }

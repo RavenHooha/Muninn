@@ -727,7 +727,17 @@ pub const PE_STACK_TOP: u64 = PE_STACK + PE_STACK_SIZE;
 /// operating system" stops being a claim about the code and becomes
 /// something anybody can check: a binary this project did not compile,
 /// built by a toolchain that has never heard of it, running.
-pub fn run_pe(
+/// Lays a Windows program out in an address space of its own and
+/// stops there.
+///
+/// Everything that needs the frame allocator happens here, on whatever
+/// thread is doing the arranging. Running it needs none of that, which
+/// is what lets a different thread do it - and lets two programs be
+/// laid out before either starts.
+///
+/// Returns the process, which the caller owns and must eventually
+/// hand to `release`.
+pub fn prepare_pe(
     phys_offset: VirtAddr,
     frames: &mut FrameAlloc,
     image: &crate::pe::Image,
@@ -1085,49 +1095,100 @@ pub fn run_pe(
         // shadow space the convention says a caller leaves for its
         // callee to spill the four register arguments into.
         let rsp = ((stack_top - 64) & !0xF) - 8;
-        enter(PE_BASE + image.entry_rva as u64, rsp, 0, crate::syscall::return_slot())
+        (*process).entry = PE_BASE + image.entry_rva as u64;
+        (*process).stack = rsp;
     };
-    crate::serial_println!("  [back in the kernel]");
-    unsafe { crate::process::become_current(core::ptr::null_mut()) };
-    crate::thread::detach_process();
-    let process = unsafe { alloc::boxed::Box::from_raw(process) };
-    let finished = process.exited.load(core::sync::atomic::Ordering::Acquire);
 
-    // Both of them, and this is not belt and braces.
-    //
-    // The system call stub swaps GS on the way in and back on the way
-    // out. `exit` has no way out: it stores the status and jumps to
-    // where the kernel entered ring 3, so the trailing `swapgs` never
-    // runs and KERNEL_GS_BASE is left holding the dead program's
-    // thread block. Nothing notices, because nothing reads it again -
-    // until the *next* program makes its first system call, `swapgs`
-    // hands back a thread block where the kernel's own block should
-    // be, and the stub reads its kernel stack pointer out of the
-    // thread block's StackBase field. Which is the top of the user
-    // stack. So it saves fifteen registers onto the stack of the
-    // program it is serving, over the return address that program is
-    // about to use.
-    //
-    // It needs two Windows binaries in one boot to appear, which is
-    // why it arrived the moment there were two.
-    unsafe {
-        x86_64::registers::model_specific::GsBase::write(kernel_gs);
-        x86_64::registers::model_specific::KernelGsBase::write(kernel_gs);
-    }
-
+    // Laid out, and not yet running. Whoever wants it running calls
+    // `run_prepared`, which may be a different thread at a later
+    // moment - which is the whole difference between one program and
+    // several.
     unsafe {
         AddressSpace::restore(kernel_space);
-        // Its frames and its tables, and nothing shared. Taken out of
-        // the process rather than beside it, so a process that is not
-        // released is a process that is not dropped.
-        let crate::process::Process { space, .. } = *process;
-        space.release(frames);
+        crate::process::become_current(core::ptr::null_mut());
+        crate::thread::detach_process();
+    }
+    return Some(process as u64);
+
+/// Runs a program that has already been laid out.
+///
+/// Nothing here needs the frame allocator or the image, which is what
+/// makes it callable from a thread that has neither. It attaches the
+/// process to whichever thread calls it, so the scheduler can put the
+/// right page tables, thread block and landing stack back every time
+/// it switches here.
+///
+/// # Safety
+/// `process` must have come from `prepare_pe` and must not be running
+/// anywhere else.
+pub unsafe fn run_prepared(process: u64) -> Option<u64> {
+    let process = process as *mut crate::process::Process;
+    let kernel_gs = x86_64::registers::model_specific::GsBase::read();
+
+    unsafe {
+        crate::process::become_current(process);
+        crate::thread::attach_process(process);
+        crate::gdt::set_privilege_stack(crate::thread::landing_stack_top());
+        crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
+        (*process).space.activate();
+        if (*process).teb != 0 {
+            x86_64::registers::model_specific::GsBase::write(
+                VirtAddr::new((*process).teb),
+            );
+        }
+        enter(
+            (*process).entry,
+            (*process).stack,
+            0,
+            crate::syscall::return_slot(),
+        );
     }
 
-    match finished {
+    unsafe {
+        crate::process::become_current(core::ptr::null_mut());
+        crate::thread::detach_process();
+        // Both GS registers, because `exit` leaves ring 3 without the
+        // system call stub's trailing `swapgs` and KERNEL_GS_BASE is
+        // left holding the dead program's thread block for the next
+        // program's first system call to pick up.
+        x86_64::registers::model_specific::GsBase::write(kernel_gs);
+        x86_64::registers::model_specific::KernelGsBase::write(kernel_gs);
+        if let Some(kernel) = crate::process::kernel_tables() {
+            AddressSpace::restore(kernel);
+        }
+    }
+
+    match unsafe { (*process).exited.load(core::sync::atomic::Ordering::Acquire) } {
         u64::MAX => None,
         status => Some(status),
     }
+}
+
+/// Hands a finished process's memory back.
+///
+/// # Safety
+/// It must not be running, and must not be current on any core.
+pub unsafe fn release(process: u64, frames: &mut FrameAlloc) {
+    let process = unsafe { alloc::boxed::Box::from_raw(process as *mut crate::process::Process) };
+    // Taken out of the process rather than beside it, so a process
+    // that is not released is a process that is not dropped.
+    let crate::process::Process { space, .. } = *process;
+    unsafe { space.release(frames) };
+}
+
+/// Lay one out, run it, and give the memory back. What a single
+/// program wants, and what every caller wanted before there could be
+/// two.
+pub fn run_pe(
+    phys_offset: VirtAddr,
+    frames: &mut FrameAlloc,
+    image: &crate::pe::Image,
+    bytes: &[u8],
+) -> Option<u64> {
+    let process = prepare_pe(phys_offset, frames, image, bytes)?;
+    let status = unsafe { run_prepared(process) };
+    unsafe { release(process, frames) };
+    status
 }
 
 /// Drops to ring 3, and is returned to by `syscall::leave_user`.

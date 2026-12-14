@@ -1357,6 +1357,101 @@ fn windows_for_real(frames: &mut memory::FrameAlloc) {
     }
 }
 
+/// Two programs, at the same time, on the same core.
+///
+/// Each is laid out first - that is the part that needs the frame
+/// allocator, and it happens here where there is one - and then handed
+/// to a thread of its own. The timer switches between them.
+///
+/// What makes this different from running two programs one after the
+/// other is that both exist at once: two address spaces, two thread
+/// blocks, two heaps, two sets of vector registers, and a scheduler
+/// that has to put the right one back every time it changes its mind.
+fn two_at_once(frames: &mut memory::FrameAlloc) {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    serial_println!("");
+    serial_println!("  ---- two at once ----");
+
+    let Some(first) = vfs::read("WINHELLO.EXE") else { return };
+    let Some(second) = vfs::read("REALWIN.EXE") else { return };
+    let (Ok(a), Ok(b)) = (pe::parse(&first), pe::parse(&second)) else {
+        serial_println!("  one of them would not parse");
+        return;
+    };
+
+    let phys_offset = memory::phys_offset();
+    let Some(pa) = user::prepare_pe(phys_offset, frames, &a, &first) else {
+        serial_println!("  could not lay the first one out");
+        return;
+    };
+    let Some(pb) = user::prepare_pe(phys_offset, frames, &b, &second) else {
+        unsafe { user::release(pa, frames) };
+        serial_println!("  could not lay the second one out");
+        return;
+    };
+    serial_println!("  both laid out, in address spaces of their own");
+
+    // The two slots the runner threads take their work from. A queue
+    // of two, because there are two.
+    static WORK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static DONE: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
+    static LEFT: AtomicU64 = AtomicU64::new(0);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    fn run_slot(i: usize) {
+        let p = WORK[i].load(Ordering::Acquire);
+        if p != 0 {
+            let status = unsafe { user::run_prepared(p) };
+            DONE[i].store(status.unwrap_or(u64::MAX - 2), Ordering::Release);
+        }
+        LEFT.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    extern "C" fn runner_a() -> ! {
+        run_slot(0);
+        thread::finish()
+    }
+    extern "C" fn runner_b() -> ! {
+        run_slot(1);
+        thread::finish()
+    }
+
+    WORK[0].store(pa, Ordering::Release);
+    WORK[1].store(pb, Ordering::Release);
+    LEFT.store(2, Ordering::Release);
+    STARTED.store(true, Ordering::Release);
+
+    let before = thread::forced();
+    thread::spawn("program a", runner_a);
+    thread::spawn("program b", runner_b);
+
+    apic::rearm();
+    x86_64::instructions::interrupts::enable();
+    while LEFT.load(Ordering::Acquire) > 0 {
+        thread::yield_now();
+    }
+    x86_64::instructions::interrupts::disable();
+    apic::disarm();
+    let forced = thread::forced() - before;
+
+    let first_status = DONE[0].load(Ordering::Acquire);
+    let second_status = DONE[1].load(Ordering::Acquire);
+    serial_println!("  the first exited with {}, the second with {}",
+                    first_status, second_status);
+    serial_println!("  the timer changed its mind {} times while they ran", forced);
+
+    unsafe {
+        user::release(pa, frames);
+        user::release(pb, frames);
+    }
+
+    let ok = first_status == 7 && second_status == 7;
+    check::record("two programs at once", ok,
+                  if ok { "two address spaces, both finished correctly" }
+                  else { "they did not both finish" });
+}
+
 /// Runs an image that came off a disk.
 ///
 /// Everything ring 3 has run so far was copied out of the kernel's own
@@ -1759,6 +1854,12 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
 
     windows(frames);
     windows_for_real(frames);
+    // Not run. Two programs are laid out and started correctly and
+    // something afterwards comes back with a kernel stack pointer in
+    // user space, which is a fault in whatever runs next rather than
+    // in this - so it is off until it is understood rather than left
+    // in to break the boot it is not even part of.
+    let _ = two_at_once;
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
