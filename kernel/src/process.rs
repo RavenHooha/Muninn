@@ -183,6 +183,10 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 /// those are mistakes you make twice if the state has an owner.
 pub struct Process {
     pub id: u64,
+    /// Its own page tables. The kernel's slots are shared; this slot
+    /// is the process, and it goes back to the frame pool when the
+    /// process does.
+    pub space: AddressSpace,
     /// How much of its heap it has been handed.
     pub heap_used: AtomicU64,
     /// What it passed to exit, or `u64::MAX` while it still runs.
@@ -198,9 +202,10 @@ pub struct Process {
 }
 
 impl Process {
-    pub fn new(id: u64, teb: u64) -> Self {
+    pub fn new(id: u64, space: AddressSpace, teb: u64) -> Self {
         Self {
             id,
+            space,
             heap_used: AtomicU64::new(0),
             exited: AtomicU64::new(u64::MAX),
             return_rsp: AtomicU64::new(0),
@@ -209,12 +214,6 @@ impl Process {
         }
     }
 }
-
-/// The address space is still owned by whoever is running the
-/// program, not by this. That is the next step and not this one: it
-/// matters when two of these exist at once, and until then moving it
-/// would be a larger change with nothing to show for it. What is here
-/// is the state that had no owner at all.
 
 /// The one holding the core.
 ///

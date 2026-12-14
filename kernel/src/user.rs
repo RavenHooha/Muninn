@@ -260,7 +260,11 @@ pub fn run(
     door: Door,
     which: Program,
 ) -> Option<u64> {
-    let mut space = AddressSpace::new(phys_offset, frames)?;
+    let mut process = alloc::boxed::Box::new(crate::process::Process::new(
+        crate::process::next_id(),
+        AddressSpace::new(phys_offset, frames)?,
+        0,
+    ));
 
     // Writable first, because the kernel has to put the program there.
     let rw = PageTableFlags::PRESENT
@@ -268,7 +272,7 @@ pub fn run(
         | PageTableFlags::USER_ACCESSIBLE;
 
     {
-        let mut m = unsafe { space.mapper() };
+        let mut m = unsafe { process.space.mapper() };
         for addr in [CODE, DATA, STACK] {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
             let frame = frames.allocate_frame()?;
@@ -298,7 +302,7 @@ pub fn run(
     // From here the process's tables are the ones loaded. The kernel is
     // in them too - every slot but one was copied - so the code doing
     // the copying carries on working.
-    let kernel_space = unsafe { space.activate() };
+    let kernel_space = unsafe { process.space.activate() };
     LAST_CR3.store(
         x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
         core::sync::atomic::Ordering::Release,
@@ -317,7 +321,7 @@ pub fn run(
     // rewrite its own instructions is a program whose instructions are
     // whatever anyone who can reach its input decides.
     {
-        let mut m = unsafe { space.mapper() };
+        let mut m = unsafe { process.space.mapper() };
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(CODE));
         unsafe {
             m.update_flags(
@@ -332,9 +336,10 @@ pub fn run(
     // A process, for as long as the program runs. Leaked deliberately
     // while it is current: the system call path reaches it by raw
     // pointer from ring 3 and must not find it moved.
-    let process = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(
-        crate::process::Process::new(crate::process::next_id(), 0),
-    ));
+    // Out of the box only for the length of the descent: the system
+    // call path reaches it by raw pointer and it must not move while
+    // ring 3 can ask for it.
+    let process = alloc::boxed::Box::into_raw(process);
     unsafe { crate::process::become_current(process) };
     unsafe {
         match door {
@@ -342,17 +347,19 @@ pub fn run(
             Door::Sysret => enter_via_sysret(CODE, STACK_TOP, arg, crate::syscall::return_slot()),
         }
     };
-    let finished = unsafe { (*process).exited.load(core::sync::atomic::Ordering::Acquire) };
-    unsafe {
-        crate::process::become_current(core::ptr::null_mut());
-        drop(alloc::boxed::Box::from_raw(process));
-    }
+    unsafe { crate::process::become_current(core::ptr::null_mut()) };
+    let process = unsafe { alloc::boxed::Box::from_raw(process) };
+    let finished = process.exited.load(core::sync::atomic::Ordering::Acquire);
 
     // Back in the kernel's own tables before anything else happens,
     // and then the process's pages go back to the pool. Its frames,
     // its tables, and nothing shared.
     unsafe {
         AddressSpace::restore(kernel_space);
+        // Its frames and its tables, and nothing shared. Taken out of
+        // the process rather than beside it, so a process that is not
+        // released is a process that is not dropped.
+        let crate::process::Process { space, .. } = *process;
         space.release(frames);
     }
 
@@ -478,7 +485,11 @@ pub fn run_image(
     image: &crate::exec::Image,
     bytes: &[u8],
 ) -> Option<u64> {
-    let mut space = AddressSpace::new(phys_offset, frames)?;
+    let mut process = alloc::boxed::Box::new(crate::process::Process::new(
+        crate::process::next_id(),
+        AddressSpace::new(phys_offset, frames)?,
+        0,
+    ));
 
     let rw = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
@@ -488,7 +499,7 @@ pub fn run_image(
     // the program there. The permissions the image asked for go on
     // afterwards, once there is nothing left to write.
     {
-        let mut m = unsafe { space.mapper() };
+        let mut m = unsafe { process.space.mapper() };
         for seg in image.segments.iter() {
             let mut at = seg.vaddr & !0xFFF;
             let end = seg.vaddr + seg.mem_size;
@@ -520,7 +531,7 @@ pub fn run_image(
         }
     }
 
-    let kernel_space = unsafe { space.activate() };
+    let kernel_space = unsafe { process.space.activate() };
     LAST_CR3.store(
         x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
         core::sync::atomic::Ordering::Release,
@@ -543,7 +554,7 @@ pub fn run_image(
     // given both WRITE and EXECUTE - `exec::parse` refuses an image
     // that asks - so this can only ever narrow what was granted above.
     {
-        let mut m = unsafe { space.mapper() };
+        let mut m = unsafe { process.space.mapper() };
         for seg in image.segments.iter() {
             let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
             if seg.writable() {
@@ -579,9 +590,10 @@ pub fn run_image(
     // A process, for as long as the program runs. Leaked deliberately
     // while it is current: the system call path reaches it by raw
     // pointer from ring 3 and must not find it moved.
-    let process = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(
-        crate::process::Process::new(crate::process::next_id(), 0),
-    ));
+    // Out of the box only for the length of the descent: the system
+    // call path reaches it by raw pointer and it must not move while
+    // ring 3 can ask for it.
+    let process = alloc::boxed::Box::into_raw(process);
     unsafe { crate::process::become_current(process) };
     unsafe {
         match door {
@@ -589,14 +601,16 @@ pub fn run_image(
             Door::Sysret => enter_via_sysret(image.entry, LOADED_STACK_TOP, 0, crate::syscall::return_slot()),
         }
     };
-    let finished = unsafe { (*process).exited.load(core::sync::atomic::Ordering::Acquire) };
-    unsafe {
-        crate::process::become_current(core::ptr::null_mut());
-        drop(alloc::boxed::Box::from_raw(process));
-    }
+    unsafe { crate::process::become_current(core::ptr::null_mut()) };
+    let process = unsafe { alloc::boxed::Box::from_raw(process) };
+    let finished = process.exited.load(core::sync::atomic::Ordering::Acquire);
 
     unsafe {
         AddressSpace::restore(kernel_space);
+        // Its frames and its tables, and nothing shared. Taken out of
+        // the process rather than beside it, so a process that is not
+        // released is a process that is not dropped.
+        let crate::process::Process { space, .. } = *process;
         space.release(frames);
     }
 
@@ -679,7 +693,11 @@ pub fn run_pe(
     image: &crate::pe::Image,
     bytes: &[u8],
 ) -> Option<u64> {
-    let mut space = AddressSpace::new(phys_offset, frames)?;
+    let mut process = alloc::boxed::Box::new(crate::process::Process::new(
+        crate::process::next_id(),
+        AddressSpace::new(phys_offset, frames)?,
+        0,
+    ));
 
     let rw = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
@@ -713,7 +731,7 @@ pub fn run_pe(
     // nothing mapped, which is a fault that says where rather than
     // quiet corruption of the next.
     {
-        let mut m = unsafe { space.mapper() };
+        let mut m = unsafe { process.space.mapper() };
         let regions = [
             (PE_BASE, PE_WINDOW),
             (PE_SHIM, shim_pages),
@@ -738,7 +756,7 @@ pub fn run_pe(
         }
     }
 
-    let kernel_space = unsafe { space.activate() };
+    let kernel_space = unsafe { process.space.activate() };
     LAST_CR3.store(
         x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
         core::sync::atomic::Ordering::Release,
@@ -931,7 +949,7 @@ pub fn run_pe(
 
     // Now the permissions the image asked for.
     {
-        let mut m = unsafe { space.mapper() };
+        let mut m = unsafe { process.space.mapper() };
         for sec in image.sections.iter() {
             let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
             if sec.writable() {
@@ -974,9 +992,10 @@ pub fn run_pe(
     // A process, for as long as the program runs. Leaked deliberately
     // while it is current: the system call path reaches it by raw
     // pointer from ring 3 and must not find it moved.
-    let process = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(
-        crate::process::Process::new(crate::process::next_id(), 0),
-    ));
+    // Out of the box only for the length of the descent: the system
+    // call path reaches it by raw pointer and it must not move while
+    // ring 3 can ask for it.
+    let process = alloc::boxed::Box::into_raw(process);
     unsafe { crate::process::become_current(process) };
 
     // Hand GS over to the program. KERNEL_GS_BASE still holds this
@@ -1002,11 +1021,9 @@ pub fn run_pe(
         let rsp = ((stack_top - 64) & !0xF) - 8;
         enter(PE_BASE + image.entry_rva as u64, rsp, 0, crate::syscall::return_slot())
     };
-    let finished = unsafe { (*process).exited.load(core::sync::atomic::Ordering::Acquire) };
-    unsafe {
-        crate::process::become_current(core::ptr::null_mut());
-        drop(alloc::boxed::Box::from_raw(process));
-    }
+    unsafe { crate::process::become_current(core::ptr::null_mut()) };
+    let process = unsafe { alloc::boxed::Box::from_raw(process) };
+    let finished = process.exited.load(core::sync::atomic::Ordering::Acquire);
 
     // Both of them, and this is not belt and braces.
     //
@@ -1032,6 +1049,10 @@ pub fn run_pe(
 
     unsafe {
         AddressSpace::restore(kernel_space);
+        // Its frames and its tables, and nothing shared. Taken out of
+        // the process rather than beside it, so a process that is not
+        // released is a process that is not dropped.
+        let crate::process::Process { space, .. } = *process;
         space.release(frames);
     }
 
