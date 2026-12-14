@@ -8,7 +8,7 @@ including the laptop it will eventually be carried to.
 import io
 import os, struct, sys
 
-PATH = sys.argv[1] if len(sys.argv) > 1 else "target/heka-disk.img"
+PATH = sys.argv[1] if len(sys.argv) > 1 else "target/muninn-disk.img"
 SECTOR, SPC, RESERVED, FATS = 512, 8, 32, 2
 TOTAL = 64 * 1024 * 1024 // SECTOR
 
@@ -20,7 +20,7 @@ img = bytearray(TOTAL * SECTOR)
 
 bs = bytearray(SECTOR)
 bs[0:3] = b"\xEB\x58\x90"
-bs[3:11] = b"HEKA    "
+bs[3:11] = b"MUNINN    "
 struct.pack_into("<H", bs, 11, SECTOR)
 bs[13] = SPC
 struct.pack_into("<H", bs, 14, RESERVED)
@@ -39,13 +39,13 @@ struct.pack_into("<H", bs, 52, 6)      # backup boot sector
 bs[64] = 0x80
 bs[66] = 0x29
 struct.pack_into("<I", bs, 67, 0x4845_4B41)
-bs[71:82] = b"HEKA       "
+bs[71:82] = b"MUNINN       "
 bs[82:90] = b"FAT32   "
 struct.pack_into("<H", bs, 510, 0xAA55)
 img[0:SECTOR] = bs
 img[6 * SECTOR:7 * SECTOR] = bs        # the backup
 
-payload = (b"Heka read this off the disk.\n"
+payload = (b"Muninn read this off the disk.\n"
            b"Written by tools/mkfat32.py, read by kernel/src/fat.rs.\n")
 
 files = [("HELLO", "TXT", payload)]

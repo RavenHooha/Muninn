@@ -1,10 +1,15 @@
-# Heka
+# Muninn
 
 An operating system, written from scratch, in Rust.
 
-Named for the Egyptian Heka — not a god *of* magic but magic itself: the
-animating force that makes creation work at all. Everything else in the
-cosmos functions because Heka is underneath it. That is what a kernel is.
+Named for Muninn, one of the two ravens Odin sends out over the world at
+dawn. Huginn is thought; Muninn is memory. They fly out, see everything,
+and come back to tell him what they found. Memory is the harder of the
+two and the one Odin was said to fear losing.
+
+A kernel is the thing that remembers: what is mapped, what is running,
+what each thread was doing when it was last interrupted. Nearly every bug
+worth the name in this project has been it forgetting one of those.
 
 ## What this is for
 

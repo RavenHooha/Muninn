@@ -1,4 +1,4 @@
-"""Boots Heka under QEMU's own debugging, which sees what the guest cannot.
+"""Boots Muninn under QEMU's own debugging, which sees what the guest cannot.
 
 Two modes.
 
@@ -33,12 +33,12 @@ LOG = os.path.join(ROOT, "target", "qemu-trace.log")
 def base_args():
     return [
         QEMU, "-smp", "4",
-        "-drive", f"format=raw,file={ROOT}/target/heka-bios.img",
-        "-drive", f"file={ROOT}/target/heka-disk.img,if=none,id=nvm,format=raw",
-        "-device", "nvme,serial=heka0,drive=nvm",
+        "-drive", f"format=raw,file={ROOT}/target/muninn-bios.img",
+        "-drive", f"file={ROOT}/target/muninn-disk.img,if=none,id=nvm,format=raw",
+        "-device", "nvme,serial=muninn0,drive=nvm",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0",
-        "-drive", f"file={ROOT}/target/heka-stick.img,if=none,id=stick,format=raw",
+        "-drive", f"file={ROOT}/target/muninn-stick.img,if=none,id=stick,format=raw",
         "-device", "usb-storage,bus=xhci.0,drive=stick",
         "-m", "4096M", "-no-reboot", "-display", "none",
     ]
@@ -75,7 +75,7 @@ def trace(cmds):
             if not b:
                 break
             out.extend(b)
-            if b"heka>" in bytes(out[-200:]) and cmds:
+            if b"muninn>" in bytes(out[-200:]) and cmds:
                 s.sendall((cmds.pop(0) + "\n").encode())
         except socket.timeout:
             pass

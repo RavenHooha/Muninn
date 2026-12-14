@@ -32,7 +32,7 @@ fn main() {
         exit(status.code().unwrap_or(1));
     }
 
-    let kernel = root.join("kernel/target/x86_64-unknown-none/release/heka-kernel");
+    let kernel = root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel");
     if !kernel.exists() {
         eprintln!("kernel binary not found at {}", kernel.display());
         exit(1);
@@ -42,8 +42,8 @@ fn main() {
 
     let out = root.join("target");
     std::fs::create_dir_all(&out).ok();
-    let bios = out.join("heka-bios.img");
-    let uefi = out.join("heka-uefi.img");
+    let bios = out.join("muninn-bios.img");
+    let uefi = out.join("muninn-uefi.img");
 
     bootloader::BiosBoot::new(&kernel)
         .create_disk_image(&bios)
@@ -81,13 +81,13 @@ fn main() {
         // A disk of our own. The guest's default machine has a PIIX3 IDE
         // controller from 1996 and nothing else; the laptop has NVMe, so
         // the emulator gets NVMe too and one driver serves both.
-        let disk = root.join("target/heka-disk.img");
+        let disk = root.join("target/muninn-disk.img");
         if !disk.exists() {
             let f = std::fs::File::create(&disk).expect("could not create the disk image");
             f.set_len(64 * 1024 * 1024).expect("could not size the disk image");
         }
         let drive = format!("file={},if=none,id=nvm,format=raw", disk.display());
-        let stick_img = disk.with_file_name("heka-stick.img");
+        let stick_img = disk.with_file_name("muninn-stick.img");
         if !stick_img.exists() {
             eprintln!("note: no {} - run tools/mkfat32.py to make one",
                       stick_img.display());
@@ -113,7 +113,7 @@ fn main() {
                 "-drive",
                 &drive,
                 "-device",
-                "nvme,serial=heka0,drive=nvm",
+                "nvme,serial=muninn0,drive=nvm",
                 // A USB controller and a keyboard on it. The laptop this
                 // is really for has no PS/2 controller behind its keys,
                 // so xHCI is not a feature here - it is the only input
@@ -262,13 +262,13 @@ fn step(label: &str, cmd: &mut Command) {
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
     let items: [(&str, PathBuf); 7] = [
-        ("kernel", root.join("kernel/target/x86_64-unknown-none/release/heka-kernel")),
+        ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
         ("WINHELLO.EXE", root.join("userland/win/target/x86_64-pc-windows-msvc/release/winhello.exe")),
         ("REALWIN.EXE", root.join("userland/realwin/target/release/realwin.exe")),
-        ("heka-disk.img", root.join("target/heka-disk.img")),
-        ("heka-stick.img", root.join("target/heka-stick.img")),
+        ("muninn-disk.img", root.join("target/muninn-disk.img")),
+        ("muninn-stick.img", root.join("target/muninn-stick.img")),
     ];
     println!("artifacts:");
     let mut missing = false;

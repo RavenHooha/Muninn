@@ -810,7 +810,7 @@ pub extern "win64" fn LoadLibraryA(_name: *const u8) -> Handle {
 // ---- environment and the command line --------------------------------
 
 static ARGV0: [u16; 5] = [b'h' as u16, b'e' as u16, b'k' as u16, b'a' as u16, 0];
-static ARGV0_NARROW: [u8; 5] = *b"heka\0";
+static ARGV0_NARROW: [u8; 7] = *b"muninn\0";
 static ARGC: i32 = 1;
 static mut ARGV_PTRS: [*const u8; 2] = [core::ptr::null(), core::ptr::null()];
 /// An environment block is a run of NUL-terminated strings ending in

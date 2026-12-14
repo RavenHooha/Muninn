@@ -1,4 +1,4 @@
-//! Heka's executable format, and the reading of it.
+//! Muninn's executable format, and the reading of it.
 //!
 //! The smallest thing that is still honest: a header, a table of
 //! segments, and the bytes. No relocations, because a program is
@@ -17,7 +17,7 @@
 
 use alloc::vec::Vec;
 
-const MAGIC: &[u8; 4] = b"HEKA";
+const MAGIC: &[u8; 4] = b"MUNI";
 const VERSION: u16 = 1;
 const HEADER: usize = 24;
 const SEGMENT: usize = 40;
@@ -72,7 +72,7 @@ impl Rejected {
     pub fn why(&self) -> &'static str {
         match self {
             Rejected::TooSmall => "too short to hold a header",
-            Rejected::NotOurs => "does not begin with HEKA",
+            Rejected::NotOurs => "does not begin with MUNI",
             Rejected::WrongVersion => "a version this kernel does not read",
             Rejected::NoSegments => "nothing to load",
             Rejected::TooManySegments => "more segments than a program needs",

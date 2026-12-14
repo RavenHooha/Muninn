@@ -9,7 +9,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const PROMPT: &str = "heka> ";
+const PROMPT: &str = "muninn> ";
 const MAX: usize = 120;
 
 pub struct Shell {

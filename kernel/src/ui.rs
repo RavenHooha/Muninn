@@ -264,7 +264,7 @@ fn frame(snap: &Snapshot, w: usize, h: usize) {
 
         // Status strip across the top.
         s.fill(0, 0, w, bar_h, 0);
-        s.text_at(PAD, 4, "heka", BRIGHT);
+        s.text_at(PAD, 4, "muninn", BRIGHT);
         let right = format!(
             "up {}.{:03}s   {} cores   {} leased",
             snap.uptime_ms / 1000, snap.uptime_ms % 1000,

@@ -1,4 +1,4 @@
-# How Heka works
+# How Muninn works
 
 Fifteen thousand lines of Rust across forty files. This describes what
 each part does, why it is built that way, which choices are load-bearing,

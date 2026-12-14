@@ -30,15 +30,15 @@ fail() {
 # reason.
 printf 'pre-commit: kernel... '
 ( cd kernel && cargo build --release --target x86_64-unknown-none -q ) \
-    2>/tmp/heka-hook.$$ \
-    || { cat /tmp/heka-hook.$$; rm -f /tmp/heka-hook.$$; fail "the kernel"; }
+    2>/tmp/muninn-hook.$$ \
+    || { cat /tmp/muninn-hook.$$; rm -f /tmp/muninn-hook.$$; fail "the kernel"; }
 echo ok
 
 for dir in userland/hello userland/kernel32 userland/win userland/realwin; do
     printf 'pre-commit: %s... ' "$dir"
-    ( cd "$dir" && cargo +nightly build --release -q ) 2>/tmp/heka-hook.$$ \
-        || { cat /tmp/heka-hook.$$; rm -f /tmp/heka-hook.$$; fail "$dir"; }
+    ( cd "$dir" && cargo +nightly build --release -q ) 2>/tmp/muninn-hook.$$ \
+        || { cat /tmp/muninn-hook.$$; rm -f /tmp/muninn-hook.$$; fail "$dir"; }
     echo ok
 done
 
-rm -f /tmp/heka-hook.$$
+rm -f /tmp/muninn-hook.$$

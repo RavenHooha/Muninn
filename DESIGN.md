@@ -1,6 +1,6 @@
 # The lease
 
-A design proposal for Heka's core abstraction, and an honest assessment of
+A design proposal for Muninn's core abstraction, and an honest assessment of
 whether it is worth building. Two ideas raised earlier are rejected here.
 
 ## The inversion
@@ -10,7 +10,7 @@ comers by default, fairly, and you override that with priorities, nice
 values and affinity masks bolted on afterwards. Fairness is the default and
 exclusivity is the exception you fight for.
 
-Heka inverts it. Resources are **granted**. Nothing holds a resource it was
+Muninn inverts it. Resources are **granted**. Nothing holds a resource it was
 not given, and the ordinary case is a small grant. "Give this thing the
 machine" stops being a mode bolted onto the side and becomes an unusually
 large instance of the only mechanism there is.
@@ -46,7 +46,7 @@ unallocated. No resource is implicitly shared.
 **Subdividable.** A holder can carve its lease up and hand pieces to its
 children. A compiler given twelve cores can lease one per job.
 
-**Observable.** `heka leases` prints the whole picture — who has what, what
+**Observable.** `muninn leases` prints the whole picture — who has what, what
 is free, what the thermal headroom is, what was revoked and why. A mode you
 cannot see into is one you stop trusting the first time something feels
 wrong.
@@ -114,7 +114,7 @@ Two things kill it here.
 The TLB cost of a context switch is the main prize, and process context
 identifiers remove it without betting the system on a safety argument.
 
-**It is incompatible with phases 6 and 8.** Heka exists partly to run
+**It is incompatible with phases 6 and 8.** Muninn exists partly to run
 Windows and Linux binaries. A PE or ELF file is arbitrary machine code — it
 cannot be type-checked, and nothing in Rust's guarantees extends to it.
 Theseus can make this trade because everything it runs is Rust it compiled.
@@ -122,7 +122,7 @@ We cannot, because running foreign binaries is the point.
 
 **Decision:** no. Hardware address spaces, with PCID.
 
-## Does this make sense for Heka?
+## Does this make sense for Muninn?
 
 **Yes, with one discipline attached.**
 
@@ -182,7 +182,7 @@ analogy for thinking and the literature for building.
 
 ## The constraint that foreign binaries impose
 
-Heka has to run Windows and Linux programs. That is not a feature bolted on
+Muninn has to run Windows and Linux programs. That is not a feature bolted on
 at phase 6; it constrains the lease design now, in one specific way.
 
 **A lease must be grantable entirely from outside the leased process.**
@@ -191,7 +191,7 @@ Nearly every resource-management design assumes the application
 participates — that it calls an API to declare its needs, register for
 revocation callbacks, or hint at its deadlines. We cannot assume any of
 that. A Windows executable compiled in 2019 will never call
-`lease_request()`. It does not know Heka exists.
+`lease_request()`. It does not know Muninn exists.
 
 So:
 

@@ -19,7 +19,7 @@ Layout mirrors what Windows produces: 512-byte sectors, 4 KiB clusters,
 """
 import io, struct, sys
 
-PATH = sys.argv[1] if len(sys.argv) > 1 else "target/heka-stick.img"
+PATH = sys.argv[1] if len(sys.argv) > 1 else "target/muninn-stick.img"
 SECTOR, SPC, RESERVED, FATS = 512, 8, 32, 2
 PART_START = 2048
 VOLUME_SECTORS = 256 * 1024 * 1024 // SECTOR
@@ -176,7 +176,7 @@ add(bytearray(32))                                       # the terminator
 put(cluster_offset(2), root)
 
 # ---- file contents ---------------------------------------------------
-hello = b"Heka read this off a partitioned stick, past an MBR.\n"
+hello = b"Muninn read this off a partitioned stick, past an MBR.\n"
 put(cluster_offset(3), hello.ljust(85, b" "))
 put(cluster_offset(4), bytes(5000)[:SPC * SECTOR])
 

@@ -1,10 +1,15 @@
-# Heka
+# Muninn
 
 An operating system written from scratch in Rust.
 
-Named for the Egyptian *heka* — not a god of magic but magic itself: the
-animating force that makes creation work at all. Everything else in the
-cosmos functions because Heka is underneath it. Which is what a kernel is.
+Named for Muninn, one of the two ravens Odin sends out over the world at
+dawn. Huginn is thought; Muninn is memory. They fly out, see everything,
+and come back to tell him what they found. Memory is the harder of the
+two and the one Odin was said to fear losing.
+
+A kernel is the thing that remembers: what is mapped, what is running,
+what each thread was doing when it was last interrupted. Nearly every bug
+worth the name in this project has been it forgetting one of those.
 
 ## Why
 
@@ -26,8 +31,8 @@ to do.
 itself. Nothing else is implemented.
 
 ```
-heka: serial up
-heka
+muninn: serial up
+muninn
 
   framebuffer   1280x720  Bgr  3 bpp
   memory        10 regions, 251 MiB usable
@@ -80,3 +85,15 @@ xtask/      builds the kernel, wraps it in a bootable image, launches QEMU.
             runs on the host, which is why it is a separate crate.
 PLAN.md     where this is going and what it costs.
 ```
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).
+
+Permissive licensing would let someone build something closed on top of
+this; copyleft means whatever is built from it stays as open as it was
+handed over. That is the whole point of putting it up.
+
+Muninn stands on published work — the PE/COFF specification, the xHCI
+specification, the 8254 datasheet from 1981, the x86-64 manuals, and the
+Rust `bootloader` and `x86_64` crates. None of it would exist otherwise.

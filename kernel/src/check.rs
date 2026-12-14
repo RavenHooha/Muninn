@@ -92,7 +92,7 @@ pub fn as_text() -> alloc::string::String {
     let mut out = alloc::string::String::new();
     let (good, total) = tally();
     let skipped = absences();
-    let _ = writeln!(out, "heka verdict: {} of {}", good, total);
+    let _ = writeln!(out, "muninn verdict: {} of {}", good, total);
     if skipped > 0 {
         let _ = writeln!(out, "{} not available on this machine", skipped);
     }

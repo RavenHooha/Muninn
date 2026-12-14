@@ -1,4 +1,4 @@
-//! An ordinary Rust program. Nothing about it is aware of Heka.
+//! An ordinary Rust program. Nothing about it is aware of Muninn.
 //!
 //! Built with std, so it drags in the whole Windows C runtime: real
 //! startup code, thread-local storage, structured exception handling,

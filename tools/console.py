@@ -1,4 +1,4 @@
-"""Boots Heka and talks to its shell over a socket.
+"""Boots Muninn and talks to its shell over a socket.
 
 QEMU's stdio character device does not forward piped input on Windows,
 so the guest's serial port is exposed as a TCP socket instead. That also
@@ -19,12 +19,12 @@ cmds = sys.argv[1:] or ["help", "exit"]
 
 args = [
     QEMU, "-accel", "whpx", "-smp", "4",
-    "-drive", f"format=raw,file={ROOT}/target/heka-bios.img",
-    "-drive", f"file={ROOT}/target/heka-disk.img,if=none,id=nvm,format=raw",
-    "-device", "nvme,serial=heka0,drive=nvm",
+    "-drive", f"format=raw,file={ROOT}/target/muninn-bios.img",
+    "-drive", f"file={ROOT}/target/muninn-disk.img,if=none,id=nvm,format=raw",
+    "-device", "nvme,serial=muninn0,drive=nvm",
     "-device", "qemu-xhci,id=xhci",
     "-device", "usb-kbd,bus=xhci.0",
-    "-drive", f"file={ROOT}/target/heka-stick.img,if=none,id=stick,format=raw",
+    "-drive", f"file={ROOT}/target/muninn-stick.img,if=none,id=stick,format=raw",
     "-device", "usb-storage,bus=xhci.0,drive=stick",
     "-serial", f"tcp:127.0.0.1:{PORT},server,nowait",
     "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait",
@@ -68,7 +68,7 @@ def refuse_if_stale():
     from. Every entry here is a boot that could otherwise lie.
     """
     pairs = [
-        ("target/heka-bios.img", ("kernel/src",)),
+        ("target/muninn-bios.img", ("kernel/src",)),
         ("target/HELLO.HK", ("userland/hello",)),
         ("target/KERNEL32.SHM", ("userland/kernel32",)),
         ("userland/win/target/x86_64-pc-windows-msvc/release/winhello.exe",
@@ -87,9 +87,9 @@ def refuse_if_stale():
 
     # And the disk image against everything packed into it. A fresh
     # program that never reached the filesystem is not on the machine.
-    disk = os.path.join(ROOT, "target", "heka-disk.img")
+    disk = os.path.join(ROOT, "target", "muninn-disk.img")
     if not os.path.exists(disk):
-        sys.exit("no target/heka-disk.img - run `cargo run -p xtask` first")
+        sys.exit("no target/muninn-disk.img - run `cargo run -p xtask` first")
     packed = os.path.getmtime(disk)
     for artifact, _ in pairs[1:]:
         at = os.path.join(ROOT, artifact)
@@ -132,7 +132,7 @@ def pump(seconds):
 
 # Wait for the prompt rather than guessing how long boot takes.
 end = time.time() + 180
-while b"heka>" not in out and time.time() < end:
+while b"muninn>" not in out and time.time() < end:
     pump(0.5)
 
 def sendkeys(spec):

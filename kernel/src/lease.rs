@@ -154,7 +154,7 @@ pub enum GrantError {
 /// Granted from outside the process entirely. Nothing about this asks the
 /// holder's permission or requires it to cooperate, because most of what
 /// will eventually run here is a Windows binary compiled years ago that
-/// has never heard of Heka.
+/// has never heard of Muninn.
 pub fn grant(name: &'static str, req: Request) -> Result<Lease, GrantError> {
     let cores = req.cores;
     let mut l = LEDGER.lock();

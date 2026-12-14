@@ -1,4 +1,4 @@
-"""Builds a user program and wraps it in Heka's executable format.
+"""Builds a user program and wraps it in Muninn's executable format.
 
 The format is deliberately the smallest thing that is still honest: a
 header, a table of segments, and the bytes. No relocations, because the
@@ -8,7 +8,7 @@ far more is the reason neither of them is a good first loader - every
 field is one more thing that can be subtly wrong while the machine
 says nothing useful about it.
 
-  magic    4   "HEKA"
+  magic    4   "MUNI"
   version  2   1
   segments 2   how many follow
   entry    8   virtual address to start at
@@ -89,7 +89,7 @@ def main():
     payload = image
     first = HEADER.size + 2 * SEGMENT.size
     out = bytearray()
-    out += HEADER.pack(b"HEKA", 1, 2, s["_start"], 0)
+    out += HEADER.pack(b"MUNI", 1, 2, s["_start"], 0)
     out += SEGMENT.pack(base, first + rx_off, rx_len, rx_len, R | X)
     out += SEGMENT.pack(s["__rw_start"], first + rw_off, data_len, rw_mem, R | W)
     out += payload

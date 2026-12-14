@@ -1,4 +1,4 @@
-//! Heka.
+//! Muninn.
 //!
 //! Phase 1: boot, own the screen, talk over serial, and be able to time
 //! something. Nothing else yet.
@@ -92,10 +92,10 @@ entry_point!(main, config = &CONFIG);
 fn main(boot_info: &'static mut BootInfo) -> ! {
     serial::init();
     serial_raw!();
-    serial_raw!("heka: serial up");
+    serial_raw!("muninn: serial up");
 
     let Some(fb) = boot_info.framebuffer.as_mut() else {
-        serial_println!("heka: no framebuffer - staying on serial");
+        serial_println!("muninn: no framebuffer - staying on serial");
         halt()
     };
 
@@ -107,7 +107,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     };
     screen::init(buf, info);
 
-    println!("heka");
+    println!("muninn");
     println!("");
     println!("  framebuffer   {}x{}  {:?}  {} bpp",
              info.width, info.height, info.pixel_format, info.bytes_per_pixel);
@@ -1048,7 +1048,7 @@ fn devices(
     }
 
     let (buf, phys) = nvme::Nvme::scratch_frame(mapper, frames, 0)?;
-    let msg = b"heka wrote this";
+    let msg = b"muninn wrote this";
     unsafe {
         core::ptr::write_bytes(buf.as_mut_ptr::<u8>(), 0, 4096);
         core::ptr::copy_nonoverlapping(msg.as_ptr(), buf.as_mut_ptr::<u8>(), msg.len());
@@ -1166,7 +1166,7 @@ fn mount(
     }
 
     // The fixture names itself. Anything else is somebody's disk.
-    fs.label == "HEKA"
+    fs.label == "MUNINN"
 }
 
 /// Runs a Windows executable.
@@ -2293,7 +2293,7 @@ fn panic(info: &PanicInfo) -> ! {
         screen::break_lock();
         serial::break_lock();
     }
-    serial_raw!("heka: PANIC");
+    serial_raw!("muninn: PANIC");
     serial_raw!("{}", info);
     screen::_print(format_args!("\n  PANIC: {}\n", info));
     halt()

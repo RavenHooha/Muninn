@@ -41,9 +41,9 @@ core::arch::global_asm!(
     r#"
 .section .rodata
 .align 16
-.global HEKA_TRAMPOLINE
-.global HEKA_TRAMPOLINE_END
-HEKA_TRAMPOLINE:
+.global MUNINN_TRAMPOLINE
+.global MUNINN_TRAMPOLINE_END
+MUNINN_TRAMPOLINE:
 .code16
     cli
     cld
@@ -62,7 +62,7 @@ HEKA_TRAMPOLINE:
     .long 0x8100
     .word 0x08
 
-.space 0x100 - (. - HEKA_TRAMPOLINE)
+.space 0x100 - (. - MUNINN_TRAMPOLINE)
 .code32
     mov  ax, 0x10
     mov  ds, ax
@@ -93,7 +93,7 @@ HEKA_TRAMPOLINE:
     .long 0x8200
     .word 0x18
 
-.space 0x200 - (. - HEKA_TRAMPOLINE)
+.space 0x200 - (. - MUNINN_TRAMPOLINE)
 .code64
     mov  byte ptr [0x8398], 3      // reached long mode
     mov  ax, 0x20
@@ -105,7 +105,7 @@ HEKA_TRAMPOLINE:
     mov  rax, [0x8390]
     jmp  rax
 
-.space 0x300 - (. - HEKA_TRAMPOLINE)
+.space 0x300 - (. - MUNINN_TRAMPOLINE)
     // GDT: null, code32, data32, code64, data64
     .quad 0x0000000000000000
     .quad 0x00CF9A000000FFFF
@@ -113,22 +113,22 @@ HEKA_TRAMPOLINE:
     .quad 0x00AF9A000000FFFF
     .quad 0x00AF92000000FFFF
 
-.space 0x330 - (. - HEKA_TRAMPOLINE)
+.space 0x330 - (. - MUNINN_TRAMPOLINE)
     .word 0x27                     // 5 entries * 8 - 1
     .long 0x8300
 
-.space 0x340 - (. - HEKA_TRAMPOLINE)
+.space 0x340 - (. - MUNINN_TRAMPOLINE)
     .word 0x27
     .quad 0x8300
 
-.space 0x400 - (. - HEKA_TRAMPOLINE)
-HEKA_TRAMPOLINE_END:
+.space 0x400 - (. - MUNINN_TRAMPOLINE)
+MUNINN_TRAMPOLINE_END:
 "#
 );
 
 unsafe extern "C" {
-    static HEKA_TRAMPOLINE: u8;
-    static HEKA_TRAMPOLINE_END: u8;
+    static MUNINN_TRAMPOLINE: u8;
+    static MUNINN_TRAMPOLINE_END: u8;
 }
 
 pub static ONLINE: AtomicU32 = AtomicU32::new(1);
@@ -188,8 +188,8 @@ fn poke(phys_offset: VirtAddr, off: u64) -> *mut u8 {
 /// place anything there, but nothing enforces that.
 pub unsafe fn install(phys_offset: VirtAddr, pml4: u64, stacks: &'static [u64]) {
     unsafe {
-        let src = &raw const HEKA_TRAMPOLINE;
-        let end = &raw const HEKA_TRAMPOLINE_END;
+        let src = &raw const MUNINN_TRAMPOLINE;
+        let end = &raw const MUNINN_TRAMPOLINE_END;
         let len = end as usize - src as usize;
         let dst: *mut u8 = (phys_offset + BASE).as_mut_ptr();
         core::ptr::copy_nonoverlapping(src, dst, len);

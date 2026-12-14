@@ -52,7 +52,7 @@ pub extern "system" fn start() -> ! {
     unsafe {
         let out = GetStdHandle(STD_OUTPUT_HANDLE);
         say(out, b"  hello from a windows binary\n");
-        say(out, b"  nothing here was compiled for heka\n");
+        say(out, b"  nothing here was compiled for muninn\n");
 
         // The same four calls the C runtime makes before it reaches
         // main, in the same order, in a binary small enough to read
