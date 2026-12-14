@@ -90,8 +90,20 @@ up with nothing on screen. We are halting anyway.
 `crash pf|gp|ud|div` at the prompt faults on purpose. A debugger nobody
 has run is a debugger that does not work.
 
-**Time** is the TSC, calibrated against the 8254. The local APIC timer is
-one-shot — armed when something needs it, silent otherwise. That is the
+**Time** is the TSC, calibrated against the 8254 — and that calibration is
+load-bearing in a way that is easy to miss. Every device timeout and the
+preemption window are written in milliseconds, so one bad measurement
+does not fail by itself, it fails as half a dozen dead devices. For
+months this wrote mode 1 to the PIT while its own comment said mode 0; in
+mode 1 the output pin starts high, the poll loop raced it, and on the
+boots it lost the measurement came back a million times too small. It was
+positive, so it passed. The lesson is in the shape rather than the
+register: a measurement nothing downstream can sanity-check is a
+single point of failure wearing the costume of a detail. It is now bounded
+to a range a real processor can be in, and an answer outside that range is
+reported as no answer.
+
+The local APIC timer is one-shot — armed when something needs it, silent otherwise. That is the
 tickless design and it is why `disarmed: 0 interrupts in the next billion
 cycles` is a check rather than a comment.
 
@@ -432,6 +444,10 @@ its headline is how a gap survives.
   weaker position than the program's own sections get.
 - **No hub support**, so a keyboard behind one is invisible. The I2C-HID
   touchpad is described and not driven.
-- **The local APIC timer goes quiet** on the boots where the machine came
-  up with every controller dead. Unexplained, and deliberately not folded
-  into the xHCI story just because they happen together.
+- **The clock fix is argued, not yet proven on metal.** The boots where
+  the machine came up with every controller dead, the local APIC timer
+  included, are explained by the PIT calibration below. The explanation
+  accounts for all five failures and for which single check survived, and
+  the code it blames was definitely wrong. It has not yet survived a run
+  of hardware boots, and since the fault was intermittent, one clean boot
+  will not settle it either.
