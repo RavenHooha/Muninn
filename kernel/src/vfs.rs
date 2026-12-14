@@ -303,3 +303,57 @@ pub fn describe(handle: u64) -> Option<(String, String)> {
     let label = mounts.get(slot.volume)?.label.clone();
     Some((label, slot.name.clone()))
 }
+
+/// Deletes a file or an empty directory, on whichever volume has it.
+///
+/// Every volume is tried rather than the first that mounts, because a
+/// name that exists on two disks has to be deleted from the one it was
+/// read from - and `read` searches in the same order, so they agree.
+pub fn remove(path: &str) -> Option<String> {
+    let mounts = MOUNTS.lock();
+    for m in mounts.iter() {
+        if with_disk(m.disk, |b| m.fs.remove(b, path)).unwrap_or(false) {
+            return Some(m.label.clone());
+        }
+    }
+    None
+}
+
+/// Renames within a directory.
+pub fn rename(from: &str, to: &str) -> Option<String> {
+    let mounts = MOUNTS.lock();
+    for m in mounts.iter() {
+        if with_disk(m.disk, |b| m.fs.rename(b, from, to)).unwrap_or(false) {
+            return Some(m.label.clone());
+        }
+    }
+    None
+}
+
+/// Adds to the end of a file, creating it if there is none.
+///
+/// Removable first, the same order `write` uses, so that a file appended
+/// to repeatedly stays on one disk instead of being created on the stick
+/// and extended on the internal one.
+pub fn append(path: &str, data: &[u8]) -> Option<String> {
+    let mounts = MOUNTS.lock();
+    // An existing file is extended where it already is, wherever that
+    // is - otherwise the first append would move it.
+    for m in mounts.iter() {
+        let there = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten().is_some();
+        if there && with_disk(m.disk, |b| m.fs.append(b, path, data)).unwrap_or(false) {
+            return Some(m.label.clone());
+        }
+    }
+    for removable in [true, false] {
+        for m in mounts.iter() {
+            if (m.disk != Disk::Internal) != removable {
+                continue;
+            }
+            if with_disk(m.disk, |b| m.fs.append(b, path, data)).unwrap_or(false) {
+                return Some(m.label.clone());
+            }
+        }
+    }
+    None
+}

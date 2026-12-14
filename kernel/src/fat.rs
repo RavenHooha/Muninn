@@ -656,3 +656,148 @@ impl Fat {
         Some(c)
     }
 }
+
+// ---- changing what is already there ----------------------------------
+
+impl Fat {
+    /// Finds the directory record for a path and hands its position to a
+    /// closure, writing the cluster back if the closure changed it.
+    ///
+    /// Every operation below needs the same three things - which cluster
+    /// of which directory holds the record, and where in it - and
+    /// getting that wrong writes a 32-byte record over something else's.
+    /// Doing it once is the difference between three careful functions
+    /// and three chances to be careless.
+    fn with_record<T>(
+        &self,
+        dev: &mut (impl Blocks + ?Sized),
+        path: &str,
+        f: impl FnOnce(&mut [u8]) -> Option<T>,
+    ) -> Option<T> {
+        let (dir, leaf) = self.split_parent(dev, path)?;
+        let (base, ext) = split83(leaf)?;
+        let mut buf = alloc::vec![0u8; self.cluster_bytes()];
+        let mut c = dir;
+        loop {
+            if !self.read_cluster(dev, c, &mut buf) {
+                return None;
+            }
+            for i in 0..buf.len() / 32 {
+                let r = &buf[i * 32..i * 32 + 32];
+                // The end of the directory. Nothing beyond it is a
+                // record, and reading on would read whatever the cluster
+                // held before.
+                if r[0] == 0x00 {
+                    return None;
+                }
+                // Deleted, or a long-name fragment, which holds UTF-16
+                // where a name would be.
+                if r[0] == 0xE5 || r[11] & 0x0F == 0x0F {
+                    continue;
+                }
+                if r[0..8] != base[..] || r[8..11] != ext[..] {
+                    continue;
+                }
+                let out = f(&mut buf[i * 32..i * 32 + 32])?;
+                return self.write_cluster(dev, c, &buf).then_some(out);
+            }
+            match self.next(dev, c) {
+                Some(n) => c = n,
+                None => return None,
+            }
+        }
+    }
+
+    /// Deletes a file.
+    ///
+    /// Two halves, and the order is the whole of the correctness: the
+    /// record is marked deleted *first*, then the clusters are freed. The
+    /// other way round leaves, for a moment, a directory entry pointing
+    /// at clusters the allocator may already have handed to something
+    /// else - and a reader in that moment sees a file whose contents are
+    /// another file's.
+    ///
+    /// A directory is refused unless it is empty, because freeing its
+    /// chain would orphan everything inside it with nothing left to say
+    /// where any of it went.
+    pub fn remove(&self, dev: &mut (impl Blocks + ?Sized), path: &str) -> bool {
+        let Some(found) = self.walk(dev, path) else { return false };
+        if found.directory {
+            let inside = self.list(dev, found.cluster);
+            if inside.iter().any(|e| e.name != "." && e.name != "..") {
+                return false;
+            }
+        }
+        let chain = self.with_record(dev, path, |r| {
+            let first = ((le16(r, 20) as u32) << 16) | le16(r, 26) as u32;
+            r[0] = 0xE5;
+            Some(first)
+        });
+        match chain {
+            Some(first) if first >= 2 => {
+                self.release(dev, first);
+                true
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Renames a file within the directory it is already in.
+    ///
+    /// Moving between directories is a different operation - it needs a
+    /// record written in one place and removed from another, with a
+    /// window in between where the file is in both or neither - and
+    /// refusing it is better than doing half of it.
+    pub fn rename(&self, dev: &mut (impl Blocks + ?Sized), from: &str, to: &str) -> bool {
+        if to.contains(['/', '\\']) {
+            return false;
+        }
+        let Some((_, leaf)) = self.split_parent(dev, from) else { return false };
+        if leaf.eq_ignore_ascii_case(to) {
+            return true;
+        }
+        let Some((base, ext)) = split83(to) else { return false };
+
+        // The destination must not already exist, or renaming would make
+        // two records with one name and a reader would find whichever it
+        // reached first.
+        let parent = match from.rfind(['/', '\\']) {
+            None => alloc::string::String::new(),
+            Some(at) => alloc::format!("{}/", &from[..at]),
+        };
+        if self.walk(dev, &alloc::format!("{}{}", parent, to)).is_some() {
+            return false;
+        }
+
+        self.with_record(dev, from, |r| {
+            r[0..8].copy_from_slice(&base);
+            r[8..11].copy_from_slice(&ext);
+            Some(())
+        })
+        .is_some()
+    }
+
+    /// Adds to the end of a file.
+    ///
+    /// Reads what is there, joins the new bytes, writes it back. That is
+    /// honest rather than clever: appending in place means finding the
+    /// last cluster, filling the unused tail of it, and extending the
+    /// chain - which is three partial writes that each have to survive
+    /// being interrupted. Rewriting the whole file is one `create`, and
+    /// `create` already releases what the old copy used.
+    ///
+    /// The cost is real and worth stating: appending to a large file
+    /// reads and writes all of it. A program doing that in a loop is
+    /// quadratic. It is correct, and the faster version is a later
+    /// problem.
+    pub fn append(&self, dev: &mut (impl Blocks + ?Sized), path: &str, data: &[u8]) -> bool {
+        let mut all = match self.walk(dev, path) {
+            Some(e) if !e.directory => self.read_file(dev, &e),
+            Some(_) => return false,
+            None => Vec::new(),
+        };
+        all.extend_from_slice(data);
+        self.create(dev, path, &all).is_some()
+    }
+}

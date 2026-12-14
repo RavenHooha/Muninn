@@ -16,6 +16,9 @@ pub const TABLE: &[Command] = &[
     Command { name: "contend", help: "contend <KiB> - the same, with neighbours", run: contend },
     Command { name: "ls", help: "ls [path] - list a directory, or every root", run: ls },
     Command { name: "mkdir", help: "mkdir <name> - make a directory", run: mkdir },
+    Command { name: "rm", help: "rm <name> - delete a file or empty directory", run: rm },
+    Command { name: "mv", help: "mv <name> <newname> - rename within a directory", run: mv },
+    Command { name: "append", help: "append <name> <text> - add a line to a file", run: append },
     Command { name: "cat", help: "cat <name> - print a file", run: cat_cmd },
     Command { name: "disk", help: "the controller and its geometry", run: disk },
     Command { name: "uptime", help: "how long since boot", run: uptime },
@@ -458,4 +461,46 @@ fn keys(_: &[&str], _ctx: &mut Ctx) {
 /// The screen, rather than the log.
 fn ui(_: &[&str], ctx: &mut Ctx) {
     crate::ui::run(ctx);
+}
+
+fn rm(args: &[&str], _: &mut Ctx) {
+    let Some(path) = args.first() else {
+        crate::serial_println!("  rm <name>");
+        return;
+    };
+    match crate::vfs::remove(path) {
+        Some(volume) => crate::serial_println!("  deleted {} from {}", path, volume),
+        None => crate::serial_println!("  could not delete {} - missing, or a directory with something in it", path),
+    }
+}
+
+fn mv(args: &[&str], _: &mut Ctx) {
+    if args.len() < 2 {
+        crate::serial_println!("  mv <name> <newname>");
+        return;
+    }
+    match crate::vfs::rename(args[0], args[1]) {
+        Some(volume) => crate::serial_println!("  {} is now {} on {}", args[0], args[1], volume),
+        None => crate::serial_println!("  could not rename - missing, taken, or a path rather than a name"),
+    }
+}
+
+fn append(args: &[&str], _: &mut Ctx) {
+    if args.len() < 2 {
+        crate::serial_println!("  append <name> <text>");
+        return;
+    }
+    let mut text = alloc::string::String::new();
+    for (i, w) in args[1..].iter().enumerate() {
+        if i > 0 {
+            text.push(' ');
+        }
+        text.push_str(w);
+    }
+    text.push('\n');
+    match crate::vfs::append(args[0], text.as_bytes()) {
+        Some(volume) => crate::serial_println!("  added {} bytes to {} on {}",
+                                               text.len(), args[0], volume),
+        None => crate::serial_println!("  could not append to {}", args[0]),
+    }
 }

@@ -1982,6 +1982,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     directories();
     arguments_and_input(frames);
     heap_churn(frames);
+    file_writes();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -2870,4 +2871,97 @@ fn heap_churn(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_
                           "the program did not finish properly");
         }
     }
+}
+
+/// Changes a file that is already there: appends to it, renames it,
+/// deletes it.
+///
+/// Whole-file create was the only write there was, which is enough to
+/// save a log and not enough to install anything. An installer needs all
+/// three of these, and so does anything that keeps a file across runs.
+fn file_writes() {
+    serial_println!("");
+    serial_println!("  ---- changing files ----");
+
+    // Somewhere of its own, so a failure here cannot damage anything
+    // else and a previous run cannot make this one pass.
+    vfs::remove("EDIT.TXT");
+    vfs::remove("EDITED.TXT");
+
+    // Append to something that is not there yet, which has to create it -
+    // otherwise the first append of any file fails and every caller
+    // needs to know whether a file exists before adding to it.
+    let Some(_) = vfs::append("EDIT.TXT", b"first line\n") else {
+        check::record("files can be changed", false, "append could not create");
+        return;
+    };
+    if vfs::append("EDIT.TXT", b"second line\n").is_none() {
+        check::record("files can be changed", false, "the second append failed");
+        return;
+    }
+
+    match vfs::read("EDIT.TXT") {
+        Some(all) if all == b"first line\nsecond line\n" => {
+            serial_println!("  appended twice and both lines are there, in order");
+        }
+        Some(all) => {
+            serial_println!("  it holds {} bytes and they are not right", all.len());
+            check::record("files can be changed", false, "appending lost or reordered data");
+            return;
+        }
+        None => {
+            check::record("files can be changed", false, "it could not be read back");
+            return;
+        }
+    }
+
+    if vfs::rename("EDIT.TXT", "EDITED.TXT").is_none() {
+        check::record("files can be changed", false, "rename failed");
+        return;
+    }
+    // Renaming has to move the name, not copy it. A rename that leaves
+    // the old name behind is two files, and the one with the old name
+    // points at the same clusters - so deleting either frees the other's
+    // contents.
+    if vfs::read("EDIT.TXT").is_some() {
+        check::record("files can be changed", false, "the old name still resolves");
+        return;
+    }
+    match vfs::read("EDITED.TXT") {
+        Some(all) if all.starts_with(b"first line\n") => {
+            serial_println!("  renamed, and the contents came with it");
+        }
+        _ => {
+            check::record("files can be changed", false, "the renamed file lost its contents");
+            return;
+        }
+    }
+
+    if vfs::remove("EDITED.TXT").is_none() {
+        check::record("files can be changed", false, "delete failed");
+        return;
+    }
+    if vfs::read("EDITED.TXT").is_some() {
+        check::record("files can be changed", false, "it is still there after deleting");
+        return;
+    }
+    serial_println!("  deleted, and it is gone");
+
+    // A directory with something in it must be refused, because freeing
+    // its chain would orphan the contents with nothing left to say where
+    // any of it went.
+    if vfs::mkdir("FULLDIR").is_some() {
+        let _ = vfs::write("FULLDIR/KEEP.TXT", b"still here\n");
+        if vfs::remove("FULLDIR").is_some() {
+            check::record("files can be changed", false,
+                          "it deleted a directory that had something in it");
+            return;
+        }
+        serial_println!("  and it refused to delete a directory with a file in it");
+        let _ = vfs::remove("FULLDIR/KEEP.TXT");
+        let _ = vfs::remove("FULLDIR");
+    }
+
+    check::record("files can be changed", true,
+                  "appended, renamed and deleted, and refused a full directory");
 }
