@@ -14,7 +14,8 @@ pub const TABLE: &[Command] = &[
     Command { name: "free", help: "release every lease", run: free_cmd },
     Command { name: "chase", help: "chase <KiB> - latency of a working set", run: chase },
     Command { name: "contend", help: "contend <KiB> - the same, with neighbours", run: contend },
-    Command { name: "ls", help: "list the disk's root", run: ls },
+    Command { name: "ls", help: "ls [path] - list a directory, or every root", run: ls },
+    Command { name: "mkdir", help: "mkdir <name> - make a directory", run: mkdir },
     Command { name: "cat", help: "cat <name> - print a file", run: cat_cmd },
     Command { name: "disk", help: "the controller and its geometry", run: disk },
     Command { name: "uptime", help: "how long since boot", run: uptime },
@@ -214,7 +215,30 @@ fn cat_cmd(args: &[&str], _: &mut Ctx) {
 /// It used to mount the internal disk by hand, which is why it only
 /// ever listed that one - the stick the results are written to was
 /// invisible to the command that lists files.
-fn ls(_: &[&str], _: &mut Ctx) {
+fn ls(args: &[&str], _: &mut Ctx) {
+    // With a path, list inside it; without, list every volume's root as
+    // it always did. Both are wanted - the second is the only way to see
+    // what disks are even there.
+    if let Some(path) = args.first() {
+        match crate::vfs::list_dir(path) {
+            Some((volume, entries)) => {
+                for e in entries {
+                    if e.name == "." || e.name == ".." {
+                        continue;
+                    }
+                    if e.directory {
+                        crate::serial_println!("  {:<12} {:<14} {:>8}", volume, e.name, "<dir>");
+                    } else {
+                        crate::serial_println!("  {:<12} {:<14} {:>8} bytes",
+                                               volume, e.name, e.size);
+                    }
+                }
+            }
+            None => crate::serial_println!("  no such directory: {}", path),
+        }
+        return;
+    }
+
     let files = crate::vfs::list();
     if files.is_empty() {
         crate::serial_println!("  nothing mounted, or nothing on it");
@@ -222,6 +246,19 @@ fn ls(_: &[&str], _: &mut Ctx) {
     }
     for (volume, name, size) in files {
         crate::serial_println!("  {:<12} {:<14} {:>8} bytes", volume, name, size);
+    }
+}
+
+/// Makes a directory. Nested paths work, as long as the parent exists -
+/// one level at a time, like every other `mkdir` without a flag for it.
+fn mkdir(args: &[&str], _: &mut Ctx) {
+    let Some(path) = args.first() else {
+        crate::serial_println!("  mkdir <name>");
+        return;
+    };
+    match crate::vfs::mkdir(path) {
+        Some(volume) => crate::serial_println!("  made {} on {}", path, volume),
+        None => crate::serial_println!("  could not make {}", path),
     }
 }
 

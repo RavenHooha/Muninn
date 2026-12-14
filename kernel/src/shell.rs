@@ -124,7 +124,20 @@ impl Shell {
 
         match table.iter().find(|c| c.name == name) {
             Some(c) => (c.run)(&parts[1..], ctx),
-            None => crate::serial_println!("  no such command: {}. try help.", name),
+            // Not a built-in, so look for a program of that name.
+            //
+            // This is the line that makes it a shell rather than a menu.
+            // Everything it needs arrived today - a loader that can be
+            // asked from outside the kernel's own startup, directories
+            // to look in, a command line to hand over - and before any of
+            // that the only answer possible was "no such command",
+            // however much the program sitting on the disk might have
+            // disagreed.
+            None => {
+                if !run_program(line, name, ctx) {
+                    crate::serial_println!("  no such command or program: {}. try help.", name);
+                }
+            }
         }
         false
     }
@@ -138,5 +151,71 @@ pub fn number(s: &str) -> Option<u64> {
         u64::from_str_radix(h, 16).ok()
     } else {
         s.parse().ok()
+    }
+}
+
+/// Finds a program by name and runs it, with the whole line as its
+/// command line. Returns whether anything was found to run.
+///
+/// `.EXE` is appended when the name has no extension, because typing
+/// `args` and meaning `ARGS.EXE` is what everybody expects and spelling
+/// out the extension every time is what nobody does. The bare name is
+/// tried first, so a file that really is called `args` still wins.
+///
+/// The shell waits. A prompt that came back before the program finished
+/// would interleave two programs' output on one screen and leave the
+/// user typing into whichever read first - and there is nothing here yet
+/// that could sort that out.
+fn run_program(line: &str, name: &str, ctx: &mut Ctx) -> bool {
+    let candidates: [alloc::string::String; 2] = [
+        alloc::string::String::from(name),
+        alloc::format!("{}.EXE", name),
+    ];
+    for candidate in candidates.iter() {
+        let Some(bytes) = crate::vfs::read(candidate) else { continue };
+
+        // Which loader, from what the file is rather than what it is
+        // called. A name is not evidence.
+        if crate::elf::looks_like_elf(&bytes) {
+            let Ok(image) = crate::elf::parse(&bytes) else {
+                crate::serial_println!("  {} is an ELF this loader will not take", candidate);
+                return true;
+            };
+            let phys = crate::memory::phys_offset();
+            match crate::user::prepare_elf(phys, ctx.frames, &image, &bytes) {
+                Some(p) => {
+                    let status = unsafe { crate::user::run_prepared(p) };
+                    unsafe { crate::user::release(p, ctx.frames) };
+                    report(candidate, status);
+                }
+                None => crate::serial_println!("  {} could not be laid out", candidate),
+            }
+            return true;
+        }
+
+        if !crate::win32::load() {
+            crate::serial_println!("  no kernel32 shim - a windows program cannot start");
+            return true;
+        }
+        let Ok(image) = crate::pe::parse(&bytes) else {
+            crate::serial_println!("  {} is not a program this loader will take", candidate);
+            return true;
+        };
+        if image.is_dll {
+            crate::serial_println!("  {} is a library, not a program", candidate);
+            return true;
+        }
+        let phys = crate::memory::phys_offset();
+        let status = crate::user::run_pe_with(phys, ctx.frames, &image, &bytes, line);
+        report(candidate, status);
+        return true;
+    }
+    false
+}
+
+fn report(name: &str, status: Option<u64>) {
+    match status {
+        Some(code) => crate::serial_println!("  {} exited with {}", name, code),
+        None => crate::serial_println!("  {} did not finish", name),
     }
 }
