@@ -239,6 +239,39 @@ pub fn set_syscall_stack(top: u64) {
     }
 }
 
+/// The stack ring 3 lands on when an *interrupt* takes it, written into
+/// the task state segment this core is actually using.
+///
+/// Which is the whole point of this function existing. `gdt.rs` also has
+/// a task state segment and a setter for this field, and the processor
+/// has never looked at either: `init` below builds a second one inside
+/// this block and `load_tss` loads that. So every call to the other
+/// setter was a write to a structure nothing reads, and RSP0 stayed at
+/// the single privilege stack allocated with the block.
+///
+/// One shared stack is correct while only one thread can be in ring 3.
+/// With two, both of their timer interrupts land on the same stack, each
+/// overwrites the other's saved frame, and a program gets resumed onto
+/// another program's stack - under its own page tables, so the registers
+/// and the instruction pointer belong to a different program than the
+/// memory does. That is a long way from "RSP0 was never updated", which
+/// is why it took a trace to see rather than an argument.
+pub fn set_privilege_stack(top: u64) {
+    let p = BLOCK.load(Ordering::Relaxed) as *mut CpuLocal;
+    if !p.is_null() {
+        unsafe { (*p).tss.privilege_stack_table[0] = VirtAddr::new(top & !0xF) };
+    }
+}
+
+/// What ring 3 currently lands on, from the loaded task state segment.
+pub fn privilege_stack() -> u64 {
+    let p = BLOCK.load(Ordering::Relaxed) as *const CpuLocal;
+    if p.is_null() {
+        return 0;
+    }
+    unsafe { (*p).tss.privilege_stack_table[0].as_u64() }
+}
+
 /// What the system call stub will switch to, and where it parked the
 /// caller's stack pointer last time. Read through the block's address
 /// rather than through GS, so that asking does not depend on the thing

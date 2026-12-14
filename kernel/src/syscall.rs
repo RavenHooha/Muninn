@@ -133,6 +133,8 @@ unsafe extern "C" fn entry() {
 }
 
 extern "C" fn dispatch(r: &mut Regs) {
+    crate::trace!(CallIn, r.rax, r.rcx, crate::thread::current_slot());
+    let called = r.rax;
     CALLS.fetch_add(1, Ordering::Relaxed);
 
     r.rax = match r.rax {
@@ -185,6 +187,7 @@ extern "C" fn dispatch(r: &mut Regs) {
             .map_or(REFUSED, |n| n as u64),
         _ => REFUSED,
     };
+    crate::trace!(CallOut, called, r.rcx, r.rax);
 }
 
 /// `write(ptr, len)` - the one call that proves the whole path.

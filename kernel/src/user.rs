@@ -1156,9 +1156,34 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
                 VirtAddr::new(crate::percpu::block_address()),
             );
         }
+        // Checked rather than assumed, because the failure this
+        // catches does not look like itself. A zero entry point sends
+        // ring 3 to address zero, which arrives as a page fault at an
+        // instruction that was never executed, in a program whose
+        // registers are all zero and whose stack pointer points at
+        // memory it never wrote - and the obvious reading of all that
+        // is memory corruption, which is a long way from here. A
+        // process that is not ready to run should say so in those
+        // words, once, at the point where it is still true.
+        let (entry, stack) = ((*process).entry, (*process).stack);
+        if entry == 0 || stack == 0 {
+            crate::serial_println!(
+                "  process {} is not runnable: entry {:#x} stack {:#x}",
+                (*process).id, entry, stack);
+            crate::trace::dump(64);
+            crate::process::become_current(core::ptr::null_mut());
+            crate::thread::detach_process();
+            x86_64::registers::model_specific::GsBase::write(kernel_gs);
+            x86_64::registers::model_specific::KernelGsBase::write(kernel_gs);
+            if let Some(kernel) = crate::process::kernel_tables() {
+                AddressSpace::restore(kernel);
+            }
+            return None;
+        }
+        crate::trace!(Enter, entry, stack, (*process).id);
         enter(
-            (*process).entry,
-            (*process).stack,
+            entry,
+            stack,
             0,
             crate::syscall::return_slot(),
         );

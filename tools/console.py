@@ -163,4 +163,27 @@ for c in cmds:
 
 pump(2)
 qemu.terminate()
-sys.stdout.write(out.decode("utf-8", "replace"))
+text = out.decode("utf-8", "replace")
+
+# Every run, kept whole, before anything gets to filter it.
+#
+# This is here because the output of a run is routinely read through a
+# pipeline - grep for the verdict, sed for one section - and a pipeline
+# silently discards the part of the answer that was not asked for. Twice
+# in one evening the thing being hunted was printed by the kernel and
+# thrown away by a `head` on the far end of a pipe. The terminal copy is
+# a convenience; this one is the record.
+runs = os.path.join(ROOT, "runs")
+os.makedirs(runs, exist_ok=True)
+stamp = time.strftime("%Y%m%d-%H%M%S")
+path = os.path.join(runs, f"{stamp}-console.log")
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text)
+
+# And a stable name, so "the last run" never has to be looked up.
+latest = os.path.join(runs, "latest.log")
+with open(latest, "w", encoding="utf-8") as f:
+    f.write(text)
+
+sys.stdout.write(text)
+sys.stdout.write(f"\n  log: {path}\n")

@@ -63,6 +63,7 @@ pub mod screen;
 pub mod shell;
 pub mod smp;
 pub mod syscall;
+pub mod trace;
 mod thread;
 pub mod serial;
 pub mod time;
@@ -1316,7 +1317,6 @@ fn windows_for_real(frames: &mut memory::FrameAlloc) {
     }
 
     serial_println!("  running it, with the timer armed and a rival thread:");
-    user::explain_faults(true);
     let phys_offset = memory::phys_offset();
 
     thread::spawn("rival", rival);
@@ -1393,42 +1393,36 @@ fn two_at_once(frames: &mut memory::FrameAlloc) {
     // reasoning: the import table, the GS registers, the shared
     // parked-stack slot in the per-core block, the size of the landing
     // stacks, and running under another process's page tables - the
-    // faulting program is under its own. It survives preemption when
-    // the thread competing with it is the kernel's rather than another
-    // program's, and both programs finish correctly when the timer is
-    // off.
+    // Found, in the end, and it was none of those: the task state
+    // segment's RSP0 was never being updated.
     //
-    // Since then, two real bugs found and fixed on the way to it: the
-    // GS base `install` was writing, and the ring 3 entry path that
-    // depended on the old behaviour. Both were the right shape for this
-    // and neither was the whole of it - fixing them moved the failure
-    // from the C runtime binary to the small one.
+    // `percpu` builds its own task state segment inside the per-core
+    // block and loads that one. `gdt.rs` has another, with a setter for
+    // RSP0, and the processor has never looked at it - so every call to
+    // `set_privilege_stack` wrote to a structure nothing reads, and RSP0
+    // stayed at the single privilege stack allocated with the block.
     //
-    // What is now ruled out by measurement rather than by argument,
-    // each one checked by printing it rather than reasoning about it:
+    // One stack is correct while only one thread can be in ring 3. With
+    // two, both programs' timer interrupts land on the same stack, each
+    // overwrites the other's saved frame, and one gets resumed onto the
+    // other's - under its own page tables. So the registers and the
+    // instruction pointer belong to one program and the memory to
+    // another, which presents as a program reading its own stack and
+    // finding somebody else's work there. Nothing about that points at
+    // RSP0, which is why four plausible mechanisms were eliminated
+    // first: the import table, the GS registers, the parked stack slot,
+    // the landing stack sizes, the vector registers, and both programs
+    // sharing memory. Two genuine bugs were fixed on the way past it -
+    // the GS base `install` wrote, and the ring 3 entry path that
+    // depended on it - and neither was this one.
     //
-    //   - the kernel stacks. Every thread's landing stack printed at
-    //     the fault; all distinct, none overlapping, and the task state
-    //     segment agreed with the running thread.
-    //   - the system call register save and restore. Every call traced
-    //     in and out: the return address in rcx was intact on entry and
-    //     intact when dispatch returned, and the push order matches the
-    //     Regs layout field for field.
-    //   - the two programs being the same memory. All four regions -
-    //     image, stack, shim, thread block - translated under both page
-    //     tables. Every pair different.
-    //   - the layout code running at the wrong time. Both programs are
-    //     laid out before either thread is spawned.
-    //
-    // What is known: the program's own stack is wiped - forty words, all
-    // zero but one - while its own tables are active, and its stack
-    // pointer has descended about 1.4 KiB past where it was at its last
-    // system call. So it ran on for some distance after the call
-    // returned cleanly, which rules out the shim returning through a
-    // dead frame, and whatever writes those zeros does it under the
-    // right CR3.
+    // What found it was the event trace, in one run, after four runs of
+    // print statements had each answered a different question. Two marks
+    // in the timer: the stack the handler is standing on, and the stack
+    // the current thread is supposed to be using. They disagreed, and
+    // both programs' handlers reported the same address.
     let Some(first) = vfs::read("WINHELLO.EXE") else { return };
-    let Some(second) = vfs::read("WINHELLO.EXE") else { return };
+    let Some(second) = vfs::read("REALWIN.EXE") else { return };
     let (Ok(a), Ok(b)) = (pe::parse(&first), pe::parse(&second)) else {
         serial_println!("  one of them would not parse");
         return;

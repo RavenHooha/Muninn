@@ -285,6 +285,7 @@ pub fn yield_now() {
         }
         t.current = to;
         t.switches += 1;
+        crate::trace!(Switch, from, to, t.switches);
 
         // Everything the processor holds that belongs to a thread
         // rather than to the core, moved over before the stacks are.
@@ -382,6 +383,7 @@ fn install(t: &Thread) {
     match unsafe { t.process.as_ref() } {
         Some(p) => unsafe {
             crate::process::become_current(t.process);
+            crate::trace!(Tables, p.space.frame().start_address().as_u64(), p.id);
             x86_64::registers::control::Cr3::write(
                 p.space.frame(),
                 x86_64::registers::control::Cr3Flags::empty(),
@@ -556,4 +558,10 @@ pub fn switches() -> u64 {
 
 pub fn count() -> usize {
     unsafe { threads().list.len() }
+}
+
+/// Which slot the running thread occupies. For the trace, which wants a
+/// number rather than a name.
+pub fn current_slot() -> usize {
+    unsafe { threads().current }
 }

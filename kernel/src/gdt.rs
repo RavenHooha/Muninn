@@ -88,6 +88,11 @@ static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
 /// # Safety
 /// `top` must be the top of a stack that is mapped and not in use.
 pub fn set_privilege_stack(top: u64) {
+    // The one that counts. `percpu` builds its own task state segment
+    // and loads that, so this module's copy is only the pre-percpu
+    // fallback - correct during bring-up, and a write to nothing
+    // afterwards. Both are set so that neither window is wrong.
+    crate::percpu::set_privilege_stack(top);
     // The Lazy has handed out a shared reference, so the write goes
     // through a raw pointer. There is one task state segment and one
     // core writing it, and it is read by the processor rather than by

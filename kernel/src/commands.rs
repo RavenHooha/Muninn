@@ -26,6 +26,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "keys", help: "dump raw keyboard reports for 10 seconds", run: keys },
     Command { name: "ui", help: "watch the machine - escape returns", run: ui },
     Command { name: "diag", help: "the hardware dump again, a page at a time", run: diag },
+    Command { name: "trace", help: "trace [n] - the last n events, oldest first", run: trace },
     Command { name: "crash", help: "crash <pf|gp|ud|div> - fault on purpose", run: crash },
     Command { name: "ps2", help: "ps2 [seconds] - does the legacy port deliver keys", run: ps2 },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
@@ -96,6 +97,15 @@ fn crash(args: &[&str], _: &mut Ctx) {
 /// if someone is watching; this is for the times they were not.
 fn diag(_: &[&str], _: &mut Ctx) {
     crate::diag::report();
+}
+
+/// The event timeline. Defaults to the last forty, which is about one
+/// program's life; ask for more when the question is what led up to the
+/// thing rather than what the thing was.
+fn trace(args: &[&str], _: &mut Ctx) {
+    let n = args.first().and_then(|a| a.parse::<usize>().ok()).unwrap_or(40);
+    crate::serial_println!("  {} events recorded since boot", crate::trace::count());
+    crate::trace::dump(n);
 }
 
 fn mem(_: &[&str], ctx: &mut Ctx) {

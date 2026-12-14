@@ -154,6 +154,9 @@ extern "C" fn on_general_protection(f: &Frame) -> ! {
         serial_println!("  no selector named - the instruction itself was refused");
     }
     registers(f);
+    // The machine is about to stop. Whatever it knew has to be written
+    // down here, because nothing can be asked of it afterwards.
+    crate::trace::dump(64);
     halt();
 }
 
@@ -302,6 +305,9 @@ fn open_the_output() {
 /// A fault from ring 0 still halts. That one is ours, and continuing
 /// past a kernel bug is how a diagnosable fault becomes a mystery.
 fn user_fault_returns(what: &str, f: &Frame) {
+    crate::trace!(Fault,
+                  x86_64::registers::control::Cr2::read_raw(),
+                  f.rip, f.cs & 3);
     if f.cs & 3 == 3 && crate::user::running() {
         open_the_output();
         crate::serial_println!("");
@@ -313,6 +319,25 @@ fn user_fault_returns(what: &str, f: &Frame) {
         // faulting address says nothing, and the stack says who called.
         if crate::user::verbose_faults() {
             registers(f);
+            crate::trace::dump(48);
+            // TEMPORARY. Pattern, zero, or live - word by word around
+            // the stack pointer.
+            if f.rsp > crate::user::PE_STACK
+                && f.rsp < crate::user::PE_STACK + crate::user::PE_STACK_SIZE
+            {
+                let base = f.rsp - 64;
+                for i in 0..24u64 {
+                    let at = base + i * 8;
+                    let v = unsafe { (at as *const u64).read_volatile() };
+                    let tag = match v {
+                        0xc5c5_c5c5_c5c5_c5c5 => "untouched",
+                        0 => "ZEROED",
+                        _ => "live",
+                    };
+                    crate::serial_println!("    {:#x} {:#018x} {}{}",
+                        at, v, tag, if at == f.rsp { "  <- rsp" } else { "" });
+                }
+            }
         }
         unsafe { crate::user::kill(what) }
     }
