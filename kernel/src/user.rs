@@ -699,6 +699,17 @@ pub const PE_SHIM: u64 = PE_BASE + PE_WINDOW;
 /// call stub has always been for: the kernel's block lives in
 /// KERNEL_GS_BASE, which ring 3 has no instruction to reach, and is
 /// swapped in on the way through the boundary.
+/// Where loaded libraries go.
+///
+/// Far enough above everything else that running off the end of one
+/// region lands in nothing mapped rather than quietly in the next, which
+/// is the same reasoning as the rest of this layout. Only as much of it
+/// is mapped as the libraries a program actually imports from need -
+/// unlike the heap and the stack, whose sizes are fixed in advance,
+/// this one is not known until the import table has been read.
+pub const PE_DLLS: u64 = crate::process::USER_BASE + 0x0060_0000;
+pub const PE_DLL_WINDOW: u64 = 0x0040_0000;
+
 pub const PE_TEB: u64 = crate::process::USER_BASE + 0x0050_0000;
 pub const PE_PEB: u64 = PE_TEB + 0x1000;
 pub const PE_TLS: u64 = PE_TEB + 0x2000;
@@ -756,6 +767,12 @@ pub fn prepare_pe(
     image: &crate::pe::Image,
     bytes: &[u8],
 ) -> Option<u64> {
+    // Read what it imports from before anything is mapped, because how
+    // much of the library region to map depends on the answer and there
+    // is no process yet to be careful about.
+    let libraries = gather_libraries(&image.imports);
+    let dll_span = library_span(&libraries);
+
     let mut process = alloc::boxed::Box::new(crate::process::Process::new(
         crate::process::next_id(),
         AddressSpace::new(phys_offset, frames)?,
@@ -801,6 +818,7 @@ pub fn prepare_pe(
             (HEAP, HEAP_SIZE),
             (PE_STACK, PE_STACK_SIZE),
             (PE_TEB, PE_BLOCKS),
+            (PE_DLLS, dll_span),
         ];
         for (start, len) in regions {
             let mut at = start;
@@ -862,6 +880,7 @@ pub fn prepare_pe(
             (PE_STACK, PE_STACK_SIZE),
             (PE_TEB, PE_BLOCKS),
             (PE_SHIM, shim_pages),
+            (PE_DLLS, dll_span),
         ] {
             core::ptr::write_bytes(start as *mut u8, 0, len as usize);
         }
@@ -897,6 +916,10 @@ pub fn prepare_pe(
     // The thunks, and then the import table pointed at them.
     let mut resolved = 0usize;
     let mut missing: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    // Libraries go in before the program's imports are resolved, since
+    // resolving them means reading where each export landed.
+    unsafe { place_libraries(&libraries) };
+
     crate::win32::with(|shim| unsafe {
         core::ptr::copy_nonoverlapping(
             shim.bytes.as_ptr(),
@@ -990,7 +1013,16 @@ pub fn prepare_pe(
     }
 
     for imp in image.imports.iter() {
-        match crate::win32::with(|s| s.find(&imp.name)).flatten() {
+        // A loaded library first, matched on the name the import gives.
+        // The shim only answers for kernel32, and asking it for a name
+        // that belongs to another library would find the wrong function
+        // whenever two libraries happen to export the same one.
+        let from_library = libraries
+            .iter()
+            .find(|l| l.name.eq_ignore_ascii_case(&imp.library))
+            .and_then(|l| l.lookup(&imp.name, None));
+
+        match from_library.or_else(|| crate::win32::with(|s| s.find(&imp.name)).flatten()) {
             Some(address) => {
                 let slot = (PE_BASE + imp.slot_rva as u64) as *mut u64;
                 unsafe { slot.write_unaligned(address) };
@@ -1021,10 +1053,17 @@ pub fn prepare_pe(
     for imp in image.imports.iter() {
         let slot = (PE_BASE + imp.slot_rva as u64) as *const u64;
         let value = unsafe { slot.read_unaligned() };
-        let inside = value >= PE_SHIM && value < PE_SHIM + shim_pages;
+        // In the shim, or in a library that was loaded for it. The
+        // second half was missing and made every correctly resolved
+        // library import look like a failure - "3 of 6 slots did not
+        // take" about three slots holding exactly the right addresses.
+        // A check that reports working code as broken is worse than no
+        // check, because it is the thing that gets believed.
+        let inside = (value >= PE_SHIM && value < PE_SHIM + shim_pages)
+            || (value >= PE_DLLS && value < PE_DLLS + dll_span);
         if !inside {
             if wrong < 6 {
-                crate::serial_println!("  slot for {} holds {:#x}, which is not in the shim",
+                crate::serial_println!("  slot for {} holds {:#x}, which is in neither the shim nor a library",
                                        imp.name, value);
             }
             wrong += 1;
@@ -1574,5 +1613,163 @@ unsafe fn build_initial_stack(entry: u64, phdr: u64, phent: u64, phnum: u64) -> 
         let at = (name_at - bytes) & !0xF;
         core::ptr::copy_nonoverlapping(words.as_ptr(), at as *mut u64, words.len());
         at
+    }
+}
+
+// ---- loaded libraries ------------------------------------------------
+
+/// A library that has been read, parsed and placed, but not yet copied
+/// into a process - that happens once the process's tables are active.
+pub struct Library {
+    pub name: alloc::string::String,
+    pub bytes: alloc::vec::Vec<u8>,
+    pub image: crate::pe::Image,
+    /// Where it will sit in the process.
+    pub base: u64,
+}
+
+impl Library {
+    /// Where one of its exports ends up once it is placed.
+    pub fn lookup(&self, name: &str, ordinal: Option<u32>) -> Option<u64> {
+        if !name.is_empty() {
+            if let Some(e) = self.image.exports.iter().find(|e| e.name == name) {
+                return Some(self.base + e.rva as u64);
+            }
+        }
+        if let Some(n) = ordinal {
+            if let Some(e) = self.image.exports.iter().find(|e| e.ordinal == n) {
+                return Some(self.base + e.rva as u64);
+            }
+        }
+        None
+    }
+}
+
+/// Reads the libraries a program imports from and decides where each
+/// goes, without touching the process - which does not exist yet when
+/// this is called.
+///
+/// `kernel32` is skipped on purpose. The shim provides it, and it is
+/// already mapped in its own region with its own table; loading a second
+/// copy from disk would give a program two different `kernel32`s and no
+/// way to tell which one it got.
+///
+/// Libraries are stacked at page-aligned bases in the order they are
+/// first mentioned. A real loader would honour each one's preferred
+/// base and only relocate on a collision; this one relocates everything,
+/// which is simpler and which every DLL must support anyway - a library
+/// that cannot be moved cannot be loaded beside another that wants the
+/// same address.
+pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Library> {
+    let mut out: alloc::vec::Vec<Library> = alloc::vec::Vec::new();
+    let mut next = PE_DLLS;
+
+    for imp in imports {
+        let lower = imp.library.to_ascii_lowercase();
+        if lower.starts_with("kernel32") {
+            continue;
+        }
+        if out.iter().any(|l| l.name.eq_ignore_ascii_case(&imp.library)) {
+            continue;
+        }
+        let Some(bytes) = crate::vfs::read(&imp.library) else {
+            crate::serial_println!("  wants {} and it is not on any volume", imp.library);
+            continue;
+        };
+        let image = match crate::pe::parse(&bytes) {
+            Ok(i) => i,
+            Err(why) => {
+                crate::serial_println!("  {} refused: {}", imp.library, why.why());
+                continue;
+            }
+        };
+        if !image.is_dll {
+            crate::serial_println!("  {} is not a library", imp.library);
+            continue;
+        }
+        let span = (image.size_in_memory as u64).next_multiple_of(0x1000);
+        if next + span > PE_DLLS + PE_DLL_WINDOW {
+            crate::serial_println!("  no room left for {}", imp.library);
+            continue;
+        }
+        crate::serial_println!("  {} at {:#x}, {} export(s), {} byte(s)",
+                               imp.library, next, image.exports.len(), span);
+        out.push(Library {
+            name: imp.library.clone(),
+            bytes,
+            image,
+            base: next,
+        });
+        next += span;
+    }
+    out
+}
+
+/// How much of the library region the gathered libraries need.
+pub fn library_span(libs: &[Library]) -> u64 {
+    libs.iter()
+        .map(|l| l.base + (l.image.size_in_memory as u64).next_multiple_of(0x1000))
+        .max()
+        .map(|end| end - PE_DLLS)
+        .unwrap_or(0)
+}
+
+/// Copies each library into the process and fixes its addresses.
+///
+/// # Safety
+/// The process's tables must be active and its library region mapped
+/// writable.
+pub unsafe fn place_libraries(libs: &[Library]) {
+    for lib in libs {
+        unsafe {
+            // Headers first, because a library is entitled to read its
+            // own, and then each section where its own header says.
+            let n = (lib.image.headers_size as usize).min(lib.bytes.len());
+            core::ptr::copy_nonoverlapping(lib.bytes.as_ptr(), lib.base as *mut u8, n);
+
+            for sec in lib.image.sections.iter() {
+                let from = sec.file_offset as usize;
+                let take = (sec.file_size as usize).min(lib.bytes.len().saturating_sub(from));
+                if take > 0 {
+                    core::ptr::copy_nonoverlapping(
+                        lib.bytes[from..from + take].as_ptr(),
+                        (lib.base + sec.rva as u64) as *mut u8,
+                        take,
+                    );
+                }
+            }
+
+            // Then every address inside it, because it was linked for
+            // somewhere else and is now somewhere else again.
+            let moved = lib.base.wrapping_sub(lib.image.preferred_base);
+            let (fixed, _) = crate::pe::relocations(&lib.bytes, &lib.image, |rva| {
+                let at = (lib.base + rva as u64) as *mut u64;
+                let was = at.read_unaligned();
+                at.write_unaligned(was.wrapping_add(moved));
+            });
+
+            // A library has imports of its own - almost always on
+            // kernel32, which the shim provides.
+            let mut resolved = 0usize;
+            let mut missing = 0usize;
+            for imp in lib.image.imports.iter() {
+                match crate::win32::with(|s| s.find(&imp.name)).flatten() {
+                    Some(address) => {
+                        let slot = (lib.base + imp.slot_rva as u64) as *mut u64;
+                        slot.write_unaligned(address);
+                        resolved += 1;
+                    }
+                    None => missing += 1,
+                }
+            }
+            crate::serial_println!(
+                "  {} placed: {} relocation(s), {} import(s) resolved{}",
+                lib.name, fixed, resolved,
+                if missing > 0 {
+                    alloc::format!(", {} missing", missing)
+                } else {
+                    alloc::string::String::new()
+                });
+        }
     }
 }

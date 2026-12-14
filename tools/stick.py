@@ -40,7 +40,8 @@ PIECES = [
      "userland/linux/target/x86_64-unknown-none/release/linuxhello",
      ("userland/linux",)),
     ("MUSL.ELF", "userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello", ("userland/muslhello",)),
-    ("MUNINN.DLL", "userland/testdll/target/x86_64-pc-windows-msvc/release/muninnlib.dll", ("userland/testdll",)),
+    ("MUNINN.DLL", "userland/testdll/target/x86_64-pc-windows-msvc/release/muninn.dll", ("userland/testdll",)),
+    ("DLLUSER.EXE", "userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe", ("userland/dlluser",)),
 ]
 
 

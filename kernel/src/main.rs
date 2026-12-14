@@ -1954,6 +1954,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
     two_at_once(frames);
     linux_program(frames);
     dll_exports();
+    dll_loading(frames);
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -2486,5 +2487,70 @@ fn dll_exports() {
                         found, wanted.len(), if sane { "sane" } else { "OUT OF RANGE" });
         check::record("reads a dll's exports", false,
                       "the export directory did not read back correctly");
+    }
+}
+
+/// Runs a program whose import table names a library on disk.
+///
+/// The milestone this is here for: two PE files, linked to each other at
+/// load time. Every other Windows program here imports only from
+/// `kernel32`, which Muninn answers with a shim it builds itself and
+/// whose table one of our own tools wrote. This one also imports from
+/// `muninn.dll`, which has to be found on a volume, parsed, placed in
+/// the process, relocated from wherever it was linked for, and have its
+/// export directory read - before a single call can land.
+///
+/// The program checks a known constant rather than only printing. A
+/// library placed at the wrong address, or an export table read off by
+/// one, returns a wrong number rather than faulting, and a wrong number
+/// is the failure that a test which only looks for output will miss.
+fn dll_loading(frames: &mut memory::FrameAlloc) {
+    serial_println!("");
+    serial_println!("  ---- a program and its library ----");
+    let Some(bytes) = vfs::read("DLLUSER.EXE") else {
+        serial_println!("  no DLLUSER.EXE on any volume");
+        check::absent("loads a dll a program asked for", "nothing to load");
+        return;
+    };
+    if !win32::load() {
+        check::absent("loads a dll a program asked for", "no shim for its kernel32 imports");
+        return;
+    }
+
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record("loads a dll a program asked for", false, "the image was refused");
+            return;
+        }
+    };
+    let mut named: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    for imp in image.imports.iter() {
+        if !named.iter().any(|n| n.eq_ignore_ascii_case(&imp.library)) {
+            named.push(&imp.library);
+        }
+    }
+    serial_println!("  {} bytes, imports from {} librar{}: {:?}",
+                    bytes.len(), named.len(),
+                    if named.len() == 1 { "y" } else { "ies" }, named);
+
+    let phys_offset = memory::phys_offset();
+    match user::run_pe(phys_offset, frames, &image, &bytes) {
+        Some(7) => {
+            serial_println!("  it ran, and exited with 7");
+            check::record("loads a dll a program asked for", true,
+                          "a second PE was found, placed, relocated and called into");
+        }
+        Some(code @ 70..=72) => {
+            serial_println!("  the library answered wrongly: {}", code);
+            check::record("loads a dll a program asked for", false,
+                          "the library was called and gave the wrong answer");
+        }
+        other => {
+            serial_println!("  it did not finish the way it said it would: {:?}", other);
+            check::record("loads a dll a program asked for", false,
+                          "the program did not finish properly");
+        }
     }
 }

@@ -87,9 +87,16 @@ if os.path.exists(musl):
 # A real DLL, whose export directory was laid out by MSVC rather than by
 # a tool of ours that agrees with our reader by construction.
 dll = os.path.join(root, "userland", "testdll", "target",
-                   "x86_64-pc-windows-msvc", "release", "muninnlib.dll")
+                   "x86_64-pc-windows-msvc", "release", "muninn.dll")
 if os.path.exists(dll):
     files.append(("MUNINN", "DLL", io.open(dll, "rb").read()))
+
+# And the program that imports from it, whose import table names two
+# libraries rather than one.
+dlluser = os.path.join(root, "userland", "dlluser", "target",
+                       "x86_64-pc-windows-msvc", "release", "dlluser.exe")
+if os.path.exists(dlluser):
+    files.append(("DLLUSER", "EXE", io.open(dlluser, "rb").read()))
 
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
