@@ -15,6 +15,38 @@ const HEIGHT: RasterHeight = RasterHeight::Size24;
 const WEIGHT: FontWeight = FontWeight::Regular;
 const LINE_GAP: usize = 2;
 
+/// How many text lines the screen moves at once, decided at boot from
+/// what a full-screen redraw actually costs on this machine.
+///
+/// Starts at eight so that the boot output before the measurement is
+/// taken is not the slow case.
+static SCROLL_BATCH: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(8);
+
+/// Picks the batch size from a measured redraw, in microseconds.
+///
+/// The reasoning that matters here, and which I had backwards at first:
+/// batching does not make a scroll shorter, it makes scrolls rarer. The
+/// stall is one whole redraw either way. So there is no batch size that
+/// turns an expensive redraw into smooth scrolling - it only turns a
+/// crawl into fewer, larger jumps, which is what moving eight lines at a
+/// time looked like.
+///
+/// Which means the only way to scroll smoothly is for a redraw to be
+/// cheap, and whether it is cheap is a property of the machine, not
+/// something to guess at. Under about three milliseconds, move one line
+/// and let it scroll properly. Above that, batch, because fewer jumps is
+/// the best that is available.
+pub fn tune_scrolling(redraw_micros: u64) -> usize {
+    let lines = if redraw_micros <= 3_000 {
+        1
+    } else {
+        ((redraw_micros / 3_000) as usize).clamp(2, 16)
+    };
+    SCROLL_BATCH.store(lines, core::sync::atomic::Ordering::Relaxed);
+    lines
+}
+
 /// How many text lines the screen moves at once when it fills.
 ///
 /// Scrolling costs a full-screen copy across the video bus however far it
@@ -28,7 +60,9 @@ const LINE_GAP: usize = 2;
 /// This is the only lever available. The copy cannot be made cheaper and
 /// it cannot be made smaller, because after a scroll there is no row on
 /// the screen that still holds what it held before.
-const SCROLL_LINES: usize = 8;
+fn scroll_lines() -> usize {
+    SCROLL_BATCH.load(core::sync::atomic::Ordering::Relaxed).max(1)
+}
 const MARGIN: usize = 8;
 
 pub struct Screen {
@@ -99,6 +133,17 @@ impl Screen {
     }
 
     /// Marks rows `from..to` as needing to be sent.
+    /// The screen's height in pixels, for callers outside this module.
+    pub fn height(&self) -> usize {
+        self.info.height
+    }
+
+    /// Marks everything dirty. Named apart from `touch` so that a full
+    /// redraw is something a caller asks for on purpose.
+    pub fn touch_all(&mut self, h: usize) {
+        self.touch(0, h);
+    }
+
     fn touch(&mut self, from: usize, to: usize) {
         let to = to.min(self.info.height);
         self.dirty = Some(match self.dirty {
@@ -222,7 +267,7 @@ impl Screen {
     fn scroll(&mut self) -> usize {
         let line = HEIGHT.val() + LINE_GAP;
         let row = self.info.stride * self.info.bytes_per_pixel;
-        let mut lines = SCROLL_LINES;
+        let mut lines = scroll_lines();
         let used = self.info.height * row;
         let surface: &mut [u8] = if self.shadowed() { &mut self.shadow } else { self.fb };
         // Fall back to fewer lines on a screen too short to hold them,
@@ -465,4 +510,17 @@ macro_rules! println {
     ($($arg:tt)*) => (
         $crate::serial::_both(format_args!("{}\n", format_args!($($arg)*)))
     );
+}
+
+/// Redraws the whole screen, and nothing else.
+///
+/// For measuring what a full-screen copy costs, which is what every
+/// scroll pays. Marking the whole surface dirty and flushing it is
+/// exactly the work a scroll does, minus the move.
+pub fn flush_all() {
+    draw(|s| {
+        let h = s.height();
+        s.touch_all(h);
+        s.flush();
+    });
 }

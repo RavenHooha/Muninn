@@ -105,6 +105,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     let buf: &'static mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(fb.buffer_mut().as_mut_ptr(), info.byte_len)
     };
+    let fb_at = buf.as_ptr() as u64;
+    let fb_len = buf.len();
     screen::init(buf, info);
 
     println!("muninn");
@@ -126,6 +128,16 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         halt()
     };
     let phys_offset = x86_64::VirtAddr::new(phys_offset);
+
+    // Video memory, told to gather writes instead of making each one
+    // wait for the bus. This is the first point it can be done: the
+    // tables have to be walked to find whichever entry actually maps the
+    // framebuffer, and that needs the physical memory offset.
+    //
+    unsafe { memory::enable_write_combining() };
+    let fb_entries = unsafe {
+        memory::mark_write_combining(phys_offset, x86_64::VirtAddr::new(fb_at), fb_len)
+    };
 
     let mut mapper = unsafe { memory::page_table(phys_offset) };
     let mut frames = measure!("build the frame allocator", {
@@ -187,6 +199,20 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         println!("  tsc           not calibrated - assuming 3 GHz for every timeout");
     }
     check::record("tsc calibration", hz > 0, "measured against the 8254");
+
+    // With a clock and a shadow both in hand, what a full-screen redraw
+    // costs can be measured rather than assumed - and every scroll pays
+    // exactly that, because after moving the contents up no row still
+    // holds what it held before.
+    let redraw = {
+        let t = time::cycles();
+        screen::flush_all();
+        time::cycles() - t
+    };
+    let micros = redraw / (time::hz() / 1_000_000).max(1);
+    let lines = screen::tune_scrolling(micros);
+    println!("  framebuffer   {} pages write-combining, redraw {} us, scrolling {} line{}",
+             fb_entries, micros, lines, if lines == 1 { "" } else { "s" });
     // Into the hardware dump as well, because this number decides what
     // every millisecond in the kernel is worth. A boot that fails on
     // half its devices should be able to show, from its own log, whether

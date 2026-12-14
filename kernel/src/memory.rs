@@ -282,3 +282,155 @@ impl FrameDeallocator<Size4KiB> for FrameAlloc {
         unsafe { self.push(frame) }
     }
 }
+
+use x86_64::structures::paging::page_table::PageTableEntry;
+
+// ---- write combining -------------------------------------------------
+
+/// Index 4 of the page attribute table, reprogrammed to write-combining.
+///
+/// Video memory is the reason. The bootloader maps the framebuffer along
+/// with the rest of physical memory, which makes it write-back cached in
+/// principle and uncached in practice - the firmware's own memory type
+/// for that range wins, and for a display aperture that is uncached. An
+/// uncached write goes to the bus one store at a time and waits, so a
+/// full-screen copy of a 1280x720 surface - two and three quarter
+/// megabytes - takes tens of milliseconds. That is why the boot log
+/// appeared to inch down the screen: every scroll is a full-screen copy,
+/// because after moving the contents up no row still holds what it held
+/// before.
+///
+/// Write-combining exists for exactly this. Stores are gathered in a
+/// buffer and flushed as full cache-line bursts, which is an order of
+/// magnitude or more on the same hardware, and it is weakly ordered,
+/// which a framebuffer does not care about: nothing reads it back and
+/// nothing depends on the order pixels land in.
+///
+/// The default table has no write-combining entry at all, so one has to
+/// be made. Entries 0-3 are left alone because other code may already
+/// depend on them; entry 4 is write-back by default and nothing here
+/// selects it, so it is the free one. Selecting it from a 4 KiB page
+/// means setting bit 7 of the page table entry, which is the PAT bit at
+/// that level and the huge-page bit one level up - the same bit meaning
+/// two unrelated things depending on where it sits, which is worth
+/// knowing before reading the code below.
+const PAT_WC_INDEX: u64 = 4;
+const IA32_PAT: u32 = 0x277;
+
+/// Default: WB, WT, UC-, UC, WB, WT, UC-, UC, lowest entry first.
+const PAT_DEFAULT: u64 = 0x0007_0406_0007_0406;
+/// The same, with entry 4 changed from write-back to write-combining.
+const PAT_WITH_WC: u64 = PAT_DEFAULT & !(0xFF << 32) | (0x01 << 32);
+
+/// Reprograms the page attribute table so index 4 is write-combining.
+///
+/// Intel's sequence, and every step of it is load-bearing: the caches
+/// have to be emptied before the meaning of a cache attribute changes
+/// underneath them, or lines already held under the old meaning get
+/// written back under the new one.
+///
+/// # Safety
+/// Call once, early, with interrupts off, before anything depends on
+/// index 4 meaning what it used to mean.
+pub unsafe fn enable_write_combining() {
+    use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+    use x86_64::registers::model_specific::Msr;
+
+    unsafe {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            // Caches off, and emptied, so nothing survives the change.
+            let cr0 = Cr0::read();
+            Cr0::write(cr0 | Cr0Flags::CACHE_DISABLE);
+            core::arch::asm!("wbinvd", options(nostack));
+
+            // Global pages would survive a CR3 reload, so they go too.
+            let cr4 = Cr4::read();
+            let had_global = cr4.contains(Cr4Flags::PAGE_GLOBAL);
+            if had_global {
+                Cr4::write(cr4 & !Cr4Flags::PAGE_GLOBAL);
+            }
+            x86_64::instructions::tlb::flush_all();
+
+            Msr::new(IA32_PAT).write(PAT_WITH_WC);
+
+            x86_64::instructions::tlb::flush_all();
+            core::arch::asm!("wbinvd", options(nostack));
+            if had_global {
+                Cr4::write(cr4);
+            }
+            Cr0::write(cr0);
+        });
+    }
+}
+
+/// Points a mapped range at the write-combining attribute, in place.
+///
+/// Walks to whichever entry actually maps each page rather than assuming
+/// a level, because the bootloader is free to use 2 MiB pages for the
+/// blanket physical mapping and does. Returns how many entries were
+/// changed, which is the only way to tell "it worked" from "nothing here
+/// was mapped the way I assumed".
+///
+/// # Safety
+/// The range must be mapped, and must be memory where weak ordering and
+/// write gathering are acceptable - a framebuffer, not a command ring.
+pub unsafe fn mark_write_combining(phys_offset: VirtAddr, start: VirtAddr, len: usize) -> usize {
+    use x86_64::structures::paging::PageTableFlags as F;
+
+    /// Bit 7. At the lowest level it selects the attribute table; above
+    /// it, it says the entry is a huge page and the attribute bit moves
+    /// to bit 12.
+    const BIT7: u64 = 1 << 7;
+    const BIT12: u64 = 1 << 12;
+    let wc_low = if PAT_WC_INDEX & 4 != 0 { BIT7 } else { 0 };
+    let wc_huge = if PAT_WC_INDEX & 4 != 0 { BIT12 } else { 0 };
+
+    let mut changed = 0usize;
+    let mut at = start.as_u64() & !0xFFF;
+    let end = start.as_u64() + len as u64;
+
+    while at < end {
+        let root = x86_64::registers::control::Cr3::read().0.start_address();
+        let mut table = (phys_offset + root.as_u64()).as_mut_ptr::<PageTable>();
+        let indices = [
+            (at >> 39) & 0x1FF,
+            (at >> 30) & 0x1FF,
+            (at >> 21) & 0x1FF,
+            (at >> 12) & 0x1FF,
+        ];
+
+        let mut step = 0x1000u64;
+        for (level, &i) in indices.iter().enumerate() {
+            // Reached as an array rather than by indexing the table,
+            // because indexing it goes through `Index` and that takes a
+            // reference to the whole table through a raw pointer.
+            let entries = table as *mut PageTableEntry;
+            let entry = unsafe { &mut *entries.add(i as usize) };
+            if !entry.flags().contains(F::PRESENT) {
+                break;
+            }
+            let leaf = level == 3 || entry.flags().contains(F::HUGE_PAGE);
+            if leaf {
+                // Clear the two legacy bits as well. They select entries
+                // 0-3, and leaving one set would pick a different row of
+                // the table than the one just programmed.
+                let bits = entry.flags().bits() & !(F::WRITE_THROUGH.bits() | F::NO_CACHE.bits());
+                let want = if level == 3 { wc_low } else { wc_huge };
+                let addr = entry.addr();
+                entry.set_addr(addr, F::from_bits_truncate(bits | want));
+                changed += 1;
+                step = match level {
+                    1 => 1 << 30,
+                    2 => 1 << 21,
+                    _ => 1 << 12,
+                };
+                break;
+            }
+            table = (phys_offset + entry.addr().as_u64()).as_mut_ptr::<PageTable>();
+        }
+        at = (at & !(step - 1)) + step;
+    }
+
+    x86_64::instructions::tlb::flush_all();
+    changed
+}
