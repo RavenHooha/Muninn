@@ -103,6 +103,13 @@ single point of failure wearing the costume of a detail. It is now bounded
 to a range a real processor can be in, and an answer outside that range is
 reported as no answer.
 
+On the laptop this reads 3.294 GHz, and the hardware dump carries both the
+frequency and what it makes of a 200 ms window - 658,800,600 cycles, where
+the boots that lost every device computed zero. Several hardware boots have
+since come up clean where they used to fail often. That is good evidence
+rather than proof: the fault depended on PIT clock phase, so it was never
+certain to fire on any given boot.
+
 The local APIC timer is one-shot — armed when something needs it, silent otherwise. That is the
 tickless design and it is why `disarmed: 0 interrupts in the next billion
 cycles` is a check rather than a comment.
@@ -444,10 +451,9 @@ its headline is how a gap survives.
   weaker position than the program's own sections get.
 - **No hub support**, so a keyboard behind one is invisible. The I2C-HID
   touchpad is described and not driven.
-- **The clock fix is argued, not yet proven on metal.** The boots where
-  the machine came up with every controller dead, the local APIC timer
-  included, are explained by the PIT calibration below. The explanation
-  accounts for all five failures and for which single check survived, and
-  the code it blames was definitely wrong. It has not yet survived a run
-  of hardware boots, and since the fault was intermittent, one clean boot
-  will not settle it either.
+- **One port needs a retry to enumerate.** Port 2 of controller 06:00.4
+  fails Address Device with a USB transaction error on the first attempt,
+  every boot, and comes up after a forced port reset. The recovery ladder
+  handles it and enumeration completes, so nothing downstream notices.
+  That makes it the most comfortable kind of unfinished business and the
+  easiest to stop seeing: a retry is standing in for an explanation.
