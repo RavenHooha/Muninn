@@ -14,6 +14,21 @@ use spin::Mutex;
 const HEIGHT: RasterHeight = RasterHeight::Size24;
 const WEIGHT: FontWeight = FontWeight::Regular;
 const LINE_GAP: usize = 2;
+
+/// How many text lines the screen moves at once when it fills.
+///
+/// Scrolling costs a full-screen copy across the video bus however far it
+/// moves, because every row changes and `flush` has to send all of them.
+/// At one line per scroll a screenful of boot log pays that cost once per
+/// line, which is what made the output appear to inch down the screen
+/// rather than scroll. Moving several lines at a time pays it once per
+/// batch instead — eight lines is an eighth of the copying — and text
+/// that steps reads better than text that crawls.
+///
+/// This is the only lever available. The copy cannot be made cheaper and
+/// it cannot be made smaller, because after a scroll there is no row on
+/// the screen that still holds what it held before.
+const SCROLL_LINES: usize = 8;
 const MARGIN: usize = 8;
 
 pub struct Screen {
@@ -183,13 +198,14 @@ impl Screen {
         self.x = MARGIN;
         self.y += HEIGHT.val() + LINE_GAP;
         if self.y + HEIGHT.val() + MARGIN >= self.info.height {
-            self.scroll();
-            // Land in the band `scroll` just blanked, which is the last
-            // line height of the screen. Stepping back by one line
-            // instead only lands there when the previous line happened
-            // to end flush with the bottom, and otherwise writes on top
-            // of text that is still there — two lines superimposed.
-            self.y = self.info.height.saturating_sub(HEIGHT.val() + LINE_GAP);
+            // Back up by exactly what was moved, which lands in the band
+            // `scroll` just blanked however many lines that was.
+            // Stepping back by one line instead only lands there when
+            // the previous line happened to end flush with the bottom,
+            // and otherwise writes on top of text that is still there —
+            // two lines superimposed.
+            let shift = self.scroll();
+            self.y = self.y.saturating_sub(shift).max(MARGIN);
         }
     }
 
@@ -203,22 +219,29 @@ impl Screen {
     /// A memmove of the whole framebuffer, which at 1080p is about eight
     /// megabytes a line. Slow, and it does not matter — this happens at
     /// human reading speed, not in a loop.
-    fn scroll(&mut self) {
+    fn scroll(&mut self) -> usize {
         let line = HEIGHT.val() + LINE_GAP;
         let row = self.info.stride * self.info.bytes_per_pixel;
-        let shift = line * row;
+        let mut lines = SCROLL_LINES;
         let used = self.info.height * row;
         let surface: &mut [u8] = if self.shadowed() { &mut self.shadow } else { self.fb };
+        // Fall back to fewer lines on a screen too short to hold them,
+        // rather than blanking the whole thing.
+        while lines > 1 && line * lines * row >= used {
+            lines -= 1;
+        }
+        let shift = line * lines * row;
         if shift >= used || used > surface.len() {
             surface.fill(0);
             self.touch(0, self.info.height);
-            return;
+            return self.info.height;
         }
         // In cached memory once shadowed, so this is an ordinary memmove
         // rather than a trip across the video bus and back.
         surface.copy_within(shift..used, 0);
         surface[used - shift..used].fill(0);
         self.touch(0, self.info.height);
+        line * lines
     }
 
     /// A solid rectangle, by rows rather than by pixels.
