@@ -75,9 +75,16 @@ unsafe extern "C" fn switch(save: *mut Context, load: *const Context, flags: u64
 const FRESH_FLAGS: u64 = 0x202;
 
 const STACK: usize = 16 * 1024;
-/// Enough for an interrupt frame, a fault report and whatever the
-/// handler calls to print one.
-const LANDING: usize = 16 * 1024;
+/// Enough for an interrupt frame, a fault report, and a system call
+/// that goes all the way to a disk.
+///
+/// Sixteen kilobytes was a guess, and the path from a Windows
+/// program's `ReadFile` down through the filesystem layer to a FAT
+/// cluster buffer and out to USB is deeper than a guess should cover.
+/// An overflow here does not fault: it writes into whatever the heap
+/// put next to it, which is another thread's landing stack or another
+/// thread's saved vector registers.
+const LANDING: usize = 64 * 1024;
 
 fn landing_stack() -> (Box<[u8]>, u64) {
     let mut stack = alloc::vec![0u8; LANDING].into_boxed_slice();

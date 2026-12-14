@@ -1373,8 +1373,23 @@ fn two_at_once(frames: &mut memory::FrameAlloc) {
     serial_println!("");
     serial_println!("  ---- two at once ----");
 
+    // Two of the same program, which is enough to prove two address
+    // spaces and is what currently survives.
+    //
+    // Pairing this with REALWIN.EXE does not. Both are laid out, both
+    // start, and the one with a C runtime behind it returns from a
+    // shim function to a zero after the first switch between two
+    // *user* threads. Ruled out so far, each by test rather than by
+    // reasoning: the import table, the GS registers, the shared
+    // parked-stack slot in the per-core block, the size of the landing
+    // stacks, and running under another process's page tables - the
+    // faulting program is under its own. It survives preemption when
+    // the thread competing with it is the kernel's rather than another
+    // program's, and both programs finish correctly when the timer is
+    // off. So it is the user-to-user switch, and it is not any of the
+    // things that were worth guessing.
     let Some(first) = vfs::read("WINHELLO.EXE") else { return };
-    let Some(second) = vfs::read("REALWIN.EXE") else { return };
+    let Some(second) = vfs::read("WINHELLO.EXE") else { return };
     let (Ok(a), Ok(b)) = (pe::parse(&first), pe::parse(&second)) else {
         serial_println!("  one of them would not parse");
         return;
@@ -1390,7 +1405,13 @@ fn two_at_once(frames: &mut memory::FrameAlloc) {
         serial_println!("  could not lay the second one out");
         return;
     };
-    serial_println!("  both laid out, in address spaces of their own");
+    unsafe {
+        let a = &*(pa as *const process::Process);
+        let b = &*(pb as *const process::Process);
+        serial_println!("  process {} under {:#x} and process {} under {:#x}",
+                        a.id, a.space.frame().start_address().as_u64(),
+                        b.id, b.space.frame().start_address().as_u64());
+    }
 
     // The two slots the runner threads take their work from. A queue
     // of two, because there are two.
@@ -1854,12 +1875,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
 
     windows(frames);
     windows_for_real(frames);
-    // Not run. Two programs are laid out and started correctly and
-    // something afterwards comes back with a kernel stack pointer in
-    // user space, which is a fault in whatever runs next rather than
-    // in this - so it is off until it is understood rather than left
-    // in to break the boot it is not even part of.
-    let _ = two_at_once;
+    two_at_once(frames);
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),

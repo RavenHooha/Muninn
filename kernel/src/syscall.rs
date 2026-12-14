@@ -100,21 +100,30 @@ unsafe extern "C" fn entry() {
         // Park it and move to this core's before touching memory.
         "mov gs:[{user_rsp}], rsp",
         "mov rsp, gs:[{kernel_rsp}]",
+        // And immediately onto the kernel stack, where it belongs.
+        //
+        // The slot in the per-core block is one word for the whole
+        // processor. That is correct while one thread at a time can be
+        // inside a system call and wrong the moment the call can be
+        // left and re-entered by somebody else - and two programs
+        // sharing a virtual layout makes the wrong value look like a
+        // plausible one. A stack pointer belongs to the call that
+        // owns it.
+        "push qword ptr gs:[{user_rsp}]",
         "push rax", "push rbx", "push rcx", "push rdx",
         "push rsi", "push rdi", "push rbp",
         "push r8", "push r9", "push r10", "push r11",
         "push r12", "push r13", "push r14", "push r15",
         "mov rdi, rsp",
-        // Fifteen pushes off a 16-aligned top leaves rsp 8 past a
-        // boundary, and the ABI wants the call made from one.
-        "sub rsp, 8",
+        // Sixteen pushes off a 16-aligned top lands back on a
+        // boundary, which is where the ABI wants the call made from.
         "call {dispatch}",
-        "add rsp, 8",
         "pop r15", "pop r14", "pop r13", "pop r12",
         "pop r11", "pop r10", "pop r9", "pop r8",
         "pop rbp", "pop rdi", "pop rsi", "pop rdx",
         "pop rcx", "pop rbx", "pop rax",
-        "mov rsp, gs:[{user_rsp}]",
+        // Back off this call's own stack, not out of a shared slot.
+        "pop rsp",
         "swapgs",
         "sysretq",
         user_rsp = const crate::percpu::OFF_USER_RSP,
@@ -125,8 +134,34 @@ unsafe extern "C" fn entry() {
 
 extern "C" fn dispatch(r: &mut Regs) {
     CALLS.fetch_add(1, Ordering::Relaxed);
+
     r.rax = match r.rax {
         SYS_EXIT => {
+            // Put the kernel's own block back in KERNEL_GS_BASE before
+            // anything else can happen.
+            //
+            // Every other system call leaves through the stub, whose
+            // trailing `swapgs` does this. `exit` does not leave
+            // through the stub - it jumps to where the kernel entered
+            // ring 3 - so without this the register keeps holding the
+            // dying program's thread block.
+            //
+            // With one program that was merely untidy, and was tidied
+            // afterwards by the code that started it. With two it is a
+            // window: a timer interrupt here switches to the other
+            // thread, whose next system call swaps that thread block
+            // in as though it were the kernel's, reads a kernel stack
+            // pointer out of its StackBase field, and saves fifteen
+            // registers onto the stack of the program it is serving.
+            //
+            // Interrupts are off for the whole of a system call, so
+            // doing it here closes the window rather than narrowing
+            // it.
+            unsafe {
+                x86_64::registers::model_specific::KernelGsBase::write(
+                    x86_64::VirtAddr::new(crate::percpu::block_address()),
+                );
+            }
             record_exit(r.rdi);
             crate::user::stopped();
             // Nothing to return to. The program is over, and the kernel

@@ -239,6 +239,18 @@ pub fn set_syscall_stack(top: u64) {
     }
 }
 
+/// What the system call stub will switch to, and where it parked the
+/// caller's stack pointer last time. Read through the block's address
+/// rather than through GS, so that asking does not depend on the thing
+/// being asked about.
+pub fn syscall_stacks() -> (u64, u64) {
+    let p = BLOCK.load(Ordering::Relaxed) as *const CpuLocal;
+    if p.is_null() {
+        return (0, 0);
+    }
+    unsafe { ((*p).kernel_rsp, (*p).user_rsp) }
+}
+
 /// This core's block, as an address. For the places that have to put
 /// it back after somebody else has had GS.
 pub fn block_address() -> u64 {

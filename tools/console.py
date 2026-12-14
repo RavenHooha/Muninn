@@ -30,6 +30,38 @@ args = [
     "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait",
     "-m", "4096M", "-no-reboot", "-display", "none",
 ]
+def refuse_if_stale():
+    """Stops a stale image being mistaken for a tested one.
+
+    A build that fails leaves the previous image in place, and this
+    harness will happily boot it - so a change that does not compile
+    looks exactly like a change that compiles and does nothing. That
+    cost a commit that did not build and an evening spent debugging a
+    fault in code the binary did not contain.
+
+    The check is one line of arithmetic and it is not optional.
+    """
+    image = os.path.join(ROOT, "target", "heka-bios.img")
+    if not os.path.exists(image):
+        sys.exit("no image at all - build first")
+    built = os.path.getmtime(image)
+    newest, which = 0, None
+    for folder in ("kernel/src", "userland"):
+        for base, _, files in os.walk(os.path.join(ROOT, folder)):
+            if "target" in base.split(os.sep):
+                continue
+            for f in files:
+                if f.endswith((".rs", ".ld", ".toml")):
+                    at = os.path.join(base, f)
+                    when = os.path.getmtime(at)
+                    if when > newest:
+                        newest, which = when, at
+    if newest > built:
+        rel = os.path.relpath(which, ROOT)
+        sys.exit(f"the image is older than {rel} - the build did not take")
+
+
+refuse_if_stale()
 qemu = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 s = None

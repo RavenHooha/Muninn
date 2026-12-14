@@ -1074,14 +1074,18 @@ pub fn prepare_pe(
     // call path reaches it by raw pointer and it must not move while
     // ring 3 can ask for it.
 
-    // Hand GS over to the program. KERNEL_GS_BASE still holds this
-    // core's block, so the system call stub's `swapgs` brings the
-    // kernel's back and swaps this out again on the way home.
-    let kernel_gs = x86_64::registers::model_specific::GsBase::read();
-    unsafe {
-        x86_64::registers::model_specific::GsBase::write(VirtAddr::new(PE_TEB));
-    }
-
+    // GS is not touched here. Handing it to the program belongs to
+    // running the program, which is `run_prepared`, and doing it here
+    // as well left the kernel holding a program's thread block after
+    // merely laying that program out - so the next thing to read GS
+    // and call it the kernel's wrote a program's thread block into
+    // both GS registers, and `swapgs` then swapped a thread block for
+    // the same thread block. The stub read its kernel stack pointer
+    // out of the program's StackBase field and built its frame on the
+    // program's own stack.
+    //
+    // Left over from when laying out and running were one function.
+    // Splitting them is what made it visible.
     unsafe {
         // The entry point is entered as though it were called, so the
         // stack pointer has to look like a call just happened:
@@ -1108,7 +1112,8 @@ pub fn prepare_pe(
         crate::process::become_current(core::ptr::null_mut());
         crate::thread::detach_process();
     }
-    return Some(process as u64);
+    Some(process as u64)
+}
 
 /// Runs a program that has already been laid out.
 ///
