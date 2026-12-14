@@ -475,35 +475,84 @@ pub const HEAP_SIZE: u64 = 2 * 1024 * 1024;
 /// allocator with no way to give the end back.
 pub fn heap_break() -> u64 {
     match crate::process::current() {
-        Some(p) => HEAP + p.heap_used.load(core::sync::atomic::Ordering::Relaxed),
+        Some(p) => PE_GROW + p.heap_used.load(core::sync::atomic::Ordering::Relaxed),
         None => 0,
     }
 }
 
+/// Hands a program more address space, mapping it as it goes.
+///
+/// This is `sbrk`, not `malloc`: it returns a run of pages and keeps no
+/// record of what is inside them. Deciding which parts are in use is the
+/// program's job, done in the program's own memory by the allocator in
+/// the shim - which is how every system arranges it, and which means
+/// each program pays for its own bookkeeping instead of the kernel
+/// sizing a table for the worst program anybody might run.
+///
+/// What this replaces moved a cursor through two megabytes that were
+/// mapped when the process was laid out, and nothing was ever returned.
+/// Programs worked because they allocate a little and exit; anything
+/// that loops got a null on a machine with four gigabytes free.
 pub fn alloc(bytes: u64) -> u64 {
-    if bytes == 0 || bytes > HEAP_SIZE {
+    if bytes == 0 || bytes > PE_GROW_MAX {
         return 0;
     }
     let Some(process) = crate::process::current() else {
         return 0;
     };
-    let want = (bytes + 15) & !15;
+
+    let want = bytes.next_multiple_of(0x1000);
+    // Claimed before anything is mapped, so two threads asking at once
+    // get different runs rather than the same one.
     let mut used = process.heap_used.load(core::sync::atomic::Ordering::Relaxed);
-    loop {
+    let at = loop {
         let Some(end) = used.checked_add(want) else { return 0 };
-        if end > HEAP_SIZE {
+        if end > PE_GROW_MAX {
             return 0;
         }
-        match process.heap_used.compare_exchange_weak(
+        match process.heap_used.compare_exchange(
             used,
             end,
             core::sync::atomic::Ordering::AcqRel,
             core::sync::atomic::Ordering::Relaxed,
         ) {
-            Ok(_) => return HEAP + used,
+            Ok(_) => break PE_GROW + used,
             Err(now) => used = now,
         }
+    };
+
+    // Mapped into the process that asked, through its own tables. The
+    // frames come one at a time from the global handle, which holds its
+    // lock for one frame rather than for the length of this loop - a
+    // loop that can be preempted, by a thread that also wants frames.
+    let rw = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE;
+    let process = crate::process::current_ptr();
+    let mut frames = crate::memory::GlobalFrames;
+    unsafe {
+        let mut m = (*process).space.mapper();
+        let mut page_at = at;
+        while page_at < at + want {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(page_at));
+            let Some(frame) = <crate::memory::GlobalFrames as FrameAllocator<Size4KiB>>::allocate_frame(&mut frames) else {
+                return 0;
+            };
+            if m.map_to_with_table_flags(
+                page, frame, rw, AddressSpace::parent_flags(), &mut frames,
+            )
+            .map(|f| f.flush())
+            .is_err()
+            {
+                return 0;
+            }
+            page_at += 0x1000;
+        }
+        // Zeroed, because a program must never be handed a page holding
+        // what some other process last put in it.
+        core::ptr::write_bytes(at as *mut u8, 0, want as usize);
     }
+    at
 }
 
 /// Loads a program from an image and runs it.
@@ -718,6 +767,21 @@ pub const PE_TLS: u64 = PE_TEB + 0x2000;
 pub const PE_BLOCKS: u64 = 0x8000;
 /// Where in that the storage block starts, past the array of slots.
 pub const PE_TLS_BLOCK: u64 = PE_TLS + 0x200;
+
+/// The heap a program grows into, mapped a piece at a time.
+///
+/// Separate from `HEAP` above, which is two megabytes mapped when the
+/// process is laid out and boxed in by the stack immediately after it -
+/// there is nowhere for it to grow to. This one has room and nothing
+/// mapped until it is asked for, which is what the frame allocator
+/// becoming reachable from a system call bought.
+///
+/// Handed out strictly in order, so that what a program receives is one
+/// contiguous run. That matters to whoever is keeping track on the other
+/// side: an allocator that walks block headers from the start cannot
+/// walk across a gap, and the shim's does.
+pub const PE_GROW: u64 = crate::process::USER_BASE + 0x0100_0000;
+pub const PE_GROW_MAX: u64 = 64 * 1024 * 1024;
 
 /// Where a program's command line lives, in its own memory.
 ///

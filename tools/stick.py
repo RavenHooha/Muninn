@@ -45,6 +45,7 @@ PIECES = [
     ("THREADS.EXE", "userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe", ("userland/threads",)),
     ("LAUNCHER.EXE", "userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe", ("userland/launcher",)),
     ("ARGS.EXE", "userland/args/target/x86_64-pc-windows-msvc/release/args.exe", ("userland/args",)),
+    ("HEAPTEST.EXE", "userland/heaptest/target/x86_64-pc-windows-msvc/release/heaptest.exe", ("userland/heaptest",)),
 ]
 
 

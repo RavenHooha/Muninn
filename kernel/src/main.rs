@@ -1981,6 +1981,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     launching(frames);
     directories();
     arguments_and_input(frames);
+    heap_churn(frames);
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -2809,6 +2810,63 @@ fn arguments_and_input(frames: &mut (impl x86_64::structures::paging::FrameAlloc
         other => {
             serial_println!("  it did not finish the way it said it would: {:?}", other);
             check::record("a program is told things", false,
+                          "the program did not finish properly");
+        }
+    }
+}
+
+/// Runs a program that allocates far more than it ever holds.
+///
+/// The test a bump allocator cannot pass. Every program here has worked
+/// so far because it allocates a little and exits; this one takes 64 KiB
+/// and gives it back two hundred times, which is thirteen megabytes of
+/// churn against a heap that is never holding more than one block.
+///
+/// It checks the *address*, not just that the allocations succeeded. A
+/// heap that merely grew would survive the same loop while hiding the
+/// same bug behind a larger number.
+fn heap_churn(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
+    serial_println!("");
+    serial_println!("  ---- a heap that gives memory back ----");
+    let Some(bytes) = vfs::read("HEAPTEST.EXE") else {
+        check::absent("the heap gives memory back", "nothing to run");
+        return;
+    };
+    if !win32::load() {
+        check::absent("the heap gives memory back", "no shim to start it through");
+        return;
+    }
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record("the heap gives memory back", false, "the image was refused");
+            return;
+        }
+    };
+
+    let phys_offset = memory::phys_offset();
+    match user::run_pe(phys_offset, frames, &image, &bytes) {
+        Some(7) => {
+            serial_println!("  it ran, and exited with 7");
+            check::record("the heap gives memory back", true,
+                          "thirteen megabytes of churn in one reused block");
+        }
+        Some(52) => {
+            check::record("the heap gives memory back", false,
+                          "it ran out, so nothing was being returned");
+        }
+        Some(54) => {
+            check::record("the heap gives memory back", false,
+                          "the heap grew instead of reusing");
+        }
+        Some(code @ 50..=57) => {
+            serial_println!("  it reported {}", code);
+            check::record("the heap gives memory back", false, "the heap misbehaved");
+        }
+        other => {
+            serial_println!("  it did not finish the way it said it would: {:?}", other);
+            check::record("the heap gives memory back", false,
                           "the program did not finish properly");
         }
     }

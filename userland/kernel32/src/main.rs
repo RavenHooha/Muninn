@@ -346,13 +346,13 @@ pub extern "win64" fn GetProcessHeap() -> Handle {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn HeapAlloc(_heap: Handle, flags: u32, bytes: usize) -> *mut c_void {
-    let p = unsafe { call(SYS_ALLOC, bytes as u64, 0, 0) };
-    if p == 0 {
+    let p = heap_alloc(bytes);
+    if p.is_null() {
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return core::ptr::null_mut();
     }
     if flags & HEAP_ZERO_MEMORY != 0 {
-        unsafe { core::ptr::write_bytes(p as *mut u8, 0, bytes) };
+        unsafe { core::ptr::write_bytes(p, 0, bytes) };
     }
     p as *mut c_void
 }
@@ -377,22 +377,40 @@ pub extern "win64" fn HeapReAlloc(
     if fresh.is_null() {
         return fresh;
     }
-    // The old size is not knowable from here, so the copy is bounded by
-    // the new one. Growing is safe; shrinking copies no more than asked.
-    unsafe { core::ptr::copy_nonoverlapping(mem as *const u8, fresh as *mut u8, bytes) };
+    // Bounded by the smaller of the two, which is now knowable: every
+    // block carries its size in front of it. Copying the *new* size out
+    // of the old block reads past the end of it whenever the block is
+    // growing, which is the usual reason to call this at all - it
+    // happened to be harmless while the heap never reused anything and
+    // would not be now.
+    let old = heap_size(mem as *const u8).unwrap_or(bytes);
+    unsafe {
+        core::ptr::copy_nonoverlapping(mem as *const u8, fresh as *mut u8, old.min(bytes));
+    }
+    // And the old block goes back, which is the whole point of there
+    // being a free.
+    heap_free(mem as *mut u8);
     fresh
 }
 
-/// There is no free. Reporting failure would break programs that are
-/// behaving correctly, so this succeeds, and the memory is gone until
-/// the process ends.
+/// Returns a block to the heap.
 #[unsafe(no_mangle)]
-pub extern "win64" fn HeapFree(_heap: Handle, _flags: u32, _mem: *mut c_void) -> i32 {
-    1
+pub extern "win64" fn HeapFree(_heap: Handle, _flags: u32, mem: *mut c_void) -> i32 {
+    // Actually returns it now. This used to do nothing and report
+    // success, which is a lie a program cannot detect and which turns
+    // any loop that allocates into one that runs out.
+    if heap_free(mem as *mut u8) {
+        1
+    } else {
+        set_error(ERROR_INVALID_PARAMETER);
+        0
+    }
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn free(_mem: *mut c_void) {}
+pub extern "win64" fn free(mem: *mut c_void) {
+    heap_free(mem as *mut u8);
+}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn VirtualAlloc(
@@ -1635,4 +1653,224 @@ pub unsafe extern "win64" fn ReadConsoleA(
         unsafe { *read = n as u32 };
     }
     1
+}
+
+// ---- the heap --------------------------------------------------------
+//
+// A real allocator, in the program's own address space, over memory the
+// kernel hands out in pages.
+//
+// That split is deliberate and it is how every system does it. The
+// kernel's job is "give me more address space"; deciding which parts of
+// it are in use is the program's, and keeping that decision in the
+// program means each one pays for its own bookkeeping out of its own
+// memory rather than out of a kernel table that has to be sized for the
+// worst program anybody might run.
+//
+// What was here before was a bump: `HeapAlloc` moved a cursor forward
+// and `HeapFree` did nothing at all. Every program so far has worked
+// because it allocates a little and exits. Anything that loops, or
+// allocates in a thread, or runs for a while, exhausts it and gets a
+// null back - which a C runtime reports as an out-of-memory condition on
+// a machine with four gigabytes free.
+
+/// Sixteen bytes, carried in front of every block.
+///
+/// `size` is the usable size. `free` is a whole word rather than a bit
+/// so that a block header is never ambiguous when read from a pointer
+/// that may not be a block at all - a free call on a bad pointer is then
+/// a refusal rather than a corruption.
+#[repr(C)]
+struct Block {
+    size: usize,
+    state: usize,
+}
+
+const BLOCK: usize = core::mem::size_of::<Block>();
+const IN_USE: usize = 0x5553_4544; // "USED"
+const FREE: usize = 0x4652_4545; // "FREE"
+
+/// The first block, and the end of what has been asked for so far.
+static HEAP_FIRST: AtomicUsize = AtomicUsize::new(0);
+static HEAP_END: AtomicUsize = AtomicUsize::new(0);
+
+/// How much to ask the kernel for at a time. Asking per allocation would
+/// mean a system call for every `malloc`, which is the cost this exists
+/// to avoid.
+const GROW_BY: usize = 64 * 1024;
+
+fn align_up(n: usize) -> usize {
+    (n + 15) & !15
+}
+
+/// Asks the kernel for more address space and turns it into one free
+/// block, joined to the previous one where they are adjacent.
+fn grow(at_least: usize) -> bool {
+    let want = align_up(at_least + BLOCK).max(GROW_BY);
+    let got = unsafe { call(SYS_ALLOC, want as u64, 0, 0) };
+    if got == 0 || got == REFUSED {
+        return false;
+    }
+    let base = got as usize;
+    unsafe {
+        let b = base as *mut Block;
+        (*b).size = want - BLOCK;
+        (*b).state = FREE;
+    }
+    // If the kernel handed back the very next bytes, the new block and
+    // the last one are one block. Not joining them here would leave a
+    // heap that can never satisfy a request larger than one grow, no
+    // matter how much had been freed.
+    let end = HEAP_END.load(Ordering::Relaxed);
+    if HEAP_FIRST.load(Ordering::Relaxed) == 0 {
+        HEAP_FIRST.store(base, Ordering::Relaxed);
+    } else if end == base {
+        // Adjacent: the walk below will find it and coalesce.
+    }
+    HEAP_END.store(base + want, Ordering::Relaxed);
+    true
+}
+
+/// Joins each free block to the free block after it, as far as it goes.
+unsafe fn coalesce() {
+    let mut at = HEAP_FIRST.load(Ordering::Relaxed);
+    let end = HEAP_END.load(Ordering::Relaxed);
+    while at != 0 && at + BLOCK <= end {
+        unsafe {
+            let b = at as *mut Block;
+            if (*b).state != FREE {
+                at += BLOCK + (*b).size;
+                continue;
+            }
+            let next = at + BLOCK + (*b).size;
+            if next + BLOCK > end {
+                return;
+            }
+            let n = next as *mut Block;
+            if (*n).state == FREE {
+                // Swallow it, and look again at the same block rather
+                // than moving on - three free blocks in a row have to
+                // become one, not two.
+                (*b).size += BLOCK + (*n).size;
+                continue;
+            }
+            at = next;
+        }
+    }
+}
+
+/// First fit. Splits a block that is big enough to be worth splitting.
+unsafe fn take(bytes: usize) -> *mut u8 {
+    let want = align_up(bytes.max(1));
+    let mut at = HEAP_FIRST.load(Ordering::Relaxed);
+    let end = HEAP_END.load(Ordering::Relaxed);
+    while at != 0 && at + BLOCK <= end {
+        unsafe {
+            let b = at as *mut Block;
+            let size = (*b).size;
+            if (*b).state == FREE && size >= want {
+                // Split only if the remainder can hold a header and
+                // something worth having. Otherwise hand over the whole
+                // block - a few wasted bytes beat a block too small to
+                // ever be used again.
+                if size >= want + BLOCK + 16 {
+                    let rest = (at + BLOCK + want) as *mut Block;
+                    (*rest).size = size - want - BLOCK;
+                    (*rest).state = FREE;
+                    (*b).size = want;
+                }
+                (*b).state = IN_USE;
+                return (at + BLOCK) as *mut u8;
+            }
+            at += BLOCK + size;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// The allocator proper.
+fn heap_alloc(bytes: usize) -> *mut u8 {
+    if bytes == 0 {
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        let p = take(bytes);
+        if !p.is_null() {
+            return p;
+        }
+        // Nothing fit. Join what is free and look again before asking
+        // the kernel for more - a heap that grows whenever the first fit
+        // fails is a heap that never reuses anything.
+        coalesce();
+        let p = take(bytes);
+        if !p.is_null() {
+            return p;
+        }
+        if !grow(bytes) {
+            return core::ptr::null_mut();
+        }
+        coalesce();
+        take(bytes)
+    }
+}
+
+/// Returns a block. A pointer that is not one is refused rather than
+/// written through - a program that frees something twice, or frees a
+/// stack address, should not take its own heap apart.
+fn heap_free(mem: *mut u8) -> bool {
+    if mem.is_null() {
+        return true;
+    }
+    let at = mem as usize;
+    let first = HEAP_FIRST.load(Ordering::Relaxed);
+    let end = HEAP_END.load(Ordering::Relaxed);
+    if at < first + BLOCK || at >= end {
+        return false;
+    }
+    unsafe {
+        let b = (at - BLOCK) as *mut Block;
+        if (*b).state != IN_USE {
+            return false;
+        }
+        (*b).state = FREE;
+    }
+    true
+}
+
+/// How big a block is, read from the header in front of it. `None` if
+/// the pointer is not one.
+fn heap_size(mem: *const u8) -> Option<usize> {
+    if mem.is_null() {
+        return None;
+    }
+    let at = mem as usize;
+    let first = HEAP_FIRST.load(Ordering::Relaxed);
+    let end = HEAP_END.load(Ordering::Relaxed);
+    if at < first + BLOCK || at >= end {
+        return None;
+    }
+    unsafe {
+        let b = (at - BLOCK) as *const Block;
+        if (*b).state != IN_USE {
+            return None;
+        }
+        Some((*b).size)
+    }
+}
+
+/// How much is in use and how much has been asked for, for reporting.
+pub fn heap_in_use() -> (usize, usize) {
+    let mut used = 0usize;
+    let mut at = HEAP_FIRST.load(Ordering::Relaxed);
+    let end = HEAP_END.load(Ordering::Relaxed);
+    unsafe {
+        while at != 0 && at + BLOCK <= end {
+            let b = at as *const Block;
+            if (*b).state == IN_USE {
+                used += (*b).size;
+            }
+            at += BLOCK + (*b).size;
+        }
+    }
+    (used, end.saturating_sub(HEAP_FIRST.load(Ordering::Relaxed)))
 }

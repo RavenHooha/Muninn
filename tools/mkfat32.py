@@ -116,6 +116,12 @@ argsexe = os.path.join(root, "userland", "args", "target",
 if os.path.exists(argsexe):
     files.append(("ARGS", "EXE", io.open(argsexe, "rb").read()))
 
+# And one that churns the heap harder than a bump allocator survives.
+heaptest = os.path.join(root, "userland", "heaptest", "target",
+                        "x86_64-pc-windows-msvc", "release", "heaptest.exe")
+if os.path.exists(heaptest):
+    files.append(("HEAPTEST", "EXE", io.open(heaptest, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))
