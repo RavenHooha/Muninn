@@ -204,12 +204,20 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // costs can be measured rather than assumed - and every scroll pays
     // exactly that, because after moving the contents up no row still
     // holds what it held before.
-    let redraw = {
+    let per_us = (time::hz() / 1_000_000).max(1);
+    let timed = |_: ()| {
         let t = time::cycles();
         screen::flush_all();
-        time::cycles() - t
+        (time::cycles() - t) / per_us
     };
-    let micros = redraw / (time::hz() / 1_000_000).max(1);
+    // The same copy with the attribute off and on. Two redraws cost
+    // under a tenth of a second between them and settle a question the
+    // rate alone cannot.
+    unsafe { memory::unmark_write_combining(phys_offset, x86_64::VirtAddr::new(fb_at), fb_len) };
+    let plain = timed(());
+    unsafe { memory::mark_write_combining(phys_offset, x86_64::VirtAddr::new(fb_at), fb_len) };
+    let micros = timed(());
+    println!("  framebuffer   redraw {} us default, {} us write-combining", plain, micros);
     let lines = screen::tune_scrolling(micros);
     println!("  framebuffer   {} pages write-combining, redraw {} us, scrolling {} line{}",
              fb_entries, micros, lines, if lines == 1 { "" } else { "s" });

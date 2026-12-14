@@ -375,6 +375,25 @@ pub unsafe fn enable_write_combining() {
 /// The range must be mapped, and must be memory where weak ordering and
 /// write gathering are acceptable - a framebuffer, not a command ring.
 pub unsafe fn mark_write_combining(phys_offset: VirtAddr, start: VirtAddr, len: usize) -> usize {
+    unsafe { set_attribute(phys_offset, start, len, true) }
+}
+
+/// Puts a range back to the default attribute, so the two can be timed
+/// against each other on the machine in question.
+///
+/// Worth having rather than inferring: the measured rate came out between
+/// what uncached and what write-combining should look like, which means
+/// the number alone cannot say whether the attribute took effect.
+/// Firmware can override the page tables for a display aperture, so the
+/// only way to know is to measure the same copy both ways.
+///
+/// # Safety
+/// As `mark_write_combining`.
+pub unsafe fn unmark_write_combining(phys_offset: VirtAddr, start: VirtAddr, len: usize) -> usize {
+    unsafe { set_attribute(phys_offset, start, len, false) }
+}
+
+unsafe fn set_attribute(phys_offset: VirtAddr, start: VirtAddr, len: usize, wc: bool) -> usize {
     use x86_64::structures::paging::PageTableFlags as F;
 
     /// Bit 7. At the lowest level it selects the attribute table; above
@@ -382,8 +401,8 @@ pub unsafe fn mark_write_combining(phys_offset: VirtAddr, start: VirtAddr, len: 
     /// to bit 12.
     const BIT7: u64 = 1 << 7;
     const BIT12: u64 = 1 << 12;
-    let wc_low = if PAT_WC_INDEX & 4 != 0 { BIT7 } else { 0 };
-    let wc_huge = if PAT_WC_INDEX & 4 != 0 { BIT12 } else { 0 };
+    let wc_low = if wc && PAT_WC_INDEX & 4 != 0 { BIT7 } else { 0 };
+    let wc_huge = if wc && PAT_WC_INDEX & 4 != 0 { BIT12 } else { 0 };
 
     let mut changed = 0usize;
     let mut at = start.as_u64() & !0xFFF;
@@ -414,7 +433,13 @@ pub unsafe fn mark_write_combining(phys_offset: VirtAddr, start: VirtAddr, len: 
                 // Clear the two legacy bits as well. They select entries
                 // 0-3, and leaving one set would pick a different row of
                 // the table than the one just programmed.
-                let bits = entry.flags().bits() & !(F::WRITE_THROUGH.bits() | F::NO_CACHE.bits());
+                let mut bits = entry.flags().bits()
+                    & !(F::WRITE_THROUGH.bits() | F::NO_CACHE.bits());
+                if level == 3 {
+                    bits &= !BIT7;
+                } else {
+                    bits &= !BIT12;
+                }
                 let want = if level == 3 { wc_low } else { wc_huge };
                 let addr = entry.addr();
                 entry.set_addr(addr, F::from_bits_truncate(bits | want));
