@@ -376,7 +376,11 @@ impl Fat {
     /// Short names only, upper case, 8.3 — which is all the reader
     /// understands and all anything here needs to write.
     pub fn create(&self, dev: &mut (impl Blocks + ?Sized), name: &str, data: &[u8]) -> Option<u32> {
-        let (base, ext) = split83(name)?;
+        // The directory it goes in, which used to be the root and only
+        // the root. A name with no separator still resolves to the root,
+        // so every existing caller is unaffected.
+        let (dir, leaf) = self.split_parent(dev, name)?;
+        let (base, ext) = split83(leaf)?;
 
         // The chain first, so that if anything fails the directory has
         // not yet been told about a file that does not exist.
@@ -407,7 +411,8 @@ impl Fat {
         }
 
         // And only now the record that makes it visible.
-        let displaced = self.put_entry(dev, &base, &ext, chain[0], data.len() as u32)?;
+        let displaced = self.put_entry(dev, dir, &base, &ext,
+                                       chain[0], data.len() as u32, 0x20)?;
 
         // The clusters the old copy of this file used are nobody's now.
         // Without this, rewriting the same file every boot leaks a
@@ -437,10 +442,15 @@ impl Fat {
 
     /// Place a directory record, returning the first cluster of whatever
     /// file it replaced, or zero if it replaced nothing.
-    fn put_entry(&self, dev: &mut (impl Blocks + ?Sized), base: &[u8; 8], ext: &[u8; 3],
-                 cluster: u32, size: u32) -> Option<u32> {
+    /// Writes a directory record into `dir`, which used to be the root
+    /// and nothing else. A filesystem with subdirectories needs to put
+    /// records in them.
+    #[allow(clippy::too_many_arguments)]
+    fn put_entry(&self, dev: &mut (impl Blocks + ?Sized), dir: u32,
+                 base: &[u8; 8], ext: &[u8; 3],
+                 cluster: u32, size: u32, attr: u8) -> Option<u32> {
         let mut buf = alloc::vec![0u8; self.cluster_bytes()];
-        let mut c = self.root_cluster;
+        let mut c = dir;
         loop {
             if !self.read_cluster(dev, c, &mut buf) {
                 return None;
@@ -471,7 +481,7 @@ impl Fat {
                 e.fill(0);
                 e[0..8].copy_from_slice(base);
                 e[8..11].copy_from_slice(ext);
-                e[11] = 0x20; // an ordinary file
+                e[11] = attr; // 0x20 a file, 0x10 a directory
                 e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
                 e[26..28].copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
                 e[28..32].copy_from_slice(&size.to_le_bytes());
@@ -513,4 +523,136 @@ fn split83(name: &str) -> Option<([u8; 8], [u8; 3])> {
         ext[i] = c.to_ascii_uppercase();
     }
     Some((base, ext))
+}
+
+// ---- paths -----------------------------------------------------------
+
+impl Fat {
+    /// Finds whatever a path names, following it one component at a time.
+    ///
+    /// Both separators are accepted. A Windows program writes `\` and a
+    /// Linux one writes `/`, and a filesystem that only understood one of
+    /// them would make the choice of program a choice of path syntax -
+    /// which is exactly the sort of thing that is invisible until a
+    /// program nobody wrote here is being loaded.
+    ///
+    /// Empty components are skipped, so a leading separator means the
+    /// root and a doubled one means nothing. A trailing separator is
+    /// likewise ignored: `DIR\` and `DIR` name the same directory.
+    pub fn walk(&self, dev: &mut (impl Blocks + ?Sized), path: &str) -> Option<Entry> {
+        let mut here = Entry {
+            name: String::new(),
+            cluster: self.root_cluster,
+            size: 0,
+            directory: true,
+        };
+        for part in path.split(['/', '\\']) {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            // Only a directory has anything inside it, and saying so is
+            // better than listing a file's bytes as though they were
+            // entries - which is what reading a file's cluster as a
+            // directory does, and it produces plausible nonsense.
+            if !here.directory {
+                return None;
+            }
+            let entries = self.list(dev, here.cluster);
+            let found = entries
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(part))?;
+            here = found;
+        }
+        Some(here)
+    }
+
+    /// The directory a path lives in, and the name within it.
+    ///
+    /// For creating something: the parent has to exist and the last
+    /// component must not be looked up, because it is what is about to
+    /// be made.
+    pub fn split_parent<'a>(
+        &self,
+        dev: &mut (impl Blocks + ?Sized),
+        path: &'a str,
+    ) -> Option<(u32, &'a str)> {
+        let trimmed = path.trim_end_matches(['/', '\\']);
+        match trimmed.rfind(['/', '\\']) {
+            None => Some((self.root_cluster, trimmed)),
+            Some(at) => {
+                let parent = self.walk(dev, &trimmed[..at])?;
+                if !parent.directory {
+                    return None;
+                }
+                Some((parent.cluster, &trimmed[at + 1..]))
+            }
+        }
+    }
+}
+
+impl Fat {
+    /// Makes a directory.
+    ///
+    /// A FAT directory is an ordinary cluster chain whose contents are
+    /// records rather than file bytes, plus two records it must start
+    /// with: `.` pointing at itself and `..` pointing at its parent.
+    /// Those are not a convention a reader may ignore - every tool that
+    /// walks upward reads `..` - and a directory created without them is
+    /// one that chkdsk calls corrupt.
+    ///
+    /// The one piece of folklore worth writing down: `..` in a directory
+    /// whose parent is the root holds **zero**, not the root's cluster
+    /// number. The root is addressed as cluster zero from inside a
+    /// directory entry and as `root_cluster` everywhere else, and writing
+    /// the real number there is a corruption that every other
+    /// implementation will notice and this one would not.
+    pub fn mkdir(&self, dev: &mut (impl Blocks + ?Sized), path: &str) -> Option<u32> {
+        let (parent, name) = self.split_parent(dev, path)?;
+        if name.is_empty() {
+            return None;
+        }
+        // Already there, and already a directory, is success. Already
+        // there as a file is not.
+        if let Some(found) = self.walk(dev, path) {
+            return if found.directory { Some(found.cluster) } else { None };
+        }
+        let (base, ext) = split83(name)?;
+
+        let hint = self.free_hint(dev);
+        let c = self.find_free(dev, hint)?;
+        if !self.set_entry(dev, c, END) {
+            return None;
+        }
+
+        // Its own contents: the two records, then nothing. Nothing
+        // matters - a zero first byte is what tells a reader the
+        // directory ends here, and a cluster left holding whatever the
+        // last file put there would be read as entries.
+        let mut buf = alloc::vec![0u8; self.cluster_bytes()];
+        let dot_cluster = c;
+        let dotdot_cluster = if parent == self.root_cluster { 0 } else { parent };
+        for (i, (nm, cl)) in [(b".       ", dot_cluster), (b"..      ", dotdot_cluster)]
+            .into_iter()
+            .enumerate()
+        {
+            let e = &mut buf[i * 32..i * 32 + 32];
+            e[0..8].copy_from_slice(nm);
+            e[8..11].copy_from_slice(b"   ");
+            e[11] = 0x10;
+            e[20..22].copy_from_slice(&((cl >> 16) as u16).to_le_bytes());
+            e[26..28].copy_from_slice(&(cl as u16).to_le_bytes());
+            // Size is zero for a directory, always. A reader that trusts
+            // a size here walks off the end of it.
+        }
+        if !self.write_cluster(dev, c, &buf) {
+            return None;
+        }
+
+        // And only now the record that makes it visible, which is the
+        // same ordering `create` uses and for the same reason: a
+        // directory entry pointing at a chain that does not exist is
+        // worse than no entry at all.
+        self.put_entry(dev, parent, &base, &ext, c, 0, 0x10)?;
+        Some(c)
+    }
 }

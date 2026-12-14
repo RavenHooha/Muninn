@@ -1979,6 +1979,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     dll_loading(frames);
     program_threads(frames);
     launching(frames);
+    directories();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -2676,5 +2677,85 @@ fn launching(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_6
             check::record("a program starts a program", false,
                           "the program did not finish properly");
         }
+    }
+}
+
+/// Makes a directory, puts a file in it, and reads it back by path.
+///
+/// Directories are what makes an installed program possible: until this
+/// worked, the filesystem had one flat root and there was nowhere to put
+/// anything. The check is deliberately end to end rather than unit-wise -
+/// a directory that can be created but not walked into, or walked into
+/// but not written to, is no more useful than none.
+fn directories() {
+    serial_println!("");
+    serial_println!("  ---- directories ----");
+
+    let Some(vol) = vfs::mkdir("PROGRAMS") else {
+        serial_println!("  could not make a directory on any volume");
+        check::record("directories", false, "mkdir found nowhere to work");
+        return;
+    };
+    serial_println!("  made PROGRAMS on {}", vol);
+
+    // One level down, to prove a directory can hold a directory rather
+    // than only the root being able to.
+    if vfs::mkdir("PROGRAMS\\DEEPER").is_none() {
+        check::record("directories", false, "a directory could not hold a directory");
+        return;
+    }
+    serial_println!("  made PROGRAMS\\DEEPER inside it");
+
+    let payload = b"A file that lives in a directory.\n";
+    let Some(_) = vfs::write("PROGRAMS/NOTE.TXT", payload) else {
+        check::record("directories", false, "could not write into a directory");
+        return;
+    };
+
+    // Read back through the path, which is the part that matters: the
+    // bytes have to come from inside the directory and not from a file
+    // of the same name in the root.
+    match vfs::read("PROGRAMS/NOTE.TXT") {
+        Some(back) if back.starts_with(payload) => {
+            serial_println!("  wrote PROGRAMS/NOTE.TXT and read {} bytes back", back.len());
+        }
+        Some(back) => {
+            serial_println!("  read {} bytes and they were not what went in", back.len());
+            check::record("directories", false, "what came back was not what went in");
+            return;
+        }
+        None => {
+            check::record("directories", false, "the file could not be found by path");
+            return;
+        }
+    }
+
+    // And a bare name must *not* find it, or the path meant nothing.
+    if vfs::read("NOTE.TXT").is_some() {
+        serial_println!("  NOTE.TXT resolved in the root, so the path was ignored");
+        check::record("directories", false, "a path was treated as a bare name");
+        return;
+    }
+
+    let Some((_, inside)) = vfs::list_dir("PROGRAMS") else {
+        check::record("directories", false, "the directory could not be listed");
+        return;
+    };
+    for e in inside.iter() {
+        serial_println!("      {:<12} {}", e.name,
+                        if e.directory { "<dir>".into() } else { alloc::format!("{} bytes", e.size) });
+    }
+    // `.` and `..` are part of a correct directory and have to be there.
+    let has_dots = inside.iter().any(|e| e.name == ".")
+        && inside.iter().any(|e| e.name == "..");
+    let has_file = inside.iter().any(|e| e.name.eq_ignore_ascii_case("NOTE.TXT"));
+    let has_dir = inside.iter().any(|e| e.directory && e.name.eq_ignore_ascii_case("DEEPER"));
+
+    if has_dots && has_file && has_dir {
+        check::record("directories", true,
+                      "made, nested, written into, and read back by path");
+    } else {
+        serial_println!("  dots {} file {} subdirectory {}", has_dots, has_file, has_dir);
+        check::record("directories", false, "the directory's contents were not right");
     }
 }

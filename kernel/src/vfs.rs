@@ -131,10 +131,54 @@ pub fn list() -> Vec<(String, String, u32)> {
 pub fn read(name: &str) -> Option<Vec<u8>> {
     let mounts = MOUNTS.lock();
     for m in mounts.iter() {
-        let root = m.fs.root_cluster;
-        let entries = with_disk(m.disk, |b| m.fs.list(b, root))?;
-        if let Some(e) = entries.iter().find(|e| !e.directory && e.name.eq_ignore_ascii_case(name)) {
-            return with_disk(m.disk, |b| m.fs.read_file(b, e));
+        // Through the path walker rather than by scanning the root, so
+        // that `DIR\\FILE.TXT` means what it says. A bare name still
+        // works: walking a path with no separator in it looks in the
+        // root and stops, which is exactly what the old code did.
+        let found = with_disk(m.disk, |b| m.fs.walk(b, name)).flatten();
+        if let Some(e) = found {
+            if e.directory {
+                continue;
+            }
+            return with_disk(m.disk, |b| m.fs.read_file(b, &e));
+        }
+    }
+    None
+}
+
+/// Makes a directory, on the first volume that will take it.
+///
+/// Removable first, the same order and for the same reason as `write`:
+/// the stick is the disk that is ours and that can be carried to another
+/// machine and read.
+pub fn mkdir(path: &str) -> Option<String> {
+    let mounts = MOUNTS.lock();
+    // Removable first, the same two-pass shape `write` uses - a mount
+    // does not record whether it is removable, it is known from the disk.
+    for removable in [true, false] {
+        for m in mounts.iter() {
+            if (m.disk != Disk::Internal) != removable {
+                continue;
+            }
+            if with_disk(m.disk, |b| m.fs.mkdir(b, path)).flatten().is_some() {
+                return Some(m.label.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Lists what is inside a directory, by path.
+pub fn list_dir(path: &str) -> Option<(String, Vec<crate::fat::Entry>)> {
+    let mounts = MOUNTS.lock();
+    for m in mounts.iter() {
+        let found = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten();
+        if let Some(e) = found {
+            if !e.directory {
+                continue;
+            }
+            let entries = with_disk(m.disk, |b| m.fs.list(b, e.cluster))?;
+            return Some((m.label.clone(), entries));
         }
     }
     None
