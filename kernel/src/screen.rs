@@ -38,13 +38,38 @@ static SCROLL_BATCH: core::sync::atomic::AtomicUsize =
 /// and let it scroll properly. Above that, batch, because fewer jumps is
 /// the best that is available.
 pub fn tune_scrolling(redraw_micros: u64) -> usize {
-    let lines = if redraw_micros <= 3_000 {
-        1
-    } else {
-        ((redraw_micros / 3_000) as usize).clamp(2, 16)
-    };
-    SCROLL_BATCH.store(lines, core::sync::atomic::Ordering::Relaxed);
-    lines
+    if redraw_micros <= 3_000 {
+        PAGE_ON_FULL.store(false, core::sync::atomic::Ordering::Relaxed);
+        SCROLL_BATCH.store(1, core::sync::atomic::Ordering::Relaxed);
+        return 1;
+    }
+    // Too expensive to scroll. Measured on the laptop this is for: a
+    // redraw is 43 ms, which is 345 MB/s across the display aperture and
+    // is the hardware's ceiling rather than anything the copy does wrong
+    // - non-temporal stores changed it by seven microseconds out of
+    // forty-three thousand. Scrolling a line at a time would need 4.9
+    // GB/s, fourteen times what is there, so smooth scrolling is not
+    // reachable from here at all. It needs the display to change where
+    // it reads from instead of us moving the pixels, which is a graphics
+    // driver.
+    //
+    // So the screen pages instead: when it fills, it clears and starts
+    // again at the top. One redraw per screenful rather than one per
+    // batch of lines - about three and a half times less copying for a
+    // full screen of output - and one clean flash instead of repeated
+    // lurches, which is also the thing that was actually complained
+    // about. Nothing is lost that matters: BOOT.LOG keeps every line
+    // regardless of what the screen is showing.
+    PAGE_ON_FULL.store(true, core::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+/// Whether a full screen clears rather than scrolls.
+static PAGE_ON_FULL: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn pages() -> bool {
+    PAGE_ON_FULL.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// How many text lines the screen moves at once when it fills.
@@ -232,6 +257,18 @@ impl Screen {
         self.x = MARGIN;
         self.y += HEIGHT.val() + LINE_GAP;
         if self.y + HEIGHT.val() + MARGIN >= self.info.height {
+            if pages() {
+                // Clear and begin again at the top. Costs one redraw per
+                // screenful where scrolling costs one per batch of
+                // lines, and there is no arrangement of scrolling that
+                // is smooth on a bus this slow.
+                let surface: &mut [u8] =
+                    if self.shadowed() { &mut self.shadow } else { self.fb };
+                surface.fill(0);
+                self.touch(0, self.info.height);
+                self.y = MARGIN;
+                return;
+            }
             // Back up by exactly what was moved, which lands in the band
             // `scroll` just blanked however many lines that was.
             // Stepping back by one line instead only lands there when

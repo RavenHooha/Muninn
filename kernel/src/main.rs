@@ -220,8 +220,10 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     let micros = timed(());
     println!("  framebuffer   redraw {} us default, {} us write-combining", plain, micros);
     let lines = screen::tune_scrolling(micros);
-    println!("  framebuffer   {} pages write-combining, redraw {} us, scrolling {} line{}",
-             fb_entries, micros, lines, if lines == 1 { "" } else { "s" });
+    println!("  framebuffer   {} pages write-combining, redraw {} us, {}",
+             fb_entries, micros,
+             if lines == 0 { alloc::format!("pages on full") }
+             else { alloc::format!("scrolling {} line(s)", lines) });
     // Into the hardware dump as well, because this number decides what
     // every millisecond in the kernel is worth. A boot that fails on
     // half its devices should be able to show, from its own log, whether
