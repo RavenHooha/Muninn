@@ -420,3 +420,56 @@ module-loading path to subvert. This costs flexibility and is worth it.
 Below all of this is Intel Boot Guard or AMD PSB verifying the firmware
 itself. We do not control that layer, but it is worth knowing it is the
 floor — if firmware is compromised, nothing above it can help.
+
+## Where this is going
+
+Stated plainly, 2026-12-14: **a hybrid system that runs both Windows and Linux
+programs, Windows first.** Not test programs written for it — real software,
+installed and working, up to and including a Unity game.
+
+Both sides currently stand in the same place: a real static binary with its
+whole runtime loads and runs, from a toolchain that has never heard of this
+kernel. Neither side does dynamic linking, threads, or anything a program with a
+window needs. The stages below are in dependency order, and each is useful
+before the next exists.
+
+### Stage 1 — programs install and run
+
+- **Real DLL loading.** Today there is one hand-built `kernel32` of 99
+  functions, about eighteen of which are stubs. Loading actual PE DLLs from
+  disk and resolving imports *between* them is the structural change, and the
+  one that turns "programs compiled for Muninn" into "programs downloaded".
+  Needs an export directory parser, which does not exist yet.
+- `ucrtbase`, `msvcp140`, `vcruntime140` — what every MSVC program wants.
+- **Threads.** `CreateThread`, and the kernel's threads exposed to ring 3.
+- **A heap that frees.** `HeapAlloc` comes off a bump allocator today and
+  `HeapFree` cannot return anything; a long-running program runs out.
+- **Filesystem writes**, so an installer can put files somewhere.
+- **A registry**, because Windows installers assume one.
+
+### Stage 2 — windows on screen
+
+`user32` and `gdi32`: window handles, message queues, input routing, and a
+software renderer to draw into. Large but ordinary work.
+
+### Stage 3 — games
+
+A network stack (the Realtek 8125 is already in the PCI enumeration), TLS,
+audio, and a graphics driver. An MMO needs all of it at once.
+
+### The graphics driver, and why it is last
+
+A driver is not a program against a published interface, it is a plugin into one
+kernel's internals. The Linux module calls thousands of Linux-internal
+functions, and Linux has no stable in-kernel ABI by policy — which is why it
+ships as a blob plus an interface layer recompiled against each kernel. The
+Windows module plugs into the display driver model and the NT executive. And the
+kernel half is only half: the user-mode driver is what turns draw calls into
+command buffers and compiles shaders.
+
+FreeBSD's LinuxKPI implements enough of Linux's internal API to run the real
+`amdgpu` and `i915` drivers unmodified, so the approach is proven. It also shows
+that the compatibility layer *is* the project, and FreeBSD built theirs on a
+kernel that already had threads, virtual memory, DMA mapping, interrupt routing
+and PCI power management. Stage 1 and 2 build exactly those, which is the
+argument for the ordering rather than against the goal.
