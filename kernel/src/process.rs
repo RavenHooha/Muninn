@@ -213,6 +213,8 @@ pub struct Process {
     pub space: AddressSpace,
     /// How much of its heap it has been handed.
     pub heap_used: AtomicU64,
+    /// How many extra thread stacks have been handed out.
+    pub threads_used: AtomicU64,
     /// What it passed to exit, or `u64::MAX` while it still runs.
     pub exited: AtomicU64,
     /// The kernel stack pointer to go back to when it is finished. The
@@ -256,6 +258,7 @@ impl Process {
             fs_base: AtomicU64::new(0),
             entry_arg: 0,
             heap_used: AtomicU64::new(0),
+            threads_used: AtomicU64::new(0),
             exited: AtomicU64::new(u64::MAX),
             return_rsp: AtomicU64::new(0),
             teb,
@@ -290,6 +293,12 @@ pub fn next_id() -> u64 {
 /// `p` must outlive the time it is current.
 pub unsafe fn become_current(p: *mut Process) -> *mut Process {
     CURRENT.swap(p, Ordering::AcqRel)
+}
+
+/// The running process as a raw pointer, for the places that have to
+/// hand it to something else rather than read it.
+pub fn current_ptr() -> *mut Process {
+    CURRENT.load(core::sync::atomic::Ordering::Acquire)
 }
 
 pub fn current() -> Option<&'static Process> {

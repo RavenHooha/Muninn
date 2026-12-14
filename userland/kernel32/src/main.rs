@@ -45,6 +45,10 @@ const SYS_READ: u64 = 6;
 const SYS_CLOSE: u64 = 7;
 const SYS_SIZE: u64 = 8;
 const SYS_SEEK: u64 = 9;
+const SYS_YIELD: u64 = 2;
+const SYS_SPAWN: u64 = 10;
+const SYS_JOINED: u64 = 11;
+const SYS_LEAVE: u64 = 12;
 
 const REFUSED: u64 = u64::MAX;
 
@@ -1169,10 +1173,29 @@ pub extern "win64" fn ReleaseMutex(_handle: Handle) -> i32 {
     1
 }
 
+/// Waits on a thread handle. Anything else is reported as available,
+/// which is what this used to say about everything - correct while
+/// nothing could be held by anybody, and no longer true now that a
+/// thread can be running.
+///
+/// Polls rather than blocks, and yields between looks so that the thread
+/// being waited for can actually run. On one processor a spin without a
+/// yield is a program waiting forever for something it is itself
+/// preventing. A real implementation sleeps the waiter and wakes it when
+/// the thread exits, which needs a wait queue and somewhere to keep one.
 #[unsafe(no_mangle)]
-pub extern "win64" fn WaitForSingleObject(_handle: Handle, _ms: u32) -> u32 {
-    // WAIT_OBJECT_0: it is available, because nothing else can hold it.
-    0
+pub extern "win64" fn WaitForSingleObject(handle: Handle, _ms: u32) -> u32 {
+    const WAIT_OBJECT_0: u32 = 0;
+    let which = handle as usize;
+    if which == 0 {
+        return WAIT_OBJECT_0;
+    }
+    loop {
+        if unsafe { call(SYS_JOINED, (which - 1) as u64, 0, 0) } != 0 {
+            return WAIT_OBJECT_0;
+        }
+        unsafe { call(SYS_YIELD, 0, 0, 0) };
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1365,4 +1388,103 @@ pub extern "win64" fn _seh_filter_exe(_code: u32, _info: *mut c_void) -> i32 {
 fn panic(_: &core::panic::PanicInfo) -> ! {
     say(b"  the shim itself panicked\n");
     ExitProcess(102)
+}
+
+// ---- threads ---------------------------------------------------------
+
+/// A thread's starting point, as `CreateThread` was given it.
+///
+/// The kernel's thread entry takes one argument in rdi, which is the
+/// first argument in the convention the kernel uses and the fourth in
+/// Windows'. A thread procedure is a Win64 function expecting its
+/// argument in rcx. Rather than teach the kernel a second calling
+/// convention for one case, the kernel starts every program thread at
+/// `muninn_thread` below, which reads the pair and makes the call
+/// properly.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ThreadStart {
+    pub routine: u64,
+    pub parameter: u64,
+}
+
+/// Room for the starting points. Fixed, because the shim has no heap,
+/// and bounded by what the kernel will hand out anyway.
+pub const MAX_THREADS: usize = 4;
+
+#[unsafe(no_mangle)]
+pub static mut THREAD_STARTS: [ThreadStart; MAX_THREADS] =
+    [ThreadStart { routine: 0, parameter: 0 }; MAX_THREADS];
+
+static NEXT_START: AtomicUsize = AtomicUsize::new(0);
+
+type ThreadProc = unsafe extern "win64" fn(parameter: u64) -> u32;
+
+/// Where a program's thread begins, on this side of the boundary.
+///
+/// Declared `sysv64` for the same reason `muninn_start` is: the kernel
+/// leaves its one argument in rdi.
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn muninn_thread(which: u64) -> ! {
+    let i = (which as usize).min(MAX_THREADS - 1);
+    let start = unsafe { (&raw const THREAD_STARTS[i]).read() };
+    if start.routine != 0 {
+        let f: ThreadProc = unsafe { core::mem::transmute(start.routine) };
+        let _ = unsafe { f(start.parameter) };
+    }
+    // The thread is finished; the program is not. `exit` would end the
+    // whole process, which is the distinction this call exists for.
+    unsafe { call(SYS_LEAVE, 0, 0, 0) };
+    // Not reached. The kernel does not come back from `leave`.
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// `CreateThread`. The handle is the kernel's thread number plus one, so
+/// that zero stays available to mean failure the way Windows uses it.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateThread(
+    _security: *mut c_void,
+    _stack_size: u64,
+    routine: *mut c_void,
+    parameter: *mut c_void,
+    _flags: u32,
+    thread_id: *mut u32,
+) -> Handle {
+    let slot = NEXT_START.fetch_add(1, Ordering::Relaxed);
+    if slot >= MAX_THREADS || routine.is_null() {
+        if slot >= MAX_THREADS {
+            NEXT_START.fetch_sub(1, Ordering::Relaxed);
+        }
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        let at = &raw mut THREAD_STARTS[slot];
+        (*at).routine = routine as u64;
+        (*at).parameter = parameter as u64;
+    }
+
+    // The kernel starts it at `muninn_thread` with the slot, not at the
+    // program's routine with its parameter, because of the argument
+    // register mismatch described above.
+    let which = unsafe {
+        call(SYS_SPAWN, muninn_thread as usize as u64, slot as u64, 0)
+    };
+    if which == REFUSED {
+        return core::ptr::null_mut();
+    }
+    if !thread_id.is_null() {
+        unsafe { *thread_id = which as u32 + 1 };
+    }
+    (which as usize + 1) as Handle
+}
+
+/// `ExitThread`. Ends this thread and nothing else.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ExitThread(_code: u32) -> ! {
+    unsafe { call(SYS_LEAVE, 0, 0, 0) };
+    loop {
+        core::hint::spin_loop();
+    }
 }

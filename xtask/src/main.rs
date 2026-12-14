@@ -211,6 +211,7 @@ fn build_programs(root: &Path) {
         ("muslhello", "userland/muslhello"),
         ("muninn.dll", "userland/testdll"),
         ("dlluser.exe", "userland/dlluser"),
+        ("threads.exe", "userland/threads"),
     ] {
         // "cargo" off PATH rather than $CARGO: the latter is the real
         // binary, which rejects `+nightly` because toolchain selection is
@@ -265,7 +266,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 11] = [
+    let items: [(&str, PathBuf); 12] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -275,6 +276,7 @@ fn report_artifacts(root: &Path) {
         ("MUSL.ELF", root.join("userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello")),
         ("MUNINN.DLL", root.join("userland/testdll/target/x86_64-pc-windows-msvc/release/muninn.dll")),
         ("DLLUSER.EXE", root.join("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe")),
+        ("THREADS.EXE", root.join("userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe")),
         ("muninn-disk.img", root.join("target/muninn-disk.img")),
         ("muninn-stick.img", root.join("target/muninn-stick.img")),
     ];

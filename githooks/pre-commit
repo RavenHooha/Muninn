@@ -34,7 +34,7 @@ printf 'pre-commit: kernel... '
     || { cat /tmp/muninn-hook.$$; rm -f /tmp/muninn-hook.$$; fail "the kernel"; }
 echo ok
 
-for dir in userland/hello userland/kernel32 userland/win userland/realwin userland/linux userland/muslhello userland/testdll userland/dlluser; do
+for dir in userland/hello userland/kernel32 userland/win userland/realwin userland/linux userland/muslhello userland/testdll userland/dlluser userland/threads; do
     printf 'pre-commit: %s... ' "$dir"
     ( cd "$dir" && cargo +nightly build --release -q ) 2>/tmp/muninn-hook.$$ \
         || { cat /tmp/muninn-hook.$$; rm -f /tmp/muninn-hook.$$; fail "$dir"; }

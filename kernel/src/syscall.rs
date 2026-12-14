@@ -65,6 +65,12 @@ pub const SYS_READ: u64 = 6;
 pub const SYS_CLOSE: u64 = 7;
 pub const SYS_SIZE: u64 = 8;
 pub const SYS_SEEK: u64 = 9;
+/// `spawn(entry, arg)` - a thread in this process, or REFUSED.
+pub const SYS_SPAWN: u64 = 10;
+/// `joined(which)` - whether a thread has finished.
+pub const SYS_JOINED: u64 = 11;
+/// `leave()` - this thread is done; the process is not.
+pub const SYS_LEAVE: u64 = 12;
 
 /// What a call returns when it will not do what was asked. Not an
 /// errno - there is no errno yet, and inventing one before anything
@@ -197,6 +203,28 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_SIZE => crate::vfs::size(r.rdi).map_or(REFUSED, |n| n as u64),
         SYS_SEEK => crate::vfs::seek(r.rdi, r.rsi as i64, r.rdx as u32)
             .map_or(REFUSED, |n| n as u64),
+        SYS_SPAWN => unsafe {
+            crate::user::spawn_thread(r.rdi, r.rsi).map_or(REFUSED, |n| n as u64)
+        },
+        SYS_JOINED => {
+            if crate::thread::finished(r.rdi as usize) { 1 } else { 0 }
+        }
+        // This thread leaves ring 3; the process carries on without it.
+        //
+        // The difference from `exit` is the whole reason it exists: exit
+        // ends the program, and a thread finishing its work is not the
+        // program finishing. Each thread's return point is its own, so
+        // leaving here lands back in the kernel where *this* thread went
+        // into ring 3 rather than where some other one did.
+        SYS_LEAVE => {
+            unsafe {
+                x86_64::registers::model_specific::KernelGsBase::write(
+                    x86_64::VirtAddr::new(crate::percpu::block_address()),
+                );
+            }
+            crate::thread::finish_thread();
+            unsafe { leave_user() }
+        }
         _ => REFUSED,
     };
     crate::trace!(CallOut, called, r.rcx, r.rax);
@@ -285,11 +313,15 @@ fn name_from_user(ptr: u64, len: u64) -> Option<alloc::string::String> {
 /// handed out as an address rather than as a borrow. Null when nothing
 /// is running, which `leave_user` treats as a reason to stop rather
 /// than a reason to jump.
+/// Where `enter` records the kernel's own position, per thread.
+///
+/// The process holds one of these too, and it was what this used to
+/// return. That is correct while only one thread of a process can be in
+/// ring 3 and wrong the moment two can: the second to enter overwrites
+/// the first, and the first then leaves ring 3 onto the second's kernel
+/// stack.
 pub fn return_slot() -> u64 {
-    match crate::process::current() {
-        Some(p) => &p.return_rsp as *const AtomicU64 as u64,
-        None => 0,
-    }
+    crate::thread::return_slot()
 }
 
 /// Abandons the user program and goes back to where the kernel entered
@@ -297,7 +329,7 @@ pub fn return_slot() -> u64 {
 /// it lies, because nothing on it is ours and nothing on it matters.
 pub unsafe fn leave_user() -> ! {
     let rsp = match crate::process::current() {
-        Some(p) => p.return_rsp.load(Ordering::Acquire),
+        Some(_) => crate::thread::return_point(),
         None => 0,
     };
     if rsp == 0 {

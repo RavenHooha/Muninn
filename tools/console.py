@@ -79,6 +79,7 @@ def refuse_if_stale():
         ("userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello", ("userland/muslhello",)),
         ("userland/testdll/target/x86_64-pc-windows-msvc/release/muninn.dll", ("userland/testdll",)),
         ("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe", ("userland/dlluser",)),
+        ("userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe", ("userland/threads",)),
     ]
     for artifact, folders in pairs:
         at = os.path.join(ROOT, artifact)

@@ -153,6 +153,20 @@ pub struct Thread {
     /// through. A separate stack cannot be in use, because a thread
     /// can only be in ring 3 once.
     pub kernel_stack: u64,
+    /// What this thread was handed when it was spawned.
+    pub start_arg: u64,
+    /// Its own thread block, or zero to use the process's.
+    pub teb: u64,
+    /// Where the kernel was when this thread went into ring 3.
+    ///
+    /// Per thread, not per process, and that is the whole point. The
+    /// process used to hold one of these, which is correct while only
+    /// one thread of it can be in ring 3 - and wrong the moment two can.
+    /// The second thread to enter would overwrite the first's, and the
+    /// first would then leave ring 3 onto the second's kernel stack.
+    /// That is the same mistake as a task state segment holding one
+    /// RSP0 for every thread, which cost most of an afternoon.
+    pub return_rsp: u64,
     _landing: Option<Box<[u8]>>,
     /// Its vector registers, which the kernel never touches and a user
     /// program uses constantly.
@@ -172,6 +186,9 @@ impl Thread {
             done: false,
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
+            start_arg: 0,
+            teb: 0,
+            return_rsp: 0,
             vectors: VectorState::new(),
             _landing: Some(landing),
             _stack: None,
@@ -208,6 +225,9 @@ impl Thread {
             done: false,
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
+            start_arg: 0,
+            teb: 0,
+            return_rsp: 0,
             vectors: VectorState::new(),
             _landing: Some(landing),
             _stack: Some(stack),
@@ -244,6 +264,54 @@ pub fn init() {
 
 pub fn spawn(name: &'static str, entry: extern "C" fn() -> !) {
     unsafe { threads().list.push(Thread::new(name, entry)) }
+}
+
+/// Spawns a thread with something to start from.
+///
+/// `spawn` above takes a bare function, which is enough for the
+/// kernel's own threads because each one knows what it is for. A thread
+/// created on behalf of a program does not: the entry point, the stack,
+/// the argument and the thread block all come from the program, and the
+/// function that lands first has to be told. The value is whatever the
+/// caller wants it to be, read back with `start_arg`.
+pub fn spawn_with(name: &'static str, entry: extern "C" fn() -> !, arg: u64) -> usize {
+    unsafe {
+        let t = threads();
+        let mut th = Thread::new(name, entry);
+        th.start_arg = arg;
+        t.list.push(th);
+        t.list.len() - 1
+    }
+}
+
+/// What this thread was started with.
+pub fn start_arg() -> u64 {
+    unsafe {
+        let t = threads();
+        t.list[t.current].start_arg
+    }
+}
+
+/// Whether a thread has finished. A program waiting on one asks this.
+pub fn finished(slot: usize) -> bool {
+    unsafe {
+        let t = threads();
+        t.list.get(slot).map(|th| th.done).unwrap_or(true)
+    }
+}
+
+/// Gives this thread a thread block of its own.
+///
+/// One per thread rather than one per process, because that is what a
+/// thread block is for - it holds the stack bounds and the thread id,
+/// and two threads sharing one would each read the other's. The process
+/// keeps the first one, which is the main thread's.
+pub fn set_teb(at: u64) {
+    unsafe {
+        let t = threads();
+        let i = t.current;
+        t.list[i].teb = at;
+    }
 }
 
 /// Hands the core to the next runnable thread. Returns once something
@@ -395,9 +463,14 @@ fn install(t: &Thread) {
             // register holding the *program's* block while the kernel
             // runs is this one, and a `swapgs` on the way out makes it
             // active again.
-            if p.teb != 0 {
+            // The thread's own block if it has one, the process's
+            // otherwise - which is the main thread's. Two threads
+            // sharing one block would each read the other's stack
+            // bounds and thread id.
+            let block = if t.teb != 0 { t.teb } else { p.teb };
+            if block != 0 {
                 x86_64::registers::model_specific::KernelGsBase::write(
-                    x86_64::VirtAddr::new(p.teb),
+                    x86_64::VirtAddr::new(block),
                 );
             }
             // And FS, which is where a Linux program keeps its
@@ -573,4 +646,30 @@ pub fn count() -> usize {
 /// number rather than a name.
 pub fn current_slot() -> usize {
     unsafe { threads().current }
+}
+
+/// Where to write this thread's ring 3 return point, as an address.
+pub fn return_slot() -> u64 {
+    unsafe {
+        let t = threads();
+        let i = t.current;
+        &t.list[i].return_rsp as *const u64 as u64
+    }
+}
+
+/// What it holds, or zero if this thread never entered ring 3.
+pub fn return_point() -> u64 {
+    unsafe {
+        let t = threads();
+        t.list[t.current].return_rsp
+    }
+}
+
+/// Marks this thread finished without ending the process.
+pub fn finish_thread() {
+    unsafe {
+        let t = threads();
+        let i = t.current;
+        t.list[i].done = true;
+    }
 }

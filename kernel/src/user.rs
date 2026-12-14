@@ -745,6 +745,20 @@ pub const PE_STACK: u64 = crate::process::USER_BASE + 0x0040_0000;
 pub const PE_STACK_SIZE: u64 = 256 * 1024;
 pub const PE_STACK_TOP: u64 = PE_STACK + PE_STACK_SIZE;
 
+/// Stacks for threads the program creates after it starts.
+///
+/// Mapped when the process is laid out rather than when a thread is
+/// created, which is a real limitation stated plainly: mapping needs the
+/// frame allocator, and the frame allocator is not reachable from a
+/// system call. So there is a fixed number of them, and a program asking
+/// for one too many is told no rather than being handed memory that is
+/// not there. Raising the number is a constant; removing the limit means
+/// making the frame allocator reachable, which is its own piece of work.
+pub const PE_THREAD_STACKS: u64 = crate::process::USER_BASE + 0x0070_0000;
+pub const PE_THREAD_STACK_SIZE: u64 = 64 * 1024;
+pub const PE_MAX_THREADS: u64 = 4;
+pub const PE_THREAD_SPAN: u64 = PE_THREAD_STACK_SIZE * PE_MAX_THREADS;
+
 /// Loads a Windows executable and runs it.
 ///
 /// Phase 6's milestone, which is also the point at which "it is an
@@ -819,6 +833,7 @@ pub fn prepare_pe(
             (PE_STACK, PE_STACK_SIZE),
             (PE_TEB, PE_BLOCKS),
             (PE_DLLS, dll_span),
+            (PE_THREAD_STACKS, PE_THREAD_SPAN),
         ];
         for (start, len) in regions {
             let mut at = start;
@@ -881,6 +896,7 @@ pub fn prepare_pe(
             (PE_TEB, PE_BLOCKS),
             (PE_SHIM, shim_pages),
             (PE_DLLS, dll_span),
+            (PE_THREAD_STACKS, PE_THREAD_SPAN),
         ] {
             core::ptr::write_bytes(start as *mut u8, 0, len as usize);
         }
@@ -1830,4 +1846,106 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                 });
         }
     }
+}
+
+// ---- threads a program creates ---------------------------------------
+
+/// What a newly spawned thread needs to know to reach ring 3.
+///
+/// Leaked on purpose. It is read once, by the thread it belongs to,
+/// which has not started when it is written - so there is nobody to own
+/// it and no moment at which freeing it would be safe without a handshake
+/// that would cost more than the sixteen bytes.
+struct ThreadStart {
+    process: *mut crate::process::Process,
+    entry: u64,
+    arg: u64,
+    stack_top: u64,
+}
+
+/// Where a thread created by a program begins, on the kernel side.
+///
+/// A fresh thread does not come back through `yield_now`, so nothing has
+/// set its page tables up for it - `install` ran before the switch, when
+/// this thread had no process attached, and put the kernel's tables in
+/// place. Attaching the process and activating its tables is therefore
+/// this function's first job, exactly as it is for the main thread.
+extern "C" fn user_thread_start() -> ! {
+    let start = crate::thread::start_arg() as *const ThreadStart;
+    let (process, entry, arg, stack_top) = unsafe {
+        ((*start).process, (*start).entry, (*start).arg, (*start).stack_top)
+    };
+
+    unsafe {
+        crate::process::become_current(process);
+        crate::thread::attach_process(process);
+        crate::gdt::set_privilege_stack(crate::thread::landing_stack_top());
+        crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
+        (*process).space.activate();
+
+        if (*process).teb != 0 {
+            x86_64::registers::model_specific::GsBase::write(
+                VirtAddr::new((*process).teb),
+            );
+            x86_64::registers::model_specific::KernelGsBase::write(
+                VirtAddr::new(crate::percpu::block_address()),
+            );
+        }
+
+        crate::trace!(Enter, entry, stack_top, (*process).id);
+        enter(entry, stack_top, arg, crate::syscall::return_slot());
+    }
+
+    // Back from ring 3, by this thread's own exit or by a fault. The
+    // process is not over - another thread may still be running it - so
+    // only this thread finishes.
+    crate::thread::finish()
+}
+
+/// Creates a thread in the running process. Returns which kernel thread
+/// it became, which is what a program waits on.
+///
+/// # Safety
+/// Called from a system call, with a process current.
+pub unsafe fn spawn_thread(entry: u64, arg: u64) -> Option<usize> {
+    let process = crate::process::current_ptr();
+    if process.is_null() {
+        return None;
+    }
+    let p = unsafe { &*process };
+
+    // The entry has to be inside the program, or this is a request to
+    // run whatever happens to be at an address the program chose.
+    if !readable(entry, 1) {
+        crate::serial_println!("  a thread was asked to start at {:#x}, which is not mapped", entry);
+        return None;
+    }
+
+    let slot = p.threads_used.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if slot >= PE_MAX_THREADS {
+        p.threads_used.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        crate::serial_println!("  no thread stacks left - {} is the limit", PE_MAX_THREADS);
+        return None;
+    }
+
+    // Sixteen below the top, because the ABI wants rsp ≡ 8 mod 16 at a
+    // function's first instruction and `enter` does not push a return
+    // address for it to account for.
+    let stack_top = (PE_THREAD_STACKS + (slot + 1) * PE_THREAD_STACK_SIZE - 16) & !0xF;
+
+    let start = alloc::boxed::Box::leak(alloc::boxed::Box::new(ThreadStart {
+        process,
+        entry,
+        arg,
+        stack_top: stack_top - 8,
+    }));
+
+    let which = crate::thread::spawn_with(
+        "program thread",
+        user_thread_start,
+        start as *mut ThreadStart as u64,
+    );
+    crate::serial_println!("  thread {} starts at {:#x} on a stack at {:#x}",
+                           which, entry, stack_top);
+    Some(which)
 }

@@ -98,6 +98,12 @@ dlluser = os.path.join(root, "userland", "dlluser", "target",
 if os.path.exists(dlluser):
     files.append(("DLLUSER", "EXE", io.open(dlluser, "rb").read()))
 
+# And one with two threads in it.
+threads = os.path.join(root, "userland", "threads", "target",
+                       "x86_64-pc-windows-msvc", "release", "threads.exe")
+if os.path.exists(threads):
+    files.append(("THREADS", "EXE", io.open(threads, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))

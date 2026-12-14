@@ -1955,6 +1955,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut memory::FrameAlloc) {
     linux_program(frames);
     dll_exports();
     dll_loading(frames);
+    program_threads(frames);
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -2550,6 +2551,56 @@ fn dll_loading(frames: &mut memory::FrameAlloc) {
         other => {
             serial_println!("  it did not finish the way it said it would: {:?}", other);
             check::record("loads a dll a program asked for", false,
+                          "the program did not finish properly");
+        }
+    }
+}
+
+/// Runs a program that makes a thread of its own.
+///
+/// Two threads of one process both in ring 3 is a harder thing than it
+/// sounds. They share an address space and a set of page tables, and
+/// everything else has to be per thread or they overwrite each other's -
+/// the kernel stack each lands on, the place the kernel records to
+/// return to, the thread block. Two of this project's worst bugs have
+/// been exactly that mistake, which is why the program checks a value
+/// only the second thread writes rather than trusting what it printed.
+fn program_threads(frames: &mut memory::FrameAlloc) {
+    serial_println!("");
+    serial_println!("  ---- a program with two threads ----");
+    let Some(bytes) = vfs::read("THREADS.EXE") else {
+        serial_println!("  no THREADS.EXE on any volume");
+        check::absent("a program makes a thread", "nothing to run");
+        return;
+    };
+    if !win32::load() {
+        check::absent("a program makes a thread", "no shim to start it through");
+        return;
+    }
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record("a program makes a thread", false, "the image was refused");
+            return;
+        }
+    };
+
+    let phys_offset = memory::phys_offset();
+    match user::run_pe(phys_offset, frames, &image, &bytes) {
+        Some(7) => {
+            serial_println!("  it ran, and exited with 7");
+            check::record("a program makes a thread", true,
+                          "two threads of one process ran in ring 3");
+        }
+        Some(81) => {
+            serial_println!("  the thread was created and never ran");
+            check::record("a program makes a thread", false,
+                          "the thread was created but did not run");
+        }
+        other => {
+            serial_println!("  it did not finish the way it said it would: {:?}", other);
+            check::record("a program makes a thread", false,
                           "the program did not finish properly");
         }
     }
