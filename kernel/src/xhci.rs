@@ -392,26 +392,46 @@ impl Xhci {
         let cmd_now = d.r32(d.op + USBCMD as u64);
         crate::diag!("xhci usbcmd {:#x} usbsts {:#x} before reset",
                      cmd_now, d.r32(d.op + USBSTS as u64));
-        d.w32(d.op + USBCMD as u64, cmd_now & !CMD_RUN);
+        // Not ready means not listening. The specification says to
+        // wait for this before writing any operational register, and
+        // this code was writing USBCMD without looking - so on a
+        // controller that came up slowly, the halt and the reset were
+        // both written into a register that was dropping writes.
+        if !d.wait_for(|x| x.r32(x.op + USBSTS as u64) & STS_NOT_READY == 0, 1000) {
+            crate::diag!("xhci was not ready before reset: usbsts {:#x}",
+                         d.r32(d.op + USBSTS as u64));
+        }
+
+        // Halted first, and only then reset. Setting the reset bit
+        // while the controller is running is undefined by the
+        // specification, which is a polite way of saying it is the
+        // caller's fault afterwards.
+        if cmd_now & CMD_RUN != 0 {
+            d.w32(d.op + USBCMD as u64, cmd_now & !CMD_RUN);
+        }
         if !d.wait_for(|x| x.r32(x.op + USBSTS as u64) & STS_HALTED != 0, 100) {
             crate::diag!("xhci would not halt: usbsts {:#x}",
                          d.r32(d.op + USBSTS as u64));
             return None;
         }
+
         d.w32(d.op + USBCMD as u64, CMD_RESET);
-        // A warm reboot hands this back still running, with whatever the
-        // last kernel left in it. The first reset can be refused; asking
-        // twice costs a millisecond and the alternative is a controller
-        // that is unusable until the machine is powered off.
-        if !d.wait_for(|x| x.r32(x.op + USBCMD as u64) & CMD_RESET == 0, 100) {
-            crate::diag!("xhci first reset refused, retrying: usbcmd {:#x} usbsts {:#x}",
-                         d.r32(d.op + USBCMD as u64), d.r32(d.op + USBSTS as u64));
-            d.w32(d.op + USBCMD as u64, CMD_RESET);
-        }
-        // Reset is done when the bit clears *and* the controller says it
-        // is ready. Both, because the first can clear while the second
-        // is still set and writes in that window are dropped.
-        if !d.wait_for(|x| x.r32(x.op + USBCMD as u64) & CMD_RESET == 0, 1000) {
+
+        // Once, and then wait. There used to be a second write here
+        // when the first second went by - on the reasoning that a warm
+        // reboot hands the controller back in a strange state and
+        // asking twice costs nothing. It costs the reset: the
+        // controller clears HCHalted as soon as the reset begins, so
+        // the retry sets the reset bit on a controller that reports
+        // itself not halted, which the specification forbids. The
+        // boots where this machine came up with five dead controllers
+        // all show that second write, and all show the bit never
+        // clearing afterwards.
+        //
+        // Five seconds rather than one. Linux allows ten for
+        // controllers it knows are slow, and the only cost of waiting
+        // is on a machine that is already broken.
+        if !d.wait_for(|x| x.r32(x.op + USBCMD as u64) & CMD_RESET == 0, 5000) {
             // The controller will not reset itself. Reset the function
             // from the bus side, which does not go through the part
             // that is stuck, and then ask once more.
@@ -448,6 +468,10 @@ impl Xhci {
             }
             crate::diag!("xhci recovered by {}", how);
         }
+
+        // And ready again before anything else is written to it. This
+        // wait was already here and is the half of the pair that was
+        // present; the missing half was the one before the reset.
         if !d.wait_for(|x| x.r32(x.op + USBSTS as u64) & STS_NOT_READY == 0, 1000) {
             crate::diag!("xhci stayed not-ready: usbsts {:#x}",
                          d.r32(d.op + USBSTS as u64));
