@@ -1137,8 +1137,23 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
         crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
         (*process).space.activate();
         if (*process).teb != 0 {
+            // The one place that writes the active base. `enter` crosses
+            // into ring 3 without a `swapgs`, so the pair is arranged
+            // here the way ring 3 expects it: the program's block
+            // active, this core's parked for the stub to swap back.
+            //
+            // The second line is not redundant. `install` leaves the
+            // program's block in KERNEL_GS_BASE, which is what the
+            // kernel wants while the program is merely scheduled.
+            // Entering ring 3 without putting this core's block back
+            // means the stub's `swapgs` exchanges a thread block for
+            // the same thread block, and the parked stack pointer is
+            // read out of the program's own memory.
             x86_64::registers::model_specific::GsBase::write(
                 VirtAddr::new((*process).teb),
+            );
+            x86_64::registers::model_specific::KernelGsBase::write(
+                VirtAddr::new(crate::percpu::block_address()),
             );
         }
         enter(

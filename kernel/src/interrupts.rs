@@ -222,7 +222,45 @@ extern "x86-interrupt" fn breakpoint(f: InterruptStackFrame) {
     serial_println!("  int3 at {:?}", f.instruction_pointer);
 }
 
-extern "x86-interrupt" fn timer(_f: InterruptStackFrame) {
+/// The invariant this keeps, and why it is worth a `swapgs`.
+///
+/// Ring 3 runs with the program's thread block in GS and this core's
+/// block in KERNEL_GS_BASE. The system call stub swaps them on the way
+/// in, so kernel code reached through a system call always finds this
+/// core's block in GS. An interrupt swaps nothing, so the timer used to
+/// run kernel code with a *program's* block in GS whenever it arrived
+/// from ring 3 - and `install` then had no way to know which of the two
+/// registers held what, because it depended on how the kernel had been
+/// entered.
+///
+/// It guessed, by writing the active GS base. That is right for a thread
+/// preempted in ring 3 and wrong for one preempted inside a system call,
+/// where the active base is this core's block and the stub reads its
+/// parked stack pointer through it.
+///
+/// So: this swaps when it came from ring 3, kernel code is then entitled
+/// to assume GS holds this core's block however it got here, and
+/// `install` writes KERNEL_GS_BASE and nothing else.
+extern "x86-interrupt" fn timer(f: InterruptStackFrame) {
+    let from_ring3 = f.code_segment.0 & 3 != 0;
+    if from_ring3 {
+        // No kernel code below this line may run with a program's block
+        // in GS.
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+    }
+    timer_body();
+    if from_ring3 {
+        // And back, so the return to ring 3 carries the block of
+        // whichever thread is now current - `install` left it in
+        // KERNEL_GS_BASE for exactly this.
+        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+    }
+}
+
+/// Split out so the swap above brackets all of it, including whatever
+/// the compiler decides to inline.
+#[inline(never)]
+fn timer_body() {
     TICKS.fetch_add(1, Ordering::Relaxed);
     // Re-arm and acknowledge *before* the switch. Both of those are
     // this core's business and the thread we are about to leave may not

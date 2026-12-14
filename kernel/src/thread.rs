@@ -386,8 +386,15 @@ fn install(t: &Thread) {
                 p.space.frame(),
                 x86_64::registers::control::Cr3Flags::empty(),
             );
+            // KERNEL_GS_BASE, not the active base. This runs in the
+            // kernel, and in the kernel the active base is always this
+            // core's block - the stub swaps it there on the way in and
+            // the timer does the same when it arrives from ring 3. The
+            // register holding the *program's* block while the kernel
+            // runs is this one, and a `swapgs` on the way out makes it
+            // active again.
             if p.teb != 0 {
-                x86_64::registers::model_specific::GsBase::write(
+                x86_64::registers::model_specific::KernelGsBase::write(
                     x86_64::VirtAddr::new(p.teb),
                 );
             }
@@ -400,9 +407,10 @@ fn install(t: &Thread) {
                     x86_64::registers::control::Cr3Flags::empty(),
                 );
             }
-            // Back to this core's own block, which is what every piece
-            // of kernel code that reads gs:[0] expects to find.
-            x86_64::registers::model_specific::GsBase::write(
+            // A kernel thread has no block of its own to go back to,
+            // and leaving a dead program's where the next `swapgs` will
+            // find it is how an earlier bug here read.
+            x86_64::registers::model_specific::KernelGsBase::write(
                 x86_64::VirtAddr::new(crate::percpu::block_address()),
             );
         },

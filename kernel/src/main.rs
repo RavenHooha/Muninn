@@ -1396,8 +1396,37 @@ fn two_at_once(frames: &mut memory::FrameAlloc) {
     // faulting program is under its own. It survives preemption when
     // the thread competing with it is the kernel's rather than another
     // program's, and both programs finish correctly when the timer is
-    // off. So it is the user-to-user switch, and it is not any of the
-    // things that were worth guessing.
+    // off.
+    //
+    // Since then, two real bugs found and fixed on the way to it: the
+    // GS base `install` was writing, and the ring 3 entry path that
+    // depended on the old behaviour. Both were the right shape for this
+    // and neither was the whole of it - fixing them moved the failure
+    // from the C runtime binary to the small one.
+    //
+    // What is now ruled out by measurement rather than by argument,
+    // each one checked by printing it rather than reasoning about it:
+    //
+    //   - the kernel stacks. Every thread's landing stack printed at
+    //     the fault; all distinct, none overlapping, and the task state
+    //     segment agreed with the running thread.
+    //   - the system call register save and restore. Every call traced
+    //     in and out: the return address in rcx was intact on entry and
+    //     intact when dispatch returned, and the push order matches the
+    //     Regs layout field for field.
+    //   - the two programs being the same memory. All four regions -
+    //     image, stack, shim, thread block - translated under both page
+    //     tables. Every pair different.
+    //   - the layout code running at the wrong time. Both programs are
+    //     laid out before either thread is spawned.
+    //
+    // What is known: the program's own stack is wiped - forty words, all
+    // zero but one - while its own tables are active, and its stack
+    // pointer has descended about 1.4 KiB past where it was at its last
+    // system call. So it ran on for some distance after the call
+    // returned cleanly, which rules out the shim returning through a
+    // dead frame, and whatever writes those zeros does it under the
+    // right CR3.
     let Some(first) = vfs::read("WINHELLO.EXE") else { return };
     let Some(second) = vfs::read("WINHELLO.EXE") else { return };
     let (Ok(a), Ok(b)) = (pe::parse(&first), pe::parse(&second)) else {
