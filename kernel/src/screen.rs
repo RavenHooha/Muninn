@@ -170,18 +170,7 @@ impl Screen {
         }
         let src = &self.shadow[a..b];
         let dst = &mut self.fb[a..b];
-        let n = (b - a) / core::mem::size_of::<usize>();
-        unsafe {
-            let s = src.as_ptr() as *const usize;
-            let d = dst.as_mut_ptr() as *mut usize;
-            for i in 0..n {
-                d.add(i).write_volatile(s.add(i).read());
-            }
-        }
-        let tail = a + n * core::mem::size_of::<usize>();
-        for i in tail..b {
-            self.fb[i] = self.shadow[i];
-        }
+        unsafe { blit(dst.as_mut_ptr(), src.as_ptr(), b - a) };
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -510,6 +499,87 @@ macro_rules! println {
     ($($arg:tt)*) => (
         $crate::serial::_both(format_args!("{}\n", format_args!($($arg)*)))
     );
+}
+
+/// Copies into video memory with non-temporal stores.
+///
+/// What this replaces, and why it was slow: eight bytes at a time
+/// through `write_volatile`. The volatile part is the problem - it tells
+/// the compiler the store is observable and must happen exactly as
+/// written, which forbids widening it, reordering it, or turning the
+/// loop into anything resembling a `memcpy`. Fourteen megabytes at eight
+/// bytes a store is one and three quarter million stores, each with loop
+/// overhead around it, and on this laptop that measured 43 ms after the
+/// page attribute was fixed and 337 ms before it.
+///
+/// `movnti` is what the instruction set provides for this exact case: it
+/// writes straight to memory without reading the cache line first and
+/// without keeping it afterwards. Both halves are right here. Nothing
+/// ever reads the framebuffer back, so keeping it cached displaces
+/// something useful; and reading a line before overwriting all of it is
+/// pure waste.
+///
+/// `movnti` rather than `movntdq`, which would move sixteen bytes at a
+/// time, because this target compiles with SSE disabled and soft-float
+/// on - a kernel that used vector registers without arranging to save
+/// them would corrupt whatever ring 3 had in them. The intrinsic for the
+/// wider store does not merely fail to compile here, it crashes the
+/// compiler. `movnti` takes an ordinary register and needs none of that.
+///
+/// Eight of them cover a cache line, which is the unit the write-
+/// combining buffer flushes in, so a full line leaves as one burst
+/// rather than as fragments.
+///
+/// The `sfence` at the end is required and easy to omit. Non-temporal
+/// stores are weakly ordered against everything else, so without it
+/// there is no point at which the writes are known to have landed -
+/// which matters because the next thing to happen is usually something
+/// drawing over what was just sent.
+///
+/// # Safety
+/// `dst` and `src` must be valid for `len` bytes and must not overlap.
+unsafe fn blit(dst: *mut u8, src: *const u8, len: usize) {
+    unsafe {
+        let mut i = 0usize;
+
+        // Eight-byte aligned, which is what `movnti` wants. The
+        // framebuffer starts on a page and rows are a multiple of the
+        // pixel size, so this is normally empty.
+        while i < len && (dst.add(i) as usize) & 7 != 0 {
+            dst.add(i).write_volatile(src.add(i).read());
+            i += 1;
+        }
+
+        // A cache line at a time.
+        while i + 64 <= len {
+            let s = src.add(i) as *const u64;
+            let d = dst.add(i) as *mut u64;
+            for k in 0..8 {
+                core::arch::asm!(
+                    "movnti [{d}], {v}",
+                    d = in(reg) d.add(k),
+                    v = in(reg) s.add(k).read_unaligned(),
+                    options(nostack, preserves_flags),
+                );
+            }
+            i += 64;
+        }
+        while i + 8 <= len {
+            core::arch::asm!(
+                "movnti [{d}], {v}",
+                d = in(reg) dst.add(i) as *mut u64,
+                v = in(reg) (src.add(i) as *const u64).read_unaligned(),
+                options(nostack, preserves_flags),
+            );
+            i += 8;
+        }
+        while i < len {
+            dst.add(i).write_volatile(src.add(i).read());
+            i += 1;
+        }
+
+        core::arch::asm!("sfence", options(nostack, preserves_flags));
+    }
 }
 
 /// Redraws the whole screen, and nothing else.
