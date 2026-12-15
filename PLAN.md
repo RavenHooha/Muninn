@@ -465,7 +465,8 @@ exists.
   `.xdata` are read, the stack is walked, `__try`/`__except`/`__finally`
   work, and a C++ `throw` finds its `catch` with the object intact, running
   destructors on the way - in both table formats, including the compressed
-  one a recent compiler emits unless told otherwise. No rethrow and no
+  one a recent compiler emits unless told otherwise. `throw;` works too,
+  both to another frame and to an enclosing `try` in the same one. No
   exception specifications.
 - **A registry** — not started. Windows installers assume one.
 

@@ -6,11 +6,12 @@
 // fixed-layout tables, because the compressed ones a recent compiler
 // emits by default are not read yet.
 //
-// Five things, each of which can work while the others do not: a throw
+// Seven things, each of which can work while the others do not: a throw
 // caught by type, a destructor run while unwinding past it, `catch (...)`
 // taking something it was not told about, an inner `catch` of the wrong
-// type declining so an outer one gets it, and a throw several frames
-// deep caught at the top.
+// type declining so an outer one gets it, a throw several frames deep
+// caught at the top, and `throw;` reaching the next catch out - once
+// across frames and once to an enclosing `try` in the same function.
 //
 // The last is there because the first four are not what they look like:
 // in every one of them the throw, the destructor and the catch are in
@@ -186,6 +187,60 @@ static int caught_across_frames()
     return 0;
 }
 
+/* `throw;` - the same exception again. The catch it is standing in has
+ * already taken this exception once, so offering it back would not be a
+ * bug that announces itself, it would be a loop. */
+__declspec(noinline) static void rethrower()
+{
+    try {
+        throw Trouble{555};
+    } catch (const Trouble &) {
+        throw;
+    }
+    say("    WRONG - control came back from a rethrow\n");
+}
+
+static int rethrown_across_frames()
+{
+    try {
+        rethrower();
+    } catch (const Trouble &t) {
+        if (t.code != 555) {
+            say("    WRONG - the object did not survive the rethrow\n");
+            return 0;
+        }
+        say("    the rethrow reached the next frame out\n");
+        return 1;
+    }
+    say("    WRONG - nothing caught the rethrow\n");
+    return 0;
+}
+
+/* And the harder one: the catch that takes it is in the same function as
+ * the catch that rethrew. There is no frame to leave, so the search has
+ * to resume in this very frame at a state outside the inner `try` - and
+ * getting that wrong is how the inner catch takes its own rethrow for
+ * ever. */
+static int rethrown_in_one_frame()
+{
+    try {
+        try {
+            throw Trouble{777};
+        } catch (const Trouble &) {
+            throw;
+        }
+    } catch (const Trouble &t) {
+        if (t.code != 777) {
+            say("    WRONG - the object changed on the way out\n");
+            return 0;
+        }
+        say("    the rethrow reached the enclosing try in the same frame\n");
+        return 1;
+    }
+    say("    WRONG - nothing caught the rethrow\n");
+    return 0;
+}
+
 extern "C" void start()
 {
     int score = 0;
@@ -201,9 +256,13 @@ extern "C" void start()
     score += inner_declines();
     say("  throwing from three frames down\n");
     score += caught_across_frames();
+    say("  throwing again from inside a catch\n");
+    score += rethrown_across_frames();
+    say("  throwing again into the same frame\n");
+    score += rethrown_in_one_frame();
 
-    if (score == 5) {
-        say("  all five behaved\n");
+    if (score == 7) {
+        say("  all seven behaved\n");
         ExitProcess(7);
     }
     say("  not all of them behaved\n");

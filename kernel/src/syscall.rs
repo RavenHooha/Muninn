@@ -191,6 +191,16 @@ pub const SYS_HANDLER: u64 = 35;
 /// followed them; the deciding - which handler to call, where to
 /// transfer - is ring 3's, because it means running the program's code.
 pub const SYS_UNWIND: u64 = 36;
+/// `self()` - which thread is asking.
+///
+/// `GetCurrentThreadId` answered 1 for every thread, which is fine until
+/// something keys on it. The C++ runtime does: the exception a `throw;`
+/// re-throws is the one *this* thread is handling, and with one id for
+/// all of them two threads in catch blocks would rethrow each other's.
+///
+/// One higher than the slot, so that zero can mean "could not tell"
+/// rather than naming the first thread.
+pub const SYS_SELF: u64 = 37;
 
 /// A handle with this in its high byte is one end of a pipe. The low
 /// bits are which open handle, not which pipe: two handles can name the
@@ -556,6 +566,7 @@ extern "C" fn dispatch(r: &mut Regs) {
             None => REFUSED,
         },
         SYS_UNWIND => unwind_one(r.rdi, r.rsi, r.rdx),
+        SYS_SELF => crate::thread::current_slot() as u64 + 1,
         SYS_CLONE => match pipe_slot(r.rdi) {
             Some(h) => match crate::pipe::duplicate(h) {
                 Some(made) => PIPE_MARK | made as u64,

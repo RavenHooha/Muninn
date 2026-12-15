@@ -3939,12 +3939,12 @@ fn a_throw_lands(program: &str, title: &'static str, which: &str) {
 
     match thread::status(slot) {
         7 => check::record(title, true,
-                           "caught by type with the object intact, a destructor run past, an ellipsis catch, a declining inner block, and three frames unwound innermost first"),
+                           "caught by type, a destructor run past, an ellipsis catch, a declining inner block, three frames unwound innermost first, and a rethrow reaching the next catch out in another frame and in the same one"),
         0xE06D_7363 => check::record(title, false,
                                      "the throw went all the way out - nothing caught it"),
         0xC000_0005 => check::record(title, false,
                                      "it faulted, which is what a wrong continuation address looks like"),
-        other if (50..=55).contains(&other) => {
+        other if (50..=57).contains(&other) => {
             serial_println!("  {} of the four behaved", other - 50);
             check::record(title, false, "some of it was caught and some of it was not");
         }

@@ -1087,7 +1087,9 @@ pub extern "win64" fn GetCurrentProcessId() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetCurrentThreadId() -> u32 {
-    1
+    // Asked of the kernel rather than answered with 1, which is what
+    // this returned until something keyed on it. See `SYS_SELF`.
+    unsafe { call(SYS_SELF, 0, 0, 0) as u32 }
 }
 
 #[unsafe(no_mangle)]
@@ -2736,6 +2738,7 @@ const SYS_REST: u64 = 33;
 const SYS_CLONE: u64 = 34;
 const SYS_HANDLER: u64 = 35;
 const SYS_UNWIND: u64 = 36;
+const SYS_SELF: u64 = 37;
 
 /// A handle with this in its high byte is one end of a pipe, and the
 /// extra bit says which end. The kernel uses the same encoding, because
@@ -4565,6 +4568,197 @@ unsafe fn build_catch_object(
     }
 }
 
+/// What a frame is handling, so that `throw;` knows what to throw again.
+///
+/// Pushed before a catch block runs and popped when it returns, which is
+/// exactly the lifetime C++ gives to "the exception currently being
+/// handled". Keyed by thread, because two threads can be inside catch
+/// blocks at the same moment and each must rethrow its own - which is
+/// why `GetCurrentThreadId` had to stop answering 1 for everybody.
+#[derive(Clone, Copy)]
+struct Handling {
+    used: bool,
+    thread: u32,
+    /// The frame whose catch is running.
+    frame: u64,
+    /// The state to resume the search at in that frame: just outside the
+    /// `try` whose `catch` this is.
+    resume: i32,
+    record: [u8; 152],
+    context: [u8; CONTEXT_SIZE],
+}
+
+impl Handling {
+    const EMPTY: Handling = Handling {
+        used: false,
+        thread: 0,
+        frame: 0,
+        resume: -1,
+        record: [0; 152],
+        context: [0; CONTEXT_SIZE],
+    };
+}
+
+/// Eight across all threads, which is deeper than any plausible nest of
+/// catch blocks. Full means a rethrow says so rather than guessing.
+const HANDLING_MAX: usize = 8;
+static mut HANDLING: [Handling; HANDLING_MAX] = [Handling::EMPTY; HANDLING_MAX];
+static HANDLING_BUSY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn handling_lock() {
+    while HANDLING_BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn handling_unlock() {
+    HANDLING_BUSY.store(false, Ordering::Release);
+}
+
+unsafe fn handling_slot(i: usize) -> *mut Handling {
+    unsafe { (&raw mut HANDLING).cast::<Handling>().add(i) }
+}
+
+/// Remembers what this catch block is handling. Returns which slot, to
+/// give back when the block returns.
+unsafe fn handling_push(record: *mut u8, context: *mut u8, frame: u64, resume: i32) -> usize {
+    unsafe {
+        let me = GetCurrentThreadId();
+        handling_lock();
+        let mut free = HANDLING_MAX;
+        for i in 0..HANDLING_MAX {
+            let e = handling_slot(i);
+            // A catch block in a frame deeper than this one cannot
+            // return any more: this handler is further out, so that
+            // frame has been unwound and nothing will ever pop its
+            // entry. It is popped here instead. Equal frames are left
+            // alone - that is a nested `try` in the same function, and
+            // its exception is genuinely still being handled.
+            if (*e).used && (*e).thread == me && (*e).frame < frame {
+                (*e).used = false;
+            }
+            if !(*e).used && free == HANDLING_MAX {
+                free = i;
+            }
+        }
+        if free == HANDLING_MAX {
+            handling_unlock();
+            return HANDLING_MAX;
+        }
+        let e = handling_slot(free);
+        (*e).used = true;
+        (*e).thread = me;
+        (*e).frame = frame;
+        (*e).resume = resume;
+        core::ptr::copy_nonoverlapping(record as *const u8, (*e).record.as_mut_ptr(), 152);
+        core::ptr::copy_nonoverlapping(context as *const u8, (*e).context.as_mut_ptr(), CONTEXT_SIZE);
+        handling_unlock();
+        free
+    }
+}
+
+unsafe fn handling_pop(which: usize) {
+    if which >= HANDLING_MAX {
+        return;
+    }
+    unsafe {
+        handling_lock();
+        (*handling_slot(which)).used = false;
+        handling_unlock();
+    }
+}
+
+/// Takes the innermost thing this thread is handling, for a `throw;`.
+///
+/// Innermost is the deepest frame, and among catch blocks in one frame
+/// the one whose `try` starts latest - a nested `try` has the higher
+/// state, so the larger resume state is the inner one.
+unsafe fn handling_take(into: *mut Handling) -> bool {
+    unsafe {
+        let me = GetCurrentThreadId();
+        handling_lock();
+        let mut best = HANDLING_MAX;
+        for i in 0..HANDLING_MAX {
+            let e = handling_slot(i);
+            if !(*e).used || (*e).thread != me {
+                continue;
+            }
+            if best == HANDLING_MAX {
+                best = i;
+                continue;
+            }
+            let b = handling_slot(best);
+            if (*e).frame < (*b).frame
+                || ((*e).frame == (*b).frame && (*e).resume > (*b).resume)
+            {
+                best = i;
+            }
+        }
+        if best == HANDLING_MAX {
+            handling_unlock();
+            return false;
+        }
+        core::ptr::copy_nonoverlapping(handling_slot(best) as *const Handling, into, 1);
+        (*handling_slot(best)).used = false;
+        handling_unlock();
+        true
+    }
+}
+
+/// Where a rethrow says to resume searching.
+///
+/// A `throw;` is the same exception again and must not be offered back
+/// to the `try` whose `catch` is running - that one has already taken it
+/// once, and offering it again is an infinite loop, not a bug that
+/// announces itself. The record carries the frame it was caught in and
+/// the state just outside that `try`; a handler for that frame uses it
+/// instead of asking where the program was. Microsoft's runtime passes
+/// the same thing around under the name `HandlerSearchState`.
+unsafe fn resume_state(record: *mut u8, frame: u64) -> Option<i32> {
+    unsafe {
+        if (record.add(24) as *const u32).read_unaligned() < 6 {
+            return None;
+        }
+        if (record.add(32 + 32) as *const u64).read_unaligned() != frame {
+            return None;
+        }
+        let stored = (record.add(32 + 40) as *const u64).read_unaligned();
+        Some(stored as i64 as i32 - 1)
+    }
+}
+
+/// `throw;` - the same exception again, from where it was caught.
+///
+/// Not a new throw and cannot be one: the object belongs to a frame that
+/// has already been unwound, and the search has to carry on from where
+/// it stopped rather than start again from here. So the saved record and
+/// the saved position of the catching frame are handed back to the
+/// dispatcher, marked with the state to resume at.
+unsafe fn rethrow() -> ! {
+    unsafe {
+        let mut held = Handling::EMPTY;
+        if !handling_take(&raw mut held) {
+            // `throw;` with nothing being handled. The language says
+            // terminate, and there is nothing better available - making
+            // up something to throw would be worse than stopping.
+            call(SYS_HANDLER, 1, 0, 0);
+            ExitProcess(CXX_EXCEPTION);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        let r = held.record.as_mut_ptr();
+        (r.add(24) as *mut u32).write_unaligned(6);
+        (r.add(32 + 32) as *mut u64).write_unaligned(held.frame);
+        (r.add(32 + 40) as *mut u64).write_unaligned((held.resume + 1) as i64 as u64);
+        muninn_dispatch(r, held.context.as_mut_ptr())
+    }
+}
+
 /// The handler the Microsoft compiler names for a function with a `try`
 /// block in it.
 ///
@@ -4603,7 +4797,10 @@ pub unsafe extern "win64" fn __CxxFrameHandler3(
         }
 
         let flags = (record.add(REC_FLAGS) as *const u32).read_unaligned();
-        let state = state_at(base, func_info, (*dispatch).control_pc);
+        let state = match resume_state(record, frame) {
+            Some(resumed) => resumed,
+            None => state_at(base, func_info, (*dispatch).control_pc),
+        };
 
         if flags & EXCEPTION_UNWINDING != 0 {
             // Everything this frame owes, on the way past.
@@ -4693,9 +4890,15 @@ pub unsafe extern "win64" fn __CxxFrameHandler3(
                 // And the catch block, which runs here rather than after
                 // the transfer - it has to, because it is the thing that
                 // says where to carry on.
+                // What this catch is handling, for a `throw;` inside
+                // it. Popped when the block returns; a block that does
+                // not return has its entry reclaimed by whoever handles
+                // further out.
+                let held = handling_push(record, walked, frame, low - 1);
                 let body: extern "win64" fn(u64, u64) -> u64 =
                     core::mem::transmute(base + field(handler, 3) as u64);
                 let carry_on = body(0, frame);
+                handling_pop(held);
 
                 call(SYS_HANDLER, 1, 0, 0);
                 (walked.add(CTX_RIP) as *mut u64).write_unaligned(carry_on);
@@ -5028,7 +5231,10 @@ pub unsafe extern "win64" fn __CxxFrameHandler4(
             ip2state = map;
         }
 
-        let state = state4_at(base, ip2state, func_start, (*dispatch).control_pc);
+        let state = match resume_state(record, frame) {
+            Some(resumed) => resumed,
+            None => state4_at(base, ip2state, func_start, (*dispatch).control_pc),
+        };
         let uw_start_rva = info.unwind_map;
         let (uw_start, uw_count) = if uw_start_rva != 0 {
             let mut p = base + uw_start_rva as u64;
@@ -5126,9 +5332,11 @@ pub unsafe extern "win64" fn __CxxFrameHandler4(
                     unwind4_run(base, uw_start, uw_count, frame, state, low - 1);
                 }
 
+                let held = handling_push(record, walked, frame, low - 1);
                 let body: extern "win64" fn(u64, u64) -> u64 =
                     core::mem::transmute(base + body_rva as u64);
                 let returned = body(0, frame);
+                handling_pop(held);
 
                 // Below two it is an index into what the table carries;
                 // anything else is the address itself, which is what a
@@ -5209,6 +5417,11 @@ pub unsafe extern "win64" fn _CxxThrowException(_object: u64, _throw_info: u64) 
 /// type tables, and the image those tables are relative to.
 unsafe extern "win64" fn throw_body(object: u64, throw_info: u64, saved: *const Saved) -> ! {
     unsafe {
+        // `throw;` compiles to this call with nothing to throw, which
+        // means the one already in flight.
+        if throw_info == 0 {
+            rethrow()
+        }
         let mut context = [0u8; CONTEXT_SIZE];
         let at = context.as_mut_ptr();
         for i in 0..16 {
