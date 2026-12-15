@@ -2023,6 +2023,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     waiting_gives_up_the_core();
     a_stack_walk();
     catching_an_exception();
+    catching_a_throw();
     a_window();
 
     match exec::pending() {
@@ -3874,6 +3875,73 @@ fn catching_an_exception() {
             serial_println!("  it exited with {}", other);
             check::record("a program catches its own faults", false,
                           "it ended in a way that says the exception went somewhere unexpected");
+        }
+    }
+}
+
+/// A C++ `throw` that lands in a `catch`.
+///
+/// The hardest of the exception checks and the one furthest from
+/// anything this project could have invented: a `throw` is not a library
+/// call, it is a contract between the compiler and the runtime made of
+/// tables. The compiler emits a description of every `try` block, every
+/// catch type as a mangled name, and the destructor of everything
+/// constructed in between - and names `__CxxFrameHandler3` as the thing
+/// that reads it.
+///
+/// The layouts were read out of what this machine's compiler actually
+/// emitted, not out of a document, because that is the only description
+/// certainly right. Two lines of generated code settled the part no
+/// document stated plainly: a funclet takes its parent's frame pointer
+/// in `rdx`, and a catch funclet hands back in `rax` the address to
+/// carry on at.
+///
+/// Four things, each able to work while the others do not: a throw
+/// caught by its type with the object intact, a destructor run while
+/// unwinding past it, `catch (...)` taking something it was not told
+/// about, and an inner `catch` of the wrong type declining so an outer
+/// one gets it. The last is the one that fails quietly: a handler that
+/// takes everything looks like it works until a program depends on the
+/// type.
+fn catching_a_throw() {
+    serial_println!("");
+    serial_println!("  ---- a C++ throw ----");
+
+    const PROGRAM: &str = "THROWTST.EXE";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("a C++ throw lands in a catch",
+                      "THROWTST.EXE is not on this disk");
+        return;
+    }
+
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record("a C++ throw lands in a catch", false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record("a C++ throw lands in a catch", false,
+                          "it did not finish within ten seconds");
+            return;
+        }
+    }
+
+    match thread::status(slot) {
+        7 => check::record("a C++ throw lands in a catch", true,
+                           "caught by type with the object intact, a destructor run past, an ellipsis catch and a declining inner block"),
+        0xE06D_7363 => check::record("a C++ throw lands in a catch", false,
+                                     "the throw went all the way out - nothing caught it"),
+        other if (50..=54).contains(&other) => {
+            serial_println!("  {} of the four behaved", other - 50);
+            check::record("a C++ throw lands in a catch", false,
+                          "some of it was caught and some of it was not");
+        }
+        other => {
+            serial_println!("  it exited with {:#x}", other);
+            check::record("a C++ throw lands in a catch", false,
+                          "it ended in a way that says the throw went somewhere unexpected");
         }
     }
 }

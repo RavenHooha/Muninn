@@ -1624,25 +1624,6 @@ pub extern "win64" fn AddVectoredExceptionHandler(
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn __CxxFrameHandler3(
-    _record: *mut c_void,
-    _frame: *mut c_void,
-    _context: *mut c_void,
-    _dispatch: *mut c_void,
-) -> i32 {
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn _CxxThrowException(
-    _object: *mut c_void,
-    _type: *mut c_void,
-) -> ! {
-    say(b"  a c++ exception was thrown and there is nothing here to catch it\n");
-    ExitProcess(3)
-}
-
-#[unsafe(no_mangle)]
 pub extern "win64" fn __current_exception() -> *mut c_void {
     core::ptr::null_mut()
 }
@@ -3880,6 +3861,61 @@ pub extern "win64" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
     UNHANDLED.swap(filter, Ordering::Relaxed)
 }
 
+/// Runs every frame's cleanup from where `here` is down to a target,
+/// leaving `here` describing the target frame.
+///
+/// Shared by `RtlUnwindEx` and by the C++ handler, which both need the
+/// frames below a handler taken down - destructors and `__finally`
+/// blocks run - before anything of the handler's own happens. The
+/// difference is what they do next: one transfers, the other calls a
+/// catch block first.
+///
+/// Afterwards `here` holds the callee-saved registers as the target
+/// frame had them, which is the whole reason to walk rather than jump.
+unsafe fn run_cleanups_to(here: *mut u8, target_frame: u64, target_ip: u64, record: *mut u8) {
+    unsafe {
+        let mut out = Unwound {
+            establisher_frame: 0,
+            handler: 0,
+            handler_data: 0,
+            image_base: 0,
+        };
+        for _ in 0..64 {
+            // Already in the target frame: stop before leaving it.
+            let frame_rsp = (here.add(CTX_RSP) as *const u64).read_unaligned();
+            if frame_rsp == target_frame {
+                if !record.is_null() {
+                    let flags = (record.add(REC_FLAGS) as *mut u32).read_unaligned();
+                    (record.add(REC_FLAGS) as *mut u32)
+                        .write_unaligned(flags | EXCEPTION_TARGET_UNWIND);
+                }
+                break;
+            }
+            let control = (here.add(CTX_RIP) as *const u64).read_unaligned();
+            if !unwind_step(here, &mut out) {
+                break;
+            }
+            if out.handler != 0 {
+                let mut dispatch = DispatcherContext {
+                    control_pc: control,
+                    image_base: out.image_base,
+                    function_entry: 0,
+                    establisher_frame: out.establisher_frame,
+                    target_ip,
+                    context: here,
+                    language_handler: out.handler,
+                    handler_data: out.handler_data,
+                    history_table: 0,
+                    scope_index: 0,
+                    fill: 0,
+                };
+                let handler: Handler = core::mem::transmute(out.handler);
+                handler(record, out.establisher_frame, here, &mut dispatch);
+            }
+        }
+    }
+}
+
 /// Unwinds to a frame and transfers control to it.
 ///
 /// Called by a language handler that has decided to catch something.
@@ -3927,47 +3963,7 @@ pub unsafe extern "win64" fn RtlUnwindEx(
             (record.add(REC_FLAGS) as *mut u32).write_unaligned(flags | EXCEPTION_UNWINDING);
         }
 
-        let mut out = Unwound {
-            establisher_frame: 0,
-            handler: 0,
-            handler_data: 0,
-            image_base: 0,
-        };
-        for _ in 0..64 {
-            // Already in the target frame: stop before leaving it. The
-            // registers in `here` are now what that function had, which
-            // is the whole reason to walk rather than jump.
-            let frame_rsp = (here.add(CTX_RSP) as *const u64).read_unaligned();
-            if frame_rsp == target_frame {
-                if !record.is_null() {
-                    let flags = (record.add(REC_FLAGS) as *mut u32).read_unaligned();
-                    (record.add(REC_FLAGS) as *mut u32)
-                        .write_unaligned(flags | EXCEPTION_TARGET_UNWIND);
-                }
-                break;
-            }
-            let control = (here.add(CTX_RIP) as *const u64).read_unaligned();
-            if !unwind_step(here, &mut out) {
-                break;
-            }
-            if out.handler != 0 {
-                let mut dispatch = DispatcherContext {
-                    control_pc: control,
-                    image_base: out.image_base,
-                    function_entry: 0,
-                    establisher_frame: out.establisher_frame,
-                    target_ip,
-                    context: here,
-                    language_handler: out.handler,
-                    handler_data: out.handler_data,
-                    history_table: 0,
-                    scope_index: 0,
-                    fill: 0,
-                };
-                let handler: Handler = core::mem::transmute(out.handler);
-                handler(record, out.establisher_frame, here, &mut dispatch);
-            }
-        }
+        run_cleanups_to(here, target_frame, target_ip, record);
 
         // Control goes back with the *walked* context, not the one the
         // exception arrived in.
@@ -4342,5 +4338,443 @@ pub unsafe extern "win64" fn RtlVirtualUnwind(
             *handler_data = out.handler_data as *mut c_void;
         }
         out.handler as *mut c_void
+    }
+}
+
+// ---- C++ exceptions --------------------------------------------------
+//
+// A `throw` is not a different mechanism from a fault: it goes through
+// the same dispatcher, the same frame walk and the same unwind. What is
+// different is the handler the compiler names - `__CxxFrameHandler3`
+// instead of `__C_specific_handler` - and the tables it reads, which are
+// the compiler's own and describe `try` blocks, catch types, and the
+// destructors of everything constructed between the two.
+//
+// The layouts below are not from a specification. They were read out of
+// what this machine's compiler actually emitted for a `throw` and a
+// `catch`, because that is the only description that is certainly right.
+//
+// Two things settled the hard part, both from the generated code:
+//
+//     dtor$0:   lea rcx, [rdx + 0x50]   ; rdx is the parent's frame
+//               jmp WithDtor::~WithDtor
+//
+//     catch$3:  mov rbp, rdx            ; rdx is the parent's frame
+//               mov rcx, [rbp + 0x38]   ; the object, at dispCatchObj
+//               ...
+//               lea rax, $LN11          ; rax is where to continue
+//               ret
+//
+// So a funclet takes the parent's frame pointer in rdx, and a catch
+// funclet hands back the address to carry on at. Nothing else is passed
+// and nothing else is expected.
+//
+// What is not here: `__CxxFrameHandler4`, the compressed format a recent
+// compiler emits by default. It holds the same information in a
+// variable-length encoding and is a separate piece of work; until it is
+// done, a C++ binary has to be built with `/d2FH4-` to be catchable
+// here. Also absent: rethrow, exception specifications, and virtual base
+// adjustment in a catch by value.
+
+const CXX_EXCEPTION: u32 = 0xE06D_7363;
+const EH_MAGIC: u64 = 0x1993_0520;
+
+/// `catch (...)`, which takes anything.
+const HT_IS_STD_DOT_DOT: u32 = 0x40;
+/// `catch (T&)`: the slot holds a pointer rather than a copy.
+const HT_IS_REFERENCE: u32 = 0x08;
+
+/// Reads a 32-bit field out of a structure in the image.
+unsafe fn field(at: u64, index: usize) -> u32 {
+    unsafe { ((at + index as u64 * 4) as *const u32).read_unaligned() }
+}
+
+/// Which state the program was in at an address.
+///
+/// The map is sorted, and the state is the one belonging to the last
+/// entry at or before the address. Before the first entry a function is
+/// in no state at all, which is what -1 means and is not the same as
+/// state zero.
+unsafe fn state_at(base: u64, func_info: u64, control: u64) -> i32 {
+    unsafe {
+        let count = field(func_info, 5) as usize;
+        let map = field(func_info, 6);
+        if count == 0 || map == 0 {
+            return -1;
+        }
+        let map = base + map as u64;
+        let rva = control.wrapping_sub(base) as u32;
+        let mut state = -1i32;
+        for i in 0..count {
+            let entry = map + i as u64 * 8;
+            let ip = unsafe { (entry as *const u32).read_unaligned() };
+            if ip > rva {
+                break;
+            }
+            state = unsafe { ((entry + 4) as *const i32).read_unaligned() };
+        }
+        state
+    }
+}
+
+/// Runs the destructors a frame owes, from one state down to another.
+///
+/// The unwind map is a chain: each state names the one to go to next and
+/// the funclet to run on the way. Walking it is how the objects
+/// constructed inside a `try` are destroyed when something is thrown
+/// past them.
+unsafe fn local_unwind(base: u64, func_info: u64, frame: u64, from: i32, to: i32) {
+    unsafe {
+        let map = field(func_info, 2);
+        let max = field(func_info, 1) as i32;
+        if map == 0 {
+            return;
+        }
+        let map = base + map as u64;
+        let mut state = from;
+        // Bounded, because a map that loops would otherwise run
+        // destructors forever - and a corrupt table is exactly the case
+        // where that matters.
+        for _ in 0..256 {
+            if state <= to || state < 0 || state >= max {
+                break;
+            }
+            let entry = map + state as u64 * 8;
+            let next = (entry as *const i32).read_unaligned();
+            let action = ((entry + 4) as *const u32).read_unaligned();
+            if action != 0 {
+                // The parent's frame in rdx, which is the whole calling
+                // convention of a funclet.
+                let f: extern "win64" fn(u64, u64) = core::mem::transmute(base + action as u64);
+                f(0, frame);
+            }
+            state = next;
+        }
+    }
+}
+
+/// Whether a thrown object can be caught as a given type.
+///
+/// By the mangled name, compared as written. Two types are the same type
+/// to the compiler exactly when it emitted the same name for them, and
+/// nothing here can do better - there is no type graph to consult, only
+/// the strings the compiler left behind.
+///
+/// Returns which catchable type matched, because the catch needs its
+/// size and its copy constructor.
+unsafe fn catchable_for(base: u64, throw_info: u64, want_type: u32) -> Option<u64> {
+    unsafe {
+        if want_type == 0 {
+            return None;
+        }
+        let array = field(throw_info, 3);
+        if array == 0 {
+            return None;
+        }
+        let array = base + array as u64;
+        let count = (array as *const u32).read_unaligned() as usize;
+        if count > 64 {
+            return None;
+        }
+        let wanted = base + want_type as u64 + 16;
+        for i in 0..count {
+            let catchable = base
+                + ((array + 4 + i as u64 * 4) as *const u32).read_unaligned() as u64;
+            let descriptor = field(catchable, 1);
+            if descriptor == 0 {
+                continue;
+            }
+            let name = base + descriptor as u64 + 16;
+            let mut k = 0usize;
+            loop {
+                let a = (wanted + k as u64) as *const u8;
+                let b = (name + k as u64) as *const u8;
+                let (a, b) = (a.read_volatile(), b.read_volatile());
+                if a != b {
+                    break;
+                }
+                if a == 0 {
+                    return Some(catchable);
+                }
+                k += 1;
+                if k > 512 {
+                    break;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Puts the thrown object where the catch block will look for it.
+///
+/// A reference catch gets a pointer to the object as thrown - which is
+/// on the stack of the frame that threw it, and stays readable because
+/// nothing has overwritten it yet. That is what the Microsoft runtime
+/// does too, and it is the reason a reference to a caught exception must
+/// not outlive the catch block.
+///
+/// A catch by value gets a copy: through the copy constructor the
+/// compiler named, if there is one, and byte for byte if there is not.
+unsafe fn build_catch_object(
+    base: u64,
+    record: *mut u8,
+    frame: u64,
+    handler: u64,
+    catchable: Option<u64>,
+) {
+    unsafe {
+        let slot_offset = field(handler, 2);
+        if slot_offset == 0 {
+            // `catch (...)` with nothing named, or a catch that does not
+            // look at what it caught.
+            return;
+        }
+        let slot = frame + slot_offset as u64;
+        let object = (record.add(32 + 8) as *const u64).read_unaligned();
+        let adjectives = field(handler, 0);
+
+        if adjectives & HT_IS_REFERENCE != 0 || catchable.is_none() {
+            (slot as *mut u64).write_unaligned(object);
+            return;
+        }
+        let catchable = catchable.unwrap();
+        let copy = field(catchable, 6);
+        let size = field(catchable, 5) as usize;
+        if copy != 0 {
+            // A copy constructor, called as it would be: the destination
+            // first, the source second.
+            let f: extern "win64" fn(u64, u64) = core::mem::transmute(base + copy as u64);
+            f(slot, object);
+            return;
+        }
+        // Trivially copyable, so the bytes are the whole of it.
+        let mut i = 0usize;
+        while i < size && i < 4096 {
+            ((slot + i as u64) as *mut u8)
+                .write_volatile(((object + i as u64) as *const u8).read_volatile());
+            i += 1;
+        }
+    }
+}
+
+/// The handler the Microsoft compiler names for a function with a `try`
+/// block in it.
+///
+/// Two passes, and which one this is comes from a flag in the record. On
+/// the unwind pass it runs the destructors this frame owes and says
+/// nothing. On the search pass it looks for a `catch` that will take
+/// what was thrown, and if it finds one it does not come back: the
+/// frames below are taken down, the catch block runs, and control goes
+/// wherever the catch block says.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn __CxxFrameHandler3(
+    record: *mut u8,
+    frame: u64,
+    context: *mut u8,
+    dispatch: *mut DispatcherContext,
+) -> i32 {
+    unsafe {
+        if record.is_null() || dispatch.is_null() {
+            return CONTINUE_SEARCH;
+        }
+        let base = (*dispatch).image_base;
+        // The handler data is one word: where the compiler's own
+        // description of this function lives.
+        let func_info_rva = ((*dispatch).handler_data as *const u32).read_unaligned();
+        if func_info_rva == 0 {
+            return CONTINUE_SEARCH;
+        }
+        let func_info = base + func_info_rva as u64;
+        let magic = field(func_info, 0) as u64;
+        if !(0x1993_0520..=0x1993_0522).contains(&magic) {
+            // A format this does not read. `__CxxFrameHandler4`'s
+            // compressed tables land here, and declining is the only
+            // honest answer - guessing at the layout would run a
+            // destructor list that is not one.
+            return CONTINUE_SEARCH;
+        }
+
+        let flags = (record.add(REC_FLAGS) as *const u32).read_unaligned();
+        let state = state_at(base, func_info, (*dispatch).control_pc);
+
+        if flags & EXCEPTION_UNWINDING != 0 {
+            // Everything this frame owes, on the way past.
+            local_unwind(base, func_info, frame, state, -1);
+            return CONTINUE_SEARCH;
+        }
+
+        let code = (record.add(REC_CODE) as *const u32).read_unaligned();
+        if code != CXX_EXCEPTION {
+            // A fault, not a throw. A `catch (...)` in a function
+            // compiled the usual way does not take one of those - that
+            // needs `/EHa`, and a handler that caught it anyway would be
+            // catching things the program believes cannot happen.
+            return CONTINUE_SEARCH;
+        }
+        let parameters = (record.add(24) as *const u32).read_unaligned();
+        if parameters < 3 || (record.add(32) as *const u64).read_unaligned() != EH_MAGIC {
+            return CONTINUE_SEARCH;
+        }
+        let throw_info = (record.add(32 + 16) as *const u64).read_unaligned();
+        // On x64 the tables a throw points at are image-relative, and
+        // the image they are relative to travels in the record - a
+        // library may throw something a program catches.
+        let throw_base = if parameters >= 4 {
+            (record.add(32 + 24) as *const u64).read_unaligned()
+        } else {
+            base
+        };
+        if throw_info == 0 {
+            return CONTINUE_SEARCH;
+        }
+
+        let try_count = field(func_info, 3) as usize;
+        let try_map = field(func_info, 4);
+        if try_count == 0 || try_map == 0 || try_count > 256 {
+            return CONTINUE_SEARCH;
+        }
+        let try_map = base + try_map as u64;
+
+        for i in 0..try_count {
+            let entry = try_map + i as u64 * 20;
+            let low = (entry as *const i32).read_unaligned();
+            let high = ((entry + 4) as *const i32).read_unaligned();
+            if state < low || state > high {
+                continue;
+            }
+            let catches = field(entry, 3) as usize;
+            let handlers = field(entry, 4);
+            if handlers == 0 || catches > 64 {
+                continue;
+            }
+            let handlers = base + handlers as u64;
+            for k in 0..catches {
+                let handler = handlers + k as u64 * 20;
+                let adjectives = field(handler, 0);
+                let want_type = field(handler, 1);
+                let catchable = if adjectives & HT_IS_STD_DOT_DOT != 0 || want_type == 0 {
+                    None
+                } else {
+                    match catchable_for(throw_base, throw_info, want_type) {
+                        Some(c) => Some(c),
+                        None => continue,
+                    }
+                };
+
+                // Found one. From here nothing comes back.
+                //
+                // The object is copied first, because the frames below -
+                // including the one that threw, where the object lives -
+                // are about to be taken down.
+                build_catch_object(throw_base, record, frame, handler, catchable);
+
+                let mut here = [0u8; CONTEXT_SIZE];
+                let walked = here.as_mut_ptr();
+                core::ptr::copy_nonoverlapping(context as *const u8, walked, CONTEXT_SIZE);
+                let mut unwinding = [0u8; 152];
+                core::ptr::copy_nonoverlapping(record as *const u8, unwinding.as_mut_ptr(), 152);
+                let at = unwinding.as_mut_ptr();
+                (at.add(REC_FLAGS) as *mut u32).write_unaligned(flags | EXCEPTION_UNWINDING);
+                run_cleanups_to(walked, frame, 0, at);
+
+                // Then what this frame owes down to the start of the
+                // `try`, which is every object constructed inside it.
+                local_unwind(base, func_info, frame, state, low - 1);
+
+                // And the catch block, which runs here rather than after
+                // the transfer - it has to, because it is the thing that
+                // says where to carry on.
+                let body: extern "win64" fn(u64, u64) -> u64 =
+                    core::mem::transmute(base + field(handler, 3) as u64);
+                let carry_on = body(0, frame);
+
+                call(SYS_HANDLER, 1, 0, 0);
+                (walked.add(CTX_RIP) as *mut u64).write_unaligned(carry_on);
+                (walked.add(CTX_RSP) as *mut u64).write_unaligned(frame);
+                RtlRestoreContext(walked, core::ptr::null_mut())
+            }
+        }
+        CONTINUE_SEARCH
+    }
+}
+
+/// What `throw` compiles to.
+///
+/// Builds the record the handler above reads and sends it the same way a
+/// fault goes. The four parameters are a convention the compiler and the
+/// runtime share: a magic number so a handler knows the shape, the
+/// object, its type tables, and the image those tables are relative to.
+/// Naked for the same reason `RaiseException` is, and it is not enough
+/// to call that one: it would describe *this* function as the thrower,
+/// which is in the shim, where there is no function table - so the walk
+/// would stop at the first frame and report that nothing caught it. The
+/// first attempt did exactly that, and said the throw came from
+/// `the program + 0x40a41a`, which is not in the program at all.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn _CxxThrowException(_object: u64, _throw_info: u64) -> ! {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "sub rsp, 0xc0",
+        "and rsp, -16",
+        "lea r10, [rsp + 0x30]",
+        "mov [r10 + 0x00], rax",
+        "mov [r10 + 0x08], rcx",
+        "mov [r10 + 0x10], rdx",
+        "mov [r10 + 0x18], rbx",
+        "lea rax, [rbp + 16]",
+        "mov [r10 + 0x20], rax",
+        "mov rax, [rbp]",
+        "mov [r10 + 0x28], rax",
+        "mov [r10 + 0x30], rsi",
+        "mov [r10 + 0x38], rdi",
+        "mov [r10 + 0x40], r8",
+        "mov [r10 + 0x48], r9",
+        "mov [r10 + 0x50], r10",
+        "mov [r10 + 0x58], r11",
+        "mov [r10 + 0x60], r12",
+        "mov [r10 + 0x68], r13",
+        "mov [r10 + 0x70], r14",
+        "mov [r10 + 0x78], r15",
+        "mov rax, [rbp + 8]",
+        "mov [r10 + 0x80], rax",
+        "mov r8, r10",
+        "call {body}",
+        "ud2",
+        body = sym throw_body,
+    )
+}
+
+/// The part of a throw that can be written in Rust.
+///
+/// The four parameters are a convention the compiler and the runtime
+/// share: a magic number so a handler knows the shape, the object, its
+/// type tables, and the image those tables are relative to.
+unsafe extern "win64" fn throw_body(object: u64, throw_info: u64, saved: *const Saved) -> ! {
+    unsafe {
+        let mut context = [0u8; CONTEXT_SIZE];
+        let at = context.as_mut_ptr();
+        for i in 0..16 {
+            (at.add(CTX_RAX + i * 8) as *mut u64).write_unaligned((*saved).reg[i]);
+        }
+        (at.add(CTX_RIP) as *mut u64).write_unaligned((*saved).rip);
+        (at.add(CTX_RSP) as *mut u64).write_unaligned((*saved).reg[4]);
+        (at.add(0x30) as *mut u32).write_unaligned(0x0010_0007);
+
+        let mut record = [0u8; 152];
+        let r = record.as_mut_ptr();
+        (r as *mut u32).write_unaligned(CXX_EXCEPTION);
+        // Non-continuable: there is no instruction to go back to.
+        (r.add(REC_FLAGS) as *mut u32).write_unaligned(1);
+        (r.add(REC_ADDRESS) as *mut u64).write_unaligned((*saved).rip);
+        (r.add(24) as *mut u32).write_unaligned(4);
+        (r.add(32) as *mut u64).write_unaligned(EH_MAGIC);
+        (r.add(40) as *mut u64).write_unaligned(object);
+        (r.add(48) as *mut u64).write_unaligned(throw_info);
+        (r.add(56) as *mut u64).write_unaligned(IMAGE_BASE.load(Ordering::Relaxed) as u64);
+
+        muninn_dispatch(r, at)
     }
 }

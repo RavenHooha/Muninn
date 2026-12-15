@@ -1,0 +1,7 @@
+; What a C++ program needs from the shim and that no Microsoft import
+; library can give it here.
+LIBRARY kernel32.dll
+EXPORTS
+    __CxxFrameHandler3
+    _CxxThrowException
+    __C_specific_handler

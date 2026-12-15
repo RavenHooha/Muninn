@@ -79,6 +79,7 @@ PROGRAMS = [
 # Built by `userland/trytest/build.sh`, which xtask runs.
 C_PROGRAMS = [
     ("trytest", "trytest.exe", "TRYTEST.EXE"),
+    ("throwtest", "throwtest.exe", "THROWTST.EXE"),
 ]
 
 
