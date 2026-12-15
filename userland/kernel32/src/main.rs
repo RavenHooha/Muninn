@@ -573,7 +573,7 @@ pub extern "win64" fn CreateFileW(
     access: u32,
     _share: u32,
     _security: *mut c_void,
-    _disposition: u32,
+    disposition: u32,
     _flags: u32,
     _template: Handle,
 ) -> Handle {
@@ -611,6 +611,28 @@ pub extern "win64" fn CreateFileW(
     // nothing to open - the name is remembered and the first write
     // creates it. One opened for reading has to be there.
     if for_writing {
+        // `CREATE_ALWAYS` and `TRUNCATE_EXISTING` both mean the file
+        // starts empty, which is what `"w"` means to a C program and
+        // what this could not do: a write handle only ever appended, so
+        // writing the same file twice produced it twice. Nothing
+        // reported an error - the writes succeeded and the file was
+        // wrong.
+        const CREATE_ALWAYS: u32 = 2;
+        const TRUNCATE_EXISTING: u32 = 5;
+        if disposition == CREATE_ALWAYS || disposition == TRUNCATE_EXISTING {
+            let emptied = unsafe {
+                call(SYS_TRUNCATE, narrow.as_ptr() as u64, n as u64, 0)
+            };
+            // `TRUNCATE_EXISTING` requires the file to be there and
+            // `CREATE_ALWAYS` does not, but `truncate` makes one either
+            // way - so the first is treated as the second. A program
+            // relying on the difference to detect a missing file will
+            // not see it.
+            if emptied == REFUSED {
+                set_error(ERROR_NOT_ENOUGH_MEMORY);
+                return HANDLE_INVALID as Handle;
+            }
+        }
         return match remember_name(&narrow, n) {
             Some(h) => {
                 set_error(ERROR_SUCCESS);
@@ -2761,6 +2783,7 @@ const SYS_DESCRIPTOR: u64 = 27;
 const SYS_MAP: u64 = 28;
 const SYS_WINDOW: u64 = 29;
 const SYS_KEY: u64 = 30;
+const SYS_TRUNCATE: u64 = 31;
 
 /// A handle with this in its high byte is one end of a pipe, and the
 /// extra bit says which end. The kernel uses the same encoding, because

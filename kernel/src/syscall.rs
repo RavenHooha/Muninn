@@ -153,6 +153,8 @@ pub const SYS_WINDOW: u64 = 29;
 /// a window's message loop asks what has happened and carries on either
 /// way.
 pub const SYS_KEY: u64 = 30;
+/// `truncate(name, len)` - empty a file, or make an empty one.
+pub const SYS_TRUNCATE: u64 = 31;
 
 /// A handle with this in its high byte is one end of a pipe. Handles
 /// here are small numbers rather than entries in a table, so the kind of
@@ -482,6 +484,12 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
         SYS_WINDOW => window_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_KEY => crate::input::key().map_or(0, |c| c as u64),
+        SYS_TRUNCATE => match name_from_user(r.rdi, r.rsi) {
+            Some(name) => {
+                if crate::vfs::truncate(&name).is_some() { 0 } else { REFUSED }
+            }
+            None => REFUSED,
+        },
         SYS_MAP => unsafe {
             crate::user::virtual_alloc(r.rdi, r.rsi, r.rdx != 0).unwrap_or(REFUSED)
         },

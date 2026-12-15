@@ -1457,13 +1457,15 @@ unsafe fn free_slot() -> Option<*mut FileHandle> {
 
 /// `fopen`.
 ///
-/// Writing works now that the shim has `WriteFile`; it did not when this
-/// was written, and the mode was refused rather than accepted and
-/// quietly dropped. What is still true is that `"w"` cannot truncate an
-/// existing file - the filesystem has no way to shorten one - so a
-/// program rewriting a file in place appends to it instead. That is
-/// wrong, and it is wrong loudly: the file grows rather than being
-/// replaced, which shows up immediately instead of silently corrupting.
+/// `"w"` truncates and `"a"` appends, as they should. Both were wrong at
+/// different times: writing was refused outright before the shim had
+/// `WriteFile`, and then `"w"` appended, because the filesystem had no
+/// way to shorten a file - so a program rewriting a config produced it
+/// twice and nothing reported an error.
+///
+/// What is still missing is truncating to a length other than zero.
+/// `SetEndOfFile` at a position part way through a file refuses, and
+/// nothing here has wanted it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fopen(name: *const u8, mode: *const u8) -> *mut FileHandle {
     unsafe {

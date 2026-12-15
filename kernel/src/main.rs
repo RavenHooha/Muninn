@@ -2935,6 +2935,36 @@ fn file_writes() {
         return;
     }
 
+    // Emptying one, which is what `"w"` means and what this could not do
+    // for a long time without saying so: a write handle only ever
+    // appended, so a program rewriting a file produced it twice and
+    // every write reported success. Checked by writing twice and
+    // insisting on seeing the second thing only.
+    if vfs::truncate("EDIT.TXT").is_none() {
+        check::record("files can be changed", false, "a file could not be emptied");
+        return;
+    }
+    match vfs::read("EDIT.TXT") {
+        Some(bytes) if bytes.is_empty() => {}
+        Some(bytes) => {
+            serial_println!("  emptying left {} byte(s)", bytes.len());
+            check::record("files can be changed", false,
+                          "emptying a file left something in it");
+            return;
+        }
+        None => {
+            check::record("files can be changed", false,
+                          "the file went away instead of being emptied");
+            return;
+        }
+    }
+    if vfs::append("EDIT.TXT", b"first line\n").is_none()
+        || vfs::append("EDIT.TXT", b"second line\n").is_none()
+    {
+        check::record("files can be changed", false, "could not refill after emptying");
+        return;
+    }
+
     match vfs::read("EDIT.TXT") {
         Some(all) if all == b"first line\nsecond line\n" => {
             serial_println!("  appended twice and both lines are there, in order");
@@ -2998,7 +3028,7 @@ fn file_writes() {
     }
 
     check::record("files can be changed", true,
-                  "appended, renamed and deleted, and refused a full directory");
+                  "appended, emptied, renamed and deleted, and refused a full directory");
 }
 
 /// Checks the C runtime against what the standard says it produces.

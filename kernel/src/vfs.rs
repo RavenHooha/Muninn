@@ -351,6 +351,20 @@ pub fn rename(from: &str, to: &str) -> Option<String> {
 /// Removable first, the same order `write` uses, so that a file appended
 /// to repeatedly stays on one disk instead of being created on the stick
 /// and extended on the internal one.
+/// Empties a file, or makes an empty one.
+///
+/// What `"w"` means and what this filesystem could not do: a program
+/// rewriting a file in place was appending to it instead, so writing
+/// the same config twice produced it twice. Nothing said so at the time
+/// - the writes succeeded and the file was simply wrong.
+///
+/// It is `write` with nothing, which already releases whatever the old
+/// copy used. The subtlety is that it must also work for a file that
+/// is not there, because `CREATE_ALWAYS` means "make it, or empty it".
+pub fn truncate(path: &str) -> Option<String> {
+    write(path, &[])
+}
+
 pub fn append(path: &str, data: &[u8]) -> Option<String> {
     let mounts = MOUNTS.lock();
     // An existing file is extended where it already is, wherever that
