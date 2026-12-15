@@ -52,8 +52,44 @@ pub extern "win64" fn WSAIoctl() -> i32 { refuse() }
 pub extern "win64" fn WSASetLastError() -> i32 { refuse() }
 #[unsafe(no_mangle)]
 pub extern "win64" fn WSASocketA() -> i32 { refuse() }
+/// The one call here that succeeds.
+///
+/// Everything else refuses, because there is no network. This does not,
+/// because it is not a network operation - it is the library saying it
+/// is ready to be asked, and a program that cannot even initialise
+/// sockets often will not start at all. `busybox ash` is one: it calls
+/// this before doing anything, prints `WSAStartup failed` and exits,
+/// which means the whole shell was unreachable because a network stack
+/// that nothing was going to use could not be set up.
+///
+/// So this succeeds and every actual socket call still fails. A program
+/// that wanted to use the network finds out one call later than it would
+/// have, and a program that only wanted to be ready gets to run.
+///
+/// The arguments are taken properly, unlike the rest of this file,
+/// because the second one is written to: a caller reads the version back
+/// out of it, and leaving it untouched hands it whatever the stack held.
 #[unsafe(no_mangle)]
-pub extern "win64" fn WSAStartup() -> i32 { refuse() }
+pub unsafe extern "win64" fn WSAStartup(wanted: u16, data: *mut u8) -> i32 {
+    unsafe {
+        if !data.is_null() {
+            // WSADATA: the version agreed, the highest supported, then
+            // a description and a status string, both of which stay
+            // empty. 408 bytes on 64-bit, zeroed and then filled.
+            // Volatile, because a plain byte loop is recognised by the
+            // compiler and turned back into the `memset` it was written
+            // to avoid - and there is no C runtime here to provide one.
+            let mut i = 0;
+            while i < 408 {
+                data.add(i).write_volatile(0);
+                i += 1;
+            }
+            (data as *mut u16).write_unaligned(wanted);
+            (data.add(2) as *mut u16).write_unaligned(wanted);
+        }
+    }
+    0
+}
 #[unsafe(no_mangle)]
 pub extern "win64" fn __WSAFDIsSet() -> i32 { refuse() }
 #[unsafe(no_mangle)]

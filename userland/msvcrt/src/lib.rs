@@ -1717,10 +1717,30 @@ pub unsafe extern "C" fn _vsnprintf(
         };
         let n = format(&mut out, fmt, Args(args));
         // Terminated only when it fits, which is this function's
-        // particular trap: it returns what it *would* have written and
-        // does not terminate on overflow.
-        if out.at < size {
+        // particular trap: it does not terminate on overflow.
+        if !into.is_null() && out.at < size {
             *into.add(out.at) = 0;
+        }
+        // Two contracts in one function, and the second is the one that
+        // matters here.
+        //
+        // Normally this returns -1 when the result did not fit, which is
+        // Microsoft's behaviour and not the C standard's. But a null
+        // buffer with a count of zero is the documented way to ask how
+        // long the result *would* be, and then it returns that length -
+        // it is how a caller sizes a buffer before allocating one.
+        //
+        // Returning -1 for that case cost an evening. `busybox` asks
+        // this way before building every error message, took the -1 as
+        // the length, allocated nothing, and wrote the message's
+        // trailing newline one byte before where the message should have
+        // started - over the space after the applet's name. Every error
+        // it printed came out as `ash:` or `ls::` with the message
+        // itself missing, which read as a broken formatter rather than a
+        // wrong return value. `ash` then exited before running anything,
+        // because the thing it was trying to complain about was real.
+        if into.is_null() && size == 0 {
+            return n;
         }
         if (n as usize) < size { n } else { -1 }
     }
@@ -1854,6 +1874,24 @@ unsafe extern "system" {
     fn GetEnvironmentVariableA(name: *const u8, buffer: *mut u8, size: u32) -> u32;
     fn MoveFileExA(from: *const u8, to: *const u8, flags: u32) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn CreateProcessA(
+        application: *const u8, command_line: *const u8,
+        process_attributes: *mut c_void, thread_attributes: *mut c_void,
+        inherit: i32, flags: u32, environment: *mut c_void,
+        directory: *const u8, startup: *mut c_void,
+        info: *mut ProcessInformation,
+    ) -> i32;
+    fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+    fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+}
+
+/// What `CreateProcess` writes back: two handles and two ids.
+#[repr(C)]
+pub struct ProcessInformation {
+    pub process: *mut c_void,
+    pub thread: *mut c_void,
+    pub process_id: u32,
+    pub thread_id: u32,
 }
 
 const HEAP_ZERO: u32 = 8;
@@ -2227,13 +2265,35 @@ pub extern "C" fn _tzset() {}
 
 // ---- environment -----------------------------------------------------
 
-/// An environment block is a run of NUL-terminated strings ending in an
-/// empty one. This is the empty one: there are no variables, and a
-/// program that iterates finds that out immediately rather than being
-/// handed a null it may not check.
-static EMPTY_ENV: [u8; 2] = [0, 0];
+/// `environ`: an array of pointers to `NAME=VALUE` strings, ending in a
+/// null pointer. Not a run of NUL-terminated strings - that is the
+/// *Windows* environment block, which `GetEnvironmentStrings` returns
+/// and which is a different shape entirely.
+///
+/// This was declared as a pointer to bytes, pointing at an empty string,
+/// which is the Windows shape under the C name. A program walking it
+/// read the first slot as a pointer, got the address of a byte that
+/// happened to be zero, and then read whatever followed in memory as
+/// the next entry. `busybox ash` faulted storing through the result.
+///
+/// There are no variables, so the array is one null. A program that
+/// iterates finds that out on the first step.
+static mut NO_ENVIRONMENT: [*mut u8; 1] = [core::ptr::null_mut()];
+
 #[unsafe(no_mangle)]
-pub static mut _environ: *const u8 = EMPTY_ENV.as_ptr();
+pub static mut _environ: *mut *mut u8 = unsafe { (&raw const NO_ENVIRONMENT) as *mut *mut u8 };
+
+/// The same array under its POSIX name, which is what a program ported
+/// from Unix declares `extern`.
+#[unsafe(no_mangle)]
+pub static mut environ: *mut *mut u8 = unsafe { (&raw const NO_ENVIRONMENT) as *mut *mut u8 };
+
+/// And the wide one, which a program built for Unicode asks for. Empty
+/// in the same way.
+static mut NO_WIDE_ENVIRONMENT: [*mut u16; 1] = [core::ptr::null_mut()];
+#[unsafe(no_mangle)]
+pub static mut _wenviron: *mut *mut u16 =
+    unsafe { (&raw const NO_WIDE_ENVIRONMENT) as *mut *mut u16 };
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn getenv(name: *const u8) -> *mut u8 {
@@ -2405,6 +2465,19 @@ pub unsafe extern "C" fn __getmainargs(
         memcpy(store, line, n);
         *store.add(n) = 0;
 
+        // Split on spaces, except inside double quotes.
+        //
+        // Windows hands a program one string and leaves the splitting to
+        // the runtime, which is why two programs can disagree about the
+        // same line. A quoted run is one argument - that is the only
+        // rule that matters here and the one that was missing: without
+        // it `ash -c "echo one two"` reached the shell as three
+        // arguments and the script was the word `echo`.
+        //
+        // Not implemented: a backslash before a quote, and the rule
+        // about runs of backslashes before one. Nothing here produces
+        // either, and a half-right version of that rule is worse than a
+        // stated absence.
         let pointers = (&raw mut ARG_POINTERS) as *mut *mut u8;
         let mut count = 0usize;
         let mut i = 0usize;
@@ -2415,6 +2488,23 @@ pub unsafe extern "C" fn __getmainargs(
             }
             if i >= n {
                 break;
+            }
+            if *store.add(i) == b'"' {
+                // The opening quote is overwritten so the argument
+                // starts after it, and the closing one becomes the
+                // terminator.
+                *store.add(i) = 0;
+                i += 1;
+                *pointers.add(count) = store.add(i);
+                count += 1;
+                while i < n && *store.add(i) != b'"' {
+                    i += 1;
+                }
+                if i < n {
+                    *store.add(i) = 0;
+                    i += 1;
+                }
+                continue;
             }
             *pointers.add(count) = store.add(i);
             count += 1;
@@ -2431,12 +2521,31 @@ pub unsafe extern "C" fn __getmainargs(
             *argv = pointers;
         }
         if !env.is_null() {
-            *env = (&raw mut _environ) as *mut *mut u8;
+            // The array itself, not the address of the variable holding
+            // it. Handing back `&_environ` gave a program an array whose
+            // first element was a pointer to a pointer.
+            *env = _environ;
         }
+
+        // The same three as globals, because a program reads them
+        // directly rather than only through the arguments here. They are
+        // exported data, and a program that imports `__argv` gets the
+        // address of this variable - so it has to hold the array by the
+        // time anything looks.
+        //
+        // Leaving them unset is what faulted `busybox ash`: it reads
+        // `__argv` through a getter, indexes it, and writes through the
+        // result. `__argv` was null, so `__argv[0]` was read from the
+        // null page and the store went to address zero.
+        __argc = count as i32;
+        __argv = pointers;
+        __initenv = _environ;
         0
     }
 }
 
+#[unsafe(no_mangle)]
+pub static mut __argc: i32 = 0;
 #[unsafe(no_mangle)]
 pub static mut __argv: *mut *mut u8 = core::ptr::null_mut();
 #[unsafe(no_mangle)]
@@ -2526,10 +2635,96 @@ pub unsafe extern "C" fn localeconv() -> *mut Lconv {
 pub extern "C" fn _pipe(_fds: *mut i32, _size: u32, _mode: i32) -> i32 { -1 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _spawnve(
-    _mode: i32, _path: *const u8, _argv: *const *const u8, _env: *const *const u8,
+pub unsafe extern "C" fn _spawnve(
+    mode: i32, path: *const u8, argv: *const *const u8, _env: *const *const u8,
 ) -> isize {
-    -1
+    unsafe {
+        if path.is_null() || argv.is_null() {
+            return -1;
+        }
+        // Windows takes one command line, not an argument array, so the
+        // array has to be joined back into one. A word containing a
+        // space is quoted; nothing here escapes an embedded quote,
+        // which is a gap and is a gap in the other direction too - the
+        // program on the far side splits the line with its own rules.
+        let mut line = [0u8; 512];
+        let mut at = 0usize;
+        let mut i = 0usize;
+        while !(*argv.add(i)).is_null() {
+            let word = *argv.add(i);
+            let n = len(word);
+            let spaced = {
+                let mut k = 0;
+                let mut found = false;
+                while k < n {
+                    if *word.add(k) == b' ' {
+                        found = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                found
+            };
+            let needed = n + if spaced { 2 } else { 0 } + if i > 0 { 1 } else { 0 };
+            if at + needed + 1 >= line.len() {
+                break;
+            }
+            if i > 0 {
+                line[at] = b' ';
+                at += 1;
+            }
+            if spaced {
+                line[at] = b'"';
+                at += 1;
+            }
+            let mut k = 0;
+            while k < n {
+                line[at] = *word.add(k);
+                at += 1;
+                k += 1;
+            }
+            if spaced {
+                line[at] = b'"';
+                at += 1;
+            }
+            i += 1;
+        }
+        line[at] = 0;
+
+        let mut info = ProcessInformation {
+            process: core::ptr::null_mut(),
+            thread: core::ptr::null_mut(),
+            process_id: 0,
+            thread_id: 0,
+        };
+        if CreateProcessA(
+            path, line.as_ptr(), core::ptr::null_mut(), core::ptr::null_mut(),
+            0, 0, core::ptr::null_mut(), core::ptr::null(),
+            core::ptr::null_mut(), &mut info,
+        ) == 0
+        {
+            return -1;
+        }
+
+        // P_WAIT is zero and means "wait and give me the exit code".
+        // Everything else means "do not wait and give me a handle",
+        // which is the same number here because a handle is the slot.
+        const P_WAIT: i32 = 0;
+        if mode != P_WAIT {
+            return info.process as isize;
+        }
+        WaitForSingleObject(info.process, 0xFFFF_FFFF);
+        let mut code = 0u32;
+        GetExitCodeProcess(info.process, &mut code);
+        code as isize
+    }
+}
+
+/// The same with the environment left to be inherited, which is what it
+/// would be either way - nothing here passes one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _spawnv(mode: i32, path: *const u8, argv: *const *const u8) -> isize {
+    unsafe { _spawnve(mode, path, argv, core::ptr::null()) }
 }
 
 /// A single character, unbuffered, which the console does not offer -

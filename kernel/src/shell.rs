@@ -100,7 +100,7 @@ impl Shell {
 
     /// Returns true if the shell should exit.
     fn dispatch(&mut self, line: &str, table: &[Command], ctx: &mut Ctx) -> bool {
-        let parts: Vec<&str> = line.split_whitespace().collect();
+        let parts: Vec<&str> = split_words(line);
         let Some(&name) = parts.first() else { return false };
 
         if name == "exit" || name == "quit" {
@@ -228,4 +228,53 @@ fn report(name: &str, status: Option<u64>) {
         Some(code) => crate::serial_println!("  {} exited with {}", name, code),
         None => crate::serial_println!("  {} did not finish", name),
     }
+}
+
+/// Splits a line into words, keeping a quoted run together.
+///
+/// `split_whitespace` was enough until a command needed an argument with
+/// a space in it - `run BUSYBOX6.EXE ash -c "for i in 1 2 3; do echo $i;
+/// done"` is one word to the program and six to anything that splits on
+/// spaces. Without this there was no way to hand a shell a script from
+/// this prompt at all.
+///
+/// Single and double quotes both group and neither is interpreted
+/// inside the other, which is the simple half of what a real shell does.
+/// There is no escaping: a quote cannot appear inside a quoted word.
+/// Said plainly rather than half-implemented, because a backslash rule
+/// that only sometimes works is worse than none.
+fn split_words(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            out.push(&line[start..i]);
+            // Past the closing quote, or past the end if there was none -
+            // an unterminated quote takes the rest of the line, which is
+            // the least surprising thing to do with a typo.
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        out.push(&line[start..i]);
+    }
+    out
 }

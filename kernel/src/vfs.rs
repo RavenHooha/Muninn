@@ -217,21 +217,37 @@ pub fn write(name: &str, data: &[u8]) -> Option<String> {
 /// Numbers start at 1 so that zero is always "no file", which saves
 /// every caller from inventing its own sentinel.
 pub fn open(name: &str) -> Option<u64> {
-    let volume = {
-        let mounts = MOUNTS.lock();
-        let mut which = None;
-        for (i, m) in mounts.iter().enumerate() {
-            let root = m.fs.root_cluster;
-            if let Some(entries) = with_disk(m.disk, |b| m.fs.list(b, root)) {
-                if entries.iter().any(|e| !e.directory && e.name.eq_ignore_ascii_case(name)) {
-                    which = Some(i);
-                    break;
-                }
+    // Through `walk`, so a path with directories in it works. This used
+    // to list the root and compare names against it, which meant only a
+    // file sitting in the root could be opened at all.
+    let (volume, is_dir) = {
+        let mut mounts = MOUNTS.lock();
+        let mut found = None;
+        for i in 0..mounts.len() {
+            let (disk, entry) = {
+                let m = &mounts[i];
+                (m.disk, with_disk(m.disk, |b| m.fs.walk(b, name)).flatten())
+            };
+            let _ = disk;
+            if let Some(e) = entry {
+                found = Some((i, e.directory));
+                break;
             }
         }
-        which?
+        let _ = &mut mounts;
+        found?
     };
-    let data = read(name)?;
+
+    // A directory opens, and holds no bytes.
+    //
+    // A program asks for a handle on a directory to keep a reference to
+    // it - a shell opens `.` at startup so it can come back to it - and
+    // refusing meant `busybox ash` exited before running anything, with
+    // an error message that was empty because the failure had no errno
+    // behind it. Reading one gives zero bytes, which is the one honest
+    // answer: a FAT directory's cluster holds records, not contents, and
+    // handing those back as file bytes is plausible nonsense.
+    let data = if is_dir { alloc::vec::Vec::new() } else { read(name)? };
 
     let mut open = OPEN.lock();
     let slot = open.iter().position(|s| s.is_none()).unwrap_or_else(|| {

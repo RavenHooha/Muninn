@@ -528,7 +528,17 @@ fn run_cmd(args: &[&str], _: &mut Ctx) {
         if i > 0 {
             line.push(' ');
         }
-        line.push_str(word);
+        // A word that was quoted at this prompt has to be quoted again
+        // on the way out, or the program splits it a second time: the
+        // whole point of `ash -c "echo one two"` is that the script is
+        // one argument.
+        if word.contains(' ') {
+            line.push('"');
+            line.push_str(word);
+            line.push('"');
+        } else {
+            line.push_str(word);
+        }
     }
 
     let started = unsafe { crate::user::spawn_process(name, &line) };

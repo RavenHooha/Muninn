@@ -2451,6 +2451,7 @@ pub unsafe extern "win64" fn GetEnvironmentVariableA(
 // ---- enumerating a directory -----------------------------------------
 
 const SYS_ENTRY: u64 = 19;
+const SYS_STATUS: u64 = 20;
 
 /// `WIN32_FIND_DATAA`, which a program reads field by field. The offsets
 /// are what matter: attributes first, three times, then the sizes, then
@@ -3104,13 +3105,26 @@ pub unsafe extern "win64" fn GetProcessTimes(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetExitCodeProcess(_handle: Handle, code: *mut u32) -> i32 {
+pub unsafe extern "win64" fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32 {
     unsafe {
-        if !code.is_null() {
-            // STILL_ACTIVE, because nothing here can report another
-            // process's result and claiming zero would read as success.
-            *code = 259;
+        if code.is_null() {
+            return 0;
         }
+        // A handle from `CreateProcess` is the thread's slot plus one.
+        let slot = (handle as usize).wrapping_sub(1);
+        if handle.is_null() {
+            *code = 259; // STILL_ACTIVE
+            return 1;
+        }
+        if call(SYS_JOINED, slot as u64, 0, 0) == 0 {
+            *code = 259;
+            return 1;
+        }
+        // The real answer, now that a finished program's exit status is
+        // kept rather than discarded. This used to always say
+        // STILL_ACTIVE, which a shell reads as "the command has not
+        // finished" forever.
+        *code = call(SYS_STATUS, slot as u64, 0, 0) as u32;
     }
     1
 }

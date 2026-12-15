@@ -133,6 +133,11 @@ pub struct Thread {
     pub ctx: Context,
     pub name: &'static str,
     pub done: bool,
+    /// What the program this thread was running exited with, once it
+    /// has. A shell needs this: `$?` is the whole point of running a
+    /// command, and "it finished" without "it finished with what" is
+    /// not enough to decide whether the next command should run.
+    pub status: u64,
     /// The process this thread is running in ring 3, if any. Null for
     /// a thread that is only ever the kernel's.
     pub process: *mut crate::process::Process,
@@ -184,6 +189,7 @@ impl Thread {
             ctx: Context::empty(),
             name,
             done: false,
+            status: 0,
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
             start_arg: 0,
@@ -223,6 +229,7 @@ impl Thread {
             ctx: Context { rsp: p as u64 },
             name,
             done: false,
+            status: 0,
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
             start_arg: 0,
@@ -293,6 +300,27 @@ pub fn start_arg() -> u64 {
 }
 
 /// Whether a thread has finished. A program waiting on one asks this.
+/// What a finished thread's program exited with. Zero while it runs,
+/// which is indistinguishable from a program that exited with zero -
+/// so ask `finished` first.
+pub fn status(slot: usize) -> u64 {
+    unsafe {
+        let t = threads();
+        t.list.get(slot).map(|th| th.status).unwrap_or(0)
+    }
+}
+
+/// Records what the program exited with, before the thread is marked
+/// done - a waiter that sees `done` must be able to read the status.
+pub fn set_status(slot: usize, status: u64) {
+    unsafe {
+        let t = threads();
+        if let Some(th) = t.list.get_mut(slot) {
+            th.status = status;
+        }
+    }
+}
+
 pub fn finished(slot: usize) -> bool {
     unsafe {
         let t = threads();

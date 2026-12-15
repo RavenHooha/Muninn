@@ -29,6 +29,8 @@ unsafe extern "system" {
 #[link(name = "msvcrt", kind = "raw-dylib")]
 unsafe extern "C" {
     fn sprintf(into: *mut u8, fmt: *const u8, ...) -> i32;
+    fn _vscprintf(fmt: *const u8, args: *const u64) -> i32;
+    fn _vsnprintf(into: *mut u8, size: usize, fmt: *const u8, args: *const u64) -> i32;
     fn strcmp(a: *const u8, b: *const u8) -> i32;
     fn strlen(s: *const u8) -> usize;
     fn atoi(s: *const u8) -> i32;
@@ -195,6 +197,53 @@ pub extern "win64" fn start() -> ! {
         if values != [1, 1, 3, 4, 5, 9] {
             FAILURES += 1;
             say(out, b"  WRONG qsort\n");
+        }
+
+        // The two every error message in busybox is built with. Checked
+        // because `busybox ash` was printing its own name and nothing
+        // else, and the message was being assembled from these two
+        // numbers - so whichever of them was wrong decided where the
+        // newline landed.
+        //
+        // The contracts differ and both matter: `_vscprintf` says how
+        // long the result would be and never fails, while `_vsnprintf`
+        // returns -1 when the result did not fit, which is Microsoft's
+        // and not the C standard's.
+        {
+            // One argument, in a home area of this function's own.
+            let word = b"ash\0".as_ptr() as u64;
+            let args = [word, 0u64, 0u64, 0u64];
+            let n = _vscprintf(b"%s: not found\0".as_ptr(), args.as_ptr());
+            if n != 14 {
+                FAILURES += 1;
+                say(out, b"  WRONG _vscprintf length\n");
+            }
+
+            let mut room = [0u8; 32];
+            let fits = _vsnprintf(room.as_mut_ptr(), 32, b"%s: not found\0".as_ptr(),
+                                  args.as_ptr());
+            if fits != 14 || &room[..14] != b"ash: not found" {
+                FAILURES += 1;
+                say(out, b"  WRONG _vsnprintf when it fits\n");
+            }
+
+            // Exactly enough for the text and its terminator.
+            let mut exact = [0u8; 15];
+            let snug = _vsnprintf(exact.as_mut_ptr(), 15, b"%s: not found\0".as_ptr(),
+                                  args.as_ptr());
+            if snug != 14 {
+                FAILURES += 1;
+                say(out, b"  WRONG _vsnprintf at exactly the right size\n");
+            }
+
+            // One byte short, where Microsoft's answer is -1.
+            let mut tight = [0u8; 8];
+            let cut = _vsnprintf(tight.as_mut_ptr(), 8, b"%s: not found\0".as_ptr(),
+                                 args.as_ptr());
+            if cut != -1 {
+                FAILURES += 1;
+                say(out, b"  WRONG _vsnprintf when it does not fit\n");
+            }
         }
 
         if FAILURES == 0 {

@@ -100,6 +100,8 @@ pub const SYS_APPEND: u64 = 18;
 /// a directory is quadratic in its length, which for a directory nothing
 /// here fills with thousands of files is a cost nobody pays.
 pub const SYS_ENTRY: u64 = 19;
+/// `status(thread)` - what the program that thread ran exited with.
+pub const SYS_STATUS: u64 = 20;
 
 /// What a call returns when it will not do what was asked. Not an
 /// errno - there is no errno yet, and inventing one before anything
@@ -336,6 +338,10 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_JOINED => {
             if crate::thread::finished(r.rdi as usize) { 1 } else { 0 }
         }
+        // What a finished program exited with. Asked after `joined`
+        // says it has; a running one reports zero, which is why the two
+        // are separate calls rather than one that tries to mean both.
+        SYS_STATUS => crate::thread::status(r.rdi as usize),
         // This thread leaves ring 3; the process carries on without it.
         //
         // The difference from `exit` is the whole reason it exists: exit

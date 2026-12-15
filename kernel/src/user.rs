@@ -2112,6 +2112,12 @@ extern "C" fn process_runner() -> ! {
     let process = crate::thread::start_arg();
     let status = unsafe { run_prepared(process) };
     crate::serial_println!("  a program started by another finished with {:?}", status);
+    // Before `finish`, which is what a waiter watches: a waiter that saw
+    // the thread end and then read the status would race the write.
+    crate::thread::set_status(
+        crate::thread::current_slot(),
+        status.unwrap_or(u64::MAX),
+    );
     unsafe { release(process, &mut crate::memory::GlobalFrames) };
     crate::thread::finish()
 }
