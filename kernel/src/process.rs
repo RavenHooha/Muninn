@@ -468,19 +468,17 @@ pub fn fs_base() -> u64 {
     current().map_or(0, |p| p.fs_base.load(core::sync::atomic::Ordering::Relaxed))
 }
 
-/// Every distinct pipe end a descriptor table names.
+/// Every distinct pipe handle a descriptor table names.
 ///
-/// Distinct is the point. `dup2` makes a second descriptor for the same
-/// end, and a process holds that end once however many of its numbers
-/// point at it - so counting slots rather than ends would have a
-/// pipeline's reader hold the read end twice and never let go.
-pub fn pipe_ends(table: &[u64; MAX_DESCRIPTORS]) -> alloc::vec::Vec<u64> {
+/// Distinct by handle, which is now the same thing as distinct by
+/// reference: two descriptors naming one pipe end hold two handles,
+/// because `dup` duplicates the handle rather than aliasing it. The same
+/// handle under two numbers happens only when a program asks for that,
+/// and then it genuinely is one reference.
+pub fn pipe_handles(table: &[u64; MAX_DESCRIPTORS]) -> alloc::vec::Vec<u64> {
     let mut out: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     for handle in table.iter() {
-        if *handle != 0
-            && crate::syscall::pipe_end(*handle).is_some()
-            && !out.contains(handle)
-        {
+        if *handle != 0 && crate::syscall::is_pipe(*handle) && !out.contains(handle) {
             out.push(*handle);
         }
     }

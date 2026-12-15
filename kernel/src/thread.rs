@@ -133,6 +133,51 @@ pub struct Thread {
     pub ctx: Context,
     pub name: &'static str,
     pub done: bool,
+    /// Whether this thread has actually given up its core.
+    ///
+    /// Separate from `waiting` because the two happen at different
+    /// moments, and the gap between them is the whole race: a thread
+    /// says what it is waiting for, *then* checks its condition, *then*
+    /// sleeps. A wake arriving in the middle clears `waiting`, so the
+    /// sleep does not happen and the thread goes round again - which is
+    /// the correct answer, because the thing it was waiting for has
+    /// already happened.
+    ///
+    /// Arming before checking is what makes that work. Checking first
+    /// and arming after leaves a window where the wake lands on a thread
+    /// that has not said it is waiting yet, and the thread then sleeps
+    /// holding a condition that is already true.
+    pub asleep: bool,
+    /// What this thread is waiting for, if anything.
+    ///
+    /// A thread that is waiting is not chosen, so the core goes to
+    /// something that can use it. Everything used to wait by yielding
+    /// and asking again, which works and means a waiting thread is
+    /// indistinguishable from a busy one - with four cores and three
+    /// waiters, three cores spin.
+    ///
+    /// Advisory, not a promise. If nothing at all is runnable the
+    /// waiting thread is woken and asks its own question again, which
+    /// is exactly the old behaviour - so a wait nothing will ever
+    /// satisfy degrades to a spin rather than stopping the machine.
+    pub waiting: Option<Wait>,
+    /// When to stop waiting regardless of whether anything woke this.
+    ///
+    /// Waiting has a race that no amount of care in the waker removes: a
+    /// thread finds its condition false, and the condition becomes true
+    /// before the thread has said what it is waiting for. The wake goes
+    /// nowhere and the thread sleeps holding a condition that is already
+    /// satisfied. Closing that properly means registering the wait while
+    /// still holding the lock that guards the condition, and then
+    /// yielding with it held, which is worse.
+    ///
+    /// So a wait expires. A lost wake costs a millisecond rather than
+    /// forever, and the thread asks its own question again - which is
+    /// what every one of these loops did before there was any waiting,
+    /// on every pass. This is not a rigorous solution and it is a
+    /// bounded one, which is the property that matters: nothing here
+    /// can hang on a wait.
+    pub waiting_until: u64,
     /// What the program this thread was running exited with, once it
     /// has. A shell needs this: `$?` is the whole point of running a
     /// command, and "it finished" without "it finished with what" is
@@ -189,6 +234,9 @@ impl Thread {
             ctx: Context::empty(),
             name,
             done: false,
+            asleep: false,
+            waiting: None,
+            waiting_until: 0,
             status: 0,
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
@@ -229,6 +277,9 @@ impl Thread {
             ctx: Context { rsp: p as u64 },
             name,
             done: false,
+            asleep: false,
+            waiting: None,
+            waiting_until: 0,
             status: 0,
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
@@ -350,6 +401,117 @@ pub fn set_teb(at: u64) {
 /// caller safe: the timer cannot fire partway through the list walk and
 /// find `current` pointing at a thread it has already switched away
 /// from.
+/// What a thread can be waiting for.
+///
+/// Four reasons, which is every reason anything here waits. Deliberately
+/// a closed set rather than a condition variable: a reason that can be
+/// compared for equality is a reason a waker can name, and naming it is
+/// the whole mechanism.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wait {
+    /// Bytes to appear in a pipe.
+    PipeData(usize),
+    /// Room to appear in a pipe.
+    PipeRoom(usize),
+    /// Another thread to finish.
+    Thread(usize),
+    /// A moment, as a reading of the cycle counter. The only wait that
+    /// needs no waker - the scheduler compares the clock.
+    Until(u64),
+}
+
+impl Thread {
+    /// Whether this thread can be given a core.
+    fn runnable(&self) -> bool {
+        if self.done {
+            return false;
+        }
+        match self.waiting {
+            Some(Wait::Until(when)) if self.asleep => crate::time::cycles() >= when,
+            // Armed but not yet asleep is still runnable: the thread has
+            // said what it wants and has not stopped for it.
+            _ if !self.asleep => true,
+            // Asleep. Woken by its backstop if nothing else woke it,
+            // which should be rare now that arming comes first.
+            _ => crate::time::cycles() >= self.waiting_until,
+        }
+    }
+}
+
+/// Says what this thread is about to wait for, without waiting yet.
+///
+/// Called *before* the condition is checked. A wake that arrives between
+/// this and `sleep` cancels the sleep, which is the right answer: the
+/// thing being waited for has happened. Checking first and arming after
+/// loses that wake and sleeps on a condition that is already true - the
+/// bug this ordering exists to prevent, and the one that cost a run of
+/// the pipe check before it was understood.
+pub fn arm(reason: Wait) {
+    unsafe {
+        let t = threads();
+        let current = t.current;
+        t.list[current].waiting = Some(reason);
+        t.list[current].asleep = false;
+    }
+}
+
+/// Gives up the core, if nothing has cancelled the wait since it was
+/// armed.
+///
+/// The caller is in a loop: arm, check, sleep, repeat. It must check its
+/// own condition again on waking, because being woken means the
+/// condition *may* hold - two readers woken by one byte, and only one
+/// of them gets it.
+pub fn sleep() {
+    // How long a lost wake can cost. With arming before checking there
+    // should not be one; this is the backstop that makes "cannot hang"
+    // a property of the design rather than of the care taken at each
+    // call site.
+    let bound = crate::time::ms(1).max(1);
+    let armed = unsafe {
+        let t = threads();
+        let current = t.current;
+        if t.list[current].waiting.is_some() {
+            t.list[current].asleep = true;
+            t.list[current].waiting_until = crate::time::cycles() + bound;
+            true
+        } else {
+            false
+        }
+    };
+    if armed {
+        yield_now();
+    }
+}
+
+/// Stops arming, for a thread that has got what it wanted.
+pub fn disarm() {
+    unsafe {
+        let t = threads();
+        let current = t.current;
+        t.list[current].waiting = None;
+        t.list[current].asleep = false;
+        t.list[current].waiting_until = 0;
+    }
+}
+
+/// Wakes everything waiting for one thing.
+///
+/// Everything, not one: which waiter should get the byte is not this
+/// function's business, and a waker that picks wrongly leaves a thread
+/// asleep with its condition true.
+pub fn wake(reason: Wait) {
+    unsafe {
+        let t = threads();
+        for th in t.list.iter_mut() {
+            if th.waiting == Some(reason) {
+                th.waiting = None;
+                th.asleep = false;
+            }
+        }
+    }
+}
+
 pub fn yield_now() {
     let was_on = x86_64::instructions::interrupts::are_enabled();
     x86_64::instructions::interrupts::disable();
@@ -368,12 +530,18 @@ pub fn yield_now() {
         let mut to = from;
         for step in 1..=n {
             let i = (from + step) % n;
-            if !t.list[i].done {
+            if t.list[i].runnable() {
                 to = i;
                 break;
             }
         }
+        // Nothing else can run. The thread that asked to wait is woken
+        // instead of the machine stopping: it asks its own question
+        // again, which is the behaviour everything had before there was
+        // any waiting at all.
         if to == from {
+            t.list[from].waiting = None;
+            t.list[from].asleep = false;
             if was_on {
                 x86_64::instructions::interrupts::enable();
             }
@@ -674,10 +842,15 @@ pub fn runnable() -> usize {
 }
 
 pub fn finish() -> ! {
-    unsafe {
+    let which = unsafe {
         let t = threads();
         t.list[t.current].done = true;
-    }
+        t.current
+    };
+    // Whoever was waiting for this one. Without it a joiner sleeps until
+    // the scheduler's no-runnable-threads escape wakes it, which works
+    // and takes a whole timeslice to notice.
+    wake(Wait::Thread(which));
     loop {
         yield_now();
         x86_64::instructions::hlt();

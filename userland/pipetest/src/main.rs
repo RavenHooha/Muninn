@@ -170,6 +170,17 @@ pub extern "win64" fn start() -> ! {
 
     if let Some(given) = unsafe { trailing_number() } {
         let read_end = given as usize as Handle;
+        // The child inherits every handle its parent held, including the
+        // write end it has no use for - and a reader that is also a
+        // writer never reaches the end of the stream, because it is
+        // waiting for itself. Closing the end you do not use is what a
+        // program with a pipe is supposed to do and is not optional
+        // here.
+        //
+        // The parent's write end is the read end's handle plus one: they
+        // are handed out together, read first. Knowing that is a liberty
+        // this test takes because it made both.
+        unsafe { CloseHandle((given as usize + 1) as Handle) };
         let mut buffer = [0u8; 64];
         let mut total = 0usize;
         loop {

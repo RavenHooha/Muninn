@@ -1912,6 +1912,12 @@ unsafe extern "system" {
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn muninn_descriptor(what: u64, which: u64, handle: u64) -> u64;
+    fn DuplicateHandle(
+        source_process: *mut c_void, source: *mut c_void,
+        target_process: *mut c_void, target: *mut *mut c_void,
+        access: u32, inherit: i32, options: u32,
+    ) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
 }
 
 /// What `CreateProcess` writes back: two handles and two ids.
@@ -2170,12 +2176,17 @@ pub unsafe extern "C" fn _open_osfhandle(handle: isize, _flags: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _dup(descriptor: i32) -> i32 {
     unsafe {
-        // The same handle under a second number. Closing either closes
-        // the file, which is wrong - a real `dup` duplicates the handle
-        // so the file stays open until both are closed - and is what can
-        // be done without a `DuplicateHandle`.
         let h = handle_for(descriptor);
-        if h.is_null() { -1 } else { descriptor_for(h) }
+        if h.is_null() {
+            return -1;
+        }
+        // A duplicate, so the two descriptors are independent - which is
+        // what `dup` means and what this could not do before a handle
+        // was a thing that could be duplicated.
+        let mut copy = h;
+        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(),
+                        &mut copy, 0, 0, 0);
+        descriptor_for(copy)
     }
 }
 
@@ -2188,10 +2199,19 @@ pub unsafe extern "C" fn _dup2(from: i32, to: i32) -> i32 {
         }
         // Including the standard three, which this used to refuse - and
         // redirecting one of those is the only thing anybody calls this
-        // for. `cmd > file` and `a | b` are both this call. The refusal
-        // dates from when the standard descriptors were not in this
-        // table at all; they are now, so there is nothing special to do.
-        set_descriptor(to, h);
+        // for. `cmd > file` and `a | b` are both this call.
+        //
+        // A *duplicate*, not the same handle under a second number. A
+        // program redirects a pipe onto its standard output and then
+        // closes the descriptor it redirected from, expecting the
+        // redirection to survive - which it only does if the two
+        // descriptors hold different handles. Aliasing them made every
+        // way of counting who still holds a pipe wrong, in one direction
+        // or the other, twice.
+        let mut copy = h;
+        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(),
+                        &mut copy, 0, 0, 0);
+        set_descriptor(to, copy);
 
         // And the stream that reads through that descriptor stops being
         // a console. Otherwise its bytes go to the screen: the write

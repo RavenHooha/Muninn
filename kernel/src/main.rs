@@ -2018,6 +2018,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     shell_pipeline();
     modern_imports();
     a_large_file();
+    waiting_gives_up_the_core();
     a_window();
 
     match exec::pending() {
@@ -3657,4 +3658,78 @@ fn a_large_file() {
         check::record("a large file streams through a pipe", false,
                       "the count at the far end is not the size of the file");
     }
+}
+
+/// A thread that waits is a thread that is not on a core.
+///
+/// Everything that waited here used to yield and ask again: a pipe with
+/// nothing in it, a join, a sleep. That works and makes a waiting thread
+/// indistinguishable from a busy one - with four cores and three
+/// waiters, three cores spin. The scheduler now skips a thread that is
+/// waiting, so the core goes to something that can use it.
+///
+/// Two things are checked, because either alone can be true while the
+/// other is false. That the sleep lasts about as long as it was asked
+/// to - which also tests the deadline arithmetic, and that arithmetic
+/// was wrong until today: the shim assumed three million cycles to the
+/// millisecond on every processor, and this machine runs at 3.294 GHz,
+/// so every sleep was nine percent short. And that something else
+/// actually ran meanwhile, which is the whole point and which a sleep of
+/// the right length says nothing about.
+static SPINNER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SPINNER_STOP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn spinner() -> ! {
+    while !SPINNER_STOP.load(core::sync::atomic::Ordering::Relaxed) {
+        SPINNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        thread::yield_now();
+    }
+    thread::finish()
+}
+
+fn waiting_gives_up_the_core() {
+    use core::sync::atomic::Ordering;
+
+    serial_println!("");
+    serial_println!("  ---- waiting ----");
+
+    const ASKED: u64 = 200;
+
+    SPINNER.store(0, Ordering::Relaxed);
+    SPINNER_STOP.store(false, Ordering::Relaxed);
+    thread::spawn("spinner", spinner);
+    // Let it get going, so a count of zero means the sleeper never gave
+    // the core up rather than that the counter never started.
+    thread::yield_now();
+    let before = SPINNER.load(Ordering::Relaxed);
+
+    let began = time::cycles();
+    thread::arm(thread::Wait::Until(began + ASKED * time::ms(1).max(1)));
+    thread::sleep();
+    thread::disarm();
+    let took = time::ms_since(began);
+    let turns = SPINNER.load(Ordering::Relaxed) - before;
+    SPINNER_STOP.store(true, Ordering::Relaxed);
+
+    serial_println!("  asked for {} ms, slept {} ms, something else ran {} time(s)",
+                    ASKED, took, turns);
+
+    // Generous at both ends. The point is that it is neither nothing nor
+    // forever: a sleep that returns immediately is not a sleep, and one
+    // that takes seconds means the deadline is being measured in the
+    // wrong units.
+    let about_right = (ASKED / 2..ASKED * 3).contains(&took);
+    if !about_right {
+        check::record("waiting gives up the core", false,
+                      "a sleep did not last about as long as it was asked to");
+        return;
+    }
+    if turns < 10 {
+        check::record("waiting gives up the core", false,
+                      "the sleep was the right length but nothing else got the core");
+        return;
+    }
+    check::record("waiting gives up the core", true,
+                  "a sleeping thread was skipped by the scheduler and woke on time");
 }

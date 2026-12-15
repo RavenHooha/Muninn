@@ -202,6 +202,7 @@ pub unsafe extern "win64" fn CreatePipe(
         }
         *read_end = (both & 0xFFFF_FFFF) as usize as Handle;
         *write_end = (both >> 32) as usize as Handle;
+        set_error(ERROR_SUCCESS);
     }
     1
 }
@@ -1484,7 +1485,10 @@ pub extern "win64" fn WaitForSingleObject(handle: Handle, _ms: u32) -> u32 {
         if unsafe { call(SYS_JOINED, (which - 1) as u64, 0, 0) } != 0 {
             return WAIT_OBJECT_0;
         }
-        unsafe { call(SYS_YIELD, 0, 0, 0) };
+        // Gives the core up until that thread finishes, rather than
+        // asking again in a loop. Asked afresh afterwards because being
+        // woken means the answer may have changed, not that it has.
+        unsafe { call(SYS_REST, 0, (which - 1) as u64, 0) };
     }
 }
 
@@ -1527,14 +1531,16 @@ pub extern "win64" fn Sleep(ms: u32) {
     // somebody else go now" - and falls out of this without a branch:
     // the loop body runs once, yields, and the condition is already
     // satisfied.
-    let start = unsafe { call(SYS_UPTIME, 0, 0, 0) };
-    let want = ms as u64 * 3_000_000;
-    loop {
+    if ms == 0 {
+        // "Let somebody else go now", which is a yield and not a sleep.
         unsafe { call(SYS_YIELD, 0, 0, 0) };
-        if unsafe { call(SYS_UPTIME, 0, 0, 0) }.wrapping_sub(start) >= want {
-            return;
-        }
+        return;
     }
+    // The kernel works out the deadline, because it knows what a
+    // millisecond is in cycles on this machine and this does not - the
+    // three-million figure this used was a guess that is wrong on every
+    // processor but one.
+    unsafe { call(SYS_REST, 1, ms as u64, 0) };
 }
 
 /// Lets another thread run, without claiming to have slept.
@@ -2785,6 +2791,8 @@ const SYS_WINDOW: u64 = 29;
 const SYS_KEY: u64 = 30;
 const SYS_TRUNCATE: u64 = 31;
 const SYS_GLYPH: u64 = 32;
+const SYS_REST: u64 = 33;
+const SYS_CLONE: u64 = 34;
 
 /// A handle with this in its high byte is one end of a pipe, and the
 /// extra bit says which end. The kernel uses the same encoding, because
@@ -3485,12 +3493,15 @@ pub unsafe extern "win64" fn DuplicateHandle(
     target: *mut Handle, _access: u32, _inherit: i32, _options: u32,
 ) -> i32 {
     unsafe {
-        // The same handle, not a copy. Closing either closes the object,
-        // which is wrong in the way `_dup` is wrong and for the same
-        // reason: there is no handle table to duplicate an entry in.
-        if !target.is_null() {
-            *target = source;
+        if target.is_null() {
+            return 0;
         }
+        // A real second handle for a pipe end, because that is the one
+        // kind of handle here with something to count. Everything else
+        // comes back unchanged, which is what this did for everything
+        // before - and was wrong for pipes in a way that took two
+        // attempts at the arithmetic to see.
+        *target = call(SYS_CLONE, source as u64, 0, 0) as usize as Handle;
     }
     1
 }

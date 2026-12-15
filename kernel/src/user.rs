@@ -1492,9 +1492,9 @@ pub unsafe fn release(
     // to be released - and those pages are marked shared, so the walk
     // that frees the process leaves them for this.
     crate::window::close_all(process.id);
-    for handle in crate::process::pipe_ends(&process.descriptors.lock()) {
-        if let Some((index, writing)) = crate::syscall::pipe_end(handle) {
-            crate::pipe::close(index, writing);
+    for handle in crate::process::pipe_handles(&process.descriptors.lock()) {
+        if let Some(h) = crate::syscall::pipe_slot(handle) {
+            crate::pipe::close_handle(h);
         }
     }
     // Taken out of the process rather than beside it, so a process
@@ -2321,13 +2321,15 @@ pub unsafe fn spawn_process_with(
         Some(parent) => *parent.descriptors.lock(),
         None => [0u64; crate::process::MAX_DESCRIPTORS],
     };
-    // Each inherited pipe end is one more holder, so the child closing
-    // the end it does not need leaves the pipe standing for whoever
-    // does. Per distinct end, not per slot - `dup2` gives an end a
-    // second number and the child still holds it once.
-    for handle in crate::process::pipe_ends(&descriptors) {
-        if let Some((index, writing)) = crate::syscall::pipe_end(handle) {
-            crate::pipe::hold(index, writing);
+    // Each inherited pipe handle is one more holder of that handle, so
+    // the child closing the end it does not need leaves the pipe
+    // standing for whoever does. Handle values are the whole system's
+    // here - unlike Windows, where the same number in a child is a
+    // different entry in that process's own table - so inheriting is
+    // counting, not copying.
+    for handle in crate::process::pipe_handles(&descriptors) {
+        if let Some(h) = crate::syscall::pipe_slot(handle) {
+            crate::pipe::inherit(h);
         }
     }
     for handle in &inherited {

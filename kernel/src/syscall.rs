@@ -160,19 +160,47 @@ pub const SYS_TRUNCATE: u64 = 31;
 /// height in the high ones. With a null buffer it reports the size of a
 /// character cell and writes nothing.
 pub const SYS_GLYPH: u64 = 32;
+/// `rest(what, which)` - give up the core until something happens.
+///
+/// `what` 0 waits for a thread to finish, 1 waits for a number of
+/// milliseconds. Both used to be a spin: `WaitForSingleObject` asked
+/// whether a thread was done in a loop, and `Sleep` watched the clock -
+/// so a program that waited held the processor for as long as it waited.
+pub const SYS_REST: u64 = 33;
+/// `clone(handle)` - a second handle on the same thing.
+///
+/// What `DuplicateHandle` is, and what `dup2` needs: two descriptors
+/// naming one pipe end must hold two handles, or closing either closes
+/// both. Only a pipe handle can be cloned; anything else comes back
+/// unchanged, which is what every other handle here already behaved as.
+pub const SYS_CLONE: u64 = 34;
 
-/// A handle with this in its high byte is one end of a pipe. Handles
-/// here are small numbers rather than entries in a table, so the kind of
-/// thing a handle refers to has to be in the number.
+/// A handle with this in its high byte is one end of a pipe. The low
+/// bits are which open handle, not which pipe: two handles can name the
+/// same end and be closed independently, which is what `dup` means and
+/// what counting per pipe could not express.
 pub const PIPE_MARK: u64 = 0x5000_0000;
-/// And this bit says it is the writing end.
-pub const PIPE_WRITER: u64 = 0x0080_0000;
 
+/// Whether a handle is a pipe's at all.
+pub fn is_pipe(handle: u64) -> bool {
+    handle & 0xFF00_0000 == PIPE_MARK
+}
+
+/// Which pipe and which end a handle names.
 pub fn pipe_end(handle: u64) -> Option<(usize, bool)> {
-    if handle & 0xFF00_0000 != PIPE_MARK {
+    if !is_pipe(handle) {
         return None;
     }
-    Some(((handle & 0xFFFF) as usize, handle & PIPE_WRITER != 0))
+    crate::pipe::resolve((handle & 0xFFFF) as usize)
+}
+
+/// The handle entry a pipe handle refers to.
+pub fn pipe_slot(handle: u64) -> Option<usize> {
+    if is_pipe(handle) {
+        Some((handle & 0xFFFF) as usize)
+    } else {
+        None
+    }
 }
 
 /// What a call returns when it will not do what was asked. Not an
@@ -312,15 +340,13 @@ extern "C" fn dispatch(r: &mut Regs) {
             }
         }
         SYS_CLOSE => {
-            if pipe_end(r.rdi).is_some() {
-                // Nothing to do. A process's hold on a pipe end belongs
-                // to its descriptor table, and clearing the descriptor
-                // is what releases it - closing here as well would drop
-                // the hold twice when two numbers name one end, which is
-                // exactly what `dup2` arranges.
-                //
-                // What ends the stream for a reader is still the last
-                // writer letting go; it just happens through the table.
+            if let Some(h) = pipe_slot(r.rdi) {
+                // A real close again, now that a handle is its own
+                // object: two descriptors naming one end hold two
+                // handles, so dropping one says nothing about the other.
+                // This was a no-op for a while because counting per
+                // process made every honest version of it wrong.
+                crate::pipe::close_handle(h);
                 return_zero()
             } else if crate::vfs::close(r.rdi) {
                 0
@@ -479,16 +505,46 @@ extern "C" fn dispatch(r: &mut Regs) {
             if crate::shm::close(r.rdi) { 0 } else { REFUSED }
         }
         SYS_PIPE => match crate::pipe::make() {
-            Some(index) => {
-                let read_end = PIPE_MARK | index as u64;
-                let write_end = PIPE_MARK | PIPE_WRITER | index as u64;
-                read_end | (write_end << 32)
+            Some((read_end, write_end)) => {
+                return_pair(PIPE_MARK | read_end as u64, PIPE_MARK | write_end as u64)
             }
             None => REFUSED,
         },
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
         SYS_WINDOW => window_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_KEY => crate::input::key().map_or(0, |c| c as u64),
+        SYS_CLONE => match pipe_slot(r.rdi) {
+            Some(h) => match crate::pipe::duplicate(h) {
+                Some(made) => PIPE_MARK | made as u64,
+                None => REFUSED,
+            },
+            None => r.rdi,
+        },
+        SYS_REST => match r.rdi {
+            0 => {
+                // Armed first for the same reason a pipe read is: the
+                // thread may finish between the question and the sleep.
+                crate::thread::arm(crate::thread::Wait::Thread(r.rsi as usize));
+                if crate::thread::finished(r.rsi as usize) {
+                    crate::thread::disarm();
+                } else {
+                    crate::thread::sleep();
+                    crate::thread::disarm();
+                }
+                0
+            }
+            1 => {
+                let until =
+                    crate::time::cycles() + r.rsi.saturating_mul(crate::time::ms(1).max(1));
+                // Nothing wakes a deadline but the clock, so there is
+                // no race to close - arming and sleeping are one act.
+                crate::thread::arm(crate::thread::Wait::Until(until));
+                crate::thread::sleep();
+                crate::thread::disarm();
+                0
+            }
+            _ => REFUSED,
+        },
         SYS_GLYPH => {
             // The size alone, for a caller laying text out before it
             // draws any.
@@ -532,24 +588,7 @@ extern "C" fn dispatch(r: &mut Regs) {
                         if (r.rsi as usize) >= table.len() {
                             REFUSED
                         } else {
-                            // The table owns this process's hold on a
-                            // pipe end, so changing a slot is where the
-                            // count changes. One hold per *end*, not per
-                            // slot: `dup2` gives an end a second number
-                            // and the process still holds it once.
-                            let before = crate::process::pipe_ends(&table);
                             table[r.rsi as usize] = r.rdx;
-                            let after = crate::process::pipe_ends(&table);
-                            for gone in before.iter().filter(|h| !after.contains(h)) {
-                                if let Some((i, w)) = pipe_end(*gone) {
-                                    crate::pipe::close(i, w);
-                                }
-                            }
-                            for fresh in after.iter().filter(|h| !before.contains(h)) {
-                                if let Some((i, w)) = pipe_end(*fresh) {
-                                    crate::pipe::hold(i, w);
-                                }
-                            }
                             r.rsi
                         }
                     }
@@ -561,13 +600,7 @@ extern "C" fn dispatch(r: &mut Regs) {
                         let mut found = REFUSED;
                         for i in 3..table.len() {
                             if table[i] == 0 {
-                                let before = crate::process::pipe_ends(&table);
                                 table[i] = r.rdx;
-                                if !before.contains(&r.rdx) {
-                                    if let Some((p, w)) = pipe_end(r.rdx) {
-                                        crate::pipe::hold(p, w);
-                                    }
-                                }
                                 found = i as u64;
                                 break;
                             }
@@ -728,19 +761,31 @@ fn read_pipe(index: usize, writing: bool, ptr: u64, len: u64) -> u64 {
         return u64::MAX;
     }
     let into = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) };
-    let mut spins = 0u32;
+    let mut rounds = 0u32;
     loop {
-        match crate::pipe::read(index, into) {
+        // Armed before the pipe is looked at, so a writer that puts
+        // bytes in between the look and the sleep cancels the sleep
+        // rather than being missed. The other order loses that wake.
+        crate::thread::arm(crate::thread::Wait::PipeData(index));
+        let answer = crate::pipe::read(index, into);
+        if !matches!(answer, crate::pipe::Read::Empty) {
+            crate::thread::disarm();
+        }
+        match answer {
             crate::pipe::Read::Got(n) => return n as u64,
             crate::pipe::Read::Done => return 0,
             crate::pipe::Read::Gone => return u64::MAX,
             crate::pipe::Read::Empty => {
-                crate::thread::yield_now();
-                spins += 1;
-                if spins > 1_000_000 {
-                    // A writer that never writes and never closes. The
-                    // end of the stream is the least wrong answer: a
-                    // reader gets to finish rather than hanging.
+                crate::thread::sleep();
+                rounds += 1;
+                // A writer that never writes and never closes. The end
+                // of the stream is the least wrong answer: a reader gets
+                // to finish rather than hanging. Each round is a real
+                // wait now, so this is thousands of seconds rather than
+                // the few milliseconds it used to be - which is why the
+                // pipe check was passing for the wrong reason.
+                if rounds > 30_000 {
+                    crate::thread::disarm();
                     return 0;
                 }
             }
@@ -780,21 +825,27 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
     }
 
     let mut put = 0usize;
-    let mut spins = 0u32;
+    let mut rounds = 0u32;
     while put < bytes.len() {
-        match crate::pipe::write(index, &bytes[put..]) {
+        crate::thread::arm(crate::thread::Wait::PipeRoom(index));
+        let answer = crate::pipe::write(index, &bytes[put..]);
+        if !matches!(answer, crate::pipe::Write::Full) {
+            crate::thread::disarm();
+        }
+        match answer {
             crate::pipe::Write::Put(n) => {
                 put += n;
-                spins = 0;
+                rounds = 0;
             }
             crate::pipe::Write::Full => {
-                crate::thread::yield_now();
-                spins += 1;
+                crate::thread::sleep();
+                rounds += 1;
                 // A reader that never reads would hold this forever.
                 // Giving up with a short write is what a real pipe does
                 // when a signal interrupts it, and the caller's loop
                 // handles it the same way.
-                if spins > 100_000 {
+                if rounds > 30_000 {
+                    crate::thread::disarm();
                     break;
                 }
             }
