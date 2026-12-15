@@ -236,17 +236,17 @@ pipes, shared memory, and exceptions all the way up to a C++ `throw`
 finding its `catch`. `busybox` off the internet runs scripts, loops and
 pipelines on it. Every piece of that is held down by a check.
 
+Both C++ table formats are read now: the fixed FH3 layout and the
+compressed FH4 one a recent compiler emits by default. The same program,
+built from one source each way, passes all four of its tests under both
+- so a C++ binary compiled by someone else can have its throws caught.
+
 What is owed now, in the order it matters:
 
-1. **`__CxxFrameHandler4`.** The C++ handler here reads the FH3 tables.
-   A recent MSVC emits FH4 - the same information in a compressed,
-   variable-length encoding - unless told `/d2FH4-`. Until it is read,
-   a C++ binary compiled by someone else cannot throw. This is the one
-   thing standing between the exception work and real software.
-2. **`msvcp140`.** The C++ standard library. Nothing that uses
-   `std::string` links without it.
-3. **A registry.** Windows installers assume one exists.
-4. **PCID.** Every address-space switch still flushes the TLB. It is in
+1. **`msvcp140`.** The C++ standard library. Nothing that uses
+   `std::string` links without it, which is most C++ written by anyone.
+2. **A registry.** Windows installers assume one exists.
+3. **PCID.** Every address-space switch still flushes the TLB. It is in
    the performance section as a decision that cannot be walked back,
    and there are many address spaces to switch between now.
 
@@ -446,8 +446,7 @@ exists.
   modern binary asks for its C runtime under those names and they all answer to
   the one C runtime here, which is what Wine does. `msvcp140` (the C++ library)
   and `vcruntime140` do not exist yet; `vcruntime` maps to the same place,
-  which now answers `__CxxFrameHandler3` and `_CxxThrowException` correctly
-  but not their FH4 equivalents.
+  which answers `_CxxThrowException` and both frame handlers.
 - **Threads** — *done.* `CreateThread`, `WaitForSingleObject`, `ExitThread`,
   and the kernel's threads under them.
 - **A heap that frees** — *done*, and `VirtualAlloc` is a real reserve-and-
@@ -465,7 +464,9 @@ exists.
   on that program's own stack and handed to its own dispatcher. `.pdata` and
   `.xdata` are read, the stack is walked, `__try`/`__except`/`__finally`
   work, and a C++ `throw` finds its `catch` with the object intact, running
-  destructors on the way. Only the FH3 table format - see the next action.
+  destructors on the way - in both table formats, including the compressed
+  one a recent compiler emits unless told otherwise. No rethrow and no
+  exception specifications.
 - **A registry** — not started. Windows installers assume one.
 
 ### Stage 2 — windows on screen — begun

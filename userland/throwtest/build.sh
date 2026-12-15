@@ -1,11 +1,12 @@
 #!/bin/sh
 # Builds the C++ throw/catch test with the Microsoft compiler.
 #
-# `/d2FH4-` asks for the older fixed-layout exception tables. A recent
-# compiler emits the compressed `__CxxFrameHandler4` format by default,
-# which holds the same information in a variable-length encoding and is
-# not read yet - so a binary built without this flag will not have its
-# throws caught, and will say so rather than misbehaving.
+# Built twice, because there are two formats for the same tables and
+# both are read now. `/d2FH4-` asks for the older fixed layout;
+# without it the compiler emits the compressed `__CxxFrameHandler4`
+# format, which is what it does by default and therefore what every C++
+# binary from anyone else looks like. One source, two formats, so a
+# difference in behaviour is a difference in reading them.
 #
 # No C runtime: the entry point is `start`, `/GS-` turns off the stack
 # cookie, and the exception machinery comes from the shim through the
@@ -24,8 +25,20 @@ cd "$here/out"
 "$msvc/bin/HostX64/x64/lib.exe" //nologo //DEF:"$(cygpath -w "$here/shim.def")" \
     //MACHINE:x64 //OUT:throwshim.lib >/dev/null
 rm -f throwshim.exp
+# Twice from the one source, which is the point: the program is
+# identical and only the shape of its exception tables differs, so a
+# difference in what it does is a difference in reading them.
 "$msvc/bin/HostX64/x64/cl.exe" //nologo //c //O1 //EHsc //GS- //Gs999999 //d2FH4- \
     //GR- //W3 "$(cygpath -w "$here/throwtest.cpp")" //Fo"throwtest.obj"
 "$msvc/bin/HostX64/x64/link.exe" //nologo //OUT:throwtest.exe //SUBSYSTEM:CONSOLE \
     //ENTRY:start //NODEFAULTLIB //OPT:NOICF throwtest.obj kernel32.lib throwshim.lib
 echo "built $(cygpath -w "$here/out/throwtest.exe")"
+
+# And again without `/d2FH4-`, which is to say the way the compiler
+# builds C++ unless told otherwise - so this is the one that stands for
+# every binary someone else compiled.
+"$msvc/bin/HostX64/x64/cl.exe" //nologo //c //O1 //EHsc //GS- //Gs999999 \
+    //GR- //W3 "$(cygpath -w "$here/throwtest.cpp")" //Fo"throw4test.obj"
+"$msvc/bin/HostX64/x64/link.exe" //nologo //OUT:throw4test.exe //SUBSYSTEM:CONSOLE \
+    //ENTRY:start //NODEFAULTLIB //OPT:NOICF throw4test.obj kernel32.lib throwshim.lib
+echo "built $(cygpath -w "$here/out/throw4test.exe")"

@@ -54,6 +54,7 @@ WANTED = [
     "Sleep", "GetTickCount", "QueryPerformanceCounter", "QueryPerformanceFrequency",
     "GetSystemTimeAsFileTime", "SetUnhandledExceptionFilter", "AddVectoredExceptionHandler", "RtlCaptureContext",
     "RtlLookupFunctionEntry", "RtlVirtualUnwind", "__C_specific_handler", "__CxxFrameHandler3",
+    "__CxxFrameHandler4",
     "_CxxThrowException", "__current_exception", "__current_exception_context", "_seh_filter_exe",
     "IMAGE_BASE", "muninn_start", "DLL_TABLE", "DLL_COUNT",
     "muninn_thread", "THREAD_STARTS", "CreateThread", "ExitThread",

@@ -80,6 +80,7 @@ PROGRAMS = [
 C_PROGRAMS = [
     ("trytest", "trytest.exe", "TRYTEST.EXE"),
     ("throwtest", "throwtest.exe", "THROWTST.EXE"),
+    ("throwtest", "throw4test.exe", "THROW4.EXE"),
 ]
 
 

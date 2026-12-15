@@ -3736,6 +3736,10 @@ struct Unwound {
     handler: u64,
     handler_data: u64,
     image_base: u64,
+    /// This function's own `.pdata` entry. The compressed C++ tables
+    /// write addresses relative to the start of the function and this is
+    /// what says where that is.
+    function_entry: u64,
 }
 
 /// `DISPATCHER_CONTEXT`, which a language handler reads to find out
@@ -3879,6 +3883,7 @@ unsafe fn run_cleanups_to(here: *mut u8, target_frame: u64, target_ip: u64, reco
             handler: 0,
             handler_data: 0,
             image_base: 0,
+            function_entry: 0,
         };
         for _ in 0..64 {
             // Already in the target frame: stop before leaving it.
@@ -3899,7 +3904,7 @@ unsafe fn run_cleanups_to(here: *mut u8, target_frame: u64, target_ip: u64, reco
                 let mut dispatch = DispatcherContext {
                     control_pc: control,
                     image_base: out.image_base,
-                    function_entry: 0,
+                    function_entry: out.function_entry,
                     establisher_frame: out.establisher_frame,
                     target_ip,
                     context: here,
@@ -4103,6 +4108,7 @@ pub unsafe extern "win64" fn muninn_dispatch(record: *mut u8, context: *mut u8) 
             handler: 0,
             handler_data: 0,
             image_base: 0,
+            function_entry: 0,
         };
         for _ in 0..64 {
             // Where the program was *in the frame about to be left*,
@@ -4120,7 +4126,7 @@ pub unsafe extern "win64" fn muninn_dispatch(record: *mut u8, context: *mut u8) 
             let mut dispatch = DispatcherContext {
                 control_pc: control,
                 image_base: out.image_base,
-                function_entry: 0,
+                function_entry: out.function_entry,
                 establisher_frame: out.establisher_frame,
                 target_ip: 0,
                 context,
@@ -4288,6 +4294,7 @@ pub unsafe extern "win64" fn RtlLookupFunctionEntry(
             handler: 0,
             handler_data: 0,
             image_base: 0,
+            function_entry: 0,
         };
         if call(SYS_UNWIND, 0, &mut out as *mut Unwound as u64, pc) == REFUSED {
             if !base.is_null() {
@@ -4325,6 +4332,7 @@ pub unsafe extern "win64" fn RtlVirtualUnwind(
             handler: 0,
             handler_data: 0,
             image_base: 0,
+            function_entry: 0,
         };
         if context.is_null()
             || call(SYS_UNWIND, context as u64, &mut out as *mut Unwound as u64, 0) == REFUSED
@@ -4520,11 +4528,11 @@ unsafe fn build_catch_object(
     base: u64,
     record: *mut u8,
     frame: u64,
-    handler: u64,
+    adjectives: u32,
+    slot_offset: u32,
     catchable: Option<u64>,
 ) {
     unsafe {
-        let slot_offset = field(handler, 2);
         if slot_offset == 0 {
             // `catch (...)` with nothing named, or a catch that does not
             // look at what it caught.
@@ -4532,7 +4540,6 @@ unsafe fn build_catch_object(
         }
         let slot = frame + slot_offset as u64;
         let object = (record.add(32 + 8) as *const u64).read_unaligned();
-        let adjectives = field(handler, 0);
 
         if adjectives & HT_IS_REFERENCE != 0 || catchable.is_none() {
             (slot as *mut u64).write_unaligned(object);
@@ -4667,7 +4674,8 @@ pub unsafe extern "win64" fn __CxxFrameHandler3(
                 // The object is copied first, because the frames below -
                 // including the one that threw, where the object lives -
                 // are about to be taken down.
-                build_catch_object(throw_base, record, frame, handler, catchable);
+                build_catch_object(throw_base, record, frame,
+                                   field(handler, 0), field(handler, 2), catchable);
 
                 let mut here = [0u8; CONTEXT_SIZE];
                 let walked = here.as_mut_ptr();
@@ -4688,6 +4696,453 @@ pub unsafe extern "win64" fn __CxxFrameHandler3(
                 let body: extern "win64" fn(u64, u64) -> u64 =
                     core::mem::transmute(base + field(handler, 3) as u64);
                 let carry_on = body(0, frame);
+
+                call(SYS_HANDLER, 1, 0, 0);
+                (walked.add(CTX_RIP) as *mut u64).write_unaligned(carry_on);
+                (walked.add(CTX_RSP) as *mut u64).write_unaligned(frame);
+                RtlRestoreContext(walked, core::ptr::null_mut())
+            }
+        }
+        CONTINUE_SEARCH
+    }
+}
+
+// ---------------------------------------------------------------------
+// The compressed tables: `__CxxFrameHandler4`
+//
+// The same information as FH3 and almost none of the same bytes. A
+// recent compiler emits this by default, so a C++ binary built by anyone
+// else arrives in this format and the fixed-layout reader above cannot
+// touch it.
+//
+// Three things make it compressed. Integers are the .NET variable-length
+// encoding, one to five bytes depending on magnitude. Fields that are
+// usually absent - a catch with no object, a state with no destructor -
+// are described by a header bit and then simply left out. And a state no
+// longer names the state to unwind to by number: it carries the distance
+// *backwards in bytes* to that state's own entry, so the chain is walked
+// rather than indexed.
+//
+// None of this was guessed. The compiler ships `ehdata4_export.h`, which
+// is Microsoft's own description of the layout, and the decoding below
+// was checked field by field against what `cl` emitted for a function
+// written to have one of everything: the destructor entry's object
+// offset came out as 72 and the listing says `between$3 = 72`, the
+// catch object's as 32 against `s$1 = 32`, `const Small &` as adjectives
+// 9 - const and reference - and the continuation address as the exact
+// offset of the instruction after the inner catch.
+// ---------------------------------------------------------------------
+
+/// One integer out of a compressed table, advancing past it.
+///
+/// The low bits of the first byte say how many bytes the whole thing is,
+/// and the value is what is left once those marker bits are shifted off.
+/// Read forwards and byte at a time: Microsoft's own reader works
+/// backwards from a four-byte load, which is faster and can read off the
+/// end of the section - their comment says as much.
+unsafe fn comp(at: &mut u64) -> u32 {
+    unsafe {
+        let b = |n: u64| (((*at) + n) as *const u8).read_unaligned() as u32;
+        let first = b(0);
+        if first & 0x01 == 0 {
+            *at += 1;
+            return first >> 1;
+        }
+        if first & 0x03 == 1 {
+            let v = first | (b(1) << 8);
+            *at += 2;
+            return v >> 2;
+        }
+        if first & 0x07 == 3 {
+            let v = first | (b(1) << 8) | (b(2) << 16);
+            *at += 3;
+            return v >> 3;
+        }
+        if first & 0x0F == 7 {
+            let v = first | (b(1) << 8) | (b(2) << 16) | (b(3) << 24);
+            *at += 4;
+            return v >> 4;
+        }
+        let v = b(1) | (b(2) << 8) | (b(3) << 16) | (b(4) << 24);
+        *at += 5;
+        v
+    }
+}
+
+/// A plain four-byte image-relative offset, which these tables still use
+/// where the value is an address rather than a count.
+unsafe fn raw32(at: &mut u64) -> u32 {
+    unsafe {
+        let v = (*at as *const u32).read_unaligned();
+        *at += 4;
+        v
+    }
+}
+
+/// What the compiler left about a function with a `try` in it.
+struct FuncInfo4 {
+    is_catch: bool,
+    is_separated: bool,
+    unwind_map: u32,
+    try_map: u32,
+    ip2state: u32,
+}
+
+/// Reads the header, which decides which of the rest is even there.
+unsafe fn func_info4(at: u64) -> FuncInfo4 {
+    unsafe {
+        let mut p = at;
+        let header = (p as *const u8).read_unaligned();
+        p += 1;
+        // Flags left by basic-block transformations. Nothing here needs
+        // them, but they are in the way of everything after them.
+        if header & 0x04 != 0 {
+            comp(&mut p);
+        }
+        let unwind_map = if header & 0x08 != 0 { raw32(&mut p) } else { 0 };
+        let try_map = if header & 0x10 != 0 { raw32(&mut p) } else { 0 };
+        let ip2state = raw32(&mut p);
+        FuncInfo4 {
+            is_catch: header & 0x01 != 0,
+            is_separated: header & 0x02 != 0,
+            unwind_map,
+            try_map,
+            ip2state,
+        }
+    }
+}
+
+/// One state's entry in the unwind map.
+struct Unwind4 {
+    /// How far back in the table the state to go to next is, in bytes.
+    back: u32,
+    /// 0 nothing, 1 destructor on an object in the frame, 2 destructor
+    /// on what a slot in the frame points at, 3 a funclet that knows
+    /// where its object is.
+    kind: u32,
+    action: u32,
+    object: u32,
+    /// How long this entry is, for walking forwards.
+    size: u64,
+}
+
+unsafe fn unwind4_at(at: u64) -> Unwind4 {
+    unsafe {
+        let mut p = at;
+        let packed = comp(&mut p);
+        let kind = packed & 0b11;
+        let back = packed >> 2;
+        let (mut action, mut object) = (0u32, 0u32);
+        if kind == 1 || kind == 2 {
+            action = raw32(&mut p);
+            object = comp(&mut p);
+        } else if kind == 3 {
+            action = raw32(&mut p);
+        }
+        Unwind4 { back, kind, action, object, size: p - at }
+    }
+}
+
+/// Where a state's entry begins, counted in bytes from the first one.
+///
+/// States are still numbered - the try map names them by number - but
+/// the table they live in is variable-length, so the number has to be
+/// turned into a position by walking. -1 is not a state and sits one
+/// byte before the first, which is where the chain ends.
+unsafe fn unwind4_offset(start: u64, count: u32, state: i32) -> Option<i64> {
+    unsafe {
+        if state < 0 {
+            return Some(-1);
+        }
+        if state as u32 >= count {
+            return None;
+        }
+        let mut off = 0i64;
+        for _ in 0..state {
+            off += unwind4_at(start + off as u64).size as i64;
+        }
+        Some(off)
+    }
+}
+
+/// Runs what a frame owes between two states.
+///
+/// Walks the chain backwards by the byte distance each entry carries,
+/// which is how this format says "and then that one". The three kinds of
+/// action are three different calls: a destructor on an object at a
+/// known place in the frame, a destructor on whatever a slot in the
+/// frame points at, and a funclet that takes the frame and works the
+/// rest out itself.
+unsafe fn unwind4_run(base: u64, start: u64, count: u32, frame: u64, from: i32, to: i32) {
+    unsafe {
+        let (Some(mut off), Some(stop)) = (
+            unwind4_offset(start, count, from),
+            unwind4_offset(start, count, to),
+        ) else {
+            return;
+        };
+        // Bounded: a table that pointed at itself would otherwise run
+        // destructors forever, and a bad table is exactly when that
+        // matters.
+        for _ in 0..512 {
+            if off <= stop || off < 0 {
+                break;
+            }
+            let e = unwind4_at(start + off as u64);
+            if e.action != 0 {
+                let target = base + e.action as u64;
+                match e.kind {
+                    1 => {
+                        let f: extern "win64" fn(u64) = core::mem::transmute(target);
+                        f(frame + e.object as u64);
+                    }
+                    2 => {
+                        let object =
+                            ((frame + e.object as u64) as *const u64).read_unaligned();
+                        if object != 0 {
+                            let f: extern "win64" fn(u64) = core::mem::transmute(target);
+                            f(object);
+                        }
+                    }
+                    _ => {
+                        // The parent's frame in rdx, which is the whole
+                        // calling convention of a funclet.
+                        let f: extern "win64" fn(u64, u64) = core::mem::transmute(target);
+                        f(0, frame);
+                    }
+                }
+            }
+            if e.back == 0 {
+                break;
+            }
+            off -= e.back as i64;
+        }
+    }
+}
+
+/// Which state a function was in at an address.
+///
+/// Addresses in this map are function-relative and each is written as
+/// the distance from the one before, so reading it means adding them up.
+/// The state is stored one higher than it is, so that -1 - which means
+/// no state at all and is not state zero - does not need a sign.
+unsafe fn state4_at(base: u64, map_rva: u32, func_start_rva: u32, control: u64) -> i32 {
+    unsafe {
+        if map_rva == 0 {
+            return -1;
+        }
+        let mut p = base + map_rva as u64;
+        let count = comp(&mut p);
+        if count > 0x1_0000 {
+            return -1;
+        }
+        let want = control.wrapping_sub(base) as u32;
+        let (mut ip, mut state) = (0u32, -1i32);
+        for _ in 0..count {
+            ip = ip.wrapping_add(comp(&mut p));
+            let here = comp(&mut p) as i32 - 1;
+            if func_start_rva.wrapping_add(ip) > want {
+                break;
+            }
+            state = here;
+        }
+        state
+    }
+}
+
+/// Finds the piece of a split function that an address belongs to.
+///
+/// Optimisation can scatter one function across the image, in which case
+/// the map is a map of maps: each piece says where it starts and where
+/// its own address-to-state table is. Supported rather than refused,
+/// because the alternative is reading a table of pieces as though it
+/// were a table of addresses - which decodes to something, and that
+/// something would be wrong.
+unsafe fn separated4(base: u64, map_rva: u32, control: u64) -> (u32, u32) {
+    unsafe {
+        let mut p = base + map_rva as u64;
+        let count = comp(&mut p);
+        let want = control.wrapping_sub(base) as u32;
+        let (mut best_start, mut best_map) = (0u32, 0u32);
+        for _ in 0..count.min(0x1_0000) {
+            let start = raw32(&mut p);
+            let map = raw32(&mut p);
+            if start <= want && start >= best_start {
+                best_start = start;
+                best_map = map;
+            }
+        }
+        (best_start, best_map)
+    }
+}
+
+/// The handler a recent Microsoft compiler names, reading the compressed
+/// tables instead of the fixed ones.
+///
+/// The shape of what it does is the same as FH3 - two passes, destructors
+/// on the way past, a catch that does not come back - and every
+/// difference is in getting at the description. One difference is not
+/// only in the reading: a catch funclet here may return a small number
+/// rather than an address, and that number is an index into continuation
+/// addresses the compiler put in the table. Values below two are indices
+/// and anything else is an address, which is how the same funclet can
+/// serve both formats.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn __CxxFrameHandler4(
+    record: *mut u8,
+    frame: u64,
+    context: *mut u8,
+    dispatch: *mut DispatcherContext,
+) -> i32 {
+    unsafe {
+        if record.is_null() || dispatch.is_null() {
+            return CONTINUE_SEARCH;
+        }
+        let base = (*dispatch).image_base;
+        let func_info_rva = ((*dispatch).handler_data as *const u32).read_unaligned();
+        if func_info_rva == 0 {
+            return CONTINUE_SEARCH;
+        }
+        let info = func_info4(base + func_info_rva as u64);
+        if info.is_catch {
+            // A funclet's own tables, reached only if one throws. Its
+            // states belong to its parent and running them from here
+            // would unwind the wrong frame.
+            return CONTINUE_SEARCH;
+        }
+
+        // Where this function starts, which is what its map's addresses
+        // and its continuation addresses are relative to.
+        let mut func_start = if (*dispatch).function_entry != 0 {
+            ((*dispatch).function_entry as *const u32).read_unaligned()
+        } else {
+            0
+        };
+        let mut ip2state = info.ip2state;
+        if info.is_separated {
+            let (start, map) = separated4(base, info.ip2state, (*dispatch).control_pc);
+            if map == 0 {
+                return CONTINUE_SEARCH;
+            }
+            func_start = start;
+            ip2state = map;
+        }
+
+        let state = state4_at(base, ip2state, func_start, (*dispatch).control_pc);
+        let uw_start_rva = info.unwind_map;
+        let (uw_start, uw_count) = if uw_start_rva != 0 {
+            let mut p = base + uw_start_rva as u64;
+            let n = comp(&mut p);
+            (p, n)
+        } else {
+            (0, 0)
+        };
+
+        let flags = (record.add(REC_FLAGS) as *const u32).read_unaligned();
+        if flags & EXCEPTION_UNWINDING != 0 {
+            if uw_start != 0 {
+                unwind4_run(base, uw_start, uw_count, frame, state, -1);
+            }
+            return CONTINUE_SEARCH;
+        }
+
+        let code = (record.add(REC_CODE) as *const u32).read_unaligned();
+        if code != CXX_EXCEPTION {
+            return CONTINUE_SEARCH;
+        }
+        let parameters = (record.add(24) as *const u32).read_unaligned();
+        if parameters < 3 || (record.add(32) as *const u64).read_unaligned() != EH_MAGIC {
+            return CONTINUE_SEARCH;
+        }
+        let throw_info = (record.add(32 + 16) as *const u64).read_unaligned();
+        let throw_base = if parameters >= 4 {
+            (record.add(32 + 24) as *const u64).read_unaligned()
+        } else {
+            base
+        };
+        if throw_info == 0 || info.try_map == 0 {
+            return CONTINUE_SEARCH;
+        }
+
+        let mut tries = base + info.try_map as u64;
+        let try_count = comp(&mut tries);
+        if try_count > 4096 {
+            return CONTINUE_SEARCH;
+        }
+        for _ in 0..try_count {
+            let low = comp(&mut tries) as i32;
+            let high = comp(&mut tries) as i32;
+            let _catch_high = comp(&mut tries);
+            let handlers_rva = raw32(&mut tries);
+            if state < low || state > high || handlers_rva == 0 {
+                continue;
+            }
+
+            let mut handlers = base + handlers_rva as u64;
+            let catches = comp(&mut handlers);
+            for _ in 0..catches.min(4096) {
+                let header = (handlers as *const u8).read_unaligned();
+                handlers += 1;
+                let adjectives = if header & 0x01 != 0 { comp(&mut handlers) } else { 0 };
+                let disp_type = if header & 0x02 != 0 { raw32(&mut handlers) } else { 0 };
+                let slot = if header & 0x04 != 0 { comp(&mut handlers) } else { 0 };
+                let body_rva = raw32(&mut handlers);
+                let cont_is_rva = header & 0x08 != 0;
+                let cont_count = ((header >> 4) & 0x03) as u32;
+                let mut cont = [0u32; 2];
+                for c in cont.iter_mut().take(cont_count.min(2) as usize) {
+                    *c = if cont_is_rva {
+                        raw32(&mut handlers)
+                    } else {
+                        comp(&mut handlers)
+                    };
+                }
+
+                let catchable = if adjectives & HT_IS_STD_DOT_DOT != 0 || disp_type == 0 {
+                    None
+                } else {
+                    match catchable_for(throw_base, throw_info, disp_type) {
+                        Some(c) => Some(c),
+                        // Reading the rest of this entry had to happen
+                        // before deciding, because there is no way to
+                        // skip a variable-length entry without reading
+                        // it. Hence the continue here rather than above.
+                        None => continue,
+                    }
+                };
+
+                build_catch_object(throw_base, record, frame, adjectives, slot, catchable);
+
+                let mut here = [0u8; CONTEXT_SIZE];
+                let walked = here.as_mut_ptr();
+                core::ptr::copy_nonoverlapping(context as *const u8, walked, CONTEXT_SIZE);
+                let mut unwinding = [0u8; 152];
+                core::ptr::copy_nonoverlapping(record as *const u8, unwinding.as_mut_ptr(), 152);
+                let at = unwinding.as_mut_ptr();
+                (at.add(REC_FLAGS) as *mut u32).write_unaligned(flags | EXCEPTION_UNWINDING);
+                run_cleanups_to(walked, frame, 0, at);
+
+                if uw_start != 0 {
+                    unwind4_run(base, uw_start, uw_count, frame, state, low - 1);
+                }
+
+                let body: extern "win64" fn(u64, u64) -> u64 =
+                    core::mem::transmute(base + body_rva as u64);
+                let returned = body(0, frame);
+
+                // Below two it is an index into what the table carries;
+                // anything else is the address itself, which is what a
+                // funclet with nothing in the table returns.
+                let carry_on = if returned < 2 && (returned as u32) < cont_count {
+                    let c = cont[returned as usize];
+                    if cont_is_rva {
+                        base + c as u64
+                    } else {
+                        base + func_start as u64 + c as u64
+                    }
+                } else {
+                    returned
+                };
 
                 call(SYS_HANDLER, 1, 0, 0);
                 (walked.add(CTX_RIP) as *mut u64).write_unaligned(carry_on);

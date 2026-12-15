@@ -3,5 +3,6 @@
 LIBRARY kernel32.dll
 EXPORTS
     __CxxFrameHandler3
+    __CxxFrameHandler4
     _CxxThrowException
     __C_specific_handler

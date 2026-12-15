@@ -786,6 +786,32 @@ struct Unwound {
     handler: u64,
     handler_data: u64,
     image_base: u64,
+    /// Where this function's own `.pdata` entry is, which is a field of
+    /// `DISPATCHER_CONTEXT` and was zero until a handler needed it. The
+    /// compressed C++ tables write addresses relative to the start of
+    /// the function, and this is the only thing that says where that is.
+    function_entry: u64,
+}
+
+/// The address of the `.pdata` entry covering an address.
+///
+/// A pointer into the image rather than a copy, because that is what the
+/// field holds and a handler may read the entry itself.
+fn entry_for(image: &[u8], table: core::ops::Range<usize>, base: u64, pc: u64) -> Option<u64> {
+    let rva = pc.checked_sub(base)? as u32;
+    let count = (table.end - table.start) / 12;
+    for i in 0..count {
+        let at = table.start + i * 12;
+        let word = |o: usize| -> Option<u32> {
+            let b = image.get(at + o..at + o + 4)?;
+            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let (begin, end) = (word(0)?, word(4)?);
+        if rva >= begin && rva < end {
+            return Some(base + at as u64);
+        }
+    }
+    None
 }
 
 /// Takes one frame off a `CONTEXT` the program owns.
@@ -825,27 +851,9 @@ fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
     // because that is what the call hands back - a pointer into the
     // image, which the caller may read.
     if looking_up {
-        let Some(rva) = pc.checked_sub(base) else {
+        let Some(entry) = entry_for(image, table.clone(), base, pc) else {
             return REFUSED;
         };
-        let count = (table.end - table.start) / 12;
-        let mut found = None;
-        for i in 0..count {
-            let at = table.start + i * 12;
-            let begin = u32::from_le_bytes(match image.get(at..at + 4) {
-                Some(b) => [b[0], b[1], b[2], b[3]],
-                None => break,
-            });
-            let end = u32::from_le_bytes(match image.get(at + 4..at + 8) {
-                Some(b) => [b[0], b[1], b[2], b[3]],
-                None => break,
-            });
-            if (rva as u32) >= begin && (rva as u32) < end {
-                found = Some(base + at as u64);
-                break;
-            }
-        }
-        let Some(entry) = found else { return REFUSED };
         let handler = crate::unwind::handler_for(image, table, base, pc);
         if out != 0 {
             unsafe {
@@ -854,6 +862,7 @@ fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
                     handler: handler.map_or(0, |(h, _)| h),
                     handler_data: handler.map_or(0, |(_, d)| d),
                     image_base: base,
+                    function_entry: entry,
                 });
             }
         }
@@ -875,6 +884,7 @@ fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
     // The frame being left, which is what a handler is told about - and
     // which is the stack pointer *before* this frame is undone.
     let establisher = frame.rsp;
+    let entry = entry_for(image, table.clone(), base, frame.rip).unwrap_or(0);
     let handler = crate::unwind::handler_for(image, table.clone(), base, frame.rip);
     let Some(next) = crate::unwind::step(image, table, base, &frame) else {
         return REFUSED;
@@ -892,6 +902,7 @@ fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
                 handler: handler.map_or(0, |(h, _)| h),
                 handler_data: handler.map_or(0, |(_, d)| d),
                 image_base: base,
+                function_entry: entry,
             });
         }
     }

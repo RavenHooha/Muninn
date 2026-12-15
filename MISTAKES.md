@@ -223,3 +223,27 @@ byte. Checked by putting the bug back; it fails with 4,792 bytes wrong.
 The lesson that generalises: a check that reads back through the same
 buffer the code under test writes is not testing the path, it is testing
 the buffer. Somewhere the measurement has to come from the far end.
+
+## A field left at zero because nothing had needed it
+
+`DISPATCHER_CONTEXT` has a `FunctionEntry` field. Nothing read it, so
+both places that build one filled it with zero - honestly, as a
+placeholder, and with no comment saying it was one.
+
+The compressed C++ tables write continuation addresses relative to the
+start of the function, and `FunctionEntry` is the only thing that says
+where the function starts. So the first FH4 catch worked, returned an
+index, resolved it against a function starting at zero, and transferred
+control to the image base plus 0x22 - which is inside the PE headers.
+
+What it looked like was a decoding error, and that is the trap: the
+tables had just been decoded by hand and there was every reason to
+suspect them. What settled it in one step was that 0x22 was *exactly*
+the value the probe's listing gave for that continuation address. A
+decode that is wrong gives a wrong number; this gave the right number
+in the wrong place, which points at the base, not the offset.
+
+The fix was to fill the field - the kernel now reports which `.pdata`
+entry a frame belongs to - rather than to compute the function start
+some other way in the one caller that needed it. A zero placeholder in a
+structure someone else's code reads is a bug with a delay on it.

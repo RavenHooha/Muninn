@@ -3907,41 +3907,50 @@ fn catching_an_exception() {
 fn catching_a_throw() {
     serial_println!("");
     serial_println!("  ---- a C++ throw ----");
+    // The same program twice, built from one source with the two table
+    // formats. Anything that differs between these two lines is a
+    // difference in reading the tables and nothing else.
+    a_throw_lands("THROWTST.EXE", "a C++ throw lands in a catch",
+                  "the fixed tables - __CxxFrameHandler3");
+    a_throw_lands("THROW4.EXE", "a compressed-table throw lands in a catch",
+                  "the compressed tables - __CxxFrameHandler4, which is the default");
+}
 
-    const PROGRAM: &str = "THROWTST.EXE";
-    if crate::vfs::read(PROGRAM).is_none() {
-        check::absent("a C++ throw lands in a catch",
-                      "THROWTST.EXE is not on this disk");
+/// Runs one of the two and reads its verdict out of its exit code.
+fn a_throw_lands(program: &str, title: &'static str, which: &str) {
+    serial_println!("  {}", which);
+    if crate::vfs::read(program).is_none() {
+        check::absent(title, "the program is not on this disk");
         return;
     }
 
-    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
-        check::record("a C++ throw lands in a catch", false, "it would not start");
+    let Some(slot) = (unsafe { user::spawn_process(program, program) }) else {
+        check::record(title, false, "it would not start");
         return;
     };
     let began = time::cycles();
     while !thread::finished(slot) {
         thread::yield_now();
         if time::ms_since(began) > 10_000 {
-            check::record("a C++ throw lands in a catch", false,
-                          "it did not finish within ten seconds");
+            check::record(title, false, "it did not finish within ten seconds");
             return;
         }
     }
 
     match thread::status(slot) {
-        7 => check::record("a C++ throw lands in a catch", true,
+        7 => check::record(title, true,
                            "caught by type with the object intact, a destructor run past, an ellipsis catch and a declining inner block"),
-        0xE06D_7363 => check::record("a C++ throw lands in a catch", false,
+        0xE06D_7363 => check::record(title, false,
                                      "the throw went all the way out - nothing caught it"),
+        0xC000_0005 => check::record(title, false,
+                                     "it faulted, which is what a wrong continuation address looks like"),
         other if (50..=54).contains(&other) => {
             serial_println!("  {} of the four behaved", other - 50);
-            check::record("a C++ throw lands in a catch", false,
-                          "some of it was caught and some of it was not");
+            check::record(title, false, "some of it was caught and some of it was not");
         }
         other => {
             serial_println!("  it exited with {:#x}", other);
-            check::record("a C++ throw lands in a catch", false,
+            check::record(title, false,
                           "it ended in a way that says the throw went somewhere unexpected");
         }
     }
