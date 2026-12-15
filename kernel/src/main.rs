@@ -2014,6 +2014,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     downloaded_program();
     shared_memory();
     pipes();
+    shell_pipeline();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -3214,5 +3215,65 @@ fn pipes() {
             check::record("a pipe carries bytes between processes", false,
                           "the bytes did not arrive");
         }
+    }
+}
+
+/// A shell, a pipeline, and an answer that can be checked.
+///
+/// `cat HELLO.TXT | md5sum` is two programs joined by a pipe, started by
+/// a third that is itself a program - and the hash it prints is the hash
+/// of the file, which is known. Nothing short of the whole chain working
+/// produces it: the shell has to start, parse, fork through a shared
+/// region, make a pipe, redirect both halves onto it, run them in two
+/// address spaces, and get the bytes across in order and whole.
+///
+/// It is one check and it stands in for a great deal. That is the point:
+/// every piece under it already has a check of its own, and this is the
+/// one that says they work together.
+fn shell_pipeline() {
+    serial_println!("");
+    serial_println!("  ---- a shell pipeline ----");
+
+    const PROGRAM: &str = "BUSYBOX6.EXE";
+    const EXPECTED: &str = "870a1ffdb5d56afc778a21b6626881f3";
+
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("a shell pipeline runs", "no shell on this disk to run one");
+        return;
+    }
+
+    syscall::capture_start();
+    let line = alloc::format!("{} ash -c \"cat HELLO.TXT | md5sum\"", PROGRAM);
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, &line) }) else {
+        syscall::capture_take(&mut [0u8; 1]);
+        check::record("a shell pipeline runs", false, "the shell would not start");
+        return;
+    };
+
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 20_000 {
+            break;
+        }
+    }
+
+    let mut said = [0u8; 256];
+    let (n, _) = syscall::capture_take(&mut said);
+    let text = core::str::from_utf8(&said[..n]).unwrap_or("");
+    serial_println!("  it said {:?}", text);
+
+    // The hash, wherever in the output it falls - the shell may have
+    // said something of its own first.
+    let matched = text
+        .as_bytes()
+        .windows(EXPECTED.len())
+        .any(|w| w.eq_ignore_ascii_case(EXPECTED.as_bytes()));
+    if matched {
+        check::record("a shell pipeline runs", true,
+                      "two programs joined by a pipe hashed a file through it correctly");
+    } else {
+        check::record("a shell pipeline runs", false,
+                      "the pipeline ran but the bytes did not come through whole");
     }
 }

@@ -91,6 +91,7 @@ WANTED = [
     "UnlockFile", "SetSystemTime", "SetEnvironmentVariableA", "ReadDirectoryChangesW",
     "Process32First", "Process32Next", "CreateNamedPipeA",
     "OpenFileMappingA", "OpenFileMappingW",
+    "muninn_descriptor",
 ]
 
 TABLE_AT = 0

@@ -36,12 +36,30 @@ struct Pipe {
     /// full-or-empty flag to tell those apart.
     read_at: usize,
     written: usize,
-    /// Whether each end still has a holder. A reader sees the end of the
-    /// stream when the pipe is empty *and* no writer remains; a writer
-    /// that keeps going after the reader has gone is told so rather than
-    /// filling a buffer nobody will drain.
-    writer_open: bool,
-    reader_open: bool,
+    /// How many holders each end has.
+    ///
+    /// A count rather than a flag, because a handle is inherited. In a
+    /// pipeline both children are handed both ends and each closes the
+    /// one it does not need - so the first child to close the read end
+    /// would end the pipe for the second, which is the one that was
+    /// going to read it. On Windows each process holds its own copy of
+    /// the handle and closing one copy is not closing the pipe; here a
+    /// handle is one number the whole system shares, so the counting has
+    /// to be explicit.
+    ///
+    /// A reader sees the end of the stream when the pipe is empty *and*
+    /// no writer remains. A writer that keeps going after the last
+    /// reader has gone is told so rather than filling a buffer nobody
+    /// will drain.
+    writers: usize,
+    readers: usize,
+    /// Whether anybody has taken a holder yet.
+    ///
+    /// A pipe is made before it is named, and the counts start at zero -
+    /// so without this the first close of either end would free a pipe
+    /// nobody had claimed. It is set the first time a holder is taken
+    /// and never cleared.
+    claimed: bool,
 }
 
 static PIPES: spin::Mutex<Vec<Option<Pipe>>> = spin::Mutex::new(Vec::new());
@@ -58,8 +76,9 @@ pub fn make() -> Option<usize> {
         bytes: alloc::vec![0; CAPACITY],
         read_at: 0,
         written: 0,
-        writer_open: true,
-        reader_open: true,
+        writers: 0,
+        readers: 0,
+        claimed: false,
     });
     Some(slot)
 }
@@ -82,7 +101,11 @@ pub fn read(index: usize, into: &mut [u8]) -> Read {
     };
     let available = pipe.written - pipe.read_at;
     if available == 0 {
-        return if pipe.writer_open { Read::Empty } else { Read::Done };
+        // Nothing yet if a writer still holds the pipe, the end if
+        // none does. An unclaimed pipe - made but not yet named by
+        // anybody - counts as "nothing yet": its writer is about to
+        // exist.
+        return if pipe.writers > 0 || !pipe.claimed { Read::Empty } else { Read::Done };
     }
     let take = available.min(into.len());
     for (i, slot) in into.iter_mut().take(take).enumerate() {
@@ -109,7 +132,7 @@ pub fn write(index: usize, from: &[u8]) -> Write {
     let Some(Some(pipe)) = pipes.get_mut(index) else {
         return Write::Gone;
     };
-    if !pipe.reader_open {
+    if pipe.claimed && pipe.readers == 0 {
         return Write::Broken;
     }
     let room = CAPACITY - (pipe.written - pipe.read_at);
@@ -125,8 +148,22 @@ pub fn write(index: usize, from: &[u8]) -> Write {
     Write::Put(take)
 }
 
-/// Closes one end. The pipe goes when both are closed - not when either
-/// is, because the bytes already written are still owed to the reader.
+/// Takes another holder on one end, for a child that inherits it.
+pub fn hold(index: usize, writing: bool) {
+    let mut pipes = PIPES.lock();
+    if let Some(Some(pipe)) = pipes.get_mut(index) {
+        if writing {
+            pipe.writers += 1;
+        } else {
+            pipe.readers += 1;
+        }
+        pipe.claimed = true;
+    }
+}
+
+/// Drops one holder of one end. The end closes with the last of them,
+/// and the pipe goes when both ends have - not when either does, because
+/// the bytes already written are still owed to the reader.
 pub fn close(index: usize, writing: bool) {
     let mut pipes = PIPES.lock();
     let Some(slot) = pipes.get_mut(index) else {
@@ -136,11 +173,11 @@ pub fn close(index: usize, writing: bool) {
         return;
     };
     if writing {
-        pipe.writer_open = false;
+        pipe.writers = pipe.writers.saturating_sub(1);
     } else {
-        pipe.reader_open = false;
+        pipe.readers = pipe.readers.saturating_sub(1);
     }
-    if !pipe.writer_open && !pipe.reader_open {
+    if pipe.claimed && pipe.writers == 0 && pipe.readers == 0 {
         *slot = None;
     }
 }

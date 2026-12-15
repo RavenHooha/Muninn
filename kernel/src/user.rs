@@ -1463,6 +1463,15 @@ pub unsafe fn release(
     for handle in process.mappings.lock().iter() {
         crate::shm::close(*handle);
     }
+    // And any pipe end it still held. A program that exits without
+    // closing is the normal case, and a writer whose count never
+    // reaches zero leaves its reader waiting for bytes that are not
+    // coming.
+    for handle in crate::process::pipe_ends(&process.descriptors.lock()) {
+        if let Some((index, writing)) = crate::syscall::pipe_end(handle) {
+            crate::pipe::close(index, writing);
+        }
+    }
     // Taken out of the process rather than beside it, so a process
     // that is not released is a process that is not dropped.
     let crate::process::Process { space, .. } = *process;
@@ -2217,6 +2226,22 @@ pub unsafe fn spawn_process_with(
         Some(parent) => parent.mappings.lock().clone(),
         None => alloc::vec::Vec::new(),
     };
+    // And the descriptor table, which is the point of having one on the
+    // process: a child that is handed a pipe end by number has to find
+    // the same thing behind that number.
+    let descriptors = match crate::process::current() {
+        Some(parent) => *parent.descriptors.lock(),
+        None => [0u64; crate::process::MAX_DESCRIPTORS],
+    };
+    // Each inherited pipe end is one more holder, so the child closing
+    // the end it does not need leaves the pipe standing for whoever
+    // does. Per distinct end, not per slot - `dup2` gives an end a
+    // second number and the child still holds it once.
+    for handle in crate::process::pipe_ends(&descriptors) {
+        if let Some((index, writing)) = crate::syscall::pipe_end(handle) {
+            crate::pipe::hold(index, writing);
+        }
+    }
     for handle in &inherited {
         crate::shm::hold(*handle);
     }
@@ -2228,6 +2253,7 @@ pub unsafe fn spawn_process_with(
         (*p).std_out = standard[1];
         (*p).std_err = standard[2];
         *(*p).mappings.lock() = inherited;
+        *(*p).descriptors.lock() = descriptors;
     }
     let which = crate::thread::spawn_with("program", process_runner, process);
     crate::serial_println!("  started {} as thread {}", name, which);

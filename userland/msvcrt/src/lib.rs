@@ -1377,13 +1377,19 @@ unsafe fn ensure_streams() {
         if (*table).flag != 0 {
             return;
         }
-        let handles = &raw mut HANDLES as *mut *mut c_void;
         for (i, which) in [STD_INPUT, STD_OUTPUT, STD_ERROR].into_iter().enumerate() {
             // The handle goes in the descriptor table, not in the
             // stream: a `FILE` has no room for one. The real runtime
             // does the same, which is why `_fileno` and
             // `_get_osfhandle` exist as a pair.
-            *handles.add(i) = GetStdHandle(which);
+            //
+            // Only if the process has nothing there already: a child
+            // whose parent redirected its output inherited a handle,
+            // and overwriting it with the console is exactly the
+            // redirection failing.
+            if muninn_descriptor(0, i as u64, 0) == 0 {
+                muninn_descriptor(1, i as u64, GetStdHandle(which) as u64);
+            }
             let f = table.add(i);
             (*f).file = i as i32;
             (*f).charbuf = -1;
@@ -1524,9 +1530,8 @@ pub unsafe extern "C" fn fclose(f: *mut FileHandle) -> i32 {
             // The descriptor is released too, or the table fills up
             // after sixteen opens and nothing can be opened again.
             let d = (*f).file;
-            if d >= 3 && (d as usize) < MAX_DESCRIPTORS {
-                *(&raw mut HANDLES as *mut *mut c_void).add(d as usize) =
-                    core::ptr::null_mut();
+            if d >= 3 {
+                set_descriptor(d, core::ptr::null_mut());
             }
         }
         (*f).flag = 0;
@@ -1889,6 +1894,20 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// The process's descriptor table, which has to be the kernel's so that
+/// a child inherits it - see `descriptor_for`.
+///
+/// In a block of its own, as a raw import, because it is not a Windows
+/// function: the real `kernel32.lib` has never heard of it, so the
+/// linker has nothing to resolve it against. `raw-dylib` makes the
+/// linker write the import entry itself without an import library,
+/// which is exactly the case it exists for - and this loader resolves
+/// imports by name against the shim's own table, so the entry finds it.
+#[link(name = "kernel32.dll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn muninn_descriptor(what: u64, which: u64, handle: u64) -> u64;
+}
+
 /// What `CreateProcess` writes back: two handles and two ids.
 #[repr(C)]
 pub struct ProcessInformation {
@@ -1951,25 +1970,30 @@ pub unsafe extern "C" fn _strdup(s: *const u8) -> *mut u8 {
 // to `dup2`, printing them - and a handle value is not a small number.
 
 const MAX_DESCRIPTORS: usize = 32;
-static mut HANDLES: [*mut c_void; MAX_DESCRIPTORS] =
-    [core::ptr::null_mut(); MAX_DESCRIPTORS];
 
+/// The descriptor table is the kernel's, not this library's.
+///
+/// It was a static array here, and every process maps its own copy of
+/// this library - so a child handed a pipe end by descriptor number
+/// looked it up in a table that had never heard of it. A pipeline's
+/// second half left its output on the console and read nothing.
+///
+/// On Windows the runtime does keep this table and passes it to a child
+/// through a reserved field of the startup record, which works because
+/// the runtime is what calls `CreateProcess`. A program that calls it
+/// directly gets none of that, and `busybox`'s shell calls it directly.
+/// Putting the table on the process is the fix that does not depend on
+/// who did the spawning.
 unsafe fn descriptor_for(handle: *mut c_void) -> i32 {
     unsafe {
-        let table = &raw mut HANDLES as *mut *mut c_void;
-        for i in 3..MAX_DESCRIPTORS {
-            if (*table.add(i)).is_null() {
-                *table.add(i) = handle;
-                return i as i32;
-            }
-        }
-        -1
+        let got = muninn_descriptor(2, 0, handle as u64);
+        if got == u64::MAX { -1 } else { got as i32 }
     }
 }
 
 unsafe fn handle_for(descriptor: i32) -> *mut c_void {
     unsafe {
-        // The standard three live in the same table as the rest now, so
+        // The standard three live in the same table as the rest, so
         // there is one lookup and no special case - and no call back
         // into `standard_streams`, which used to call this and would
         // now recurse.
@@ -1977,7 +2001,16 @@ unsafe fn handle_for(descriptor: i32) -> *mut c_void {
         if descriptor < 0 || descriptor as usize >= MAX_DESCRIPTORS {
             return core::ptr::null_mut();
         }
-        *(&raw const HANDLES as *const *mut c_void).add(descriptor as usize)
+        muninn_descriptor(0, descriptor as u64, 0) as *mut c_void
+    }
+}
+
+/// Points a descriptor at a handle, or at nothing.
+unsafe fn set_descriptor(descriptor: i32, handle: *mut c_void) {
+    unsafe {
+        if descriptor >= 0 && (descriptor as usize) < MAX_DESCRIPTORS {
+            muninn_descriptor(1, descriptor as u64, handle as u64);
+        }
     }
 }
 
@@ -2046,8 +2079,7 @@ pub unsafe extern "C" fn _close(descriptor: i32) -> i32 {
         }
         if descriptor > 2 {
             CloseHandle(h);
-            let table = &raw mut HANDLES as *mut *mut c_void;
-            *table.add(descriptor as usize) = core::ptr::null_mut();
+            set_descriptor(descriptor, core::ptr::null_mut());
         }
         0
     }
@@ -2153,8 +2185,7 @@ pub unsafe extern "C" fn _dup2(from: i32, to: i32) -> i32 {
         // for. `cmd > file` and `a | b` are both this call. The refusal
         // dates from when the standard descriptors were not in this
         // table at all; they are now, so there is nothing special to do.
-        let table = &raw mut HANDLES as *mut *mut c_void;
-        *table.add(to as usize) = h;
+        set_descriptor(to, h);
 
         // And the stream that reads through that descriptor stops being
         // a console. Otherwise its bytes go to the screen: the write

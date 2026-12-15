@@ -243,6 +243,10 @@ pub enum Abi {
     Linux,
 }
 
+/// How many descriptors a program may have. Thirty-two is what the C
+/// runtime's own table held and more than anything here opens.
+pub const MAX_DESCRIPTORS: usize = 32;
+
 pub struct Process {
     pub id: u64,
     /// Which system call table this program is asking for.
@@ -258,6 +262,25 @@ pub struct Process {
     pub heap_used: AtomicU64,
     /// How many extra thread stacks have been handed out.
     pub threads_used: AtomicU64,
+    /// What each of this program's descriptors refers to.
+    ///
+    /// A descriptor is a small number and a handle is what it stands
+    /// for, and the mapping has to belong to the process rather than to
+    /// the C runtime - because a child inherits it. `cmd1 | cmd2` is a
+    /// parent that makes a pipe, gets descriptors 3 and 4 for its two
+    /// ends, and starts two children that each redirect one of those
+    /// numbers onto their own standard input or output. Those numbers
+    /// mean nothing in the child unless the table came with it.
+    ///
+    /// It used to live in a static array inside `msvcrt.dll`, and every
+    /// process maps its own copy of that - so the child looked up
+    /// descriptor 4 in a table that had never heard of it, found
+    /// nothing, and left its output on the console.
+    ///
+    /// Zero means "nothing", which is also what the console is: a
+    /// program that has not been redirected reads and writes there, and
+    /// zero is the value it finds.
+    pub descriptors: spin::Mutex<[u64; MAX_DESCRIPTORS]>,
     /// Which shared regions this process holds a handle on.
     ///
     /// Needed because a handle has to be inherited. On Windows a child
@@ -341,6 +364,7 @@ impl Process {
             std_out: 0,
             std_err: 0,
             mappings: spin::Mutex::new(alloc::vec::Vec::new()),
+            descriptors: spin::Mutex::new([0; MAX_DESCRIPTORS]),
             exited: AtomicU64::new(u64::MAX),
             return_rsp: AtomicU64::new(0),
             teb,
@@ -433,4 +457,23 @@ pub fn set_fs_base(at: u64) {
 /// What the running program last asked for, or zero.
 pub fn fs_base() -> u64 {
     current().map_or(0, |p| p.fs_base.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// Every distinct pipe end a descriptor table names.
+///
+/// Distinct is the point. `dup2` makes a second descriptor for the same
+/// end, and a process holds that end once however many of its numbers
+/// point at it - so counting slots rather than ends would have a
+/// pipeline's reader hold the read end twice and never let go.
+pub fn pipe_ends(table: &[u64; MAX_DESCRIPTORS]) -> alloc::vec::Vec<u64> {
+    let mut out: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for handle in table.iter() {
+        if *handle != 0
+            && crate::syscall::pipe_end(*handle).is_some()
+            && !out.contains(handle)
+        {
+            out.push(*handle);
+        }
+    }
+    out
 }

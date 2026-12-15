@@ -125,6 +125,14 @@ pub const SYS_WRITE_TO: u64 = 25;
 /// `std(which)` - what this program's standard input, output or error
 /// is, as its parent chose. Zero means the console.
 pub const SYS_STD: u64 = 26;
+/// `descriptor(what, which, handle)` - the process's own table of
+/// descriptors, which a child inherits.
+///
+/// `what` is 0 to read one, 1 to set one, 2 to take the first free one.
+/// Three operations in one call rather than three calls, because they
+/// are one table and splitting them would make three numbers to keep in
+/// step with the runtime that uses them.
+pub const SYS_DESCRIPTOR: u64 = 27;
 
 /// A handle with this in its high byte is one end of a pipe. Handles
 /// here are small numbers rather than entries in a table, so the kind of
@@ -277,12 +285,15 @@ extern "C" fn dispatch(r: &mut Regs) {
             }
         }
         SYS_CLOSE => {
-            if let Some((index, writing)) = pipe_end(r.rdi) {
-                // Closing the writing end is what tells the reader the
-                // stream has ended. A pipeline whose first program
-                // never closes its output leaves the second waiting
-                // forever, which is why this is not optional.
-                crate::pipe::close(index, writing);
+            if pipe_end(r.rdi).is_some() {
+                // Nothing to do. A process's hold on a pipe end belongs
+                // to its descriptor table, and clearing the descriptor
+                // is what releases it - closing here as well would drop
+                // the hold twice when two numbers name one end, which is
+                // exactly what `dup2` arranges.
+                //
+                // What ends the stream for a reader is still the last
+                // writer letting go; it just happens through the table.
                 return_zero()
             } else if crate::vfs::close(r.rdi) {
                 0
@@ -449,6 +460,68 @@ extern "C" fn dispatch(r: &mut Regs) {
             None => REFUSED,
         },
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
+        SYS_DESCRIPTOR => match crate::process::current() {
+            Some(p) => {
+                let mut table = p.descriptors.lock();
+                match r.rdi {
+                    // Read.
+                    0 => match table.get(r.rsi as usize) {
+                        Some(h) => *h,
+                        None => 0,
+                    },
+                    // Set, including to nothing, which is how a
+                    // descriptor is released.
+                    1 => {
+                        if (r.rsi as usize) >= table.len() {
+                            REFUSED
+                        } else {
+                            // The table owns this process's hold on a
+                            // pipe end, so changing a slot is where the
+                            // count changes. One hold per *end*, not per
+                            // slot: `dup2` gives an end a second number
+                            // and the process still holds it once.
+                            let before = crate::process::pipe_ends(&table);
+                            table[r.rsi as usize] = r.rdx;
+                            let after = crate::process::pipe_ends(&table);
+                            for gone in before.iter().filter(|h| !after.contains(h)) {
+                                if let Some((i, w)) = pipe_end(*gone) {
+                                    crate::pipe::close(i, w);
+                                }
+                            }
+                            for fresh in after.iter().filter(|h| !before.contains(h)) {
+                                if let Some((i, w)) = pipe_end(*fresh) {
+                                    crate::pipe::hold(i, w);
+                                }
+                            }
+                            r.rsi
+                        }
+                    }
+                    // Take the first free one. From three, because zero,
+                    // one and two are the standard three and handing
+                    // one of those out would redirect the program that
+                    // asked.
+                    2 => {
+                        let mut found = REFUSED;
+                        for i in 3..table.len() {
+                            if table[i] == 0 {
+                                let before = crate::process::pipe_ends(&table);
+                                table[i] = r.rdx;
+                                if !before.contains(&r.rdx) {
+                                    if let Some((p, w)) = pipe_end(r.rdx) {
+                                        crate::pipe::hold(p, w);
+                                    }
+                                }
+                                found = i as u64;
+                                break;
+                            }
+                        }
+                        found
+                    }
+                    _ => REFUSED,
+                }
+            }
+            None => REFUSED,
+        },
         SYS_STD => match crate::process::current() {
             Some(p) => match r.rdi {
                 0 => p.std_in,
@@ -576,8 +649,13 @@ fn return_zero() -> u64 {
 /// stream had ended while its writer was still starting up, which is how
 /// a pipeline produces nothing at all.
 fn read_pipe(index: usize, writing: bool, ptr: u64, len: u64) -> u64 {
+    // Clamped, not refused. A short read is always a legal answer and a
+    // caller loops for the rest; refusing a large one is an error it
+    // does not loop over. `busybox wc` reads standard input a page and
+    // a half at a time and was told the read had failed.
     const MAX: u64 = 4096;
-    if len == 0 || len > MAX {
+    let len = len.min(MAX);
+    if len == 0 {
         return u64::MAX;
     }
     if !crate::user::writable(ptr, len) {
@@ -614,8 +692,11 @@ fn read_pipe(index: usize, writing: bool, ptr: u64, len: u64) -> u64 {
 /// told "nothing written, try again" would spin without yielding, and
 /// the reader it is waiting for cannot run while it does.
 fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
+    // Clamped for the same reason a read is: a short write is legal and
+    // a caller loops, where a refusal is an error it does not.
     const MAX: u64 = 4096;
-    if len == 0 || len > MAX {
+    let len = len.min(MAX);
+    if len == 0 {
         return u64::MAX;
     }
     if !crate::user::readable(ptr, len) {

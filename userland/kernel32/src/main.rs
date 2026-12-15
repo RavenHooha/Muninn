@@ -2695,6 +2695,7 @@ const SYS_UNSHARE: u64 = 23;
 const SYS_PIPE: u64 = 24;
 const SYS_WRITE_TO: u64 = 25;
 const SYS_STD: u64 = 26;
+const SYS_DESCRIPTOR: u64 = 27;
 
 /// A handle with this in its high byte is one end of a pipe, and the
 /// extra bit says which end. The kernel uses the same encoding, because
@@ -3581,4 +3582,24 @@ pub extern "win64" fn CreateNamedPipeA(
 ) -> Handle {
     set_error(ERROR_NOT_SUPPORTED);
     HANDLE_INVALID as Handle
+}
+
+/// The process's own descriptor table, for the C runtime.
+///
+/// Not a Windows function - there is no Windows function for this,
+/// because on Windows the C runtime keeps the table itself and passes it
+/// to a child through a reserved field of the startup record. That
+/// mechanism needs the runtime to be the one calling `CreateProcess`,
+/// and a program that calls it directly - as `busybox`'s shell does -
+/// gets nothing.
+///
+/// So the table lives on the process, where the kernel can hand it to a
+/// child whoever did the spawning. This is how the runtime reaches it.
+/// Named like the other two functions here that Windows does not have,
+/// so it is clear at a glance which calls a real program could expect.
+///
+/// `what`: 0 reads a descriptor, 1 sets one, 2 takes the first free one.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_descriptor(what: u64, which: u64, handle: u64) -> u64 {
+    unsafe { call(SYS_DESCRIPTOR, what, which, handle) }
 }
