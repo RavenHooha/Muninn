@@ -194,9 +194,15 @@ pub unsafe extern "win64" fn CreateWindowExA(
     _param: *mut c_void,
 ) -> Handle {
     unsafe {
-        // CW_USEDEFAULT, which means "you decide". Something modest and
-        // on-screen, since there is no window manager to decide better.
-        const USE_DEFAULT: i32 = -0x8000_0000i32 + 0; // 0x80000000 as i32
+        // `CW_USEDEFAULT` is 0x80000000, which as a signed integer is
+        // the most negative one there is - and it means "you decide".
+        // Written as a cast rather than a negated literal, because the
+        // literal does not fit in the type and the arithmetic to get
+        // there is a thing to read twice.
+        //
+        // What is decided: something modest and on-screen, since there
+        // is no window manager to decide better.
+        const USE_DEFAULT: i32 = 0x8000_0000u32 as i32;
         let x = if x == USE_DEFAULT || x < 0 { 32 } else { x };
         let y = if y == USE_DEFAULT || y < 0 { 32 } else { y };
         let width = if width == USE_DEFAULT || width <= 0 { 640 } else { width };
@@ -298,8 +304,8 @@ pub extern "win64" fn DestroyWindow(_window: Handle) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn IsWindowVisible(window: Handle) -> i32 {
-    unsafe { window_index(window).is_some() as i32 }
+pub extern "win64" fn IsWindowVisible(window: Handle) -> i32 {
+    window_index(window).is_some() as i32
 }
 
 #[unsafe(no_mangle)]
