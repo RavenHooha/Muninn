@@ -1471,7 +1471,9 @@ pub unsafe extern "C" fn fopen(name: *const u8, mode: *const u8) -> *mut FileHan
     unsafe {
         let wants_write = !strpbrk(mode, b"wa+\0".as_ptr()).is_null();
         let appending = !strchr(mode, b'a' as i32).is_null();
-        let Some(f) = free_slot() else { return core::ptr::null_mut() };
+        let Some(f) = free_slot() else {
+            return failed(ENOMEM, core::ptr::null_mut());
+        };
 
         // Widened a byte at a time. The shim takes wide names because
         // that is what the Windows call takes; nothing above ASCII
@@ -1502,12 +1504,14 @@ pub unsafe extern "C" fn fopen(name: *const u8, mode: *const u8) -> *mut FileHan
             core::ptr::null_mut(),
         );
         if handle as isize == -1 || handle.is_null() {
-            return core::ptr::null_mut();
+            // The only reason a file does not open here, and the one a
+            // program reports.
+            return failed(ENOENT, core::ptr::null_mut());
         }
         let d = descriptor_for(handle);
         if d < 0 {
             CloseHandle(handle);
-            return core::ptr::null_mut();
+            return failed(ENOMEM, core::ptr::null_mut());
         }
         (*f).file = d;
         (*f).flag = if wants_write {
@@ -2053,7 +2057,7 @@ pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
             disposition, 0, core::ptr::null_mut(),
         );
         if handle.is_null() || handle as isize == -1 {
-            return -1;
+            return failed(ENOENT, -1);
         }
         let d = descriptor_for(handle);
         if d >= 0 && flags & O_APPEND != 0 {
@@ -2206,7 +2210,7 @@ pub unsafe extern "C" fn _dup2(from: i32, to: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _access(name: *const u8, _mode: i32) -> i32 {
     unsafe {
-        if GetFileAttributesA(name) == u32::MAX { -1 } else { 0 }
+        if GetFileAttributesA(name) == u32::MAX { failed(ENOENT, -1) } else { 0 }
     }
 }
 
@@ -2381,6 +2385,27 @@ pub unsafe extern "C" fn _putenv(_entry: *const u8) -> i32 { -1 }
 /// Where `errno` lives. A function, not a variable, because the real one
 /// is per-thread and a program takes the address and dereferences it.
 static mut ERRNO: i32 = 0;
+
+pub const ENOENT: i32 = 2;
+pub const EBADF: i32 = 9;
+pub const ENOMEM: i32 = 12;
+pub const EACCES: i32 = 13;
+pub const EEXIST: i32 = 17;
+pub const EINVAL: i32 = 22;
+
+/// Records why something failed, and hands back what the caller should
+/// return.
+///
+/// Nothing set `errno` at all, which cost real legibility: `cat NOPE.TXT`
+/// printed `cat: can't open 'NOPE.TXT'` with no reason, because the
+/// reason comes from `strerror(errno)` and errno was zero. A program that
+/// cannot say *why* something failed is a program whose output has to be
+/// guessed at - and this project spent an evening on exactly that when
+/// every error message came out empty for a different reason.
+fn failed<T>(code: i32, answer: T) -> T {
+    unsafe { ERRNO = code };
+    answer
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _errno() -> *mut i32 {
@@ -2639,15 +2664,22 @@ pub extern "C" fn raise(_number: i32) -> i32 { 0 }
 /// `strerror`, for the handful of numbers anything here produces.
 #[unsafe(no_mangle)]
 pub extern "C" fn strerror(number: i32) -> *const u8 {
+    // The text the C runtime uses, capital and all, because a program
+    // prints it straight into a message beside its own words and a
+    // lowercase one reads as part of the sentence rather than as the
+    // reason.
     match number {
-        0 => b"no error\0".as_ptr(),
-        2 => b"no such file or directory\0".as_ptr(),
-        9 => b"bad file descriptor\0".as_ptr(),
-        12 => b"not enough memory\0".as_ptr(),
-        13 => b"permission denied\0".as_ptr(),
-        17 => b"file exists\0".as_ptr(),
-        22 => b"invalid argument\0".as_ptr(),
-        _ => b"unknown error\0".as_ptr(),
+        0 => b"No error\0".as_ptr(),
+        ENOENT => b"No such file or directory\0".as_ptr(),
+        EBADF => b"Bad file descriptor\0".as_ptr(),
+        ENOMEM => b"Not enough space\0".as_ptr(),
+        EACCES => b"Permission denied\0".as_ptr(),
+        EEXIST => b"File exists\0".as_ptr(),
+        EINVAL => b"Invalid argument\0".as_ptr(),
+        21 => b"Is a directory\0".as_ptr(),
+        28 => b"No space left on device\0".as_ptr(),
+        32 => b"Broken pipe\0".as_ptr(),
+        _ => b"Unknown error\0".as_ptr(),
     }
 }
 
@@ -3052,7 +3084,7 @@ pub unsafe extern "C" fn _stat64(name: *const u8, into: *mut Stat64) -> i32 {
         }
         let attributes = GetFileAttributesA(name);
         if attributes == u32::MAX {
-            return -1;
+            return failed(ENOENT, -1);
         }
         if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
             fill_stat(into, S_IFDIR, 0);
@@ -3080,7 +3112,7 @@ pub unsafe extern "C" fn _stat32(name: *const u8, into: *mut Stat64) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rename(from: *const u8, to: *const u8) -> i32 {
-    unsafe { if MoveFileExA(from, to, 0) != 0 { 0 } else { -1 } }
+    unsafe { if MoveFileExA(from, to, 0) != 0 { 0 } else { failed(ENOENT, -1) } }
 }
 
 #[unsafe(no_mangle)]
