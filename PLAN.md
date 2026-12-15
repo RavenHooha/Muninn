@@ -427,30 +427,52 @@ Stated plainly, 2026-12-14: **a hybrid system that runs both Windows and Linux
 programs, Windows first.** Not test programs written for it — real software,
 installed and working, up to and including a Unity game.
 
-Both sides currently stand in the same place: a real static binary with its
-whole runtime loads and runs, from a toolchain that has never heard of this
-kernel. Neither side does dynamic linking, threads, or anything a program with a
-window needs. The stages below are in dependency order, and each is useful
-before the next exists.
+The stages below are in dependency order, and each is useful before the next
+exists.
 
-### Stage 1 — programs install and run
+### Stage 1 — programs install and run — mostly done
 
-- **Real DLL loading.** Today there is one hand-built `kernel32` of 99
-  functions, about eighteen of which are stubs. Loading actual PE DLLs from
-  disk and resolving imports *between* them is the structural change, and the
-  one that turns "programs compiled for Muninn" into "programs downloaded".
-  Needs an export directory parser, which does not exist yet.
-- `ucrtbase`, `msvcp140`, `vcruntime140` — what every MSVC program wants.
-- **Threads.** `CreateThread`, and the kernel's threads exposed to ring 3.
-- **A heap that frees.** `HeapAlloc` comes off a bump allocator today and
-  `HeapFree` cannot return anything; a long-running program runs out.
-- **Filesystem writes**, so an installer can put files somewhere.
-- **A registry**, because Windows installers assume one.
+- **Real DLL loading** — *done.* PE DLLs are read off the disk, placed,
+  relocated, have their own imports resolved and their `DllMain` called. A
+  program's import table may name several libraries and they resolve against
+  each other.
+- **`ucrtbase` and the `api-ms-win-crt-*` pieces** — *done as names.* Every
+  modern binary asks for its C runtime under those names and they all answer to
+  the one C runtime here, which is what Wine does. `msvcp140` (the C++ library)
+  and `vcruntime140` do not exist yet; `vcruntime` maps to the same place and
+  will be wrong for anything that uses exceptions.
+- **Threads** — *done.* `CreateThread`, `WaitForSingleObject`, `ExitThread`,
+  and the kernel's threads under them.
+- **A heap that frees** — *done*, and `VirtualAlloc` is a real reserve-and-
+  commit allocator with a window of its own rather than a wrapper over the heap.
+- **Filesystem writes** — *done.* Create, append, rename, delete, directories.
+  What is missing is truncation: `"w"` on an existing file appends rather than
+  replacing, because a FAT file cannot be shortened yet.
+- **Processes and pipes** — *done, and not on the original list.* A program can
+  start another, wait for it, read its exit status, and join two with a pipe.
+  `busybox ash` runs scripts, loops and pipelines on top of that.
+- **Shared memory** — *done, also not on the list.* Named regions mapped into
+  two address spaces, which is what the shell's fork emulation needs.
+- **A registry** — not started. Windows installers assume one.
 
-### Stage 2 — windows on screen
+### Stage 2 — windows on screen — begun
 
-`user32` and `gdi32`: window handles, message queues, input routing, and a
-software renderer to draw into. Large but ordinary work.
+`user32` is a window system rather than a file of refusals: a program
+registers a class, creates a window, is handed a back buffer of its own,
+paints into it, shows it, and receives paint and character messages that
+`DispatchMessage` routes to its own window procedure. A check reads the screen
+back pixel by pixel, so this is verified rather than asserted.
+
+What is not there: no decoration, no moving or resizing, no mouse, no overlap
+management, no child windows or controls, and no `gdi32` at all - the device
+context a program is handed is the address of its own pixels, which is what a
+software renderer wants and is not what a program using `TextOut` and brushes
+expects.
+
+And one structural gap worth naming: the console and a window share one screen
+with nothing composing them. A line of console output scrolls the buffer and
+takes a window's pixels with it. A compositor - even a trivial one that redraws
+every visible window after any change - is the next real piece.
 
 ### Stage 3 — games
 
