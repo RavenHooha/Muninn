@@ -2090,3 +2090,330 @@ pub unsafe extern "C" fn getenv(name: *const u8) -> *mut u8 {
 /// the second step instead of the first.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _putenv(_entry: *const u8) -> i32 { -1 }
+
+// ---- what runs before main -------------------------------------------
+//
+// A Microsoft C runtime does a good deal before a program's own code
+// sees anything, and a program linked against one calls every function
+// below during that. None of them do much; all of them have to exist, or
+// the program stops before it starts and the fault points at startup
+// code it did not write.
+
+/// Where `errno` lives. A function, not a variable, because the real one
+/// is per-thread and a program takes the address and dereferences it.
+static mut ERRNO: i32 = 0;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _errno() -> *mut i32 {
+    (&raw mut ERRNO) as *mut i32
+}
+
+/// One byte per character, which is what the single code page here
+/// means. A program reads this to decide whether a character can span
+/// bytes.
+static MB_CUR_MAX: i32 = 1;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ___mb_cur_max_func() -> *mut i32 {
+    (&MB_CUR_MAX) as *const i32 as *mut i32
+}
+
+/// Console or GUI. Recorded and never read: there is one kind of
+/// program here.
+#[unsafe(no_mangle)]
+pub extern "C" fn _set_app_type(_kind: i32) {}
+
+/// Where a program's math error handler would be registered. Nothing
+/// here raises one.
+#[unsafe(no_mangle)]
+pub extern "C" fn __setusermatherr(_handler: *mut c_void) {}
+
+/// Text or binary mode for the standard streams, which are the same
+/// thing here.
+#[unsafe(no_mangle)]
+pub static _commode: i32 = 0;
+#[unsafe(no_mangle)]
+pub static _fmode: i32 = 0;
+
+/// Runs a table of initialisers - the mechanism behind C++ static
+/// constructors and `#pragma init_seg`. A null entry is a hole to skip
+/// rather than the end, which is the detail that matters: stopping at
+/// the first null leaves the rest of a program's static objects
+/// unconstructed, and it will not say so.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _initterm(from: *const *const c_void, to: *const *const c_void) {
+    unsafe {
+        let mut at = from;
+        while at < to {
+            let f = *at;
+            if !f.is_null() {
+                let call: extern "C" fn() = core::mem::transmute(f);
+                call();
+            }
+            at = at.add(1);
+        }
+    }
+}
+
+/// The same, for initialisers that report failure. A non-zero result
+/// stops the sequence, because what follows may depend on what failed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _initterm_e(
+    from: *const *const c_void,
+    to: *const *const c_void,
+) -> i32 {
+    unsafe {
+        let mut at = from;
+        while at < to {
+            let f = *at;
+            if !f.is_null() {
+                let call: extern "C" fn() -> i32 = core::mem::transmute(f);
+                let bad = call();
+                if bad != 0 {
+                    return bad;
+                }
+            }
+            at = at.add(1);
+        }
+    }
+    0
+}
+
+/// How a C runtime reports that it has given up before `main` - a bad
+/// command line, a failed initialisation. It never returns, and a
+/// program reaching it is already over.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _amsg_exit(code: i32) -> ! {
+    unsafe {
+        let f = standard_streams().add(2);
+        let message = b"the C runtime gave up before main\n";
+        for &b in message {
+            file_write_byte(f, b);
+        }
+        ExitProcess(code as u32)
+    }
+}
+
+/// Runs what `atexit` registered, without ending the process. There is
+/// nothing registered, because `atexit` keeps nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn _cexit() {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _c_exit() {}
+
+/// Accepted and dropped, with the reason stated: handlers run when a
+/// process ends normally, and `ExitProcess` here does not come back
+/// through this library. What they would have done is flush buffers that
+/// were never buffered.
+#[unsafe(no_mangle)]
+pub extern "C" fn atexit(_handler: *mut c_void) -> i32 { 0 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _onexit(handler: *mut c_void) -> *mut c_void { handler }
+
+/// The arguments, as the old startup entry point asks for them.
+///
+/// A program using this rather than `GetCommandLine` wants them already
+/// split. The command line is split here on spaces, which is not the
+/// rule Microsoft's runtime uses - quoting and backslash escapes are a
+/// specification of their own - and a program given a path with a space
+/// in it will see two arguments. Stated rather than hidden.
+static mut ARG_POINTERS: [*mut u8; 32] = [core::ptr::null_mut(); 32];
+static mut ARG_STORAGE: [u8; 1024] = [0; 1024];
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCommandLineA() -> *const u8;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __getmainargs(
+    argc: *mut i32,
+    argv: *mut *mut *mut u8,
+    env: *mut *mut *mut u8,
+    _wildcard: i32,
+    _startinfo: *mut c_void,
+) -> i32 {
+    unsafe {
+        let line = GetCommandLineA();
+        let n = len(line).min(1022);
+        let store = (&raw mut ARG_STORAGE) as *mut u8;
+        memcpy(store, line, n);
+        *store.add(n) = 0;
+
+        let pointers = (&raw mut ARG_POINTERS) as *mut *mut u8;
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < n && count < 31 {
+            while i < n && *store.add(i) == b' ' {
+                *store.add(i) = 0;
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+            *pointers.add(count) = store.add(i);
+            count += 1;
+            while i < n && *store.add(i) != b' ' {
+                i += 1;
+            }
+        }
+        *pointers.add(count) = core::ptr::null_mut();
+
+        if !argc.is_null() {
+            *argc = count as i32;
+        }
+        if !argv.is_null() {
+            *argv = pointers;
+        }
+        if !env.is_null() {
+            *env = (&raw mut _environ) as *mut *mut u8;
+        }
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub static mut __argv: *mut *mut u8 = core::ptr::null_mut();
+#[unsafe(no_mangle)]
+pub static mut __initenv: *mut *mut u8 = core::ptr::null_mut();
+
+/// Structured exception handling, which this does not have.
+///
+/// The real one walks unwind tables to find a handler. A program reaches
+/// it only when something has already gone wrong, and there is nothing
+/// here that could carry on afterwards - the kernel stops a program that
+/// faults. Returning "keep searching" is the honest answer: no handler
+/// was found here.
+#[unsafe(no_mangle)]
+pub extern "C" fn __C_specific_handler(
+    _record: *mut c_void,
+    _frame: *mut c_void,
+    _context: *mut c_void,
+    _dispatch: *mut c_void,
+) -> i32 {
+    // ExceptionContinueSearch.
+    1
+}
+
+/// Signals, which do not exist. Registering one succeeds and it will
+/// never be raised; refusing would stop a program that only wanted to be
+/// tidy about being interrupted.
+#[unsafe(no_mangle)]
+pub extern "C" fn signal(_number: i32, handler: *mut c_void) -> *mut c_void {
+    handler
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn raise(_number: i32) -> i32 { 0 }
+
+/// `strerror`, for the handful of numbers anything here produces.
+#[unsafe(no_mangle)]
+pub extern "C" fn strerror(number: i32) -> *const u8 {
+    match number {
+        0 => b"no error\0".as_ptr(),
+        2 => b"no such file or directory\0".as_ptr(),
+        9 => b"bad file descriptor\0".as_ptr(),
+        12 => b"not enough memory\0".as_ptr(),
+        13 => b"permission denied\0".as_ptr(),
+        17 => b"file exists\0".as_ptr(),
+        22 => b"invalid argument\0".as_ptr(),
+        _ => b"unknown error\0".as_ptr(),
+    }
+}
+
+/// A locale with nothing in it but the decimal point, which is the one
+/// field a program formatting a number actually reads.
+#[repr(C)]
+pub struct Lconv {
+    pub decimal_point: *const u8,
+    pub thousands_sep: *const u8,
+    pub grouping: *const u8,
+    pub int_curr_symbol: *const u8,
+    pub currency_symbol: *const u8,
+}
+
+static EMPTY: [u8; 1] = [0];
+static POINT: [u8; 2] = [b'.', 0];
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localeconv() -> *mut Lconv {
+    static mut LOCALE: Lconv = Lconv {
+        decimal_point: core::ptr::null(),
+        thousands_sep: core::ptr::null(),
+        grouping: core::ptr::null(),
+        int_curr_symbol: core::ptr::null(),
+        currency_symbol: core::ptr::null(),
+    };
+    unsafe {
+        let p = &raw mut LOCALE;
+        (*p).decimal_point = POINT.as_ptr();
+        (*p).thousands_sep = EMPTY.as_ptr();
+        (*p).grouping = EMPTY.as_ptr();
+        (*p).int_curr_symbol = EMPTY.as_ptr();
+        (*p).currency_symbol = EMPTY.as_ptr();
+        p
+    }
+}
+
+// ---- things that need something this system has not got --------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _pipe(_fds: *mut i32, _size: u32, _mode: i32) -> i32 { -1 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _spawnve(
+    _mode: i32, _path: *const u8, _argv: *const *const u8, _env: *const *const u8,
+) -> isize {
+    -1
+}
+
+/// A single character, unbuffered, which the console does not offer -
+/// reading is by the line. Returning end of file is what a program
+/// should see for input it cannot have.
+#[unsafe(no_mangle)]
+pub extern "C" fn _getch() -> i32 { -1 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _getche() -> i32 { -1 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _fullpath(into: *mut u8, name: *const u8, size: usize) -> *mut u8 {
+    unsafe {
+        // There is one directory, so a name is already its own full
+        // path. Copying rather than refusing, because a program that
+        // cannot resolve a path often stops.
+        if into.is_null() || name.is_null() {
+            return core::ptr::null_mut();
+        }
+        let n = len(name);
+        if n + 1 > size {
+            return core::ptr::null_mut();
+        }
+        memcpy(into, name, n + 1);
+        into
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _mktemp(pattern: *mut u8) -> *mut u8 {
+    unsafe {
+        // The trailing XXXXXX replaced by something from the clock.
+        // Not unique in the sense the interface promises - two calls in
+        // the same tick collide - and good enough for one program making
+        // one scratch file.
+        let n = len(pattern);
+        if n < 6 {
+            return core::ptr::null_mut();
+        }
+        let mut seed = 0i64;
+        _time64(&mut seed);
+        let mut v = seed as u64 ^ (rand() as u64) << 16;
+        for i in (n - 6)..n {
+            *pattern.add(i) = b'a' + (v % 26) as u8;
+            v /= 26;
+        }
+        pattern
+    }
+}
