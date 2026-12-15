@@ -229,20 +229,26 @@ worth having on its own, so stopping anywhere still leaves something real.
 Phases 1 through 5b are done and measured — see DESIGN.md for the
 numbers that came off real hardware rather than out of an emulator.
 
-Phase 6, the Win32 personality, is next and is the milestone that makes
-the project feel real: a PE loader, an ntdll shim over these syscalls,
-and about thirty kernel32 functions. The machinery underneath it has
-now been proven against a format simple enough to debug.
+Phase 6, the Win32 personality, is largely done: a PE loader, DLLs that
+load and relocate and run their own `DllMain`, about 240 `kernel32`
+exports, 190 of a C runtime, a window system, a `gdi32`, processes,
+pipes, shared memory, and exceptions all the way up to a C++ `throw`
+finding its `catch`. `busybox` off the internet runs scripts, loops and
+pipelines on it. Every piece of that is held down by a check.
 
-Three things are owed first, none of them large:
+What is owed now, in the order it matters:
 
-1. **More than one program at a time.** The boundary and the address
-   space are per-process; the scheduler is not. Nothing yet decides
-   which of several programs holds a core.
-2. **`alloc`.** A program cannot ask for memory.
-3. **PCID.** Every address-space switch flushes the TLB. It is in the
-   performance section as a decision that cannot be walked back, and
-   now there are address spaces to switch between.
+1. **`__CxxFrameHandler4`.** The C++ handler here reads the FH3 tables.
+   A recent MSVC emits FH4 - the same information in a compressed,
+   variable-length encoding - unless told `/d2FH4-`. Until it is read,
+   a C++ binary compiled by someone else cannot throw. This is the one
+   thing standing between the exception work and real software.
+2. **`msvcp140`.** The C++ standard library. Nothing that uses
+   `std::string` links without it.
+3. **A registry.** Windows installers assume one exists.
+4. **PCID.** Every address-space switch still flushes the TLB. It is in
+   the performance section as a decision that cannot be walked back,
+   and there are many address spaces to switch between now.
 
 Still open from phase 5b: hubs, and the I2C-HID touchpad, which is
 described but not driven. Still open on hardware: whether the USB 2
@@ -439,20 +445,27 @@ exists.
 - **`ucrtbase` and the `api-ms-win-crt-*` pieces** — *done as names.* Every
   modern binary asks for its C runtime under those names and they all answer to
   the one C runtime here, which is what Wine does. `msvcp140` (the C++ library)
-  and `vcruntime140` do not exist yet; `vcruntime` maps to the same place and
-  will be wrong for anything that uses exceptions.
+  and `vcruntime140` do not exist yet; `vcruntime` maps to the same place,
+  which now answers `__CxxFrameHandler3` and `_CxxThrowException` correctly
+  but not their FH4 equivalents.
 - **Threads** — *done.* `CreateThread`, `WaitForSingleObject`, `ExitThread`,
   and the kernel's threads under them.
 - **A heap that frees** — *done*, and `VirtualAlloc` is a real reserve-and-
   commit allocator with a window of its own rather than a wrapper over the heap.
 - **Filesystem writes** — *done.* Create, append, rename, delete, directories.
-  What is missing is truncation: `"w"` on an existing file appends rather than
-  replacing, because a FAT file cannot be shortened yet.
+  Truncation works too: `"w"` on an existing file replaces it. What is
+  missing is shortening a file to a length other than zero.
 - **Processes and pipes** — *done, and not on the original list.* A program can
   start another, wait for it, read its exit status, and join two with a pipe.
   `busybox ash` runs scripts, loops and pipelines on top of that.
 - **Shared memory** — *done, also not on the list.* Named regions mapped into
   two address spaces, which is what the shell's fork emulation needs.
+- **Exceptions** — *done, and the largest thing not on the original list.*
+  A fault in a program is turned into an `EXCEPTION_RECORD` and a `CONTEXT`
+  on that program's own stack and handed to its own dispatcher. `.pdata` and
+  `.xdata` are read, the stack is walked, `__try`/`__except`/`__finally`
+  work, and a C++ `throw` finds its `catch` with the object intact, running
+  destructors on the way. Only the FH3 table format - see the next action.
 - **A registry** — not started. Windows installers assume one.
 
 ### Stage 2 — windows on screen — begun
@@ -463,16 +476,18 @@ paints into it, shows it, and receives paint and character messages that
 `DispatchMessage` routes to its own window procedure. A check reads the screen
 back pixel by pixel, so this is verified rather than asserted.
 
-What is not there: no decoration, no moving or resizing, no mouse, no overlap
-management, no child windows or controls, and no `gdi32` at all - the device
-context a program is handed is the address of its own pixels, which is what a
-software renderer wants and is not what a program using `TextOut` and brushes
-expects.
+`gdi32` exists now: `CreateDIBSection`, `BitBlt`, brushes, `TextOut` with the
+kernel's own glyphs. A device context here is the address of the pixels, which
+is what a software renderer wants and is enough for a program drawing with
+brushes and text.
 
-And one structural gap worth naming: the console and a window share one screen
-with nothing composing them. A line of console output scrolls the buffer and
-takes a window's pixels with it. A compositor - even a trivial one that redraws
-every visible window after any change - is the next real piece.
+The screen is two layers - the console, and the console with windows composited
+over it - so a window no longer survives its own closing and console output no
+longer scrolls a window's pixels away.
+
+What is still not there: no decoration, no moving or resizing, no mouse, no
+focus or z-order beyond creation order, no child windows or controls, and
+`StretchDIBits` does not actually stretch.
 
 ### Stage 3 — games
 
