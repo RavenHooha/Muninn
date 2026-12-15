@@ -31,8 +31,13 @@ unsafe extern "system" {
     fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void;
     fn HeapFree(heap: Handle, flags: u32, mem: *mut c_void) -> i32;
     fn HeapReAlloc(heap: Handle, flags: u32, mem: *mut c_void, bytes: usize) -> *mut c_void;
+    fn VirtualAlloc(at: *mut c_void, bytes: usize, kind: u32, protect: u32) -> *mut c_void;
     fn ExitProcess(code: u32) -> !;
 }
+
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+const PAGE_READWRITE: u32 = 0x04;
 
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 
@@ -155,6 +160,53 @@ pub extern "win64" fn start() -> ! {
         }
         say(out, b"  and growing one keeps what was in it\n");
 
+        // ---- pages, straight from the system ----
+        //
+        // Three things that `HeapAlloc` standing in for this could not
+        // do: a block larger than the whole heap, a reservation that
+        // costs no memory, and committing part of one afterwards.
+        say(out, b"  asking for four megabytes of pages\n");
+        let big = VirtualAlloc(core::ptr::null_mut(), 4 * 1024 * 1024,
+                               MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+        if big.is_null() {
+            say(out, b"  WRONG no four megabytes\n");
+            ExitProcess(60)
+        }
+        // Written at both ends and in the middle, because a mapping
+        // that is short reports success and faults on the far page.
+        for offset in [0usize, 2 * 1024 * 1024, 4 * 1024 * 1024 - 1] {
+            big.add(offset).write_volatile(0xA5);
+            if big.add(offset).read_volatile() != 0xA5 {
+                say(out, b"  WRONG the pages do not hold what was written\n");
+                ExitProcess(61)
+            }
+        }
+        // And zeroed, which the call promises.
+        if big.add(1024).read_volatile() != 0 {
+            say(out, b"  WRONG the pages were not zeroed\n");
+            ExitProcess(62)
+        }
+
+        say(out, b"  reserving sixteen megabytes and committing one page of it\n");
+        let reserved = VirtualAlloc(core::ptr::null_mut(), 16 * 1024 * 1024,
+                                    MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+        if reserved.is_null() {
+            say(out, b"  WRONG the reservation was refused\n");
+            ExitProcess(63)
+        }
+        let committed = VirtualAlloc(reserved as *mut c_void, 4096,
+                                     MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+        if committed != reserved {
+            say(out, b"  WRONG committing moved the address\n");
+            ExitProcess(64)
+        }
+        committed.write_volatile(0x5A);
+        if committed.read_volatile() != 0x5A {
+            say(out, b"  WRONG the committed page does not hold anything\n");
+            ExitProcess(65)
+        }
+
+        say(out, b"  pages, reservations and commitments all behaved\n");
         ExitProcess(7)
     }
 }

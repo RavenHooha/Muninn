@@ -800,6 +800,17 @@ pub const PE_TLS_BLOCK: u64 = PE_TLS + 0x200;
 /// contiguous run. That matters to whoever is keeping track on the other
 /// side: an allocator that walks block headers from the start cannot
 /// walk across a gap, and the shim's does.
+/// Where `VirtualAlloc` hands out memory.
+///
+/// Its own window rather than part of the heap, because the two mean
+/// different things: the heap is a run of pages a program subdivides,
+/// and this is the program asking the system directly for pages at a
+/// page granularity. A program that uses both - and most do, since the
+/// C runtime's `malloc` sits on the heap while a large allocation goes
+/// straight here - must not have one eat the other.
+pub const PE_ALLOC: u64 = crate::process::USER_BASE + 0x0800_0000;
+pub const PE_ALLOC_SPAN: u64 = 256 * 1024 * 1024;
+
 /// Where a view of a shared region lands.
 ///
 /// Above the growable heap's whole extent, so the two cannot meet: a
@@ -1146,9 +1157,15 @@ pub fn prepare_pe(
         // The shim only answers for kernel32, and asking it for a name
         // that belongs to another library would find the wrong function
         // whenever two libraries happen to export the same one.
+        // Matched on the name that was actually loaded, which for a
+        // modern binary's C runtime is not the name it asked for - it
+        // wants `ucrtbase` or one of the `api-ms-win-crt-*` pieces, and
+        // what answers is `msvcrt`.
+        let asked = imp.library.to_ascii_lowercase();
+        let wanted = stand_in_for(&asked).unwrap_or(imp.library.clone());
         let from_library = libraries
             .iter()
-            .find(|l| l.name.eq_ignore_ascii_case(&imp.library))
+            .find(|l| l.name.eq_ignore_ascii_case(&wanted))
             .and_then(|l| l.lookup(&imp.name, None));
 
         match from_library.or_else(|| crate::win32::with(|s| s.find(&imp.name)).flatten()) {
@@ -1884,6 +1901,37 @@ impl Library {
 /// which is simpler and which every DLL must support anyway - a library
 /// that cannot be moved cannot be loaded beside another that wants the
 /// same address.
+/// Which library on this disk answers for a name a program asked for.
+///
+/// Every Windows binary built in the last decade imports its C runtime
+/// from `ucrtbase.dll`, usually through one of the `api-ms-win-crt-*`
+/// forwarder libraries that Microsoft split it into. There are dozens of
+/// those and each one forwards a slice of the same set of functions to
+/// the same place, so shipping dozens of near-empty files here would be
+/// copying a decision that was made for a reason this system does not
+/// have - Windows splits them so a component can be serviced
+/// independently, and nothing here is serviced.
+///
+/// So they all answer to `msvcrt.dll`, which is the one C runtime this
+/// system has. That is what Wine does and for the same reason. The
+/// functions genuinely differ in places - `ucrtbase`'s `printf` is
+/// standards-conforming where `msvcrt`'s is not, and its `_time64` is
+/// `time` under another name - and where that matters it is a bug to be
+/// found rather than a reason to refuse to load.
+///
+/// `api-ms-win-core-*` is the kernel32 split and is skipped entirely,
+/// the same way kernel32 is: those resolve against the shim.
+fn stand_in_for(lower: &str) -> Option<alloc::string::String> {
+    let crt = lower.starts_with("ucrtbase")
+        || lower.starts_with("api-ms-win-crt")
+        || lower.starts_with("vcruntime")
+        || lower.starts_with("msvcr");
+    if crt && !lower.starts_with("msvcrt") {
+        return Some(alloc::string::String::from("msvcrt.dll"));
+    }
+    None
+}
+
 pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Library> {
     let mut out: alloc::vec::Vec<Library> = alloc::vec::Vec::new();
     let mut missing_libraries: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
@@ -1891,14 +1939,18 @@ pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Librar
 
     for imp in imports {
         let lower = imp.library.to_ascii_lowercase();
-        if lower.starts_with("kernel32") {
+        if lower.starts_with("kernel32") || lower.starts_with("api-ms-win-core") {
             continue;
         }
-        if out.iter().any(|l| l.name.eq_ignore_ascii_case(&imp.library))
-            || missing_libraries.iter().any(|n| n.eq_ignore_ascii_case(&imp.library))
+        // Which file to actually open, which is not always the name the
+        // program asked for.
+        let wanted = stand_in_for(&lower).unwrap_or(imp.library.clone());
+        if out.iter().any(|l| l.name.eq_ignore_ascii_case(&wanted))
+            || missing_libraries.iter().any(|n| n.eq_ignore_ascii_case(&wanted))
         {
             continue;
         }
+        let imp = &crate::pe::Import { library: wanted, ..imp.clone() };
         // Recorded before the read, so a library that is not there is
         // reported once rather than once per function that wanted it -
         // busybox asks ADVAPI32 for fifteen things and said so fifteen
@@ -2408,4 +2460,111 @@ pub unsafe fn map_view(handle: u64, bytes: u64) -> Option<u64> {
         }
     }
     Some(at)
+}
+
+/// `VirtualAlloc`, as the thing it actually is: address space, and then
+/// pages in it.
+///
+/// Reserving and committing are genuinely different and both are
+/// honoured. A reservation takes a range and no memory, which is what a
+/// program wants when it means to grow into something later; committing
+/// is what maps the frames. Treating a reservation as a commitment
+/// would have a program that reserves a gigabyte it will never touch
+/// exhaust the machine, and treating a commitment as a reservation
+/// would have it fault on first use.
+///
+/// `at` of zero means "anywhere", which is the common case and takes
+/// the next range off the window. A non-zero `at` must already be
+/// inside the window - this does not map at an arbitrary address a
+/// program names, because every other part of a process's layout is at
+/// a fixed place and letting a program choose would put it on top of
+/// one of them.
+///
+/// # Safety
+/// Called from a system call, with the caller's tables active.
+pub unsafe fn virtual_alloc(at: u64, bytes: u64, commit: bool) -> Option<u64> {
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
+
+    if bytes == 0 {
+        return None;
+    }
+    let process = crate::process::current()?;
+
+    // Rounded out to whole pages at both ends, which is what the call
+    // promises: a program asking for one byte at an address halfway
+    // into a page gets that whole page.
+    let (base, span) = if at == 0 {
+        let span = bytes.next_multiple_of(0x1000);
+        let offset = process
+            .alloc_used
+            .fetch_add(span, core::sync::atomic::Ordering::Relaxed);
+        if offset + span > PE_ALLOC_SPAN {
+            return None;
+        }
+        (PE_ALLOC + offset, span)
+    } else {
+        if at < PE_ALLOC || at >= PE_ALLOC + PE_ALLOC_SPAN {
+            return None;
+        }
+        let base = at & !0xFFF;
+        let span = (at - base + bytes).next_multiple_of(0x1000);
+        if base + span > PE_ALLOC + PE_ALLOC_SPAN {
+            return None;
+        }
+        (base, span)
+    };
+
+    if !commit {
+        // A reservation is the range and nothing else. Nothing is
+        // written down about it: the bump has moved, which is the only
+        // record this needs, and committing later checks the window
+        // rather than a list.
+        return Some(base);
+    }
+
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE;
+    unsafe {
+        let mut m = crate::memory::page_table(crate::memory::phys_offset());
+        for i in 0..span / 0x1000 {
+            let page =
+                Page::<Size4KiB>::containing_address(x86_64::VirtAddr::new(base + i * 0x1000));
+            let frame = match <crate::memory::GlobalFrames as x86_64::structures::paging::FrameAllocator<Size4KiB>>::allocate_frame(
+                &mut crate::memory::GlobalFrames,
+            ) {
+                Some(f) => f,
+                // Already mapped, most likely: committing a range twice
+                // is legal and common. Nothing to do for a page that is
+                // there.
+                None => return Some(base),
+            };
+            // Zeroed, because this call promises zeroed memory and
+            // because the frame last held somebody else's.
+            core::ptr::write_bytes(
+                (crate::memory::phys_offset() + frame.start_address().as_u64())
+                    .as_mut_ptr::<u8>(),
+                0,
+                0x1000,
+            );
+            match m.map_to_with_table_flags(
+                page,
+                frame,
+                flags,
+                AddressSpace::parent_flags(),
+                &mut crate::memory::GlobalFrames,
+            ) {
+                Ok(f) => f.flush(),
+                // Already mapped. The frame just taken is given back
+                // rather than leaked.
+                Err(_) => {
+                    <crate::memory::GlobalFrames as x86_64::structures::paging::FrameDeallocator<Size4KiB>>::deallocate_frame(
+                        &mut crate::memory::GlobalFrames, frame,
+                    );
+                }
+            }
+        }
+    }
+    Some(base)
 }

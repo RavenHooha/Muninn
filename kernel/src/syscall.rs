@@ -133,6 +133,12 @@ pub const SYS_STD: u64 = 26;
 /// are one table and splitting them would make three numbers to keep in
 /// step with the runtime that uses them.
 pub const SYS_DESCRIPTOR: u64 = 27;
+/// `map(at, bytes, commit)` - address space, and pages in it.
+///
+/// What `VirtualAlloc` is. Separate from the heap because the two mean
+/// different things: the heap is a run of pages a program subdivides,
+/// this is the program asking for pages directly.
+pub const SYS_MAP: u64 = 28;
 
 /// A handle with this in its high byte is one end of a pipe. Handles
 /// here are small numbers rather than entries in a table, so the kind of
@@ -460,6 +466,9 @@ extern "C" fn dispatch(r: &mut Regs) {
             None => REFUSED,
         },
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
+        SYS_MAP => unsafe {
+            crate::user::virtual_alloc(r.rdi, r.rsi, r.rdx != 0).unwrap_or(REFUSED)
+        },
         SYS_DESCRIPTOR => match crate::process::current() {
             Some(p) => {
                 let mut table = p.descriptors.lock();

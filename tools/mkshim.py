@@ -92,6 +92,7 @@ WANTED = [
     "Process32First", "Process32Next", "CreateNamedPipeA",
     "OpenFileMappingA", "OpenFileMappingW",
     "muninn_descriptor",
+    "VirtualFree",
 ]
 
 TABLE_AT = 0

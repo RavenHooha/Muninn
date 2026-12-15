@@ -106,6 +106,10 @@ PROGRAMS = [
     # And one that writes down a pipe in one process and reads it in
     # another.
     ("pipetest", "x86_64-pc-windows-msvc", "pipetest.exe", "PIPETEST.EXE"),
+    # And one that asks for its C runtime the way a binary built in the
+    # last decade does - from ucrtbase and the api-ms-win-crt-* pieces
+    # rather than from msvcrt by name.
+    ("modern", "x86_64-pc-windows-msvc", "modern.exe", "MODERN.EXE"),
 ]
 
 for crate, triple, built, on_disk in PROGRAMS:

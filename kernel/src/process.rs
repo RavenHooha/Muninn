@@ -306,6 +306,14 @@ pub struct Process {
     pub std_in: u64,
     pub std_out: u64,
     pub std_err: u64,
+    /// How much of the `VirtualAlloc` window has been handed out.
+    ///
+    /// A bump, like the view window: a program that reserves and
+    /// releases in a loop spends address space it does not get back. The
+    /// window is a quarter of a gigabyte and nothing here reserves more
+    /// than a few megabytes, so the trade is a free list nobody needs
+    /// against an allocator that cannot run out in practice.
+    pub alloc_used: AtomicU64,
     /// How much of the shared-mapping window has been used for views.
     ///
     /// A bump, never reused: unmapping a view leaves its address spent
@@ -360,6 +368,7 @@ impl Process {
             heap_used: AtomicU64::new(0),
             threads_used: AtomicU64::new(0),
             views_used: AtomicU64::new(0),
+            alloc_used: AtomicU64::new(0),
             std_in: 0,
             std_out: 0,
             std_err: 0,

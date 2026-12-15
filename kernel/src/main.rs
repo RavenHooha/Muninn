@@ -2015,6 +2015,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     shared_memory();
     pipes();
     shell_pipeline();
+    modern_imports();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -3275,5 +3276,55 @@ fn shell_pipeline() {
     } else {
         check::record("a shell pipeline runs", false,
                       "the pipeline ran but the bytes did not come through whole");
+    }
+}
+
+/// A program that asks for its C runtime the way a modern one does.
+///
+/// Everything else here imports from `msvcrt.dll` by name, which is how
+/// a binary was built twenty years ago. A binary built in the last
+/// decade imports from `ucrtbase.dll`, usually through one of the dozens
+/// of `api-ms-win-crt-*` forwarder libraries Microsoft split it into -
+/// so until those names resolved, nothing modern could load at all,
+/// whatever else worked.
+///
+/// They all answer to the one C runtime this system has. The program
+/// asks under four different names and checks that each lands somewhere
+/// that works, which is a stronger thing than loading: a name mapped to
+/// the wrong library would resolve and then do the wrong thing.
+fn modern_imports() {
+    serial_println!("");
+    serial_println!("  ---- the modern runtime names ----");
+
+    const PROGRAM: &str = "MODERN.EXE";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("a program using the modern runtime names runs",
+                      "MODERN.EXE is not on this disk");
+        return;
+    }
+
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record("a program using the modern runtime names runs", false,
+                      "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record("a program using the modern runtime names runs", false,
+                          "it did not finish within ten seconds");
+            return;
+        }
+    }
+
+    match thread::status(slot) {
+        7 => check::record("a program using the modern runtime names runs", true,
+                           "ucrtbase and three api-ms-win-crt pieces all resolved and worked"),
+        other => {
+            serial_println!("  it exited with {}", other);
+            check::record("a program using the modern runtime names runs", false,
+                          "a modern name resolved to something that did not work");
+        }
     }
 }

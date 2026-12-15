@@ -256,4 +256,5 @@ rustflags = [
     "-C", "link-arg=--undefined=OpenFileMappingA",
     "-C", "link-arg=--undefined=OpenFileMappingW",
     "-C", "link-arg=--undefined=muninn_descriptor",
+    "-C", "link-arg=--undefined=VirtualFree",
 ]

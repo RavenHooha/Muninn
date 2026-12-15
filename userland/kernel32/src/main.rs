@@ -511,15 +511,52 @@ pub extern "win64" fn free(mem: *mut c_void) {
     heap_free(mem as *mut u8);
 }
 
+/// Pages, from the system rather than from the heap.
+///
+/// This used to be `HeapAlloc`, which worked for a program that only
+/// wanted memory and was wrong in three ways for one that meant this
+/// call: an address could not be asked for, the size was bounded by the
+/// heap, and `VirtualFree` had nothing to free.
+///
+/// Reserving and committing are both honoured and are different. A
+/// reservation takes a range of addresses and no memory; committing is
+/// what puts pages there. A program that reserves a large range and
+/// commits a little of it - which is how a growable structure is built
+/// on Windows - gets what it asked for rather than either the whole
+/// thing at once or a fault on first touch.
 #[unsafe(no_mangle)]
-pub extern "win64" fn VirtualAlloc(
-    _at: *mut c_void,
+pub unsafe extern "win64" fn VirtualAlloc(
+    at: *mut c_void,
     bytes: usize,
-    _kind: u32,
+    kind: u32,
     _protect: u32,
 ) -> *mut c_void {
-    HeapAlloc(HEAP as Handle, 0, bytes)
+    unsafe {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        if bytes == 0 || kind & (MEM_COMMIT | MEM_RESERVE) == 0 {
+            set_error(ERROR_INVALID_PARAMETER);
+            return core::ptr::null_mut();
+        }
+        let got = call(SYS_MAP, at as u64, bytes as u64,
+                       (kind & MEM_COMMIT != 0) as u64);
+        if got == REFUSED {
+            set_error(ERROR_NOT_ENOUGH_MEMORY);
+            return core::ptr::null_mut();
+        }
+        got as *mut c_void
+    }
 }
+
+/// `VirtualFree`. The pages stay mapped.
+///
+/// Releasing them would need the window to track which ranges are in use
+/// rather than being a bump, and a program that frees is a program that
+/// stops growing - so the cost of not doing it is address space, not
+/// correctness. Said here rather than hidden, and reported as success,
+/// because a program told the free failed often treats that as fatal.
+#[unsafe(no_mangle)]
+pub extern "win64" fn VirtualFree(_at: *mut c_void, _bytes: usize, _kind: u32) -> i32 { 1 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn _set_new_mode(_mode: i32) -> i32 {
@@ -2696,6 +2733,7 @@ const SYS_PIPE: u64 = 24;
 const SYS_WRITE_TO: u64 = 25;
 const SYS_STD: u64 = 26;
 const SYS_DESCRIPTOR: u64 = 27;
+const SYS_MAP: u64 = 28;
 
 /// A handle with this in its high byte is one end of a pipe, and the
 /// extra bit says which end. The kernel uses the same encoding, because
