@@ -173,6 +173,7 @@ rustflags = [
     "-C", "link-arg=--undefined=__C_specific_handler",
     "-C", "link-arg=--undefined=__CxxFrameHandler3",
     "-C", "link-arg=--undefined=__CxxFrameHandler4",
+    "-C", "link-arg=--undefined=muninn_module",
     "-C", "link-arg=--undefined=_CxxThrowException",
     "-C", "link-arg=--undefined=__current_exception",
     "-C", "link-arg=--undefined=__current_exception_context",

@@ -1,0 +1,4 @@
+; The compressed-table handler, which has its own library.
+LIBRARY vcruntime140_1.dll
+EXPORTS
+    __CxxFrameHandler4

@@ -1,0 +1,7 @@
+; What the standard library's headers call instead of writing `throw` at
+; every call site. Two functions for everything std::string and
+; std::vector can complain about.
+LIBRARY msvcp140.dll
+EXPORTS
+    ?_Xout_of_range@std@@YAXPEBD@Z
+    ?_Xlength_error@std@@YAXPEBD@Z

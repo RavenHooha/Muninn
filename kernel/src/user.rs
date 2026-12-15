@@ -1941,6 +1941,13 @@ fn stand_in_for(lower: &str) -> Option<alloc::string::String> {
     let crt = lower.starts_with("ucrtbase")
         || lower.starts_with("api-ms-win-crt")
         || lower.starts_with("vcruntime")
+        // The C++ standard library, which is a different library from
+        // the C one everywhere but here. One letter from `msvcr`, and
+        // the letter is the difference between the two languages - so
+        // it was not matched, and a program asking for
+        // `_Xout_of_range` found nothing while the function sat in the
+        // library next to it.
+        || lower.starts_with("msvcp")
         || lower.starts_with("msvcr");
     if crt && !lower.starts_with("msvcrt") {
         return Some(alloc::string::String::from("msvcrt.dll"));

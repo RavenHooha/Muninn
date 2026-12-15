@@ -2035,6 +2035,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     catching_a_throw();
     the_screen_shows_what_was_printed();
     the_boot_volume_takes_a_file();
+    the_standard_library();
     a_window();
 
     match exec::pending() {
@@ -4066,6 +4067,65 @@ fn the_boot_volume_takes_a_file() {
             serial_println!("  {} bytes, written and read back on {}", want.len(), on);
             check::record("the boot volume takes a file", true,
                           "written, read back byte for byte, and removed");
+        }
+    }
+}
+
+/// The C++ standard library's own headers, against this runtime.
+///
+/// Not an imitation of what the compiler emits: the real `<string>`,
+/// `<vector>` and `<stdexcept>`, compiled as they ship and linked
+/// against this project under the library names a real binary uses.
+/// Almost all of the standard library is templates and compiles into the
+/// program; what is left is about a dozen calls, and those are the ones
+/// this needs to answer.
+///
+/// Four things. A string long enough that it cannot live inside itself,
+/// so `operator new` is reached. A vector grown to five hundred
+/// elements and sorted. `at()` past the end, which is the interesting
+/// one - the standard library does not write `throw` at each call site,
+/// it calls `_Xout_of_range`, so the throw happens inside the runtime
+/// and the catch is in the program, with the type tables in one image
+/// and the name the catch asks for in the other. And the same throw
+/// caught as `std::exception`, which only works if the chain of base
+/// classes is in those tables.
+fn the_standard_library() {
+    serial_println!("");
+    serial_println!("  ---- the C++ standard library ----");
+
+    const PROGRAM: &str = "STLTEST.EXE";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("the C++ standard library runs", "STLTEST.EXE is not on this disk");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record("the C++ standard library runs", false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record("the C++ standard library runs", false,
+                          "it did not finish within ten seconds");
+            return;
+        }
+    }
+    match thread::status(slot) {
+        7 => check::record("the C++ standard library runs", true,
+                           "a string that allocates, a vector grown and sorted, and at() past the end caught by type and as its base class"),
+        0xC000_0005 => check::record("the C++ standard library runs", false,
+                                     "it faulted - something it calls is missing or wrong"),
+        0xE06D_7363 => check::record("the C++ standard library runs", false,
+                                     "a throw from the library was not caught in the program"),
+        other if (50..=53).contains(&other) => {
+            serial_println!("  {} of the four behaved", other - 50);
+            check::record("the C++ standard library runs", false,
+                          "some of it worked and some of it did not");
+        }
+        other => {
+            serial_println!("  it exited with {:#x}", other);
+            check::record("the C++ standard library runs", false, "it ended unexpectedly");
         }
     }
 }

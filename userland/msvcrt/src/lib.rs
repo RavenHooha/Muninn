@@ -797,6 +797,458 @@ pub unsafe extern "C" fn bsearch(
     }
 }
 
+// ---- the C++ runtime's share of this library --------------------------
+//
+// What a C++ program needs beyond the compiler's own code, measured from
+// one rather than guessed at: a program using `std::string`,
+// `std::vector`, `std::sort` and `std::out_of_range` imports exactly
+// `_Xout_of_range` and `_Xlength_error` from MSVCP140, a handful of
+// things from VCRUNTIME140, and `operator new` and `operator delete`.
+// Most of the standard library is templates and compiles into the
+// program; almost nothing is called.
+//
+// The throwers are the real work. Throwing a `std::out_of_range` means
+// building its type tables here, by hand, so that a `catch (const
+// std::out_of_range &)` - or a `catch (const std::exception &)` - in the
+// program still matches. A catch matches on the mangled type name the
+// compiler wrote down, so the names here have to be exactly the ones it
+// writes, and the chain of base classes has to be listed or catching an
+// `out_of_range` as an `exception` quietly fails.
+
+/// `std::search` for single bytes, which the standard library calls for
+/// `string::find` of more than one character.
+///
+/// The real one in `vcruntime140` is vectorised, which is what the name
+/// says and is why it is a call rather than inline code. This one is the
+/// plain version: the same answer, and the answer is what matters.
+/// Returns where the second range begins inside the first, or the end of
+/// the first if it is not there - which is the convention `std::search`
+/// has and not the null that `strstr` would give.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __std_search_1(
+    first: *const u8,
+    last: *const u8,
+    needle: *const u8,
+    count: usize,
+) -> *const u8 {
+    unsafe {
+        if count == 0 {
+            return first;
+        }
+        let span = last as usize - first as usize;
+        if count > span {
+            return last;
+        }
+        for at in 0..=(span - count) {
+            let mut i = 0usize;
+            while i < count && *first.add(at + i) == *needle.add(i) {
+                i += 1;
+            }
+            if i == count {
+                return first.add(at);
+            }
+        }
+        last
+    }
+}
+
+/// Where this library was loaded, which its tables are offsets from.
+static MODULE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `std::exception` as this compiler lays it out, read out of
+/// `vcruntime_exception.h` rather than remembered: a vftable pointer,
+/// then `__std_exception_data`, which is the message and whether it was
+/// allocated. Every one of these classes derives from it and adds
+/// nothing, so they are all this shape.
+#[repr(C)]
+struct StdException {
+    vftable: u64,
+    what: *const u8,
+    /// `bool _DoFree`, padded. Always false here: the strings handed to
+    /// these functions are literals in the caller's image, so there is
+    /// nothing to copy and nothing to free - which also means a throw
+    /// does not have to allocate, and cannot fail while failing.
+    do_free: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Descriptor {
+    vftable: u64,
+    spare: u64,
+    name: [u8; 40],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Catchable {
+    properties: u32,
+    disp_type: u32,
+    mdisp: i32,
+    pdisp: i32,
+    vdisp: i32,
+    size: u32,
+    copy: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Chain {
+    count: u32,
+    types: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Info {
+    attributes: u32,
+    unwind: u32,
+    forward: u32,
+    array: u32,
+}
+
+/// The classes that can be thrown from here, each with the class it
+/// derives from. Order matters only in that a parent must come before
+/// its children, so the chain can be followed by index.
+const NAMES: [&[u8]; 11] = [
+    b".?AVexception@std@@\0",
+    b".?AVbad_alloc@std@@\0",
+    b".?AVlogic_error@std@@\0",
+    b".?AVout_of_range@std@@\0",
+    b".?AVlength_error@std@@\0",
+    b".?AVinvalid_argument@std@@\0",
+    b".?AVdomain_error@std@@\0",
+    b".?AVruntime_error@std@@\0",
+    b".?AVoverflow_error@std@@\0",
+    b".?AVunderflow_error@std@@\0",
+    b".?AVrange_error@std@@\0",
+];
+const PARENT: [i32; 11] = [-1, 0, 0, 2, 2, 2, 2, 0, 7, 7, 7];
+
+const EXCEPTION: usize = 0;
+const BAD_ALLOC: usize = 1;
+const OUT_OF_RANGE: usize = 3;
+const LENGTH_ERROR: usize = 4;
+const INVALID_ARGUMENT: usize = 5;
+const RUNTIME_ERROR: usize = 7;
+const OVERFLOW_ERROR: usize = 8;
+
+#[repr(C)]
+struct Tables {
+    ready: bool,
+    vftable: [u64; 2],
+    desc: [Descriptor; 11],
+    catchable: [Catchable; 11],
+    chain: [Chain; 11],
+    info: [Info; 11],
+}
+
+static mut TABLES: Tables = Tables {
+    ready: false,
+    vftable: [0; 2],
+    desc: [Descriptor { vftable: 0, spare: 0, name: [0; 40] }; 11],
+    catchable: [Catchable {
+        properties: 0, disp_type: 0, mdisp: 0, pdisp: -1, vdisp: 0, size: 24, copy: 0,
+    }; 11],
+    chain: [Chain { count: 0, types: [0; 4] }; 11],
+    info: [Info { attributes: 0, unwind: 0, forward: 0, array: 0 }; 11],
+};
+
+/// Fills in the offsets, once.
+///
+/// They cannot be written at compile time: every field that points at
+/// another is an offset from the image base, and where this library gets
+/// loaded is not known until it is. Filling them in from the real
+/// addresses is the only way to get them right, and it is why none of
+/// this is `const`.
+unsafe fn tables() -> *mut Tables {
+    unsafe {
+        let t = &raw mut TABLES;
+        if (*t).ready {
+            return t;
+        }
+        let base = match MODULE.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => {
+                // The address of something certainly in this image. A
+                // library cannot rely on its own `DllMain` having run,
+                // so this is asked rather than remembered.
+                let found = muninn_module(exception_what as usize as u64);
+                MODULE.store(found, core::sync::atomic::Ordering::Relaxed);
+                found
+            }
+            known => known,
+        };
+        if base == 0 {
+            return core::ptr::null_mut();
+        }
+        let rva = |p: u64| (p - base) as u32;
+
+        (*t).vftable[0] = exception_delete as usize as u64;
+        (*t).vftable[1] = exception_what as usize as u64;
+
+        for i in 0..NAMES.len() {
+            let d = &raw mut (*t).desc[i];
+            let n = NAMES[i].len().min(40);
+            core::ptr::copy_nonoverlapping(NAMES[i].as_ptr(), (*d).name.as_mut_ptr(), n);
+            let c = &raw mut (*t).catchable[i];
+            (*c).disp_type = rva(d as u64);
+            (*c).size = core::mem::size_of::<StdException>() as u32;
+        }
+        for i in 0..NAMES.len() {
+            let mut count = 0usize;
+            let mut at = i as i32;
+            // Itself first, then what it derives from, which is the order
+            // a catch is matched in and the order the compiler writes.
+            while at >= 0 && count < 4 {
+                (*t).chain[i].types[count] = rva(&raw const (*t).catchable[at as usize] as u64);
+                count += 1;
+                at = PARENT[at as usize];
+            }
+            (*t).chain[i].count = count as u32;
+            (*t).info[i].array = rva(&raw const (*t).chain[i] as u64);
+        }
+        (*t).ready = true;
+        t
+    }
+}
+
+/// `std::exception::what()`, which is what a program calls on what it
+/// caught. Virtual, so it reaches this through the vftable above.
+unsafe extern "win64" fn exception_what(this: u64) -> *const u8 {
+    unsafe {
+        let object = this as *const StdException;
+        let what = (*object).what;
+        if what.is_null() {
+            b"Unknown exception\0".as_ptr()
+        } else {
+            what
+        }
+    }
+}
+
+/// The destructor in the vftable: destroy, and free if asked to.
+///
+/// `flags & 1` means the caller wants the memory released as well, which
+/// is what `delete` sets. The vector form - `flags & 2` - is not handled
+/// because nothing arrays these.
+unsafe extern "win64" fn exception_delete(this: u64, flags: u32) -> u64 {
+    unsafe {
+        __std_exception_destroy((this + 8) as *mut ExceptionData);
+        if flags & 1 != 0 {
+            free(this as *mut c_void);
+        }
+        this
+    }
+}
+
+/// Builds one and throws it.
+///
+/// The object sits in this function's frame, which is above every frame
+/// the dispatch and the catch block run in - so it is still there while
+/// the catch reads it, which is what a `catch` by reference requires.
+unsafe fn throw_std(class: usize, what: *const u8) -> ! {
+    unsafe {
+        let t = tables();
+        if t.is_null() {
+            // Nowhere to throw from. Ending is the only honest answer -
+            // a throw with tables that do not describe it would be
+            // caught as the wrong type or not at all.
+            abort();
+        }
+        let mut object = StdException {
+            vftable: &raw const (*t).vftable as *const _ as u64,
+            what,
+            do_free: 0,
+        };
+        _CxxThrowException(
+            &raw mut object as *mut _ as u64,
+            &raw const (*t).info[class] as *const _ as u64,
+        );
+        abort()
+    }
+}
+
+#[repr(C)]
+struct ExceptionData {
+    what: *const u8,
+    do_free: bool,
+}
+
+/// Copies the message of an exception being copied.
+///
+/// Both of these are what the inline constructors and destructor in
+/// `vcruntime_exception.h` call, so a program that constructs a
+/// `std::exception` of its own reaches them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __std_exception_copy(from: *const ExceptionData, to: *mut ExceptionData) {
+    unsafe {
+        if from.is_null() || to.is_null() {
+            return;
+        }
+        (*to).what = core::ptr::null();
+        (*to).do_free = false;
+        let what = (*from).what;
+        if what.is_null() {
+            return;
+        }
+        if !(*from).do_free {
+            // Not owned, so the copy need not own it either: both point
+            // at the same literal.
+            (*to).what = what;
+            return;
+        }
+        let n = strlen(what) as usize;
+        let room = malloc(n + 1) as *mut u8;
+        if room.is_null() {
+            return;
+        }
+        core::ptr::copy_nonoverlapping(what, room, n);
+        *room.add(n) = 0;
+        (*to).what = room;
+        (*to).do_free = true;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __std_exception_destroy(data: *mut ExceptionData) {
+    unsafe {
+        if data.is_null() {
+            return;
+        }
+        if (*data).do_free && !(*data).what.is_null() {
+            free((*data).what as *mut c_void);
+        }
+        (*data).what = core::ptr::null();
+        (*data).do_free = false;
+    }
+}
+
+// The deleting destructors a program's own vftable for these classes
+// refers to. The classes are inline in the headers, so the program
+// compiles its own copy of the vftable and imports these - which means
+// they have to exist here even for a program that never throws.
+#[unsafe(export_name = "??_Eexception@std@@UEAAPEAXI@Z")]
+pub unsafe extern "win64" fn exception_vector_delete(this: u64, flags: u32) -> u64 {
+    unsafe { exception_delete(this, flags) }
+}
+
+#[unsafe(export_name = "??_Ebad_alloc@std@@UEAAPEAXI@Z")]
+pub unsafe extern "win64" fn bad_alloc_vector_delete(this: u64, flags: u32) -> u64 {
+    unsafe { exception_delete(this, flags) }
+}
+
+#[unsafe(export_name = "??_Ebad_array_new_length@std@@UEAAPEAXI@Z")]
+pub unsafe extern "win64" fn bad_array_new_length_vector_delete(this: u64, flags: u32) -> u64 {
+    unsafe { exception_delete(this, flags) }
+}
+
+// The throwers. Each is what the standard library calls instead of
+// writing `throw` at every call site, which is why there are so few
+// imports from it.
+#[unsafe(export_name = "?_Xout_of_range@std@@YAXPEBD@Z")]
+pub unsafe extern "win64" fn x_out_of_range(what: *const u8) -> ! {
+    unsafe { throw_std(OUT_OF_RANGE, what) }
+}
+
+#[unsafe(export_name = "?_Xlength_error@std@@YAXPEBD@Z")]
+pub unsafe extern "win64" fn x_length_error(what: *const u8) -> ! {
+    unsafe { throw_std(LENGTH_ERROR, what) }
+}
+
+#[unsafe(export_name = "?_Xinvalid_argument@std@@YAXPEBD@Z")]
+pub unsafe extern "win64" fn x_invalid_argument(what: *const u8) -> ! {
+    unsafe { throw_std(INVALID_ARGUMENT, what) }
+}
+
+#[unsafe(export_name = "?_Xruntime_error@std@@YAXPEBD@Z")]
+pub unsafe extern "win64" fn x_runtime_error(what: *const u8) -> ! {
+    unsafe { throw_std(RUNTIME_ERROR, what) }
+}
+
+#[unsafe(export_name = "?_Xoverflow_error@std@@YAXPEBD@Z")]
+pub unsafe extern "win64" fn x_overflow_error(what: *const u8) -> ! {
+    unsafe { throw_std(OVERFLOW_ERROR, what) }
+}
+
+#[unsafe(export_name = "?_Xbad_alloc@std@@YAXXZ")]
+pub unsafe extern "win64" fn x_bad_alloc() -> ! {
+    unsafe { throw_std(BAD_ALLOC, b"bad allocation\0".as_ptr()) }
+}
+
+/// What `new` does when the heap says no: call the handler if one was
+/// installed, and throw if it was not.
+static NEW_HANDLER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NEW_MODE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _callnewh(bytes: usize) -> i32 {
+    unsafe {
+        let handler = NEW_HANDLER.load(core::sync::atomic::Ordering::Relaxed);
+        if handler == 0 {
+            return 0;
+        }
+        let f: extern "C" fn(usize) -> i32 = core::mem::transmute(handler);
+        f(bytes)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _set_new_mode(mode: i32) -> i32 {
+    NEW_MODE.swap(mode as u64, core::sync::atomic::Ordering::Relaxed) as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _set_new_handler(handler: u64) -> u64 {
+    NEW_HANDLER.swap(handler, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `operator new(size_t)`.
+///
+/// Loops while the installed handler says it freed something, which is
+/// what the standard requires of it, and throws `std::bad_alloc` when
+/// there is no handler left to ask.
+#[unsafe(export_name = "??2@YAPEAX_K@Z")]
+pub unsafe extern "C" fn operator_new(bytes: usize) -> *mut c_void {
+    unsafe {
+        loop {
+            // Zero bytes must still give a distinct address, which is
+            // what makes two empty allocations different objects.
+            let got = malloc(bytes.max(1));
+            if !got.is_null() {
+                return got;
+            }
+            if _callnewh(bytes) == 0 {
+                x_bad_alloc()
+            }
+        }
+    }
+}
+
+#[unsafe(export_name = "??_U@YAPEAX_K@Z")]
+pub unsafe extern "C" fn operator_new_array(bytes: usize) -> *mut c_void {
+    unsafe { operator_new(bytes) }
+}
+
+#[unsafe(export_name = "??3@YAXPEAX@Z")]
+pub unsafe extern "C" fn operator_delete(mem: *mut c_void) {
+    unsafe { free(mem) }
+}
+
+#[unsafe(export_name = "??3@YAXPEAX_K@Z")]
+pub unsafe extern "C" fn operator_delete_sized(mem: *mut c_void, _bytes: usize) {
+    unsafe { free(mem) }
+}
+
+#[unsafe(export_name = "??_V@YAXPEAX@Z")]
+pub unsafe extern "C" fn operator_delete_array(mem: *mut c_void) {
+    unsafe { free(mem) }
+}
+
+#[unsafe(export_name = "??_V@YAXPEAX_K@Z")]
+pub unsafe extern "C" fn operator_delete_array_sized(mem: *mut c_void, _bytes: usize) {
+    unsafe { free(mem) }
+}
+
 // ---- the library's own entry point -----------------------------------
 
 #[unsafe(no_mangle)]
@@ -1918,6 +2370,11 @@ unsafe extern "system" {
         access: u32, inherit: i32, options: u32,
     ) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
+    /// Where this library was loaded, for the C++ type tables below.
+    fn muninn_module(at: u64) -> u64;
+    /// The throw itself. Naked in the shim, so it describes whoever
+    /// called it rather than itself.
+    fn _CxxThrowException(object: u64, throw_info: u64);
 }
 
 /// What `CreateProcess` writes back: two handles and two ids.

@@ -1,0 +1,13 @@
+; operator new and operator delete, which a real binary imports from the
+; C runtime rather than from the C++ one.
+LIBRARY api-ms-win-crt-heap-l1-1-0.dll
+EXPORTS
+    ??2@YAPEAX_K@Z
+    ??3@YAXPEAX@Z
+    ??3@YAXPEAX_K@Z
+    ??_U@YAPEAX_K@Z
+    ??_V@YAXPEAX@Z
+    _callnewh
+    _set_new_mode
+    malloc
+    free

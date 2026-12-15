@@ -1,0 +1,11 @@
+; The C++ runtime proper, under the names a real binary uses.
+LIBRARY vcruntime140.dll
+EXPORTS
+    _CxxThrowException
+    __C_specific_handler
+    __std_exception_copy
+    __std_exception_destroy
+    ??_Eexception@std@@UEAAPEAXI@Z
+    memcpy
+    __std_search_1
+    memmove

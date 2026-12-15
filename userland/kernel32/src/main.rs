@@ -4586,6 +4586,20 @@ unsafe fn build_catch_object(
     }
 }
 
+/// Which image an address is in, for a library that has to describe its
+/// own tables.
+///
+/// The C++ runtime's share of this project lives in the `msvcrt` stand-in
+/// and throws `std::out_of_range` and its relatives. The tables that say
+/// what those can be caught as are offsets into the image holding them,
+/// which is that library - so it has to know where it was loaded, and
+/// a library cannot be sure its `DllMain` ran. Asking about the address
+/// of one of its own functions always works.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_module(at: u64) -> u64 {
+    unsafe { call(SYS_MODULE, at, 0, 0) }
+}
+
 /// What a frame is handling, so that `throw;` knows what to throw again.
 ///
 /// Pushed before a catch block runs and popped when it returns, which is

@@ -236,6 +236,23 @@ pipes, shared memory, and exceptions all the way up to a C++ `throw`
 finding its `catch`. `busybox` off the internet runs scripts, loops and
 pipelines on it. Every piece of that is held down by a check.
 
+The C++ runtime is answered now - not a library, about fifteen symbols,
+measured from a program that was built properly rather than guessed at.
+`operator new` and `operator delete`, `_Xout_of_range` and its
+relatives, `__std_exception_copy` and `__std_exception_destroy`, the
+deleting destructors a program's own vftable refers to, and
+`__std_search_1`. The real `<string>`, `<vector>` and `<stdexcept>`
+compile against it and run: a string that allocates, a vector grown and
+sorted, and `at()` past the end caught both by its own type and as
+`std::exception`.
+
+Throwing `std::out_of_range` meant building its type tables by hand,
+because a `catch` matches on the mangled name the compiler wrote down -
+so the names have to be exactly those, and the chain of base classes has
+to be listed or catching it as an `exception` silently fails. The tables
+are filled in at load time, since every field in them is an offset from
+an image base that is not known until the library is placed.
+
 Both C++ table formats are read now: the fixed FH3 layout and the
 compressed FH4 one a recent compiler emits by default. The same program,
 built from one source each way, passes all four of its tests under both
@@ -243,31 +260,8 @@ built from one source each way, passes all four of its tests under both
 
 What is owed now, in the order it matters:
 
-1. **`msvcp140` and the rest of the C++ runtime.** Measured rather than
-   guessed: a program using `std::string`, `std::vector`, `std::sort`
-   and `std::out_of_range`, compiled and linked properly, imports
-
-   - from **MSVCP140.dll**: `_Xout_of_range`, `_Xlength_error` - and
-     that is all of it. Most of the STL is templates, so it compiles
-     into the program rather than being called;
-   - from **VCRUNTIME140.dll**: `__std_exception_copy`,
-     `__std_exception_destroy`, `_CxxThrowException`,
-     `__C_specific_handler`, `__current_exception`,
-     `__current_exception_context`, `memcpy`, `memmove`;
-   - from **VCRUNTIME140_1.dll**: `__CxxFrameHandler4`;
-   - and from the `api-ms-win-crt-*` pieces: `malloc`, `free`,
-     `_callnewh`, `_set_new_mode`, `_initterm`, `_initterm_e`, `exit`,
-     `strlen` and the usual startup set.
-
-   Nearly all of that exists here already. The new work is `operator
-   new` and `operator delete`, the two `_X*` throwers, the two
-   `__std_exception_*`, and the vector deleting destructors for
-   `std::exception` and `std::bad_alloc`. About a dozen symbols, not a
-   library - the throwers are the real work, because throwing a
-   `std::out_of_range` means building its type tables by hand so that a
-   `catch (const std::exception &)` in the program still matches.
-2. **A registry.** Windows installers assume one exists.
-3. **PCID.** Every address-space switch still flushes the TLB. It is in
+1. **A registry.** Windows installers assume one exists.
+2. **PCID.** Every address-space switch still flushes the TLB. It is in
    the performance section as a decision that cannot be walked back,
    and there are many address spaces to switch between now.
 

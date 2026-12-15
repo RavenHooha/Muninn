@@ -253,6 +253,10 @@ fn build_programs(root: &Path) {
         Command::new("sh").arg(root.join("userland/throwtest/build.sh")).current_dir(root),
     );
     step(
+        "stltest.exe",
+        Command::new("sh").arg(root.join("userland/stltest/build.sh")).current_dir(root),
+    );
+    step(
         "disk image",
         Command::new(python()).arg(root.join("tools/mkfat32.py")).current_dir(root),
     );
@@ -293,7 +297,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 30] = [
+    let items: [(&str, PathBuf); 31] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -323,6 +327,7 @@ fn report_artifacts(root: &Path) {
         ("TRYTEST.EXE", root.join("userland/trytest/out/trytest.exe")),
         ("THROWTST.EXE", root.join("userland/throwtest/out/throwtest.exe")),
         ("THROW4.EXE", root.join("userland/throwtest/out/throw4test.exe")),
+        ("STLTEST.EXE", root.join("userland/stltest/out/stltest.exe")),
         ("muninn-disk.img", root.join("target/muninn-disk.img")),
         ("muninn-stick.img", root.join("target/muninn-stick.img")),
     ];
