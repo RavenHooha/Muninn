@@ -266,3 +266,27 @@ Worth keeping for the shape of it: "a C++ throw lands in a catch" sounds
 like it covers throwing. What it covered was throwing *within a frame*.
 The question to ask of a passing check is not whether it passes but what
 it would still do if the thing underneath it were broken.
+
+## One image base where there were two
+
+`catchable_for` compares the mangled type name a `catch` asks for
+against the names in the thrown object's list. Both are image-relative
+offsets, and it resolved both against the image the exception was thrown
+from.
+
+Those are the same image whenever a program throws and catches its own
+exceptions, which is every test here, so it passed. They are different
+the moment a library throws something a program catches - and that is
+not an exotic case, it is what `std::out_of_range` is: thrown by the C++
+runtime, caught by the program. The program's offset would have been
+read against the runtime's image and the comparison would have been
+against whatever happened to sit there.
+
+The handler even carried a comment saying a library may throw something
+a program catches, next to code that could not do it. A comment is not a
+test, and this one described an intention rather than the behaviour.
+
+Found while working out what `_Xout_of_range` would need, which is the
+useful part: the bug was in the path that the next piece of work was
+about to be the first user of. Scoping something is a decent way to find
+what is wrong with what it stands on.

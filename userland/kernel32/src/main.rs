@@ -4473,7 +4473,24 @@ unsafe fn local_unwind(base: u64, func_info: u64, frame: u64, from: i32, to: i32
 ///
 /// Returns which catchable type matched, because the catch needs its
 /// size and its copy constructor.
-unsafe fn catchable_for(base: u64, throw_info: u64, want_type: u32) -> Option<u64> {
+///
+/// Two image bases, and they are not always the same one. The name the
+/// `catch` asks for is an offset into the image the *catch* is in; the
+/// list of what the exception can be caught as is an offset into the
+/// image it was *thrown* from. Those differ as soon as a library throws
+/// something a program catches - which is not an exotic case, it is what
+/// `std::out_of_range` is: thrown by the C++ runtime, caught by the
+/// program. This took both from the thrower until something was about to
+/// be thrown from somewhere else, at which point the program's offset
+/// would have been read against the wrong image and compared a mangled
+/// name against whatever happened to be there.
+unsafe fn catchable_for(
+    catch_base: u64,
+    throw_base: u64,
+    throw_info: u64,
+    want_type: u32,
+) -> Option<u64> {
+    let base = throw_base;
     unsafe {
         if want_type == 0 {
             return None;
@@ -4487,7 +4504,7 @@ unsafe fn catchable_for(base: u64, throw_info: u64, want_type: u32) -> Option<u6
         if count > 64 {
             return None;
         }
-        let wanted = base + want_type as u64 + 16;
+        let wanted = catch_base + want_type as u64 + 16;
         for i in 0..count {
             let catchable = base
                 + ((array + 4 + i as u64 * 4) as *const u32).read_unaligned() as u64;
@@ -4860,7 +4877,7 @@ pub unsafe extern "win64" fn __CxxFrameHandler3(
                 let catchable = if adjectives & HT_IS_STD_DOT_DOT != 0 || want_type == 0 {
                     None
                 } else {
-                    match catchable_for(throw_base, throw_info, want_type) {
+                    match catchable_for(base, throw_base, throw_info, want_type) {
                         Some(c) => Some(c),
                         None => continue,
                     }
@@ -5307,7 +5324,7 @@ pub unsafe extern "win64" fn __CxxFrameHandler4(
                 let catchable = if adjectives & HT_IS_STD_DOT_DOT != 0 || disp_type == 0 {
                     None
                 } else {
-                    match catchable_for(throw_base, throw_info, disp_type) {
+                    match catchable_for(base, throw_base, throw_info, disp_type) {
                         Some(c) => Some(c),
                         // Reading the rest of this entry had to happen
                         // before deciding, because there is no way to
