@@ -1,0 +1,15 @@
+; What a real C++ binary imports from the Microsoft C++ runtime, under
+; the names it really uses. Measured from one: a program using
+; std::string and std::vector imports `_CxxThrowException` and
+; `__C_specific_handler` from VCRUNTIME140.dll and `__CxxFrameHandler4`
+; from VCRUNTIME140_1.dll, which is a separate library that exists
+; precisely because of the compressed tables.
+;
+; Linking the test against these rather than against kernel32 is the
+; point: nothing here provides a `vcruntime140_1.dll`, so the import can
+; only resolve the way a real binary's does - through the loader's
+; stand-in for the C runtime and then its fall back to the shim.
+LIBRARY vcruntime140.dll
+EXPORTS
+    _CxxThrowException
+    __C_specific_handler
