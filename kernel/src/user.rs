@@ -982,6 +982,14 @@ pub fn prepare_pe(
     // writing into an address space it no longer has. That window was
     // nanoseconds wide and it was hit on the first boot that armed the
     // timer.
+    // What a fault report needs to walk this program's stack. Recorded
+    // here because this is where the image is understood; by the time
+    // something faults the only things left are the process and its
+    // pages, and the table is in those pages - so a walk needs no file
+    // and no second copy, only knowing where to look.
+    process.functions_rva = image.functions_rva;
+    process.functions_size = image.functions_size;
+    process.image_size = image.size_in_memory;
     let process = alloc::boxed::Box::into_raw(process);
     // Borrowed, not taken. The thread laying a program out may already
     // be running one - which is exactly what happens when a program asks

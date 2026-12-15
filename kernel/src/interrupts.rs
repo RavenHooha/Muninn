@@ -359,6 +359,12 @@ fn user_fault_returns(what: &str, f: &Frame) {
                     });
             }
         }
+        // The call stack, always. It is the single most useful line of
+        // a fault report and it costs a table lookup per frame - there
+        // is no reason to make somebody ask for it, and asking means
+        // rebooting with a flag set.
+        unwound(f);
+
         // The registers too, when something asks for them. A ring 3
         // fault used to be one line, which is enough when the program
         // is ours and nowhere near enough when it is a C runtime
@@ -440,6 +446,99 @@ fn flag_names(rflags: u64) -> &'static str {
 /// Not a symbolised backtrace - there is no symbol table on this
 /// machine. Return addresses are recognisable by eye once you have the
 /// kernel's address range, and that has been enough every time so far.
+/// The call stack of a faulting program, from its own unwind tables.
+///
+/// Not a guess. Every function in a Windows binary carries a record of
+/// what its prologue did to the stack, and undoing those in reverse
+/// gives the caller - exactly, or not at all. The alternative below this
+/// prints every non-zero word on the stack and lets a person recognise
+/// which ones look like code, which works and is what it looks like.
+///
+/// Returns how many frames it managed, so the caller knows whether to
+/// fall back.
+pub static LAST_DEPTH: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+fn unwound(f: &Frame) -> usize {
+    crate::interrupts::LAST_DEPTH.store(0, core::sync::atomic::Ordering::Relaxed);
+    let Some(process) = crate::process::current() else {
+        return 0;
+    };
+    if process.functions_size < 12 || process.image_size == 0 {
+        return 0;
+    }
+    // The tables are in the mapped image, which is this program's own
+    // memory - so the whole walk is reads of the faulting process's
+    // pages and every one of them is checked first. A fault handler that
+    // faults is a triple fault, and a stack that has been scribbled on
+    // is exactly the case this is for.
+    let base = crate::user::PE_BASE;
+    if !crate::user::readable(base, process.image_size as u64) {
+        return 0;
+    }
+    let image = unsafe {
+        core::slice::from_raw_parts(base as *const u8, process.image_size as usize)
+    };
+
+    let mut reg = [0u64; 16];
+    reg[0] = f.rax;
+    reg[1] = f.rcx;
+    reg[2] = f.rdx;
+    reg[3] = f.rbx;
+    reg[4] = f.rsp;
+    reg[5] = f.rbp;
+    reg[6] = f.rsi;
+    reg[7] = f.rdi;
+    reg[8] = f.r8;
+    reg[9] = f.r9;
+    reg[10] = f.r10;
+    reg[11] = f.r11;
+    reg[12] = f.r12;
+    reg[13] = f.r13;
+    reg[14] = f.r14;
+    reg[15] = f.r15;
+
+    let start = crate::unwind::Frame { rip: f.rip, rsp: f.rsp, reg };
+    serial_println!("  call stack");
+    let depth = crate::unwind::walk(
+        image,
+        process.functions_rva,
+        process.functions_size,
+        base,
+        start,
+        32,
+        |n, frame| {
+            // Where it is, as an offset into whichever thing it is in.
+            // An absolute address says nothing without a map; an offset
+            // into the program can be looked up in a disassembly.
+            let (what, offset) = if frame.rip >= base
+                && frame.rip < base + process.image_size as u64
+            {
+                ("the program", frame.rip - base)
+            } else if frame.rip >= crate::user::PE_SHIM
+                && frame.rip < crate::user::PE_DLLS
+            {
+                ("the shim", frame.rip - crate::user::PE_SHIM)
+            } else if frame.rip >= crate::user::PE_DLLS
+                && frame.rip < crate::user::PE_DLLS + crate::user::PE_DLL_WINDOW
+            {
+                ("a library", frame.rip - crate::user::PE_DLLS)
+            } else {
+                ("somewhere else", frame.rip)
+            };
+            serial_println!("    {:>2}  {:#018x}  rsp {:#018x}  {} + {:#x}",
+                            n, frame.rip, frame.rsp, what, offset);
+        },
+    );
+    if depth == 0 {
+        serial_println!("    (one frame - no table entry for where it stopped)");
+    }
+    // Kept so a check can say whether the walk worked, which cannot be
+    // read off the output.
+    crate::interrupts::LAST_DEPTH.store(depth, core::sync::atomic::Ordering::Relaxed);
+    depth
+}
+
 fn stack_trace(f: &Frame) {
     // A ring 3 stack pointer is a claim, and chasing one is how a fault
     // handler becomes a double fault - so it is walked only when it is
@@ -450,6 +549,14 @@ fn stack_trace(f: &Frame) {
     // one, which halts the machine while reporting that it did not
     // have to.
     let user = f.cs & 3 == 3;
+    // The real thing first, if the program carries the tables for it.
+    // Only then the word-by-word look below, which is a person
+    // recognising addresses rather than a walk.
+    // Already printed by the fault report above, which does it for
+    // every ring 3 fault rather than only the verbose ones.
+    if user && crate::interrupts::LAST_DEPTH.load(core::sync::atomic::Ordering::Relaxed) > 0 {
+        return;
+    }
     if user && !crate::user::verbose_faults() {
         serial_println!("  stack      (user stack, not walked)");
         return;

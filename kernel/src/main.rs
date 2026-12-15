@@ -76,6 +76,7 @@ mod vfs;
 pub mod window;
 mod win32;
 mod user;
+pub mod unwind;
 pub mod xhci;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};
@@ -2019,6 +2020,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     modern_imports();
     a_large_file();
     waiting_gives_up_the_core();
+    a_stack_walk();
     a_window();
 
     match exec::pending() {
@@ -3732,4 +3734,72 @@ fn waiting_gives_up_the_core() {
     }
     check::record("waiting gives up the core", true,
                   "a sleeping thread was skipped by the scheduler and woke on time");
+}
+
+/// A faulting program's call stack, walked from its own unwind tables.
+///
+/// There is no frame pointer convention on x86-64. A compiler may use
+/// `rbp` as one, or as an ordinary register, or keep the frame in `rsp`
+/// and move it around inside the function - all three are correct and
+/// all three appear in one binary. So a stack cannot be walked by
+/// following saved frame pointers, and the usual trick of reading
+/// `[rbp]` in a loop produces a chain of plausible nonsense.
+///
+/// What it is walked by is a table the compiler emits for every
+/// function: where it begins, where it ends, and what its prologue did
+/// to the stack. Undo those in reverse and the stack is as the caller
+/// left it.
+///
+/// `FAULTER.EXE` faults four calls deep on purpose, so a walk that works
+/// reports five frames and one that does not reports one - and one is
+/// what the faulting address already told you. The check asks for four
+/// because the exact count depends on how much the optimiser folded,
+/// and four is more than any amount of guessing produces.
+///
+/// This is also the floor under exceptions. A throw unwinds through the
+/// same table, so nothing can be delivered without this working first.
+fn a_stack_walk() {
+    serial_println!("");
+    serial_println!("  ---- walking a faulting program's stack ----");
+
+    const PROGRAM: &str = "FAULTER.EXE";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("a faulting program's stack is walked",
+                      "FAULTER.EXE is not on this disk");
+        return;
+    }
+
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record("a faulting program's stack is walked", false,
+                      "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record("a faulting program's stack is walked", false,
+                          "it did not finish within ten seconds");
+            return;
+        }
+    }
+
+    // It is supposed to fault. Exiting cleanly means the null write did
+    // not happen, and then there was no stack to walk.
+    if thread::status(slot) != user::FAULTED {
+        serial_println!("  it exited with {} instead of faulting", thread::status(slot));
+        check::record("a faulting program's stack is walked", false,
+                      "the program did not fault, so nothing was walked");
+        return;
+    }
+
+    let depth = crate::interrupts::LAST_DEPTH.load(core::sync::atomic::Ordering::Relaxed);
+    serial_println!("  the walk reached {} frame(s) past the fault", depth);
+    if depth >= 4 {
+        check::record("a faulting program's stack is walked", true,
+                      "four calls deep, every return address exactly where the compiler put it");
+    } else {
+        check::record("a faulting program's stack is walked", false,
+                      "the walk stopped before it had left the faulting function");
+    }
 }

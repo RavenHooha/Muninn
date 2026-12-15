@@ -281,6 +281,20 @@ pub struct Process {
     /// program that has not been redirected reads and writes there, and
     /// zero is the value it finds.
     pub descriptors: spin::Mutex<[u64; MAX_DESCRIPTORS]>,
+    /// Where this program's function table is, and how big.
+    ///
+    /// Kept so a fault can be reported with a call stack. The table is
+    /// inside the mapped image, so walking it needs no file and no
+    /// second copy - only knowing where to look, which is this.
+    ///
+    /// Zero for a program that has none: an ELF binary, or a PE built
+    /// without one, which cannot be walked and says so rather than
+    /// producing a plausible chain.
+    pub functions_rva: u32,
+    pub functions_size: u32,
+    /// How much of the image is mapped, which bounds every read the walk
+    /// makes into it.
+    pub image_size: u32,
     /// Which shared regions this process holds a handle on.
     ///
     /// Needed because a handle has to be inherited. On Windows a child
@@ -374,6 +388,9 @@ impl Process {
             std_err: 0,
             mappings: spin::Mutex::new(alloc::vec::Vec::new()),
             descriptors: spin::Mutex::new([0; MAX_DESCRIPTORS]),
+            functions_rva: 0,
+            functions_size: 0,
+            image_size: 0,
             exited: AtomicU64::new(u64::MAX),
             return_rsp: AtomicU64::new(0),
             teb,

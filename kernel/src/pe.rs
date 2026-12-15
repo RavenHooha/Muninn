@@ -70,6 +70,16 @@ pub struct Image {
     pub imports: Vec<Import>,
     pub relocations_rva: u32,
     pub relocations_size: u32,
+    /// Where the function table is, and how big.
+    ///
+    /// Every function with a prologue worth undoing has an entry: where
+    /// it starts, where it ends, and how to put the stack back the way
+    /// it was. On x86-64 Windows this is not optional and not a
+    /// debugging aid - the processor has no frame pointer convention to
+    /// fall back on, so this table is the *only* way to walk a stack or
+    /// to unwind an exception through one.
+    pub functions_rva: u32,
+    pub functions_size: u32,
     /// Where the thread-local storage directory is, if there is one.
     pub tls_rva: u32,
     /// Whether this is a library rather than a program. A library's
@@ -228,6 +238,7 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
     };
     let (export_rva, export_size) = dir(0);
     let (import_rva, _) = dir(1);
+    let (functions_rva, functions_size) = dir(3);
     let (relocations_rva, relocations_size) = dir(5);
     let (tls_rva, _) = dir(9);
 
@@ -283,6 +294,8 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
         forwarders,
         relocations_rva,
         relocations_size,
+        functions_rva,
+        functions_size,
         tls_rva,
     })
 }

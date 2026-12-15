@@ -65,6 +65,9 @@ PROGRAMS = [
     # And one that puts a window on the screen with a pattern in it a
     # check can read back - the first program here to draw anything.
     ("windowtest", "x86_64-pc-windows-msvc", "windowtest.exe", "WINDOWT.EXE"),
+    # And one that faults four calls deep on purpose, so the stack walk
+    # has something with a known shape to walk.
+    ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),
 ]
 
 # The libraries, which are built the same way and are not programs: the
