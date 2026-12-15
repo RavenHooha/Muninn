@@ -2057,6 +2057,19 @@ pub fn library_span(libs: &[Library]) -> u64 {
 /// The process's tables must be active and its library region mapped
 /// writable.
 pub unsafe fn place_libraries(libs: &[Library]) {
+    // Written down before anything is copied, so that a fault while
+    // placing one is still walkable.
+    if let Some(process) = crate::process::current() {
+        let mut modules = process.modules.lock();
+        for (slot, lib) in modules.iter_mut().zip(libs.iter()) {
+            *slot = crate::process::Module {
+                base: lib.base,
+                size: lib.image.size_in_memory,
+                functions_rva: lib.image.functions_rva,
+                functions_size: lib.image.functions_size,
+            };
+        }
+    }
     for lib in libs {
         unsafe {
             // Headers first, because a library is entitled to read its

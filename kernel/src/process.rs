@@ -247,6 +247,52 @@ pub enum Abi {
 /// runtime's own table held and more than anything here opens.
 pub const MAX_DESCRIPTORS: usize = 32;
 
+/// One mapped image: where it is and where its function table is.
+#[derive(Clone, Copy)]
+pub struct Module {
+    pub base: u64,
+    pub size: u32,
+    pub functions_rva: u32,
+    pub functions_size: u32,
+}
+
+impl Module {
+    pub const NONE: Module = Module {
+        base: 0,
+        size: 0,
+        functions_rva: 0,
+        functions_size: 0,
+    };
+
+    /// Whether an address falls inside this image.
+    pub fn holds(&self, at: u64) -> bool {
+        self.base != 0 && at >= self.base && at < self.base + self.size as u64
+    }
+}
+
+/// Sixteen, which is the same limit the loader's own table uses.
+pub const MAX_MODULES: usize = 16;
+
+/// Which image an address is in, for the process that is running.
+///
+/// The program first, then its libraries. Returns the image's base and
+/// its function table, which together are everything a walk needs - and
+/// which differ per image, so asking this per frame is the whole point.
+pub fn module_at(at: u64) -> Option<Module> {
+    let process = current()?;
+    let program = Module {
+        base: crate::user::PE_BASE,
+        size: process.image_size,
+        functions_rva: process.functions_rva,
+        functions_size: process.functions_size,
+    };
+    if program.holds(at) {
+        return Some(program);
+    }
+    let modules = process.modules.lock();
+    modules.iter().find(|m| m.holds(at)).copied()
+}
+
 pub struct Process {
     pub id: u64,
     /// Which system call table this program is asking for.
@@ -307,6 +353,20 @@ pub struct Process {
     /// How much of the image is mapped, which bounds every read the walk
     /// makes into it.
     pub image_size: u32,
+    /// Every image in this process after the program: its libraries.
+    ///
+    /// Unwinding needs to know which image an address belongs to,
+    /// because the table that describes a function is the table of *that*
+    /// image and the offsets in it are relative to *that* base. Without
+    /// this, a fault or a throw anywhere inside a library could not be
+    /// walked at all: the address was looked up in the program's table,
+    /// found nothing, and the walk stopped at the first frame.
+    ///
+    /// It is why `_CxxThrowException` had to be naked and describe its
+    /// caller instead of itself - the shim it lives in was invisible to
+    /// the walk. That workaround is still right, because a throw really
+    /// does come from the program, but it was standing in for this.
+    pub modules: spin::Mutex<[Module; MAX_MODULES]>,
     /// Which shared regions this process holds a handle on.
     ///
     /// Needed because a handle has to be inherited. On Windows a child
@@ -400,6 +460,7 @@ impl Process {
             std_err: 0,
             mappings: spin::Mutex::new(alloc::vec::Vec::new()),
             descriptors: spin::Mutex::new([0; MAX_DESCRIPTORS]),
+            modules: spin::Mutex::new([Module::NONE; MAX_MODULES]),
             dispatcher: AtomicU64::new(0),
             dispatching: AtomicU64::new(0),
             functions_rva: 0,

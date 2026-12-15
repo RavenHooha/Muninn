@@ -201,6 +201,15 @@ pub const SYS_UNWIND: u64 = 36;
 /// One higher than the slot, so that zero can mean "could not tell"
 /// rather than naming the first thread.
 pub const SYS_SELF: u64 = 37;
+/// `module(at)` - the base of the image an address is in, or zero.
+///
+/// A C++ throw carries the image its type tables are offsets into,
+/// because the thing thrown and the thing catching need not be in the
+/// same image - a library throws `std::out_of_range` and a program
+/// catches it. `_CxxThrowException` used to fill that in with the
+/// program's base because that was the only one it knew, which is right
+/// exactly until something else throws.
+pub const SYS_MODULE: u64 = 38;
 
 /// A handle with this in its high byte is one end of a pipe. The low
 /// bits are which open handle, not which pipe: two handles can name the
@@ -567,6 +576,7 @@ extern "C" fn dispatch(r: &mut Regs) {
         },
         SYS_UNWIND => unwind_one(r.rdi, r.rsi, r.rdx),
         SYS_SELF => crate::thread::current_slot() as u64 + 1,
+        SYS_MODULE => crate::process::module_at(r.rdi).map_or(0, |m| m.base),
         SYS_CLONE => match pipe_slot(r.rdi) {
             Some(h) => match crate::pipe::duplicate(h) {
                 Some(made) => PIPE_MARK | made as u64,
@@ -804,6 +814,27 @@ struct Unwound {
     function_entry: u64,
 }
 
+/// The image an address is in, as the three things a walk needs of it.
+///
+/// Asked per address rather than once per walk. A stack that runs from a
+/// library's code into the program's crosses images, and each frame has
+/// to be read against the table and the base of its own - which is why a
+/// throw from inside a library used to stop at the first frame.
+fn image_for(
+    at: u64,
+) -> Option<(&'static [u8], core::ops::Range<usize>, u64)> {
+    let m = crate::process::module_at(at)?;
+    if m.functions_size < 12 || m.size == 0 {
+        return None;
+    }
+    if !crate::user::readable(m.base, m.size as u64) {
+        return None;
+    }
+    let image = unsafe { core::slice::from_raw_parts(m.base as *const u8, m.size as usize) };
+    let table = m.functions_rva as usize..(m.functions_rva + m.functions_size) as usize;
+    Some((image, table, m.base))
+}
+
 /// The address of the `.pdata` entry covering an address.
 ///
 /// A pointer into the image rather than a copy, because that is what the
@@ -841,27 +872,18 @@ fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
     if out != 0 && !crate::user::writable(out, core::mem::size_of::<Unwound>() as u64) {
         return REFUSED;
     }
-    let Some(process) = crate::process::current() else {
-        return REFUSED;
-    };
-    if process.functions_size < 12 || process.image_size == 0 {
+    if crate::process::current().is_none() {
         return REFUSED;
     }
-    let base = crate::user::PE_BASE;
-    if !crate::user::readable(base, process.image_size as u64) {
-        return REFUSED;
-    }
-    let image =
-        unsafe { core::slice::from_raw_parts(base as *const u8, process.image_size as usize) };
-
-    let table = process.functions_rva as usize
-        ..(process.functions_rva + process.functions_size) as usize;
 
     // A lookup, not a step: which entry covers an address, which is what
     // `RtlLookupFunctionEntry` is for. The entry's address is reported
     // because that is what the call hands back - a pointer into the
     // image, which the caller may read.
     if looking_up {
+        let Some((image, table, base)) = image_for(pc) else {
+            return REFUSED;
+        };
         let Some(entry) = entry_for(image, table.clone(), base, pc) else {
             return REFUSED;
         };
@@ -890,6 +912,13 @@ fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
         rip: unsafe { ((context + CONTEXT_RIP) as *const u64).read_unaligned() },
         rsp: unsafe { ((context + CONTEXT_RSP) as *const u64).read_unaligned() },
         reg,
+    };
+
+    // Which image this frame's function is in, asked per frame rather
+    // than once: a program's frames and a library's frames are described
+    // by different tables, at offsets relative to different bases.
+    let Some((image, table, base)) = image_for(frame.rip) else {
+        return REFUSED;
     };
 
     // The frame being left, which is what a handler is told about - and

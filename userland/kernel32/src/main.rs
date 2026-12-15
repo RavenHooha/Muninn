@@ -2739,6 +2739,7 @@ const SYS_CLONE: u64 = 34;
 const SYS_HANDLER: u64 = 35;
 const SYS_UNWIND: u64 = 36;
 const SYS_SELF: u64 = 37;
+const SYS_MODULE: u64 = 38;
 
 /// A handle with this in its high byte is one end of a pipe, and the
 /// extra bit says which end. The kernel uses the same encoding, because
@@ -5458,7 +5459,16 @@ unsafe extern "win64" fn throw_body(object: u64, throw_info: u64, saved: *const 
         (r.add(32) as *mut u64).write_unaligned(EH_MAGIC);
         (r.add(40) as *mut u64).write_unaligned(object);
         (r.add(48) as *mut u64).write_unaligned(throw_info);
-        (r.add(56) as *mut u64).write_unaligned(IMAGE_BASE.load(Ordering::Relaxed) as u64);
+        // The image the type tables are offsets into, asked rather than
+        // assumed. It is the program's whenever the program throws, and
+        // it is not when a library does - which is what
+        // `std::out_of_range` is, thrown by the C++ runtime and caught
+        // in the program.
+        let tables_in = match call(SYS_MODULE, throw_info, 0, 0) {
+            0 => IMAGE_BASE.load(Ordering::Relaxed) as u64,
+            found => found,
+        };
+        (r.add(56) as *mut u64).write_unaligned(tables_in);
 
         muninn_dispatch(r, at)
     }
