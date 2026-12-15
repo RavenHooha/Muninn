@@ -76,6 +76,28 @@ unsafe fn call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     out
 }
 
+/// Five, for the one call that needs it. The fifth goes in r8, which is
+/// where Linux puts its fifth too.
+#[inline(always)]
+unsafe fn call_five(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    let out: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => out,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            in("r8") e,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    out
+}
+
 /// Four arguments. The fourth goes in r10 because that is where the
 /// kernel's dispatcher looks for it - `syscall` destroys rcx, which is
 /// why neither Linux nor this uses it for an argument.
@@ -111,6 +133,7 @@ unsafe fn call_four(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
 
 type Handle = *mut c_void;
 
+const HANDLE_STDIN: u64 = 0;
 const HANDLE_STDOUT: u64 = 1;
 const HANDLE_STDERR: u64 = 2;
 const HANDLE_INVALID: u64 = u64::MAX;
@@ -138,21 +161,68 @@ fn say(text: &[u8]) {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetStdHandle(which: u32) -> Handle {
+    // What the parent chose, if it chose anything.
+    //
+    // This used to answer from a two-case match, which was right while
+    // the console was the only place output could go. A shell pipeline
+    // makes one program's output another's input, and the program at
+    // each end asks this and writes to whatever it gets - it is not told
+    // that its output is a pipe, which is the whole point.
+    let slot = match which {
+        0xFFFF_FFF6 => 0u64, // STD_INPUT_HANDLE
+        0xFFFF_FFF4 => 2,    // STD_ERROR_HANDLE
+        _ => 1,              // STD_OUTPUT_HANDLE
+    };
+    let given = unsafe { call(SYS_STD, slot, 0, 0) };
+    if given != 0 {
+        return given as Handle;
+    }
     match which {
+        0xFFFF_FFF6 => HANDLE_STDIN as Handle,
         0xFFFF_FFF4 => HANDLE_STDERR as Handle,
         _ => HANDLE_STDOUT as Handle,
     }
 }
 
+/// A pipe: two handles, one to read and one to write.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreatePipe(
+    read_end: *mut Handle, write_end: *mut Handle,
+    _security: *mut c_void, _size: u32,
+) -> i32 {
+    unsafe {
+        if read_end.is_null() || write_end.is_null() {
+            set_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let both = call(SYS_PIPE, 0, 0, 0);
+        if both == REFUSED {
+            set_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        *read_end = (both & 0xFFFF_FFFF) as usize as Handle;
+        *write_end = (both >> 32) as usize as Handle;
+    }
+    1
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn WriteConsoleA(
-    _handle: Handle,
+    handle: Handle,
     buffer: *const u8,
     to_write: u32,
     written: *mut u32,
     _reserved: *mut c_void,
 ) -> i32 {
-    let n = unsafe { call(SYS_WRITE, buffer as u64, to_write as u64, 0) };
+    // The handle used to be ignored, because everything went to the
+    // console. It cannot be once standard output might be a pipe: a
+    // program writing through this is writing to whatever its output
+    // was set to, and sending that to the screen instead loses it.
+    let n = if is_pipe(handle) {
+        unsafe { call(SYS_WRITE_TO, handle as u64, buffer as u64, to_write as u64) }
+    } else {
+        unsafe { call(SYS_WRITE, buffer as u64, to_write as u64, 0) }
+    };
     if !written.is_null() {
         unsafe { *written = if n == REFUSED { 0 } else { n as u32 } };
     }
@@ -1704,7 +1774,7 @@ pub unsafe extern "win64" fn CreateProcessA(
     _flags: u32,
     _environment: *mut c_void,
     _directory: *const u8,
-    _startup: *mut c_void,
+    startup: *mut c_void,
     info: *mut ProcessInformation,
 ) -> i32 {
     let name = if !application.is_null() { application } else { command_line };
@@ -1717,7 +1787,41 @@ pub unsafe extern "win64" fn CreateProcessA(
     // something other than the file it was loaded from, and a runtime
     // reads argv[0] from the line rather than from the image.
     let line = if !command_line.is_null() { command_line } else { name };
-    let which = unsafe { call(SYS_RUN, name as u64, len as u64, line as u64) };
+
+    // What the child's standard input, output and error should be, out
+    // of the startup record - which this used to ignore entirely, so
+    // every child wrote to the console no matter what its parent had
+    // arranged. A shell pipeline is exactly this record: the first
+    // program's output set to a pipe the second reads.
+    //
+    // STARTUPINFOA puts the three handles at 56, 64 and 72, after a size,
+    // six pointers-and-numbers and the window fields. The flag at offset
+    // 44 says whether they mean anything; without it they are whatever
+    // the caller left on its stack.
+    let mut standard = [0u64; 3];
+    if !startup.is_null() {
+        unsafe {
+            const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+            let flags = (startup as *const u8).add(44) as *const u32;
+            if flags.read_unaligned() & STARTF_USESTDHANDLES != 0 {
+                for (i, at) in [56usize, 64, 72].into_iter().enumerate() {
+                    let h = ((startup as *const u8).add(at) as *const u64).read_unaligned();
+                    // Only a pipe travels. A file handle is this
+                    // process's and means nothing in the child, and
+                    // passing one would have the child read or write
+                    // whichever of its own files had that number.
+                    if (h as usize) & 0xFF00_0000 == PIPE_MARK {
+                        standard[i] = h;
+                    }
+                }
+            }
+        }
+    }
+
+    let which = unsafe {
+        call_five(SYS_RUN, name as u64, len as u64, line as u64,
+                  standard.as_ptr() as u64, startup as u64)
+    };
     if which == REFUSED {
         return 0;
     }
@@ -2227,14 +2331,6 @@ pub unsafe extern "win64" fn RemoveDirectoryA(name: *const u8) -> i32 {
 // returning zero and leaving a program to guess.
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn CreatePipe(
-    _read: *mut Handle, _write: *mut Handle, _security: *mut c_void, _size: u32,
-) -> i32 {
-    set_error(ERROR_NOT_SUPPORTED);
-    0
-}
-
-#[unsafe(no_mangle)]
 pub extern "win64" fn PeekNamedPipe(
     _handle: Handle, _buffer: *mut c_void, _size: u32,
     _read: *mut u32, _available: *mut u32, _left: *mut u32,
@@ -2259,13 +2355,37 @@ pub unsafe extern "win64" fn CreateFileMappingA(
     high: u32, low: u32, name: *const u8,
 ) -> Handle {
     unsafe {
-        if name.is_null() || high != 0 {
+        if high != 0 {
             set_error(ERROR_INVALID_PARAMETER);
             return core::ptr::null_mut();
         }
         if !file.is_null() && file as isize != -1 {
             set_error(ERROR_NOT_SUPPORTED);
             return core::ptr::null_mut();
+        }
+        if name.is_null() {
+            // An unnamed mapping. On Windows these are shared by letting
+            // a child inherit the handle, which needs a handle table to
+            // inherit from. There is none here - a handle is a number,
+            // and a mapping's number is its index in one table the whole
+            // system shares - so a handle value already means the same
+            // thing in every process. Giving it a name nobody asked for
+            // is enough.
+            //
+            // `busybox`'s shell asks this way for the state it hands a
+            // child in place of forking, so refusing it meant the shell
+            // could run one command and nothing with a `;` or a `|` in
+            // it.
+            let serial = ANONYMOUS.fetch_add(1, Ordering::Relaxed);
+            let mut made = *b"anon:0000000000\0";
+            let mut v = serial;
+            let mut at = 14;
+            while at >= 5 {
+                made[at] = b'0' + (v % 10) as u8;
+                v /= 10;
+                at -= 1;
+            }
+            return share(made.as_ptr(), low as u64, 1);
         }
         share(name, low as u64, 1)
     }
@@ -2297,6 +2417,9 @@ pub unsafe extern "win64" fn OpenFileMappingW(
 /// A mapping handle is the kernel's index with a mark, so that handing
 /// one to `CloseHandle` is distinguishable from a file's.
 const MAPPING_MARK: usize = 0x1200_0000;
+
+/// Numbers the names given to mappings a program did not name.
+static ANONYMOUS: AtomicUsize = AtomicUsize::new(1);
 
 /// Remembered per handle, because `MapViewOfFile` is told how much to
 /// map and may be told zero, which means "all of it" - and only the
@@ -2514,7 +2637,7 @@ pub unsafe extern "win64" fn WriteFile(
         // through WriteFile rather than WriteConsoleA is doing a normal
         // thing and must not end up creating a file.
         let h = handle as isize;
-        if (-12..=-10).contains(&h) {
+        if (-12..=-10).contains(&h) || is_pipe(handle) || h == 1 || h == 2 {
             let mut put = 0u32;
             let ok = WriteConsoleA(handle, buffer, to_write, &mut put, core::ptr::null_mut());
             if !written.is_null() {
@@ -2569,6 +2692,20 @@ const SYS_STATUS: u64 = 20;
 const SYS_SHARE: u64 = 21;
 const SYS_VIEW: u64 = 22;
 const SYS_UNSHARE: u64 = 23;
+const SYS_PIPE: u64 = 24;
+const SYS_WRITE_TO: u64 = 25;
+const SYS_STD: u64 = 26;
+
+/// A handle with this in its high byte is one end of a pipe, and the
+/// extra bit says which end. The kernel uses the same encoding, because
+/// a handle here is a number rather than an entry in a table and the
+/// kind has to travel in the number.
+const PIPE_MARK: usize = 0x5000_0000;
+const PIPE_WRITER: usize = 0x0080_0000;
+
+fn is_pipe(handle: Handle) -> bool {
+    (handle as usize) & 0xFF00_0000 == PIPE_MARK
+}
 
 /// `WIN32_FIND_DATAA`, which a program reads field by field. The offsets
 /// are what matter: attributes first, three times, then the sizes, then

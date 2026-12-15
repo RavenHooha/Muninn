@@ -1456,6 +1456,13 @@ pub unsafe fn release(
     frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
 ) {
     let process = unsafe { alloc::boxed::Box::from_raw(process as *mut crate::process::Process) };
+    // Whatever it still holds on a shared region, dropped - before the
+    // address space goes, because closing the last handle is what frees
+    // the frames and the page tables are about to stop referring to
+    // them. A process that exits without closing is the normal case.
+    for handle in process.mappings.lock().iter() {
+        crate::shm::close(*handle);
+    }
     // Taken out of the process rather than beside it, so a process
     // that is not released is a process that is not dropped.
     let crate::process::Process { space, .. } = *process;
@@ -2152,6 +2159,24 @@ extern "C" fn process_runner() -> ! {
 /// # Safety
 /// Called from a system call, with the caller's tables active.
 pub unsafe fn spawn_process(name: &str, command_line: &str) -> Option<usize> {
+    unsafe { spawn_process_with(name, command_line, [0, 0, 0]) }
+}
+
+/// The same, told where the child's standard input, output and error
+/// should go.
+///
+/// Three handles rather than none, because a shell pipeline is exactly
+/// this: the first program's output is a pipe the second reads. Zero
+/// means the console, which is what every child got before there was
+/// anything else for it to get.
+///
+/// # Safety
+/// Called from a system call, with the caller's tables active.
+pub unsafe fn spawn_process_with(
+    name: &str,
+    command_line: &str,
+    standard: [u64; 3],
+) -> Option<usize> {
     let bytes = crate::vfs::read(name)?;
 
     // Which loader, decided by what the file actually is rather than by
@@ -2183,9 +2208,26 @@ pub unsafe fn spawn_process(name: &str, command_line: &str) -> Option<usize> {
         )?
     };
 
+    // Whatever the parent holds, the child holds too - one more holder
+    // each, so the parent closing its own leaves the region standing.
+    // That is what `bInheritHandles` means, and the shell depends on it:
+    // it writes its state into a region, spawns, closes, and expects the
+    // child to find it.
+    let inherited: alloc::vec::Vec<u64> = match crate::process::current() {
+        Some(parent) => parent.mappings.lock().clone(),
+        None => alloc::vec::Vec::new(),
+    };
+    for handle in &inherited {
+        crate::shm::hold(*handle);
+    }
+
     unsafe {
-        (*(process as *mut crate::process::Process)).command_line =
-            alloc::string::String::from(command_line);
+        let p = process as *mut crate::process::Process;
+        (*p).command_line = alloc::string::String::from(command_line);
+        (*p).std_in = standard[0];
+        (*p).std_out = standard[1];
+        (*p).std_err = standard[2];
+        *(*p).mappings.lock() = inherited;
     }
     let which = crate::thread::spawn_with("program", process_runner, process);
     crate::serial_println!("  started {} as thread {}", name, which);

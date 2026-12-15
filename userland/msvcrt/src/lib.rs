@@ -1883,6 +1883,10 @@ unsafe extern "system" {
     ) -> i32;
     fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
     fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+    fn CreatePipe(
+        read_end: *mut *mut c_void, write_end: *mut *mut c_void,
+        security: *mut c_void, size: u32,
+    ) -> i32;
 }
 
 /// What `CreateProcess` writes back: two handles and two ids.
@@ -2112,12 +2116,17 @@ pub unsafe extern "C" fn _telli64(descriptor: i32) -> i64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _get_osfhandle(descriptor: i32) -> isize {
-    unsafe { handle_for(descriptor) as isize }
+    unsafe {
+        let h = handle_for(descriptor);
+        if h.is_null() { -1 } else { h as isize }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _open_osfhandle(handle: isize, _flags: i32) -> i32 {
-    unsafe { descriptor_for(handle as *mut c_void) }
+    unsafe {
+        descriptor_for(handle as *mut c_void)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2139,11 +2148,25 @@ pub unsafe extern "C" fn _dup2(from: i32, to: i32) -> i32 {
         if h.is_null() || to < 0 || to as usize >= MAX_DESCRIPTORS {
             return -1;
         }
-        if to > 2 {
-            let table = &raw mut HANDLES as *mut *mut c_void;
-            *table.add(to as usize) = h;
+        // Including the standard three, which this used to refuse - and
+        // redirecting one of those is the only thing anybody calls this
+        // for. `cmd > file` and `a | b` are both this call. The refusal
+        // dates from when the standard descriptors were not in this
+        // table at all; they are now, so there is nothing special to do.
+        let table = &raw mut HANDLES as *mut *mut c_void;
+        *table.add(to as usize) = h;
+
+        // And the stream that reads through that descriptor stops being
+        // a console. Otherwise its bytes go to the screen: the write
+        // path picks `WriteConsole` or `WriteFile` by that flag, and a
+        // redirected stream wants the second.
+        if (0..=2).contains(&to) {
+            let f = standard_streams().add(to as usize);
+            (*f).flag &= !FLAG_CONSOLE;
+            (*f).charbuf = -1;
+            (*f).cnt = 0;
         }
-        0
+        to
     }
 }
 
@@ -2632,7 +2655,33 @@ pub unsafe extern "C" fn localeconv() -> *mut Lconv {
 // ---- things that need something this system has not got --------------
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _pipe(_fds: *mut i32, _size: u32, _mode: i32) -> i32 { -1 }
+pub unsafe extern "C" fn _pipe(fds: *mut i32, _size: u32, _mode: i32) -> i32 {
+    unsafe {
+        if fds.is_null() {
+            return -1;
+        }
+        let mut read_end = core::ptr::null_mut();
+        let mut write_end = core::ptr::null_mut();
+        if CreatePipe(&mut read_end, &mut write_end, core::ptr::null_mut(), 0) == 0 {
+            return -1;
+        }
+        // Each end gets a descriptor, because this interface deals in
+        // descriptors and the rest of this library looks a handle up by
+        // one. The requested size is ignored: the pipe's capacity is
+        // the kernel's and a program cannot choose it.
+        let r = descriptor_for(read_end);
+        let w = descriptor_for(write_end);
+        if r < 0 || w < 0 {
+            CloseHandle(read_end);
+            CloseHandle(write_end);
+            return -1;
+        }
+        *fds = r;
+        *fds.add(1) = w;
+        0
+    }
+}
+
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _spawnve(

@@ -57,6 +57,7 @@ pub mod nvme;
 pub mod pci;
 mod process;
 pub mod pe;
+pub mod pipe;
 mod percpu;
 pub mod pmu;
 pub mod runqueue;
@@ -2012,6 +2013,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     c_runtime(frames);
     downloaded_program();
     shared_memory();
+    pipes();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -3162,6 +3164,55 @@ fn shared_memory() {
             serial_println!("  it exited with {}", other);
             check::record("two processes share memory", false,
                           "it did not get as far as sharing anything");
+        }
+    }
+}
+
+/// Bytes from one process to another, through a pipe.
+///
+/// The parent makes a pipe, starts a copy of itself with the read end's
+/// handle, writes a line, closes the write end, and waits. The child
+/// reads until the stream ends.
+///
+/// Three things are being checked at once and each has already been
+/// wrong: that the bytes arrive at all, that the reader waits rather
+/// than seeing an empty pipe as the end, and that closing the write end
+/// is what ends it. A reader that treats "nothing yet" as "nothing ever"
+/// returns an empty result and looks like a pipeline that produced
+/// nothing.
+fn pipes() {
+    serial_println!("");
+    serial_println!("  ---- a pipe between two processes ----");
+
+    const PROGRAM: &str = "PIPETEST.EXE";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("a pipe carries bytes between processes",
+                      "PIPETEST.EXE is not on this disk");
+        return;
+    }
+
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record("a pipe carries bytes between processes", false,
+                      "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record("a pipe carries bytes between processes", false,
+                          "it did not finish within ten seconds");
+            return;
+        }
+    }
+
+    match thread::status(slot) {
+        7 => check::record("a pipe carries bytes between processes", true,
+                           "a line written in one process was read whole in another"),
+        other => {
+            serial_println!("  it exited with {}", other);
+            check::record("a pipe carries bytes between processes", false,
+                          "the bytes did not arrive");
         }
     }
 }

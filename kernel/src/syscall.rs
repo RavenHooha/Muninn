@@ -113,6 +113,32 @@ pub const SYS_VIEW: u64 = 22;
 /// `unshare(handle)` - drops a handle. The frames go back with the last
 /// of them, not with the first.
 pub const SYS_UNSHARE: u64 = 23;
+/// `pipe()` - a pipe's two ends, the read end in the low 32 bits and the
+/// write end in the high ones.
+pub const SYS_PIPE: u64 = 24;
+/// `write_to(handle, ptr, len)` - a write that says where.
+///
+/// `write` has no handle: it goes to the console, which was the only
+/// place anything could write. This one takes a handle so a program's
+/// output can be a pipe, which is what a shell pipeline is.
+pub const SYS_WRITE_TO: u64 = 25;
+/// `std(which)` - what this program's standard input, output or error
+/// is, as its parent chose. Zero means the console.
+pub const SYS_STD: u64 = 26;
+
+/// A handle with this in its high byte is one end of a pipe. Handles
+/// here are small numbers rather than entries in a table, so the kind of
+/// thing a handle refers to has to be in the number.
+pub const PIPE_MARK: u64 = 0x5000_0000;
+/// And this bit says it is the writing end.
+pub const PIPE_WRITER: u64 = 0x0080_0000;
+
+pub fn pipe_end(handle: u64) -> Option<(usize, bool)> {
+    if handle & 0xFF00_0000 != PIPE_MARK {
+        return None;
+    }
+    Some(((handle & 0xFFFF) as usize, handle & PIPE_WRITER != 0))
+}
 
 /// What a call returns when it will not do what was asked. Not an
 /// errno - there is no errno yet, and inventing one before anything
@@ -242,14 +268,27 @@ extern "C" fn dispatch(r: &mut Regs) {
         // opened nothing and reads from zero is asking for what was
         // typed, which is what every other system means by it.
         SYS_READ => {
-            if r.rdi == 0 {
+            if let Some((index, writing)) = pipe_end(r.rdi) {
+                read_pipe(index, writing, r.rsi, r.rdx)
+            } else if r.rdi == 0 {
                 unsafe { crate::user::read_console(r.rsi, r.rdx) }
             } else {
                 read(r.rdi, r.rsi, r.rdx)
             }
         }
         SYS_CLOSE => {
-            if crate::vfs::close(r.rdi) { 0 } else { REFUSED }
+            if let Some((index, writing)) = pipe_end(r.rdi) {
+                // Closing the writing end is what tells the reader the
+                // stream has ended. A pipeline whose first program
+                // never closes its output leaves the second waiting
+                // forever, which is why this is not optional.
+                crate::pipe::close(index, writing);
+                return_zero()
+            } else if crate::vfs::close(r.rdi) {
+                0
+            } else {
+                REFUSED
+            }
         }
         SYS_SIZE => crate::vfs::size(r.rdi).map_or(REFUSED, |n| n as u64),
         SYS_SEEK => crate::vfs::seek(r.rdi, r.rsi as i64, r.rdx as u32)
@@ -265,8 +304,19 @@ extern "C" fn dispatch(r: &mut Regs) {
                 } else {
                     name_from_user(r.rdx, name_length(r.rdx)).unwrap_or_else(|| name.clone())
                 };
+                // Three handles, if the caller gave any: there is one
+                // register left and three things to say, so they come
+                // across as a small array rather than as arguments.
+                let mut standard = [0u64; 3];
+                if r.r10 != 0 && crate::user::readable(r.r10, 24) {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            r.r10 as *const u64, standard.as_mut_ptr(), 3);
+                    }
+                }
                 unsafe {
-                    crate::user::spawn_process(&name, &line).map_or(REFUSED, |n| n as u64)
+                    crate::user::spawn_process_with(&name, &line, standard)
+                        .map_or(REFUSED, |n| n as u64)
                 }
             }
             None => REFUSED,
@@ -366,7 +416,15 @@ extern "C" fn dispatch(r: &mut Regs) {
                 // be expressed, which is fine: `create` refuses
                 // anything over 4 MiB.
                 match made {
-                    Some((handle, size)) => handle | (size << 32),
+                    Some((handle, size)) => {
+                        // Remembered on the process, so a child can
+                        // inherit it and so releasing this process
+                        // drops whatever it still holds.
+                        if let Some(p) = crate::process::current() {
+                            p.mappings.lock().push(handle);
+                        }
+                        handle | (size << 32)
+                    }
                     None => REFUSED,
                 }
             }
@@ -374,8 +432,32 @@ extern "C" fn dispatch(r: &mut Regs) {
         },
         SYS_VIEW => unsafe { crate::user::map_view(r.rdi, r.rsi).unwrap_or(REFUSED) },
         SYS_UNSHARE => {
+            if let Some(p) = crate::process::current() {
+                let mut held = p.mappings.lock();
+                if let Some(i) = held.iter().position(|h| *h == r.rdi) {
+                    held.remove(i);
+                }
+            }
             if crate::shm::close(r.rdi) { 0 } else { REFUSED }
         }
+        SYS_PIPE => match crate::pipe::make() {
+            Some(index) => {
+                let read_end = PIPE_MARK | index as u64;
+                let write_end = PIPE_MARK | PIPE_WRITER | index as u64;
+                read_end | (write_end << 32)
+            }
+            None => REFUSED,
+        },
+        SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
+        SYS_STD => match crate::process::current() {
+            Some(p) => match r.rdi {
+                0 => p.std_in,
+                1 => p.std_out,
+                2 => p.std_err,
+                _ => 0,
+            },
+            None => 0,
+        },
         // This thread leaves ring 3; the process carries on without it.
         //
         // The difference from `exit` is the whole reason it exists: exit
@@ -479,6 +561,105 @@ fn write(ptr: u64, len: u64) -> u64 {
         }
     }
     len
+}
+
+/// Zero, named so the branch above reads as an answer rather than a
+/// bare literal among three other outcomes.
+fn return_zero() -> u64 {
+    0
+}
+
+/// Reads from a pipe, waiting if there is nothing yet.
+///
+/// Empty and a writer still exists means "not yet"; empty and no writer
+/// means the end. Returning zero for the first would tell a reader the
+/// stream had ended while its writer was still starting up, which is how
+/// a pipeline produces nothing at all.
+fn read_pipe(index: usize, writing: bool, ptr: u64, len: u64) -> u64 {
+    const MAX: u64 = 4096;
+    if len == 0 || len > MAX {
+        return u64::MAX;
+    }
+    if !crate::user::writable(ptr, len) {
+        return u64::MAX;
+    }
+    if writing {
+        return u64::MAX;
+    }
+    let into = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) };
+    let mut spins = 0u32;
+    loop {
+        match crate::pipe::read(index, into) {
+            crate::pipe::Read::Got(n) => return n as u64,
+            crate::pipe::Read::Done => return 0,
+            crate::pipe::Read::Gone => return u64::MAX,
+            crate::pipe::Read::Empty => {
+                crate::thread::yield_now();
+                spins += 1;
+                if spins > 1_000_000 {
+                    // A writer that never writes and never closes. The
+                    // end of the stream is the least wrong answer: a
+                    // reader gets to finish rather than hanging.
+                    return 0;
+                }
+            }
+        }
+    }
+}
+
+/// `write_to(handle, ptr, len)` - a write that knows where it is going.
+///
+/// A pipe can fill, and a writer that finds it full has to wait for the
+/// reader. The waiting is here rather than in the program: a program
+/// told "nothing written, try again" would spin without yielding, and
+/// the reader it is waiting for cannot run while it does.
+fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
+    const MAX: u64 = 4096;
+    if len == 0 || len > MAX {
+        return u64::MAX;
+    }
+    if !crate::user::readable(ptr, len) {
+        return u64::MAX;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
+
+    let Some((index, writing)) = pipe_end(handle) else {
+        // Not a pipe. Zero, one and two are the console, and so is
+        // anything else: a write to a file goes through `append`.
+        return write(ptr, len);
+    };
+    if !writing {
+        // The read end. Refused rather than ignored - a program with
+        // its ends crossed should find out here and not by wondering
+        // where its output went.
+        return u64::MAX;
+    }
+
+    let mut put = 0usize;
+    let mut spins = 0u32;
+    while put < bytes.len() {
+        match crate::pipe::write(index, &bytes[put..]) {
+            crate::pipe::Write::Put(n) => {
+                put += n;
+                spins = 0;
+            }
+            crate::pipe::Write::Full => {
+                crate::thread::yield_now();
+                spins += 1;
+                // A reader that never reads would hold this forever.
+                // Giving up with a short write is what a real pipe does
+                // when a signal interrupts it, and the caller's loop
+                // handles it the same way.
+                if spins > 100_000 {
+                    break;
+                }
+            }
+            crate::pipe::Write::Broken | crate::pipe::Write::Gone => {
+                return if put > 0 { put as u64 } else { u64::MAX };
+            }
+        }
+    }
+    put as u64
 }
 
 /// `open(name, len)` - a handle, or zero.

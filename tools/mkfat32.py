@@ -103,6 +103,9 @@ PROGRAMS = [
     # checks that what the copy wrote came back - which is only true if
     # both were looking at the same physical frames.
     ("shared", "x86_64-pc-windows-msvc", "shared.exe", "SHARED.EXE"),
+    # And one that writes down a pipe in one process and reads it in
+    # another.
+    ("pipetest", "x86_64-pc-windows-msvc", "pipetest.exe", "PIPETEST.EXE"),
 ]
 
 for crate, triple, built, on_disk in PROGRAMS:

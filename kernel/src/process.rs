@@ -258,6 +258,31 @@ pub struct Process {
     pub heap_used: AtomicU64,
     /// How many extra thread stacks have been handed out.
     pub threads_used: AtomicU64,
+    /// Which shared regions this process holds a handle on.
+    ///
+    /// Needed because a handle has to be inherited. On Windows a child
+    /// created with `bInheritHandles` gets copies of its parent's, and
+    /// each copy is a holder - so the parent can close its own and the
+    /// region survives for the child. `busybox`'s shell relies on
+    /// exactly that: it makes a region, writes its state into it,
+    /// spawns a copy of itself, closes its handle, and expects the
+    /// child to find the region still there.
+    ///
+    /// Without this the region went the moment the parent closed, and
+    /// the child - which had been told the handle on its command line -
+    /// found nothing.
+    pub mappings: spin::Mutex<alloc::vec::Vec<u64>>,
+    /// Where this program's standard input, output and error go.
+    ///
+    /// Zero means the console, which is what every program had until a
+    /// shell needed one program's output to be another's input. A
+    /// non-zero value is a handle the parent chose - a pipe end, or a
+    /// file - and the program is not told which: it asks for its
+    /// standard output and writes to whatever it gets, which is the
+    /// whole point of redirection.
+    pub std_in: u64,
+    pub std_out: u64,
+    pub std_err: u64,
     /// How much of the shared-mapping window has been used for views.
     ///
     /// A bump, never reused: unmapping a view leaves its address spent
@@ -312,6 +337,10 @@ impl Process {
             heap_used: AtomicU64::new(0),
             threads_used: AtomicU64::new(0),
             views_used: AtomicU64::new(0),
+            std_in: 0,
+            std_out: 0,
+            std_err: 0,
+            mappings: spin::Mutex::new(alloc::vec::Vec::new()),
             exited: AtomicU64::new(u64::MAX),
             return_rsp: AtomicU64::new(0),
             teb,

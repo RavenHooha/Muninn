@@ -119,6 +119,23 @@ pub fn open(name: &str) -> Option<(u64, u64)> {
     Some((i as u64 + 1, region.frames.len() as u64 * 0x1000))
 }
 
+/// Takes another handle on a region by its index rather than its name,
+/// for inheriting: a child gets a holder on each of its parent's, and
+/// the parent is then free to close its own.
+pub fn hold(handle: u64) -> bool {
+    let Some(index) = handle.checked_sub(1) else {
+        return false;
+    };
+    let mut regions = REGIONS.lock();
+    match regions.get_mut(index as usize).and_then(|r| r.as_mut()) {
+        Some(region) => {
+            region.holders += 1;
+            true
+        }
+        None => false,
+    }
+}
+
 /// The frames of a region, for a caller that is about to map them.
 pub fn frames(handle: u64) -> Option<Vec<PhysFrame<Size4KiB>>> {
     let regions = REGIONS.lock();
