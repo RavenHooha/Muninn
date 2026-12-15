@@ -179,7 +179,9 @@ pub fn show(handle: usize, visible: bool) {
 /// address means nothing then. The frames are the same either way.
 pub fn present(handle: usize) -> bool {
     let drawn = paint(handle);
-    crate::screen::flush_all();
+    // Only the rows the window occupies - `blit_bgra` marks them - rather
+    // than the whole screen, which on this laptop is 43 ms a time.
+    crate::screen::flush();
     drawn
 }
 
@@ -246,26 +248,32 @@ fn paint(handle: usize) -> bool {
     // no benefit.
     let stride = width * 4;
     let mut row = alloc::vec![0u8; stride];
-    for line in 0..height {
-        let mut filled = 0usize;
-        while filled < stride {
-            let at = line * stride + filled;
-            let frame = at / 0x1000;
-            let within = at % 0x1000;
-            let Some(f) = frames.get(frame) else { break };
-            let take = (0x1000 - within).min(stride - filled);
-            unsafe {
-                let from = crate::memory::phys_offset() + f.start_address().as_u64();
-                core::ptr::copy_nonoverlapping(
-                    from.as_ptr::<u8>().add(within),
-                    row.as_mut_ptr().add(filled),
-                    take,
-                );
+    // One lock and no send for the whole window. It was a lock and a
+    // flush per row, which meant a window of a thousand lines made a
+    // thousand separate trips across the video bus; the caller sends
+    // once now, after every window that needs drawing has been drawn.
+    crate::screen::overlay(|s| {
+        for line in 0..height {
+            let mut filled = 0usize;
+            while filled < stride {
+                let at = line * stride + filled;
+                let frame = at / 0x1000;
+                let within = at % 0x1000;
+                let Some(f) = frames.get(frame) else { break };
+                let take = (0x1000 - within).min(stride - filled);
+                unsafe {
+                    let from = crate::memory::phys_offset() + f.start_address().as_u64();
+                    core::ptr::copy_nonoverlapping(
+                        from.as_ptr::<u8>().add(within),
+                        row.as_mut_ptr().add(filled),
+                        take,
+                    );
+                }
+                filled += take;
             }
-            filled += take;
+            s.blit_bgra(x, y + line, width, 1, &row);
         }
-        crate::screen::draw(|s| s.blit_bgra(x, y + line, width, 1, &row));
-    }
+    });
     true
 }
 

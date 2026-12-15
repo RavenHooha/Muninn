@@ -2024,6 +2024,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_stack_walk();
     catching_an_exception();
     catching_a_throw();
+    the_screen_shows_what_was_printed();
     a_window();
 
     match exec::pending() {
@@ -3942,6 +3943,53 @@ fn catching_a_throw() {
             serial_println!("  it exited with {:#x}", other);
             check::record("a C++ throw lands in a catch", false,
                           "it ended in a way that says the throw went somewhere unexpected");
+        }
+    }
+}
+
+/// That what was printed is on the screen.
+///
+/// This is the check that was missing, and its absence cost a boot: the
+/// console wrote into its own layer, nothing copied that layer into the
+/// picture, and the display sat frozen on whatever it held at the moment
+/// the heap came up. Fifty-six checks passed through all of it, because
+/// every one of them reads the picture out of RAM - which is all they
+/// can do, and which is exactly the step that was broken.
+///
+/// So this one reads the framebuffer itself. With no window up, the
+/// display shows the console layer byte for byte; anything else means
+/// the path from text to screen is cut somewhere. One small rectangle
+/// around the line just printed, because reading write-combining memory
+/// back is slow and one rectangle is all it takes.
+fn the_screen_shows_what_was_printed() {
+    serial_println!("");
+    serial_println!("  ---- the screen ----");
+
+    // Dense ink, so the rectangle compared is full of glyph rather than
+    // background - a blank region matches a blank region and proves
+    // nothing.
+    println!("  screen readback ########################");
+
+    let (_, cy) = screen::cursor();
+    let (_, line) = screen::glyph_size();
+    let band = line + 4;
+    let from = cy.saturating_sub(band);
+
+    match screen::console_reached_screen(0, from, 420, band) {
+        None => check::absent("the screen shows what was printed",
+                              "no shadow - this screen writes straight through"),
+        Some((_, ink)) if ink == 0 => check::record(
+            "the screen shows what was printed", false,
+            "the console layer is blank where the text should be - it never got drawn at all"),
+        Some((differ, ink)) if differ == 0 => {
+            serial_println!("  {} bytes of ink, all of it on the screen", ink);
+            check::record("the screen shows what was printed", true,
+                          "video memory read back matches the console layer")
+        }
+        Some((differ, ink)) => {
+            serial_println!("  {} bytes of ink, {} of them not on the screen", ink, differ);
+            check::record("the screen shows what was printed", false,
+                          "what is displayed is not what the console drew - composing or flushing is broken")
         }
     }
 }

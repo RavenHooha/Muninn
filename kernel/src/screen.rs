@@ -506,6 +506,63 @@ impl Screen {
         true
     }
 
+    /// Compares what the screen is really showing against the console
+    /// layer, over one rectangle, by reading video memory back.
+    ///
+    /// The only thing in the kernel that ever reads the framebuffer, and
+    /// it exists because not reading it hid the worst screen bug this
+    /// project has had. Everything else - every window check, every
+    /// pixel assertion - reads the shadow, which is a copy in RAM of
+    /// what was *meant* to be sent. A console whose text never reached
+    /// the shadow at all, and therefore never reached the screen,
+    /// satisfied all of them: the layer it was compared against was the
+    /// same stale layer being faithfully sent.
+    ///
+    /// Comparing against the shadow would not have caught it either, for
+    /// the same reason. The invariant that actually holds is this one:
+    /// with no window on screen, what the display shows is the console
+    /// layer, byte for byte. Nothing else is a test of the path.
+    ///
+    /// Volatile reads, so the compiler cannot decide it already knows
+    /// what is there - it does not, the framebuffer is written by code
+    /// it cannot see. Byte at a time out of write-combining memory is
+    /// slow enough that this is for one small rectangle, once.
+    ///
+    /// Returns how many bytes differ and how many of the console layer's
+    /// bytes are not zero, the second because a comparison of two blank
+    /// regions passes without testing anything.
+    pub fn console_reached_screen(
+        &self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+    ) -> Option<(usize, usize)> {
+        if !self.shadowed() {
+            return None;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        let (mut differ, mut ink) = (0usize, 0usize);
+        for row in y..(y + h).min(self.info.height) {
+            let at = (row * self.info.stride + x) * bpp;
+            let len = (x + w).min(self.info.width).saturating_sub(x) * bpp;
+            if at + len > self.fb.len() || at + len > self.base.len() {
+                return None;
+            }
+            for i in 0..len {
+                let want = self.base[at + i];
+                let got = unsafe { core::ptr::read_volatile(self.fb.as_ptr().add(at + i)) };
+                if want != 0 {
+                    ink += 1;
+                }
+                if want != got {
+                    differ += 1;
+                }
+            }
+        }
+        Some((differ, ink))
+    }
+
     /// A one-pixel outline, which is four fills.
     pub fn frame(&mut self, x: usize, y: usize, w: usize, h: usize, v: u8) {
         self.fill(x, y, w, 1, v);
@@ -640,27 +697,73 @@ pub fn enable_shadow() {
     }
 }
 
-#[doc(hidden)]
-pub fn _print(args: fmt::Arguments) {
+/// Changes the console layer and puts the result on the screen.
+///
+/// The compositing order lives here and in no other place: the console
+/// writes its own layer, that layer goes into the picture over the rows
+/// it just changed, every visible window is drawn over the top, and only
+/// then is anything sent across the video bus.
+///
+/// It is one function because it was four callers that each did part of
+/// it, and the most important of them - printing, which is to say all of
+/// the kernel's output - did the steps in the wrong order. It flushed
+/// before composing, and `flush` *takes* the dirty range, so the compose
+/// that followed found nothing to do and copied nothing. Every line of
+/// text reached the console layer and stopped there: the shadow still
+/// held what the framebuffer held at the moment the heap came up, and
+/// that is what stayed on the screen for the rest of the boot.
+///
+/// Nothing in an emulator could catch it. The checks read the picture
+/// back out of memory rather than off the screen, which is the only
+/// thing they can do, and a headless QEMU has no screen to read. A real
+/// display was the entire test suite for this, which is worth
+/// remembering the next time something is "verified".
+pub fn console(f: impl FnOnce(&mut Screen)) {
+    let _np = crate::thread::NoPreempt::new();
+    {
+        let mut guard = SCREEN.lock();
+        let Some(s) = guard.as_mut() else { return };
+        f(s);
+        s.compose();
+    }
+    // Windows over the top, with the lock free: painting one takes the
+    // screen lock itself. Costs nothing when there are none, which is
+    // almost always.
+    crate::window::redraw_all();
+    flush();
+}
+
+/// Draws over the top of the console, for a window.
+///
+/// The other layer, and deliberately not the same word: a window's
+/// pixels go straight into the picture and must *not* be composed over,
+/// because composing is what puts the console back. Doing it here would
+/// erase the window that was just drawn.
+///
+/// Draws without sending, so a caller painting several windows pays for
+/// one trip across the bus rather than one per window.
+pub fn overlay(f: impl FnOnce(&mut Screen)) {
     let _np = crate::thread::NoPreempt::new();
     if let Some(s) = SCREEN.lock().as_mut() {
-        s.write_fmt(args).ok();
-        // Once per call rather than once per glyph: a line of text is
-        // one trip across the bus instead of twenty thousand.
+        f(s);
+    }
+}
+
+/// Sends the rows that changed, and nothing else.
+pub fn flush() {
+    let _np = crate::thread::NoPreempt::new();
+    if let Some(s) = SCREEN.lock().as_mut() {
         s.flush();
     }
 }
 
-/// Draw a frame: lock once, draw, push what changed.
-///
-/// Locking per primitive would be correct and would also mean taking
-/// the lock a few thousand times to paint one screen.
-pub fn draw(f: impl FnOnce(&mut Screen)) {
-    let _np = crate::thread::NoPreempt::new();
-    if let Some(s) = SCREEN.lock().as_mut() {
-        f(s);
-        s.flush();
-    }
+#[doc(hidden)]
+pub fn _print(args: fmt::Arguments) {
+    // Composed and sent once per call rather than once per glyph: a line
+    // of text is one trip across the bus instead of twenty thousand.
+    console(|s| {
+        s.write_fmt(args).ok();
+    });
 }
 
 /// The screen's size, for a layout that has to fit in it.
@@ -673,6 +776,14 @@ pub fn read(x: usize, y: usize, w: usize, h: usize, into: &mut [u8]) -> bool {
         Some(s) => s.read_bgra(x, y, w, h, into),
         None => false,
     }
+}
+
+/// Reads the screen back and compares it to the console layer. See
+/// `Screen::console_reached_screen`.
+pub fn console_reached_screen(x: usize, y: usize, w: usize, h: usize) -> Option<(usize, usize)> {
+    let _np = crate::thread::NoPreempt::new();
+    let guard = SCREEN.lock();
+    guard.as_ref()?.console_reached_screen(x, y, w, h)
 }
 
 /// Where the console's cursor is, in pixels.
@@ -728,23 +839,17 @@ pub fn dimensions() -> (usize, usize) {
 /// Rubs out the last character on screen, and sends the terminal dance
 /// down the serial port so both ends agree.
 pub fn backspace() {
-    let _np = crate::thread::NoPreempt::new();
-    if let Some(s) = SCREEN.lock().as_mut() {
-        s.backspace();
-        s.flush();
-    }
+    console(|s| s.backspace());
     crate::serial::_print(format_args!("\x08 \x08"));
 }
 
 /// Redraws the current line in place. Serial gets a carriage return,
 /// which is the same idea in a terminal.
 pub fn overwrite(args: fmt::Arguments) {
-    let _np = crate::thread::NoPreempt::new();
-    if let Some(s) = SCREEN.lock().as_mut() {
+    console(|s| {
         s.restart_line();
         s.write_fmt(args).ok();
-        s.flush();
-    }
+    });
     crate::serial::_print(format_args!("\r{}", args));
 }
 
@@ -862,9 +967,9 @@ pub fn compose_rect(x: usize, y: usize, w: usize, h: usize) {
 }
 
 pub fn flush_all() {
-    draw(|s| {
+    overlay(|s| {
         let h = s.height();
         s.touch_all(h);
-        s.flush();
     });
+    flush();
 }

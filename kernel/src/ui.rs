@@ -258,7 +258,7 @@ fn draw_lease(s: &mut Screen, p: &Pane, snap: &Snapshot) {
 
 /// Draw one frame.
 fn frame(snap: &Snapshot, w: usize, h: usize) {
-    screen::draw(|s| {
+    screen::console(|s| {
         let (ch, line) = s.cell();
         let bar_h = line + 10;
 
@@ -347,7 +347,7 @@ pub fn run(ctx: &mut Ctx) {
     }
 
     // Leave the screen as the shell expects to find it.
-    screen::draw(|s| {
+    screen::console(|s| {
         s.clear();
     });
     crate::serial_println!("");

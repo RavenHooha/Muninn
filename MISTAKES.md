@@ -187,3 +187,39 @@ change.
   five places. Four programs reached the emulator and not the USB stick,
   which on the machine that matters would have read as a loader fault.
   Each copy was added for a good local reason.
+
+## The console wrote to a layer nothing read
+
+`screen::_print` wrote the text into the console layer and then called
+`flush`, which sends the *picture* - and `flush` takes the dirty range
+with it, so the `compose` on the next line, the one that copies the
+console layer into the picture, found nothing to do. From the moment the
+shadow turned on, every line of kernel output went into a buffer that
+nothing ever read. The display held what the framebuffer held when the
+heap came up and never changed again.
+
+Fifty-six checks passed. They always would have. Every pixel check in
+this kernel reads the picture back out of RAM, because reading video
+memory is a hundred times slower than reading RAM - and the step that was
+broken was the one *before* the picture. Comparing the framebuffer to the
+shadow would not have caught it either: the stale layer was being sent
+faithfully, over and over. And QEMU runs headless here, so there was no
+screen to look at even in principle.
+
+What made it possible was a function named for an action instead of a
+layer. `draw` was used both for console drawing, which goes into the
+console layer and must be composed forward, and for window drawing, which
+goes straight into the picture and must not be - and it ended with a flush
+either way. Two callers with opposite requirements, one function, no name
+to tell them apart.
+
+Now `console` and `overlay` say which layer they are for, and the whole
+ordering - write, compose, windows over the top, send - lives inside
+`console` instead of being three steps spread across callers that each
+had to get it right. And one check reads the framebuffer itself: with no
+window up, what the display shows must equal the console layer, byte for
+byte. Checked by putting the bug back; it fails with 4,792 bytes wrong.
+
+The lesson that generalises: a check that reads back through the same
+buffer the code under test writes is not testing the path, it is testing
+the buffer. Somewhere the measurement has to come from the far end.

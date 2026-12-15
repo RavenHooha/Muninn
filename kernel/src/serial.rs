@@ -55,21 +55,12 @@ macro_rules! serial_raw {
 /// Copy and fails to compile at best.
 #[doc(hidden)]
 pub fn _both(args: fmt::Arguments) {
+    // The console layer, composited under every visible window and sent,
+    // all of it inside `screen::console` - where the order is one
+    // sequence in one place rather than three steps a caller has to get
+    // right. It was spelled out here before, and the step that mattered
+    // was happening inside `_print` in the wrong order anyway.
     crate::screen::_print(args);
-    // The console's layer into what will be shown, and then every
-    // visible window over it. That order is the whole compositor: the
-    // text underneath, the windows on top, the result sent.
-    //
-    // Without the second part a program could not print anything after
-    // showing a window without the line scrolling the window away.
-    // Without the first, a window that closed would leave its pixels
-    // behind - the console's layer is the only thing that holds what was
-    // under it.
-    //
-    // Costs nothing extra when there are no windows, which is almost
-    // always: `compose` copies only the rows the console just changed.
-    crate::screen::compose();
-    crate::window::redraw_all();
     _print(args);
     log(args);
 }
