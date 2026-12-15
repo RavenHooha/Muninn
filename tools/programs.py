@@ -62,6 +62,9 @@ PROGRAMS = [
     # last decade does - from ucrtbase and the api-ms-win-crt-* pieces
     # rather than from msvcrt by name.
     ("modern", "x86_64-pc-windows-msvc", "modern.exe", "MODERN.EXE"),
+    # And one that puts a window on the screen with a pattern in it a
+    # check can read back - the first program here to draw anything.
+    ("windowtest", "x86_64-pc-windows-msvc", "windowtest.exe", "WINDOWT.EXE"),
 ]
 
 # The libraries, which are built the same way and are not programs: the

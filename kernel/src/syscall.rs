@@ -139,6 +139,20 @@ pub const SYS_DESCRIPTOR: u64 = 27;
 /// different things: the heap is a run of pages a program subdivides,
 /// this is the program asking for pages directly.
 pub const SYS_MAP: u64 = 28;
+/// `window(what, a, b, c)` - a rectangle of the screen a program owns.
+///
+/// `what` is 0 to make one, 1 to ask where its buffer is and how big,
+/// 2 to show or hide it, 3 to put it on the screen. One call rather
+/// than four, because they are one object and four numbers would be
+/// four things to keep in step with the library that uses them.
+pub const SYS_WINDOW: u64 = 29;
+/// `key()` - a character that has been typed, or zero.
+///
+/// Does not wait. `read` on the console waits for a whole line, which is
+/// right for a program reading input and wrong for one drawing frames:
+/// a window's message loop asks what has happened and carries on either
+/// way.
+pub const SYS_KEY: u64 = 30;
 
 /// A handle with this in its high byte is one end of a pipe. Handles
 /// here are small numbers rather than entries in a table, so the kind of
@@ -466,6 +480,8 @@ extern "C" fn dispatch(r: &mut Regs) {
             None => REFUSED,
         },
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
+        SYS_WINDOW => window_call(r.rdi, r.rsi, r.rdx, r.r10),
+        SYS_KEY => crate::input::key().map_or(0, |c| c as u64),
         SYS_MAP => unsafe {
             crate::user::virtual_alloc(r.rdi, r.rsi, r.rdx != 0).unwrap_or(REFUSED)
         },
@@ -750,6 +766,65 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
         }
     }
     put as u64
+}
+
+/// The window calls, which are one system call with an operation.
+fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
+    match what {
+        // Make one. `a` and `b` are where, `c` packs the size.
+        0 => {
+            let Some(process) = crate::process::current() else {
+                return REFUSED;
+            };
+            let width = (c & 0xFFFF) as usize;
+            let height = (c >> 16) as usize;
+            let Some(handle) =
+                crate::window::create(process.id, a as usize, b as usize, width, height)
+            else {
+                return REFUSED;
+            };
+            // Mapped straight away rather than on request: a window
+            // whose buffer a program has not been given is a window it
+            // cannot draw in, and the two acts have no reason to be
+            // separate.
+            let Some(frames) = crate::window::frames(handle) else {
+                return REFUSED;
+            };
+            match unsafe { crate::user::map_frames(&frames, 0) } {
+                Some(at) => {
+                    crate::window::note_mapping(handle, at);
+                    handle as u64
+                }
+                None => {
+                    crate::window::destroy(handle);
+                    REFUSED
+                }
+            }
+        }
+        // Where its buffer is. The size comes back too, because a
+        // program that asked for one size may have been given another
+        // and drawing to the size it asked for would run off the end.
+        1 => match crate::window::describe(a as usize) {
+            Some((at, _, _, width, height)) => {
+                if b != 0 && crate::user::writable(b, 8) {
+                    unsafe {
+                        (b as *mut u32).write_unaligned(width as u32);
+                        ((b + 4) as *mut u32).write_unaligned(height as u32);
+                    }
+                }
+                at
+            }
+            None => REFUSED,
+        },
+        2 => {
+            crate::window::show(a as usize, b != 0);
+            0
+        }
+        3 => {
+            if crate::window::present(a as usize) { 0 } else { REFUSED }
+        }
+        _ => REFUSED,
+    }
 }
 
 /// `open(name, len)` - a handle, or zero.

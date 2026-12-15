@@ -73,6 +73,7 @@ pub mod time;
 pub mod ui;
 pub mod usb;
 mod vfs;
+pub mod window;
 mod win32;
 mod user;
 pub mod xhci;
@@ -2016,6 +2017,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     pipes();
     shell_pipeline();
     modern_imports();
+    a_window();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -3327,4 +3329,135 @@ fn modern_imports() {
                           "a modern name resolved to something that did not work");
         }
     }
+}
+
+/// A window, and the pixels that were drawn in it.
+///
+/// The program registers a class, creates a window, paints a pattern and
+/// shows it, all through `user32` and the real Windows calls. Then this
+/// reads the screen back at the window's coordinates and checks the
+/// pattern pixel by pixel.
+///
+/// Reading back is the whole point. "The program exited with seven"
+/// says it believed it drew; comparing what is on the screen says the
+/// buffer reached it, at the right place, with the right stride and the
+/// right channel order. Every one of those has a way of being wrong that
+/// still looks like a picture.
+fn a_window() {
+    const PROGRAM: &str = "WINDOWT.EXE";
+    // The same coordinates the program is built around. Written down in
+    // both places on purpose: if they disagree the check fails, which is
+    // the right outcome for two things that have to agree.
+    const AT_X: usize = 64;
+    const AT_Y: usize = 64;
+    const WIDTH: usize = 256;
+    const HEIGHT: usize = 160;
+
+    // Said before the program starts and nothing is said after, which is
+    // the whole shape of this check.
+    //
+    // The console and a window share one screen with nothing composing
+    // them. A single line of output scrolls the buffer, and the window's
+    // pixels go up with it - so anything printed between the window
+    // appearing and the screen being read moves what is being read. That
+    // included this check's own progress messages, which is how it was
+    // found: the picture was displaced by exactly as many rows as the
+    // output had scrolled, and the displacement changed every time
+    // another line was added.
+    //
+    // So: the program waits for a key rather than exiting, the screen is
+    // read while it waits, and the verdict is recorded - which prints
+    // nothing until the whole boot is over.
+    serial_println!("");
+    serial_println!("  ---- a window ----");
+
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("a program draws a window", "WINDOWT.EXE is not on this disk");
+        return;
+    }
+    let (screen_w, screen_h) = screen::dimensions();
+    if screen_w < AT_X + WIDTH || screen_h < AT_Y + HEIGHT {
+        check::absent("a program draws a window",
+                      "the screen is too small for the window this checks");
+        return;
+    }
+
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record("a program draws a window", false, "it would not start");
+        return;
+    };
+
+    // What the program drew, computed again here. The same arithmetic in
+    // two places, which is the only way to check a picture without a
+    // picture to compare it with.
+    fn expected(x: usize, y: usize, w: usize, h: usize) -> [u8; 3] {
+        if x < 2 || y < 2 || x + 2 >= w || y + 2 >= h {
+            return [0x20, 0xC0, 0xFF];
+        }
+        if x >= w / 4 && x < w * 3 / 4 && y >= h / 3 && y < h * 2 / 3 {
+            return [0x11, 0x22, 0x33];
+        }
+        [(x * 255 / w) as u8, (y * 255 / h) as u8, 0x80]
+    }
+
+    let mut back = alloc::vec![0u8; WIDTH * HEIGHT * 4];
+    let mut readable = false;
+    let mut matched = false;
+    let mut wrong = 0usize;
+    let mut first = None;
+
+    // Polled rather than waited on, because there is nothing to wait on:
+    // the program says it has painted by the pixels being there.
+    let began = time::cycles();
+    while time::ms_since(began) < 15_000 && !thread::finished(slot) {
+        if !screen::read(AT_X, AT_Y, WIDTH, HEIGHT, &mut back) {
+            break;
+        }
+        readable = true;
+        wrong = 0;
+        first = None;
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let want = expected(x, y, WIDTH, HEIGHT);
+                let at = (y * WIDTH + x) * 4;
+                let got = [back[at], back[at + 1], back[at + 2]];
+                if got != want {
+                    if first.is_none() {
+                        first = Some((x, y, want, got));
+                    }
+                    wrong += 1;
+                }
+            }
+        }
+        if wrong == 0 {
+            matched = true;
+            break;
+        }
+        thread::yield_now();
+    }
+
+    // A key, which is how the program is told to stop. The same path a
+    // person pressing one goes through.
+    crate::input::inject("q");
+    let waited = time::cycles();
+    while !thread::finished(slot) && time::ms_since(waited) < 10_000 {
+        thread::yield_now();
+    }
+
+    if !readable {
+        check::absent("a program draws a window",
+                      "this screen cannot be read back - no shadow, or under three bytes a pixel");
+        return;
+    }
+    if matched {
+        check::record("a program draws a window", true,
+                      "every pixel of a window drawn through user32 reached the screen");
+        return;
+    }
+    if let Some((x, y, want, got)) = first {
+        serial_println!("  {} of {} pixels differ, first at ({}, {}): wanted {:02x?} got {:02x?}",
+                        wrong, WIDTH * HEIGHT, x, y, want, got);
+    }
+    check::record("a program draws a window", false,
+                  "the window was drawn but what reached the screen is not what was in it");
 }

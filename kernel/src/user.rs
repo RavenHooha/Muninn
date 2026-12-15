@@ -808,7 +808,7 @@ pub const PE_TLS_BLOCK: u64 = PE_TLS + 0x200;
 /// page granularity. A program that uses both - and most do, since the
 /// C runtime's `malloc` sits on the heap while a large allocation goes
 /// straight here - must not have one eat the other.
-pub const PE_ALLOC: u64 = crate::process::USER_BASE + 0x0800_0000;
+pub const PE_ALLOC: u64 = crate::process::USER_BASE + 0x2000_0000;
 pub const PE_ALLOC_SPAN: u64 = 256 * 1024 * 1024;
 
 /// Where a view of a shared region lands.
@@ -817,7 +817,10 @@ pub const PE_ALLOC_SPAN: u64 = 256 * 1024 * 1024;
 /// heap that grew into a mapped view would be handing a program memory
 /// another process is writing.
 pub const PE_VIEWS: u64 = crate::process::USER_BASE + 0x0600_0000;
-pub const PE_VIEW_SPAN: u64 = 16 * 1024 * 1024;
+// Sixty-four megabytes, because a window's back buffer comes out of
+// here and a full-screen one at 1920x1080 is eight of them. Sixteen was
+// enough for a shared region and not for two windows.
+pub const PE_VIEW_SPAN: u64 = 64 * 1024 * 1024;
 
 pub const PE_GROW: u64 = crate::process::USER_BASE + 0x0100_0000;
 pub const PE_GROW_MAX: u64 = 64 * 1024 * 1024;
@@ -1484,6 +1487,11 @@ pub unsafe fn release(
     // closing is the normal case, and a writer whose count never
     // reaches zero leaves its reader waiting for bytes that are not
     // coming.
+    // Any window it owned. The frames go back with the window; the
+    // process's mapping of them goes with its tables, which are about
+    // to be released - and those pages are marked shared, so the walk
+    // that frees the process leaves them for this.
+    crate::window::close_all(process.id);
     for handle in crate::process::pipe_ends(&process.descriptors.lock()) {
         if let Some((index, writing)) = crate::syscall::pipe_end(handle) {
             crate::pipe::close(index, writing);
@@ -2415,9 +2423,25 @@ pub unsafe fn read_console(into: u64, len: u64) -> u64 {
 /// # Safety
 /// Called from a system call, with the caller's tables active.
 pub unsafe fn map_view(handle: u64, bytes: u64) -> Option<u64> {
+    let frames = crate::shm::frames(handle)?;
+    unsafe { map_frames(&frames, bytes) }
+}
+
+/// Puts frames somebody else owns into the running process.
+///
+/// Shared by the two things that need it - a region two processes name,
+/// and a window's back buffer - because they are the same act: pages
+/// that are not this process's, mapped where it can reach them, and not
+/// freed when it goes.
+///
+/// # Safety
+/// Called from a system call, with the caller's tables active.
+pub unsafe fn map_frames(
+    frames: &[x86_64::structures::paging::PhysFrame<x86_64::structures::paging::Size4KiB>],
+    bytes: u64,
+) -> Option<u64> {
     use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
 
-    let frames = crate::shm::frames(handle)?;
     let want = if bytes == 0 {
         frames.len() as u64 * 0x1000
     } else {

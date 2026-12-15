@@ -1903,7 +1903,7 @@ unsafe extern "system" {
 /// linker write the import entry itself without an import library,
 /// which is exactly the case it exists for - and this loader resolves
 /// imports by name against the shim's own table, so the entry finds it.
-#[link(name = "kernel32.dll", kind = "raw-dylib")]
+#[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn muninn_descriptor(what: u64, which: u64, handle: u64) -> u64;
 }

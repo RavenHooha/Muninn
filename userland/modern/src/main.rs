@@ -34,26 +34,26 @@ unsafe extern "system" {
 // Three different forwarder libraries, which is the point: a real
 // program's imports are spread across several of them and every one has
 // to land in the same place.
-#[link(name = "api-ms-win-crt-heap-l1-1-0.dll", kind = "raw-dylib")]
+#[link(name = "api-ms-win-crt-heap-l1-1-0", kind = "raw-dylib")]
 unsafe extern "C" {
     fn malloc(bytes: usize) -> *mut u8;
     fn free(mem: *mut u8);
 }
 
-#[link(name = "api-ms-win-crt-string-l1-1-0.dll", kind = "raw-dylib")]
+#[link(name = "api-ms-win-crt-string-l1-1-0", kind = "raw-dylib")]
 unsafe extern "C" {
     fn strlen(s: *const u8) -> usize;
     fn strcmp(a: *const u8, b: *const u8) -> i32;
 }
 
-#[link(name = "api-ms-win-crt-convert-l1-1-0.dll", kind = "raw-dylib")]
+#[link(name = "api-ms-win-crt-convert-l1-1-0", kind = "raw-dylib")]
 unsafe extern "C" {
     fn atoi(s: *const u8) -> i32;
 }
 
 // And `ucrtbase` itself under its own name, which is what a program
 // built without the forwarders imports.
-#[link(name = "ucrtbase.dll", kind = "raw-dylib")]
+#[link(name = "ucrtbase", kind = "raw-dylib")]
 unsafe extern "C" {
     fn qsort(
         base: *mut c_void, count: usize, size: usize,

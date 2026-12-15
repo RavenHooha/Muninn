@@ -342,6 +342,111 @@ impl Screen {
         self.touch(y, bottom);
     }
 
+    /// Copies a rectangle of 32-bit colour onto the screen.
+    ///
+    /// The console above is deliberately one colour - amber on black,
+    /// with `encode` turning an intensity into whatever the firmware's
+    /// pixel order wants. A window is not: a program draws real colour
+    /// and this is how it arrives.
+    ///
+    /// The source is four bytes a pixel in the order Windows uses -
+    /// blue, green, red, then a byte that is ignored - because that is
+    /// what a program's bitmap holds and converting on the program's
+    /// side would mean every program converting. The destination order
+    /// comes from the firmware and is not always the same, so each
+    /// pixel is reordered on the way rather than copied.
+    ///
+    /// Clipped at both ends: a window partly off-screen draws the part
+    /// that is on it, and a buffer shorter than the rectangle claims
+    /// stops rather than reading past itself.
+    pub fn blit_bgra(&mut self, x: usize, y: usize, w: usize, h: usize, src: &[u8]) {
+        let bpp = self.info.bytes_per_pixel;
+        let right = (x + w).min(self.info.width);
+        let bottom = (y + h).min(self.info.height);
+        if right <= x || bottom <= y || w == 0 {
+            return;
+        }
+        let swap = matches!(self.info.pixel_format, PixelFormat::Rgb);
+        let shadowed = self.shadowed();
+        for row in y..bottom {
+            let from = (row - y) * w * 4;
+            let to = (row * self.info.stride + x) * bpp;
+            let count = right - x;
+            if from + count * 4 > src.len() {
+                break;
+            }
+            let surface: &mut [u8] = if shadowed { &mut self.shadow } else { self.fb };
+            if to + count * bpp > surface.len() {
+                break;
+            }
+            for i in 0..count {
+                let p = &src[from + i * 4..from + i * 4 + 4];
+                let cell = &mut surface[to + i * bpp..to + i * bpp + bpp];
+                // Grey for a one-byte screen, which is the only honest
+                // reduction: the usual luminance weights, so a coloured
+                // window is still recognisable rather than one channel
+                // of it.
+                if bpp == 1 {
+                    let grey = (p[2] as u32 * 54 + p[1] as u32 * 183 + p[0] as u32 * 19) >> 8;
+                    cell[0] = grey as u8;
+                    continue;
+                }
+                if swap {
+                    cell[0] = p[2];
+                    cell[1] = p[1];
+                    cell[2] = p[0];
+                } else {
+                    cell[0] = p[0];
+                    cell[1] = p[1];
+                    cell[2] = p[2];
+                }
+                if bpp > 3 {
+                    cell[3] = 0;
+                }
+            }
+        }
+        self.touch(y, bottom);
+    }
+
+    /// Reads a rectangle back as 32-bit colour, for a check that wants
+    /// to know what actually landed on the screen.
+    ///
+    /// Out of the shadow, never out of the framebuffer: reads from video
+    /// memory are glacial, and the shadow is what was last sent. With no
+    /// shadow there is nothing to read and this reports nothing rather
+    /// than reading the bus.
+    pub fn read_bgra(&self, x: usize, y: usize, w: usize, h: usize, into: &mut [u8]) -> bool {
+        if !self.shadowed() {
+            return false;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        if bpp < 3 || x + w > self.info.width || y + h > self.info.height {
+            return false;
+        }
+        if into.len() < w * h * 4 {
+            return false;
+        }
+        let swap = matches!(self.info.pixel_format, PixelFormat::Rgb);
+        for row in 0..h {
+            let from = ((y + row) * self.info.stride + x) * bpp;
+            for i in 0..w {
+                let cell = &self.shadow[from + i * bpp..from + i * bpp + 3];
+                let at = (row * w + i) * 4;
+                if swap {
+                    into[at] = cell[2];
+                    into[at + 1] = cell[1];
+                    into[at + 2] = cell[0];
+                } else {
+                    into[at] = cell[0];
+                    into[at + 1] = cell[1];
+                    into[at + 2] = cell[2];
+                }
+                into[at + 3] = 0;
+            }
+        }
+        true
+    }
+
     /// A one-pixel outline, which is four fills.
     pub fn frame(&mut self, x: usize, y: usize, w: usize, h: usize, v: u8) {
         self.fill(x, y, w, 1, v);
@@ -500,6 +605,26 @@ pub fn draw(f: impl FnOnce(&mut Screen)) {
 }
 
 /// The screen's size, for a layout that has to fit in it.
+/// Reads a rectangle of the screen back as 32-bit colour, for a check
+/// that wants to know what actually landed rather than what was asked
+/// for. False if this screen cannot answer.
+pub fn read(x: usize, y: usize, w: usize, h: usize, into: &mut [u8]) -> bool {
+    let mut guard = SCREEN.lock();
+    match guard.as_mut() {
+        Some(s) => s.read_bgra(x, y, w, h, into),
+        None => false,
+    }
+}
+
+/// Where the console's cursor is, in pixels.
+pub fn cursor() -> (usize, usize) {
+    let guard = SCREEN.lock();
+    match guard.as_ref() {
+        Some(s) => s.cell(),
+        None => (0, 0),
+    }
+}
+
 pub fn dimensions() -> (usize, usize) {
     let _np = crate::thread::NoPreempt::new();
     SCREEN.lock().as_ref().map(|s| s.size()).unwrap_or((0, 0))

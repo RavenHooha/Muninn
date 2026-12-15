@@ -1,28 +1,422 @@
-//! `user32.dll`: windows, and there are none.
+//! `user32.dll`: windows, and now there are some.
 //!
-//! Every function here reports that there is no window and no message,
-//! which is the truth. A program that asks for a message and is told
-//! there is none goes round its loop again; a program handed a
-//! fabricated message dispatches it to a window procedure that was never
-//! registered.
+//! A real window system, in the smallest form that deserves the name. A
+//! program registers a class, creates a window, is handed a buffer of
+//! its own, draws into it, and asks for it to be shown. The kernel owns
+//! where the window is and puts the buffer on the screen; the program
+//! owns what is in it.
 //!
-//! This library exists so a console program that was linked against
-//! `user32` for one or two calls can run. A program that genuinely wants
-//! a window needs Stage 2, which is a window system rather than a file
-//! of refusals.
+//! What is here: `RegisterClass`, `CreateWindowEx`, `ShowWindow`,
+//! `UpdateWindow`, `GetClientRect`, `BeginPaint`/`EndPaint`,
+//! `GetDC`/`ReleaseDC`, a message loop that delivers typed characters
+//! and paint requests, `DispatchMessage` calling the class's own window
+//! procedure, and `PostQuitMessage`.
+//!
+//! What is not, said plainly rather than discovered: no decoration, no
+//! title bar, no moving or resizing, no mouse at all, no overlap
+//! management - a window that covers another covers it - and no child
+//! windows or controls. A program that needs a button has to draw one.
+//!
+//! The device context a program is handed is not a drawing interface:
+//! it is the address of the window's own pixels, four bytes each in
+//! blue-green-red order. `gdi32` is where drawing *into* that belongs,
+//! and a program that writes the pixels itself - which is what a game or
+//! any software renderer does - needs nothing else.
 
 #![no_std]
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-/// `MSG`, which has to be the right size even when it is never filled:
-/// a program allocates one on its stack and passes a pointer, and
-/// writing fewer bytes than it reserved is fine while writing more is
-/// not.
+type Handle = *mut c_void;
+
+// How `user32` reaches the kernel. Not Windows functions - see the
+// shim, which is the only path from a library here to a system call.
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64;
+    fn muninn_key() -> u64;
+    fn SwitchToThread() -> i32;
+}
+
+const MAKE: u64 = 0;
+const LOCATE: u64 = 1;
+const SHOW: u64 = 2;
+const PRESENT: u64 = 3;
+const REFUSED: u64 = u64::MAX;
+
+/// A window handle is the kernel's small number with a mark, so that
+/// passing one to something expecting another kind of handle fails
+/// rather than finding the wrong object.
+const WINDOW_MARK: usize = 0x1300_0000;
+
+// ---- window classes --------------------------------------------------
+//
+// A class is mostly a window procedure, which is the one part a program
+// cannot do without: `DispatchMessage` has to know what to call. The
+// rest of `WNDCLASS` - the cursor, the icon, the background brush - has
+// nothing here to act on and is ignored.
+
+const MAX_CLASSES: usize = 8;
+static mut CLASS_NAMES: [[u8; 32]; MAX_CLASSES] = [[0; 32]; MAX_CLASSES];
+static mut CLASS_PROCS: [usize; MAX_CLASSES] = [0; MAX_CLASSES];
+static CLASS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// `WNDCLASSA`, in the layout a program compiles against. Only two
+/// fields are read; the rest are here so the offsets are right.
+#[repr(C)]
+pub struct WndClassA {
+    pub style: u32,
+    pub proc_: usize,
+    pub extra_class: i32,
+    pub extra_window: i32,
+    pub instance: Handle,
+    pub icon: Handle,
+    pub cursor: Handle,
+    pub background: Handle,
+    pub menu_name: *const u8,
+    pub class_name: *const u8,
+}
+
+unsafe fn remember_class(name: *const u8, proc_: usize) -> u16 {
+    unsafe {
+        let count = CLASS_COUNT.load(Ordering::Relaxed);
+        if count >= MAX_CLASSES || proc_ == 0 {
+            return 0;
+        }
+        let names = &raw mut CLASS_NAMES as *mut [u8; 32];
+        let slot = names.add(count) as *mut u8;
+        let mut i = 0usize;
+        while i < 31 && !name.is_null() && *name.add(i) != 0 {
+            slot.add(i).write(*name.add(i));
+            i += 1;
+        }
+        slot.add(i).write(0);
+        (&raw mut CLASS_PROCS as *mut usize).add(count).write(proc_);
+        CLASS_COUNT.store(count + 1, Ordering::Relaxed);
+        // A class atom is any non-zero number that identifies the class.
+        (count + 1) as u16
+    }
+}
+
+unsafe fn find_class(name: *const u8) -> usize {
+    unsafe {
+        // A class may be named by its atom rather than its string: the
+        // value `RegisterClass` returned, passed as a pointer with
+        // nothing but a small number in it. Both forms are in use and a
+        // program picks whichever it kept.
+        let as_atom = name as usize;
+        if as_atom != 0 && as_atom <= MAX_CLASSES {
+            return (&raw const CLASS_PROCS as *const usize)
+                .add(as_atom - 1)
+                .read();
+        }
+        let names = &raw const CLASS_NAMES as *const [u8; 32];
+        for i in 0..CLASS_COUNT.load(Ordering::Relaxed) {
+            let stored = names.add(i) as *const u8;
+            let mut k = 0usize;
+            loop {
+                let a = *stored.add(k);
+                let b = if name.is_null() { 0 } else { *name.add(k) };
+                if a != b {
+                    break;
+                }
+                if a == 0 {
+                    return (&raw const CLASS_PROCS as *const usize).add(i).read();
+                }
+                k += 1;
+            }
+        }
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegisterClassA(class: *const WndClassA) -> u16 {
+    unsafe {
+        if class.is_null() {
+            return 0;
+        }
+        remember_class((*class).class_name, (*class).proc_)
+    }
+}
+
+/// `RegisterClassExA`. The extended structure begins with its own size
+/// and then holds the same fields in the same order, so the two read
+/// the same way four bytes apart.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegisterClassExA(class: *const c_void) -> u16 {
+    unsafe {
+        if class.is_null() {
+            return 0;
+        }
+        let proc_ = ((class as *const u8).add(8) as *const usize).read_unaligned();
+        let name = ((class as *const u8).add(56) as *const *const u8).read_unaligned();
+        remember_class(name, proc_)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn UnregisterClassA(_name: *const u8, _instance: Handle) -> i32 { 1 }
+
+// ---- windows ---------------------------------------------------------
+
+const MAX_WINDOWS: usize = 8;
+static mut WINDOW_PROCS: [usize; MAX_WINDOWS] = [0; MAX_WINDOWS];
+
+/// Whether each window has been asked to paint and has not yet. Set when
+/// the window appears and by `InvalidateRect`; cleared by `EndPaint`.
+static mut WINDOW_DIRTY: [bool; MAX_WINDOWS] = [false; MAX_WINDOWS];
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateWindowExA(
+    _extended: u32,
+    class_name: *const u8,
+    _window_name: *const u8,
+    _style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    _parent: Handle,
+    _menu: Handle,
+    _instance: Handle,
+    _param: *mut c_void,
+) -> Handle {
+    unsafe {
+        // CW_USEDEFAULT, which means "you decide". Something modest and
+        // on-screen, since there is no window manager to decide better.
+        const USE_DEFAULT: i32 = -0x8000_0000i32 + 0; // 0x80000000 as i32
+        let x = if x == USE_DEFAULT || x < 0 { 32 } else { x };
+        let y = if y == USE_DEFAULT || y < 0 { 32 } else { y };
+        let width = if width == USE_DEFAULT || width <= 0 { 640 } else { width };
+        let height = if height == USE_DEFAULT || height <= 0 { 400 } else { height };
+        if width > 0xFFFF || height > 0xFFFF {
+            return core::ptr::null_mut();
+        }
+
+        let handle = muninn_window(
+            MAKE,
+            x as u64,
+            y as u64,
+            (width as u64 & 0xFFFF) | ((height as u64 & 0xFFFF) << 16),
+        );
+        if handle == REFUSED || handle as usize >= MAX_WINDOWS {
+            return core::ptr::null_mut();
+        }
+
+        // The class's procedure, kept per window: `DispatchMessage` is
+        // given a message with a window in it and has to find the right
+        // one, and two windows of different classes have different
+        // procedures.
+        let found = find_class(class_name);
+        (&raw mut WINDOW_PROCS as *mut usize)
+            .add(handle as usize)
+            .write(found);
+        (&raw mut WINDOW_DIRTY as *mut bool)
+            .add(handle as usize)
+            .write(true);
+        (WINDOW_MARK | handle as usize) as Handle
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateWindowExW(
+    extended: u32, class_name: *const u16, _window_name: *const u16, style: u32,
+    x: i32, y: i32, width: i32, height: i32, parent: Handle, menu: Handle,
+    instance: Handle, param: *mut c_void,
+) -> Handle {
+    unsafe {
+        // Narrowed a character at a time, which is enough for a class
+        // name - those are ASCII in every program that has one.
+        let mut narrow = [0u8; 32];
+        if !class_name.is_null() && (class_name as usize) > MAX_CLASSES {
+            let mut i = 0usize;
+            while i < 31 && *class_name.add(i) != 0 {
+                narrow[i] = *class_name.add(i) as u8;
+                i += 1;
+            }
+        }
+        let name = if (class_name as usize) <= MAX_CLASSES {
+            class_name as *const u8
+        } else {
+            narrow.as_ptr()
+        };
+        CreateWindowExA(extended, name, core::ptr::null(), style, x, y, width,
+                        height, parent, menu, instance, param)
+    }
+}
+
+fn window_index(window: Handle) -> Option<usize> {
+    let h = window as usize;
+    if h & 0xFF00_0000 != WINDOW_MARK {
+        return None;
+    }
+    let i = h & 0xFF;
+    if i < MAX_WINDOWS { Some(i) } else { None }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ShowWindow(window: Handle, how: i32) -> i32 {
+    unsafe {
+        let Some(i) = window_index(window) else { return 0 };
+        // SW_HIDE is zero; everything else is a kind of showing, and the
+        // kinds - minimised, maximised, restored - are distinctions this
+        // system does not have.
+        muninn_window(SHOW, i as u64, (how != 0) as u64, 0);
+        muninn_window(PRESENT, i as u64, 0, 0);
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn UpdateWindow(window: Handle) -> i32 {
+    unsafe {
+        let Some(i) = window_index(window) else { return 0 };
+        muninn_window(PRESENT, i as u64, 0, 0);
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn DestroyWindow(_window: Handle) -> i32 {
+    // The window goes when the process does. Destroying one while the
+    // program still has its buffer mapped would leave it writing to
+    // frames that had been handed to something else, which is worse than
+    // a window that stays until the program exits.
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn IsWindowVisible(window: Handle) -> i32 {
+    unsafe { window_index(window).is_some() as i32 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsIconic(_window: Handle) -> i32 { 0 }
+
+#[repr(C)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// The window's own coordinates, which start at zero: a program draws
+/// relative to its window and does not know where on the screen it is.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetClientRect(window: Handle, into: *mut Rect) -> i32 {
+    unsafe {
+        let Some(i) = window_index(window) else { return 0 };
+        if into.is_null() {
+            return 0;
+        }
+        let mut size = [0u32; 2];
+        if muninn_window(LOCATE, i as u64, size.as_mut_ptr() as u64, 0) == REFUSED {
+            return 0;
+        }
+        (*into).left = 0;
+        (*into).top = 0;
+        (*into).right = size[0] as i32;
+        (*into).bottom = size[1] as i32;
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetWindowRect(window: Handle, into: *mut Rect) -> i32 {
+    unsafe { GetClientRect(window, into) }
+}
+
+// ---- drawing ---------------------------------------------------------
+//
+// A device context here is the window's pixels and nothing else. There
+// is no drawing interface behind it: a program writes the bytes. That is
+// what a software renderer does anyway, and it is the honest shape of
+// what this provides.
+
+/// `PAINTSTRUCT`, enough of it to be the right size. A program reads
+/// `hdc` and sometimes `rcPaint`; the rest it passes back unchanged.
+#[repr(C)]
+pub struct PaintStruct {
+    pub hdc: Handle,
+    pub erase: i32,
+    pub paint: Rect,
+    pub restore: i32,
+    pub incremental: i32,
+    pub reserved: [u8; 32],
+}
+
+/// The address of a window's pixels, which is what this system's device
+/// context is.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetDC(window: Handle) -> Handle {
+    unsafe {
+        let Some(i) = window_index(window) else {
+            return core::ptr::null_mut();
+        };
+        let at = muninn_window(LOCATE, i as u64, 0, 0);
+        if at == REFUSED { core::ptr::null_mut() } else { at as Handle }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn ReleaseDC(_window: Handle, _dc: Handle) -> i32 { 1 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn BeginPaint(window: Handle, paint: *mut PaintStruct) -> Handle {
+    unsafe {
+        let dc = GetDC(window);
+        if !paint.is_null() {
+            core::ptr::write_bytes(paint as *mut u8, 0, core::mem::size_of::<PaintStruct>());
+            (*paint).hdc = dc;
+            GetClientRect(window, &raw mut (*paint).paint);
+        }
+        dc
+    }
+}
+
+/// Ends a paint, and puts what was painted on the screen.
+///
+/// The showing happens here rather than on every write, which is the
+/// reason a program draws into its own buffer: a half-drawn frame is
+/// never on the glass.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn EndPaint(window: Handle, _paint: *const PaintStruct) -> i32 {
+    unsafe {
+        let Some(i) = window_index(window) else { return 0 };
+        (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(false);
+        muninn_window(PRESENT, i as u64, 0, 0);
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn InvalidateRect(
+    window: Handle, _rect: *const Rect, _erase: i32,
+) -> i32 {
+    unsafe {
+        let Some(i) = window_index(window) else { return 0 };
+        (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(true);
+        1
+    }
+}
+
+// ---- messages --------------------------------------------------------
+
+const WM_PAINT: u32 = 0x000F;
+const WM_CHAR: u32 = 0x0102;
+const WM_QUIT: u32 = 0x0012;
+
+static QUITTING: AtomicBool = AtomicBool::new(false);
+static QUIT_CODE: AtomicU32 = AtomicU32::new(0);
+
+/// `MSG`, in the layout a program compiles against.
 #[repr(C)]
 pub struct Msg {
-    pub window: *mut c_void,
+    pub window: Handle,
     pub message: u32,
     pub wparam: usize,
     pub lparam: isize,
@@ -32,41 +426,212 @@ pub struct Msg {
     pub private: u32,
 }
 
-/// No message is waiting, and none ever will be. A peek that reports
-/// nothing is exactly what a program's idle path is written for.
-#[unsafe(no_mangle)]
-pub extern "win64" fn PeekMessageA(
-    _msg: *mut Msg, _window: *mut c_void, _first: u32, _last: u32, _remove: u32,
-) -> i32 { 0 }
+/// The next thing that has happened, or nothing.
+///
+/// Three kinds, in the order they matter: a quit, a typed character, and
+/// a window that needs painting. A paint comes last because it is the
+/// one that is always available once a window is dirty - putting it
+/// first would starve the others.
+unsafe fn next_message(msg: *mut Msg) -> bool {
+    unsafe {
+        core::ptr::write_bytes(msg as *mut u8, 0, core::mem::size_of::<Msg>());
 
+        if QUITTING.load(Ordering::Relaxed) {
+            (*msg).message = WM_QUIT;
+            (*msg).wparam = QUIT_CODE.load(Ordering::Relaxed) as usize;
+            return true;
+        }
+
+        let key = muninn_key();
+        if key != 0 {
+            (*msg).message = WM_CHAR;
+            (*msg).wparam = key as usize;
+            (*msg).lparam = 1;
+            // Addressed to the first window there is. There is no focus
+            // here and no way to change it, so a program with two
+            // windows gets every key in the first - said plainly because
+            // a program that moves focus will be surprised.
+            for i in 0..MAX_WINDOWS {
+                if (&raw const WINDOW_PROCS as *const usize).add(i).read() != 0 {
+                    (*msg).window = (WINDOW_MARK | i) as Handle;
+                    break;
+                }
+            }
+            return true;
+        }
+
+        for i in 0..MAX_WINDOWS {
+            if (&raw const WINDOW_DIRTY as *const bool).add(i).read() {
+                (*msg).message = WM_PAINT;
+                (*msg).window = (WINDOW_MARK | i) as Handle;
+                return true;
+            }
+        }
+
+        // Nothing to report, so let something else run.
+        //
+        // A message loop that polls and never yields is normal on
+        // Windows, where the scheduler takes the core back whatever the
+        // program does. Here it starved the kernel's own thread: a
+        // program spinning on `PeekMessage` meant nothing else ran at
+        // all, including whatever was going to give it a message. Found
+        // by a check that read the screen while such a program was
+        // running and never got its core back.
+        SwitchToThread();
+        false
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn PeekMessageA(
+    msg: *mut Msg, _window: Handle, _first: u32, _last: u32, remove: u32,
+) -> i32 {
+    unsafe {
+        if msg.is_null() {
+            return 0;
+        }
+        // PM_REMOVE is 1. A peek that leaves the message is the same
+        // work here either way - nothing is queued, the state is asked
+        // afresh each time - so the flag changes nothing and is not
+        // pretended to.
+        let _ = remove;
+        next_message(msg) as i32
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn PeekMessageW(
+    msg: *mut Msg, window: Handle, first: u32, last: u32, remove: u32,
+) -> i32 {
+    unsafe { PeekMessageA(msg, window, first, last, remove) }
+}
+
+/// Waits for a message, which is what a program's main loop is built
+/// around - and here is a spin, because there is nothing to sleep on.
+/// It yields to the kernel between tries, so a program waiting for a key
+/// does not hold the core away from the one that will deliver it.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetMessageA(
+    msg: *mut Msg, _window: Handle, _first: u32, _last: u32,
+) -> i32 {
+    unsafe {
+        if msg.is_null() {
+            return -1;
+        }
+        loop {
+            if next_message(msg) {
+                // Zero means "the program should stop", which is how a
+                // message loop ends. Everything else is nonzero.
+                return ((*msg).message != WM_QUIT) as i32;
+            }
+            // `next_message` has already yielded when it found nothing,
+            // so this loop is a wait and not a spin.
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetMessageW(
+    msg: *mut Msg, window: Handle, first: u32, last: u32,
+) -> i32 {
+    unsafe { GetMessageA(msg, window, first, last) }
+}
+
+/// Turns a key message into a character message. There is no separate
+/// key-down message here - the kernel reports characters, not scan codes
+/// - so the translation has already happened and this has nothing to do.
 #[unsafe(no_mangle)]
 pub extern "win64" fn TranslateMessage(_msg: *const Msg) -> i32 { 0 }
 
+/// Calls the window's own procedure, which is the whole point of having
+/// registered one.
 #[unsafe(no_mangle)]
-pub extern "win64" fn DispatchMessageA(_msg: *const Msg) -> isize { 0 }
+pub unsafe extern "win64" fn DispatchMessageA(msg: *const Msg) -> isize {
+    unsafe {
+        if msg.is_null() {
+            return 0;
+        }
+        let Some(i) = window_index((*msg).window) else { return 0 };
+        let proc_ = (&raw const WINDOW_PROCS as *const usize).add(i).read();
+        if proc_ == 0 {
+            return 0;
+        }
+        let f: extern "win64" fn(Handle, u32, usize, isize) -> isize =
+            core::mem::transmute(proc_);
+        f((*msg).window, (*msg).message, (*msg).wparam, (*msg).lparam)
+    }
+}
 
-/// Nothing is minimised and nothing is visible, because nothing is a
-/// window. Both answers are false and both are correct.
 #[unsafe(no_mangle)]
-pub extern "win64" fn IsIconic(_window: *mut c_void) -> i32 { 0 }
+pub unsafe extern "win64" fn DispatchMessageW(msg: *const Msg) -> isize {
+    unsafe { DispatchMessageA(msg) }
+}
+
+/// What a window procedure returns for a message it does not handle.
+/// Zero for almost everything, which is what the real one does for the
+/// messages this system can produce.
+#[unsafe(no_mangle)]
+pub extern "win64" fn DefWindowProcA(
+    _window: Handle, _message: u32, _wparam: usize, _lparam: isize,
+) -> isize { 0 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn IsWindowVisible(_window: *mut c_void) -> i32 { 0 }
+pub extern "win64" fn DefWindowProcW(
+    window: Handle, message: u32, wparam: usize, lparam: isize,
+) -> isize {
+    DefWindowProcA(window, message, wparam, lparam)
+}
 
-/// Returns whether the window had been visible, which it had not.
 #[unsafe(no_mangle)]
-pub extern "win64" fn ShowWindow(_window: *mut c_void, _how: i32) -> i32 { 0 }
+pub extern "win64" fn PostQuitMessage(code: i32) {
+    QUIT_CODE.store(code as u32, Ordering::Relaxed);
+    QUITTING.store(true, Ordering::Relaxed);
+}
 
-/// Waits for a message or a handle. There are no messages, so this is a
-/// wait on the handles alone - and with nothing here able to signal one,
-/// it reports the timeout immediately rather than blocking forever. A
-/// program that spins is better than a program that stops.
 #[unsafe(no_mangle)]
-pub extern "win64" fn MsgWaitForMultipleObjects(
-    _count: u32, _handles: *const *mut c_void, _all: i32, _millis: u32, _mask: u32,
+pub extern "win64" fn PostMessageA(
+    _window: Handle, message: u32, _wparam: usize, _lparam: isize,
+) -> i32 {
+    // The only message anything here posts to itself is a quit, and
+    // `PostQuitMessage` is the call for that. Another message would need
+    // a queue, and a queue that holds one kind of message is worse than
+    // none.
+    if message == WM_QUIT {
+        QUITTING.store(true, Ordering::Relaxed);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SendMessageA(
+    window: Handle, message: u32, wparam: usize, lparam: isize,
+) -> isize {
+    unsafe {
+        // Sending is calling the procedure now rather than queueing,
+        // which is exactly what the real one does.
+        let msg = Msg {
+            window, message, wparam, lparam, time: 0, x: 0, y: 0, private: 0,
+        };
+        DispatchMessageA(&msg)
+    }
+}
+
+/// Waits for a message or a handle. The handles cannot be signalled
+/// here, so this is a wait on messages alone - and it reports promptly
+/// either way rather than blocking forever.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn MsgWaitForMultipleObjects(
+    _count: u32, _handles: *const Handle, _all: i32, _millis: u32, _mask: u32,
 ) -> u32 {
-    // WAIT_TIMEOUT.
-    0x102
+    unsafe {
+        let mut msg = Msg {
+            window: core::ptr::null_mut(), message: 0, wparam: 0, lparam: 0,
+            time: 0, x: 0, y: 0, private: 0,
+        };
+        // WAIT_OBJECT_0 + count would mean "a message"; with no handles
+        // to count that is zero, and WAIT_TIMEOUT otherwise.
+        if next_message(&mut msg) { 0 } else { 0x102 }
+    }
 }
 
 #[unsafe(no_mangle)]

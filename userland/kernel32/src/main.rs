@@ -1496,11 +1496,36 @@ pub extern "win64" fn WakeByAddressAll(_address: *mut c_void) {}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn Sleep(ms: u32) {
+    // Gives the core up, which is the entire purpose of this call and is
+    // what it did not do: it span on the clock, so a program that slept
+    // held the processor for exactly as long as it had asked to be off
+    // it. A kernel thread waiting on that program never ran.
+    //
+    // `Sleep(0)` is the special case and the common one - it means "let
+    // somebody else go now" - and falls out of this without a branch:
+    // the loop body runs once, yields, and the condition is already
+    // satisfied.
     let start = unsafe { call(SYS_UPTIME, 0, 0, 0) };
     let want = ms as u64 * 3_000_000;
-    while unsafe { call(SYS_UPTIME, 0, 0, 0) }.wrapping_sub(start) < want {
-        core::hint::spin_loop();
+    loop {
+        unsafe { call(SYS_YIELD, 0, 0, 0) };
+        if unsafe { call(SYS_UPTIME, 0, 0, 0) }.wrapping_sub(start) >= want {
+            return;
+        }
     }
+}
+
+/// Lets another thread run, without claiming to have slept.
+///
+/// `SwitchToThread` is the Windows name for exactly this, and a program
+/// that spins waiting for something is supposed to call it. Exported
+/// because `user32`'s message loop needs it: a program polling for
+/// messages that never yields starves whatever was going to send one,
+/// and on this system that includes the kernel's own thread.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SwitchToThread() -> i32 {
+    unsafe { call(SYS_YIELD, 0, 0, 0) };
+    1
 }
 
 // ---- time ---------------------------------------------------------------
@@ -2734,6 +2759,8 @@ const SYS_WRITE_TO: u64 = 25;
 const SYS_STD: u64 = 26;
 const SYS_DESCRIPTOR: u64 = 27;
 const SYS_MAP: u64 = 28;
+const SYS_WINDOW: u64 = 29;
+const SYS_KEY: u64 = 30;
 
 /// A handle with this in its high byte is one end of a pipe, and the
 /// extra bit says which end. The kernel uses the same encoding, because
@@ -3640,4 +3667,23 @@ pub extern "win64" fn CreateNamedPipeA(
 #[unsafe(no_mangle)]
 pub extern "win64" fn muninn_descriptor(what: u64, which: u64, handle: u64) -> u64 {
     unsafe { call(SYS_DESCRIPTOR, what, which, handle) }
+}
+
+/// A window, for `user32.dll`.
+///
+/// Not a Windows function, like `muninn_descriptor` and for the same
+/// reason: `user32` is a library of this system's and needs to reach the
+/// kernel, and every path to the kernel goes through here. The
+/// operations are the kernel's - make, locate, show, present - and
+/// `user32` is what turns them into the dozen calls a Windows program
+/// actually makes.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64 {
+    unsafe { call_four(SYS_WINDOW, what, a, b, c) }
+}
+
+/// A character that has been typed, or zero. Does not wait.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_key() -> u64 {
+    unsafe { call(SYS_KEY, 0, 0, 0) }
 }

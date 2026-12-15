@@ -93,6 +93,9 @@ WANTED = [
     "OpenFileMappingA", "OpenFileMappingW",
     "muninn_descriptor",
     "VirtualFree",
+    "muninn_window",
+    "muninn_key",
+    "SwitchToThread",
 ]
 
 TABLE_AT = 0

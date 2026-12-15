@@ -1,0 +1,224 @@
+//! Windows: a rectangle of the screen a program owns and draws into.
+//!
+//! The smallest thing that deserves the name. A program asks for a
+//! window, is handed a buffer of its own in its own address space,
+//! writes pixels into it, and asks for it to be shown. The kernel copies
+//! that buffer onto the screen. There is no decoration, no dragging, no
+//! overlap management and no compositor - a window that covers another
+//! simply covers it, in the order they were last shown.
+//!
+//! What makes it a window rather than a program writing to the
+//! framebuffer:
+//!
+//! - The buffer is the program's, in its own pages, and a program cannot
+//!   reach the framebuffer or another program's buffer at all. Two
+//!   programs can draw at once without either seeing the other's work
+//!   in progress.
+//! - Position and size belong to the kernel. A program draws in its own
+//!   coordinates starting at zero and does not know or care where on
+//!   the screen that lands.
+//! - Showing is a separate act from drawing. A half-drawn frame is never
+//!   on the screen, which is the whole reason a program draws into its
+//!   own buffer rather than onto the glass.
+//!
+//! Pixels are four bytes - blue, green, red, ignored - because that is
+//! what a Windows bitmap holds. The screen's own order may differ and
+//! the conversion is the kernel's.
+
+use alloc::vec::Vec;
+use x86_64::structures::paging::{FrameAllocator, FrameDeallocator, PhysFrame, Size4KiB};
+
+/// As much screen as one window may ask for. Four bytes a pixel, so a
+/// 1920×1080 window is eight megabytes; this allows a little more than
+/// that and refuses anything absurd.
+const MAX_PIXELS: usize = 2560 * 1440;
+
+pub struct Window {
+    /// Which process owns it. A window outliving its program would be a
+    /// rectangle nobody can redraw.
+    pub owner: u64,
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    /// The back buffer, as frames. Held here because the window owns
+    /// them: the process has them mapped, and unmapping is what happens
+    /// when the process goes, not when the frames do.
+    frames: Vec<PhysFrame<Size4KiB>>,
+    /// Where the owner sees them.
+    pub mapped_at: u64,
+    pub visible: bool,
+}
+
+static WINDOWS: spin::Mutex<Vec<Option<Window>>> = spin::Mutex::new(Vec::new());
+
+/// Makes a window and returns its handle, or nothing.
+///
+/// The frames are allocated here and mapped by the caller, which is the
+/// division that matters: this module knows what a window is and
+/// `user::map_window` knows how to put pages in a process.
+pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Option<usize> {
+    if width == 0 || height == 0 || width * height > MAX_PIXELS {
+        return None;
+    }
+    let bytes = width * height * 4;
+    let pages = bytes.div_ceil(0x1000);
+
+    let mut frames = Vec::new();
+    for _ in 0..pages {
+        match crate::memory::GlobalFrames.allocate_frame() {
+            Some(f) => {
+                // Zeroed, so a new window is black rather than holding
+                // whatever the last program left in those frames - which
+                // would be both ugly and a leak across processes.
+                unsafe {
+                    let at = crate::memory::phys_offset() + f.start_address().as_u64();
+                    core::ptr::write_bytes(at.as_mut_ptr::<u8>(), 0, 0x1000);
+                }
+                frames.push(f);
+            }
+            None => {
+                for f in frames {
+                    unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
+                }
+                return None;
+            }
+        }
+    }
+
+    let mut windows = WINDOWS.lock();
+    let slot = windows.iter().position(|w| w.is_none()).unwrap_or_else(|| {
+        windows.push(None);
+        windows.len() - 1
+    });
+    windows[slot] = Some(Window {
+        owner,
+        x,
+        y,
+        width,
+        height,
+        frames,
+        mapped_at: 0,
+        visible: false,
+    });
+    Some(slot)
+}
+
+/// The frames of a window, for the caller that is about to map them.
+pub fn frames(handle: usize) -> Option<Vec<PhysFrame<Size4KiB>>> {
+    let windows = WINDOWS.lock();
+    Some(windows.get(handle)?.as_ref()?.frames.clone())
+}
+
+/// Records where the owner sees the buffer.
+pub fn note_mapping(handle: usize, at: u64) {
+    let mut windows = WINDOWS.lock();
+    if let Some(Some(w)) = windows.get_mut(handle) {
+        w.mapped_at = at;
+    }
+}
+
+/// What a program needs to know about its own window.
+pub fn describe(handle: usize) -> Option<(u64, usize, usize, usize, usize)> {
+    let windows = WINDOWS.lock();
+    let w = windows.get(handle)?.as_ref()?;
+    Some((w.mapped_at, w.x, w.y, w.width, w.height))
+}
+
+pub fn show(handle: usize, visible: bool) {
+    let mut windows = WINDOWS.lock();
+    if let Some(Some(w)) = windows.get_mut(handle) {
+        w.visible = visible;
+    }
+}
+
+/// Copies a window's buffer onto the screen.
+///
+/// Reads the frames through the physical-memory mapping rather than
+/// through the owner's address space, because this can be asked for
+/// while another process's tables are active - and the owner's virtual
+/// address means nothing then. The frames are the same either way.
+pub fn present(handle: usize) -> bool {
+    let (x, y, width, height, frames, visible) = {
+        let windows = WINDOWS.lock();
+        let Some(Some(w)) = windows.get(handle) else {
+            return false;
+        };
+        (w.x, w.y, w.width, w.height, w.frames.clone(), w.visible)
+    };
+    if !visible {
+        return true;
+    }
+
+    // Row by row, because a row may straddle two frames and the frames
+    // are not contiguous. The alternative - copying the whole buffer
+    // into a temporary and blitting that - would double the traffic for
+    // no benefit.
+    let stride = width * 4;
+    let mut row = alloc::vec![0u8; stride];
+    for line in 0..height {
+        let mut filled = 0usize;
+        while filled < stride {
+            let at = line * stride + filled;
+            let frame = at / 0x1000;
+            let within = at % 0x1000;
+            let Some(f) = frames.get(frame) else { break };
+            let take = (0x1000 - within).min(stride - filled);
+            unsafe {
+                let from = crate::memory::phys_offset() + f.start_address().as_u64();
+                core::ptr::copy_nonoverlapping(
+                    from.as_ptr::<u8>().add(within),
+                    row.as_mut_ptr().add(filled),
+                    take,
+                );
+            }
+            filled += take;
+        }
+        crate::screen::draw(|s| s.blit_bgra(x, y + line, width, 1, &row));
+    }
+    crate::screen::flush_all();
+    true
+}
+
+/// Closes a window and gives its frames back.
+///
+/// The owner's mapping of them is not undone: the process is either
+/// about to be released, which takes its tables with it, or still
+/// running with a mapping to frames that are no longer its own. The
+/// second is a real hazard and is why `destroy` is only reached from
+/// `release`, never from a program.
+pub fn destroy(handle: usize) {
+    let taken = {
+        let mut windows = WINDOWS.lock();
+        match windows.get_mut(handle) {
+            Some(slot) => slot.take(),
+            None => None,
+        }
+    };
+    if let Some(w) = taken {
+        for f in w.frames {
+            unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
+        }
+    }
+}
+
+/// Closes every window a process owns. Called when it goes.
+pub fn close_all(owner: u64) {
+    let mine: Vec<usize> = {
+        let windows = WINDOWS.lock();
+        windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.as_ref().is_some_and(|w| w.owner == owner))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    for handle in mine {
+        destroy(handle);
+    }
+}
+
+/// How many windows exist, for the prompt and for a check.
+pub fn count() -> usize {
+    WINDOWS.lock().iter().filter(|w| w.is_some()).count()
+}
