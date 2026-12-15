@@ -90,6 +90,16 @@ pub const SYS_RENAME: u64 = 17;
 /// file if there is none. Four arguments, so the data pointer and its
 /// length go in the fourth and fifth registers.
 pub const SYS_APPEND: u64 = 18;
+/// `entry(dir, len, index, into)` - the nth thing in a directory,
+/// written into a caller's buffer as a name, a size and a flag.
+///
+/// By index rather than by handle, which is unusual and deliberate: a
+/// handle would mean the kernel keeping a cursor per program and
+/// cleaning it up when the program dies. An index means the caller keeps
+/// its own place and the kernel keeps nothing. The cost is that listing
+/// a directory is quadratic in its length, which for a directory nothing
+/// here fills with thousands of files is a cost nobody pays.
+pub const SYS_ENTRY: u64 = 19;
 
 /// What a call returns when it will not do what was asked. Not an
 /// errno - there is no errno yet, and inventing one before anything
@@ -294,6 +304,32 @@ extern "C" fn dispatch(r: &mut Regs) {
             }
             None => REFUSED,
         },
+        // 72 bytes: 56 for a name, 8 for a size, 8 for flags. The
+        // layout is the kernel's and the shim's to agree on, and it is
+        // written down in both places because there is no third.
+        SYS_ENTRY => match name_from_user(r.rdi, r.rsi) {
+            Some(dir) => {
+                const RECORD: u64 = 72;
+                if !crate::user::writable(r.r10, RECORD) {
+                    REFUSED
+                } else {
+                    match crate::vfs::entry(&dir, r.rdx as usize) {
+                        Some((name, size, is_dir)) => unsafe {
+                            let into = r.r10 as *mut u8;
+                            core::ptr::write_bytes(into, 0, RECORD as usize);
+                            let n = name.len().min(55);
+                            core::ptr::copy_nonoverlapping(name.as_ptr(), into, n);
+                            (into.add(56) as *mut u64).write_unaligned(size as u64);
+                            (into.add(64) as *mut u64)
+                                .write_unaligned(if is_dir { 1 } else { 0 });
+                            0
+                        },
+                        None => REFUSED,
+                    }
+                }
+            }
+            None => REFUSED,
+        },
         SYS_SPAWN => unsafe {
             crate::user::spawn_thread(r.rdi, r.rsi).map_or(REFUSED, |n| n as u64)
         },
@@ -327,6 +363,51 @@ extern "C" fn dispatch(r: &mut Regs) {
 /// It gets bounded before it is read: a length that is absurd, or a
 /// range that leaves the window user code is allowed, is refused rather
 /// than followed.
+/// What a program wrote, kept for a check to look at.
+///
+/// A check can start a program and see how it exited; it could not see
+/// what the program said. For a program of ours that is enough - it is
+/// written to exit with a number that means something. For a program
+/// that came from somewhere else there is no such arrangement: the only
+/// thing `busybox md5sum` reports is a hash on its output, and a check
+/// that cannot read the output can only confirm that it exited quietly.
+///
+/// So writes are copied here while a check is watching. Off by default
+/// and bounded - a program that writes more than this fills it and the
+/// rest is dropped, which `captured_overflowed` reports rather than
+/// hides.
+pub struct Capture {
+    buffer: [u8; 1024],
+    at: usize,
+    on: bool,
+    lost: bool,
+}
+
+static CAPTURE: spin::Mutex<Capture> = spin::Mutex::new(Capture {
+    buffer: [0; 1024],
+    at: 0,
+    on: false,
+    lost: false,
+});
+
+/// Starts recording, discarding anything recorded before.
+pub fn capture_start() {
+    let mut c = CAPTURE.lock();
+    c.at = 0;
+    c.lost = false;
+    c.on = true;
+}
+
+/// Stops recording and says what was recorded, and whether any of it
+/// was dropped for want of room.
+pub fn capture_take(into: &mut [u8]) -> (usize, bool) {
+    let mut c = CAPTURE.lock();
+    c.on = false;
+    let n = c.at.min(into.len());
+    into[..n].copy_from_slice(&c.buffer[..n]);
+    (n, c.lost || c.at > into.len())
+}
+
 fn write(ptr: u64, len: u64) -> u64 {
     const MAX: u64 = 4096;
     if len == 0 || len > MAX {
@@ -344,6 +425,19 @@ fn write(ptr: u64, len: u64) -> u64 {
     // program ran correctly and silently, with the kernel reporting
     // that it had and nothing on screen to show for it.
     crate::serial::_both(format_args!("{}", text));
+    {
+        let mut c = CAPTURE.lock();
+        if c.on {
+            let at = c.at;
+            let room = c.buffer.len() - at;
+            let take = bytes.len().min(room);
+            c.buffer[at..at + take].copy_from_slice(&bytes[..take]);
+            c.at = at + take;
+            if take < bytes.len() {
+                c.lost = true;
+            }
+        }
+    }
     len
 }
 
@@ -389,13 +483,27 @@ fn name_from_user(ptr: u64, len: u64) -> Option<alloc::string::String> {
         return None;
     }
     let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
-    // A separator is asking for something this kernel does not have,
-    // and letting it through to a layer that ignores separators is how
-    // "../" becomes a surprise in a later version.
-    if bytes.iter().any(|b| matches!(b, b'/' | b'\\' | 0)) {
+    if bytes.contains(&0) {
         return None;
     }
-    core::str::from_utf8(bytes).ok().map(alloc::string::String::from)
+    let name = core::str::from_utf8(bytes).ok()?;
+    // Separators used to be refused outright. That was right when the
+    // filesystem had no directories and wrong once it did: it rejected
+    // every path with one in it, including the root - so a program
+    // asking to enumerate `\` got nothing back, and `busybox ls`
+    // failed with no system call reaching the dispatcher at all. The
+    // refusal looked like a loader fault for most of an evening.
+    //
+    // What that check was actually guarding is still guarded. `walk`
+    // skips `.` and empty components but looks `..` up as a name, and
+    // a FAT32 directory contains a real `..` entry - so a path with one
+    // in it would climb out of wherever it started. There is nowhere
+    // above the root to reach yet, and there will be, so it is refused
+    // here rather than left to be noticed later.
+    if name.split(['/', '\\']).any(|part| part == "..") {
+        return None;
+    }
+    Some(alloc::string::String::from(name))
 }
 
 /// Where `user::enter` parks the kernel stack pointer to come back to.

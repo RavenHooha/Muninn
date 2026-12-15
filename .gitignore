@@ -3,3 +3,7 @@ kernel/target/
 *.img
 runs/
 target/heka-disk.img
+
+# Python leaves these beside a tool it imported.
+__pycache__/
+*.pyc

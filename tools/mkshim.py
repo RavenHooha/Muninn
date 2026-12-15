@@ -9,7 +9,7 @@ adding a function to the shim is one line in one place.
   magic    4   "SHIM"
   count    4
 then, per export:
-  name    32   NUL-padded
+  name    64   NUL-padded
   address  8   where it is, once mapped
 """
 import io
@@ -54,19 +54,42 @@ WANTED = [
     "Sleep", "GetTickCount", "QueryPerformanceCounter", "QueryPerformanceFrequency",
     "GetSystemTimeAsFileTime", "SetUnhandledExceptionFilter", "AddVectoredExceptionHandler", "RtlCaptureContext",
     "RtlLookupFunctionEntry", "RtlVirtualUnwind", "__C_specific_handler", "__CxxFrameHandler3",
-    "_CxxThrowException", "__current_exception", "__current_exception_context", "_seh_filter_exe", "IMAGE_BASE",
-    # Where ring 3 begins, and the table it reads first.
-    "muninn_start", "DLL_TABLE", "DLL_COUNT",
-    "muninn_thread", "THREAD_STARTS",
-    "CreateThread", "WaitForSingleObject", "ExitThread", "CreateProcessA",
-    "GetCommandLineA", "ReadConsoleA", "GetEnvironmentVariableA", "WriteFile",
-    # Added because a downloaded program imported them.
-    "AreFileApisANSI", "CreateDirectoryA", "CreateFileA", "CreateFileMappingA", "CreatePipe", "CreateRemoteThread", "CreateToolhelp32Snapshot", "DeleteCriticalSection", "DeleteFileA", "DeviceIoControl", "EnterCriticalSection", "FlushFileBuffers", "GenerateConsoleCtrlEvent", "GetACP", "GetCPInfo", "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP", "GetConsoleWindow", "GetFileAttributesA", "GetFileSizeEx", "GetFileType", "GetNumberOfConsoleInputEvents", "GetOEMCP", "GetProcessAffinityMask", "GetProcessId", "GlobalFree", "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount", "IsDBCSLeadByteEx", "IsValidCodePage", "IsWow64Process", "LeaveCriticalSection", "LocalFree", "LockFileEx", "MapViewOfFile", "OpenProcess", "PeekNamedPipe", "ReadProcessMemory", "RemoveDirectoryA", "SetConsoleCP", "SetConsoleCtrlHandler", "SetConsoleMode", "SetConsoleOutputCP", "TryEnterCriticalSection", "UnmapViewOfFile",
-
-    "_execute_onexit_table", "_seh_filter_dll", "__std_type_info_destroy_list",
-    "DisableThreadLibraryCalls",
-    "__shim_end",
-    "NtReadFile", "SetFilePointerEx", "GetFullPathNameW", "GetFileInformationByHandle", "GetFileInformationByHandleEx", "SetFileInformationByHandle", "SetFileTime",
+    "_CxxThrowException", "__current_exception", "__current_exception_context", "_seh_filter_exe",
+    "IMAGE_BASE", "muninn_start", "DLL_TABLE", "DLL_COUNT",
+    "muninn_thread", "THREAD_STARTS", "CreateThread", "ExitThread",
+    "CreateProcessA", "GetCommandLineA", "ReadConsoleA", "GetEnvironmentVariableA",
+    "WriteFile", "AreFileApisANSI", "CreateDirectoryA", "CreateFileA",
+    "CreateFileMappingA", "CreatePipe", "CreateRemoteThread", "CreateToolhelp32Snapshot",
+    "DeleteCriticalSection", "DeleteFileA", "DeviceIoControl", "EnterCriticalSection",
+    "FlushFileBuffers", "GenerateConsoleCtrlEvent", "GetACP", "GetCPInfo",
+    "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP", "GetConsoleWindow",
+    "GetFileAttributesA", "GetFileSizeEx", "GetFileType", "GetNumberOfConsoleInputEvents",
+    "GetOEMCP", "GetProcessAffinityMask", "GetProcessId", "GlobalFree",
+    "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount", "IsDBCSLeadByteEx", "IsValidCodePage",
+    "IsWow64Process", "LeaveCriticalSection", "LocalFree", "LockFileEx",
+    "MapViewOfFile", "OpenProcess", "PeekNamedPipe", "ReadProcessMemory",
+    "RemoveDirectoryA", "SetConsoleCP", "SetConsoleCtrlHandler", "SetConsoleMode",
+    "SetConsoleOutputCP", "TryEnterCriticalSection", "UnmapViewOfFile", "_execute_onexit_table",
+    "_seh_filter_dll", "__std_type_info_destroy_list", "DisableThreadLibraryCalls", "__shim_end",
+    "NtReadFile", "SetFilePointerEx", "GetFullPathNameW", "GetFileInformationByHandle",
+    "GetFileInformationByHandleEx", "SetFileInformationByHandle", "SetFileTime", "FindFirstFileA",
+    "FindNextFileA", "FindClose", "GetConsoleScreenBufferInfo", "SetConsoleTextAttribute",
+    "SetConsoleCursorPosition", "SetConsoleScreenBufferSize", "SetConsoleActiveScreenBuffer", "CreateConsoleScreenBuffer",
+    "FillConsoleOutputCharacterA", "FillConsoleOutputAttribute", "GetConsoleTitleA", "SetConsoleTitleA",
+    "PeekConsoleInputW", "ReadConsoleInputA", "ReadConsoleInputW", "GetVersionExA",
+    "GetSystemInfo", "GetModuleFileNameA", "GetFullPathNameA", "GetSystemDirectoryA",
+    "GetLogicalDrives", "GetDriveTypeA", "GetDiskFreeSpaceExA", "GetDiskFreeSpaceExW",
+    "GetVolumeInformationA", "GetVolumeInformationW", "FindFirstVolumeA", "FindFirstVolumeW",
+    "FindNextVolumeA", "FindNextVolumeW", "FindVolumeClose", "GetVolumeNameForVolumeMountPointA",
+    "GetVolumePathNamesForVolumeNameA", "MoveFileExA", "MoveFileA", "SetEndOfFile",
+    "SetFilePointer", "SetFileAttributesA", "GetFileAttributesExA", "GetCompressedFileSizeA",
+    "FileTimeToSystemTime", "GetProcessTimes", "GetExitCodeProcess", "TerminateProcess",
+    "DuplicateHandle", "SetHandleInformation", "SetErrorMode", "SleepEx",
+    "FormatMessageA", "LoadLibraryExA", "TlsAlloc", "TlsGetValue",
+    "TlsSetValue", "TlsFree", "VirtualProtect", "VirtualQuery",
+    "CreateEventA", "ResetEvent", "SetEvent", "WaitForMultipleObjects",
+    "UnlockFile", "SetSystemTime", "SetEnvironmentVariableA", "ReadDirectoryChangesW",
+    "Process32First", "Process32Next", "CreateNamedPipeA",
 ]
 
 TABLE_AT = 0

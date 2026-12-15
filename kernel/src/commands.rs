@@ -20,6 +20,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "mv", help: "mv <name> <newname> - rename within a directory", run: mv },
     Command { name: "append", help: "append <name> <text> - add a line to a file", run: append },
     Command { name: "cat", help: "cat <name> - print a file", run: cat_cmd },
+    Command { name: "run", help: "run <NAME.EXE> [args] - start a program", run: run_cmd },
     Command { name: "disk", help: "the controller and its geometry", run: disk },
     Command { name: "uptime", help: "how long since boot", run: uptime },
     Command { name: "write", help: "write <NAME.EXT> <text> - make a file", run: write_cmd },
@@ -503,4 +504,53 @@ fn append(args: &[&str], _: &mut Ctx) {
                                                text.len(), args[0], volume),
         None => crate::serial_println!("  could not append to {}", args[0]),
     }
+}
+
+/// Starts a program off the disk and waits for it.
+///
+/// The checks could already do this and the prompt could not, which
+/// made the set of programs anyone could try the set compiled into the
+/// check list. This is the same `spawn_process` a program calls through
+/// `CreateProcess`, reached from the keyboard instead - so a binary
+/// that was downloaded rather than built can be pointed at and run, and
+/// what it does can be watched rather than inferred from a verdict line.
+fn run_cmd(args: &[&str], _: &mut Ctx) {
+    let Some(name) = args.first() else {
+        crate::println!("  run <NAME.EXE> [args]");
+        return;
+    };
+
+    // Windows hands a program one string, not an array, and the first
+    // word of it is conventionally the program's own name - which is
+    // what `GetModuleFileName` reports and what argv[0] becomes.
+    let mut line = alloc::string::String::new();
+    for (i, word) in args.iter().enumerate() {
+        if i > 0 {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+
+    let started = unsafe { crate::user::spawn_process(name, &line) };
+    let Some(slot) = started else {
+        crate::println!("  {} did not start - see the serial log", name);
+        return;
+    };
+
+    crate::println!("  {} is thread {}", name, slot);
+    // Yielding rather than spinning: the program is a thread on this
+    // same scheduler, and a busy wait here would be competing with it
+    // for the core it needs.
+    let began = crate::time::cycles();
+    while !crate::thread::finished(slot) {
+        crate::thread::yield_now();
+        // A program that never exits would hold the prompt forever.
+        // Thirty seconds is long enough for anything that works and
+        // short enough that a hang is recoverable without a reboot.
+        if crate::time::ms_since(began) > 30_000 {
+            crate::println!("  still running after 30s - left to run, prompt returned");
+            return;
+        }
+    }
+    crate::println!("  {} finished after {} ms", name, crate::time::ms_since(began));
 }

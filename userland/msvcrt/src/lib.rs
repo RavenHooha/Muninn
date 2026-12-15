@@ -607,6 +607,32 @@ pub unsafe extern "C" fn atol(s: *const u8) -> i64 {
 /// the careful algorithm.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn atof(s: *const u8) -> f64 {
+    unsafe { parse_double(s).0 }
+}
+
+/// `strtod`: the same parse, plus where it stopped. A caller that needs
+/// to know whether anything was there at all compares the end against
+/// the start, which `atof` makes impossible and which is the only
+/// difference between the two.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strtod(s: *const u8, end: *mut *const u8) -> f64 {
+    unsafe {
+        let (value, consumed) = parse_double(s);
+        if !end.is_null() {
+            *end = s.add(consumed);
+        }
+        value
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strtof(s: *const u8, end: *mut *const u8) -> f32 {
+    unsafe { strtod(s, end) as f32 }
+}
+
+/// Returns the value and how many bytes it came from - zero if the text
+/// was not a number, which is how `strtod` reports failure.
+unsafe fn parse_double(s: *const u8) -> (f64, usize) {
     unsafe {
         let mut i = 0usize;
         while isspace(*s.add(i) as i32) != 0 {
@@ -618,8 +644,10 @@ pub unsafe extern "C" fn atof(s: *const u8) -> f64 {
             _ => false,
         };
         let mut whole = 0f64;
+        let mut digits = 0usize;
         while (*s.add(i)).is_ascii_digit() {
             whole = whole * 10.0 + (*s.add(i) - b'0') as f64;
+            digits += 1;
             i += 1;
         }
         if *s.add(i) == b'.' {
@@ -628,6 +656,7 @@ pub unsafe extern "C" fn atof(s: *const u8) -> f64 {
             while (*s.add(i)).is_ascii_digit() {
                 whole += (*s.add(i) - b'0') as f64 * scale;
                 scale *= 0.1;
+                digits += 1;
                 i += 1;
             }
         }
@@ -650,7 +679,13 @@ pub unsafe extern "C" fn atof(s: *const u8) -> f64 {
             }
             if exp_negative { whole /= factor } else { whole *= factor }
         }
-        if negative { -whole } else { whole }
+        // Nothing numeric was read if the only bytes consumed were
+        // whitespace and a sign. Reported as zero consumed, so a caller
+        // can tell "the number was 0" from "there was no number".
+        if digits == 0 {
+            return (0.0, 0);
+        }
+        (if negative { -whole } else { whole }, i)
     }
 }
 
@@ -1246,30 +1281,77 @@ const STD_INPUT: u32 = -10i32 as u32;
 const STD_OUTPUT: u32 = -11i32 as u32;
 const STD_ERROR: u32 = -12i32 as u32;
 
-const FLAG_EOF: u32 = 1;
-const FLAG_ERROR: u32 = 2;
-const FLAG_READ: u32 = 4;
-const FLAG_WRITE: u32 = 8;
-const FLAG_OPEN: u32 = 16;
-const FLAG_CONSOLE: u32 = 32;
+// The flag bits are the Microsoft runtime's own values, not this
+// library's choice of them. A program's `feof(f)` is a macro that reads
+// `f->_flag & 0x10` directly - it never calls anything - so a different
+// numbering here would be a program testing the wrong bit with no call
+// to intercept.
+const FLAG_READ: i32 = 0x0001; // _IOREAD
+const FLAG_WRITE: i32 = 0x0002; // _IOWRT
+const FLAG_EOF: i32 = 0x0010; // _IOEOF
+const FLAG_ERROR: i32 = 0x0020; // _IOERR
+const FLAG_APPEND: i32 = 0x0200; // _IOAPPEND
+/// Not one of Microsoft's, and in a bit none of theirs uses. Nothing
+/// outside this library reads it; it only records that the stream is a
+/// console so `fclose` does not close a standard handle.
+const FLAG_CONSOLE: i32 = 0x4000;
+/// A slot is in use when `_flag` is not zero, which is also how the real
+/// runtime decides - so there is no separate "open" bit to disagree with
+/// it.
+const FLAG_OPEN: i32 = FLAG_READ | FLAG_WRITE;
 
+/// `struct _iobuf`, in the layout the Microsoft runtime defines.
+///
+/// This is not an internal detail. A C program compiled against those
+/// headers inlines `getc` and `putc` as macros that touch these fields
+/// by offset and only call into the library when the buffer runs out:
+///
+///     getc(f)   is   --f->_cnt >= 0 ? *f->_ptr++ : _filbuf(f)
+///
+/// So the first field has to be the buffer pointer and the second the
+/// count, or a program reading a file dereferences whatever is at offset
+/// zero. It did: `_cnt` landed on a flags word that was positive, the
+/// macro took its fast path, and `busybox wc` faulted on the file
+/// handle - the value 3 - used as a buffer address.
+///
+/// `_cnt` is held at zero, which makes every `getc` and `putc` take the
+/// slow path and call in. There is no buffering here, so that is the
+/// only honest value: a count above zero would promise bytes that are
+/// not there.
 #[repr(C)]
 pub struct FileHandle {
-    handle: *mut c_void,
-    flags: u32,
-    /// What `ungetc` put back, or -1. One character is all the interface
-    /// promises and all anything uses.
-    ungot: i32,
-    descriptor: i32,
+    /// `_ptr`: the next byte in the buffer. Always null - see `_cnt`.
+    ptr: *mut u8,
+    /// `_cnt`: bytes left in the buffer. Always zero.
+    cnt: i32,
+    /// `_base`: the buffer itself. There is none.
+    base: *mut u8,
+    /// `_flag`: the bits above.
+    flag: i32,
+    /// `_file`: the descriptor, which is how the handle is found. A
+    /// program's `fileno(f)` macro reads this field directly.
+    file: i32,
+    /// `_charbuf`: what the real runtime uses for a pushed-back
+    /// character on an unbuffered stream, and what `ungetc` uses here.
+    /// -1 when nothing is pushed back.
+    charbuf: i32,
+    /// `_bufsiz`: unused.
+    bufsiz: i32,
+    /// `_tmpfname`: unused.
+    tmpfname: *mut u8,
 }
 
 impl FileHandle {
     const fn empty() -> Self {
         Self {
-            handle: core::ptr::null_mut(),
-            flags: 0,
-            ungot: -1,
-            descriptor: -1,
+            ptr: core::ptr::null_mut(),
+            cnt: 0,
+            base: core::ptr::null_mut(),
+            flag: 0,
+            file: -1,
+            charbuf: -1,
+            bufsiz: 0,
+            tmpfname: core::ptr::null_mut(),
         }
     }
 }
@@ -1289,22 +1371,39 @@ static mut FILES: [FileHandle; MAX_FILES] = [const { FileHandle::empty() }; MAX_
 /// before something asks - it does, but relying on initialisation order
 /// across a library boundary is how a program ends up writing through a
 /// null handle once somebody reorders the loader.
-unsafe fn standard_streams() -> *mut FileHandle {
+unsafe fn ensure_streams() {
     unsafe {
         let table = &raw mut FILES as *mut FileHandle;
-        if (*table).flags & FLAG_OPEN == 0 {
-            for (i, which) in [STD_INPUT, STD_OUTPUT, STD_ERROR].into_iter().enumerate() {
-                let f = table.add(i);
-                (*f).handle = GetStdHandle(which);
-                (*f).descriptor = i as i32;
-                (*f).ungot = -1;
-                (*f).flags = FLAG_OPEN
-                    | FLAG_CONSOLE
-                    | if i == 0 { FLAG_READ } else { FLAG_WRITE };
-            }
+        if (*table).flag != 0 {
+            return;
         }
-        table
+        let handles = &raw mut HANDLES as *mut *mut c_void;
+        for (i, which) in [STD_INPUT, STD_OUTPUT, STD_ERROR].into_iter().enumerate() {
+            // The handle goes in the descriptor table, not in the
+            // stream: a `FILE` has no room for one. The real runtime
+            // does the same, which is why `_fileno` and
+            // `_get_osfhandle` exist as a pair.
+            *handles.add(i) = GetStdHandle(which);
+            let f = table.add(i);
+            (*f).file = i as i32;
+            (*f).charbuf = -1;
+            (*f).flag = FLAG_CONSOLE | if i == 0 { FLAG_READ } else { FLAG_WRITE };
+        }
     }
+}
+
+unsafe fn standard_streams() -> *mut FileHandle {
+    unsafe {
+        ensure_streams();
+        &raw mut FILES as *mut FileHandle
+    }
+}
+
+/// The handle a stream reads and writes through, found by its
+/// descriptor. Not stored in the stream, because the layout a program
+/// compiles against has nowhere to put it.
+unsafe fn stream_handle(f: *mut FileHandle) -> *mut c_void {
+    unsafe { handle_for((*f).file) }
 }
 
 #[unsafe(no_mangle)]
@@ -1314,16 +1413,25 @@ pub unsafe extern "C" fn __iob_func() -> *mut FileHandle {
 
 unsafe fn file_write_byte(f: *mut FileHandle, b: u8) {
     unsafe {
-        if (*f).flags & FLAG_WRITE == 0 {
-            (*f).flags |= FLAG_ERROR;
+        if (*f).flag & FLAG_WRITE == 0 {
+            (*f).flag |= FLAG_ERROR;
             return;
         }
         let mut written = 0u32;
         // One byte at a time is slow and correct. Buffering belongs
         // here eventually; getting the bytes in the right order first
         // matters more than getting them there quickly.
-        if WriteConsoleA((*f).handle, &b, 1, &mut written, core::ptr::null_mut()) == 0 {
-            (*f).flags |= FLAG_ERROR;
+        //
+        // Which call depends on what the stream is. `WriteConsole` is
+        // not a file write and `WriteFile` is not a console write; the
+        // shim keeps them separate, so this has to pick.
+        let ok = if (*f).flag & FLAG_CONSOLE != 0 {
+            WriteConsoleA(stream_handle(f), &b, 1, &mut written, core::ptr::null_mut())
+        } else {
+            WriteFile(stream_handle(f), &b, 1, &mut written, core::ptr::null_mut())
+        };
+        if ok == 0 || written != 1 {
+            (*f).flag |= FLAG_ERROR;
         }
     }
 }
@@ -1333,7 +1441,7 @@ unsafe fn free_slot() -> Option<*mut FileHandle> {
         let table = standard_streams();
         for i in 3..MAX_FILES {
             let f = table.add(i);
-            if (*f).flags & FLAG_OPEN == 0 {
+            if (*f).flag & FLAG_OPEN == 0 {
                 return Some(f);
             }
         }
@@ -1341,16 +1449,20 @@ unsafe fn free_slot() -> Option<*mut FileHandle> {
     }
 }
 
-/// `fopen`, for reading. Writing to a file needs a `WriteFile` the shim
-/// does not have yet, and a mode asking for it is refused rather than
-/// accepted and quietly dropped.
+/// `fopen`.
+///
+/// Writing works now that the shim has `WriteFile`; it did not when this
+/// was written, and the mode was refused rather than accepted and
+/// quietly dropped. What is still true is that `"w"` cannot truncate an
+/// existing file - the filesystem has no way to shorten one - so a
+/// program rewriting a file in place appends to it instead. That is
+/// wrong, and it is wrong loudly: the file grows rather than being
+/// replaced, which shows up immediately instead of silently corrupting.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fopen(name: *const u8, mode: *const u8) -> *mut FileHandle {
     unsafe {
         let wants_write = !strpbrk(mode, b"wa+\0".as_ptr()).is_null();
-        if wants_write {
-            return core::ptr::null_mut();
-        }
+        let appending = !strchr(mode, b'a' as i32).is_null();
         let Some(f) = free_slot() else { return core::ptr::null_mut() };
 
         // Widened a byte at a time. The shim takes wide names because
@@ -1362,22 +1474,41 @@ pub unsafe extern "C" fn fopen(name: *const u8, mode: *const u8) -> *mut FileHan
             wide[i] = *name.add(i) as u16;
         }
         const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_ALWAYS: u32 = 2;
         const OPEN_EXISTING: u32 = 3;
+        const OPEN_ALWAYS: u32 = 4;
         let handle = CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ,
+            if wants_write { GENERIC_READ | GENERIC_WRITE } else { GENERIC_READ },
             1,
             core::ptr::null_mut(),
-            OPEN_EXISTING,
+            if appending {
+                OPEN_ALWAYS
+            } else if wants_write {
+                CREATE_ALWAYS
+            } else {
+                OPEN_EXISTING
+            },
             0,
             core::ptr::null_mut(),
         );
         if handle as isize == -1 || handle.is_null() {
             return core::ptr::null_mut();
         }
-        (*f).handle = handle;
-        (*f).flags = FLAG_OPEN | FLAG_READ;
-        (*f).ungot = -1;
+        let d = descriptor_for(handle);
+        if d < 0 {
+            CloseHandle(handle);
+            return core::ptr::null_mut();
+        }
+        (*f).file = d;
+        (*f).flag = if wants_write {
+            FLAG_WRITE | FLAG_READ | if appending { FLAG_APPEND } else { 0 }
+        } else {
+            FLAG_READ
+        };
+        (*f).charbuf = -1;
+        (*f).cnt = 0;
         f
     }
 }
@@ -1385,14 +1516,22 @@ pub unsafe extern "C" fn fopen(name: *const u8, mode: *const u8) -> *mut FileHan
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fclose(f: *mut FileHandle) -> i32 {
     unsafe {
-        if f.is_null() || (*f).flags & FLAG_OPEN == 0 {
+        if f.is_null() || (*f).flag & FLAG_OPEN == 0 {
             return -1;
         }
-        if (*f).flags & FLAG_CONSOLE == 0 {
-            CloseHandle((*f).handle);
+        if (*f).flag & FLAG_CONSOLE == 0 {
+            CloseHandle(stream_handle(f));
+            // The descriptor is released too, or the table fills up
+            // after sixteen opens and nothing can be opened again.
+            let d = (*f).file;
+            if d >= 3 && (d as usize) < MAX_DESCRIPTORS {
+                *(&raw mut HANDLES as *mut *mut c_void).add(d as usize) =
+                    core::ptr::null_mut();
+            }
         }
-        (*f).flags = 0;
-        (*f).handle = core::ptr::null_mut();
+        (*f).flag = 0;
+        (*f).file = -1;
+        (*f).charbuf = -1;
         0
     }
 }
@@ -1400,31 +1539,31 @@ pub unsafe extern "C" fn fclose(f: *mut FileHandle) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fread(into: *mut u8, size: usize, count: usize, f: *mut FileHandle) -> usize {
     unsafe {
-        if f.is_null() || (*f).flags & FLAG_READ == 0 || size == 0 {
+        if f.is_null() || (*f).flag & FLAG_READ == 0 || size == 0 {
             return 0;
         }
         let want = size * count;
         let mut done = 0usize;
         // Whatever `ungetc` put back comes first, or it is lost.
-        if (*f).ungot >= 0 && want > 0 {
-            *into = (*f).ungot as u8;
-            (*f).ungot = -1;
+        if (*f).charbuf >= 0 && want > 0 {
+            *into = (*f).charbuf as u8;
+            (*f).charbuf = -1;
             done = 1;
         }
         let mut got = 0u32;
         if ReadFile(
-            (*f).handle,
+            stream_handle(f),
             into.add(done),
             (want - done) as u32,
             &mut got,
             core::ptr::null_mut(),
         ) == 0
         {
-            (*f).flags |= FLAG_ERROR;
+            (*f).flag |= FLAG_ERROR;
             return done / size;
         }
         if got == 0 && want > done {
-            (*f).flags |= FLAG_EOF;
+            (*f).flag |= FLAG_EOF;
         }
         (done + got as usize) / size
     }
@@ -1439,7 +1578,7 @@ pub unsafe extern "C" fn fwrite(from: *const u8, size: usize, count: usize, f: *
         for i in 0..size * count {
             file_write_byte(f, *from.add(i));
         }
-        if (*f).flags & FLAG_ERROR != 0 { 0 } else { count }
+        if (*f).flag & FLAG_ERROR != 0 { 0 } else { count }
     }
 }
 
@@ -1500,32 +1639,32 @@ pub unsafe extern "C" fn fputs(s: *const u8, f: *mut FileHandle) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ungetc(c: i32, f: *mut FileHandle) -> i32 {
     unsafe {
-        if f.is_null() || c < 0 || (*f).ungot >= 0 {
+        if f.is_null() || c < 0 || (*f).charbuf >= 0 {
             return -1;
         }
-        (*f).ungot = c;
+        (*f).charbuf = c;
         // Pushing a character back clears end of file, because there is
         // now something to read.
-        (*f).flags &= !FLAG_EOF;
+        (*f).flag &= !FLAG_EOF;
         c
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn feof(f: *mut FileHandle) -> i32 {
-    unsafe { if !f.is_null() && (*f).flags & FLAG_EOF != 0 { 1 } else { 0 } }
+    unsafe { if !f.is_null() && (*f).flag & FLAG_EOF != 0 { 1 } else { 0 } }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ferror(f: *mut FileHandle) -> i32 {
-    unsafe { if !f.is_null() && (*f).flags & FLAG_ERROR != 0 { 1 } else { 0 } }
+    unsafe { if !f.is_null() && (*f).flag & FLAG_ERROR != 0 { 1 } else { 0 } }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clearerr(f: *mut FileHandle) {
     unsafe {
         if !f.is_null() {
-            (*f).flags &= !(FLAG_EOF | FLAG_ERROR);
+            (*f).flag &= !(FLAG_EOF | FLAG_ERROR);
         }
     }
 }
@@ -1549,7 +1688,7 @@ pub unsafe extern "C" fn setvbuf(_f: *mut FileHandle, _buf: *mut u8, _mode: i32,
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _fileno(f: *mut FileHandle) -> i32 {
-    unsafe { if f.is_null() { -1 } else { (*f).descriptor } }
+    unsafe { if f.is_null() { -1 } else { (*f).file } }
 }
 
 #[unsafe(no_mangle)]
@@ -1713,6 +1852,8 @@ unsafe extern "system" {
     fn GetFileSize(handle: *mut c_void, high: *mut u32) -> u32;
     fn GetSystemTimeAsFileTime(out: *mut u64);
     fn GetEnvironmentVariableA(name: *const u8, buffer: *mut u8, size: u32) -> u32;
+    fn MoveFileExA(from: *const u8, to: *const u8, flags: u32) -> i32;
+    fn GetCurrentProcessId() -> u32;
 }
 
 const HEAP_ZERO: u32 = 8;
@@ -1786,14 +1927,15 @@ unsafe fn descriptor_for(handle: *mut c_void) -> i32 {
 
 unsafe fn handle_for(descriptor: i32) -> *mut c_void {
     unsafe {
-        if (0..=2).contains(&descriptor) {
-            return (*standard_streams().add(descriptor as usize)).handle;
-        }
-        let table = &raw const HANDLES as *const *mut c_void;
+        // The standard three live in the same table as the rest now, so
+        // there is one lookup and no special case - and no call back
+        // into `standard_streams`, which used to call this and would
+        // now recurse.
+        ensure_streams();
         if descriptor < 0 || descriptor as usize >= MAX_DESCRIPTORS {
             return core::ptr::null_mut();
         }
-        *table.add(descriptor as usize)
+        *(&raw const HANDLES as *const *mut c_void).add(descriptor as usize)
     }
 }
 
@@ -2004,13 +2146,34 @@ pub unsafe extern "C" fn _chdir(_name: *const u8) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _getcwd(into: *mut u8, size: i32) -> *mut u8 {
     unsafe {
-        if into.is_null() || size < 2 {
+        // A null buffer means "allocate one", which is the extension
+        // every program that does not want to guess a length relies on.
+        // Returning null instead is what sent `busybox ls` looking for a
+        // directory named by the empty string: it asks this way, took
+        // the null as a failure, warned, and carried on with nothing.
+        if into.is_null() {
+            let p = malloc(if size > 2 { size as usize } else { 2 }) as *mut u8;
+            if p.is_null() {
+                return core::ptr::null_mut();
+            }
+            *p = b'\\';
+            *p.add(1) = 0;
+            return p;
+        }
+        if size < 2 {
             return core::ptr::null_mut();
         }
         *into = b'\\';
         *into.add(1) = 0;
         into
     }
+}
+
+/// The same under its POSIX name, which is what a program ported from
+/// Unix calls and what the Microsoft headers `#define` to the one above.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getcwd(into: *mut u8, size: usize) -> *mut u8 {
+    unsafe { _getcwd(into, size as i32) }
 }
 
 /// Permissions do not exist here, so changing them succeeds in the only
@@ -2384,13 +2547,27 @@ pub unsafe extern "C" fn _fullpath(into: *mut u8, name: *const u8, size: usize) 
         // There is one directory, so a name is already its own full
         // path. Copying rather than refusing, because a program that
         // cannot resolve a path often stops.
-        if into.is_null() || name.is_null() {
+        if name.is_null() {
             return core::ptr::null_mut();
         }
         let n = len(name);
-        if n + 1 > size {
-            return core::ptr::null_mut();
-        }
+        // A null buffer means "allocate one", the same extension
+        // `_getcwd` has and for the same callers. Returning null instead
+        // is what made `busybox ls` print an empty filename: its
+        // `realpath` is this with a null buffer, and the null came back
+        // as the name of the directory it then tried to open.
+        let into = if into.is_null() {
+            let p = malloc(n + 1) as *mut u8;
+            if p.is_null() {
+                return core::ptr::null_mut();
+            }
+            p
+        } else {
+            if n + 1 > size {
+                return core::ptr::null_mut();
+            }
+            into
+        };
         memcpy(into, name, n + 1);
         into
     }
@@ -2415,5 +2592,1276 @@ pub unsafe extern "C" fn _mktemp(pattern: *mut u8) -> *mut u8 {
             v /= 26;
         }
         pattern
+    }
+}
+
+// ---- the heap's other half -------------------------------------------
+
+/// Absent until now, which was a real gap and not a missing export: a
+/// program could allocate and never release. Long-running programs grew
+/// until the heap ran out.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn free(mem: *mut c_void) {
+    unsafe {
+        if !mem.is_null() {
+            HeapFree(core::ptr::null_mut(), 0, mem);
+        }
+    }
+}
+
+// ---- seeking a stream ------------------------------------------------
+
+const SEEK_SET: i32 = 0;
+const SEEK_CUR: i32 = 1;
+const SEEK_END: i32 = 2;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fseek(f: *mut FileHandle, offset: i32, from: i32) -> i32 {
+    unsafe { fseeko(f, offset as i64, from) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fseeko(f: *mut FileHandle, offset: i64, from: i32) -> i32 {
+    unsafe {
+        if f.is_null() || (*f).flag & FLAG_OPEN == 0 || (*f).flag & FLAG_CONSOLE != 0 {
+            return -1;
+        }
+        // A character put back by `ungetc` is at the old position and
+        // means nothing at the new one.
+        (*f).charbuf = -1;
+        (*f).flag &= !FLAG_EOF;
+        if SetFilePointerEx(stream_handle(f), offset, core::ptr::null_mut(), from as u32) == 0 {
+            return -1;
+        }
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftell(f: *mut FileHandle) -> i32 {
+    unsafe { ftello(f) as i32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftello(f: *mut FileHandle) -> i64 {
+    unsafe {
+        if f.is_null() || (*f).flag & FLAG_OPEN == 0 || (*f).flag & FLAG_CONSOLE != 0 {
+            return -1;
+        }
+        let mut now = 0i64;
+        if SetFilePointerEx(stream_handle(f), 0, &mut now, SEEK_CUR as u32) == 0 {
+            return -1;
+        }
+        // What `ungetc` holds is a byte the caller has not consumed, so
+        // the position it should see is one earlier.
+        if (*f).charbuf >= 0 { now - 1 } else { now }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rewind(f: *mut FileHandle) {
+    unsafe {
+        fseeko(f, 0, SEEK_SET);
+        if !f.is_null() {
+            (*f).flag &= !(FLAG_EOF | FLAG_ERROR);
+        }
+    }
+}
+
+/// Wraps a descriptor a program already has in a stream. The two tables
+/// now hold the same handle twice, so closing either closes the file and
+/// the other is left pointing at nothing - the same hazard `_dup` has
+/// here, and for the same reason.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _fdopen(descriptor: i32, mode: *const u8) -> *mut FileHandle {
+    unsafe {
+        let handle = handle_for(descriptor);
+        if handle.is_null() {
+            return core::ptr::null_mut();
+        }
+        if (0..=2).contains(&descriptor) {
+            return standard_streams().add(descriptor as usize);
+        }
+        let Some(f) = free_slot() else { return core::ptr::null_mut() };
+        let writing = !strpbrk(mode, b"wa+\0".as_ptr()).is_null();
+        let _ = handle;
+        (*f).file = descriptor;
+        (*f).charbuf = -1;
+        (*f).cnt = 0;
+        (*f).flag = if writing { FLAG_WRITE } else { FLAG_READ };
+        f
+    }
+}
+
+/// The hook `getc` expands to when its buffer is empty. There are no
+/// buffers here, so this is a one-byte read - which is what the macro
+/// wanted, only slower.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _filbuf(f: *mut FileHandle) -> i32 {
+    unsafe {
+        if f.is_null() {
+            return -1;
+        }
+        // Held at zero for the same reason `_flsbuf` does it: the macro
+        // has already decremented it to -1 and will keep going down
+        // otherwise.
+        (*f).cnt = 0;
+        (*f).ptr = core::ptr::null_mut();
+        let mut b = 0u8;
+        if fread(&mut b, 1, 1, f) == 1 { b as i32 } else { -1 }
+    }
+}
+
+// ---- stat ------------------------------------------------------------
+
+/// `struct _stat64`, laid out as the C runtime declares it. A program
+/// reads `st_mode` to tell a file from a directory and `st_size` to know
+/// how much to read; the rest it mostly prints.
+#[repr(C)]
+pub struct Stat64 {
+    pub device: u32,
+    pub inode: u16,
+    pub mode: u16,
+    pub links: i16,
+    pub user: i16,
+    pub group: i16,
+    pub rdevice: u32,
+    pub size: i64,
+    pub accessed: i64,
+    pub modified: i64,
+    pub created: i64,
+}
+
+const S_IFDIR: u16 = 0x4000;
+const S_IFREG: u16 = 0x8000;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+unsafe fn fill_stat(into: *mut Stat64, mode: u16, size: i64) {
+    unsafe {
+        core::ptr::write_bytes(into as *mut u8, 0, core::mem::size_of::<Stat64>());
+        (*into).mode = mode | 0o666;
+        (*into).links = 1;
+        (*into).size = size;
+        // The three times stay zero. There is no stored timestamp to
+        // report, and a made-up one is worse than an obvious zero - a
+        // program comparing two of them would get a wrong answer rather
+        // than no answer.
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _fstat64(descriptor: i32, into: *mut Stat64) -> i32 {
+    unsafe {
+        if into.is_null() {
+            return -1;
+        }
+        let handle = handle_for(descriptor);
+        if handle.is_null() {
+            return -1;
+        }
+        let mut high = 0u32;
+        let low = GetFileSize(handle, &mut high);
+        let size = if low == u32::MAX { 0 } else { low as i64 | ((high as i64) << 32) };
+        fill_stat(into, S_IFREG, size);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _stat64(name: *const u8, into: *mut Stat64) -> i32 {
+    unsafe {
+        if name.is_null() || into.is_null() {
+            return -1;
+        }
+        let attributes = GetFileAttributesA(name);
+        if attributes == u32::MAX {
+            return -1;
+        }
+        if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            fill_stat(into, S_IFDIR, 0);
+            return 0;
+        }
+        // The size needs the file open, because the only call that
+        // reports it takes a handle.
+        let descriptor = _open(name, O_RDONLY);
+        if descriptor < 0 {
+            fill_stat(into, S_IFREG, 0);
+            return 0;
+        }
+        let result = _fstat64(descriptor, into);
+        _close(descriptor);
+        result
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _stat32(name: *const u8, into: *mut Stat64) -> i32 {
+    unsafe { _stat64(name, into) }
+}
+
+// ---- renaming --------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rename(from: *const u8, to: *const u8) -> i32 {
+    unsafe { if MoveFileExA(from, to, 0) != 0 { 0 } else { -1 } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _getpid() -> i32 {
+    unsafe { GetCurrentProcessId() as i32 }
+}
+
+/// The name the compiler's own startup uses for `_set_app_type`. Two
+/// names, one function, because which one a program imports depends on
+/// which runtime version it was built against.
+#[unsafe(no_mangle)]
+pub extern "C" fn __set_app_type(kind: i32) {
+    _set_app_type(kind);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _iob_func() -> *mut FileHandle {
+    unsafe { standard_streams() }
+}
+
+// ---- the calendar ----------------------------------------------------
+//
+// Five functions need to turn a count of seconds into a date and back,
+// and none of them can be written without this. It is worth doing
+// properly rather than stubbing, because a program that formats a wrong
+// date looks like it worked.
+//
+// The conversion is Howard Hinnant's: shift the year so it begins in
+// March, which puts the leap day at the end where it does not disturb
+// the month lengths, count whole 400-year eras, and index inside one.
+// It is exact for every date in range and has no table of month lengths
+// and no special case for February.
+
+#[repr(C)]
+pub struct Tm {
+    pub sec: i32,
+    pub min: i32,
+    pub hour: i32,
+    pub mday: i32,
+    /// Months since January, so 0 to 11 - not the month number.
+    pub mon: i32,
+    /// Years since 1900, which is the part that surprises people.
+    pub year: i32,
+    pub wday: i32,
+    pub yday: i32,
+    pub isdst: i32,
+}
+
+/// Days since 1970-01-01 for a year, month (1-12) and day.
+fn days_from_civil(mut y: i64, m: i64, d: i64) -> i64 {
+    y -= (m <= 2) as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let year_of_era = y - era * 400; // 0..399
+    let day_of_year = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1; // 0..365
+    let day_of_era =
+        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year; // 0..146096
+    era * 146097 + day_of_era - 719468
+}
+
+/// The inverse: year, month (1-12), day from days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let day_of_era = z - era * 146097; // 0..146096
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524
+        - day_of_era / 146096)
+        / 365; // 0..399
+    let y = year_of_era + era * 400;
+    let day_of_year =
+        day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100); // 0..365
+    let mp = (5 * day_of_year + 2) / 153; // 0..11, March-based
+    let d = day_of_year - (153 * mp + 2) / 5 + 1; // 1..31
+    let m = mp + if mp < 10 { 3 } else { -9 }; // 1..12
+    (y + (m <= 2) as i64, m, d)
+}
+
+/// One `tm` handed back by reference, which is what these functions
+/// promise and why calling two of them in one `printf` loses the first.
+static mut BROKEN_DOWN: Tm = Tm {
+    sec: 0, min: 0, hour: 0, mday: 1, mon: 0, year: 70,
+    wday: 4, yday: 0, isdst: 0,
+};
+
+unsafe fn break_down(seconds: i64, into: *mut Tm) {
+    unsafe {
+        // Floor division, so dates before 1970 do not round towards zero
+        // and land a day late.
+        let mut days = seconds.div_euclid(86_400);
+        let rest = seconds.rem_euclid(86_400);
+        let (y, m, d) = civil_from_days(days);
+        (*into).sec = (rest % 60) as i32;
+        (*into).min = (rest / 60 % 60) as i32;
+        (*into).hour = (rest / 3600) as i32;
+        (*into).mday = d as i32;
+        (*into).mon = (m - 1) as i32;
+        (*into).year = (y - 1900) as i32;
+        // 1970-01-01 was a Thursday, which is why the shift is four.
+        (*into).wday = (days.rem_euclid(7) + 4).rem_euclid(7) as i32;
+        (*into).yday = (days - days_from_civil(y, 1, 1)) as i32;
+        (*into).isdst = 0;
+        days = 0;
+        let _ = days;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _gmtime64(when: *const i64) -> *mut Tm {
+    unsafe {
+        if when.is_null() {
+            return core::ptr::null_mut();
+        }
+        let into = &raw mut BROKEN_DOWN;
+        break_down(*when, into);
+        into
+    }
+}
+
+/// Local time, which here is the same as UTC: nothing on this system
+/// knows what zone it is in, and inventing an offset would put every
+/// timestamp a few hours out with no way for a program to tell.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _localtime64(when: *const i64) -> *mut Tm {
+    unsafe { _gmtime64(when) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _gmtime32(when: *const i32) -> *mut Tm {
+    unsafe {
+        if when.is_null() {
+            return core::ptr::null_mut();
+        }
+        let wide = *when as i64;
+        _gmtime64(&wide)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _localtime32(when: *const i32) -> *mut Tm {
+    unsafe { _gmtime32(when) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _mktime64(from: *mut Tm) -> i64 {
+    unsafe {
+        if from.is_null() {
+            return -1;
+        }
+        // Fields outside their range are normalised, which is the whole
+        // reason to call this rather than do the arithmetic: adding 40
+        // to `mday` and calling it is how a program says "forty days
+        // from now".
+        let months = (*from).year as i64 * 12 + (*from).mon as i64;
+        let year = 1900 + months.div_euclid(12);
+        let month = months.rem_euclid(12) + 1;
+        let seconds = days_from_civil(year, month, (*from).mday as i64) * 86_400
+            + (*from).hour as i64 * 3600
+            + (*from).min as i64 * 60
+            + (*from).sec as i64;
+        // Written back, normalised, as the interface requires.
+        break_down(seconds, from);
+        seconds
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _mktime32(from: *mut Tm) -> i32 {
+    unsafe { _mktime64(from) as i32 }
+}
+
+const DAY_NAMES: [&[u8; 3]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
+const MONTH_NAMES: [&[u8; 3]; 12] = [
+    b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun",
+    b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
+];
+const DAY_FULL: [&[u8]; 7] = [
+    b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday",
+];
+const MONTH_FULL: [&[u8]; 12] = [
+    b"January", b"February", b"March", b"April", b"May", b"June",
+    b"July", b"August", b"September", b"October", b"November", b"December",
+];
+
+/// The 26-character line `ctime` and `asctime` produce, in one buffer
+/// the caller does not own - the same hazard as `_gmtime64`'s `tm`.
+static mut TIME_LINE: [u8; 32] = [0; 32];
+
+unsafe fn two(into: *mut u8, at: usize, value: i32, pad: u8) {
+    unsafe {
+        let v = value.rem_euclid(100);
+        into.add(at).write(if v < 10 && pad == b' ' && at == 8 {
+            b' '
+        } else {
+            b'0' + (v / 10) as u8
+        });
+        into.add(at + 1).write(b'0' + (v % 10) as u8);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn asctime(from: *const Tm) -> *mut u8 {
+    unsafe {
+        let out = &raw mut TIME_LINE as *mut u8;
+        if from.is_null() {
+            out.write(0);
+            return out;
+        }
+        let t = &*from;
+        let day = DAY_NAMES[(t.wday.rem_euclid(7)) as usize];
+        let month = MONTH_NAMES[(t.mon.rem_euclid(12)) as usize];
+        for i in 0..3 {
+            out.add(i).write(day[i]);
+            out.add(4 + i).write(month[i]);
+        }
+        out.add(3).write(b' ');
+        out.add(7).write(b' ');
+        two(out, 8, t.mday, b' ');
+        out.add(10).write(b' ');
+        two(out, 11, t.hour, b'0');
+        out.add(13).write(b':');
+        two(out, 14, t.min, b'0');
+        out.add(16).write(b':');
+        two(out, 17, t.sec, b'0');
+        out.add(19).write(b' ');
+        let year = 1900 + t.year;
+        two(out, 20, year / 100, b'0');
+        two(out, 22, year, b'0');
+        out.add(24).write(b'\n');
+        out.add(25).write(0);
+        out
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _ctime64(when: *const i64) -> *mut u8 {
+    unsafe { asctime(_gmtime64(when)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _ctime32(when: *const i32) -> *mut u8 {
+    unsafe { asctime(_gmtime32(when)) }
+}
+
+/// `strftime`. Every conversion a program here has asked for, and `%`
+/// followed by anything else copied through unchanged so an unknown one
+/// shows up in the output rather than vanishing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strftime(
+    into: *mut u8, size: usize, format: *const u8, from: *const Tm,
+) -> usize {
+    unsafe {
+        if into.is_null() || size == 0 || format.is_null() || from.is_null() {
+            if !into.is_null() && size > 0 {
+                into.write(0);
+            }
+            return 0;
+        }
+        let t = &*from;
+        let mut out = 0usize;
+        let mut put = |b: u8| -> bool {
+            if out + 1 >= size {
+                return false;
+            }
+            into.add(out).write(b);
+            out += 1;
+            true
+        };
+        let mut text = |s: &[u8], f: &mut dyn FnMut(u8) -> bool| -> bool {
+            for &b in s {
+                if !f(b) {
+                    return false;
+                }
+            }
+            true
+        };
+        let mut number = |value: i64, width: usize, pad: u8,
+                          f: &mut dyn FnMut(u8) -> bool| -> bool {
+            let mut digits = [0u8; 20];
+            let negative = value < 0;
+            let mut v = value.unsigned_abs();
+            let mut n = 0;
+            loop {
+                digits[n] = b'0' + (v % 10) as u8;
+                v /= 10;
+                n += 1;
+                if v == 0 {
+                    break;
+                }
+            }
+            if negative && !f(b'-') {
+                return false;
+            }
+            while n < width {
+                if !f(pad) {
+                    return false;
+                }
+                n += 1;
+            }
+            for i in (0..n.min(digits.len())).rev() {
+                if digits[i] != 0 && !f(digits[i]) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let mut at = 0usize;
+        'format: loop {
+            let c = *format.add(at);
+            if c == 0 {
+                break;
+            }
+            at += 1;
+            if c != b'%' {
+                if !put(c) {
+                    break;
+                }
+                continue;
+            }
+            let spec = *format.add(at);
+            if spec == 0 {
+                put(b'%');
+                break;
+            }
+            at += 1;
+            let ok = match spec {
+                b'%' => put(b'%'),
+                b'n' => put(b'\n'),
+                b't' => put(b'\t'),
+                b'a' => text(DAY_NAMES[t.wday.rem_euclid(7) as usize], &mut put),
+                b'A' => text(DAY_FULL[t.wday.rem_euclid(7) as usize], &mut put),
+                b'b' | b'h' => text(MONTH_NAMES[t.mon.rem_euclid(12) as usize], &mut put),
+                b'B' => text(MONTH_FULL[t.mon.rem_euclid(12) as usize], &mut put),
+                b'd' => number(t.mday as i64, 2, b'0', &mut put),
+                b'e' => number(t.mday as i64, 2, b' ', &mut put),
+                b'm' => number(t.mon as i64 + 1, 2, b'0', &mut put),
+                b'y' => number((1900 + t.year).rem_euclid(100) as i64, 2, b'0', &mut put),
+                b'Y' => number(1900 + t.year as i64, 1, b'0', &mut put),
+                b'C' => number((1900 + t.year) as i64 / 100, 2, b'0', &mut put),
+                b'H' => number(t.hour as i64, 2, b'0', &mut put),
+                b'I' => {
+                    let h = t.hour.rem_euclid(12);
+                    number(if h == 0 { 12 } else { h } as i64, 2, b'0', &mut put)
+                }
+                b'M' => number(t.min as i64, 2, b'0', &mut put),
+                b'S' => number(t.sec as i64, 2, b'0', &mut put),
+                b'j' => number(t.yday as i64 + 1, 3, b'0', &mut put),
+                b'p' => text(if t.hour < 12 { b"AM" } else { b"PM" }, &mut put),
+                b'u' => number(if t.wday == 0 { 7 } else { t.wday } as i64, 1, b'0', &mut put),
+                b'w' => number(t.wday as i64, 1, b'0', &mut put),
+                // No zone is known, so the name is the one that says so
+                // rather than a guess, and the offset is zero.
+                b'Z' => text(b"UTC", &mut put),
+                b'z' => text(b"+0000", &mut put),
+                b's' => {
+                    let months = t.year as i64 * 12 + t.mon as i64;
+                    let seconds = days_from_civil(
+                        1900 + months.div_euclid(12),
+                        months.rem_euclid(12) + 1,
+                        t.mday as i64,
+                    ) * 86_400
+                        + t.hour as i64 * 3600
+                        + t.min as i64 * 60
+                        + t.sec as i64;
+                    number(seconds, 1, b'0', &mut put)
+                }
+                b'D' => {
+                    number(t.mon as i64 + 1, 2, b'0', &mut put)
+                        && put(b'/')
+                        && number(t.mday as i64, 2, b'0', &mut put)
+                        && put(b'/')
+                        && number((1900 + t.year).rem_euclid(100) as i64, 2, b'0', &mut put)
+                }
+                b'F' => {
+                    number(1900 + t.year as i64, 4, b'0', &mut put)
+                        && put(b'-')
+                        && number(t.mon as i64 + 1, 2, b'0', &mut put)
+                        && put(b'-')
+                        && number(t.mday as i64, 2, b'0', &mut put)
+                }
+                b'T' => {
+                    number(t.hour as i64, 2, b'0', &mut put)
+                        && put(b':')
+                        && number(t.min as i64, 2, b'0', &mut put)
+                        && put(b':')
+                        && number(t.sec as i64, 2, b'0', &mut put)
+                }
+                b'R' => {
+                    number(t.hour as i64, 2, b'0', &mut put)
+                        && put(b':')
+                        && number(t.min as i64, 2, b'0', &mut put)
+                }
+                b'c' => {
+                    let line = asctime(from);
+                    let mut i = 0;
+                    loop {
+                        let b = *line.add(i);
+                        if b == 0 || b == b'\n' {
+                            break;
+                        }
+                        if !put(b) {
+                            break 'format;
+                        }
+                        i += 1;
+                    }
+                    true
+                }
+                // Unknown: both characters through, so it is visible.
+                other => put(b'%') && put(other),
+            };
+            if !ok {
+                break;
+            }
+        }
+        into.add(out.min(size - 1)).write(0);
+        out
+    }
+}
+
+// ---- setjmp and longjmp ----------------------------------------------
+//
+// The only two functions here that cannot be written in Rust at all.
+// They do not call anything and they do not return normally; they save
+// and restore the machine. Written as naked functions so the compiler
+// adds no prologue to undo.
+//
+// The layout is the one the Microsoft runtime defines, because a program
+// declares `jmp_buf` from its own headers and passes a buffer sized and
+// laid out to that. Getting a field in the wrong slot would restore a
+// register from the wrong eight bytes, which is the kind of bug that
+// looks like memory corruption somewhere else entirely.
+//
+//   0   frame pointer (unused here, stored as zero)
+//   8   rbx      16  rsp      24  rbp      32  rsi      40  rdi
+//   48  r12      56  r13      64  r14      72  r15      80  rip
+//   88  mxcsr    92  x87 control word
+//   96  xmm6 .. 240 xmm15
+//
+// The vector registers are moved unaligned. The runtime's own buffer is
+// declared 16-byte aligned, but a program that puts one inside a packed
+// structure or allocates it from a heap with 8-byte alignment would
+// fault on an aligned move, and the unaligned form costs nothing on any
+// processor this runs on.
+
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "C" fn _setjmp(_buffer: *mut c_void) -> i32 {
+    core::arch::naked_asm!(
+        "xor eax, eax",
+        "mov [rcx], rax",          // frame pointer: not used here
+        "mov [rcx + 8], rbx",
+        "mov [rcx + 24], rbp",
+        "mov [rcx + 32], rsi",
+        "mov [rcx + 40], rdi",
+        "mov [rcx + 48], r12",
+        "mov [rcx + 56], r13",
+        "mov [rcx + 64], r14",
+        "mov [rcx + 72], r15",
+        // The return address is on the stack; rsp is saved as it will be
+        // once this returns, which is eight bytes higher.
+        "mov rdx, [rsp]",
+        "mov [rcx + 80], rdx",
+        "lea rdx, [rsp + 8]",
+        "mov [rcx + 16], rdx",
+        "stmxcsr [rcx + 88]",
+        "fnstcw [rcx + 92]",
+        "movups [rcx + 96], xmm6",
+        "movups [rcx + 112], xmm7",
+        "movups [rcx + 128], xmm8",
+        "movups [rcx + 144], xmm9",
+        "movups [rcx + 160], xmm10",
+        "movups [rcx + 176], xmm11",
+        "movups [rcx + 192], xmm12",
+        "movups [rcx + 208], xmm13",
+        "movups [rcx + 224], xmm14",
+        "movups [rcx + 240], xmm15",
+        "ret",
+    )
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "C" fn longjmp(_buffer: *mut c_void, _value: i32) -> ! {
+    core::arch::naked_asm!(
+        // The value first, before rdx is overwritten: zero becomes one,
+        // because `setjmp` returning zero has to mean "this is the
+        // original call" and nothing else.
+        "mov eax, edx",
+        "test eax, eax",
+        "jnz 2f",
+        "mov eax, 1",
+        "2:",
+        "mov rbx, [rcx + 8]",
+        "mov rbp, [rcx + 24]",
+        "mov rsi, [rcx + 32]",
+        "mov rdi, [rcx + 40]",
+        "mov r12, [rcx + 48]",
+        "mov r13, [rcx + 56]",
+        "mov r14, [rcx + 64]",
+        "mov r15, [rcx + 72]",
+        "ldmxcsr [rcx + 88]",
+        "fnclex",
+        "fldcw [rcx + 92]",
+        "movups xmm6, [rcx + 96]",
+        "movups xmm7, [rcx + 112]",
+        "movups xmm8, [rcx + 128]",
+        "movups xmm9, [rcx + 144]",
+        "movups xmm10, [rcx + 160]",
+        "movups xmm11, [rcx + 176]",
+        "movups xmm12, [rcx + 192]",
+        "movups xmm13, [rcx + 208]",
+        "movups xmm14, [rcx + 224]",
+        "movups xmm15, [rcx + 240]",
+        // The stack and the jump last, and together: rdx holds the
+        // address to return to while rsp is being moved, so nothing is
+        // read from the stack between the two.
+        "mov rdx, [rcx + 80]",
+        "mov rsp, [rcx + 16]",
+        "jmp rdx",
+    )
+}
+
+/// The name a program gets when it builds against the newer runtime,
+/// where `setjmp` is a macro around this. One function, two names.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "C" fn _setjmpex(_buffer: *mut c_void) -> i32 {
+    core::arch::naked_asm!("jmp {}", sym _setjmp)
+}
+
+// ---- scanning --------------------------------------------------------
+//
+// `printf`'s mirror, and harder: formatting knows how much it produced,
+// scanning has to decide how much of the input belongs to a conversion
+// before it converts it, and stop in the right place when it does not.
+//
+// What is supported: `d i u x X o b` integers with every length
+// modifier, `c` characters, `s` whitespace-delimited strings, `[...]`
+// and `[^...]` sets with ranges, `f e g a` floating point, `p`
+// pointers, `n` the count so far, `%%` a literal percent, a field
+// width, and `*` to match without storing. What is not: the locale's
+// grouping, wide conversions, and `%m`.
+
+struct Scanner {
+    at: *const u8,
+    start: *const u8,
+}
+
+impl Scanner {
+    unsafe fn peek(&self) -> u8 {
+        unsafe { *self.at }
+    }
+    unsafe fn next(&mut self) -> u8 {
+        unsafe {
+            let c = *self.at;
+            if c != 0 {
+                self.at = self.at.add(1);
+            }
+            c
+        }
+    }
+    fn back(&mut self) {
+        if self.at > self.start {
+            self.at = unsafe { self.at.sub(1) };
+        }
+    }
+    fn consumed(&self) -> usize {
+        self.at as usize - self.start as usize
+    }
+    unsafe fn skip_space(&mut self) {
+        unsafe {
+            while is_space_byte(*self.at) {
+                self.at = self.at.add(1);
+            }
+        }
+    }
+}
+
+fn is_space_byte(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+fn digit_value(c: u8) -> Option<u32> {
+    match c {
+        b'0'..=b'9' => Some((c - b'0') as u32),
+        b'a'..=b'z' => Some((c - b'a') as u32 + 10),
+        b'A'..=b'Z' => Some((c - b'A') as u32 + 10),
+        _ => None,
+    }
+}
+
+unsafe fn store_integer(into: *mut c_void, width: Width, value: i64) {
+    unsafe {
+        match width {
+            Width::Char => (into as *mut u8).write_unaligned(value as u8),
+            Width::Short => (into as *mut u16).write_unaligned(value as u16),
+            // `long` is four bytes on Windows, which is the one place
+            // this differs from the same code on Linux and the one that
+            // would corrupt the four bytes after the target if it were
+            // written as eight.
+            Width::Int | Width::Long => (into as *mut u32).write_unaligned(value as u32),
+            Width::LongLong | Width::Size => (into as *mut u64).write_unaligned(value as u64),
+        }
+    }
+}
+
+/// The core of every `scanf`. Returns how many conversions stored a
+/// value, or -1 if the input ended before the first one did.
+unsafe fn scan(input: *const u8, format: *const u8, args: &mut Args) -> i32 {
+    unsafe {
+        let mut s = Scanner { at: input, start: input };
+        let mut format_at = 0usize;
+        let mut stored = 0i32;
+        let mut matched_anything = false;
+
+        loop {
+            let f = *format.add(format_at);
+            if f == 0 {
+                break;
+            }
+            format_at += 1;
+
+            if is_space_byte(f) {
+                // Whitespace in the format matches any amount, none
+                // included.
+                s.skip_space();
+                continue;
+            }
+
+            if f != b'%' {
+                // A literal has to be there. If it is not, scanning
+                // stops - and what has already been stored still counts.
+                s.skip_space_if(false);
+                if s.peek() == 0 {
+                    return if matched_anything { stored } else { -1 };
+                }
+                if s.next() != f {
+                    s.back();
+                    return stored;
+                }
+                matched_anything = true;
+                continue;
+            }
+
+            // ---- the conversion ----
+            let mut suppress = false;
+            let mut field = usize::MAX;
+            let mut width = Width::Int;
+
+            if *format.add(format_at) == b'*' {
+                suppress = true;
+                format_at += 1;
+            }
+            while let Some(d) = digit_value(*format.add(format_at)).filter(|d| *d < 10) {
+                if field == usize::MAX {
+                    field = 0;
+                }
+                field = field.saturating_mul(10) + d as usize;
+                format_at += 1;
+            }
+            loop {
+                match *format.add(format_at) {
+                    b'h' => {
+                        width = if width == Width::Short { Width::Char } else { Width::Short };
+                        format_at += 1;
+                    }
+                    b'l' => {
+                        width = if width == Width::Long { Width::LongLong } else { Width::Long };
+                        format_at += 1;
+                    }
+                    b'L' | b'j' => {
+                        width = Width::LongLong;
+                        format_at += 1;
+                    }
+                    b'z' | b't' => {
+                        width = Width::Size;
+                        format_at += 1;
+                    }
+                    // Microsoft's own: I64 and I32.
+                    b'I' => {
+                        if *format.add(format_at + 1) == b'6' && *format.add(format_at + 2) == b'4'
+                        {
+                            width = Width::LongLong;
+                            format_at += 3;
+                        } else if *format.add(format_at + 1) == b'3'
+                            && *format.add(format_at + 2) == b'2'
+                        {
+                            width = Width::Int;
+                            format_at += 3;
+                        } else {
+                            width = Width::LongLong;
+                            format_at += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            let spec = *format.add(format_at);
+            if spec == 0 {
+                break;
+            }
+            format_at += 1;
+
+            match spec {
+                b'%' => {
+                    s.skip_space();
+                    if s.next() != b'%' {
+                        s.back();
+                        return stored;
+                    }
+                }
+
+                b'n' => {
+                    // Not a conversion: it stores the count and does not
+                    // consume input, and so does not raise the total.
+                    if !suppress {
+                        store_integer(args.pointer(), width, s.consumed() as i64);
+                    }
+                }
+
+                b'c' => {
+                    let want = if field == usize::MAX { 1 } else { field };
+                    let into = if suppress { core::ptr::null_mut() } else { args.pointer() };
+                    let mut got = 0usize;
+                    while got < want {
+                        let c = s.next();
+                        if c == 0 {
+                            break;
+                        }
+                        if !into.is_null() {
+                            (into as *mut u8).add(got).write(c);
+                        }
+                        got += 1;
+                    }
+                    if got < want {
+                        return if stored > 0 || matched_anything { stored } else { -1 };
+                    }
+                    matched_anything = true;
+                    if !suppress {
+                        stored += 1;
+                    }
+                }
+
+                b's' => {
+                    s.skip_space();
+                    if s.peek() == 0 {
+                        return if stored > 0 { stored } else { -1 };
+                    }
+                    let into = if suppress { core::ptr::null_mut() } else { args.pointer() };
+                    let mut got = 0usize;
+                    while got < field {
+                        let c = s.peek();
+                        if c == 0 || is_space_byte(c) {
+                            break;
+                        }
+                        s.next();
+                        if !into.is_null() {
+                            (into as *mut u8).add(got).write(c);
+                        }
+                        got += 1;
+                    }
+                    if !into.is_null() {
+                        (into as *mut u8).add(got).write(0);
+                    }
+                    if got == 0 {
+                        return stored;
+                    }
+                    matched_anything = true;
+                    if !suppress {
+                        stored += 1;
+                    }
+                }
+
+                b'[' => {
+                    // The set, read out of the format. A `]` first is a
+                    // literal `]`, which is the one rule everybody
+                    // forgets.
+                    let negate = *format.add(format_at) == b'^';
+                    if negate {
+                        format_at += 1;
+                    }
+                    let mut set = [false; 256];
+                    let mut first = true;
+                    loop {
+                        let c = *format.add(format_at);
+                        if c == 0 {
+                            break;
+                        }
+                        if c == b']' && !first {
+                            format_at += 1;
+                            break;
+                        }
+                        first = false;
+                        // A range, unless the dash is last.
+                        if *format.add(format_at + 1) == b'-'
+                            && *format.add(format_at + 2) != b']'
+                            && *format.add(format_at + 2) != 0
+                        {
+                            let to = *format.add(format_at + 2);
+                            let (lo, hi) = if c <= to { (c, to) } else { (to, c) };
+                            for b in lo..=hi {
+                                set[b as usize] = true;
+                            }
+                            format_at += 3;
+                            continue;
+                        }
+                        set[c as usize] = true;
+                        format_at += 1;
+                    }
+                    let into = if suppress { core::ptr::null_mut() } else { args.pointer() };
+                    let mut got = 0usize;
+                    while got < field {
+                        let c = s.peek();
+                        if c == 0 || set[c as usize] == negate {
+                            break;
+                        }
+                        s.next();
+                        if !into.is_null() {
+                            (into as *mut u8).add(got).write(c);
+                        }
+                        got += 1;
+                    }
+                    if !into.is_null() {
+                        (into as *mut u8).add(got).write(0);
+                    }
+                    if got == 0 {
+                        return if s.peek() == 0 && stored == 0 { -1 } else { stored };
+                    }
+                    matched_anything = true;
+                    if !suppress {
+                        stored += 1;
+                    }
+                }
+
+                b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'b' | b'p' => {
+                    s.skip_space();
+                    let mut seen = 0usize;
+                    let mut negative = false;
+                    let mut take = |s: &mut Scanner, seen: &mut usize| -> u8 {
+                        if *seen >= field {
+                            return 0;
+                        }
+                        let c = s.next();
+                        if c != 0 {
+                            *seen += 1;
+                        }
+                        c
+                    };
+
+                    let mut c = take(&mut s, &mut seen);
+                    if c == b'+' || c == b'-' {
+                        negative = c == b'-';
+                        c = take(&mut s, &mut seen);
+                    }
+
+                    let mut base: u32 = match spec {
+                        b'x' | b'X' | b'p' => 16,
+                        b'o' => 8,
+                        b'b' => 2,
+                        b'i' => 0, // decided by the prefix
+                        _ => 10,
+                    };
+                    // A `0x` or `0b` prefix, where the base allows one.
+                    if c == b'0' {
+                        let after = s.peek();
+                        if (base == 16 || base == 0) && (after == b'x' || after == b'X') {
+                            s.next();
+                            seen += 2;
+                            base = 16;
+                            c = take(&mut s, &mut seen);
+                        } else if (base == 2 || base == 0) && (after == b'b' || after == b'B') {
+                            s.next();
+                            seen += 2;
+                            base = 2;
+                            c = take(&mut s, &mut seen);
+                        } else if base == 0 {
+                            base = 8;
+                            // The leading zero is itself a digit, so a
+                            // lone "0" scans as zero rather than failing.
+                        }
+                    }
+                    if base == 0 {
+                        base = 10;
+                    }
+
+                    let mut value: u64 = 0;
+                    let mut digits = 0usize;
+                    loop {
+                        match digit_value(c).filter(|d| *d < base) {
+                            Some(d) => {
+                                value = value.wrapping_mul(base as u64).wrapping_add(d as u64);
+                                digits += 1;
+                            }
+                            None => break,
+                        }
+                        if seen >= field {
+                            c = 0;
+                            break;
+                        }
+                        c = take(&mut s, &mut seen);
+                    }
+                    if c != 0 {
+                        s.back();
+                    }
+                    if digits == 0 {
+                        // Nothing numeric was there. What was consumed
+                        // looking for it is put back as far as a sign.
+                        return if stored > 0 { stored } else { -1 };
+                    }
+                    matched_anything = true;
+                    if !suppress {
+                        let signed = if negative {
+                            (value as i64).wrapping_neg()
+                        } else {
+                            value as i64
+                        };
+                        if spec == b'p' {
+                            (args.pointer() as *mut u64).write_unaligned(value);
+                        } else {
+                            store_integer(args.pointer(), width, signed);
+                        }
+                        stored += 1;
+                    }
+                }
+
+                b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+                    s.skip_space();
+                    let mut seen = 0usize;
+                    let mut text = [0u8; 64];
+                    let mut n = 0usize;
+                    // Collected first, converted after: deciding where
+                    // the number ends is the hard part, and `strtod`
+                    // already knows how to turn the text into a double.
+                    while n + 1 < text.len() && seen < field {
+                        let c = s.peek();
+                        let ok = match c {
+                            b'0'..=b'9' | b'.' => true,
+                            b'+' | b'-' => n == 0 || {
+                                let p = text[n - 1];
+                                p == b'e' || p == b'E'
+                            },
+                            b'e' | b'E' => n > 0,
+                            b'x' | b'X' => n == 1 && text[0] == b'0',
+                            b'a'..=b'd' | b'f' | b'A'..=b'D' | b'F' => {
+                                // Hex digits, only inside a hex float.
+                                n >= 2 && (text[1] | 0x20) == b'x'
+                            }
+                            b'p' | b'P' => n >= 2 && (text[1] | 0x20) == b'x',
+                            _ => false,
+                        };
+                        if !ok {
+                            break;
+                        }
+                        text[n] = s.next();
+                        n += 1;
+                        seen += 1;
+                    }
+                    text[n] = 0;
+                    if n == 0 {
+                        return if stored > 0 { stored } else { -1 };
+                    }
+                    let value = strtod(text.as_ptr(), core::ptr::null_mut());
+                    matched_anything = true;
+                    if !suppress {
+                        let into = args.pointer();
+                        match width {
+                            Width::Int => (into as *mut f32).write_unaligned(value as f32),
+                            _ => (into as *mut f64).write_unaligned(value),
+                        }
+                        stored += 1;
+                    }
+                }
+
+                _ => {
+                    // An unknown conversion. Stopping is the only honest
+                    // answer: guessing how wide it is would consume
+                    // input that belongs to the next one.
+                    return stored;
+                }
+            }
+        }
+        stored
+    }
+}
+
+impl Scanner {
+    /// A literal in the format matches the input exactly, except that
+    /// the C library skips leading whitespace before most conversions
+    /// and not before a literal. Named so the distinction is visible at
+    /// the call site rather than implied by its absence.
+    fn skip_space_if(&mut self, yes: bool) {
+        if yes {
+            unsafe { self.skip_space() };
+        }
+    }
+}
+
+impl Args {
+    /// Every `scanf` argument is a pointer, so this is the only kind of
+    /// read the scanner needs.
+    unsafe fn pointer(&mut self) -> *mut c_void {
+        unsafe { self.word() as *mut c_void }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sscanf(input: *const u8, format: *const u8, rest: ...) -> i32 {
+    unsafe {
+        if input.is_null() || format.is_null() {
+            return -1;
+        }
+        let p = &rest as *const _ as *const *const u64;
+        scan(input, format, &mut Args(*p))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vsscanf(
+    input: *const u8, format: *const u8, args: *const u64,
+) -> i32 {
+    unsafe {
+        if input.is_null() || format.is_null() {
+            return -1;
+        }
+        scan(input, format, &mut Args(args))
+    }
+}
+
+/// The checked-runtime name, which takes a count this does not use -
+/// there is nothing here to check it against.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sscanf_s(input: *const u8, format: *const u8, rest: ...) -> i32 {
+    unsafe {
+        let p = &rest as *const _ as *const *const u64;
+        scan(input, format, &mut Args(*p))
+    }
+}
+
+/// `putc`'s slow path, the twin of `_filbuf`.
+///
+/// A program's `putc` is a macro: it decrements `_cnt`, and if that is
+/// still positive it stores the byte in the buffer itself and never
+/// calls anything. `_cnt` is held at zero here, so it always goes
+/// negative and always lands in this. Which is the point - there is no
+/// buffer for the macro to write into, and if it thought there was it
+/// would write into whatever `_ptr` happens to be.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _flsbuf(c: i32, f: *mut FileHandle) -> i32 {
+    unsafe {
+        if f.is_null() {
+            return -1;
+        }
+        // Put back where the macro expects to find it, so the next call
+        // takes this path too rather than drifting towards a positive
+        // count after two billion characters.
+        (*f).cnt = 0;
+        (*f).ptr = core::ptr::null_mut();
+        file_write_byte(f, c as u8);
+        if (*f).flag & FLAG_ERROR != 0 { -1 } else { c & 0xFF }
     }
 }

@@ -373,3 +373,17 @@ pub fn stat(path: &str) -> Option<bool> {
     }
     None
 }
+
+/// The nth thing in a directory, skipping `.` and `..`.
+///
+/// Those two are real entries and a program enumerating a directory does
+/// not want them - every caller would filter them out, so filtering here
+/// means one place rather than every place.
+pub fn entry(path: &str, index: usize) -> Option<(String, u32, bool)> {
+    let (_, entries) = list_dir(path)?;
+    entries
+        .into_iter()
+        .filter(|e| e.name != "." && e.name != "..")
+        .nth(index)
+        .map(|e| (e.name, e.size, e.directory))
+}

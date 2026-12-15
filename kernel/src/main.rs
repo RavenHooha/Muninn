@@ -2009,6 +2009,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     heap_churn(frames);
     file_writes();
     c_runtime(frames);
+    downloaded_program();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -3034,5 +3035,79 @@ fn c_runtime(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_6
             check::record("the C runtime agrees with the standard", false,
                           "the program did not finish properly");
         }
+    }
+}
+
+/// A program nobody here compiled, doing something whose answer is known.
+///
+/// Every other check runs something built in this repository, by this
+/// repository's toolchain, against this repository's idea of what the
+/// interfaces are. That proves the pieces agree with each other and
+/// nothing about whether they agree with Windows. A binary from
+/// somewhere else has no such courtesy: it was compiled against the real
+/// headers, it inlines the real macros, and it reads the real structures
+/// by offset.
+///
+/// Three bugs came out of running one, and none of them could have been
+/// found any other way: `FILE` had its buffer pointer and count in the
+/// wrong places, so a program's inlined `getc` dereferenced the file
+/// handle; the find record put the filename four bytes past where the
+/// headers say it is; and the kernel refused every path containing a
+/// separator, including the root.
+///
+/// The check hashes a file whose hash is known. A program that reads the
+/// wrong bytes, reads too few, or reads none at all reports a different
+/// hash - which is a stronger thing to verify than an exit code, because
+/// the program cannot produce the right answer by accident.
+fn downloaded_program() {
+    serial_println!("");
+    serial_println!("  ---- a program from somewhere else ----");
+
+    const PROGRAM: &str = "BUSYBOX6.EXE";
+    const SUBJECT: &str = "HELLO.TXT";
+    // md5 of what `tools/mkfat32.py` writes into HELLO.TXT. Computed on
+    // this machine, by a different implementation, from the same bytes -
+    // so the check is against an outside answer and not against a second
+    // copy of the same mistake.
+    const EXPECTED: &str = "870a1ffdb5d56afc778a21b6626881f3";
+
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("runs a program nobody here compiled",
+                      "no downloaded program on this disk to run");
+        return;
+    }
+
+    syscall::capture_start();
+    let line = alloc::format!("{} md5sum {}", PROGRAM, SUBJECT);
+    let started = unsafe { user::spawn_process(PROGRAM, &line) };
+    let Some(slot) = started else {
+        syscall::capture_take(&mut [0u8; 1]);
+        check::record("runs a program nobody here compiled", false,
+                      "it would not start");
+        return;
+    };
+
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            break;
+        }
+    }
+
+    let mut said = [0u8; 256];
+    let (n, lost) = syscall::capture_take(&mut said);
+    let text = core::str::from_utf8(&said[..n]).unwrap_or("");
+    serial_println!("  it said {:?}{}", text, if lost { " (truncated)" } else { "" });
+
+    // The hash, then whitespace, then the name it was asked about.
+    let matched = text.len() >= EXPECTED.len()
+        && text[..EXPECTED.len()].eq_ignore_ascii_case(EXPECTED);
+    if matched {
+        check::record("runs a program nobody here compiled", true,
+                      "a downloaded windows binary hashed a file and got the right answer");
+    } else {
+        check::record("runs a program nobody here compiled", false,
+                      "it ran but reported the wrong hash");
     }
 }

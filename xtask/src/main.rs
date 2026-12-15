@@ -220,6 +220,7 @@ fn build_programs(root: &Path) {
         ("launcher.exe", "userland/launcher"),
         ("args.exe", "userland/args"),
         ("heaptest.exe", "userland/heaptest"),
+        ("finddir.exe", "userland/finddir"),
         ("crttest.exe", "userland/crttest"),
     ] {
         // "cargo" off PATH rather than $CARGO: the latter is the real
@@ -275,7 +276,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 20] = [
+    let items: [(&str, PathBuf); 21] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -295,6 +296,7 @@ fn report_artifacts(root: &Path) {
         ("LAUNCHER.EXE", root.join("userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe")),
         ("ARGS.EXE", root.join("userland/args/target/x86_64-pc-windows-msvc/release/args.exe")),
         ("HEAPTEST.EXE", root.join("userland/heaptest/target/x86_64-pc-windows-msvc/release/heaptest.exe")),
+        ("FINDDIR.EXE", root.join("userland/finddir/target/x86_64-pc-windows-msvc/release/finddir.exe")),
         ("muninn-disk.img", root.join("target/muninn-disk.img")),
         ("muninn-stick.img", root.join("target/muninn-stick.img")),
     ];

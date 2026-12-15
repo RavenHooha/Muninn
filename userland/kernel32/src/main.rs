@@ -2447,3 +2447,870 @@ pub unsafe extern "win64" fn GetEnvironmentVariableA(
     set_error(ERROR_ENVVAR_NOT_FOUND);
     0
 }
+
+// ---- enumerating a directory -----------------------------------------
+
+const SYS_ENTRY: u64 = 19;
+
+/// `WIN32_FIND_DATAA`, which a program reads field by field. The offsets
+/// are what matter: attributes first, three times, then the sizes, then
+/// the name at 44.
+#[repr(C)]
+pub struct FindData {
+    pub attributes: u32,
+    // A `FILETIME` is two 32-bit words, not a 64-bit one. The
+    // difference is four bytes of padding: Rust aligns a `u64` to
+    // eight, so writing these as `u64` put the first one at offset 8
+    // instead of 4 and moved the name from offset 44 to 48. A program
+    // then read four bytes of the preceding field as the start of the
+    // filename, found a zero there, and saw every entry as the empty
+    // string - which is what `finddir` reported for all twenty files on
+    // the volume.
+    //
+    // Nothing here keeps a timestamp, so the values are zero either
+    // way. It is the offsets that matter, and they are the program's to
+    // define, not this library's.
+    pub created: [u32; 2],
+    pub accessed: [u32; 2],
+    pub written: [u32; 2],
+    pub size_high: u32,
+    pub size_low: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+    pub name: [u8; 260],
+    pub alternate: [u8; 14],
+}
+
+/// What the kernel writes for one entry: a name, a size, a flag.
+#[repr(C)]
+struct Entry {
+    name: [u8; 56],
+    size: u64,
+    directory: u64,
+}
+
+/// A search in progress: which directory, and how far through it.
+///
+/// The position is kept here rather than in the kernel, which is why the
+/// kernel's call takes an index. A cursor in the kernel would be state
+/// per program that something has to clean up when the program dies.
+const MAX_SEARCHES: usize = 8;
+const SEARCH_MARK: usize = 0x5300_0000;
+static mut SEARCH_DIR: [[u8; 64]; MAX_SEARCHES] = [[0; 64]; MAX_SEARCHES];
+static mut SEARCH_AT: [usize; MAX_SEARCHES] = [0; MAX_SEARCHES];
+
+unsafe fn fill_find(into: *mut FindData, e: &Entry) {
+    unsafe {
+        core::ptr::write_bytes(into as *mut u8, 0, core::mem::size_of::<FindData>());
+        (*into).attributes = if e.directory != 0 { 0x10 } else { 0x80 };
+        (*into).size_low = e.size as u32;
+        (*into).size_high = (e.size >> 32) as u32;
+        let n = name_len(e.name.as_ptr()).min(259);
+        for i in 0..n {
+            (*into).name[i] = e.name[i];
+        }
+    }
+}
+
+/// Takes the directory out of a pattern, ignoring the pattern itself.
+///
+/// A program asks for `DIR\*` or `DIR\*.TXT` and this returns `DIR` and
+/// then hands back everything in it. Not filtering by the pattern is
+/// wrong and is stated rather than hidden: a program looking for `*.TXT`
+/// gets every file and has to check the names itself, which most do
+/// anyway, and the ones that do not will list too much rather than too
+/// little.
+unsafe fn directory_of(pattern: *const u8, into: &mut [u8; 64]) -> usize {
+    unsafe {
+        let n = name_len(pattern);
+        let mut cut = n;
+        let mut i = 0;
+        while i < n {
+            let c = *pattern.add(i);
+            if c == b'\\' || c == b'/' {
+                cut = i;
+            }
+            i += 1;
+        }
+        if cut == n {
+            // No separator: the current directory, which is the root.
+            into[0] = b'\\';
+            into[1] = 0;
+            return 1;
+        }
+        let take = cut.min(63);
+        for i in 0..take {
+            into[i] = *pattern.add(i);
+        }
+        into[take] = 0;
+        // `.` and the empty string both mean the current directory,
+        // which here is the root - there is only one. A program listing
+        // the current directory asks for `.\*` or `./*`, and without
+        // this the directory came out as a literal `.`, which nothing
+        // on the volume is named. `busybox ls` with no arguments does
+        // exactly that: its `opendir` got nothing back, returned null,
+        // and its `readdir` faulted on it.
+        if take == 0 || (take == 1 && into[0] == b'.') {
+            into[0] = b'\\';
+            into[1] = 0;
+            return 1;
+        }
+        take
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FindFirstFileA(pattern: *const u8, into: *mut FindData) -> Handle {
+    unsafe {
+        if pattern.is_null() || into.is_null() {
+            set_error(ERROR_INVALID_PARAMETER);
+            return HANDLE_INVALID as Handle;
+        }
+        let dirs = &raw mut SEARCH_DIR as *mut [u8; 64];
+        let positions = &raw mut SEARCH_AT as *mut usize;
+        for i in 0..MAX_SEARCHES {
+            let slot = (dirs.add(i)) as *mut u8;
+            if slot.read() != 0 {
+                continue;
+            }
+            let mut name = [0u8; 64];
+            let n = directory_of(pattern, &mut name);
+            for k in 0..=n.min(63) {
+                slot.add(k).write(if k < n { name[k] } else { 0 });
+            }
+            let mut e = Entry { name: [0; 56], size: 0, directory: 0 };
+            let got = call_four(SYS_ENTRY, slot as u64, n as u64, 0,
+                                &mut e as *mut Entry as u64);
+            if got != 0 {
+                slot.write(0);
+                set_error(ERROR_FILE_NOT_FOUND);
+                return HANDLE_INVALID as Handle;
+            }
+            fill_find(into, &e);
+            *positions.add(i) = 1;
+            return (SEARCH_MARK | i) as Handle;
+        }
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        HANDLE_INVALID as Handle
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FindNextFileA(handle: Handle, into: *mut FindData) -> i32 {
+    unsafe {
+        let h = handle as usize;
+        if h & 0xFF00_0000 != SEARCH_MARK || into.is_null() {
+            set_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let i = h & 0xFF;
+        if i >= MAX_SEARCHES {
+            set_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let slot = ((&raw mut SEARCH_DIR as *mut [u8; 64]).add(i)) as *mut u8;
+        let positions = &raw mut SEARCH_AT as *mut usize;
+        let at = *positions.add(i);
+        let mut e = Entry { name: [0; 56], size: 0, directory: 0 };
+        let got = call_four(SYS_ENTRY, slot as u64, name_len(slot) as u64, at as u64,
+                            &mut e as *mut Entry as u64);
+        if got != 0 {
+            // ERROR_NO_MORE_FILES, which is how a program knows to stop
+            // rather than that something went wrong.
+            set_error(18);
+            return 0;
+        }
+        fill_find(into, &e);
+        *positions.add(i) = at + 1;
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FindClose(handle: Handle) -> i32 {
+    unsafe {
+        let h = handle as usize;
+        if h & 0xFF00_0000 != SEARCH_MARK {
+            return 0;
+        }
+        let i = h & 0xFF;
+        if i < MAX_SEARCHES {
+            ((&raw mut SEARCH_DIR as *mut [u8; 64]).add(i) as *mut u8).write(0);
+        }
+        1
+    }
+}
+
+// ---- the console, as much of it as there is --------------------------
+
+#[repr(C)]
+pub struct ConsoleScreenBufferInfo {
+    pub size_x: i16,
+    pub size_y: i16,
+    pub cursor_x: i16,
+    pub cursor_y: i16,
+    pub attributes: u16,
+    pub left: i16,
+    pub top: i16,
+    pub right: i16,
+    pub bottom: i16,
+    pub max_x: i16,
+    pub max_y: i16,
+}
+
+/// Eighty by twenty-five, which is not what the screen is - it is
+/// whatever the framebuffer divided by the font comes to - but is the
+/// size every program is written to cope with, and reporting the real
+/// one would mean the console and this agreeing about a number neither
+/// currently tracks.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetConsoleScreenBufferInfo(
+    _handle: Handle,
+    into: *mut ConsoleScreenBufferInfo,
+) -> i32 {
+    unsafe {
+        if into.is_null() {
+            return 0;
+        }
+        (*into).size_x = 80;
+        (*into).size_y = 25;
+        (*into).cursor_x = 0;
+        (*into).cursor_y = 0;
+        (*into).attributes = 7;
+        (*into).left = 0;
+        (*into).top = 0;
+        (*into).right = 79;
+        (*into).bottom = 24;
+        (*into).max_x = 80;
+        (*into).max_y = 25;
+    }
+    1
+}
+
+/// Colour, cursor movement and block fills - the things a program does
+/// to draw a box. Accepted and ignored: the console writes forward and
+/// has no way to go back over what it wrote. A program that colours its
+/// output gets it uncoloured, which is worse than it wanted and better
+/// than stopping.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetConsoleTextAttribute(_handle: Handle, _attributes: u16) -> i32 { 1 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetConsoleCursorPosition(_handle: Handle, _at: u32) -> i32 { 1 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetConsoleScreenBufferSize(_handle: Handle, _size: u32) -> i32 { 1 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetConsoleActiveScreenBuffer(_handle: Handle) -> i32 { 1 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateConsoleScreenBuffer(
+    _access: u32, _share: u32, _security: *mut c_void, _flags: u32, _reserved: *mut c_void,
+) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    HANDLE_INVALID as Handle
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FillConsoleOutputCharacterA(
+    _handle: Handle, _ch: u8, length: u32, _at: u32, written: *mut u32,
+) -> i32 {
+    unsafe { if !written.is_null() { *written = length } };
+    1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FillConsoleOutputAttribute(
+    _handle: Handle, _attributes: u16, length: u32, _at: u32, written: *mut u32,
+) -> i32 {
+    unsafe { if !written.is_null() { *written = length } };
+    1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetConsoleTitleA(into: *mut u8, size: u32) -> u32 {
+    unsafe {
+        let title = b"muninn\0";
+        if into.is_null() || (size as usize) < title.len() {
+            return 0;
+        }
+        for (i, b) in title.iter().enumerate() {
+            into.add(i).write(*b);
+        }
+    }
+    6
+}
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetConsoleTitleA(_title: *const u8) -> i32 { 1 }
+
+/// Console input as records rather than as text. There is no key queue
+/// to read from - input arrives a line at a time through `ReadConsoleA` -
+/// so there is never an event waiting.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn PeekConsoleInputW(
+    _handle: Handle, _into: *mut c_void, _count: u32, read: *mut u32,
+) -> i32 {
+    unsafe { if !read.is_null() { *read = 0 } };
+    1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ReadConsoleInputA(
+    _handle: Handle, _into: *mut c_void, _count: u32, read: *mut u32,
+) -> i32 {
+    unsafe { if !read.is_null() { *read = 0 } };
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ReadConsoleInputW(
+    handle: Handle, into: *mut c_void, count: u32, read: *mut u32,
+) -> i32 {
+    unsafe { ReadConsoleInputA(handle, into, count, read) }
+}
+
+// ---- the rest of what busybox asked for ------------------------------
+
+/// Windows 10, build 19045. A number, because a program compares against
+/// one to decide which interface to use, and the honest answer - "not
+/// Windows at all" - is not in the range of this function. Claiming a
+/// recent version means a program takes its modern path, which is the
+/// one more likely to use calls that exist here.
+#[repr(C)]
+pub struct OsVersionInfoA {
+    pub size: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub build: u32,
+    pub platform: u32,
+    pub csd: [u8; 128],
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetVersionExA(into: *mut OsVersionInfoA) -> i32 {
+    unsafe {
+        if into.is_null() {
+            return 0;
+        }
+        (*into).major = 10;
+        (*into).minor = 0;
+        (*into).build = 19045;
+        (*into).platform = 2;
+        (*into).csd[0] = 0;
+    }
+    1
+}
+
+#[repr(C)]
+pub struct SystemInfo {
+    pub architecture: u16,
+    pub reserved: u16,
+    pub page_size: u32,
+    pub min_address: *mut c_void,
+    pub max_address: *mut c_void,
+    pub active_mask: usize,
+    pub processors: u32,
+    pub processor_type: u32,
+    pub allocation_granularity: u32,
+    pub level: u16,
+    pub revision: u16,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetSystemInfo(into: *mut SystemInfo) {
+    unsafe {
+        if into.is_null() {
+            return;
+        }
+        (*into).architecture = 9; // x64
+        (*into).page_size = 0x1000;
+        (*into).min_address = 0x1000 as *mut c_void;
+        (*into).max_address = usize::MAX as *mut c_void;
+        // One processor runs ring 3. Saying more would have a program
+        // start threads that all queue behind each other.
+        (*into).active_mask = 1;
+        (*into).processors = 1;
+        (*into).allocation_granularity = 0x1000;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetModuleFileNameA(
+    _module: Handle, into: *mut u8, size: u32,
+) -> u32 {
+    unsafe {
+        // The command line's first word, which is the closest thing to
+        // the program's own path that exists here.
+        let line = GetCommandLineA();
+        let mut n = 0u32;
+        while n < size.saturating_sub(1) {
+            let c = *line.add(n as usize);
+            if c == 0 || c == b' ' {
+                break;
+            }
+            into.add(n as usize).write(c);
+            n += 1;
+        }
+        if size > 0 {
+            into.add(n as usize).write(0);
+        }
+        n
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetFullPathNameA(
+    name: *const u8, size: u32, into: *mut u8, part: *mut *mut u8,
+) -> u32 {
+    unsafe {
+        // One directory, so a name is already a full path.
+        let n = name_len(name) as u32;
+        if into.is_null() || size <= n {
+            return n + 1;
+        }
+        for i in 0..n as usize {
+            into.add(i).write(*name.add(i));
+        }
+        into.add(n as usize).write(0);
+        if !part.is_null() {
+            *part = into;
+        }
+        n
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetSystemDirectoryA(into: *mut u8, size: u32) -> u32 {
+    unsafe {
+        let path = b"\\\0";
+        if into.is_null() || size < 2 {
+            return 2;
+        }
+        into.write(path[0]);
+        into.add(1).write(0);
+        1
+    }
+}
+
+/// One drive, fixed, and it is the one everything is on.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetLogicalDrives() -> u32 { 1 << 2 }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetDriveTypeA(_root: *const u8) -> u32 { 3 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetDiskFreeSpaceExA(
+    _root: *const u8, available: *mut u64, total: *mut u64, free: *mut u64,
+) -> i32 {
+    unsafe {
+        // Not known, and a plausible number is better than a refusal: a
+        // program that cannot read the free space often declines to
+        // write anything at all.
+        for p in [available, total, free] {
+            if !p.is_null() {
+                *p = 64 * 1024 * 1024;
+            }
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetDiskFreeSpaceExW(
+    _root: *const u16, available: *mut u64, total: *mut u64, free: *mut u64,
+) -> i32 {
+    unsafe { GetDiskFreeSpaceExA(core::ptr::null(), available, total, free) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetVolumeInformationA(
+    _root: *const u8, name: *mut u8, name_size: u32, serial: *mut u32,
+    max_component: *mut u32, flags: *mut u32, fs: *mut u8, fs_size: u32,
+) -> i32 {
+    unsafe {
+        if !name.is_null() && name_size > 7 {
+            for (i, b) in b"MUNINN\0".iter().enumerate() {
+                name.add(i).write(*b);
+            }
+        }
+        if !fs.is_null() && fs_size > 6 {
+            for (i, b) in b"FAT32\0".iter().enumerate() {
+                fs.add(i).write(*b);
+            }
+        }
+        if !serial.is_null() { *serial = 0x4D554E49 };
+        if !max_component.is_null() { *max_component = 255 };
+        if !flags.is_null() { *flags = 0 };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetVolumeInformationW(
+    _root: *const u16, _name: *mut u16, _name_size: u32, serial: *mut u32,
+    max_component: *mut u32, flags: *mut u32, _fs: *mut u16, _fs_size: u32,
+) -> i32 {
+    unsafe {
+        if !serial.is_null() { *serial = 0x4D554E49 };
+        if !max_component.is_null() { *max_component = 255 };
+        if !flags.is_null() { *flags = 0 };
+    }
+    1
+}
+
+/// Volume enumeration, which is a different thing from drive letters and
+/// which nothing here models. Refused at the first step so a program's
+/// loop never starts rather than ending strangely.
+#[unsafe(no_mangle)]
+pub extern "win64" fn FindFirstVolumeA(_into: *mut u8, _size: u32) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    HANDLE_INVALID as Handle
+}
+#[unsafe(no_mangle)]
+pub extern "win64" fn FindFirstVolumeW(_into: *mut u16, _size: u32) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    HANDLE_INVALID as Handle
+}
+#[unsafe(no_mangle)]
+pub extern "win64" fn FindNextVolumeA(_handle: Handle, _into: *mut u8, _size: u32) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn FindNextVolumeW(_handle: Handle, _into: *mut u16, _size: u32) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn FindVolumeClose(_handle: Handle) -> i32 { 1 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetVolumeNameForVolumeMountPointA(
+    _point: *const u8, _into: *mut u8, _size: u32,
+) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetVolumePathNamesForVolumeNameA(
+    _volume: *const u8, _into: *mut u8, _size: u32, _returned: *mut u32,
+) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+/// Renaming, which the filesystem can do within a directory.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn MoveFileExA(from: *const u8, to: *const u8, _flags: u32) -> i32 {
+    unsafe {
+        if from.is_null() || to.is_null() {
+            return 0;
+        }
+        if call(SYS_RENAME, from as u64, name_len(from) as u64, to as u64) == 0 {
+            1
+        } else {
+            set_error(ERROR_NOT_SUPPORTED);
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn MoveFileA(from: *const u8, to: *const u8) -> i32 {
+    unsafe { MoveFileExA(from, to, 0) }
+}
+
+/// Truncation, which the filesystem cannot do - a file is written whole
+/// or appended to. A program told this failed can write the file out
+/// again instead.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetEndOfFile(_handle: Handle) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetFilePointer(
+    handle: Handle, distance: i32, high: *mut i32, from: u32,
+) -> u32 {
+    unsafe {
+        let mut offset = distance as i64;
+        if !high.is_null() {
+            offset |= (*high as i64) << 32;
+        }
+        let mut now = 0i64;
+        if SetFilePointerEx(handle, offset, &mut now, from) == 0 {
+            return u32::MAX;
+        }
+        if !high.is_null() {
+            *high = (now >> 32) as i32;
+        }
+        now as u32
+    }
+}
+
+/// Attributes cannot be changed because there are none to change, and a
+/// program setting read-only should know it did not take.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetFileAttributesA(_name: *const u8, _attributes: u32) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetFileAttributesExA(
+    name: *const u8, _level: u32, into: *mut c_void,
+) -> i32 {
+    unsafe {
+        let attributes = GetFileAttributesA(name);
+        if attributes == u32::MAX {
+            return 0;
+        }
+        if !into.is_null() {
+            // WIN32_FILE_ATTRIBUTE_DATA: attributes, three times, two
+            // halves of a size. Zeroed and then the one field that is
+            // known, because inventing a timestamp is worse than a zero
+            // a program can recognise.
+            core::ptr::write_bytes(into as *mut u8, 0, 36);
+            (into as *mut u32).write_unaligned(attributes);
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetCompressedFileSizeA(name: *const u8, high: *mut u32) -> u32 {
+    unsafe {
+        // Nothing is compressed, so this is the ordinary size.
+        let _ = name;
+        if !high.is_null() {
+            *high = 0;
+        }
+        u32::MAX
+    }
+}
+
+/// Converting a file time to fields needs a calendar, which this does
+/// not have - the months and leap years are a real piece of work and
+/// nothing here has needed a date yet. Zeroed rather than guessed.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FileTimeToSystemTime(_ft: *const u64, into: *mut c_void) -> i32 {
+    unsafe {
+        if !into.is_null() {
+            core::ptr::write_bytes(into as *mut u8, 0, 16);
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetProcessTimes(
+    _handle: Handle, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64,
+) -> i32 {
+    unsafe {
+        for p in [creation, exit, kernel, user] {
+            if !p.is_null() {
+                *p = 0;
+            }
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetExitCodeProcess(_handle: Handle, code: *mut u32) -> i32 {
+    unsafe {
+        if !code.is_null() {
+            // STILL_ACTIVE, because nothing here can report another
+            // process's result and claiming zero would read as success.
+            *code = 259;
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn TerminateProcess(_handle: Handle, _code: u32) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DuplicateHandle(
+    _source_process: Handle, source: Handle, _target_process: Handle,
+    target: *mut Handle, _access: u32, _inherit: i32, _options: u32,
+) -> i32 {
+    unsafe {
+        // The same handle, not a copy. Closing either closes the object,
+        // which is wrong in the way `_dup` is wrong and for the same
+        // reason: there is no handle table to duplicate an entry in.
+        if !target.is_null() {
+            *target = source;
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetHandleInformation(_handle: Handle, _mask: u32, _flags: u32) -> i32 { 1 }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetErrorMode(_mode: u32) -> u32 { 0 }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SleepEx(millis: u32, _alertable: i32) -> u32 {
+    Sleep(millis);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FormatMessageA(
+    _flags: u32, _source: *const c_void, _id: u32, _language: u32,
+    buffer: *mut u8, size: u32, _args: *mut c_void,
+) -> u32 {
+    unsafe {
+        // An empty string rather than a description. A program printing
+        // it gets nothing useful, and a program measuring it gets zero,
+        // which is better than a message claiming to explain an error
+        // this system does not have a description for.
+        if !buffer.is_null() && size > 0 {
+            buffer.write(0);
+        }
+    }
+    0
+}
+
+/// Loading a library on demand. The loader can do this at startup, from
+/// an import table, and not yet on request - that needs the frames and
+/// the relocation work done from a system call rather than during layout.
+#[unsafe(no_mangle)]
+pub extern "win64" fn LoadLibraryExA(_name: *const u8, _file: Handle, _flags: u32) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    core::ptr::null_mut()
+}
+
+/// Thread-local slots. One thread's worth, in a fixed table, because
+/// the thread block that would hold them per thread is shared.
+const MAX_TLS: usize = 64;
+static mut TLS: [*mut c_void; MAX_TLS] = [core::ptr::null_mut(); MAX_TLS];
+static TLS_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn TlsAlloc() -> u32 {
+    let i = TLS_NEXT.fetch_add(1, Ordering::Relaxed);
+    if i >= MAX_TLS { u32::MAX } else { i as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn TlsGetValue(index: u32) -> *mut c_void {
+    unsafe {
+        if index as usize >= MAX_TLS {
+            return core::ptr::null_mut();
+        }
+        *(&raw const TLS as *const *mut c_void).add(index as usize)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn TlsSetValue(index: u32, value: *mut c_void) -> i32 {
+    unsafe {
+        if index as usize >= MAX_TLS {
+            return 0;
+        }
+        *(&raw mut TLS as *mut *mut c_void).add(index as usize) = value;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn TlsFree(_index: u32) -> i32 { 1 }
+
+/// Every page a program has is already readable and writable, and none
+/// of them are executable except the ones that started that way. There
+/// is nothing to change, and reporting failure would stop a runtime that
+/// was only being careful.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn VirtualProtect(
+    _at: *mut c_void, _size: usize, _protect: u32, old: *mut u32,
+) -> i32 {
+    unsafe {
+        if !old.is_null() {
+            *old = 0x04; // PAGE_READWRITE
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn VirtualQuery(
+    at: *const c_void, into: *mut c_void, size: usize,
+) -> usize {
+    unsafe {
+        if into.is_null() || size < 48 {
+            return 0;
+        }
+        // MEMORY_BASIC_INFORMATION, enough of it to answer "is this
+        // mapped": the base, a size, and committed-and-writable.
+        core::ptr::write_bytes(into as *mut u8, 0, 48);
+        (into as *mut u64).write_unaligned(at as u64 & !0xFFF);
+        (into.add(24) as *mut u32).write_unaligned(0x1000); // MEM_COMMIT
+        (into.add(32) as *mut u32).write_unaligned(0x04); // PAGE_READWRITE
+        48
+    }
+}
+
+/// Events, which nothing can signal because nothing runs concurrently
+/// that would. An event that is never set is one a program waits on
+/// forever, so these refuse rather than hand back a handle.
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateEventA(
+    _security: *mut c_void, _manual: i32, _initial: i32, _name: *const u8,
+) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    core::ptr::null_mut()
+}
+#[unsafe(no_mangle)]
+pub extern "win64" fn ResetEvent(_handle: Handle) -> i32 { 1 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetEvent(_handle: Handle) -> i32 { 1 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn WaitForMultipleObjects(
+    count: u32, handles: *const Handle, _all: i32, millis: u32,
+) -> u32 {
+    unsafe {
+        // Waits on the first handle only, which is right when there is
+        // one and wrong when there are several. A program waiting on two
+        // threads gets told about the first; it will wait on the second
+        // next time round its loop.
+        if count == 0 || handles.is_null() {
+            return 0xFFFF_FFFF;
+        }
+        WaitForSingleObject(*handles, millis)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn UnlockFile(
+    _handle: Handle, _low: u32, _high: u32, _length_low: u32, _length_high: u32,
+) -> i32 { 1 }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetSystemTime(_time: *const c_void) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetEnvironmentVariableA(_name: *const u8, _value: *const u8) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn ReadDirectoryChangesW(
+    _handle: Handle, _buffer: *mut c_void, _size: u32, _subtree: i32, _filter: u32,
+    _returned: *mut u32, _overlapped: *mut c_void, _routine: *mut c_void,
+) -> i32 {
+    set_error(ERROR_NOT_SUPPORTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn Process32First(_snapshot: Handle, _entry: *mut c_void) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn Process32Next(_snapshot: Handle, _entry: *mut c_void) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateNamedPipeA(
+    _name: *const u8, _open: u32, _mode: u32, _instances: u32,
+    _out: u32, _in: u32, _timeout: u32, _security: *mut c_void,
+) -> Handle {
+    set_error(ERROR_NOT_SUPPORTED);
+    HANDLE_INVALID as Handle
+}

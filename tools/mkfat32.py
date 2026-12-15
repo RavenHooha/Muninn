@@ -58,69 +58,58 @@ prog = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 if os.path.exists(prog):
     files.append(("HELLO", "HK", io.open(prog, "rb").read()))
 
-# And the Windows binary, built by a toolchain that has never heard of
-# this kernel.
+# Every program the image carries, as (crate, target triple, built
+# file, name on the volume). One table rather than a stanza each: this
+# list used to be written out ten times, and adding a program meant
+# remembering all three places that name it - xtask to build it, this to
+# pack it, and the artifact table to report it. A program added to xtask
+# and not to this was built, reported as current, and then not found on
+# the disk, which reads as the loader being broken rather than the file
+# being absent. The two lists still have to agree; at least each is now
+# one line.
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-exe = os.path.join(root, "userland", "win", "target",
-                   "x86_64-pc-windows-msvc", "release", "winhello.exe")
-if os.path.exists(exe):
-    files.append(("WINHELLO", "EXE", io.open(exe, "rb").read()))
+PROGRAMS = [
+    # A Windows binary built by a toolchain that has never heard of this
+    # kernel.
+    ("win", "x86_64-pc-windows-msvc", "winhello.exe", "WINHELLO.EXE"),
+    ("realwin", None, "realwin.exe", "REALWIN.EXE"),
+    # A Linux one, built by a toolchain that has never heard of this
+    # kernel either - but which asks for nothing except system calls.
+    ("linux", "x86_64-unknown-none", "linuxhello", "LINUX.ELF"),
+    # And one built by a real Linux toolchain, which knows nothing of
+    # this kernel and brings a whole C runtime with it.
+    ("muslhello", "x86_64-unknown-linux-musl", "muslhello", "MUSL.ELF"),
+    # A real DLL, whose export directory was laid out by MSVC rather
+    # than by a tool of ours that agrees with our reader by
+    # construction.
+    ("testdll", "x86_64-pc-windows-msvc", "muninn.dll", "MUNINN.DLL"),
+    # And the program that imports from it, whose import table names two
+    # libraries rather than one.
+    ("dlluser", "x86_64-pc-windows-msvc", "dlluser.exe", "DLLUSER.EXE"),
+    # And one with two threads in it.
+    ("threads", "x86_64-pc-windows-msvc", "threads.exe", "THREADS.EXE"),
+    # And one that starts another program.
+    ("launcher", "x86_64-pc-windows-msvc", "launcher.exe", "LAUNCHER.EXE"),
+    # And one that reads its command line and its input.
+    ("args", "x86_64-pc-windows-msvc", "args.exe", "ARGS.EXE"),
+    # And one that churns the heap harder than a bump allocator
+    # survives.
+    ("heaptest", "x86_64-pc-windows-msvc", "heaptest.exe", "HEAPTEST.EXE"),
+    # And one that does nothing but enumerate a directory, which is how
+    # a failing directory search gets separated from the program that
+    # was failing to do one.
+    ("finddir", "x86_64-pc-windows-msvc", "finddir.exe", "FINDDIR.EXE"),
+]
 
-real = os.path.join(root, "userland", "realwin", "target", "release", "realwin.exe")
-if os.path.exists(real):
-    files.append(("REALWIN", "EXE", io.open(real, "rb").read()))
-
-# And a Linux one, built by a toolchain that has never heard of this
-# kernel either - but which asks for nothing except system calls.
-linux = os.path.join(root, "userland", "linux", "target",
-                     "x86_64-unknown-none", "release", "linuxhello")
-if os.path.exists(linux):
-    files.append(("LINUX", "ELF", io.open(linux, "rb").read()))
-
-# And one built by a real Linux toolchain, which knows nothing of this
-# kernel and brings a whole C runtime with it.
-musl = os.path.join(root, "userland", "muslhello", "target",
-                    "x86_64-unknown-linux-musl", "release", "muslhello")
-if os.path.exists(musl):
-    files.append(("MUSL", "ELF", io.open(musl, "rb").read()))
-
-# A real DLL, whose export directory was laid out by MSVC rather than by
-# a tool of ours that agrees with our reader by construction.
-dll = os.path.join(root, "userland", "testdll", "target",
-                   "x86_64-pc-windows-msvc", "release", "muninn.dll")
-if os.path.exists(dll):
-    files.append(("MUNINN", "DLL", io.open(dll, "rb").read()))
-
-# And the program that imports from it, whose import table names two
-# libraries rather than one.
-dlluser = os.path.join(root, "userland", "dlluser", "target",
-                       "x86_64-pc-windows-msvc", "release", "dlluser.exe")
-if os.path.exists(dlluser):
-    files.append(("DLLUSER", "EXE", io.open(dlluser, "rb").read()))
-
-# And one with two threads in it.
-threads = os.path.join(root, "userland", "threads", "target",
-                       "x86_64-pc-windows-msvc", "release", "threads.exe")
-if os.path.exists(threads):
-    files.append(("THREADS", "EXE", io.open(threads, "rb").read()))
-
-# And one that starts another program.
-launcher = os.path.join(root, "userland", "launcher", "target",
-                        "x86_64-pc-windows-msvc", "release", "launcher.exe")
-if os.path.exists(launcher):
-    files.append(("LAUNCHER", "EXE", io.open(launcher, "rb").read()))
-
-# And one that reads its command line and its input.
-argsexe = os.path.join(root, "userland", "args", "target",
-                       "x86_64-pc-windows-msvc", "release", "args.exe")
-if os.path.exists(argsexe):
-    files.append(("ARGS", "EXE", io.open(argsexe, "rb").read()))
-
-# And one that churns the heap harder than a bump allocator survives.
-heaptest = os.path.join(root, "userland", "heaptest", "target",
-                        "x86_64-pc-windows-msvc", "release", "heaptest.exe")
-if os.path.exists(heaptest):
-    files.append(("HEAPTEST", "EXE", io.open(heaptest, "rb").read()))
+for crate, triple, built, on_disk in PROGRAMS:
+    parts = [root, "userland", crate, "target"]
+    if triple:
+        parts.append(triple)
+    parts += ["release", built]
+    path = os.path.join(*parts)
+    if os.path.exists(path):
+        stem, _, extension = on_disk.rpartition(".")
+        files.append((stem, extension, io.open(path, "rb").read()))
 
 # Anything dropped in target/downloaded, which is where a program that
 # came from somewhere else goes. Not in the repository - it is not ours
