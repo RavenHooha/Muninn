@@ -82,6 +82,8 @@ rustflags = [
     "-C", "link-arg=--undefined=SetConsoleOutputCP",
     "-C", "link-arg=--undefined=TryEnterCriticalSection",
     "-C", "link-arg=--undefined=UnmapViewOfFile",
+    "-C", "link-arg=--undefined=WriteFile",
+    "-C", "link-arg=--undefined=GetEnvironmentVariableA",
     "-C", "link-arg=--undefined=GetStdHandle",
     "-C", "link-arg=--undefined=WriteConsoleA",
     "-C", "link-arg=--undefined=WriteConsoleW",

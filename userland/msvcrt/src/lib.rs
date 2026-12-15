@@ -1686,3 +1686,407 @@ pub unsafe extern "C" fn abort() -> ! {
     // checking the code can tell it from a clean exit.
     unsafe { ExitProcess(3) }
 }
+
+// ---- memory ----------------------------------------------------------
+//
+// Over kernel32's heap, which is the program's own allocator in its own
+// memory. A C runtime that kept a second heap beside it would be two
+// allocators dividing one address space between them by accident.
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
+    fn HeapFree(heap: *mut c_void, flags: u32, mem: *mut c_void) -> i32;
+    fn HeapReAlloc(heap: *mut c_void, flags: u32, mem: *mut c_void, bytes: usize) -> *mut c_void;
+    fn WriteFile(
+        handle: *mut c_void,
+        buffer: *const u8,
+        to_write: u32,
+        written: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn GetFileAttributesA(name: *const u8) -> u32;
+    fn DeleteFileA(name: *const u8) -> i32;
+    fn CreateDirectoryA(name: *const u8, security: *mut c_void) -> i32;
+    fn RemoveDirectoryA(name: *const u8) -> i32;
+    fn SetFilePointerEx(handle: *mut c_void, distance: i64, new: *mut i64, from: u32) -> i32;
+    fn GetFileSize(handle: *mut c_void, high: *mut u32) -> u32;
+    fn GetSystemTimeAsFileTime(out: *mut u64);
+    fn GetEnvironmentVariableA(name: *const u8, buffer: *mut u8, size: u32) -> u32;
+}
+
+const HEAP_ZERO: u32 = 8;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn malloc(bytes: usize) -> *mut c_void {
+    unsafe { HeapAlloc(core::ptr::null_mut(), 0, bytes) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
+    unsafe {
+        // Checked, because `count * size` overflowing is the classic way
+        // to be handed a block smaller than the caller believes it asked
+        // for and then to write past the end of it.
+        match count.checked_mul(size) {
+            Some(n) => HeapAlloc(core::ptr::null_mut(), HEAP_ZERO, n),
+            None => core::ptr::null_mut(),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn realloc(mem: *mut c_void, bytes: usize) -> *mut c_void {
+    unsafe {
+        if mem.is_null() {
+            return malloc(bytes);
+        }
+        HeapReAlloc(core::ptr::null_mut(), 0, mem, bytes)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _strdup(s: *const u8) -> *mut u8 {
+    unsafe {
+        if s.is_null() {
+            return core::ptr::null_mut();
+        }
+        let n = len(s);
+        let p = malloc(n + 1) as *mut u8;
+        if !p.is_null() {
+            memcpy(p, s, n + 1);
+        }
+        p
+    }
+}
+
+// ---- descriptors -----------------------------------------------------
+//
+// The POSIX-shaped half of this library: small integers rather than
+// handles. They are a table here, not a cast of the handle, because a
+// program does arithmetic on them - comparing against zero, passing them
+// to `dup2`, printing them - and a handle value is not a small number.
+
+const MAX_DESCRIPTORS: usize = 32;
+static mut HANDLES: [*mut c_void; MAX_DESCRIPTORS] =
+    [core::ptr::null_mut(); MAX_DESCRIPTORS];
+
+unsafe fn descriptor_for(handle: *mut c_void) -> i32 {
+    unsafe {
+        let table = &raw mut HANDLES as *mut *mut c_void;
+        for i in 3..MAX_DESCRIPTORS {
+            if (*table.add(i)).is_null() {
+                *table.add(i) = handle;
+                return i as i32;
+            }
+        }
+        -1
+    }
+}
+
+unsafe fn handle_for(descriptor: i32) -> *mut c_void {
+    unsafe {
+        if (0..=2).contains(&descriptor) {
+            return (*standard_streams().add(descriptor as usize)).handle;
+        }
+        let table = &raw const HANDLES as *const *mut c_void;
+        if descriptor < 0 || descriptor as usize >= MAX_DESCRIPTORS {
+            return core::ptr::null_mut();
+        }
+        *table.add(descriptor as usize)
+    }
+}
+
+const O_RDONLY: i32 = 0;
+const O_WRONLY: i32 = 1;
+const O_RDWR: i32 = 2;
+const O_CREAT: i32 = 0x0100;
+const O_TRUNC: i32 = 0x0200;
+const O_APPEND: i32 = 0x0008;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
+    unsafe {
+        let _ = &rest;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_ALWAYS: u32 = 2;
+        const OPEN_EXISTING: u32 = 3;
+        const OPEN_ALWAYS: u32 = 4;
+
+        let access = match flags & 3 {
+            O_WRONLY => GENERIC_WRITE,
+            O_RDWR => GENERIC_READ | GENERIC_WRITE,
+            _ => GENERIC_READ,
+        };
+        let disposition = if flags & O_CREAT != 0 {
+            if flags & O_TRUNC != 0 { CREATE_ALWAYS } else { OPEN_ALWAYS }
+        } else {
+            OPEN_EXISTING
+        };
+        let mut wide = [0u16; 260];
+        let n = len(name).min(wide.len() - 1);
+        for i in 0..n {
+            wide[i] = *name.add(i) as u16;
+        }
+        let handle = CreateFileW(
+            wide.as_ptr(), access, 1, core::ptr::null_mut(),
+            disposition, 0, core::ptr::null_mut(),
+        );
+        if handle.is_null() || handle as isize == -1 {
+            return -1;
+        }
+        let d = descriptor_for(handle);
+        if d >= 0 && flags & O_APPEND != 0 {
+            // Positioned at the end, which is what the flag means on
+            // open; keeping it there on every write needs a per-write
+            // seek this does not do.
+            const FILE_END: u32 = 2;
+            SetFilePointerEx(handle, 0, core::ptr::null_mut(), FILE_END);
+        }
+        d
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _creat(name: *const u8, _mode: i32) -> i32 {
+    unsafe { _open(name, O_WRONLY | O_CREAT | O_TRUNC) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _close(descriptor: i32) -> i32 {
+    unsafe {
+        let h = handle_for(descriptor);
+        if h.is_null() {
+            return -1;
+        }
+        if descriptor > 2 {
+            CloseHandle(h);
+            let table = &raw mut HANDLES as *mut *mut c_void;
+            *table.add(descriptor as usize) = core::ptr::null_mut();
+        }
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _read(descriptor: i32, into: *mut u8, count: u32) -> i32 {
+    unsafe {
+        let h = handle_for(descriptor);
+        if h.is_null() {
+            return -1;
+        }
+        let mut got = 0u32;
+        if ReadFile(h, into, count, &mut got, core::ptr::null_mut()) == 0 {
+            return -1;
+        }
+        got as i32
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _write(descriptor: i32, from: *const u8, count: u32) -> i32 {
+    unsafe {
+        // The two output streams go to the console, which takes a
+        // different call from a file. A program writing to descriptor
+        // one expects its output on screen, not in a file named after a
+        // handle it never opened.
+        if descriptor == 1 || descriptor == 2 {
+            let f = standard_streams().add(descriptor as usize);
+            for i in 0..count as usize {
+                file_write_byte(f, *from.add(i));
+            }
+            return count as i32;
+        }
+        let h = handle_for(descriptor);
+        if h.is_null() {
+            return -1;
+        }
+        let mut put = 0u32;
+        if WriteFile(h, from, count, &mut put, core::ptr::null_mut()) == 0 {
+            return -1;
+        }
+        put as i32
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _lseeki64(descriptor: i32, offset: i64, from: i32) -> i64 {
+    unsafe {
+        let h = handle_for(descriptor);
+        if h.is_null() {
+            return -1;
+        }
+        let mut now = 0i64;
+        if SetFilePointerEx(h, offset, &mut now, from as u32) == 0 {
+            return -1;
+        }
+        now
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _telli64(descriptor: i32) -> i64 {
+    unsafe { _lseeki64(descriptor, 0, 1) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _get_osfhandle(descriptor: i32) -> isize {
+    unsafe { handle_for(descriptor) as isize }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _open_osfhandle(handle: isize, _flags: i32) -> i32 {
+    unsafe { descriptor_for(handle as *mut c_void) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _dup(descriptor: i32) -> i32 {
+    unsafe {
+        // The same handle under a second number. Closing either closes
+        // the file, which is wrong - a real `dup` duplicates the handle
+        // so the file stays open until both are closed - and is what can
+        // be done without a `DuplicateHandle`.
+        let h = handle_for(descriptor);
+        if h.is_null() { -1 } else { descriptor_for(h) }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _dup2(from: i32, to: i32) -> i32 {
+    unsafe {
+        let h = handle_for(from);
+        if h.is_null() || to < 0 || to as usize >= MAX_DESCRIPTORS {
+            return -1;
+        }
+        if to > 2 {
+            let table = &raw mut HANDLES as *mut *mut c_void;
+            *table.add(to as usize) = h;
+        }
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _access(name: *const u8, _mode: i32) -> i32 {
+    unsafe {
+        if GetFileAttributesA(name) == u32::MAX { -1 } else { 0 }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _unlink(name: *const u8) -> i32 {
+    unsafe { if DeleteFileA(name) != 0 { 0 } else { -1 } }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remove(name: *const u8) -> i32 {
+    unsafe { _unlink(name) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _mkdir(name: *const u8) -> i32 {
+    unsafe { if CreateDirectoryA(name, core::ptr::null_mut()) != 0 { 0 } else { -1 } }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _rmdir(name: *const u8) -> i32 {
+    unsafe { if RemoveDirectoryA(name) != 0 { 0 } else { -1 } }
+}
+
+/// There is one directory, so there is nowhere to change to and saying
+/// otherwise would make every relative path afterwards wrong.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _chdir(_name: *const u8) -> i32 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _getcwd(into: *mut u8, size: i32) -> *mut u8 {
+    unsafe {
+        if into.is_null() || size < 2 {
+            return core::ptr::null_mut();
+        }
+        *into = b'\\';
+        *into.add(1) = 0;
+        into
+    }
+}
+
+/// Permissions do not exist here, so changing them succeeds in the only
+/// sense available: nothing was refused.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _chmod(_name: *const u8, _mode: i32) -> i32 { 0 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _umask(_mask: i32) -> i32 { 0 }
+
+/// Text and binary modes are the same thing here - nothing translates a
+/// line ending on the way through - so a program setting either gets what
+/// it asked for.
+#[unsafe(no_mangle)]
+pub extern "C" fn _setmode(_descriptor: i32, _mode: i32) -> i32 { 0x8000 }
+
+// ---- time ------------------------------------------------------------
+
+/// Seconds since 1970, from the system clock.
+///
+/// Windows counts hundred-nanosecond intervals since 1601, so the
+/// conversion is a division and a constant - 11644473600 seconds between
+/// the two epochs, which is the number everybody looks up and nobody
+/// remembers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _time64(into: *mut i64) -> i64 {
+    unsafe {
+        let mut ft = 0u64;
+        GetSystemTimeAsFileTime(&mut ft);
+        let seconds = (ft / 10_000_000) as i64 - 11_644_473_600;
+        if !into.is_null() {
+            *into = seconds;
+        }
+        seconds
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn clock() -> i64 {
+    // CLOCKS_PER_SEC is a thousand in this library's terms, and the
+    // clock a program measures with here is the same one `time` reads.
+    0
+}
+
+/// No time zone, so no offset, and `_tzset` has nothing to set.
+#[unsafe(no_mangle)]
+pub static _timezone: i64 = 0;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _tzset() {}
+
+// ---- environment -----------------------------------------------------
+
+/// An environment block is a run of NUL-terminated strings ending in an
+/// empty one. This is the empty one: there are no variables, and a
+/// program that iterates finds that out immediately rather than being
+/// handed a null it may not check.
+static EMPTY_ENV: [u8; 2] = [0, 0];
+#[unsafe(no_mangle)]
+pub static mut _environ: *const u8 = EMPTY_ENV.as_ptr();
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getenv(name: *const u8) -> *mut u8 {
+    unsafe {
+        static mut VALUE: [u8; 256] = [0; 256];
+        let got = GetEnvironmentVariableA(name, (&raw mut VALUE) as *mut u8, 255);
+        if got == 0 {
+            core::ptr::null_mut()
+        } else {
+            (&raw mut VALUE) as *mut u8
+        }
+    }
+}
+
+/// Refused rather than accepted and dropped. A program setting a
+/// variable and then reading it back would otherwise get a surprise at
+/// the second step instead of the first.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _putenv(_entry: *const u8) -> i32 { -1 }

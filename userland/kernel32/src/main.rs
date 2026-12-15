@@ -76,6 +76,28 @@ unsafe fn call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     out
 }
 
+/// Four arguments. The fourth goes in r10 because that is where the
+/// kernel's dispatcher looks for it - `syscall` destroys rcx, which is
+/// why neither Linux nor this uses it for an argument.
+#[inline(always)]
+unsafe fn call_four(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let out: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => out,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    out
+}
+
 // ---- what Windows programs are given --------------------------------
 //
 // Every function below is `extern "win64"` and not `extern "system"`.
@@ -101,6 +123,8 @@ const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const GENERIC_WRITE: u32 = 0x4000_0000;
 
 fn set_error(code: u32) {
     LAST_ERROR.store(code, Ordering::Relaxed);
@@ -446,10 +470,15 @@ pub extern "win64" fn CreateFileW(
     _flags: u32,
     _template: Handle,
 ) -> Handle {
-    if name.is_null() || (access & GENERIC_READ) == 0 {
+    if name.is_null() {
         set_error(ERROR_INVALID_PARAMETER);
         return HANDLE_INVALID as Handle;
     }
+    // Write access used to be refused outright, because there was no way
+    // to write to a file. There is now, so a handle opened for writing
+    // is a handle that can be written to - see `WriteFile` for what that
+    // actually does and what it does not.
+    let for_writing = access & GENERIC_WRITE != 0;
     let mut narrow = [0u8; 64];
     let mut n = 0usize;
     loop {
@@ -457,7 +486,10 @@ pub extern "win64" fn CreateFileW(
         if wide == 0 || n == narrow.len() {
             break;
         }
-        if wide >= 0x80 || wide == b'\\' as u16 || wide == b'/' as u16 {
+        // Separators are allowed now that there are directories to
+        // separate. They used to be refused because every name resolved
+        // in one flat root and a path could only have been a mistake.
+        if wide >= 0x80 {
             set_error(ERROR_FILE_NOT_FOUND);
             return HANDLE_INVALID as Handle;
         }
@@ -468,6 +500,21 @@ pub extern "win64" fn CreateFileW(
         set_error(ERROR_INVALID_PARAMETER);
         return HANDLE_INVALID as Handle;
     }
+    // A handle opened for writing need not exist yet, so there is
+    // nothing to open - the name is remembered and the first write
+    // creates it. One opened for reading has to be there.
+    if for_writing {
+        return match remember_name(&narrow, n) {
+            Some(h) => {
+                set_error(ERROR_SUCCESS);
+                h
+            }
+            None => {
+                set_error(ERROR_NOT_ENOUGH_MEMORY);
+                HANDLE_INVALID as Handle
+            }
+        };
+    }
     let h = unsafe { call(SYS_OPEN, narrow.as_ptr() as u64, n as u64, 0) };
     if h == 0 {
         set_error(ERROR_FILE_NOT_FOUND);
@@ -475,6 +522,51 @@ pub extern "win64" fn CreateFileW(
     }
     set_error(ERROR_SUCCESS);
     h as Handle
+}
+
+/// Names of files open for writing, and the handles that stand for them.
+///
+/// A handle for reading is the kernel's own, and the kernel knows what
+/// it refers to. A handle for writing is not: the filesystem can append
+/// to a *name*, so the name is what has to be kept, and the handle is an
+/// index into this table marked so it cannot be mistaken for a kernel
+/// one.
+const WRITE_HANDLE_MARK: usize = 0x7700_0000;
+const MAX_WRITABLE: usize = 8;
+static mut WRITABLE: [[u8; 64]; MAX_WRITABLE] = [[0; 64]; MAX_WRITABLE];
+
+fn remember_name(name: &[u8; 64], n: usize) -> Option<Handle> {
+    unsafe {
+        let table = &raw mut WRITABLE as *mut [u8; 64];
+        for i in 0..MAX_WRITABLE {
+            let slot = table.add(i);
+            // Byte at a time through the pointer, because indexing
+            // through a raw pointer takes a reference to the whole array
+            // and that is what the compiler objects to here.
+            let bytes = slot as *mut u8;
+            if bytes.read() == 0 {
+                for k in 0..n {
+                    bytes.add(k).write(name[k]);
+                }
+                bytes.add(n).write(0);
+                return Some((WRITE_HANDLE_MARK | i) as Handle);
+            }
+        }
+        None
+    }
+}
+
+/// The name behind a writing handle, or `None` if this is not one.
+fn name_of_handle(handle: Handle) -> Option<&'static [u8; 64]> {
+    let h = handle as usize;
+    if h & 0xFF00_0000 != WRITE_HANDLE_MARK {
+        return None;
+    }
+    let i = h & 0xFF;
+    if i >= MAX_WRITABLE {
+        return None;
+    }
+    unsafe { Some(&*(&raw const WRITABLE as *const [u8; 64]).add(i)) }
 }
 
 #[unsafe(no_mangle)]
@@ -2281,4 +2373,77 @@ pub unsafe extern "win64" fn LocalFree(mem: *mut c_void) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GlobalFree(mem: *mut c_void) -> *mut c_void {
     unsafe { LocalFree(mem) }
+}
+
+/// Writes to a file, which until now could not be done at all.
+///
+/// The shim could open a file and read it but not write to it, so
+/// `fwrite` to anything but the console had nowhere to go. It goes
+/// through `append` rather than a positioned write, which is the one
+/// writing primitive the filesystem has: a positioned write means
+/// finding the cluster, filling part of it and extending the chain, and
+/// each of those has to survive being interrupted. So a write to a file
+/// appends, and seeking before writing does not do what it says.
+///
+/// Stated rather than hidden, because a program that seeks and writes
+/// will get the wrong answer and should be findable from here.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn WriteFile(
+    handle: Handle,
+    buffer: *const u8,
+    to_write: u32,
+    written: *mut u32,
+    _overlapped: *mut c_void,
+) -> i32 {
+    unsafe {
+        // The console, by handle. A program writing to standard output
+        // through WriteFile rather than WriteConsoleA is doing a normal
+        // thing and must not end up creating a file.
+        let h = handle as isize;
+        if (-12..=-10).contains(&h) {
+            let mut put = 0u32;
+            let ok = WriteConsoleA(handle, buffer, to_write, &mut put, core::ptr::null_mut());
+            if !written.is_null() {
+                *written = put;
+            }
+            return ok;
+        }
+
+        let Some(name) = name_of_handle(handle) else {
+            set_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        let result = call_four(
+            SYS_APPEND,
+            name.as_ptr() as u64,
+            name_len(name.as_ptr()) as u64,
+            buffer as u64,
+            to_write as u64,
+        );
+        if result != 0 {
+            set_error(ERROR_NOT_SUPPORTED);
+            return 0;
+        }
+        if !written.is_null() {
+            *written = to_write;
+        }
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetEnvironmentVariableA(
+    _name: *const u8,
+    buffer: *mut u8,
+    size: u32,
+) -> u32 {
+    // Zero with an error set is "there is no such variable", which is
+    // true of every variable: there is no environment.
+    unsafe {
+        if !buffer.is_null() && size > 0 {
+            *buffer = 0;
+        }
+    }
+    set_error(ERROR_ENVVAR_NOT_FOUND);
+    0
 }
