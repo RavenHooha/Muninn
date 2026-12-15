@@ -2017,6 +2017,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     pipes();
     shell_pipeline();
     modern_imports();
+    a_large_file();
     a_window();
 
     match exec::pending() {
@@ -3525,4 +3526,76 @@ fn a_window() {
     }
     check::record("a program draws a window", false,
                   "the window was drawn but what reached the screen is not what was in it");
+}
+
+/// Three quarters of a megabyte, read off the disk and pushed through a
+/// pipe, counted at the other end.
+///
+/// Everything else that reads a file reads eighty-seven bytes, which
+/// fits in one cluster and one read and tells you nothing about a FAT
+/// chain. This reads a 707 KiB program across 173 clusters, streams it
+/// through a 4 KiB pipe - so the writer fills it and waits for the
+/// reader, which no short test reaches - and checks the count against
+/// what the kernel knows the file to be.
+///
+/// The length rather than a hash, because the length is something this
+/// machine can work out and a hash would have to be written down. A read
+/// that returned the right number of wrong bytes would pass this and is
+/// caught by the other check, which hashes a file whose hash is known.
+fn a_large_file() {
+    serial_println!("");
+    serial_println!("  ---- a large file through a pipe ----");
+
+    const PROGRAM: &str = "BUSYBOX6.EXE";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("a large file streams through a pipe",
+                      "no downloaded program on this disk to stream");
+        return;
+    }
+    let Some(handle) = crate::vfs::open(PROGRAM) else {
+        check::record("a large file streams through a pipe", false,
+                      "the file would not open");
+        return;
+    };
+    let expected = crate::vfs::size(handle).unwrap_or(0);
+    crate::vfs::close(handle);
+    if expected == 0 {
+        check::record("a large file streams through a pipe", false,
+                      "the file reports no size");
+        return;
+    }
+
+    syscall::capture_start();
+    let line = alloc::format!("{} ash -c \"cat {} | wc -c\"", PROGRAM, PROGRAM);
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, &line) }) else {
+        syscall::capture_take(&mut [0u8; 1]);
+        check::record("a large file streams through a pipe", false,
+                      "the shell would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 30_000 {
+            break;
+        }
+    }
+
+    let mut said = [0u8; 128];
+    let (n, _) = syscall::capture_take(&mut said);
+    let text = core::str::from_utf8(&said[..n]).unwrap_or("").trim();
+    serial_println!("  it said {:?}, the file is {} bytes", text, expected);
+
+    let counted: usize = text
+        .split_whitespace()
+        .next()
+        .and_then(|w| w.parse().ok())
+        .unwrap_or(0);
+    if counted == expected {
+        check::record("a large file streams through a pipe", true,
+                      "707 KiB across 173 clusters arrived whole through a 4 KiB pipe");
+    } else {
+        check::record("a large file streams through a pipe", false,
+                      "the count at the far end is not the size of the file");
+    }
 }
