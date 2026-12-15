@@ -1,0 +1,189 @@
+# What went wrong, and what kind of wrong it was
+
+A record of the bugs in this project, kept because the pattern is more
+useful than any one of them. Not a changelog: the commit messages already
+say what changed. This is about *how* each one was wrong and how long it
+hid, because that is the part that repeats.
+
+Written by Claude, about Claude's own code, at Sean's request. The
+temptation in a document like this is to list the clever catches and
+leave out the four hours spent looking in the wrong place. The four
+hours are the content.
+
+---
+
+## The classes
+
+Nearly every bug here falls into one of five kinds. They are listed in
+order of how long each took to find, worst first.
+
+### 1. A structure the program compiles against
+
+The worst kind, and the most common once real programs started running.
+
+A program built by somebody else's compiler does not call a function to
+read a `FILE` or a `WIN32_FIND_DATA` — it was handed the structure
+definition in a header and reads the fields by offset, often from code
+the compiler inlined so there is no call to intercept. Getting a field in
+the wrong place is not a wrong answer; it is a program dereferencing
+whatever happens to be there.
+
+- **`FILE` had `_ptr` and `_cnt` in the wrong slots.** A program's `getc`
+  is a macro: it decrements the count at offset 8 and dereferences the
+  pointer at offset 0 without calling anything. Those offsets held a
+  flags word and a file handle, so `busybox wc` faulted on the address 3
+  — the handle, used as a buffer pointer. The fault was in the program,
+  at an address with no symbol, and looked like the program being
+  broken.
+- **`WIN32_FIND_DATAA` put the filename four bytes late.** `FILETIME` is
+  two 32-bit words; written as a `u64`, Rust aligned it to eight and
+  moved everything after it. Every directory entry came back as the empty
+  string, because the first four bytes a program read were the tail of
+  the preceding field.
+- **`_environ` was the wrong shape entirely** — the Windows environment
+  block (a run of strings) under the C name (an array of pointers). A
+  program walking it read a byte's address as its first entry.
+
+**The lesson that generalises:** when the other side was compiled against
+a specification, the specification is the interface — not the function.
+Every `#[repr(C)]` struct that a foreign program also declares needs its
+offsets checked against the real header, not reasoned about. Rust's
+alignment rules and C's are not the same, and the difference is silent.
+
+### 2. A contract, not a signature
+
+A function with the right name, the right arguments and the right return
+type can still be wrong, and this kind hides the longest because
+everything type-checks and most calls work.
+
+- **`_vsnprintf(NULL, 0, ...)` returned -1.** That is Microsoft's answer
+  when the result does not fit — correct, and not for this case: a null
+  buffer with a count of zero is the documented way to ask how long the
+  result *would* be. `busybox` asks that way before building every error
+  message, so it allocated nothing and wrote the message's newline one
+  byte before the message, over the space after the applet's name.
+
+  **Every error the program printed came out as `ash:` or `ls::` with the
+  message missing.** Four other bugs were sitting behind those empty
+  messages. Fixing this one made all four legible in a single run. The
+  cost was not the bug; it was that the bug disabled the program's
+  ability to say anything about any other bug.
+- **`_getcwd(NULL, 0)` and `_fullpath(NULL, ...)` did not allocate.** Both
+  are asked that way by anything that will not guess a length.
+- **`Sleep` span on the clock instead of yielding** — the one call whose
+  entire purpose is to give up the core. A program that slept held the
+  processor for exactly as long as it had asked to be off it.
+
+**The lesson:** read what the call promises, including the special cases,
+not what its name suggests. The special case is usually the one a real
+program depends on.
+
+### 3. A rule that outlived its reason
+
+Code that was right when it was written and wrong once something else
+changed. Nothing fails; the guard simply refuses something that is now
+legitimate.
+
+- **`name_from_user` rejected every path containing a separator.** Right
+  when the filesystem had no directories and wrong once it did — it
+  rejected the root, so no directory could be enumerated from ring 3 at
+  all and the system call never reached the dispatcher. The symptom was
+  `busybox ls` failing with no trace of anything happening. Hours went
+  into the loader and the shim before the refusal was found three layers
+  below where the search started.
+- **`_dup2` refused the standard descriptors**, which is the only thing
+  anybody calls it for. The refusal dated from when those descriptors
+  were not in the same table as the rest.
+- **`vfs::open` refused a directory**, and looked names up by listing the
+  root rather than walking — so nothing outside the root could be opened.
+  A shell opens `.` at startup; being refused killed it before it ran
+  anything.
+
+**The lesson:** a guard should say what it is guarding against, not what
+it happens to exclude. `name_from_user`'s comment explained the `..`
+traversal it was worried about; had it checked for `..` instead of for
+separators, it would never have broken.
+
+### 4. Ownership across a boundary
+
+Bugs where two parties each believed the other was responsible, or where
+one party's bookkeeping was invisible to the other.
+
+- **Releasing a process freed its shared frames.** Nothing in its page
+  tables said they were not its own, so the parent read its child's
+  answer as a page table. Fixed with one of the three bits a page table
+  entry leaves to the operating system.
+- **The descriptor table lived in `msvcrt.dll`**, and every process maps
+  its own copy of that. A child handed a pipe end by descriptor number
+  looked it up in a table that had never heard of it.
+- **A pipe end was counted per descriptor rather than per process.**
+  `dup2` gives an end a second number, so the reader held it twice and
+  never let go; closing by handle as well as by descriptor dropped the
+  hold twice and freed the pipe with its bytes still unread.
+
+**The lesson:** the thing that outlives both parties should hold the
+count. All three were fixed by moving the bookkeeping to the kernel,
+which is the only party that sees every process.
+
+### 5. The measurement moved the thing being measured
+
+The most embarrassing kind, because the time is spent chasing a result
+the investigation produced.
+
+- **The window check's own diagnostics scrolled the window off the
+  screen.** The console and the windows share one buffer. Every line of
+  output moved the picture up, so the comparison failed — and the
+  displacement changed every time another line of diagnostics was added
+  to find out why. The displacement *was* the diagnostics. It took three
+  rounds to notice, and two wrong theories first: a frame-ordering
+  problem, and an off-by-thirteen-pages mapping error, both reasoned out
+  carefully from numbers that were artefacts.
+- **The lease check was flaky, not broken.** An afternoon went into
+  blaming a layout change before `git stash` proved the baseline varied
+  75/181/315 across runs of a single build.
+
+**The lesson:** before explaining a number, check whether the act of
+reading it could have produced it. And when a measurement varies, find
+out whether it varies for an unchanged build before explaining the
+change.
+
+---
+
+## What actually worked
+
+- **An event trace.** A lock-free ring in the kernel, dumped on demand,
+  found two bugs that four rounds of print statements had not — because
+  the prints changed the timing and the trace did not.
+- **Checking against an outside answer.** The strongest checks here
+  compare against something computed elsewhere: a downloaded binary's
+  md5 of a file against this machine's md5 of the same bytes, a window's
+  pixels against the arithmetic that drew them. An exit code only says
+  the program believed it worked.
+- **Reasoning to form the hypothesis, measuring to kill it.** The cost is
+  asymmetric: a wrong hypothesis costs a test, and a wrong conclusion
+  costs however long it takes to notice. Several of the bugs above were
+  found by a cheap decisive test after a careful wrong argument — and
+  the careful wrong argument was still worth having, because it said
+  which test to run.
+- **Writing the limitation down at the point of the code.** Every honest
+  refusal in the shim says which of three kinds it is: a real
+  implementation, an honest answer, or a stub that is only correct while
+  nothing exercises it. The third kind is the one that bites, and
+  labelling it is cheaper than remembering it.
+
+## What did not
+
+- **Reasoning further when a measurement was available.** More than once
+  the next cheap test was obvious in hindsight and three more rounds of
+  inference happened first. "Reason your way through, guessing is a last
+  resort" is right, and so is its converse: once the reasoning has
+  produced two hypotheses that both fit, stop reasoning and measure.
+- **Trusting a count that nothing verified.** `busybox`'s resolved-import
+  figure was tracked by hand through five revisions; when a tool was
+  finally written to compute it the real number was eighty higher than
+  the last hand count. Nothing was wrong with the code — the bookkeeping
+  was wrong, and it had been quoted in four commit messages.
+- **Five copies of one list.** What a boot carries was written out in
+  five places. Four programs reached the emulator and not the USB stick,
+  which on the machine that matters would have read as a loader fault.
+  Each copy was added for a good local reason.
