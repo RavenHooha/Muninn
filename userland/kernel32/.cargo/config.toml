@@ -253,4 +253,6 @@ rustflags = [
     "-C", "link-arg=--undefined=Process32First",
     "-C", "link-arg=--undefined=Process32Next",
     "-C", "link-arg=--undefined=CreateNamedPipeA",
+    "-C", "link-arg=--undefined=OpenFileMappingA",
+    "-C", "link-arg=--undefined=OpenFileMappingW",
 ]

@@ -172,6 +172,22 @@ impl AddressSpace {
                 if entry.is_unused() {
                     continue;
                 }
+                // A leaf this process does not own.
+                //
+                // Three bits of a page table entry are the operating
+                // system's to use, and this is what one of them is for:
+                // the frame belongs to a shared region, another process
+                // has it mapped too, and whoever ends last is not the
+                // one who decides it is free. Handing them back here
+                // gave the next allocation a page the other side was
+                // still writing to - the parent of the shared-memory
+                // test read its child's answer as a page table.
+                //
+                // Marked rather than recognised by address, so moving
+                // where views land cannot quietly reintroduce it.
+                if level == 1 && entry.flags().contains(SHARED) {
+                    continue;
+                }
                 if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
                     unsafe { frames.deallocate_frame(entry.frame().unwrap()) };
                     continue;
@@ -182,6 +198,11 @@ impl AddressSpace {
         unsafe { frames.deallocate_frame(frame) };
     }
 }
+
+/// The bit that says "this frame is shared, and not this process's to
+/// free". Bit 9, one of the three the processor ignores and leaves to
+/// the operating system.
+pub const SHARED: PageTableFlags = PageTableFlags::BIT_9;
 
 fn table_at(phys_offset: VirtAddr, frame: PhysFrame<Size4KiB>) -> *mut PageTable {
     (phys_offset + frame.start_address().as_u64()).as_mut_ptr()
@@ -237,6 +258,14 @@ pub struct Process {
     pub heap_used: AtomicU64,
     /// How many extra thread stacks have been handed out.
     pub threads_used: AtomicU64,
+    /// How much of the shared-mapping window has been used for views.
+    ///
+    /// A bump, never reused: unmapping a view leaves its address spent
+    /// for the life of the process. That is wasteful and it is bounded -
+    /// the window is large and a program maps a handful - and the
+    /// alternative is a free list whose only purpose would be to let a
+    /// program that maps and unmaps in a loop keep going.
+    pub views_used: AtomicU64,
     /// What it passed to exit, or `u64::MAX` while it still runs.
     pub exited: AtomicU64,
     /// The kernel stack pointer to go back to when it is finished. The
@@ -282,6 +311,7 @@ impl Process {
             entry_arg: 0,
             heap_used: AtomicU64::new(0),
             threads_used: AtomicU64::new(0),
+            views_used: AtomicU64::new(0),
             exited: AtomicU64::new(u64::MAX),
             return_rsp: AtomicU64::new(0),
             teb,

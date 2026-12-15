@@ -99,6 +99,10 @@ PROGRAMS = [
     # a failing directory search gets separated from the program that
     # was failing to do one.
     ("finddir", "x86_64-pc-windows-msvc", "finddir.exe", "FINDDIR.EXE"),
+    # And one that makes a region of memory, starts a copy of itself, and
+    # checks that what the copy wrote came back - which is only true if
+    # both were looking at the same physical frames.
+    ("shared", "x86_64-pc-windows-msvc", "shared.exe", "SHARED.EXE"),
 ]
 
 for crate, triple, built, on_disk in PROGRAMS:

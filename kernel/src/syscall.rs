@@ -102,6 +102,17 @@ pub const SYS_APPEND: u64 = 18;
 pub const SYS_ENTRY: u64 = 19;
 /// `status(thread)` - what the program that thread ran exited with.
 pub const SYS_STATUS: u64 = 20;
+/// `share(name, len, bytes, create)` - a handle on memory two processes
+/// can both see. The fourth argument says whether to make one that is
+/// not there: creating when the caller meant to open gives it a region
+/// of zeroes and no sign that the other side's is elsewhere.
+pub const SYS_SHARE: u64 = 21;
+/// `view(handle, bytes)` - maps a shared region into this process and
+/// says where it landed.
+pub const SYS_VIEW: u64 = 22;
+/// `unshare(handle)` - drops a handle. The frames go back with the last
+/// of them, not with the first.
+pub const SYS_UNSHARE: u64 = 23;
 
 /// What a call returns when it will not do what was asked. Not an
 /// errno - there is no errno yet, and inventing one before anything
@@ -342,6 +353,29 @@ extern "C" fn dispatch(r: &mut Regs) {
         // says it has; a running one reports zero, which is why the two
         // are separate calls rather than one that tries to mean both.
         SYS_STATUS => crate::thread::status(r.rdi as usize),
+        SYS_SHARE => match name_from_user(r.rdi, r.rsi) {
+            Some(name) => {
+                let made = if r.r10 != 0 {
+                    crate::shm::create(&name, r.rdx)
+                } else {
+                    crate::shm::open(&name)
+                };
+                // The handle in the low 32 bits and the size in the
+                // high ones, because a caller needs both and there is
+                // one register to put them in. A size over 4 GiB cannot
+                // be expressed, which is fine: `create` refuses
+                // anything over 4 MiB.
+                match made {
+                    Some((handle, size)) => handle | (size << 32),
+                    None => REFUSED,
+                }
+            }
+            None => REFUSED,
+        },
+        SYS_VIEW => unsafe { crate::user::map_view(r.rdi, r.rsi).unwrap_or(REFUSED) },
+        SYS_UNSHARE => {
+            if crate::shm::close(r.rdi) { 0 } else { REFUSED }
+        }
         // This thread leaves ring 3; the process carries on without it.
         //
         // The difference from `exit` is the whole reason it exists: exit

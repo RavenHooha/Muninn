@@ -606,6 +606,17 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     if h == HANDLE_STDOUT || h == HANDLE_STDERR {
         return 1;
     }
+    // A handle here is a small number with a mark in its high byte
+    // saying what kind of thing it refers to, because there is no handle
+    // table to look one up in. A mapping closed as though it were a file
+    // would close whichever file has that number.
+    if (h as usize) & 0xFF00_0000 == MAPPING_MARK {
+        let index = (h as usize & 0xFF) as u64;
+        return if unsafe { call(SYS_UNSHARE, index, 0, 0) } == REFUSED { 0 } else { 1 };
+    }
+    if (h as usize) & 0xFF00_0000 == SEARCH_MARK {
+        return unsafe { FindClose(handle) };
+    }
     if unsafe { call(SYS_CLOSE, h, 0, 0) } == REFUSED { 0 } else { 1 }
 }
 
@@ -2232,21 +2243,124 @@ pub extern "win64" fn PeekNamedPipe(
     0
 }
 
+/// Memory two processes can both see, found by name.
+///
+/// Only the page-file-backed kind: a mapping handle other than
+/// `INVALID_HANDLE_VALUE` means "back this with that file", and nothing
+/// here does that - a program asking for it is refused rather than
+/// handed anonymous memory that silently is not the file.
+///
+/// A name is required for the same reason: two processes find the same
+/// region by asking for the same string, and an unnamed mapping can only
+/// be shared by inheriting the handle, which nothing here can do.
 #[unsafe(no_mangle)]
-pub extern "win64" fn CreateFileMappingA(
-    _file: Handle, _security: *mut c_void, _protect: u32,
-    _high: u32, _low: u32, _name: *const u8,
+pub unsafe extern "win64" fn CreateFileMappingA(
+    file: Handle, _security: *mut c_void, _protect: u32,
+    high: u32, low: u32, name: *const u8,
 ) -> Handle {
-    set_error(ERROR_NOT_SUPPORTED);
-    core::ptr::null_mut()
+    unsafe {
+        if name.is_null() || high != 0 {
+            set_error(ERROR_INVALID_PARAMETER);
+            return core::ptr::null_mut();
+        }
+        if !file.is_null() && file as isize != -1 {
+            set_error(ERROR_NOT_SUPPORTED);
+            return core::ptr::null_mut();
+        }
+        share(name, low as u64, 1)
+    }
+}
+
+/// Opens one that exists, and never makes one.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn OpenFileMappingA(
+    _access: u32, _inherit: i32, name: *const u8,
+) -> Handle {
+    unsafe { share(name, 0, 0) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn MapViewOfFile(
-    _mapping: Handle, _access: u32, _high: u32, _low: u32, _bytes: usize,
+pub unsafe extern "win64" fn OpenFileMappingW(
+    _access: u32, _inherit: i32, name: *const u16,
+) -> Handle {
+    unsafe {
+        let mut narrow = [0u8; 64];
+        let mut n = 0;
+        while n < narrow.len() - 1 && *name.add(n) != 0 {
+            narrow[n] = *name.add(n) as u8;
+            n += 1;
+        }
+        share(narrow.as_ptr(), 0, 0)
+    }
+}
+
+/// A mapping handle is the kernel's index with a mark, so that handing
+/// one to `CloseHandle` is distinguishable from a file's.
+const MAPPING_MARK: usize = 0x1200_0000;
+
+/// Remembered per handle, because `MapViewOfFile` is told how much to
+/// map and may be told zero, which means "all of it" - and only the
+/// kernel knows how much that is.
+const MAX_MAPPINGS: usize = 8;
+static mut MAPPING_SIZE: [u64; MAX_MAPPINGS] = [0; MAX_MAPPINGS];
+
+unsafe fn share(name: *const u8, bytes: u64, create: u64) -> Handle {
+    unsafe {
+        if name.is_null() {
+            set_error(ERROR_INVALID_PARAMETER);
+            return core::ptr::null_mut();
+        }
+        let answer = call_four(SYS_SHARE, name as u64, name_len(name) as u64, bytes, create);
+        if answer == REFUSED {
+            set_error(if create != 0 { ERROR_NOT_ENOUGH_MEMORY } else { ERROR_FILE_NOT_FOUND });
+            return core::ptr::null_mut();
+        }
+        let handle = (answer & 0xFFFF_FFFF) as usize;
+        let size = answer >> 32;
+        if handle == 0 || handle >= MAX_MAPPINGS {
+            set_error(ERROR_NOT_ENOUGH_MEMORY);
+            return core::ptr::null_mut();
+        }
+        (&raw mut MAPPING_SIZE as *mut u64).add(handle).write(size);
+        (MAPPING_MARK | handle) as Handle
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn MapViewOfFile(
+    mapping: Handle, _access: u32, high: u32, low: u32, bytes: usize,
 ) -> *mut c_void {
-    set_error(ERROR_NOT_SUPPORTED);
-    core::ptr::null_mut()
+    unsafe {
+        let h = mapping as usize;
+        if h & 0xFF00_0000 != MAPPING_MARK {
+            set_error(ERROR_INVALID_HANDLE);
+            return core::ptr::null_mut();
+        }
+        // An offset into the region is not supported: a view starts at
+        // the beginning. Refused rather than ignored, because a program
+        // given the wrong part of a region writes over somebody else's
+        // data and finds out much later.
+        if high != 0 || low != 0 {
+            set_error(ERROR_NOT_SUPPORTED);
+            return core::ptr::null_mut();
+        }
+        let index = h & 0xFF;
+        if index == 0 || index >= MAX_MAPPINGS {
+            set_error(ERROR_INVALID_HANDLE);
+            return core::ptr::null_mut();
+        }
+        let want = if bytes == 0 {
+            (&raw const MAPPING_SIZE as *const u64).add(index).read()
+        } else {
+            bytes as u64
+        };
+        let at = call(SYS_VIEW, index as u64, want, 0);
+        if at == REFUSED {
+            set_error(ERROR_NOT_ENOUGH_MEMORY);
+            return core::ptr::null_mut();
+        }
+        at as *mut c_void
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2452,6 +2566,9 @@ pub unsafe extern "win64" fn GetEnvironmentVariableA(
 
 const SYS_ENTRY: u64 = 19;
 const SYS_STATUS: u64 = 20;
+const SYS_SHARE: u64 = 21;
+const SYS_VIEW: u64 = 22;
+const SYS_UNSHARE: u64 = 23;
 
 /// `WIN32_FIND_DATAA`, which a program reads field by field. The offsets
 /// are what matter: attributes first, three times, then the sizes, then

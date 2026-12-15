@@ -800,6 +800,14 @@ pub const PE_TLS_BLOCK: u64 = PE_TLS + 0x200;
 /// contiguous run. That matters to whoever is keeping track on the other
 /// side: an allocator that walks block headers from the start cannot
 /// walk across a gap, and the shim's does.
+/// Where a view of a shared region lands.
+///
+/// Above the growable heap's whole extent, so the two cannot meet: a
+/// heap that grew into a mapped view would be handing a program memory
+/// another process is writing.
+pub const PE_VIEWS: u64 = crate::process::USER_BASE + 0x0600_0000;
+pub const PE_VIEW_SPAN: u64 = 16 * 1024 * 1024;
+
 pub const PE_GROW: u64 = crate::process::USER_BASE + 0x0100_0000;
 pub const PE_GROW_MAX: u64 = 64 * 1024 * 1024;
 
@@ -2275,4 +2283,61 @@ pub unsafe fn read_console(into: u64, len: u64) -> u64 {
             _ => {}
         }
     }
+}
+
+/// Maps a shared region into the running process and says where.
+///
+/// Unlike every other mapping the loader does, these frames are not this
+/// process's: another process has them mapped too, and neither owns
+/// them. So the pages are mapped without being zeroed - the contents are
+/// the point - and releasing the process must not release the frames.
+///
+/// # Safety
+/// Called from a system call, with the caller's tables active.
+pub unsafe fn map_view(handle: u64, bytes: u64) -> Option<u64> {
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
+
+    let frames = crate::shm::frames(handle)?;
+    let want = if bytes == 0 {
+        frames.len() as u64 * 0x1000
+    } else {
+        bytes.min(frames.len() as u64 * 0x1000)
+    };
+    let pages = want.div_ceil(0x1000);
+
+    let process = crate::process::current()?;
+    let at = PE_VIEWS
+        + process
+            .views_used
+            .fetch_add(pages * 0x1000, core::sync::atomic::Ordering::Relaxed);
+    if at + pages * 0x1000 > PE_VIEWS + PE_VIEW_SPAN {
+        return None;
+    }
+
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE
+        // So releasing this process leaves the frames alone: they are
+        // the region's, not this process's, and another process has
+        // them mapped.
+        | crate::process::SHARED;
+    unsafe {
+        // The live tables, which are the caller's - this runs inside
+        // its system call.
+        let mut m = crate::memory::page_table(crate::memory::phys_offset());
+        for i in 0..pages {
+            let page = Page::<Size4KiB>::containing_address(x86_64::VirtAddr::new(at + i * 0x1000));
+            m.map_to_with_table_flags(
+                page,
+                frames[i as usize],
+                flags,
+                AddressSpace::parent_flags(),
+                &mut crate::memory::GlobalFrames,
+            )
+            .ok()?
+            .flush();
+        }
+    }
+    Some(at)
 }

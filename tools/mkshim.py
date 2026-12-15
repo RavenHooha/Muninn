@@ -90,6 +90,7 @@ WANTED = [
     "CreateEventA", "ResetEvent", "SetEvent", "WaitForMultipleObjects",
     "UnlockFile", "SetSystemTime", "SetEnvironmentVariableA", "ReadDirectoryChangesW",
     "Process32First", "Process32Next", "CreateNamedPipeA",
+    "OpenFileMappingA", "OpenFileMappingW",
 ]
 
 TABLE_AT = 0

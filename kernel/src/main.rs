@@ -62,6 +62,7 @@ pub mod pmu;
 pub mod runqueue;
 pub mod screen;
 pub mod shell;
+pub mod shm;
 pub mod smp;
 pub mod syscall;
 pub mod trace;
@@ -2010,6 +2011,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     file_writes();
     c_runtime(frames);
     downloaded_program();
+    shared_memory();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -3109,5 +3111,57 @@ fn downloaded_program() {
     } else {
         check::record("runs a program nobody here compiled", false,
                       "it ran but reported the wrong hash");
+    }
+}
+
+/// Two processes looking at the same physical frames.
+///
+/// The program makes a named region, writes a number into it, starts a
+/// copy of itself, and reads the region back. The copy doubles what it
+/// finds. The parent's final read is the whole test: a copy of the
+/// region, or two regions with the same name, would pass every other
+/// step and fail this one.
+///
+/// It fails in a particular way worth keeping a check for. Releasing the
+/// child used to hand the shared frames back to the pool, because
+/// nothing in its page tables said they were not the child's - so the
+/// parent's next read came back as whatever was allocated next, which
+/// was a page table. The bit that marks them now is in the page table
+/// entry, and a check is the only thing that would notice if it stopped
+/// being set.
+fn shared_memory() {
+    serial_println!("");
+    serial_println!("  ---- memory two processes share ----");
+
+    const PROGRAM: &str = "SHARED.EXE";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("two processes share memory", "SHARED.EXE is not on this disk");
+        return;
+    }
+
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record("two processes share memory", false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record("two processes share memory", false,
+                          "it did not finish within ten seconds");
+            return;
+        }
+    }
+
+    match thread::status(slot) {
+        7 => check::record("two processes share memory", true,
+                           "a child's write to a shared region was read back by its parent"),
+        6 => check::record("two processes share memory", false,
+                           "the region was mapped in both but the write did not come through"),
+        other => {
+            serial_println!("  it exited with {}", other);
+            check::record("two processes share memory", false,
+                          "it did not get as far as sharing anything");
+        }
     }
 }
