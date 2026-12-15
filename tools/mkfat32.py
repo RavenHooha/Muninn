@@ -149,6 +149,23 @@ crttest = os.path.join(root, "userland", "crttest", "target",
 if os.path.exists(crttest):
     files.append(("CRTTEST", "EXE", io.open(crttest, "rb").read()))
 
+# The libraries a real program asks for and this system mostly
+# cannot answer. They exist so it can start and be told no.
+advapi32 = os.path.join(root, "userland", "advapi32", "target",
+            "x86_64-pc-windows-msvc", "release", "advapi32.dll")
+if os.path.exists(advapi32):
+    files.append(("ADVAPI32", "DLL", io.open(advapi32, "rb").read()))
+
+user32 = os.path.join(root, "userland", "user32", "target",
+          "x86_64-pc-windows-msvc", "release", "user32.dll")
+if os.path.exists(user32):
+    files.append(("USER32", "DLL", io.open(user32, "rb").read()))
+
+ws2_32 = os.path.join(root, "userland", "ws2_32", "target",
+          "x86_64-pc-windows-msvc", "release", "ws2_32.dll")
+if os.path.exists(ws2_32):
+    files.append(("WS2_32", "DLL", io.open(ws2_32, "rb").read()))
+
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))

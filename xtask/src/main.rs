@@ -211,6 +211,10 @@ fn build_programs(root: &Path) {
         ("muslhello", "userland/muslhello"),
         ("muninn.dll", "userland/testdll"),
         ("msvcrt.dll", "userland/msvcrt"),
+        ("advapi32.dll", "userland/advapi32"),
+        ("user32.dll", "userland/user32"),
+        ("ws2_32.dll", "userland/ws2_32"),
+
         ("dlluser.exe", "userland/dlluser"),
         ("threads.exe", "userland/threads"),
         ("launcher.exe", "userland/launcher"),
@@ -271,7 +275,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 17] = [
+    let items: [(&str, PathBuf); 20] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -281,6 +285,10 @@ fn report_artifacts(root: &Path) {
         ("MUSL.ELF", root.join("userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello")),
         ("MUNINN.DLL", root.join("userland/testdll/target/x86_64-pc-windows-msvc/release/muninn.dll")),
         ("MSVCRT.DLL", root.join("userland/msvcrt/target/x86_64-pc-windows-msvc/release/msvcrt.dll")),
+        ("ADVAPI32.DLL", root.join("userland/advapi32/target/x86_64-pc-windows-msvc/release/advapi32.dll")),
+        ("USER32.DLL", root.join("userland/user32/target/x86_64-pc-windows-msvc/release/user32.dll")),
+        ("WS2_32.DLL", root.join("userland/ws2_32/target/x86_64-pc-windows-msvc/release/ws2_32.dll")),
+
         ("CRTTEST.EXE", root.join("userland/crttest/target/x86_64-pc-windows-msvc/release/crttest.exe")),
         ("DLLUSER.EXE", root.join("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe")),
         ("THREADS.EXE", root.join("userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe")),

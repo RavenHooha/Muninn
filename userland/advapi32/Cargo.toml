@@ -1,0 +1,15 @@
+[package]
+name = "advapi32lib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "advapi32"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

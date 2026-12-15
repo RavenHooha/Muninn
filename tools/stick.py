@@ -42,6 +42,10 @@ PIECES = [
     ("MUSL.ELF", "userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello", ("userland/muslhello",)),
     ("MUNINN.DLL", "userland/testdll/target/x86_64-pc-windows-msvc/release/muninn.dll", ("userland/testdll",)),
     ("MSVCRT.DLL", "userland/msvcrt/target/x86_64-pc-windows-msvc/release/msvcrt.dll", ("userland/msvcrt",)),
+    ("ADVAPI32.DLL", "userland/advapi32/target/x86_64-pc-windows-msvc/release/advapi32.dll", ("userland/advapi32",)),
+    ("USER32.DLL", "userland/user32/target/x86_64-pc-windows-msvc/release/user32.dll", ("userland/user32",)),
+    ("WS2_32.DLL", "userland/ws2_32/target/x86_64-pc-windows-msvc/release/ws2_32.dll", ("userland/ws2_32",)),
+
     ("DLLUSER.EXE", "userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe", ("userland/dlluser",)),
     ("THREADS.EXE", "userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe", ("userland/threads",)),
     ("LAUNCHER.EXE", "userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe", ("userland/launcher",)),
