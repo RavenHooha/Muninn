@@ -153,6 +153,9 @@ for i in range(len(root)):
 pos = 0
 
 
+hello = b"Muninn read this off a partitioned stick, past an MBR.\n"
+
+
 def add(entry):
     global pos
     root[pos:pos + 32] = entry
@@ -160,7 +163,7 @@ def add(entry):
 
 
 add(short_entry("ESD-USB", "", 0, 0, attr=0x08))        # volume label
-add(short_entry("HELLO", "TXT", 3, 85))
+add(short_entry("HELLO", "TXT", 3, len(hello)))
 for e in lfn_entries("a long file name.txt", "ALONGF~1TXT"):
     add(e)
 add(short_entry("ALONGF~1", "TXT", 4, 5000))
@@ -176,8 +179,12 @@ add(bytearray(32))                                       # the terminator
 put(cluster_offset(2), root)
 
 # ---- file contents ---------------------------------------------------
-hello = b"Muninn read this off a partitioned stick, past an MBR.\n"
-put(cluster_offset(3), hello.ljust(85, b" "))
+# The size in the directory entry is this length and not a constant.
+# They had drifted: the entry said 85 and the text was 55, padded out
+# with thirty spaces so the two agreed - which they did, and which meant
+# the file was thirty bytes of nothing and the line printed below said
+# otherwise.
+put(cluster_offset(3), hello)
 put(cluster_offset(4), bytes(5000)[:SPC * SECTOR])
 
 io.open(PATH, "wb").write(img)

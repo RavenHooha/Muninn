@@ -3077,6 +3077,35 @@ fn c_runtime(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_6
     }
 }
 
+/// The bytes a check has a program hash, and their md5.
+///
+/// Written by the kernel rather than taken from whatever is already on
+/// the volume, which is what this used to do and what cost a hardware
+/// boot two failures. The check hashed `HELLO.TXT` against a constant
+/// computed from the copy the emulator's image carries - and the copy on
+/// the USB stick is a different file. It was older, it was never
+/// refreshed because nothing copied it, and it still said "Heka".
+///
+/// `busybox` was right both times: it hashed the file it found. The
+/// check was comparing against a file that was not there.
+///
+/// Writing the subject makes the answer the same on every volume, which
+/// is the property a constant in the source needs and did not have.
+const HASH_SUBJECT: &str = "HASHME.TXT";
+const HASH_SUBJECT_BYTES: &[u8] = b"Muninn wrote this file so a check could hash it.\n";
+const HASH_OF_SUBJECT: &str = "ffe2604ced82daf6c464975d60280e2e";
+
+fn hash_subject() -> Option<&'static str> {
+    // Emptied first rather than appended to, so a second run of the same
+    // boot - or a leftover from an earlier one - does not double it.
+    vfs::truncate(HASH_SUBJECT)?;
+    vfs::append(HASH_SUBJECT, HASH_SUBJECT_BYTES)?;
+    match vfs::read(HASH_SUBJECT) {
+        Some(bytes) if bytes == HASH_SUBJECT_BYTES => Some(HASH_SUBJECT),
+        _ => None,
+    }
+}
+
 /// A program nobody here compiled, doing something whose answer is known.
 ///
 /// Every other check runs something built in this repository, by this
@@ -3103,21 +3132,20 @@ fn downloaded_program() {
     serial_println!("  ---- a program from somewhere else ----");
 
     const PROGRAM: &str = "BUSYBOX6.EXE";
-    const SUBJECT: &str = "HELLO.TXT";
-    // md5 of what `tools/mkfat32.py` writes into HELLO.TXT. Computed on
-    // this machine, by a different implementation, from the same bytes -
-    // so the check is against an outside answer and not against a second
-    // copy of the same mistake.
-    const EXPECTED: &str = "870a1ffdb5d56afc778a21b6626881f3";
 
     if crate::vfs::read(PROGRAM).is_none() {
         check::absent("runs a program nobody here compiled",
                       "no downloaded program on this disk to run");
         return;
     }
+    let Some(subject) = hash_subject() else {
+        check::record("runs a program nobody here compiled", false,
+                      "could not write the file to be hashed");
+        return;
+    };
 
     syscall::capture_start();
-    let line = alloc::format!("{} md5sum {}", PROGRAM, SUBJECT);
+    let line = alloc::format!("{} md5sum {}", PROGRAM, subject);
     let started = unsafe { user::spawn_process(PROGRAM, &line) };
     let Some(slot) = started else {
         syscall::capture_take(&mut [0u8; 1]);
@@ -3140,8 +3168,8 @@ fn downloaded_program() {
     serial_println!("  it said {:?}{}", text, if lost { " (truncated)" } else { "" });
 
     // The hash, then whitespace, then the name it was asked about.
-    let matched = text.len() >= EXPECTED.len()
-        && text[..EXPECTED.len()].eq_ignore_ascii_case(EXPECTED);
+    let matched = text.len() >= HASH_OF_SUBJECT.len()
+        && text[..HASH_OF_SUBJECT.len()].eq_ignore_ascii_case(HASH_OF_SUBJECT);
     if matched {
         check::record("runs a program nobody here compiled", true,
                       "a downloaded windows binary hashed a file and got the right answer");
@@ -3269,15 +3297,19 @@ fn shell_pipeline() {
     serial_println!("  ---- a shell pipeline ----");
 
     const PROGRAM: &str = "BUSYBOX6.EXE";
-    const EXPECTED: &str = "870a1ffdb5d56afc778a21b6626881f3";
 
     if crate::vfs::read(PROGRAM).is_none() {
         check::absent("a shell pipeline runs", "no shell on this disk to run one");
         return;
     }
+    let Some(subject) = hash_subject() else {
+        check::record("a shell pipeline runs", false,
+                      "could not write the file to be hashed");
+        return;
+    };
 
     syscall::capture_start();
-    let line = alloc::format!("{} ash -c \"cat HELLO.TXT | md5sum\"", PROGRAM);
+    let line = alloc::format!("{} ash -c \"cat {} | md5sum\"", PROGRAM, subject);
     let Some(slot) = (unsafe { user::spawn_process(PROGRAM, &line) }) else {
         syscall::capture_take(&mut [0u8; 1]);
         check::record("a shell pipeline runs", false, "the shell would not start");
@@ -3301,8 +3333,8 @@ fn shell_pipeline() {
     // said something of its own first.
     let matched = text
         .as_bytes()
-        .windows(EXPECTED.len())
-        .any(|w| w.eq_ignore_ascii_case(EXPECTED.as_bytes()));
+        .windows(HASH_OF_SUBJECT.len())
+        .any(|w| w.eq_ignore_ascii_case(HASH_OF_SUBJECT.as_bytes()));
     if matched {
         check::record("a shell pipeline runs", true,
                       "two programs joined by a pipe hashed a file through it correctly");

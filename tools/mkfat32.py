@@ -45,8 +45,11 @@ struct.pack_into("<H", bs, 510, 0xAA55)
 img[0:SECTOR] = bs
 img[6 * SECTOR:7 * SECTOR] = bs        # the backup
 
-payload = (b"Muninn read this off the disk.\n"
-           b"Written by tools/mkfat32.py, read by kernel/src/fat.rs.\n")
+# From tools/programs.py, because the stick tool writes the same bytes
+# and the two had drifted - see HELLO_TEXT there.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import programs
+payload = programs.HELLO_TEXT
 
 files = [("HELLO", "TXT", payload)]
 

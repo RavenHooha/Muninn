@@ -86,3 +86,14 @@ def built_path(root, crate, triple, built):
     parts += ["release", built]
     import os
     return os.path.join(root, *parts)
+
+
+# What `HELLO.TXT` holds, in one place because two tools write it: the
+# image packer and the stick tool. It was only in the packer, so the copy
+# on the USB stick was whatever had been written there last - which was
+# three evenings old and still said "Heka", and made a check that hashed
+# it fail on hardware and pass in the emulator.
+HELLO_TEXT = (
+    b"Muninn read this off the disk.\n"
+    b"Written by tools/mkfat32.py, read by kernel/src/fat.rs.\n"
+)

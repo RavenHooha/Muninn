@@ -106,6 +106,18 @@ def main():
     stick = find_stick()
     print(f"stick: {stick}")
 
+    # The one file nothing builds. Written rather than copied, from the
+    # same bytes the image packer uses, because the copy here was
+    # whatever had been put there last - three evenings old, still saying
+    # "Heka", and the subject of a check that hashed it. It passed in the
+    # emulator and failed on hardware, which is the worst way for two
+    # copies of a file to differ.
+    at = os.path.join(stick, "HELLO.TXT")
+    if not os.path.exists(at) or open(at, "rb").read() != programs.HELLO_TEXT:
+        with open(at, "wb") as f:
+            f.write(programs.HELLO_TEXT)
+        print(f"  {'HELLO.TXT':<16} written, {len(programs.HELLO_TEXT)} bytes")
+
     # Everything is checked before anything is copied. A stick with half
     # of a build on it is worse than one with none of it, because the
     # half that copied looks current.
