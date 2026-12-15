@@ -105,7 +105,17 @@ unsafe extern "system" {
         bits: *const c_void, info: *const BitmapInfoHeader, usage: u32,
     ) -> i32;
     fn DeleteObject(object: Handle) -> i32;
+    fn TextOutA(dc: Handle, x: i32, y: i32, text: *const u8, count: i32) -> i32;
+    fn SetTextColor(dc: Handle, colour: u32) -> u32;
+    fn SetBkMode(dc: Handle, mode: i32) -> i32;
+    fn GetTextExtentPoint32A(dc: Handle, text: *const u8, count: i32, size: *mut i32) -> i32;
 }
+
+/// Where the caption goes. Below the pattern the check reads, so the two
+/// do not argue: text drawn over the gradient would have to be predicted
+/// pixel for pixel, and the font is the kernel's to change.
+const CAPTION_Y: i32 = WINDOW_H - 20;
+const CAPTION: &[u8] = b"Muninn";
 
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -168,6 +178,12 @@ fn say(handle: Handle, text: &[u8]) {
 /// buffer copied with the wrong stride, or the wrong pixel order, comes
 /// out visibly wrong rather than merely different.
 fn colour(x: usize, y: usize, w: usize, h: usize) -> [u8; 4] {
+    // The caption's rows are left black, so the text is the only thing
+    // in them and the check can skip them without skipping anything the
+    // bitmap was supposed to put there.
+    if y as i32 >= CAPTION_Y {
+        return [0, 0, 0, 0];
+    }
     // A two-pixel border, which catches a blit that is off by a row.
     if x < 2 || y < 2 || x + 2 >= w || y + 2 >= h {
         return [0x20, 0xC0, 0xFF, 0];
@@ -180,6 +196,9 @@ fn colour(x: usize, y: usize, w: usize, h: usize) -> [u8; 4] {
 }
 
 static mut PAINTED: bool = false;
+/// How wide the caption came out, so the program can say whether the
+/// text layout answered at all.
+static mut TEXT_WIDTH: i32 = 0;
 
 extern "win64" fn window_proc(
     window: Handle, message: u32, wparam: usize, lparam: isize,
@@ -246,6 +265,20 @@ extern "win64" fn window_proc(
                                           0, 0, 0, h as u32,
                                           bits, &info, 0);
                         DeleteObject(bitmap);
+
+                        // A caption, in the kernel's own font, drawn
+                        // straight onto the window after the bitmap -
+                        // which is the ordinary order: the picture, then
+                        // the text over it.
+                        let mut extent = [0i32; 2];
+                        GetTextExtentPoint32A(dc, CAPTION.as_ptr(),
+                                              CAPTION.len() as i32,
+                                              extent.as_mut_ptr());
+                        SetTextColor(dc, 0x00FF_FFFF);
+                        SetBkMode(dc, 1); // TRANSPARENT
+                        TextOutA(dc, (w as i32 - extent[0]) / 2, CAPTION_Y,
+                                 CAPTION.as_ptr(), CAPTION.len() as i32);
+                        TEXT_WIDTH = extent[0];
                         PAINTED = true;
                     }
                 }
@@ -361,10 +394,15 @@ pub extern "win64" fn start() -> ! {
     //
     // The exit code carries the answer instead, which is what a check
     // reads anyway.
-    if unsafe { PAINTED } {
-        unsafe { ExitProcess(7) }
+    if !unsafe { PAINTED } {
+        unsafe { ExitProcess(43) }
     }
-    unsafe { ExitProcess(43) }
+    // The caption has to have had a width, or the text was never laid
+    // out and whatever is on screen is not what this drew.
+    if unsafe { TEXT_WIDTH } <= 0 {
+        unsafe { ExitProcess(44) }
+    }
+    unsafe { ExitProcess(7) }
 }
 
 #[panic_handler]

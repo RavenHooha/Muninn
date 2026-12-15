@@ -3428,7 +3428,16 @@ fn a_window() {
     // What the program drew, computed again here. The same arithmetic in
     // two places, which is the only way to check a picture without a
     // picture to compare it with.
+    // The rows the caption is drawn in. The bitmap leaves them black and
+    // the text goes over them, so they are checked for *something* other
+    // than black rather than pixel by pixel - the font is the kernel's
+    // and its exact shapes are not this check's business.
+    const CAPTION_FROM: usize = (HEIGHT as i32 - 20) as usize;
+
     fn expected(x: usize, y: usize, w: usize, h: usize) -> [u8; 3] {
+        if y >= CAPTION_FROM {
+            return [0, 0, 0];
+        }
         if x < 2 || y < 2 || x + 2 >= w || y + 2 >= h {
             return [0x20, 0xC0, 0xFF];
         }
@@ -3443,6 +3452,10 @@ fn a_window() {
     let mut matched = false;
     let mut wrong = 0usize;
     let mut first = None;
+    // How many pixels of the caption are not black. A count rather than
+    // a comparison: the glyphs are the kernel's font and checking their
+    // exact shapes here would be checking the font, not the drawing.
+    let mut lit = 0usize;
 
     // Polled rather than waited on, because there is nothing to wait on:
     // the program says it has painted by the pixels being there.
@@ -3454,7 +3467,16 @@ fn a_window() {
         readable = true;
         wrong = 0;
         first = None;
-        for y in 0..HEIGHT {
+        lit = 0;
+        for y in CAPTION_FROM..HEIGHT {
+            for x in 0..WIDTH {
+                let at = (y * WIDTH + x) * 4;
+                if back[at] | back[at + 1] | back[at + 2] != 0 {
+                    lit += 1;
+                }
+            }
+        }
+        for y in 0..CAPTION_FROM {
             for x in 0..WIDTH {
                 let want = expected(x, y, WIDTH, HEIGHT);
                 let at = (y * WIDTH + x) * 4;
@@ -3467,7 +3489,10 @@ fn a_window() {
                 }
             }
         }
-        if wrong == 0 {
+        // Both: the bitmap arrived exactly, and the text drew something.
+        // A caption of no pixels means `TextOut` did nothing and the
+        // rows are black because nothing was ever put in them.
+        if wrong == 0 && lit > 20 {
             matched = true;
             break;
         }
@@ -3488,10 +3513,12 @@ fn a_window() {
         return;
     }
     if matched {
+        serial_println!("  the caption lit {} pixel(s)", lit);
         check::record("a program draws a window", true,
-                      "every pixel of a bitmap blitted through gdi32 into a user32 window reached the screen");
+                      "a bitmap blitted through gdi32 arrived pixel for pixel, with text drawn over it");
         return;
     }
+    serial_println!("  the caption lit {} pixel(s)", lit);
     if let Some((x, y, want, got)) = first {
         serial_println!("  {} of {} pixels differ, first at ({}, {}): wanted {:02x?} got {:02x?}",
                         wrong, WIDTH * HEIGHT, x, y, want, got);

@@ -155,6 +155,11 @@ pub const SYS_WINDOW: u64 = 29;
 pub const SYS_KEY: u64 = 30;
 /// `truncate(name, len)` - empty a file, or make an empty one.
 pub const SYS_TRUNCATE: u64 = 31;
+/// `glyph(char, into, max)` - one character's shape, one intensity byte
+/// a pixel, with the width in the low 32 bits of the answer and the
+/// height in the high ones. With a null buffer it reports the size of a
+/// character cell and writes nothing.
+pub const SYS_GLYPH: u64 = 32;
 
 /// A handle with this in its high byte is one end of a pipe. Handles
 /// here are small numbers rather than entries in a table, so the kind of
@@ -484,6 +489,25 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
         SYS_WINDOW => window_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_KEY => crate::input::key().map_or(0, |c| c as u64),
+        SYS_GLYPH => {
+            // The size alone, for a caller laying text out before it
+            // draws any.
+            if r.rsi == 0 {
+                let (w, h) = crate::screen::glyph_size();
+                return_pair(w as u64, h as u64)
+            } else if !crate::user::writable(r.rsi, r.rdx) || r.rdx > 4096 {
+                REFUSED
+            } else {
+                let into = unsafe {
+                    core::slice::from_raw_parts_mut(r.rsi as *mut u8, r.rdx as usize)
+                };
+                let c = char::from_u32(r.rdi as u32).unwrap_or('?');
+                match crate::screen::glyph(c, into) {
+                    Some((w, h)) => return_pair(w as u64, h as u64),
+                    None => REFUSED,
+                }
+            }
+        }
         SYS_TRUNCATE => match name_from_user(r.rdi, r.rsi) {
             Some(name) => {
                 if crate::vfs::truncate(&name).is_some() { 0 } else { REFUSED }
@@ -667,6 +691,12 @@ fn write(ptr: u64, len: u64) -> u64 {
         }
     }
     len
+}
+
+/// Two small numbers in one word, which is how a call that has to report
+/// a width and a height does it with one register.
+fn return_pair(low: u64, high: u64) -> u64 {
+    (low & 0xFFFF_FFFF) | (high << 32)
 }
 
 /// Zero, named so the branch above reads as an answer rather than a

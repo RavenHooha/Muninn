@@ -617,6 +617,42 @@ pub fn read(x: usize, y: usize, w: usize, h: usize, into: &mut [u8]) -> bool {
 }
 
 /// Where the console's cursor is, in pixels.
+/// One character's shape, as one intensity byte per pixel.
+///
+/// The font is the kernel's - it has to be, because the console needs
+/// glyphs before there is a userland at all - so a library that wants to
+/// draw text asks for them rather than carrying a second copy. An
+/// intensity rather than a bit per pixel because this font is
+/// antialiased: text drawn from a one-bit version of it looks like a
+/// different font, and worse.
+///
+/// Returns the width and height written, or nothing if the buffer is too
+/// small. A character the font does not have comes back as `?`, which is
+/// what the console does with one.
+pub fn glyph(c: char, into: &mut [u8]) -> Option<(usize, usize)> {
+    let w = get_raster_width(WEIGHT, HEIGHT);
+    let h = HEIGHT.val();
+    if into.len() < w * h {
+        return None;
+    }
+    into[..w * h].fill(0);
+    let r = get_raster(c, WEIGHT, HEIGHT).or_else(|| get_raster('?', WEIGHT, HEIGHT))?;
+    for (dy, row) in r.raster().iter().enumerate() {
+        for (dx, &p) in row.iter().enumerate() {
+            if dy < h && dx < w {
+                into[dy * w + dx] = p;
+            }
+        }
+    }
+    Some((w, h))
+}
+
+/// How wide one character is and how tall a line is, for a caller
+/// outside this module that is laying text out.
+pub fn glyph_size() -> (usize, usize) {
+    (get_raster_width(WEIGHT, HEIGHT), HEIGHT.val() + LINE_GAP)
+}
+
 pub fn cursor() -> (usize, usize) {
     let guard = SCREEN.lock();
     match guard.as_ref() {

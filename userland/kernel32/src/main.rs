@@ -2784,6 +2784,7 @@ const SYS_MAP: u64 = 28;
 const SYS_WINDOW: u64 = 29;
 const SYS_KEY: u64 = 30;
 const SYS_TRUNCATE: u64 = 31;
+const SYS_GLYPH: u64 = 32;
 
 /// A handle with this in its high byte is one end of a pipe, and the
 /// extra bit says which end. The kernel uses the same encoding, because
@@ -3709,4 +3710,20 @@ pub extern "win64" fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "win64" fn muninn_key() -> u64 {
     unsafe { call(SYS_KEY, 0, 0, 0) }
+}
+
+/// One character's shape, for `gdi32`.
+///
+/// The font is the kernel's, because the console needs glyphs before
+/// there is a userland at all. A library that draws text asks for them
+/// rather than carrying a second copy of the same font - which would be
+/// both larger and, the first time one was updated and the other was
+/// not, visibly different.
+///
+/// One intensity byte a pixel. With a null buffer it reports the size of
+/// a character cell and writes nothing, which is what a caller laying
+/// text out needs before it draws any.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_glyph(ch: u32, into: *mut u8, max: u64) -> u64 {
+    unsafe { call(SYS_GLYPH, ch as u64, into as u64, max) }
 }

@@ -260,4 +260,5 @@ rustflags = [
     "-C", "link-arg=--undefined=muninn_window",
     "-C", "link-arg=--undefined=muninn_key",
     "-C", "link-arg=--undefined=SwitchToThread",
+    "-C", "link-arg=--undefined=muninn_glyph",
 ]

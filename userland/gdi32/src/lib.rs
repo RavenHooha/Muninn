@@ -7,8 +7,13 @@
 //! emulator and a video player all do exactly that, and none of them
 //! touch a brush or a pen.
 //!
+//! Text is drawn with the kernel's own font - the one the console uses -
+//! because a second copy of a font is a second thing to keep in step.
+//! There is one font at one size: `CreateFont` returns a handle that
+//! means "the font" and selecting it changes nothing.
+//!
 //! What is not here, said plainly: no pens, no paths, no regions, no
-//! fonts, no `TextOut`, no transforms, no stretching that actually
+//! font selection, no transforms, no stretching that actually
 //! scales - `StretchDIBits` copies and clips rather than resampling, and
 //! a program asking for a different size than the source gets the
 //! overlapping part. A program that draws through GDI primitives rather
@@ -30,10 +35,26 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 type Handle = *mut c_void;
 
+/// The compiler emits a call to this to zero the glyph buffer, and there
+/// is no C runtime here to provide one. Volatile so it is not recognised
+/// and turned back into a call to itself.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, n: usize) -> *mut u8 {
+    unsafe {
+        let mut i = 0;
+        while i < n {
+            dst.add(i).write_volatile(value as u8);
+            i += 1;
+        }
+    }
+    dst
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64;
     fn VirtualAlloc(at: *mut c_void, bytes: usize, kind: u32, protect: u32) -> *mut c_void;
+    fn muninn_glyph(ch: u32, into: *mut u8, max: u64) -> u64;
 }
 
 const BY_BUFFER: u64 = 4;
@@ -424,4 +445,150 @@ pub extern "system" fn DllMain(_module: *mut c_void, _reason: u32, _reserved: *m
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop { core::hint::spin_loop(); }
+}
+
+// ---- text ------------------------------------------------------------
+//
+// One font, fixed width, from the kernel - see `muninn_glyph`. No font
+// selection, no sizes, no styles: `CreateFont` and `SelectObject` on a
+// font do nothing, and a program asking for 24-point bold gets the one
+// font at the one size. That is a real limitation and a visible one,
+// which is better than a program drawing nothing.
+
+/// How a program's text colour and background are remembered.
+///
+/// Per device context on Windows, and globally here: a context is a
+/// pointer with nowhere to keep them. A program that sets a colour,
+/// draws to two contexts and expects them to differ will be
+/// disappointed, and nothing here does that.
+static TEXT_COLOUR: AtomicUsize = AtomicUsize::new(0x00FF_FFFF);
+static BACK_COLOUR: AtomicUsize = AtomicUsize::new(0x0000_0000);
+/// `TRANSPARENT` is 1 and `OPAQUE` is 2. Opaque is the default, as on
+/// Windows.
+static BACK_MODE: AtomicUsize = AtomicUsize::new(2);
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetTextColor(_dc: Handle, colour: u32) -> u32 {
+    TEXT_COLOUR.swap((colour & 0x00FF_FFFF) as usize, Ordering::Relaxed) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetBkColor(_dc: Handle, colour: u32) -> u32 {
+    BACK_COLOUR.swap((colour & 0x00FF_FFFF) as usize, Ordering::Relaxed) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetBkMode(_dc: Handle, mode: i32) -> i32 {
+    BACK_MODE.swap(mode as usize, Ordering::Relaxed) as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetTextColor(_dc: Handle) -> u32 {
+    TEXT_COLOUR.load(Ordering::Relaxed) as u32
+}
+
+/// Draws a string, one glyph at a time, blended against what is there.
+///
+/// The font is antialiased - an intensity per pixel rather than a bit -
+/// so each pixel is a mix of the text colour and whatever it is being
+/// drawn over. Rounding that to on-or-off would make it look like a
+/// different and worse font, which is most of the reason the kernel
+/// hands over intensities rather than a bitmap.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn TextOutA(
+    dc: Handle, x: i32, y: i32, text: *const u8, count: i32,
+) -> i32 {
+    unsafe {
+        if text.is_null() || count <= 0 {
+            return 0;
+        }
+        let Some((at, surface_w, surface_h)) = surface(dc) else {
+            return 0;
+        };
+
+        let fg = TEXT_COLOUR.load(Ordering::Relaxed) as u32;
+        let bg = BACK_COLOUR.load(Ordering::Relaxed) as u32;
+        let opaque = BACK_MODE.load(Ordering::Relaxed) != 1;
+        let channel = |c: u32, i: usize| ((c >> (16 - 8 * i)) & 0xFF) as u16;
+
+        let mut shape = [0u8; 1024];
+        let mut pen = x;
+        for n in 0..count as usize {
+            let ch = text.add(n).read_volatile() as u32;
+            let size = muninn_glyph(ch, shape.as_mut_ptr(), shape.len() as u64);
+            if size == REFUSED {
+                return 0;
+            }
+            let gw = (size & 0xFFFF_FFFF) as usize;
+            let gh = (size >> 32) as usize;
+            for row in 0..gh {
+                let into_y = y + row as i32;
+                if into_y < 0 || into_y as usize >= surface_h {
+                    continue;
+                }
+                for col in 0..gw {
+                    let into_x = pen + col as i32;
+                    if into_x < 0 || into_x as usize >= surface_w {
+                        continue;
+                    }
+                    let weight = shape[row * gw + col] as u16;
+                    if weight == 0 && !opaque {
+                        continue;
+                    }
+                    let into = ((into_y as usize) * surface_w + into_x as usize) * 4;
+                    for i in 0..3 {
+                        // The background is the colour that was set when
+                        // the mode is opaque, and whatever is already
+                        // there when it is not.
+                        let under = if opaque {
+                            channel(bg, i)
+                        } else {
+                            at.add(into + (2 - i)).read_volatile() as u16
+                        };
+                        let over = channel(fg, i);
+                        let mixed = (over * weight + under * (255 - weight)) / 255;
+                        // The surface is blue, green, red; the colour is
+                        // red, green, blue - so the index runs the other
+                        // way.
+                        at.add(into + (2 - i)).write_volatile(mixed as u8);
+                    }
+                    at.add(into + 3).write_volatile(0);
+                }
+            }
+            pen += gw as i32;
+        }
+        present_if_window(dc);
+        1
+    }
+}
+
+/// How wide a string would be, which is what a program laying text out
+/// asks before it draws any.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetTextExtentPoint32A(
+    _dc: Handle, _text: *const u8, count: i32, size: *mut i32,
+) -> i32 {
+    unsafe {
+        if size.is_null() || count < 0 {
+            return 0;
+        }
+        let cell = muninn_glyph('M' as u32, core::ptr::null_mut(), 0);
+        let w = (cell & 0xFFFF_FFFF) as i32;
+        let h = (cell >> 32) as i32;
+        *size = w * count;
+        *size.add(1) = h;
+        1
+    }
+}
+
+/// A font. There is one, so this is a handle that means "the font" and
+/// selecting it changes nothing.
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateFontA(
+    _height: i32, _width: i32, _escapement: i32, _orientation: i32,
+    _weight: i32, _italic: u32, _underline: u32, _strikeout: u32,
+    _charset: u32, _precision: u32, _clip: u32, _quality: u32,
+    _pitch: u32, _face: *const u8,
+) -> Handle {
+    0x0200_0001 as Handle
 }

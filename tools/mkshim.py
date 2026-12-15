@@ -96,6 +96,7 @@ WANTED = [
     "muninn_window",
     "muninn_key",
     "SwitchToThread",
+    "muninn_glyph",
 ]
 
 TABLE_AT = 0
