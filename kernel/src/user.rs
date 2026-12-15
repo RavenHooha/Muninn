@@ -1966,7 +1966,16 @@ pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Librar
         at += 1;
         let imp = &imp;
         let lower = imp.library.to_ascii_lowercase();
-        if lower.starts_with("kernel32") || lower.starts_with("api-ms-win-core") {
+        // Resolved against the shim rather than loaded: the shim is
+        // kernel32 and ntdll both, which is not how Windows splits them
+        // and is how this system has always had them - `NtWriteFile` and
+        // `RtlNtStatusToDosError` have been in there from the start.
+        // `__C_specific_handler` is the one that made it matter: the
+        // compiler names ntdll for it in every `__try` it emits.
+        if lower.starts_with("kernel32")
+            || lower.starts_with("ntdll")
+            || lower.starts_with("api-ms-win-core")
+        {
             continue;
         }
         // Which file to actually open, which is not always the name the
@@ -2629,4 +2638,72 @@ pub unsafe fn virtual_alloc(at: u64, bytes: u64, commit: bool) -> Option<u64> {
         }
     }
     Some(base)
+}
+
+/// Prints what nobody caught, with the call stack of where it happened.
+///
+/// Reached from the program's own dispatcher once it has walked every
+/// frame and found nothing that wanted the exception. Before exceptions
+/// existed this was the fault report, printed from the fault handler;
+/// now the fault is delivered first and the report only happens if the
+/// delivery came to nothing - which is the right order, because a caught
+/// exception is a program working and should print nothing at all.
+///
+/// # Safety
+/// Called from a system call, with the faulting process's tables active.
+pub unsafe fn report_unhandled(record: u64, context: u64) {
+    const REC_CODE: u64 = 0;
+    const REC_ADDRESS: u64 = 16;
+    const CTX_RAX: u64 = 0x78;
+    const CTX_RSP: u64 = 0x98;
+    const CTX_RIP: u64 = 0xF8;
+
+    if !readable(record, 152) || !readable(context, crate::seh::CONTEXT_SIZE as u64) {
+        crate::serial_println!("  an exception nobody caught, and no record of it");
+        return;
+    }
+    let (code, at) = unsafe {
+        (
+            ((record + REC_CODE) as *const u32).read_unaligned(),
+            ((record + REC_ADDRESS) as *const u64).read_unaligned(),
+        )
+    };
+    crate::serial_println!("");
+    crate::serial_println!("  nothing caught {:#010x}, raised at {:#x}", code, at);
+
+    let Some(process) = crate::process::current() else { return };
+    if process.functions_size < 12 || process.image_size == 0 {
+        return;
+    }
+    if !readable(PE_BASE, process.image_size as u64) {
+        return;
+    }
+    let image =
+        unsafe { core::slice::from_raw_parts(PE_BASE as *const u8, process.image_size as usize) };
+    let mut reg = [0u64; 16];
+    unsafe {
+        for (i, v) in reg.iter_mut().enumerate() {
+            *v = ((context + CTX_RAX + i as u64 * 8) as *const u64).read_unaligned();
+        }
+    }
+    let start = crate::unwind::Frame {
+        rip: unsafe { ((context + CTX_RIP) as *const u64).read_unaligned() },
+        rsp: unsafe { ((context + CTX_RSP) as *const u64).read_unaligned() },
+        reg,
+    };
+    crate::serial_println!("  call stack");
+    let depth = crate::unwind::walk(
+        image,
+        process.functions_rva,
+        process.functions_size,
+        PE_BASE,
+        start,
+        32,
+        |n, frame| {
+            crate::serial_println!("    {:>2}  {:#018x}  rsp {:#018x}  the program + {:#x}",
+                                   n, frame.rip, frame.rsp,
+                                   frame.rip.wrapping_sub(PE_BASE));
+        },
+    );
+    crate::interrupts::LAST_DEPTH.store(depth, core::sync::atomic::Ordering::Relaxed);
 }

@@ -97,6 +97,10 @@ WANTED = [
     "muninn_key",
     "SwitchToThread",
     "muninn_glyph",
+    "muninn_dispatch",
+    "RtlRestoreContext",
+    "RtlUnwindEx",
+    "RaiseException",
 ]
 
 TABLE_AT = 0

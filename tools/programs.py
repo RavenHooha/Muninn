@@ -70,6 +70,23 @@ PROGRAMS = [
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),
 ]
 
+# The one program that is not a cargo crate, because what it tests is
+# something Rust cannot express: `__try`/`__except` is a Microsoft C
+# extension, and the table the compiler emits for it is what
+# `__C_specific_handler` reads. A hand-forged table would test this
+# project's idea of the format rather than the compiler's.
+#
+# Built by `userland/trytest/build.sh`, which xtask runs.
+C_PROGRAMS = [
+    ("trytest", "trytest.exe", "TRYTEST.EXE"),
+]
+
+
+def c_built_path(root, crate, built):
+    import os
+    return os.path.join(root, "userland", crate, "out", built)
+
+
 # The libraries, which are built the same way and are not programs: the
 # loader finds them by name when something imports from them.
 LIBRARIES = [

@@ -174,6 +174,23 @@ pub const SYS_REST: u64 = 33;
 /// both. Only a pipe handle can be cloned; anything else comes back
 /// unchanged, which is what every other handle here already behaved as.
 pub const SYS_CLONE: u64 = 34;
+/// `handler(what, address)` - the program's own exception dispatcher.
+///
+/// `what` 0 registers it, 1 says a dispatch has finished, 2 says nothing
+/// wanted the exception. Without the second, a program that handles four
+/// faults is treated as one whose handler is itself faulting, which is
+/// the only way to tell those apart from here. Without the third, an
+/// exception nobody caught would end the program quietly and the fault
+/// report - the one with the call stack in it - would never be printed.
+pub const SYS_HANDLER: u64 = 35;
+/// `unwind(context, out)` - one frame, from the program's own tables.
+///
+/// What `RtlVirtualUnwind` does. The parsing stays in the kernel because
+/// it was already here for fault reports and because a program whose
+/// tables are corrupt should get a refusal rather than a kernel that
+/// followed them; the deciding - which handler to call, where to
+/// transfer - is ring 3's, because it means running the program's code.
+pub const SYS_UNWIND: u64 = 36;
 
 /// A handle with this in its high byte is one end of a pipe. The low
 /// bits are which open handle, not which pipe: two handles can name the
@@ -513,6 +530,32 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
         SYS_WINDOW => window_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_KEY => crate::input::key().map_or(0, |c| c as u64),
+        SYS_HANDLER => match crate::process::current() {
+            Some(p) => match r.rdi {
+                0 => {
+                    p.dispatcher.store(r.rsi, Ordering::Relaxed);
+                    0
+                }
+                1 => {
+                    let depth = p.dispatching.load(Ordering::Relaxed);
+                    p.dispatching.store(depth.saturating_sub(1), Ordering::Relaxed);
+                    0
+                }
+                // Nothing handled it. This is the second chance: on
+                // Windows an unhandled exception goes to the debugger
+                // and then to the default handler, which reports and
+                // ends the process. There is no debugger here, so the
+                // report is the whole of it - and it is the one with
+                // the call stack.
+                2 => {
+                    unsafe { crate::user::report_unhandled(r.rsi, r.rdx) };
+                    0
+                }
+                _ => REFUSED,
+            },
+            None => REFUSED,
+        },
+        SYS_UNWIND => unwind_one(r.rdi, r.rsi, r.rdx),
         SYS_CLONE => match pipe_slot(r.rdi) {
             Some(h) => match crate::pipe::duplicate(h) {
                 Some(made) => PIPE_MARK | made as u64,
@@ -730,6 +773,129 @@ fn write(ptr: u64, len: u64) -> u64 {
 /// a width and a height does it with one register.
 fn return_pair(low: u64, high: u64) -> u64 {
     (low & 0xFFFF_FFFF) | (high << 32)
+}
+
+/// What `RtlVirtualUnwind` reports back: where the frame it just left
+/// started, and the language handler for it if there is one.
+///
+/// Laid out here and read by the shim, so it is written down in both
+/// places - there is no header to share.
+#[repr(C)]
+struct Unwound {
+    establisher_frame: u64,
+    handler: u64,
+    handler_data: u64,
+    image_base: u64,
+}
+
+/// Takes one frame off a `CONTEXT` the program owns.
+///
+/// The context is updated in place, which is what the real call does -
+/// a caller walks by handing the same structure back repeatedly.
+fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
+    const CONTEXT_RAX: u64 = 0x78;
+    const CONTEXT_RSP: u64 = 0x98;
+    const CONTEXT_RIP: u64 = 0xF8;
+
+    let looking_up = context == 0;
+    if !looking_up && !crate::user::writable(context, crate::seh::CONTEXT_SIZE as u64) {
+        return REFUSED;
+    }
+    if out != 0 && !crate::user::writable(out, core::mem::size_of::<Unwound>() as u64) {
+        return REFUSED;
+    }
+    let Some(process) = crate::process::current() else {
+        return REFUSED;
+    };
+    if process.functions_size < 12 || process.image_size == 0 {
+        return REFUSED;
+    }
+    let base = crate::user::PE_BASE;
+    if !crate::user::readable(base, process.image_size as u64) {
+        return REFUSED;
+    }
+    let image =
+        unsafe { core::slice::from_raw_parts(base as *const u8, process.image_size as usize) };
+
+    let table = process.functions_rva as usize
+        ..(process.functions_rva + process.functions_size) as usize;
+
+    // A lookup, not a step: which entry covers an address, which is what
+    // `RtlLookupFunctionEntry` is for. The entry's address is reported
+    // because that is what the call hands back - a pointer into the
+    // image, which the caller may read.
+    if looking_up {
+        let Some(rva) = pc.checked_sub(base) else {
+            return REFUSED;
+        };
+        let count = (table.end - table.start) / 12;
+        let mut found = None;
+        for i in 0..count {
+            let at = table.start + i * 12;
+            let begin = u32::from_le_bytes(match image.get(at..at + 4) {
+                Some(b) => [b[0], b[1], b[2], b[3]],
+                None => break,
+            });
+            let end = u32::from_le_bytes(match image.get(at + 4..at + 8) {
+                Some(b) => [b[0], b[1], b[2], b[3]],
+                None => break,
+            });
+            if (rva as u32) >= begin && (rva as u32) < end {
+                found = Some(base + at as u64);
+                break;
+            }
+        }
+        let Some(entry) = found else { return REFUSED };
+        let handler = crate::unwind::handler_for(image, table, base, pc);
+        if out != 0 {
+            unsafe {
+                (out as *mut Unwound).write_unaligned(Unwound {
+                    establisher_frame: entry,
+                    handler: handler.map_or(0, |(h, _)| h),
+                    handler_data: handler.map_or(0, |(_, d)| d),
+                    image_base: base,
+                });
+            }
+        }
+        return 0;
+    }
+
+    let mut reg = [0u64; 16];
+    unsafe {
+        for (i, v) in reg.iter_mut().enumerate() {
+            *v = ((context + CONTEXT_RAX + i as u64 * 8) as *const u64).read_unaligned();
+        }
+    }
+    let frame = crate::unwind::Frame {
+        rip: unsafe { ((context + CONTEXT_RIP) as *const u64).read_unaligned() },
+        rsp: unsafe { ((context + CONTEXT_RSP) as *const u64).read_unaligned() },
+        reg,
+    };
+
+    // The frame being left, which is what a handler is told about - and
+    // which is the stack pointer *before* this frame is undone.
+    let establisher = frame.rsp;
+    let handler = crate::unwind::handler_for(image, table.clone(), base, frame.rip);
+    let Some(next) = crate::unwind::step(image, table, base, &frame) else {
+        return REFUSED;
+    };
+
+    unsafe {
+        for (i, v) in next.reg.iter().enumerate() {
+            ((context + CONTEXT_RAX + i as u64 * 8) as *mut u64).write_unaligned(*v);
+        }
+        ((context + CONTEXT_RIP) as *mut u64).write_unaligned(next.rip);
+        ((context + CONTEXT_RSP) as *mut u64).write_unaligned(next.rsp);
+        if out != 0 {
+            (out as *mut Unwound).write_unaligned(Unwound {
+                establisher_frame: establisher,
+                handler: handler.map_or(0, |(h, _)| h),
+                handler_data: handler.map_or(0, |(_, d)| d),
+                image_base: base,
+            });
+        }
+    }
+    0
 }
 
 /// Zero, named so the branch above reads as an answer rather than a

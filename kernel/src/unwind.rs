@@ -309,3 +309,50 @@ pub fn walk(
     }
     depth
 }
+
+/// The language handler for the function covering an address, and where
+/// its own data starts.
+///
+/// A function's unwind information may name a handler - that is what
+/// `__try` compiles to - and the bytes after the chained-entry slot are
+/// that handler's to interpret. The two come together because they are
+/// read from the same place and are meaningless apart.
+///
+/// Returns absolute addresses, because the caller is going to call one.
+pub fn handler_for(
+    image: &[u8],
+    table: core::ops::Range<usize>,
+    base: u64,
+    rip: u64,
+) -> Option<(u64, u64)> {
+    const UNW_FLAG_EHANDLER: u8 = 0x1;
+    const UNW_FLAG_UHANDLER: u8 = 0x2;
+
+    let rva = rip.checked_sub(base)? as u32;
+    let mut function = function_for(image, table, rva)?;
+    // Down the chain, because a chained entry has no handler of its own:
+    // the flags that matter are the ones on the entry at the end.
+    for _ in 0..8 {
+        let info_at = function.info as usize;
+        let version_flags = read_u8(image, info_at)?;
+        let flags = version_flags >> 3;
+        let count = read_u8(image, info_at + 2)? as usize;
+        if flags & UNW_FLAG_CHAININFO != 0 {
+            let after = info_at + 4 + (count + 1) / 2 * 4;
+            function = Function {
+                begin: read_u32(image, after)?,
+                end: read_u32(image, after + 4)?,
+                info: read_u32(image, after + 8)?,
+            };
+            continue;
+        }
+        if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) == 0 {
+            return None;
+        }
+        // The handler's address, then the bytes it owns.
+        let at = info_at + 4 + (count + 1) / 2 * 4;
+        let handler_rva = read_u32(image, at)?;
+        return Some((base + handler_rva as u64, base + (at + 4) as u64));
+    }
+    None
+}

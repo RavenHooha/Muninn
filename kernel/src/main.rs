@@ -62,6 +62,7 @@ mod percpu;
 pub mod pmu;
 pub mod runqueue;
 pub mod screen;
+pub mod seh;
 pub mod shell;
 pub mod shm;
 pub mod smp;
@@ -2021,6 +2022,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_large_file();
     waiting_gives_up_the_core();
     a_stack_walk();
+    catching_an_exception();
     a_window();
 
     match exec::pending() {
@@ -3784,10 +3786,15 @@ fn a_stack_walk() {
         }
     }
 
-    // It is supposed to fault. Exiting cleanly means the null write did
-    // not happen, and then there was no stack to walk.
-    if thread::status(slot) != user::FAULTED {
-        serial_println!("  it exited with {} instead of faulting", thread::status(slot));
+    // It is supposed to fault and nothing is supposed to catch it, so it
+    // ends with the exception's own code. It used to end with FAULTED,
+    // because the kernel stopped it directly; now the fault is offered to
+    // the program first, nothing wants it, and the program exits with
+    // what it was not expecting - which is what Windows does.
+    const ACCESS_VIOLATION: u64 = 0xC000_0005;
+    let status = thread::status(slot);
+    if status != ACCESS_VIOLATION && status != user::FAULTED {
+        serial_println!("  it exited with {:#x} instead of being stopped", status);
         check::record("a faulting program's stack is walked", false,
                       "the program did not fault, so nothing was walked");
         return;
@@ -3801,5 +3808,72 @@ fn a_stack_walk() {
     } else {
         check::record("a faulting program's stack is walked", false,
                       "the walk stopped before it had left the faulting function");
+    }
+}
+
+/// A program that catches a fault, which is a different thing from a
+/// program that survives one.
+///
+/// `TRYTEST.EXE` is C, compiled by the Microsoft compiler, because what
+/// it tests is something Rust cannot express: `__try`/`__except` is a
+/// Microsoft extension and the table it emits is what
+/// `__C_specific_handler` reads. A table forged by hand would test this
+/// project's idea of the format rather than the compiler's, which is the
+/// only idea that matters.
+///
+/// Four things, and each can pass while the others fail:
+///
+/// - A null-pointer write caught by a filter that asks what the
+///   exception was before deciding. The kernel has to turn the fault
+///   into an exception, put it on the program's own stack, and resume
+///   the program in its own dispatcher.
+/// - A `__finally` block running on the way out. It runs during the
+///   unwind, not the search, and a walk that starts in the wrong place
+///   skips every one of them - which it did.
+/// - `RaiseException`, which a program calls deliberately and which has
+///   to arrive by the same path as a fault.
+/// - A nested block whose inner filter declines. A filter returning
+///   zero must not be read as a catch, which is the mistake that sends
+///   every exception to the first handler it meets.
+fn catching_an_exception() {
+    serial_println!("");
+    serial_println!("  ---- catching an exception ----");
+
+    const PROGRAM: &str = "TRYTEST.EXE";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("a program catches its own faults",
+                      "TRYTEST.EXE is not on this disk");
+        return;
+    }
+
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record("a program catches its own faults", false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record("a program catches its own faults", false,
+                          "it did not finish within ten seconds");
+            return;
+        }
+    }
+
+    match thread::status(slot) {
+        7 => check::record("a program catches its own faults", true,
+                           "a fault, a finally block, a raised exception and a declining filter all behaved"),
+        user::FAULTED => check::record("a program catches its own faults", false,
+                                       "the kernel stopped it, so nothing caught anything"),
+        other if (40..=44).contains(&other) => {
+            serial_println!("  {} of the four behaved", other - 40);
+            check::record("a program catches its own faults", false,
+                          "some of it was caught and some of it was not");
+        }
+        other => {
+            serial_println!("  it exited with {}", other);
+            check::record("a program catches its own faults", false,
+                          "it ended in a way that says the exception went somewhere unexpected");
+        }
     }
 }

@@ -133,23 +133,26 @@ fault_stub!(stub_general_protection -> on_general_protection, error);
 fault_stub!(stub_page_fault -> on_page_fault, error);
 fault_stub!(stub_double_fault -> on_double_fault, error);
 
-extern "C" fn on_divide_error(f: &Frame) -> ! {
-    fault("divide error", f, false)
+extern "C" fn on_divide_error(f: *mut Frame) -> ! {
+    let frame = unsafe { &*f };
+    fault("divide error", 0, f, false)
 }
 
-extern "C" fn on_invalid_opcode(f: &Frame) -> ! {
-    fault("invalid opcode", f, false)
+extern "C" fn on_invalid_opcode(f: *mut Frame) -> ! {
+    let frame = unsafe { &*f };
+    fault("invalid opcode", 6, f, false)
 }
 
-extern "C" fn on_general_protection(f: &Frame) -> ! {
-    user_fault_returns("general protection fault", f);
+extern "C" fn on_general_protection(f: *mut Frame) -> ! {
+    let frame = unsafe { &*f };
+    user_fault_returns("general protection fault", 13, f);
     open_the_output();
     serial_println!("");
     serial_println!("  === GENERAL PROTECTION FAULT ===");
     // The error code names a selector when the fault came from loading
     // one, and is zero when the instruction was simply not allowed.
-    if f.error != 0 {
-        serial_println!("  blamed on selector {:#x}", f.error);
+    if frame.error != 0 {
+        serial_println!("  blamed on selector {:#x}", frame.error);
     } else {
         serial_println!("  no selector named - the instruction itself was refused");
     }
@@ -162,27 +165,29 @@ extern "C" fn on_general_protection(f: &Frame) -> ! {
     // machine triple faults, and everything that had not been printed
     // yet is gone. The trace is the part that says why; it goes first.
     crate::trace::dump(64);
-    registers(f);
+    registers(frame);
     halt();
 }
 
-extern "C" fn on_double_fault(f: &Frame) -> ! {
+extern "C" fn on_double_fault(f: *mut Frame) -> ! {
+    let frame = unsafe { &*f };
     open_the_output();
     serial_println!("");
     serial_println!("  === DOUBLE FAULT ===");
     serial_println!("  the handler for the first fault faulted too.");
-    registers(f);
+    registers(frame);
     halt();
 }
 
-extern "C" fn on_page_fault(f: &Frame) -> ! {
+extern "C" fn on_page_fault(f: *mut Frame) -> ! {
+    let frame = unsafe { &*f };
     // Decoded before the ring 3 path can take the fault away, because
     // "page fault in ring 3 at 0" was being read as the address and is
     // the instruction pointer. They are different numbers and only one
     // of them was ever printed.
-    if f.cs & 3 == 3 && crate::user::running() && crate::user::verbose_faults() {
+    if frame.cs & 3 == 3 && crate::user::running() && crate::user::verbose_faults() {
         open_the_output();
-        let code = PageFaultErrorCode::from_bits_truncate(f.error);
+        let code = PageFaultErrorCode::from_bits_truncate(frame.error);
         match x86_64::registers::control::Cr2::read() {
             Ok(addr) => serial_println!("  touching   {:?}", addr),
             Err(_) => serial_println!("  touching   (non-canonical address)"),
@@ -198,9 +203,9 @@ extern "C" fn on_page_fault(f: &Frame) -> ! {
             if code.contains(PageFaultErrorCode::INSTRUCTION_FETCH) { ", fetching an instruction" } else { "" },
         );
     }
-    user_fault_returns("page fault", f);
+    user_fault_returns("page fault", 14, f);
     open_the_output();
-    let code = PageFaultErrorCode::from_bits_truncate(f.error);
+    let code = PageFaultErrorCode::from_bits_truncate(frame.error);
     serial_println!("");
     serial_println!("  === PAGE FAULT ===");
     match x86_64::registers::control::Cr2::read() {
@@ -224,7 +229,7 @@ extern "C" fn on_page_fault(f: &Frame) -> ! {
     // then faults inside the fault handler, the machine triple faults,
     // and everything not yet printed is lost. That is what hid this.
     crate::trace::dump(64);
-    registers(f);
+    registers(frame);
     halt();
 }
 
@@ -316,11 +321,122 @@ fn open_the_output() {
 ///
 /// A fault from ring 0 still halts. That one is ours, and continuing
 /// past a kernel bug is how a diagnosable fault becomes a mystery.
-fn user_fault_returns(what: &str, f: &Frame) {
+/// Puts the processor back in ring 3 with the frame as it now stands.
+///
+/// The stubs above never return - they `call` the handler and trap - so
+/// resuming a program means doing the return by hand: restore every
+/// register from the frame the stub pushed and `iretq`. The order is the
+/// stub's push order read backwards, which is also the order the `Frame`
+/// struct lists them in, so the two cannot drift without the struct
+/// changing.
+///
+/// No `swapgs`, because the stubs do not do one on the way in: a fault
+/// handler here runs with whatever GS base ring 3 had.
+#[unsafe(naked)]
+unsafe extern "C" fn resume(_frame: *mut Frame) -> ! {
+    core::arch::naked_asm!(
+        "mov rsp, rdi",
+        "pop r15", "pop r14", "pop r13", "pop r12",
+        "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rbp", "pop rdi", "pop rsi", "pop rdx",
+        "pop rcx", "pop rbx", "pop rax",
+        // The error code, which the processor pushed or a stub faked.
+        "add rsp, 8",
+        "iretq",
+    )
+}
+
+/// Hands a fault to the program's own handler, if it has one.
+///
+/// Returns only when it could not - because the program never registered
+/// a dispatcher, because it is already inside one, or because there is
+/// no room on its stack to describe the fault. Otherwise the processor
+/// is back in ring 3 and this never comes back.
+///
+/// This is what `__try`/`__except` is, seen from here: the program said
+/// it wanted the chance, so it gets the chance.
+fn offer_to_the_program(vector: u8, f: *mut Frame) {
+    use core::sync::atomic::Ordering;
+
+    // Read through the pointer, written through the pointer. Never a
+    // `&`, which is what made the writes disappear.
+    let frame = unsafe { &*f };
+
+    let Some(process) = crate::process::current() else { return };
+    let dispatcher = process.dispatcher.load(Ordering::Relaxed);
+    if dispatcher == 0 {
+        return;
+    }
+    // A fault inside the dispatcher is not something the dispatcher can
+    // be asked to handle. A few levels are allowed because a handler may
+    // legitimately touch memory that faults; beyond that it is a loop.
+    let depth = process.dispatching.load(Ordering::Relaxed);
+    if depth >= 4 {
+        crate::serial_println!("  the handler itself faulted {} deep - ending it", depth);
+        return;
+    }
+
+    let faulting = x86_64::registers::control::Cr2::read_raw();
+    let writing = vector == 14 && frame.error & 2 != 0;
+    let regs = crate::seh::Registers {
+        rip: frame.rip,
+        rsp: frame.rsp,
+        rflags: frame.rflags,
+        cs: frame.cs,
+        ss: frame.ss,
+        reg: [
+            frame.rax, frame.rcx, frame.rdx, frame.rbx,
+            frame.rsp, frame.rbp, frame.rsi, frame.rdi,
+            frame.r8, frame.r9, frame.r10, frame.r11,
+            frame.r12, frame.r13, frame.r14, frame.r15,
+        ],
+    };
+    let delivery = unsafe {
+        crate::seh::deliver(
+            dispatcher,
+            crate::seh::code_for(vector, frame.error),
+            if vector == 14 { Some(faulting) } else { None },
+            writing,
+            &regs,
+        )
+    };
+    let Some(delivery) = delivery else { return };
+
+    process.dispatching.store(depth + 1, Ordering::Relaxed);
+    // The frame is the stub's own push area, so writing to it is writing
+    // what `iretq` will load.
+    unsafe {
+        (*f).rip = delivery.rip;
+        (*f).rsp = delivery.rsp;
+        // The two arguments, in the registers this convention puts the
+        // first two in.
+        (*f).rcx = delivery.record;
+        (*f).rdx = delivery.context;
+        resume(f)
+    }
+}
+
+/// The frame is a pointer, not a shared reference.
+///
+/// Delivering an exception means rewriting the frame the stub pushed -
+/// that is how `iretq` is told where to go - and writing through a
+/// pointer derived from a `&` is undefined. The compiler is entitled to
+/// assume the referent does not change and to drop the stores, which is
+/// exactly what it did: the fault was delivered, the registers were
+/// written, and the processor returned to the faulting instruction
+/// because the writes were never emitted. Nothing warned, and the only
+/// symptom was the same fault arriving four times.
+fn user_fault_returns(what: &str, vector: u8, f: *mut Frame) {
+    let frame = unsafe { &*f };
     crate::trace!(Fault,
                   x86_64::registers::control::Cr2::read_raw(),
-                  f.rip, f.cs & 3);
-    if f.cs & 3 == 3 && crate::user::running() {
+                  frame.rip, frame.cs & 3);
+    if frame.cs & 3 == 3 && crate::user::running() {
+        // The program first, if it asked for the chance. Only when it
+        // did not, or could not be given it, is any of this printed -
+        // a caught exception is not a fault report, it is a program
+        // working.
+        offer_to_the_program(vector, f);
         open_the_output();
         crate::serial_println!("");
         // Both numbers, always. The instruction pointer says where the
@@ -329,8 +445,8 @@ fn user_fault_returns(what: &str, f: &Frame) {
         // sent me looking at the wrong half twice.
         match x86_64::registers::control::Cr2::read() {
             Ok(addr) if what.starts_with("page fault") => crate::serial_println!(
-                "  {} in ring 3 at {:#x}, touching {:#x}", what, f.rip, addr.as_u64()),
-            _ => crate::serial_println!("  {} in ring 3 at {:#x}", what, f.rip),
+                "  {} in ring 3 at {:#x}, touching {:#x}", what, frame.rip, addr.as_u64()),
+            _ => crate::serial_println!("  {} in ring 3 at {:#x}", what, frame.rip),
         }
         // The instruction itself. An "invalid opcode" is usually not a
         // corrupt jump - a Rust library built with panic=abort compiles
@@ -341,11 +457,11 @@ fn user_fault_returns(what: &str, f: &Frame) {
             let mut bytes = [0u8; 8];
             let mut ok = true;
             for (i, b) in bytes.iter_mut().enumerate() {
-                if !crate::user::readable(f.rip + i as u64, 1) {
+                if !crate::user::readable(frame.rip + i as u64, 1) {
                     ok = false;
                     break;
                 }
-                *b = unsafe { ((f.rip + i as u64) as *const u8).read_volatile() };
+                *b = unsafe { ((frame.rip + i as u64) as *const u8).read_volatile() };
             }
             if ok {
                 crate::serial_println!(
@@ -363,7 +479,7 @@ fn user_fault_returns(what: &str, f: &Frame) {
         // a fault report and it costs a table lookup per frame - there
         // is no reason to make somebody ask for it, and asking means
         // rebooting with a flag set.
-        unwound(f);
+        unwound(frame);
 
         // The registers too, when something asks for them. A ring 3
         // fault used to be one line, which is enough when the program
@@ -371,14 +487,14 @@ fn user_fault_returns(what: &str, f: &Frame) {
         // calling through a pointer somebody else filled in - the
         // faulting address says nothing, and the stack says who called.
         if crate::user::verbose_faults() {
-            registers(f);
+            registers(frame);
             crate::trace::dump(48);
             // TEMPORARY. Pattern, zero, or live - word by word around
             // the stack pointer.
-            if f.rsp > crate::user::PE_STACK
-                && f.rsp < crate::user::PE_STACK + crate::user::PE_STACK_SIZE
+            if frame.rsp > crate::user::PE_STACK
+                && frame.rsp < crate::user::PE_STACK + crate::user::PE_STACK_SIZE
             {
-                let base = f.rsp - 64;
+                let base = frame.rsp - 64;
                 for i in 0..24u64 {
                     let at = base + i * 8;
                     let v = unsafe { (at as *const u64).read_volatile() };
@@ -388,7 +504,7 @@ fn user_fault_returns(what: &str, f: &Frame) {
                         _ => "live",
                     };
                     crate::serial_println!("    {:#x} {:#018x} {}{}",
-                        at, v, tag, if at == f.rsp { "  <- rsp" } else { "" });
+                        at, v, tag, if at == frame.rsp { "  <- rsp" } else { "" });
                 }
             }
         }
@@ -396,15 +512,16 @@ fn user_fault_returns(what: &str, f: &Frame) {
     }
 }
 
-fn fault(what: &str, f: &Frame, has_error: bool) -> ! {
-    user_fault_returns(what, f);
+fn fault(what: &str, vector: u8, f: *mut Frame, has_error: bool) -> ! {
+    user_fault_returns(what, vector, f);
+    let frame = unsafe { &*f };
     open_the_output();
     serial_println!("");
     serial_println!("  === {} ===", what.to_uppercase());
     if has_error {
-        serial_println!("  error code {:#x}", f.error);
+        serial_println!("  error code {:#x}", frame.error);
     }
-    registers(f);
+    registers(frame);
     halt();
 }
 

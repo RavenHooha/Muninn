@@ -1001,6 +1001,13 @@ type DllMain = unsafe extern "win64" fn(base: u64, reason: u32, reserved: u64) -
 /// wrong about it later.
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn muninn_start(program_entry: u64) -> ! {
+    // Where the kernel should send a fault instead of ending the
+    // program. Registered before any of the program's own code runs,
+    // including a library's `DllMain` - a fault in one of those is as
+    // catchable as a fault anywhere else, and a program that registers
+    // this itself would be too late.
+    unsafe { call(SYS_HANDLER, 0, muninn_dispatch as usize as u64, 0) };
+
     let count = DLL_COUNT.load(Ordering::Relaxed).min(MAX_LIBRARIES);
     for i in 0..count {
         let lib = unsafe { (&raw const DLL_TABLE[i]).read() };
@@ -1598,18 +1605,15 @@ pub extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
     unsafe { *out = EPOCH_1601_TO_1970 + cycles / 300 };
 }
 
-// ---- structured exception handling ---------------------------------------
+// ---- what is left of the old stubs --------------------------------------
 //
-// Present so the runtime can take their addresses during startup, and
-// no further. A program that throws, faults, or unwinds will not be
-// saved by any of this - it will be stopped by the kernel, which is a
-// worse outcome than Windows gives and a better one than a stub that
-// pretends to have handled it and returns into a corrupted frame.
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetUnhandledExceptionFilter(_filter: *mut c_void) -> *mut c_void {
-    core::ptr::null_mut()
-}
+// The rest of structured exception handling is implemented at the bottom
+// of this file and works. These two are the C++ half: a throw goes
+// through `_CxxThrowException` into `__CxxFrameHandler3`, which reads
+// the compiler's own type tables to decide which `catch` matches. That
+// is a different and much larger thing, it sits on top of the machinery
+// below, and it is not here - so a C++ program that throws is still
+// stopped, and says so rather than returning into a corrupted frame.
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn AddVectoredExceptionHandler(
@@ -1617,50 +1621,6 @@ pub extern "win64" fn AddVectoredExceptionHandler(
     _handler: *mut c_void,
 ) -> *mut c_void {
     core::ptr::null_mut()
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn RtlCaptureContext(_context: *mut c_void) {}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn RtlLookupFunctionEntry(
-    _pc: u64,
-    base: *mut u64,
-    _history: *mut c_void,
-) -> *mut c_void {
-    if !base.is_null() {
-        unsafe { *base = IMAGE_BASE.load(Ordering::Relaxed) as u64 };
-    }
-    // No entry found. An unwinder that is told this stops walking,
-    // which is where it should stop.
-    core::ptr::null_mut()
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn RtlVirtualUnwind(
-    _flags: u32,
-    _base: u64,
-    _pc: u64,
-    _entry: *mut c_void,
-    _context: *mut c_void,
-    _handler_data: *mut *mut c_void,
-    _establisher: *mut u64,
-    _context_pointers: *mut c_void,
-) -> *mut c_void {
-    core::ptr::null_mut()
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn __C_specific_handler(
-    _record: *mut c_void,
-    _frame: *mut c_void,
-    _context: *mut c_void,
-    _dispatch: *mut c_void,
-) -> i32 {
-    // ExceptionContinueSearch: not mine, keep looking. Nothing else is
-    // looking, so this ends in the kernel stopping the program - which
-    // is the honest end for an exception nothing here can handle.
-    1
 }
 
 #[unsafe(no_mangle)]
@@ -2793,6 +2753,8 @@ const SYS_TRUNCATE: u64 = 31;
 const SYS_GLYPH: u64 = 32;
 const SYS_REST: u64 = 33;
 const SYS_CLONE: u64 = 34;
+const SYS_HANDLER: u64 = 35;
+const SYS_UNWIND: u64 = 36;
 
 /// A handle with this in its high byte is one end of a pipe, and the
 /// extra bit says which end. The kernel uses the same encoding, because
@@ -3737,4 +3699,648 @@ pub extern "win64" fn muninn_key() -> u64 {
 #[unsafe(no_mangle)]
 pub extern "win64" fn muninn_glyph(ch: u32, into: *mut u8, max: u64) -> u64 {
     unsafe { call(SYS_GLYPH, ch as u64, into as u64, max) }
+}
+
+// ---- exceptions ------------------------------------------------------
+//
+// Everything above this point happens because a program asked for it.
+// This happens because the processor did, and the whole arrangement
+// exists so that a program can say "if that goes wrong, come here" and
+// have it mean something.
+//
+// How it fits together. The processor faults; the kernel builds the two
+// structures Windows defines on the program's own stack and resumes it
+// at `muninn_dispatch` instead of ending it. From there everything is
+// ring 3, because it has to be: finding a handler means walking the
+// program's stack, and running one means jumping into the program's
+// code with the program's registers.
+//
+// The table parsing stays in the kernel - it was already there for
+// fault reports - and is reached through one call that does exactly what
+// `RtlVirtualUnwind` does. The deciding is here.
+//
+// What works: `__try`/`__except` with a filter, `__try`/`__finally`,
+// `RaiseException`, and an unhandled-exception filter. What does not:
+// C++ `throw`, which needs `__CxxFrameHandler3` - a different and much
+// larger thing that reads the compiler's own type tables, and which
+// sits on top of exactly this.
+
+/// How big a `CONTEXT` is, and where the registers are in it. Not this
+/// library's layout to choose: a program allocates one and passes a
+/// pointer.
+const CONTEXT_SIZE: usize = 1232;
+const CTX_RAX: usize = 0x78;
+const CTX_RSP: usize = 0x98;
+const CTX_RIP: usize = 0xF8;
+
+/// What a handler may answer.
+const CONTINUE_EXECUTION: i32 = 0;
+const CONTINUE_SEARCH: i32 = 1;
+
+/// `EXCEPTION_RECORD` fields this code reads.
+const REC_CODE: usize = 0;
+const REC_FLAGS: usize = 4;
+const REC_ADDRESS: usize = 16;
+
+/// Bit 1 of the flags: this pass is an unwind, not a search. A
+/// `__finally` block runs on the unwind and a `__except` filter runs on
+/// the search, and telling them apart is this bit.
+const EXCEPTION_UNWINDING: u32 = 0x2;
+const EXCEPTION_TARGET_UNWIND: u32 = 0x20;
+
+/// What the kernel writes back about the frame just left.
+#[repr(C)]
+struct Unwound {
+    establisher_frame: u64,
+    handler: u64,
+    handler_data: u64,
+    image_base: u64,
+}
+
+/// `DISPATCHER_CONTEXT`, which a language handler reads to find out
+/// where it is and what data is its own.
+#[repr(C)]
+pub struct DispatcherContext {
+    pub control_pc: u64,
+    pub image_base: u64,
+    pub function_entry: u64,
+    pub establisher_frame: u64,
+    pub target_ip: u64,
+    pub context: *mut u8,
+    pub language_handler: u64,
+    pub handler_data: u64,
+    pub history_table: u64,
+    pub scope_index: u32,
+    pub fill: u32,
+}
+
+/// `EXCEPTION_POINTERS`, which is what a filter is handed.
+#[repr(C)]
+pub struct ExceptionPointers {
+    pub record: *mut u8,
+    pub context: *mut u8,
+}
+
+type Handler = extern "win64" fn(*mut u8, u64, *mut u8, *mut DispatcherContext) -> i32;
+type Filter = extern "win64" fn(*mut ExceptionPointers, u64) -> i32;
+type Finally = extern "win64" fn(u8, u64);
+
+/// Fills a `CONTEXT` from the registers as they are right now.
+///
+/// `Rip` is this function's return address and `Rsp` is what the stack
+/// pointer will be once it has returned, because that is what the caller
+/// means by "where I am" - a context describing the inside of this
+/// function would unwind to itself.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn RtlCaptureContext(_context: *mut u8) {
+    core::arch::naked_asm!(
+        "mov [rcx + 0x78], rax",
+        "mov [rcx + 0x80], rcx",
+        "mov [rcx + 0x88], rdx",
+        "mov [rcx + 0x90], rbx",
+        "mov [rcx + 0xa0], rbp",
+        "mov [rcx + 0xa8], rsi",
+        "mov [rcx + 0xb0], rdi",
+        "mov [rcx + 0xb8], r8",
+        "mov [rcx + 0xc0], r9",
+        "mov [rcx + 0xc8], r10",
+        "mov [rcx + 0xd0], r11",
+        "mov [rcx + 0xd8], r12",
+        "mov [rcx + 0xe0], r13",
+        "mov [rcx + 0xe8], r14",
+        "mov [rcx + 0xf0], r15",
+        // The caller's instruction pointer and stack pointer, which are
+        // the return address and whatever is above it.
+        "mov rax, [rsp]",
+        "mov [rcx + 0xf8], rax",
+        "lea rax, [rsp + 8]",
+        "mov [rcx + 0x98], rax",
+        "pushfq",
+        "pop rax",
+        "mov [rcx + 0x44], eax",
+        // CONTEXT_FULL, so a handler knows which half is meaningful.
+        "mov dword ptr [rcx + 0x30], 0x100007",
+        "ret",
+    )
+}
+
+/// Loads a `CONTEXT` and goes there. Never returns.
+///
+/// The last step of catching something: the registers of the frame that
+/// is going to handle it, and a jump to the handler's code. Written as a
+/// `ret` into a pushed address because that is the only way to set the
+/// stack pointer and the instruction pointer in the same breath.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn RtlRestoreContext(_context: *mut u8, _record: *mut u8) -> ! {
+    core::arch::naked_asm!(
+        "mov r11, rcx",
+        // The target stack, with the target instruction pointer pushed
+        // on it so a `ret` goes there.
+        "mov rax, [r11 + 0xf8]",
+        "mov rsp, [r11 + 0x98]",
+        "sub rsp, 8",
+        "mov [rsp], rax",
+        "mov rax, [r11 + 0x78]",
+        "mov rbx, [r11 + 0x90]",
+        "mov rbp, [r11 + 0xa0]",
+        "mov rsi, [r11 + 0xa8]",
+        "mov rdi, [r11 + 0xb0]",
+        "mov r8,  [r11 + 0xb8]",
+        "mov r9,  [r11 + 0xc0]",
+        "mov r10, [r11 + 0xc8]",
+        "mov r12, [r11 + 0xd8]",
+        "mov r13, [r11 + 0xe0]",
+        "mov r14, [r11 + 0xe8]",
+        "mov r15, [r11 + 0xf0]",
+        "mov rcx, [r11 + 0x80]",
+        "mov rdx, [r11 + 0x88]",
+        // Last, because it is where everything else came from.
+        "mov r11, [r11 + 0xd0]",
+        "ret",
+    )
+}
+
+/// Takes one frame off a context, and says what handler the frame it
+/// left had.
+///
+/// This is `RtlVirtualUnwind` reduced to what a dispatcher needs. The
+/// real one takes nine arguments and can be asked not to update the
+/// context; nothing here wants either.
+unsafe fn unwind_step(context: *mut u8, out: *mut Unwound) -> bool {
+    unsafe { call(SYS_UNWIND, context as u64, out as u64, 0) != REFUSED }
+}
+
+/// Where a program's own last word goes, if it set one.
+static UNHANDLED: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
+    UNHANDLED.swap(filter, Ordering::Relaxed)
+}
+
+/// Unwinds to a frame and transfers control to it.
+///
+/// Called by a language handler that has decided to catch something.
+/// Walks from here down to the target frame, giving every handler on the
+/// way a chance to run its cleanup - which is what `__finally` is - and
+/// then jumps.
+///
+/// Never returns. A caller that treats it as though it might is wrong in
+/// a way that is hard to see, so it is typed that way.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RtlUnwindEx(
+    target_frame: u64,
+    target_ip: u64,
+    record: *mut u8,
+    return_value: u64,
+    context: *mut u8,
+    _history: u64,
+) -> ! {
+    unsafe {
+        // From where the exception happened, not from here.
+        //
+        // The real call starts at its own frame because on Windows it is
+        // reached through frames that themselves need unwinding. Here
+        // the dispatcher and the handler live in the shim, which has no
+        // function table - so a walk that started here would find
+        // nothing and stop, and every `__finally` between the fault and
+        // the handler would be skipped. Which is what happened: the
+        // cleanup block never ran.
+        //
+        // Walking from the exception's own context visits exactly the
+        // frames between the fault and the target, which are the ones
+        // with cleanup to do.
+        let mut local = [0u8; CONTEXT_SIZE];
+        let here = local.as_mut_ptr();
+        if context.is_null() {
+            ExitProcess(0xC000_0027)
+        }
+        core::ptr::copy_nonoverlapping(context as *const u8, here, CONTEXT_SIZE);
+
+        // Marked as an unwind, so a handler runs its cleanup rather than
+        // its filter. Without this every `__finally` on the way out is
+        // skipped and a program leaks whatever it was holding.
+        if !record.is_null() {
+            let flags = (record.add(REC_FLAGS) as *mut u32).read_unaligned();
+            (record.add(REC_FLAGS) as *mut u32).write_unaligned(flags | EXCEPTION_UNWINDING);
+        }
+
+        let mut out = Unwound {
+            establisher_frame: 0,
+            handler: 0,
+            handler_data: 0,
+            image_base: 0,
+        };
+        for _ in 0..64 {
+            // Already in the target frame: stop before leaving it. The
+            // registers in `here` are now what that function had, which
+            // is the whole reason to walk rather than jump.
+            let frame_rsp = (here.add(CTX_RSP) as *const u64).read_unaligned();
+            if frame_rsp == target_frame {
+                if !record.is_null() {
+                    let flags = (record.add(REC_FLAGS) as *mut u32).read_unaligned();
+                    (record.add(REC_FLAGS) as *mut u32)
+                        .write_unaligned(flags | EXCEPTION_TARGET_UNWIND);
+                }
+                break;
+            }
+            let control = (here.add(CTX_RIP) as *const u64).read_unaligned();
+            if !unwind_step(here, &mut out) {
+                break;
+            }
+            if out.handler != 0 {
+                let mut dispatch = DispatcherContext {
+                    control_pc: control,
+                    image_base: out.image_base,
+                    function_entry: 0,
+                    establisher_frame: out.establisher_frame,
+                    target_ip,
+                    context: here,
+                    language_handler: out.handler,
+                    handler_data: out.handler_data,
+                    history_table: 0,
+                    scope_index: 0,
+                    fill: 0,
+                };
+                let handler: Handler = core::mem::transmute(out.handler);
+                handler(record, out.establisher_frame, here, &mut dispatch);
+            }
+        }
+
+        // Control goes back with the *walked* context, not the one the
+        // exception arrived in.
+        //
+        // This is the part that is easy to get wrong and hard to see. The
+        // exception's context holds the callee-saved registers as they
+        // were deep inside the call that faulted; the walk restores them
+        // frame by frame, which is most of what the unwind codes are for.
+        // Jumping with the exception's copy puts the handling function
+        // back with somebody else's registers - and a variable the
+        // compiler had kept in one of them quietly reverts.
+        //
+        // It cost a confusing run: all four tests reported success and
+        // the total came out at two, because the counter they added to
+        // lived in `rbx`.
+        (here.add(CTX_RIP) as *mut u64).write_unaligned(target_ip);
+        (here.add(CTX_RSP) as *mut u64).write_unaligned(target_frame);
+        (here.add(CTX_RAX) as *mut u64).write_unaligned(return_value);
+        call(SYS_HANDLER, 1, 0, 0);
+        RtlRestoreContext(here, record)
+    }
+}
+
+/// The handler the Microsoft compiler emits for `__try`.
+///
+/// It is handed a table the compiler built: for each guarded region, the
+/// addresses it covers, a filter to ask, and where to go if the filter
+/// says yes. A `__finally` is the same shape with no target, and runs on
+/// the unwind rather than the search.
+///
+/// This is the one piece of the arrangement that is not an operating
+/// system's to define - it is the compiler's - and implementing it is
+/// what makes `__try` in a C program work rather than merely compile.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn __C_specific_handler(
+    record: *mut u8,
+    frame: u64,
+    context: *mut u8,
+    dispatch: *mut DispatcherContext,
+) -> i32 {
+    unsafe {
+        if record.is_null() || dispatch.is_null() {
+            return CONTINUE_SEARCH;
+        }
+        let flags = (record.add(REC_FLAGS) as *const u32).read_unaligned();
+        let unwinding = flags & EXCEPTION_UNWINDING != 0;
+        let base = (*dispatch).image_base;
+        let table = (*dispatch).handler_data as *const u32;
+        if table.is_null() {
+            return CONTINUE_SEARCH;
+        }
+        let count = table.read_unaligned() as usize;
+        // A table that claims thousands of regions is a table that is not
+        // one. The compiler emits a handful per function.
+        if count > 256 {
+            return CONTINUE_SEARCH;
+        }
+        let control = (*dispatch).control_pc.wrapping_sub(base) as u32;
+
+        for i in 0..count {
+            let entry = table.add(1 + i * 4);
+            let begin = entry.read_unaligned();
+            let end = entry.add(1).read_unaligned();
+            let filter = entry.add(2).read_unaligned();
+            let target = entry.add(3).read_unaligned();
+            if control < begin || control >= end {
+                continue;
+            }
+
+            if unwinding {
+                // A `__finally`: no target, and a body to run on the way
+                // out. A `__except` has a target and is not this pass's
+                // business.
+                if target == 0 && filter != 0 {
+                    let body: Finally = core::mem::transmute(base + filter as u64);
+                    // `TRUE` means "this is an abnormal termination",
+                    // which is what an unwind is.
+                    body(1, frame);
+                }
+                continue;
+            }
+
+            if target == 0 {
+                // A `__finally` on the search pass has nothing to say.
+                continue;
+            }
+
+            // A filter of 1 is `__except(1)` written out: take it
+            // without asking. Anything else is a function to call.
+            let verdict = if filter == 1 {
+                1
+            } else if filter == 0 {
+                0
+            } else {
+                let mut pointers = ExceptionPointers { record, context };
+                let f: Filter = core::mem::transmute(base + filter as u64);
+                f(&mut pointers, frame)
+            };
+
+            match verdict {
+                // EXCEPTION_EXECUTE_HANDLER. Unwind to this frame and
+                // go to the `__except` body, which never comes back
+                // here.
+                1 => RtlUnwindEx(frame, base + target as u64, record, 0, context, 0),
+                // EXCEPTION_CONTINUE_EXECUTION: put the program back
+                // where it faulted and let it try again.
+                -1 => return CONTINUE_EXECUTION,
+                _ => continue,
+            }
+        }
+        CONTINUE_SEARCH
+    }
+}
+
+/// Where the kernel sends a program that has faulted.
+///
+/// Walks the program's own frames looking for something that wants the
+/// exception. This is the first chance and the only one: a handler that
+/// says "continue searching" all the way out means nobody wanted it, and
+/// then the program's own last-word filter gets a look before it ends.
+///
+/// Called with the two structures the kernel built on the program's
+/// stack, in the registers this convention puts the first two arguments
+/// in. Never returns: either a handler takes it, or the program ends.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn muninn_dispatch(record: *mut u8, context: *mut u8) -> ! {
+    unsafe {
+        // A copy to walk with, so the original still describes where the
+        // fault happened - a handler that decides to continue execution
+        // needs that, and the walk destroys it.
+        let mut working = [0u8; CONTEXT_SIZE];
+        core::ptr::copy_nonoverlapping(context, working.as_mut_ptr(), CONTEXT_SIZE);
+        let here = working.as_mut_ptr();
+
+        let mut out = Unwound {
+            establisher_frame: 0,
+            handler: 0,
+            handler_data: 0,
+            image_base: 0,
+        };
+        for _ in 0..64 {
+            // Where the program was *in the frame about to be left*,
+            // read before the step because the step replaces it with the
+            // caller's. A handler matches the guarded region against
+            // this, so the caller's address matches nothing and every
+            // `__try` declines - which is exactly what happened.
+            let control = (here.add(CTX_RIP) as *const u64).read_unaligned();
+            if !unwind_step(here, &mut out) {
+                break;
+            }
+            if out.handler == 0 {
+                continue;
+            }
+            let mut dispatch = DispatcherContext {
+                control_pc: control,
+                image_base: out.image_base,
+                function_entry: 0,
+                establisher_frame: out.establisher_frame,
+                target_ip: 0,
+                context,
+                language_handler: out.handler,
+                handler_data: out.handler_data,
+                history_table: 0,
+                scope_index: 0,
+                fill: 0,
+            };
+            let handler: Handler = core::mem::transmute(out.handler);
+            match handler(record, out.establisher_frame, context, &mut dispatch) {
+                CONTINUE_EXECUTION => {
+                    // Back to exactly where it faulted. The instruction
+                    // runs again, which is only sensible if the filter
+                    // changed something - and it is the filter's
+                    // business whether it did.
+                    call(SYS_HANDLER, 1, 0, 0);
+                    RtlRestoreContext(context, record)
+                }
+                _ => continue,
+            }
+        }
+
+        let filter = UNHANDLED.load(Ordering::Relaxed);
+        if filter != 0 {
+            let mut pointers = ExceptionPointers { record, context };
+            let f: Filter = core::mem::transmute(filter);
+            f(&mut pointers, 0);
+        }
+        // The second chance: the kernel reports what nobody wanted,
+        // with the call stack of where it happened. Before this the
+        // program simply ended with the exception code and the most
+        // useful line of the report was never printed.
+        let code = (record.add(REC_CODE) as *const u32).read_unaligned();
+        call(SYS_HANDLER, 2, record as u64, context as u64);
+        call(SYS_HANDLER, 1, 0, 0);
+        ExitProcess(code)
+    }
+}
+
+/// What the naked half of `RaiseException` hands the Rust half.
+///
+/// The registers as the caller had them, which matter more than they
+/// look: an unwind restores callee-saved registers frame by frame, and
+/// anything a frame did not save keeps the value it started with. Start
+/// with zeroes and a variable the compiler kept in `rbx` quietly reverts
+/// when the exception is caught - which it did, and the only sign was a
+/// total that came out at two when all four parts reported success.
+#[repr(C)]
+struct Saved {
+    /// rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15 - the
+    /// processor's own numbering, which the unwind codes also use.
+    reg: [u64; 16],
+    rip: u64,
+}
+
+/// Raises one deliberately, which is what a program does to signal
+/// something its own code decided was wrong.
+///
+/// Naked, because what matters is the *caller's* position and registers,
+/// and a Rust function cannot name either. `RtlCaptureContext` describes
+/// whoever calls it, so calling it from inside here would describe a
+/// point in the shim - and the shim has no function table, so the walk
+/// would find nothing and the exception would be reported as unhandled
+/// however many `__try` blocks were waiting for it.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn RaiseException(
+    _code: u32, _flags: u32, _count: u32, _arguments: *const u64,
+) {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        // Shadow space, the fifth argument, and room for the saved
+        // registers above both.
+        "sub rsp, 0xc0",
+        "and rsp, -16",
+        "lea r10, [rsp + 0x30]",
+        "mov [r10 + 0x00], rax",
+        "mov [r10 + 0x08], rcx",
+        "mov [r10 + 0x10], rdx",
+        "mov [r10 + 0x18], rbx",
+        // The caller's stack pointer: what it will be once this returns.
+        "lea rax, [rbp + 16]",
+        "mov [r10 + 0x20], rax",
+        // And the caller's frame pointer, which this function's own
+        // prologue pushed.
+        "mov rax, [rbp]",
+        "mov [r10 + 0x28], rax",
+        "mov [r10 + 0x30], rsi",
+        "mov [r10 + 0x38], rdi",
+        "mov [r10 + 0x40], r8",
+        "mov [r10 + 0x48], r9",
+        "mov [r10 + 0x50], r10",
+        "mov [r10 + 0x58], r11",
+        "mov [r10 + 0x60], r12",
+        "mov [r10 + 0x68], r13",
+        "mov [r10 + 0x70], r14",
+        "mov [r10 + 0x78], r15",
+        // Where the caller was: the return address this function will
+        // not be using.
+        "mov rax, [rbp + 8]",
+        "mov [r10 + 0x80], rax",
+        "mov [rsp + 0x20], r10",
+        "call {body}",
+        "mov rsp, rbp",
+        "pop rbp",
+        "ret",
+        body = sym raise_body,
+    )
+}
+
+/// The part of `RaiseException` that can be written in Rust, given where
+/// the caller was and what it held.
+unsafe extern "win64" fn raise_body(
+    code: u32,
+    flags: u32,
+    count: u32,
+    arguments: *const u64,
+    saved: *const Saved,
+) {
+    unsafe {
+        let mut context = [0u8; CONTEXT_SIZE];
+        let at = context.as_mut_ptr();
+        for i in 0..16 {
+            (at.add(CTX_RAX + i * 8) as *mut u64)
+                .write_unaligned((*saved).reg[i]);
+        }
+        (at.add(CTX_RIP) as *mut u64).write_unaligned((*saved).rip);
+        (at.add(CTX_RSP) as *mut u64).write_unaligned((*saved).reg[4]);
+        (at.add(0x30) as *mut u32).write_unaligned(0x0010_0007);
+
+        let mut record = [0u8; 152];
+        (record.as_mut_ptr() as *mut u32).write_unaligned(code);
+        (record.as_mut_ptr().add(REC_FLAGS) as *mut u32).write_unaligned(flags);
+        (record.as_mut_ptr().add(REC_ADDRESS) as *mut u64).write_unaligned((*saved).rip);
+        let n = (count as usize).min(15);
+        (record.as_mut_ptr().add(24) as *mut u32).write_unaligned(n as u32);
+        if !arguments.is_null() {
+            for i in 0..n {
+                (record.as_mut_ptr().add(32 + i * 8) as *mut u64)
+                    .write_unaligned(arguments.add(i).read_unaligned());
+            }
+        }
+        // The same path a fault takes, which is the point: a raised
+        // exception and a faulting instruction are the same thing to
+        // everything above here.
+        muninn_dispatch(record.as_mut_ptr(), at)
+    }
+}
+
+/// Which function-table entry covers an address.
+///
+/// Hands back a pointer into the image, which is what the call promises
+/// and what a program that walks its own stack goes on to read. Null
+/// when there is none, which is how a walker knows it has reached the
+/// bottom.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RtlLookupFunctionEntry(
+    pc: u64, base: *mut u64, _history: *mut c_void,
+) -> *mut c_void {
+    unsafe {
+        let mut out = Unwound {
+            establisher_frame: 0,
+            handler: 0,
+            handler_data: 0,
+            image_base: 0,
+        };
+        if call(SYS_UNWIND, 0, &mut out as *mut Unwound as u64, pc) == REFUSED {
+            if !base.is_null() {
+                *base = IMAGE_BASE.load(Ordering::Relaxed) as u64;
+            }
+            return core::ptr::null_mut();
+        }
+        if !base.is_null() {
+            *base = out.image_base;
+        }
+        out.establisher_frame as *mut c_void
+    }
+}
+
+/// Takes one frame off a context, the way the documented call does.
+///
+/// Nine arguments because that is the shape a program compiles against.
+/// The flags are ignored: this always updates the context, which is what
+/// every caller here wants, and a caller that asked not to would get its
+/// context changed anyway - said plainly rather than silently.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RtlVirtualUnwind(
+    _flags: u32,
+    _base: u64,
+    _pc: u64,
+    _entry: *mut c_void,
+    context: *mut u8,
+    handler_data: *mut *mut c_void,
+    establisher: *mut u64,
+    _context_pointers: *mut c_void,
+) -> *mut c_void {
+    unsafe {
+        let mut out = Unwound {
+            establisher_frame: 0,
+            handler: 0,
+            handler_data: 0,
+            image_base: 0,
+        };
+        if context.is_null()
+            || call(SYS_UNWIND, context as u64, &mut out as *mut Unwound as u64, 0) == REFUSED
+        {
+            return core::ptr::null_mut();
+        }
+        if !establisher.is_null() {
+            *establisher = out.establisher_frame;
+        }
+        if !handler_data.is_null() {
+            *handler_data = out.handler_data as *mut c_void;
+        }
+        out.handler as *mut c_void
+    }
 }

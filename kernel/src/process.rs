@@ -281,6 +281,18 @@ pub struct Process {
     /// program that has not been redirected reads and writes there, and
     /// zero is the value it finds.
     pub descriptors: spin::Mutex<[u64; MAX_DESCRIPTORS]>,
+    /// Where this program's own exception dispatcher is, if it has
+    /// registered one.
+    ///
+    /// A fault is delivered there instead of ending the program - which
+    /// is the whole of `__try`/`__except` from the kernel's side. Zero
+    /// for a program that has not asked, and for the one that is
+    /// currently handling a fault: a fault inside the dispatcher is not
+    /// something the dispatcher can be asked to handle, and sending it
+    /// there would loop.
+    pub dispatcher: AtomicU64,
+    /// Whether a fault is being delivered right now.
+    pub dispatching: AtomicU64,
     /// Where this program's function table is, and how big.
     ///
     /// Kept so a fault can be reported with a call stack. The table is
@@ -388,6 +400,8 @@ impl Process {
             std_err: 0,
             mappings: spin::Mutex::new(alloc::vec::Vec::new()),
             descriptors: spin::Mutex::new([0; MAX_DESCRIPTORS]),
+            dispatcher: AtomicU64::new(0),
+            dispatching: AtomicU64::new(0),
             functions_rva: 0,
             functions_size: 0,
             image_size: 0,

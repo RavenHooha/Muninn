@@ -44,6 +44,11 @@ PIECES = [
      ("userland/" + crate,))
     for crate, triple, built, on_disk in programs.PROGRAMS + programs.LIBRARIES
 ] + [
+    (on_disk,
+     os.path.relpath(programs.c_built_path(ROOT, crate, built), ROOT).replace(os.sep, "/"),
+     ("userland/" + crate,))
+    for crate, built, on_disk in programs.C_PROGRAMS
+] + [
     # Anything dropped in target/downloaded, which is where a program
     # that came from somewhere else goes. The image packer has always
     # copied these and this did not, so the machine that matters booted

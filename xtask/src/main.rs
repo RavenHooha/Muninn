@@ -241,6 +241,13 @@ fn build_programs(root: &Path) {
                 .args(["+nightly", "build", "--release"]),
         );
     }
+    // The one program the Microsoft compiler builds rather than cargo,
+    // because `__try`/`__except` is a C extension Rust has no equivalent
+    // of - see userland/trytest.
+    step(
+        "trytest.exe",
+        Command::new("sh").arg(root.join("userland/trytest/build.sh")).current_dir(root),
+    );
     step(
         "disk image",
         Command::new(python()).arg(root.join("tools/mkfat32.py")).current_dir(root),
@@ -282,7 +289,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 27] = [
+    let items: [(&str, PathBuf); 28] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -309,6 +316,7 @@ fn report_artifacts(root: &Path) {
         ("MODERN.EXE", root.join("userland/modern/target/x86_64-pc-windows-msvc/release/modern.exe")),
         ("WINDOWT.EXE", root.join("userland/windowtest/target/x86_64-pc-windows-msvc/release/windowtest.exe")),
         ("FAULTER.EXE", root.join("userland/faulter/target/x86_64-pc-windows-msvc/release/faulter.exe")),
+        ("TRYTEST.EXE", root.join("userland/trytest/out/trytest.exe")),
         ("muninn-disk.img", root.join("target/muninn-disk.img")),
         ("muninn-stick.img", root.join("target/muninn-stick.img")),
     ];

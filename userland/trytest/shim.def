@@ -1,0 +1,11 @@
+; An import library for the parts of the shim a C program needs by name
+; and that no Microsoft import library has.
+;
+; `__C_specific_handler` is the only one so far, and it is not optional:
+; the compiler writes its name into the table it emits for every `__try`,
+; and on Windows it comes from the C runtime statically. With no C
+; runtime there is nothing to take it from, so it is imported from the
+; shim - which is where this system's copy lives.
+LIBRARY kernel32.dll
+EXPORTS
+    __C_specific_handler

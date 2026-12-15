@@ -88,6 +88,12 @@ if os.path.isdir(downloaded):
         files.append((name, extension.upper()[:3],
                       io.open(os.path.join(downloaded, entry), "rb").read()))
 
+for crate, built, on_disk in programs.C_PROGRAMS:
+    path = programs.c_built_path(root, crate, built)
+    if os.path.exists(path):
+        stem, _, extension = on_disk.rpartition(".")
+        files.append((stem, extension, io.open(path, "rb").read()))
+
 # The libraries. A C runtime as a real library the loader finds rather
 # than a table the kernel carries, and three more a real program asks
 # for and this system mostly cannot answer - they exist so it can start
