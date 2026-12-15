@@ -73,6 +73,7 @@ LIBRARIES = [
     ("msvcrt", "x86_64-pc-windows-msvc", "msvcrt.dll", "MSVCRT.DLL"),
     ("advapi32", "x86_64-pc-windows-msvc", "advapi32.dll", "ADVAPI32.DLL"),
     ("user32", "x86_64-pc-windows-msvc", "user32.dll", "USER32.DLL"),
+    ("gdi32", "x86_64-pc-windows-msvc", "gdi32.dll", "GDI32.DLL"),
     ("ws2_32", "x86_64-pc-windows-msvc", "ws2_32.dll", "WS2_32.DLL"),
 ]
 

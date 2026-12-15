@@ -125,6 +125,26 @@ pub fn describe(handle: usize) -> Option<(u64, usize, usize, usize, usize)> {
     Some((w.mapped_at, w.x, w.y, w.width, w.height))
 }
 
+/// Which window a buffer address belongs to, and how big it is.
+///
+/// Asked by `gdi32`, because a device context on this system is the
+/// address of the pixels rather than an opaque handle - so a library
+/// handed one has to find out what it is looking at. The kernel is the
+/// only thing that knows.
+///
+/// Matches an address anywhere inside a window's buffer, not only its
+/// start: a program may hand over a pointer part way in.
+pub fn by_buffer(at: u64) -> Option<(usize, usize, usize)> {
+    let windows = WINDOWS.lock();
+    for w in windows.iter().flatten() {
+        let span = (w.width * w.height * 4) as u64;
+        if w.mapped_at != 0 && at >= w.mapped_at && at < w.mapped_at + span {
+            return Some((w.mapped_at as usize, w.width, w.height));
+        }
+    }
+    None
+}
+
 pub fn show(handle: usize, visible: bool) {
     let mut windows = WINDOWS.lock();
     if let Some(Some(w)) = windows.get_mut(handle) {

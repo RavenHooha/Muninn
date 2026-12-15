@@ -3363,10 +3363,17 @@ fn modern_imports() {
 
 /// A window, and the pixels that were drawn in it.
 ///
-/// The program registers a class, creates a window, paints a pattern and
-/// shows it, all through `user32` and the real Windows calls. Then this
-/// reads the screen back at the window's coordinates and checks the
-/// pattern pixel by pixel.
+/// The program registers a class, creates a window, draws a pattern into
+/// a bitmap of its own with `CreateDIBSection`, copies it to the window
+/// with `SetDIBitsToDevice`, and shows it - all through `user32` and
+/// `gdi32` and the real Windows calls. Then this reads the screen back
+/// at the window's coordinates and checks the pattern pixel by pixel.
+///
+/// The bitmap's rows run bottom to top, which is what a positive height
+/// in a `BITMAPINFOHEADER` means and what nearly every program sends.
+/// Getting that backwards produces an upside-down picture, which this
+/// catches and a person glancing at a symmetrical test pattern would
+/// not.
 ///
 /// Reading back is the whole point. "The program exited with seven"
 /// says it believed it drew; comparing what is on the screen says the
@@ -3482,7 +3489,7 @@ fn a_window() {
     }
     if matched {
         check::record("a program draws a window", true,
-                      "every pixel of a window drawn through user32 reached the screen");
+                      "every pixel of a bitmap blitted through gdi32 into a user32 window reached the screen");
         return;
     }
     if let Some((x, y, want, got)) = first {

@@ -40,6 +40,15 @@ unsafe extern "system" {
     fn SwitchToThread() -> i32;
 }
 
+// `FillRect` is a `user32` call that does `gdi32` work, which is where
+// Windows draws the line too - the brush is a GDI object and the
+// rectangle is a window idea. There are no brushes here, so the colour
+// goes across directly.
+#[link(name = "gdi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn muninn_fill(dc: Handle, x: i32, y: i32, w: i32, h: i32, colour: u32) -> i32;
+}
+
 const MAKE: u64 = 0;
 const LOCATE: u64 = 1;
 const SHOW: u64 = 2;
@@ -402,6 +411,47 @@ pub unsafe extern "win64" fn InvalidateRect(
         (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(true);
         1
     }
+}
+
+/// Fills a rectangle with a brush's colour.
+///
+/// A brush here is its colour and nothing else: `CreateSolidBrush`
+/// returns the `COLORREF` as a handle, and this reads it back. That
+/// works for a solid brush, which is the only kind anything makes, and
+/// would be wrong for a hatched or pattern brush - of which there are
+/// none.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32 {
+    unsafe {
+        if rect.is_null() {
+            return 0;
+        }
+        let colour = (brush as usize & 0x00FF_FFFF) as u32;
+        muninn_fill(dc, (*rect).left, (*rect).top,
+                    (*rect).right - (*rect).left,
+                    (*rect).bottom - (*rect).top, colour)
+    }
+}
+
+/// A brush is its colour. The handle is the `COLORREF` with a bit set so
+/// a null brush and black are not the same handle.
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateSolidBrush(colour: u32) -> Handle {
+    ((colour & 0x00FF_FFFF) as usize | 0x0100_0000) as Handle
+}
+
+/// The stock objects, as far as they are colours. A program asking for a
+/// font or a pen gets a handle that means black, which is wrong for a
+/// font and harmless for a pen that nothing draws with.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetStockObject(which: i32) -> Handle {
+    let colour: u32 = match which {
+        0 => 0x00FF_FFFF,  // WHITE_BRUSH
+        4 => 0x0000_0000,  // BLACK_BRUSH
+        5 => 0x0080_8080,  // DKGRAY_BRUSH, near enough
+        _ => 0x0000_0000,
+    };
+    (colour as usize | 0x0100_0000) as Handle
 }
 
 // ---- messages --------------------------------------------------------

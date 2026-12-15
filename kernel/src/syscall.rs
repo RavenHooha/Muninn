@@ -828,6 +828,22 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             crate::window::show(a as usize, b != 0);
             0
         }
+        // Which window a buffer address belongs to. `a` is the address;
+        // the size comes back through `b` and the window's own buffer
+        // start is the answer, so a caller handed a pointer part way in
+        // can work out where the top-left is.
+        4 => match crate::window::by_buffer(a) {
+            Some((start, width, height)) => {
+                if b != 0 && crate::user::writable(b, 8) {
+                    unsafe {
+                        (b as *mut u32).write_unaligned(width as u32);
+                        ((b + 4) as *mut u32).write_unaligned(height as u32);
+                    }
+                }
+                start as u64
+            }
+            None => REFUSED,
+        },
         3 => {
             if crate::window::present(a as usize) { 0 } else { REFUSED }
         }

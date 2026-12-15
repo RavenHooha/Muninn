@@ -5,6 +5,13 @@
 //! not through anything of this system's own. If a Windows program can
 //! get pixels onto this screen, this is how.
 //!
+//! The picture is drawn into a bitmap of the program's own with
+//! `CreateDIBSection` and copied to the window with `SetDIBitsToDevice`,
+//! which is how a program that renders its own frames does it - a game,
+//! an emulator, a video player. Writing to the device context directly
+//! works on this system and is not what Windows promises, so the test
+//! does it the way a real program would.
+//!
 //! The pattern is not decorative. It is a gradient in two channels with
 //! a known value at every pixel, plus a border and a solid block, so a
 //! check can read the screen back and say whether what arrived is what
@@ -69,6 +76,35 @@ unsafe extern "system" {
         written: *mut u32, reserved: *mut c_void,
     ) -> i32;
     fn ExitProcess(code: u32) -> !;
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    image_size: u32,
+    x_ppm: i32,
+    y_ppm: i32,
+    colours_used: u32,
+    colours_important: u32,
+}
+
+#[link(name = "gdi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CreateDIBSection(
+        dc: Handle, info: *const BitmapInfoHeader, usage: u32,
+        bits: *mut *mut c_void, section: Handle, offset: u32,
+    ) -> Handle;
+    fn SetDIBitsToDevice(
+        dc: Handle, dst_x: i32, dst_y: i32, w: u32, h: u32,
+        src_x: i32, src_y: i32, start_scan: u32, scan_lines: u32,
+        bits: *const c_void, info: *const BitmapInfoHeader, usage: u32,
+    ) -> i32;
+    fn DeleteObject(object: Handle) -> i32;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -162,18 +198,56 @@ extern "win64" fn window_proc(
                     GetClientRect(window, &mut rect);
                     let w = rect.right as usize;
                     let h = rect.bottom as usize;
-                    let pixels = dc as *mut u8;
-                    for y in 0..h {
-                        for x in 0..w {
-                            let c = colour(x, y, w, h);
-                            let at = (y * w + x) * 4;
-                            pixels.add(at).write_volatile(c[0]);
-                            pixels.add(at + 1).write_volatile(c[1]);
-                            pixels.add(at + 2).write_volatile(c[2]);
-                            pixels.add(at + 3).write_volatile(c[3]);
+
+                    // Drawn into a bitmap of this program's own and then
+                    // copied to the window, which is how a program that
+                    // renders its own frames does it on Windows - rather
+                    // than writing to the device context directly, which
+                    // works here and is not what Windows promises.
+                    //
+                    // The height is positive, which means the rows run
+                    // bottom to top: row zero of the data is the *last*
+                    // row of the picture. That is the format's default
+                    // and the thing that catches everybody, so it is
+                    // what this tests - a negative height is top-down
+                    // and is the easier path.
+                    let info = BitmapInfoHeader {
+                        size: 40,
+                        width: w as i32,
+                        height: h as i32,
+                        planes: 1,
+                        bit_count: 32,
+                        compression: 0,
+                        image_size: 0,
+                        x_ppm: 0,
+                        y_ppm: 0,
+                        colours_used: 0,
+                        colours_important: 0,
+                    };
+                    let mut bits: *mut c_void = core::ptr::null_mut();
+                    let bitmap = CreateDIBSection(dc, &info, 0, &mut bits,
+                                                  core::ptr::null_mut(), 0);
+                    if !bitmap.is_null() && !bits.is_null() {
+                        let pixels = bits as *mut u8;
+                        for y in 0..h {
+                            for x in 0..w {
+                                let c = colour(x, y, w, h);
+                                // Row y of the picture goes in row
+                                // h-1-y of the data, which is what a
+                                // positive height means.
+                                let at = ((h - 1 - y) * w + x) * 4;
+                                pixels.add(at).write_volatile(c[0]);
+                                pixels.add(at + 1).write_volatile(c[1]);
+                                pixels.add(at + 2).write_volatile(c[2]);
+                                pixels.add(at + 3).write_volatile(c[3]);
+                            }
                         }
+                        SetDIBitsToDevice(dc, 0, 0, w as u32, h as u32,
+                                          0, 0, 0, h as u32,
+                                          bits, &info, 0);
+                        DeleteObject(bitmap);
+                        PAINTED = true;
                     }
-                    PAINTED = true;
                 }
                 EndPaint(window, &paint);
                 0
