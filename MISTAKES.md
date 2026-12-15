@@ -247,3 +247,22 @@ The fix was to fill the field - the kernel now reports which `.pdata`
 entry a frame belongs to - rather than to compute the function start
 some other way in the one caller that needed it. A zero placeholder in a
 structure someone else's code reads is a bug with a delay on it.
+
+## Four tests that never walked a stack
+
+The C++ throw tests passed in both table formats, and all four threw and
+caught inside one function. The throw, the destructor and the catch
+shared a frame, so nothing walked a stack - a reader of these tables
+could have been wrong about every frame except the first and all four
+would still have come up green.
+
+It was not wrong, as it turned out: a fifth case that throws three frames
+deep, with a destructor in each frame between, passed first time in both
+formats with the destructors running innermost first. So this is not a
+bug that was found. It is a test that was weaker than its name for an
+evening, in exactly the area the name claimed.
+
+Worth keeping for the shape of it: "a C++ throw lands in a catch" sounds
+like it covers throwing. What it covered was throwing *within a frame*.
+The question to ask of a passing check is not whether it passes but what
+it would still do if the thing underneath it were broken.

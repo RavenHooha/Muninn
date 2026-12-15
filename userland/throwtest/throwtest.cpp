@@ -6,10 +6,17 @@
 // fixed-layout tables, because the compressed ones a recent compiler
 // emits by default are not read yet.
 //
-// Four things, each of which can work while the others do not: a throw
+// Five things, each of which can work while the others do not: a throw
 // caught by type, a destructor run while unwinding past it, `catch (...)`
-// taking something it was not told about, and an inner `catch` of the
-// wrong type declining so an outer one gets it.
+// taking something it was not told about, an inner `catch` of the wrong
+// type declining so an outer one gets it, and a throw several frames
+// deep caught at the top.
+//
+// The last is there because the first four are not what they look like:
+// in every one of them the throw, the destructor and the catch are in
+// the same function, so nothing walks a stack. A reader of these tables
+// could be wrong about every frame but the first and all four would
+// still pass.
 
 typedef unsigned long  DWORD;
 typedef unsigned long long ULONG64;
@@ -124,6 +131,61 @@ static int inner_declines()
     }
 }
 
+/* A throw several frames deep, with something to destroy in each frame
+ * between it and the catch. `noinline` because the compiler would
+ * otherwise fold these into one function and put the test back where it
+ * started - one frame, nothing walked.
+ *
+ * The destructors record themselves as digits so their order can be
+ * checked and not merely their number: unwinding runs them from the
+ * innermost frame outwards, so 3 then 2 then 1 and never the reverse. */
+static int order;
+struct Note {
+    int tag;
+    Note(int t) : tag(t) {}
+    ~Note() { order = order * 10 + tag; }
+};
+
+__declspec(noinline) static void deepest()
+{
+    Note n(3);
+    throw Trouble{4321};
+}
+
+__declspec(noinline) static void middle()
+{
+    Note n(2);
+    deepest();
+    say("    WRONG - control came back from a throw\n");
+}
+
+__declspec(noinline) static void first_of_three()
+{
+    Note n(1);
+    middle();
+}
+
+static int caught_across_frames()
+{
+    order = 0;
+    try {
+        first_of_three();
+    } catch (const Trouble &t) {
+        if (t.code != 4321) {
+            say("    WRONG - the object did not survive the walk\n");
+            return 0;
+        }
+        if (order != 321) {
+            say("    WRONG - the destructors did not run innermost first\n");
+            return 0;
+        }
+        say("    three frames unwound, innermost destructor first\n");
+        return 1;
+    }
+    say("    WRONG - nothing caught it\n");
+    return 0;
+}
+
 extern "C" void start()
 {
     int score = 0;
@@ -137,9 +199,11 @@ extern "C" void start()
     score += caught_anything();
     say("  declining in the inner block\n");
     score += inner_declines();
+    say("  throwing from three frames down\n");
+    score += caught_across_frames();
 
-    if (score == 4) {
-        say("  all four behaved\n");
+    if (score == 5) {
+        say("  all five behaved\n");
         ExitProcess(7);
     }
     say("  not all of them behaved\n");
