@@ -43,6 +43,28 @@ PIECES = [
          .replace(os.sep, "/"),
      ("userland/" + crate,))
     for crate, triple, built, on_disk in programs.PROGRAMS + programs.LIBRARIES
+] + [
+    # Anything dropped in target/downloaded, which is where a program
+    # that came from somewhere else goes. The image packer has always
+    # copied these and this did not, so the machine that matters booted
+    # without `busybox` on it and reported four checks as "no downloaded
+    # program on this disk" - which reads as a deliberate absence rather
+    # than a tool that forgot.
+    #
+    # No sources to compare against, because there are none: the file was
+    # downloaded, not built. An empty tuple of folders means nothing can
+    # make it stale.
+    (
+        entry.rsplit(".", 1)[0].upper()[:8] + "." + entry.rsplit(".", 1)[1].upper()[:3],
+        "target/downloaded/" + entry,
+        (),
+    )
+    for entry in (
+        sorted(os.listdir(os.path.join(ROOT, "target", "downloaded")))
+        if os.path.isdir(os.path.join(ROOT, "target", "downloaded"))
+        else []
+    )
+    if "." in entry
 ]
 
 
