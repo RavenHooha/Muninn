@@ -1945,7 +1945,18 @@ pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Librar
     let mut missing_libraries: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     let mut next = PE_DLLS;
 
-    for imp in imports {
+    // A worklist rather than one pass over the program's imports, because
+    // a library has imports of its own and they are not the program's.
+    // `user32` imports from `gdi32`, and `gdi32` was never loaded -
+    // busybox does not ask for it - so the call could not resolve
+    // against anything and said so on every start. A loader that only
+    // follows the program's own list stops one level too early.
+    let mut wanted_by: alloc::vec::Vec<crate::pe::Import> = imports.to_vec();
+    let mut at = 0usize;
+    while at < wanted_by.len() {
+        let imp = wanted_by[at].clone();
+        at += 1;
+        let imp = &imp;
         let lower = imp.library.to_ascii_lowercase();
         if lower.starts_with("kernel32") || lower.starts_with("api-ms-win-core") {
             continue;
@@ -1986,6 +1997,11 @@ pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Librar
         }
         crate::serial_println!("  {} at {:#x}, {} export(s), {} byte(s)",
                                imp.library, next, image.exports.len(), span);
+        // Whatever this library imports from, added to the list - minus
+        // anything already there, which the loop's own check handles.
+        for of_its_own in image.imports.iter() {
+            wanted_by.push(of_its_own.clone());
+        }
         out.push(Library {
             name: imp.library.clone(),
             bytes,
@@ -2052,12 +2068,24 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                 at.write_unaligned(was.wrapping_add(moved));
             });
 
-            // A library has imports of its own - almost always on
-            // kernel32, which the shim provides.
+            // A library has imports of its own - usually on kernel32,
+            // which the shim provides, and sometimes on another library.
             let mut resolved = 0usize;
             let mut missing = 0usize;
             for imp in lib.image.imports.iter() {
-                match crate::win32::with(|s| s.find(&imp.name)).flatten() {
+                // Another library first, then the shim. A library may
+                // import from a library - `user32` calls into `gdi32`
+                // for the one thing that is GDI work behind a user32
+                // name - and asking the shim for that found nothing.
+                let asked = imp.library.to_ascii_lowercase();
+                let from = stand_in_for(&asked).unwrap_or(imp.library.clone());
+                let from_library = libs
+                    .iter()
+                    .find(|l| l.name.eq_ignore_ascii_case(&from))
+                    .and_then(|l| l.lookup(&imp.name, None));
+                match from_library
+                    .or_else(|| crate::win32::with(|s| s.find(&imp.name)).flatten())
+                {
                     Some(address) => {
                         let slot = (lib.base + imp.slot_rva as u64) as *mut u64;
                         slot.write_unaligned(address);
@@ -2070,7 +2098,7 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                         // calling it jumps to a small number - and a
                         // fault at a small number says nothing about
                         // which function was wanted.
-                        crate::serial_println!("    {} wants {} and the shim has no such thing",
+                        crate::serial_println!("    {} wants {} and nothing provides it",
                                                lib.name, imp.name);
                     }
                 }
