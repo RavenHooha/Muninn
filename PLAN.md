@@ -243,8 +243,29 @@ built from one source each way, passes all four of its tests under both
 
 What is owed now, in the order it matters:
 
-1. **`msvcp140`.** The C++ standard library. Nothing that uses
-   `std::string` links without it, which is most C++ written by anyone.
+1. **`msvcp140` and the rest of the C++ runtime.** Measured rather than
+   guessed: a program using `std::string`, `std::vector`, `std::sort`
+   and `std::out_of_range`, compiled and linked properly, imports
+
+   - from **MSVCP140.dll**: `_Xout_of_range`, `_Xlength_error` - and
+     that is all of it. Most of the STL is templates, so it compiles
+     into the program rather than being called;
+   - from **VCRUNTIME140.dll**: `__std_exception_copy`,
+     `__std_exception_destroy`, `_CxxThrowException`,
+     `__C_specific_handler`, `__current_exception`,
+     `__current_exception_context`, `memcpy`, `memmove`;
+   - from **VCRUNTIME140_1.dll**: `__CxxFrameHandler4`;
+   - and from the `api-ms-win-crt-*` pieces: `malloc`, `free`,
+     `_callnewh`, `_set_new_mode`, `_initterm`, `_initterm_e`, `exit`,
+     `strlen` and the usual startup set.
+
+   Nearly all of that exists here already. The new work is `operator
+   new` and `operator delete`, the two `_X*` throwers, the two
+   `__std_exception_*`, and the vector deleting destructors for
+   `std::exception` and `std::bad_alloc`. About a dozen symbols, not a
+   library - the throwers are the real work, because throwing a
+   `std::out_of_range` means building its type tables by hand so that a
+   `catch (const std::exception &)` in the program still matches.
 2. **A registry.** Windows installers assume one exists.
 3. **PCID.** Every address-space switch still flushes the TLB. It is in
    the performance section as a decision that cannot be walked back,
