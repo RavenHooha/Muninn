@@ -290,3 +290,27 @@ Found while working out what `_Xout_of_range` would need, which is the
 useful part: the bug was in the path that the next piece of work was
 about to be the first user of. Scoping something is a decent way to find
 what is wrong with what it stands on.
+
+## A check that vanished instead of reporting
+
+Comparing the hardware log against the emulator's, the totals were two
+apart and three checks explained only part of it. `read a file`
+registered nothing at all on hardware - not a pass, not a failure, not
+an n/a. It sat inside the internal disk's mount path, and the laptop's
+internal disk is Windows's, so the function returned before reaching it.
+
+The missing check was invisible by construction: `filesystem` said n/a
+and named a reason, so the eye stopped there, and nothing anywhere said
+the words "read a file". It took diffing the two lists of check names to
+see it, which is not something anybody does by habit.
+
+Both skips say so now. And the thing they were standing in for got a
+check of its own that runs everywhere: the kernel does have a working
+filesystem on hardware - it loads programs and writes BOOT.LOG to the
+stick - and the only evidence for that was indirect. Now a file goes
+onto whatever volume the kernel booted from, comes back byte for byte,
+and is removed.
+
+The general shape: a check nested inside a conditional is a check that
+can disappear, and a total that quietly differs between two machines is
+the only symptom.

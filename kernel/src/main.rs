@@ -1229,6 +1229,13 @@ fn mount(
         // failure of ours.
         println!("  no FAT32 volume on this disk.");
         check::absent("filesystem", "no FAT32 volume on the internal disk");
+        // Said rather than simply skipped. This check used to register
+        // nothing at all here, so on the laptop - where the internal
+        // disk is Windows's and holds no volume of ours - the totals
+        // quietly came out two short and nothing named what was
+        // missing. A check that vanishes is worse than one that reports
+        // n/a, because the absence is invisible.
+        check::absent("read a file", "no FAT32 volume on the internal disk");
         return false;
     };
     println!("  fat32 [{}]  {} bytes per cluster, root at cluster {}",
@@ -1253,6 +1260,8 @@ fn mount(
         }
         check::record("read a file", data.len() == e.size as usize,
                       "contents came back at the right length");
+    } else {
+        check::absent("read a file", "the volume mounted with nothing in it to read");
     }
 
     // And the last thing phase 4 wanted: a program that is a file.
@@ -2025,6 +2034,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     catching_an_exception();
     catching_a_throw();
     the_screen_shows_what_was_printed();
+    the_boot_volume_takes_a_file();
     a_window();
 
     match exec::pending() {
@@ -3999,6 +4009,63 @@ fn the_screen_shows_what_was_printed() {
             serial_println!("  {} bytes of ink, {} of them not on the screen", ink, differ);
             check::record("the screen shows what was printed", false,
                           "what is displayed is not what the console drew - composing or flushing is broken")
+        }
+    }
+}
+
+/// A file written and read back on the volume the kernel booted from.
+///
+/// The filesystem checks above are about the internal disk, which on the
+/// laptop belongs to Windows and holds no volume of ours - so they
+/// report n/a there and the only evidence that any filesystem works on
+/// hardware was indirect: programs load, and `BOOT.LOG` gets written.
+/// Both true, neither a check.
+///
+/// This one goes through `vfs`, which is whatever the kernel has: the
+/// disk image under the emulator and the stick on the laptop. Written,
+/// read back, compared byte for byte, and removed - so it runs in both
+/// places and leaves nothing behind.
+fn the_boot_volume_takes_a_file() {
+    serial_println!("");
+    serial_println!("  ---- the volume this booted from ----");
+
+    const NAME: &str = "RWCHECK.TXT";
+    // Bytes chosen to be awkward rather than tidy: a length that is not
+    // a multiple of anything, a zero in the middle, and a high byte, so
+    // a path that truncates or stops at a NUL is caught.
+    let mut want = alloc::vec::Vec::new();
+    for i in 0..777u32 {
+        want.push((i % 251) as u8);
+    }
+    want[300] = 0;
+    want[301] = 0xFF;
+
+    let Some(on) = crate::vfs::write(NAME, &want) else {
+        check::record("the boot volume takes a file", false,
+                      "the write was refused");
+        return;
+    };
+    let got = crate::vfs::read(NAME);
+    crate::vfs::remove(NAME);
+
+    match got {
+        None => check::record("the boot volume takes a file", false,
+                              "it was written and then could not be read"),
+        Some(back) if back.len() != want.len() => {
+            serial_println!("  wrote {} bytes, read {} back", want.len(), back.len());
+            check::record("the boot volume takes a file", false,
+                          "it came back at the wrong length");
+        }
+        Some(back) if back != want => {
+            let differ = back.iter().zip(want.iter()).filter(|(a, b)| a != b).count();
+            serial_println!("  {} of {} bytes differ", differ, want.len());
+            check::record("the boot volume takes a file", false,
+                          "it came back with the wrong contents");
+        }
+        Some(_) => {
+            serial_println!("  {} bytes, written and read back on {}", want.len(), on);
+            check::record("the boot volume takes a file", true,
+                          "written, read back byte for byte, and removed");
         }
     }
 }
