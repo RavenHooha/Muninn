@@ -337,8 +337,8 @@ fixups.
 
 ### The shim
 
-`userland/kernel32` is a hundred-odd functions of kernel32, ntdll and the
-universal CRT, **compiled separately**, linked for the address it is
+`userland/kernel32` is about two hundred and forty functions of kernel32
+and ntdll, **compiled separately**, linked for the address it is
 mapped at, and read off a disk. The loader reads a table at the front of
 the image — written by `tools/mkshim.py` from the symbols the linker
 actually produced — so the kernel does not know the list and does not get
@@ -363,6 +363,23 @@ Three things about it are not obvious:
   startup; if anything throws they will not save it). Each says which it
   is.
 
+### The libraries
+
+`msvcrt.dll` is a real PE library the loader finds on a volume rather
+than a table the kernel carries: about a hundred and ninety exports, with
+a printf that formats, a scanner, a calendar, `setjmp`/`longjmp` in naked
+assembly, stdio, descriptors and the heap. `advapi32`, `user32`, `gdi32`
+and `ws2_32` sit beside it — the first and last mostly saying no, the
+middle two a window system.
+
+Every modern binary asks for its C runtime as `ucrtbase.dll` or through
+one of the dozens of `api-ms-win-crt-*` forwarder libraries Microsoft
+split it into. They all answer to `msvcrt.dll`, which is what Wine does
+and for the same reason: shipping dozens of near-empty forwarders would
+copy a decision made for independent servicing, and nothing here is
+serviced. `api-ms-win-core-*` is the kernel32 split and is skipped the
+same way kernel32 is.
+
 ### What runs
 
 An ordinary Rust program built for Windows: full C runtime, 90 imports
@@ -371,7 +388,90 @@ across nine libraries, `println!` through the entire standard library,
 `CreateFileW`, `GetFileInformationByHandle` and `NtReadFile` down to a
 FAT32 volume on a USB stick.
 
+And `busybox64.exe` — 707 KB, downloaded, built by somebody else, never
+run on Windows here. All 322 of its imports resolve across five
+libraries, and `ls`, `cat`, `wc`, `md5sum`, `sha256sum`, `sort`, `head`,
+`date`, `seq`, `printf`, `expr` and `ash` work. The shell runs scripts,
+loops, `;` sequences, redirection and pipelines: `cat HELLO.TXT |
+md5sum` prints the file's real hash, and `ls | sort -r | head -3` works
+three deep.
+
 ---
+
+## Processes, pipes and shared memory (`shm.rs`, `pipe.rs`)
+
+A program can start another, wait for it, and read its exit status. The
+status is kept on the thread that ran it, because "it finished" without
+"it finished with what" is not enough to decide whether the next command
+should run — which is the whole of `$?`.
+
+**Shared memory** is one named region's frames mapped into two address
+spaces. It is the deliberate exception to every other mapping being
+private, and it exists because a program asked: `busybox`'s shell has no
+`fork` on Windows, so it re-runs itself and hands the child the state it
+would have inherited, through a named mapping. A page table entry has
+three bits the processor ignores; one of them now means *shared, not this
+process's to free*, and the walk that releases a process skips those
+leaves. Without it the parent read its child's answer as a page table.
+
+**Pipes** are a bounded ring with a reader at one end and a writer at the
+other. Bounded is the design: a writer that fills it waits for the
+reader, so two programs that produce and consume at different speeds stay
+in step without either being told to. The waiting is a yield and a retry
+rather than a wait queue, which is the right amount of machinery for a
+scheduler this size and the wrong amount for one with many blocked
+readers.
+
+**The descriptor table is the process's, held by the kernel.** It was a
+static array inside `msvcrt.dll`, and every process maps its own copy of
+that — so a child handed a pipe end by descriptor number looked it up in
+a table that had never heard of it. On Windows the runtime passes its
+table to a child through a reserved field of the startup record, which
+works because the runtime is what calls `CreateProcess`; a program that
+calls it directly, as this shell does, gets none of that.
+
+The accounting rule that makes pipelines work is one line: **a process
+holds a pipe end once, however many of its descriptors name it.**
+Counting slots instead had `dup2` hold the read end twice and never let
+go; closing by handle as well as by descriptor dropped the hold twice and
+freed the pipe with its bytes still unread.
+
+## Windows on screen (`window.rs`, `userland/user32`, `userland/gdi32`)
+
+A window is a rectangle of the screen a program owns and draws into. The
+smallest thing that deserves the name, and what makes it a window rather
+than a program writing to the framebuffer:
+
+- The back buffer is the program's own pages. A program cannot reach the
+  framebuffer or another program's buffer at all, so two can draw at once
+  without either seeing the other's work in progress.
+- Position and size belong to the kernel. A program draws from zero and
+  does not know where on the screen that lands.
+- Showing is a separate act from drawing, so a half-drawn frame is never
+  on the glass.
+
+Pixels are four bytes — blue, green, red, ignored — because that is what
+a Windows bitmap holds. The screen's own order may differ and the
+conversion is the kernel's.
+
+`user32` is the window system: classes, `CreateWindowEx`, paint and
+character messages, `DispatchMessage` calling the class's own procedure.
+`gdi32` is the path a software renderer uses: `CreateDIBSection` for a
+bitmap of the program's own, then `SetDIBitsToDevice`, `StretchDIBits` or
+`BitBlt` to get it onto the window.
+
+**A device context here is the address of the pixels, not an opaque
+handle.** Unusual, stated rather than hidden, and it has a cost:
+`SelectObject` cannot attach a bitmap to a context, so a program that
+creates a memory context and selects a bitmap into it draws into the
+context instead.
+
+**The compositor is one function: redraw every visible window after any
+change.** The console and the windows share one buffer, so a line of text
+scrolled a window's pixels along with it — a program could not print
+anything after showing a window without moving the window. Redrawing
+everything on every change is the simplest thing that works and not the
+cheapest; nothing here draws enough for that to matter.
 
 ## Decisions that cannot be walked back
 
@@ -430,22 +530,24 @@ not counted as a failure.
 Written down because a plan that marks a phase done on the strength of
 its headline is how a gap survives.
 
-- **Two programs run at once; one of them cannot have a C runtime.** The
-  big one returns from a shim function to a zero after the first switch
-  between two user threads. Ruled out by test: the import table, the GS
-  registers, the shared parked-stack slot, landing stack size, and
-  running under another process's page tables. It survives preemption
-  against a *kernel* thread, and both programs finish with the timer off.
 - **No PCID.** Every address-space switch flushes the TLB.
-- **`alloc` is a bump pointer with no `free`.** A program that exhausts
-  its region gets zero. A real allocator needs the frame allocator
-  reachable from a system call, which means making it global — a real
-  decision, not a side effect of wanting `alloc` to work.
+- **A window whose program has exited cannot be redrawn.** Its buffer went
+  with it, so anything underneath shows through. Windows do not outlive
+  their programs, which is the right end of that trade and is why a check
+  that reads the screen has to do it while the program is still running.
+- **No truncation to a length other than zero.** `"w"` empties a file now,
+  and `SetEndOfFile` part way through one refuses.
+- **No registry, no `msvcp140`, no structured exception handling.** A C++
+  program that throws will be stopped by the kernel, and `vcruntime`
+  resolving to the C runtime makes that worse rather than better - it
+  loads and then cannot unwind.
+- **`StretchDIBits` does not stretch.** It copies the overlapping part. A
+  program scaling a small buffer up to a window gets a small picture.
+- **No mouse at all**, and no focus: every key goes to the first window
+  there is.
 - **One core runs user code.** The current process, the syscall stacks
   and the GS block are single-valued; they become per-CPU with the run
   queues.
-- **Structured exception handling is a stub.** A program that throws will
-  be stopped by the kernel.
 - **The shim is one region that is both code and data.** Splitting them
   needs the build tool to say where the boundary is; until then it is a
   weaker position than the program's own sections get.
