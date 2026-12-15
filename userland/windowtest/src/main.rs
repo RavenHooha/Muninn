@@ -237,6 +237,11 @@ pub extern "win64" fn start() -> ! {
     }
 
     unsafe { ShowWindow(window, SW_SHOW) };
+    // Printed after the window is up on purpose. The console and the
+    // window share one screen; this line scrolls it, and the window
+    // being drawn again afterwards is the whole of what a compositor
+    // does here. Before there was one, this line moved the picture.
+    say(out, b"  a window, and a pattern in it - press q to close it\n");
 
     // The message loop. Peeked rather than waited on, so the program
     // finishes on its own when run by a check and still answers a key

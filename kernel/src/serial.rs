@@ -56,6 +56,16 @@ macro_rules! serial_raw {
 #[doc(hidden)]
 pub fn _both(args: fmt::Arguments) {
     crate::screen::_print(args);
+    // Any visible window, drawn again over the text that was just put
+    // down. The console and the windows share one buffer and this line
+    // may have scrolled it; without this a program could not print
+    // anything after showing a window without moving the window.
+    //
+    // Costs nothing when there are no windows, which is almost always,
+    // and costs a full repaint of every visible one when there are.
+    if crate::window::redraw_all() {
+        crate::screen::flush_all();
+    }
     _print(args);
     log(args);
 }

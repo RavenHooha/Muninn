@@ -139,6 +139,57 @@ pub fn show(handle: usize, visible: bool) {
 /// while another process's tables are active - and the owner's virtual
 /// address means nothing then. The frames are the same either way.
 pub fn present(handle: usize) -> bool {
+    let drawn = paint(handle);
+    crate::screen::flush_all();
+    drawn
+}
+
+/// Draws every visible window again, over whatever is now underneath.
+///
+/// This is the whole of the compositor, and it exists because the
+/// console and the windows share one buffer. A line of console output
+/// scrolls that buffer, and a window's pixels go up with it - so the
+/// picture ends up displaced by however far the text scrolled. Before
+/// this, a program could not print anything after showing a window
+/// without moving it.
+///
+/// Redrawing everything on every change is the simplest thing that
+/// works and is not the cheapest: a line of text costs a full repaint of
+/// every visible window. Nothing here draws enough for that to matter,
+/// and the alternative - tracking which part of which window the text
+/// overlapped - is a real compositor, which this is not pretending to
+/// be.
+///
+/// Returns whether anything was drawn, so a caller can skip the flush.
+pub fn redraw_all() -> bool {
+    // Checked first and cheaply, because this is called after every
+    // line of output and almost always has nothing to do.
+    let any = {
+        let windows = WINDOWS.lock();
+        windows.iter().any(|w| w.as_ref().is_some_and(|w| w.visible))
+    };
+    if !any {
+        return false;
+    }
+    let order: Vec<usize> = {
+        let windows = WINDOWS.lock();
+        windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.as_ref().is_some_and(|w| w.visible))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    for handle in order {
+        paint(handle);
+    }
+    true
+}
+
+/// Copies one window's buffer into the screen's shadow, without sending
+/// it. Shared by `present` and `redraw_all`, which differ only in
+/// whether they flush afterwards.
+fn paint(handle: usize) -> bool {
     let (x, y, width, height, frames, visible) = {
         let windows = WINDOWS.lock();
         let Some(Some(w)) = windows.get(handle) else {
@@ -147,7 +198,7 @@ pub fn present(handle: usize) -> bool {
         (w.x, w.y, w.width, w.height, w.frames.clone(), w.visible)
     };
     if !visible {
-        return true;
+        return false;
     }
 
     // Row by row, because a row may straddle two frames and the frames
@@ -176,7 +227,6 @@ pub fn present(handle: usize) -> bool {
         }
         crate::screen::draw(|s| s.blit_bgra(x, y + line, width, 1, &row));
     }
-    crate::screen::flush_all();
     true
 }
 

@@ -3353,21 +3353,22 @@ fn a_window() {
     const WIDTH: usize = 256;
     const HEIGHT: usize = 160;
 
-    // Said before the program starts and nothing is said after, which is
-    // the whole shape of this check.
+    // The program waits for a key rather than exiting, the screen is read
+    // while it waits, and a key is sent afterwards.
     //
-    // The console and a window share one screen with nothing composing
-    // them. A single line of output scrolls the buffer, and the window's
-    // pixels go up with it - so anything printed between the window
-    // appearing and the screen being read moves what is being read. That
-    // included this check's own progress messages, which is how it was
-    // found: the picture was displaced by exactly as many rows as the
-    // output had scrolled, and the displacement changed every time
-    // another line was added.
+    // The waiting is not politeness. The console and the windows share
+    // one buffer, so a line of output scrolls the window's pixels along
+    // with the text - and "a program finished" is printed on that
+    // console the moment this one exits. Every window is drawn again
+    // after any output now, which is what keeps the picture where it
+    // belongs, but a window whose program has gone cannot be redrawn:
+    // its buffer went with it. So the read happens while the program is
+    // still there to own one.
     //
-    // So: the program waits for a key rather than exiting, the screen is
-    // read while it waits, and the verdict is recorded - which prints
-    // nothing until the whole boot is over.
+    // Before the redraw existed this check failed in a way worth
+    // remembering: the picture was displaced by exactly as many rows as
+    // the output had scrolled, and the displacement changed every time
+    // another line of diagnostics was added to find out why.
     serial_println!("");
     serial_println!("  ---- a window ----");
 
