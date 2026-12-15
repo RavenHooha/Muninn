@@ -3545,10 +3545,37 @@ fn a_window() {
                       "this screen cannot be read back - no shadow, or under three bytes a pixel");
         return;
     }
-    if matched {
+
+    // And whether it went away. A window whose program has exited must
+    // leave the screen with it: the pixels were copied into the
+    // console's buffer, which *is* the screen, so forgetting the window
+    // leaves a coloured rectangle with the console writing over the top
+    // of it. That is what closing one used to look like.
+    //
+    // Counted by the border colour, which nothing else on this screen
+    // produces - the console draws amber on black.
+    let mut left_behind = 0usize;
+    if screen::read(AT_X, AT_Y, WIDTH, HEIGHT, &mut back) {
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let at = (y * WIDTH + x) * 4;
+                if [back[at], back[at + 1], back[at + 2]] == [0x20, 0xC0, 0xFF] {
+                    left_behind += 1;
+                }
+            }
+        }
+    }
+
+    if matched && left_behind == 0 {
         serial_println!("  the caption lit {} pixel(s)", lit);
         check::record("a program draws a window", true,
-                      "a bitmap blitted through gdi32 arrived pixel for pixel, with text drawn over it");
+                      "a bitmap blitted through gdi32 arrived pixel for pixel, with text over it, and the window left with its program");
+        return;
+    }
+    if matched {
+        serial_println!("  {} pixel(s) of the window are still on the screen", left_behind);
+        check::record("a program draws a window", false,
+                      "the window drew correctly and did not go away when its program did");
         return;
     }
     serial_println!("  the caption lit {} pixel(s)", lit);

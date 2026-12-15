@@ -146,9 +146,28 @@ pub fn by_buffer(at: u64) -> Option<(usize, usize, usize)> {
 }
 
 pub fn show(handle: usize, visible: bool) {
-    let mut windows = WINDOWS.lock();
-    if let Some(Some(w)) = windows.get_mut(handle) {
-        w.visible = visible;
+    let restore = {
+        let mut windows = WINDOWS.lock();
+        match windows.get_mut(handle) {
+            Some(Some(w)) => {
+                let was = w.visible;
+                w.visible = visible;
+                // Hiding has the same problem as closing: the pixels are
+                // already on the screen and nothing else holds what they
+                // covered.
+                if was && !visible {
+                    Some((w.x, w.y, w.width, w.height))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    if let Some((x, y, width, height)) = restore {
+        crate::screen::compose_rect(x, y, width, height);
+        redraw_all();
+        crate::screen::flush_all();
     }
 }
 
@@ -265,11 +284,28 @@ pub fn destroy(handle: usize) {
             None => None,
         }
     };
-    if let Some(w) = taken {
-        for f in w.frames {
-            unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
-        }
+    let Some(w) = taken else { return };
+
+    // Put the console back where it was, before anything else draws.
+    //
+    // A window that is simply forgotten leaves its pixels on screen: a
+    // closed window stayed as a coloured rectangle with the console
+    // writing over the top of it. The console keeps its own layer for
+    // exactly this, so the hole is filled from there rather than from
+    // anything the window saved - which is what was tried first and is
+    // wrong, because a window repaints and the second paint saves the
+    // first paint's own pixels.
+    if w.visible {
+        crate::screen::compose_rect(w.x, w.y, w.width, w.height);
     }
+    for f in w.frames {
+        unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
+    }
+    // And then every window that is left, because what was put back may
+    // have been another window's pixels - saved when this one was drawn
+    // over it.
+    redraw_all();
+    crate::screen::flush_all();
 }
 
 /// Closes every window a process owns. Called when it goes.

@@ -103,6 +103,19 @@ pub struct Screen {
     ///
     /// So: draw here, scroll here, and push out only what changed.
     shadow: alloc::vec::Vec<u8>,
+    /// The console's own layer: text, and nothing a program drew.
+    ///
+    /// The shadow is what the screen shows, which is the console with
+    /// every visible window composited on top. This is the console
+    /// alone, so a window that goes away can have what it covered put
+    /// back - there is nothing else that holds it.
+    ///
+    /// It was one buffer, and closing a window left its pixels on the
+    /// screen with the console writing over the top of them. Saving the
+    /// region before drawing over it was tried first and is wrong for a
+    /// reason worth keeping: a window repaints, and the second paint
+    /// saves the first paint's own pixels.
+    base: alloc::vec::Vec<u8>,
     info: FrameBufferInfo,
     x: usize,
     y: usize,
@@ -120,6 +133,7 @@ impl Screen {
         let mut s = Self {
             fb,
             shadow: alloc::vec::Vec::new(),
+            base: alloc::vec::Vec::new(),
             info,
             x: MARGIN,
             y: MARGIN,
@@ -143,11 +157,13 @@ impl Screen {
         // Read the framebuffer exactly once, ever, so the shadow starts
         // out matching what is already displayed.
         v.copy_from_slice(self.fb);
+        self.base = v.clone();
         self.shadow = v;
     }
 
     pub fn clear(&mut self) {
         if self.shadowed() {
+            self.base.fill(0);
             self.shadow.fill(0);
         } else {
             self.fb.fill(0);
@@ -175,6 +191,49 @@ impl Screen {
             None => (from, to),
             Some((a, b)) => (a.min(from), b.max(to)),
         });
+    }
+
+    /// Copies the console layer into what will be shown.
+    ///
+    /// The first half of compositing: the console underneath, then every
+    /// visible window over it, then the result sent. Over the dirty rows
+    /// only, which is what the console just changed.
+    pub fn compose(&mut self) {
+        if !self.shadowed() {
+            return;
+        }
+        let Some((from, to)) = self.dirty else { return };
+        let row = self.info.stride * self.info.bytes_per_pixel;
+        let a = from * row;
+        let b = (to * row).min(self.shadow.len()).min(self.base.len());
+        if a >= b {
+            return;
+        }
+        self.shadow[a..b].copy_from_slice(&self.base[a..b]);
+    }
+
+    /// Copies one rectangle of the console layer into what will be
+    /// shown, for a window that has gone away and left a hole.
+    pub fn compose_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        if !self.shadowed() {
+            return;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        let right = (x + w).min(self.info.width);
+        let bottom = (y + h).min(self.info.height);
+        if right <= x {
+            return;
+        }
+        for line in y..bottom {
+            let at = (line * self.info.stride + x) * bpp;
+            let len = (right - x) * bpp;
+            if at + len > self.shadow.len() || at + len > self.base.len() {
+                break;
+            }
+            let (shadow, base) = (&mut self.shadow, &self.base);
+            shadow[at..at + len].copy_from_slice(&base[at..at + len]);
+        }
+        self.touch(y, bottom);
     }
 
     /// Sends the changed rows to the screen.
@@ -221,13 +280,13 @@ impl Screen {
         }
         let bpp = self.info.bytes_per_pixel;
         let off = (y * self.info.stride + x) * bpp;
-        let limit = if self.shadowed() { self.shadow.len() } else { self.fb.len() };
+        let limit = if self.shadowed() { self.base.len() } else { self.fb.len() };
         if off + bpp > limit {
             return;
         }
         let px = self.encode(v);
         if self.shadowed() {
-            self.shadow[off..off + bpp].copy_from_slice(&px[..bpp]);
+            self.base[off..off + bpp].copy_from_slice(&px[..bpp]);
         } else {
             self.fb[off..off + bpp].copy_from_slice(&px[..bpp]);
         }
@@ -243,8 +302,8 @@ impl Screen {
         let from = self.y * row;
         let to = ((self.y + h).min(self.info.height)) * row;
         if self.shadowed() {
-            if to <= self.shadow.len() && from < to {
-                self.shadow[from..to].fill(0);
+            if to <= self.base.len() && from < to {
+                self.base[from..to].fill(0);
             }
         } else if to <= self.fb.len() && from < to {
             self.fb[from..to].fill(0);
@@ -263,7 +322,7 @@ impl Screen {
                 // lines, and there is no arrangement of scrolling that
                 // is smooth on a bus this slow.
                 let surface: &mut [u8] =
-                    if self.shadowed() { &mut self.shadow } else { self.fb };
+                    if self.shadowed() { &mut self.base } else { self.fb };
                 surface.fill(0);
                 self.touch(0, self.info.height);
                 self.y = MARGIN;
@@ -295,7 +354,7 @@ impl Screen {
         let row = self.info.stride * self.info.bytes_per_pixel;
         let mut lines = scroll_lines();
         let used = self.info.height * row;
-        let surface: &mut [u8] = if self.shadowed() { &mut self.shadow } else { self.fb };
+        let surface: &mut [u8] = if self.shadowed() { &mut self.base } else { self.fb };
         // Fall back to fewer lines on a screen too short to hold them,
         // rather than blanking the whole thing.
         while lines > 1 && line * lines * row >= used {
@@ -331,7 +390,7 @@ impl Screen {
         for row in y..bottom {
             let off = (row * self.info.stride + x) * bpp;
             let len = (right - x) * bpp;
-            let surface: &mut [u8] = if shadowed { &mut self.shadow } else { self.fb };
+            let surface: &mut [u8] = if shadowed { &mut self.base } else { self.fb };
             if off + len > surface.len() {
                 break;
             }
@@ -785,6 +844,23 @@ unsafe fn blit(dst: *mut u8, src: *const u8, len: usize) {
 /// For measuring what a full-screen copy costs, which is what every
 /// scroll pays. Marking the whole surface dirty and flushing it is
 /// exactly the work a scroll does, minus the move.
+/// Puts the console layer into the shadow over the rows it has changed.
+pub fn compose() {
+    let mut guard = SCREEN.lock();
+    if let Some(s) = guard.as_mut() {
+        s.compose();
+    }
+}
+
+/// Puts one rectangle of the console layer back, for a window that has
+/// gone.
+pub fn compose_rect(x: usize, y: usize, w: usize, h: usize) {
+    let mut guard = SCREEN.lock();
+    if let Some(s) = guard.as_mut() {
+        s.compose_rect(x, y, w, h);
+    }
+}
+
 pub fn flush_all() {
     draw(|s| {
         let h = s.height();
