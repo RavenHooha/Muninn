@@ -20,6 +20,9 @@ import os
 import shutil
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import programs
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # What a boot needs, and where each piece comes from. The name on the
@@ -30,28 +33,16 @@ PIECES = [
      ("kernel/src",)),
     ("HELLO.HK", "target/HELLO.HK", ("userland/hello",)),
     ("KERNEL32.SHM", "target/KERNEL32.SHM", ("userland/kernel32",)),
-    ("WINHELLO.EXE",
-     "userland/win/target/x86_64-pc-windows-msvc/release/winhello.exe",
-     ("userland/win",)),
-    ("REALWIN.EXE",
-     "userland/realwin/target/release/realwin.exe",
-     ("userland/realwin",)),
-    ("LINUX.ELF",
-     "userland/linux/target/x86_64-unknown-none/release/linuxhello",
-     ("userland/linux",)),
-    ("MUSL.ELF", "userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello", ("userland/muslhello",)),
-    ("MUNINN.DLL", "userland/testdll/target/x86_64-pc-windows-msvc/release/muninn.dll", ("userland/testdll",)),
-    ("MSVCRT.DLL", "userland/msvcrt/target/x86_64-pc-windows-msvc/release/msvcrt.dll", ("userland/msvcrt",)),
-    ("ADVAPI32.DLL", "userland/advapi32/target/x86_64-pc-windows-msvc/release/advapi32.dll", ("userland/advapi32",)),
-    ("USER32.DLL", "userland/user32/target/x86_64-pc-windows-msvc/release/user32.dll", ("userland/user32",)),
-    ("WS2_32.DLL", "userland/ws2_32/target/x86_64-pc-windows-msvc/release/ws2_32.dll", ("userland/ws2_32",)),
-
-    ("DLLUSER.EXE", "userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe", ("userland/dlluser",)),
-    ("THREADS.EXE", "userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe", ("userland/threads",)),
-    ("LAUNCHER.EXE", "userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe", ("userland/launcher",)),
-    ("ARGS.EXE", "userland/args/target/x86_64-pc-windows-msvc/release/args.exe", ("userland/args",)),
-    ("HEAPTEST.EXE", "userland/heaptest/target/x86_64-pc-windows-msvc/release/heaptest.exe", ("userland/heaptest",)),
-    ("CRTTEST.EXE", "userland/crttest/target/x86_64-pc-windows-msvc/release/crttest.exe", ("userland/crttest",)),
+] + [
+    # Every program and library, from the one list that also packs the
+    # image - see tools/programs.py. This used to be written out here
+    # as well, and a program added to the image and not to this was on
+    # the volume in the emulator and absent on the machine that matters.
+    (on_disk,
+     os.path.relpath(programs.built_path(ROOT, crate, triple, built), ROOT)
+         .replace(os.sep, "/"),
+     ("userland/" + crate,))
+    for crate, triple, built, on_disk in programs.PROGRAMS + programs.LIBRARIES
 ]
 
 

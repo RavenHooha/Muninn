@@ -1,0 +1,84 @@
+"""Every program and library a boot carries, in one place.
+
+There were five copies of this list - xtask to build each piece, this
+image packer to put it on the volume, the stick tool to copy it to the
+USB stick, the artifact table to report how old each one is, and the
+pre-commit hook to compile them. Adding a program meant remembering all
+five, and the first time one was missed the program was built, reported
+as current, and absent from the disk, which reads as the loader being
+broken rather than the file being absent.
+
+The hook now finds the crates by looking, and the two Python tools read
+this. xtask keeps its own copy because it is Rust; that is one list to
+keep in step rather than four.
+
+Each entry: the crate under `userland`, its target triple (None where
+the crate builds for the host), the file the build produces, and the
+name it is known by on the volume.
+"""
+
+PROGRAMS = [
+    # A Windows binary built by a toolchain that has never heard of this
+    # kernel.
+    ("win", "x86_64-pc-windows-msvc", "winhello.exe", "WINHELLO.EXE"),
+    ("realwin", None, "realwin.exe", "REALWIN.EXE"),
+    # A Linux one, built by a toolchain that has never heard of this
+    # kernel either - but which asks for nothing except system calls.
+    ("linux", "x86_64-unknown-none", "linuxhello", "LINUX.ELF"),
+    # And one built by a real Linux toolchain, which knows nothing of
+    # this kernel and brings a whole C runtime with it.
+    ("muslhello", "x86_64-unknown-linux-musl", "muslhello", "MUSL.ELF"),
+    # A real DLL, whose export directory was laid out by MSVC rather
+    # than by a tool of ours that agrees with our reader by
+    # construction.
+    ("testdll", "x86_64-pc-windows-msvc", "muninn.dll", "MUNINN.DLL"),
+    # And the program that imports from it, whose import table names two
+    # libraries rather than one.
+    ("dlluser", "x86_64-pc-windows-msvc", "dlluser.exe", "DLLUSER.EXE"),
+    # And one with two threads in it.
+    ("threads", "x86_64-pc-windows-msvc", "threads.exe", "THREADS.EXE"),
+    # And one that starts another program.
+    ("launcher", "x86_64-pc-windows-msvc", "launcher.exe", "LAUNCHER.EXE"),
+    # And one that reads its command line and its input.
+    ("args", "x86_64-pc-windows-msvc", "args.exe", "ARGS.EXE"),
+    # And one that churns the heap harder than a bump allocator
+    # survives, and asks the system for pages directly.
+    ("heaptest", "x86_64-pc-windows-msvc", "heaptest.exe", "HEAPTEST.EXE"),
+    # And one that checks the C runtime against the standard rather than
+    # against itself.
+    ("crttest", "x86_64-pc-windows-msvc", "crttest.exe", "CRTTEST.EXE"),
+    # And one that does nothing but enumerate a directory, which is how
+    # a failing directory search gets separated from the program that
+    # was failing to do one.
+    ("finddir", "x86_64-pc-windows-msvc", "finddir.exe", "FINDDIR.EXE"),
+    # And one that makes a region of memory, starts a copy of itself, and
+    # checks that what the copy wrote came back - which is only true if
+    # both were looking at the same physical frames.
+    ("shared", "x86_64-pc-windows-msvc", "shared.exe", "SHARED.EXE"),
+    # And one that writes down a pipe in one process and reads it in
+    # another.
+    ("pipetest", "x86_64-pc-windows-msvc", "pipetest.exe", "PIPETEST.EXE"),
+    # And one that asks for its C runtime the way a binary built in the
+    # last decade does - from ucrtbase and the api-ms-win-crt-* pieces
+    # rather than from msvcrt by name.
+    ("modern", "x86_64-pc-windows-msvc", "modern.exe", "MODERN.EXE"),
+]
+
+# The libraries, which are built the same way and are not programs: the
+# loader finds them by name when something imports from them.
+LIBRARIES = [
+    ("msvcrt", "x86_64-pc-windows-msvc", "msvcrt.dll", "MSVCRT.DLL"),
+    ("advapi32", "x86_64-pc-windows-msvc", "advapi32.dll", "ADVAPI32.DLL"),
+    ("user32", "x86_64-pc-windows-msvc", "user32.dll", "USER32.DLL"),
+    ("ws2_32", "x86_64-pc-windows-msvc", "ws2_32.dll", "WS2_32.DLL"),
+]
+
+
+def built_path(root, crate, triple, built):
+    """Where a crate's output lands, relative to the repository root."""
+    parts = ["userland", crate, "target"]
+    if triple:
+        parts.append(triple)
+    parts += ["release", built]
+    import os
+    return os.path.join(root, *parts)

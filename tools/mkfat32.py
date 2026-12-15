@@ -58,66 +58,15 @@ prog = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 if os.path.exists(prog):
     files.append(("HELLO", "HK", io.open(prog, "rb").read()))
 
-# Every program the image carries, as (crate, target triple, built
-# file, name on the volume). One table rather than a stanza each: this
-# list used to be written out ten times, and adding a program meant
-# remembering all three places that name it - xtask to build it, this to
-# pack it, and the artifact table to report it. A program added to xtask
-# and not to this was built, reported as current, and then not found on
-# the disk, which reads as the loader being broken rather than the file
-# being absent. The two lists still have to agree; at least each is now
-# one line.
+# Every program and library the image carries, read from one list that
+# the stick tool reads too - see tools/programs.py for why it is not
+# written out here.
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROGRAMS = [
-    # A Windows binary built by a toolchain that has never heard of this
-    # kernel.
-    ("win", "x86_64-pc-windows-msvc", "winhello.exe", "WINHELLO.EXE"),
-    ("realwin", None, "realwin.exe", "REALWIN.EXE"),
-    # A Linux one, built by a toolchain that has never heard of this
-    # kernel either - but which asks for nothing except system calls.
-    ("linux", "x86_64-unknown-none", "linuxhello", "LINUX.ELF"),
-    # And one built by a real Linux toolchain, which knows nothing of
-    # this kernel and brings a whole C runtime with it.
-    ("muslhello", "x86_64-unknown-linux-musl", "muslhello", "MUSL.ELF"),
-    # A real DLL, whose export directory was laid out by MSVC rather
-    # than by a tool of ours that agrees with our reader by
-    # construction.
-    ("testdll", "x86_64-pc-windows-msvc", "muninn.dll", "MUNINN.DLL"),
-    # And the program that imports from it, whose import table names two
-    # libraries rather than one.
-    ("dlluser", "x86_64-pc-windows-msvc", "dlluser.exe", "DLLUSER.EXE"),
-    # And one with two threads in it.
-    ("threads", "x86_64-pc-windows-msvc", "threads.exe", "THREADS.EXE"),
-    # And one that starts another program.
-    ("launcher", "x86_64-pc-windows-msvc", "launcher.exe", "LAUNCHER.EXE"),
-    # And one that reads its command line and its input.
-    ("args", "x86_64-pc-windows-msvc", "args.exe", "ARGS.EXE"),
-    # And one that churns the heap harder than a bump allocator
-    # survives.
-    ("heaptest", "x86_64-pc-windows-msvc", "heaptest.exe", "HEAPTEST.EXE"),
-    # And one that does nothing but enumerate a directory, which is how
-    # a failing directory search gets separated from the program that
-    # was failing to do one.
-    ("finddir", "x86_64-pc-windows-msvc", "finddir.exe", "FINDDIR.EXE"),
-    # And one that makes a region of memory, starts a copy of itself, and
-    # checks that what the copy wrote came back - which is only true if
-    # both were looking at the same physical frames.
-    ("shared", "x86_64-pc-windows-msvc", "shared.exe", "SHARED.EXE"),
-    # And one that writes down a pipe in one process and reads it in
-    # another.
-    ("pipetest", "x86_64-pc-windows-msvc", "pipetest.exe", "PIPETEST.EXE"),
-    # And one that asks for its C runtime the way a binary built in the
-    # last decade does - from ucrtbase and the api-ms-win-crt-* pieces
-    # rather than from msvcrt by name.
-    ("modern", "x86_64-pc-windows-msvc", "modern.exe", "MODERN.EXE"),
-]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import programs
 
-for crate, triple, built, on_disk in PROGRAMS:
-    parts = [root, "userland", crate, "target"]
-    if triple:
-        parts.append(triple)
-    parts += ["release", built]
-    path = os.path.join(*parts)
+for crate, triple, built, on_disk in programs.PROGRAMS:
+    path = programs.built_path(root, crate, triple, built)
     if os.path.exists(path):
         stem, _, extension = on_disk.rpartition(".")
         files.append((stem, extension, io.open(path, "rb").read()))
@@ -136,35 +85,15 @@ if os.path.isdir(downloaded):
         files.append((name, extension.upper()[:3],
                       io.open(os.path.join(downloaded, entry), "rb").read()))
 
-# A C runtime, as a real library the loader finds rather than a table
-# the kernel carries.
-msvcrt = os.path.join(root, "userland", "msvcrt", "target",
-                      "x86_64-pc-windows-msvc", "release", "msvcrt.dll")
-if os.path.exists(msvcrt):
-    files.append(("MSVCRT", "DLL", io.open(msvcrt, "rb").read()))
-
-# And the program that checks it against the standard.
-crttest = os.path.join(root, "userland", "crttest", "target",
-                       "x86_64-pc-windows-msvc", "release", "crttest.exe")
-if os.path.exists(crttest):
-    files.append(("CRTTEST", "EXE", io.open(crttest, "rb").read()))
-
-# The libraries a real program asks for and this system mostly
-# cannot answer. They exist so it can start and be told no.
-advapi32 = os.path.join(root, "userland", "advapi32", "target",
-            "x86_64-pc-windows-msvc", "release", "advapi32.dll")
-if os.path.exists(advapi32):
-    files.append(("ADVAPI32", "DLL", io.open(advapi32, "rb").read()))
-
-user32 = os.path.join(root, "userland", "user32", "target",
-          "x86_64-pc-windows-msvc", "release", "user32.dll")
-if os.path.exists(user32):
-    files.append(("USER32", "DLL", io.open(user32, "rb").read()))
-
-ws2_32 = os.path.join(root, "userland", "ws2_32", "target",
-          "x86_64-pc-windows-msvc", "release", "ws2_32.dll")
-if os.path.exists(ws2_32):
-    files.append(("WS2_32", "DLL", io.open(ws2_32, "rb").read()))
+# The libraries. A C runtime as a real library the loader finds rather
+# than a table the kernel carries, and three more a real program asks
+# for and this system mostly cannot answer - they exist so it can start
+# and be told no. From the same list as the programs.
+for crate, triple, built, on_disk in programs.LIBRARIES:
+    path = programs.built_path(root, crate, triple, built)
+    if os.path.exists(path):
+        stem, _, extension = on_disk.rpartition(".")
+        files.append((stem, extension, io.open(path, "rb").read()))
 
 shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
