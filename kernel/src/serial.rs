@@ -79,10 +79,28 @@ static LOG: spin::Mutex<Option<alloc::string::String>> = spin::Mutex::new(None);
 /// not a trade worth making.
 const LOG_LIMIT: usize = 512 * 1024;
 
-/// Begins keeping it. Not from the first line: there is no heap yet
-/// when the first lines are printed.
+/// What was said before there was a heap to say it into.
+///
+/// The transcript used to begin at the first line after the heap came
+/// up, which left out memory, paging and the framebuffer - and those are
+/// where a boot that dies has usually died. Eight kilobytes of plain
+/// static is enough for every line of it and needs nothing but itself.
+///
+/// It is also what made the frozen-console bug hard to see from the log
+/// alone: the log began at exactly the line where the screen stopped
+/// changing, so the two halves of the evidence never overlapped.
+static EARLY: spin::Mutex<([u8; 8192], usize)> = spin::Mutex::new(([0u8; 8192], 0));
+
+/// Begins keeping it in the heap, carrying over what was said before.
 pub fn start_log() {
-    *LOG.lock() = Some(alloc::string::String::with_capacity(32 * 1024));
+    use core::fmt::Write;
+    let mut s = alloc::string::String::with_capacity(32 * 1024);
+    {
+        let held = EARLY.lock();
+        let (buf, len) = &*held;
+        let _ = s.write_str(&alloc::string::String::from_utf8_lossy(&buf[..*len]));
+    }
+    *LOG.lock() = Some(s);
 }
 
 fn log(args: fmt::Arguments) {
@@ -96,6 +114,26 @@ fn log(args: fmt::Arguments) {
         if s.len() < LOG_LIMIT {
             let _ = s.write_fmt(args);
         }
+        return;
+    }
+    drop(held);
+    // No heap yet. Into the static, which is the only place there is.
+    let Some(mut early) = EARLY.try_lock() else { return };
+    let _ = Early(&mut early).write_fmt(args);
+}
+
+/// Formats into the fixed buffer, stopping when it is full rather than
+/// wrapping: the beginning of a boot is the part worth keeping.
+struct Early<'a>(&'a mut ([u8; 8192], usize));
+
+impl core::fmt::Write for Early<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let (buf, len) = &mut *self.0;
+        let room = buf.len().saturating_sub(*len);
+        let take = room.min(s.len());
+        buf[*len..*len + take].copy_from_slice(&s.as_bytes()[..take]);
+        *len += take;
+        Ok(())
     }
 }
 
