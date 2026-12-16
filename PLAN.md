@@ -246,6 +246,15 @@ compile against it and run: a string that allocates, a vector grown and
 sorted, and `at()` past the end caught both by its own type and as
 `std::exception`.
 
+`std::mutex`, `std::thread`, `std::condition_variable` and
+`std::call_once` work too, through the C11 threads interface the
+standard library actually calls - `_Mtx_*`, `_Cnd_*`, `_Thrd_*` - built
+on `WaitOnAddress`. What is not there: `std::iostream`, which is a real
+subsystem rather than a dozen functions (eighteen imported member calls
+for one `std::cout <<`, over `basic_streambuf`, `basic_ios` and
+`ios_base` with their own vtables and state), `std::system_error`, and
+`notify_all_at_thread_exit`.
+
 Throwing `std::out_of_range` meant building its type tables by hand,
 because a `catch` matches on the mangled name the compiler wrote down -
 so the names have to be exactly those, and the chain of base classes has
