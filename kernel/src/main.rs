@@ -39,6 +39,7 @@ pub static LATENCY: Latency = Latency(
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
 );
+pub mod crypto;
 pub mod diag;
 pub mod e1000;
 pub mod elf;
@@ -82,6 +83,7 @@ pub mod window;
 mod win32;
 mod user;
 pub mod unwind;
+pub mod x25519;
 pub mod xhci;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};
@@ -2043,6 +2045,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     the_standard_library();
     both_socket_personalities();
     the_stack_survives_bad_frames();
+    the_published_vectors();
     a_window();
 
     match exec::pending() {
@@ -4502,4 +4505,188 @@ fn the_stack_survives_bad_frames() {
     serial_println!("  {} frames in, still here", sent);
     check::record("bad frames do not stop the machine", true,
                   "short, padded, and lying about their own lengths - every one survived");
+}
+
+/// The crypto, against the numbers published with it.
+///
+/// Every one of these is a function that agrees with the rest of the
+/// world exactly or is useless, and a wrong one does not look wrong - it
+/// produces bytes of the right length that no server will accept. There
+/// is no way to tell by reading it and no way to tell by using it, since
+/// the failure is a handshake that quietly does not complete. So: the
+/// vectors from the documents that define them.
+fn the_published_vectors() {
+    serial_println!("");
+    serial_println!("  ---- the published vectors ----");
+
+    fn written(bytes: &[u8]) -> alloc::string::String {
+        let mut out = alloc::string::String::new();
+        for b in bytes {
+            out.push_str(&alloc::format!("{:02x}", b));
+        }
+        out
+    }
+
+    // A cell rather than a plain counter: the closure below borrows it,
+    // and so does everything after.
+    let wrong = core::cell::Cell::new(0usize);
+    let check_one = |what: &str, got: alloc::string::String, want: &str| {
+        if got == want {
+            serial_println!("  {:<28} ok", what);
+        } else {
+            serial_println!("  {:<28} WRONG", what);
+            serial_println!("    wanted {}", want);
+            serial_println!("    got    {}", got);
+            wrong.set(wrong.get() + 1);
+        }
+    };
+
+    // FIPS 180-4, the two everybody quotes.
+    check_one("sha-256 of \"abc\"", written(&crypto::sha256(b"abc")),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    check_one("sha-256 of nothing", written(&crypto::sha256(b"")),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    // Fifty-six bytes, which is the length that exercises the padding
+    // going into a second block.
+    check_one(
+        "sha-256 of fifty-six bytes",
+        written(&crypto::sha256(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+    // RFC 4231, case one.
+    check_one("hmac-sha-256", written(&crypto::hmac_sha256(&[0x0b; 20], &[b"Hi There"])),
+              "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+
+    // RFC 5869, case one - the extract step, which is where a wrong
+    // salt convention shows up.
+    let salt: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    check_one("hkdf-extract", written(&crypto::hkdf_extract(&salt, &[0x0b; 22])),
+              "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+    let prk = crypto::hkdf_extract(&salt, &[0x0b; 22]);
+    let info: [u8; 10] = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+    let mut expanded = [0u8; 42];
+    crypto::hkdf_expand(&prk, &info, &mut expanded);
+    check_one("hkdf-expand", written(&expanded),
+              "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+
+    // RFC 8439 section 2.4.2: the keystream, as a block.
+    let mut key = [0u8; 32];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let nonce: [u8; 12] = [0, 0, 0, 9, 0, 0, 0, 0x4a, 0, 0, 0, 0];
+    let block = crypto::chacha20_block(&key, 1, &nonce);
+    check_one("chacha20 keystream", written(&block[..32]),
+              "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e");
+
+    // RFC 8439 section 2.5.2.
+    let poly_key: [u8; 32] = [
+        0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33, 0x7f, 0x44, 0x52, 0xfe,
+        0x42, 0xd5, 0x06, 0xa8, 0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd,
+        0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
+    ];
+    let mut poly = crypto::Poly1305::new(&poly_key);
+    poly.update(b"Cryptographic Forum Research Group");
+    check_one("poly1305 tag", written(&poly.finish()),
+              "a8061dc1305136c6c22b8baf0c0127a9");
+
+    // RFC 8439 section 2.8.2: the whole thing together, which is the one
+    // that catches a wrong padding rule or a counter starting in the
+    // wrong place.
+    let mut aead_key = [0u8; 32];
+    for (i, b) in aead_key.iter_mut().enumerate() {
+        *b = 0x80 + i as u8;
+    }
+    let aead_nonce: [u8; 12] = [0x07, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47];
+    let aad: [u8; 12] = [0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7];
+    let plain = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let mut buffer = alloc::vec![0u8; plain.len() + 16];
+    buffer[..plain.len()].copy_from_slice(plain);
+    let sealed = crypto::seal(&aead_key, &aead_nonce, &aad, &mut buffer, plain.len());
+    match sealed {
+        Some(n) => {
+            check_one("chacha20-poly1305 tag", written(&buffer[n - 16..n]),
+                      "1ae10b594f09e26a7e902ecbd0600691");
+            // And back again, which is the only test of `open` that
+            // matters: it has to accept what `seal` produced and refuse
+            // anything else.
+            let mut copy = buffer.clone();
+            let opened = crypto::open(&aead_key, &aead_nonce, &aad, &mut copy);
+            let round_trip = opened == Some(plain.len()) && &copy[..plain.len()] == plain;
+            serial_println!("  {:<28} {}", "sealed then opened",
+                            if round_trip { "ok" } else { "WRONG" });
+            if !round_trip {
+                wrong.set(wrong.get() + 1);
+            }
+            // One bit of the tag changed, which must be refused.
+            let mut forged = buffer.clone();
+            forged[n - 1] ^= 1;
+            let refused = crypto::open(&aead_key, &aead_nonce, &aad, &mut forged).is_none();
+            serial_println!("  {:<28} {}", "a forged tag refused",
+                            if refused { "ok" } else { "WRONG - it was accepted" });
+            if !refused {
+                wrong.set(wrong.get() + 1);
+            }
+        }
+        None => {
+            serial_println!("  chacha20-poly1305 would not seal");
+            wrong.set(wrong.get() + 1);
+        }
+    }
+
+    // RFC 7748. The ladder is the one piece here that cannot be read
+    // for correctness - it is a sequence of field operations whose only
+    // property is that it produces the right answer - so these are not
+    // a formality.
+    fn bytes_of(text: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let raw = text.as_bytes();
+        for i in 0..32 {
+            let digit = |c: u8| -> u8 {
+                match c {
+                    b'0'..=b'9' => c - b'0',
+                    b'a'..=b'f' => c - b'a' + 10,
+                    _ => 0,
+                }
+            };
+            out[i] = (digit(raw[i * 2]) << 4) | digit(raw[i * 2 + 1]);
+        }
+        out
+    }
+
+    let scalar = bytes_of("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+    let point = bytes_of("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+    check_one("x25519 scalar times point",
+              written(&x25519::scalarmult(&point, &scalar)),
+              "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+
+    // And the whole agreement, both sides, which is what TLS actually
+    // does: two secrets nobody shares produce one secret both have.
+    let alice = bytes_of("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let bob = bytes_of("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    check_one("x25519 public from secret", written(&x25519::public_from(&alice)),
+              "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    check_one("x25519 the other public", written(&x25519::public_from(&bob)),
+              "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    let theirs = x25519::public_from(&bob);
+    check_one("x25519 shared secret", written(&x25519::shared(&theirs, &alice)),
+              "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+    // Both sides have to arrive at it, or a handshake completes on one
+    // end only - which looks exactly like the server hanging up.
+    let ours = x25519::public_from(&alice);
+    let one = x25519::shared(&theirs, &alice);
+    let other = x25519::shared(&ours, &bob);
+    serial_println!("  {:<28} {}", "both sides agree",
+                    if one == other { "ok" } else { "WRONG" });
+    if one != other {
+        wrong.set(wrong.get() + 1);
+    }
+
+    check::record("the crypto matches its published vectors", wrong.get() == 0,
+                  if wrong.get() == 0 {
+                      "sha-256, hmac, hkdf, chacha20, poly1305 and the two together"
+                  } else {
+                      "at least one of them disagrees with the document that defines it"
+                  });
 }
