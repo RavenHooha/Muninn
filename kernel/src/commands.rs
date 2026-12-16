@@ -46,6 +46,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | run <name> | trace <name>] - the firmware's bytecode, read or run", run: aml_cmd },
+    Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
@@ -1315,4 +1316,85 @@ fn hpet_cmd(_args: &[&str], _ctx: &mut Ctx) {
     let (big, small) = if ns > tsc_ns { (ns, tsc_ns) } else { (tsc_ns, ns) };
     let drift = if small == 0 { 100 } else { (big - small) * 10_000 / small };
     crate::println!("    they differ by {}.{:02}%", drift / 100, drift % 100);
+}
+
+/// What the firmware offers through WMI, and whether it is all there.
+fn wmi_cmd(_args: &[&str], _ctx: &mut Ctx) {
+    let Some(rsdp) = crate::acpi::rsdp() else {
+        crate::println!("  the firmware gave no root pointer");
+        return;
+    };
+    let space = crate::aml::load_everything(crate::memory::phys_offset(), rsdp);
+    let found = crate::wmi::tables(&space);
+    if found.is_empty() {
+        crate::println!("  this firmware declares no _WDG, so it offers nothing through WMI.");
+        return;
+    }
+    for (device, blocks) in &found {
+        crate::println!("  {}  - {} entries", space.full_name(*device), blocks.len());
+        for b in blocks {
+            crate::println!("    {}", b.guid_text());
+            if let Some(k) = b.known() {
+                crate::println!("      {}", k);
+            }
+            match b.notify_id() {
+                Some(n) => crate::println!("      event, notification {:#04x}, through _WED", n),
+                None => crate::println!("      object id {}, {} instance(s){}",
+                    core::str::from_utf8(&b.object_id).unwrap_or("??"),
+                    b.instances,
+                    if b.is_expensive() { ", expensive" } else { "" }),
+            }
+            for bound in crate::wmi::bind(&space, *device, b) {
+                let name = core::str::from_utf8(&bound.name).unwrap_or("????");
+                match (bound.node, bound.is_method) {
+                    (Some(_), true) => crate::println!("      {:<18} {} -> {} args, {} bytes",
+                        bound.purpose, name, bound.args, bound.body),
+                    (Some(_), false) => {
+                        crate::println!("      {:<18} {} -> a value of {} bytes",
+                            bound.purpose, name, bound.size);
+                        // A MOF is compressed class definitions. Left
+                        // packed it says nothing; unpacked it names
+                        // every method the firmware offers and what
+                        // each one is for.
+                        if let Some(node) = bound.node {
+                            if let crate::aml::Kind::Named(v) = &space.nodes[node].kind {
+                                show_mof(&space.bytes_of(v));
+                            }
+                        }
+                    }
+                    (None, _) => crate::println!("      {:<18} {} -> not defined", bound.purpose, name),
+                }
+            }
+        }
+    }
+}
+
+/// Unpack a binary MOF and show what the firmware calls things.
+fn show_mof(bytes: &[u8]) {
+    if bytes.len() < 16 || &bytes[0..4] != b"FOMB" {
+        return;
+    }
+    match crate::bmof::unpack(bytes) {
+        Ok((plain, signed)) => {
+            crate::println!("        unpacked to {} bytes{}",
+                plain.len(), if signed { "" } else { " (no final sync mark)" });
+            let names = crate::bmof::strings(&plain, 4);
+            crate::println!("        {} strings inside:", names.len());
+            let mut line = alloc::string::String::new();
+            for n in &names {
+                if line.len() + n.len() + 2 > 66 {
+                    crate::println!("          {}", line);
+                    line.clear();
+                }
+                if !line.is_empty() {
+                    line.push_str(", ");
+                }
+                line.push_str(n);
+            }
+            if !line.is_empty() {
+                crate::println!("          {}", line);
+            }
+        }
+        Err(e) => crate::println!("        could not unpack: {}", e.text()),
+    }
 }

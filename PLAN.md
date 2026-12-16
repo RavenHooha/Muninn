@@ -859,12 +859,62 @@ The report had been saying "0 embedded controller" for days, which is
 true of regions and not of the machine: this firmware drives its EC
 through plain port writes instead.
 
-**Stage three, next: calling WMNB.** With arguments the firmware
-recognises, to read and set `gpu_mux_mode`. That method takes three
-arguments and is 5,060 bytes, so what it expects has to be worked out
-from `\_SB.ATKD._WDG` - the 60-byte descriptor that maps WMI method
-ids onto it - and from tracing it with arguments in the harness, where
-a wrong guess writes to nothing.
+**Stage three, part one: what the firmware says its own methods are.**
+
+`WMNB` is not a name ASUS chose. A `_WDG` buffer binds a GUID to a
+two-character object id, and the AML method name is two fixed letters
+plus those characters - `WM` to call a method, `WQ` and `WS` to read
+and write a data block, `WC` to switch on an expensive one. Object id
+`NB` with the method flag gives `WMNB`. `wmi.rs` reads that table and
+checks every name it implies against the namespace, which on this
+laptop finds `WMNB` with three arguments exactly where the table says,
+and `WSMO` named by the rule and deliberately absent.
+
+The third entry turned out to be the one that mattered:
+`05901221-D566-11D1-B2F0-00A0C9062910` is Microsoft's fixed GUID for
+the binary MOF - the compiled class definitions, which say what
+`WMNB`'s three arguments mean. On this machine it is not a method but
+a 2,624-byte value sitting in the namespace.
+
+**The compression.** DS-01, the LZ77 variant from DoubleSpace, which
+compressed FAT-16 volumes in 1993 and survives here because the tool
+that builds these blobs has never had a reason to change. `bmof.rs`
+decompresses it: 2,608 bytes to 13,774, with the final sync mark where
+it should be.
+
+What came out names every method the firmware offers - `DSTS` to read
+a device's state and `DEVS` to write one, both addressed by a
+`Device_ID`, which is the mechanism the graphics multiplexer sits
+behind - along with `SFUN`, `SPEC`, `GDSP`, `SDSP`, `GLCD`, `SPBL`,
+`INIT`, `WDOG`, `KBNI`, `CBIF` and `SCDG`, each with the English
+description ASUS compiled in beside it.
+
+Two things confirm the decode independently of the decoder: both
+`_WDG` GUIDs reappear inside the decompressed data in UTF-16, matching
+bytes read separately out of the raw table, and asking for a truncated
+64-byte decode gives a byte-exact prefix of the full one.
+
+What it does **not** do is verify content. DS-01 carries no checksum,
+so structural checks - the length coding and the reach of each match -
+are all there is. Of five single-byte corruptions, three were refused
+and two produced structurally valid, wrong output. That is the format,
+not the reader, and it is why the decoder is strict about everything
+it *can* check.
+
+On the licence, because this is a public GPL-3.0 repository: the only
+working implementation in public is `bmfdec`, GPL-2.0-**only**, which
+carries `dmsdos` code. GPL-2.0-only cannot be combined with GPL-3.0,
+so none of it is here. `bmof.rs` was written from the format - tag
+widths, offset biases, the length series - which are facts about an
+encoding rather than anybody's expression of it. The file says so in
+its own header.
+
+**Still to do: calling it.** The MOF gives the method names and the
+shape of their parameters; turning that into a call needs the
+`WmiMethodId` values parsed out of the class structure rather than
+read as strings, and the `Device_ID` for the multiplexer. Both are in
+the 13,774 bytes already decoded.
+
 
 Known gaps, all measured and all printed every boot: nineteen
 conditional blocks are stepped over at load time, so a name declared
