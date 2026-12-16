@@ -61,6 +61,30 @@ const RUNTIME_SERVICES: u64 = 0x5652_4553_544E_5552;
 /// are not.
 const RUNTIME_CODE: u32 = 5;
 const RUNTIME_DATA: u32 = 6;
+/// Memory-mapped registers a runtime driver still needs. The
+/// specification requires these to be in the map when a runtime
+/// service touches them, and `SetVariable` touches the flash through
+/// one.
+const MAPPED_IO: u32 = 11;
+const MAPPED_IO_PORTS: u32 = 12;
+
+/// The firmware's own flash, which on every x86 machine ever built
+/// ends at the top of the 32-bit address space - the processor fetches
+/// its first instruction from `0xFFFFFFF0`, so the flash has to be
+/// decoded there.
+///
+/// This is mapped because reading a variable and writing one are not
+/// the same operation. Reads come out of a cache in RAM, so they work
+/// with only the runtime regions mapped. A write has to reach the
+/// flash, and the first attempt at one page-faulted inside the
+/// firmware at `0xFFC0283E` - its own store, in a window nothing had
+/// told us about, because `bootloader_api` passes on UEFI memory types
+/// but not the runtime attribute that would have marked it.
+///
+/// Sixteen megabytes. Larger than any flash part in use and still
+/// nothing next to the address space.
+const FLASH_TOP: u64 = 0x1_0000_0000;
+const FLASH_BOTTOM: u64 = 0xFF00_0000;
 
 /// Where the firmware's runtime regions are, recorded at boot because
 /// the memory map is not available later.
@@ -75,7 +99,7 @@ pub fn remember(regions: &bootloader_api::info::MemoryRegions) {
     let mut out = REGIONS.lock();
     for r in regions.iter() {
         if let MemoryRegionKind::UnknownUefi(kind) = r.kind {
-            if kind == RUNTIME_CODE || kind == RUNTIME_DATA {
+            if matches!(kind, RUNTIME_CODE | RUNTIME_DATA | MAPPED_IO | MAPPED_IO_PORTS) {
                 out.push((r.start, r.end));
             }
         }
@@ -192,6 +216,11 @@ pub fn prepare(
         return Err("the firmware kept no runtime regions - was this a UEFI boot?");
     }
     let mut pages = 0u64;
+    // The firmware's regions, plus the flash aperture it writes
+    // variables through - which is in no region list but is at a fixed
+    // place by the architecture.
+    let mut regions = regions;
+    regions.push((FLASH_BOTTOM, FLASH_TOP));
     for (start, end) in regions {
         let mut at = start & !0xFFF;
         while at < end {
@@ -349,4 +378,148 @@ pub fn why(status: usize) -> &'static str {
         0x8000_0000_0000_001A => "security violation",
         _ => "unrecognised status",
     }
+}
+
+/// A cheap fingerprint of a variable's contents.
+///
+/// For finding which of several hundred variables changed between two
+/// boots, which is the only way to learn what a vendor's Windows
+/// application writes. Printing every byte would work and would also
+/// bury a boot log under a `dbx` of thirty kilobytes; a number per
+/// variable diffs just as well and fits on a line.
+///
+/// FNV-1a, because the requirement is "different contents give
+/// different numbers, usually" and not anything stronger. A collision
+/// here costs one wasted look at one variable.
+pub fn fingerprint(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for b in data {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Everything the firmware will tell us about every variable it has.
+///
+/// Reading a variable can fail for an ordinary reason: a variable
+/// without the runtime-access bit simply is not there once boot
+/// services have ended, and that is a fact about the variable rather
+/// than a fault. Those come back with `None` for the contents so the
+/// listing still shows they exist.
+///
+/// # Safety
+/// The runtime regions must be identity mapped - call `prepare` first.
+pub unsafe fn inventory(f: &Firmware, most: usize) -> Result<Vec<Entry>, usize> {
+    let names = unsafe { variables(f, most)? };
+    let mut out = Vec::with_capacity(names.len());
+    for v in names {
+        let got = unsafe { read(f, &v.name, &v.guid) };
+        out.push(match got {
+            Ok((data, attrs)) => Entry {
+                name: v.name,
+                guid: v.guid,
+                size: data.len(),
+                attributes: attrs,
+                mark: fingerprint(&data),
+                trouble: 0,
+            },
+            Err(status) => Entry {
+                name: v.name,
+                guid: v.guid,
+                size: 0,
+                attributes: 0,
+                mark: 0,
+                trouble: status,
+            },
+        });
+    }
+    Ok(out)
+}
+
+pub struct Entry {
+    pub name: String,
+    pub guid: Guid,
+    pub size: usize,
+    pub attributes: u32,
+    pub mark: u64,
+    /// Non-zero if the contents could not be read, with the reason.
+    pub trouble: usize,
+}
+
+impl Entry {
+    /// The attribute bits that matter, spelled out.
+    pub fn flags(&self) -> String {
+        let mut s = String::new();
+        if self.attributes & 0x01 != 0 { s.push_str("nv ") }
+        if self.attributes & 0x02 != 0 { s.push_str("boot ") }
+        if self.attributes & 0x04 != 0 { s.push_str("run ") }
+        if self.attributes & 0x10 != 0 { s.push_str("auth ") }
+        if self.attributes & 0x20 != 0 { s.push_str("time-auth ") }
+        if self.attributes & 0x40 != 0 { s.push_str("append ") }
+        s.trim_end().into()
+    }
+}
+
+type Set = unsafe extern "efiapi" fn(
+    *const u16, *const Guid, u32, usize, *const u8) -> usize;
+
+/// Write a variable back to the firmware's flash.
+///
+/// ## What makes this safe enough to exist
+///
+/// Writing a motherboard's variable store is one of the few things a
+/// kernel can do that a power cycle does not undo, and a store the
+/// firmware cannot parse is a machine that may not boot. So this is
+/// not a general-purpose writer and should not become one. The caller
+/// is expected to have found the variable by enumeration first, which
+/// means:
+///
+/// - the name exists already, so nothing new is created;
+/// - its GUID came from the firmware rather than from a person typing;
+/// - its attributes are the ones it already has, carried over rather
+///   than chosen;
+/// - and its length is unchanged.
+///
+/// Under those four conditions the write puts back something shaped
+/// exactly like what the firmware itself put there. That is a long way
+/// from guessing.
+///
+/// # Safety
+/// The runtime regions must be identity mapped - call `prepare` first.
+pub unsafe fn write(
+    f: &Firmware,
+    name: &str,
+    guid: &Guid,
+    attributes: u32,
+    data: &[u8],
+) -> Result<(), usize> {
+    if !ready() {
+        return Err(0);
+    }
+    let set: Set = unsafe {
+        core::mem::transmute(
+            core::ptr::read_volatile(
+                (crate::memory::phys_offset() + f.services + SET_VARIABLE as u64)
+                    .as_ptr::<u64>()))
+    };
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    wide.push(0);
+    let status = x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        set(wide.as_ptr(), guid, attributes, data.len(), data.as_ptr())
+    });
+    if status == 0 { Ok(()) } else { Err(status) }
+}
+
+/// Find one variable by name, as the firmware describes it.
+///
+/// The point of looking it up rather than being told: the GUID and the
+/// attributes then come from the firmware. Nobody types them, so
+/// nobody mistypes them.
+///
+/// # Safety
+/// The runtime regions must be identity mapped - call `prepare` first.
+pub unsafe fn locate(f: &Firmware, name: &str) -> Option<Entry> {
+    let all = unsafe { inventory(f, 1024) }.ok()?;
+    all.into_iter().find(|e| e.name == name)
 }

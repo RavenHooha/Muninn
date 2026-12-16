@@ -4970,19 +4970,37 @@ fn the_screen_shows_what_was_printed() {
     // Dense ink, so the rectangle compared is full of glyph rather than
     // background - a blank region matches a blank region and proves
     // nothing.
-    println!("  screen readback ########################");
-
-    let (_, cy) = screen::cursor();
+    //
+    // Printed up to twice, because of a race this check lost on the
+    // laptop and reported as a broken display. A screen whose redraw
+    // is too slow to scroll pages instead: when it fills it clears and
+    // starts again at the top. If the line below is the one that fills
+    // it, the clear wipes that line before the sample reads it, the
+    // sample finds no ink, and the check calls a working display
+    // broken. After a page there is a whole screen of room, so one
+    // retry can never meet the same condition twice.
     let (_, line) = screen::glyph_size();
     let band = line + 4;
-    let from = cy.saturating_sub(band);
+    let mut seen = None;
+    for _ in 0..2 {
+        println!("  screen readback ########################");
+        let (_, cy) = screen::cursor();
+        let from = cy.saturating_sub(band);
+        seen = screen::console_reached_screen(0, from, 420, band);
+        match seen {
+            // No ink means the line went and was cleared under us.
+            // Anything else is an answer worth keeping.
+            Some((_, 0)) => continue,
+            _ => break,
+        }
+    }
 
-    match screen::console_reached_screen(0, from, 420, band) {
+    match seen {
         None => check::absent("the screen shows what was printed",
                               "no shadow - this screen writes straight through"),
         Some((_, ink)) if ink == 0 => check::record(
             "the screen shows what was printed", false,
-            "the console layer is blank where the text should be - it never got drawn at all"),
+            "the console layer is blank twice running - the text never got drawn at all"),
         Some((differ, ink)) if differ == 0 => {
             serial_println!("  {} bytes of ink, all of it on the screen", ink);
             check::record("the screen shows what was printed", true,

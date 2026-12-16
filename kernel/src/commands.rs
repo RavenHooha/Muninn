@@ -46,7 +46,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | run <name> | trace <name>] - the firmware's bytecode, read or run", run: aml_cmd },
-    Command { name: "uefi", help: "uefi [name [guid]] - the firmware's own variables, in flash", run: uefi_cmd },
+    Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
@@ -1467,17 +1467,30 @@ fn uefi_cmd(words: &[&str], _ctx: &mut Ctx) {
         }
     }
 
-    // One named variable, if asked for one.
-    if let Some(&name) = words.first() {
+    // One named variable, if asked for one - but not the word that
+    // selects the inventory, which would otherwise be looked up as a
+    // variable called "dump" and reported as missing.
+    if let Some(&name) = words.first().filter(|w| **w != "dump" && **w != "set") {
+        // A GUID if one was given, otherwise find the name among the
+        // variables the firmware lists and use the GUID it reports.
+        //
+        // Defaulting to the global namespace was wrong and wasted a
+        // trip to the machine: a vendor's variables are in a vendor's
+        // namespace, so the one variable this was built to read -
+        // `GNVSProtocolDGPM` - would have come back "not found" while
+        // sitting plainly in the dump two lines further down.
         let guid = match words.get(1) {
             Some(text) => match parse_guid(text) {
                 Some(g) => g,
                 None => { crate::println!("  could not read that as a GUID"); return }
             },
-            // The global namespace, where the standard variables live.
-            None => crate::uefi::Guid([
-                0x61, 0xDF, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
-                0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]),
+            None => match unsafe { crate::uefi::locate(&f, name) } {
+                Some(e) => e.guid,
+                None => {
+                    crate::println!("  no variable called {} - `uefi dump` lists them all", name);
+                    return;
+                }
+            },
         };
         match unsafe { crate::uefi::read(&f, name, &guid) } {
             Ok((data, attrs)) => {
@@ -1489,12 +1502,112 @@ fn uefi_cmd(words: &[&str], _ctx: &mut Ctx) {
         return;
     }
 
-    match unsafe { crate::uefi::variables(&f, 400) } {
+    // `uefi set <name> <hex>` writes one variable back.
+    //
+    // Deliberately awkward: the variable must already exist, the new
+    // value must be exactly as long as the old one, and the GUID and
+    // attributes are taken from the firmware's own description rather
+    // than from anything typed here. Those three together mean the
+    // worst this can do is put a different value of the right shape
+    // where a value of that shape already was.
+    //
+    // It still writes flash, which a power cycle does not undo, so it
+    // prints what it is about to do, does it, and reads it back.
+    if words.first() == Some(&"set") {
+        let (Some(&name), Some(&value)) = (words.get(1), words.get(2)) else {
+            crate::println!("  uefi set <name> <hex bytes>, e.g. uefi set GNVSProtocolDGPM 02");
+            return;
+        };
+        let Some(bytes_in) = from_hex(value) else {
+            crate::println!("  could not read {:?} as hex bytes", value);
+            return;
+        };
+        let Some(found) = (unsafe { crate::uefi::locate(&f, name) }) else {
+            crate::println!("  no variable called {} - this will not create one", name);
+            return;
+        };
+        if found.trouble != 0 {
+            crate::println!("  {} cannot be read at runtime ({}), so it will not be written",
+                name, crate::uefi::why(found.trouble));
+            return;
+        }
+        if bytes_in.len() != found.size {
+            crate::println!("  {} is {} bytes and you gave {} - refusing to change its length",
+                name, found.size, bytes_in.len());
+            return;
+        }
+        let before = unsafe { crate::uefi::read(&f, name, &found.guid) };
+        crate::println!("  {} [{}]", name, found.guid.text());
+        crate::println!("    attributes {:#x} ({}), {} bytes",
+            found.attributes, found.flags(), found.size);
+        if let Ok((ref old, _)) = before {
+            crate::println!("    was: {}", hex_line(old));
+        }
+        crate::println!("    now: {}", hex_line(&bytes_in));
+
+        match unsafe {
+            crate::uefi::write(&f, name, &found.guid, found.attributes, &bytes_in)
+        } {
+            Ok(()) => {
+                // Read back, because a firmware that accepts a write and
+                // ignores it reports success either way.
+                match unsafe { crate::uefi::read(&f, name, &found.guid) } {
+                    Ok((after, _)) if after == bytes_in =>
+                        crate::println!("    written, and it reads back as what was written"),
+                    Ok((after, _)) =>
+                        crate::println!("    the firmware took the write and kept {} instead",
+                            hex_line(&after)),
+                    Err(e) => crate::println!("    written, but could not read it back: {}",
+                        crate::uefi::why(e)),
+                }
+            }
+            Err(e) => crate::println!("    refused: {}", crate::uefi::why(e)),
+        }
+        return;
+    }
+
+    // `uefi dump` reads every variable and prints a fingerprint of
+    // each, which is what makes two boots comparable. Printing the
+    // bytes would bury the log - a signature database runs to tens of
+    // kilobytes - and a number per variable diffs just as well.
+    if words.first() == Some(&"dump") {
+        match unsafe { crate::uefi::inventory(&f, 1024) } {
+            Ok(list) => {
+                crate::println!("  {} variables, with a fingerprint of each:", list.len());
+                crate::println!("    {:<36} {:>6} {:<22} {}",
+                    "name", "bytes", "flags", "fingerprint");
+                for e in &list {
+                    if e.trouble != 0 {
+                        crate::println!("    {:<36} {:>6} {:<22} {}",
+                            e.name, "-", "-", crate::uefi::why(e.trouble));
+                    } else {
+                        crate::println!("    {:<36} {:>6} {:<22} {:016x}",
+                            e.name, e.size, e.flags(), e.mark);
+                    }
+                }
+                crate::println!("  guids:");
+                let mut seen: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+                for e in &list {
+                    let g = e.guid.text();
+                    if !seen.contains(&g) {
+                        let n = list.iter().filter(|o| o.guid.text() == g).count();
+                        crate::println!("    {}  ({} variables)", g, n);
+                        seen.push(g);
+                    }
+                }
+            }
+            Err(s) => crate::println!("  could not read them: {}", crate::uefi::why(s)),
+        }
+        return;
+    }
+
+    match unsafe { crate::uefi::variables(&f, 1024) } {
         Ok(list) => {
             crate::println!("  {} variables:", list.len());
             for v in &list {
                 crate::println!("    {:<34} {}", v.name, v.guid.text());
             }
+            crate::println!("  `uefi dump` reads each one and fingerprints it, for comparing boots.");
         }
         Err(s) => crate::println!("  could not list them: {}", crate::uefi::why(s)),
     }
@@ -1531,4 +1644,18 @@ fn parse_guid(text: &str) -> Option<crate::uefi::Guid> {
     raw[4..6].reverse();
     raw[6..8].reverse();
     Some(crate::uefi::Guid(raw))
+}
+
+/// Hex bytes as people write them, with or without spaces.
+fn from_hex(text: &str) -> Option<alloc::vec::Vec<u8>> {
+    let digits: alloc::vec::Vec<u8> = text.bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b':' && *b != b',')
+        .collect();
+    if digits.is_empty() || digits.len() % 2 != 0 || !digits.iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let nibble = |b: u8| -> u8 {
+        match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, _ => b - b'A' + 10 }
+    };
+    Some(digits.chunks(2).map(|p| nibble(p[0]) << 4 | nibble(p[1])).collect())
 }

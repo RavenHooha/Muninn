@@ -1046,3 +1046,35 @@ tests only exercise one, the untested one is not "probably fine", it
 is untested - and it is usually the one that runs on real hardware,
 because real hardware is what has the firmware the other image was
 built for.
+
+## Reading a variable and writing one are not the same operation
+
+The runtime-services work was verified by reading: the system table
+found, the regions mapped, 29 variables enumerated, `BootOrder` and
+`PlatformLang` read back with values and attribute bits that could be
+checked against what they ought to be. All of it correct, and none of
+it evidence about writing.
+
+The first `SetVariable` page-faulted inside the firmware, at
+`0xFFC0283E`. Reads come out of a cache in RAM, so they work with only
+the runtime code and data regions mapped. A write has to reach the
+flash part itself, through an aperture just below four gigabytes that
+nothing had said anything about - `bootloader_api` forwards UEFI memory
+types but drops the runtime attribute that marks such a window.
+
+So the firmware faulted on its own variable store, and the fault looked
+like evidence that writing flash is dangerous when the actual defect
+was a missing page table entry.
+
+Two things worth keeping.
+
+The emulator earned its place twice over here. That crash would have
+gone to the laptop, on the first write anybody tried, and it would have
+been read as "the write bricked something" rather than "a page was not
+mapped". `console.py --uefi` cost twenty lines.
+
+And: a capability verified in one direction is verified in one
+direction. "The runtime services work" was a claim about reads that I
+had no business extending to writes, and extending it is exactly what
+reporting it as working did.
+
