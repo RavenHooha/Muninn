@@ -139,6 +139,12 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
     println!("muninn");
     println!("");
+    // Which build this is. First line after the name, because a boot
+    // that ran the wrong kernel and said nothing has already cost one
+    // walk back to the desk: the emulator had the new code all day and
+    // the USB stick still had the night before's, and the only sign was
+    // lines missing from a log that otherwise read as a clean pass.
+    println!("  build         {}", env!("MUNINN_BUILD"));
     println!("  framebuffer   {}x{}  {:?}  {} bpp",
              info.width, info.height, info.pixel_format, info.bytes_per_pixel);
 
