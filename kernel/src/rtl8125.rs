@@ -260,6 +260,13 @@ impl Rtl8125 {
         // starting to send. 0x3F is "whole packet", which is what a
         // driver without interrupts wants - there is nothing to overlap
         // the wait with.
+        //
+        // The laptop reads this back as 0xFFFF rather than what is
+        // written, so either it is not here on this chip or it is not
+        // writable yet at this point. Left in and reported by `nic`
+        // rather than quietly assumed: receive works regardless, because
+        // each descriptor carries its own buffer size and the card
+        // respects that.
         card.w16(RMS, (BUFFER as u16) - 8);
         card.w8(MTPS, 0x3F);
 
@@ -332,9 +339,15 @@ impl crate::net::Nic for Rtl8125 {
             });
         }
         self.tx_at = (slot + 1) % RING;
-        // Ask it to look, at this chip's address for asking - which is
-        // the older one's interrupt mask.
-        self.w8(TPPOLL, 0x40);
+        // Ring the doorbell. Two things differ from the older chip and
+        // this had one of them: the register moved to 0x90, which was
+        // right, and the write is sixteen bits of bit zero rather than a
+        // byte of 0x40. A byte of 0x40 lands in the same place and means
+        // nothing to this chip, so every descriptor was queued correctly
+        // and never looked at - which is exactly what the laptop showed:
+        // the card owning all sixteen transmit descriptors and handing
+        // none back, while receive, which needs no doorbell, worked.
+        self.w16(TPPOLL, 0x0001);
         true
     }
 

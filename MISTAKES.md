@@ -340,3 +340,30 @@ The symptom pointed at the wrong place twice over: first at
 `std::call_once`, which was innocent, then at the shim, which was only
 the first of the two. Worth remembering that a resource exhausted at a
 suspiciously round number is usually not exhausted at all.
+
+## A doorbell nobody answered
+
+The Realtek driver configured the card correctly, the link came up at
+100 Mbit full duplex, and receive worked - real frames off a real
+network, handed back by the ring. Transmit queued descriptors that the
+card never touched: it owned all sixteen and gave none back, so the ring
+filled and the next send was refused.
+
+Two things differ about this chip's transmit doorbell. The register
+moved from 0x38 to 0x90, which I had, and the write is sixteen bits of
+bit zero rather than a byte of 0x40, which I did not. A byte of 0x40
+lands at the right address and means nothing, so every descriptor was
+built correctly, handed over correctly, and never looked at.
+
+Worth keeping for how it was found rather than what it was. The driver
+was written to report, in one boot, which of three things had gone
+wrong: the card never took the frame, took it and the wire did not, or
+received frames and never handed them over. One boot printed who owned
+each descriptor in both rings, and the answer was none of those three -
+it was a fourth, "the card never looked" - but the ownership map said so
+in one line. Guessing from "DHCP got nothing" would have taken a week of
+reboots.
+
+The general point: when a thing can only be asked by rebooting, spend
+the first boot asking what state it is in rather than whether the fix
+worked.
