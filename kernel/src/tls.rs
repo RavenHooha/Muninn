@@ -1,23 +1,32 @@
 //! TLS 1.3, client side, one cipher suite.
 //!
-//! What this does: the handshake, the key schedule, and records both
-//! ways with ChaCha20-Poly1305. Enough to fetch a page from a server
-//! that will not speak anything else, which is most of them now.
+//! What this does: the handshake, the key schedule, records both ways
+//! with ChaCha20-Poly1305, and - since the certificate work landed - it
+//! checks who it is talking to.
 //!
-//! WHAT THIS DOES NOT DO, and it matters: it does not check the
-//! certificate. The server sends one, this reads past it, and nothing
-//! verifies that the name on it is the name asked for or that anybody
-//! trustworthy signed it. So the encryption protects against somebody
-//! listening and not against somebody in the middle, who can present any
-//! certificate at all and be believed. That is a real difference and not
-//! a technicality - it is the difference between privacy and the
-//! appearance of it.
+//! Checking the certificate is what makes the encryption mean anything.
+//! Without it the handshake is still secret from anyone listening and
+//! offers nothing against anyone in the middle, who answers in the
+//! server's place, presents a certificate he made himself, and is
+//! believed. Encryption to an unknown party is not privacy; it is the
+//! appearance of it. So a connection here now fails unless:
 //!
-//! Verifying properly means parsing X.509, which means ASN.1, plus
-//! RSA-PSS and ECDSA over P-256, plus a set of roots to trust and a
-//! clock to check validity against. Each of those is about the size of
-//! everything here. Until they exist this says so in the only two places
-//! that can be read later: here, and in what the check reports.
+//!   - the certificate carries the name that was asked for,
+//!   - it is inside its validity window, against the machine's clock,
+//!   - a chain of signatures leads from it to a key in `roots.rs`, with
+//!     every link signed by something allowed to sign certificates, and
+//!   - the server proves it holds the private key, by signing the
+//!     handshake transcript in CertificateVerify.
+//!
+//! The last one is easy to leave out and the whole thing collapses
+//! without it: anybody can copy a certificate off a server, since it is
+//! sent in public to everybody who connects. What cannot be copied is
+//! the ability to sign with the key inside it, and that signature is
+//! over the transcript of this conversation - so it cannot be replayed
+//! from another one either.
+//!
+//! What is still missing, said plainly: no revocation. A certificate
+//! withdrawn after it was issued still verifies here.
 
 use alloc::vec::Vec;
 
@@ -203,6 +212,13 @@ impl Session {
         true
     }
 
+    /// Tells the other end why we are stopping. A server that is
+    /// refused learns it was refused, which is the difference between a
+    /// rejection and a connection that went quiet.
+    pub fn alert(&mut self, level: u8, description: u8) {
+        self.send_record(ALERT, &[level, description]);
+    }
+
     pub fn close(&mut self) {
         // A close alert, so the other end knows this was deliberate and
         // not the connection being cut.
@@ -255,12 +271,15 @@ fn client_hello(host: &str, random: &[u8; 32], session_id: &[u8; 32], public: &[
     shares.extend_from_slice(public);
     add(51, &shares, &mut extensions);
 
-    // What signatures would be accepted. Nothing here verifies one, and
-    // the extension is still required - a ClientHello without it is
-    // refused outright, so leaving it out would fail for a reason
-    // unrelated to the real gap.
+    // What signatures would be accepted, and every one of these is now
+    // actually checked. The two ECDSA entries and the three PSS ones are
+    // what a server may sign the transcript with; the PKCS#1 entry is
+    // offered because it says which signatures on *certificates* can be
+    // read, and is refused if a server tries to sign the handshake with
+    // it - the standard forbids that, and accepting it anyway would
+    // allow a signature whose padding has a forgery history.
     let mut signatures = Vec::new();
-    let offered: [u16; 5] = [0x0403, 0x0804, 0x0805, 0x0806, 0x0401];
+    let offered: [u16; 6] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401];
     signatures.extend_from_slice(&((offered.len() * 2) as u16).to_be_bytes());
     for s in offered {
         signatures.extend_from_slice(&s.to_be_bytes());
@@ -283,6 +302,119 @@ fn client_hello(host: &str, random: &[u8; 32], session_id: &[u8; 32], public: &[
     message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
     message.extend_from_slice(&body);
     message
+}
+
+/// Unpacks the Certificate message into the certificates it holds.
+///
+/// Its shape: a context byte string that is empty for a server, then a
+/// list of entries, each a certificate and a block of extensions. Every
+/// length is three bytes, and every one of them is checked against what
+/// is actually left - this is the first attacker-controlled structure of
+/// the handshake, arriving before anything has been verified.
+fn certificate_list(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if body.is_empty() {
+        return None;
+    }
+    let context = body[0] as usize;
+    let mut at = 1 + context;
+    if body.len() < at + 3 {
+        return None;
+    }
+    let total = u32::from_be_bytes([0, body[at], body[at + 1], body[at + 2]]) as usize;
+    at += 3;
+    if body.len() != at + total {
+        return None;
+    }
+    let end = at + total;
+
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    while at < end {
+        if end < at + 3 {
+            return None;
+        }
+        let length = u32::from_be_bytes([0, body[at], body[at + 1], body[at + 2]]) as usize;
+        at += 3;
+        if length == 0 || end < at + length {
+            return None;
+        }
+        out.push(body[at..at + length].to_vec());
+        at += length;
+
+        if end < at + 2 {
+            return None;
+        }
+        let extensions = u16::from_be_bytes([body[at], body[at + 1]]) as usize;
+        at += 2;
+        if end < at + extensions {
+            return None;
+        }
+        at += extensions;
+
+        // A server that sends a thousand certificates would otherwise
+        // have a thousand parsed.
+        if out.len() > 10 {
+            return None;
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Checks the server's signature over the handshake so far.
+///
+/// What is signed is not the transcript itself but a block built around
+/// it: sixty-four spaces, a label saying which end signed and what for,
+/// a zero byte, and then the transcript hash. The spaces and the label
+/// are there so that a signature made by a TLS server can never be
+/// mistaken for one made by a client, or for a signature over anything
+/// else that key signs - which is the kind of confusion that broke
+/// earlier versions of the protocol.
+fn transcript_signed(leaf: &[u8], algorithm: u16, hashed: &[u8; 32], signature: &[u8]) -> bool {
+    use crate::rsa::Hash;
+    use crate::x509::{KeyKind, Scheme};
+
+    let Some(certificate) = crate::x509::parse(leaf) else {
+        return false;
+    };
+
+    // Which scheme, and - for the curves - which curve the key must be
+    // on. A P-256 key may not be used to check a P-384 signature.
+    let (scheme, wanted_key) = match algorithm {
+        0x0403 => (
+            Scheme::Ecdsa(Hash::Sha256),
+            Some(KeyKind::Ec(crate::ecdsa::Curve::P256)),
+        ),
+        0x0503 => (
+            Scheme::Ecdsa(Hash::Sha384),
+            Some(KeyKind::Ec(crate::ecdsa::Curve::P384)),
+        ),
+        0x0804 => (Scheme::RsaPss(Hash::Sha256), Some(KeyKind::Rsa)),
+        0x0805 => (Scheme::RsaPss(Hash::Sha384), Some(KeyKind::Rsa)),
+        0x0806 => (Scheme::RsaPss(Hash::Sha512), Some(KeyKind::Rsa)),
+        // PKCS#1 padding is forbidden here by the standard. It is
+        // offered in the hello only to say which certificate signatures
+        // can be read.
+        _ => {
+            crate::serial_println!("  the server signed with scheme {:#06x}, which is not accepted",
+                algorithm);
+            return false;
+        }
+    };
+    if wanted_key != Some(certificate.key_kind) {
+        return false;
+    }
+
+    let mut signed: Vec<u8> = Vec::with_capacity(130);
+    signed.extend_from_slice(&[0x20u8; 64]);
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    signed.push(0x00);
+    signed.extend_from_slice(hashed);
+
+    // The salt length for PSS in TLS is fixed at the hash length.
+    let salt = scheme.hash().length();
+    certificate.verify(scheme, &[&signed], signature, salt)
 }
 
 /// Pulls the server's public point out of a ServerHello.
@@ -416,11 +548,14 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
 
     // Everything from here is encrypted. What is expected: extensions,
     // a certificate, a signature over the transcript, and a Finished.
-    // The certificate and the signature are read past - see the note at
-    // the top of this file, which is the whole of the gap.
     let mut messages: Vec<u8> = Vec::new();
     let mut their_finished: Option<Vec<u8>> = None;
-    let mut saw_certificate = false;
+    let mut chain: Vec<Vec<u8>> = Vec::new();
+    let mut their_signature: Option<(u16, Vec<u8>)> = None;
+    // The transcript hash as it stood when the Certificate had been sent
+    // and the signature had not. That is exactly what the signature
+    // covers, so it has to be taken at that moment and not later.
+    let mut signed_transcript: Option<[u8; 32]> = None;
     while their_finished.is_none() {
         let (kind, mut body) = take_record(session.link, &mut session.pending, until)?;
         if kind == CHANGE_CIPHER_SPEC {
@@ -453,8 +588,27 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
             messages.drain(..4 + length);
             match whole[0] {
                 ENCRYPTED_EXTENSIONS => {}
-                CERTIFICATE => saw_certificate = true,
-                CERTIFICATE_VERIFY => {}
+                CERTIFICATE => {
+                    let Some(sent) = certificate_list(&whole[4..]) else {
+                        crate::serial_println!("  the certificate message did not parse");
+                        return None;
+                    };
+                    chain = sent;
+                }
+                CERTIFICATE_VERIFY => {
+                    // Taken before this message joins the transcript.
+                    signed_transcript = Some(crate::crypto::sha256(&transcript));
+                    let body = &whole[4..];
+                    if body.len() < 4 {
+                        return None;
+                    }
+                    let algorithm = u16::from_be_bytes([body[0], body[1]]);
+                    let length = u16::from_be_bytes([body[2], body[3]]) as usize;
+                    if body.len() != 4 + length {
+                        return None;
+                    }
+                    their_signature = Some((algorithm, body[4..].to_vec()));
+                }
                 FINISHED => their_finished = Some(whole[4..].to_vec()),
                 _ => {}
             }
@@ -481,6 +635,39 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
             }
             transcript.extend_from_slice(&whole);
         }
+    }
+
+    // Who are we talking to. This happens before our own Finished goes
+    // out, so nothing is sent to a server that has not been identified.
+    let verdict = crate::x509::verify_chain(&chain, host, crate::clock::now());
+    if verdict != crate::x509::Verdict::Trusted {
+        crate::serial_println!("  refusing {}: {}", host, verdict.text());
+        session.alert(2, 42); // fatal, bad_certificate
+        session.close();
+        return None;
+    }
+    // And that it holds the key in the certificate, rather than merely
+    // having a copy of the certificate - which is public.
+    let (Some((algorithm, signature)), Some(hashed)) = (their_signature, signed_transcript) else {
+        crate::serial_println!("  refusing {}: it never signed the handshake", host);
+        session.alert(2, 51); // fatal, decrypt_error
+        session.close();
+        return None;
+    };
+    if !transcript_signed(&chain[0], algorithm, &hashed, &signature) {
+        crate::serial_println!(
+            "  refusing {}: its signature over the handshake did not verify", host);
+        session.alert(2, 51);
+        session.close();
+        return None;
+    }
+    if let Some(leaf) = crate::x509::parse(&chain[0]) {
+        crate::serial_println!(
+            "  {} is who it says: {} certificates to a root, valid to {}",
+            host,
+            chain.len(),
+            crate::clock::text(leaf.not_after)
+        );
     }
 
     // Our own Finished, which proves we saw the same handshake.
@@ -511,8 +698,5 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
     session.client_seq = 0;
     session.server_seq = 0;
 
-    if !saw_certificate {
-        crate::serial_println!("  the server sent no certificate, which is unusual");
-    }
     Some(session)
 }

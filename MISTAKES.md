@@ -438,3 +438,45 @@ first fault report the whole time. Reading the bytes would have been
 faster than any of the four. Second: "it only breaks when the kernel
 grows" is never about size. It means something was always wrong and the
 layout was hiding it.
+
+## A test where both halves were the same certificate
+
+Certificate verification went in and the root store came back clean:
+twenty roots parsed, were authorities, were in date, verified their own
+signatures, and refused a forgery made by flipping a byte. Then every
+real connection failed with "a signature in the chain did not verify" -
+Google, Cloudflare, GitHub, all of them.
+
+The function was four lines long:
+
+```rust
+pub fn signed_by(&self, issuer: &Certificate) -> bool {
+    ...
+    self.verify(self.scheme, &[self.tbs], self.signature, salt)
+}
+```
+
+It verified the certificate's signature against the certificate's own
+public key. The `issuer` argument was accepted and never used for
+anything but reading a salt length. Every chain in the world fails that
+way, and the test passed anyway - because a root certificate is signed by
+its own key, so for a root, `self` and `issuer` are the same object.
+A test built entirely out of self-signed certificates cannot distinguish
+a function that uses the issuer from one that uses the subject.
+
+The fix was one word. The fix to the test was the real work: four real
+intermediate certificates are now embedded with the roots that signed
+them, and each must verify against its own issuer *and fail against every
+other root in the store*. The second half is the half that matters. A
+verifier that ignores which key it was handed passes the first half, and
+the twenty roots were nothing but first half.
+
+The general shape, which is worth more than the bug: when a function
+takes two things and could confuse them, a test where those two things
+are equal proves nothing about which one it used. Self-signed
+certificates, a cache with one entry, a copy where source and
+destination are the same buffer, a comparison against itself - all the
+same hole. The test has to use two *different* things, and it has to
+check the negative case, because "verifies when it should" and "refuses
+when it should" are different claims and only the second one catches
+a function that says yes to everything.

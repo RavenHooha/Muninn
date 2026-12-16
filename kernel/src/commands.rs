@@ -42,8 +42,85 @@ pub const TABLE: &[Command] = &[
     Command { name: "dns", help: "dns <name> - look a name up", run: dns_cmd },
     Command { name: "fetch", help: "fetch <name> - get a page over TCP", run: fetch_cmd },
     Command { name: "https", help: "https <name> - get a page over TLS", run: https_cmd },
+    Command { name: "roots", help: "the certificate authorities this machine trusts", run: roots_cmd },
+    Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
+
+/// What day it is, which is what a certificate's validity is measured
+/// against.
+fn date_cmd(_: &[&str], _: &mut Ctx) {
+    match crate::clock::now() {
+        Some(now) => {
+            crate::serial_println!("  {}", crate::clock::text(now));
+            crate::serial_println!("  {} seconds since 1970", now);
+            crate::serial_println!("  read from the motherboard clock at boot and carried");
+            crate::serial_println!("  forward on the cycle counter since. Whether that clock");
+            crate::serial_println!("  is set to UTC or to local time is not something the");
+            crate::serial_println!("  machine says, so this may be out by a time zone.");
+        }
+        None => {
+            crate::serial_println!("  the clock could not be read at boot");
+            crate::serial_println!("  certificate dates cannot be checked without it, so TLS");
+            crate::serial_println!("  will refuse every connection rather than skip them");
+        }
+    }
+}
+
+/// The root store, which is the list of everybody who can vouch for a
+/// name. Worth being able to read, since it is also the list of
+/// everybody who could impersonate one.
+fn roots_cmd(words: &[&str], _: &mut Ctx) {
+    let filter = words.get(1).copied().unwrap_or("");
+    let argument = filter;
+    let now = crate::clock::now();
+    let wanted = argument.trim();
+    let mut shown = 0usize;
+    for root in crate::roots::ALL {
+        if !wanted.is_empty()
+            && !root.name.to_ascii_lowercase().contains(&wanted.to_ascii_lowercase())
+        {
+            continue;
+        }
+        shown += 1;
+        let Some(parsed) = crate::x509::parse(root.der) else {
+            crate::serial_println!("  {:<52} DID NOT PARSE", root.name);
+            continue;
+        };
+        let key = match parsed.key_kind {
+            crate::x509::KeyKind::Rsa => {
+                // The modulus length, in bits, without building the key.
+                let mut reader = crate::asn1::Reader::new(parsed.key);
+                let bits = reader
+                    .sequence()
+                    .and_then(|mut pair| pair.expect(crate::asn1::INTEGER))
+                    .and_then(crate::asn1::unsigned)
+                    .map(|modulus| modulus.len() * 8)
+                    .unwrap_or(0);
+                alloc::format!("RSA {}", bits)
+            }
+            crate::x509::KeyKind::Ec(curve) => {
+                alloc::format!("EC P-{}", curve.width() * 8)
+            }
+        };
+        let state = match now {
+            Some(now) if now > parsed.not_after => "EXPIRED",
+            Some(now) if now < parsed.not_before => "not yet",
+            Some(_) => "ok",
+            None => "no clock",
+        };
+        crate::serial_println!("  {:<52} {:<9} to {}  {}", root.name, key,
+            &crate::clock::text(parsed.not_after)[..10], state);
+    }
+    if wanted.is_empty() {
+        crate::serial_println!("");
+        crate::serial_println!("  {} roots. A chain that does not reach one of these is",
+            crate::roots::ALL.len());
+        crate::serial_println!("  refused, and the refusal says so rather than failing quietly.");
+    } else if shown == 0 {
+        crate::serial_println!("  nothing in the store matches \"{}\"", wanted);
+    }
+}
 
 /// Turns the machine off, properly.
 ///
@@ -806,11 +883,15 @@ fn nic_cmd(_: &[&str], _ctx: &mut Ctx) {
 
 /// Fetches a page over TLS.
 ///
-/// Encrypted, and not authenticated: nothing here checks the
-/// certificate, so this is proof against somebody listening and not
-/// against somebody in the middle. It says so every time rather than
-/// once in a comment, because the difference is easy to forget and the
-/// whole point of a padlock is that it means something.
+/// Encrypted and authenticated both. The handshake refuses to finish
+/// unless the certificate carries this name, is in date, and chains to a
+/// root in the store, and unless the server proves it holds the key by
+/// signing the transcript. A refusal prints which of those failed.
+///
+/// This said "encrypted, NOT authenticated" for a while, every time it
+/// ran, because the difference between the two is easy to forget and a
+/// padlock that means nothing is worse than no padlock. The line is gone
+/// because the thing it was warning about is gone.
 fn https_cmd(args: &[&str], _ctx: &mut Ctx) {
     let name = args.first().copied().unwrap_or("example.com");
     let Some(address) = crate::net::resolve_name(name, 5_000) else {
@@ -825,7 +906,7 @@ fn https_cmd(args: &[&str], _ctx: &mut Ctx) {
         crate::serial_println!("  the handshake did not complete");
         return;
     };
-    crate::serial_println!("  handshake done in {} ms - encrypted, NOT authenticated",
+    crate::serial_println!("  handshake done in {} ms",
                            crate::time::ms_since(began));
 
     let request = alloc::format!(

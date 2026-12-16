@@ -267,14 +267,16 @@ compressed FH4 one a recent compiler emits by default. The same program,
 built from one source each way, passes all four of its tests under both
 - so a C++ binary compiled by someone else can have its throws caught.
 
+Certificates are done - the network authenticates as well as encrypts,
+which was the one gap in it worth the name.
+
 What is owed now, in the order it matters:
 
-1. **Certificate verification.** TLS encrypts and does not authenticate,
-   which is the one gap in the network worth calling a gap. X.509 and
-   ASN.1, RSA-PSS and ECDSA over P-256, a set of roots, and a clock.
-2. **PCID.** Every address-space switch still flushes the TLB. It is in
+1. **PCID.** Every address-space switch still flushes the TLB. It is in
    the performance section as a decision that cannot be walked back,
    and there are many address spaces to switch between now.
+2. **Revocation.** A withdrawn certificate still verifies. OCSP
+   stapling is the version that does not cost a round trip.
 
 Still open from phase 5b: hubs, and the I2C-HID touchpad, which is
 described but not driven. Still open on hardware: whether the USB 2
@@ -548,14 +550,36 @@ checked against the vectors in the documents that define them, because
 each of those either agrees with the rest of the world exactly or is
 useless and does not look it.
 
-**It does not check certificates.** The server sends one, this reads
-past it, and nothing verifies the name on it or who signed it - so the
-encryption is proof against somebody listening and not against somebody
-in the middle, who can present any certificate and be believed. That is
-the difference between privacy and the appearance of it, and the next
-piece of work on this: X.509 and ASN.1, RSA-PSS and ECDSA over P-256, a
-set of roots, and a clock to check validity against. Each about the size
-of everything else here.
+### Certificates - done
+
+TLS now checks who it is talking to, which is what makes the encryption
+mean anything. A connection fails unless the certificate carries the
+name that was asked for, is inside its validity window against the
+machine's clock, chains by signature to a root in the store with every
+link signed by something allowed to sign certificates, and unless the
+server proves it holds the private key by signing the handshake
+transcript.
+
+What that took: DER, X.509, big-number arithmetic by Montgomery
+multiplication, RSA with both PKCS#1 v1.5 and PSS padding, ECDSA over
+P-256 and P-384 with Jacobian point arithmetic, SHA-384 and SHA-512, a
+root store, and a wall clock out of the battery-backed chip - because
+"valid until" cannot be checked by a machine that does not know what day
+it is.
+
+Twenty-three roots, most read off this machine's own Windows certificate
+store and five downloaded. A download is evidence of nothing, so each of
+those was checked by whether its key actually verifies an intermediate
+that a live server presents under it, which a substituted root could not
+do. Four of those real intermediates are kept as test data with the
+roots that signed them, and each must verify against its own issuer and
+fail against every other root in the store.
+
+Not there: **revocation**. A certificate issued honestly and later
+withdrawn still verifies. That means OCSP or a revocation list, which
+means fetching something mid-handshake, or stapling, which means reading
+a signed OCSP response. Also no name constraints and no policy
+processing.
 
 What is also not there: IPv6, out-of-order reassembly, congestion
 control beyond the window, and anything at all for the MediaTek wireless

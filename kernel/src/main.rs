@@ -12,9 +12,13 @@
 extern crate alloc;
 
 pub mod acpi;
+pub mod asn1;
 pub mod apic;
 pub mod bench;
+pub mod bigint;
 pub mod cat;
+pub mod chains;
+pub mod clock;
 
 /// The 4 MiB result with the cache shared, so the partitioned run has
 /// something real to be compared against.
@@ -41,6 +45,8 @@ pub static LATENCY: Latency = Latency(
 );
 pub mod crypto;
 pub mod diag;
+pub mod ecdsa;
+pub mod ecdsa_vectors;
 pub mod e1000;
 pub mod elf;
 pub mod exec;
@@ -63,12 +69,15 @@ pub mod pe;
 pub mod pipe;
 mod percpu;
 pub mod pmu;
+pub mod roots;
+pub mod rsa;
 pub mod rtl8125;
 pub mod random;
 pub mod registry;
 pub mod runqueue;
 pub mod screen;
 pub mod seh;
+pub mod sha512;
 pub mod shell;
 pub mod shm;
 pub mod socket;
@@ -76,6 +85,7 @@ pub mod smp;
 pub mod syscall;
 pub mod tls;
 pub mod trace;
+pub mod trial;
 mod thread;
 pub mod serial;
 pub mod time;
@@ -86,6 +96,7 @@ pub mod window;
 mod win32;
 mod user;
 pub mod unwind;
+pub mod x509;
 pub mod x25519;
 pub mod xhci;
 
@@ -236,6 +247,15 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         println!("  tsc           not calibrated - assuming 3 GHz for every timeout");
     }
     check::record("tsc calibration", hz > 0, "measured against the 8254");
+
+    // The wall clock. Needed before anything looks at a certificate,
+    // since "valid until" is not a claim that can be checked without
+    // knowing what day it is.
+    clock::start();
+    match clock::now() {
+        Some(now) => println!("  clock         {} by the battery-backed clock", clock::text(now)),
+        None => println!("  clock         could not be read - certificate dates cannot be checked"),
+    }
 
     // With a clock and a shadow both in hand, what a full-screen redraw
     // costs can be measured rather than assumed - and every scroll pays
@@ -2100,6 +2120,9 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     both_socket_personalities();
     the_stack_survives_bad_frames();
     the_published_vectors();
+    the_certificate_arithmetic();
+    a_chain_to_a_root();
+    the_refusals();
     a_page_over_tls();
     the_registry();
     a_window();
@@ -4571,6 +4594,307 @@ fn the_stack_survives_bad_frames() {
 /// is no way to tell by reading it and no way to tell by using it, since
 /// the failure is a handshake that quietly does not complete. So: the
 /// vectors from the documents that define them.
+/// The arithmetic certificates are made of, each against values worked
+/// out somewhere else.
+///
+/// Every one of these is a function that is either exactly right or
+/// useless, and a wrong one does not look wrong - it returns a number of
+/// the right size, or it returns false for a signature that is good. The
+/// second kind is the dangerous one, because a verifier that rejects
+/// everything looks like a network problem and a verifier that accepts
+/// everything looks like nothing at all.
+fn the_certificate_arithmetic() {
+    serial_println!("");
+    serial_println!("  ---- the arithmetic a certificate needs ----");
+
+    let cases: [(&'static str, fn() -> bool); 6] = [
+        ("the day arithmetic", clock::arithmetic_agrees),
+        ("sha-384 and sha-512", sha512::hashes_agree),
+        ("big numbers", bigint::arithmetic_agrees),
+        ("reading DER", asn1::parsing_agrees),
+        ("matching a host name", x509::name_matching_agrees),
+        ("ecdsa on both curves", ecdsa::signatures_agree),
+    ];
+    for (name, run) in cases {
+        let started = time::cycles();
+        let ok = run();
+        let took = time::ms_since(started);
+        serial_println!("  {:<28} {}  ({} ms)", name, if ok { "ok" } else { "WRONG" }, took);
+        check::record(name, ok, "against values from elsewhere");
+    }
+}
+
+/// The root store, and a certificate signed by something that is not
+/// itself.
+///
+/// Two halves, and the second is the one that earns its keep.
+///
+/// The first checks every root against its own signature. A root is
+/// signed by the key inside it, so that exercises reading the
+/// certificate, finding the key, hashing the signed part and the
+/// signature arithmetic, on real data that does not expire for years.
+///
+/// The second takes a real intermediate certificate and the root that
+/// signed it - two different certificates - and checks that it verifies
+/// against that root and against no other. That is there because the
+/// first half alone passed while the verifier was using the wrong key
+/// entirely: for a self-signed root the subject and the issuer are the
+/// same certificate, so a function that confuses them cannot be caught
+/// by one. Every real chain failed and twenty roots said ok.
+fn a_chain_to_a_root() {
+    serial_println!("");
+    serial_println!("  ---- the root store ----");
+
+    let now = clock::now();
+    let mut good = 0usize;
+    let mut bad = 0usize;
+    let mut expired = 0usize;
+    let mut unreadable_signature = 0usize;
+    let started = time::cycles();
+
+    for root in roots::ALL {
+        let Some(parsed) = x509::parse(root.der) else {
+            serial_println!("  {:<52} DID NOT PARSE", root.name);
+            bad += 1;
+            continue;
+        };
+        if parsed.subject != root.subject || parsed.issuer != root.subject {
+            serial_println!("  {:<52} NOT SELF-ISSUED", root.name);
+            bad += 1;
+            continue;
+        }
+        if !parsed.is_ca {
+            serial_println!("  {:<52} NOT AN AUTHORITY", root.name);
+            bad += 1;
+            continue;
+        }
+        if let Some(now) = now {
+            if now < parsed.not_before || now > parsed.not_after {
+                serial_println!("  {:<52} out of date ({})", root.name,
+                    clock::text(parsed.not_after));
+                expired += 1;
+                continue;
+            }
+        }
+        // Some of the older roots signed themselves with SHA-1, which is
+        // refused here. That is not a problem with the root: it is
+        // trusted because it is in this list, and its own signature is
+        // decoration that nothing relies on. The certificates it signs
+        // today use SHA-256. So this is counted and reported rather than
+        // failed - but it does mean those entries are not covering the
+        // arithmetic, which is what the pairs below are for.
+        if parsed.scheme.is_none() {
+            unreadable_signature += 1;
+            good += 1;
+            continue;
+        }
+        if !parsed.signed_by(&parsed) {
+            serial_println!("  {:<52} SIGNATURE DID NOT VERIFY", root.name);
+            bad += 1;
+            continue;
+        }
+        // The same certificate with a byte changed inside the signed
+        // part, which must not verify.
+        let mut tampered = alloc::vec::Vec::from(root.der);
+        let at = tampered.len() / 2;
+        tampered[at] ^= 0x01;
+        let forged = match x509::parse(&tampered) {
+            // Most single-byte changes break the encoding, which is a
+            // refusal of a different kind and just as good.
+            None => false,
+            Some(other) => other.signed_by(&other),
+        };
+        if forged {
+            serial_println!("  {:<52} ACCEPTED A FORGERY", root.name);
+            bad += 1;
+            continue;
+        }
+        good += 1;
+    }
+
+    serial_println!("  {} of {} roots parse, are authorities, and are in date",
+        good, roots::ALL.len());
+    if unreadable_signature > 0 {
+        serial_println!("  {} sign themselves with SHA-1, which is not read - they are \
+still trusted, their own signature just is not evidence", unreadable_signature);
+    }
+    if expired > 0 {
+        serial_println!("  {} are past their validity and need replacing", expired);
+    }
+
+    // And the pairs: a certificate and a different certificate that
+    // signed it.
+    let mut pairs_good = 0usize;
+    let mut pairs_bad = 0usize;
+    let mut pairs_stale = 0usize;
+    for pair in chains::ALL {
+        let (Some(certificate), Some(root_der)) =
+            (x509::parse(pair.der), roots::named(pair.issuer).map(|r| r.der)) else {
+            serial_println!("  {:<24} MISSING OR MALFORMED", pair.name);
+            pairs_bad += 1;
+            continue;
+        };
+        let Some(root) = x509::parse(root_der) else {
+            pairs_bad += 1;
+            continue;
+        };
+        if let Some(now) = now {
+            if now > certificate.not_after {
+                serial_println!("  {:<24} test data expired - replace it", pair.name);
+                pairs_stale += 1;
+                continue;
+            }
+        }
+        if !certificate.signed_by(&root) {
+            serial_println!("  {:<24} DID NOT VERIFY against {}", pair.name, pair.issuer);
+            pairs_bad += 1;
+            continue;
+        }
+        // Against every other root in the store it must fail. This is
+        // the half that catches a verifier that does not care which key
+        // it was handed.
+        let mut wrongly_accepted = 0usize;
+        for other in roots::ALL {
+            if other.name == pair.issuer {
+                continue;
+            }
+            if let Some(other_parsed) = x509::parse(other.der) {
+                if certificate.signed_by(&other_parsed) {
+                    serial_println!("  {:<24} ALSO VERIFIED against {}", pair.name, other.name);
+                    wrongly_accepted += 1;
+                }
+            }
+        }
+        if wrongly_accepted > 0 {
+            pairs_bad += 1;
+            continue;
+        }
+        pairs_good += 1;
+    }
+
+    let took = time::ms_since(started);
+    serial_println!("  {} of {} real certificates verify against the one root that \
+signed them, and no other - in {} ms", pairs_good, chains::ALL.len(), took);
+
+    check::record("every root is usable", bad == 0 && good > 0,
+        "parses, is an authority, and is in date");
+    check::record("a chain of two verifies", pairs_bad == 0 && pairs_good > 0,
+        "against its own issuer and against no other root");
+    if pairs_stale > 0 {
+        check::absent("chain test data is current", "an intermediate has expired");
+    }
+    if now.is_none() {
+        check::absent("roots are in date", "no clock to check against");
+    } else {
+        check::record("roots are in date", expired == 0, "against the battery-backed clock");
+    }
+}
+
+/// The half of a verifier that says no.
+///
+/// Every real site tried verifies, which tests the yes path and nothing
+/// else. The public test sites for the no path - badssl.com and its
+/// relatives - speak TLS 1.2 and will not do ChaCha20, so they refuse
+/// this client's hello before a certificate is ever sent: their failure
+/// proves nothing either way. So the chain used here was made for the
+/// purpose, with a root that is deliberately not in the store and is
+/// handed to the verifier explicitly.
+///
+/// Each case states the verdict it must produce. Not merely "refused" -
+/// the exact reason, because a verifier that refuses everything for the
+/// wrong reason passes a test that only asks whether it refused.
+fn the_refusals() {
+    serial_println!("");
+    serial_println!("  ---- what a certificate verifier refuses ----");
+
+    // One root, not trusted by anything else.
+    let store: [roots::Root; 1] = [roots::Root {
+        name: "Muninn Trial Root",
+        der: trial::ROOT,
+        subject: match x509::parse(trial::ROOT) {
+            Some(parsed) => parsed.subject,
+            None => &[],
+        },
+    }];
+    // Inside the window every trial certificate is valid in.
+    let when = Some(1_797_000_000u64);
+
+    use x509::Verdict;
+    let cases: [(&str, &[&[u8]], &str, Option<u64>, Verdict); 14] = [
+        ("the good chain",
+            &[trial::LEAF, trial::INTERMEDIATE], "muninn.test", when, Verdict::Trusted),
+        ("a wildcard name",
+            &[trial::LEAF, trial::INTERMEDIATE], "www.muninn.test", when, Verdict::Trusted),
+        ("PSS padding",
+            &[trial::LEAF_PSS], "pss.muninn.test", when, Verdict::Trusted),
+        ("a signature over SHA-512",
+            &[trial::LEAF_SHA512], "big.muninn.test", when, Verdict::Trusted),
+        ("the wrong name",
+            &[trial::LEAF_OTHER_NAME, trial::INTERMEDIATE], "muninn.test", when, Verdict::WrongName),
+        ("a name with the real one inside it",
+            &[trial::LEAF, trial::INTERMEDIATE], "muninn.test.example.com", when, Verdict::WrongName),
+        ("a wildcard asked to cover two labels",
+            &[trial::LEAF, trial::INTERMEDIATE], "a.b.muninn.test", when, Verdict::WrongName),
+        ("an expired certificate",
+            &[trial::LEAF_EXPIRED, trial::INTERMEDIATE], "muninn.test", when, Verdict::OutOfDate),
+        ("one not valid yet",
+            &[trial::LEAF_NOT_YET, trial::INTERMEDIATE], "muninn.test", when, Verdict::OutOfDate),
+        ("no issuer in the chain",
+            &[trial::LEAF], "muninn.test", when, Verdict::NoIssuer),
+        ("an issuer that is not an authority",
+            &[trial::LEAF_UNDER_NOT_AN_AUTHORITY, trial::NOT_AN_AUTHORITY], "muninn.test", when,
+            Verdict::NotAnAuthority),
+        ("a certificate not for a server",
+            &[trial::LEAF_NO_SERVER_AUTH, trial::INTERMEDIATE], "muninn.test", when,
+            Verdict::NotAnAuthority),
+        ("a path longer than allowed",
+            &[trial::LEAF_TOO_DEEP, trial::SECOND_INTERMEDIATE, trial::SHALLOW], "muninn.test",
+            when, Verdict::TooDeep),
+        ("a changed signature",
+            &[trial::LEAF_BAD_SIGNATURE, trial::INTERMEDIATE], "muninn.test", when,
+            Verdict::BadSignature),
+    ];
+
+    let mut wrong = 0usize;
+    for (what, chain, host, now, expected) in cases {
+        let owned: alloc::vec::Vec<alloc::vec::Vec<u8>> =
+            chain.iter().map(|der| alloc::vec::Vec::from(*der)).collect();
+        let got = x509::verify_against(&owned, host, now, &store);
+        if got == expected {
+            serial_println!("  {:<38} {}", what, got.text());
+        } else {
+            serial_println!("  {:<38} WRONG: wanted \"{}\", got \"{}\"",
+                what, expected.text(), got.text());
+            wrong += 1;
+        }
+    }
+
+    // Two that need no certificate at all.
+    let good: alloc::vec::Vec<alloc::vec::Vec<u8>> =
+        [trial::LEAF, trial::INTERMEDIATE].iter().map(|d| alloc::vec::Vec::from(*d)).collect();
+    if x509::verify_against(&[], "muninn.test", when, &store) != Verdict::Empty {
+        serial_println!("  an empty chain                         WRONG");
+        wrong += 1;
+    }
+    // With no clock it must refuse rather than skip the dates, because
+    // "could not check" and "is valid" are different answers.
+    if x509::verify_against(&good, "muninn.test", None, &store) != Verdict::NoClock {
+        serial_println!("  no clock                               WRONG");
+        wrong += 1;
+    }
+    // And the good chain against the real store, which does not hold the
+    // trial root, must find no issuer. If this ever passed, something
+    // made here would be trusted by a real connection.
+    if x509::verify_chain(&good, "muninn.test", when) != Verdict::NoIssuer {
+        serial_println!("  the trial root is NOT trusted          WRONG - IT IS");
+        wrong += 1;
+    }
+
+    serial_println!("  {} cases, {} wrong", cases.len() + 3, wrong);
+    check::record("a bad certificate is refused", wrong == 0,
+        "each of fourteen ways a chain can be wrong, refused for the right reason");
+}
+
 fn the_published_vectors() {
     serial_println!("");
     serial_println!("  ---- the published vectors ----");
@@ -4815,7 +5139,7 @@ fn a_page_over_tls() {
     let good = !refused && page.len() > 200 && head.starts_with("HTTP/1.");
     check::record("a page comes back over TLS", good,
                   if good {
-                      "x25519, the key schedule and chacha20-poly1305 all agree with a real server - encrypted, not authenticated"
+                      "x25519, the key schedule and chacha20-poly1305 agree with a real server, whose certificate chained to a root and which signed the transcript"
                   } else if refused {
                       "a record did not verify partway through"
                   } else {
