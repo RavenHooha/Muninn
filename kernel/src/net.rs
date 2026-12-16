@@ -266,6 +266,7 @@ fn handle_ipv4(packet: &[u8]) {
     let from: [u8; 4] = packet[12..16].try_into().unwrap_or([0; 4]);
     match protocol {
         1 => handle_icmp(from, body),
+        6 => handle_tcp(from, body),
         17 => handle_udp(from, body),
         _ => {}
     }
@@ -663,4 +664,628 @@ pub fn dhcp(ms: u64) -> bool {
 /// An address as it is written down, for a log line.
 pub fn dotted(ip: [u8; 4]) -> alloc::string::String {
     alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+}
+
+// ---- names ------------------------------------------------------------
+
+/// Looks a name up. One question, one answer, no cache.
+///
+/// The awkward part of DNS is not the query, it is reading the reply: a
+/// name in an answer may be a pointer back into the message instead of
+/// the name itself, because the same name usually appears twice and the
+/// format was designed when that mattered. So walking past a name means
+/// following compression, and a message that points at itself has to be
+/// refused rather than followed.
+pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
+    let server = *RESOLVER.lock();
+    if server == [0; 4] || name.is_empty() || name.len() > 253 {
+        return None;
+    }
+    // A port of our own, high enough not to collide with anything that
+    // listens, and different each time so a late answer to an earlier
+    // question is not taken for this one's.
+    let port = 40_000 + (next_id() % 20_000);
+    if !bind_udp(port) {
+        return None;
+    }
+
+    let id = next_id();
+    let mut query = alloc::vec::Vec::with_capacity(32 + name.len());
+    query.extend_from_slice(&id.to_be_bytes());
+    // Recursion desired: we want the answer, not a referral we cannot
+    // follow.
+    query.extend_from_slice(&0x0100u16.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes()); // one question
+    query.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            unbind_udp(port);
+            return None;
+        }
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&1u16.to_be_bytes()); // an address
+    query.extend_from_slice(&1u16.to_be_bytes()); // on the internet
+
+    let began = crate::time::cycles();
+    let mut asked = 0u64;
+    let mut reply = alloc::vec![0u8; 1472];
+    let found = loop {
+        if crate::time::ms_since(began) >= ms {
+            break None;
+        }
+        if asked == 0 || crate::time::ms_since(asked) > 700 {
+            asked = crate::time::cycles();
+            send_udp(server, 53, port, &query);
+        }
+        pump();
+        if let Some((_, _, n)) = take_udp(port, &mut reply) {
+            if let Some(address) = read_answer(&reply[..n], id) {
+                break Some(address);
+            }
+        }
+        crate::time::spin_ms(1);
+    };
+    unbind_udp(port);
+    found
+}
+
+/// Steps past a name, following compression. Returns where the next
+/// field begins.
+fn past_name(message: &[u8], mut at: usize) -> Option<usize> {
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        if steps > 128 || at >= message.len() {
+            return None;
+        }
+        let length = message[at];
+        if length == 0 {
+            return Some(at + 1);
+        }
+        if length & 0xC0 == 0xC0 {
+            // A pointer, which is always the end of this name - whatever
+            // it points at is read separately.
+            return Some(at + 2);
+        }
+        at += 1 + length as usize;
+    }
+}
+
+fn read_answer(message: &[u8], id: u16) -> Option<[u8; 4]> {
+    if message.len() < 12 || u16::from_be_bytes([message[0], message[1]]) != id {
+        return None;
+    }
+    let flags = u16::from_be_bytes([message[2], message[3]]);
+    // An answer, and one that is not reporting a failure.
+    if flags & 0x8000 == 0 || flags & 0x000F != 0 {
+        return None;
+    }
+    let questions = u16::from_be_bytes([message[4], message[5]]) as usize;
+    let answers = u16::from_be_bytes([message[6], message[7]]) as usize;
+    let mut at = 12;
+    for _ in 0..questions {
+        at = past_name(message, at)?;
+        at += 4; // the type and class we asked about
+    }
+    for _ in 0..answers.min(64) {
+        at = past_name(message, at)?;
+        if at + 10 > message.len() {
+            return None;
+        }
+        let kind = u16::from_be_bytes([message[at], message[at + 1]]);
+        let length = u16::from_be_bytes([message[at + 8], message[at + 9]]) as usize;
+        at += 10;
+        if at + length > message.len() {
+            return None;
+        }
+        // Type 1 is an address; anything else here is a name pointing at
+        // another name, which this does not follow.
+        if kind == 1 && length == 4 {
+            return Some(message[at..at + 4].try_into().ok()?);
+        }
+        at += length;
+    }
+    None
+}
+
+// ---- TCP --------------------------------------------------------------
+//
+// What is here and what is not, stated plainly, because a TCP that
+// quietly does less than TCP is worse than one that says so.
+//
+// Here: the handshake both ways, in-order data with acknowledgement and
+// retransmission, the window the other end advertises, FIN in both
+// directions, and RST. A connection that is opened, used and closed
+// behaves.
+//
+// Not here: congestion control beyond sending no more than the window,
+// selective acknowledgement, timestamps, window scaling, urgent data,
+// and reassembly of segments that arrive out of order - those are
+// dropped, and the other end sends them again because they go
+// unacknowledged. That last one costs throughput on a lossy path and
+// nothing on a clean one, and it is the difference between a few hundred
+// lines and a few thousand.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Closed,
+    Listen,
+    SynSent,
+    SynReceived,
+    Established,
+    FinWait1,
+    FinWait2,
+    CloseWait,
+    LastAck,
+    Closing,
+    TimeWait,
+}
+
+const FIN: u8 = 0x01;
+const SYN: u8 = 0x02;
+const RST: u8 = 0x04;
+const PSH: u8 = 0x08;
+const ACK: u8 = 0x10;
+
+/// How long to wait before sending something again, and how many times.
+/// Generous, because nothing here measures the round trip.
+const RETRY_MS: u64 = 500;
+const RETRIES: u32 = 8;
+
+pub struct Connection {
+    pub used: bool,
+    pub state: State,
+    pub local_port: u16,
+    pub remote: [u8; 4],
+    pub remote_port: u16,
+    /// The oldest byte they have not acknowledged.
+    pub snd_una: u32,
+    /// The next byte to give them.
+    pub snd_nxt: u32,
+    /// The next byte we expect from them.
+    pub rcv_nxt: u32,
+    /// How much they say they can take.
+    pub window: u32,
+    /// Bytes written but not yet acknowledged, oldest first. What has
+    /// been sent of it is `snd_nxt - snd_una` bytes from the front.
+    pub out: alloc::vec::Vec<u8>,
+    /// Bytes that arrived in order and have not been read.
+    pub inbox: alloc::vec::Vec<u8>,
+    pub sent_at: u64,
+    pub tries: u32,
+    /// Whether they have said they are finished sending.
+    pub their_fin: bool,
+    /// Whether the connection was torn down under us.
+    pub reset: bool,
+    /// Whether our own FIN still needs acknowledging.
+    pub our_fin: bool,
+}
+
+impl Connection {
+    const fn empty() -> Connection {
+        Connection {
+            used: false,
+            state: State::Closed,
+            local_port: 0,
+            remote: [0; 4],
+            remote_port: 0,
+            snd_una: 0,
+            snd_nxt: 0,
+            rcv_nxt: 0,
+            window: 0,
+            out: alloc::vec::Vec::new(),
+            inbox: alloc::vec::Vec::new(),
+            sent_at: 0,
+            tries: 0,
+            their_fin: false,
+            reset: false,
+            our_fin: false,
+        }
+    }
+
+    /// How many bytes of `out` have gone out but not been acknowledged.
+    fn in_flight(&self) -> usize {
+        self.snd_nxt.wrapping_sub(self.snd_una) as usize
+    }
+}
+
+const CONNECTIONS: usize = 8;
+static TCP: spin::Mutex<[Connection; CONNECTIONS]> =
+    spin::Mutex::new([const { Connection::empty() }; CONNECTIONS]);
+
+/// How much we are willing to be sent before reading. Advertised to the
+/// other end, which is what stops it drowning us.
+const RECEIVE_WINDOW: u32 = 16 * 1024;
+
+/// Builds and sends one segment.
+fn tcp_out(
+    to: [u8; 4],
+    from_port: u16,
+    to_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u32,
+    payload: &[u8],
+) -> bool {
+    let ours = ours();
+    let length = 20 + payload.len();
+    let mut segment = alloc::vec![0u8; length];
+    segment[0..2].copy_from_slice(&from_port.to_be_bytes());
+    segment[2..4].copy_from_slice(&to_port.to_be_bytes());
+    segment[4..8].copy_from_slice(&seq.to_be_bytes());
+    segment[8..12].copy_from_slice(&ack.to_be_bytes());
+    // Five 32-bit words of header, no options.
+    segment[12] = 5 << 4;
+    segment[13] = flags;
+    segment[14..16].copy_from_slice(&(window.min(0xFFFF) as u16).to_be_bytes());
+    segment[20..].copy_from_slice(payload);
+
+    let pseudo = [
+        ours[0], ours[1], ours[2], ours[3],
+        to[0], to[1], to[2], to[3],
+        0, 6,
+        (length >> 8) as u8, length as u8,
+    ];
+    let sum = checksum(&[&pseudo, &segment]);
+    segment[16..18].copy_from_slice(&sum.to_be_bytes());
+    send_ipv4(to, 6, &segment)
+}
+
+/// Sends whatever is waiting and not yet sent, up to the window.
+fn tcp_push(c: &mut Connection) {
+    let flight = c.in_flight();
+    if c.out.len() <= flight {
+        return;
+    }
+    let room = (c.window as usize).saturating_sub(flight).min(MTU - 40);
+    if room == 0 {
+        return;
+    }
+    let take = (c.out.len() - flight).min(room);
+    let from = flight;
+    // Copied out, because the segment has to be built while the table is
+    // locked and `tcp_out` borrows nothing of it.
+    let chunk: alloc::vec::Vec<u8> = c.out[from..from + take].to_vec();
+    if tcp_out(
+        c.remote,
+        c.local_port,
+        c.remote_port,
+        c.snd_nxt,
+        c.rcv_nxt,
+        ACK | PSH,
+        RECEIVE_WINDOW,
+        &chunk,
+    ) {
+        if c.in_flight() == 0 {
+            c.sent_at = crate::time::cycles();
+            c.tries = 0;
+        }
+        c.snd_nxt = c.snd_nxt.wrapping_add(take as u32);
+    }
+}
+
+/// Resends anything that has gone unacknowledged too long.
+fn tcp_tick() {
+    let mut table = TCP.lock();
+    for c in table.iter_mut() {
+        if !c.used || c.state == State::Closed {
+            continue;
+        }
+        let waiting = c.in_flight() > 0
+            || matches!(c.state, State::SynSent | State::FinWait1 | State::LastAck);
+        if !waiting || crate::time::ms_since(c.sent_at) < RETRY_MS {
+            continue;
+        }
+        c.tries += 1;
+        if c.tries > RETRIES {
+            // Given up on. Not a reset - the other end may be perfectly
+            // well and unreachable, which is a different thing and reads
+            // the same from here.
+            c.state = State::Closed;
+            c.reset = true;
+            continue;
+        }
+        c.sent_at = crate::time::cycles();
+        match c.state {
+            State::SynSent => {
+                tcp_out(c.remote, c.local_port, c.remote_port,
+                        c.snd_una, 0, SYN, RECEIVE_WINDOW, &[]);
+            }
+            State::FinWait1 | State::LastAck if c.out.is_empty() => {
+                tcp_out(c.remote, c.local_port, c.remote_port,
+                        c.snd_nxt.wrapping_sub(1), c.rcv_nxt, FIN | ACK,
+                        RECEIVE_WINDOW, &[]);
+            }
+            _ => {
+                // Everything unacknowledged, from the beginning again.
+                let take = c.in_flight().min(MTU - 40);
+                let chunk: alloc::vec::Vec<u8> = c.out[..take].to_vec();
+                tcp_out(c.remote, c.local_port, c.remote_port,
+                        c.snd_una, c.rcv_nxt, ACK | PSH, RECEIVE_WINDOW, &chunk);
+            }
+        }
+    }
+}
+
+fn handle_tcp(from: [u8; 4], body: &[u8]) {
+    if body.len() < 20 {
+        return;
+    }
+    let their_port = u16::from_be_bytes([body[0], body[1]]);
+    let our_port = u16::from_be_bytes([body[2], body[3]]);
+    let seq = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+    let ack = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
+    let header = ((body[12] >> 4) as usize) * 4;
+    let flags = body[13];
+    let window = u16::from_be_bytes([body[14], body[15]]) as u32;
+    if header < 20 || body.len() < header {
+        return;
+    }
+    let payload = &body[header..];
+
+    let mut table = TCP.lock();
+    let Some(c) = table.iter_mut().find(|c| {
+        c.used
+            && c.local_port == our_port
+            && (c.state == State::Listen
+                || (c.remote == from && c.remote_port == their_port))
+    }) else {
+        return;
+    };
+
+    if flags & RST != 0 {
+        c.reset = true;
+        c.state = State::Closed;
+        return;
+    }
+
+    match c.state {
+        State::SynSent => {
+            if flags & SYN != 0 && flags & ACK != 0 && ack == c.snd_una.wrapping_add(1) {
+                c.snd_una = ack;
+                c.snd_nxt = ack;
+                c.rcv_nxt = seq.wrapping_add(1);
+                c.window = window;
+                c.state = State::Established;
+                tcp_out(c.remote, c.local_port, c.remote_port,
+                        c.snd_nxt, c.rcv_nxt, ACK, RECEIVE_WINDOW, &[]);
+            }
+            return;
+        }
+        State::Listen => {
+            if flags & SYN != 0 {
+                c.remote = from;
+                c.remote_port = their_port;
+                c.rcv_nxt = seq.wrapping_add(1);
+                c.window = window;
+                // A starting number that is not zero, so an old segment
+                // from a previous connection on the same ports is not
+                // mistaken for part of this one.
+                c.snd_una = crate::time::cycles() as u32 | 1;
+                c.snd_nxt = c.snd_una;
+                c.state = State::SynReceived;
+                c.sent_at = crate::time::cycles();
+                tcp_out(c.remote, c.local_port, c.remote_port,
+                        c.snd_nxt, c.rcv_nxt, SYN | ACK, RECEIVE_WINDOW, &[]);
+                c.snd_nxt = c.snd_nxt.wrapping_add(1);
+            }
+            return;
+        }
+        State::SynReceived => {
+            if flags & ACK != 0 && ack == c.snd_nxt {
+                c.snd_una = ack;
+                c.state = State::Established;
+                c.window = window;
+            }
+        }
+        _ => {}
+    }
+
+    if flags & ACK != 0 {
+        let acked = ack.wrapping_sub(c.snd_una);
+        // Only an acknowledgement of something actually outstanding.
+        // A number from the future is either a mistake or someone else's.
+        if acked > 0 && acked <= c.snd_nxt.wrapping_sub(c.snd_una) {
+            let data = (acked as usize).min(c.out.len());
+            c.out.drain(..data);
+            c.snd_una = ack;
+            c.tries = 0;
+            c.sent_at = crate::time::cycles();
+            if c.our_fin && c.snd_una == c.snd_nxt {
+                c.our_fin = false;
+                c.state = match c.state {
+                    State::FinWait1 => State::FinWait2,
+                    State::Closing => State::TimeWait,
+                    State::LastAck => State::Closed,
+                    other => other,
+                };
+            }
+        }
+        c.window = window;
+    }
+
+    // Data, but only the next data. Anything beyond the hole is dropped
+    // and will be sent again, because it will not be acknowledged.
+    if !payload.is_empty() {
+        if seq == c.rcv_nxt {
+            let room = (RECEIVE_WINDOW as usize).saturating_sub(c.inbox.len());
+            let take = payload.len().min(room);
+            c.inbox.extend_from_slice(&payload[..take]);
+            c.rcv_nxt = c.rcv_nxt.wrapping_add(take as u32);
+        }
+        // Acknowledged either way: if this was the segment after a hole,
+        // repeating where we are is what asks for the missing one.
+        tcp_out(c.remote, c.local_port, c.remote_port,
+                c.snd_nxt, c.rcv_nxt, ACK, RECEIVE_WINDOW,
+                &[]);
+    }
+
+    if flags & FIN != 0 && seq.wrapping_add(payload.len() as u32) == c.rcv_nxt {
+        c.their_fin = true;
+        c.rcv_nxt = c.rcv_nxt.wrapping_add(1);
+        tcp_out(c.remote, c.local_port, c.remote_port,
+                c.snd_nxt, c.rcv_nxt, ACK, RECEIVE_WINDOW, &[]);
+        c.state = match c.state {
+            State::Established | State::SynReceived => State::CloseWait,
+            State::FinWait1 => State::Closing,
+            State::FinWait2 => State::TimeWait,
+            other => other,
+        };
+    }
+
+    let remote = c.remote;
+    let local_port = c.local_port;
+    let remote_port = c.remote_port;
+    let snd_nxt = c.snd_nxt;
+    let rcv_nxt = c.rcv_nxt;
+    let _ = (remote, local_port, remote_port, snd_nxt, rcv_nxt);
+    tcp_push(c);
+}
+
+/// Opens a connection and waits for it to be established.
+pub fn tcp_connect(to: [u8; 4], port: u16, ms: u64) -> Option<usize> {
+    let local = 49_152 + (next_id() % 16_000);
+    let which = {
+        let mut table = TCP.lock();
+        let slot = table.iter().position(|c| !c.used)?;
+        let c = &mut table[slot];
+        *c = Connection::empty();
+        c.used = true;
+        c.state = State::SynSent;
+        c.local_port = local;
+        c.remote = to;
+        c.remote_port = port;
+        // Not zero, and not the same twice: an old segment addressed to
+        // the same pair of ports should not look like part of this.
+        c.snd_una = crate::time::cycles() as u32 | 1;
+        c.snd_nxt = c.snd_una;
+        c.window = 1024;
+        c.sent_at = crate::time::cycles();
+        tcp_out(to, local, port, c.snd_una, 0, SYN, RECEIVE_WINDOW, &[]);
+        slot
+    };
+
+    let began = crate::time::cycles();
+    while crate::time::ms_since(began) < ms {
+        pump();
+        tcp_tick();
+        {
+            let table = TCP.lock();
+            match table[which].state {
+                State::Established => return Some(which),
+                State::Closed => break,
+                _ => {}
+            }
+        }
+        crate::time::spin_ms(1);
+    }
+    tcp_close(which);
+    None
+}
+
+/// Queues bytes to send. Returns how many were taken.
+pub fn tcp_send(which: usize, data: &[u8]) -> usize {
+    let mut table = TCP.lock();
+    let Some(c) = table.get_mut(which) else { return 0 };
+    if !c.used || !matches!(c.state, State::Established | State::CloseWait) {
+        return 0;
+    }
+    // Bounded, so a program that writes faster than the network can
+    // carry is told to wait rather than being allowed to grow the kernel
+    // without limit.
+    let room = (64 * 1024usize).saturating_sub(c.out.len());
+    let take = data.len().min(room);
+    c.out.extend_from_slice(&data[..take]);
+    if c.in_flight() == 0 {
+        c.sent_at = crate::time::cycles();
+        c.tries = 0;
+    }
+    tcp_push(c);
+    take
+}
+
+/// Takes what has arrived. Zero means nothing yet, not end of stream -
+/// `tcp_finished` is how that is asked.
+pub fn tcp_recv(which: usize, into: &mut [u8]) -> usize {
+    pump();
+    tcp_tick();
+    let mut table = TCP.lock();
+    let Some(c) = table.get_mut(which) else { return 0 };
+    if !c.used {
+        return 0;
+    }
+    let take = c.inbox.len().min(into.len());
+    if take > 0 {
+        into[..take].copy_from_slice(&c.inbox[..take]);
+        c.inbox.drain(..take);
+    }
+    take
+}
+
+/// Whether the other end has finished sending and we have read it all.
+pub fn tcp_finished(which: usize) -> bool {
+    let table = TCP.lock();
+    table
+        .get(which)
+        .is_some_and(|c| c.inbox.is_empty() && (c.their_fin || c.reset || c.state == State::Closed))
+}
+
+pub fn tcp_state(which: usize) -> State {
+    TCP.lock().get(which).map_or(State::Closed, |c| c.state)
+}
+
+/// Says we are finished sending, and lets go of the slot once the other
+/// end agrees.
+pub fn tcp_close(which: usize) {
+    let mut table = TCP.lock();
+    let Some(c) = table.get_mut(which) else { return };
+    if !c.used {
+        return;
+    }
+    match c.state {
+        State::Established | State::SynReceived => {
+            c.state = State::FinWait1;
+            c.our_fin = true;
+            c.sent_at = crate::time::cycles();
+            tcp_out(c.remote, c.local_port, c.remote_port,
+                    c.snd_nxt, c.rcv_nxt, FIN | ACK, RECEIVE_WINDOW, &[]);
+            c.snd_nxt = c.snd_nxt.wrapping_add(1);
+        }
+        State::CloseWait => {
+            c.state = State::LastAck;
+            c.our_fin = true;
+            c.sent_at = crate::time::cycles();
+            tcp_out(c.remote, c.local_port, c.remote_port,
+                    c.snd_nxt, c.rcv_nxt, FIN | ACK, RECEIVE_WINDOW, &[]);
+            c.snd_nxt = c.snd_nxt.wrapping_add(1);
+        }
+        _ => {
+            *c = Connection::empty();
+        }
+    }
+}
+
+/// Gives the slot back once there is nothing left to say.
+pub fn tcp_release(which: usize) {
+    let mut table = TCP.lock();
+    if let Some(c) = table.get_mut(which) {
+        *c = Connection::empty();
+    }
+}
+
+/// Listens on a port. Returns the slot, which becomes a connection when
+/// somebody arrives.
+pub fn tcp_listen(port: u16) -> Option<usize> {
+    let mut table = TCP.lock();
+    let slot = table.iter().position(|c| !c.used)?;
+    let c = &mut table[slot];
+    *c = Connection::empty();
+    c.used = true;
+    c.state = State::Listen;
+    c.local_port = port;
+    Some(slot)
 }

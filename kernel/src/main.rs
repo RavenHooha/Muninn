@@ -4266,4 +4266,69 @@ fn the_network_card(
                   } else {
                       "it did not reply - something between the card and ICMP is wrong"
                   });
+
+    // A name, which needs everything above plus something out there to
+    // answer. A machine with no way to the internet cannot do this and
+    // says so rather than failing: that is a fact about the network it
+    // is on, not about the code.
+    if *net::RESOLVER.lock() == [0; 4] {
+        check::absent("a name resolves", "nothing offered a resolver");
+        return;
+    }
+    const NAME: &str = "example.com";
+    let found = net::resolve_name(NAME, 4_000);
+    match found {
+        Some(ip) => println!("  {} is {}", NAME, net::dotted(ip)),
+        None => println!("  {} did not resolve", NAME),
+    }
+    match found {
+        Some(ip) if ip != [0; 4] => check::record("a name resolves", true,
+                                                  "asked the resolver and got an address back"),
+        _ => {
+            check::absent("a name resolves",
+                          "the resolver did not answer - this machine may have no way out");
+            check::absent("a page comes back over TCP", "there is no name to connect to");
+            return;
+        }
+    }
+
+    // And then TCP, against a real server on the real internet, because
+    // the only convincing test of a TCP is one it did not write both
+    // ends of. Connect, ask, read until the other end says it is
+    // finished, close.
+    let Some(address) = found else { return };
+    let Some(link) = net::tcp_connect(address, 80, 5_000) else {
+        println!("  could not connect to {} on port 80", net::dotted(address));
+        check::record("a page comes back over TCP", false,
+                      "the handshake did not complete");
+        return;
+    };
+    let request = b"GET / HTTP/1.0\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+    let sent = net::tcp_send(link, request);
+    let mut page = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 1024];
+    let began = time::cycles();
+    while time::ms_since(began) < 8_000 && page.len() < 64 * 1024 {
+        let n = net::tcp_recv(link, &mut chunk);
+        if n > 0 {
+            page.extend_from_slice(&chunk[..n]);
+            continue;
+        }
+        if net::tcp_finished(link) {
+            break;
+        }
+        time::spin_ms(2);
+    }
+    net::tcp_close(link);
+    net::tcp_release(link);
+
+    let head = core::str::from_utf8(&page[..page.len().min(15)]).unwrap_or("");
+    println!("  sent {} bytes, read {} back", sent, page.len());
+    if !head.is_empty() {
+        println!("  it begins \"{}\"", head.trim_end());
+    }
+    let good = page.len() > 200 && head.starts_with("HTTP/1.");
+    check::record("a page comes back over TCP", good,
+                  if good { "connected, asked, and read a reply to the end" }
+                  else { "the connection opened but nothing sensible came back" });
 }
