@@ -177,7 +177,16 @@ fn handle_arp(body: &[u8]) {
         return;
     }
     let mut reply = [0u8; 28];
-    reply.copy_from_slice(body);
+    // The first twenty-eight bytes, not all of them. Ethernet will not
+    // carry a frame under sixty bytes, so a real network pads an ARP out
+    // to that - the body arrives as forty-six bytes and
+    // `copy_from_slice` wants both sides the same length, which is a
+    // panic rather than a wrong answer.
+    //
+    // Nothing in the emulator ever asked this machine who it was, so
+    // this ran for the first time on a real network, in a kernel, with
+    // the whole thing stopping as the result.
+    reply.copy_from_slice(&body[..28]);
     reply[6..8].copy_from_slice(&2u16.to_be_bytes()); // reply
     reply[8..14].copy_from_slice(&mac());
     reply[14..18].copy_from_slice(&ours());
@@ -199,17 +208,27 @@ pub fn pump() -> usize {
     let mut seen = 0;
     while let Some(n) = poll(&mut buffer) {
         seen += 1;
-        if n < 14 {
-            continue;
-        }
-        let kind = u16::from_be_bytes([buffer[12], buffer[13]]);
-        match kind {
-            ETHERTYPE_ARP => handle_arp(&buffer[14..n]),
-            ETHERTYPE_IPV4 => handle_ipv4(&buffer[14..n]),
-            _ => {}
-        }
+        deliver(&buffer[..n]);
     }
     seen
+}
+
+/// Takes one frame apart and hands it to whatever speaks its language.
+///
+/// Public so a check can feed it frames the emulator's network would
+/// never send. Everything below this reads bytes somebody else wrote,
+/// and in a kernel a length taken on trust is not a wrong answer, it is
+/// the machine stopping - which is exactly how this was found out.
+pub fn deliver(frame: &[u8]) {
+    if frame.len() < 14 {
+        return;
+    }
+    let kind = u16::from_be_bytes([frame[12], frame[13]]);
+    match kind {
+        ETHERTYPE_ARP => handle_arp(&frame[14..]),
+        ETHERTYPE_IPV4 => handle_ipv4(&frame[14..]),
+        _ => {}
+    }
 }
 
 /// Asks who has an address and waits for the answer.

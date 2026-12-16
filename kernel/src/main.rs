@@ -2042,6 +2042,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     the_boot_volume_takes_a_file();
     the_standard_library();
     both_socket_personalities();
+    the_stack_survives_bad_frames();
     a_window();
 
     match exec::pending() {
@@ -4403,4 +4404,102 @@ fn a_program_on_the_network(program: &str, title: &'static str, which: &str) {
             check::record(title, false, "it ended unexpectedly");
         }
     }
+}
+
+/// Frames nothing friendly would send.
+///
+/// Everything in the network stack reads bytes somebody else wrote, and
+/// in a kernel a length taken on trust is not a wrong answer - it is the
+/// machine stopping. Which is how the first one of these was found: a
+/// real network pads an ARP request out to Ethernet's sixty-byte
+/// minimum, the reply path copied the body into a twenty-eight byte
+/// array by length, and the laptop panicked the first time anything
+/// asked it who it was. The emulator's network never asked.
+///
+/// So: short ones, padded ones, ones claiming to be longer than they
+/// are, ones whose header says it starts after the end. There is no
+/// assertion here beyond arriving at the other side - a parser that
+/// reads past its buffer takes the kernel down, so the check passing at
+/// all is the result.
+fn the_stack_survives_bad_frames() {
+    serial_println!("");
+    serial_println!("  ---- frames nothing friendly would send ----");
+    let ours = net::ours();
+    let mac = net::mac();
+
+    let mut sent = 0usize;
+    let mut feed = |what: &str, frame: &[u8]| {
+        serial_println!("  {}", what);
+        net::deliver(frame);
+        sent += 1;
+    };
+
+    // An ARP request for this machine, padded the way a real network
+    // pads it. The one that stopped a laptop.
+    let mut padded = [0u8; 60];
+    padded[0..6].copy_from_slice(&[0xFF; 6]);
+    padded[6..12].copy_from_slice(&[0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
+    padded[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    padded[14..16].copy_from_slice(&1u16.to_be_bytes());
+    padded[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+    padded[18] = 6;
+    padded[19] = 4;
+    padded[20..22].copy_from_slice(&1u16.to_be_bytes());
+    padded[22..28].copy_from_slice(&[0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
+    padded[28..32].copy_from_slice(&[10, 9, 8, 7]);
+    padded[38..42].copy_from_slice(&ours);
+    feed("an ARP request for us, padded to sixty bytes", &padded);
+
+    // The same thing cut off mid-body.
+    feed("an ARP cut off in the middle", &padded[..20]);
+    // And a frame that is nothing but a header.
+    feed("fourteen bytes and no body", &padded[..14]);
+
+    // An IPv4 packet whose header claims to begin after it ends.
+    let mut bad_ip = [0u8; 34];
+    bad_ip[0..6].copy_from_slice(&mac);
+    bad_ip[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    bad_ip[14] = 0x4F; // fifteen words of header in a twenty-byte packet
+    bad_ip[16..18].copy_from_slice(&9999u16.to_be_bytes()); // and a length that lies
+    bad_ip[23] = 17; // over UDP
+    feed("an IPv4 header longer than its packet", &bad_ip);
+
+    // A UDP datagram claiming far more payload than arrived.
+    let mut bad_udp = [0u8; 42];
+    bad_udp[0..6].copy_from_slice(&mac);
+    bad_udp[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    bad_udp[14] = 0x45;
+    bad_udp[16..18].copy_from_slice(&28u16.to_be_bytes());
+    bad_udp[23] = 17;
+    bad_udp[30..34].copy_from_slice(&ours);
+    bad_udp[34..36].copy_from_slice(&53u16.to_be_bytes());
+    bad_udp[36..38].copy_from_slice(&68u16.to_be_bytes());
+    bad_udp[38..40].copy_from_slice(&60000u16.to_be_bytes()); // a length that lies
+    feed("a UDP datagram claiming sixty thousand bytes", &bad_udp);
+
+    // A TCP segment whose data offset points past the end.
+    let mut bad_tcp = [0u8; 54];
+    bad_tcp[0..6].copy_from_slice(&mac);
+    bad_tcp[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    bad_tcp[14] = 0x45;
+    bad_tcp[16..18].copy_from_slice(&40u16.to_be_bytes());
+    bad_tcp[23] = 6;
+    bad_tcp[30..34].copy_from_slice(&ours);
+    bad_tcp[46] = 0xF0; // fifteen words of header in twenty bytes of segment
+    feed("a TCP segment whose header starts after its end", &bad_tcp);
+
+    // An ICMP echo request with no body at all behind the type.
+    let mut bad_icmp = [0u8; 36];
+    bad_icmp[0..6].copy_from_slice(&mac);
+    bad_icmp[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    bad_icmp[14] = 0x45;
+    bad_icmp[16..18].copy_from_slice(&22u16.to_be_bytes());
+    bad_icmp[23] = 1;
+    bad_icmp[30..34].copy_from_slice(&ours);
+    bad_icmp[34] = 8;
+    feed("an echo request with nothing in it", &bad_icmp);
+
+    serial_println!("  {} frames in, still here", sent);
+    check::record("bad frames do not stop the machine", true,
+                  "short, padded, and lying about their own lengths - every one survived");
 }

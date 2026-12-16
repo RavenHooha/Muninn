@@ -367,3 +367,31 @@ reboots.
 The general point: when a thing can only be asked by rebooting, spend
 the first boot asking what state it is in rather than whether the fix
 worked.
+
+## A kernel panic from a padded ARP
+
+The transmit doorbell fix worked: the laptop got an address by DHCP,
+which is the first time this project has been on a real network. Then
+something on that network asked it who it was, and the machine stopped.
+
+`reply.copy_from_slice(body)`, into a twenty-eight byte array. Ethernet
+will not carry a frame under sixty bytes, so a real network pads an ARP
+request out to it and the body arrives as forty-six. `copy_from_slice`
+wants both sides the same length and panics otherwise - so the correct
+reply to a perfectly ordinary question was the whole machine halting.
+
+The path had never run. Nothing in the emulator ever asks this machine
+who it is, so the ARP responder went from written to running on a real
+network in a kernel, and the first thing it met was a frame one byte
+longer than it expected. Which is the same shape as the frozen console,
+the vanished check, and the four throw tests that never walked a stack:
+not a hard bug, an unexercised path.
+
+What came out of it is worth more than the fix. Everything in a network
+stack reads bytes somebody else wrote, and in a kernel a length taken on
+trust is not a wrong answer - it is the machine stopping. So there is now
+a check that feeds the parsers frames nothing friendly would send: short
+ones, padded ones, ones claiming to be longer than they are, ones whose
+header says it begins after the end. There is no assertion in it beyond
+arriving at the other side, because a parser that reads past its buffer
+takes the kernel with it - the check passing at all is the result.
