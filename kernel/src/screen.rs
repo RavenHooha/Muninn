@@ -669,8 +669,23 @@ impl Write for Screen {
 
 pub static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
 
+/// Where the firmware put the screen, and how big it is. Kept so that
+/// something can later ask which adapter owns that memory.
+static AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub fn init(buf: &'static mut [u8], info: FrameBufferInfo) {
+    AT.store(buf.as_ptr() as u64, core::sync::atomic::Ordering::Release);
+    LEN.store(buf.len() as u64, core::sync::atomic::Ordering::Release);
     *SCREEN.lock() = Some(Screen::new(buf, info));
+}
+
+/// The framebuffer's address in this kernel's space, and its length.
+pub fn where_it_is() -> (u64, u64) {
+    (
+        AT.load(core::sync::atomic::Ordering::Acquire),
+        LEN.load(core::sync::atomic::Ordering::Acquire),
+    )
 }
 
 /// Takes the screen lock back from whoever holds it.

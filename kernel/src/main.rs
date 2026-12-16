@@ -2160,6 +2160,54 @@ fn graphics(all: &[pci::Device]) {
             d.capability(0x10).is_some());
     }
 
+    // Which of them is holding the panel.
+    //
+    // The firmware set up a screen before any of this ran and told the
+    // bootloader where it is. That memory belongs to whichever adapter
+    // is driving the display, so finding which aperture contains it
+    // answers the question without asking either card anything - and
+    // the answer decides which way buffers have to travel if the other
+    // one is ever to draw.
+    let (fb_virtual, fb_len) = screen::where_it_is();
+    let fb = {
+        use x86_64::structures::paging::Translate;
+        let m = unsafe { memory::page_table(memory::phys_offset()) };
+        m.translate_addr(x86_64::VirtAddr::new(fb_virtual))
+            .map(|p| p.as_u64())
+    };
+    match fb {
+        Some(at) => {
+            serial_println!("  the screen the firmware left is {} KiB at {:#x}",
+                fb_len / 1024, at);
+            let mut named = false;
+            for d in all.iter().filter(|d| d.class == 0x03) {
+                let mut n = 0u8;
+                while n < 6 {
+                    let raw = d.at.read(0x10 + n * 4);
+                    let sixty_four = raw & 1 == 0 && (raw >> 1) & 0b11 == 0b10;
+                    if let Some(bar) = d.bar(n) {
+                        // Sizes are not probed - that means writing to a
+                        // card which may be driving this very screen -
+                        // so this asks whether the screen sits just
+                        // above a window rather than inside a known one.
+                        if bar != 0 && at >= bar && at - bar < (1 << 30) {
+                            serial_println!(
+                                "  it is in {:04x}:{:04x}'s bar{}, {:#x} into it - that \
+adapter is driving the panel", d.vendor, d.id, n, at - bar);
+                            named = true;
+                        }
+                    }
+                    n += if sixty_four { 2 } else { 1 };
+                }
+            }
+            if !named {
+                serial_println!("  it is in none of their windows, so the firmware is \
+scanning out of ordinary memory and no adapter here is obviously driving it");
+            }
+        }
+        None => serial_println!("  the screen's physical address could not be worked out"),
+    }
+
     if found == 0 {
         serial_println!("  no display adapter in the enumeration at all.");
         serial_println!("  On a laptop that is worth knowing rather than assuming: a");
