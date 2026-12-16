@@ -96,17 +96,40 @@ impl Hpet {
         if self.wide { v } else { v & 0xFFFF_FFFF }
     }
 
+    /// A tick count as nanoseconds, exactly.
+    ///
+    /// A femtosecond is a millionth of a nanosecond, so this is
+    /// `ticks * period / 1_000_000`. Doing that in 64 bits overflows
+    /// after some hours, and dividing first throws away most of the
+    /// precision - this machine ticks every 69,841,278 femtoseconds,
+    /// and `period / 1_000_000` is 69, so a nanosecond in every
+    /// eighty-three goes missing. That is how a fifty millisecond
+    /// wait came back as forty-nine.
+    ///
+    /// 128-bit arithmetic makes the question disappear rather than
+    /// trading one error against the other.
+    pub fn to_nanos(&self, ticks: u64) -> u64 {
+        ((ticks as u128 * self.period as u128) / 1_000_000) as u64
+    }
+
     /// Nanoseconds since the counter started, which is either boot or
     /// whenever the firmware set it going.
     pub fn nanos(&self) -> u64 {
-        // period is femtoseconds per tick; a femtosecond is a millionth
-        // of a nanosecond. Multiplying first would overflow after about
-        // an hour, so the division comes first and the remainder is
-        // carried, which keeps the full resolution.
-        let ticks = self.counter();
-        let per = self.period / 1_000_000;
-        let rem = self.period % 1_000_000;
-        ticks * per + ticks / 1_000_000 * rem
+        self.to_nanos(self.counter())
+    }
+
+    /// How long until the counter runs out of bits and starts again.
+    ///
+    /// Worth knowing before anything treats this as a clock. Sixty-four
+    /// bits at these rates is tens of thousands of years, but this
+    /// laptop has thirty-two at 14.3 MHz, which is five minutes - so
+    /// `nanos` is a duration between two nearby readings there, not a
+    /// time since boot, and anything wanting the latter has to count
+    /// the wraps itself.
+    pub fn wraps_in_seconds(&self) -> u64 {
+        let span = if self.wide { u64::MAX } else { u32::MAX as u64 };
+        let hz = self.hz();
+        if hz == 0 { 0 } else { span / hz }
     }
 
     /// Ticks per second, which is what a caller comparing it against
@@ -212,6 +235,14 @@ fn probe(
 /// bytecode, which is the only answer on this laptop. Then `0xFED00000`
 /// - not as a guess, but because the probe can tell: an address nothing
 /// answers at is rejected, so trying one costs a mapping and a read.
+///
+/// Each candidate carries where it came from. An earlier version
+/// worked that out afterwards from the position in the list, and got
+/// it wrong in the one case that matters: when `_CRS` returns the
+/// same address the chipset has always used - which it does on this
+/// laptop - the reconstruction credited the fallback. The provenance
+/// of the address *is* the finding here, so it is recorded where it
+/// is known rather than inferred where it is not.
 pub fn find(
     space: &mut crate::aml::Namespace,
     machine: &mut impl crate::aml::Machine,
@@ -219,12 +250,10 @@ pub fn find(
     mapper: &mut impl Mapper<Size4KiB>,
     frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
 ) -> Option<(Hpet, &'static str)> {
-    let mut tried: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    let mut how = "";
+    let mut tried: alloc::vec::Vec<(u64, &'static str)> = alloc::vec::Vec::new();
 
     if let Some(at) = from_table {
-        tried.push(at);
-        how = "the HPET table";
+        tried.push((at, "the HPET table"));
     }
 
     // Every device the firmware gave the timer's hardware id, and the
@@ -233,37 +262,22 @@ pub fn find(
         if let Some((list, _)) = space.resources_of(device, machine) {
             for r in &list {
                 if let crate::aml::Resource::Memory { base, len, .. } = *r {
-                    if len >= 0x100 && !tried.contains(&base) {
-                        tried.push(base);
-                        if how.is_empty() {
-                            how = "_CRS in the firmware's bytecode";
-                        }
+                    if len >= 0x100 && !tried.iter().any(|&(a, _)| a == base) {
+                        tried.push((base, "_CRS in the firmware's bytecode"));
                     }
                 }
             }
         }
     }
 
-    if !tried.contains(&0xFED0_0000) {
-        tried.push(0xFED0_0000);
-        if how.is_empty() {
-            how = "the address the chipset has always used";
-        }
+    if !tried.iter().any(|&(a, _)| a == 0xFED0_0000) {
+        tried.push((0xFED0_0000, "the address the chipset has always used"));
     }
 
-    for (i, &at) in tried.iter().enumerate() {
+    for &(at, how) in &tried {
         if let Some(h) = probe(at, mapper, frames) {
             *FOUND.lock() = Some(h);
-            // Which route actually produced the address that worked,
-            // rather than which route was tried first.
-            let route = if Some(at) == from_table {
-                "the HPET table"
-            } else if i + 1 == tried.len() && at == 0xFED0_0000 && how != "the HPET table" {
-                "the address the chipset has always used"
-            } else {
-                "_CRS in the firmware's bytecode"
-            };
-            return Some((h, route));
+            return Some((h, how));
         }
     }
     None

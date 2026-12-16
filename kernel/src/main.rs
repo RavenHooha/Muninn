@@ -2307,6 +2307,18 @@ fn firmware_bytecode(
             serial_println!(
                 "  it states its own rate: {} fs per tick, which is {} Hz{}",
                 h.period, h.hz(), if h.running() { "" } else { " (stopped)" });
+            // Worth saying only when it is soon enough to matter. A
+            // 64-bit counter wraps in a few thousand years, and
+            // calling that a stopwatch reads as nonsense.
+            let wrap = h.wraps_in_seconds();
+            if wrap < 86_400 {
+                serial_println!(
+                    "  its counter wraps every {} s, so it is a stopwatch, not a calendar",
+                    wrap);
+            } else {
+                serial_println!("  its counter runs for {} years before it wraps",
+                    wrap / 31_557_600);
+            }
 
             // The counter has to move, and it has to move at the rate
             // the hardware just claimed. Reading it twice around a
@@ -2317,7 +2329,7 @@ fn firmware_bytecode(
             let before = h.counter();
             time::spin_ms(50);
             let after = h.counter();
-            let elapsed_ns = (after.wrapping_sub(before)) * (h.period / 1_000_000);
+            let elapsed_ns = h.to_nanos(after.wrapping_sub(before));
             serial_println!(
                 "  counted {} ticks across a 50 ms wait, which it makes {} ms",
                 after.wrapping_sub(before), elapsed_ns / 1_000_000);

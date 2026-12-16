@@ -1307,7 +1307,7 @@ fn hpet_cmd(_args: &[&str], _ctx: &mut Ctx) {
     let h1 = h.counter();
     let t1 = crate::time::cycles();
     let ticks = h1.wrapping_sub(h0);
-    let ns = ticks * (h.period / 1_000_000);
+    let ns = h.to_nanos(ticks);
     let tsc_ns = (t1 - t0) * 1_000_000_000 / crate::time::hz();
     crate::println!("  over one measured interval:");
     crate::println!("    hpet  {:>12} ticks  = {:>9} us", ticks, ns / 1000);
