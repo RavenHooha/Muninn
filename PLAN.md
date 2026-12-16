@@ -270,13 +270,31 @@ built from one source each way, passes all four of its tests under both
 Certificates are done - the network authenticates as well as encrypts,
 which was the one gap in it worth the name.
 
+PCID is in, and with it the thing it needed: the other cores can now be
+sent an interrupt and told to drop cached translations, and they answer.
+That was a hole before any of the tagging - the flush this kernel used,
+a CR3 reload, only ever affected the core that ran it, so a kernel
+mapping changed on one core was never dropped from another's cache.
+Nothing had ever told another core anything.
+
+**The tagging itself is unexercised.** Neither emulator implements it:
+the Windows hypervisor hides it even when asked for by name, and QEMU's
+own software emulation reports INVPCID without PCID. So it is off in
+every test run and can only be switched on by the real machine, whose
+processor has it. One boot of the laptop settles whether it works.
+
 What is owed now, in the order it matters:
 
-1. **PCID.** Every address-space switch still flushes the TLB. It is in
-   the performance section as a decision that cannot be walked back,
-   and there are many address spaces to switch between now.
+1. **One hardware boot** to find out whether tagged translations work.
+   Everything around them is tested; they are not.
 2. **Revocation.** A withdrawn certificate still verifies. OCSP
    stapling is the version that does not cost a round trip.
+3. **The other cores do not run anything.** They have their own
+   descriptor tables, task state segments, fault stacks and interrupt
+   tables, and they now take interrupts - but their timer is left
+   masked on purpose, because a core that took timer interrupts would
+   start running the scheduler, and putting user threads on cores that
+   have never run one is a separate change with its own consequences.
 
 Still open from phase 5b: hubs, and the I2C-HID touchpad, which is
 described but not driven. Still open on hardware: whether the USB 2

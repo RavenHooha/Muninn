@@ -13,6 +13,8 @@ use crate::{apic, gdt, serial_println};
 
 /// Vectors above 32 are ours; 0..31 belong to the CPU.
 pub const TIMER_VECTOR: u8 = 0x40;
+/// One core telling the others to drop cached translations.
+pub const SHOOTDOWN_VECTOR: u8 = 0x41;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -39,12 +41,26 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     // that correctly. Nothing here needs a register dump.
     idt.breakpoint.set_handler_fn(breakpoint);
     idt[TIMER_VECTOR].set_handler_fn(timer);
+    idt[SHOOTDOWN_VECTOR].set_handler_fn(shootdown);
     idt[SPURIOUS_VECTOR].set_handler_fn(spurious);
     idt
 });
 
 pub fn init() {
     IDT.load();
+}
+
+/// Another core has changed a mapping and this one may have the old
+/// translation cached.
+///
+/// Does the invalidation and acknowledges, and nothing else. In
+/// particular it takes no lock: it can arrive while this core is inside
+/// any critical section in the kernel, and waiting for a lock that the
+/// core which sent the interrupt is holding is a deadlock that would
+/// look like a hang with no cause.
+extern "x86-interrupt" fn shootdown(_frame: InterruptStackFrame) {
+    crate::tlb::answer();
+    apic::eoi();
 }
 
 // ---- the register frame ---------------------------------------------

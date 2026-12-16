@@ -17,13 +17,24 @@ MONITOR = 4556
 # Serial proves the shell works; only this proves the keyboard does.
 cmds = sys.argv[1:] or ["help", "exit"]
 
+# The Windows hypervisor hides some of the processor from the guest -
+# process context identifiers among them, even when asked for by name.
+# Software emulation shows the whole instruction set, slowly, which is
+# the only way to exercise those paths without rebooting the laptop.
+#   set MUNINN_ACCEL=tcg
+ACCEL = os.environ.get("MUNINN_ACCEL", "whpx")
+CPU = "max" if ACCEL == "tcg" else "host,+pcid,+invpcid"
+
 args = [
-    QEMU, "-accel", "whpx", "-smp", "4",
+    QEMU, "-accel", ACCEL, "-smp", "4",
     # The host's own feature set, so RDRAND is there. Without it the
     # emulator reports no hardware random generator, TLS correctly
     # refuses to make a key out of a guessable one, and the whole of it
     # can only be tested by rebooting the laptop.
-    "-cpu", "host",
+    # +pcid,+invpcid because the Windows hypervisor does not pass those
+    # two through by default, and without them the tagged translation
+    # buffer can only be exercised by rebooting the laptop.
+    "-cpu", CPU,
     "-drive", f"format=raw,file={ROOT}/target/muninn-bios.img",
     "-drive", f"file={ROOT}/target/muninn-disk.img,if=none,id=nvm,format=raw",
     "-device", "nvme,serial=muninn0,drive=nvm",

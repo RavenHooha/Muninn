@@ -132,6 +132,58 @@ unsafe extern "C" {
 }
 
 pub static ONLINE: AtomicU32 = AtomicU32::new(1);
+
+/// Whether the other cores can take an interrupt.
+///
+/// They cannot, yet. An application processor arrives on the
+/// trampoline's descriptor table with no interrupt table of its own, so
+/// sending it anything would be a fault with nowhere to go - a triple
+/// fault, and a machine that resets with nothing printed. Giving them a
+/// real table means a per-core task state segment as well, since the
+/// one that exists is shared and holds a single privileged stack
+/// pointer; two cores taking a fault at once would use the same stack.
+///
+/// This exists as a flag rather than as an assumption so that everything
+/// which *would* tell them is written, tested and in place, and starts
+/// working the day they can listen. What it costs meanwhile is named in
+/// `tlb.rs`: a mapping changed on one core is not dropped from another
+/// core's cache. That was already true before any of this - the flush
+/// this kernel used only ever affected the core that ran it - so it is
+/// a debt being recorded rather than one being taken on.
+pub static CAN_BE_TOLD: AtomicBool = AtomicBool::new(false);
+
+pub fn others_are_running() -> bool {
+    CAN_BE_TOLD.load(Ordering::Acquire) && ONLINE.load(Ordering::Relaxed) > 1
+}
+
+/// Sends every other core an interrupt, and says how many were sent.
+///
+/// The count is returned rather than worked out again by the caller,
+/// because the two have to agree: anything waiting for acknowledgements
+/// must wait for exactly as many as were asked for. They did not agree
+/// once - the loop walked `CORES`, which is set by the work-distribution
+/// test much later in boot and was still one, so nothing was sent while
+/// the caller waited for three replies and timed out three times. The
+/// cores were fine. Nobody had asked them anything.
+///
+/// Walks the per-core blocks, which exist from the moment each core
+/// installs its own, rather than any separate count of how many there
+/// are.
+pub fn poke_others(vector: u8) -> usize {
+    if !others_are_running() {
+        return 0;
+    }
+    let me = crate::apic::id();
+    let mut sent = 0;
+    for block in crate::percpu::all() {
+        if block.apic_id == me {
+            continue;
+        }
+        crate::apic::ipi_fixed(block.apic_id, vector);
+        sent += 1;
+    }
+    sent
+}
 static NEXT_STACK: AtomicU32 = AtomicU32::new(0);
 
 /// Where an application processor lands once it is in long mode.
@@ -143,6 +195,14 @@ static NEXT_STACK: AtomicU32 = AtomicU32::new(0);
 extern "C" fn ap_main(block: *mut crate::percpu::CpuLocal) -> ! {
     unsafe { crate::percpu::install(block) };
     let cpu = unsafe { (*block).index };
+    // `install` gave this core its own descriptor table, its own task
+    // state segment with its own fault stacks, and the interrupt table.
+    // What was still missing was its local APIC - without it the core
+    // cannot be sent anything and could not acknowledge it if it were -
+    // and permission to take an interrupt at all.
+    crate::apic::enable_on_this_core();
+    crate::tlb::enable_on_this_core();
+    x86_64::instructions::interrupts::enable();
     ONLINE.fetch_add(1, Ordering::SeqCst);
 
     // Wait to be let in, then run the same loop every core runs. Nothing

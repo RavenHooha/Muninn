@@ -45,6 +45,11 @@ pub const USER_BASE: u64 = (USER_SLOT as u64) << 39;
 pub struct AddressSpace {
     pml4: PhysFrame,
     phys_offset: VirtAddr,
+    /// The tag the processor files this space's cached translations
+    /// under. Zero when there was none to be had, which is correct and
+    /// merely means the old behaviour - the buffer is emptied on every
+    /// switch into and out of it.
+    tag: u16,
 }
 
 impl AddressSpace {
@@ -91,7 +96,11 @@ impl AddressSpace {
             table[i] = entry.clone();
         }
 
-        Some(Self { pml4, phys_offset })
+        Some(Self {
+            pml4,
+            phys_offset,
+            tag: crate::tlb::claim(),
+        })
     }
 
     /// A mapper onto this space rather than the running one.
@@ -123,18 +132,30 @@ impl AddressSpace {
     /// Everything executing at the moment of the switch has to be
     /// mapped in the new space too, which for this kernel means its
     /// slot 0 entries were copied - they are, in `new`.
-    pub unsafe fn activate(&self) -> PhysFrame {
-        let (old, flags) = Cr3::read();
-        unsafe { Cr3::write(self.pml4, flags) };
-        old
+    pub unsafe fn activate(&self) -> crate::tlb::Loaded {
+        let (frame, tag) = Cr3::read_pcid();
+        let was = crate::tlb::Loaded { frame, tag: tag.value() };
+        unsafe { crate::tlb::load(self.loaded()) };
+        was
+    }
+
+    /// What this space looks like to the processor.
+    pub fn loaded(&self) -> crate::tlb::Loaded {
+        crate::tlb::Loaded {
+            frame: self.pml4,
+            tag: self.tag,
+        }
+    }
+
+    pub fn tag(&self) -> u16 {
+        self.tag
     }
 
     /// # Safety
     /// `frame` must be a top-level table that maps the code about to
     /// run - in practice, whatever `activate` handed back.
-    pub unsafe fn restore(frame: PhysFrame) {
-        let (_, flags) = Cr3::read();
-        unsafe { Cr3::write(frame, flags) };
+    pub unsafe fn restore(was: crate::tlb::Loaded) {
+        unsafe { crate::tlb::load(was) };
     }
 
     /// Hands the frames back. Only the ones this space owns: the
@@ -147,6 +168,12 @@ impl AddressSpace {
         self,
         frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     ) {
+        // The tag goes back *before* the frames do. Anything still
+        // cached under it describes memory that is about to belong to
+        // somebody else, and a core that used a stale entry would be
+        // reading another program's memory through this one's map.
+        crate::tlb::release(self.tag);
+
         let table = unsafe { &*table_at(self.phys_offset, self.pml4) };
         let slot = &table[USER_SLOT];
         if !slot.is_unused() {
@@ -539,6 +566,15 @@ pub fn kernel_tables() -> Option<PhysFrame> {
         return None;
     }
     Some(PhysFrame::containing_address(x86_64::PhysAddr::new(at)))
+}
+
+/// The kernel's own tables, with the tag every core agrees they are
+/// cached under.
+pub fn kernel_loaded() -> Option<crate::tlb::Loaded> {
+    Some(crate::tlb::Loaded {
+        frame: kernel_tables()?,
+        tag: if crate::tlb::active() { crate::tlb::KERNEL } else { 0 },
+    })
 }
 
 impl AddressSpace {

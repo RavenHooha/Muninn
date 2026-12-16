@@ -349,11 +349,15 @@ pub unsafe fn enable_write_combining() {
             if had_global {
                 Cr4::write(cr4 & !Cr4Flags::PAGE_GLOBAL);
             }
-            x86_64::instructions::tlb::flush_all();
+            // Everything, under every tag. A CR3 reload would only
+            // empty the tag currently loaded once the processor is
+            // tagging entries at all, and the memory type of a range
+            // changing affects what every address space cached for it.
+            crate::tlb::everything();
 
             Msr::new(IA32_PAT).write(PAT_WITH_WC);
 
-            x86_64::instructions::tlb::flush_all();
+            crate::tlb::everything();
             core::arch::asm!("wbinvd", options(nostack));
             if had_global {
                 Cr4::write(cr4);
@@ -456,7 +460,7 @@ unsafe fn set_attribute(phys_offset: VirtAddr, start: VirtAddr, len: usize, wc: 
         at = (at & !(step - 1)) + step;
     }
 
-    x86_64::instructions::tlb::flush_all();
+    crate::tlb::everything();
     changed
 }
 

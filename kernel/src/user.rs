@@ -1453,7 +1453,7 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
             crate::thread::detach_process();
             x86_64::registers::model_specific::GsBase::write(kernel_gs);
             x86_64::registers::model_specific::KernelGsBase::write(kernel_gs);
-            if let Some(kernel) = crate::process::kernel_tables() {
+            if let Some(kernel) = crate::process::kernel_loaded() {
                 AddressSpace::restore(kernel);
             }
             return None;
@@ -1476,7 +1476,7 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
         // program's first system call to pick up.
         x86_64::registers::model_specific::GsBase::write(kernel_gs);
         x86_64::registers::model_specific::KernelGsBase::write(kernel_gs);
-        if let Some(kernel) = crate::process::kernel_tables() {
+        if let Some(kernel) = crate::process::kernel_loaded() {
             AddressSpace::restore(kernel);
         }
     }

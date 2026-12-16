@@ -670,10 +670,11 @@ fn install(t: &Thread) {
         Some(p) => unsafe {
             crate::process::become_current(t.process);
             crate::trace!(Tables, p.space.frame().start_address().as_u64(), p.id);
-            x86_64::registers::control::Cr3::write(
-                p.space.frame(),
-                x86_64::registers::control::Cr3Flags::empty(),
-            );
+            // Tagged, and skipped entirely when the same space is
+            // already loaded - which is every switch between two
+            // threads of one process, and used to empty the whole
+            // translation buffer for nothing.
+            crate::tlb::load(p.space.loaded());
             // KERNEL_GS_BASE, not the active base. This runs in the
             // kernel, and in the kernel the active base is always this
             // core's block - the stub swaps it there on the way in and
@@ -703,11 +704,8 @@ fn install(t: &Thread) {
         },
         None => unsafe {
             crate::process::become_current(core::ptr::null_mut());
-            if let Some(kernel) = crate::process::kernel_tables() {
-                x86_64::registers::control::Cr3::write(
-                    kernel,
-                    x86_64::registers::control::Cr3Flags::empty(),
-                );
+            if let Some(kernel) = crate::process::kernel_loaded() {
+                crate::tlb::load(kernel);
             }
             // A kernel thread has no block of its own to go back to,
             // and leaving a dead program's where the next `swapgs` will

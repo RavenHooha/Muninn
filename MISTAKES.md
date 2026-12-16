@@ -480,3 +480,34 @@ same hole. The test has to use two *different* things, and it has to
 check the negative case, because "verifies when it should" and "refuses
 when it should" are different claims and only the second one catches
 a function that says yes to everything.
+
+## Asking one number and waiting on another
+
+The first translation-cache shootdown reported that none of the other
+three cores had answered. Three rounds, three timeouts, and a message
+each time saying a mapping had been taken away that another core might
+still have cached.
+
+The cores were fine. Nobody had asked them anything.
+
+The sender worked out how many replies to wait for from `ONLINE`, which
+counts cores that have started - three others. The loop that actually
+sent the interrupts walked `CORES`, a different number, set by the
+work-distribution test much later in boot and still one at that point.
+So the loop considered only cpu 0, which is the sender, skipped it, and
+sent nothing. Then the sender waited for three replies to a question it
+had not asked.
+
+Before that there was a second version of the same shape: the sender
+asked `CORES` in `tlb.rs`, which counted cores that had switched
+*tagging* on - and tagging was off, so that count was zero, so the early
+return fired, so nothing was sent and the check passed. A test that
+passes because it did nothing is worse than one that fails.
+
+The fix was to have the function that sends return how many it sent to,
+and wait on that. The two counts cannot disagree if there is only one.
+
+The shape worth keeping: any time code asks for N things and then waits
+for N replies, the two Ns must come from the same place. Two separate
+sources for the same count will drift, and the failure does not look
+like a counting bug - it looks like the far end being broken.

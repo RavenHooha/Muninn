@@ -89,6 +89,7 @@ pub mod trial;
 mod thread;
 pub mod serial;
 pub mod time;
+pub mod tlb;
 pub mod ui;
 pub mod usb;
 mod vfs;
@@ -233,6 +234,20 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     serial::start_log();
 
     unsafe { percpu::install(percpu::alloc(0, 0)) };
+
+    // Tagged translations, before anything has an address space to tag.
+    // The processor only allows the bit to be set while the tag in CR3
+    // is zero, which is true exactly here and stops being true the
+    // moment the kernel's own tables are given their tag - which is the
+    // last thing this does.
+    if tlb::enable_on_this_core() {
+        println!("  tagged tlb     on - an address-space switch no longer empties it");
+    } else if let Some(why) = tlb::why_not() {
+        let (leaves, one, seven) = tlb::evidence();
+        println!("  tagged tlb     off - {}", why);
+        println!("                 cpuid 1.ecx {:#010x} bit 17 pcid, \
+7.ebx {:#010x} bit 10 invpcid, {} leaves", one, seven, leaves);
+    }
 
     let hz = time::calibrate();
     if hz > 0 {
@@ -1875,7 +1890,79 @@ fn bring_up(
         serial_println!("      cpu {} is apic {}", c.index, c.apic_id);
     }
 
+    the_other_cores_can_be_told();
     leases();
+}
+
+/// Whether the other cores answer when they are told something.
+///
+/// This matters more than it looks. Once the processor keeps cached
+/// translations across an address-space switch, invalidating one stops
+/// being a local matter: an entry for a mapping that has been taken away
+/// can be sitting in another core's buffer, and that core will use it to
+/// read memory that now belongs to somebody else. The only way to stop
+/// that is to tell every core and wait for it to confirm.
+///
+/// So the question is not "did it crash" - it is whether every core
+/// replies. A core that never replies is a core that keeps using an
+/// entry it was asked to drop, and a shootdown that silently gives up is
+/// worse than no shootdown, because the code above it believes the page
+/// is safe to reuse.
+///
+/// This was also a hole before any of the tagging: the flush this kernel
+/// used, a CR3 reload, only ever affected the core that ran it. Nothing
+/// has ever told another core anything until now.
+fn the_other_cores_can_be_told() {
+    serial_println!("");
+    serial_println!("  ---- telling the other cores ----");
+
+    let online = smp::ONLINE.load(core::sync::atomic::Ordering::SeqCst);
+    if online < 2 {
+        serial_println!("  one core - nothing to tell");
+        check::absent("the other cores answer", "only one core is online");
+        return;
+    }
+
+    smp::CAN_BE_TOLD.store(true, core::sync::atomic::Ordering::Release);
+
+    // The bookkeeping, which is logic rather than hardware and so can be
+    // checked anywhere.
+    check::record("no two spaces share a tag", tlb::bookkeeping_agrees(),
+        "every tag handed out is different, and exhaustion is reported rather than reused");
+    if tlb::active() {
+        serial_println!("  tagged translations are on, {} tag(s) out", tlb::handed_out());
+    } else {
+        // Worth saying here rather than only at the top of the boot,
+        // because this is where somebody reading the verdict will look
+        // for it. Neither emulator implements this: the Windows
+        // hypervisor hides it even when asked for by name, and QEMU's
+        // own software emulation does not have it either - it reports
+        // INVPCID and not PCID. So it is off here and cannot be made on
+        // here, and the only machine that can exercise it is the real
+        // one.
+        serial_println!("  tagged translations are off - no emulator has them, so an \
+address-space switch still empties the buffer");
+        check::absent("an address-space switch keeps its translations",
+            "no process context identifiers on this processor");
+    }
+
+    // Three rounds, because the interesting failure is the second one:
+    // a handler that acknowledges once and then leaves the count where
+    // it was, or a request field read before it was written.
+    let before = tlb::counts();
+    let started = time::cycles();
+    for _ in 0..3 {
+        tlb::everything();
+    }
+    let took = time::cycles() - started;
+    let (sent, unanswered) = tlb::counts();
+
+    serial_println!("  {} core(s) told, {} time(s), {} unanswered",
+        online - 1, sent - before.0, unanswered - before.1);
+    serial_println!("  {} cycles for three rounds, so about {} each",
+        took, took / 3);
+    check::record("the other cores answer", unanswered == before.1,
+        "every core acknowledged a shootdown, three times over");
 }
 
 fn leases() {

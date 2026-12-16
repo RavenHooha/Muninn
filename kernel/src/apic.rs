@@ -180,6 +180,42 @@ pub fn init(map: impl FnOnce(u64) -> Option<u64>) -> Mode {
     Mode::XApicOneShot
 }
 
+/// Switches on the local APIC of a core that is not the first.
+///
+/// The mode and - for xAPIC - the mapping were settled by `init` on the
+/// boot processor. What is left is per-core: the enable bits, the
+/// spurious vector, and the timer's entry in the local vector table.
+///
+/// The timer is left masked. A core that took timer interrupts would
+/// start running the scheduler, and that is a different change with
+/// different consequences: it would put user threads on cores that have
+/// never run one. What this is for is the ability to be sent an
+/// interrupt at all, which is what a translation-cache shootdown needs.
+pub fn enable_on_this_core() -> bool {
+    const MASKED: u32 = 1 << 16;
+    match mode() {
+        Mode::X2ApicDeadline => unsafe {
+            let mut base = Msr::new(IA32_APIC_BASE);
+            let v = base.read();
+            base.write(v | APIC_GLOBAL_ENABLE | X2APIC_ENABLE);
+            Msr::new(X2APIC_SVR).write(SVR_ENABLE | SPURIOUS_VECTOR as u64);
+            Msr::new(X2APIC_LVT_TIMER).write((MASKED | TIMER_VECTOR as u32) as u64);
+            true
+        },
+        Mode::XApicOneShot => unsafe {
+            let mut base = Msr::new(IA32_APIC_BASE);
+            let v = base.read();
+            base.write(v | APIC_GLOBAL_ENABLE);
+            wr(SVR, SVR_ENABLE as u32 | SPURIOUS_VECTOR as u32);
+            wr(DIVIDE_CONFIG, DIVIDE_BY_1);
+            wr(LVT_TIMER, MASKED | TIMER_VECTOR as u32);
+            wr(INITIAL_COUNT, 0);
+            true
+        },
+        Mode::None => false,
+    }
+}
+
 /// How many APIC ticks pass in a given number of TSC cycles. The two
 /// clocks are unrelated, so the interval has to be converted.
 pub fn calibrate(tsc_window: u64) -> u64 {
@@ -305,6 +341,21 @@ pub fn ipi_init(apic_id: u32) {
 /// is why the trampoline has to live below one megabyte.
 pub fn ipi_startup(apic_id: u32, vector: u8) {
     send_ipi(apic_id, DELIVERY_STARTUP | LEVEL_ASSERT | vector as u32);
+}
+
+/// Sends an ordinary interrupt to one core.
+///
+/// INIT and STARTUP exist to bring a core up. This is the other kind:
+/// the core is already running and is being asked to do something - drop
+/// its cached translations, in the only use there is so far. Delivery
+/// mode zero, which means "run the handler for this vector".
+pub fn ipi_fixed(apic_id: u32, vector: u8) {
+    // The level bit. Intel's wording: for every delivery mode except
+    // INIT de-assert it must be set. Leaving it clear sent an interrupt
+    // that no core ever received, and the only symptom was three cores
+    // failing to answer a shootdown - which reads like the cores being
+    // wrong rather than the message never arriving.
+    send_ipi(apic_id, LEVEL_ASSERT | vector as u32);
 }
 
 /// This core's local APIC id. The only way to know which core we are.
