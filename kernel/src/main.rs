@@ -4080,7 +4080,7 @@ fn the_boot_volume_takes_a_file() {
 /// program; what is left is about a dozen calls, and those are the ones
 /// this needs to answer.
 ///
-/// Seven things. A string long enough that it cannot live inside itself,
+/// Nine things. A string long enough that it cannot live inside itself,
 /// so `operator new` is reached. A vector grown to five hundred
 /// elements and sorted. `at()` past the end, which is the interesting
 /// one - the standard library does not write `throw` at each call site,
@@ -4088,7 +4088,12 @@ fn the_boot_volume_takes_a_file() {
 /// and the catch is in the program, with the type tables in one image
 /// and the name the catch asks for in the other. The same throw caught
 /// as `std::exception`, which only works if the chain of base classes is
-/// in those tables.
+/// in those tables. Then `length_error` and `bad_alloc`, which are two
+/// more of the library's own exceptions with two different chains - and
+/// are there because `_Xout_of_range` was the only thrower ever to fire
+/// while the rest were written at the same time from the same template,
+/// which is exactly the arrangement where one of them is wrong and
+/// nothing says so.
 ///
 /// Then the concurrency, which goes through the C11 threads interface
 /// rather than through Win32 directly: two threads adding under a
@@ -4120,13 +4125,13 @@ fn the_standard_library() {
     }
     match thread::status(slot) {
         7 => check::record("the C++ standard library runs", true,
-                           "a string that allocates, a vector grown and sorted, at() past the end caught by type and as its base class, and std::mutex, std::condition_variable and std::call_once across threads"),
+                           "a string that allocates, a vector grown and sorted, three of the library's own exceptions caught by type and by base class, and std::mutex, std::condition_variable and std::call_once across threads"),
         0xC000_0005 => check::record("the C++ standard library runs", false,
                                      "it faulted - something it calls is missing or wrong"),
         0xE06D_7363 => check::record("the C++ standard library runs", false,
                                      "a throw from the library was not caught in the program"),
-        other if (50..=56).contains(&other) => {
-            serial_println!("  {} of the seven behaved", other - 50);
+        other if (50..=58).contains(&other) => {
+            serial_println!("  {} of the nine behaved", other - 50);
             check::record("the C++ standard library runs", false,
                           "some of it worked and some of it did not");
         }

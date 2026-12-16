@@ -20,6 +20,7 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <new>
 
 typedef unsigned long  DWORD;
 typedef void *HANDLE;
@@ -218,6 +219,52 @@ static int call_once_runs_once()
     return 1;
 }
 
+/* The other throwers. `_Xout_of_range` has been the only one ever to
+ * fire, and the rest were written at the same time from the same
+ * template - which is exactly the arrangement where one of them is
+ * wrong and nothing says so. A vector asked to reserve more than it
+ * could ever hold throws `length_error`; `operator new` asked for more
+ * memory than the machine has throws `bad_alloc`. Different classes and
+ * different chains of base class, the same code underneath. */
+static int length_error_from_the_library()
+{
+    std::vector<int> v;
+    try {
+        v.reserve(static_cast<std::size_t>(-1) / 2);
+    } catch (const std::length_error &e) {
+        say("    caught length_error: ");
+        say(e.what());
+        say("\n");
+        return 1;
+    } catch (const std::exception &) {
+        say("    WRONG - caught, but not as length_error\n");
+        return 0;
+    }
+    say("    WRONG - reserving the impossible threw nothing\n");
+    return 0;
+}
+
+static int bad_alloc_when_the_heap_says_no()
+{
+    try {
+        void *huge = ::operator new(static_cast<std::size_t>(1) << 42);
+        if (huge != nullptr) {
+            say("    WRONG - four terabytes were handed over\n");
+            return 0;
+        }
+    } catch (const std::bad_alloc &e) {
+        say("    caught bad_alloc: ");
+        say(e.what());
+        say("\n");
+        return 1;
+    } catch (const std::exception &) {
+        say("    WRONG - caught, but not as bad_alloc\n");
+        return 0;
+    }
+    say("    WRONG - nothing was thrown\n");
+    return 0;
+}
+
 extern "C" void start()
 {
     int score = 0;
@@ -237,9 +284,13 @@ extern "C" void start()
     score += one_thread_waits_for_another();
     say("  std::call_once from two threads\n");
     score += call_once_runs_once();
+    say("  reserving more than could ever fit\n");
+    score += length_error_from_the_library();
+    say("  asking for four terabytes\n");
+    score += bad_alloc_when_the_heap_says_no();
 
-    if (score == 7) {
-        say("  all seven behaved\n");
+    if (score == 9) {
+        say("  all nine behaved\n");
         ExitProcess(7);
     }
     say("  not all of them behaved\n");

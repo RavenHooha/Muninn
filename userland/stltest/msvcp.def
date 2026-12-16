@@ -23,3 +23,4 @@ EXPORTS
     _Thrd_detach
     _Thrd_yield
     _Thrd_hardware_concurrency
+    ?_Xbad_alloc@std@@YAXXZ
