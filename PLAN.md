@@ -269,7 +269,9 @@ built from one source each way, passes all four of its tests under both
 
 What is owed now, in the order it matters:
 
-1. **A registry.** Windows installers assume one exists.
+1. **Certificate verification.** TLS encrypts and does not authenticate,
+   which is the one gap in the network worth calling a gap. X.509 and
+   ASN.1, RSA-PSS and ECDSA over P-256, a set of roots, and a clock.
 2. **PCID.** Every address-space switch still flushes the TLB. It is in
    the performance section as a decision that cannot be walked back,
    and there are many address spaces to switch between now.
@@ -514,6 +516,19 @@ longer scrolls a window's pixels away.
 What is still not there: no decoration, no moving or resizing, no mouse, no
 focus or z-order beyond creation order, no child windows or controls, and
 `StretchDIBits` does not actually stretch.
+
+### The registry — done
+
+A tree of keys with named values, in the kernel, kept in REGISTRY.DAT
+across reboots. `advapi32` has the Windows side, A and W both, and a
+program uses it the way programs do - including asking how much room a
+value needs before reading it. Seeded with what a program asking which
+version of Windows this is expects to find, answered honestly.
+
+Not there: no security descriptors, no `RegNotifyChangeKeyValue`, no
+hives beyond the one, and the file is written at poweroff rather than on
+every change - so a machine that loses power loses what changed since it
+booted.
 
 ### The network — done, on the machine it is for
 
