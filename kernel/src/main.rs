@@ -65,6 +65,7 @@ mod percpu;
 pub mod pmu;
 pub mod rtl8125;
 pub mod random;
+pub mod registry;
 pub mod runqueue;
 pub mod screen;
 pub mod seh;
@@ -375,6 +376,14 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         println!("  {:<12} {}", label,
                  if internal { "the internal disk" } else { "a usb disk" });
     }
+    // The registry, now that there is somewhere to have kept it. Read
+    // before it is seeded, so what a previous boot wrote wins over the
+    // defaults rather than the other way round.
+    let known = registry::load();
+    registry::seed();
+    println!("  registry     {} key(s) read, {} in all",
+             known, registry::keys());
+
     for (vol, name, size) in vfs::list() {
         println!("      {:<12} {:<14} {:>8} bytes", vol, name, size);
     }
@@ -1151,25 +1160,68 @@ fn devices(
         return Some(c);
     }
 
+    // What was there first, so it can be put back.
+    //
+    // This used to write four kilobytes at block 1000 and leave it
+    // there. Block 1000 is inside the volume - the filesystem starts at
+    // block zero and covers the whole disk - so whatever file happened
+    // to own that block got seventeen bytes of "muninn wrote this" in
+    // the middle of it. For a long time that was free space. Then two
+    // files were added to the image, every file after them moved, and
+    // the block landed inside a 451 KB Linux binary - which loaded,
+    // printed its three lines, and jumped into the middle of the
+    // sentence. The byte it tried to execute was an I/O instruction,
+    // which in ring 3 is a general protection fault, which is how a
+    // check that corrupts the disk it is testing finally announced
+    // itself.
+    //
+    // The comment above this one already said nothing about the code
+    // made the laptop safe. It was right, and it was about the wrong
+    // disk: the dangerous one was always this one.
+    const AT: u64 = 1000;
     let (buf, phys) = nvme::Nvme::scratch_frame(mapper, frames, 0)?;
+    let (saved, saved_phys) = nvme::Nvme::scratch_frame(mapper, frames, 1)?;
+    let blocks = (4096 / c.block_size.max(1)) as u16;
+
+    let kept = c.read(AT, blocks, saved_phys).is_some();
+    if !kept {
+        check::record("nvme read/write", false,
+                      "could not read what is there, so there is nothing to put back");
+        return Some(c);
+    }
+
     let msg = b"muninn wrote this";
     unsafe {
         core::ptr::write_bytes(buf.as_mut_ptr::<u8>(), 0, 4096);
         core::ptr::copy_nonoverlapping(msg.as_ptr(), buf.as_mut_ptr::<u8>(), msg.len());
     }
-    let blocks = (4096 / c.block_size.max(1)) as u16;
-    let wrote = c.write(1000, blocks, phys).is_some();
+    let wrote = c.write(AT, blocks, phys).is_some();
 
     unsafe { core::ptr::write_bytes(buf.as_mut_ptr::<u8>(), 0, 4096) };
-    let read = c.read(1000, blocks, phys).is_some();
+    let read = c.read(AT, blocks, phys).is_some();
     let back = unsafe { core::slice::from_raw_parts(buf.as_ptr::<u8>(), msg.len()) };
     let same = back == msg;
 
-    println!("  wrote {} and read {} at block 1000: [{}]",
-             wrote, read,
+    // And put it back, before anything else touches the disk. Then read
+    // it again: a restore that silently failed would leave exactly the
+    // damage this is here to avoid, so it is checked rather than
+    // assumed.
+    let restored = c.write(AT, blocks, saved_phys).is_some();
+    let verified = restored
+        && c.read(AT, blocks, phys).is_some()
+        && unsafe {
+            core::slice::from_raw_parts(buf.as_ptr::<u8>(), 4096)
+                == core::slice::from_raw_parts(saved.as_ptr::<u8>(), 4096)
+        };
+
+    println!("  wrote {} and read {} at block {}: [{}]",
+             wrote, read, AT,
              core::str::from_utf8(back).unwrap_or("<not text>"));
-    check::record("nvme read/write", wrote && read && same,
-                  if same { "what went in came back" } else { "it did not come back" });
+    println!("  and put back what was there: {}", verified);
+    check::record("nvme read/write", wrote && read && same && verified,
+                  if !verified { "it wrote and read back, but could not restore what was there" }
+                  else if same { "what went in came back, and what was there went back" }
+                  else { "it did not come back" });
     Some(c)
 }
 
@@ -2049,6 +2101,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     the_stack_survives_bad_frames();
     the_published_vectors();
     a_page_over_tls();
+    the_registry();
     a_window();
 
     match exec::pending() {
@@ -4768,4 +4821,105 @@ fn a_page_over_tls() {
                   } else {
                       "the handshake completed and nothing sensible came back"
                   });
+}
+
+/// The registry: the file format, and a program using the Windows API.
+///
+/// Two halves. The round trip is here rather than in a program because
+/// it tests what a program cannot see - that what is written down can be
+/// read back, which is the only thing that makes a registry different
+/// from a dictionary that lives until the power goes off. Keys with
+/// awkward contents: a path with spaces in it, a value with a NUL in the
+/// middle, an empty name, and a byte over 127.
+///
+/// The other half is `REGTEST.EXE`, which does it the way a program does
+/// - `RegOpenKeyEx`, `RegCreateKeyEx`, `RegQueryValueEx` and the rest -
+/// including asking how much room a value needs before reading it, which
+/// is how every program that reads a string from here begins and is the
+/// call most likely to be got wrong.
+fn the_registry() {
+    serial_println!("");
+    serial_println!("  ---- the registry ----");
+
+    const AWKWARD: &str =
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\A Name With Spaces\\And Another";
+    registry::set(AWKWARD, "plain", registry::REG_SZ, b"text\0");
+    registry::set(AWKWARD, "", registry::REG_SZ, b"the unnamed one\0");
+    registry::set(AWKWARD, "binary", registry::REG_BINARY, &[0, 1, 0, 0xFF, 0x80, 0]);
+    registry::set(AWKWARD, "number", registry::REG_DWORD, &77u32.to_le_bytes());
+
+    let before = registry::keys();
+    let wrote = registry::save();
+    // Read back over the top of what is in memory, so what comes out of
+    // the file is the only thing being looked at.
+    let read = registry::load();
+    let after = registry::keys();
+
+    let mut wrong = 0;
+    for (name, want, kind) in [
+        ("plain", &b"text\0"[..], registry::REG_SZ),
+        ("", &b"the unnamed one\0"[..], registry::REG_SZ),
+        ("binary", &[0, 1, 0, 0xFF, 0x80, 0][..], registry::REG_BINARY),
+        ("number", &77u32.to_le_bytes()[..], registry::REG_DWORD),
+    ] {
+        match registry::get(AWKWARD, name) {
+            Some((got_kind, got)) if got_kind == kind && got == want => {}
+            Some(_) => {
+                serial_println!("  \"{}\" came back changed", name);
+                wrong += 1;
+            }
+            None => {
+                serial_println!("  \"{}\" did not come back at all", name);
+                wrong += 1;
+            }
+        }
+    }
+    // And the subkey walk, which is what makes the flat storage look like
+    // a tree.
+    let has_branch = registry::subkey(
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\A Name With Spaces", 0)
+        .is_some_and(|s| s == "And Another");
+    if !has_branch {
+        serial_println!("  the subkey under a name with spaces is not there");
+        wrong += 1;
+    }
+    registry::remove(AWKWARD);
+    registry::remove("HKEY_LOCAL_MACHINE\\SOFTWARE\\A Name With Spaces");
+
+    serial_println!("  {} key(s) written, {} read back", before, read);
+    check::record("the registry survives being written down",
+                  wrote && wrong == 0 && after >= before,
+                  if !wrote { "it would not write" }
+                  else if wrong == 0 { "spaces, a NUL in the middle, an empty name and a high byte all came back" }
+                  else { "something did not come back the way it went in" });
+
+    const PROGRAM: &str = "REGTEST.EXE";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent("a program uses the registry", "REGTEST.EXE is not on this disk");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record("a program uses the registry", false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record("a program uses the registry", false, "it did not finish");
+            return;
+        }
+    }
+    match thread::status(slot) {
+        7 => check::record("a program uses the registry", true,
+                           "read what was seeded, wrote a string and a number, asked how much room one needed, walked them, and deleted them"),
+        other if (50..=55).contains(&other) => {
+            serial_println!("  {} of the five behaved", other - 50);
+            check::record("a program uses the registry", false, "some of it worked");
+        }
+        other => {
+            serial_println!("  it exited with {:#x}", other);
+            check::record("a program uses the registry", false, "it ended unexpectedly");
+        }
+    }
 }

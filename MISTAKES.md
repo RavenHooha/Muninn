@@ -395,3 +395,46 @@ ones, padded ones, ones claiming to be longer than they are, ones whose
 header says it begins after the end. There is no assertion in it beyond
 arriving at the other side, because a parser that reads past its buffer
 takes the kernel with it - the check passing at all is the result.
+
+## A check that corrupted the disk it was testing
+
+The registry work was finished and the suite came back with one failure:
+a Linux binary that printed all its output and then took a general
+protection fault, executing bytes that read as ASCII. Nothing in the
+registry had run yet when it faulted, and the program never called any
+of the new system calls. Disabling the registry at boot changed nothing.
+Disabling the new randomness changed nothing. Turning off frame
+recycling changed nothing. The only difference between a working boot
+and a broken one was that the kernel was one page bigger.
+
+The bytes were `6e 69 6e 6e 20 77 72 6f` - "ninn wro" - which is a
+*kernel* string: "muninn wrote this", the sentence the NVMe read/write
+check writes to block 1000 to prove a write lands.
+
+Block 1000 is inside the volume. The filesystem starts at block zero and
+covers the whole disk, so that check had always been writing seventeen
+bytes into whatever file owned that block. For a long time it owned
+nothing. Then two files were added to the image, every file after them
+moved by a few clusters, and block 1000 landed inside a 451 KB binary -
+which loaded, ran, printed its three lines, and jumped into the middle of
+the sentence. The byte it tried to execute was an I/O instruction, which
+in ring 3 is a protection fault, which is how a check that corrupts the
+disk it is testing finally said so.
+
+The comment above that code already read: "On the laptop it was the
+middle of a 512 GB SSD holding an operating system... Nothing was
+damaged. Nothing about the code made that true." That was exactly right
+and about the wrong disk. The dangerous one was always this one, and the
+comment had been written while looking straight at it.
+
+It reads the block first and puts it back now, and checks the restore by
+reading it again - a restore that silently failed would leave precisely
+the damage this is meant to avoid.
+
+Two things worth keeping. First: four hypotheses were eliminated by
+experiment before the evidence was read properly, and the evidence - a
+string from the kernel inside a program's text - had been sitting in the
+first fault report the whole time. Reading the bytes would have been
+faster than any of the four. Second: "it only breaks when the kernel
+grows" is never about size. It means something was always wrong and the
+layout was hiding it.

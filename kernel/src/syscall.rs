@@ -238,6 +238,33 @@ pub const SYS_ACCEPT: u64 = 47;
 /// its resolver, as one word. For a program that wants to report them.
 pub const SYS_NETINFO: u64 = 48;
 
+/// `registry(operation, request)` - the whole of it through one call.
+///
+/// One call rather than ten because the arguments are the same every
+/// time: a path, a value name, a buffer, and lengths both ways. They go
+/// in a structure the caller owns, which is also how `RegQueryValueEx`
+/// is shaped - it is handed a buffer and a length and writes back how
+/// much it needed.
+pub const SYS_REGISTRY: u64 = 49;
+
+/// What a registry call is given. Laid out so that `advapi32` can build
+/// one without the kernel knowing anything about `HKEY`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RegRequest {
+    /// The whole path, including the root: `HKEY_LOCAL_MACHINE\...`.
+    pub path: u64,
+    /// The value's name, or where to write it when enumerating.
+    pub name: u64,
+    pub data: u64,
+    /// In: how much room `name` has. Out: how much was written.
+    pub name_length: u64,
+    /// In: how much room `data` has. Out: how much there is.
+    pub length: u64,
+    pub kind: u32,
+    pub index: u32,
+}
+
 /// A handle with this in its high byte is one end of a pipe. The low
 /// bits are which open handle, not which pipe: two handles can name the
 /// same end and be closed independently, which is what `dup` means and
@@ -679,6 +706,8 @@ extern "C" fn dispatch(r: &mut Regs) {
             },
             None => REFUSED,
         },
+        SYS_REGISTRY => registry_call(r.rdi, r.rsi),
+
         SYS_NETINFO => {
             let four = match r.rdi {
                 0 => crate::net::ours(),
@@ -1997,5 +2026,159 @@ fn write_sockaddr_in(at: u64, ip: [u8; 4], port: u16) {
         ((at + 2) as *mut u16).write_unaligned(port.to_be());
         ((at + 4) as *mut [u8; 4]).write_unaligned(ip);
         ((at + 8) as *mut u64).write_unaligned(0);
+    }
+}
+
+/// Reads a NUL-terminated string a program handed over.
+///
+/// Registry paths are full of backslashes and spaces and are not file
+/// names, so this does not go through `name_from_user` - which exists to
+/// keep a program from walking out of the filesystem and has rules that
+/// have nothing to do with here.
+fn text_from_user(ptr: u64, most: usize) -> Option<alloc::string::String> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut bytes = alloc::vec::Vec::with_capacity(64);
+    for i in 0..most {
+        if !crate::user::readable(ptr + i as u64, 1) {
+            return None;
+        }
+        let b = unsafe { ((ptr + i as u64) as *const u8).read_volatile() };
+        if b == 0 {
+            return core::str::from_utf8(&bytes).ok().map(alloc::string::String::from);
+        }
+        bytes.push(b);
+    }
+    None
+}
+
+/// The registry, from ring 3.
+fn registry_call(operation: u64, request: u64) -> u64 {
+    const SIZE: u64 = core::mem::size_of::<RegRequest>() as u64;
+    if !crate::user::writable(request, SIZE) {
+        return REFUSED;
+    }
+    let r = unsafe { (request as *mut RegRequest).read_unaligned() };
+    let Some(path) = text_from_user(r.path, 1024) else {
+        return REFUSED;
+    };
+    // A name may legitimately be absent: the unnamed value of a key is a
+    // real thing and is what `RegQueryValueEx` reads with a null name.
+    let name = text_from_user(r.name, 512).unwrap_or_default();
+
+    let write_back = |r: &RegRequest| unsafe {
+        (request as *mut RegRequest).write_unaligned(RegRequest {
+            path: r.path,
+            name: r.name,
+            data: r.data,
+            name_length: r.name_length,
+            length: r.length,
+            kind: r.kind,
+            index: r.index,
+        })
+    };
+
+    match operation {
+        0 => u64::from(crate::registry::exists(&path)),
+        1 => {
+            crate::registry::create(&path);
+            0
+        }
+        2 => {
+            if crate::registry::remove(&path) { 0 } else { REFUSED }
+        }
+        3 => {
+            let Some((kind, data)) = crate::registry::get(&path, &name) else {
+                return REFUSED;
+            };
+            let mut out = r;
+            out.kind = kind;
+            out.length = data.len() as u64;
+            // A caller may ask with no buffer at all, to find out how
+            // much it needs - which is how every program that reads a
+            // string from here starts.
+            if r.data != 0 && r.length >= data.len() as u64 {
+                if !crate::user::writable(r.data, data.len() as u64) {
+                    return REFUSED;
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(), r.data as *mut u8, data.len());
+                }
+            }
+            write_back(&out);
+            0
+        }
+        4 => {
+            if r.data != 0 && !crate::user::readable(r.data, r.length) {
+                return REFUSED;
+            }
+            let data = if r.data == 0 {
+                &[][..]
+            } else {
+                unsafe { core::slice::from_raw_parts(r.data as *const u8, r.length as usize) }
+            };
+            if crate::registry::set(&path, &name, r.kind, data) { 0 } else { REFUSED }
+        }
+        5 => {
+            if crate::registry::remove_value(&path, &name) { 0 } else { REFUSED }
+        }
+        6 => {
+            let Some(found) = crate::registry::subkey(&path, r.index as usize) else {
+                return REFUSED;
+            };
+            let mut out = r;
+            out.name_length = found.len() as u64;
+            if r.name != 0 && r.name_length >= found.len() as u64 {
+                if !crate::user::writable(r.name, found.len() as u64 + 1) {
+                    return REFUSED;
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        found.as_ptr(), r.name as *mut u8, found.len());
+                    ((r.name + found.len() as u64) as *mut u8).write_volatile(0);
+                }
+            }
+            write_back(&out);
+            0
+        }
+        7 => {
+            let Some((found, kind, data)) = crate::registry::value_at(&path, r.index as usize)
+            else {
+                return REFUSED;
+            };
+            let mut out = r;
+            out.kind = kind;
+            out.name_length = found.len() as u64;
+            out.length = data.len() as u64;
+            if r.name != 0 && r.name_length >= found.len() as u64 {
+                if !crate::user::writable(r.name, found.len() as u64 + 1) {
+                    return REFUSED;
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        found.as_ptr(), r.name as *mut u8, found.len());
+                    ((r.name + found.len() as u64) as *mut u8).write_volatile(0);
+                }
+            }
+            if r.data != 0 && r.length >= data.len() as u64 {
+                if !crate::user::writable(r.data, data.len() as u64) {
+                    return REFUSED;
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(), r.data as *mut u8, data.len());
+                }
+            }
+            write_back(&out);
+            0
+        }
+        8 => match crate::registry::counts(&path) {
+            Some((subkeys, values)) => ((subkeys as u64) << 32) | values as u64,
+            None => REFUSED,
+        },
+        9 => u64::from(crate::registry::save()),
+        _ => REFUSED,
     }
 }

@@ -34,6 +34,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "trace", help: "trace [n] - the last n events, oldest first", run: trace },
     Command { name: "crash", help: "crash <pf|gp|ud|div> - fault on purpose", run: crash },
     Command { name: "ps2", help: "ps2 [seconds] - does the legacy port deliver keys", run: ps2 },
+    Command { name: "reg", help: "reg <path> [: <name> [= <text>]] - the registry", run: reg_cmd },
     Command { name: "net", help: "the card, the link and the addresses", run: net_cmd },
     Command { name: "nic", help: "the card's registers and rings, and a test frame", run: nic_cmd },
     Command { name: "dhcp", help: "ask the network for an address again", run: dhcp_cmd },
@@ -55,6 +56,14 @@ fn poweroff(_: &[&str], ctx: &mut Ctx) {
         crate::serial_println!("  no acpi power-off method on this machine.");
         return;
     };
+    // The registry, if anything changed it. Written here rather than on
+    // every change: a program's startup can set a dozen values, and
+    // writing the whole file a dozen times to a FAT volume costs more
+    // than everything else that program does.
+    if crate::registry::save() {
+        crate::serial_println!("  registry written");
+    }
+
     // The transcript again, now that it has everything typed at the
     // prompt in it as well. It was written once at the end of the
     // checks, which left out exactly the part somebody sits down and
@@ -852,5 +861,110 @@ fn https_cmd(args: &[&str], _ctx: &mut Ctx) {
         .take(8)
     {
         crate::serial_println!("    {}", line);
+    }
+}
+
+/// Reads or writes the registry.
+///
+/// A colon separates the key from the value, because registry paths have
+/// spaces in them - `Windows NT` is a real key - and without a separator
+/// the second word of a path reads as the name of a value. Which is
+/// exactly what happened: asking for the Windows version key reported no
+/// such value, having taken half the path as one.
+///
+///   reg <path>                     what is under it
+///   reg <path> : <name>            one value
+///   reg <path> : <name> = <text>   write one
+///   reg save                       write the file now
+fn reg_cmd(args: &[&str], _ctx: &mut Ctx) {
+    if args.first().is_some_and(|a| a.eq_ignore_ascii_case("save")) {
+        crate::serial_println!("  {}",
+            if crate::registry::save() { "written" } else { "could not write" });
+        return;
+    }
+    let colon = args.iter().position(|a| *a == ":");
+    let path = match colon {
+        Some(at) => args[..at].join(" "),
+        None => args.join(" "),
+    };
+    if path.is_empty() {
+        crate::serial_println!("  reg <path> [: <name> [= <text>]]");
+        crate::serial_println!("  for example: reg HKEY_LOCAL_MACHINE\\SOFTWARE");
+        return;
+    }
+
+    if let Some(at) = colon {
+        let rest = &args[at + 1..];
+        let Some(name) = rest.first() else {
+            crate::serial_println!("  a name after the colon, please");
+            return;
+        };
+        // An equals sign means write.
+        if let Some(eq) = rest.iter().position(|a| *a == "=") {
+            let name = rest[..eq].join(" ");
+            let value = rest[eq + 1..].join(" ");
+            let mut bytes = value.clone().into_bytes();
+            bytes.push(0);
+            if crate::registry::set(&path, &name, crate::registry::REG_SZ, &bytes) {
+                crate::serial_println!("  {}\\{} = \"{}\"", path, name, value);
+                crate::serial_println!("  (kept at poweroff, or now with `reg save`)");
+            } else {
+                crate::serial_println!("  would not write");
+            }
+            return;
+        }
+        let name = rest.join(" ");
+        match crate::registry::get(&path, &name) {
+            Some((kind, data)) => crate::serial_println!("  {} = {}", name, shown(kind, &data)),
+            None => crate::serial_println!("  no such value"),
+        }
+        return;
+    }
+
+    let has_subkeys = crate::registry::subkey(&path, 0).is_some();
+    if !crate::registry::exists(&path) && !has_subkeys {
+        crate::serial_println!("  no such key");
+        return;
+    }
+    let mut at = 0;
+    while let Some(name) = crate::registry::subkey(&path, at) {
+        crate::serial_println!("  [{}]", name);
+        at += 1;
+        if at > 64 {
+            break;
+        }
+    }
+    let mut at = 0;
+    let mut values = 0;
+    while let Some((name, kind, data)) = crate::registry::value_at(&path, at) {
+        let shown_name = if name.is_empty() { "(default)" } else { name.as_str() };
+        crate::serial_println!("  {:<24} {}", shown_name, shown(kind, &data));
+        at += 1;
+        values += 1;
+        if at > 64 {
+            break;
+        }
+    }
+    if values == 0 && at == 0 {
+        crate::serial_println!("  (no values)");
+    }
+}
+
+/// A value, written the way its kind means it.
+fn shown(kind: u32, data: &[u8]) -> alloc::string::String {
+    match kind {
+        crate::registry::REG_SZ | crate::registry::REG_EXPAND_SZ => {
+            let text = core::str::from_utf8(data).unwrap_or("<not text>");
+            alloc::format!("\"{}\"", text.trim_end_matches('\0'))
+        }
+        crate::registry::REG_DWORD if data.len() >= 4 => {
+            alloc::format!("{}", u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+        }
+        crate::registry::REG_QWORD if data.len() >= 8 => {
+            let mut eight = [0u8; 8];
+            eight.copy_from_slice(&data[..8]);
+            alloc::format!("{}", u64::from_le_bytes(eight))
+        }
+        _ => alloc::format!("{} byte(s)", data.len()),
     }
 }

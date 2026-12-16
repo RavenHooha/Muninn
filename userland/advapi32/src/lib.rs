@@ -165,3 +165,572 @@ pub extern "system" fn DllMain(_module: *mut c_void, _reason: u32, _reserved: *m
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop { core::hint::spin_loop(); }
 }
+
+// ---- the registry ----------------------------------------------------
+//
+// The tree is the kernel's: one for the machine, kept across reboots.
+// What is here is the vocabulary - an `HKEY` is a handle this library
+// owns, holding the full path of the key it names, and every call turns
+// that back into a path for the kernel, which knows nothing of `HKEY`.
+//
+// No heap on this side, so the open keys live in a fixed table. Thirty-
+// two at once, which is more than any program has been seen to hold, and
+// a thirty-third is refused rather than quietly reusing one.
+
+const SYS_REGISTRY: u64 = 49;
+const REFUSED: u64 = u64::MAX;
+
+const ERROR_SUCCESS: i32 = 0;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_INVALID_HANDLE: i32 = 6;
+const ERROR_MORE_DATA: i32 = 234;
+const ERROR_NO_MORE_ITEMS: i32 = 259;
+const ERROR_TOO_MANY_OPEN_FILES: i32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RegRequest {
+    path: u64,
+    name: u64,
+    data: u64,
+    name_length: u64,
+    length: u64,
+    kind: u32,
+    index: u32,
+}
+
+impl RegRequest {
+    const fn about(path: u64) -> RegRequest {
+        RegRequest {
+            path,
+            name: 0,
+            data: 0,
+            name_length: 0,
+            length: 0,
+            kind: 0,
+            index: 0,
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn call(n: u64, a: u64, b: u64, c: u64) -> u64 {
+    let out: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => out,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    out
+}
+
+const PATHS: usize = 32;
+const PATH_MAX: usize = 512;
+static mut OPEN: [[u8; PATH_MAX]; PATHS] = [[0; PATH_MAX]; PATHS];
+static mut TAKEN: [bool; PATHS] = [false; PATHS];
+
+/// The roots, which are not opened and cannot be closed.
+fn root_of(key: usize) -> Option<&'static [u8]> {
+    match key as u32 {
+        0x8000_0000 => Some(b"HKEY_CLASSES_ROOT"),
+        0x8000_0001 => Some(b"HKEY_CURRENT_USER"),
+        0x8000_0002 => Some(b"HKEY_LOCAL_MACHINE"),
+        0x8000_0003 => Some(b"HKEY_USERS"),
+        0x8000_0005 => Some(b"HKEY_CURRENT_CONFIG"),
+        _ => None,
+    }
+}
+
+/// How long a NUL-terminated string is, bounded.
+unsafe fn length_of(text: *const u8, most: usize) -> usize {
+    if text.is_null() {
+        return 0;
+    }
+    let mut n = 0;
+    while n < most && unsafe { *text.add(n) } != 0 {
+        n += 1;
+    }
+    n
+}
+
+/// Builds `<key>\<subkey>` into a buffer and returns how long it is.
+///
+/// Returns nothing if it would not fit, rather than writing part of a
+/// path - a truncated registry path names a different key, which is
+/// worse than an error.
+unsafe fn joined(key: usize, subkey: *const u8, into: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let base: &[u8] = if let Some(root) = root_of(key) {
+        root
+    } else {
+        let which = key.wrapping_sub(0x100);
+        if which >= PATHS || !unsafe { TAKEN[which] } {
+            return None;
+        }
+        let held = unsafe { &OPEN[which] };
+        let n = unsafe { length_of(held.as_ptr(), PATH_MAX) };
+        &held[..n]
+    };
+    let extra = unsafe { length_of(subkey, PATH_MAX) };
+    // One for the separator and one for the terminator.
+    if base.len() + extra + 2 > PATH_MAX {
+        return None;
+    }
+    into[..base.len()].copy_from_slice(base);
+    let mut at = base.len();
+    if extra > 0 {
+        into[at] = b'\\';
+        at += 1;
+        for i in 0..extra {
+            into[at + i] = unsafe { *subkey.add(i) };
+        }
+        at += extra;
+    }
+    into[at] = 0;
+    Some(at)
+}
+
+/// Remembers a path and hands back a handle for it.
+fn remember(path: &[u8; PATH_MAX]) -> Option<usize> {
+    unsafe {
+        for i in 0..PATHS {
+            if !TAKEN[i] {
+                OPEN[i] = *path;
+                TAKEN[i] = true;
+                return Some(0x100 + i);
+            }
+        }
+    }
+    None
+}
+
+/// Turns a UTF-16 string into bytes, for the wide half of the API.
+///
+/// Only what fits in a byte. A registry path with characters outside
+/// that is refused rather than mangled - which is a real limitation and
+/// has not come up, since key names are overwhelmingly ASCII.
+unsafe fn narrowed(wide: *const u16, into: &mut [u8; PATH_MAX]) -> Option<usize> {
+    if wide.is_null() {
+        into[0] = 0;
+        return Some(0);
+    }
+    let mut n = 0;
+    loop {
+        if n + 1 >= PATH_MAX {
+            return None;
+        }
+        let c = unsafe { *wide.add(n) };
+        if c == 0 {
+            break;
+        }
+        if c > 0xFF {
+            return None;
+        }
+        into[n] = c as u8;
+        n += 1;
+    }
+    into[n] = 0;
+    Some(n)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegOpenKeyExA(
+    key: usize, subkey: *const u8, _options: u32, _access: u32, out: *mut usize,
+) -> i32 {
+    if out.is_null() {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    let mut path = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { joined(key, subkey, &mut path) }) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    // Opening is not creating: a key that is not there is not there,
+    // and a program that opens before writing depends on the difference.
+    let request = RegRequest::about(path.as_ptr() as u64);
+    let answer = unsafe {
+        let mut held = request;
+        call(SYS_REGISTRY, 0, &raw mut held as u64, 0)
+    };
+    if answer == 0 {
+        // Not a key in its own right - but it may still have subkeys
+        // under it, which makes it a key as far as anybody asking is
+        // concerned.
+        let mut probe = RegRequest::about(path.as_ptr() as u64);
+        probe.index = 0;
+        let mut name = [0u8; 2];
+        probe.name = name.as_mut_ptr() as u64;
+        probe.name_length = 1;
+        let has = unsafe { call(SYS_REGISTRY, 6, &raw mut probe as u64, 0) };
+        if has == REFUSED {
+            return ERROR_FILE_NOT_FOUND;
+        }
+    }
+    match remember(&path) {
+        Some(handle) => {
+            unsafe { *out = handle };
+            ERROR_SUCCESS
+        }
+        None => ERROR_TOO_MANY_OPEN_FILES,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegOpenKeyExW(
+    key: usize, subkey: *const u16, options: u32, access: u32, out: *mut usize,
+) -> i32 {
+    let mut narrow = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { narrowed(subkey, &mut narrow) }) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    unsafe { RegOpenKeyExA(key, narrow.as_ptr(), options, access, out) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegOpenKeyA(
+    key: usize, subkey: *const u8, out: *mut usize,
+) -> i32 {
+    unsafe { RegOpenKeyExA(key, subkey, 0, 0, out) }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn RegCreateKeyExA(
+    key: usize, subkey: *const u8, _reserved: u32, _class: *mut u8, _options: u32,
+    _access: u32, _security: *mut c_void, out: *mut usize, disposition: *mut u32,
+) -> i32 {
+    if out.is_null() {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    let mut path = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { joined(key, subkey, &mut path) }) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let mut existed = RegRequest::about(path.as_ptr() as u64);
+    let there = unsafe { call(SYS_REGISTRY, 0, &raw mut existed as u64, 0) } != 0;
+    let mut request = RegRequest::about(path.as_ptr() as u64);
+    unsafe { call(SYS_REGISTRY, 1, &raw mut request as u64, 0) };
+    if !disposition.is_null() {
+        // 1 made it, 2 opened what was there - which is the one thing
+        // this call tells a program that `RegOpenKeyEx` cannot.
+        unsafe { *disposition = if there { 2 } else { 1 } };
+    }
+    match remember(&path) {
+        Some(handle) => {
+            unsafe { *out = handle };
+            ERROR_SUCCESS
+        }
+        None => ERROR_TOO_MANY_OPEN_FILES,
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn RegCreateKeyExW(
+    key: usize, subkey: *const u16, reserved: u32, class: *mut u8, options: u32,
+    access: u32, security: *mut c_void, out: *mut usize, disposition: *mut u32,
+) -> i32 {
+    let mut narrow = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { narrowed(subkey, &mut narrow) }) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    unsafe {
+        RegCreateKeyExA(key, narrow.as_ptr(), reserved, class, options, access,
+                        security, out, disposition)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn RegCloseKey(key: usize) -> i32 {
+    if root_of(key).is_some() {
+        // Closing a root is allowed and does nothing, which is what
+        // Windows does - a program that closes what it did not open
+        // should not get an error for being tidy.
+        return ERROR_SUCCESS;
+    }
+    let which = key.wrapping_sub(0x100);
+    if which >= PATHS {
+        return ERROR_INVALID_HANDLE;
+    }
+    unsafe { TAKEN[which] = false };
+    ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegQueryValueExA(
+    key: usize, name: *const u8, _reserved: *mut u32, kind: *mut u32,
+    data: *mut u8, length: *mut u32,
+) -> i32 {
+    let mut path = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { joined(key, core::ptr::null(), &mut path) }) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let mut request = RegRequest::about(path.as_ptr() as u64);
+    request.name = name as u64;
+    request.data = data as u64;
+    request.length = if length.is_null() { 0 } else { (unsafe { *length }) as u64 };
+    let answer = unsafe { call(SYS_REGISTRY, 3, &raw mut request as u64, 0) };
+    if answer == REFUSED {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    if !kind.is_null() {
+        unsafe { *kind = request.kind };
+    }
+    let needed = request.length as u32;
+    if !length.is_null() {
+        let room = unsafe { *length };
+        unsafe { *length = needed };
+        // Asking with no buffer is how a program finds out how much to
+        // allocate, and the answer to that is the size and "more data",
+        // not an error.
+        if !data.is_null() && room < needed {
+            return ERROR_MORE_DATA;
+        }
+        if data.is_null() {
+            return ERROR_SUCCESS;
+        }
+    }
+    ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegQueryValueExW(
+    key: usize, name: *const u16, reserved: *mut u32, kind: *mut u32,
+    data: *mut u8, length: *mut u32,
+) -> i32 {
+    let mut narrow = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { narrowed(name, &mut narrow) }) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    unsafe { RegQueryValueExA(key, narrow.as_ptr(), reserved, kind, data, length) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegSetValueExA(
+    key: usize, name: *const u8, _reserved: u32, kind: u32,
+    data: *const u8, length: u32,
+) -> i32 {
+    let mut path = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { joined(key, core::ptr::null(), &mut path) }) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let mut request = RegRequest::about(path.as_ptr() as u64);
+    request.name = name as u64;
+    request.data = data as u64;
+    request.length = length as u64;
+    request.kind = kind;
+    if unsafe { call(SYS_REGISTRY, 4, &raw mut request as u64, 0) } == REFUSED {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegSetValueExW(
+    key: usize, name: *const u16, reserved: u32, kind: u32,
+    data: *const u8, length: u32,
+) -> i32 {
+    let mut narrow = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { narrowed(name, &mut narrow) }) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    unsafe { RegSetValueExA(key, narrow.as_ptr(), reserved, kind, data, length) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegDeleteValueA(key: usize, name: *const u8) -> i32 {
+    let mut path = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { joined(key, core::ptr::null(), &mut path) }) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let mut request = RegRequest::about(path.as_ptr() as u64);
+    request.name = name as u64;
+    if unsafe { call(SYS_REGISTRY, 5, &raw mut request as u64, 0) } == REFUSED {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegDeleteKeyA(key: usize, subkey: *const u8) -> i32 {
+    let mut path = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { joined(key, subkey, &mut path) }) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let mut request = RegRequest::about(path.as_ptr() as u64);
+    if unsafe { call(SYS_REGISTRY, 2, &raw mut request as u64, 0) } == REFUSED {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn RegEnumKeyExA(
+    key: usize, index: u32, name: *mut u8, name_length: *mut u32,
+    _reserved: *mut u32, _class: *mut u8, _class_length: *mut u32,
+    _written: *mut c_void,
+) -> i32 {
+    let mut path = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { joined(key, core::ptr::null(), &mut path) }) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let mut request = RegRequest::about(path.as_ptr() as u64);
+    request.index = index;
+    request.name = name as u64;
+    request.name_length = if name_length.is_null() { 0 } else { (unsafe { *name_length }) as u64 };
+    if unsafe { call(SYS_REGISTRY, 6, &raw mut request as u64, 0) } == REFUSED {
+        // Which is how a program knows to stop asking.
+        return ERROR_NO_MORE_ITEMS;
+    }
+    if !name_length.is_null() {
+        let room = unsafe { *name_length };
+        unsafe { *name_length = request.name_length as u32 };
+        if room < request.name_length as u32 + 1 {
+            return ERROR_MORE_DATA;
+        }
+    }
+    ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn RegEnumValueA(
+    key: usize, index: u32, name: *mut u8, name_length: *mut u32,
+    _reserved: *mut u32, kind: *mut u32, data: *mut u8, length: *mut u32,
+) -> i32 {
+    let mut path = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { joined(key, core::ptr::null(), &mut path) }) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let mut request = RegRequest::about(path.as_ptr() as u64);
+    request.index = index;
+    request.name = name as u64;
+    request.name_length = if name_length.is_null() { 0 } else { (unsafe { *name_length }) as u64 };
+    request.data = data as u64;
+    request.length = if length.is_null() { 0 } else { (unsafe { *length }) as u64 };
+    if unsafe { call(SYS_REGISTRY, 7, &raw mut request as u64, 0) } == REFUSED {
+        return ERROR_NO_MORE_ITEMS;
+    }
+    if !kind.is_null() {
+        unsafe { *kind = request.kind };
+    }
+    if !name_length.is_null() {
+        unsafe { *name_length = request.name_length as u32 };
+    }
+    if !length.is_null() {
+        let room = unsafe { *length };
+        unsafe { *length = request.length as u32 };
+        if !data.is_null() && room < request.length as u32 {
+            return ERROR_MORE_DATA;
+        }
+    }
+    ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn RegQueryInfoKeyA(
+    key: usize, _class: *mut u8, _class_length: *mut u32, _reserved: *mut u32,
+    subkeys: *mut u32, longest_subkey: *mut u32, _longest_class: *mut u32,
+    values: *mut u32, longest_name: *mut u32, longest_value: *mut u32,
+    _security: *mut u32, _written: *mut c_void,
+) -> i32 {
+    let mut path = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { joined(key, core::ptr::null(), &mut path) }) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let mut request = RegRequest::about(path.as_ptr() as u64);
+    let answer = unsafe { call(SYS_REGISTRY, 8, &raw mut request as u64, 0) };
+    if answer == REFUSED {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    if !subkeys.is_null() {
+        unsafe { *subkeys = (answer >> 32) as u32 };
+    }
+    if !values.is_null() {
+        unsafe { *values = answer as u32 };
+    }
+    // The longest of each is what a program sizes its buffers from.
+    // Reported as the most this library will carry rather than measured,
+    // which is larger than the truth and therefore safe: a buffer bigger
+    // than it needs to be costs memory, and one smaller loses a name.
+    for most in [longest_subkey, longest_name] {
+        if !most.is_null() {
+            unsafe { *most = PATH_MAX as u32 };
+        }
+    }
+    if !longest_value.is_null() {
+        unsafe { *longest_value = 4096 };
+    }
+    ERROR_SUCCESS
+}
+
+/// Writes the tree out now rather than at poweroff.
+#[unsafe(no_mangle)]
+pub extern "win64" fn RegFlushKey(_key: usize) -> i32 {
+    let mut request = RegRequest::about(0);
+    // The path is not read for this one, and zero would be refused - so
+    // it points at something harmless.
+    let empty = b"HKEY_LOCAL_MACHINE\0";
+    request.path = empty.as_ptr() as u64;
+    unsafe { call(SYS_REGISTRY, 9, &raw mut request as u64, 0) };
+    ERROR_SUCCESS
+}
+
+// ---- what the compiler assumes exists --------------------------------
+//
+// This library links no C runtime, and the compiler turns an array
+// initialiser into `memset` and a slice copy into `memcpy` regardless.
+// Importing them from elsewhere would work and would also mean this
+// library could not be loaded before whatever provided them, so they are
+// here. Small and obvious on purpose: they are not the interesting part
+// of anything.
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(to: *mut u8, value: i32, n: usize) -> *mut u8 {
+    for i in 0..n {
+        unsafe { *to.add(i) = value as u8 };
+    }
+    to
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcpy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
+    for i in 0..n {
+        unsafe { *to.add(i) = *from.add(i) };
+    }
+    to
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memmove(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
+    // Backwards when they overlap the wrong way, which is the whole
+    // difference between this and `memcpy`.
+    if (to as usize) < (from as usize) {
+        for i in 0..n {
+            unsafe { *to.add(i) = *from.add(i) };
+        }
+    } else {
+        for i in (0..n).rev() {
+            unsafe { *to.add(i) = *from.add(i) };
+        }
+    }
+    to
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    for i in 0..n {
+        let (x, y) = unsafe { (*a.add(i), *b.add(i)) };
+        if x != y {
+            return x as i32 - y as i32;
+        }
+    }
+    0
+}
