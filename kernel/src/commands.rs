@@ -44,6 +44,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "https", help: "https <name> - get a page over TLS", run: https_cmd },
     Command { name: "roots", help: "roots [word] - the certificate authorities this machine trusts", run: roots_cmd },
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
+    Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
@@ -93,6 +94,70 @@ fn log_cmd(words: &[&str], _: &mut Ctx) {
 /// read at leisure.
 fn tlbcost_cmd(_: &[&str], _: &mut Ctx) {
     crate::bench::flush_cost();
+}
+
+/// The firmware's own tables, listed and optionally written out.
+///
+/// Most of them are fixed formats this kernel already reads. The ones
+/// that matter here are DSDT and SSDT, which are not data but bytecode -
+/// the firmware's own procedures, including the ones that switch which
+/// graphics adapter owns the panel and the ones that cut power to a
+/// device. Calling any of those means executing that bytecode, and how
+/// much of an interpreter that takes is a question the bytecode itself
+/// answers. So it can be written to the stick and read somewhere with
+/// room to think.
+fn acpi_cmd(words: &[&str], _: &mut Ctx) {
+    let Some(rsdp) = crate::acpi::rsdp() else {
+        crate::serial_println!("  the firmware gave no root pointer");
+        return;
+    };
+    let phys_offset = crate::memory::phys_offset();
+    let tables = crate::acpi::tables(phys_offset, rsdp);
+    if tables.is_empty() {
+        crate::serial_println!("  no tables found");
+        return;
+    }
+
+    let writing = words.first().copied() == Some("dump");
+    let mut bytecode = 0usize;
+    for (sig, at, len) in tables.iter() {
+        let name = core::str::from_utf8(sig).unwrap_or("????");
+        let interesting = sig == b"DSDT" || sig == b"SSDT";
+        if interesting {
+            bytecode += *len as usize;
+        }
+        crate::serial_println!("  {}  {:>7} bytes at {:#x}{}",
+            name, len, at, if interesting { "   bytecode" } else { "" });
+
+        if writing && interesting {
+            // A name the filesystem accepts, numbered because a machine
+            // has several SSDTs and they are all called SSDT.
+            let mut file = alloc::string::String::new();
+            for (n, _) in (0..64).enumerate() {
+                let candidate = alloc::format!("{}{}.AML", name, n);
+                if crate::vfs::stat(&candidate).is_none() {
+                    file = candidate;
+                    break;
+                }
+            }
+            if file.is_empty() {
+                continue;
+            }
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (phys_offset + *at).as_ptr::<u8>(), *len as usize)
+            };
+            match crate::vfs::write(&file, bytes) {
+                Some(on) => crate::serial_println!("      written to {} on {}", file, on),
+                None => crate::serial_println!("      could not write {}", file),
+            }
+        }
+    }
+    crate::serial_println!("  {} table(s), {} KiB of it bytecode",
+        tables.len(), bytecode / 1024);
+    if !writing {
+        crate::serial_println!("  `acpi dump` writes the bytecode out to be read elsewhere");
+    }
 }
 
 /// What day it is, which is what a certificate's validity is measured

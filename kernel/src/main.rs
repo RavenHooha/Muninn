@@ -380,6 +380,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     println!("");
     irq_check(mode);
 
+    if let Some(at) = boot_info.rsdp_addr.into_option() {
+        acpi::remember_rsdp(at);
+    }
     match boot_info.rsdp_addr.into_option() {
         Some(rsdp) => match unsafe { acpi::topology(phys_offset, rsdp) } {
             Some(t) => {

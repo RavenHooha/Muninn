@@ -193,6 +193,106 @@ unsafe fn find_table(
     None
 }
 
+/// Where the firmware's root pointer is, kept so anything can ask later
+/// rather than only the code that was handed it at boot.
+static RSDP_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn remember_rsdp(at: u64) {
+    RSDP_AT.store(at, core::sync::atomic::Ordering::Release);
+}
+
+pub fn rsdp() -> Option<u64> {
+    let at = RSDP_AT.load(core::sync::atomic::Ordering::Acquire);
+    if at == 0 { None } else { Some(at) }
+}
+
+/// Every table the firmware left, as (signature, address, length).
+///
+/// For getting them off the machine and reading them somewhere with
+/// room to think. The interesting ones are not the fixed-format tables
+/// this kernel already parses but the DSDT and the SSDTs, which are
+/// bytecode - and what is in that bytecode decides how much of an
+/// interpreter would be needed to call anything in it.
+pub fn tables(phys_offset: VirtAddr, rsdp: u64) -> alloc::vec::Vec<([u8; 4], u64, u32)> {
+    let mut out = alloc::vec::Vec::new();
+    // Read the same way `topology` reads it: by offset, because the
+    // pointer structure grew between revisions and a struct of one shape
+    // cannot describe both.
+    let p: *const u8 = unsafe { at(phys_offset, rsdp) };
+    if unsafe { core::slice::from_raw_parts(p, 8) } != b"RSD PTR " {
+        return out;
+    }
+    let (root_phys, wide) = if unsafe { *p.add(15) } >= 2 {
+        (unsafe { (p.add(24) as *const u64).read_unaligned() }, true)
+    } else {
+        (unsafe { (p.add(16) as *const u32).read_unaligned() } as u64, false)
+    };
+    let root: *const Sdt = unsafe { at(phys_offset, root_phys) };
+    let header = core::mem::size_of::<Sdt>();
+    let length = unsafe { (*root).length } as usize;
+    if length <= header {
+        return out;
+    }
+    let step = if wide { 8 } else { 4 };
+    let count = (length - header) / step;
+    let table_base = unsafe { (root as *const u8).add(header) };
+
+    // The root table itself, and then everything it points at.
+    out.push((unsafe { (*root).signature }, root_phys, unsafe { (*root).length }));
+    for i in 0..count {
+        let child_phys = unsafe {
+            if wide {
+                (table_base.add(i * 8) as *const u64).read_unaligned()
+            } else {
+                (table_base.add(i * 4) as *const u32).read_unaligned() as u64
+            }
+        };
+        let child: *const Sdt = unsafe { at(phys_offset, child_phys) };
+        let sig = unsafe { (*child).signature };
+        let len = unsafe { (*child).length };
+        // A length that is absurd means the pointer was not a table.
+        if len < header as u32 || len > 8 * 1024 * 1024 {
+            continue;
+        }
+        out.push((sig, child_phys, len));
+
+        // The FADT names the DSDT, which nothing points at directly and
+        // which is the one that matters most - it is where the methods
+        // live.
+        if sig == *b"FACP" {
+            if let Some((at_phys, dsdt_len)) = dsdt_of(phys_offset, child) {
+                out.push((*b"DSDT", at_phys, dsdt_len));
+            }
+        }
+    }
+    out
+}
+
+/// Where the FADT says the DSDT is.
+fn dsdt_of(phys_offset: VirtAddr, fadt: *const Sdt) -> Option<(u64, u32)> {
+    let base = fadt as *const u8;
+    let len = unsafe { (*fadt).length } as usize;
+    // X_DSDT at 140 when the table is long enough, DSDT at 40 otherwise.
+    let phys = unsafe {
+        if len >= 148 {
+            let wide = (base.add(140) as *const u64).read_unaligned();
+            if wide != 0 { wide } else { (base.add(40) as *const u32).read_unaligned() as u64 }
+        } else if len >= 44 {
+            (base.add(40) as *const u32).read_unaligned() as u64
+        } else {
+            return None;
+        }
+    };
+    if phys == 0 {
+        return None;
+    }
+    let dsdt: *const Sdt = unsafe { at(phys_offset, phys) };
+    if unsafe { (*dsdt).signature } != *b"DSDT" {
+        return None;
+    }
+    Some((phys, unsafe { (*dsdt).length }))
+}
+
 /// Digs the two sleep-type values out of the DSDT.
 ///
 /// Properly this means interpreting AML, which is a bytecode with a
