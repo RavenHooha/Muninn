@@ -305,7 +305,29 @@ pub fn flush_cost() {
         return;
     }
 
-    let at = |page: usize| -> *mut usize { (WINDOW as usize + page * 4096) as *mut usize };
+    // Where page `n`'s link sits. The offset within the page matters as
+    // much as the page does, and the first version got it wrong: every
+    // link was at offset zero, so all four thousand addresses differed
+    // only above bit 11.
+    //
+    // A cache picks its set out of the middle bits of the address - bits
+    // 6 to 11 for a 32 KiB eight-way L1 with 64-byte lines, 6 to 15 for
+    // a 512 KiB L2. With offset zero, bits 6 to 11 are always zero, so
+    // every link in the chain landed in *one* L1 set with eight ways to
+    // share, and in sixteen L2 sets. The chain thrashed the cache
+    // against itself and the measurement was dominated by conflict
+    // misses, which is why its own numbers were not monotonic: three
+    // thousand pages took longer than four thousand.
+    //
+    // Stepping the offset by one cache line per page spreads them: the
+    // offset supplies sets 0..63 and the page number the rest, which
+    // covers every set in both levels. Then the data stays cached, only
+    // the translations are thrown away, and the difference is the thing
+    // this is for.
+    let at = |page: usize| -> *mut usize {
+        let within = (page * 64) % 4096;
+        (WINDOW as usize + page * 4096 + within) as *mut usize
+    };
 
 
     serial_println!("  Only meaningful on real hardware. Under a hypervisor a write to");
@@ -313,8 +335,8 @@ pub fn flush_cost() {
     serial_println!("  being measured, and the emulator's own translation buffer is");
     serial_println!("  nothing like the guest's.");
     serial_println!("");
-    serial_println!("     pages     kept    flushed   difference   per page");
-    for &count in &[64usize, 256, 1024, 2048, 3072, 4096] {
+    serial_println!("     pages     kept    flushed   difference   per page   spread");
+    for &count in &[64usize, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096] {
         if count > mapped {
             continue;
         }
@@ -357,8 +379,19 @@ pub fn flush_cost() {
         });
 
         let difference = flushed.min.saturating_sub(kept.min);
-        serial_println!("  {:>8}  {:>7}  {:>9}  {:>11}  {:>9}",
-            count, kept.min, flushed.min, difference, difference / count as u64);
+        // How far the median sits above the floor, as a percentage. The
+        // floor is the honest number for deterministic code, but a wide
+        // spread means the runs were not measuring the same thing twice
+        // - and then the difference between two floors is not evidence
+        // of anything. Printed rather than judged here, because a reader
+        // can see 200% and know to disbelieve the row.
+        let spread = if kept.min > 0 {
+            (kept.median.saturating_sub(kept.min)) * 100 / kept.min
+        } else {
+            0
+        };
+        serial_println!("  {:>8}  {:>7}  {:>9}  {:>11}  {:>9}  {:>6}%",
+            count, kept.min, flushed.min, difference, difference / count as u64, spread);
     }
 
     serial_println!("");
@@ -371,4 +404,16 @@ pub fn flush_cost() {
     serial_println!("  so the kept case is missing too and the flush takes away");
     serial_println!("  something that had already gone. Where it starts falling is this");
     serial_println!("  processor's capacity for 4 KiB translations.");
+    serial_println!("");
+    serial_println!("  The spread column is how far the median run sat above the");
+    serial_println!("  fastest one. A wide spread means the runs were not doing the");
+    serial_println!("  same work twice, and the difference between two floors is then");
+    serial_println!("  not evidence of anything - disbelieve that row.");
+    serial_println!("");
+    serial_println!("  Past the capacity the kept column stops being orderly: a cyclic");
+    serial_println!("  walk a little larger than a set-associative structure misses on");
+    serial_println!("  every access, while a much larger one spreads across the sets");
+    serial_println!("  and does slightly better. So the rows above the knee are not");
+    serial_println!("  monotonic and are not meant to be. The rows below it are the");
+    serial_println!("  ones that answer anything.");
 }
