@@ -269,13 +269,8 @@ built from one source each way, passes all four of its tests under both
 
 What is owed now, in the order it matters:
 
-1. **The Realtek 8125 driver.** The network stack runs on the
-   emulator's Intel card; the laptop's wired card has no driver, so on
-   the machine this project is for there is no network at all. Same
-   shape as the Intel one - reset, rings, a MAC - against a different
-   register set.
-2. **A registry.** Windows installers assume one exists.
-3. **PCID.** Every address-space switch still flushes the TLB. It is in
+1. **A registry.** Windows installers assume one exists.
+2. **PCID.** Every address-space switch still flushes the TLB. It is in
    the performance section as a decision that cannot be walked back,
    and there are many address spaces to switch between now.
 
@@ -519,6 +514,23 @@ longer scrolls a window's pixels away.
 What is still not there: no decoration, no moving or resizing, no mouse, no
 focus or z-order beyond creation order, no child windows or controls, and
 `StretchDIBits` does not actually stretch.
+
+### The network — done, on the machine it is for
+
+Measured on the laptop rather than in the emulator: an address from its
+own router by DHCP, its router's hardware address by ARP, a one
+millisecond ping, a name resolved through it, and thirty-three thousand
+bytes of a real page over TCP - which is the number that matters, since
+one segment proves a handshake and twenty-three prove sequencing,
+acknowledgement, the window and retransmission.
+
+Both personalities reach it: a Windows program through Winsock and a
+Linux ELF through `socket` 41 and `connect` 42, both fetching a page.
+
+What is not there: IPv6, TLS, out-of-order reassembly, congestion
+control beyond the window, and anything at all for the MediaTek
+wireless card, which needs firmware and an 802.11 stack. TLS is the
+next real one, because most of the internet refuses to speak without it.
 
 ### Stage 3 — games
 
