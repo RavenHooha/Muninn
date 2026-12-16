@@ -404,22 +404,69 @@ pub fn init() {
     }
 }
 
-/// Puts a thread in this core's next free slot, and says which.
-fn place(th: Thread) -> Option<usize> {
+/// Serialises whoever is filling a slot. Readers never take it - they
+/// rely on `used` rising only after a slot is written - and it is never
+/// held across a context switch, which is what makes it safe to have at
+/// all.
+static FILLING: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Puts a thread in a core's next free slot, and says which.
+///
+/// `cpu` may be another core. Writing into a list that another core is
+/// scheduling from is safe by the same handshake a waker relies on: the
+/// slot is filled first and the count rises afterwards with release
+/// ordering, so a scheduler reading the count with acquire sees either
+/// a thread that is entirely there or no thread at all. It never sees
+/// half of one.
+fn place_on(cpu: usize, th: Thread) -> Option<usize> {
     use core::sync::atomic::Ordering;
-    unsafe {
-        let t = threads();
-        let used = t.used.load(Ordering::Relaxed);
-        if used >= PER_CORE {
-            return None;
-        }
-        // The slot is filled before the count rises. A waker reading the
-        // count with acquire therefore never sees a slot that is not
-        // yet written - which is the whole of the handshake.
-        t.list[used] = Some(th);
-        t.used.store(used + 1, Ordering::Release);
-        Some(used)
+    let _filling = FILLING.lock();
+    let at = unsafe { (*(&raw const THREADS))[cpu] };
+    if at.is_null() {
+        return None;
     }
+    let t = unsafe { &mut *at };
+    let used = t.used.load(Ordering::Relaxed);
+    if used >= PER_CORE {
+        return None;
+    }
+    t.list[used] = Some(th);
+    t.used.store(used + 1, Ordering::Release);
+    Some(used)
+}
+
+/// Puts a thread in this core's next free slot.
+fn place(th: Thread) -> Option<usize> {
+    place_on(which_core(), th)
+}
+
+/// Starts a thread on a named core.
+///
+/// For work that should not share a core with what is already there.
+/// Nothing migrates afterwards - a thread lives on the core it was given
+/// to - which is the simple half of the design and the half that needs
+/// no lock on the scheduling path.
+pub fn spawn_on(cpu: usize, name: &'static str, entry: extern "C" fn() -> !) -> Option<usize> {
+    place_on(cpu, Thread::new(name, entry))
+}
+
+/// How many cores have a list, and so could be given a thread.
+pub fn cores_ready() -> usize {
+    (0..crate::percpu::MAX_CPUS)
+        .filter(|&cpu| !unsafe { (*(&raw const THREADS))[cpu] }.is_null())
+        .count()
+}
+
+/// How many threads a given core is holding, and how many switches it
+/// has made. For reporting that the work actually went somewhere.
+pub fn on_core(cpu: usize) -> (usize, u64) {
+    use core::sync::atomic::Ordering;
+    let at = unsafe { (*(&raw const THREADS))[cpu] };
+    if at.is_null() {
+        return (0, 0);
+    }
+    let t = unsafe { &*at };
+    (t.used.load(Ordering::Acquire), t.switches)
 }
 
 pub fn spawn(name: &'static str, entry: extern "C" fn() -> !) {

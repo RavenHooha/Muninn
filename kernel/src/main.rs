@@ -1946,6 +1946,7 @@ fn bring_up(
     }
 
     the_other_cores_can_be_told();
+    threads_run_on_other_cores();
     leases();
 }
 
@@ -2088,6 +2089,100 @@ requested {}, in service {}.", requested, serviced);
     }
     check::record("the disk raises an interrupt", raised > 0,
         "a block read signalled completion through MSI-X");
+}
+
+/// Whether a thread put on another core actually runs there.
+///
+/// The claim is not "a thread was created". It is that work handed to a
+/// core other than this one is executed by that core, and preempted by
+/// that core's own timer - which is what makes sixteen hardware threads
+/// worth having instead of one.
+///
+/// So the thread reports which core it is on, from inside itself, using
+/// the one source that cannot be wrong about it: the processor's own
+/// answer rather than the number it was asked to run on. A thread that
+/// was created for core two and ran on core zero would otherwise look
+/// identical to one that worked.
+static VISITED: [core::sync::atomic::AtomicU64; percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; percpu::MAX_CPUS];
+static ELSEWHERE_DONE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn elsewhere() -> ! {
+    use core::sync::atomic::Ordering;
+    // Long enough that this core's timer must fire during it, so the
+    // switch count proves preemption and not just execution.
+    let until = time::cycles() + time::ms(60);
+    while time::cycles() < until {
+        VISITED[percpu::core_index().min(percpu::MAX_CPUS - 1)]
+            .fetch_add(1, Ordering::Relaxed);
+        core::hint::spin_loop();
+    }
+    ELSEWHERE_DONE.fetch_add(1, Ordering::Relaxed);
+    thread::finish()
+}
+
+fn threads_run_on_other_cores() {
+    use core::sync::atomic::Ordering;
+    serial_println!("");
+    serial_println!("  ---- threads on the other cores ----");
+
+    let ready = thread::cores_ready();
+    let here = percpu::core_index();
+    serial_println!("  {} core(s) have a thread list; this is core {}", ready, here);
+    if ready < 2 {
+        check::absent("a thread runs on another core", "only one core has a thread list");
+        return;
+    }
+
+    // One thread on every core but this one.
+    let mut given = 0usize;
+    for cpu in 0..percpu::MAX_CPUS {
+        if cpu == here || thread::on_core(cpu).0 == 0 {
+            continue;
+        }
+        if thread::spawn_on(cpu, "elsewhere", elsewhere).is_some() {
+            given += 1;
+        }
+    }
+    serial_println!("  gave a thread to {} other core(s)", given);
+
+    let switches_before: alloc::vec::Vec<u64> =
+        (0..percpu::MAX_CPUS).map(|c| thread::on_core(c).1).collect();
+
+    // Wait for them, without spinning this core flat out.
+    let deadline = time::cycles() + time::ms(2000);
+    while ELSEWHERE_DONE.load(Ordering::Relaxed) < given as u64 && time::cycles() < deadline {
+        thread::arm(thread::Wait::Until(time::cycles() + time::ms(5)));
+        thread::sleep();
+        thread::disarm();
+    }
+
+    let finished = ELSEWHERE_DONE.load(Ordering::Relaxed) as usize;
+    let mut ran_elsewhere = 0usize;
+    let mut preempted = 0usize;
+    for cpu in 0..percpu::MAX_CPUS {
+        let visits = VISITED[cpu].load(Ordering::Relaxed);
+        if visits == 0 {
+            continue;
+        }
+        let switches = thread::on_core(cpu).1 - switches_before[cpu];
+        if cpu != here {
+            ran_elsewhere += 1;
+        }
+        serial_println!("      core {}: {} turn(s) of the loop, {} switch(es) by its own timer",
+            cpu, visits, switches);
+        if cpu != here && switches > 0 {
+            preempted += 1;
+        }
+    }
+
+    serial_println!("  {} of {} finished; {} core(s) other than this one ran one",
+        finished, given, ran_elsewhere);
+    check::record("a thread runs on another core", given > 0 && ran_elsewhere == given,
+        "each reported the core it was actually executing on");
+    check::record("another core preempts its own threads", preempted > 0,
+        "a core's timer switched between its own threads while this one waited");
 }
 
 /// Whether the other cores answer when they are told something.

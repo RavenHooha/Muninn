@@ -320,12 +320,24 @@ What is owed now, in the order it matters:
 4. **Interrupt remapping.** Without an IOMMU table in the way, a device
    told to misbehave can write any vector to any core. Named rather than
    left to be discovered.
-5. **The other cores do not run anything.** They have their own
-   descriptor tables, task state segments, fault stacks and interrupt
-   tables, and they now take interrupts - but their timer is left
-   masked on purpose, because a core that took timer interrupts would
-   start running the scheduler, and putting user threads on cores that
-   have never run one is a separate change with its own consequences.
+5. **The other cores run threads now - but not processes.** Each has its
+   own thread list, an armed timer, and schedules for itself: in the
+   check, three threads handed to three cores each reported executing on
+   the core they were given to, each preempted a hundred and ninety-eight
+   times by that core's own timer, while the boot processor waited. Four
+   processors rather than one pretending.
+
+   What is still owed is ring 3 on them. A user thread preempted on
+   another core goes through the timer handler, which does swap GS
+   correctly - but the scheduler then calls `gdt::set_privilege_stack`
+   and `percpu::set_syscall_stack`, and those still read the per-core
+   block through GS. Until that is settled, a process's threads stay on
+   the core their parent was on.
+
+   Nothing migrates, by design. A thread lives on the core it was given
+   to, which is the half of the arrangement that needs no lock on the
+   scheduling path. Balancing comes after there is something to
+   balance.
 
 Still open from phase 5b: hubs, and the I2C-HID touchpad, which is
 described but not driven. Still open on hardware: whether the USB 2

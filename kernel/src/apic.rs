@@ -186,20 +186,22 @@ pub fn init(map: impl FnOnce(u64) -> Option<u64>) -> Mode {
 /// boot processor. What is left is per-core: the enable bits, the
 /// spurious vector, and the timer's entry in the local vector table.
 ///
-/// The timer is left masked. A core that took timer interrupts would
-/// start running the scheduler, and that is a different change with
-/// different consequences: it would put user threads on cores that have
-/// never run one. What this is for is the ability to be sent an
-/// interrupt at all, which is what a translation-cache shootdown needs.
+/// The timer is armed now, not masked. A core with a running timer runs
+/// the scheduler, which is what lets it hold threads of its own - and
+/// its own thread list is what makes that safe, since no two cores share
+/// one. A core with nothing but its first thread switches nowhere: the
+/// scheduler finds no second runnable thread and returns.
 pub fn enable_on_this_core() -> bool {
     const MASKED: u32 = 1 << 16;
+    let _ = MASKED;
     match mode() {
         Mode::X2ApicDeadline => unsafe {
             let mut base = Msr::new(IA32_APIC_BASE);
             let v = base.read();
             base.write(v | APIC_GLOBAL_ENABLE | X2APIC_ENABLE);
             Msr::new(X2APIC_SVR).write(SVR_ENABLE | SPURIOUS_VECTOR as u64);
-            Msr::new(X2APIC_LVT_TIMER).write((MASKED | TIMER_VECTOR as u32) as u64);
+            Msr::new(X2APIC_LVT_TIMER).write(TIMER_TSC_DEADLINE | TIMER_VECTOR as u64);
+            rearm();
             true
         },
         Mode::XApicOneShot => unsafe {
@@ -208,8 +210,12 @@ pub fn enable_on_this_core() -> bool {
             base.write(v | APIC_GLOBAL_ENABLE);
             wr(SVR, SVR_ENABLE as u32 | SPURIOUS_VECTOR as u32);
             wr(DIVIDE_CONFIG, DIVIDE_BY_1);
-            wr(LVT_TIMER, MASKED | TIMER_VECTOR as u32);
-            wr(INITIAL_COUNT, 0);
+            wr(DIVIDE_CONFIG, DIVIDE_BY_1);
+            wr(LVT_TIMER, TIMER_VECTOR as u32);
+            // The interval was measured on the boot processor against
+            // the 8254, and every core's APIC counts at the same rate -
+            // they are the same silicon on the same clock.
+            rearm();
             true
         },
         Mode::None => false,

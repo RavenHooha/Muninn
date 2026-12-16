@@ -693,11 +693,21 @@ which is what GS points at, so `which_core` read `percpu::this().index`.
 It page faulted on a read of address 0x18. `index` sits at offset 0x18 of
 `CpuLocal`, and the register holding the base was zero.
 
-GS holds the per-CPU block while the kernel runs *from a system call*,
-because the entry stub swaps it. An interrupt handler swaps nothing - so
-kernel code reached from the timer while a program was running sees the
-program's GS, and a program with no thread block of its own leaves it at
-zero. The scheduler is reached from the timer. That is the whole of it.
+What is certain: the read went through GS, the base was zero, and it
+faulted at exactly the offset where `index` lives.
+
+What is not: which path got there with a zero base. The first
+explanation written here was that interrupt handlers do not swap GS -
+and the timer handler does, checking the saved code segment and swapping
+both ways around its body. So that explanation was wrong, and it is
+left here corrected rather than quietly deleted, because a confident
+wrong reason on the record is worse than an open question. The remaining
+candidates are the paths that write GS directly around entering ring 3,
+and a thread whose block is zero leaving a stale value behind it.
+
+The point stands either way: the answer depended on what some other code
+had last put in a segment register, which is not a thing this read can
+check.
 
 `percpu.rs` says so, in a comment above the static that exists for this
 very reason: "Reading it out of GS works for exactly as long as GS holds
