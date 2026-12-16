@@ -147,7 +147,16 @@ pub struct Thread {
     /// and arming after leaves a window where the wake lands on a thread
     /// that has not said it is waiting yet, and the thread then sleeps
     /// holding a condition that is already true.
-    pub asleep: bool,
+    /// Whether this thread has actually stopped for what it is waiting
+    /// for.
+    ///
+    /// Atomic because another core clears it. A wake arrives on whatever
+    /// core the device interrupted or the writer was running on, and the
+    /// thread it is for lives in a different core's list - so this is
+    /// written by one core and read by another, in `runnable`, with no
+    /// lock between them. A plain bool there is a data race, and the
+    /// kind that works until it does not.
+    pub asleep: core::sync::atomic::AtomicBool,
     /// What this thread is waiting for, if anything.
     ///
     /// A thread that is waiting is not chosen, so the core goes to
@@ -160,7 +169,13 @@ pub struct Thread {
     /// waiting thread is woken and asks its own question again, which
     /// is exactly the old behaviour - so a wait nothing will ever
     /// satisfy degrades to a spin rather than stopping the machine.
-    pub waiting: Option<Wait>,
+    /// What it is waiting for, packed into one word so that a core which
+    /// does not own this thread can clear it without taking a lock - and
+    /// no lock can be taken, because `yield_now` holds raw pointers into
+    /// this list across a stack switch and cannot hold anything else.
+    ///
+    /// Zero means nothing. See `Wait::pack`.
+    pub waiting: core::sync::atomic::AtomicU64,
     /// When to stop waiting regardless of whether anything woke this.
     ///
     /// Waiting has a race that no amount of care in the waker removes: a
@@ -234,8 +249,8 @@ impl Thread {
             ctx: Context::empty(),
             name,
             done: false,
-            asleep: false,
-            waiting: None,
+            asleep: core::sync::atomic::AtomicBool::new(false),
+            waiting: core::sync::atomic::AtomicU64::new(0),
             waiting_until: 0,
             status: 0,
             process: core::ptr::null_mut(),
@@ -277,8 +292,8 @@ impl Thread {
             ctx: Context { rsp: p as u64 },
             name,
             done: false,
-            asleep: false,
-            waiting: None,
+            asleep: core::sync::atomic::AtomicBool::new(false),
+            waiting: core::sync::atomic::AtomicU64::new(0),
             waiting_until: 0,
             status: 0,
             process: core::ptr::null_mut(),
@@ -295,19 +310,63 @@ impl Thread {
 
 // ---- a scheduler, for now in the loosest sense ----------------------
 
+/// How many threads one core can hold.
+///
+/// A fixed number rather than a growing list, and that is the whole
+/// reason this is not a `Vec`: a waker on another core walks these slots
+/// without a lock, and a list that reallocated while it walked would
+/// have it reading memory that had been freed. Fixed slots never move.
+pub const PER_CORE: usize = 64;
+
 pub struct Threads {
-    pub list: Vec<Thread>,
+    pub list: [Option<Thread>; PER_CORE],
+    /// How many slots have ever been used. Only grows, and only the
+    /// owning core writes it - with release ordering, so a waker that
+    /// reads it with acquire sees a fully written slot or no slot.
+    pub used: core::sync::atomic::AtomicUsize,
     pub current: usize,
     pub switches: u64,
 }
 
-static mut THREADS: Option<Threads> = None;
+/// One list per core, which is the arrangement the plan has called for
+/// since phase 2: per-CPU run queues rather than one list behind one
+/// lock.
+///
+/// It has to be this way rather than merely wants to be. The context
+/// switch takes raw pointers into the list and holds them across the
+/// stack swap - one of them pointing at a stack that is about to stop
+/// existing - so a second core pushing to that list could move the
+/// threads out from under a switch already in flight. A shared list
+/// would need a lock held across the switch, and the thread that
+/// released it would be a different thread from the one that took it.
+///
+/// What this costs for now: a thread is woken only on the core that owns
+/// it, because `wake` can only see its own core's list. Nothing is
+/// cross-core yet, so nothing notices; the moment something is, that is
+/// the piece to build.
+static mut THREADS: [*mut Threads; crate::percpu::MAX_CPUS] =
+    [core::ptr::null_mut(); crate::percpu::MAX_CPUS];
+
+fn which_core() -> usize {
+    // Not through GS. This read `percpu::this().index`, which works
+    // until kernel code is reached from an interrupt rather than from a
+    // system call: a handler does not swap GS, so it sees whatever the
+    // interrupted program had there - nothing, for a program with no
+    // thread block. The index sits at offset 0x18 of the block, so the
+    // fault was a read of address 0x18, which is what it looked like.
+    crate::percpu::core_index()
+}
 
 /// # Safety
-/// Single core, interrupts disabled around every use. Both of those stop
-/// being true in phase 3c and this becomes per-CPU state behind a lease.
+/// Interrupts disabled around every use, or preemption held off. The
+/// list belongs to this core alone, so no other core can be inside it.
 unsafe fn threads() -> &'static mut Threads {
-    unsafe { (*(&raw mut THREADS)).as_mut().expect("threads not initialised") }
+    let cpu = which_core();
+    unsafe {
+        let at = (*(&raw const THREADS))[cpu];
+        assert!(!at.is_null(), "this core has no thread list");
+        &mut *at
+    }
 }
 
 /// Whether there is a scheduler at all yet.
@@ -319,21 +378,52 @@ unsafe fn threads() -> &'static mut Threads {
 /// panicked. A waker must be safe to call at any moment, because the
 /// thing it is reporting can happen at any moment.
 pub fn ready() -> bool {
-    unsafe { (*(&raw const THREADS)).is_some() }
+    unsafe { !(*(&raw const THREADS))[which_core()].is_null() }
 }
 
+/// Gives this core a thread list, with whatever is executing as its
+/// first thread.
+///
+/// Called once per core. The first thread is not created, it is
+/// *captured*: the context already running becomes thread zero, so the
+/// core can switch away from it and back.
 pub fn init() {
+    let cpu = which_core();
+    let mut list: [Option<Thread>; PER_CORE] = [const { None }; PER_CORE];
+    list[0] = Some(Thread::current("main"));
+    // Leaked on purpose. Other cores hold a pointer to this and walk it
+    // without a lock, so it must outlive everything and never move.
+    let held = Box::leak(Box::new(Threads {
+        list,
+        used: core::sync::atomic::AtomicUsize::new(1),
+        current: 0,
+        switches: 0,
+    }));
     unsafe {
-        *(&raw mut THREADS) = Some(Threads {
-            list: alloc::vec![Thread::current("main")],
-            current: 0,
-            switches: 0,
-        });
+        (*(&raw mut THREADS))[cpu] = held as *mut Threads;
+    }
+}
+
+/// Puts a thread in this core's next free slot, and says which.
+fn place(th: Thread) -> Option<usize> {
+    use core::sync::atomic::Ordering;
+    unsafe {
+        let t = threads();
+        let used = t.used.load(Ordering::Relaxed);
+        if used >= PER_CORE {
+            return None;
+        }
+        // The slot is filled before the count rises. A waker reading the
+        // count with acquire therefore never sees a slot that is not
+        // yet written - which is the whole of the handshake.
+        t.list[used] = Some(th);
+        t.used.store(used + 1, Ordering::Release);
+        Some(used)
     }
 }
 
 pub fn spawn(name: &'static str, entry: extern "C" fn() -> !) {
-    unsafe { threads().list.push(Thread::new(name, entry)) }
+    place(Thread::new(name, entry));
 }
 
 /// Spawns a thread with something to start from.
@@ -349,8 +439,8 @@ pub fn spawn_with(name: &'static str, entry: extern "C" fn() -> !, arg: u64) -> 
         let t = threads();
         let mut th = Thread::new(name, entry);
         th.start_arg = arg;
-        t.list.push(th);
-        t.list.len() - 1
+        let _ = t;
+        place(th).unwrap_or(usize::MAX)
     }
 }
 
@@ -358,7 +448,7 @@ pub fn spawn_with(name: &'static str, entry: extern "C" fn() -> !, arg: u64) -> 
 pub fn start_arg() -> u64 {
     unsafe {
         let t = threads();
-        t.list[t.current].start_arg
+        t.list[t.current].as_ref().map(|th| th.start_arg).unwrap_or(0)
     }
 }
 
@@ -369,7 +459,7 @@ pub fn start_arg() -> u64 {
 pub fn status(slot: usize) -> u64 {
     unsafe {
         let t = threads();
-        t.list.get(slot).map(|th| th.status).unwrap_or(0)
+        t.list.get(slot).and_then(|th| th.as_ref()).map(|th| th.status).unwrap_or(0)
     }
 }
 
@@ -378,7 +468,7 @@ pub fn status(slot: usize) -> u64 {
 pub fn set_status(slot: usize, status: u64) {
     unsafe {
         let t = threads();
-        if let Some(th) = t.list.get_mut(slot) {
+        if let Some(th) = t.list.get_mut(slot).and_then(|th| th.as_mut()) {
             th.status = status;
         }
     }
@@ -387,7 +477,7 @@ pub fn set_status(slot: usize, status: u64) {
 pub fn finished(slot: usize) -> bool {
     unsafe {
         let t = threads();
-        t.list.get(slot).map(|th| th.done).unwrap_or(true)
+        t.list.get(slot).and_then(|th| th.as_ref()).map(|th| th.done).unwrap_or(true)
     }
 }
 
@@ -401,7 +491,9 @@ pub fn set_teb(at: u64) {
     unsafe {
         let t = threads();
         let i = t.current;
-        t.list[i].teb = at;
+        if let Some(th) = t.list[i].as_mut() {
+            th.teb = at;
+        }
     }
 }
 
@@ -440,21 +532,55 @@ pub enum Wait {
     Until(u64),
 }
 
+impl Wait {
+    /// One word, so a core that does not own the waiting thread can
+    /// compare and clear it with a single atomic operation.
+    ///
+    /// A tag in the top byte and the subject underneath. `Until` carries
+    /// a full 64-bit deadline that will not fit beside a tag - and does
+    /// not need to, because nothing ever wakes an `Until`: the scheduler
+    /// compares it against the clock, and the deadline lives in
+    /// `waiting_until` where only the owning core touches it.
+    pub fn pack(self) -> u64 {
+        let (tag, subject): (u64, u64) = match self {
+            Wait::PipeData(n) => (1, n as u64),
+            Wait::PipeRoom(n) => (2, n as u64),
+            Wait::Thread(n) => (3, n as u64),
+            Wait::Disk(n) => (4, n as u64),
+            Wait::Until(_) => (5, 0),
+        };
+        (tag << 56) | (subject & 0x00FF_FFFF_FFFF_FFFF)
+    }
+
+    /// Whether a packed word is an `Until`, which is the one wait the
+    /// scheduler resolves itself.
+    fn packed_is_until(packed: u64) -> bool {
+        packed >> 56 == 5
+    }
+}
+
 impl Thread {
     /// Whether this thread can be given a core.
     fn runnable(&self) -> bool {
+        use core::sync::atomic::Ordering;
         if self.done {
             return false;
         }
-        match self.waiting {
-            Some(Wait::Until(when)) if self.asleep => crate::time::cycles() >= when,
-            // Armed but not yet asleep is still runnable: the thread has
-            // said what it wants and has not stopped for it.
-            _ if !self.asleep => true,
-            // Asleep. Woken by its backstop if nothing else woke it,
-            // which should be rare now that arming comes first.
-            _ => crate::time::cycles() >= self.waiting_until,
+        let packed = self.waiting.load(Ordering::Acquire);
+        let asleep = self.asleep.load(Ordering::Acquire);
+        if packed == 0 || !asleep {
+            // Nothing wanted, or armed and not yet stopped for it: the
+            // thread has said what it wants and has not given up the
+            // core, so it is still runnable.
+            return true;
         }
+        if Wait::packed_is_until(packed) {
+            return crate::time::cycles() >= self.waiting_until;
+        }
+        // Asleep for something a waker names. Woken by its backstop if
+        // nothing else woke it, which should be rare now that arming
+        // comes first.
+        crate::time::cycles() >= self.waiting_until
     }
 }
 
@@ -467,11 +593,18 @@ impl Thread {
 /// bug this ordering exists to prevent, and the one that cost a run of
 /// the pipe check before it was understood.
 pub fn arm(reason: Wait) {
+    use core::sync::atomic::Ordering;
     unsafe {
         let t = threads();
         let current = t.current;
-        t.list[current].waiting = Some(reason);
-        t.list[current].asleep = false;
+        let Some(th) = t.list[current].as_mut() else { return };
+        th.waiting.store(reason.pack(), Ordering::Release);
+        th.asleep.store(false, Ordering::Release);
+        if let Wait::Until(when) = reason {
+            // The only wait whose subject does not fit beside its tag,
+            // and the only one no waker names.
+            th.waiting_until = when;
+        }
     }
 }
 
@@ -489,14 +622,25 @@ pub fn sleep() {
     // call site.
     let bound = crate::time::ms(1).max(1);
     let armed = unsafe {
+        use core::sync::atomic::Ordering;
         let t = threads();
         let current = t.current;
-        if t.list[current].waiting.is_some() {
-            t.list[current].asleep = true;
-            t.list[current].waiting_until = crate::time::cycles() + bound;
-            true
-        } else {
-            false
+        match t.list[current].as_mut() {
+            Some(th) => {
+                let packed = th.waiting.load(Ordering::Acquire);
+                if packed != 0 {
+                    // An `Until` already holds its own deadline and must
+                    // not have it shortened to the backstop.
+                    if !Wait::packed_is_until(packed) {
+                        th.waiting_until = crate::time::cycles() + bound;
+                    }
+                    th.asleep.store(true, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
         }
     };
     if armed {
@@ -506,12 +650,15 @@ pub fn sleep() {
 
 /// Stops arming, for a thread that has got what it wanted.
 pub fn disarm() {
+    use core::sync::atomic::Ordering;
     unsafe {
         let t = threads();
         let current = t.current;
-        t.list[current].waiting = None;
-        t.list[current].asleep = false;
-        t.list[current].waiting_until = 0;
+        if let Some(th) = t.list[current].as_mut() {
+            th.waiting.store(0, Ordering::Release);
+            th.asleep.store(false, Ordering::Release);
+            th.waiting_until = 0;
+        }
     }
 }
 
@@ -521,18 +668,39 @@ pub fn disarm() {
 /// function's business, and a waker that picks wrongly leaves a thread
 /// asleep with its condition true.
 pub fn wake(reason: Wait) {
-    if !ready() {
-        // Nothing can be waiting, because nothing can wait yet. The
-        // thing being reported still happened and whoever is polling for
-        // it will see it.
-        return;
-    }
-    unsafe {
-        let t = threads();
-        for th in t.list.iter_mut() {
-            if th.waiting == Some(reason) {
-                th.waiting = None;
-                th.asleep = false;
+    use core::sync::atomic::Ordering;
+    let want = reason.pack();
+    // Every core, not just this one. The thing being reported happened
+    // wherever the device interrupted or the writer was running, and the
+    // thread that cared is in whichever core's list it was created on -
+    // which is a different question entirely. A waker that searched only
+    // its own core left threads asleep on other cores holding conditions
+    // that were already true.
+    //
+    // No lock is taken, and none can be: `yield_now` holds raw pointers
+    // into a list across a stack switch, so a waker that waited for a
+    // lock would wait for a thread that cannot answer until it is
+    // scheduled. The two fields touched here are atomic for exactly this
+    // reason, and the slots themselves never move - a fixed array rather
+    // than a growing one, so a list cannot be reallocated out from under
+    // this scan.
+    for cpu in 0..crate::percpu::MAX_CPUS {
+        let at = unsafe { (*(&raw const THREADS))[cpu] };
+        if at.is_null() {
+            continue;
+        }
+        let t = unsafe { &*at };
+        let used = t.used.load(Ordering::Acquire);
+        for slot in 0..used.min(PER_CORE) {
+            let Some(th) = t.list[slot].as_ref() else {
+                continue;
+            };
+            if th
+                .waiting
+                .compare_exchange(want, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                th.asleep.store(false, Ordering::Release);
             }
         }
     }
@@ -588,7 +756,7 @@ pub fn yield_now() {
 
     unsafe {
         let t = threads();
-        let n = t.list.len();
+        let n = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
         if n < 2 {
             if was_on {
                 x86_64::instructions::interrupts::enable();
@@ -599,7 +767,7 @@ pub fn yield_now() {
         let mut to = from;
         for step in 1..=n {
             let i = (from + step) % n;
-            if t.list[i].runnable() {
+            if t.list[i].as_ref().is_some_and(|th| th.runnable()) {
                 to = i;
                 break;
             }
@@ -609,8 +777,10 @@ pub fn yield_now() {
         // again, which is the behaviour everything had before there was
         // any waiting at all.
         if to == from {
-            t.list[from].waiting = None;
-            t.list[from].asleep = false;
+            if let Some(th) = t.list[from].as_ref() {
+                th.waiting.store(0, core::sync::atomic::Ordering::Release);
+                th.asleep.store(false, core::sync::atomic::Ordering::Release);
+            }
             if was_on {
                 x86_64::instructions::interrupts::enable();
             }
@@ -629,13 +799,24 @@ pub fn yield_now() {
         // left holding. Setting it up for the thread we are going to,
         // while still standing on the thread we are leaving, is the
         // only arrangement that covers both.
-        save_vectors(&mut t.list[from]);
-        install(&t.list[to]);
-
         // Raw pointers because both borrows are live across the switch,
         // and one of them is on a stack that is about to stop existing.
-        let save: *mut Context = &mut t.list[from].ctx;
-        let load: *const Context = &t.list[to].ctx;
+        // Taken before anything else touches the slots, so the borrow
+        // checker is not asked to hold two mutable paths at once.
+        let save: *mut Context = match t.list[from].as_mut() {
+            Some(th) => {
+                save_vectors(th);
+                &mut th.ctx
+            }
+            None => return,
+        };
+        let load: *const Context = match t.list[to].as_ref() {
+            Some(th) => {
+                install(th);
+                &th.ctx
+            }
+            None => return,
+        };
         switch(save, load, flags);
     }
     // Interrupts are back to whatever `flags` promised: `popfq` on the
@@ -652,7 +833,9 @@ pub unsafe fn attach_process(p: *mut crate::process::Process) {
     unsafe {
         let t = threads();
         let i = t.current;
-        t.list[i].process = p;
+        if let Some(th) = t.list[i].as_mut() {
+            th.process = p;
+        }
     }
 }
 
@@ -672,8 +855,11 @@ pub unsafe fn swap_process(p: *mut crate::process::Process) -> *mut crate::proce
     unsafe {
         let t = threads();
         let i = t.current;
-        let was = t.list[i].process;
-        t.list[i].process = p;
+        let Some(th) = t.list[i].as_mut() else {
+            return core::ptr::null_mut();
+        };
+        let was = th.process;
+        th.process = p;
         was
     }
 }
@@ -682,7 +868,9 @@ pub fn detach_process() {
     unsafe {
         let t = threads();
         let i = t.current;
-        t.list[i].process = core::ptr::null_mut();
+        if let Some(th) = t.list[i].as_mut() {
+            th.process = core::ptr::null_mut();
+        }
     }
 }
 
@@ -690,7 +878,7 @@ pub fn detach_process() {
 pub fn landing_stack_top() -> u64 {
     unsafe {
         let t = threads();
-        t.list[t.current].kernel_stack
+        t.list[t.current].as_ref().map(|th| th.kernel_stack).unwrap_or(0)
     }
 }
 
@@ -919,13 +1107,19 @@ pub fn deferred() -> u64 {
 
 /// Threads that still want the core.
 pub fn runnable() -> usize {
-    unsafe { threads().list.iter().filter(|t| !t.done).count() }
+    unsafe {
+        let t = threads();
+        let used = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
+        t.list[..used].iter().filter(|th| th.as_ref().is_some_and(|th| !th.done)).count()
+    }
 }
 
 pub fn finish() -> ! {
     let which = unsafe {
         let t = threads();
-        t.list[t.current].done = true;
+        if let Some(th) = t.list[t.current].as_mut() {
+            th.done = true;
+        }
         t.current
     };
     // Whoever was waiting for this one. Without it a joiner sleeps until
@@ -957,7 +1151,10 @@ pub fn return_slot() -> u64 {
     unsafe {
         let t = threads();
         let i = t.current;
-        &t.list[i].return_rsp as *const u64 as u64
+        match t.list[i].as_ref() {
+            Some(th) => &th.return_rsp as *const u64 as u64,
+            None => 0,
+        }
     }
 }
 
@@ -965,7 +1162,7 @@ pub fn return_slot() -> u64 {
 pub fn return_point() -> u64 {
     unsafe {
         let t = threads();
-        t.list[t.current].return_rsp
+        t.list[t.current].as_ref().map(|th| th.return_rsp).unwrap_or(0)
     }
 }
 
@@ -974,6 +1171,8 @@ pub fn finish_thread() {
     unsafe {
         let t = threads();
         let i = t.current;
-        t.list[i].done = true;
+        if let Some(th) = t.list[i].as_mut() {
+            th.done = true;
+        }
     }
 }

@@ -683,3 +683,35 @@ And: ask the machine before reasoning about it. `info registers` on a
 stuck emulator is two minutes and gives an address and a flags word.
 Three boots of hypotheses gave nothing. The instruction pointer was
 available the entire time.
+
+## Asking GS which core this is
+
+Giving each core its own thread list needs one thing first: a core has to
+be able to say which core it is. The obvious answer is the per-CPU block,
+which is what GS points at, so `which_core` read `percpu::this().index`.
+
+It page faulted on a read of address 0x18. `index` sits at offset 0x18 of
+`CpuLocal`, and the register holding the base was zero.
+
+GS holds the per-CPU block while the kernel runs *from a system call*,
+because the entry stub swaps it. An interrupt handler swaps nothing - so
+kernel code reached from the timer while a program was running sees the
+program's GS, and a program with no thread block of its own leaves it at
+zero. The scheduler is reached from the timer. That is the whole of it.
+
+`percpu.rs` says so, in a comment above the static that exists for this
+very reason: "Reading it out of GS works for exactly as long as GS holds
+it, which stops being true the moment ring 3 has a thread block of its
+own." The warning was already written, by this project, about this
+exact register, and it did not stop the same mistake being made again
+four hundred lines away.
+
+The fix is the instruction built for the question. IA32_TSC_AUX is
+per-core, nothing else uses it, and `rdtscp` returns it in one
+instruction with no segment base involved. Each core writes its index
+there when it starts.
+
+Worth keeping: a comment warning about a hazard protects the code it sits
+next to and nothing else. The thing that would have caught this is the
+question "what does this read depend on, and is that true everywhere it
+runs" - which is cheap to ask and was not asked.

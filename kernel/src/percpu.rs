@@ -198,6 +198,22 @@ pub unsafe fn install(block: *mut CpuLocal) {
         SS::set_reg(b.data);
         load_tss(b.tss_sel);
         BLOCK.store(block as u64, Ordering::Release);
+        // Which core this is, in a register the processor hands back
+        // without being asked nicely.
+        //
+        // GS cannot answer that question everywhere. It holds this block
+        // while the kernel runs *from a system call*, because the stub
+        // swaps it - but an interrupt handler does not swap anything, so
+        // kernel code reached from the timer while a program was running
+        // sees the program's GS. Reading the core index out of it there
+        // gives whatever the program put in GS, which for a program with
+        // no thread block is zero - and the index lives at offset 0x18,
+        // so it faults reading address 0x18. It did exactly that.
+        //
+        // IA32_TSC_AUX exists for this. `rdtscp` and `rdpid` return it
+        // alongside the clock, it is per-core, nothing else uses it, and
+        // no segment base is involved.
+        Msr::new(0xC000_0103).write(b.index as u64);
         GsBase::write(VirtAddr::new(block as u64));
         // KERNEL_GS_BASE too, so a future swapgs from user mode finds the
         // same block rather than whatever was left there.
@@ -313,6 +329,25 @@ pub fn apply_class() {
     if crate::cat::current_class() != want {
         unsafe { crate::cat::assign(want) };
     }
+}
+
+/// Which core this is, without going through GS.
+///
+/// One instruction and no assumptions about what any segment register
+/// currently holds. See `install` for why that matters.
+#[inline(always)]
+pub fn core_index() -> usize {
+    let aux: u32;
+    unsafe {
+        core::arch::asm!(
+            "rdtscp",
+            out("ecx") aux,
+            out("eax") _,
+            out("edx") _,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    aux as usize
 }
 
 pub fn installed() -> u64 {
