@@ -346,37 +346,55 @@ mapping path. Design for it in phase 2, use it in phase 4.
 Done, and then measured on the laptop rather than argued about - which
 changed how much it matters. `tlbcost` at the prompt walks a chain of
 pointers one link per 4 KiB page, with and without a CR3 write between
-passes, so the difference is the cost of fetching the translations again:
+passes, and - since AMD's performance counters went in - counts the page
+walks a flush forces rather than inferring them from a stopwatch.
 
-  - Below about 2048 pages, refilling one page's translation costs
-    **2 to 12 cycles**. For a program touching a thousand pages between
-    switches that is 0.6 to 3.6 microseconds per switch, and at three
-    thousand switches a second - a busy desktop with a browser, which is
-    dozens of processes - somewhere between a fifth of a percent and one
-    percent of a core.
-  - Above about 2048 pages the cost per page stops being paid, because
-    the translation buffer is full either way and a flush takes away
-    something already gone. That knee is this processor's L2 capacity for
-    4 KiB translations, measured rather than looked up, and Zen 3's is
-    documented at 2048 entries.
+The counted version validates against a number known in advance, which
+is the only reason any of it can be believed: at 256 and at 1024 pages
+the walks without a flush come back **zero** and the walks after one come
+back **exactly 256 and exactly 1024**.
 
-So PCID is worth under one percent here, and the processor does not have
-it anyway. The honest conclusion is that it was never the thing worth
-worrying about: the same machine's contention measurement shows a
+  - A forced page walk costs **4 to 12 cycles**. Higher when the data
+    access would have hit cache, lower when it would have missed anyway
+    and the walk's own memory traffic overlaps with it.
+  - So a switch costs a program about a microsecond: 0.93 us for a 1 MB
+    working set, 1.24 us for 4 MB, 1.87 us for 8 MB. At three thousand
+    switches a second - a desktop with a browser, which is dozens of
+    processes - that is **a third of a percent of one core**.
+  - Without a flush the walks stay at zero until about 2048 pages and
+    then climb to the page count. That is the second-level translation
+    buffer's capacity, measured directly rather than read off a
+    datasheet, and Zen 3's is documented at 2048 entries for 4 KiB pages.
+
+So PCID was worth a third of a percent here, and the processor does not
+have it anyway. The honest conclusion is that it was never the thing
+worth worrying about: the same machine's contention measurement shows a
 neighbour hammering memory costing **642%** on shared-cache work. Three
 orders of magnitude apart. The lease and the cache-partition levers are
 aimed at the one that matters.
 
-The instrument's limits, since the numbers above have them: the flush
-column bounces by a factor of three between adjacent sizes while each
-individual timing repeats to within one percent. Both walks past a few
-hundred pages are bound by L2 data latency - one link per page means the
-data footprint grows with the translation footprint, and 4096 links is
-256 KiB - so the translation part is a small share of a large number and
-the difference is not a stable quantity. It bounds the answer; it does
-not give a figure to quote. Tightening it means counting translation
-misses directly, which means AMD performance counters: `pmu.rs` reads
-CPUID leaf 0xA, which is Intel's, so this machine reports no PMU at all.
+Two things the measurement found that were not being looked for, and
+both are limits on it:
+
+**The first-level buffer holds 64 entries.** Counting *reloads* rather
+than walks showed a flush changing nothing at all, which looked like a
+broken counter and was a correct one: above 64 pages every access misses
+the first level either way. What a flush changes is whether the second
+level answers or the page tables have to be walked. That distinction is
+the whole measurement and it was invisible until the counter made it
+visible.
+
+**Zen coalesces adjacent translations.** The unit mask for coalesced
+entries carries real traffic here - several hundred of them - because the
+frames behind this window come from a bump allocator and are largely
+contiguous, so the hardware folds runs of 4 KiB entries into single TLB
+entries. It is why the walk counts above 2048 pages fall short of the
+page count. A program's pages are not usually contiguous, so the real
+figure is a little worse than this one.
+
+And the page tables in this test are small enough to stay hot in cache,
+so 4 to 12 cycles is a floor rather than a typical cost. A walk against
+cold page tables is several memory accesses.
 
 **Huge page support in the page tables from day one.** 2MB pages collapse TLB
 pressure for anything with a large working set. A virtual memory layer written
