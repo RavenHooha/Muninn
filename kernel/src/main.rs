@@ -2179,30 +2179,47 @@ fn graphics(all: &[pci::Device]) {
         Some(at) => {
             serial_println!("  the screen the firmware left is {} KiB at {:#x}",
                 fb_len / 1024, at);
-            let mut named = false;
+            // The nearest window at or below it wins, rather than every
+            // window it happens to sit above.
+            //
+            // The first version called anything within a gigabyte a
+            // match and so announced two different adapters as driving
+            // the same panel, which cannot both be true. Base address
+            // sizes are not probed here - that means writing to a live
+            // card - so "inside" cannot be answered exactly, and the
+            // honest substitute is "closest", with the distance printed
+            // so a reader can judge it. The two apertures here turned
+            // out to be adjacent: one ends where the other begins.
+            let mut best: Option<(u64, &pci::Device, u8)> = None;
             for d in all.iter().filter(|d| d.class == 0x03) {
                 let mut n = 0u8;
                 while n < 6 {
                     let raw = d.at.read(0x10 + n * 4);
                     let sixty_four = raw & 1 == 0 && (raw >> 1) & 0b11 == 0b10;
                     if let Some(bar) = d.bar(n) {
-                        // Sizes are not probed - that means writing to a
-                        // card which may be driving this very screen -
-                        // so this asks whether the screen sits just
-                        // above a window rather than inside a known one.
-                        if bar != 0 && at >= bar && at - bar < (1 << 30) {
-                            serial_println!(
-                                "  it is in {:04x}:{:04x}'s bar{}, {:#x} into it - that \
-adapter is driving the panel", d.vendor, d.id, n, at - bar);
-                            named = true;
+                        if bar != 0 && raw & 1 == 0 && at >= bar {
+                            let into = at - bar;
+                            if best.is_none_or(|(b, _, _)| into < b) {
+                                best = Some((into, d, n));
+                            }
                         }
                     }
                     n += if sixty_four { 2 } else { 1 };
                 }
             }
-            if !named {
-                serial_println!("  it is in none of their windows, so the firmware is \
-scanning out of ordinary memory and no adapter here is obviously driving it");
+            match best {
+                Some((into, d, n)) => {
+                    serial_println!(
+                        "  it is {:#x} into {:04x}:{:04x}'s bar{} - that adapter is \
+driving the panel", into, d.vendor, d.id, n);
+                    if into != 0 {
+                        serial_println!("  (not at the start of that window, so the \
+sizes would have to be probed to be certain - and probing writes to a card that may \
+be painting this screen)");
+                    }
+                }
+                None => serial_println!("  it is above none of their windows, so the \
+firmware is scanning out of ordinary memory"),
             }
         }
         None => serial_println!("  the screen's physical address could not be worked out"),
