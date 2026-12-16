@@ -346,3 +346,215 @@ pub fn strings(plain: &[u8], least: usize) -> Vec<alloc::string::String> {
     }
     out
 }
+
+// ---------------------------------------------------------------
+// Compression
+// ---------------------------------------------------------------
+//
+// ## Why a compressor exists here at all
+//
+// Nothing in this kernel needs to *produce* a binary MOF. This is
+// written for two reasons, and the engineering one is the better of
+// them.
+//
+// A decompressor validated against one sample is a decompressor
+// validated against one sample. The laptop's blob is 2,608 bytes and
+// exercises whatever subset of the format ASUS's tooling happened to
+// emit - which is certainly not matches at every offset boundary, not
+// the maximum length of 512, and not a long run encoded as a
+// self-overlapping copy. Those are precisely the cases a decoder gets
+// wrong. With a compressor, any input becomes a test: compress it,
+// decompress it, compare. Disagreement is a bug in one half or the
+// other, and either way it is a bug worth having found.
+//
+// The second reason is provenance. The published implementation of
+// this format decompresses only. There is nothing to have copied here,
+// so this half is unambiguously original - which settles a question
+// about the other half that the other half's own differences only
+// argued.
+
+/// Writes bits, least significant first - the mirror of `Bits`.
+struct Writer {
+    out: Vec<u8>,
+    bit: usize,
+}
+
+impl Writer {
+    fn new() -> Writer {
+        Writer { out: Vec::new(), bit: 0 }
+    }
+
+    /// The low `n` bits of `value`, least significant first.
+    fn push(&mut self, value: u32, n: u32) {
+        for i in 0..n {
+            if self.bit % 8 == 0 {
+                self.out.push(0);
+            }
+            if (value >> i) & 1 != 0 {
+                let last = self.out.len() - 1;
+                self.out[last] |= 1 << (self.bit % 8);
+            }
+            self.bit += 1;
+        }
+    }
+}
+
+/// The longest match is 512 bytes, because the length code runs out of
+/// bands at nine.
+pub const LONGEST: usize = 512;
+/// The furthest back a match may reach. 4415 is the sync mark, so the
+/// last usable offset is one less.
+pub const FURTHEST: usize = 4414;
+/// A match of two bytes already costs fewer bits than two literals -
+/// nine against eighteen at the shortest offset, sixteen against
+/// eighteen at the longest - so there is no length too short to be
+/// worth taking.
+pub const SHORTEST: usize = 2;
+
+/// Emit a length: `n` zeroes, a one, then `n` bits of value.
+fn put_length(w: &mut Writer, len: usize) {
+    // len = 2^n + 1 + v, so n is the band and v the position in it.
+    let mut n = 0u32;
+    while (1usize << (n + 1)) + 1 <= len {
+        n += 1;
+    }
+    let v = len - (1usize << n) - 1;
+    w.push(0, n);
+    w.push(1, 1);
+    if n > 0 {
+        w.push(v as u32, n);
+    }
+}
+
+/// Emit a match.
+fn put_match(w: &mut Writer, offset: usize, len: usize) {
+    if offset <= 63 {
+        w.push(0, 2);
+        w.push(offset as u32, 6);
+    } else if offset <= 319 {
+        w.push(3, 2);
+        w.push(0, 1);
+        w.push((offset - 64) as u32, 8);
+    } else {
+        w.push(3, 2);
+        w.push(1, 1);
+        w.push((offset - 320) as u32, 12);
+    }
+    put_length(w, len);
+}
+
+/// Emit one byte as a literal. The format splits literals by their top
+/// bit, which costs the same nine bits either way.
+fn put_literal(w: &mut Writer, b: u8) {
+    if b & 0x80 != 0 {
+        w.push(1, 2);
+    } else {
+        w.push(2, 2);
+    }
+    w.push(u32::from(b & 0x7F), 7);
+}
+
+/// The longest match for `at`, searched back through `window`.
+///
+/// Among matches of equal length the nearest wins, because a nearer
+/// offset is encoded in fewer bits. Candidates come from a table of
+/// where each two-byte pair was last seen, newest first, which is
+/// bounded so that highly repetitive input cannot make this quadratic.
+fn longest_match(data: &[u8], at: usize, chain: &[usize]) -> Option<(usize, usize)> {
+    let limit = (data.len() - at).min(LONGEST);
+    if limit < SHORTEST {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for &candidate in chain {
+        if candidate >= at {
+            continue;
+        }
+        let offset = at - candidate;
+        if offset > FURTHEST {
+            break;
+        }
+        let mut len = 0;
+        // A match may read bytes this copy is itself producing - the
+        // decoder copies one at a time, so offset 1 over 300 bytes is
+        // one byte repeated. Comparing against `data` rather than
+        // against the output makes that fall out for free.
+        while len < limit && data[candidate + len] == data[at + len] {
+            len += 1;
+        }
+        if len >= SHORTEST {
+            match best {
+                Some((_, b)) if b >= len => {}
+                _ => best = Some((offset, len)),
+            }
+        }
+        if best.map_or(false, |(_, l)| l == limit) {
+            break;
+        }
+    }
+    best
+}
+
+/// Compress into a DS-01 stream, header and trailer included.
+pub fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new();
+    // "DS", then a version stored big-endian.
+    w.push(0x5344, 16);
+    w.push(0x0100, 16);
+
+    // Where each two-byte pair was last seen. Two bytes because that
+    // is the shortest match worth emitting.
+    const SLOTS: usize = 1 << 16;
+    const DEPTH: usize = 24;
+    let mut recent: Vec<Vec<usize>> = Vec::new();
+    recent.resize_with(SLOTS, Vec::new);
+
+    let key = |d: &[u8], i: usize| -> usize {
+        usize::from(d[i]) | (usize::from(d[i + 1]) << 8)
+    };
+
+    let mut at = 0usize;
+    while at < data.len() {
+        let found = if at + 1 < data.len() {
+            longest_match(data, at, &recent[key(data, at)])
+        } else {
+            None
+        };
+        let step = match found {
+            Some((offset, len)) => {
+                put_match(&mut w, offset, len);
+                len
+            }
+            None => {
+                put_literal(&mut w, data[at]);
+                1
+            }
+        };
+        // Record every position stepped over, not just the first -
+        // a match that skips ten bytes still leaves ten places a
+        // later match could usefully point at.
+        for i in at..(at + step).min(data.len().saturating_sub(1)) {
+            let slot = &mut recent[key(data, i)];
+            slot.insert(0, i);
+            slot.truncate(DEPTH);
+        }
+        at += step;
+    }
+
+    // Sign off with the sync mark: tag 3, long form, every offset bit
+    // set - fifteen ones.
+    w.push(0x7FFF, 15);
+    w.out
+}
+
+/// Wrap compressed data in a `FOMB` container.
+pub fn pack(data: &[u8]) -> Vec<u8> {
+    let stream = deflate(data);
+    let mut out = Vec::with_capacity(stream.len() + 16);
+    out.extend_from_slice(b"FOMB");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&stream);
+    out
+}

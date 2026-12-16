@@ -1378,6 +1378,18 @@ fn show_mof(bytes: &[u8]) {
         Ok((plain, signed)) => {
             crate::println!("        unpacked to {} bytes{}",
                 plain.len(), if signed { "" } else { " (no final sync mark)" });
+            // The codec against itself, on real data, on the machine.
+            // Compressing what was just decompressed and reading it
+            // back exercises both halves - and if the two sizes land
+            // near each other, this understands the format the way
+            // whatever produced the blob did.
+            let again = crate::bmof::pack(&plain);
+            let agrees = matches!(crate::bmof::unpack(&again),
+                Ok((ref back, _)) if *back == plain);
+            crate::println!("        recompressed to {} bytes (theirs: {}), round trip {}",
+                again.len(), bytes.len(),
+                if agrees { "matches" } else { "DISAGREES" });
+
             let names = crate::bmof::strings(&plain, 4);
             crate::println!("        {} strings inside:", names.len());
             let mut line = alloc::string::String::new();

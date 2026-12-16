@@ -909,6 +909,40 @@ widths, offset biases, the length series - which are facts about an
 encoding rather than anybody's expression of it. The file says so in
 its own header.
 
+**The other half of the codec.** Nothing in Muninn needs to *produce*
+a binary MOF, and `bmof.rs` compresses anyway, for a reason that is
+about testing rather than about MOFs.
+
+A decompressor checked against one sample is checked against one
+sample. The laptop's blob exercises whatever subset of the format
+ASUS's tooling emitted - not matches at every offset boundary, not the
+maximum length of 512, and not a long run encoded as a copy that reads
+the bytes it is still writing. Those are the cases a decoder gets
+wrong. With a compressor, any input is a test: compress, decompress,
+compare, and a disagreement is a bug in one half or the other.
+
+359 cases pass and none fail - every offset boundary either side of 64
+and 320 where the tag changes, 4414 where the sync mark begins, every
+length band from 2 to 512 and the splits past it, self-overlapping
+runs, both literal paths, and 300 generated cases across alphabet
+sizes.
+
+Two results carry weight on their own. Incompressible data expands by
+exactly the predicted amount - 4,096 random bytes to 4,591, where nine
+bits a literal predicts 4,608 - which a misread tag width would spoil.
+And compressing the laptop's own 13,774-byte MOF gives 2,607 bytes
+where ASUS's tooling gave 2,608. Agreement to within one byte on real
+data, from an implementation written separately, says the model of
+what each token costs is the same model. Decoding their stream only
+ever showed the format was readable.
+
+The `wmi` command does this on the machine too: decompress the real
+blob, recompress it, read it back, and print both sizes together.
+
+It also settles the provenance question as a side effect. The
+published implementation decompresses only, so there is nothing this
+half could have been taken from.
+
 **Still to do: calling it.** The MOF gives the method names and the
 shape of their parameters; turning that into a call needs the
 `WmiMethodId` values parsed out of the class structure rather than
