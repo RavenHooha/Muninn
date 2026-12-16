@@ -241,6 +241,17 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // is zero, which is true exactly here and stops being true the
     // moment the kernel's own tables are given their tag - which is the
     // last thing this does.
+    //
+    // Announced before it happens, not after. No emulator implements
+    // this, so the first machine ever to run it is a real one, and if
+    // setting the bit or loading a tagged CR3 goes wrong there is no
+    // fault handler that survives it - the machine resets with whatever
+    // was last on the screen. Saying what is about to be attempted makes
+    // that last line name the thing that failed instead of naming
+    // whatever happened to come before it.
+    if tlb::examine().0 {
+        println!("  tagged tlb     switching on, for the first time on this machine");
+    }
     if tlb::enable_on_this_core() {
         println!("  tagged tlb     on - an address-space switch no longer empties it");
     } else if let Some(why) = tlb::why_not() {
