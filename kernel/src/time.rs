@@ -227,3 +227,15 @@ pub fn ms_since(then: u64) -> u64 {
     let per_ms = ms(1).max(1);
     (now - then) / per_ms
 }
+
+/// Busy-waits for a number of milliseconds.
+///
+/// For device bring-up, where there is no scheduler to yield to yet and
+/// the wait is a handful of milliseconds once. Anything in the running
+/// system should sleep instead - this holds the core.
+pub fn spin_ms(n: u64) {
+    let began = cycles();
+    while ms_since(began) < n {
+        core::hint::spin_loop();
+    }
+}

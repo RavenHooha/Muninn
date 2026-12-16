@@ -26,6 +26,12 @@ args = [
     "-device", "usb-kbd,bus=xhci.0",
     "-drive", f"file={ROOT}/target/muninn-stick.img,if=none,id=stick,format=raw",
     "-device", "usb-storage,bus=xhci.0,drive=stick",
+    # A network card, and a network behind it. `user` mode gives the
+    # guest a gateway, a DHCP server and a way out to the real internet
+    # without needing anything of the host - which is what makes the
+    # protocols testable on every run instead of once a reboot.
+    "-netdev", "user,id=net0",
+    "-device", "e1000,netdev=net0",
     "-serial", f"tcp:127.0.0.1:{PORT},server,nowait",
     "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait",
     "-m", "4096M", "-no-reboot", "-display", "none",

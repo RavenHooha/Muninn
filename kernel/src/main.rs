@@ -40,6 +40,7 @@ pub static LATENCY: Latency = Latency(
     core::sync::atomic::AtomicU64::new(0),
 );
 pub mod diag;
+pub mod e1000;
 pub mod elf;
 pub mod exec;
 mod fat;
@@ -52,6 +53,7 @@ pub mod input;
 pub mod lease;
 pub mod memory;
 pub mod msc;
+pub mod net;
 pub mod noise;
 pub mod nvme;
 pub mod pci;
@@ -342,6 +344,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         .unwrap_or(1);
 
     let mut disk = devices(&mut mapper, frames);
+    the_network_card(&mut mapper, frames);
 
     usb_bringup(&mut mapper, frames);
     input::survey(&mut mapper, frames);
@@ -4140,4 +4143,127 @@ fn the_standard_library() {
             check::record("the C++ standard library runs", false, "it ended unexpectedly");
         }
     }
+}
+
+/// Finds the network card and drives it, if it is one we know.
+///
+/// Two are interesting. The emulator has an Intel 82540EM, which is what
+/// lets the protocols above be written and checked on every run rather
+/// than a reboot per question. The laptop has a Realtek 8125, which is
+/// the one that actually matters and is not driven yet - named here
+/// rather than silently skipped, so the gap is visible in the boot log
+/// of the machine that has it.
+fn the_network_card(
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
+) {
+    println!("");
+    println!("  ---- the network card ----");
+    let all = pci::scan();
+    let cards: alloc::vec::Vec<&pci::Device> =
+        all.iter().filter(|d| d.class == 0x02).collect();
+    if cards.is_empty() {
+        check::absent("a network card", "there is none on this bus");
+        return;
+    }
+    for d in cards.iter() {
+        println!("  {:04x}:{:04x} at {:02x}:{:02x}.{}",
+                 d.vendor, d.id, d.at.bus, d.at.device, d.at.function);
+    }
+
+    // Intel's, which is the emulator's.
+    let known = cards.iter().find(|d| d.vendor == 0x8086 && matches!(d.id, 0x100E | 0x100F));
+    let Some(d) = known else {
+        for d in cards.iter() {
+            let name = match (d.vendor, d.id) {
+                (0x10EC, 0x8125) => "Realtek 8125 - the laptop's wired card, not driven yet",
+                (0x14C3, _) => "MediaTek wireless - needs firmware and an 802.11 stack",
+                _ => "unknown",
+            };
+            println!("  {:04x}:{:04x}: {}", d.vendor, d.id, name);
+        }
+        check::absent("a network card", "none of the cards here have a driver");
+        return;
+    };
+
+    d.enable();
+    let Some(bar) = d.bar(0) else {
+        check::record("a network card", false, "it has no memory window");
+        return;
+    };
+    let Some(card) = (unsafe { e1000::E1000::new(bar, d.at, mapper, frames) }) else {
+        check::record("a network card", false, "it would not come up");
+        return;
+    };
+    let mac = {
+        use crate::net::Nic;
+        card.mac()
+    };
+    net::attach(alloc::boxed::Box::new(card));
+
+    println!("  {:04x}:{:04x}, address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+             d.vendor, d.id, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    // A card whose address is all zeroes or all ones did not answer: the
+    // registers read back as whatever an absent device reads back as,
+    // and every frame it sent would come from nobody.
+    let real = mac != [0; 6] && mac != [0xFF; 6];
+    check::record("a network card", real,
+                  if real { "it came up and told us its address" }
+                  else { "it came up but its address is not an address" });
+
+    // The link takes a moment to come up even in an emulator.
+    let began = time::cycles();
+    while !net::link_up() && time::ms_since(began) < 3_000 {
+        time::spin_ms(10);
+    }
+    let up = net::link_up();
+    println!("  link {}", if up { "up" } else { "down" });
+    check::record("the link comes up", up,
+                 if up { "the card says there is something at the other end" }
+                 else { "no link - nothing plugged in, or the card is not driving it" });
+    if !up {
+        check::absent("an address from DHCP", "there is no link to ask over");
+        check::absent("the gateway answers", "there is no link to ask over");
+        return;
+    }
+
+    // An address, asked for rather than decided. Nothing in this stack
+    // knows what network it is on until something tells it, which is the
+    // only arrangement that works on a network somebody else runs.
+    let got = net::dhcp(5_000);
+    if got {
+        println!("  address   {}", net::dotted(net::ours()));
+        println!("  netmask   {}", net::dotted(*net::NETMASK.lock()));
+        println!("  gateway   {}", net::dotted(*net::GATEWAY.lock()));
+        println!("  resolver  {}", net::dotted(*net::RESOLVER.lock()));
+    }
+    check::record("an address from DHCP", got && net::ours() != [0; 4],
+                  if got { "offered, requested, and confirmed" }
+                  else { "nothing answered in five seconds" });
+    if !got {
+        check::absent("the gateway answers", "there is no address to send from");
+        return;
+    }
+
+    // And then the thing that proves all of it at once: a packet built
+    // here, addressed by a hardware address this machine asked for and
+    // was told, carried to another machine, understood, and answered.
+    let gateway = *net::GATEWAY.lock();
+    let hardware = net::resolve(gateway, 2_000);
+    match hardware {
+        Some(m) => println!("  gateway is at {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            m[0], m[1], m[2], m[3], m[4], m[5]),
+        None => println!("  the gateway did not answer who it is"),
+    }
+    let answered = net::ping(gateway, 2_000);
+    match answered {
+        Some(took) => println!("  ping {} - {} ms", net::dotted(gateway), took),
+        None => println!("  ping {} - no answer", net::dotted(gateway)),
+    }
+    check::record("the gateway answers", answered.is_some(),
+                  if answered.is_some() {
+                      "ARP resolved it and it replied to an echo"
+                  } else {
+                      "it did not reply - something between the card and ICMP is wrong"
+                  });
 }
