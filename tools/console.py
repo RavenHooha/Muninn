@@ -19,6 +19,11 @@ cmds = sys.argv[1:] or ["help", "exit"]
 
 args = [
     QEMU, "-accel", "whpx", "-smp", "4",
+    # The host's own feature set, so RDRAND is there. Without it the
+    # emulator reports no hardware random generator, TLS correctly
+    # refuses to make a key out of a guessable one, and the whole of it
+    # can only be tested by rebooting the laptop.
+    "-cpu", "host",
     "-drive", f"format=raw,file={ROOT}/target/muninn-bios.img",
     "-drive", f"file={ROOT}/target/muninn-disk.img,if=none,id=nvm,format=raw",
     "-device", "nvme,serial=muninn0,drive=nvm",

@@ -527,10 +527,24 @@ acknowledgement, the window and retransmission.
 Both personalities reach it: a Windows program through Winsock and a
 Linux ELF through `socket` 41 and `connect` 42, both fetching a page.
 
-What is not there: IPv6, TLS, out-of-order reassembly, congestion
-control beyond the window, and anything at all for the MediaTek
-wireless card, which needs firmware and an 802.11 stack. TLS is the
-next real one, because most of the internet refuses to speak without it.
+TLS 1.3 works too: X25519, HKDF, ChaCha20-Poly1305, and a real page off
+a Cloudflare server in a handshake of about 130 ms. The primitives are
+checked against the vectors in the documents that define them, because
+each of those either agrees with the rest of the world exactly or is
+useless and does not look it.
+
+**It does not check certificates.** The server sends one, this reads
+past it, and nothing verifies the name on it or who signed it - so the
+encryption is proof against somebody listening and not against somebody
+in the middle, who can present any certificate and be believed. That is
+the difference between privacy and the appearance of it, and the next
+piece of work on this: X.509 and ASN.1, RSA-PSS and ECDSA over P-256, a
+set of roots, and a clock to check validity against. Each about the size
+of everything else here.
+
+What is also not there: IPv6, out-of-order reassembly, congestion
+control beyond the window, and anything at all for the MediaTek wireless
+card, which needs firmware and an 802.11 stack.
 
 ### Stage 3 — games
 

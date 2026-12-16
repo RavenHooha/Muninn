@@ -1790,6 +1790,17 @@ fn linux(r: &mut Regs) -> u64 {
             if !crate::user::writable(r.rdi, r.rsi) {
                 return errno::EINVAL;
             }
+            // The processor's generator where there is one. This was a
+            // linear congruential generator seeded from the cycle
+            // counter, which is fine for stirring something and not for
+            // a key - and a program asking for random bytes may well be
+            // asking for a key.
+            let into = unsafe {
+                core::slice::from_raw_parts_mut(r.rdi as *mut u8, r.rsi as usize)
+            };
+            if crate::random::fill(into) {
+                return r.rsi;
+            }
             let mut seed = crate::time::cycles();
             for i in 0..r.rsi {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

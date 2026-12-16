@@ -40,6 +40,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "ping", help: "ping <address> - or the gateway if none given", run: ping_cmd },
     Command { name: "dns", help: "dns <name> - look a name up", run: dns_cmd },
     Command { name: "fetch", help: "fetch <name> - get a page over TCP", run: fetch_cmd },
+    Command { name: "https", help: "https <name> - get a page over TLS", run: https_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
 
@@ -792,4 +793,64 @@ fn nic_cmd(_: &[&str], _ctx: &mut Ctx) {
 
     crate::serial_println!("  after:");
     crate::net::diagnose();
+}
+
+/// Fetches a page over TLS.
+///
+/// Encrypted, and not authenticated: nothing here checks the
+/// certificate, so this is proof against somebody listening and not
+/// against somebody in the middle. It says so every time rather than
+/// once in a comment, because the difference is easy to forget and the
+/// whole point of a padlock is that it means something.
+fn https_cmd(args: &[&str], _ctx: &mut Ctx) {
+    let name = args.first().copied().unwrap_or("example.com");
+    let Some(address) = crate::net::resolve_name(name, 5_000) else {
+        crate::serial_println!("  {} did not resolve", name);
+        return;
+    };
+    crate::serial_println!("  {} is {}", name, crate::net::dotted(address));
+    crate::serial_println!("  random from {}", crate::random::describe());
+
+    let began = crate::time::cycles();
+    let Some(mut session) = crate::tls::connect(name, address, 443, 10_000) else {
+        crate::serial_println!("  the handshake did not complete");
+        return;
+    };
+    crate::serial_println!("  handshake done in {} ms - encrypted, NOT authenticated",
+                           crate::time::ms_since(began));
+
+    let request = alloc::format!(
+        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: Muninn\r\n\r\n", name);
+    if !session.write(request.as_bytes()) {
+        crate::serial_println!("  the request would not go");
+        return;
+    }
+
+    let mut page = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        match session.read(&mut chunk, 8_000) {
+            Some(0) => break,
+            Some(n) => {
+                page.extend_from_slice(&chunk[..n]);
+                if page.len() > 64 * 1024 {
+                    break;
+                }
+            }
+            None => {
+                crate::serial_println!("  a record did not verify - stopping");
+                break;
+            }
+        }
+    }
+    session.close();
+
+    crate::serial_println!("  {} bytes", page.len());
+    for line in core::str::from_utf8(&page[..page.len().min(400)])
+        .unwrap_or("<not text>")
+        .lines()
+        .take(8)
+    {
+        crate::serial_println!("    {}", line);
+    }
 }

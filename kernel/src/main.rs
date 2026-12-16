@@ -64,6 +64,7 @@ pub mod pipe;
 mod percpu;
 pub mod pmu;
 pub mod rtl8125;
+pub mod random;
 pub mod runqueue;
 pub mod screen;
 pub mod seh;
@@ -72,6 +73,7 @@ pub mod shm;
 pub mod socket;
 pub mod smp;
 pub mod syscall;
+pub mod tls;
 pub mod trace;
 mod thread;
 pub mod serial;
@@ -2046,6 +2048,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     both_socket_personalities();
     the_stack_survives_bad_frames();
     the_published_vectors();
+    a_page_over_tls();
     a_window();
 
     match exec::pending() {
@@ -4688,5 +4691,81 @@ fn the_published_vectors() {
                       "sha-256, hmac, hkdf, chacha20, poly1305 and the two together"
                   } else {
                       "at least one of them disagrees with the document that defines it"
+                  });
+}
+
+/// A page over TLS, from a server that did not have to agree to anything
+/// in advance.
+///
+/// The primitives are checked against their vectors separately; this is
+/// the thing they are for. A handshake either completes against a real
+/// server or it does not, and when it does it means the key agreement,
+/// the key schedule, the record format and the transcript all agree with
+/// the rest of the world - because the server's Finished is a hash of
+/// everything said, and it matched.
+///
+/// What it does not mean: that the server is who it says it is. Nothing
+/// here checks the certificate. This is reported in what the check says,
+/// so that reading the list of what passes does not leave the wrong
+/// impression.
+fn a_page_over_tls() {
+    serial_println!("");
+    serial_println!("  ---- a page over TLS ----");
+    if !random::trustworthy() {
+        serial_println!("  random from {}", random::describe());
+        check::absent("a page comes back over TLS",
+                      "no hardware random generator - a key from a guessable seed is not a key");
+        return;
+    }
+    if net::ours() == [0; 4] || *net::RESOLVER.lock() == [0; 4] {
+        check::absent("a page comes back over TLS", "this machine has no way out");
+        return;
+    }
+    const NAME: &str = "example.com";
+    let Some(address) = net::resolve_name(NAME, 5_000) else {
+        check::absent("a page comes back over TLS", "the name did not resolve");
+        return;
+    };
+
+    let began = time::cycles();
+    let Some(mut session) = tls::connect(NAME, address, 443, 10_000) else {
+        check::record("a page comes back over TLS", false, "the handshake did not complete");
+        return;
+    };
+    serial_println!("  handshake in {} ms", time::ms_since(began));
+
+    let request = alloc::format!(
+        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", NAME);
+    session.write(request.as_bytes());
+    let mut page = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 2048];
+    let mut refused = false;
+    loop {
+        match session.read(&mut chunk, 8_000) {
+            Some(0) => break,
+            Some(n) => {
+                page.extend_from_slice(&chunk[..n]);
+                if page.len() > 32 * 1024 {
+                    break;
+                }
+            }
+            None => {
+                refused = true;
+                break;
+            }
+        }
+    }
+    session.close();
+
+    let head = core::str::from_utf8(&page[..page.len().min(15)]).unwrap_or("");
+    serial_println!("  {} bytes, beginning \"{}\"", page.len(), head.trim_end());
+    let good = !refused && page.len() > 200 && head.starts_with("HTTP/1.");
+    check::record("a page comes back over TLS", good,
+                  if good {
+                      "x25519, the key schedule and chacha20-poly1305 all agree with a real server - encrypted, not authenticated"
+                  } else if refused {
+                      "a record did not verify partway through"
+                  } else {
+                      "the handshake completed and nothing sensible came back"
                   });
 }
