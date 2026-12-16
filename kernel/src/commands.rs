@@ -44,8 +44,20 @@ pub const TABLE: &[Command] = &[
     Command { name: "https", help: "https <name> - get a page over TLS", run: https_cmd },
     Command { name: "roots", help: "the certificate authorities this machine trusts", run: roots_cmd },
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
+    Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
+
+/// Measures what throwing away the cached translations costs.
+///
+/// Boot prints this once, and the screen has usually scrolled past it by
+/// the time anybody wants to read it - there is no scrollback yet, so
+/// the log on the stick is otherwise the only copy. Running it again
+/// from the prompt costs nothing and gives a fresh set of numbers to
+/// read at leisure.
+fn tlbcost_cmd(_: &[&str], _: &mut Ctx) {
+    crate::bench::flush_cost();
+}
 
 /// What day it is, which is what a certificate's validity is measured
 /// against.

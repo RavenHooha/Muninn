@@ -222,46 +222,50 @@ pub fn latency_sweep(buf: &mut [usize]) -> (u64, u64) {
 /// is missing too, and a flush takes away something that was already
 /// gone. Where it falls away is this machine's TLB capacity, measured
 /// instead of looked up.
-pub fn flush_cost(
+/// How many pages the window below holds, once boot has mapped them.
+/// Zero until then, which is how the shell command knows to say so
+/// rather than read unmapped memory.
+static PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Somewhere nothing else uses. Sixteen megabytes of it.
+    ///
+/// Two goes at picking this were wrong, both quietly.
+///
+/// 0x5555 is where the cache-latency measurement that runs immediately
+/// before this one maps its buffer, and it leaves it mapped - so every
+/// page here came back already mapped and nothing was measured. The
+/// addresses in this kernel are chosen by hand and there is no list of
+/// which are taken: 0x4444 is the heap, 0x5555 and 0x6666 are in
+/// main.rs, 0x7777 is where device registers go.
+///
+/// Then 0x8888, which is worse, because it is not a valid address at
+/// all. Only the low 48 bits of a pointer are translated and the rest
+/// must repeat bit 47 - so with bit 47 set, which 0x8888 has, the
+/// address has to be written 0xFFFF_8888_0000_0000 or the processor
+/// refuses it. That is why every window in this kernel is below
+/// 0x8000_0000_0000, and not by accident.
+const WINDOW: u64 = 0x_3333_0000_0000;
+const MOST: usize = 4096;
+/// Prime, so stepping by it reaches every page before repeating.
+const STRIDE: usize = 1009;
+
+/// Maps the pages the measurement walks. Once, at boot, because it needs
+/// a page mapper and the shell has none - and because leaving them
+/// mapped is what lets the measurement be re-run from the prompt.
+pub fn flush_cost_prepare(
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frames: &mut (impl x86_64::structures::paging::FrameAllocator<
         x86_64::structures::paging::Size4KiB,
     > + ?Sized),
 ) {
-    use x86_64::registers::control::{Cr3, Cr3Flags};
     use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
     use x86_64::VirtAddr;
 
-    /// Somewhere nothing else uses. Sixteen megabytes of it.
-    ///
-    /// Two goes at picking this were wrong, both quietly.
-    ///
-    /// 0x5555 is where the cache-latency measurement that runs
-    /// immediately before this one maps its buffer, and it leaves it
-    /// mapped - so every page here came back already mapped and nothing
-    /// was measured. The addresses in this kernel are chosen by hand and
-    /// there is no list of which are taken: 0x4444 is the heap, 0x5555
-    /// and 0x6666 are in main.rs, 0x7777 is where device registers go.
-    ///
-    /// Then 0x8888, which is worse, because it is not a valid address at
-    /// all. Only the low 48 bits of a pointer are translated and the
-    /// rest must repeat bit 47 - so with bit 47 set, which 0x8888 has,
-    /// the address has to be written 0xFFFF_8888_0000_0000 or the
-    /// processor refuses it. That is why every window in this kernel is
-    /// below 0x8000_0000_0000 and not by accident.
-    const WINDOW: u64 = 0x_3333_0000_0000;
-    const MOST: usize = 4096;
-    /// Prime, so stepping by it reaches every page before repeating.
-    const STRIDE: usize = 1009;
-
-    serial_println!("");
-    serial_println!("  ---- what a flushed translation buffer costs ----");
-
-    // Map the pages. Each gets its own 4 KiB frame deliberately: a
-    // program's memory is mapped this way, and a measurement taken on
-    // the kernel's own heap would be taken through 2 MiB entries, where
-    // sixteen megabytes needs eight translations instead of four
-    // thousand and there is nothing to measure.
+    // Each page gets its own 4 KiB frame deliberately: a program's memory
+    // is mapped this way, and a measurement taken on the kernel's own
+    // heap would be taken through 2 MiB entries, where sixteen megabytes
+    // needs eight translations instead of four thousand and there is
+    // nothing to measure.
     let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
     let mut mapped = 0usize;
     while mapped < MOST {
@@ -280,12 +284,29 @@ pub fn flush_cost(
         }
         mapped += 1;
     }
+    PAGES.store(mapped, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Runs the measurement and prints it.
+///
+/// Separate from the mapping so it can be run again from the prompt.
+/// Boot prints it once into the log, and the log is the only copy if the
+/// screen has scrolled past - which it does, because there is no
+/// scrollback yet.
+pub fn flush_cost() {
+    use x86_64::registers::control::{Cr3, Cr3Flags};
+
+    serial_println!("");
+    serial_println!("  ---- what a flushed translation buffer costs ----");
+
+    let mapped = PAGES.load(core::sync::atomic::Ordering::SeqCst);
     if mapped < 64 {
-        serial_println!("  could not map enough pages to measure with - {} mapped", mapped);
+        serial_println!("  only {} page(s) mapped - nothing to measure with", mapped);
         return;
     }
 
     let at = |page: usize| -> *mut usize { (WINDOW as usize + page * 4096) as *mut usize };
+
 
     serial_println!("  Only meaningful on real hardware. Under a hypervisor a write to");
     serial_println!("  CR3 is an exit into the host, which costs more than the refill");

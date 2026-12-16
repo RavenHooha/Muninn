@@ -371,7 +371,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     }
     serial_println!("");
     measurements(caps, frames, &mut mapper);
-    bench::flush_cost(&mut mapper, frames);
+    bench::flush_cost_prepare(&mut mapper, frames);
+    bench::flush_cost();
 
     println!("");
     irq_check(mode);
