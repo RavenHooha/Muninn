@@ -310,6 +310,18 @@ unsafe fn threads() -> &'static mut Threads {
     unsafe { (*(&raw mut THREADS)).as_mut().expect("threads not initialised") }
 }
 
+/// Whether there is a scheduler at all yet.
+///
+/// Needed because a device interrupt can arrive before there is one. The
+/// disk is given its vector during bring-up and raises one on the first
+/// read, long before `init` runs, and the handler's whole job is to call
+/// `wake` - which reached for a thread list that did not exist and
+/// panicked. A waker must be safe to call at any moment, because the
+/// thing it is reporting can happen at any moment.
+pub fn ready() -> bool {
+    unsafe { (*(&raw const THREADS)).is_some() }
+}
+
 pub fn init() {
     unsafe {
         *(&raw mut THREADS) = Some(Threads {
@@ -415,6 +427,14 @@ pub enum Wait {
     PipeRoom(usize),
     /// Another thread to finish.
     Thread(usize),
+    /// A completion to appear on one of the disk's queues.
+    ///
+    /// The first wait in this kernel woken by a *device* rather than by
+    /// another thread. Everything else here is one piece of software
+    /// telling another; this one is the disk saying it has finished,
+    /// through an interrupt, which is the whole point of giving it a
+    /// vector of its own.
+    Disk(u16),
     /// A moment, as a reading of the cycle counter. The only wait that
     /// needs no waker - the scheduler compares the clock.
     Until(u64),
@@ -501,6 +521,12 @@ pub fn disarm() {
 /// function's business, and a waker that picks wrongly leaves a thread
 /// asleep with its condition true.
 pub fn wake(reason: Wait) {
+    if !ready() {
+        // Nothing can be waiting, because nothing can wait yet. The
+        // thing being reported still happened and whoever is polling for
+        // it will see it.
+        return;
+    }
     unsafe {
         let t = threads();
         for th in t.list.iter_mut() {
@@ -508,6 +534,49 @@ pub fn wake(reason: Wait) {
                 th.waiting = None;
                 th.asleep = false;
             }
+        }
+    }
+}
+
+/// Takes a lock, giving up the core rather than spinning while somebody
+/// else holds it.
+///
+/// This exists because of a deadlock with three parts, none of which is
+/// wrong on its own.
+///
+/// A syscall runs with interrupts disabled from end to end: the entry
+/// stub clears the flag through SFMASK, because it executes several
+/// instructions on the user's stack pointer before it has one of its
+/// own, and an interrupt in that window would push the kernel's state
+/// onto a stack ring 3 chose. Nothing turns them back on afterwards.
+///
+/// A thread waiting for the disk now gives up the core, which is the
+/// whole point of giving the controller a vector - and it does so while
+/// holding whatever lock the read was taken under.
+///
+/// A second thread then wants that lock and spins for it. Inside a
+/// syscall, with interrupts off, the timer cannot preempt it, so the
+/// thread holding the lock is never scheduled back to release it, and
+/// the machine stops. Found by asking the emulator's monitor for the
+/// instruction pointer: `vfs::stat` plus fifty bytes, with RFLAGS
+/// reading 0x2 - the interrupt flag clear.
+///
+/// Spinning needs the timer. Yielding does not: it is a voluntary
+/// switch and works with interrupts off, which is exactly the situation
+/// it has to work in. So a lock that can be held across a sleep is taken
+/// with this instead.
+pub fn hold<T>(lock: &spin::Mutex<T>) -> spin::MutexGuard<'_, T> {
+    loop {
+        if let Some(held) = lock.try_lock() {
+            return held;
+        }
+        // Not while pinned, and not before there is a scheduler: both
+        // mean there is nobody to hand the core to, and the holder will
+        // have to release it without our help.
+        if ready() && PREEMPT_OFF.load(core::sync::atomic::Ordering::Acquire) == 0 {
+            yield_now();
+        } else {
+            core::hint::spin_loop();
         }
     }
 }
@@ -768,6 +837,20 @@ pub fn allow_preemption() {
 
 pub fn preemption_allowed() -> bool {
     PREEMPTIBLE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether the caller can safely give up the core and be woken later.
+///
+/// Not the same question as whether the timer may preempt it. A driver
+/// deciding between sleeping and spinning has to know whether there is
+/// a scheduler to come back from - during bring-up there is not, and a
+/// sleep then is a thread that never wakes - and whether anything has
+/// pinned the current thread to this core. Something holding the screen
+/// lock under `NoPreempt` must not wander off and be scheduled back
+/// elsewhere mid-sentence.
+pub fn can_wait() -> bool {
+    PREEMPTIBLE.load(core::sync::atomic::Ordering::Acquire)
+        && PREEMPT_OFF.load(core::sync::atomic::Ordering::Acquire) == 0
 }
 
 /// The timer's way in. Switches only if it is safe to and there is

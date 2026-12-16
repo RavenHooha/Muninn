@@ -27,6 +27,26 @@ const QUEUE_SLOTS: usize = 64;
 const SQE: usize = 64; // submission entry, bytes
 const CQE: usize = 16; // completion entry, bytes
 
+/// How many completions were waited for by giving up the core, and how
+/// many by looking again. The only honest way to say whether the disk is
+/// interrupt-driven: the claim is that a core is freed, and these are
+/// the two things that can happen instead.
+pub static SLEPT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static SPUN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// So the complaint below is made once rather than every millisecond.
+static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// What the disk's interrupt handler does.
+///
+/// Everything it is allowed to do: name the thing that happened and let
+/// the scheduler sort out who cared. No lock, because this runs from an
+/// interrupt on a core that may already hold any lock in the kernel, and
+/// no work, because the thread that was waiting is the one with the
+/// context to do it.
+pub fn completion_arrived() {
+    crate::thread::wake(crate::thread::Wait::Disk(1));
+}
+
 pub struct Queue {
     sq: VirtAddr,
     cq: VirtAddr,
@@ -39,6 +59,10 @@ pub struct Queue {
     /// is no way to tell a fresh completion from last lap's.
     phase: bool,
     id: u16,
+    /// Whether the controller raises an interrupt for this queue, which
+    /// decides whether waiting means giving up the core or looking
+    /// again. A queue is told at birth and cannot be told later.
+    signals: bool,
 }
 
 pub struct Nvme {
@@ -127,7 +151,13 @@ impl Nvme {
         let mut d = Nvme {
             base: regs,
             doorbell_stride: 4,
-            admin: Queue { sq, cq, sq_phys, cq_phys, tail: 0, head: 0, phase: true, id: 0 },
+            // The admin queue polls. Its vector is fixed at zero by the
+            // standard and the emulator does not raise it, so a driver
+            // that slept on it would wait for a backstop every time.
+            admin: Queue {
+                sq, cq, sq_phys, cq_phys, tail: 0, head: 0, phase: true, id: 0,
+                signals: false,
+            },
             io: None,
             max_lba: 0,
             block_size: 0,
@@ -255,9 +285,9 @@ impl Nvme {
         // mutable borrow of it across a call that reads self is what
         // the borrow checker is for, and splitting it here costs six
         // locals and no cycles.
-        let (sq, cq, mut tail, mut head, mut phase, qid) = {
+        let (sq, cq, mut tail, mut head, mut phase, qid, signals) = {
             let q = if admin { &self.admin } else { self.io.as_ref()? };
-            (q.sq, q.cq, q.tail, q.head, q.phase, q.id)
+            (q.sq, q.cq, q.tail, q.head, q.phase, q.id, q.signals)
         };
 
         cmd.cid = tail as u16;
@@ -270,17 +300,87 @@ impl Nvme {
         // Wait for an entry whose phase bit matches ours. Without the
         // phase there is no way to tell a fresh completion from the one
         // that sat in that slot last time round.
+        //
+        // How it waits is the interesting part. If this queue was given
+        // an interrupt vector, the controller will say when it is done,
+        // so the thread can give up the core and be woken - and
+        // something else runs while the disk works. Without a vector,
+        // and during bring-up when there is no scheduler to come back
+        // from, there is nothing to do but look again.
+        //
+        // The order is arm, check, sleep, and it is not interchangeable:
+        // checking first and arming after loses a completion that lands
+        // in between, and the thread then sleeps on a condition that is
+        // already true. `thread::sleep` has a backstop for that anyway,
+        // so a lost wake costs a millisecond rather than the machine -
+        // but the ordering is what makes the backstop never needed.
         let entry = (cq.as_u64() as usize + head * CQE) as *const u32;
-        let deadline = crate::time::cycles() + crate::time::ms(5000);
-        let status = loop {
+        let started = crate::time::cycles();
+        let deadline = started + crate::time::ms(5000);
+        let arrived = |phase: bool| -> Option<u32> {
             let dw3 = unsafe { core::ptr::read_volatile(entry.add(3)) };
             if ((dw3 >> 16) & 1 != 0) == phase {
-                break (dw3 >> 17) & 0x7FF;
+                Some((dw3 >> 17) & 0x7FF)
+            } else {
+                None
+            }
+        };
+        let status = loop {
+            // A wait that goes on far longer than any disk takes is the
+            // shape a deadlock has here, and one that prints nothing
+            // costs a boot to find. Said once, at the top of the loop so
+            // that a thread stuck anywhere below still reports, with
+            // what is needed to tell the two failure modes apart: a
+            // completion that never arrives, or a thread never scheduled
+            // back to see one that did.
+            //
+            // The time is tested before the say-once flag, because `&&`
+            // evaluates left to right and `swap` is a side effect: with
+            // the flag first, the very first pass through here spent the
+            // token while no time had passed, and the report could never
+            // fire again. It did exactly that, and cost a boot.
+            if crate::time::cycles() > started + crate::time::ms(500)
+                && !SAID.swap(true, core::sync::atomic::Ordering::Relaxed)
+            {
+                crate::serial_println!(
+                    "  a disk wait has passed half a second on queue {} - slept {}, \
+spun {}, interrupts seen {}, preemptible {}",
+                    qid,
+                    SLEPT.load(core::sync::atomic::Ordering::Relaxed),
+                    SPUN.load(core::sync::atomic::Ordering::Relaxed),
+                    crate::interrupts::firings(crate::interrupts::DEVICE_FIRST),
+                    crate::thread::preemption_allowed()
+                );
+            }
+            let waiting = signals && crate::thread::can_wait();
+            if waiting {
+                crate::thread::arm(crate::thread::Wait::Disk(qid));
+            }
+            if let Some(status) = arrived(phase) {
+                if waiting {
+                    crate::thread::disarm();
+                }
+                break status;
             }
             if crate::time::cycles() > deadline {
+                if waiting {
+                    crate::thread::disarm();
+                }
                 return None;
             }
-            core::hint::spin_loop();
+            if waiting {
+                SLEPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                crate::thread::sleep();
+                // A wait that goes on far longer than any disk takes is
+                // the shape a deadlock has here, and a deadlock that
+                // prints nothing costs a boot to find. Said once, with
+                // what would be needed to tell which of the two things
+                // went wrong: the completion never arriving, or the
+                // thread never being scheduled back to see it.
+            } else {
+                SPUN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                core::hint::spin_loop();
+            }
         };
 
         head = (head + 1) % QUEUE_SLOTS;
@@ -377,6 +477,7 @@ impl Nvme {
 
         self.io = Some(Queue {
             sq, cq, sq_phys, cq_phys, tail: 0, head: 0, phase: true, id: 1,
+            signals: interrupt.is_some(),
         });
         Some(())
     }
@@ -438,12 +539,12 @@ pub static DISK: spin::Mutex<Option<Nvme>> = spin::Mutex::new(None);
 static SCRATCH_AT: spin::Mutex<Option<(VirtAddr, u64)>> = spin::Mutex::new(None);
 
 pub fn install(disk: Nvme, scratch: (VirtAddr, u64)) {
-    *DISK.lock() = Some(disk);
+    *crate::thread::hold(&DISK) = Some(disk);
     *SCRATCH_AT.lock() = Some(scratch);
 }
 
 pub fn present() -> bool {
-    DISK.lock().is_some()
+    crate::thread::hold(&DISK).is_some()
 }
 
 /// Runs `f` with block access to the internal disk, if there is one.
@@ -451,7 +552,7 @@ pub fn present() -> bool {
 /// The lock is held for the whole of `f`, which is what makes a
 /// multi-sector read safe against anything else touching the queue.
 pub fn with_blocks<T>(f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
-    let mut held = DISK.lock();
+    let mut held = crate::thread::hold(&DISK);
     let disk = held.as_mut()?;
     let (buf, phys) = (*SCRATCH_AT.lock())?;
     let mut shim = Shim { nvme: disk, buf, phys };

@@ -302,11 +302,21 @@ What is owed now, in the order it matters:
    Nothing available has it.
 2. **Revocation.** A withdrawn certificate still verifies. OCSP
    stapling is the version that does not cost a round trip.
-3. **Interrupt-driven drivers.** The disk now has a vector and raises
-   an interrupt when it finishes a read, which is proved rather than
-   assumed - but the driver still polls for the completion it is being
-   told about. Turning that into a wait and a wake is the next step, and
-   it is what lets a core do something else while a disk is busy.
+3. **Interrupt-driven drivers - the disk is done.** A thread waiting on
+   a read now gives up the core and the controller's interrupt wakes it:
+   sixteen reads, sixteen waits by sleeping, none by polling. The
+   network cards still poll.
+
+   Getting there turned up something structural. A syscall runs with
+   interrupts disabled from end to end - the entry stub clears the flag
+   through SFMASK, for a good reason, and nothing turns it back on - so
+   a thread spinning on a lock inside a syscall can never be preempted.
+   With a disk wait that sleeps while holding a lock, that is a
+   deadlock, and it was one. Locks that can be held across a sleep are
+   now taken by yielding rather than spinning, because a voluntary
+   switch does not need the timer. Re-enabling interrupts once a syscall
+   is on its own stack would be the deeper fix, and it conflicts with
+   `threads()` assuming interrupts are off around every use.
 4. **Interrupt remapping.** Without an IOMMU table in the way, a device
    told to misbehave can write any vector to any core. Named rather than
    left to be discovered.

@@ -621,3 +621,65 @@ Nothing clever here. Code that has never been run is not finished, and
 the small conveniences are where this happens, because nothing fails
 loudly when they are wrong. They just quietly do the unfiltered thing,
 which looks like working.
+
+## A deadlock out of three correct things
+
+Giving the disk an interrupt to wait on hung the machine, on the first
+read a user program made. No panic, no output, nothing.
+
+Three boots went into guessing. Then the emulator's monitor was asked
+where the processor actually was, which took two minutes and produced
+the whole answer:
+
+```
+RIP=000001000008cf72 RFL=00000002 CPL=0
+```
+
+`vfs::stat` plus fifty bytes, which is where it takes the mount table's
+lock. And RFLAGS reading 0x2 - the interrupt flag clear.
+
+Three things, none of them wrong on its own:
+
+The syscall entry stub clears the interrupt flag through SFMASK, because
+it runs several instructions on the user's stack pointer before it has
+one of its own, and an interrupt in that window would push the kernel's
+state onto a stack ring 3 chose. Nothing turns them back on, so a
+syscall runs with interrupts off from end to end.
+
+A thread waiting for the disk now gives up the core instead of polling,
+which is the entire point of giving the controller a vector - and it
+does so holding whatever lock the read was taken under.
+
+A second thread wants that lock and spins for it. Inside a syscall, with
+interrupts off, the timer cannot preempt it. So the thread holding the
+lock is never scheduled back to release it, and the machine stops.
+
+The fix is that spinning needs the timer and yielding does not. A
+voluntary switch works with interrupts off, which is precisely the
+situation it has to work in. The locks that can be held across a sleep
+are now taken by trying and yielding rather than by spinning.
+
+Three things worth keeping.
+
+A lock held across a sleep is a different kind of lock, and nothing in
+the type system says so. The waits that already worked - pipes - sleep
+at the syscall level holding nothing, which is why they never found
+this.
+
+The diagnostic written to catch it was itself wrong, and in a way that
+made it silent rather than noisy:
+
+```rust
+if !SAID.swap(true, Relaxed) && cycles() > started + ms(500)
+```
+
+`&&` evaluates left to right and `swap` is a side effect, so the first
+pass through spent the say-once token while no time had passed, and the
+report could never fire again. It cost a boot, and the lesson is the
+same as the `roots` filter two entries up: the code that checks is code,
+and it is wrong until it has been run.
+
+And: ask the machine before reasoning about it. `info registers` on a
+stuck emulator is two minutes and gives an address and a flags word.
+Three boots of hypotheses gave nothing. The instruction pointer was
+available the entire time.

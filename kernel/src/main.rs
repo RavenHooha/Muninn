@@ -1989,8 +1989,7 @@ fn the_disk_gets_a_vector(
         return None;
     }
 
-    fn nothing() {}
-    let Some(vector) = interrupts::claim_vector(nothing) else {
+    let Some(vector) = interrupts::claim_vector(nvme::completion_arrived) else {
         check::absent("the disk raises an interrupt", "no interrupt vector free");
         return None;
     };
@@ -2013,6 +2012,62 @@ fn the_disk_gets_a_vector(
     // controller is still writing to.
     core::mem::forget(table);
     Some((vector, ENTRY))
+}
+
+/// Whether the disk's interrupt actually frees a core.
+///
+/// Raising an interrupt and being woken by one are different claims. The
+/// first was proved when the vector went in; this is the second. A
+/// driver that polls is correct and costs a core: while the disk works,
+/// the thread that asked holds the processor reading a status word, and
+/// nothing else runs on it.
+///
+/// What this looks at is which of the two things happened. Every
+/// completion is waited for either by giving up the core or by looking
+/// again, and the driver counts both - so "the disk is interrupt-driven"
+/// is a number rather than an assertion. Reads during bring-up are
+/// necessarily spins, because there is no scheduler yet to come back
+/// from; what matters is that reads *after* it are not.
+fn the_disk_frees_a_core() {
+    use core::sync::atomic::Ordering;
+    serial_println!("");
+    serial_println!("  ---- waiting for the disk ----");
+
+    if !nvme::present() {
+        check::absent("the disk frees a core", "no NVMe disk on this machine");
+        return;
+    }
+
+    let slept_before = nvme::SLEPT.load(Ordering::Relaxed);
+    let spun_before = nvme::SPUN.load(Ordering::Relaxed);
+    let started = time::cycles();
+
+    // Sixteen reads, which is enough to tell sleeping from spinning and
+    // few enough to cost nothing. Block zero every time: the question is
+    // how the driver waits, not what the disk holds.
+    let mut done = 0usize;
+    let mut buffer = alloc::vec![0u8; 4096];
+    for _ in 0..16 {
+        let size = nvme::with_blocks(|b| {
+            let size = b.block_size().max(512) as usize;
+            if b.read(0, &mut buffer[..size]) { size } else { 0 }
+        });
+        if matches!(size, Some(n) if n > 0) {
+            done += 1;
+        }
+    }
+
+    let slept = nvme::SLEPT.load(Ordering::Relaxed) - slept_before;
+    let spun = nvme::SPUN.load(Ordering::Relaxed) - spun_before;
+    let took = time::ms_since(started);
+    serial_println!("  {} read(s) in {} ms: {} waited by giving up the core, \
+{} by looking again", done, took, slept, spun);
+    if slept == 0 && done > 0 {
+        serial_println!("  none slept - the driver is still spending a core to wait.");
+        serial_println!("  preemption allowed: {}", thread::preemption_allowed());
+    }
+    check::record("the disk frees a core", done > 0 && slept > 0,
+        "a thread gave up the processor and the controller's interrupt woke it");
 }
 
 /// Whether reading a block actually raises one.
@@ -2352,6 +2407,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_chain_to_a_root();
     the_refusals();
     a_page_over_tls();
+    the_disk_frees_a_core();
     the_registry();
     a_window();
 

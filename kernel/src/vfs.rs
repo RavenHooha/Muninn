@@ -92,7 +92,7 @@ pub fn mount_all() -> usize {
     }
 
     let n = found.len();
-    *MOUNTS.lock() = found;
+    *crate::thread::hold(&MOUNTS) = found;
     n
 }
 
@@ -107,7 +107,7 @@ pub fn volumes() -> Vec<(String, bool)> {
 
 /// Everything in the root of every volume.
 pub fn list() -> Vec<(String, String, u32)> {
-    let mounts = MOUNTS.lock();
+    let mounts = crate::thread::hold(&MOUNTS);
     let mut out = Vec::new();
     for m in mounts.iter() {
         let root = m.fs.root_cluster;
@@ -129,7 +129,7 @@ pub fn list() -> Vec<(String, String, u32)> {
 /// of path rather than of luck; this one has no directories above the
 /// root and two disks.
 pub fn read(name: &str) -> Option<Vec<u8>> {
-    let mounts = MOUNTS.lock();
+    let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
         // Through the path walker rather than by scanning the root, so
         // that `DIR\\FILE.TXT` means what it says. A bare name still
@@ -152,7 +152,7 @@ pub fn read(name: &str) -> Option<Vec<u8>> {
 /// the stick is the disk that is ours and that can be carried to another
 /// machine and read.
 pub fn mkdir(path: &str) -> Option<String> {
-    let mounts = MOUNTS.lock();
+    let mounts = crate::thread::hold(&MOUNTS);
     // Removable first, the same two-pass shape `write` uses - a mount
     // does not record whether it is removable, it is known from the disk.
     for removable in [true, false] {
@@ -170,7 +170,7 @@ pub fn mkdir(path: &str) -> Option<String> {
 
 /// Lists what is inside a directory, by path.
 pub fn list_dir(path: &str) -> Option<(String, Vec<crate::fat::Entry>)> {
-    let mounts = MOUNTS.lock();
+    let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
         let found = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten();
         if let Some(e) = found {
@@ -196,7 +196,7 @@ pub fn list_dir(path: &str) -> Option<(String, Vec<crate::fat::Entry>)> {
 /// order put the internal disk first and the results quietly started
 /// going somewhere nobody could carry away.
 pub fn write(name: &str, data: &[u8]) -> Option<String> {
-    let mounts = MOUNTS.lock();
+    let mounts = crate::thread::hold(&MOUNTS);
     for removable in [true, false] {
         for m in mounts.iter() {
             if (m.disk != Disk::Internal) != removable {
@@ -221,7 +221,7 @@ pub fn open(name: &str) -> Option<u64> {
     // to list the root and compare names against it, which meant only a
     // file sitting in the root could be opened at all.
     let (volume, is_dir) = {
-        let mut mounts = MOUNTS.lock();
+        let mut mounts = crate::thread::hold(&MOUNTS);
         let mut found = None;
         for i in 0..mounts.len() {
             let (disk, entry) = {
@@ -315,7 +315,7 @@ pub fn close(handle: u64) -> bool {
 pub fn describe(handle: u64) -> Option<(String, String)> {
     let open = OPEN.lock();
     let slot = open.get((handle.checked_sub(1)?) as usize)?.as_ref()?;
-    let mounts = MOUNTS.lock();
+    let mounts = crate::thread::hold(&MOUNTS);
     let label = mounts.get(slot.volume)?.label.clone();
     Some((label, slot.name.clone()))
 }
@@ -326,7 +326,7 @@ pub fn describe(handle: u64) -> Option<(String, String)> {
 /// name that exists on two disks has to be deleted from the one it was
 /// read from - and `read` searches in the same order, so they agree.
 pub fn remove(path: &str) -> Option<String> {
-    let mounts = MOUNTS.lock();
+    let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
         if with_disk(m.disk, |b| m.fs.remove(b, path)).unwrap_or(false) {
             return Some(m.label.clone());
@@ -337,7 +337,7 @@ pub fn remove(path: &str) -> Option<String> {
 
 /// Renames within a directory.
 pub fn rename(from: &str, to: &str) -> Option<String> {
-    let mounts = MOUNTS.lock();
+    let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
         if with_disk(m.disk, |b| m.fs.rename(b, from, to)).unwrap_or(false) {
             return Some(m.label.clone());
@@ -366,7 +366,7 @@ pub fn truncate(path: &str) -> Option<String> {
 }
 
 pub fn append(path: &str, data: &[u8]) -> Option<String> {
-    let mounts = MOUNTS.lock();
+    let mounts = crate::thread::hold(&MOUNTS);
     // An existing file is extended where it already is, wherever that
     // is - otherwise the first append would move it.
     for m in mounts.iter() {
@@ -395,7 +395,7 @@ pub fn append(path: &str, data: &[u8]) -> Option<String> {
 /// program asking "does this exist" and one asking "is this a folder"
 /// are asking different questions of the same call.
 pub fn stat(path: &str) -> Option<bool> {
-    let mounts = MOUNTS.lock();
+    let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
         if let Some(e) = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten() {
             return Some(e.directory);
