@@ -60,6 +60,7 @@ pub mod input;
 pub mod lease;
 pub mod memory;
 pub mod msc;
+pub mod msix;
 pub mod net;
 pub mod noise;
 pub mod nvme;
@@ -1168,7 +1169,11 @@ fn devices(
              c.max_lba * c.block_size as u64 / (1024 * 1024));
     check::record("nvme identify", c.block_size > 0, "reported its geometry");
 
-    if c.create_io_queue(mapper, frames).is_none() {
+    // The message table first, because a completion queue is told at
+    // birth which vector it signals on and cannot be told later.
+    let signalling = the_disk_gets_a_vector(&d, mapper, frames);
+
+    if c.create_io_queue(mapper, frames, signalling.map(|(_, entry)| entry)).is_none() {
         println!("  could not create an I/O queue.");
         return None;
     }
@@ -1179,6 +1184,36 @@ fn devices(
     // Mount first, because whether this disk is ours decides whether
     // the next part happens at all.
     let ours = mount(&mut c, mapper, frames);
+
+    // Whether being told to signal actually made it signal. A read of
+    // block zero, which is harmless on any disk including one that
+    // belongs to another operating system - the mount above already read
+    // it.
+    //
+    // Interrupts have to be on to see it. Device bring-up runs with them
+    // off and they are not enabled for the first time until much later,
+    // so a message that arrives meanwhile is latched by the local APIC
+    // and delivered then - which is not here, where it is being looked
+    // for. The first version of this concluded the controller had raised
+    // nothing; it had raised one, and the core was not listening yet.
+    if let Some((vector, _)) = signalling {
+        if let Some((_, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 2) {
+            let before = interrupts::firings(vector);
+            let was_listening = x86_64::instructions::interrupts::are_enabled();
+            x86_64::instructions::interrupts::enable();
+            let blocks = (4096 / c.block_size.max(1)) as u16;
+            let _ = c.read(0, blocks.max(1), phys);
+            let deadline = time::cycles() + time::ms(50);
+            while interrupts::firings(vector) == before && time::cycles() < deadline {
+                core::hint::spin_loop();
+            }
+            let raised = interrupts::firings(vector) - before;
+            if !was_listening {
+                x86_64::instructions::interrupts::disable();
+            }
+            the_disk_raises_an_interrupt(signalling, raised);
+        }
+    }
 
     // The read/write test wrote four kilobytes at block 1000. Under the
     // emulator that is the middle of a scratch image. On the laptop it
@@ -1892,6 +1927,92 @@ fn bring_up(
 
     the_other_cores_can_be_told();
     leases();
+}
+
+/// Gives the disk a message-signalled interrupt to raise.
+///
+/// Everything in this kernel polls. A driver asks the device to do
+/// something and then reads a status word in a loop until it changes,
+/// which works and costs a core. The way out is for the device to say
+/// when it is done, and on anything modern that means a message: the
+/// device writes a value to an address the processor decodes into an
+/// interrupt on a chosen vector, on a chosen core.
+///
+/// This finds the controller's table, aims one entry at a vector claimed
+/// for the purpose, and enables it. The queue is then created pointing
+/// at that entry, which has to happen in this order - a completion queue
+/// is told at birth whether it interrupts and on which vector, and the
+/// only way to change its mind is to delete it.
+///
+/// Returns the vector and the table entry, so the caller can create the
+/// queue against it and look afterwards to see whether anything arrived.
+fn the_disk_gets_a_vector(
+    device: &pci::Device,
+    mapper: &mut impl x86_64::structures::paging::Mapper<x86_64::structures::paging::Size4KiB>,
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<
+        x86_64::structures::paging::Size4KiB,
+    > + ?Sized),
+) -> Option<(u8, u16)> {
+    let table = msix::Table::open(
+        device,
+        mapper,
+        frames,
+        x86_64::VirtAddr::new(msix::WINDOW),
+    );
+    let Some(table) = table else {
+        println!("  the disk has no message-signalled interrupts.");
+        check::absent("the disk raises an interrupt", "no MSI-X capability on this controller");
+        return None;
+    };
+    if table.count < 2 {
+        check::absent("the disk raises an interrupt", "the controller offers only one vector");
+        return None;
+    }
+
+    fn nothing() {}
+    let Some(vector) = interrupts::claim_vector(nothing) else {
+        check::absent("the disk raises an interrupt", "no interrupt vector free");
+        return None;
+    };
+
+    // Entry one. Entry zero belongs to the admin queue by the standard,
+    // whether or not anything listens to it.
+    const ENTRY: u16 = 1;
+    let core = apic::id();
+    table.aim(ENTRY as usize, core, vector);
+    table.mask(ENTRY as usize, false);
+    table.enable();
+    println!("  nvme msi-x: {} entries, entry {} aimed at vector {:#04x} on apic {}",
+             table.count, ENTRY, vector, core);
+    if !table.is_enabled() {
+        println!("  but the capability did not enable - nothing will arrive.");
+    }
+    // Deliberately leaked: the table has to stay mapped and enabled for
+    // as long as the queue that signals through it exists, which is for
+    // the life of the machine. Handing it back would unmap a table the
+    // controller is still writing to.
+    core::mem::forget(table);
+    Some((vector, ENTRY))
+}
+
+/// Whether reading a block actually raises one.
+///
+/// The question is not whether the capability could be programmed - it
+/// was, and that proves only that the bytes went somewhere. It is
+/// whether the controller, having been told, writes the message when it
+/// finishes a real piece of work.
+fn the_disk_raises_an_interrupt(signalling: Option<(u8, u16)>, raised: u64) {
+    let Some((vector, _)) = signalling else { return };
+    if raised > 0 {
+        println!("  the controller raised {} interrupt(s) finishing its work \
+- polling is now a choice rather than the only option", raised);
+    } else {
+        let (requested, serviced) = apic::pending(vector);
+        println!("  the controller raised none. At the local APIC: \
+requested {}, in service {}.", requested, serviced);
+    }
+    check::record("the disk raises an interrupt", raised > 0,
+        "a block read signalled completion through MSI-X");
 }
 
 /// Whether the other cores answer when they are told something.

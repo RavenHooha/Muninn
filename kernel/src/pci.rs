@@ -212,7 +212,7 @@ impl Device {
     }
 
     /// Find a capability by id, returning its offset in config space.
-    fn capability(&self, id: u8) -> Option<u8> {
+    pub fn capability(&self, id: u8) -> Option<u8> {
         if self.at.read(0x04) & (1 << 20) == 0 {
             return None;
         }

@@ -15,6 +15,88 @@ use crate::{apic, gdt, serial_println};
 pub const TIMER_VECTOR: u8 = 0x40;
 /// One core telling the others to drop cached translations.
 pub const SHOOTDOWN_VECTOR: u8 = 0x41;
+
+/// Where device interrupts live.
+///
+/// A device signalling through a message - MSI or MSI-X - writes to an
+/// address that the processor turns into an interrupt on the vector the
+/// device was told to write. So each device that wants one needs a
+/// vector nobody else is using, and something that knows which driver
+/// a given vector belongs to.
+///
+/// Sixteen is enough for now and is not a limit in the hardware: a
+/// single MSI-X capable device may ask for two thousand. Raising it
+/// means more entries in the table below, which is why they are
+/// generated rather than written out.
+pub const DEVICE_FIRST: u8 = 0x50;
+pub const DEVICE_COUNT: usize = 16;
+
+/// What each device vector does, and how often it has fired.
+///
+/// A function pointer in an atomic rather than behind a lock: the
+/// handler runs from an interrupt and must not wait for anything that
+/// the interrupted code might be holding.
+static HANDLERS: [AtomicU64; DEVICE_COUNT] = [const { AtomicU64::new(0) }; DEVICE_COUNT];
+static FIRINGS: [AtomicU64; DEVICE_COUNT] = [const { AtomicU64::new(0) }; DEVICE_COUNT];
+
+/// Takes a vector for a device, and says which one.
+///
+/// The handler runs with interrupts off, from an interrupt, on whatever
+/// core the message was addressed to. It must not take a lock that
+/// anything else holds with interrupts on, and it must be short - the
+/// usual shape is to record what happened and wake whoever is waiting.
+pub fn claim_vector(handler: fn()) -> Option<u8> {
+    for (index, slot) in HANDLERS.iter().enumerate() {
+        if slot
+            .compare_exchange(0, handler as usize as u64, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            FIRINGS[index].store(0, Ordering::SeqCst);
+            return Some(DEVICE_FIRST + index as u8);
+        }
+    }
+    None
+}
+
+pub fn release_vector(vector: u8) {
+    if let Some(index) = (vector as usize).checked_sub(DEVICE_FIRST as usize) {
+        if index < DEVICE_COUNT {
+            HANDLERS[index].store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+/// How many times a vector has arrived. The only way to answer "did the
+/// device actually raise an interrupt", which is the whole question when
+/// a driver stops working.
+pub fn firings(vector: u8) -> u64 {
+    match (vector as usize).checked_sub(DEVICE_FIRST as usize) {
+        Some(index) if index < DEVICE_COUNT => FIRINGS[index].load(Ordering::Relaxed),
+        _ => 0,
+    }
+}
+
+/// Runs whatever claimed this vector.
+fn arrived(index: usize) {
+    FIRINGS[index].fetch_add(1, Ordering::Relaxed);
+    let handler = HANDLERS[index].load(Ordering::Relaxed);
+    if handler != 0 {
+        // Safety: only ever written by `claim_vector`, from a `fn()`.
+        let handler: fn() = unsafe { core::mem::transmute::<u64, fn()>(handler) };
+        handler();
+    }
+}
+
+/// One handler per device vector.
+///
+/// They have to be distinct functions, because the processor does not
+/// tell a handler which vector it was entered for - the only way to know
+/// is to have been entered somewhere that already knows. A const
+/// parameter makes sixteen of them out of one body.
+extern "x86-interrupt" fn device<const N: usize>(_frame: InterruptStackFrame) {
+    arrived(N);
+    apic::eoi();
+}
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -42,6 +124,14 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     idt.breakpoint.set_handler_fn(breakpoint);
     idt[TIMER_VECTOR].set_handler_fn(timer);
     idt[SHOOTDOWN_VECTOR].set_handler_fn(shootdown);
+    // Written out by a macro rather than by hand, so that raising the
+    // count is one number and not sixteen more lines.
+    macro_rules! device_vectors {
+        ($($n:literal),*) => {
+            $( idt[DEVICE_FIRST + $n].set_handler_fn(device::<$n>); )*
+        };
+    }
+    device_vectors!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     idt[SPURIOUS_VECTOR].set_handler_fn(spurious);
     idt
 });

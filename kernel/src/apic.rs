@@ -343,6 +343,33 @@ pub fn ipi_startup(apic_id: u32, vector: u8) {
     send_ipi(apic_id, DELIVERY_STARTUP | LEVEL_ASSERT | vector as u32);
 }
 
+/// Whether a vector is sitting in this core's local APIC waiting to be
+/// taken, or is being serviced.
+///
+/// The one question worth asking when an interrupt does not arrive: did
+/// it reach the APIC. If it did, the problem is downstream - interrupts
+/// masked, a missing table entry, a handler that faults. If it did not,
+/// nothing was ever sent, or it was sent somewhere else. Guessing
+/// between those two has no end to it.
+pub fn pending(vector: u8) -> (bool, bool) {
+    let word = (vector / 32) as usize;
+    let bit = 1u32 << (vector % 32);
+    match mode() {
+        Mode::X2ApicDeadline => unsafe {
+            let request = Msr::new(0x200 + word as u32).read() as u32;
+            let service = Msr::new(0x210 + word as u32).read() as u32;
+            (request & bit != 0, service & bit != 0)
+        },
+        Mode::XApicOneShot => unsafe {
+            // Both arrays are eight registers of sixteen bytes each.
+            let request = rd(0x200 + word * 0x10);
+            let service = rd(0x100 + word * 0x10);
+            (request & bit != 0, service & bit != 0)
+        },
+        Mode::None => (false, false),
+    }
+}
+
 /// Sends an ordinary interrupt to one core.
 ///
 /// INIT and STARTUP exist to bring a core up. This is the other kind:

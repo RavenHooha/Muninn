@@ -289,7 +289,15 @@ What is owed now, in the order it matters:
    Everything around them is tested; they are not.
 2. **Revocation.** A withdrawn certificate still verifies. OCSP
    stapling is the version that does not cost a round trip.
-3. **The other cores do not run anything.** They have their own
+3. **Interrupt-driven drivers.** The disk now has a vector and raises
+   an interrupt when it finishes a read, which is proved rather than
+   assumed - but the driver still polls for the completion it is being
+   told about. Turning that into a wait and a wake is the next step, and
+   it is what lets a core do something else while a disk is busy.
+4. **Interrupt remapping.** Without an IOMMU table in the way, a device
+   told to misbehave can write any vector to any core. Named rather than
+   left to be discovered.
+5. **The other cores do not run anything.** They have their own
    descriptor tables, task state segments, fault stacks and interrupt
    tables, and they now take interrupts - but their timer is left
    masked on purpose, because a core that took timer interrupts would
@@ -607,6 +615,18 @@ card, which needs firmware and an 802.11 stack.
 
 A network stack (the Realtek 8125 is already in the PCI enumeration), TLS,
 audio, and a graphics driver. An MMO needs all of it at once.
+
+### What a graphics driver will need, and what of it exists
+
+FreeBSD's compatibility layer works because the kernel underneath it
+already had threads, virtual memory, DMA mapping, interrupt routing and
+PCI power management. Of those: threads and virtual memory are done,
+power management is done, and interrupt routing is now real - a device
+can be given a vector of its own and raise it by writing to memory,
+which is the only way anything modern interrupts and the only way a
+graphics adapter interrupts at all. What is still ad hoc is DMA: buffers
+are scratch pages handed out by index, with no allocator that answers
+"give me sixteen megabytes the device can reach".
 
 ### The graphics driver, and why it is last
 

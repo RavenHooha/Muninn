@@ -337,20 +337,36 @@ impl Nvme {
 
     /// One queue pair for data. The completion queue has to exist before
     /// the submission queue that reports into it.
+    /// Builds the I/O queue pair.
+    ///
+    /// `interrupt` is which entry of the controller's message table a
+    /// completion should be signalled through, or None to be told
+    /// nothing and poll - which is what this did until there was a table
+    /// to point at. The vector is part of the create command rather than
+    /// something set afterwards: a completion queue is told at birth
+    /// whether it interrupts and on which vector, and there is no way to
+    /// change it later short of deleting the queue.
     pub fn create_io_queue(
         &mut self,
         mapper: &mut impl Mapper<Size4KiB>,
         frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
+        interrupt: Option<u16>,
     ) -> Option<()> {
         let (sq, sq_phys) = frame(mapper, frames, SCRATCH + 0x13000)?;
         let (cq, cq_phys) = frame(mapper, frames, SCRATCH + 0x14000)?;
         let slots = (QUEUE_SLOTS - 1) as u32;
 
-        // 0x05 create completion queue. bit 0 of cdw11 says the queue is
-        // physically contiguous, which ours is because it is one frame.
+        // 0x05 create completion queue. Bit 0 of cdw11 says the queue
+        // is physically contiguous, which ours is because it is one
+        // frame; bit 1 says it raises an interrupt; the top half is
+        // which entry of the message table to raise it through.
+        let cdw11 = match interrupt {
+            Some(entry) => ((entry as u32) << 16) | 0b11,
+            None => 1,
+        };
         self.submit(true, Command {
             opcode: 0x05, prp1: cq_phys,
-            cdw10: (slots << 16) | 1, cdw11: 1, ..Default::default()
+            cdw10: (slots << 16) | 1, cdw11, ..Default::default()
         })?;
 
         // 0x01 create submission queue, pointed at completion queue 1.

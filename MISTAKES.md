@@ -511,3 +511,46 @@ The shape worth keeping: any time code asks for N things and then waits
 for N replies, the two Ns must come from the same place. Two separate
 sources for the same count will drift, and the failure does not look
 like a counting bug - it looks like the far end being broken.
+
+## The device had been told not to, by code already read
+
+Message-signalled interrupts went in, and the controller raised none.
+Three boots went into the plumbing. The capability was found at 0x40.
+The table decoded to BAR 0 offset 0x2000, which is where the emulator
+really does put it - proved by reading the table before writing anything
+and seeing a reset state of all zeros with the vector-control word set
+to one, masked, which is what a real table looks like and what the
+device's registers do not. The entry read back exactly what was written.
+The enable bit was set. The pin interrupt was disabled. Bus mastering
+was on. The local APIC had nothing requested and nothing in service, so
+the message was not merely late - it was never sent.
+
+Then a fourth look, at the driver rather than at the new code:
+
+```rust
+self.submit(true, Command {
+    opcode: 0x05, prp1: cq_phys,
+    cdw10: (slots << 16) | 1, cdw11: 1, ..Default::default()
+})?;
+```
+
+Bit 0 of cdw11 says the completion queue is physically contiguous. Bit 1
+says it raises an interrupt, and it is not set. The queue had been
+created, long before any of this, with interrupts switched off - because
+the driver polls, and had no reason to ask for anything else. The
+controller was doing exactly as it had been told.
+
+A completion queue is told at birth whether it interrupts and on which
+vector. There is no way to change its mind short of deleting it, so the
+fix was ordering: find the table and aim an entry *before* creating the
+queue, then create the queue pointing at that entry. It raised two on
+the first read.
+
+Two things worth keeping. The reset-state dump was the right move and
+should have come first: reading back what you wrote proves nothing,
+because device registers and ordinary memory read back the same way -
+what proves the address is reading something you did *not* write and
+recognising it. And the untested new code is the obvious suspect and is
+not always the culprit; the thing it talks to had a switch in it,
+already in the repository, already read, in a line whose comment
+explained the other bit in the same word.
