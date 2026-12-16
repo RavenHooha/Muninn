@@ -649,19 +649,39 @@ fn contention(cores: u32) {
     const ROUNDS: usize = 5;
     let mut any = false;
 
+    // One buffer, the largest, used in prefixes.
+    //
+    // This allocated a fresh one per size, the last being twenty-four
+    // megabytes - while fifteen neighbour buffers of four megabytes each
+    // were still held, on a heap of a hundred and twenty-eight. On four
+    // cores that is three neighbours and plenty of room. On sixteen it
+    // is sixty megabytes of neighbours, and the twenty-four megabyte
+    // request wants it in one contiguous piece. It fit four times and
+    // then did not, which is what being marginal looks like from the
+    // outside - the free total was never the problem, the largest single
+    // block was.
+    //
+    // A prefix of a buffer chases exactly as well as a buffer, so this
+    // costs the measurement nothing.
+    let (free_before, largest_before) = heap::room();
+    let want = SIZES[SIZES.len() - 1];
+    println!("  heap before: {} KiB free, largest block {} KiB, want {} KiB",
+             free_before / 1024, largest_before / 1024, want / 1024);
+    let mut victim: Vec<usize> = alloc::vec![0usize; want / core::mem::size_of::<usize>()];
+
     for size in SIZES {
-        let mut victim: Vec<usize> = vec![0; size / core::mem::size_of::<usize>()];
+        let victim = &mut victim[..size / core::mem::size_of::<usize>()];
         let mut quiet = [0u64; ROUNDS];
         let mut loud = [0u64; ROUNDS];
-        bench::chase(&mut victim);
+        bench::chase(victim);
 
         for r in 0..ROUNDS {
-            quiet[r] = bench::chase(&mut victim);
+            quiet[r] = bench::chase(victim);
 
             noise::HOW_MANY.store(cores as u64, Ordering::Relaxed);
             noise::RUNNING.store(true, Ordering::Release);
             pause(time::ms(50));
-            loud[r] = bench::chase(&mut victim);
+            loud[r] = bench::chase(victim);
             noise::RUNNING.store(false, Ordering::Release);
             pause(time::ms(50));
         }

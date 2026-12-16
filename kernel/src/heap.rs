@@ -223,3 +223,29 @@ unsafe impl GlobalAlloc for Locked {
 
 #[global_allocator]
 pub static ALLOCATOR: Locked = Locked(Mutex::new(Heap::new()));
+
+/// What the heap has left: bytes free in total, and the largest single
+/// block.
+///
+/// The two are not the same number and the difference is the whole
+/// story when an allocation fails. A free list holding sixty megabytes
+/// in scattered pieces cannot satisfy a request for twenty-four in one,
+/// and "allocation of 25165824 bytes failed" says nothing about which
+/// of the two it ran into. This is what makes that message answerable.
+pub fn room() -> (usize, usize) {
+    let held = ALLOCATOR.0.lock();
+    let mut total = 0usize;
+    let mut largest = 0usize;
+    let mut at = held.head;
+    // Bounded: a corrupt list must not make reporting the heap hang.
+    for _ in 0..100_000 {
+        if at.is_null() {
+            break;
+        }
+        let block = unsafe { &*at };
+        total += block.size;
+        largest = largest.max(block.size);
+        at = block.next;
+    }
+    (total, largest)
+}
