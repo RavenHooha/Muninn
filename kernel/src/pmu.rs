@@ -185,3 +185,167 @@ pub fn qos() -> Qos {
     }
     q
 }
+
+// ---- AMD's own counters ---------------------------------------------
+//
+// Everything above reads CPUID leaf 0xA, which is Intel's architectural
+// performance monitoring. AMD does not implement it: a Ryzen reports no
+// leaf 0xA at all, so `detect` returns zeros and every measurement that
+// wanted a counter silently fell back to timing. On the machine this
+// kernel is for, that is all of them.
+//
+// AMD has had counters since the K7 and they are not hard - four of
+// them, or six on anything recent, each a pair of MSRs. What differs is
+// the layout, and one piece of it is a trap: the event number is twelve
+// bits, with the low eight in bits 7:0 where you would expect and the
+// high four up in bits 35:32. Older parts put that nibble at 19:16, and
+// code written for those sets a bit that newer silicon treats as
+// reserved. Every event used here is below 256, so the high nibble is
+// zero - but it is written out below rather than left implicit, because
+// the next event somebody adds may not be.
+
+/// Core performance counter extensions: six counters instead of four,
+/// at a different pair of MSRs. CPUID Fn8000_0001_ECX bit 23.
+const PERF_CTR_EXT_CORE: u32 = 1 << 23;
+
+/// The extended block. Selector and counter alternate, so counter `i`
+/// is at base + 2i and its selector at base + 2i + 1... the other way
+/// round: selector first.
+const AMD_EXT_SEL: u32 = 0xC001_0200;
+/// The original four, from the K7.
+const AMD_LEGACY_SEL: u32 = 0xC001_0000;
+const AMD_LEGACY_CTR: u32 = 0xC001_0004;
+
+#[derive(Clone, Copy, Default)]
+pub struct AmdPmu {
+    pub counters: u8,
+    pub extended: bool,
+}
+
+impl AmdPmu {
+    fn selector(&self, i: u8) -> u32 {
+        if self.extended {
+            AMD_EXT_SEL + 2 * i as u32
+        } else {
+            AMD_LEGACY_SEL + i as u32
+        }
+    }
+    fn counter(&self, i: u8) -> u32 {
+        if self.extended {
+            AMD_EXT_SEL + 2 * i as u32 + 1
+        } else {
+            AMD_LEGACY_CTR + i as u32
+        }
+    }
+}
+
+/// Whether this is an AMD part with counters, and how many.
+pub fn amd() -> Option<AmdPmu> {
+    let v = unsafe { __cpuid_count(0, 0) };
+    if !(v.ebx == 0x6874_7541 && v.ecx == 0x444D_4163) {
+        return None;
+    }
+    let ext = unsafe { __cpuid_count(0x8000_0000, 0) }.eax;
+    if ext < 0x8000_0001 {
+        return None;
+    }
+    let extended = unsafe { __cpuid_count(0x8000_0001, 0) }.ecx & PERF_CTR_EXT_CORE != 0;
+    Some(AmdPmu {
+        counters: if extended { 6 } else { 4 },
+        extended,
+    })
+}
+
+/// What to count. Twelve-bit event number and an eight-bit unit mask,
+/// which is how AMD names a measurement.
+#[derive(Clone, Copy)]
+pub struct AmdEvent {
+    pub event: u16,
+    pub umask: u8,
+    pub name: &'static str,
+}
+
+/// L1 data TLB reloads - a translation that was not in the first-level
+/// buffer and had to be fetched. Every unit mask bit set, so it counts
+/// them whatever the page size and whether or not the second-level
+/// buffer had it.
+///
+/// This is the one that answers what a flush costs, and it is checkable:
+/// walking a chain of N pages immediately after emptying the buffer must
+/// reload about N translations. A wrong event number gives a number, and
+/// the only reason that number can be trusted here is that the right
+/// answer is known in advance.
+pub const L1_DTLB_RELOAD: AmdEvent = AmdEvent {
+    event: 0x045,
+    umask: 0xFF,
+    name: "L1 dTLB reloads",
+};
+
+/// The same, split by whether the second-level buffer had it. These
+/// unit masks are the part of the encoding least well documented in
+/// public material, so the two are reported beside the total: if they
+/// do not add up to it, the split is wrong and the total is still right.
+pub const L1_DTLB_RELOAD_4K_L2_HIT: AmdEvent = AmdEvent {
+    event: 0x045,
+    umask: 0x01,
+    name: "  of those, 4K found in L2",
+};
+pub const L1_DTLB_RELOAD_4K_L2_MISS: AmdEvent = AmdEvent {
+    event: 0x045,
+    umask: 0x10,
+    name: "  of those, 4K needing a walk",
+};
+
+/// Cycles the core was not halted. AMD's equivalent of the architectural
+/// cycle event, used to check the counters are running at all.
+pub const CYCLES: AmdEvent = AmdEvent {
+    event: 0x076,
+    umask: 0x00,
+    name: "cycles not halted",
+};
+
+/// Instructions retired.
+pub const RETIRED: AmdEvent = AmdEvent {
+    event: 0x0C0,
+    umask: 0x00,
+    name: "instructions retired",
+};
+
+/// Points counter `i` at an event, zeroed and not yet running.
+///
+/// # Safety
+/// `i` must be below `AmdPmu::counters`, and nothing else may be using
+/// the counters - there is no arbiter for them.
+pub unsafe fn amd_program(pmu: &AmdPmu, i: u8, e: AmdEvent) {
+    let sel = (e.event as u64 & 0xFF)
+        | ((e.umask as u64) << 8)
+        | USR
+        | OS
+        // The high nibble of the event number. Zero for everything here,
+        // and in the right place for when it is not.
+        | (((e.event as u64 >> 8) & 0xF) << 32);
+    unsafe {
+        // Stopped before the counter is touched: writing a count into a
+        // running counter latches whatever the event did in between.
+        Msr::new(pmu.selector(i)).write(0);
+        Msr::new(pmu.counter(i)).write(0);
+        Msr::new(pmu.selector(i)).write(sel);
+    }
+}
+
+/// # Safety
+/// The counter must have been programmed.
+pub unsafe fn amd_run(pmu: &AmdPmu, i: u8, on: bool) {
+    unsafe {
+        let sel = Msr::new(pmu.selector(i)).read();
+        let sel = if on { sel | EN } else { sel & !EN };
+        Msr::new(pmu.selector(i)).write(sel);
+    }
+}
+
+/// # Safety
+/// The counter must have been programmed.
+pub unsafe fn amd_read(pmu: &AmdPmu, i: u8) -> u64 {
+    // Forty-eight bits of count, whatever the register width suggests.
+    unsafe { Msr::new(pmu.counter(i)).read() & ((1u64 << 48) - 1) }
+}

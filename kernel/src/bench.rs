@@ -409,6 +409,8 @@ pub fn flush_cost() {
     serial_println!("  fastest one. A wide spread means the runs were not doing the");
     serial_println!("  same work twice, and the difference between two floors is then");
     serial_println!("  not evidence of anything - disbelieve that row.");
+    counted_by_the_hardware();
+
     serial_println!("");
     serial_println!("  Past the capacity the kept column stops being orderly: a cyclic");
     serial_println!("  walk a little larger than a set-associative structure misses on");
@@ -416,4 +418,140 @@ pub fn flush_cost() {
     serial_println!("  and does slightly better. So the rows above the knee are not");
     serial_println!("  monotonic and are not meant to be. The rows below it are the");
     serial_println!("  ones that answer anything.");
+}
+
+
+/// The same question, asked of the hardware instead of inferred from a
+/// stopwatch.
+///
+/// Subtracting one timing from another gives the refill cost only if
+/// everything else about the two runs is identical, and past a few
+/// hundred pages it is not: one link per page means the chain's data
+/// grows with its translation footprint, so both walks end up bound by
+/// second-level cache latency and the part being measured is a small
+/// share of a large number. The difference repeats to within a percent
+/// and still bounces by a factor of three between neighbouring sizes,
+/// which is what a small signal under a large one looks like.
+///
+/// A counter does not have that problem. It counts translation reloads,
+/// so the answer is the thing itself rather than the gap between two
+/// proxies for it.
+///
+/// And it checks itself. Walking a chain of N pages with the buffer
+/// emptied first must reload about N translations - that number is known
+/// before the counter is read, from the shape of the test. An event
+/// number read out of a manual and typed in wrong produces a plausible
+/// number with nothing to compare it against; here there is something to
+/// compare it against, which is the only reason the result below can be
+/// believed at all.
+fn counted_by_the_hardware() {
+    use x86_64::registers::control::{Cr3, Cr3Flags};
+
+    let Some(pmu) = crate::pmu::amd() else {
+        return;
+    };
+    let mapped = PAGES.load(core::sync::atomic::Ordering::SeqCst);
+    if mapped < 64 {
+        return;
+    }
+
+    serial_println!("");
+    serial_println!("  ---- the same, counted by the hardware ----");
+    serial_println!("  {} AMD counter(s){}", pmu.counters,
+        if pmu.extended { ", the extended block" } else { ", the original four" });
+
+    let at = |page: usize| -> *mut usize {
+        let within = (page * 64) % 4096;
+        (WINDOW as usize + page * 4096 + within) as *mut usize
+    };
+
+    // One counter, reprogrammed between questions rather than four at
+    // once, because nothing else here needs them and a single counter
+    // cannot disagree with itself about when the region started.
+    let measure = |event: crate::pmu::AmdEvent, count: usize, flush_first: bool| -> (u64, u64) {
+        let mut cycles = [0u64; 5];
+        let mut events = [0u64; 5];
+        for round in 0..5 {
+            unsafe { crate::pmu::amd_program(&pmu, 0, event) };
+            x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+                if flush_first {
+                    let (frame, _) = Cr3::read();
+                    Cr3::write(frame, Cr3Flags::empty());
+                }
+                crate::pmu::amd_run(&pmu, 0, true);
+                let started = crate::time::cycles();
+                let mut p = at(0);
+                for _ in 0..count {
+                    p = p.read_volatile() as *mut usize;
+                }
+                core::hint::black_box(p);
+                cycles[round] = crate::time::cycles() - started;
+                crate::pmu::amd_run(&pmu, 0, false);
+                events[round] = crate::pmu::amd_read(&pmu, 0);
+            });
+        }
+        cycles.sort_unstable();
+        events.sort_unstable();
+        (cycles[2], events[2])
+    };
+
+    // Does the counter count at all? If cycles-not-halted comes back
+    // zero, nothing below means anything and saying so is the whole of
+    // what this can report.
+    let (spent, ticked) = measure(crate::pmu::CYCLES, 1024, false);
+    if ticked == 0 {
+        serial_println!("  the counters read zero - they are not running, so nothing");
+        serial_println!("  below would mean anything and none of it is reported.");
+        return;
+    }
+    serial_println!("  counters live: {} cycles by the counter over {} by the clock",
+        ticked, spent);
+
+    serial_println!("");
+    serial_println!("     pages   reloads kept  reloads flushed   expected   cycles each");
+    for &count in &[256usize, 1024, 2048, 3072, 4096] {
+        if count > mapped {
+            continue;
+        }
+        // Rebuild the chain for this length.
+        let mut where_now = 0usize;
+        for _ in 0..count {
+            let next = (where_now + STRIDE) % count;
+            unsafe { at(where_now).write_volatile(at(next) as usize) };
+            where_now = next;
+        }
+
+        let (kept_cycles, kept_reloads) = measure(crate::pmu::L1_DTLB_RELOAD, count, false);
+        let (flush_cycles, flush_reloads) = measure(crate::pmu::L1_DTLB_RELOAD, count, true);
+
+        let extra_reloads = flush_reloads.saturating_sub(kept_reloads);
+        let extra_cycles = flush_cycles.saturating_sub(kept_cycles);
+        let each = if extra_reloads > 0 { extra_cycles / extra_reloads } else { 0 };
+        serial_println!("  {:>8}  {:>12}  {:>15}  {:>9}  {:>11}",
+            count, kept_reloads, flush_reloads, count, each);
+    }
+
+    // And the split by whether the second-level buffer had the entry,
+    // which is where the cost difference lives: one is a few cycles, the
+    // other is a walk down four levels of page table.
+    serial_println!("");
+    let count = 2048.min(mapped);
+    let mut where_now = 0usize;
+    for _ in 0..count {
+        let next = (where_now + STRIDE) % count;
+        unsafe { at(where_now).write_volatile(at(next) as usize) };
+        where_now = next;
+    }
+    let (_, all) = measure(crate::pmu::L1_DTLB_RELOAD, count, true);
+    let (_, l2_hit) = measure(crate::pmu::L1_DTLB_RELOAD_4K_L2_HIT, count, true);
+    let (_, l2_miss) = measure(crate::pmu::L1_DTLB_RELOAD_4K_L2_MISS, count, true);
+    serial_println!("  over {} pages after a flush:", count);
+    serial_println!("    {:<34} {:>10}", crate::pmu::L1_DTLB_RELOAD.name, all);
+    serial_println!("    {:<34} {:>10}", crate::pmu::L1_DTLB_RELOAD_4K_L2_HIT.name, l2_hit);
+    serial_println!("    {:<34} {:>10}", crate::pmu::L1_DTLB_RELOAD_4K_L2_MISS.name, l2_miss);
+    let split = l2_hit + l2_miss;
+    if all > 0 && (split > all + all / 8 || split + all / 8 < all) {
+        serial_println!("    the two do not add up to the total, so the unit masks are");
+        serial_println!("    wrong - believe the total and not the split.");
+    }
 }
