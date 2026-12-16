@@ -9,6 +9,25 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 
+/// The commit the tree is on, marked when anything is uncommitted -
+/// because then the commit alone does not say what is being built.
+fn build_stamp(root: &Path) -> String {
+    let at = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").args(args).current_dir(root).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let commit = at(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let dirty = at(&["status", "--porcelain"]).map(|s| !s.is_empty()).unwrap_or(false);
+    if dirty {
+        format!("{}+changes", commit)
+    } else {
+        commit
+    }
+}
+
 fn main() {
     let run = std::env::args().any(|a| a == "run");
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -22,9 +41,23 @@ fn main() {
     // directory, not from the manifest, so building it from the workspace
     // root silently targets the host. --target is passed as well so the
     // right thing happens even if that file goes missing.
+    // Which build this is, worked out here and handed to the kernel's
+    // build script, which declares `rerun-if-env-changed` on it. That is
+    // what makes the stamp reliable: the first version had the build
+    // script find the commit itself and asked cargo to re-run it when
+    // `.git/HEAD` changed, and cargo did not - committing on a branch
+    // does not touch HEAD, it touches the branch's ref. The stamp's very
+    // first outing was a kernel claiming to be the commit before the one
+    // it was built from, which is precisely the failure it exists to
+    // catch. An environment variable cargo compares by value has no such
+    // hole.
+    let stamp = build_stamp(&root);
+    println!("  build         {}", stamp);
+
     let status = Command::new(&cargo)
         .current_dir(root.join("kernel"))
         .env_remove("CARGO_TARGET_DIR")
+        .env("MUNINN_BUILD_STAMP", &stamp)
         .args(["build", "--release", "--target", "x86_64-unknown-none"])
         .status()
         .expect("failed to run cargo for the kernel");

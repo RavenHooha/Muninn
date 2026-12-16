@@ -18,13 +18,27 @@
 use std::process::Command;
 
 fn main() {
-    // Re-run when the checked-out commit changes. Not perfect - a dirty
-    // tree has no new commit to notice - which is what the dirty flag is
-    // for.
-    println!("cargo:rerun-if-changed=../.git/HEAD");
-    println!("cargo:rerun-if-changed=../.git/index");
+    // The build runner works out the stamp and hands it over, and cargo
+    // compares the value - so a different commit always rebuilds this.
+    //
+    // The first version did not do that. It found the commit here and
+    // asked cargo to re-run when `.git/HEAD` changed, which sounds right
+    // and is not: committing on a branch does not touch HEAD, it touches
+    // the branch's ref underneath it. The stamp's first outing was a
+    // kernel claiming the commit before the one it was built from -
+    // exactly the failure the stamp exists to catch, in the stamp.
     println!("cargo:rerun-if-env-changed=MUNINN_BUILD_STAMP");
 
+    if let Ok(given) = std::env::var("MUNINN_BUILD_STAMP") {
+        if !given.is_empty() {
+            println!("cargo:rustc-env=MUNINN_BUILD={}", given);
+            return;
+        }
+    }
+
+    // Nobody handed one over - a plain `cargo build` in kernel/ rather
+    // than a build through xtask. Work it out, and accept that a later
+    // commit may not re-run this.
     let commit = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir("..")
