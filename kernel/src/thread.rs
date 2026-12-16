@@ -482,13 +482,45 @@ pub fn spawn(name: &'static str, entry: extern "C" fn() -> !) {
 /// function that lands first has to be told. The value is whatever the
 /// caller wants it to be, read back with `start_arg`.
 pub fn spawn_with(name: &'static str, entry: extern "C" fn() -> !, arg: u64) -> usize {
-    unsafe {
-        let t = threads();
-        let mut th = Thread::new(name, entry);
-        th.start_arg = arg;
-        let _ = t;
-        place(th).unwrap_or(usize::MAX)
+    spawn_with_on(which_core(), name, entry, arg)
+}
+
+/// The same, on a named core.
+///
+/// A thread's slot number is only meaningful alongside the core that
+/// holds it: slot three on core one and slot three on core two are
+/// different threads. Everything that joins or reports on a thread by
+/// slot alone therefore means "on my core", which is why a process's
+/// threads stay together on one core and only whole processes are
+/// placed elsewhere.
+pub fn spawn_with_on(
+    cpu: usize,
+    name: &'static str,
+    entry: extern "C" fn() -> !,
+    arg: u64,
+) -> usize {
+    let mut th = Thread::new(name, entry);
+    th.start_arg = arg;
+    place_on(cpu, th).unwrap_or(usize::MAX)
+}
+
+/// A core other than this one that could take a process, if there is
+/// one. Round-robin over whoever has a list.
+pub fn another_core() -> Option<usize> {
+    use core::sync::atomic::Ordering;
+    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let here = which_core();
+    let total = crate::percpu::MAX_CPUS;
+    for step in 0..total {
+        let cpu = (NEXT.fetch_add(1, Ordering::Relaxed) + step) % total;
+        if cpu == here {
+            continue;
+        }
+        if !unsafe { (*(&raw const THREADS))[cpu] }.is_null() {
+            return Some(cpu);
+        }
     }
+    None
 }
 
 /// What this thread was started with.

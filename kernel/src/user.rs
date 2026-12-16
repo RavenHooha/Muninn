@@ -2430,6 +2430,27 @@ pub unsafe fn spawn_process_with(
         *(*p).mappings.lock() = inherited;
         *(*p).descriptors.lock() = descriptors;
     }
+    // A child stays on its parent's core, and must until a thread can be
+    // named across cores.
+    //
+    // Putting one elsewhere worked, as far as running goes: it executed
+    // in ring 3 on a core that had never run any, printed, survived its
+    // system calls and exited. Each core already has what that needs -
+    // its own task state segment naming the stack a ring 3 fault lands
+    // on, its own system call stack, its own STAR and LSTAR.
+    //
+    // What broke was the parent waiting for it. A thread is named by its
+    // slot, and a slot only means something alongside the core holding
+    // it: slot two on core zero is a different thread from slot two on
+    // core two. So the parent joined the wrong thread, found it already
+    // finished, and returned while its child was still printing - the
+    // two outputs interleaved in the log, which is how it was caught.
+    //
+    // That caveat was written on `spawn_with_on` before this was tried,
+    // and writing it did not stop it being tried. Making a thread handle
+    // a core and a slot rather than a slot alone is the work this waits
+    // on; the machinery to place one elsewhere is already here and
+    // already proven.
     let which = crate::thread::spawn_with("program", process_runner, process);
     crate::serial_println!("  started {} as thread {}", name, which);
     Some(which)

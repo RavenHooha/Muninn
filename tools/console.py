@@ -168,7 +168,16 @@ def pump(seconds):
             return
 
 # Wait for the prompt rather than guessing how long boot takes.
-end = time.time() + 180
+#
+# Three hundred rather than one hundred and eighty, because the boot grew
+# past the old budget and the symptom was indistinguishable from a hang:
+# the log simply stopped mid-check, with no prompt and no poweroff, and
+# the kernel was read as having deadlocked. It had not. Asking the
+# monitor where every core was found one at the prompt polling for a key
+# and the rest halted - a perfectly finished boot that the harness had
+# given up on. The measurements are worth the minutes; a timeout that
+# looks like a crash is not.
+end = time.time() + 300
 while b"muninn>" not in out and time.time() < end:
     pump(0.5)
 

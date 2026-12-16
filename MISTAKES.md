@@ -725,3 +725,39 @@ Worth keeping: a comment warning about a hazard protects the code it sits
 next to and nothing else. The thing that would have caught this is the
 question "what does this read depend on, and is that true everywhere it
 runs" - which is cheap to ask and was not asked.
+
+## Two warnings I wrote and then walked past
+
+Both in the same session, both about code I had just written.
+
+The first: `percpu.rs` carries a comment above the static that exists for
+this very reason - "Reading it out of GS works for exactly as long as GS
+holds it, which stops being true the moment ring 3 has a thread block of
+its own." Four hundred lines away, `which_core` read the core number out
+of GS. It page faulted.
+
+The second: `spawn_with_on` carries a comment saying "A thread's slot
+number is only meaningful alongside the core that holds it: slot three on
+core one and slot three on core two are different threads." An hour
+later, children were placed on another core and the parent joined them by
+slot. The parent joined the wrong thread, found it already finished, and
+returned while its child was still printing. The two outputs interleaved
+in the log, which is the only reason it was caught rather than shipped -
+the exit code came back as nothing, and nothing is easy to read as a
+different kind of failure.
+
+What is common to them is not carelessness about the warning. It is that
+both warnings were about an *invariant*, and an invariant written as
+prose next to one function does not travel to the next place that breaks
+it. The GS comment protected `this()`. The slot comment protected
+`spawn_with_on`. Neither could protect a caller.
+
+The thing that would have caught both, and is cheap: when a function
+returns a name for something - a core, a slot, a handle - ask what that
+name is scoped to, and whether the caller is inside that scope. GS is
+scoped to "the kernel entered this way". A slot is scoped to one core.
+Both failures are a name used outside the scope it is valid in.
+
+A type can carry a scope where a comment cannot. A slot that was a
+`(core, slot)` pair could not have been joined on the wrong core, and the
+compiler would have said so.

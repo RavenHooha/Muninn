@@ -327,12 +327,23 @@ What is owed now, in the order it matters:
    times by that core's own timer, while the boot processor waited. Four
    processors rather than one pretending.
 
-   What is still owed is ring 3 on them. A user thread preempted on
-   another core goes through the timer handler, which does swap GS
-   correctly - but the scheduler then calls `gdt::set_privilege_stack`
-   and `percpu::set_syscall_stack`, and those still read the per-core
-   block through GS. Until that is settled, a process's threads stay on
-   the core their parent was on.
+   Ring 3 on them works, and is not switched on. A program placed on
+   another core ran there: it printed, survived its system calls and
+   exited, on a core that had never run ring 3 before. The stacks that
+   needs are per-core and were already built - each core's task state
+   segment names the stack a ring 3 fault lands on, each has its own
+   system call stack and its own STAR and LSTAR - and the setters for
+   the first two now find this core's block rather than one
+   machine-wide pointer, which they did not before.
+   
+   What stops it being switched on is naming. A thread is identified by
+   its slot, and a slot only means something alongside the core holding
+   it, so a parent joining a child by slot joins the wrong thread
+   entirely - it found one already finished and returned while its child
+   was still printing. Making a thread handle a `(core, slot)` pair
+   rather than a slot is the next piece: roughly six call sites, plus
+   packing the core into `Wait::Thread`. The placement machinery is
+   built and proven; only the handle is too small.
 
    Nothing migrates, by design. A thread lives on the core it was given
    to, which is the half of the arrangement that needs no lock on the

@@ -241,6 +241,33 @@ pub unsafe fn install(block: *mut CpuLocal) {
 /// do, indexed the way `BLOCKS` already is.
 static BLOCK: AtomicU64 = AtomicU64::new(0);
 
+/// This core's block, found without asking GS and without a single
+/// machine-wide static.
+///
+/// `BLOCK` held one pointer for the whole machine, with a comment saying
+/// it "becomes an array when more [cores] do" write user code. They do
+/// now: a thread on core two that leaves ring 3 has to land on core
+/// two's stack, and every setter below reached for core zero's block
+/// whichever core called it. The array has existed all along - `alloc`
+/// files each block in `BLOCKS` by index - so this is only a matter of
+/// knowing the index, which `core_index` answers in one instruction.
+fn mine() -> *mut CpuLocal {
+    let cpu = core_index();
+    if cpu >= MAX_CPUS {
+        // Nothing sensible to return, and returning core zero's would be
+        // worse than nothing: it would silently write another core's
+        // stack pointer.
+        return core::ptr::null_mut();
+    }
+    let p = unsafe { (*(&raw const BLOCKS))[cpu] };
+    if p.is_null() {
+        // Before this core installed its block. During bring-up the one
+        // pointer is right, because there is only one core.
+        return BLOCK.load(Ordering::Relaxed) as *mut CpuLocal;
+    }
+    p
+}
+
 /// Where the system call stub will switch to next time.
 ///
 /// Lives in the per-core block because that is what the stub can
@@ -249,7 +276,7 @@ static BLOCK: AtomicU64 = AtomicU64::new(0);
 /// core, and this field of it belongs to whoever is running on the
 /// core right now.
 pub fn set_syscall_stack(top: u64) {
-    let p = BLOCK.load(Ordering::Relaxed) as *mut CpuLocal;
+    let p = mine();
     if !p.is_null() {
         unsafe { (*p).kernel_rsp = top & !0xF };
     }
@@ -273,7 +300,7 @@ pub fn set_syscall_stack(top: u64) {
 /// memory does. That is a long way from "RSP0 was never updated", which
 /// is why it took a trace to see rather than an argument.
 pub fn set_privilege_stack(top: u64) {
-    let p = BLOCK.load(Ordering::Relaxed) as *mut CpuLocal;
+    let p = mine();
     if !p.is_null() {
         unsafe { (*p).tss.privilege_stack_table[0] = VirtAddr::new(top & !0xF) };
     }
@@ -281,7 +308,7 @@ pub fn set_privilege_stack(top: u64) {
 
 /// What ring 3 currently lands on, from the loaded task state segment.
 pub fn privilege_stack() -> u64 {
-    let p = BLOCK.load(Ordering::Relaxed) as *const CpuLocal;
+    let p = mine() as *const CpuLocal;
     if p.is_null() {
         return 0;
     }
@@ -293,7 +320,7 @@ pub fn privilege_stack() -> u64 {
 /// rather than through GS, so that asking does not depend on the thing
 /// being asked about.
 pub fn syscall_stacks() -> (u64, u64) {
-    let p = BLOCK.load(Ordering::Relaxed) as *const CpuLocal;
+    let p = mine() as *const CpuLocal;
     if p.is_null() {
         return (0, 0);
     }
@@ -303,7 +330,12 @@ pub fn syscall_stacks() -> (u64, u64) {
 /// This core's block, as an address. For the places that have to put
 /// it back after somebody else has had GS.
 pub fn block_address() -> u64 {
-    BLOCK.load(Ordering::Relaxed)
+    let p = mine();
+    if p.is_null() {
+        BLOCK.load(Ordering::Relaxed)
+    } else {
+        p as u64
+    }
 }
 
 /// This core's block. One load, no lock, no contention.
