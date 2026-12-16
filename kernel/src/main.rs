@@ -663,13 +663,33 @@ fn contention(cores: u32) {
     //
     // A prefix of a buffer chases exactly as well as a buffer, so this
     // costs the measurement nothing.
+    //
+    // And it asks for what it can have rather than what it would like.
+    // A measurement that halts the machine when the heap is smaller than
+    // it hoped is a worse measurement than one that reports a smaller
+    // number: `vec!` panics on failure, and panicking here took down a
+    // boot that had already passed every check.
+    //
+    // On the emulator there is a hundred megabytes free here. On the
+    // laptop there is sixteen - a QHD shadow pair is thirty, and fifteen
+    // neighbour buffers are sixty - so the largest size simply does not
+    // fit, and saying so beats dying.
     let (free_before, largest_before) = heap::room();
-    let want = SIZES[SIZES.len() - 1];
-    println!("  heap before: {} KiB free, largest block {} KiB, want {} KiB",
+    let mut want = SIZES[SIZES.len() - 1];
+    // A margin, because the free list's largest block is what it was a
+    // moment ago and the allocator needs a little room for itself.
+    while want > SIZES[0] && largest_before < want + want / 16 {
+        want /= 2;
+    }
+    println!("  heap before: {} KiB free, largest block {} KiB, taking {} KiB",
              free_before / 1024, largest_before / 1024, want / 1024);
     let mut victim: Vec<usize> = alloc::vec![0usize; want / core::mem::size_of::<usize>()];
 
     for size in SIZES {
+        if size > want {
+            println!("  {:>5} KiB  skipped - the heap had no block that large", size / 1024);
+            continue;
+        }
         let victim = &mut victim[..size / core::mem::size_of::<usize>()];
         let mut quiet = [0u64; ROUNDS];
         let mut loud = [0u64; ROUNDS];

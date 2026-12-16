@@ -25,7 +25,18 @@ pub const HEAP_START: usize = 0x_4444_4440_0000;
 /// L3 means an 8 MiB heap could never produce a DRAM measurement, which
 /// is why the latency sweep topped out in cache and the spread was
 /// reported as 11x rather than whatever it really is.
-pub const HEAP_SIZE: usize = 128 * 1024 * 1024;
+/// A hundred and twenty-eight megabytes was sized when the machines
+/// this ran on were smaller, and sixteen cores with a QHD screen spend
+/// it: thirty megabytes of screen shadow, sixty of neighbour buffers in
+/// one measurement alone, and what is left could not hold a
+/// twenty-four megabyte request. The laptop has fifteen gigabytes.
+///
+/// Raised rather than rationed, because the alternative is every
+/// measurement being written around a budget - and the huge-page
+/// reservation it comes out of is raised with it, since a heap larger
+/// than the reservation falls back to four kilobyte pages and quietly
+/// costs translation entries it does not need to.
+pub const HEAP_SIZE: usize = 256 * 1024 * 1024;
 
 pub fn init(mapper: &mut OffsetPageTable<'static>, frames: &mut FrameAlloc) -> Result<bool, &'static str> {
     // NO_EXECUTE is ignored — and setting it is an error — unless this is
