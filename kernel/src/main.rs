@@ -45,6 +45,7 @@ pub static LATENCY: Latency = Latency(
 );
 pub mod crypto;
 pub mod diag;
+pub mod dma;
 pub mod ecdsa;
 pub mod ecdsa_vectors;
 pub mod e1000;
@@ -372,6 +373,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     }
     serial_println!("");
     measurements(caps, frames, &mut mapper);
+    memory_a_device_can_reach(&mut mapper);
     bench::flush_cost_prepare(&mut mapper, frames);
     bench::flush_cost();
 
@@ -2091,6 +2093,47 @@ requested {}, in service {}.", requested, serviced);
     }
     check::record("the disk raises an interrupt", raised > 0,
         "a block read signalled completion through MSI-X");
+}
+
+/// Memory a device can be handed, and whether the address handed over is
+/// the right one.
+///
+/// The one thing about a DMA buffer that can be wrong without anything
+/// noticing. A mapping that points at the wrong physical memory still
+/// reads back whatever was written through it - the processor is
+/// consistent with itself either way - and the device then reads memory
+/// nobody wrote. So this writes through the buffer's own mapping and
+/// reads back through the kernel's view of physical memory, which is a
+/// different path to the same bytes, and checks the two agree. A
+/// different mark in each page, so a run that is not actually contiguous
+/// shows up as the wrong page rather than as nothing.
+fn memory_a_device_can_reach(
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+) {
+    serial_println!("");
+    serial_println!("  ---- memory a device can be handed ----");
+
+    // One of each kind, to prove the caching modes map at all. A ring a
+    // device polls, a frame the processor fills, and a buffer read back
+    // often enough to be worth caching.
+    for (what, bytes, caching) in [
+        ("a command ring", 4096usize, dma::Caching::Uncached),
+        ("a frame to fill", 16 * 1024 * 1024, dma::Caching::WriteCombining),
+        ("a buffer to read back", 64 * 1024, dma::Caching::WriteBack),
+    ] {
+        match dma::alloc(bytes, 4096, caching, mapper) {
+            Some(b) => serial_println!(
+                "  {:<22} {:>6} KiB at {:#014x}, device sees {:#014x}  {}",
+                what, b.len / 1024, b.at.as_u64(), b.phys, b.caching.name()),
+            None => serial_println!("  {:<22} could not be had", what),
+        }
+    }
+
+    let honest = dma::physical_address_is_real(mapper);
+    serial_println!("  the address a device would be given is the memory just written: {}",
+        honest);
+    check::record("memory a device can reach", honest,
+        "written through its own mapping, read back through the physical one");
 }
 
 /// What this machine has for drawing, in as much detail as asking costs.

@@ -237,6 +237,47 @@ impl FrameAlloc {
         Some(f)
     }
 
+    /// A run of physically contiguous frames, aligned.
+    ///
+    /// Every allocator above this hands out one page at a time, and a
+    /// page at a time is useless to a device: a graphics adapter given a
+    /// command ring needs one address and a length, not four thousand
+    /// addresses. The device has no page tables - that is the whole
+    /// difference between it and a program - so "contiguous" means
+    /// contiguous in the physical addresses it will actually put on the
+    /// bus.
+    ///
+    /// Taken by bumping a run rather than from the free list, because
+    /// freed pages are in whatever order they were freed and a run of
+    /// them is a coincidence rather than something to wait for.
+    pub fn allocate_run(&mut self, pages: u64, align: u64) -> Option<PhysFrame<Size4KiB>> {
+        if pages == 0 {
+            return None;
+        }
+        let align = align.max(PAGE);
+        let want = pages * PAGE;
+        // Every run, not just the one the cursor is on: the cursor walks
+        // forward for single pages and a large request that does not fit
+        // where it happens to be standing should look further rather
+        // than fail.
+        for index in self.cursor..self.runs {
+            let run = &mut self.regions[index];
+            let start = (run.next + align - 1) & !(align - 1);
+            if start >= run.end || run.end - start < want {
+                continue;
+            }
+            // Whatever alignment skipped is lost rather than returned to
+            // the free list. It is at most one alignment's worth per
+            // request, these requests are rare and large, and a hole
+            // handed back would be a page at a time anyway.
+            let lost = start - run.next;
+            run.next = start + want;
+            self.free -= want + lost;
+            return Some(PhysFrame::containing_address(PhysAddr::new(start)));
+        }
+        None
+    }
+
     pub fn runs_used(&self) -> usize {
         self.runs
     }
@@ -491,6 +532,16 @@ pub fn frame_stats() -> (u64, u64, u64) {
         Some(f) => (f.free, f.total, f.huge_available()),
         None => (0, 0, 0),
     }
+}
+
+/// A run of contiguous frames from the one allocator.
+///
+/// Held for the length of one request and no longer, like everything
+/// else that touches this lock - see `GlobalFrames` below for why
+/// holding it across an operation is the arrangement that deadlocks.
+pub fn allocate_run(pages: u64, align: u64) -> Option<PhysFrame<Size4KiB>> {
+    let _held = crate::thread::NoPreempt::new();
+    FRAMES.lock().as_mut()?.allocate_run(pages, align)
 }
 
 /// One frame, as a raw address, for the allocator benchmark. Kept
