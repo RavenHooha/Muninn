@@ -11,3 +11,5 @@ EXPORTS
     _set_new_mode
     malloc
     free
+    _beginthreadex
+    _endthreadex

@@ -5,3 +5,21 @@ LIBRARY msvcp140.dll
 EXPORTS
     ?_Xout_of_range@std@@YAXPEBD@Z
     ?_Xlength_error@std@@YAXPEBD@Z
+    ?_Throw_Cpp_error@std@@YAXH@Z
+    _Mtx_lock
+    _Mtx_unlock
+    _Mtx_trylock
+    _Mtx_init_in_situ
+    _Mtx_destroy_in_situ
+    _Mtx_current_owns
+    _Cnd_wait
+    _Cnd_signal
+    _Cnd_broadcast
+    _Cnd_init_in_situ
+    _Cnd_destroy_in_situ
+    _Cnd_do_broadcast_at_thread_exit
+    _Thrd_id
+    _Thrd_join
+    _Thrd_detach
+    _Thrd_yield
+    _Thrd_hardware_concurrency

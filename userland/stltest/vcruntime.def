@@ -9,3 +9,8 @@ EXPORTS
     memcpy
     __std_search_1
     memmove
+    __std_init_once_begin_initialize
+    __std_init_once_complete
+    __std_init_once_link_alternate_names_and_abort
+    terminate
+    __std_terminate

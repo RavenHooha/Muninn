@@ -872,11 +872,23 @@ pub const PE_STACK_TOP: u64 = PE_STACK + PE_STACK_SIZE;
 /// frame allocator, and the frame allocator is not reachable from a
 /// system call. So there is a fixed number of them, and a program asking
 /// for one too many is told no rather than being handed memory that is
-/// not there. Raising the number is a constant; removing the limit means
-/// making the frame allocator reachable, which is its own piece of work.
+/// not there. Removing the limit means making the frame allocator
+/// reachable, which is its own piece of work.
+///
+/// Sixteen rather than four, and - which matters more - given back when
+/// a thread ends. The count was never the real limit: the slot was taken
+/// for ever, so a program could create four threads in its entire life
+/// no matter how carefully it joined them. `std::call_once` across two
+/// threads, after two threads under a mutex and one waiting on a
+/// condition variable, is five - and the fifth was refused with four
+/// stacks sitting idle.
+///
+/// Sixteen is a megabyte of memory mapped into every process, thread or
+/// no thread, which is the cost of mapping them upfront. That is the
+/// reason not to make it sixty-four.
 pub const PE_THREAD_STACKS: u64 = crate::process::USER_BASE + 0x0090_0000;
 pub const PE_THREAD_STACK_SIZE: u64 = 64 * 1024;
-pub const PE_MAX_THREADS: u64 = 4;
+pub const PE_MAX_THREADS: u64 = 16;
 pub const PE_THREAD_SPAN: u64 = PE_THREAD_STACK_SIZE * PE_MAX_THREADS;
 
 /// Loads a Windows executable and runs it.
@@ -2165,6 +2177,8 @@ struct ThreadStart {
     entry: u64,
     arg: u64,
     stack_top: u64,
+    /// Which stack this thread was given, so it can be given back.
+    stack_slot: u64,
 }
 
 /// Where a thread created by a program begins, on the kernel side.
@@ -2175,10 +2189,14 @@ struct ThreadStart {
 /// place. Attaching the process and activating its tables is therefore
 /// this function's first job, exactly as it is for the main thread.
 extern "C" fn user_thread_start() -> ! {
-    let start = crate::thread::start_arg() as *const ThreadStart;
-    let (process, entry, arg, stack_top) = unsafe {
-        ((*start).process, (*start).entry, (*start).arg, (*start).stack_top)
+    let start = crate::thread::start_arg() as *mut ThreadStart;
+    let (process, entry, arg, stack_top, stack_slot) = unsafe {
+        ((*start).process, (*start).entry, (*start).arg, (*start).stack_top,
+         (*start).stack_slot)
     };
+    // Read, so the description is finished with. It was leaked, one per
+    // thread for the life of the process.
+    drop(unsafe { alloc::boxed::Box::from_raw(start) });
 
     unsafe {
         crate::process::become_current(process);
@@ -2201,8 +2219,19 @@ extern "C" fn user_thread_start() -> ! {
     }
 
     // Back from ring 3, by this thread's own exit or by a fault. The
-    // process is not over - another thread may still be running it - so
-    // only this thread finishes.
+    // stack is nobody's now, so the next thread can have it - which is
+    // the whole difference between a limit on threads at once and a
+    // limit on threads ever.
+    unsafe {
+        if !process.is_null() {
+            (*process)
+                .threads_used
+                .fetch_and(!(1u64 << stack_slot), core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    // The process is not over - another thread may still be running it -
+    // so only this thread finishes.
     crate::thread::finish()
 }
 
@@ -2225,12 +2254,29 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64) -> Option<usize> {
         return None;
     }
 
-    let slot = p.threads_used.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if slot >= PE_MAX_THREADS {
-        p.threads_used.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-        crate::serial_println!("  no thread stacks left - {} is the limit", PE_MAX_THREADS);
-        return None;
-    }
+    // One bit per stack, claimed and given back, rather than a count
+    // that only ever rose.
+    let slot = loop {
+        let held = p.threads_used.load(core::sync::atomic::Ordering::Relaxed);
+        let free = (!held).trailing_zeros() as u64;
+        if free >= PE_MAX_THREADS {
+            crate::serial_println!("  no thread stacks left - {} at once is the limit",
+                                   PE_MAX_THREADS);
+            return None;
+        }
+        if p
+            .threads_used
+            .compare_exchange(
+                held,
+                held | (1u64 << free),
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            break free;
+        }
+    };
 
     // Sixteen below the top, because the ABI wants rsp ≡ 8 mod 16 at a
     // function's first instruction and `enter` does not push a return
@@ -2242,6 +2288,7 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64) -> Option<usize> {
         entry,
         arg,
         stack_top: stack_top - 8,
+        stack_slot: slot,
     }));
 
     let which = crate::thread::spawn_with(

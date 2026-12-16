@@ -1510,17 +1510,62 @@ pub extern "win64" fn WaitForSingleObjectEx(
     0
 }
 
+/// Waits until the value at an address stops matching a given one.
+///
+/// This used to return success immediately, on the grounds that with one
+/// thread the value could not have changed and waiting would never end.
+/// That was true when it was written. Threads exist now, and returning
+/// at once turns every caller into a hot spin that never gives the core
+/// up - so the thread holding whatever is being waited for never runs,
+/// and a lock built on this deadlocks a machine that is busy doing
+/// nothing.
+///
+/// It yields rather than blocking. A blocking version would be better
+/// and needs the waiter registered against the address in the kernel;
+/// yielding costs a scheduler round per check and is correct, which is
+/// the right order to do those in. `WakeByAddress*` stay empty for the
+/// same reason: there is no queue to wake, and a yield loop re-reads the
+/// value by itself.
 #[unsafe(no_mangle)]
 pub extern "win64" fn WaitOnAddress(
-    _address: *mut c_void,
-    _compare: *mut c_void,
-    _size: usize,
-    _ms: u32,
+    address: *mut c_void,
+    compare: *mut c_void,
+    size: usize,
+    ms: u32,
 ) -> i32 {
-    // Returning success says the value changed. With one thread it
-    // cannot have, and waiting would never end - so the caller
-    // re-checks and carries on, which is the only way out of here.
-    1
+    if address.is_null() || compare.is_null() {
+        return 0;
+    }
+    // Volatile, because the whole point is that another thread writes it
+    // - the compiler is entitled to assume otherwise and hoist the read
+    // straight out of the loop.
+    let read = |at: *const c_void| -> u64 {
+        unsafe {
+            match size {
+                1 => (at as *const u8).read_volatile() as u64,
+                2 => (at as *const u16).read_volatile() as u64,
+                4 => (at as *const u32).read_volatile() as u64,
+                _ => (at as *const u64).read_volatile(),
+            }
+        }
+    };
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        return 0;
+    }
+    let want = read(compare);
+    let began = GetTickCount();
+    loop {
+        if read(address) != want {
+            return 1;
+        }
+        if ms != 0xFFFF_FFFF && GetTickCount().wrapping_sub(began) >= ms {
+            // ERROR_TIMEOUT, which is what a caller checks for to tell a
+            // timeout from a change.
+            SetLastError(1460);
+            return 0;
+        }
+        unsafe { call(SYS_YIELD, 0, 0, 0) };
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1672,15 +1717,52 @@ pub struct ThreadStart {
     pub parameter: u64,
 }
 
-/// Room for the starting points. Fixed, because the shim has no heap,
-/// and bounded by what the kernel will hand out anyway.
-pub const MAX_THREADS: usize = 4;
+/// Room for the starting points. Fixed, because the shim has no heap.
+///
+/// Sixty-four, and - the part that actually mattered - reused. This was
+/// four and counted upwards for ever, so a program could create four
+/// threads in its whole life however many of them it joined. The slot is
+/// only needed between asking for a thread and that thread reading where
+/// to begin, which is microseconds, so a table this size is not a limit
+/// on how many threads a program may have at once but on how many may be
+/// starting at the same instant.
+///
+/// The kernel's own list of threads is not bounded at all; this was the
+/// only limit there was.
+pub const MAX_THREADS: usize = 64;
 
 #[unsafe(no_mangle)]
 pub static mut THREAD_STARTS: [ThreadStart; MAX_THREADS] =
     [ThreadStart { routine: 0, parameter: 0 }; MAX_THREADS];
 
-static NEXT_START: AtomicUsize = AtomicUsize::new(0);
+/// Which slots are in use, one bit each - which is why there are
+/// sixty-four of them.
+static TAKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Takes a free slot, or nothing if every one is mid-start.
+fn claim_start() -> Option<usize> {
+    loop {
+        let held = TAKEN.load(Ordering::Relaxed);
+        let free = (!held).trailing_zeros() as usize;
+        if free >= MAX_THREADS {
+            return None;
+        }
+        let bit = 1u64 << free;
+        if TAKEN
+            .compare_exchange(held, held | bit, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some(free);
+        }
+    }
+}
+
+/// Gives one back, once the thread it describes has read it.
+fn release_start(which: usize) {
+    if which < MAX_THREADS {
+        TAKEN.fetch_and(!(1u64 << which), Ordering::Release);
+    }
+}
 
 type ThreadProc = unsafe extern "win64" fn(parameter: u64) -> u32;
 
@@ -1692,6 +1774,11 @@ type ThreadProc = unsafe extern "win64" fn(parameter: u64) -> u32;
 pub unsafe extern "sysv64" fn muninn_thread(which: u64) -> ! {
     let i = (which as usize).min(MAX_THREADS - 1);
     let start = unsafe { (&raw const THREAD_STARTS[i]).read() };
+    // Read, so the slot is free. Released here rather than when the
+    // thread ends, because that is when it stops being needed - holding
+    // it for the life of the thread is what made four threads a lifetime
+    // limit instead of a simultaneous-start one.
+    release_start(i);
     if start.routine != 0 {
         let f: ThreadProc = unsafe { core::mem::transmute(start.routine) };
         let _ = unsafe { f(start.parameter) };
@@ -1716,13 +1803,12 @@ pub unsafe extern "win64" fn CreateThread(
     _flags: u32,
     thread_id: *mut u32,
 ) -> Handle {
-    let slot = NEXT_START.fetch_add(1, Ordering::Relaxed);
-    if slot >= MAX_THREADS || routine.is_null() {
-        if slot >= MAX_THREADS {
-            NEXT_START.fetch_sub(1, Ordering::Relaxed);
-        }
+    if routine.is_null() {
         return core::ptr::null_mut();
     }
+    let Some(slot) = claim_start() else {
+        return core::ptr::null_mut();
+    };
     unsafe {
         let at = &raw mut THREAD_STARTS[slot];
         (*at).routine = routine as u64;
@@ -1736,6 +1822,9 @@ pub unsafe extern "win64" fn CreateThread(
         call(SYS_SPAWN, muninn_thread as usize as u64, slot as u64, 0)
     };
     if which == REFUSED {
+        // Nothing will ever read that slot, so nothing else would ever
+        // give it back.
+        release_start(slot);
         return core::ptr::null_mut();
     }
     if !thread_id.is_null() {
@@ -3401,6 +3490,32 @@ pub unsafe extern "win64" fn GetProcessTimes(
         }
     }
     1
+}
+
+/// A finished thread's exit code, which `std::thread::join` wants.
+///
+/// The same question as for a process and answered the same way, through
+/// the kernel's record of what a thread exited with.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetExitCodeThread(handle: Handle, code: *mut u32) -> i32 {
+    unsafe {
+        if code.is_null() {
+            return 0;
+        }
+        // Like a process handle, a thread handle is its slot plus one -
+        // so that a null handle is not thread zero.
+        let slot = (handle as usize).wrapping_sub(1);
+        if handle.is_null() {
+            *code = 259; // STILL_ACTIVE
+            return 1;
+        }
+        if call(SYS_JOINED, slot as u64, 0, 0) == 0 {
+            *code = 259;
+            return 1;
+        }
+        *code = call(SYS_STATUS, slot as u64, 0, 0) as u32;
+        1
+    }
 }
 
 #[unsafe(no_mangle)]

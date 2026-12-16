@@ -314,3 +314,29 @@ and is removed.
 The general shape: a check nested inside a conditional is a check that
 can disappear, and a total that quietly differs between two machines is
 the only symptom.
+
+## Two counters that only went up
+
+`std::call_once` from two threads failed, after two threads under a
+mutex and one waiting on a condition variable had worked. Five threads
+over the life of the program, never more than two at once - and the
+fifth was refused with every stack sitting idle.
+
+Two tables, the same mistake in both. The shim's table of thread
+starting points was claimed with `fetch_add` and never given back, and
+the kernel's thread stacks the same. Neither was a limit on threads at
+once; both were limits on threads *ever*. Four of each, so a program got
+four threads in its entire life however carefully it joined them.
+
+The fix is not a bigger number, which is what it looked like. A slot in
+the shim's table stops being needed the moment the new thread reads
+where to begin - microseconds - and a stack stops being needed when the
+thread leaves ring 3, which is where the kernel regains control anyway.
+Both are bitmaps now, claimed and released. The numbers went up as well,
+but that was the smaller half: with reuse, sixteen stacks is sixteen
+threads at once rather than sixteen for all time.
+
+The symptom pointed at the wrong place twice over: first at
+`std::call_once`, which was innocent, then at the shim, which was only
+the first of the two. Worth remembering that a resource exhausted at a
+suspiciously round number is usually not exhausted at all.

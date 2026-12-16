@@ -1249,6 +1249,483 @@ pub unsafe extern "C" fn operator_delete_array_sized(mem: *mut c_void, _bytes: u
     unsafe { free(mem) }
 }
 
+// ---- std::mutex, std::condition_variable and std::thread --------------
+//
+// The standard library does not call Win32 for these. It calls `_Mtx_*`,
+// `_Cnd_*` and `_Thrd_*`, which are the C11 threads interface, and the
+// real runtime implements them over SRW locks. They are what a program
+// using `std::mutex`, `std::thread` or `std::call_once` imports - about
+// a dozen names, measured from one.
+//
+// The layouts are not free choices. `std::mutex`'s constructor is
+// `constexpr` and writes the structure's fields itself - `_Thread_id` to
+// -1, `_Type` to the flags, `_Count` to zero - so the offsets here have
+// to be the ones in `__msvc_threads_core.hpp` exactly, and the storage
+// has to be the size the header reserves or the object next to it gets
+// overwritten.
+//
+// Built on `WaitOnAddress`, which is the futex these want: compare a
+// word, wait while it is unchanged. The classic three-state lock - free,
+// held, held-with-waiters - so an uncontended lock and unlock are a
+// compare-exchange each and nothing more.
+
+/// `_Mtx_internal_imp_t`: eighty bytes, and the fields the header writes
+/// have to be where it writes them.
+#[repr(C)]
+struct MtxImp {
+    /// `_Type`, the flags the constructor stored.
+    kind: i32,
+    pad: i32,
+    /// `_Stl_critical_section::_Unused`, which was a vptr once.
+    unused: u64,
+    /// Where the real runtime keeps its SRW lock. The lock word here.
+    lock: u64,
+    rest: [u64; 6],
+    /// `_Thread_id`: who holds it, or -1.
+    owner: i32,
+    /// `_Count`: how many times, for a recursive one.
+    count: i32,
+}
+
+/// `_Cnd_internal_imp_t`: seventy-two bytes.
+#[repr(C)]
+struct CndImp {
+    unused: u64,
+    /// A generation counter. Waiters sleep on it and a signal moves it,
+    /// which is all a condition variable has to promise: a wait that
+    /// began before a signal does not miss it.
+    seq: u64,
+    rest: [u64; 7],
+}
+
+const FREE: i32 = -1;
+const THRD_SUCCESS: i32 = 0;
+
+unsafe fn word(at: *mut u64) -> &'static core::sync::atomic::AtomicU64 {
+    unsafe { &*(at as *const core::sync::atomic::AtomicU64) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Mtx_init_in_situ(m: *mut MtxImp, kind: i32) {
+    unsafe {
+        if m.is_null() {
+            return;
+        }
+        (*m).kind = kind;
+        (*m).unused = 0;
+        (*m).lock = 0;
+        (*m).owner = FREE;
+        (*m).count = 0;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Mtx_destroy_in_situ(_m: *mut MtxImp) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Mtx_init(out: *mut *mut MtxImp, kind: i32) -> i32 {
+    unsafe {
+        let room = malloc(core::mem::size_of::<MtxImp>()) as *mut MtxImp;
+        if room.is_null() {
+            return 1;
+        }
+        _Mtx_init_in_situ(room, kind);
+        *out = room;
+        THRD_SUCCESS
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Mtx_destroy(m: *mut MtxImp) {
+    unsafe { free(m as *mut c_void) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Mtx_lock(m: *mut MtxImp) -> i32 {
+    unsafe {
+        if m.is_null() {
+            return 1;
+        }
+        let me = GetCurrentThreadId() as i32;
+        // Already held by this thread. For a recursive mutex that is a
+        // count; for a plain one the standard says undefined, and
+        // counting is the kinder of the two things to do with it.
+        if (*m).owner == me {
+            (*m).count += 1;
+            return THRD_SUCCESS;
+        }
+        let l = word(&raw mut (*m).lock);
+        use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if l.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
+            // Contended. Two means "held, and somebody is waiting" - so
+            // the unlock knows it has to wake anybody.
+            while l.swap(2, Acquire) != 0 {
+                let mut want = 2u64;
+                WaitOnAddress(
+                    &raw mut (*m).lock as *mut c_void,
+                    &raw mut want as *mut c_void,
+                    8,
+                    0xFFFF_FFFF,
+                );
+            }
+        }
+        let _ = Release;
+        (*m).owner = me;
+        (*m).count = 1;
+        THRD_SUCCESS
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Mtx_trylock(m: *mut MtxImp) -> i32 {
+    unsafe {
+        if m.is_null() {
+            return 1;
+        }
+        let me = GetCurrentThreadId() as i32;
+        if (*m).owner == me {
+            (*m).count += 1;
+            return THRD_SUCCESS;
+        }
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        let l = word(&raw mut (*m).lock);
+        if l.compare_exchange(0, 1, Acquire, Relaxed).is_ok() {
+            (*m).owner = me;
+            (*m).count = 1;
+            return THRD_SUCCESS;
+        }
+        // _Thrd_busy
+        3
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Mtx_unlock(m: *mut MtxImp) -> i32 {
+    unsafe {
+        if m.is_null() {
+            return 1;
+        }
+        (*m).count -= 1;
+        if (*m).count > 0 {
+            return THRD_SUCCESS;
+        }
+        (*m).owner = FREE;
+        (*m).count = 0;
+        use core::sync::atomic::Ordering::Release;
+        let l = word(&raw mut (*m).lock);
+        if l.swap(0, Release) == 2 {
+            WakeByAddressSingle(&raw mut (*m).lock as *mut c_void);
+        }
+        THRD_SUCCESS
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Mtx_current_owns(m: *mut MtxImp) -> i32 {
+    unsafe {
+        if m.is_null() {
+            return 0;
+        }
+        i32::from((*m).owner == GetCurrentThreadId() as i32 && (*m).count > 0)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_init_in_situ(c: *mut CndImp) {
+    unsafe {
+        if !c.is_null() {
+            (*c).unused = 0;
+            (*c).seq = 0;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_destroy_in_situ(_c: *mut CndImp) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_init(out: *mut *mut CndImp) -> i32 {
+    unsafe {
+        let room = malloc(core::mem::size_of::<CndImp>()) as *mut CndImp;
+        if room.is_null() {
+            return 1;
+        }
+        _Cnd_init_in_situ(room);
+        *out = room;
+        THRD_SUCCESS
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_destroy(c: *mut CndImp) {
+    unsafe { free(c as *mut c_void) }
+}
+
+/// Waits, having let go of the mutex, and takes it again on the way out.
+///
+/// The generation is read *before* unlocking. A signal that arrives in
+/// the gap moves it, so the wait returns at once instead of sleeping
+/// through the thing it was waiting for - which is the one bug a
+/// condition variable exists to prevent and the reason the order of
+/// these four lines is not a matter of taste.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_wait(c: *mut CndImp, m: *mut MtxImp) -> i32 {
+    unsafe {
+        if c.is_null() || m.is_null() {
+            return 1;
+        }
+        let seen = word(&raw mut (*c).seq).load(core::sync::atomic::Ordering::Acquire);
+        _Mtx_unlock(m);
+        let mut want = seen;
+        WaitOnAddress(
+            &raw mut (*c).seq as *mut c_void,
+            &raw mut want as *mut c_void,
+            8,
+            0xFFFF_FFFF,
+        );
+        _Mtx_lock(m);
+        THRD_SUCCESS
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_timedwait(c: *mut CndImp, m: *mut MtxImp, _until: *const c_void) -> i32 {
+    unsafe { _Cnd_wait(c, m) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn _Cnd_timedwait_for_unchecked(
+    c: *mut CndImp,
+    m: *mut MtxImp,
+    ms: u32,
+) -> i32 {
+    unsafe {
+        if c.is_null() || m.is_null() {
+            return 1;
+        }
+        let seen = word(&raw mut (*c).seq).load(core::sync::atomic::Ordering::Acquire);
+        _Mtx_unlock(m);
+        let mut want = seen;
+        let changed = WaitOnAddress(
+            &raw mut (*c).seq as *mut c_void,
+            &raw mut want as *mut c_void,
+            8,
+            ms,
+        );
+        _Mtx_lock(m);
+        // _Thrd_timedout where the wait ran out, which is what
+        // `wait_for` reports as `cv_status::timeout`.
+        if changed == 0 { 4 } else { THRD_SUCCESS }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_signal(c: *mut CndImp) -> i32 {
+    unsafe {
+        if c.is_null() {
+            return 1;
+        }
+        word(&raw mut (*c).seq).fetch_add(1, core::sync::atomic::Ordering::Release);
+        WakeByAddressSingle(&raw mut (*c).seq as *mut c_void);
+        THRD_SUCCESS
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_broadcast(c: *mut CndImp) -> i32 {
+    unsafe {
+        if c.is_null() {
+            return 1;
+        }
+        word(&raw mut (*c).seq).fetch_add(1, core::sync::atomic::Ordering::Release);
+        WakeByAddressAll(&raw mut (*c).seq as *mut c_void);
+        THRD_SUCCESS
+    }
+}
+
+// `notify_all_at_thread_exit` is not supported, and these are what it
+// would go through. Doing nothing is wrong for a program that uses it
+// and right for every program that does not - and the standard library
+// calls the last of these on the way out of every thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_register_at_thread_exit(
+    _c: *mut CndImp, _m: *mut MtxImp, _done: *mut i32,
+) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_unregister_at_thread_exit(_m: *mut MtxImp) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Cnd_do_broadcast_at_thread_exit() {}
+
+/// `_Thrd_t`: a handle and an id, sixteen bytes - so it is passed by
+/// pointer rather than in a register, which is why these take one.
+#[repr(C)]
+pub struct ThrdT {
+    handle: *mut c_void,
+    id: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Thrd_id() -> u32 {
+    unsafe { GetCurrentThreadId() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Thrd_join(t: *const ThrdT, code: *mut i32) -> i32 {
+    unsafe {
+        if t.is_null() {
+            return 1;
+        }
+        WaitForSingleObject((*t).handle, 0xFFFF_FFFF);
+        if !code.is_null() {
+            let mut status = 0u32;
+            GetExitCodeThread((*t).handle, &raw mut status);
+            *code = status as i32;
+        }
+        CloseHandle((*t).handle);
+        THRD_SUCCESS
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Thrd_detach(t: *const ThrdT) -> i32 {
+    unsafe {
+        if t.is_null() {
+            return 1;
+        }
+        CloseHandle((*t).handle);
+        THRD_SUCCESS
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Thrd_yield() {
+    unsafe {
+        SwitchToThread();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Thrd_hardware_concurrency() -> u32 {
+    1
+}
+
+/// The C runtime's way of starting a thread, which is what
+/// `std::thread` calls. Same thing as `CreateThread` here: the extra
+/// that the real one does is per-thread C runtime state, and there is
+/// none of that to set up.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _beginthreadex(
+    security: *mut c_void,
+    stack: u32,
+    start: *mut c_void,
+    argument: *mut c_void,
+    flags: u32,
+    thread_id: *mut u32,
+) -> usize {
+    unsafe { CreateThread(security, stack as u64, start, argument, flags, thread_id) as usize }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _endthreadex(code: u32) {
+    unsafe { ExitThread(code) }
+}
+
+/// What the standard library calls when a lock or a thread fails.
+///
+/// The real one throws a `std::system_error`, which would mean building
+/// that class's tables - and `system_error` carries an `error_code`, so
+/// it is not the same shape as the exceptions above. Stopping is honest
+/// instead: every call site here is a failure that this implementation
+/// does not produce, because its locks cannot fail and a thread that
+/// cannot start is reported before this is reached.
+#[unsafe(export_name = "?_Throw_Cpp_error@std@@YAXH@Z")]
+pub unsafe extern "C" fn throw_cpp_error(_code: i32) -> ! {
+    unsafe { abort() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn terminate() -> ! {
+    unsafe { abort() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __std_terminate() -> ! {
+    unsafe { abort() }
+}
+
+/// `std::call_once`, which goes through these rather than through
+/// `InitOnceBeginInitialize` directly.
+///
+/// Three states in one word: untouched, somebody is running the
+/// initialiser, done. A second caller arriving while the first runs
+/// waits for the word to say done rather than running it as well, which
+/// is the whole promise of `call_once`.
+const ONCE_RUNNING: u64 = 1;
+const ONCE_DONE: u64 = 2;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn __std_init_once_begin_initialize(
+    once: *mut u64,
+    _flags: u32,
+    pending: *mut i32,
+    _context: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        if once.is_null() || pending.is_null() {
+            return 0;
+        }
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        let w = word(once);
+        loop {
+            match w.load(Acquire) {
+                ONCE_DONE => {
+                    *pending = 0;
+                    return 1;
+                }
+                0 => {
+                    if w.compare_exchange(0, ONCE_RUNNING, Acquire, Relaxed).is_ok() {
+                        // This caller runs the initialiser.
+                        *pending = 1;
+                        return 1;
+                    }
+                }
+                _ => {
+                    let mut want = ONCE_RUNNING;
+                    WaitOnAddress(
+                        once as *mut c_void,
+                        &raw mut want as *mut c_void,
+                        8,
+                        0xFFFF_FFFF,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn __std_init_once_complete(
+    once: *mut u64,
+    _flags: u32,
+    _context: *mut c_void,
+) -> i32 {
+    unsafe {
+        if once.is_null() {
+            return 0;
+        }
+        word(once).store(ONCE_DONE, core::sync::atomic::Ordering::Release);
+        WakeByAddressAll(once as *mut c_void);
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __std_init_once_link_alternate_names_and_abort() -> ! {
+    unsafe { abort() }
+}
+
 // ---- the library's own entry point -----------------------------------
 
 #[unsafe(no_mangle)]
@@ -2375,6 +2852,19 @@ unsafe extern "system" {
     /// The throw itself. Naked in the shim, so it describes whoever
     /// called it rather than itself.
     fn _CxxThrowException(object: u64, throw_info: u64);
+    /// What the standard library's locks and threads are built on.
+    fn WaitOnAddress(address: *mut c_void, compare: *mut c_void, size: usize, ms: u32) -> i32;
+    fn WakeByAddressSingle(address: *mut c_void);
+    fn WakeByAddressAll(address: *mut c_void);
+    fn GetCurrentThreadId() -> u32;
+    fn CreateThread(
+        security: *mut c_void, stack: u64, routine: *mut c_void,
+        parameter: *mut c_void, flags: u32, thread_id: *mut u32,
+    ) -> *mut c_void;
+    fn GetExitCodeThread(handle: *mut c_void, code: *mut u32) -> i32;
+    fn ExitThread(code: u32) -> !;
+    fn Sleep(ms: u32);
+    fn SwitchToThread() -> i32;
 }
 
 /// What `CreateProcess` writes back: two handles and two ids.

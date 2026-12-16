@@ -17,6 +17,9 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 
 typedef unsigned long  DWORD;
 typedef void *HANDLE;
@@ -28,6 +31,7 @@ __declspec(dllimport) BOOL __stdcall WriteConsoleA(HANDLE h, const void *buf,
                                                    DWORD n, DWORD *written,
                                                    void *reserved);
 __declspec(dllimport) void __stdcall ExitProcess(unsigned code);
+__declspec(dllimport) void __stdcall Sleep(unsigned ms);
 }
 
 #define STD_OUTPUT_HANDLE ((DWORD)-11)
@@ -128,6 +132,92 @@ static int caught_as_its_base_class()
     return 0;
 }
 
+/* std::mutex, which the standard library does not build on Win32 locks
+ * directly - it calls `_Mtx_lock` and friends, the C11 threads
+ * interface, and those are what this project answers. Two threads, each
+ * adding under the lock, so a lock that does not lock shows up as a
+ * count that is wrong. */
+static std::mutex counter_lock;
+static int counter;
+
+static void add_a_thousand()
+{
+    for (int i = 0; i < 1000; i++) {
+        std::lock_guard<std::mutex> hold(counter_lock);
+        counter++;
+    }
+}
+
+static int two_threads_under_a_mutex()
+{
+    counter = 0;
+    std::thread a(add_a_thousand);
+    std::thread b(add_a_thousand);
+    a.join();
+    b.join();
+    if (counter != 2000) {
+        say("    WRONG - the count came out wrong, so the lock did not hold\n");
+        return 0;
+    }
+    say("    two thousand increments from two threads, none lost\n");
+    return 1;
+}
+
+/* A condition variable, waited on with a predicate - which is the form
+ * that survives a spurious wake and the only form worth having. */
+static std::mutex ready_lock;
+static std::condition_variable ready;
+static bool handed_over;
+
+static int one_thread_waits_for_another()
+{
+    handed_over = false;
+    std::thread giver([]{
+        {
+            std::lock_guard<std::mutex> hold(ready_lock);
+            handed_over = true;
+        }
+        ready.notify_one();
+    });
+    {
+        std::unique_lock<std::mutex> hold(ready_lock);
+        ready.wait(hold, []{ return handed_over; });
+    }
+    giver.join();
+    if (!handed_over) {
+        say("    WRONG - the wait returned before it was handed over\n");
+        return 0;
+    }
+    say("    one thread waited and another woke it\n");
+    return 1;
+}
+
+/* std::call_once from both threads at once: it has to run exactly once,
+ * and the other caller has to wait rather than carry on. */
+static std::once_flag once;
+static int ran;
+static int called_in_the_middle;
+
+static int call_once_runs_once()
+{
+    ran = 0;
+    called_in_the_middle = 0;
+    std::thread a([]{ std::call_once(once, []{ Sleep(5); ran++; }); called_in_the_middle += ran; });
+    std::thread b([]{ std::call_once(once, []{ Sleep(5); ran++; }); called_in_the_middle += ran; });
+    a.join();
+    b.join();
+    if (ran != 1) {
+        say("    WRONG - it ran more than once\n");
+        return 0;
+    }
+    if (called_in_the_middle != 2) {
+        say("    WRONG - a caller carried on before it had finished\n");
+        return 0;
+    }
+    say("    called once from two threads, and both waited for it\n");
+    return 1;
+}
+
 extern "C" void start()
 {
     int score = 0;
@@ -141,9 +231,15 @@ extern "C" void start()
     score += out_of_range_from_the_library();
     say("  the same thing caught as std::exception\n");
     score += caught_as_its_base_class();
+    say("  two threads under a std::mutex\n");
+    score += two_threads_under_a_mutex();
+    say("  a std::condition_variable\n");
+    score += one_thread_waits_for_another();
+    say("  std::call_once from two threads\n");
+    score += call_once_runs_once();
 
-    if (score == 4) {
-        say("  all four behaved\n");
+    if (score == 7) {
+        say("  all seven behaved\n");
         ExitProcess(7);
     }
     say("  not all of them behaved\n");
