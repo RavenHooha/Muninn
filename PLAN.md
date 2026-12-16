@@ -813,11 +813,18 @@ How the executor is known to work rather than merely to finish:
   defines five bits; a legal answer is at most `0x1F`. An interpreter
   reading the wrong address does not return `0x1F`, it returns a vendor
   id or a pointer. All of them come back legal.
-- **The HPET, three ways.** The firmware leaves a fixed-format HPET
-  table when the machine has one. It also describes the same timer in
-  bytecode, whose `_STA` reads the timer's own capability register and
-  answers zero if what comes back is not real. Table, interpreter and
-  hardware register have to agree, and they do - a boot check.
+- **A timer nothing else could have found.** This laptop publishes no
+  `HPET` table at all - twenty-one tables, none of them that one. Its
+  bytecode describes the timer anyway: `_HID` of `PNP0103`, `_STA`
+  answering `0x0F`, and a `_CRS` that returns `0xFED00000` with
+  interrupts 0 and 8. Mapping that address finds a real timer behind
+  it, which states its own rate, and whose counter agrees with the TSC
+  to within a per cent over a measured interval. Two clocks derived
+  from different hardware, neither able to fake agreement with the
+  other - a boot check, and the strongest one the interpreter has.
+
+  An earlier version of this check compared the bytecode against the
+  table and asserted the two must agree. They need not: see MISTAKES.md.
 - **`_HID` values decode.** `\HPET._HID` reads as `0x0301D041`, which
   is `PNP0103` under the compressed-EISA rule, and `\_SB.PCI0._HID` as
   `0x030AD041`, which is `PNP0A03`. Neither number was looked up.
@@ -827,6 +834,30 @@ How the executor is known to work rather than merely to finish:
 `aml run <name>` runs one method from the shell; `aml trace <name>`
 narrates it, which is the only way to find out what firmware does,
 there being no source for any of it.
+
+**Resources, out of `_CRS`.** A device's addresses and interrupts are
+not in any table either. They are in a byte string a method builds and
+returns, in the Plug and Play descriptor format ACPI inherited from ISA
+configuration and never replaced. `aml::resources` reads it: small
+items and large, memory ranges in three widths, port ranges fixed and
+adjustable, the old sixteen-bit interrupt mask and the modern
+descriptor that names interrupts by number, bridge windows, GPIO and
+serial-bus connections.
+
+Checked against all 172 devices on this laptop, off the machine:
+149 descriptors, none truncated, every tag decoded. The output is
+verifiable without trusting the parser, because much of what it finds
+is hardware whose addresses have been fixed since the PC/AT -
+`SBRG.PIC_` gives ports `0x20` and `0xA0` with IRQ 2 for the cascade,
+`TMR_` gives `0x40` with IRQ 0, `RTC0` gives `0x70` with IRQ 8,
+`PS2K` gives `0x60` and `0x64` with IRQ 1, and `PCI0` gives `0xCF8`
+and bus numbers 0 to 255. A parser that were guessing would not land
+on all of those.
+
+It also found the embedded controller, at ports `0x62` and `0x66`.
+The report had been saying "0 embedded controller" for days, which is
+true of regions and not of the machine: this firmware drives its EC
+through plain port writes instead.
 
 **Stage three, next: calling WMNB.** With arguments the firmware
 recognises, to read and set `gpu_mux_mode`. That method takes three

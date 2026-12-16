@@ -938,3 +938,83 @@ two explanations, not more reasoning about which is likelier.
 The trace also could not say which of twenty-one tables an offset was
 in, which cost a wrong guess at a file before I noticed. It names the
 table now.
+
+## A check that asserted something the specification does not say
+
+The interpreter's four boot checks included one meant to be the
+strongest of them: find the device whose `_HID` is `PNP0103`, run its
+`_STA`, and compare the answer against whether the firmware left an
+`HPET` table. A table, an interpreter and a hardware register, all
+saying the same thing.
+
+On the laptop it failed. The tables have no `HPET` anywhere in the
+list; the bytecode answers `0x0F` - present, enabled, working.
+
+My first instinct was that the interpreter had read something wrong,
+and that instinct was the mistake inside the mistake. The interpreter
+was right. The check was wrong, and it was wrong in the way that is
+hardest to see: not a bug in its code, but a false premise in its
+comment. "The firmware leaves a fixed-format HPET table if, and only
+if, the machine has a high precision timer" is not a rule. Nothing in
+ACPI requires it. Windows picks its platform timer from that table, so
+a vendor who wants Windows on the TSC leaves the table out - and keeps
+the device in the bytecode anyway, so the address stays reserved and
+anything that goes looking can still find it. Both things are true at
+once: no table, and a timer.
+
+A check is an assertion, and an assertion can be false. This one had
+been passing in the emulator, which publishes the table, so it had
+never been tested against a machine where its premise could fail. It
+passed for two days for the same reason a stopped clock is right twice.
+
+What replaced it asks the hardware. `_CRS` returns `0xFED00000`; map
+that address, read the capability register, and either a timer answers
+or it does not. That is a cross-check with no premise about what
+firmware authors choose to publish - and it is a better test of the
+interpreter besides, because `_CRS` is a method, so the address only
+exists if the executor, the buffer handling and the resource reader are
+all correct.
+
+The useful shape of this: when a check fails on new hardware, the
+question is not only "what did the code get wrong" but "what did the
+check assume". I had written the premise down, in a comment, in the
+words "if, and only if" - and I had not noticed I was asserting
+something I had never verified.
+
+It also turned out I had been reading "0 embedded controller regions"
+as "this machine has no embedded controller". It has one. The firmware
+drives it through ports `0x62` and `0x66` rather than an
+`EmbeddedControl` region, and both ports were sitting in the list the
+sweep had already printed.
+
+## Two bugs in the fix for that one
+
+The replacement check needed the HPET table read for machines that
+publish one, which is nine lines, and I got four bytes wrong in them.
+After the thirty-six byte header comes a four-byte block id and then a
+twelve-byte generic address structure, which puts the space id at
+offset 40 and the address at 44. I put them at 44 and 52. Offset 52 is
+the HPET number and the minimum clock tick, so reading eight bytes
+there produces a number with bits set above the fifty-two a physical
+address is allowed to have.
+
+Then the second bug, which is the one worth keeping. `probe` takes that
+address and decides whether a timer is behind it - its entire purpose
+is to judge an address that came from firmware and might be anything.
+It built a `PhysAddr` with `PhysAddr::new`, which panics above 52 bits.
+So the function whose job was to answer "no" took the kernel down
+instead.
+
+That is a category of mistake, not an incident: a validator that
+assumes its input is valid. The guard clauses were all there - vendor
+not zero, revision not 0xFF, period in range - and every one of them
+was downstream of a line that could not survive bad input reaching it.
+It uses `try_new` now, and also refuses anything below the first
+megabyte, which the laptop turns out to need as well: `\_SB.UBTC`
+reports a base address of `0x1d`.
+
+Worth noting which machine found which. The laptop found the false
+premise, because its firmware omits the table. The emulator found the
+offset bug and the panic, because its firmware publishes one and the
+laptop never runs that path at all. Two machines, two disjoint sets of
+bugs, in code written the same hour.

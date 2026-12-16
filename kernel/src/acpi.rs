@@ -475,3 +475,38 @@ pub fn remember_power_off(m: PowerOff) {
 pub fn power_off() -> Option<PowerOff> {
     *METHOD.lock()
 }
+
+/// Where the `HPET` table says the timer is, when there is one.
+///
+/// After the thirty-six byte header comes a four-byte block id, and
+/// then a twelve-byte generic address structure - the shape ACPI uses
+/// everywhere for "a register, somewhere, of some width". That puts
+/// the space id at offset 40 and the address itself at 44.
+///
+/// Getting those four bytes wrong reads the HPET number and the
+/// minimum tick as if they were an address, which gives a number with
+/// bits set above the 52 a physical address is allowed, and panics
+/// the moment anything tries to map it. Which is exactly what it did.
+///
+/// Returns `None` on a machine that leaves the table out, which is not
+/// unusual and does not mean there is no timer: see `hpet.rs`, which
+/// finds it in bytecode instead.
+pub fn hpet_base(phys_offset: VirtAddr, rsdp: u64) -> Option<u64> {
+    let (_, at_phys, len) = tables(phys_offset, rsdp)
+        .into_iter()
+        .find(|(sig, _, _)| sig == b"HPET")?;
+    if len < 52 {
+        return None;
+    }
+    let p: *const u8 = unsafe { at(phys_offset, at_phys) };
+    // Space id 0 is system memory, 1 is I/O ports. Every HPET is
+    // memory mapped; anything else here is a table to disbelieve.
+    if unsafe { *p.add(40) } != 0 {
+        return None;
+    }
+    let address = unsafe { (p.add(44) as *const u64).read_unaligned() };
+    if address == 0 || address == u64::MAX {
+        return None;
+    }
+    Some(address)
+}

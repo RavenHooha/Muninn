@@ -1390,6 +1390,267 @@ impl Namespace {
     }
 }
 
+/// One entry out of a resource buffer - what `_CRS` returns.
+///
+/// ## Why this exists
+///
+/// A device's addresses and interrupts are not in any table. They are
+/// in a byte string that `_CRS` builds and returns, in a format that
+/// predates ACPI entirely: it is the Plug and Play descriptor list the
+/// ISA configuration mechanism used, carried forward unchanged because
+/// everything already spoke it. Two shapes, distinguished by the top
+/// bit of the first byte. A small item packs a four-bit name and a
+/// three-bit length into that byte; a large item spends the byte on a
+/// seven-bit name and follows it with a sixteen-bit length.
+///
+/// This machine makes the case for reading it. Its firmware leaves no
+/// HPET table, so nothing in fixed format says where the timer is or
+/// that it exists at all - and yet `_CRS` on the device answers
+/// `0xFED00000`, four hundred bytes, interrupts 0 and 8. The bytecode
+/// is the only description of that hardware the firmware offers. A
+/// kernel that reads tables but not bytecode simply does not have a
+/// high precision timer on this laptop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Resource {
+    /// The legacy interrupt descriptor: a mask over IRQ 0 to 15,
+    /// which is why it cannot describe anything an IO-APIC added.
+    Irq { mask: u16, flags: u8 },
+    Dma { mask: u8, flags: u8 },
+    /// A port range the device decodes, which the firmware may leave
+    /// adjustable - hence a minimum, a maximum and an alignment
+    /// rather than one address.
+    Io { min: u16, max: u16, align: u8, len: u8 },
+    FixedIo { base: u16, len: u8 },
+    FixedDma { request: u16, channel: u16, width: u8 },
+    /// A memory window. The 24-bit, 32-bit and fixed forms all land
+    /// here, because what a caller wants from all three is an address
+    /// and a length.
+    Memory { base: u64, len: u64, writable: bool },
+    /// What a bridge passes through to the devices behind it.
+    /// `kind` is 0 for memory, 1 for ports, 2 for bus numbers.
+    Window { kind: u8, min: u64, max: u64, len: u64, translation: u64 },
+    /// The modern interrupt descriptor, which names interrupts by
+    /// number and is not confined to the first sixteen.
+    Interrupts { numbers: Vec<u32>, flags: u8 },
+    Gpio { kind: u8 },
+    SerialBus { kind: u8 },
+    Vendor,
+    /// A descriptor this does not decode, kept rather than dropped so
+    /// that a caller can tell "the device listed nothing" from "the
+    /// device listed something I could not read".
+    Unknown { tag: u8, len: usize },
+}
+
+impl Resource {
+    /// The address and length, for the three forms that have one.
+    pub fn span(&self) -> Option<(u64, u64)> {
+        match *self {
+            Resource::Memory { base, len, .. } => Some((base, len)),
+            Resource::FixedIo { base, len } => Some((base as u64, len as u64)),
+            Resource::Io { min, len, .. } => Some((min as u64, len as u64)),
+            _ => None,
+        }
+    }
+
+    /// Every interrupt this descriptor names, old form and new alike.
+    pub fn interrupts(&self) -> Vec<u32> {
+        match self {
+            Resource::Irq { mask, .. } =>
+                (0..16).filter(|b| mask & (1 << b) != 0).collect(),
+            Resource::Interrupts { numbers, .. } => numbers.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// How a resource buffer ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ending {
+    /// On the end tag, as it should.
+    Proper,
+    /// At the last byte, without one. Tolerated, because a buffer
+    /// sized exactly to its contents is common and harmless, but
+    /// worth telling apart from the real thing.
+    Implicit,
+    /// A descriptor claimed more bytes than the buffer holds, so
+    /// everything after it is unknown.
+    Truncated,
+}
+
+/// Reads a resource buffer into descriptors.
+///
+/// Never fails: a descriptor it cannot name becomes `Unknown` with its
+/// tag and length, and the walk carries on, because the length is in
+/// the encoding and does not depend on understanding the contents.
+/// Only a length that runs past the end stops it, which is the one
+/// case a caller genuinely cannot work around.
+pub fn resources(bytes: &[u8]) -> (Vec<Resource>, Ending) {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    let n = |b: &[u8], i: usize, w: usize| -> u64 {
+        let mut v = 0u64;
+        for k in 0..w {
+            v |= (*b.get(i + k).unwrap_or(&0) as u64) << (8 * k);
+        }
+        v
+    };
+
+    while at < bytes.len() {
+        let first = bytes[at];
+        // A zero byte is padding, not a descriptor - some firmware
+        // sizes the buffer generously and leaves the tail blank.
+        if first == 0 {
+            return (out, Ending::Implicit);
+        }
+        let large = first & 0x80 != 0;
+        let (tag, len, head) = if large {
+            (first & 0x7F, n(bytes, at + 1, 2) as usize, 3)
+        } else {
+            ((first >> 3) & 0x0F, (first & 0x07) as usize, 1)
+        };
+        let body = at + head;
+        if body + len > bytes.len() {
+            return (out, Ending::Truncated);
+        }
+        let d = &bytes[body..body + len];
+
+        let item = if large {
+            match tag {
+                // 24-bit memory range. Addresses are stored shifted
+                // down by eight bits, which is the whole reason the
+                // form exists: it described a megabyte of ISA memory
+                // in two bytes.
+                0x01 => Resource::Memory {
+                    base: n(d, 1, 2) << 8,
+                    len: n(d, 7, 2) << 8,
+                    writable: d.first().map_or(false, |f| f & 1 != 0),
+                },
+                0x04 => Resource::Vendor,
+                // 32-bit memory range, adjustable.
+                0x05 => Resource::Memory {
+                    base: n(d, 1, 4),
+                    len: n(d, 13, 4),
+                    writable: d.first().map_or(false, |f| f & 1 != 0),
+                },
+                // 32-bit fixed memory range - the common one, and the
+                // one the timer on this machine uses.
+                0x06 => Resource::Memory {
+                    base: n(d, 1, 4),
+                    len: n(d, 5, 4),
+                    writable: d.first().map_or(false, |f| f & 1 != 0),
+                },
+                // Address space descriptors: word, dword and qword,
+                // identical but for the width of their five numbers.
+                0x08 => Resource::Window {
+                    kind: d.first().copied().unwrap_or(0),
+                    min: n(d, 5, 2), max: n(d, 7, 2),
+                    len: n(d, 11, 2), translation: n(d, 9, 2),
+                },
+                0x07 => Resource::Window {
+                    kind: d.first().copied().unwrap_or(0),
+                    min: n(d, 7, 4), max: n(d, 11, 4),
+                    len: n(d, 19, 4), translation: n(d, 15, 4),
+                },
+                0x0A => Resource::Window {
+                    kind: d.first().copied().unwrap_or(0),
+                    min: n(d, 11, 8), max: n(d, 19, 8),
+                    len: n(d, 35, 8), translation: n(d, 27, 8),
+                },
+                // Extended interrupt: a flags byte, a count, then that
+                // many 32-bit numbers.
+                0x09 => {
+                    let count = *d.get(1).unwrap_or(&0) as usize;
+                    let mut numbers = Vec::new();
+                    for k in 0..count {
+                        if 2 + k * 4 + 4 <= d.len() {
+                            numbers.push(n(d, 2 + k * 4, 4) as u32);
+                        }
+                    }
+                    Resource::Interrupts { numbers, flags: d.first().copied().unwrap_or(0) }
+                }
+                0x0B => Resource::Window {
+                    kind: d.first().copied().unwrap_or(0),
+                    min: n(d, 8, 8), max: n(d, 16, 8),
+                    len: n(d, 32, 8), translation: n(d, 24, 8),
+                },
+                0x0C | 0x0D => Resource::Gpio { kind: *d.get(1).unwrap_or(&0) },
+                0x0E => Resource::SerialBus { kind: *d.get(5).unwrap_or(&0) },
+                _ => Resource::Unknown { tag: first, len },
+            }
+        } else {
+            match tag {
+                // The flags byte is optional here. Absent, the
+                // standard's defaults apply: edge triggered, active
+                // high, not shared - which is 0x01 if spelled out.
+                0x04 => Resource::Irq {
+                    mask: n(d, 0, 2) as u16,
+                    flags: if len > 2 { d[2] } else { 0x01 },
+                },
+                0x05 => Resource::Dma {
+                    mask: d.first().copied().unwrap_or(0),
+                    flags: d.get(1).copied().unwrap_or(0),
+                },
+                0x08 => Resource::Io {
+                    min: n(d, 1, 2) as u16,
+                    max: n(d, 3, 2) as u16,
+                    align: *d.get(5).unwrap_or(&0),
+                    len: *d.get(6).unwrap_or(&0),
+                },
+                0x09 => Resource::FixedIo {
+                    base: n(d, 0, 2) as u16,
+                    len: *d.get(2).unwrap_or(&0),
+                },
+                0x0A => Resource::FixedDma {
+                    request: n(d, 0, 2) as u16,
+                    channel: n(d, 2, 2) as u16,
+                    width: *d.get(4).unwrap_or(&0),
+                },
+                0x0E => Resource::Vendor,
+                // The end tag. Everything after it is outside the
+                // list, which is how a buffer can be larger than the
+                // resources it carries.
+                0x0F => return (out, Ending::Proper),
+                // Start and end of a dependent function: alternative
+                // configurations the OS may choose between. Noted,
+                // not acted on - nothing here reassigns resources.
+                0x06 | 0x07 => Resource::Unknown { tag: first, len },
+                _ => Resource::Unknown { tag: first, len },
+            }
+        };
+        out.push(item);
+        at = body + len;
+    }
+    (out, Ending::Implicit)
+}
+
+impl Namespace {
+    /// Runs a device's `_CRS` and reads what it returns.
+    ///
+    /// `_CRS` is a method, not a value, on most devices - it reports
+    /// what the device is decoding *now*, which generally means it
+    /// reads a decode-enable bit or two before answering. So there is
+    /// no way to get a device's addresses without running firmware
+    /// code.
+    pub fn resources_of(
+        &mut self,
+        device: usize,
+        m: &mut impl Machine,
+    ) -> Option<(Vec<Resource>, Ending)> {
+        let crs = self.child_named(device, b"_CRS")?;
+        let value = match &self.nodes[crs].kind {
+            // Usually a method. Occasionally a plain buffer, on a
+            // device whose resources cannot change.
+            Kind::Named(v) => v.clone(),
+            _ => self.run_method(crs, &[], m).ok()?,
+        };
+        let bytes = self.bytes_of(&value);
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(resources(&bytes))
+    }
+}
+
 /// `PNP0103`, the high precision timer, as an `_HID` holds it.
 pub const HPET_ID: u64 = 0x0301_D041;
 

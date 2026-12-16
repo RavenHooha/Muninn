@@ -186,11 +186,94 @@ fn sweep(space: &mut aml::Namespace) {
     }
 }
 
+/// Runs every `_CRS` there is and decodes what comes back.
+///
+/// This is the test that matters for the resource reader: not a
+/// hand-written buffer, but every descriptor list a real firmware
+/// actually produces - 172 devices on this laptop, written by people
+/// who were targeting Windows and never expected anyone else to look.
+fn survey_resources(space: &mut aml::Namespace) {
+    let devices: Vec<usize> = (0..space.nodes.len())
+        .filter(|&i| matches!(space.nodes[i].kind, aml::Kind::Device))
+        .collect();
+    let mut with = 0usize;
+    let mut items = 0usize;
+    let mut unknown: Vec<(u8, usize)> = Vec::new();
+    let mut truncated = 0usize;
+    let mut implicit = 0usize;
+    println!("\n--- resources, from {} devices ---", devices.len());
+    for d in devices {
+        let name = space.full_name(d);
+        space.turn_limit = 100_000;
+        let mut watcher = Watcher::default();
+        let Some((list, ending)) = space.resources_of(d, &mut watcher) else {
+            continue;
+        };
+        with += 1;
+        items += list.len();
+        match ending {
+            aml::Ending::Truncated => truncated += 1,
+            aml::Ending::Implicit => implicit += 1,
+            aml::Ending::Proper => {}
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for r in &list {
+            parts.push(match r {
+                aml::Resource::Memory { base, len, writable } => format!(
+                    "mem {:#x}+{:#x}{}", base, len, if *writable { " rw" } else { "" }),
+                aml::Resource::Io { min, max, len, .. } if min == max =>
+                    format!("io {:#x}+{:#x}", min, len),
+                aml::Resource::Io { min, max, len, .. } =>
+                    format!("io {:#x}..{:#x}+{:#x}", min, max, len),
+                aml::Resource::FixedIo { base, len } =>
+                    format!("io {:#x}+{:#x}", base, len),
+                aml::Resource::Irq { mask, .. } => format!(
+                    "irq {:?}", (0..16).filter(|b| mask & (1 << b) != 0)
+                        .collect::<Vec<u32>>()),
+                aml::Resource::Interrupts { numbers, .. } =>
+                    format!("int {:?}", numbers),
+                aml::Resource::Window { kind, min, max, len, .. } => format!(
+                    "{} {:#x}..{:#x}+{:#x}",
+                    match kind { 0 => "win-mem", 1 => "win-io", 2 => "win-bus", _ => "win-?" },
+                    min, max, len),
+                aml::Resource::Dma { mask, .. } => format!("dma {:#x}", mask),
+                aml::Resource::FixedDma { channel, .. } => format!("dma ch{}", channel),
+                aml::Resource::Gpio { kind } => format!("gpio {}", kind),
+                aml::Resource::SerialBus { kind } => format!("serial {}", kind),
+                aml::Resource::Vendor => "vendor".to_string(),
+                aml::Resource::Unknown { tag, len } => {
+                    if !unknown.iter().any(|&(t, _)| t == *tag) {
+                        unknown.push((*tag, *len));
+                    }
+                    format!("?{:#04x}+{}", tag, len)
+                }
+            });
+        }
+        let note = match ending {
+            aml::Ending::Proper => "",
+            aml::Ending::Implicit => "   (no end tag)",
+            aml::Ending::Truncated => "   (TRUNCATED)",
+        };
+        if !parts.is_empty() || !note.is_empty() {
+            println!("{:<28} {}{}", name, parts.join(", "), note);
+        }
+    }
+    println!(
+        "\n{} of the devices answered, {} descriptors, {} truncated, {} without an end tag",
+        with, items, truncated, implicit);
+    if unknown.is_empty() {
+        println!("every descriptor decoded");
+    } else {
+        println!("tags not decoded: {:?}", unknown);
+    }
+}
+
 fn main() {
     let mut files: Vec<String> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut list = false;
     let mut run = false;
+    let mut crs = false;
     let mut trace: Vec<String> = Vec::new();
     let mut want_trace = false;
     let mut answer = 0u64;
@@ -210,6 +293,8 @@ fn main() {
             want_trace = true;
         } else if arg == "--run" {
             run = true;
+        } else if arg == "--crs" {
+            crs = true;
         } else if arg.starts_with('\\') || arg.starts_with('^') {
             names.push(arg);
         } else {
@@ -254,6 +339,10 @@ fn main() {
                 }
             }
         }
+    }
+
+    if crs {
+        survey_resources(&mut space);
     }
 
     if run {

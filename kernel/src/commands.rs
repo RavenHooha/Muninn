@@ -46,6 +46,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | run <name> | trace <name>] - the firmware's bytecode, read or run", run: aml_cmd },
+    Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
@@ -1277,4 +1278,41 @@ fn shown(kind: u32, data: &[u8]) -> alloc::string::String {
         }
         _ => alloc::format!("{} byte(s)", data.len()),
     }
+}
+
+/// What the high precision timer is doing, and whether it keeps time.
+///
+/// Worth its own command because this is the one piece of hardware the
+/// kernel reaches through the interpreter rather than through a table,
+/// so "is it there" and "is the interpreter right" are the same
+/// question on a machine whose firmware leaves the table out.
+fn hpet_cmd(_args: &[&str], _ctx: &mut Ctx) {
+    let Some(h) = crate::hpet::get() else {
+        crate::println!("  no high precision timer was found at boot.");
+        return;
+    };
+    crate::println!("  at {:#x}, vendor {:#06x}, revision {}", h.phys, h.vendor, h.revision);
+    crate::println!("  {} comparators, {}-bit counter, {}",
+        h.comparators, if h.wide { 64 } else { 32 },
+        if h.running() { "running" } else { "stopped" });
+    crate::println!("  {} femtoseconds a tick, so {} Hz", h.period, h.hz());
+
+    // Against the TSC, which was itself measured against the PIT - so
+    // three clocks, two of them derived from different hardware, and
+    // the numbers either line up or something is wrong.
+    h.start();
+    let t0 = crate::time::cycles();
+    let h0 = h.counter();
+    crate::time::spin_ms(200);
+    let h1 = h.counter();
+    let t1 = crate::time::cycles();
+    let ticks = h1.wrapping_sub(h0);
+    let ns = ticks * (h.period / 1_000_000);
+    let tsc_ns = (t1 - t0) * 1_000_000_000 / crate::time::hz();
+    crate::println!("  over one measured interval:");
+    crate::println!("    hpet  {:>12} ticks  = {:>9} us", ticks, ns / 1000);
+    crate::println!("    tsc   {:>12} cycles = {:>9} us", t1 - t0, tsc_ns / 1000);
+    let (big, small) = if ns > tsc_ns { (ns, tsc_ns) } else { (tsc_ns, ns) };
+    let drift = if small == 0 { 100 } else { (big - small) * 10_000 / small };
+    crate::println!("    they differ by {}.{:02}%", drift / 100, drift % 100);
 }

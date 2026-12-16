@@ -55,6 +55,7 @@ pub mod exec;
 mod fat;
 pub mod gdt;
 pub mod heap;
+pub mod hpet;
 pub mod interrupts;
 pub mod i2c;
 pub mod i8042;
@@ -511,7 +512,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         } else {
             serial_println!("  no acpi power-off method - the button is the only way");
         }
-        firmware_bytecode(phys_offset, rsdp);
+        firmware_bytecode(phys_offset, rsdp, &mut mapper, frames);
         if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
             bring_up(&t, phys_offset, &mut mapper, frames);
             parallel(percpu::installed() as u32);
@@ -2200,7 +2201,12 @@ fn memory_a_device_can_reach(
 /// It is not proof of every name. It is proof that the path to one
 /// known name was walked correctly, which is what there is to have at
 /// this stage, and considerably more than a count.
-fn firmware_bytecode(phys_offset: x86_64::VirtAddr, rsdp: u64) {
+fn firmware_bytecode(
+    phys_offset: x86_64::VirtAddr,
+    rsdp: u64,
+    mapper: &mut impl x86_64::structures::paging::Mapper<x86_64::structures::paging::Size4KiB>,
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + ?Sized),
+) {
     serial_println!("");
     serial_println!("  ---- the firmware's bytecode ----");
 
@@ -2251,20 +2257,29 @@ fn firmware_bytecode(phys_offset: x86_64::VirtAddr, rsdp: u64) {
             "every device status came back inside the bits the specification defines");
     }
 
-    // A second opinion that does not come from the bytecode at all.
+    // A second opinion, and this one comes from the hardware.
     //
-    // The firmware leaves a fixed-format HPET table if, and only if,
-    // the machine has a high precision timer. It also describes the
-    // same timer in bytecode, with a `_STA` method that reads the
-    // timer's own capability register and answers zero if what comes
-    // back is not a real one. Those are three separate things - a
-    // table, an interpreter, and a hardware register - and they have
-    // to agree. If the interpreter were reading the wrong address, the
-    // method would answer zero on a machine whose table says the timer
-    // is there.
+    // ## What the first version of this check got wrong
+    //
+    // It compared the bytecode against the `HPET` table and called a
+    // disagreement a failure, on the reasoning that firmware leaves
+    // that table if and only if the machine has the timer. That is not
+    // a rule. This laptop has no `HPET` table at all and its bytecode
+    // says the timer is present and working - and the bytecode is
+    // right. Leaving the table out keeps Windows off the HPET as a
+    // platform timer; keeping the device in the bytecode keeps the
+    // address reserved. A vendor is allowed to do both.
+    //
+    // So the check now asks the only authority that can settle it. The
+    // bytecode names an address; something either answers there or does
+    // not. That is a real cross-check, because `_CRS` is a *method* -
+    // the address comes out of running firmware code, and an
+    // interpreter with a bug in its buffer handling or its resource
+    // reader would produce an address nothing is behind.
     let table_says = acpi::tables(phys_offset, rsdp)
         .iter()
         .any(|(sig, _, _)| sig == b"HPET");
+    let table_base = acpi::hpet_base(phys_offset, rsdp);
     let mut asked = None;
     for device in space.with_hid(aml::HPET_ID) {
         if let Some(sta) = space.child_named(device, b"_STA") {
@@ -2273,19 +2288,58 @@ fn firmware_bytecode(phys_offset: x86_64::VirtAddr, rsdp: u64) {
             }
         }
     }
-    match asked {
-        Some(n) => {
-            let code_says = n & 1 == 1;
+    let found = hpet::find(&mut space, &mut machine, table_base, mapper, frames);
+    match (asked, found) {
+        (code, Some((h, how))) => {
             serial_println!(
-                "  the HPET: the tables say {}, its own bytecode says {} ({:#x})",
-                if table_says { "it is there" } else { "it is not" },
-                if code_says { "it is there" } else { "it is not" },
-                n);
-            check::record("firmware code agrees with firmware tables",
-                code_says == table_says,
-                "the timer's _STA read its own register and matched the HPET table");
+                "  the HPET: the tables say {}, its bytecode says {}{}",
+                if table_says { "it is there" } else { "nothing" },
+                match code {
+                    Some(n) if n & 1 == 1 => "it is there",
+                    Some(_) => "it is not",
+                    None => "nothing",
+                },
+                match code { Some(n) => alloc::format!(" ({:#x})", n), None => alloc::string::String::new() });
+            serial_println!(
+                "  found it at {:#x} via {} - vendor {:#06x}, rev {}, {} comparators, {}-bit",
+                h.phys, how, h.vendor, h.revision, h.comparators,
+                if h.wide { 64 } else { 32 });
+            serial_println!(
+                "  it states its own rate: {} fs per tick, which is {} Hz{}",
+                h.period, h.hz(), if h.running() { "" } else { " (stopped)" });
+
+            // The counter has to move, and it has to move at the rate
+            // the hardware just claimed. Reading it twice around a
+            // known wait checks both at once: a dead register reads
+            // the same twice, and a misread period gives the wrong
+            // elapsed time.
+            h.start();
+            let before = h.counter();
+            time::spin_ms(50);
+            let after = h.counter();
+            let elapsed_ns = (after.wrapping_sub(before)) * (h.period / 1_000_000);
+            serial_println!(
+                "  counted {} ticks across a 50 ms wait, which it makes {} ms",
+                after.wrapping_sub(before), elapsed_ns / 1_000_000);
+
+            // Ten per cent either way. The wait is measured by the TSC
+            // and the ticks by the HPET, so this is two independent
+            // clocks agreeing - neither one can fake it.
+            let plausible = elapsed_ns > 45_000_000 && elapsed_ns < 55_000_000;
+            check::record("a timer found only by running firmware code",
+                code.map_or(false, |n| n & 1 == 1) && plausible,
+                "its _CRS gave an address, a real timer answered there, \
+                 and its counter agrees with the TSC");
         }
-        None => serial_println!("  no HPET device in the bytecode to cross-check"),
+        (Some(n), None) if n & 1 == 1 => {
+            serial_println!(
+                "  the HPET: bytecode says it is there ({:#x}) but nothing answered", n);
+            check::record("a timer found only by running firmware code", false,
+                "the bytecode named an address and no timer was behind it");
+        }
+        (_, None) => {
+            serial_println!("  no high precision timer, by table or by bytecode");
+        }
     }
 
     // And a number that can be checked against the world. A thermal
