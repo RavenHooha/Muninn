@@ -1471,6 +1471,9 @@ fn uefi_cmd(words: &[&str], _ctx: &mut Ctx) {
     // selects the inventory, which would otherwise be looked up as a
     // variable called "dump" and reported as missing.
     if let Some(&name) = words.first().filter(|w| **w != "dump" && **w != "set") {
+        // Owned, because a near match replaces what was typed and the
+        // corrected spelling has to live as long as the read.
+        let mut name: alloc::string::String = name.into();
         // A GUID if one was given, otherwise find the name among the
         // variables the firmware lists and use the GUID it reports.
         //
@@ -1484,15 +1487,21 @@ fn uefi_cmd(words: &[&str], _ctx: &mut Ctx) {
                 Some(g) => g,
                 None => { crate::println!("  could not read that as a GUID"); return }
             },
-            None => match unsafe { crate::uefi::locate(&f, name) } {
-                Some(e) => e.guid,
+            None => match unsafe { crate::uefi::resolve(&f, &name) } {
+                Some((e, true)) => e.guid,
+                Some((e, false)) => {
+                    crate::println!("  reading {} - the nearest name to {}", e.name, name);
+                    name = e.name.clone();
+                    e.guid
+                }
                 None => {
-                    crate::println!("  no variable called {} - `uefi dump` lists them all", name);
+                    crate::println!("  no variable called {}", name);
+                    suggest(&f, &name);
                     return;
                 }
             },
         };
-        match unsafe { crate::uefi::read(&f, name, &guid) } {
+        match unsafe { crate::uefi::read(&f, &name, &guid) } {
             Ok((data, attrs)) => {
                 crate::println!("  {} = {} bytes, attributes {:#x}", name, data.len(), attrs);
                 crate::println!("    {}", hex_line(&data));
@@ -1522,9 +1531,21 @@ fn uefi_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  could not read {:?} as hex bytes", value);
             return;
         };
-        let Some(found) = (unsafe { crate::uefi::locate(&f, name) }) else {
-            crate::println!("  no variable called {} - this will not create one", name);
-            return;
+        // A near match is good enough to read and not good enough to
+        // write. Writing flash because a name was almost right is the
+        // kind of helpfulness nobody wants.
+        let found = match unsafe { crate::uefi::resolve(&f, name) } {
+            Some((e, true)) => e,
+            Some((e, false)) => {
+                crate::println!("  no variable called {} - did you mean {}?", name, e.name);
+                crate::println!("  not writing on a near miss. type the name exactly.");
+                return;
+            }
+            None => {
+                crate::println!("  no variable called {} - this will not create one", name);
+                suggest(&f, name);
+                return;
+            }
         };
         if found.trouble != 0 {
             crate::println!("  {} cannot be read at runtime ({}), so it will not be written",
@@ -1658,4 +1679,17 @@ fn from_hex(text: &str) -> Option<alloc::vec::Vec<u8>> {
         match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, _ => b - b'A' + 10 }
     };
     Some(digits.chunks(2).map(|p| nibble(p[0]) << 4 | nibble(p[1])).collect())
+}
+
+/// Names close to one that was not found.
+fn suggest(f: &crate::uefi::Firmware, name: &str) {
+    let close = unsafe { crate::uefi::near(f, name, 8) };
+    if close.is_empty() {
+        crate::println!("  nothing with a similar name. `uefi dump` lists them all.");
+    } else {
+        crate::println!("  did you mean one of these?");
+        for n in &close {
+            crate::println!("    {}", n);
+        }
+    }
 }

@@ -61,12 +61,26 @@ const RUNTIME_SERVICES: u64 = 0x5652_4553_544E_5552;
 /// are not.
 const RUNTIME_CODE: u32 = 5;
 const RUNTIME_DATA: u32 = 6;
-/// Memory-mapped registers a runtime driver still needs. The
-/// specification requires these to be in the map when a runtime
-/// service touches them, and `SetVariable` touches the flash through
-/// one.
+/// Memory-mapped registers a runtime driver still needs.
+///
+/// Included once, to reach the flash, and then taken out again. On the
+/// laptop these apertures come to 837 megabytes - 214,384 pages, most
+/// of a gigabyte mapped writable to reach one flash window, and the
+/// window turned out not to be in them anyway. `bootloader_api`
+/// forwards the UEFI memory type but drops the runtime attribute, so
+/// there is no way from here to tell an aperture a runtime service
+/// needs from one that merely exists. Mapping all of them to find out
+/// is the wrong trade.
 const MAPPED_IO: u32 = 11;
 const MAPPED_IO_PORTS: u32 = 12;
+
+/// Whether to map every memory-mapped aperture as well.
+///
+/// Off. The flash window below four gigabytes is what `SetVariable`
+/// needs and is mapped explicitly; if some other machine's firmware
+/// reaches somewhere else, this is the switch to try, and the symptom
+/// will be a page fault naming the address it wanted.
+const MAP_EVERY_APERTURE: bool = false;
 
 /// The firmware's own flash, which on every x86 machine ever built
 /// ends at the top of the 32-bit address space - the processor fetches
@@ -99,7 +113,10 @@ pub fn remember(regions: &bootloader_api::info::MemoryRegions) {
     let mut out = REGIONS.lock();
     for r in regions.iter() {
         if let MemoryRegionKind::UnknownUefi(kind) = r.kind {
-            if matches!(kind, RUNTIME_CODE | RUNTIME_DATA | MAPPED_IO | MAPPED_IO_PORTS) {
+            let wanted = matches!(kind, RUNTIME_CODE | RUNTIME_DATA)
+                || (MAP_EVERY_APERTURE
+                    && matches!(kind, MAPPED_IO | MAPPED_IO_PORTS));
+            if wanted {
                 out.push((r.start, r.end));
             }
         }
@@ -522,4 +539,106 @@ pub unsafe fn write(
 pub unsafe fn locate(f: &Firmware, name: &str) -> Option<Entry> {
     let all = unsafe { inventory(f, 1024) }.ok()?;
     all.into_iter().find(|e| e.name == name)
+}
+
+/// Find a variable by name, forgiving the ways a long name gets typed
+/// wrong.
+///
+/// Exact match first. Then case, because nothing about a variable name
+/// suggests which letters are capital. Then anything whose name differs
+/// by one edit - a dropped, doubled, swapped or mistyped character -
+/// because `GNVSProtocolDGPM` is sixteen characters of mixed case with
+/// a four-letter acronym in front, and the V went missing on the first
+/// real attempt at it.
+///
+/// Returns the match and whether it was exact, so a caller can say what
+/// it did rather than quietly reading something else.
+///
+/// # Safety
+/// The runtime regions must be identity mapped - call `prepare` first.
+pub unsafe fn resolve(f: &Firmware, name: &str) -> Option<(Entry, bool)> {
+    let all = unsafe { inventory(f, 1024) }.ok()?;
+    if let Some(e) = all.iter().find(|e| e.name == name) {
+        return Some((clone_entry(e), true));
+    }
+    let lower = lowered(name);
+    if let Some(e) = all.iter().find(|e| lowered(&e.name) == lower) {
+        return Some((clone_entry(e), false));
+    }
+    all.iter()
+        .find(|e| within_one(&lowered(&e.name), &lower))
+        .map(|e| (clone_entry(e), false))
+}
+
+/// Names close enough to be what was meant, for when nothing matches.
+///
+/// # Safety
+/// The runtime regions must be identity mapped - call `prepare` first.
+pub unsafe fn near(f: &Firmware, name: &str, most: usize) -> Vec<String> {
+    let Ok(all) = (unsafe { inventory(f, 1024) }) else {
+        return Vec::new();
+    };
+    let want = lowered(name);
+    let mut out: Vec<String> = Vec::new();
+    // Anything that contains the typed text, or is contained by it, or
+    // shares its first four characters. A typo keeps most of a name.
+    for e in &all {
+        let have = lowered(&e.name);
+        let close = have.contains(&want)
+            || want.contains(&have)
+            || (have.len() >= 4 && want.len() >= 4 && have[..4] == want[..4]);
+        if close && !out.contains(&e.name) {
+            out.push(e.name.clone());
+            if out.len() >= most {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn clone_entry(e: &Entry) -> Entry {
+    Entry {
+        name: e.name.clone(),
+        guid: e.guid,
+        size: e.size,
+        attributes: e.attributes,
+        mark: e.mark,
+        trouble: e.trouble,
+    }
+}
+
+fn lowered(s: &str) -> String {
+    s.chars().map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Whether two names differ by at most one insertion, deletion or
+/// substitution. Enough for a dropped letter, which is the mistake
+/// these names invite.
+fn within_one(a: &str, b: &str) -> bool {
+    let (x, y): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if x.len().abs_diff(y.len()) > 1 {
+        return false;
+    }
+    let (long, short) = if x.len() >= y.len() { (&x, &y) } else { (&y, &x) };
+    let mut i = 0;
+    let mut j = 0;
+    let mut slack = 1;
+    while i < long.len() && j < short.len() {
+        if long[i] == short[j] {
+            i += 1;
+            j += 1;
+        } else if slack == 0 {
+            return false;
+        } else {
+            slack -= 1;
+            if long.len() == short.len() {
+                i += 1;
+                j += 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    slack as usize >= long.len() - i
 }
