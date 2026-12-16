@@ -343,6 +343,41 @@ apart. There is no reason to implement the slow one first.
 process context identifiers are used. Retrofitting PCID means touching every
 mapping path. Design for it in phase 2, use it in phase 4.
 
+Done, and then measured on the laptop rather than argued about - which
+changed how much it matters. `tlbcost` at the prompt walks a chain of
+pointers one link per 4 KiB page, with and without a CR3 write between
+passes, so the difference is the cost of fetching the translations again:
+
+  - Below about 2048 pages, refilling one page's translation costs
+    **2 to 12 cycles**. For a program touching a thousand pages between
+    switches that is 0.6 to 3.6 microseconds per switch, and at three
+    thousand switches a second - a busy desktop with a browser, which is
+    dozens of processes - somewhere between a fifth of a percent and one
+    percent of a core.
+  - Above about 2048 pages the cost per page stops being paid, because
+    the translation buffer is full either way and a flush takes away
+    something already gone. That knee is this processor's L2 capacity for
+    4 KiB translations, measured rather than looked up, and Zen 3's is
+    documented at 2048 entries.
+
+So PCID is worth under one percent here, and the processor does not have
+it anyway. The honest conclusion is that it was never the thing worth
+worrying about: the same machine's contention measurement shows a
+neighbour hammering memory costing **642%** on shared-cache work. Three
+orders of magnitude apart. The lease and the cache-partition levers are
+aimed at the one that matters.
+
+The instrument's limits, since the numbers above have them: the flush
+column bounces by a factor of three between adjacent sizes while each
+individual timing repeats to within one percent. Both walks past a few
+hundred pages are bound by L2 data latency - one link per page means the
+data footprint grows with the translation footprint, and 4096 links is
+256 KiB - so the translation part is a small share of a large number and
+the difference is not a stable quantity. It bounds the answer; it does
+not give a figure to quote. Tightening it means counting translation
+misses directly, which means AMD performance counters: `pmu.rs` reads
+CPUID leaf 0xA, which is Intel's, so this machine reports no PMU at all.
+
 **Huge page support in the page tables from day one.** 2MB pages collapse TLB
 pressure for anything with a large working set. A virtual memory layer written
 for 4KB only has to be reworked to add them.
