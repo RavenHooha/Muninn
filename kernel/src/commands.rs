@@ -45,7 +45,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "roots", help: "roots [word] - the certificate authorities this machine trusts", run: roots_cmd },
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
-    Command { name: "aml", help: "aml [name] - read the firmware's bytecode and say what is in it", run: aml_cmd },
+    Command { name: "aml", help: "aml [name | run <name> | trace <name>] - the firmware's bytecode, read or run", run: aml_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
@@ -119,6 +119,55 @@ fn aml_cmd(words: &[&str], _: &mut Ctx) {
     let before = crate::heap::room().0;
     let space = crate::aml::load_everything(crate::memory::phys_offset(), rsdp);
     let after = crate::heap::room().0;
+
+    // `aml run <name>` executes one method, `aml trace <name>` does the
+    // same and narrates it. Running firmware code is a real action - it
+    // reads and writes the chipset - so it takes a word of its own
+    // rather than happening because a name was typed.
+    if let Some(&"run") | Some(&"trace") = words.first() {
+        let Some(&name) = words.get(1) else {
+            crate::serial_println!("  which method?");
+            return;
+        };
+        let mut space = space;
+        let Some(node) = space.find(name) else {
+            crate::serial_println!("  no such name: {}", name);
+            return;
+        };
+        space.trace = words.first() == Some(&"trace");
+        let mut machine = crate::aml::Real::new(crate::memory::phys_offset());
+        match space.run_method(node, &[], &mut machine) {
+            Ok(v) => {
+                let mut text = alloc::string::String::new();
+                space.show(&mut text, &v);
+                crate::serial_println!("  {} returned {}", name, text);
+            }
+            Err(e) => crate::serial_println!("  {} stopped: {}", name, e.text()),
+        }
+        return;
+    }
+
+    // What this machine offers, which is the first thing worth knowing
+    // and needs no code to be run to find out.
+    if words.first() == Some(&"methods") {
+        let filter = words.get(1).copied();
+        let mut shown = 0;
+        for i in 0..space.nodes.len() {
+            let crate::aml::Kind::Method { args, from, to, .. } = space.nodes[i].kind else {
+                continue;
+            };
+            let name = space.full_name(i);
+            if let Some(word) = filter {
+                if !name.contains(word) {
+                    continue;
+                }
+            }
+            crate::serial_println!("  {:<40} {} args, {} bytes", name, args, to - from);
+            shown += 1;
+        }
+        crate::serial_println!("  {} methods", shown);
+        return;
+    }
 
     if let Some(&name) = words.first() {
         crate::serial_println!("  {}", space.describe(name));

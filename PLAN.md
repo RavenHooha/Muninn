@@ -788,23 +788,61 @@ of things that look like names. So three independent checks:
 3. The independent survey done off the machine said WMNB is 5,060 bytes
    with 3 arguments. The walker agrees exactly.
 
-**Stage two, next: the executor.** Evaluating a method body - the
-arithmetic, the control flow, locals and arguments, and reads and writes
-through fields into memory and ports. The opcode table the loader needed
-is the same one the executor needs, so it already exists. Twenty-nine
-regions whose address is an expression rather than a constant stay
-unreadable until this lands.
+**Stage two, done: the executor.** Method bodies run - arithmetic,
+comparison, control flow, locals and arguments, calls, buffers and
+packages, regions declared on the fly, and reads and writes through
+fields into memory and ports. Of the 720 methods in this laptop's
+firmware that take no arguments, **706 run to completion** against a
+recording machine on the development computer.
 
-**Stage three: calling WMNB.** With arguments the firmware recognises,
-to read and set `gpu_mux_mode`. At that point the MUX can be switched
-from this kernel.
+The thirteen that do not are waiting for hardware, which was
+established rather than assumed: `\_SB.PCI0.GPP0.PEGP.NVID` becoming
+`0x10DE` is the graphics card's vendor id reappearing on the bus after
+it wakes, and answering that read with `0x10DE` walks the method
+straight past the loop.
 
-Known gaps, both measured and both printed every boot: nineteen
-conditional blocks are stepped over at load time, so any name declared
-inside one is missing until the executor can evaluate the condition;
-and a method invocation inside an expression can only be stepped over
-correctly when the method is already in the namespace, which is why the
-namespace is built before anything runs.
+Everything the bytecode can reach outside itself goes through one
+trait, `Machine`. The kernel passes one that reads and writes real
+addresses and ports. The harness passes one that records every access
+and returns a chosen value, which is how a thousand firmware methods
+get run without a single write reaching the laptop.
+
+How the executor is known to work rather than merely to finish:
+
+- **86 `_STA` methods**, run on the machine itself. The specification
+  defines five bits; a legal answer is at most `0x1F`. An interpreter
+  reading the wrong address does not return `0x1F`, it returns a vendor
+  id or a pointer. All of them come back legal.
+- **The HPET, three ways.** The firmware leaves a fixed-format HPET
+  table when the machine has one. It also describes the same timer in
+  bytecode, whose `_STA` reads the timer's own capability register and
+  answers zero if what comes back is not real. Table, interpreter and
+  hardware register have to agree, and they do - a boot check.
+- **`_HID` values decode.** `\HPET._HID` reads as `0x0301D041`, which
+  is `PNP0103` under the compressed-EISA rule, and `\_SB.PCI0._HID` as
+  `0x030AD041`, which is `PNP0A03`. Neither number was looked up.
+- **A temperature.** `\_TZ_.THRM._TMP` returns tenths of a kelvin, and
+  a running laptop is between freezing and boiling. Checked each boot.
+
+`aml run <name>` runs one method from the shell; `aml trace <name>`
+narrates it, which is the only way to find out what firmware does,
+there being no source for any of it.
+
+**Stage three, next: calling WMNB.** With arguments the firmware
+recognises, to read and set `gpu_mux_mode`. That method takes three
+arguments and is 5,060 bytes, so what it expects has to be worked out
+from `\_SB.ATKD._WDG` - the 60-byte descriptor that maps WMI method
+ids onto it - and from tracing it with arguments in the harness, where
+a wrong guess writes to nothing.
+
+Known gaps, all measured and all printed every boot: nineteen
+conditional blocks are stepped over at load time, so a name declared
+inside one is missing until those are evaluated; a method invocation
+inside an expression can only be stepped over correctly when the method
+is already in the namespace, which is why the namespace is built before
+anything runs; writes through an `Index` into a package do not land;
+and one interpreter runs at a time, so `Acquire` always succeeds, which
+is the right answer for one thread and the wrong one for two.
 
 `tools/amlcheck` compiles `kernel/src/aml.rs` for this computer and
 runs it against tables dumped by `acpi dump`, so a parser change is

@@ -2227,6 +2227,86 @@ fn firmware_bytecode(phys_offset: x86_64::VirtAddr, rsdp: u64) {
     });
     let scraped = acpi::power_off().map(|off| off.sleep_types());
 
+    // Now run some of it. `_STA` is what an operating system asks every
+    // device while enumerating, it only reads, and its legal answers
+    // are five bits wide - so eighty-odd of them all coming back inside
+    // those five bits says the interpreter is reading the places the
+    // firmware meant rather than places near them.
+    let mut machine = aml::Real::new(phys_offset);
+    let mut space = space;
+    let status = space.status_of_everything(&mut machine);
+    serial_println!(
+        "  ran {} _STA methods: {} present, {} absent, {} outside the five legal bits, {} stopped",
+        status.tried, status.present, status.absent, status.illegal, status.stopped);
+    if !status.worst.is_empty() {
+        serial_println!("    {}", status.worst);
+    }
+    if !status.why.is_empty() {
+        serial_println!("    {}", status.why);
+    }
+    if status.tried > 0 {
+        check::record(
+            "the firmware's own code runs",
+            status.illegal == 0 && status.stopped * 4 < status.tried,
+            "every device status came back inside the bits the specification defines");
+    }
+
+    // A second opinion that does not come from the bytecode at all.
+    //
+    // The firmware leaves a fixed-format HPET table if, and only if,
+    // the machine has a high precision timer. It also describes the
+    // same timer in bytecode, with a `_STA` method that reads the
+    // timer's own capability register and answers zero if what comes
+    // back is not a real one. Those are three separate things - a
+    // table, an interpreter, and a hardware register - and they have
+    // to agree. If the interpreter were reading the wrong address, the
+    // method would answer zero on a machine whose table says the timer
+    // is there.
+    let table_says = acpi::tables(phys_offset, rsdp)
+        .iter()
+        .any(|(sig, _, _)| sig == b"HPET");
+    let mut asked = None;
+    for device in space.with_hid(aml::HPET_ID) {
+        if let Some(sta) = space.child_named(device, b"_STA") {
+            if let Ok(v) = space.run_method(sta, &[], &mut machine) {
+                asked = Some(space.as_int(&v));
+            }
+        }
+    }
+    match asked {
+        Some(n) => {
+            let code_says = n & 1 == 1;
+            serial_println!(
+                "  the HPET: the tables say {}, its own bytecode says {} ({:#x})",
+                if table_says { "it is there" } else { "it is not" },
+                if code_says { "it is there" } else { "it is not" },
+                n);
+            check::record("firmware code agrees with firmware tables",
+                code_says == table_says,
+                "the timer's _STA read its own register and matched the HPET table");
+        }
+        None => serial_println!("  no HPET device in the bytecode to cross-check"),
+    }
+
+    // And a number that can be checked against the world. A thermal
+    // zone reports tenths of a kelvin; a laptop that has been running
+    // for a minute is somewhere between freezing and boiling, and
+    // nothing else this kernel knows could produce that.
+    if let Some(node) = space.find("\\_TZ_.THRM._TMP") {
+        match space.run_method(node, &[], &mut machine) {
+            Ok(v) => {
+                let tenths = space.as_int(&v);
+                let celsius = (tenths as i64 - 2732) / 10;
+                serial_println!("  the thermal zone says {} tenths of a kelvin, which is {} C",
+                    tenths, celsius);
+                check::record("a temperature read through the firmware",
+                    (0..=105).contains(&celsius),
+                    "the thermal zone returned a temperature a running laptop could have");
+            }
+            Err(e) => serial_println!("  the thermal zone would not answer: {}", e.text()),
+        }
+    }
+
     match (walked, scraped) {
         (Some(w), Some(s)) => {
             serial_println!("  walked the namespace to _S5_ and got {}, {}", w.0, w.1);

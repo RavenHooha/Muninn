@@ -53,15 +53,57 @@ pub enum Value {
     Uninit,
     Int(u64),
     Str(String),
-    Buffer(Vec<u8>),
+    /// A handle, not the bytes.
+    ///
+    /// Buffers in AML have identity. `CreateByteField(Buf, 3, FOO)`
+    /// makes `FOO` a window onto *that* buffer, and a write through
+    /// `FOO` changes what `Buf` holds - two hundred methods in this
+    /// laptop's firmware build a buffer, carve names into it, fill
+    /// those in, and hand the buffer back. Copying the bytes into every
+    /// value would break all of them quietly: each write would land on
+    /// a copy and the returned buffer would be full of zeroes.
+    ///
+    /// So a buffer value is an index into the namespace, and the bytes
+    /// live in one place.
+    Buffer(usize),
     Package(Vec<Value>),
 }
 
 impl Value {
+    /// A value as a number, which is what most of the bytecode wants.
+    /// A buffer has no number without the namespace to look it up in,
+    /// so that case is handled by `Namespace::as_int`.
     pub fn as_int(&self) -> u64 {
         match self {
             Value::Int(n) => *n,
-            Value::Buffer(b) => {
+            _ => 0,
+        }
+    }
+}
+
+/// A constant as it appears in the bytecode, before it is given a home.
+///
+/// This exists so that reading a constant needs nothing but the bytes.
+/// Interning a buffer needs the namespace, and reading the bytes needs
+/// a borrow of the namespace's tables, and the two cannot overlap - so
+/// reading and interning are separate steps rather than one.
+#[derive(Clone, Debug)]
+pub enum Datum {
+    Int(u64),
+    Str(String),
+    Bytes(Vec<u8>),
+    List(Vec<Datum>),
+    /// A name written where a value was expected, which packages do
+    /// constantly - kept as text because resolving it needs a namespace
+    /// that is still being built.
+    Named(String),
+}
+
+impl Datum {
+    pub fn as_int(&self) -> u64 {
+        match self {
+            Datum::Int(n) => *n,
+            Datum::Bytes(b) => {
                 let mut v = 0u64;
                 for (i, &byte) in b.iter().take(8).enumerate() {
                     v |= (byte as u64) << (8 * i);
@@ -92,12 +134,20 @@ pub enum Kind {
     /// A window onto something readable, in bits, because fields are
     /// bit-granular and most are not byte aligned.
     Field { through: Through, bit: usize, bits: usize, flags: u8 },
+    /// A window onto a buffer rather than onto hardware, made by one of
+    /// the `Create...Field` operators. Firmware uses these to lay a
+    /// structure over a block of bytes, which is how `_CRS` describes
+    /// the resources a device needs.
+    Slice { buffer: usize, bit: usize, bits: usize },
     /// A body of bytecode, and how many arguments it wants. Which table
     /// it lives in matters, since the bodies are not copied.
     Method { table: usize, from: usize, to: usize, args: u8 },
     /// Declared by one table as living in another. Resolved by whichever
     /// table actually defines it.
     External,
+    /// Something the operating system provides rather than the
+    /// firmware. There are only a few, and the tables assume them.
+    Builtin(Builtin),
 }
 
 /// How a field's bits are actually reached.
@@ -116,6 +166,19 @@ pub enum Through {
     Index { index: usize, data: usize },
     /// Select a bank first, then read the region.
     Bank { region: usize, bank: usize, value: u64 },
+}
+
+/// The objects the firmware expects an operating system to have put
+/// there before any of its own code runs.
+#[derive(Clone, Copy, Debug)]
+pub enum Builtin {
+    /// `_OSI`: "do you support this?" - and the answer decides which
+    /// code the firmware runs.
+    Supports,
+    /// `_OS_`: what to call ourselves.
+    Name,
+    /// `_REV`: which revision of the specification.
+    Revision,
 }
 
 pub struct Node {
@@ -154,6 +217,17 @@ pub struct Namespace {
     /// number: the name, the table, and where the two operands start.
     /// Nothing can read through one of these until it is worked out.
     pub computed: Vec<(usize, usize, usize)>,
+    /// Every buffer, in one place, so that a window onto one is a
+    /// window onto the buffer itself and not onto a copy of it.
+    pub buffers: Vec<Vec<u8>>,
+    /// How many times a loop may go round before it is called stuck.
+    pub turn_limit: usize,
+    /// Whether to narrate what is being executed.
+    ///
+    /// Firmware that does not do what was expected cannot be read like
+    /// source - there is no source. Watching it run is the only way to
+    /// find out which branch it took and what it read to decide.
+    pub trace: bool,
     /// Every place a term list gave up before reaching its end: the
     /// table, where it stopped, and how much of that list was left.
     ///
@@ -196,6 +270,9 @@ impl Namespace {
             waiting: Vec::new(),
             statements: 0,
             computed: Vec::new(),
+            buffers: Vec::new(),
+            turn_limit: MOST_TURNS,
+            trace: false,
             stops: Vec::new(),
         }
     }
@@ -543,7 +620,8 @@ impl Namespace {
             }
             OP_NAME => {
                 let path = r.name()?;
-                let (value, after) = Self::data(bytes, r.at)?;
+                let (datum, after) = Self::data(bytes, r.at)?;
+                let value = self.intern(datum);
                 let node = self.make(scope, &path, None)?;
                 self.nodes[node].kind = Kind::Named(value);
                 Some(after)
@@ -781,35 +859,84 @@ impl Namespace {
         Some(node)
     }
 
+    /// Gives a constant a home in the namespace.
+    ///
+    /// Numbers and strings need none; a buffer does, because something
+    /// may later be given a window onto it.
+    pub fn intern(&mut self, d: Datum) -> Value {
+        match d {
+            Datum::Int(n) => Value::Int(n),
+            Datum::Str(s) => Value::Str(s),
+            Datum::Named(s) => Value::Str(s),
+            Datum::Bytes(b) => self.hold(b),
+            Datum::List(items) => {
+                Value::Package(items.into_iter().map(|i| self.intern(i)).collect())
+            }
+        }
+    }
+
+    /// Puts bytes in the arena and hands back a handle to them.
+    pub fn hold(&mut self, bytes: Vec<u8>) -> Value {
+        self.buffers.push(bytes);
+        Value::Buffer(self.buffers.len() - 1)
+    }
+
+    /// The bytes behind a value, copied out for reading.
+    pub fn bytes_of(&self, v: &Value) -> Vec<u8> {
+        match v {
+            Value::Buffer(i) => self.buffers.get(*i).cloned().unwrap_or_default(),
+            Value::Str(s) => s.as_bytes().to_vec(),
+            Value::Int(n) => n.to_le_bytes().to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A value as a number, buffers included.
+    pub fn as_int(&self, v: &Value) -> u64 {
+        match v {
+            Value::Int(n) => *n,
+            Value::Buffer(i) => {
+                let mut out = 0u64;
+                if let Some(b) = self.buffers.get(*i) {
+                    for (k, &byte) in b.iter().take(8).enumerate() {
+                        out |= (byte as u64) << (8 * k);
+                    }
+                }
+                out
+            }
+            _ => 0,
+        }
+    }
+
     /// A constant, as `Name` and the fixed fields of other things use.
-    fn data(bytes: &[u8], at: usize) -> Option<(Value, usize)> {
+    fn data(bytes: &[u8], at: usize) -> Option<(Datum, usize)> {
         let mut r = Reader::new(bytes, at);
         let op = r.byte()?;
         match op {
-            ZERO => Some((Value::Int(0), r.at)),
-            ONE => Some((Value::Int(1), r.at)),
-            ONES => Some((Value::Int(u64::MAX), r.at)),
-            BYTE => Some((Value::Int(r.byte()? as u64), r.at)),
+            ZERO => Some((Datum::Int(0), r.at)),
+            ONE => Some((Datum::Int(1), r.at)),
+            ONES => Some((Datum::Int(u64::MAX), r.at)),
+            BYTE => Some((Datum::Int(r.byte()? as u64), r.at)),
             WORD => {
                 let mut v = 0u64;
                 for k in 0..2 {
                     v |= (r.byte()? as u64) << (8 * k);
                 }
-                Some((Value::Int(v), r.at))
+                Some((Datum::Int(v), r.at))
             }
             DWORD => {
                 let mut v = 0u64;
                 for k in 0..4 {
                     v |= (r.byte()? as u64) << (8 * k);
                 }
-                Some((Value::Int(v), r.at))
+                Some((Datum::Int(v), r.at))
             }
             QWORD => {
                 let mut v = 0u64;
                 for k in 0..8 {
                     v |= (r.byte()? as u64) << (8 * k);
                 }
-                Some((Value::Int(v), r.at))
+                Some((Datum::Int(v), r.at))
             }
             STRING => {
                 let start = r.at;
@@ -819,17 +946,33 @@ impl Namespace {
                 let text = core::str::from_utf8(&bytes[start..r.at])
                     .unwrap_or("")
                     .into();
-                Some((Value::Str(text), r.at + 1))
+                Some((Datum::Str(text), r.at + 1))
             }
             OP_BUFFER => {
                 let start = r.at;
                 let len = r.pkg_length()?;
                 let stop = start + len;
-                // The declared size, then the initial bytes - which may
-                // be fewer than the size, the rest being zero.
-                let (_size, after) = Self::data(bytes, r.at)?;
-                let held = bytes.get(after..stop)?.to_vec();
-                Some((Value::Buffer(held), stop))
+                // A buffer has a declared size *and* an initializer,
+                // and the initializer is usually shorter - often empty.
+                // The size is what the buffer is; the initializer only
+                // fills the front of it.
+                //
+                // Getting this wrong is quiet and nasty. Firmware
+                // writes `Name(GPSP, Buffer(0x28){})` - forty bytes,
+                // nothing in them - and then carves named fields into
+                // bytes 4, 8 and 12 of it from inside a method. Keeping
+                // only the initializer makes that an empty buffer, and
+                // every one of those writes then lands nowhere at all,
+                // with nothing to show for it.
+                let (size, after) = Self::data(bytes, r.at)?;
+                let mut held = bytes.get(after..stop)?.to_vec();
+                // Capped, because the size is read from a table and a
+                // corrupt one should not be able to ask for a gigabyte.
+                let declared = (size.as_int() as usize).min(1024 * 1024);
+                if declared > held.len() {
+                    held.resize(declared, 0);
+                }
+                Some((Datum::Bytes(held), stop))
             }
             OP_PACKAGE | OP_VAR_PACKAGE => {
                 let start = r.at;
@@ -866,7 +1009,7 @@ impl Namespace {
                                             )
                                         })
                                         .collect();
-                                    held.push(Value::Str(text.join(".")));
+                                    held.push(Datum::Named(text.join(".")));
                                     at = r.at;
                                 }
                                 _ => break,
@@ -874,7 +1017,7 @@ impl Namespace {
                         }
                     }
                 }
-                Some((Value::Package(held), stop))
+                Some((Datum::List(held), stop))
             }
             _ => None,
         }
@@ -1096,7 +1239,8 @@ impl Namespace {
                     }
                     Kind::Named(v) => {
                         let _ = write!(out, "value = ");
-                        show(&mut out, v);
+                        let v = v.clone();
+                        self.show(&mut out, &v);
                     }
                     other => {
                         let _ = write!(out, "{:?}", other);
@@ -1108,35 +1252,49 @@ impl Namespace {
     }
 }
 
-/// A value, short enough to put on one line.
-fn show(out: &mut String, v: &Value) {
-    use core::fmt::Write;
-    match v {
-        Value::Uninit => {
-            let _ = write!(out, "(nothing)");
-        }
-        Value::Int(n) => {
-            let _ = write!(out, "{:#x}", n);
-        }
-        Value::Str(s) => {
-            let _ = write!(out, "\"{}\"", s);
-        }
-        Value::Buffer(b) => {
-            let _ = write!(out, "buffer[{}]", b.len());
-        }
-        Value::Package(p) => {
-            let _ = write!(out, "[");
-            for (i, item) in p.iter().enumerate() {
-                if i > 0 {
-                    let _ = write!(out, ", ");
-                }
-                if i == 6 {
-                    let _ = write!(out, "...");
-                    break;
-                }
-                show(out, item);
+impl Namespace {
+    /// A value, short enough to put on one line.
+    pub fn show(&self, out: &mut String, v: &Value) {
+        use core::fmt::Write;
+        match v {
+            Value::Uninit => {
+                let _ = write!(out, "(nothing)");
             }
-            let _ = write!(out, "]");
+            Value::Int(n) => {
+                let _ = write!(out, "{:#x}", n);
+            }
+            Value::Str(s) => {
+                let _ = write!(out, "\"{}\"", s);
+            }
+            Value::Buffer(i) => {
+                let len = self.buffers.get(*i).map(|b| b.len()).unwrap_or(0);
+                let _ = write!(out, "buffer[{}]", len);
+                // Short buffers are usually the interesting ones - a
+                // GUID, a pair of flags - and are worth showing.
+                if let Some(b) = self.buffers.get(*i) {
+                    if b.len() <= 16 && !b.is_empty() {
+                        let _ = write!(out, " {{");
+                        for (k, byte) in b.iter().enumerate() {
+                            let _ = write!(out, "{}{:02x}", if k > 0 { " " } else { "" }, byte);
+                        }
+                        let _ = write!(out, "}}");
+                    }
+                }
+            }
+            Value::Package(p) => {
+                let _ = write!(out, "[");
+                for (i, item) in p.iter().enumerate() {
+                    if i > 0 {
+                        let _ = write!(out, ", ");
+                    }
+                    if i == 6 {
+                        let _ = write!(out, "...");
+                        break;
+                    }
+                    self.show(out, item);
+                }
+                let _ = write!(out, "]");
+            }
         }
     }
 }
@@ -1148,6 +1306,107 @@ fn show(out: &mut String, v: &Value) {
 /// parser that loses its place does not fail - it carries on reading
 /// whatever comes next as though it were a name, and the result is a
 /// namespace full of plausible nonsense. The counts are the check.
+impl Namespace {
+    /// Every `_STA` in the namespace, run, with the answers checked for
+    /// legality.
+    ///
+    /// `_STA` tells the operating system whether a device is there and
+    /// whether it is working. The specification defines five bits and
+    /// no more, so a legal answer is at most `0x1F`. That is what makes
+    /// this worth running: an interpreter that has lost its place does
+    /// not return `0x1F` or `0`, it returns whatever happened to be in
+    /// the register it read by mistake - a pointer, a vendor id, a
+    /// temperature. A hundred methods all returning one of a handful of
+    /// legal values is not something a broken interpreter produces.
+    ///
+    /// Running them is also exactly what an operating system is
+    /// supposed to do; Linux runs every one of these while enumerating.
+    /// They read, they do not act.
+    pub fn status_of_everything(&mut self, m: &mut dyn Machine) -> Status {
+        let mut out = Status::default();
+        let mut which: Vec<usize> = Vec::new();
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].name == *b"_STA"
+                && matches!(self.nodes[i].kind, Kind::Method { args: 0, .. })
+            {
+                which.push(i);
+            }
+        }
+        for node in which {
+            out.tried += 1;
+            match self.run_method(node, &[], m) {
+                Ok(v) => {
+                    let n = self.as_int(&v);
+                    if n > 0x1F {
+                        out.illegal += 1;
+                        if out.worst.is_empty() {
+                            out.worst = alloc::format!("{} said {:#x}", self.full_name(node), n);
+                        }
+                    } else if n & 1 == 1 {
+                        out.present += 1;
+                    } else {
+                        out.absent += 1;
+                    }
+                }
+                Err(e) => {
+                    out.stopped += 1;
+                    if out.why.is_empty() {
+                        out.why = alloc::format!("{}: {}", self.full_name(node), e.text());
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Namespace {
+    /// Every device the firmware gave this hardware id.
+    ///
+    /// An `_HID` is a vendor and a product number squeezed into four
+    /// bytes, so `PNP0103` - the high precision timer - is `0x0301D041`
+    /// and nothing else is. That makes it a way to find a device by
+    /// what it is rather than by what this firmware chose to call it,
+    /// which matters because the name differs between machines and the
+    /// id does not.
+    pub fn with_hid(&self, hid: u64) -> Vec<usize> {
+        (0..self.nodes.len())
+            .filter(|&i| self.nodes[i].name == *b"_HID")
+            .filter(|&i| match &self.nodes[i].kind {
+                Kind::Named(v) => self.as_int(v) == hid,
+                _ => false,
+            })
+            .map(|i| self.nodes[i].parent)
+            .collect()
+    }
+
+    /// A named child of a node, if there is one.
+    pub fn child_named(&self, node: usize, name: &[u8; 4]) -> Option<usize> {
+        self.nodes[node]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| self.nodes[c].name == *name)
+    }
+}
+
+/// `PNP0103`, the high precision timer, as an `_HID` holds it.
+pub const HPET_ID: u64 = 0x0301_D041;
+
+/// What came back from running every `_STA`.
+#[derive(Default)]
+pub struct Status {
+    pub tried: usize,
+    pub present: usize,
+    pub absent: usize,
+    /// Answers outside the five bits the specification defines, which
+    /// is the number that says whether the walk was real.
+    pub illegal: usize,
+    pub stopped: usize,
+    pub worst: String,
+    pub why: String,
+}
+
 /// Only on the machine: everything above this is ordinary code and is
 /// built for this computer too, by a harness that feeds it the same
 /// tables dumped to a file. Finding a parser bug that way costs a
@@ -1155,6 +1414,7 @@ fn show(out: &mut String, v: &Value) {
 #[cfg(target_os = "none")]
 pub fn load_everything(phys_offset: x86_64::VirtAddr, rsdp: u64) -> Namespace {
     let mut space = Namespace::new();
+    space.provide();
     for (sig, at, len) in crate::acpi::tables(phys_offset, rsdp) {
         if &sig != b"DSDT" && &sig != b"SSDT" {
             continue;
@@ -1349,10 +1609,13 @@ impl Namespace {
             let path = r.name()?;
             let mut end = r.at;
             if let Some(node) = self.resolve(scope, &path) {
-                if let Kind::Method { args, .. } = self.nodes[node].kind {
-                    for _ in 0..args {
-                        end = self.skip(table, end, scope)?;
-                    }
+                let takes = match self.nodes[node].kind {
+                    Kind::Method { args, .. } => args,
+                    Kind::Builtin(Builtin::Supports) => 1,
+                    _ => 0,
+                };
+                for _ in 0..takes {
+                    end = self.skip(table, end, scope)?;
                 }
             }
             return Some(end);
@@ -1391,5 +1654,1521 @@ impl Namespace {
             return None;
         }
         Some(end)
+    }
+}
+
+// ---------------------------------------------------------------
+// Running it
+// ---------------------------------------------------------------
+
+/// Everything the bytecode can reach outside itself.
+///
+/// The firmware's methods read and write real addresses and real ports.
+/// That is the entire point of them, and it is also what makes them
+/// frightening to run: a method given the wrong argument writes to a
+/// chipset register, and nothing about the write looks unusual.
+///
+/// So the machine is an argument rather than an assumption. The kernel
+/// passes one that does the real thing. The harness on the development
+/// machine passes one that records every access and returns zero, which
+/// makes it possible to watch exactly what a method *would* touch
+/// before letting it touch anything.
+pub trait Machine {
+    fn read_memory(&mut self, at: u64, width: u8) -> u64;
+    fn write_memory(&mut self, at: u64, width: u8, value: u64);
+    fn read_port(&mut self, port: u16, width: u8) -> u64;
+    fn write_port(&mut self, port: u16, width: u8, value: u64);
+    /// Configuration space, reached as bus/device/function/offset.
+    fn read_config(&mut self, _at: u64, _width: u8) -> u64 {
+        0
+    }
+    fn write_config(&mut self, _at: u64, _width: u8, _value: u64) {}
+    fn sleep(&mut self, _ms: u64) {}
+    fn stall(&mut self, _us: u64) {}
+    /// The firmware telling the kernel something changed.
+    fn notify(&mut self, _what: &str, _event: u64) {}
+    /// Where a trace goes. The interpreter has no opinion about how
+    /// text reaches a person, and the kernel and the development
+    /// harness answer that differently.
+    fn say(&mut self, _text: &str) {}
+}
+
+/// Why a method could not be run, or could not finish.
+///
+/// Every one of these names something specific. A method that stops has
+/// left the machine part-way through whatever it was doing, so "it
+/// failed" is not a useful thing to be told.
+#[derive(Debug)]
+pub enum Trouble {
+    NoSuchName(String),
+    NotAMethod(String),
+    WrongArgumentCount { wanted: u8, given: usize },
+    /// An opcode the executor does not implement, and where it was.
+    Unimplemented(u16, usize),
+    /// The bytecode ran off the end of its table, which means the
+    /// reader lost its place.
+    OffTheEnd(usize),
+    /// Nesting past the limit, which in practice means a loop.
+    TooDeep,
+    /// A value used as something it is not.
+    WrongKind(&'static str),
+    /// A field whose region was never resolved. Reading it would return
+    /// a number from the wrong place, so it does not.
+    Unreachable(String),
+    /// A loop that would not end.
+    Spinning,
+}
+
+impl Trouble {
+    pub fn text(&self) -> String {
+        match self {
+            Trouble::NoSuchName(n) => alloc::format!("no such name: {}", n),
+            Trouble::NotAMethod(n) => alloc::format!("{} is not a method", n),
+            Trouble::WrongArgumentCount { wanted, given } => {
+                alloc::format!("wants {} arguments, given {}", wanted, given)
+            }
+            Trouble::Unimplemented(op, at) => {
+                alloc::format!("opcode {:#06x} at {:#x} is not implemented", op, at)
+            }
+            Trouble::OffTheEnd(at) => alloc::format!("ran off the table at {:#x}", at),
+            Trouble::TooDeep => String::from("nested too deep"),
+            Trouble::WrongKind(what) => alloc::format!("expected {}", what),
+            Trouble::Unreachable(n) => {
+                alloc::format!("{} cannot be reached - its region is unresolved", n)
+            }
+            Trouble::Spinning => String::from("a loop did not end"),
+        }
+    }
+}
+
+/// One method's state while it runs.
+struct Frame {
+    locals: [Value; 8],
+    args: Vec<Value>,
+    /// Where names in this body resolve from: the method's own node.
+    scope: usize,
+    table: usize,
+}
+
+/// What a statement did to the flow of control.
+enum Flow {
+    Carry,
+    Return(Value),
+    Break,
+    Continue,
+}
+
+/// How deep the executor will nest before refusing. Firmware is not
+/// deeply recursive; anything near this is a runaway.
+const DEEPEST: usize = 48;
+/// How many times round a `While` before calling it stuck, by default.
+/// Firmware polls hardware in loops, so this has to be generous on the
+/// machine and is turned down by the harness, where nothing it polls
+/// for will ever become true.
+const MOST_TURNS: usize = 1_000_000;
+
+impl Namespace {
+    fn byte_at(&self, table: usize, i: usize) -> Result<u8, Trouble> {
+        self.tables
+            .get(table)
+            .and_then(|t| t.get(i))
+            .copied()
+            .ok_or(Trouble::OffTheEnd(i))
+    }
+
+    /// Reads a name without holding a borrow on the table.
+    fn name_at(&self, table: usize, i: usize) -> Result<(Path, usize), Trouble> {
+        let bytes = self.tables.get(table).ok_or(Trouble::OffTheEnd(i))?;
+        let mut r = Reader::new(bytes, i);
+        let p = r.name().ok_or(Trouble::OffTheEnd(i))?;
+        Ok((p, r.at))
+    }
+
+    fn pkg_at(&self, table: usize, i: usize) -> Result<(usize, usize), Trouble> {
+        let bytes = self.tables.get(table).ok_or(Trouble::OffTheEnd(i))?;
+        let mut r = Reader::new(bytes, i);
+        let len = r.pkg_length().ok_or(Trouble::OffTheEnd(i))?;
+        Ok((len, r.at))
+    }
+
+    /// Runs a method and gives back what it returned.
+    ///
+    /// The arguments are the caller's business: the firmware does not
+    /// check them and a wrong one is simply acted upon. `WMNB` takes
+    /// three, and what they mean is not written anywhere in the table.
+    pub fn call(
+        &mut self,
+        path: &str,
+        args: &[Value],
+        m: &mut dyn Machine,
+    ) -> Result<Value, Trouble> {
+        let node = self
+            .find(path)
+            .ok_or_else(|| Trouble::NoSuchName(String::from(path)))?;
+        self.run_method(node, args, m)
+    }
+
+    pub fn run_method(
+        &mut self,
+        node: usize,
+        args: &[Value],
+        m: &mut dyn Machine,
+    ) -> Result<Value, Trouble> {
+        // The objects we supply rather than the firmware, answered here
+        // because they have no bytecode to run.
+        if let Kind::Builtin(what) = self.nodes[node].kind {
+            return Ok(match what {
+                Builtin::Supports => {
+                    let asked = match args.first() {
+                        Some(Value::Str(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    Value::Int(if self.claims(&asked) { u64::MAX } else { 0 })
+                }
+                Builtin::Name => Value::Str(String::from("Microsoft Windows NT")),
+                Builtin::Revision => Value::Int(2),
+            });
+        }
+        let (table, from, to, wanted) = match self.nodes[node].kind {
+            Kind::Method { table, from, to, args } => (table, from, to, args),
+            _ => return Err(Trouble::NotAMethod(self.full_name(node))),
+        };
+        if args.len() != wanted as usize {
+            return Err(Trouble::WrongArgumentCount {
+                wanted,
+                given: args.len(),
+            });
+        }
+        let mut frame = Frame {
+            locals: core::array::from_fn(|_| Value::Uninit),
+            args: args.to_vec(),
+            // Names written inside a method resolve against the method
+            // itself, which is why a method is a node in the tree and
+            // not just a range of bytes.
+            scope: node,
+            table,
+        };
+        match self.body(from, to, &mut frame, m, 0)? {
+            Flow::Return(v) => Ok(v),
+            // Falling off the end returns nothing, which is a real
+            // answer and not a failure.
+            _ => Ok(Value::Uninit),
+        }
+    }
+
+    /// Runs a list of terms until one of them says to stop.
+    fn body(
+        &mut self,
+        from: usize,
+        to: usize,
+        frame: &mut Frame,
+        m: &mut dyn Machine,
+        depth: usize,
+    ) -> Result<Flow, Trouble> {
+        if depth > DEEPEST {
+            return Err(Trouble::TooDeep);
+        }
+        let mut at = from;
+        while at < to {
+            let (flow, next) = self.statement(at, frame, m, depth)?;
+            if next <= at {
+                return Err(Trouble::OffTheEnd(at));
+            }
+            at = next;
+            match flow {
+                Flow::Carry => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Carry)
+    }
+
+    /// One statement. Anything that is not control flow is an
+    /// expression whose value is thrown away, which is how a method
+    /// body is mostly written.
+    fn statement(
+        &mut self,
+        at: usize,
+        frame: &mut Frame,
+        m: &mut dyn Machine,
+        depth: usize,
+    ) -> Result<(Flow, usize), Trouble> {
+        let table = frame.table;
+        let op = self.byte_at(table, at)?;
+        if self.trace {
+            let second = self.byte_at(table, at + 1).unwrap_or(0);
+            let shown = if op == OP_EXT {
+                alloc::format!("{:#04x}{:02x}", op, second)
+            } else {
+                alloc::format!("{:#04x}", op)
+            };
+            m.say(&alloc::format!("  t{} {:#07x}  {}", table, at, shown));
+        }
+        match op {
+            // If, and the Else that may follow it. The two are separate
+            // opcodes, so taking the If means finding and stepping over
+            // the Else, and not taking it means running it.
+            OP_IF => {
+                // A PkgLength counts from its own first byte, so the
+                // block ends at that byte plus the length.
+                let (len, after_len) = self.pkg_at(table, at + 1)?;
+                let stop = at + 1 + len;
+                let (cond, body_at) = self.eval(after_len, frame, m, depth + 1)?;
+                let mut next = stop;
+                let taken = self.as_int(&cond) != 0;
+                if self.trace {
+                    let n = self.as_int(&cond);
+                    m.say(&alloc::format!(
+                        "           if {:#x} -> {}", n, if taken { "taken" } else { "skipped" }));
+                }
+                if taken {
+                    let flow = self.body(body_at, stop, frame, m, depth + 1)?;
+                    // Step over the Else, if there is one.
+                    if self.byte_at(table, stop).ok() == Some(OP_ELSE) {
+                        let (elen, _) = self.pkg_at(table, stop + 1)?;
+                        next = stop + 1 + elen;
+                    }
+                    return Ok((flow, next));
+                }
+                if self.byte_at(table, stop).ok() == Some(OP_ELSE) {
+                    let (elen, ebody) = self.pkg_at(table, stop + 1)?;
+                    let eend = stop + 1 + elen;
+                    let flow = self.body(ebody, eend, frame, m, depth + 1)?;
+                    return Ok((flow, eend));
+                }
+                Ok((Flow::Carry, stop))
+            }
+            // An Else reached on its own means its If was taken and
+            // already stepped past it, so this is a stray. Stepping
+            // over it is the only safe thing.
+            OP_ELSE => {
+                let (len, _) = self.pkg_at(table, at + 1)?;
+                Ok((Flow::Carry, at + 1 + len))
+            }
+            OP_WHILE => {
+                let (len, after_len) = self.pkg_at(table, at + 1)?;
+                let stop = at + 1 + len;
+                let mut turns = 0usize;
+                loop {
+                    turns += 1;
+                    if turns > self.turn_limit {
+                        if self.trace {
+                            m.say(&alloc::format!(
+                                "    loop at t{} {:#x} gave up after {} turns",
+                                table, at, turns - 1));
+                        }
+                        return Err(Trouble::Spinning);
+                    }
+                    let (cond, body_at) = self.eval(after_len, frame, m, depth + 1)?;
+                    // The first few turns and then every thousandth:
+                    // enough to see whether the condition is moving at
+                    // all, without burying the trace.
+                    if self.trace && (turns <= 4 || turns % 1000 == 0) {
+                        let n = self.as_int(&cond);
+                        m.say(&alloc::format!(
+                            "    loop at t{} {:#x} turn {} condition {:#x}",
+                            table, at, turns, n));
+                    }
+                    if self.as_int(&cond) == 0 {
+                        break;
+                    }
+                    match self.body(body_at, stop, frame, m, depth + 1)? {
+                        Flow::Break => break,
+                        Flow::Carry | Flow::Continue => {}
+                        Flow::Return(v) => return Ok((Flow::Return(v), stop)),
+                    }
+                }
+                Ok((Flow::Carry, stop))
+            }
+            0xA4 => {
+                let (v, next) = self.eval(at + 1, frame, m, depth + 1)?;
+                Ok((Flow::Return(v), next))
+            }
+            0xA5 => Ok((Flow::Break, at + 1)),
+            0x9F => Ok((Flow::Continue, at + 1)),
+            0xA3 | 0xCC => Ok((Flow::Carry, at + 1)),
+            // Everything else is an expression evaluated for its effect.
+            _ => {
+                let (_, next) = self.eval(at, frame, m, depth + 1)?;
+                Ok((Flow::Carry, next))
+            }
+        }
+    }
+}
+
+impl Namespace {
+    /// Evaluates one expression and says where it ended.
+    ///
+    /// The shape table says how many operands an opcode has; this says
+    /// what to do with them. Keeping those two apart is deliberate - a
+    /// shape is a fact about the format and an operation is a choice,
+    /// and the loader needs the first without the second.
+    fn eval(
+        &mut self,
+        at: usize,
+        frame: &mut Frame,
+        m: &mut dyn Machine,
+        depth: usize,
+    ) -> Result<(Value, usize), Trouble> {
+        if depth > DEEPEST {
+            return Err(Trouble::TooDeep);
+        }
+        let table = frame.table;
+        let first = self.byte_at(table, at)?;
+
+        // Locals and arguments, which are just numbered slots.
+        if (0x60..=0x67).contains(&first) {
+            return Ok((frame.locals[(first - 0x60) as usize].clone(), at + 1));
+        }
+        if (0x68..=0x6E).contains(&first) {
+            let i = (first - 0x68) as usize;
+            let v = frame.args.get(i).cloned().unwrap_or(Value::Uninit);
+            return Ok((v, at + 1));
+        }
+
+        // A constant, a buffer or a package: the loader already knows
+        // how to read all of those.
+        if matches!(
+            first,
+            0x00 | 0x01 | 0xFF | 0x0A | 0x0B | 0x0C | 0x0D | 0x0E
+        ) {
+            let read = Self::data(&self.tables[table], at);
+            if let Some((d, next)) = read {
+                return Ok((self.intern(d), next));
+            }
+        }
+        if matches!(first, OP_BUFFER | OP_PACKAGE | OP_VAR_PACKAGE) {
+            let read = Self::data(&self.tables[table], at);
+            if let Some((d, next)) = read {
+                // A buffer written out as a constant still gets a fresh
+                // home every time it is evaluated, because a method
+                // that builds one and carves names into it must not be
+                // carving into the one the last call built.
+                return Ok((self.intern(d), next));
+            }
+            // A buffer whose size is an expression rather than a
+            // number: evaluate the size and give back that many zeroes,
+            // which is what the firmware is asking for.
+            let (len, after_len) = self.pkg_at(table, at + 1)?;
+            let stop = at + 1 + len;
+            let (size, _) = self.eval(after_len, frame, m, depth + 1)?;
+            let n = self.as_int(&size) as usize;
+            let made = self.hold(alloc::vec![0u8; n.min(64 * 1024)]);
+            return Ok((made, stop));
+        }
+
+        // A name: either a value to read, a field to read through, or a
+        // method to call.
+        if starts_a_name(first) {
+            let (path, after) = self.name_at(table, at)?;
+            let node = self.resolve(frame.scope, &path).ok_or_else(|| {
+                Trouble::NoSuchName(alloc::format!("{:?}", path.segs))
+            })?;
+            let callable = match self.nodes[node].kind {
+                Kind::Method { args, .. } => Some(args),
+                Kind::Builtin(Builtin::Supports) => Some(1),
+                _ => None,
+            };
+            if let Some(args) = callable {
+                let mut given = Vec::new();
+                let mut arg_at = after;
+                for _ in 0..args {
+                    let (v, next) = self.eval(arg_at, frame, m, depth + 1)?;
+                    given.push(v);
+                    arg_at = next;
+                }
+                let v = self.run_method(node, &given, m)?;
+                return Ok((v, arg_at));
+            }
+            let v = self.read_node(node, m)?;
+            return Ok((v, after));
+        }
+
+        let (op, after_op) = if first == OP_EXT {
+            (0x5B00 | self.byte_at(table, at + 1)? as u16, at + 2)
+        } else {
+            (first as u16, at + 1)
+        };
+
+        // Debug, Revision and the timer, which take nothing.
+        match op {
+            0x5B31 => return Ok((Value::Str(String::from("Debug")), after_op)),
+            0x5B30 => return Ok((Value::Int(2), after_op)),
+            0x5B33 => return Ok((Value::Int(0), after_op)),
+            _ => {}
+        }
+
+        let form = shape(op).ok_or(Trouble::Unimplemented(op, at))?;
+
+        // Two operands and a place to put the answer is the commonest
+        // shape by a wide margin, so it is worth naming.
+        let two_and_target = |n: &mut Self,
+                              f: &mut Frame,
+                              mm: &mut dyn Machine,
+                              combine: fn(u64, u64) -> u64|
+         -> Result<(Value, usize), Trouble> {
+            let (a, next) = n.eval(after_op, f, mm, depth + 1)?;
+            let (b, next) = n.eval(next, f, mm, depth + 1)?;
+            let answer = Value::Int(combine(n.as_int(&a), n.as_int(&b)));
+            let next = n.put(next, &answer, f, mm, depth + 1)?;
+            Ok((answer, next))
+        };
+        let one_and_target = |n: &mut Self,
+                              f: &mut Frame,
+                              mm: &mut dyn Machine,
+                              change: fn(u64) -> u64|
+         -> Result<(Value, usize), Trouble> {
+            let (a, next) = n.eval(after_op, f, mm, depth + 1)?;
+            let answer = Value::Int(change(n.as_int(&a)));
+            let next = n.put(next, &answer, f, mm, depth + 1)?;
+            Ok((answer, next))
+        };
+        let compare = |n: &mut Self,
+                       f: &mut Frame,
+                       mm: &mut dyn Machine,
+                       decide: fn(&Self, &Value, &Value) -> bool|
+         -> Result<(Value, usize), Trouble> {
+            let (a, next) = n.eval(after_op, f, mm, depth + 1)?;
+            let (b, next) = n.eval(next, f, mm, depth + 1)?;
+            let yes = decide(n, &a, &b);
+            Ok((Value::Int(if yes { u64::MAX } else { 0 }), next))
+        };
+
+        match op {
+            // Store is not an assignment to a variable; the target can
+            // be a local, a name, a field, or an element of a package,
+            // and which it is decides what the store means.
+            0x70 => {
+                let (v, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let next = self.put(next, &v, frame, m, depth + 1)?;
+                Ok((v, next))
+            }
+            0x9D => {
+                let (v, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let next = self.put(next, &v, frame, m, depth + 1)?;
+                Ok((v, next))
+            }
+
+            0x72 => two_and_target(self, frame, m, |a, b| a.wrapping_add(b)),
+            0x74 => two_and_target(self, frame, m, |a, b| a.wrapping_sub(b)),
+            0x77 => two_and_target(self, frame, m, |a, b| a.wrapping_mul(b)),
+            0x79 => two_and_target(self, frame, m, |a, b| {
+                if b >= 64 { 0 } else { a << b }
+            }),
+            0x7A => two_and_target(self, frame, m, |a, b| {
+                if b >= 64 { 0 } else { a >> b }
+            }),
+            0x7B => two_and_target(self, frame, m, |a, b| a & b),
+            0x7C => two_and_target(self, frame, m, |a, b| !(a & b)),
+            0x7D => two_and_target(self, frame, m, |a, b| a | b),
+            0x7E => two_and_target(self, frame, m, |a, b| !(a | b)),
+            0x7F => two_and_target(self, frame, m, |a, b| a ^ b),
+            0x85 => two_and_target(self, frame, m, |a, b| {
+                if b == 0 { 0 } else { a % b }
+            }),
+            0x80 => one_and_target(self, frame, m, |a| !a),
+            0x81 => one_and_target(self, frame, m, |a| {
+                if a == 0 { 0 } else { 64 - a.leading_zeros() as u64 }
+            }),
+            0x82 => one_and_target(self, frame, m, |a| {
+                if a == 0 { 0 } else { a.trailing_zeros() as u64 + 1 }
+            }),
+
+            // Divide hands back two answers: the remainder first, then
+            // the quotient, and the expression's own value is the
+            // quotient.
+            0x78 => {
+                let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let (b, next) = self.eval(next, frame, m, depth + 1)?;
+                let (x, y) = (self.as_int(&a), self.as_int(&b));
+                let (rem, quo) = if y == 0 {
+                    (Value::Int(0), Value::Int(0))
+                } else {
+                    (Value::Int(x % y), Value::Int(x / y))
+                };
+                let next = self.put(next, &rem, frame, m, depth + 1)?;
+                let next = self.put(next, &quo, frame, m, depth + 1)?;
+                Ok((quo, next))
+            }
+
+            // Increment and decrement read their target, change it, and
+            // write it back - so the operand is both source and
+            // destination.
+            0x75 | 0x76 => {
+                let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let n = self.as_int(&a);
+                let answer = Value::Int(if op == 0x75 {
+                    n.wrapping_add(1)
+                } else {
+                    n.wrapping_sub(1)
+                });
+                self.put(after_op, &answer, frame, m, depth + 1)?;
+                Ok((answer, next))
+            }
+
+            0x90 => compare(self, frame, m, |n, a, b| {
+                n.as_int(a) != 0 && n.as_int(b) != 0
+            }),
+            0x91 => compare(self, frame, m, |n, a, b| {
+                n.as_int(a) != 0 || n.as_int(b) != 0
+            }),
+            0x93 => compare(self, frame, m, |n, a, b| n.same(a, b)),
+            0x94 => compare(self, frame, m, |n, a, b| n.order(a, b) == Ordering::Greater),
+            0x95 => compare(self, frame, m, |n, a, b| n.order(a, b) == Ordering::Less),
+            0x92 => {
+                let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let yes = self.as_int(&a) == 0;
+                Ok((Value::Int(if yes { u64::MAX } else { 0 }), next))
+            }
+
+            // SizeOf and ObjectType ask about a value rather than
+            // compute with it.
+            0x87 => {
+                let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let n = match &a {
+                    Value::Buffer(i) => self.buffers.get(*i).map(|b| b.len()).unwrap_or(0),
+                    Value::Str(s) => s.len(),
+                    Value::Package(p) => p.len(),
+                    _ => 0,
+                };
+                Ok((Value::Int(n as u64), next))
+            }
+            0x8E => {
+                let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let kind = match &a {
+                    Value::Uninit => 0,
+                    Value::Int(_) => 1,
+                    Value::Str(_) => 2,
+                    Value::Buffer(_) => 3,
+                    Value::Package(_) => 4,
+                };
+                Ok((Value::Int(kind), next))
+            }
+
+            // Conversions. Firmware uses these to build the strings and
+            // buffers it hands back.
+            0x99 => one_and_target(self, frame, m, |a| a),
+            0x96 => {
+                let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let bytes = self.bytes_of(&a);
+                let b = self.hold(bytes);
+                let next = self.put(next, &b, frame, m, depth + 1)?;
+                Ok((b, next))
+            }
+            0x98 | 0x97 => {
+                let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let text = if op == 0x98 {
+                    alloc::format!("{:X}", self.as_int(&a))
+                } else {
+                    alloc::format!("{}", self.as_int(&a))
+                };
+                let v = Value::Str(text);
+                let next = self.put(next, &v, frame, m, depth + 1)?;
+                Ok((v, next))
+            }
+
+            // Concat and Mid, which firmware uses on the buffers it
+            // builds for _DSM and the WMI methods.
+            0x73 => {
+                let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let (b, next) = self.eval(next, frame, m, depth + 1)?;
+                let v = match (&a, &b) {
+                    (Value::Str(x), Value::Str(y)) => {
+                        let mut s = x.clone();
+                        s.push_str(y);
+                        Value::Str(s)
+                    }
+                    _ => {
+                        let mut bytes = self.bytes_of(&a);
+                        bytes.extend_from_slice(&self.bytes_of(&b));
+                        self.hold(bytes)
+                    }
+                };
+                let next = self.put(next, &v, frame, m, depth + 1)?;
+                Ok((v, next))
+            }
+            0x9E => {
+                let (src, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let (start, next) = self.eval(next, frame, m, depth + 1)?;
+                let (count, next) = self.eval(next, frame, m, depth + 1)?;
+                let (i, n) = (self.as_int(&start) as usize, self.as_int(&count) as usize);
+                let v = match &src {
+                    Value::Str(s) => {
+                        let taken: String = s.chars().skip(i).take(n).collect();
+                        Value::Str(taken)
+                    }
+                    other => {
+                        let b = self.bytes_of(other);
+                        let end = (i + n).min(b.len());
+                        let taken = if i < b.len() { b[i..end].to_vec() } else { Vec::new() };
+                        self.hold(taken)
+                    }
+                };
+                let next = self.put(next, &v, frame, m, depth + 1)?;
+                Ok((v, next))
+            }
+
+            // Index into a package, buffer or string. The result is
+            // meant to be a reference; this gives back the element,
+            // which is right for reading and is noted where it is not.
+            0x88 => {
+                let (src, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let (which, next) = self.eval(next, frame, m, depth + 1)?;
+                let i = self.as_int(&which) as usize;
+                let v = match &src {
+                    Value::Package(p) => p.get(i).cloned().unwrap_or(Value::Uninit),
+                    Value::Buffer(h) => Value::Int(
+                        self.buffers
+                            .get(*h)
+                            .and_then(|b| b.get(i))
+                            .copied()
+                            .unwrap_or(0) as u64,
+                    ),
+                    Value::Str(s) => {
+                        Value::Int(s.as_bytes().get(i).copied().unwrap_or(0) as u64)
+                    }
+                    _ => Value::Uninit,
+                };
+                let next = self.put(next, &v, frame, m, depth + 1)?;
+                Ok((v, next))
+            }
+
+            // Match, which searches a package. Rare, and firmware that
+            // uses it uses it for processor tables.
+            0x89 => {
+                let (pkg, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let op1 = self.byte_at(table, next)?;
+                let (a, next) = self.eval(next + 1, frame, m, depth + 1)?;
+                let op2 = self.byte_at(table, next)?;
+                let (b, next) = self.eval(next + 1, frame, m, depth + 1)?;
+                let (start, next) = self.eval(next, frame, m, depth + 1)?;
+                let found = match &pkg {
+                    Value::Package(items) => items
+                        .iter()
+                        .enumerate()
+                        .skip(self.as_int(&start) as usize)
+                        .find(|(_, item)| {
+                            self.matches(op1, item, &a) && self.matches(op2, item, &b)
+                        })
+                        .map(|(i, _)| i as u64),
+                    _ => None,
+                };
+                Ok((Value::Int(found.unwrap_or(u64::MAX)), next))
+            }
+
+            // Waiting and timing. A kernel that ignored these would run
+            // firmware faster than the hardware it talks to.
+            0x5B21 => {
+                let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
+                m.stall(self.as_int(&a));
+                Ok((Value::Uninit, next))
+            }
+            0x5B22 => {
+                let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
+                m.sleep(self.as_int(&a));
+                Ok((Value::Uninit, next))
+            }
+
+            // Mutexes. One interpreter runs at a time behind a lock, so
+            // acquiring always succeeds - which is the right answer for
+            // one thread and the wrong one for two, and is written here
+            // so that changing it later is a decision and not a
+            // discovery.
+            0x5B23 => {
+                let next = self.skip(table, after_op, frame.scope)
+                    .ok_or(Trouble::OffTheEnd(after_op))?;
+                Ok((Value::Int(0), next + 2))
+            }
+            0x5B27 | 0x5B24 | 0x5B26 => {
+                let next = self.skip(table, after_op, frame.scope)
+                    .ok_or(Trouble::OffTheEnd(after_op))?;
+                Ok((Value::Uninit, next))
+            }
+
+            // Notify: the firmware telling the kernel that something
+            // about a device changed. Passed on rather than swallowed,
+            // because a docking event or a lid close arrives this way.
+            0x86 => {
+                let (what, next) = self.name_at(table, after_op)?;
+                let (event, next) = self.eval(next, frame, m, depth + 1)?;
+                let named = self
+                    .resolve(frame.scope, &what)
+                    .map(|n| self.full_name(n))
+                    .unwrap_or_else(|| String::from("?"));
+                let code = self.as_int(&event);
+                m.notify(&named, code);
+                Ok((Value::Uninit, next))
+            }
+
+            // CondRefOf asks whether a name exists without failing when
+            // it does not, which is how firmware tests for optional
+            // objects.
+            0x5B12 => {
+                let (path, next) = self.name_at(table, after_op)?;
+                let there = self.resolve(frame.scope, &path).is_some();
+                let answer = Value::Int(if there { u64::MAX } else { 0 });
+                let next = self.put(next, &answer, frame, m, depth + 1)?;
+                Ok((answer, next))
+            }
+            0x71 | 0x83 => {
+                let (v, next) = self.eval(after_op, frame, m, depth + 1)?;
+                Ok((v, next))
+            }
+
+            // The field makers. These lay a name over a buffer, which
+            // is how firmware describes a structure: build a block of
+            // bytes, carve names into it, fill them in, hand it back.
+            // `_CRS` - what resources a device needs - is written this
+            // way in almost every device in this table.
+            0x8A | 0x8B | 0x8C | 0x8D | 0x8F | 0x5B13 => {
+                let (source, next) = self.eval(after_op, frame, m, depth + 1)?;
+                let (index, next) = self.eval(next, frame, m, depth + 1)?;
+                // CreateField alone takes a bit count as well, and
+                // counts in bits rather than bytes.
+                let (bits, next) = if op == 0x5B13 {
+                    let (n, next) = self.eval(next, frame, m, depth + 1)?;
+                    (self.as_int(&n) as usize, next)
+                } else {
+                    let width = match op {
+                        0x8D => 1,
+                        0x8C => 8,
+                        0x8B => 16,
+                        0x8A => 32,
+                        _ => 64,
+                    };
+                    (width, next)
+                };
+                let bit = if op == 0x5B13 || op == 0x8D {
+                    self.as_int(&index) as usize
+                } else {
+                    self.as_int(&index) as usize * 8
+                };
+                let (path, next) = self.name_at(table, next)?;
+                let buffer = match source {
+                    Value::Buffer(i) => i,
+                    // Not a buffer: firmware has asked for a window
+                    // onto something that cannot have one. Saying so
+                    // beats carving into a buffer invented here.
+                    _ => return Err(Trouble::WrongKind("a buffer to carve a field from")),
+                };
+                let node = self
+                    .make(frame.scope, &path, None)
+                    .ok_or(Trouble::OffTheEnd(at))?;
+                self.nodes[node].kind = Kind::Slice { buffer, bit, bits };
+                Ok((Value::Uninit, next))
+            }
+
+            // A name declared inside a method body. Legal, common, and
+            // it belongs to the method rather than to the table.
+            0x08 => {
+                let (path, next) = self.name_at(table, after_op)?;
+                let read = Self::data(&self.tables[table], next);
+                let (value, next) = match read {
+                    Some((d, end)) => (self.intern(d), end),
+                    None => {
+                        let (v, end) = self.eval(next, frame, m, depth + 1)?;
+                        (v, end)
+                    }
+                };
+                let node = self
+                    .make(frame.scope, &path, None)
+                    .ok_or(Trouble::OffTheEnd(at))?;
+                self.nodes[node].kind = Kind::Named(value);
+                Ok((Value::Uninit, next))
+            }
+
+            // A region declared inside a method body, whose address is
+            // usually worked out by the code just above it. These are
+            // the twenty-nine the loader had to leave unresolved.
+            0x5B80 => {
+                let (path, next) = self.name_at(table, after_op)?;
+                let space = self.byte_at(table, next)?;
+                let (offset, next) = self.eval(next + 1, frame, m, depth + 1)?;
+                let (length, next) = self.eval(next, frame, m, depth + 1)?;
+                let offset = self.as_int(&offset);
+                let length = self.as_int(&length);
+                let node = self
+                    .make(frame.scope, &path, None)
+                    .ok_or(Trouble::OffTheEnd(at))?;
+                self.nodes[node].kind = Kind::Region { space, offset, length };
+                Ok((Value::Uninit, next))
+            }
+
+            // A field list inside a method body, which follows such a
+            // region. The names are made the same way the loader makes
+            // them, against the method's own scope.
+            0x5B81 | 0x5B86 | 0x5B87 => {
+                let end = self
+                    .skip(table, at, frame.scope)
+                    .ok_or(Trouble::OffTheEnd(at))?;
+                let scope = frame.scope;
+                self.extended(table, (op & 0xFF) as u8, after_op, end, scope);
+                Ok((Value::Uninit, end))
+            }
+
+            _ => {
+                // Not implemented, but its length is known, so the
+                // caller is told exactly what is missing rather than
+                // being handed a wrong answer.
+                let _ = form;
+                Err(Trouble::Unimplemented(op, at))
+            }
+        }
+    }
+}
+
+use core::cmp::Ordering;
+
+impl Namespace {
+    /// Whether two values are the same, which depends on what they are.
+    /// A buffer compares by its contents, not by which buffer it is.
+    pub fn same(&self, a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Str(x), Value::Str(y)) => x == y,
+            (Value::Buffer(_), Value::Buffer(_)) => self.bytes_of(a) == self.bytes_of(b),
+            _ => self.as_int(a) == self.as_int(b),
+        }
+    }
+
+    pub fn order(&self, a: &Value, b: &Value) -> Ordering {
+        match (a, b) {
+            (Value::Str(x), Value::Str(y)) => x.cmp(y),
+            _ => self.as_int(a).cmp(&self.as_int(b)),
+        }
+    }
+
+    /// One of `Match`'s six comparison codes.
+    fn matches(&self, code: u8, item: &Value, against: &Value) -> bool {
+        match code {
+            0 => true, // match everything
+            1 => self.same(item, against),
+            2 => self.order(item, against) != Ordering::Greater,
+            3 => self.order(item, against) == Ordering::Less,
+            4 => self.order(item, against) != Ordering::Less,
+            5 => self.order(item, against) == Ordering::Greater,
+            _ => false,
+        }
+    }
+}
+
+impl Namespace {
+    /// Writes a value to wherever an expression says to put it, and
+    /// says where that expression ended.
+    ///
+    /// A target is an expression, not a variable. `Zero` means throw
+    /// the answer away, which firmware uses constantly - most of the
+    /// arithmetic in a table ignores the target and uses the returned
+    /// value instead.
+    fn put(
+        &mut self,
+        at: usize,
+        v: &Value,
+        frame: &mut Frame,
+        m: &mut dyn Machine,
+        depth: usize,
+    ) -> Result<usize, Trouble> {
+        let table = frame.table;
+        let first = self.byte_at(table, at)?;
+
+        // The null target: the answer is not wanted anywhere.
+        if first == 0x00 {
+            return Ok(at + 1);
+        }
+        if (0x60..=0x67).contains(&first) {
+            frame.locals[(first - 0x60) as usize] = v.clone();
+            return Ok(at + 1);
+        }
+        if (0x68..=0x6E).contains(&first) {
+            let i = (first - 0x68) as usize;
+            while frame.args.len() <= i {
+                frame.args.push(Value::Uninit);
+            }
+            frame.args[i] = v.clone();
+            return Ok(at + 1);
+        }
+        if starts_a_name(first) {
+            let (path, after) = self.name_at(table, at)?;
+            let node = self.resolve(frame.scope, &path).ok_or_else(|| {
+                Trouble::NoSuchName(alloc::format!("{:?}", path.segs))
+            })?;
+            self.write_node(node, v, m)?;
+            return Ok(after);
+        }
+        // The debug object: a write to it is the firmware talking.
+        if first == OP_EXT && self.byte_at(table, at + 1)? == 0x31 {
+            return Ok(at + 2);
+        }
+        // Anything else is an expression that names a place - an Index
+        // into a package, most often. Evaluated for its position, and
+        // the write is not yet done through one of these.
+        let next = self
+            .skip(table, at, frame.scope)
+            .ok_or(Trouble::OffTheEnd(at))?;
+        let _ = (m, depth);
+        Ok(next)
+    }
+
+    /// Reads whatever a name holds.
+    fn read_node(&mut self, node: usize, m: &mut dyn Machine) -> Result<Value, Trouble> {
+        match self.nodes[node].kind.clone() {
+            Kind::Named(v) => Ok(v),
+            Kind::Field { through, bit, bits, flags } => {
+                self.read_field(node, through, bit, bits, flags, m)
+            }
+            Kind::Slice { buffer, bit, bits } => Ok(self.read_slice(buffer, bit, bits)),
+            // A region, a device or a scope used as a value is a
+            // reference to itself, which is what firmware passing a
+            // device to a method means.
+            _ => Ok(Value::Int(node as u64)),
+        }
+    }
+
+    fn write_node(
+        &mut self,
+        node: usize,
+        v: &Value,
+        m: &mut dyn Machine,
+    ) -> Result<(), Trouble> {
+        match self.nodes[node].kind.clone() {
+            Kind::Field { through, bit, bits, flags } => {
+                self.write_field(node, through, bit, bits, flags, v, m)
+            }
+            Kind::Slice { buffer, bit, bits } => {
+                let n = self.as_int(v);
+                let bytes = self.bytes_of(v);
+                self.write_slice(buffer, bit, bits, n, &bytes);
+                Ok(())
+            }
+            // A plain name takes the value, which is how firmware uses
+            // the globals it declares with Name().
+            _ => {
+                self.nodes[node].kind = Kind::Named(v.clone());
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Namespace {
+    /// Where a region lives, if it is known.
+    fn region_of(&self, node: usize) -> Result<(u8, u64), Trouble> {
+        match self.nodes[node].kind {
+            Kind::Region { space, offset, .. } => Ok((space, offset)),
+            _ => Err(Trouble::Unreachable(self.full_name(node))),
+        }
+    }
+
+    /// How wide a single access to a field must be, in bytes.
+    ///
+    /// The flags say, and when they say "any" the width has to be
+    /// chosen. This picks the narrowest that is legal, because a wide
+    /// read of a narrow register is not a bigger read - on some
+    /// hardware it is a different one, and on a port it may not be
+    /// allowed at all.
+    fn width_for(flags: u8, bits: usize) -> u8 {
+        match flags & 0x0F {
+            1 => 1,
+            2 => 2,
+            3 => 4,
+            4 => 8,
+            // Buffer access, used for the embedded controller and for
+            // long fields; a byte at a time is always correct.
+            5 => 1,
+            _ => {
+                if bits <= 8 {
+                    1
+                } else if bits <= 16 {
+                    2
+                } else if bits <= 32 {
+                    4
+                } else {
+                    8
+                }
+            }
+        }
+    }
+
+    fn fetch(&self, m: &mut dyn Machine, space: u8, at: u64, width: u8) -> u64 {
+        match space {
+            0 => m.read_memory(at, width),
+            1 => m.read_port(at as u16, width),
+            2 => m.read_config(at, width),
+            _ => 0,
+        }
+    }
+
+    fn deposit(&self, m: &mut dyn Machine, space: u8, at: u64, width: u8, v: u64) {
+        match space {
+            0 => m.write_memory(at, width, v),
+            1 => m.write_port(at as u16, width, v),
+            2 => m.write_config(at, width, v),
+            _ => {}
+        }
+    }
+
+    /// Reads a field's bits.
+    ///
+    /// Fields are bit-granular and regions are not. A field of three
+    /// bits starting at bit thirteen means: read the aligned unit or
+    /// units that cover bits 13 to 15, shift, and mask. Getting the
+    /// alignment wrong reads a real register at a real address and
+    /// returns a plausible number, which is the worst kind of wrong.
+    fn read_field(
+        &mut self,
+        node: usize,
+        through: Through,
+        bit: usize,
+        bits: usize,
+        flags: u8,
+        m: &mut dyn Machine,
+    ) -> Result<Value, Trouble> {
+        // A long field is a buffer, read a byte at a time.
+        if bits > 64 {
+            let mut out = Vec::new();
+            let mut taken = 0;
+            while taken < bits {
+                let byte = self.read_span(node, through, bit + taken, 8.min(bits - taken), flags, m)?;
+                out.push(byte as u8);
+                taken += 8;
+            }
+            return Ok(self.hold(out));
+        }
+        Ok(Value::Int(self.read_span(node, through, bit, bits, flags, m)?))
+    }
+
+    fn read_span(
+        &mut self,
+        node: usize,
+        through: Through,
+        bit: usize,
+        bits: usize,
+        flags: u8,
+        m: &mut dyn Machine,
+    ) -> Result<u64, Trouble> {
+        let (region, extra) = self.settle_window(node, through, m)?;
+        let (space, base) = self.region_of(region)?;
+        let width = Self::width_for(flags, bits);
+        let w = width as usize;
+
+        // The aligned units that cover this field's bits.
+        let first = (bit / 8 / w) * w;
+        let last = ((bit + bits - 1) / 8 / w) * w;
+        let mut whole: u128 = 0;
+        let mut unit = first;
+        let mut shift = 0;
+        while unit <= last {
+            let got = self.fetch(m, space, base + extra + unit as u64, width) as u128;
+            whole |= got << shift;
+            shift += 8 * w;
+            unit += w;
+            if shift >= 128 {
+                break;
+            }
+        }
+        let inside = bit - first * 8;
+        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        Ok(((whole >> inside) as u64) & mask)
+    }
+
+    /// Writes a field's bits, reading first when they do not fill their
+    /// unit - otherwise a three-bit write would clear the other
+    /// twenty-nine bits of the register it sits in.
+    fn write_field(
+        &mut self,
+        node: usize,
+        through: Through,
+        bit: usize,
+        bits: usize,
+        flags: u8,
+        v: &Value,
+        m: &mut dyn Machine,
+    ) -> Result<(), Trouble> {
+        if bits > 64 {
+            let bytes = self.bytes_of(v);
+            let mut done = 0;
+            while done < bits {
+                let byte = bytes.get(done / 8).copied().unwrap_or(0) as u64;
+                self.write_span(node, through, bit + done, 8.min(bits - done), flags, byte, m)?;
+                done += 8;
+            }
+            return Ok(());
+        }
+        let n = self.as_int(v);
+        self.write_span(node, through, bit, bits, flags, n, m)
+    }
+
+    fn write_span(
+        &mut self,
+        node: usize,
+        through: Through,
+        bit: usize,
+        bits: usize,
+        flags: u8,
+        v: u64,
+        m: &mut dyn Machine,
+    ) -> Result<(), Trouble> {
+        let (region, extra) = self.settle_window(node, through, m)?;
+        let (space, base) = self.region_of(region)?;
+        let width = Self::width_for(flags, bits);
+        let w = width as usize;
+
+        let first = (bit / 8 / w) * w;
+        let last = ((bit + bits - 1) / 8 / w) * w;
+        let units = (last - first) / w + 1;
+        let inside = bit - first * 8;
+        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+
+        // Whether the old contents have to be kept. The update rule in
+        // the flags says what to do with the bits this field does not
+        // cover: keep them, set them, or clear them. Firmware depends
+        // on this - a status register is often "write one to clear",
+        // and preserving a bit there would clear something else.
+        let rule = (flags >> 5) & 0x03;
+        let covers_all = inside == 0 && bits == 8 * w * units;
+        let mut whole: u128 = match rule {
+            1 => u128::MAX,                 // set what is not covered
+            2 => 0,                         // clear what is not covered
+            _ if covers_all => 0,
+            _ => {
+                // Preserve: read it back first.
+                let mut got: u128 = 0;
+                let mut shift = 0;
+                for k in 0..units {
+                    let unit = first + k * w;
+                    let piece =
+                        self.fetch(m, space, base + extra + unit as u64, width) as u128;
+                    got |= piece << shift;
+                    shift += 8 * w;
+                }
+                got
+            }
+        };
+        whole &= !((mask as u128) << inside);
+        whole |= ((v & mask) as u128) << inside;
+
+        let mut shift = 0;
+        for k in 0..units {
+            let unit = first + k * w;
+            let piece = ((whole >> shift) as u64) & width_mask(width);
+            self.deposit(m, space, base + extra + unit as u64, width, piece);
+            shift += 8 * w;
+        }
+        Ok(())
+    }
+
+    /// Resolves a field's access path down to one region and an extra
+    /// offset, performing whatever selection the path requires first.
+    ///
+    /// An index field means writing the offset to one register before
+    /// reading another, and a bank field means selecting a bank. Both
+    /// are side effects that have to happen in order, which is why this
+    /// is not a pure lookup.
+    fn settle_window(
+        &mut self,
+        node: usize,
+        through: Through,
+        m: &mut dyn Machine,
+    ) -> Result<(usize, u64), Trouble> {
+        match through {
+            Through::Region(r) => {
+                if matches!(self.nodes[r].kind, Kind::Region { .. }) {
+                    Ok((r, 0))
+                } else {
+                    Err(Trouble::Unreachable(self.full_name(node)))
+                }
+            }
+            Through::Index { index, data } => {
+                // The index register takes the byte offset of what is
+                // wanted; the data register then reads it. The field's
+                // own bit offset is the offset into the whole window,
+                // so the index gets the byte and the read starts over
+                // at the data register.
+                let (ibit, ibits, iflags, ithrough) = match self.nodes[index].kind {
+                    Kind::Field { bit, bits, flags, through } => (bit, bits, flags, through),
+                    _ => return Err(Trouble::Unreachable(self.full_name(index))),
+                };
+                let (dbit, _, _, dthrough) = match self.nodes[data].kind {
+                    Kind::Field { bit, bits, flags, through } => (bit, bits, flags, through),
+                    _ => return Err(Trouble::Unreachable(self.full_name(data))),
+                };
+                let which = match self.nodes[node].kind {
+                    Kind::Field { bit, .. } => (bit / 8) as u64,
+                    _ => 0,
+                };
+                self.write_span(index, ithrough, ibit, ibits, iflags, which, m)?;
+                let (r, extra) = self.settle_window(data, dthrough, m)?;
+                Ok((r, extra + (dbit / 8) as u64))
+            }
+            Through::Bank { region, bank, value } => {
+                let (bbit, bbits, bflags, bthrough) = match self.nodes[bank].kind {
+                    Kind::Field { bit, bits, flags, through } => (bit, bits, flags, through),
+                    _ => return Err(Trouble::Unreachable(self.full_name(bank))),
+                };
+                self.write_span(bank, bthrough, bbit, bbits, bflags, value, m)?;
+                Ok((region, 0))
+            }
+        }
+    }
+}
+
+impl Namespace {
+    /// Reads bits out of a buffer. Unlike a region there is no access
+    /// width to respect - bytes are bytes - so this is the simple case,
+    /// and a field longer than sixty-four bits comes back as bytes.
+    fn read_slice(&mut self, buffer: usize, bit: usize, bits: usize) -> Value {
+        let empty = Vec::new();
+        let b = self.buffers.get(buffer).unwrap_or(&empty);
+        if bits > 64 {
+            let mut out = Vec::new();
+            let mut taken = 0;
+            while taken < bits {
+                out.push(take_bits(b, bit + taken, 8.min(bits - taken)) as u8);
+                taken += 8;
+            }
+            return self.hold(out);
+        }
+        Value::Int(take_bits(b, bit, bits))
+    }
+
+    fn write_slice(&mut self, buffer: usize, bit: usize, bits: usize, v: u64, bytes: &[u8]) {
+        let Some(b) = self.buffers.get_mut(buffer) else {
+            return;
+        };
+        // A write past the end grows nothing: the buffer's size was
+        // declared and firmware that writes past it has a bug, which is
+        // better left visible than papered over.
+        if bits > 64 {
+            let mut done = 0;
+            while done < bits {
+                let byte = bytes.get(done / 8).copied().unwrap_or(0) as u64;
+                put_bits(b, bit + done, 8.min(bits - done), byte);
+                done += 8;
+            }
+            return;
+        }
+        put_bits(b, bit, bits, v);
+    }
+}
+
+/// Pulls a run of bits out of a byte slice, lowest bit first.
+fn take_bits(b: &[u8], bit: usize, bits: usize) -> u64 {
+    let mut out = 0u64;
+    for k in 0..bits.min(64) {
+        let which = bit + k;
+        let byte = b.get(which / 8).copied().unwrap_or(0);
+        if byte >> (which % 8) & 1 == 1 {
+            out |= 1 << k;
+        }
+    }
+    out
+}
+
+fn put_bits(b: &mut [u8], bit: usize, bits: usize, v: u64) {
+    for k in 0..bits.min(64) {
+        let which = bit + k;
+        let Some(byte) = b.get_mut(which / 8) else {
+            return;
+        };
+        let mask = 1u8 << (which % 8);
+        if v >> k & 1 == 1 {
+            *byte |= mask;
+        } else {
+            *byte &= !mask;
+        }
+    }
+}
+
+fn width_mask(width: u8) -> u64 {
+    match width {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        4 => 0xFFFF_FFFF,
+        _ => u64::MAX,
+    }
+}
+
+/// The real machine.
+///
+/// Reads and writes go where the firmware says. There is no safety net
+/// here and there cannot be one: the whole value of an interpreter is
+/// that it does what the table says, and the table was written by
+/// people who assumed an operating system that follows instructions.
+#[cfg(target_os = "none")]
+pub struct Real {
+    phys_offset: x86_64::VirtAddr,
+}
+
+#[cfg(target_os = "none")]
+impl Real {
+    pub fn new(phys_offset: x86_64::VirtAddr) -> Real {
+        Real { phys_offset }
+    }
+
+    fn pointer(&self, at: u64) -> *mut u8 {
+        (self.phys_offset + at).as_mut_ptr::<u8>()
+    }
+}
+
+#[cfg(target_os = "none")]
+impl Machine for Real {
+    fn read_memory(&mut self, at: u64, width: u8) -> u64 {
+        let p = self.pointer(at);
+        // Volatile, because these are registers and the compiler has no
+        // way to know that reading one twice is not the same as reading
+        // it once.
+        unsafe {
+            match width {
+                1 => p.read_volatile() as u64,
+                2 => (p as *const u16).read_volatile() as u64,
+                4 => (p as *const u32).read_volatile() as u64,
+                _ => (p as *const u64).read_volatile(),
+            }
+        }
+    }
+
+    fn write_memory(&mut self, at: u64, width: u8, value: u64) {
+        let p = self.pointer(at);
+        unsafe {
+            match width {
+                1 => p.write_volatile(value as u8),
+                2 => (p as *mut u16).write_volatile(value as u16),
+                4 => (p as *mut u32).write_volatile(value as u32),
+                _ => (p as *mut u64).write_volatile(value),
+            }
+        }
+    }
+
+    fn read_port(&mut self, port: u16, width: u8) -> u64 {
+        use x86_64::instructions::port::Port;
+        unsafe {
+            match width {
+                1 => Port::<u8>::new(port).read() as u64,
+                2 => Port::<u16>::new(port).read() as u64,
+                _ => Port::<u32>::new(port).read() as u64,
+            }
+        }
+    }
+
+    fn write_port(&mut self, port: u16, width: u8, value: u64) {
+        use x86_64::instructions::port::Port;
+        unsafe {
+            match width {
+                1 => Port::<u8>::new(port).write(value as u8),
+                2 => Port::<u16>::new(port).write(value as u16),
+                _ => Port::<u32>::new(port).write(value as u32),
+            }
+        }
+    }
+
+    fn read_config(&mut self, at: u64, width: u8) -> u64 {
+        // A PCI configuration region is addressed by the firmware as a
+        // flat offset within one function, which the table's own
+        // device tells us. Not wired to the bus scanner yet, and
+        // returning zero quietly would be a lie, so this says so once.
+        crate::serial_println!("  aml: a config-space read at {:#x} width {} was not served",
+            at, width);
+        0
+    }
+
+    /// `Sleep` may give up the core; `Stall` may not, by definition -
+    /// firmware uses it for waits of a few microseconds where handing
+    /// the core away would cost more than the wait.
+    fn sleep(&mut self, ms: u64) {
+        crate::time::spin_ms(ms);
+    }
+
+    fn stall(&mut self, us: u64) {
+        let until = crate::time::cycles() + crate::time::hz() / 1_000_000 * us.max(1);
+        while crate::time::cycles() < until {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn notify(&mut self, what: &str, event: u64) {
+        crate::serial_println!("  aml: firmware notified {} of event {:#x}", what, event);
+    }
+
+    fn say(&mut self, text: &str) {
+        crate::serial_println!("{}", text);
+    }
+}
+
+impl Namespace {
+    /// Puts the objects the firmware expects us to have provided into
+    /// the namespace, before any table is loaded.
+    ///
+    /// ## What `_OSI` answers, and why it matters
+    ///
+    /// Firmware asks `_OSI("Windows 2015")` and runs different code
+    /// depending on the answer. This is not a capability check in any
+    /// real sense - it is a request for a vendor's name for a release,
+    /// and the only paths a vendor tested are the ones Windows takes.
+    /// Answering "no" to everything gets code that nobody has run in a
+    /// decade. Answering "yes" to a version gets the path that machine
+    /// shipped working.
+    ///
+    /// So this claims the Windows releases, which is what Linux does
+    /// and for the same reason. It is a compatibility statement rather
+    /// than a true one, and it is written here in one list so that
+    /// changing it is a decision rather than a search.
+    ///
+    /// It also answers truthfully for the three feature strings that
+    /// describe things this kernel does have.
+    pub fn provide(&mut self) {
+        for (name, what) in [
+            (*b"_OSI", Builtin::Supports),
+            (*b"_OS_", Builtin::Name),
+            (*b"_REV", Builtin::Revision),
+        ] {
+            let node = self.ensure(ROOT, name);
+            self.nodes[node].kind = Kind::Builtin(what);
+        }
+        // A global lock the firmware acquires around shared hardware.
+        // One interpreter runs at a time, so it exists to be acquired
+        // and does nothing.
+        let gl = self.ensure(ROOT, *b"_GL_");
+        self.nodes[gl].kind = Kind::Mutex;
+    }
+
+    /// Whether we claim to be something.
+    fn claims(&self, what: &str) -> bool {
+        // Every Windows release this firmware might ask about. The
+        // laptop is a 2021 model, so the string it cares about is one
+        // of the later ones; the earlier ones are claimed because a
+        // machine that supports a later release supports the earlier.
+        const WINDOWS: &[&str] = &[
+            "Windows 2000",
+            "Windows 2001",
+            "Windows 2001 SP1",
+            "Windows 2001 SP2",
+            "Windows 2001 SP3",
+            "Windows 2001.1",
+            "Windows 2001.1 SP1",
+            "Windows 2006",
+            "Windows 2006 SP1",
+            "Windows 2006 SP2",
+            "Windows 2006.1",
+            "Windows 2009",
+            "Windows 2012",
+            "Windows 2013",
+            "Windows 2015",
+            "Windows 2016",
+            "Windows 2017",
+            "Windows 2017.2",
+            "Windows 2018",
+            "Windows 2018.2",
+            "Windows 2019",
+            "Windows 2020",
+            "Windows 2021",
+            "Windows 2022",
+        ];
+        // These are not names, they are facts, and these three are
+        // true. Anything not on either list gets an honest no.
+        const TRUE_OF_US: &[&str] = &[
+            "Processor Device",
+            "Module Device",
+            "3.0 Thermal Model",
+        ];
+        WINDOWS.contains(&what) || TRUE_OF_US.contains(&what)
     }
 }

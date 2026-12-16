@@ -862,3 +862,79 @@ Also built, afterwards: `tools/amlcheck`, which compiles
 the laptop. Every iteration above would have cost a reboot. It cost a
 second instead, and the harness builds the kernel's own file rather
 than a copy, so it cannot drift away from what actually ships.
+
+## A buffer that was forty bytes and was stored as none
+
+Firmware writes this, and it is ordinary:
+
+    Name (GPSP, Buffer (0x28) {})
+
+Forty bytes, with nothing in them yet. Later, from inside a method, it
+carves names into bytes 4, 8 and 12 of that buffer and fills them in.
+
+The loader read the declared size, assigned it to `_size`, and kept only
+the initializer - which is empty. So `GPSP` became a buffer of length
+zero, and every later write into it landed on a byte that was not there.
+The write code refuses to grow a buffer, correctly, so each of those
+writes did nothing at all and said nothing about it.
+
+Nothing failed. The namespace loaded, the counts were right, the method
+ran to its end and returned. The only visible trace was one line of
+output:
+
+    \_SB_.PCI0.GPP0.PEGP.GPSP   value = buffer[0]
+
+which I happened to read while looking for something else, and which
+only looks wrong if you also know that something carves fields into
+byte 12 of it.
+
+The lesson is about the shape of the bug rather than the bug. A value
+with a declared size and a shorter initializer is a place where two
+numbers mean different things, and taking the wrong one produces
+something that is the right *type* and the wrong *size* - which no type
+checks, no count counts, and nothing refuses. Wherever a format has a
+declared length and separate contents, the two have to be reconciled
+explicitly at the point of reading, not assumed to be the same.
+
+## Fifteen methods that looked broken and were not
+
+The executor was run against every method in the firmware that takes no
+arguments, with a fake machine behind it. Four hundred and fifty-one of
+seven hundred and twenty ran. After implementing what the failures
+named, it reached seven hundred and six - and seventeen were left
+saying "a loop did not end", among them `GC6I` and `GC6O`, which are
+exactly the methods that power the graphics card down and back up.
+
+The obvious reading was a bug in the interpreter: a loop whose condition
+never changes usually means a variable that is not being written back.
+Two things found out otherwise.
+
+The first was running the sweep twice, once answering every hardware
+read with zeroes and once with ones. A method waiting on a status bit
+finishes under one answer and not the other; a method the executor
+cannot run is stuck under both. That split seventeen into two and
+thirteen - useful, and not yet an answer, because thirteen were still
+stuck either way.
+
+The second was a trace, and the trace settled it. One loop was given
+`0x13BB` turns - five thousand and fifty-one - before giving up on a
+status bit, and the harness was cutting every loop off at two thousand.
+That is not a bug in the interpreter; it is a bug in the instrument, and
+it had been reporting bounded loops as broken ones. Another waited on
+`\_SB.PCI0.GPP0.PEGP.NVID` becoming `0x10DE` - the card's own vendor id
+reappearing on the bus after it wakes - with no counter at all. Nothing
+uniform satisfies that, which is why neither answer worked.
+
+Proving it took one line: answer every read with `0x10DE` and run `GC6O`
+again. It walked straight past that loop and stopped at a later one.
+
+Two things worth keeping. A harness that imposes a limit is making a
+claim about the thing it measures, and that claim needs checking against
+the thing - the firmware's own timeouts were there to be read. And when
+something looks broken in a way that would be expensive if true, the
+cheapest next move is usually an experiment that would distinguish the
+two explanations, not more reasoning about which is likelier.
+
+The trace also could not say which of twenty-one tables an offset was
+in, which cost a wrong guess at a file before I noticed. It names the
+table now.

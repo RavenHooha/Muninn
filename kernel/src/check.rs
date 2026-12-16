@@ -43,8 +43,13 @@ pub struct Check {
 /// judged by.
 ///
 /// So: room to spare, and a count of what did not fit, reported rather
-/// than discarded. The code declares 38 distinct checks today.
-const ROOM: usize = 96;
+/// than discarded.
+///
+/// It has filled once since, at 96, when the bytecode interpreter added
+/// two - and the warning it printed is the only reason that was noticed
+/// rather than shipped as a verdict two checks short. Ninety-five of
+/// these run today.
+const ROOM: usize = 160;
 
 static LOG: Mutex<[Option<Check>; ROOM]> = Mutex::new([const { None }; ROOM]);
 
