@@ -210,11 +210,24 @@ pub fn running() -> bool {
 
 /// The top-level table the last program ran under, so the kernel can
 /// say whether it was actually a different one.
-static LAST_CR3: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+///
+/// Per core, like everything else that describes what a core was just
+/// doing. With programs on more than one core, a single one of these
+/// would have the check for "a process has its own tables" reading
+/// whichever core wrote last - still a program's table, so still
+/// passing, while checking a different program than the one it meant.
+/// A check that passes for the wrong reason is worse than one that
+/// fails.
+static LAST_CR3: [core::sync::atomic::AtomicU64; crate::percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::percpu::MAX_CPUS];
+
+fn last_cr3_here() -> &'static core::sync::atomic::AtomicU64 {
+    let cpu = crate::percpu::core_index();
+    &LAST_CR3[if cpu < crate::percpu::MAX_CPUS { cpu } else { 0 }]
+}
 
 pub fn last_cr3() -> u64 {
-    LAST_CR3.load(core::sync::atomic::Ordering::Acquire)
+    last_cr3_here().load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// What `run` reports when the processor stopped the program.
@@ -324,7 +337,7 @@ pub fn run(
     }
 
     let kernel_space = unsafe { (*process).space.activate() };
-    LAST_CR3.store(
+    last_cr3_here().store(
         x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
         core::sync::atomic::Ordering::Release,
     );
@@ -635,7 +648,7 @@ pub fn run_image(
     }
 
     let kernel_space = unsafe { (*process).space.activate() };
-    LAST_CR3.store(
+    last_cr3_here().store(
         x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
         core::sync::atomic::Ordering::Release,
     );
@@ -1021,7 +1034,7 @@ pub fn prepare_pe(
     }
 
     let kernel_space = unsafe { (*process).space.activate() };
-    LAST_CR3.store(
+    last_cr3_here().store(
         x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
         core::sync::atomic::Ordering::Release,
     );

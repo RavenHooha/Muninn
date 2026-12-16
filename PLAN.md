@@ -337,6 +337,13 @@ What is owed now, in the order it matters:
    written in a comment before it was got wrong anyway, and a type is
    what a comment could not be.
 
+   Found on hardware and not in the emulator: which process holds a
+   core was one pointer for the whole machine. With a program on one
+   core and its child on another, the child finishing cleared it, and
+   the parent then believed it had no process and halted its core. Four
+   cores hid the race; sixteen did not. It is per-core now, and so is
+   the record of which tables a program last ran under.
+
    Nothing migrates, by design. A thread lives on the core it was given
    to, which is the half of the arrangement that needs no lock on the
    scheduling path. Balancing comes after there is something to

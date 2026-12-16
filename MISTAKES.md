@@ -767,3 +767,46 @@ and the conversion of thirty-odd call sites was almost entirely the
 compiler pointing at each place a bare number was being used as a name.
 It prints as "3 on core 2" rather than "3", deliberately: printing the
 slot alone is how a reader comes to believe a slot is a name.
+
+## Three notes I wrote and then walked past, in one day
+
+The third was the worst, because it was addressed to me by name.
+
+`process.rs` held one pointer for the whole machine saying which process
+was running, under this comment:
+
+> One core runs user code today, so one of these is enough. It becomes
+> per-CPU at the same time as the run queues do, and the comment is here
+> so that whoever does that finds this.
+
+That same day the run queues became per-CPU. Whoever did that did not
+find this.
+
+What it cost: core zero running a program, core two running its child,
+and core two storing null there when the child finished. Core zero's
+program then asked which process it was, was told none, concluded it had
+nowhere to return to, and halted the core. The machine stopped with a
+screen full of successful output and no error.
+
+On four cores the timing hid it and the emulator passed ninety of
+ninety. On sixteen it did not. That is the first bug in this project
+that only real hardware could find, and the argument for booting the
+laptop more rather than less.
+
+The three in one day were: reading the core number out of GS, which
+`percpu.rs` warned about; naming a thread by a slot across cores, which
+`spawn_with_on` warned about; and this. In each case the warning was
+accurate, specific, and already written.
+
+So the lesson is not "read the comments". It is that a comment is
+attached to a *place*, and all three failures were somewhere else - a
+caller, a different module, a different day. Prose cannot travel to the
+code that will break it.
+
+What did work, once: before finishing this one, grepping the whole
+kernel for the phrases those comments share - "one core", "per-CPU",
+"becomes an array" - turned up `LAST_CR3`, the same mistake in a third
+module, before it had a chance to be a bug. That is the move. When a
+single-core assumption is being lifted, the first step is finding every
+other place that made it, because they were all written by someone who
+knew it was temporary and trusted a note to carry that forward.

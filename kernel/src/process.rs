@@ -509,10 +509,28 @@ impl Process {
 /// with no borrow of anything and cannot wait on a lock the program it
 /// is serving might be holding. Null means the kernel has the core.
 ///
-/// One core runs user code today, so one of these is enough. It
-/// becomes per-CPU at the same time as the run queues do, and the
-/// comment is here so that whoever does that finds this.
-static CURRENT: AtomicPtr<Process> = AtomicPtr::new(core::ptr::null_mut());
+/// One per core, because which process holds a core is a fact about
+/// that core.
+///
+/// This was one pointer for the whole machine, with a comment saying it
+/// "becomes per-CPU at the same time as the run queues do, and the
+/// comment is here so that whoever does that finds this". The run queues
+/// became per-CPU and whoever did that did not find this.
+///
+/// What it cost: core zero running a program, core two running its
+/// child, and core two writing null here when the child finished. Core
+/// zero's program then asked which process it was and was told none -
+/// so it concluded it had nowhere to return to and halted the core. On
+/// four cores the timing hid it; on sixteen it did not.
+static CURRENT: [AtomicPtr<Process>; crate::percpu::MAX_CPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; crate::percpu::MAX_CPUS];
+
+/// This core's entry. Found without GS, so it is the same answer from a
+/// system call and from an interrupt handler.
+fn here() -> &'static AtomicPtr<Process> {
+    let cpu = crate::percpu::core_index();
+    &CURRENT[if cpu < crate::percpu::MAX_CPUS { cpu } else { 0 }]
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -526,17 +544,17 @@ pub fn next_id() -> u64 {
 /// # Safety
 /// `p` must outlive the time it is current.
 pub unsafe fn become_current(p: *mut Process) -> *mut Process {
-    CURRENT.swap(p, Ordering::AcqRel)
+    here().swap(p, Ordering::AcqRel)
 }
 
 /// The running process as a raw pointer, for the places that have to
 /// hand it to something else rather than read it.
 pub fn current_ptr() -> *mut Process {
-    CURRENT.load(core::sync::atomic::Ordering::Acquire)
+    here().load(core::sync::atomic::Ordering::Acquire)
 }
 
 pub fn current() -> Option<&'static Process> {
-    let p = CURRENT.load(Ordering::Acquire);
+    let p = here().load(Ordering::Acquire);
     if p.is_null() {
         None
     } else {
@@ -545,7 +563,7 @@ pub fn current() -> Option<&'static Process> {
 }
 
 pub fn running() -> bool {
-    !CURRENT.load(Ordering::Acquire).is_null()
+    !here().load(Ordering::Acquire).is_null()
 }
 
 /// The page tables the kernel runs under when no process does.
