@@ -35,6 +35,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "crash", help: "crash <pf|gp|ud|div> - fault on purpose", run: crash },
     Command { name: "ps2", help: "ps2 [seconds] - does the legacy port deliver keys", run: ps2 },
     Command { name: "net", help: "the card, the link and the addresses", run: net_cmd },
+    Command { name: "nic", help: "the card's registers and rings, and a test frame", run: nic_cmd },
     Command { name: "dhcp", help: "ask the network for an address again", run: dhcp_cmd },
     Command { name: "ping", help: "ping <address> - or the gateway if none given", run: ping_cmd },
     Command { name: "dns", help: "dns <name> - look a name up", run: dns_cmd },
@@ -53,6 +54,19 @@ fn poweroff(_: &[&str], ctx: &mut Ctx) {
         crate::serial_println!("  no acpi power-off method on this machine.");
         return;
     };
+    // The transcript again, now that it has everything typed at the
+    // prompt in it as well. It was written once at the end of the
+    // checks, which left out exactly the part somebody sits down and
+    // types - on a machine with no serial port that is the half worth
+    // reading.
+    let log = crate::serial::log_text();
+    if !log.is_empty() {
+        match crate::vfs::write("BOOT.LOG", log.as_bytes()) {
+            Some(on) => crate::serial_println!("  boot log saved to BOOT.LOG on {} ({} bytes)",
+                                               on, log.len()),
+            None => crate::serial_println!("  could not write BOOT.LOG"),
+        }
+    }
     crate::serial_println!("  stopping everything...");
     crate::quiesce();
     crate::serial_println!("  off.");
@@ -629,14 +643,22 @@ fn ping_cmd(args: &[&str], _ctx: &mut Ctx) {
     let target = match args.first() {
         Some(text) => match address_from(text) {
             Some(ip) => ip,
+            None if *crate::net::RESOLVER.lock() == [0; 4] => {
+                // Said plainly, because the failure is not the name's
+                // fault: with no resolver there is nothing to ask, and
+                // reporting that the name did not resolve points at the
+                // wrong thing entirely.
+                crate::serial_println!("  {} is a name, and there is no resolver to ask", text);
+                crate::serial_println!("  (no address yet - `dhcp` first, or ping an address)");
+                return;
+            }
             None => match crate::net::resolve_name(text, 4_000) {
                 Some(ip) => {
                     crate::serial_println!("  {} is {}", text, crate::net::dotted(ip));
                     ip
                 }
                 None => {
-                    crate::serial_println!("  {} is neither an address nor a name that resolves",
-                                           text);
+                    crate::serial_println!("  {} did not resolve", text);
                     return;
                 }
             },
@@ -718,4 +740,56 @@ fn fetch_cmd(args: &[&str], _ctx: &mut Ctx) {
     {
         crate::serial_println!("    {}", line);
     }
+}
+
+/// Looks inside the card, and pokes it.
+///
+/// Sends one broadcast frame of its own making - not ARP, not anything
+/// a network would answer, just sixty bytes with this card's address as
+/// the sender - and reports the rings before and after. A card that
+/// takes the descriptor back has read the ring; one that does not has
+/// not, and those are the two halves the next piece of work divides on.
+fn nic_cmd(_: &[&str], _ctx: &mut Ctx) {
+    if !crate::net::present() {
+        crate::serial_println!("  no card is driven on this machine");
+        return;
+    }
+    crate::serial_println!("  before:");
+    crate::net::diagnose();
+
+    // A frame addressed to everybody, from us, of a type nothing uses.
+    // Nothing should answer it; the question is only whether the card
+    // accepts it and says it has gone.
+    let mac = crate::net::mac();
+    let mut frame = [0u8; 60];
+    frame[0..6].copy_from_slice(&[0xFF; 6]);
+    frame[6..12].copy_from_slice(&mac);
+    frame[12..14].copy_from_slice(&0x88B5u16.to_be_bytes());
+    for (i, b) in frame[14..].iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let went = crate::net::send(&frame);
+    crate::serial_println!("  sent a test frame: {}", if went { "taken" } else { "refused" });
+
+    // A moment for the card to do something about it, and for anything
+    // arriving to land.
+    let began = crate::time::cycles();
+    let mut arrived = 0;
+    let mut buffer = [0u8; crate::net::FRAME];
+    while crate::time::ms_since(began) < 1_000 {
+        if let Some(n) = crate::net::poll(&mut buffer) {
+            arrived += 1;
+            if arrived <= 3 {
+                crate::serial_println!(
+                    "  a frame of {} bytes, to {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} type {:04x}",
+                    n, buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5],
+                    u16::from_be_bytes([buffer[12], buffer[13]]));
+            }
+        }
+        crate::time::spin_ms(1);
+    }
+    crate::serial_println!("  {} frame(s) arrived in a second", arrived);
+
+    crate::serial_println!("  after:");
+    crate::net::diagnose();
 }

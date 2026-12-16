@@ -19,6 +19,15 @@ pub trait Nic: Send {
     fn send(&mut self, frame: &[u8]) -> bool;
     /// The next frame that arrived, if one has. Length written.
     fn poll(&mut self, into: &mut [u8]) -> Option<usize>;
+    /// Says what the card and its rings look like from the inside.
+    ///
+    /// For the card that can only be asked by rebooting. A driver that
+    /// configures correctly and still carries nothing has gone wrong in
+    /// one of three places - the card never took the frame, the card
+    /// took it and the wire did not, or frames arrive and the ring never
+    /// hands them over - and those are three different pieces of work.
+    /// Nothing above the driver can tell them apart.
+    fn diagnose(&self) {}
 }
 
 /// The card this machine has, once it is up.
@@ -47,6 +56,12 @@ pub fn send(frame: &[u8]) -> bool {
 
 pub fn poll(into: &mut [u8]) -> Option<usize> {
     CARD.lock().as_mut().and_then(|c| c.poll(into))
+}
+
+pub fn diagnose() {
+    if let Some(c) = CARD.lock().as_ref() {
+        c.diagnose();
+    }
 }
 
 // ---- Ethernet and ARP -------------------------------------------------

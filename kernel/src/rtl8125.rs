@@ -112,10 +112,15 @@ impl Rtl8125 {
         unsafe { ((self.regs.as_u64() + at) as *mut u32).write_volatile(v) }
     }
     fn w64(&self, at: u64, v: u64) {
-        // Two halves, low first: the card latches the high word and acts
-        // on the low one, so the other order hands it half an address.
-        self.w32(at, v as u32);
+        // High half first, then low. This was the other way round, with
+        // a comment confidently explaining why - and the comment was
+        // made up. Realtek's own driver writes high then low, which says
+        // the card acts on the low write: the other order hands it an
+        // address whose top half is still whatever was there, and on a
+        // machine with more than four gigabytes that is a ring the card
+        // writes to somewhere nobody is reading.
         self.w32(at + 4, (v >> 32) as u32);
+        self.w32(at, v as u32);
     }
 
     /// # Safety
@@ -331,6 +336,44 @@ impl crate::net::Nic for Rtl8125 {
         // the older one's interrupt mask.
         self.w8(TPPOLL, 0x40);
         true
+    }
+
+    /// Everything that distinguishes the three ways this can be broken.
+    ///
+    /// Whether the card has taken each transmit descriptor back tells
+    /// whether it is reading the ring at all. The counters tell whether
+    /// what it sent reached the wire. Whether any receive descriptor has
+    /// been handed back tells whether anything is arriving. A card with
+    /// transmits completing, nothing received, and a link up is a card
+    /// talking into a network that is not answering - which is a
+    /// different problem from a card that is not talking.
+    fn diagnose(&self) {
+        crate::serial_println!("  cr {:#04x}  phy {:#04x}  isr {:#010x}  imr {:#010x}",
+                               self.r8(CR), self.r8(PHY_STATUS),
+                               self.r32(ISR), self.r32(IMR));
+        crate::serial_println!("  rcr {:#010x}  tcr {:#010x}  cpcr {:#06x}  rms {}",
+                               self.r32(RCR), self.r32(TCR),
+                               self.r32(CPCR) as u16, self.r32(RMS) as u16);
+        crate::serial_println!("  rx ring at {:#x}, tx ring at {:#x}",
+                               self.r32(RDSAR) as u64 | ((self.r32(RDSAR + 4) as u64) << 32),
+                               self.r32(TNPDS) as u64 | ((self.r32(TNPDS + 4) as u64) << 32));
+
+        // Who owns each descriptor. `.` is ours, `C` is the card's.
+        let mut rx = alloc::string::String::new();
+        let mut tx = alloc::string::String::new();
+        for i in 0..RING {
+            let r = unsafe { self.rx.add(i).read_volatile() };
+            let t = unsafe { self.tx.add(i).read_volatile() };
+            rx.push(if r.flags & OWN != 0 { 'C' } else { '.' });
+            tx.push(if t.flags & OWN != 0 { 'C' } else { '.' });
+        }
+        crate::serial_println!("  rx owners {}  (at {})", rx, self.rx_at);
+        crate::serial_println!("  tx owners {}  (at {})", tx, self.tx_at);
+        let first = unsafe { self.rx.add(0).read_volatile() };
+        crate::serial_println!("  rx[0] flags {:#010x} length {}",
+                               first.flags, first.flags & 0x3FFF);
+        let sent = unsafe { self.tx.add(self.tx_at.wrapping_sub(1) % RING).read_volatile() };
+        crate::serial_println!("  last tx flags {:#010x}", sent.flags);
     }
 
     fn poll(&mut self, into: &mut [u8]) -> Option<usize> {
