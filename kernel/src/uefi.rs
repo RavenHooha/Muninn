@@ -100,6 +100,31 @@ const MAP_EVERY_APERTURE: bool = false;
 const FLASH_TOP: u64 = 0x1_0000_0000;
 const FLASH_BOTTOM: u64 = 0xFF00_0000;
 
+/// The chipset's fixed register block.
+///
+/// `0xFEC00000` to `0xFEF00000` is where the parts of a PC that are
+/// not on any bus have lived since the IO-APIC was put at
+/// `0xFEC00000` and the local APIC at `0xFEE00000`. Between them sits
+/// whatever the south bridge wants, and on AMD that is the FCH at
+/// `0xFED80000` - the block this laptop's firmware reaches into at
+/// offset `0x2B0` to raise a system management interrupt.
+///
+/// Which is how AMI writes a variable: not by programming the flash
+/// itself but by ringing a doorbell, after which the handler does the
+/// work in system management mode. So reaching the flash was never
+/// enough - the doorbell has to be reachable too, and it is nowhere
+/// near the flash.
+///
+/// The machine's own tables say the same thing, from the other
+/// direction. `\_SB.PCI0.S900`, the motherboard resource device, lists
+/// `0xFEC00000`, `0xFED80000+0x10000`, `0xFEE00000` and
+/// `0xFF000000+0x1000000` among the ranges it holds so that nothing
+/// else claims them. Both windows mapped here are in that list.
+///
+/// Three megabytes, against the 837 that mapping every aperture cost.
+const CHIPSET_BOTTOM: u64 = 0xFEC0_0000;
+const CHIPSET_TOP: u64 = 0xFEF0_0000;
+
 /// Where the firmware's runtime regions are, recorded at boot because
 /// the memory map is not available later.
 static REGIONS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -233,11 +258,13 @@ pub fn prepare(
         return Err("the firmware kept no runtime regions - was this a UEFI boot?");
     }
     let mut pages = 0u64;
-    // The firmware's regions, plus the flash aperture it writes
-    // variables through - which is in no region list but is at a fixed
-    // place by the architecture.
+    // The firmware's regions, plus the two windows it reaches into
+    // that appear in no region list and are at fixed places by the
+    // architecture: the flash, and the chipset block it rings to make
+    // the flash get written.
     let mut regions = regions;
     regions.push((FLASH_BOTTOM, FLASH_TOP));
+    regions.push((CHIPSET_BOTTOM, CHIPSET_TOP));
     for (start, end) in regions {
         let mut at = start & !0xFFF;
         while at < end {
