@@ -1154,6 +1154,7 @@ fn devices(
                  d.what(), d.bar(0).unwrap_or(0));
     }
     println!("  {} devices on the bus, {} of them storage", all.len(), storage);
+    graphics(&all);
     check::record("pci enumeration", !all.is_empty(),
                   if all.is_empty() { "found nothing - the bus did not answer" }
                   else { "the bus answered" });
@@ -2090,6 +2091,70 @@ requested {}, in service {}.", requested, serviced);
     }
     check::record("the disk raises an interrupt", raised > 0,
         "a block read signalled completion through MSI-X");
+}
+
+/// What this machine has for drawing, in as much detail as asking costs.
+///
+/// The bus listing above only prints storage, network and USB, so a
+/// display adapter has been sitting in the enumeration unmentioned since
+/// the day there was an enumeration. This says what is actually there
+/// before anybody argues about what a driver would take.
+///
+/// Reconnaissance, not a driver. Nothing here writes to the device: the
+/// base addresses, the capabilities and the power state are all readable
+/// from configuration space, and reading them cannot disturb a card that
+/// something else may still own.
+fn graphics(all: &[pci::Device]) {
+    serial_println!("");
+    serial_println!("  ---- what there is to draw with ----");
+
+    let mut found = 0;
+    for d in all.iter().filter(|d| d.class == 0x03) {
+        found += 1;
+        let vendor = match d.vendor {
+            0x10DE => "NVIDIA",
+            0x1002 => "AMD",
+            0x8086 => "Intel",
+            0x1234 | 0x1B36 => "the emulator",
+            _ => "unknown",
+        };
+        serial_println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}  {} ({}), prog-if {:#04x}",
+            d.at.bus, d.at.device, d.at.function, d.vendor, d.id, vendor,
+            match d.subclass { 0x00 => "VGA", 0x02 => "3D", _ => "display" },
+            d.prog_if);
+
+        // Where its memory windows are. A graphics adapter's are large -
+        // hundreds of megabytes - which is itself worth knowing, because
+        // mapping one is not the same job as mapping a network card's
+        // sixty-four kilobytes.
+        for n in 0..6u8 {
+            if let Some(bar) = d.bar(n) {
+                if bar != 0 {
+                    serial_println!("      bar{} {:#x}", n, bar);
+                }
+            }
+        }
+
+        let command = d.at.read(0x04) & 0xFFFF;
+        serial_println!("      command {:#06x} - memory {}, bus master {}",
+            command,
+            if command & 0x2 != 0 { "on" } else { "OFF" },
+            if command & 0x4 != 0 { "on" } else { "OFF" });
+        serial_println!("      power state {:?}", d.power_state());
+        serial_println!("      msi {}, msi-x {}, pcie {}",
+            d.capability(0x05).is_some(),
+            d.capability(0x11).is_some(),
+            d.capability(0x10).is_some());
+    }
+
+    if found == 0 {
+        serial_println!("  no display adapter in the enumeration at all.");
+        serial_println!("  On a laptop that is worth knowing rather than assuming: a");
+        serial_println!("  discrete card can be powered down by firmware and only");
+        serial_println!("  appear once ACPI is asked to wake it.");
+    }
+    check::absent("a display adapter",
+        "looked at, not driven - this is reconnaissance");
 }
 
 /// Whether a program runs in ring 3 on a core that is not this one.
