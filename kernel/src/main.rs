@@ -62,6 +62,7 @@ pub mod pe;
 pub mod pipe;
 mod percpu;
 pub mod pmu;
+pub mod rtl8125;
 pub mod runqueue;
 pub mod screen;
 pub mod seh;
@@ -4173,35 +4174,50 @@ fn the_network_card(
                  d.vendor, d.id, d.at.bus, d.at.device, d.at.function);
     }
 
-    // Intel's, which is the emulator's.
-    let known = cards.iter().find(|d| d.vendor == 0x8086 && matches!(d.id, 0x100E | 0x100F));
-    let Some(d) = known else {
-        for d in cards.iter() {
-            let name = match (d.vendor, d.id) {
-                (0x10EC, 0x8125) => "Realtek 8125 - the laptop's wired card, not driven yet",
-                (0x14C3, _) => "MediaTek wireless - needs firmware and an 802.11 stack",
-                _ => "unknown",
-            };
-            println!("  {:04x}:{:04x}: {}", d.vendor, d.id, name);
+    // Intel's is the emulator's; Realtek's is the laptop's. Which
+    // memory window the registers are in differs: the Realtek keeps a
+    // port window first for compatibility and its registers second.
+    let intel = cards
+        .iter()
+        .find(|d| d.vendor == 0x8086 && matches!(d.id, 0x100E | 0x100F));
+    let realtek = cards
+        .iter()
+        .find(|d| d.vendor == 0x10EC && matches!(d.id, 0x8125 | 0x8168 | 0x8169));
+
+    let (d, which_bar, realtek_card) = match (intel, realtek) {
+        (Some(d), _) => (d, 0u8, false),
+        (None, Some(d)) => (d, 2u8, true),
+        (None, None) => {
+            for d in cards.iter() {
+                let name = match (d.vendor, d.id) {
+                    (0x14C3, _) => "MediaTek wireless - needs firmware and an 802.11 stack",
+                    _ => "no driver for this one",
+                };
+                println!("  {:04x}:{:04x}: {}", d.vendor, d.id, name);
+            }
+            check::absent("a network card", "none of the cards here have a driver");
+            return;
         }
-        check::absent("a network card", "none of the cards here have a driver");
-        return;
     };
 
     d.enable();
-    let Some(bar) = d.bar(0) else {
+    let Some(bar) = d.bar(which_bar) else {
         check::record("a network card", false, "it has no memory window");
         return;
     };
-    let Some(card) = (unsafe { e1000::E1000::new(bar, d.at, mapper, frames) }) else {
+    let brought_up: Option<alloc::boxed::Box<dyn net::Nic>> = if realtek_card {
+        unsafe { rtl8125::Rtl8125::new(bar, d.at, mapper, frames) }
+            .map(|c| alloc::boxed::Box::new(c) as alloc::boxed::Box<dyn net::Nic>)
+    } else {
+        unsafe { e1000::E1000::new(bar, d.at, mapper, frames) }
+            .map(|c| alloc::boxed::Box::new(c) as alloc::boxed::Box<dyn net::Nic>)
+    };
+    let Some(card) = brought_up else {
         check::record("a network card", false, "it would not come up");
         return;
     };
-    let mac = {
-        use crate::net::Nic;
-        card.mac()
-    };
-    net::attach(alloc::boxed::Box::new(card));
+    let mac = card.mac();
+    net::attach(card);
 
     println!("  {:04x}:{:04x}, address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
              d.vendor, d.id, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
