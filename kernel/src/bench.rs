@@ -191,3 +191,163 @@ pub fn latency_sweep(buf: &mut [usize]) -> (u64, u64) {
     }
     (first, last)
 }
+
+/// What an address-space switch costs, in cycles, measured rather than
+/// argued about.
+///
+/// The question this answers: when the processor throws away its cached
+/// translations - which it does on every switch between address spaces
+/// unless it is tagging them - how much does the next program pay to
+/// refill them?
+///
+/// The method separates translations from data, which is the only way
+/// the number means anything. A chain of pointers is laid out one link
+/// per 4 KiB page, so following it needs one translation per page and
+/// touches one cache line per page. With a few thousand pages that is a
+/// few hundred kilobytes of data - small enough to stay in L2 across
+/// every run - while the translation footprint is the whole chain. So
+/// the difference between following it with the translations cached and
+/// following it just after a flush is the refill cost and almost nothing
+/// else.
+///
+/// The chain is walked in a shuffled order rather than in address order,
+/// because a walk straight up through memory is exactly what the
+/// hardware prefetcher and the page-table walker are built to hide. A
+/// stride of 1009 pages - prime, so it visits every page before
+/// repeating - defeats that cheaply.
+///
+/// Reading the result: the per-page cost should stay roughly flat while
+/// the whole chain fits in the processor's translation buffer, and then
+/// fall away once it does not - because beyond that size the warm case
+/// is missing too, and a flush takes away something that was already
+/// gone. Where it falls away is this machine's TLB capacity, measured
+/// instead of looked up.
+pub fn flush_cost(
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<
+        x86_64::structures::paging::Size4KiB,
+    > + ?Sized),
+) {
+    use x86_64::registers::control::{Cr3, Cr3Flags};
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
+    use x86_64::VirtAddr;
+
+    /// Somewhere nothing else uses. Sixteen megabytes of it.
+    ///
+    /// Two goes at picking this were wrong, both quietly.
+    ///
+    /// 0x5555 is where the cache-latency measurement that runs
+    /// immediately before this one maps its buffer, and it leaves it
+    /// mapped - so every page here came back already mapped and nothing
+    /// was measured. The addresses in this kernel are chosen by hand and
+    /// there is no list of which are taken: 0x4444 is the heap, 0x5555
+    /// and 0x6666 are in main.rs, 0x7777 is where device registers go.
+    ///
+    /// Then 0x8888, which is worse, because it is not a valid address at
+    /// all. Only the low 48 bits of a pointer are translated and the
+    /// rest must repeat bit 47 - so with bit 47 set, which 0x8888 has,
+    /// the address has to be written 0xFFFF_8888_0000_0000 or the
+    /// processor refuses it. That is why every window in this kernel is
+    /// below 0x8000_0000_0000 and not by accident.
+    const WINDOW: u64 = 0x_3333_0000_0000;
+    const MOST: usize = 4096;
+    /// Prime, so stepping by it reaches every page before repeating.
+    const STRIDE: usize = 1009;
+
+    serial_println!("");
+    serial_println!("  ---- what a flushed translation buffer costs ----");
+
+    // Map the pages. Each gets its own 4 KiB frame deliberately: a
+    // program's memory is mapped this way, and a measurement taken on
+    // the kernel's own heap would be taken through 2 MiB entries, where
+    // sixteen megabytes needs eight translations instead of four
+    // thousand and there is nothing to measure.
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    let mut mapped = 0usize;
+    while mapped < MOST {
+        let Some(frame) = frames.allocate_frame() else {
+            serial_println!("  ran out of frames after {}", mapped);
+            break;
+        };
+        let page: Page<Size4KiB> =
+            Page::containing_address(VirtAddr::new(WINDOW + (mapped as u64) * 4096));
+        match unsafe { mapper.map_to(page, frame, flags, frames) } {
+            Ok(flush) => flush.flush(),
+            Err(e) => {
+                serial_println!("  page {} would not map: {:?}", mapped, e);
+                break;
+            }
+        }
+        mapped += 1;
+    }
+    if mapped < 64 {
+        serial_println!("  could not map enough pages to measure with - {} mapped", mapped);
+        return;
+    }
+
+    let at = |page: usize| -> *mut usize { (WINDOW as usize + page * 4096) as *mut usize };
+
+    serial_println!("  Only meaningful on real hardware. Under a hypervisor a write to");
+    serial_println!("  CR3 is an exit into the host, which costs more than the refill");
+    serial_println!("  being measured, and the emulator's own translation buffer is");
+    serial_println!("  nothing like the guest's.");
+    serial_println!("");
+    serial_println!("     pages     kept    flushed   difference   per page");
+    for &count in &[64usize, 256, 1024, 2048, 3072, 4096] {
+        if count > mapped {
+            continue;
+        }
+        // The chain: every page points at the next one in shuffled
+        // order, and the last points back at the first.
+        let mut where_now = 0usize;
+        for _ in 0..count {
+            let next = (where_now + STRIDE) % count;
+            unsafe { at(where_now).write_volatile(at(next) as usize) };
+            where_now = next;
+        }
+
+        // Interrupts off for the timed part. A timer tick landing inside
+        // one run shows up as a sample far above the floor, and the
+        // harness takes the minimum so it would survive - but a tick
+        // also leaves the handler's own translations in the buffer,
+        // which is the one thing this is trying to measure the absence
+        // of.
+        let follow = || {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let mut p = at(0);
+                for _ in 0..count {
+                    p = unsafe { p.read_volatile() } as *mut usize;
+                }
+                core::hint::black_box(p);
+            })
+        };
+
+        // Kept: the harness calls this many times over, so after the
+        // first the translations are already there.
+        let kept = bench(&alloc::format!("  {} pages, translations kept", count),
+                         count as u64, follow);
+        // Flushed: a write to CR3 with the value it already holds, which
+        // is exactly what a switch between address spaces does.
+        let flushed = bench(&alloc::format!("  {} pages, after a flush", count),
+                            count as u64, || {
+            let (frame, _) = Cr3::read();
+            unsafe { Cr3::write(frame, Cr3Flags::empty()) };
+            follow();
+        });
+
+        let difference = flushed.min.saturating_sub(kept.min);
+        serial_println!("  {:>8}  {:>7}  {:>9}  {:>11}  {:>9}",
+            count, kept.min, flushed.min, difference, difference / count as u64);
+    }
+
+    serial_println!("");
+    serial_println!("  The last column is what one page's translation costs to fetch");
+    serial_println!("  again. Multiply by the pages a program touches between switches");
+    serial_println!("  to get what a switch costs it.");
+    serial_println!("");
+    serial_println!("  It should fall towards zero at the right-hand end. That is not");
+    serial_println!("  the flush getting cheaper - it is the buffer running out of room,");
+    serial_println!("  so the kept case is missing too and the flush takes away");
+    serial_println!("  something that had already gone. Where it starts falling is this");
+    serial_println!("  processor's capacity for 4 KiB translations.");
+}
