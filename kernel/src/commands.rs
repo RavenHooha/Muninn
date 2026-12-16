@@ -34,6 +34,11 @@ pub const TABLE: &[Command] = &[
     Command { name: "trace", help: "trace [n] - the last n events, oldest first", run: trace },
     Command { name: "crash", help: "crash <pf|gp|ud|div> - fault on purpose", run: crash },
     Command { name: "ps2", help: "ps2 [seconds] - does the legacy port deliver keys", run: ps2 },
+    Command { name: "net", help: "the card, the link and the addresses", run: net_cmd },
+    Command { name: "dhcp", help: "ask the network for an address again", run: dhcp_cmd },
+    Command { name: "ping", help: "ping <address> - or the gateway if none given", run: ping_cmd },
+    Command { name: "dns", help: "dns <name> - look a name up", run: dns_cmd },
+    Command { name: "fetch", help: "fetch <name> - get a page over TCP", run: fetch_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
 
@@ -563,4 +568,154 @@ fn run_cmd(args: &[&str], _: &mut Ctx) {
         }
     }
     crate::println!("  {} finished after {} ms", name, crate::time::ms_since(began));
+}
+
+// ---- the network, by hand --------------------------------------------
+//
+// All of this happens once at boot as well. It is here because the card
+// that matters is in a laptop with no serial port, and every question
+// asked about it by rebooting costs a reboot - so one boot should be
+// able to answer as many as it takes.
+
+/// Four bytes out of something written with dots in it.
+fn address_from(text: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = 0;
+    for (i, part) in text.split('.').enumerate() {
+        if i >= 4 {
+            return None;
+        }
+        out[i] = part.parse::<u8>().ok()?;
+        parts += 1;
+    }
+    if parts == 4 { Some(out) } else { None }
+}
+
+fn net_cmd(_: &[&str], _ctx: &mut Ctx) {
+    if !crate::net::present() {
+        crate::serial_println!("  no card is driven on this machine");
+        return;
+    }
+    let mac = crate::net::mac();
+    crate::serial_println!("  card      {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    crate::serial_println!("  link      {}",
+                           if crate::net::link_up() { "up" } else { "down" });
+    crate::serial_println!("  address   {}", crate::net::dotted(crate::net::ours()));
+    crate::serial_println!("  netmask   {}", crate::net::dotted(*crate::net::NETMASK.lock()));
+    crate::serial_println!("  gateway   {}", crate::net::dotted(*crate::net::GATEWAY.lock()));
+    crate::serial_println!("  resolver  {}", crate::net::dotted(*crate::net::RESOLVER.lock()));
+}
+
+fn dhcp_cmd(_: &[&str], _ctx: &mut Ctx) {
+    if !crate::net::present() {
+        crate::serial_println!("  no card is driven on this machine");
+        return;
+    }
+    if !crate::net::link_up() {
+        crate::serial_println!("  the link is down - nothing would hear the question");
+        return;
+    }
+    crate::serial_println!("  asking...");
+    if crate::net::dhcp(8_000) {
+        crate::serial_println!("  got {}", crate::net::dotted(crate::net::ours()));
+        net_cmd(&[], _ctx);
+    } else {
+        crate::serial_println!("  nothing answered in eight seconds");
+    }
+}
+
+fn ping_cmd(args: &[&str], _ctx: &mut Ctx) {
+    let target = match args.first() {
+        Some(text) => match address_from(text) {
+            Some(ip) => ip,
+            None => match crate::net::resolve_name(text, 4_000) {
+                Some(ip) => {
+                    crate::serial_println!("  {} is {}", text, crate::net::dotted(ip));
+                    ip
+                }
+                None => {
+                    crate::serial_println!("  {} is neither an address nor a name that resolves",
+                                           text);
+                    return;
+                }
+            },
+        },
+        None => *crate::net::GATEWAY.lock(),
+    };
+    if target == [0; 4] {
+        crate::serial_println!("  nothing to ping - no gateway and none given");
+        return;
+    }
+    // Four, the way every other ping does it, so one lost reply is
+    // visible as one rather than as a failure.
+    let mut answered = 0;
+    for _ in 0..4 {
+        match crate::net::ping(target, 2_000) {
+            Some(took) => {
+                answered += 1;
+                crate::serial_println!("  reply from {} in {} ms",
+                                       crate::net::dotted(target), took);
+            }
+            None => crate::serial_println!("  no reply from {}", crate::net::dotted(target)),
+        }
+    }
+    crate::serial_println!("  {} of 4 answered", answered);
+}
+
+fn dns_cmd(args: &[&str], _ctx: &mut Ctx) {
+    let Some(name) = args.first() else {
+        crate::serial_println!("  dns <name>");
+        return;
+    };
+    match crate::net::resolve_name(name, 5_000) {
+        Some(ip) => crate::serial_println!("  {} is {}", name, crate::net::dotted(ip)),
+        None => crate::serial_println!("  {} did not resolve", name),
+    }
+}
+
+/// Fetches a page, which is the one command that uses all of it at once.
+fn fetch_cmd(args: &[&str], _ctx: &mut Ctx) {
+    let name = args.first().copied().unwrap_or("example.com");
+    let Some(address) = address_from(name).or_else(|| crate::net::resolve_name(name, 5_000))
+    else {
+        crate::serial_println!("  {} did not resolve", name);
+        return;
+    };
+    crate::serial_println!("  {} is {}", name, crate::net::dotted(address));
+    let Some(link) = crate::net::tcp_connect(address, 80, 5_000) else {
+        crate::serial_println!("  it would not connect");
+        return;
+    };
+    let request = alloc::format!(
+        "GET / HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n", name);
+    crate::net::tcp_send(link, request.as_bytes());
+
+    let mut page = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 1024];
+    let began = crate::time::cycles();
+    while crate::time::ms_since(began) < 10_000 && page.len() < 32 * 1024 {
+        let n = crate::net::tcp_recv(link, &mut chunk);
+        if n > 0 {
+            page.extend_from_slice(&chunk[..n]);
+            continue;
+        }
+        if crate::net::tcp_finished(link) {
+            break;
+        }
+        crate::time::spin_ms(2);
+    }
+    crate::net::tcp_close(link);
+    crate::net::tcp_release(link);
+
+    crate::serial_println!("  {} bytes", page.len());
+    // The head of it, which is the part worth reading on a screen that
+    // pages.
+    for line in core::str::from_utf8(&page[..page.len().min(400)])
+        .unwrap_or("<not text>")
+        .lines()
+        .take(8)
+    {
+        crate::serial_println!("    {}", line);
+    }
 }
