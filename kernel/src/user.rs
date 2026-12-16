@@ -1512,6 +1512,7 @@ pub unsafe fn release(
     // to be released - and those pages are marked shared, so the walk
     // that frees the process leaves them for this.
     crate::window::close_all(process.id);
+    crate::socket::close_all(process.id);
     for handle in crate::process::pipe_handles(&process.descriptors.lock()) {
         if let Some(h) = crate::syscall::pipe_slot(handle) {
             crate::pipe::close_handle(h);

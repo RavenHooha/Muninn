@@ -18,6 +18,7 @@ name it is known by on the volume.
 """
 
 PROGRAMS = [
+    ("nettest", "x86_64-pc-windows-msvc", "nettest.exe", "NETTEST.EXE"),
     # A Windows binary built by a toolchain that has never heard of this
     # kernel.
     ("win", "x86_64-pc-windows-msvc", "winhello.exe", "WINHELLO.EXE"),
@@ -25,6 +26,7 @@ PROGRAMS = [
     # A Linux one, built by a toolchain that has never heard of this
     # kernel either - but which asks for nothing except system calls.
     ("linux", "x86_64-unknown-none", "linuxhello", "LINUX.ELF"),
+    ("linuxnet", "x86_64-unknown-none", "linuxnet", "LINUXNET.ELF"),
     # And one built by a real Linux toolchain, which knows nothing of
     # this kernel and brings a whole C runtime with it.
     ("muslhello", "x86_64-unknown-linux-musl", "muslhello", "MUSL.ELF"),

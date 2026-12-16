@@ -269,8 +269,13 @@ built from one source each way, passes all four of its tests under both
 
 What is owed now, in the order it matters:
 
-1. **A registry.** Windows installers assume one exists.
-2. **PCID.** Every address-space switch still flushes the TLB. It is in
+1. **The Realtek 8125 driver.** The network stack runs on the
+   emulator's Intel card; the laptop's wired card has no driver, so on
+   the machine this project is for there is no network at all. Same
+   shape as the Intel one - reset, rings, a MAC - against a different
+   register set.
+2. **A registry.** Windows installers assume one exists.
+3. **PCID.** Every address-space switch still flushes the TLB. It is in
    the performance section as a decision that cannot be walked back,
    and there are many address spaces to switch between now.
 

@@ -208,6 +208,7 @@ fn build_programs(root: &Path) {
         ("winhello.exe", "userland/win"),
         ("realwin.exe", "userland/realwin"),
         ("linuxhello", "userland/linux"),
+        ("linuxnet", "userland/linuxnet"),
         ("muslhello", "userland/muslhello"),
         ("muninn.dll", "userland/testdll"),
         ("msvcrt.dll", "userland/msvcrt"),
@@ -226,6 +227,7 @@ fn build_programs(root: &Path) {
         ("pipetest.exe", "userland/pipetest"),
         ("modern.exe", "userland/modern"),
         ("windowtest.exe", "userland/windowtest"),
+        ("nettest.exe", "userland/nettest"),
         ("faulter.exe", "userland/faulter"),
         ("crttest.exe", "userland/crttest"),
     ] {
@@ -297,13 +299,14 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 31] = [
+    let items: [(&str, PathBuf); 33] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
         ("WINHELLO.EXE", root.join("userland/win/target/x86_64-pc-windows-msvc/release/winhello.exe")),
         ("REALWIN.EXE", root.join("userland/realwin/target/release/realwin.exe")),
         ("LINUX.ELF", root.join("userland/linux/target/x86_64-unknown-none/release/linuxhello")),
+        ("LINUXNET.ELF", root.join("userland/linuxnet/target/x86_64-unknown-none/release/linuxnet")),
         ("MUSL.ELF", root.join("userland/muslhello/target/x86_64-unknown-linux-musl/release/muslhello")),
         ("MUNINN.DLL", root.join("userland/testdll/target/x86_64-pc-windows-msvc/release/muninn.dll")),
         ("MSVCRT.DLL", root.join("userland/msvcrt/target/x86_64-pc-windows-msvc/release/msvcrt.dll")),
@@ -323,6 +326,7 @@ fn report_artifacts(root: &Path) {
         ("PIPETEST.EXE", root.join("userland/pipetest/target/x86_64-pc-windows-msvc/release/pipetest.exe")),
         ("MODERN.EXE", root.join("userland/modern/target/x86_64-pc-windows-msvc/release/modern.exe")),
         ("WINDOWT.EXE", root.join("userland/windowtest/target/x86_64-pc-windows-msvc/release/windowtest.exe")),
+        ("NETTEST.EXE", root.join("userland/nettest/target/x86_64-pc-windows-msvc/release/nettest.exe")),
         ("FAULTER.EXE", root.join("userland/faulter/target/x86_64-pc-windows-msvc/release/faulter.exe")),
         ("TRYTEST.EXE", root.join("userland/trytest/out/trytest.exe")),
         ("THROWTST.EXE", root.join("userland/throwtest/out/throwtest.exe")),

@@ -67,6 +67,7 @@ pub mod screen;
 pub mod seh;
 pub mod shell;
 pub mod shm;
+pub mod socket;
 pub mod smp;
 pub mod syscall;
 pub mod trace;
@@ -2039,6 +2040,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     the_screen_shows_what_was_printed();
     the_boot_volume_takes_a_file();
     the_standard_library();
+    both_socket_personalities();
     a_window();
 
     match exec::pending() {
@@ -4331,4 +4333,58 @@ fn the_network_card(
     check::record("a page comes back over TCP", good,
                   if good { "connected, asked, and read a reply to the end" }
                   else { "the connection opened but nothing sensible came back" });
+}
+
+/// The same conversation from both sides of the house.
+///
+/// A Windows program through `WSAStartup`, `getaddrinfo`, `socket`,
+/// `connect`, `send` and `recv`; a Linux program through `socket` 41,
+/// `connect` 42, `write`, `read` and `close`. Both reach the same kernel
+/// sockets, and both are here because if only one of them worked the
+/// stack would have been built into that API's shape - which is the
+/// thing putting it under both was meant to avoid.
+fn both_socket_personalities() {
+    serial_println!("");
+    serial_println!("  ---- sockets, from both sides ----");
+    if !net::present() || net::ours() == [0; 4] {
+        check::absent("a program talks over Winsock", "this machine has no address");
+        check::absent("a program talks over the Linux socket calls",
+                      "this machine has no address");
+        return;
+    }
+    a_program_on_the_network("NETTEST.EXE", "a program talks over Winsock",
+                             "WSAStartup, getaddrinfo, socket, connect, send and recv");
+    a_program_on_the_network("LINUXNET.ELF", "a program talks over the Linux socket calls",
+                             "socket 41, connect 42, write, read and close");
+}
+
+fn a_program_on_the_network(program: &str, title: &'static str, which: &str) {
+    serial_println!("  {}", which);
+    if crate::vfs::read(program).is_none() {
+        check::absent(title, "the program is not on this disk");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(program, program) }) else {
+        check::record(title, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 30_000 {
+            check::record(title, false, "it did not finish within thirty seconds");
+            return;
+        }
+    }
+    match thread::status(slot) {
+        7 => check::record(title, true, "it fetched a page off the internet"),
+        50..=55 => {
+            serial_println!("  it gave up at step {}", thread::status(slot) - 49);
+            check::record(title, false, "it got part of the way and stopped");
+        }
+        other => {
+            serial_println!("  it exited with {:#x}", other);
+            check::record(title, false, "it ended unexpectedly");
+        }
+    }
 }

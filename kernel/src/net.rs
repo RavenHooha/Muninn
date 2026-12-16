@@ -1289,3 +1289,9 @@ pub fn tcp_listen(port: u16) -> Option<usize> {
     c.local_port = port;
     Some(slot)
 }
+
+/// Who is at the other end of a connection.
+pub fn tcp_peer(which: usize) -> ([u8; 4], u16) {
+    let table = TCP.lock();
+    table.get(which).map_or(([0; 4], 0), |c| (c.remote, c.remote_port))
+}

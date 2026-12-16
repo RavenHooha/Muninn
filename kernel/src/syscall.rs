@@ -211,6 +211,33 @@ pub const SYS_SELF: u64 = 37;
 /// exactly until something else throws.
 pub const SYS_MODULE: u64 = 38;
 
+// Sockets. Deliberately not shaped like either API that will ask for
+// one: no `WSAStartup`, no `errno`, no `sockaddr`. A front end turns
+// its own vocabulary into these and nothing of it shows through.
+/// `socket(stream)` - one, of the kind asked for.
+pub const SYS_SOCKET: u64 = 39;
+/// `connect(handle, address, port)`. The address is four bytes in a
+/// word, most significant first, which is how it is written down.
+pub const SYS_CONNECT: u64 = 40;
+/// `send(handle, bytes, length)`.
+pub const SYS_SEND: u64 = 41;
+/// `recv(handle, into, length)`. Waits. Zero means the other end
+/// finished, which is why it waits rather than saying zero for both.
+pub const SYS_RECV: u64 = 42;
+/// `shut(handle)`.
+pub const SYS_SHUT: u64 = 43;
+/// `resolve(name, length, into)` - a name to four bytes.
+pub const SYS_RESOLVE: u64 = 44;
+/// `bind(handle, port)`.
+pub const SYS_BIND: u64 = 45;
+/// `listen(handle)`.
+pub const SYS_LISTEN: u64 = 46;
+/// `accept(handle)` - waits, and hands back a socket for whoever came.
+pub const SYS_ACCEPT: u64 = 47;
+/// `netinfo(which)` - this machine's address, its gateway, its mask or
+/// its resolver, as one word. For a program that wants to report them.
+pub const SYS_NETINFO: u64 = 48;
+
 /// A handle with this in its high byte is one end of a pipe. The low
 /// bits are which open handle, not which pipe: two handles can name the
 /// same end and be closed independently, which is what `dup` means and
@@ -577,6 +604,90 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_UNWIND => unwind_one(r.rdi, r.rsi, r.rdx),
         SYS_SELF => crate::thread::current_slot() as u64 + 1,
         SYS_MODULE => crate::process::module_at(r.rdi).map_or(0, |m| m.base),
+
+        SYS_SOCKET => match crate::socket::open(r.rdi != 0) {
+            Some(which) => crate::socket::handle_of(which),
+            None => REFUSED,
+        },
+        SYS_CONNECT => match crate::socket::slot(r.rdi) {
+            Some(which) => {
+                let ip = (r.rsi as u32).to_be_bytes();
+                if crate::socket::connect(which, ip, r.rdx as u16, 10_000) {
+                    0
+                } else {
+                    REFUSED
+                }
+            }
+            None => REFUSED,
+        },
+        SYS_SEND => match crate::socket::slot(r.rdi) {
+            Some(which) if crate::user::readable(r.rsi, r.rdx) => {
+                let data = unsafe {
+                    core::slice::from_raw_parts(r.rsi as *const u8, r.rdx as usize)
+                };
+                crate::socket::send(which, data).map_or(REFUSED, |n| n as u64)
+            }
+            _ => REFUSED,
+        },
+        SYS_RECV => match crate::socket::slot(r.rdi) {
+            Some(which) if crate::user::writable(r.rsi, r.rdx) => {
+                let into = unsafe {
+                    core::slice::from_raw_parts_mut(r.rsi as *mut u8, r.rdx as usize)
+                };
+                crate::socket::recv(which, into, 30_000).map_or(REFUSED, |n| n as u64)
+            }
+            _ => REFUSED,
+        },
+        SYS_SHUT => match crate::socket::slot(r.rdi) {
+            Some(which) => {
+                crate::socket::close(which);
+                0
+            }
+            None => REFUSED,
+        },
+        SYS_RESOLVE => {
+            if !crate::user::readable(r.rdi, r.rsi) || !crate::user::writable(r.rdx, 4) {
+                REFUSED
+            } else {
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(r.rdi as *const u8, r.rsi as usize)
+                };
+                match core::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|name| crate::net::resolve_name(name, 5_000))
+                {
+                    Some(ip) => {
+                        unsafe { (r.rdx as *mut [u8; 4]).write_unaligned(ip) };
+                        0
+                    }
+                    None => REFUSED,
+                }
+            }
+        }
+        SYS_BIND => match crate::socket::slot(r.rdi) {
+            Some(which) if crate::socket::bind(which, r.rsi as u16) => 0,
+            _ => REFUSED,
+        },
+        SYS_LISTEN => match crate::socket::slot(r.rdi) {
+            Some(which) if crate::socket::listen(which) => 0,
+            _ => REFUSED,
+        },
+        SYS_ACCEPT => match crate::socket::slot(r.rdi) {
+            Some(which) => match crate::socket::accept(which, 30_000) {
+                Some(fresh) => crate::socket::handle_of(fresh),
+                None => REFUSED,
+            },
+            None => REFUSED,
+        },
+        SYS_NETINFO => {
+            let four = match r.rdi {
+                0 => crate::net::ours(),
+                1 => *crate::net::GATEWAY.lock(),
+                2 => *crate::net::NETMASK.lock(),
+                _ => *crate::net::RESOLVER.lock(),
+            };
+            u32::from_be_bytes(four) as u64
+        }
         SYS_CLONE => match pipe_slot(r.rdi) {
             Some(h) => match crate::pipe::duplicate(h) {
                 Some(made) => PIPE_MARK | made as u64,
@@ -1336,6 +1447,23 @@ mod linux_nr {
     pub const OPENAT: u64 = 257;
     pub const GETRANDOM: u64 = 318;
 
+    // Sockets, by the numbers Linux gave them. A program built against
+    // a C library on Linux reaches the same kernel sockets a Windows
+    // program reaches through Winsock, which is the point of putting
+    // them below both.
+    pub const SOCKET: u64 = 41;
+    pub const CONNECT: u64 = 42;
+    pub const ACCEPT: u64 = 43;
+    pub const SENDTO: u64 = 44;
+    pub const RECVFROM: u64 = 45;
+    pub const SHUTDOWN: u64 = 48;
+    pub const BIND: u64 = 49;
+    pub const LISTEN: u64 = 50;
+    pub const GETSOCKNAME: u64 = 51;
+    pub const GETPEERNAME: u64 = 52;
+    pub const SETSOCKOPT: u64 = 54;
+    pub const GETSOCKOPT: u64 = 55;
+
     // Everything below was added by running a real binary and reading
     // what it asked for, which is the only honest way to find out.
     pub const RT_SIGACTION: u64 = 13;
@@ -1365,6 +1493,16 @@ mod errno {
     pub const EINVAL: u64 = -22i64 as u64;
     pub const ENOTTY: u64 = -25i64 as u64;
     pub const ENOSYS: u64 = -38i64 as u64;
+
+    // The ones the socket calls need, by the numbers Linux gives them.
+    pub const EAGAIN: u64 = -11i64 as u64;
+    pub const EFAULT: u64 = -14i64 as u64;
+    pub const EMFILE: u64 = -24i64 as u64;
+    pub const EPIPE: u64 = -32i64 as u64;
+    pub const EADDRINUSE: u64 = -98i64 as u64;
+    pub const ECONNREFUSED: u64 = -111i64 as u64;
+    pub const EAFNOSUPPORT: u64 = -97i64 as u64;
+    pub const EPROTONOSUPPORT: u64 = -93i64 as u64;
 }
 
 /// `arch_prctl(ARCH_SET_FS, addr)`. Linux keeps thread-local storage
@@ -1387,6 +1525,15 @@ fn linux(r: &mut Regs) -> u64 {
     use linux_nr as nr;
     match r.rax {
         nr::WRITE => {
+            if let Some(which) = crate::socket::slot(r.rdi) {
+                if !crate::user::readable(r.rsi, r.rdx) {
+                    return errno::EFAULT;
+                }
+                let data = unsafe {
+                    core::slice::from_raw_parts(r.rsi as *const u8, r.rdx as usize)
+                };
+                return crate::socket::send(which, data).map_or(errno::EPIPE, |n| n as u64);
+            }
             if r.rdi == STDOUT || r.rdi == STDERR {
                 write(r.rsi, r.rdx)
             } else {
@@ -1405,6 +1552,16 @@ fn linux(r: &mut Regs) -> u64 {
         }
 
         nr::READ => {
+            if let Some(which) = crate::socket::slot(r.rdi) {
+                if !crate::user::writable(r.rsi, r.rdx) {
+                    return errno::EFAULT;
+                }
+                let into = unsafe {
+                    core::slice::from_raw_parts_mut(r.rsi as *mut u8, r.rdx as usize)
+                };
+                return crate::socket::recv(which, into, 30_000)
+                    .map_or(errno::EAGAIN, |n| n as u64);
+            }
             if r.rdi == STDIN {
                 unsafe { crate::user::read_console(r.rsi, r.rdx) }
             } else {
@@ -1413,6 +1570,137 @@ fn linux(r: &mut Regs) -> u64 {
                     n => n,
                 }
             }
+        }
+
+        // ---- sockets ----
+        //
+        // The address is handed over as a `sockaddr_in`: a family, a
+        // port in network order, then four bytes. Read rather than
+        // trusted - a program may pass a shorter structure or a family
+        // this does not speak, and the right answer to both is a
+        // refusal rather than reading past the end.
+        nr::SOCKET => {
+            // AF_INET only. SOCK_STREAM is 1 and SOCK_DGRAM is 2, with
+            // flags above them that a modern libc sets.
+            if r.rdi != 2 {
+                return errno::EAFNOSUPPORT;
+            }
+            let kind = r.rsi & 0xFF;
+            match kind {
+                1 | 2 => match crate::socket::open(kind == 1) {
+                    Some(which) => crate::socket::handle_of(which),
+                    None => errno::EMFILE,
+                },
+                _ => errno::EPROTONOSUPPORT,
+            }
+        }
+
+        nr::CONNECT => match (crate::socket::slot(r.rdi), sockaddr_in(r.rsi, r.rdx)) {
+            (Some(which), Some((ip, port))) => {
+                if crate::socket::connect(which, ip, port, 10_000) {
+                    0
+                } else {
+                    errno::ECONNREFUSED
+                }
+            }
+            (None, _) => errno::EBADF,
+            _ => errno::EINVAL,
+        },
+
+        nr::BIND => match (crate::socket::slot(r.rdi), sockaddr_in(r.rsi, r.rdx)) {
+            (Some(which), Some((_, port))) => {
+                if crate::socket::bind(which, port) { 0 } else { errno::EADDRINUSE }
+            }
+            (None, _) => errno::EBADF,
+            _ => errno::EINVAL,
+        },
+
+        nr::LISTEN => match crate::socket::slot(r.rdi) {
+            Some(which) if crate::socket::listen(which) => 0,
+            Some(_) => errno::EINVAL,
+            None => errno::EBADF,
+        },
+
+        nr::ACCEPT => match crate::socket::slot(r.rdi) {
+            Some(which) => match crate::socket::accept(which, 30_000) {
+                Some(fresh) => crate::socket::handle_of(fresh),
+                None => errno::EAGAIN,
+            },
+            None => errno::EBADF,
+        },
+
+        // `sendto` and `recvfrom` with no address are `send` and `recv`,
+        // which is how a C library spells both.
+        nr::SENDTO => match crate::socket::slot(r.rdi) {
+            Some(which) if crate::user::readable(r.rsi, r.rdx) => {
+                let data = unsafe {
+                    core::slice::from_raw_parts(r.rsi as *const u8, r.rdx as usize)
+                };
+                if let Some((ip, port)) = sockaddr_in(r.r8, r.r9) {
+                    crate::socket::connect(which, ip, port, 10_000);
+                }
+                crate::socket::send(which, data).map_or(errno::EPIPE, |n| n as u64)
+            }
+            Some(_) => errno::EFAULT,
+            None => errno::EBADF,
+        },
+
+        nr::RECVFROM => match crate::socket::slot(r.rdi) {
+            Some(which) if crate::user::writable(r.rsi, r.rdx) => {
+                let into = unsafe {
+                    core::slice::from_raw_parts_mut(r.rsi as *mut u8, r.rdx as usize)
+                };
+                match crate::socket::recv(which, into, 30_000) {
+                    Some(n) => {
+                        // Tell them who it came from, if they asked.
+                        if r.r8 != 0 && crate::user::writable(r.r8, 16) {
+                            if let Some((ip, port)) = crate::socket::peer(which) {
+                                write_sockaddr_in(r.r8, ip, port);
+                            }
+                        }
+                        n as u64
+                    }
+                    None => errno::EAGAIN,
+                }
+            }
+            Some(_) => errno::EFAULT,
+            None => errno::EBADF,
+        },
+
+        nr::SHUTDOWN => match crate::socket::slot(r.rdi) {
+            Some(which) => {
+                crate::socket::close(which);
+                0
+            }
+            None => errno::EBADF,
+        },
+
+        nr::GETPEERNAME | nr::GETSOCKNAME => match crate::socket::slot(r.rdi) {
+            Some(which) if crate::user::writable(r.rsi, 16) => {
+                let (ip, port) = if r.rax == nr::GETPEERNAME {
+                    crate::socket::peer(which).unwrap_or(([0; 4], 0))
+                } else {
+                    (crate::net::ours(), 0)
+                };
+                write_sockaddr_in(r.rsi, ip, port);
+                if crate::user::writable(r.rdx, 4) {
+                    unsafe { (r.rdx as *mut u32).write_unaligned(16) };
+                }
+                0
+            }
+            Some(_) => errno::EFAULT,
+            None => errno::EBADF,
+        },
+
+        // Options are accepted and ignored. Every one a program sets
+        // here is a hint about performance or timeouts, and answering
+        // "no such option" makes libraries give up rather than carry on.
+        nr::SETSOCKOPT => 0,
+        nr::GETSOCKOPT => {
+            if crate::user::writable(r.r8, 4) {
+                unsafe { (r.r8 as *mut u32).write_unaligned(0) };
+            }
+            0
         }
 
         nr::OPEN => match open(r.rdi, name_length(r.rdi)) {
@@ -1427,6 +1715,10 @@ fn linux(r: &mut Regs) -> u64 {
         },
 
         nr::CLOSE => {
+            if let Some(which) = crate::socket::slot(r.rdi) {
+                crate::socket::close(which);
+                return 0;
+            }
             if crate::vfs::close(r.rdi) { 0 } else { errno::EBADF }
         }
 
@@ -1670,4 +1962,29 @@ fn clock_gettime(into: u64) -> u64 {
         ((into + 8) as *mut u64).write_volatile(nanos);
     }
     0
+}
+
+/// Reads a `sockaddr_in`: a family, a port in network order, four bytes
+/// of address. Anything shorter, or any family but IPv4, is refused
+/// rather than read.
+fn sockaddr_in(at: u64, length: u64) -> Option<([u8; 4], u16)> {
+    if at == 0 || length < 8 || !crate::user::readable(at, 8) {
+        return None;
+    }
+    let family = unsafe { (at as *const u16).read_unaligned() };
+    if family != 2 {
+        return None;
+    }
+    let port = u16::from_be(unsafe { ((at + 2) as *const u16).read_unaligned() });
+    let ip = unsafe { ((at + 4) as *const [u8; 4]).read_unaligned() };
+    Some((ip, port))
+}
+
+fn write_sockaddr_in(at: u64, ip: [u8; 4], port: u16) {
+    unsafe {
+        (at as *mut u16).write_unaligned(2);
+        ((at + 2) as *mut u16).write_unaligned(port.to_be());
+        ((at + 4) as *mut [u8; 4]).write_unaligned(ip);
+        ((at + 8) as *mut u64).write_unaligned(0);
+    }
 }
