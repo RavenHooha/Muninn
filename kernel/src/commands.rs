@@ -46,6 +46,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | run <name> | trace <name>] - the firmware's bytecode, read or run", run: aml_cmd },
+    Command { name: "uefi", help: "uefi [name [guid]] - the firmware's own variables, in flash", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
@@ -1409,4 +1410,125 @@ fn show_mof(bytes: &[u8]) {
         }
         Err(e) => crate::println!("        could not unpack: {}", e.text()),
     }
+}
+
+/// The firmware's own variables - what is in flash rather than in RAM.
+///
+/// Deliberately a command and not a boot step. Calling firmware
+/// runtime code means running it with our page tables and on our
+/// stack, and if the mapping is wrong the machine restarts rather than
+/// faulting in any reportable way. A command that does that is one
+/// crash and a reboot; a boot step that does it is a kernel that no
+/// longer boots.
+///
+/// Reads only. `SetVariable` is in the firmware's table at a known
+/// offset and is deliberately not wired up: writing the motherboard's
+/// flash with a guessed name or a guessed value is one of the few
+/// things this kernel could do that a power cycle would not undo.
+fn uefi_cmd(words: &[&str], _ctx: &mut Ctx) {
+    let (count, bytes) = crate::uefi::runtime_bytes();
+    if count == 0 {
+        crate::println!("  the firmware kept no runtime regions.");
+        crate::println!("  that means this was a BIOS boot - there are no runtime services.");
+        return;
+    }
+    crate::println!("  {} runtime regions, {} KiB of firmware code and data", count, bytes / 1024);
+
+    let Some(f) = crate::uefi::find() else {
+        crate::println!("  no EFI system table found in them.");
+        return;
+    };
+    crate::println!("  system table at {:#x}, revision {}.{}",
+        f.table, f.revision >> 16, f.revision & 0xFFFF);
+    crate::println!("  runtime services at {:#x}", f.services);
+
+    // The vendor string is UTF-16 in firmware memory, read through the
+    // ordinary physical mapping - no runtime call needed, so this is
+    // worth printing before anything risky happens.
+    if f.vendor_ptr != 0 {
+        let p = (crate::memory::phys_offset() + f.vendor_ptr).as_ptr::<u16>();
+        let mut name = alloc::string::String::new();
+        for i in 0..64 {
+            let c = unsafe { core::ptr::read_volatile(p.add(i)) };
+            if c == 0 { break }
+            if let Some(ch) = char::from_u32(c as u32) { name.push(ch) }
+        }
+        crate::println!("  firmware vendor: {}", name);
+    }
+
+    if !crate::uefi::ready() {
+        let mut mapper = unsafe {
+            crate::memory::page_table(crate::memory::phys_offset())
+        };
+        let mut frames = crate::memory::GlobalFrames;
+        match crate::uefi::prepare(&mut mapper, &mut frames) {
+            Ok(pages) => crate::println!("  mapped {} pages of firmware to themselves", pages),
+            Err(e) => { crate::println!("  {}", e); return }
+        }
+    }
+
+    // One named variable, if asked for one.
+    if let Some(&name) = words.first() {
+        let guid = match words.get(1) {
+            Some(text) => match parse_guid(text) {
+                Some(g) => g,
+                None => { crate::println!("  could not read that as a GUID"); return }
+            },
+            // The global namespace, where the standard variables live.
+            None => crate::uefi::Guid([
+                0x61, 0xDF, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
+                0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]),
+        };
+        match unsafe { crate::uefi::read(&f, name, &guid) } {
+            Ok((data, attrs)) => {
+                crate::println!("  {} = {} bytes, attributes {:#x}", name, data.len(), attrs);
+                crate::println!("    {}", hex_line(&data));
+            }
+            Err(s) => crate::println!("  {}: {}", name, crate::uefi::why(s)),
+        }
+        return;
+    }
+
+    match unsafe { crate::uefi::variables(&f, 400) } {
+        Ok(list) => {
+            crate::println!("  {} variables:", list.len());
+            for v in &list {
+                crate::println!("    {:<34} {}", v.name, v.guid.text());
+            }
+        }
+        Err(s) => crate::println!("  could not list them: {}", crate::uefi::why(s)),
+    }
+}
+
+fn hex_line(data: &[u8]) -> alloc::string::String {
+    let mut s = alloc::string::String::new();
+    for b in data.iter().take(32) {
+        s.push_str(&alloc::format!("{:02x} ", b));
+    }
+    if data.len() > 32 {
+        s.push_str("...");
+    }
+    s
+}
+
+/// A GUID as people write it, back into the bytes UEFI keeps.
+fn parse_guid(text: &str) -> Option<crate::uefi::Guid> {
+    let clean: alloc::vec::Vec<u8> = text.bytes()
+        .filter(|b| b.is_ascii_hexdigit())
+        .collect();
+    if clean.len() != 32 {
+        return None;
+    }
+    let nibble = |b: u8| -> u8 {
+        match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, _ => b - b'A' + 10 }
+    };
+    let mut raw = [0u8; 16];
+    for i in 0..16 {
+        raw[i] = nibble(clean[i * 2]) << 4 | nibble(clean[i * 2 + 1]);
+    }
+    // The first three fields are stored little-endian.
+    raw[0..4].reverse();
+    raw[4..6].reverse();
+    raw[6..8].reverse();
+    Some(crate::uefi::Guid(raw))
 }

@@ -23,7 +23,28 @@ cmds = sys.argv[1:] or ["help", "exit"]
 # the only way to exercise those paths without rebooting the laptop.
 #   set MUNINN_ACCEL=tcg
 ACCEL = os.environ.get("MUNINN_ACCEL", "whpx")
+
+# BIOS by default, because it boots faster and is what every other test
+# has used. --uefi boots the other image through OVMF instead, which is
+# the only way to exercise anything that calls the firmware's runtime
+# services: a BIOS boot leaves none behind, so that code is unreachable
+# here without it.
+UEFI = "--uefi" in sys.argv
+if UEFI:
+    sys.argv.remove("--uefi")
+FIRMWARE = "uefi" if UEFI else "bios"
+OVMF = os.environ.get("MUNINN_OVMF",
+    r"C:/Program Files/qemu/share/edk2-x86_64-code.fd")
 CPU = "max" if ACCEL == "tcg" else "host,+pcid,+invpcid"
+
+if UEFI:
+    # The variable store is copied per run. OVMF writes to it, and a
+    # shared read-only one makes it refuse to boot - while a persistent
+    # one would let a run leave state behind for the next.
+    import shutil
+    VARS = f"{ROOT}/target/ovmf-vars.fd"
+    if not os.path.exists(VARS):
+        shutil.copyfile(r"C:/Program Files/qemu/share/edk2-i386-vars.fd", VARS)
 
 args = [
     QEMU, "-accel", ACCEL, "-smp", "4",
@@ -35,7 +56,10 @@ args = [
     # two through by default, and without them the tagged translation
     # buffer can only be exercised by rebooting the laptop.
     "-cpu", CPU,
-    "-drive", f"format=raw,file={ROOT}/target/muninn-bios.img",
+    *(["-drive", f"if=pflash,format=raw,readonly=on,file={OVMF}",
+       "-drive", f"if=pflash,format=raw,file={ROOT}/target/ovmf-vars.fd"]
+      if UEFI else []),
+    "-drive", f"format=raw,file={ROOT}/target/muninn-{FIRMWARE}.img",
     "-drive", f"file={ROOT}/target/muninn-disk.img,if=none,id=nvm,format=raw",
     "-device", "nvme,serial=muninn0,drive=nvm",
     "-device", "qemu-xhci,id=xhci",
@@ -90,7 +114,7 @@ def refuse_if_stale():
     from. Every entry here is a boot that could otherwise lie.
     """
     pairs = [
-        ("target/muninn-bios.img", ("kernel/src",)),
+        (f"target/muninn-{FIRMWARE}.img", ("kernel/src",)),
         ("target/HELLO.HK", ("userland/hello",)),
         ("target/KERNEL32.SHM", ("userland/kernel32",)),
         ("userland/win/target/x86_64-pc-windows-msvc/release/winhello.exe",

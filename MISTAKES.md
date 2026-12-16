@@ -1018,3 +1018,31 @@ premise, because its firmware omits the table. The emulator found the
 offset bug and the panic, because its firmware publishes one and the
 laptop never runs that path at all. Two machines, two disjoint sets of
 bugs, in code written the same hour.
+
+## A whole boot path that nothing had ever run
+
+Adding UEFI runtime services needed the UEFI image booted, and booting
+it revealed that it never had been. Every check this kernel makes -
+ninety-four of them - had only ever run on the BIOS image, while the
+USB stick on the desk boots through `EFI/boot/bootx64.efi`. Two code
+paths, one of them tested constantly and the other not once.
+
+The first boot through it panicked three lines in: `uefi::remember`
+keeps a `Vec` of the firmware's runtime regions, and I had called it
+from the memory-map section, which runs before the heap is set up. The
+allocator said so plainly - "memory allocation of 64 bytes failed" -
+and the fix was to move the call below `heap::init`, where the memory
+map is still in scope.
+
+A trivial bug. The point is where it was found. It had nothing to do
+with UEFI; any allocation placed there would have done the same thing,
+and it would have gone to the laptop had the emulator not been able to
+boot that path at all. The emulator could not, until `console.py
+--uefi` existed, which took twenty lines and should have existed from
+the first day there were two images.
+
+Worth stating as a rule: if a build produces two artifacts and the
+tests only exercise one, the untested one is not "probably fine", it
+is untested - and it is usually the one that runs on real hardware,
+because real hardware is what has the firmware the other image was
+built for.

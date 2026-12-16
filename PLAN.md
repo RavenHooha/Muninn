@@ -950,6 +950,65 @@ read as strings, and the `Device_ID` for the multiplexer. Both are in
 the 13,774 bytes already decoded.
 
 
+## Reaching the firmware's own variables
+
+Some settings are in no table, no bytecode and behind no ACPI method.
+They are variables in the motherboard's flash, reachable only through
+function pointers UEFI leaves for the operating system.
+
+The case that forced it: this laptop's graphics multiplexer - which
+GPU is physically wired to the panel. `DSTS` reads its state from a
+field called `DGPM`, and nothing writes it. All 228 KB of bytecode
+hold exactly one reference to device `0x00090016` and it is a read.
+The setting itself lives in flash, which is why changing it today
+needs a Windows application and a reboot: Armoury Crate writes flash,
+POST programs the multiplexer and mirrors the answer into `DGPM`.
+
+`uefi.rs` gets there. Three problems, each with one answer:
+
+- **The pointer is not passed in.** `bootloader_api` hands over a
+  memory map, a framebuffer and an RSDP, and not the system table -
+  though the loader plainly has it. So it is found again, by scanning
+  the regions the firmware marked as runtime data for the signature
+  `"IBI SYST"`, then following that candidate's runtime-services
+  pointer and checking *its* signature too. Two signatures agreeing,
+  one reached through the other, is not what stray bytes do.
+
+- **The addresses have to still work.** A kernel may call
+  `SetVirtualAddressMap` once to tell the firmware where it moved the
+  runtime code; ours never does, which is the easier case. The
+  firmware's code is still built for the physical addresses it loaded
+  at, so every runtime region is mapped to itself before any call -
+  all of them, not just the pages in use, because there is no way to
+  learn what firmware code will reach for and no second chance if it
+  reaches somewhere unmapped. That is not a reportable fault. It is a
+  triple fault and the machine restarts.
+
+- **It must not be able to break the boot.** Hence a command and not a
+  boot step. A wrong mapping then costs one crash and a reboot instead
+  of a kernel that no longer starts.
+
+Verified under OVMF: system table at revision 2.70, vendor `EDK II`,
+837 pages mapped, 29 variables enumerated in the correct global GUID
+namespace. `BootOrder` reads back as nine `u16` option numbers matching
+the `Boot0000`-`Boot0008` entries beside it, and `PlatformLang` as
+`65 6e 00`, which is `"en"`. The attribute words differ correctly per
+variable - `BootCurrent` without the non-volatile bit, `BootOrder`
+with it - and that distinction came from the firmware, not from here.
+
+**Reads only.** `SetVariable` is in the table at a known offset and is
+deliberately not wired up. Writing the motherboard's flash with a
+guessed name or value is close to the only thing this kernel could do
+that a power cycle would not undo. The intended route is to capture
+what Armoury Crate writes - dump the variables, change the mode, dump
+again, diff - and then replay a value the firmware itself produced.
+
+It also closed a gap that had been open all along: every check in this
+kernel had only ever run on the BIOS image, while the stick boots UEFI.
+`console.py --uefi` runs the other path through OVMF, and the first
+boot through it found a real bug - `remember` keeps a `Vec` and was
+being called before the heap existed.
+
 Known gaps, all measured and all printed every boot: nineteen
 conditional blocks are stepped over at load time, so a name declared
 inside one is missing until those are evaluated; a method invocation

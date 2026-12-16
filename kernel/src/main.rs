@@ -96,6 +96,7 @@ mod thread;
 pub mod serial;
 pub mod time;
 pub mod tlb;
+pub mod uefi;
 pub mod ui;
 pub mod usb;
 mod vfs;
@@ -163,6 +164,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         .sum();
     println!("  memory        {} regions, {} MiB usable", regions, usable / (1024 * 1024));
 
+
     let Some(phys_offset) = boot_info.physical_memory_offset.into_option() else {
         println!("  no physical memory mapping - cannot continue");
         halt()
@@ -208,6 +210,20 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
             println!("  heap          FAILED: {}", e);
             halt()
         }
+    }
+
+    // The regions the firmware kept for itself. Recorded here and not
+    // earlier for two reasons: the memory map does not outlive this
+    // function, and this keeps a Vec - which the first version of it
+    // did before the heap existed, giving a panic from inside the
+    // allocator three lines into the boot.
+    uefi::remember(&boot_info.memory_regions);
+    let (count, bytes) = uefi::runtime_bytes();
+    if count > 0 {
+        println!("  firmware      kept {} runtime regions, {} KiB of its own code",
+                 count, bytes / 1024);
+    } else {
+        println!("  firmware      kept no runtime regions - a BIOS boot has none");
     }
 
     // From here on the allocator is reachable from anywhere, including
