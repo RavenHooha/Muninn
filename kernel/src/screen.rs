@@ -749,6 +749,52 @@ pub fn overlay(f: impl FnOnce(&mut Screen)) {
     }
 }
 
+/// The screen's measurements, for anybody laying text out on it: width
+/// and height in pixels, then how wide one character is and how tall one
+/// line is. Zeros when there is no screen.
+pub fn geometry() -> (usize, usize, usize, usize) {
+    let _np = crate::thread::NoPreempt::new();
+    match SCREEN.lock().as_ref() {
+        Some(s) => {
+            let (cw, lh) = s.cell();
+            let (w, h) = s.size();
+            (w, h, cw, lh)
+        }
+        None => (0, 0, 0, 0),
+    }
+}
+
+/// Replaces the whole console layer with these lines and a status at the
+/// bottom.
+///
+/// For the pager, which shows text that is not being printed - printing
+/// the transcript would append it to the transcript. The console's own
+/// cursor is left where the text ends so that leaving the pager starts
+/// from a sensible place.
+pub fn paint_page(lines: &[&str], status: &str, margin: usize, line_height: usize) {
+    console(|s| {
+        s.clear();
+        let mut y = margin;
+        for line in lines {
+            s.text_at(margin, y, line, 0xFF);
+            y += line_height;
+        }
+        // The status goes on the last line, dimmer, so it reads as
+        // furniture rather than as part of what is being looked at.
+        let bottom = s.height().saturating_sub(line_height);
+        s.text_at(margin, bottom, status, 0x80);
+        s.touch_all(s.height());
+    });
+}
+
+/// Clears the console and puts the cursor back at the top.
+///
+/// What leaving the pager does. Not a restore - what the console layer
+/// held has gone, because that layer is the only copy of it.
+pub fn reset_console() {
+    console(|s| s.clear());
+}
+
 /// Sends the rows that changed, and nothing else.
 pub fn flush() {
     let _np = crate::thread::NoPreempt::new();

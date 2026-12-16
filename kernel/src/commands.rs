@@ -42,11 +42,47 @@ pub const TABLE: &[Command] = &[
     Command { name: "dns", help: "dns <name> - look a name up", run: dns_cmd },
     Command { name: "fetch", help: "fetch <name> - get a page over TCP", run: fetch_cmd },
     Command { name: "https", help: "https <name> - get a page over TLS", run: https_cmd },
-    Command { name: "roots", help: "the certificate authorities this machine trusts", run: roots_cmd },
+    Command { name: "roots", help: "roots [word] - the certificate authorities this machine trusts", run: roots_cmd },
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
+    Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
+
+/// Pages back through the boot transcript.
+///
+/// The screen has no memory of what left the top, and on a laptop there
+/// is no serial port to have kept a second copy - so a measurement that
+/// scrolled past had effectively not been reported. The transcript is
+/// the same text the screen was shown, so this shows what was there
+/// rather than a reconstruction of it.
+fn log_cmd(words: &[&str], _: &mut Ctx) {
+    let text = crate::pager::transcript();
+    if text.is_empty() {
+        crate::serial_println!("  nothing recorded - the transcript starts with the heap");
+        return;
+    }
+    // With a word after it, show only the lines that contain it. For
+    // finding one number in sixty thousand bytes.
+    let wanted = words.first().copied().unwrap_or("");
+    if wanted.is_empty() {
+        crate::pager::show(&text);
+        return;
+    }
+    let mut kept = alloc::string::String::new();
+    let needle = wanted.to_ascii_lowercase();
+    for line in text.lines() {
+        if line.to_ascii_lowercase().contains(&needle) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    if kept.is_empty() {
+        crate::serial_println!("  nothing in the transcript matches \"{}\"", wanted);
+        return;
+    }
+    crate::pager::show(&kept);
+}
 
 /// Measures what throwing away the cached translations costs.
 ///
@@ -83,8 +119,12 @@ fn date_cmd(_: &[&str], _: &mut Ctx) {
 /// name. Worth being able to read, since it is also the list of
 /// everybody who could impersonate one.
 fn roots_cmd(words: &[&str], _: &mut Ctx) {
-    let filter = words.get(1).copied().unwrap_or("");
-    let argument = filter;
+    // Index nought. The shell hands a command `&parts[1..]`, so the
+    // command's own name is already gone and the first argument is the
+    // first element. This read index one, which meant the filter only
+    // ever saw a *second* argument and `roots digicert` listed
+    // everything - written, shipped, and never once typed.
+    let argument = words.first().copied().unwrap_or("");
     let now = crate::clock::now();
     let wanted = argument.trim();
     let mut shown = 0usize;

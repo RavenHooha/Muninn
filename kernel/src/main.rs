@@ -64,6 +64,7 @@ pub mod msix;
 pub mod net;
 pub mod noise;
 pub mod nvme;
+pub mod pager;
 pub mod pci;
 mod process;
 pub mod pe;

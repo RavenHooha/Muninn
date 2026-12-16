@@ -599,3 +599,25 @@ against the right thing: the obvious version compared the boot against
 the commit the tree is on, which would call a good boot stale the moment
 anything was committed after it, because the stamp is inside the binary
 and so every commit changes the kernel.
+
+## A filter that was written, shipped, and never typed
+
+`roots` lists the certificate authorities in the store, and takes a word
+to narrow the list. The narrowing read `words.get(1)`.
+
+The shell hands a command `&parts[1..]`, so the command's own name is
+already gone by the time it arrives and the first argument is element
+nought. Reading element one meant the filter only ever saw a *second*
+argument, so `roots digicert` ignored the word and listed all
+twenty-three. It went in, got committed, and was never once typed.
+
+The same line was then written again in a new command, where it was
+caught immediately - because that one got exercised: the test was `log
+tlbcost`, and it paged the whole transcript instead of the matching
+lines. One minute of looking found both.
+
+Nothing clever here. Code that has never been run is not finished, and
+"it is only a filter" is exactly the reasoning that leaves it untested -
+the small conveniences are where this happens, because nothing fails
+loudly when they are wrong. They just quietly do the unfiltered thing,
+which looks like working.
