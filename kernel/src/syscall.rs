@@ -470,7 +470,7 @@ extern "C" fn dispatch(r: &mut Regs) {
                 }
                 unsafe {
                     crate::user::spawn_process_with(&name, &line, standard)
-                        .map_or(REFUSED, |n| n as u64)
+                        .map_or(REFUSED, |h| h.as_u64())
                 }
             }
             None => REFUSED,
@@ -548,15 +548,15 @@ extern "C" fn dispatch(r: &mut Regs) {
             None => REFUSED,
         },
         SYS_SPAWN => unsafe {
-            crate::user::spawn_thread(r.rdi, r.rsi).map_or(REFUSED, |n| n as u64)
+            crate::user::spawn_thread(r.rdi, r.rsi).map_or(REFUSED, |h| h.as_u64())
         },
         SYS_JOINED => {
-            if crate::thread::finished(r.rdi as usize) { 1 } else { 0 }
+            if crate::thread::finished(crate::thread::Handle::from_u64(r.rdi)) { 1 } else { 0 }
         }
         // What a finished program exited with. Asked after `joined`
         // says it has; a running one reports zero, which is why the two
         // are separate calls rather than one that tries to mean both.
-        SYS_STATUS => crate::thread::status(r.rdi as usize),
+        SYS_STATUS => crate::thread::status(crate::thread::Handle::from_u64(r.rdi)),
         SYS_SHARE => match name_from_user(r.rdi, r.rsi) {
             Some(name) => {
                 let made = if r.r10 != 0 {
@@ -728,8 +728,8 @@ extern "C" fn dispatch(r: &mut Regs) {
             0 => {
                 // Armed first for the same reason a pipe read is: the
                 // thread may finish between the question and the sleep.
-                crate::thread::arm(crate::thread::Wait::Thread(r.rsi as usize));
-                if crate::thread::finished(r.rsi as usize) {
+                crate::thread::arm(crate::thread::Wait::Thread(crate::thread::Handle::from_u64(r.rsi)));
+                if crate::thread::finished(crate::thread::Handle::from_u64(r.rsi)) {
                     crate::thread::disarm();
                 } else {
                     crate::thread::sleep();

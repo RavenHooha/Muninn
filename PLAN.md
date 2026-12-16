@@ -327,23 +327,15 @@ What is owed now, in the order it matters:
    times by that core's own timer, while the boot processor waited. Four
    processors rather than one pretending.
 
-   Ring 3 on them works, and is not switched on. A program placed on
-   another core ran there: it printed, survived its system calls and
-   exited, on a core that had never run ring 3 before. The stacks that
-   needs are per-core and were already built - each core's task state
-   segment names the stack a ring 3 fault lands on, each has its own
-   system call stack and its own STAR and LSTAR - and the setters for
-   the first two now find this core's block rather than one
-   machine-wide pointer, which they did not before.
-   
-   What stops it being switched on is naming. A thread is identified by
-   its slot, and a slot only means something alongside the core holding
-   it, so a parent joining a child by slot joins the wrong thread
-   entirely - it found one already finished and returned while its child
-   was still printing. Making a thread handle a `(core, slot)` pair
-   rather than a slot is the next piece: roughly six call sites, plus
-   packing the core into `Wait::Thread`. The placement machinery is
-   built and proven; only the handle is too small.
+   Ring 3 on them works and is switched on. A child process starts on
+   another core, runs there, and its parent waits for it and collects
+   its exit status - which is the half that failed the first time. The
+   stacks it needs were per-core already; what was missing was a name.
+
+   A thread is named by a `Handle` carrying a core and a slot, because a
+   slot alone names a different thread on every core. That was known and
+   written in a comment before it was got wrong anyway, and a type is
+   what a comment could not be.
 
    Nothing migrates, by design. A thread lives on the core it was given
    to, which is the half of the arrangement that needs no lock on the

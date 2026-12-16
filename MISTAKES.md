@@ -761,3 +761,9 @@ Both failures are a name used outside the scope it is valid in.
 A type can carry a scope where a comment cannot. A slot that was a
 `(core, slot)` pair could not have been joined on the wrong core, and the
 compiler would have said so.
+
+That is what was built. A thread is now named by a `Handle` holding both,
+and the conversion of thirty-odd call sites was almost entirely the
+compiler pointing at each place a bare number was being used as a name.
+It prints as "3 on core 2" rather than "3", deliberately: printing the
+slot alone is how a reader comes to believe a slot is a name.

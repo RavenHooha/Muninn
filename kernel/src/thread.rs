@@ -132,7 +132,10 @@ impl VectorState {
 pub struct Thread {
     pub ctx: Context,
     pub name: &'static str,
-    pub done: bool,
+    /// Atomic because another core asks. A joiner lives wherever it was
+    /// created and the thread it waits on lives wherever *it* was, so
+    /// "has it finished" is a question asked across cores.
+    pub done: core::sync::atomic::AtomicBool,
     /// Whether this thread has actually given up its core.
     ///
     /// Separate from `waiting` because the two happen at different
@@ -197,7 +200,9 @@ pub struct Thread {
     /// has. A shell needs this: `$?` is the whole point of running a
     /// command, and "it finished" without "it finished with what" is
     /// not enough to decide whether the next command should run.
-    pub status: u64,
+    /// Likewise: an exit status is written by the thread and read by
+    /// whoever joined it, and those are not on the same core.
+    pub status: core::sync::atomic::AtomicU64,
     /// The process this thread is running in ring 3, if any. Null for
     /// a thread that is only ever the kernel's.
     pub process: *mut crate::process::Process,
@@ -248,11 +253,11 @@ impl Thread {
         Self {
             ctx: Context::empty(),
             name,
-            done: false,
+            done: core::sync::atomic::AtomicBool::new(false),
             asleep: core::sync::atomic::AtomicBool::new(false),
             waiting: core::sync::atomic::AtomicU64::new(0),
             waiting_until: 0,
-            status: 0,
+            status: core::sync::atomic::AtomicU64::new(0),
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
             start_arg: 0,
@@ -291,11 +296,11 @@ impl Thread {
         Self {
             ctx: Context { rsp: p as u64 },
             name,
-            done: false,
+            done: core::sync::atomic::AtomicBool::new(false),
             asleep: core::sync::atomic::AtomicBool::new(false),
             waiting: core::sync::atomic::AtomicU64::new(0),
             waiting_until: 0,
-            status: 0,
+            status: core::sync::atomic::AtomicU64::new(0),
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
             start_arg: 0,
@@ -404,6 +409,28 @@ pub fn init() {
     }
 }
 
+/// Looks at a thread on whatever core holds it.
+///
+/// Reads only fields that are atomic, because the core that owns the
+/// thread may be scheduling it at the same moment. Slots never move, so
+/// the reference stays good for as long as it is used.
+fn with_thread<T>(handle: Handle, f: impl FnOnce(&Thread) -> T) -> Option<T> {
+    let cpu = handle.core as usize;
+    if cpu >= crate::percpu::MAX_CPUS {
+        return None;
+    }
+    let at = unsafe { (*(&raw const THREADS))[cpu] };
+    if at.is_null() {
+        return None;
+    }
+    let t = unsafe { &*at };
+    let used = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
+    if (handle.slot as usize) >= used {
+        return None;
+    }
+    t.list[handle.slot as usize].as_ref().map(f)
+}
+
 /// Serialises whoever is filling a slot. Readers never take it - they
 /// rely on `used` rising only after a slot is written - and it is never
 /// held across a context switch, which is what makes it safe to have at
@@ -446,8 +473,9 @@ fn place(th: Thread) -> Option<usize> {
 /// Nothing migrates afterwards - a thread lives on the core it was given
 /// to - which is the simple half of the design and the half that needs
 /// no lock on the scheduling path.
-pub fn spawn_on(cpu: usize, name: &'static str, entry: extern "C" fn() -> !) -> Option<usize> {
+pub fn spawn_on(cpu: usize, name: &'static str, entry: extern "C" fn() -> !) -> Option<Handle> {
     place_on(cpu, Thread::new(name, entry))
+        .map(|slot| Handle { core: cpu as u16, slot: slot as u16 })
 }
 
 /// How many cores have a list, and so could be given a thread.
@@ -481,7 +509,7 @@ pub fn spawn(name: &'static str, entry: extern "C" fn() -> !) {
 /// the argument and the thread block all come from the program, and the
 /// function that lands first has to be told. The value is whatever the
 /// caller wants it to be, read back with `start_arg`.
-pub fn spawn_with(name: &'static str, entry: extern "C" fn() -> !, arg: u64) -> usize {
+pub fn spawn_with(name: &'static str, entry: extern "C" fn() -> !, arg: u64) -> Handle {
     spawn_with_on(which_core(), name, entry, arg)
 }
 
@@ -498,10 +526,13 @@ pub fn spawn_with_on(
     name: &'static str,
     entry: extern "C" fn() -> !,
     arg: u64,
-) -> usize {
+) -> Handle {
     let mut th = Thread::new(name, entry);
     th.start_arg = arg;
-    place_on(cpu, th).unwrap_or(usize::MAX)
+    match place_on(cpu, th) {
+        Some(slot) => Handle { core: cpu as u16, slot: slot as u16 },
+        None => Handle::NONE,
+    }
 }
 
 /// A core other than this one that could take a process, if there is
@@ -535,29 +566,23 @@ pub fn start_arg() -> u64 {
 /// What a finished thread's program exited with. Zero while it runs,
 /// which is indistinguishable from a program that exited with zero -
 /// so ask `finished` first.
-pub fn status(slot: usize) -> u64 {
-    unsafe {
-        let t = threads();
-        t.list.get(slot).and_then(|th| th.as_ref()).map(|th| th.status).unwrap_or(0)
-    }
+pub fn status(handle: Handle) -> u64 {
+    with_thread(handle, |th| th.status.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(0)
 }
 
 /// Records what the program exited with, before the thread is marked
 /// done - a waiter that sees `done` must be able to read the status.
-pub fn set_status(slot: usize, status: u64) {
-    unsafe {
-        let t = threads();
-        if let Some(th) = t.list.get_mut(slot).and_then(|th| th.as_mut()) {
-            th.status = status;
-        }
-    }
+pub fn set_status(handle: Handle, status: u64) {
+    with_thread(handle, |th| {
+        th.status.store(status, core::sync::atomic::Ordering::Release)
+    });
 }
 
-pub fn finished(slot: usize) -> bool {
-    unsafe {
-        let t = threads();
-        t.list.get(slot).and_then(|th| th.as_ref()).map(|th| th.done).unwrap_or(true)
-    }
+/// Whether a thread has finished. True for a handle that names nothing,
+/// so a joiner waiting on a thread that never started does not wait for
+/// ever.
+pub fn finished(handle: Handle) -> bool {
+    with_thread(handle, |th| th.done.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(true)
 }
 
 /// Gives this thread a thread block of its own.
@@ -586,6 +611,58 @@ pub fn set_teb(at: u64) {
 /// from.
 /// What a thread can be waiting for.
 ///
+/// Which thread, and on which core.
+///
+/// A slot alone is not a name. Slot three on core one and slot three on
+/// core two are different threads, and code that passed a slot between
+/// cores joined whichever thread happened to sit at that index - found
+/// it already finished, and returned while the thread it meant to wait
+/// for was still running. That happened, and the comment warning about
+/// it was already written on the function that returned the slot.
+///
+/// So the core travels with the slot, in a type. A comment cannot stop a
+/// caller from using a name outside the scope it is valid in. This can:
+/// there is no longer a bare number to misuse.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Handle {
+    pub core: u16,
+    pub slot: u16,
+}
+
+impl core::fmt::Display for Handle {
+    /// Printed as slot and core together, because printing the slot
+    /// alone is how a reader comes to believe a slot is a name.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.is_none() {
+            return write!(f, "none");
+        }
+        write!(f, "{} on core {}", self.slot, self.core)
+    }
+}
+
+impl Handle {
+    /// No thread. What a failed spawn gives back.
+    pub const NONE: Handle = Handle { core: u16::MAX, slot: u16::MAX };
+
+    pub fn is_none(self) -> bool {
+        self == Handle::NONE
+    }
+
+    /// One number, for crossing into ring 3 and back. A program holds
+    /// this and hands it to `wait` and `status`; what is inside it is
+    /// the kernel's business.
+    pub fn as_u64(self) -> u64 {
+        ((self.core as u64) << 16) | self.slot as u64
+    }
+
+    pub fn from_u64(value: u64) -> Handle {
+        Handle {
+            core: ((value >> 16) & 0xFFFF) as u16,
+            slot: (value & 0xFFFF) as u16,
+        }
+    }
+}
+
 /// Four reasons, which is every reason anything here waits. Deliberately
 /// a closed set rather than a condition variable: a reason that can be
 /// compared for equality is a reason a waker can name, and naming it is
@@ -596,8 +673,8 @@ pub enum Wait {
     PipeData(usize),
     /// Room to appear in a pipe.
     PipeRoom(usize),
-    /// Another thread to finish.
-    Thread(usize),
+    /// Another thread to finish, named by core and slot.
+    Thread(Handle),
     /// A completion to appear on one of the disk's queues.
     ///
     /// The first wait in this kernel woken by a *device* rather than by
@@ -624,7 +701,7 @@ impl Wait {
         let (tag, subject): (u64, u64) = match self {
             Wait::PipeData(n) => (1, n as u64),
             Wait::PipeRoom(n) => (2, n as u64),
-            Wait::Thread(n) => (3, n as u64),
+            Wait::Thread(h) => (3, h.as_u64()),
             Wait::Disk(n) => (4, n as u64),
             Wait::Until(_) => (5, 0),
         };
@@ -642,7 +719,7 @@ impl Thread {
     /// Whether this thread can be given a core.
     fn runnable(&self) -> bool {
         use core::sync::atomic::Ordering;
-        if self.done {
+        if self.done.load(core::sync::atomic::Ordering::Acquire) {
             return false;
         }
         let packed = self.waiting.load(Ordering::Acquire);
@@ -1189,7 +1266,7 @@ pub fn runnable() -> usize {
     unsafe {
         let t = threads();
         let used = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
-        t.list[..used].iter().filter(|th| th.as_ref().is_some_and(|th| !th.done)).count()
+        t.list[..used].iter().filter(|th| th.as_ref().is_some_and(|th| !th.done.load(core::sync::atomic::Ordering::Acquire))).count()
     }
 }
 
@@ -1197,14 +1274,20 @@ pub fn finish() -> ! {
     let which = unsafe {
         let t = threads();
         if let Some(th) = t.list[t.current].as_mut() {
-            th.done = true;
+            th.done.store(true, core::sync::atomic::Ordering::Release);
         }
         t.current
     };
     // Whoever was waiting for this one. Without it a joiner sleeps until
     // the scheduler's no-runnable-threads escape wakes it, which works
     // and takes a whole timeslice to notice.
-    wake(Wait::Thread(which));
+    // Named by core as well as slot: whoever is waiting may be on a
+    // different core, and a bare slot there names somebody else's
+    // thread.
+    wake(Wait::Thread(Handle {
+        core: which_core() as u16,
+        slot: which as u16,
+    }));
     loop {
         yield_now();
         x86_64::instructions::hlt();
@@ -1223,6 +1306,14 @@ pub fn count() -> usize {
 /// number rather than a name.
 pub fn current_slot() -> usize {
     unsafe { threads().current }
+}
+
+/// This thread, named so that another core can find it.
+pub fn current_handle() -> Handle {
+    Handle {
+        core: which_core() as u16,
+        slot: unsafe { threads().current } as u16,
+    }
 }
 
 /// Where to write this thread's ring 3 return point, as an address.
@@ -1251,7 +1342,7 @@ pub fn finish_thread() {
         let t = threads();
         let i = t.current;
         if let Some(th) = t.list[i].as_mut() {
-            th.done = true;
+            th.done.store(true, core::sync::atomic::Ordering::Release);
         }
     }
 }

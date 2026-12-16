@@ -1947,6 +1947,7 @@ fn bring_up(
 
     the_other_cores_can_be_told();
     threads_run_on_other_cores();
+    a_program_on_another_core();
     leases();
 }
 
@@ -2089,6 +2090,60 @@ requested {}, in service {}.", requested, serviced);
     }
     check::record("the disk raises an interrupt", raised > 0,
         "a block read signalled completion through MSI-X");
+}
+
+/// Whether a program runs in ring 3 on a core that is not this one.
+///
+/// The last thing the other cores could not do. Everything it needs was
+/// per-core already - each core's task state segment names the stack a
+/// ring 3 fault lands on, each has its own system call stack and its own
+/// STAR and LSTAR - and this failed once anyway, on the join rather than
+/// the running: a thread named by a slot alone is a different thread on
+/// every core, so the parent waited on whatever sat at that index at
+/// home, found it finished, and returned while its child was still
+/// printing. A handle carries the core now.
+///
+/// Run after the other cores exist, because the suite above this
+/// finishes before the first one is started.
+fn a_program_on_another_core() {
+    serial_println!("");
+    serial_println!("  ---- a program on another core ----");
+
+    if thread::another_core().is_none() {
+        check::absent("a program runs on another core", "no other core has a thread list");
+        return;
+    }
+    let Some(bytes) = vfs::read("LAUNCHER.EXE") else {
+        check::absent("a program runs on another core", "no LAUNCHER.EXE to run");
+        return;
+    };
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record("a program runs on another core", false, "the image was refused");
+            return;
+        }
+    };
+
+    // The program starts a child, and the child is what goes elsewhere.
+    // It exits with 7 only if it waited for that child and got its
+    // status - so the number covers both halves, running there and being
+    // waited for from here.
+    let phys_offset = memory::phys_offset();
+    let mut frames = memory::GlobalFrames;
+    match user::run_pe(phys_offset, &mut frames, &image, &bytes) {
+        Some(7) => {
+            serial_println!("  it ran, its child ran elsewhere, and the wait came back");
+            check::record("a program runs on another core", true,
+                "ring 3 on a core that had never run it, joined from this one");
+        }
+        other => {
+            serial_println!("  exited with {:?}", other);
+            check::record("a program runs on another core", false,
+                "ring 3 elsewhere did not come back cleanly");
+        }
+    }
 }
 
 /// Whether a thread put on another core actually runs there.

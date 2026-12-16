@@ -2241,7 +2241,7 @@ extern "C" fn user_thread_start() -> ! {
 ///
 /// # Safety
 /// Called from a system call, with a process current.
-pub unsafe fn spawn_thread(entry: u64, arg: u64) -> Option<usize> {
+pub unsafe fn spawn_thread(entry: u64, arg: u64) -> Option<crate::thread::Handle> {
     let process = crate::process::current_ptr();
     if process.is_null() {
         return None;
@@ -2312,7 +2312,7 @@ extern "C" fn process_runner() -> ! {
     // Before `finish`, which is what a waiter watches: a waiter that saw
     // the thread end and then read the status would race the write.
     crate::thread::set_status(
-        crate::thread::current_slot(),
+        crate::thread::current_handle(),
         status.unwrap_or(u64::MAX),
     );
     unsafe { release(process, &mut crate::memory::GlobalFrames) };
@@ -2340,7 +2340,7 @@ extern "C" fn process_runner() -> ! {
 ///
 /// # Safety
 /// Called from a system call, with the caller's tables active.
-pub unsafe fn spawn_process(name: &str, command_line: &str) -> Option<usize> {
+pub unsafe fn spawn_process(name: &str, command_line: &str) -> Option<crate::thread::Handle> {
     unsafe { spawn_process_with(name, command_line, [0, 0, 0]) }
 }
 
@@ -2358,7 +2358,7 @@ pub unsafe fn spawn_process_with(
     name: &str,
     command_line: &str,
     standard: [u64; 3],
-) -> Option<usize> {
+) -> Option<crate::thread::Handle> {
     let bytes = crate::vfs::read(name)?;
 
     // Which loader, decided by what the file actually is rather than by
@@ -2430,28 +2430,22 @@ pub unsafe fn spawn_process_with(
         *(*p).mappings.lock() = inherited;
         *(*p).descriptors.lock() = descriptors;
     }
-    // A child stays on its parent's core, and must until a thread can be
-    // named across cores.
+    // A child goes on another core when there is one.
     //
-    // Putting one elsewhere worked, as far as running goes: it executed
-    // in ring 3 on a core that had never run any, printed, survived its
-    // system calls and exited. Each core already has what that needs -
-    // its own task state segment naming the stack a ring 3 fault lands
-    // on, its own system call stack, its own STAR and LSTAR.
+    // This was tried once before and reverted. Running there was never
+    // the problem - the program printed, survived its system calls and
+    // exited on a core that had never run ring 3. What broke was the
+    // parent waiting for it: a thread was named by a slot, and a slot
+    // names a different thread on every core, so the parent joined
+    // whatever sat at that index on its own core, found it finished, and
+    // returned while its child was still printing.
     //
-    // What broke was the parent waiting for it. A thread is named by its
-    // slot, and a slot only means something alongside the core holding
-    // it: slot two on core zero is a different thread from slot two on
-    // core two. So the parent joined the wrong thread, found it already
-    // finished, and returned while its child was still printing - the
-    // two outputs interleaved in the log, which is how it was caught.
-    //
-    // That caveat was written on `spawn_with_on` before this was tried,
-    // and writing it did not stop it being tried. Making a thread handle
-    // a core and a slot rather than a slot alone is the work this waits
-    // on; the machinery to place one elsewhere is already here and
-    // already proven.
-    let which = crate::thread::spawn_with("program", process_runner, process);
+    // A handle now carries the core with the slot, so there is no longer
+    // a bare number to use in the wrong place.
+    let which = match crate::thread::another_core() {
+        Some(cpu) => crate::thread::spawn_with_on(cpu, "program", process_runner, process),
+        None => crate::thread::spawn_with("program", process_runner, process),
+    };
     crate::serial_println!("  started {} as thread {}", name, which);
     Some(which)
 }
