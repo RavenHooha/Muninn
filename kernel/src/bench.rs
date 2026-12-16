@@ -507,8 +507,19 @@ fn counted_by_the_hardware() {
     serial_println!("  counters live: {} cycles by the counter over {} by the clock",
         ticked, spent);
 
+    // Counted as *walks*, not as reloads.
+    //
+    // The reload count was the first thing measured and it came back the
+    // same flushed or not, which looked like the counter being wrong and
+    // was the counter being right: the first-level buffer holds 64
+    // entries, so a chain of 256 pages misses it on every access either
+    // way. What a flush changes is not whether the first level has the
+    // translation - it never does - but whether the second level does,
+    // or whether the processor has to walk four levels of page table to
+    // find it. That walk is the cost, and it has its own unit mask,
+    // identified below by what it does rather than by a table.
     serial_println!("");
-    serial_println!("     pages   reloads kept  reloads flushed   expected   cycles each");
+    serial_println!("     pages    walks kept   walks flushed   expected   cycles per walk");
     for &count in &[256usize, 1024, 2048, 3072, 4096] {
         if count > mapped {
             continue;
@@ -521,20 +532,36 @@ fn counted_by_the_hardware() {
             where_now = next;
         }
 
-        let (kept_cycles, kept_reloads) = measure(crate::pmu::L1_DTLB_RELOAD, count, false);
-        let (flush_cycles, flush_reloads) = measure(crate::pmu::L1_DTLB_RELOAD, count, true);
+        let event = crate::pmu::L1_DTLB_RELOAD_4K_L2_MISS;
+        let (kept_cycles, kept_walks) = measure(event, count, false);
+        let (flush_cycles, flush_walks) = measure(event, count, true);
 
-        let extra_reloads = flush_reloads.saturating_sub(kept_reloads);
+        let extra_walks = flush_walks.saturating_sub(kept_walks);
         let extra_cycles = flush_cycles.saturating_sub(kept_cycles);
-        let each = if extra_reloads > 0 { extra_cycles / extra_reloads } else { 0 };
-        serial_println!("  {:>8}  {:>12}  {:>15}  {:>9}  {:>11}",
-            count, kept_reloads, flush_reloads, count, each);
+        let each = if extra_walks > 0 { extra_cycles / extra_walks } else { 0 };
+        serial_println!("  {:>8}  {:>12}  {:>15}  {:>9}  {:>15}",
+            count, kept_walks, flush_walks, count, each);
     }
 
-    // And the split by whether the second-level buffer had the entry,
-    // which is where the cost difference lives: one is a few cycles, the
-    // other is a walk down four levels of page table.
+    // Which unit mask means what, decided by what the bits do rather
+    // than by what a table says they do.
+    //
+    // This is here because the first attempt took the eight bits of this
+    // event's unit mask from documentation and got a split that did not
+    // add up to the total it was split from. Rather than find better
+    // documentation: the test knows what should happen. Walking a chain
+    // longer than the first-level buffer but shorter than the second
+    // means every access reloads the first level - which is why the
+    // reload totals above are the same flushed or not - and the
+    // difference is where the reload comes *from*. Emptying the buffer
+    // forces a walk down the page tables; not emptying it does not.
+    //
+    // So the bit that reads near zero when nothing was flushed and near
+    // the page count when something was is the one that counts walks.
+    // No manual required, and the answer is checkable against a number
+    // known in advance.
     serial_println!("");
+    serial_println!("  ---- which unit mask is which, by experiment ----");
     let count = 2048.min(mapped);
     let mut where_now = 0usize;
     for _ in 0..count {
@@ -542,16 +569,41 @@ fn counted_by_the_hardware() {
         unsafe { at(where_now).write_volatile(at(next) as usize) };
         where_now = next;
     }
-    let (_, all) = measure(crate::pmu::L1_DTLB_RELOAD, count, true);
-    let (_, l2_hit) = measure(crate::pmu::L1_DTLB_RELOAD_4K_L2_HIT, count, true);
-    let (_, l2_miss) = measure(crate::pmu::L1_DTLB_RELOAD_4K_L2_MISS, count, true);
-    serial_println!("  over {} pages after a flush:", count);
-    serial_println!("    {:<34} {:>10}", crate::pmu::L1_DTLB_RELOAD.name, all);
-    serial_println!("    {:<34} {:>10}", crate::pmu::L1_DTLB_RELOAD_4K_L2_HIT.name, l2_hit);
-    serial_println!("    {:<34} {:>10}", crate::pmu::L1_DTLB_RELOAD_4K_L2_MISS.name, l2_miss);
-    let split = l2_hit + l2_miss;
-    if all > 0 && (split > all + all / 8 || split + all / 8 < all) {
-        serial_println!("    the two do not add up to the total, so the unit masks are");
-        serial_println!("    wrong - believe the total and not the split.");
+    serial_println!("  {} pages, so {} reloads expected either way", count, count);
+    serial_println!("     umask   translations kept   after a flush   reads as");
+    let mut sum_kept = 0u64;
+    let mut sum_flushed = 0u64;
+    for bit in 0..8u8 {
+        let umask = 1u8 << bit;
+        let event = crate::pmu::AmdEvent { event: 0x045, umask, name: "" };
+        let (_, kept) = measure(event, count, false);
+        let (_, flushed) = measure(event, count, true);
+        sum_kept += kept;
+        sum_flushed += flushed;
+        // A tenth of the page count is the line between "this bit is
+        // where the traffic went" and "this bit saw nothing".
+        let floor = (count as u64) / 10;
+        let reads = if kept <= floor && flushed <= floor {
+            "nothing"
+        } else if flushed > kept.saturating_mul(2) {
+            "the walks a flush forces"
+        } else if kept > flushed.saturating_mul(2) {
+            "entries the second level still had"
+        } else {
+            "reloads either way, so not about the flush"
+        };
+        serial_println!("  {:>8}  {:>17}  {:>14}  {}",
+            alloc::format!("{:#04x}", umask), kept, flushed, reads);
+    }
+    let (_, all_kept) = measure(crate::pmu::L1_DTLB_RELOAD, count, false);
+    let (_, all_flushed) = measure(crate::pmu::L1_DTLB_RELOAD, count, true);
+    serial_println!("      0xff  {:>17}  {:>14}  every bit at once", all_kept, all_flushed);
+    serial_println!("     bits summed: {} kept, {} flushed", sum_kept, sum_flushed);
+    if all_flushed > 0 && (sum_flushed > all_flushed + all_flushed / 8
+        || sum_flushed + all_flushed / 8 < all_flushed)
+    {
+        serial_println!("  The eight bits do not sum to all eight set, so this event's");
+        serial_println!("  unit mask is not eight independent categories and the rows");
+        serial_println!("  above cannot be read as a breakdown.");
     }
 }
