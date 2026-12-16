@@ -359,6 +359,17 @@ unsafe fn small_int(body: &[u8], j: &mut usize) -> Option<u16> {
 }
 
 impl PowerOff {
+    /// The two sleep-type values, as the pattern scraper found them.
+    ///
+    /// Exposed so the bytecode interpreter can be checked against them.
+    /// The scraper and the interpreter reach `_S5_` by entirely
+    /// different means - one searches the bytes for a name, the other
+    /// walks the namespace - so agreement is worth something, and
+    /// disagreement means one of them is wrong and both get looked at.
+    pub fn sleep_types(&self) -> (u16, u16) {
+        (self.slp_typ_a, self.slp_typ_b)
+    }
+
     /// Turns the machine off. Does not return if it works.
     ///
     /// # Safety

@@ -45,6 +45,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "roots", help: "roots [word] - the certificate authorities this machine trusts", run: roots_cmd },
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
+    Command { name: "aml", help: "aml [name] - read the firmware's bytecode and say what is in it", run: aml_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
@@ -106,6 +107,68 @@ fn tlbcost_cmd(_: &[&str], _: &mut Ctx) {
 /// much of an interpreter that takes is a question the bytecode itself
 /// answers. So it can be written to the stick and read somewhere with
 /// room to think.
+/// Reads the DSDT and the SSDTs and says what the namespace holds.
+///
+/// With a name, looks that one name up instead. Names are written as
+/// the firmware writes them: `\\_SB.PCI0`, four characters a segment.
+fn aml_cmd(words: &[&str], _: &mut Ctx) {
+    let Some(rsdp) = crate::acpi::rsdp() else {
+        crate::serial_println!("  the firmware gave no root pointer");
+        return;
+    };
+    let before = crate::heap::room().0;
+    let space = crate::aml::load_everything(crate::memory::phys_offset(), rsdp);
+    let after = crate::heap::room().0;
+
+    if let Some(&name) = words.first() {
+        crate::serial_println!("  {}", space.describe(name));
+        // The children too, since looking a device up and being told it
+        // exists is less use than being told what it offers.
+        if let Some(node) = space.find(name) {
+            for &child in &space.nodes[node].children {
+                let path = space.full_name(child);
+                crate::serial_println!("    {}", space.describe(&path));
+            }
+        }
+        return;
+    }
+
+    for line in space.report().lines() {
+        crate::serial_println!("  {}", line);
+    }
+    crate::serial_println!("  namespace    {} KiB of heap", (before - after) / 1024);
+
+    // The check. `_S5_` is read twice by two unrelated methods, and
+    // they have to say the same thing.
+    match (space.find("\\_S5_"), crate::acpi::power_off()) {
+        (Some(node), Some(off)) => {
+            let scraped = off.sleep_types();
+            if let crate::aml::Kind::Named(crate::aml::Value::Package(p)) =
+                &space.nodes[node].kind
+            {
+                let a = p.first().map(|v| v.as_int()).unwrap_or(0) as u16;
+                let b = p.get(1).map(|v| v.as_int()).unwrap_or(0) as u16;
+                if (a, b) == scraped {
+                    crate::serial_println!(
+                        "  _S5_         interpreter and byte scraper agree: {}, {}", a, b);
+                } else {
+                    crate::serial_println!(
+                        "  _S5_         DISAGREE - walked {},{} but scraped {},{}",
+                        a, b, scraped.0, scraped.1);
+                }
+            } else {
+                crate::serial_println!("  _S5_         found, but not as a package");
+            }
+        }
+        (None, Some(off)) => {
+            let (a, b) = off.sleep_types();
+            crate::serial_println!(
+                "  _S5_         NOT in the namespace, though the scraper found {},{}", a, b);
+        }
+        _ => crate::serial_println!("  _S5_         nothing to compare against"),
+    }
+}
+
 fn acpi_cmd(words: &[&str], _: &mut Ctx) {
     let Some(rsdp) = crate::acpi::rsdp() else {
         crate::serial_println!("  the firmware gave no root pointer");

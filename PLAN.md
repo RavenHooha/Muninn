@@ -742,3 +742,71 @@ that the compatibility layer *is* the project, and FreeBSD built theirs on a
 kernel that already had threads, virtual memory, DMA mapping, interrupt routing
 and PCI power management. Stage 1 and 2 build exactly those, which is the
 argument for the ordering rather than against the goal.
+
+### The firmware's bytecode
+
+Nothing about this machine's two graphics adapters can be controlled
+without running AML. Which adapter owns the panel, whether either can be
+powered down, what the battery charges to, how fast the fans turn - all
+of them are methods written by the firmware vendor and left in tables
+for the operating system to execute. There is no register for any of it
+and no other way in.
+
+**Stage one, done: the namespace.** All twenty-one tables on this laptop
+- 228,391 bytes of bytecode - parse, with every term list running to its
+end and no opcode left unhandled. That yields 3,695 names: 172 devices,
+1,223 methods, 979 fields and 1,205 values. Nothing is executed; a
+method is recorded as a range into its table, not copied.
+
+What it found, that the rest of this plan depends on:
+
+- `\_SB.ATKD.WMNB`, 3 arguments, 5,060 bytes - the method `asus-wmi`
+  calls on Linux, and the way the MUX gets switched without Armoury
+  Crate or a Windows install.
+- `_ON_` and `_OFF` power methods under the PCIe root ports and under
+  `GP17.VGA_`, which is the integrated adapter - the handle for turning
+  either card off.
+- `_DSM` on the root ports, which is how Optimus-style switching is
+  asked for.
+- **No `EmbeddedControl` regions at all**, on any of the twenty-one
+  tables. An embedded-controller driver had been assumed to be a
+  prerequisite for fans and battery. It is not one, on this machine.
+
+How it is known to be right rather than merely plausible. A parser that
+loses its place does not stop; it reads on and reports a namespace full
+of things that look like names. So three independent checks:
+
+1. `unread`, printed every boot, is the number of bytes a term list gave
+   up on. It is zero. Most of the parser's development was spent getting
+   it there, and the first version read five per cent of the main table
+   while reporting nothing wrong.
+2. `_S5_` - the pair of values that tells the chipset to cut power - is
+   already read by an older scraper that searches the bytes for four
+   characters and knows nothing of the namespace. The two routes have
+   nothing in common and must agree on the numbers. That is a boot
+   check, and it passes.
+3. The independent survey done off the machine said WMNB is 5,060 bytes
+   with 3 arguments. The walker agrees exactly.
+
+**Stage two, next: the executor.** Evaluating a method body - the
+arithmetic, the control flow, locals and arguments, and reads and writes
+through fields into memory and ports. The opcode table the loader needed
+is the same one the executor needs, so it already exists. Twenty-nine
+regions whose address is an expression rather than a constant stay
+unreadable until this lands.
+
+**Stage three: calling WMNB.** With arguments the firmware recognises,
+to read and set `gpu_mux_mode`. At that point the MUX can be switched
+from this kernel.
+
+Known gaps, both measured and both printed every boot: nineteen
+conditional blocks are stepped over at load time, so any name declared
+inside one is missing until the executor can evaluate the condition;
+and a method invocation inside an expression can only be stepped over
+correctly when the method is already in the namespace, which is why the
+namespace is built before anything runs.
+
+`tools/amlcheck` compiles `kernel/src/aml.rs` for this computer and
+runs it against tables dumped by `acpi dump`, so a parser change is
+tested in a second instead of a reboot. It builds the kernel's own file,
+not a copy.

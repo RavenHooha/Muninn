@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod acpi;
 pub mod asn1;
 pub mod apic;
+pub mod aml;
 pub mod bench;
 pub mod bigint;
 pub mod cat;
@@ -510,6 +511,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         } else {
             serial_println!("  no acpi power-off method - the button is the only way");
         }
+        firmware_bytecode(phys_offset, rsdp);
         if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
             bring_up(&t, phys_offset, &mut mapper, frames);
             parallel(percpu::installed() as u32);
@@ -2177,6 +2179,70 @@ fn memory_a_device_can_reach(
         honest);
     check::record("memory a device can reach", honest,
         "written through its own mapping, read back through the physical one");
+}
+
+/// Reads the firmware's bytecode and checks the walk was real.
+///
+/// The hard part of a parser for a format nobody can read by eye is
+/// knowing whether it worked. A parser that loses its place does not
+/// stop - it keeps reading, treats whatever comes next as a name, and
+/// hands back a namespace full of things that look like names and are
+/// not. Counts alone cannot tell the two apart.
+///
+/// So this leans on a second opinion. `_S5_` - the pair of values that
+/// tell the chipset to cut power - is already read by a scraper that
+/// searches the bytes for the four characters and decodes what follows.
+/// That scraper knows nothing about the namespace. The interpreter
+/// knows nothing about the scraper. They start from the same table and
+/// arrive by routes with nothing in common, so when they agree on the
+/// numbers, the walk got somewhere real.
+///
+/// It is not proof of every name. It is proof that the path to one
+/// known name was walked correctly, which is what there is to have at
+/// this stage, and considerably more than a count.
+fn firmware_bytecode(phys_offset: x86_64::VirtAddr, rsdp: u64) {
+    serial_println!("");
+    serial_println!("  ---- the firmware's bytecode ----");
+
+    let space = aml::load_everything(phys_offset, rsdp);
+    for line in space.report().lines() {
+        serial_println!("  {}", line);
+    }
+
+    // Names this kernel will need, reported whether or not they are
+    // there - a machine without them is a machine to find out about
+    // now rather than when something tries to use one.
+    for wanted in ["\\_SB", "\\_SB.PCI0", "\\_S5_", "\\_SB.ATKD.WMNB"] {
+        serial_println!("  {}", space.describe(wanted));
+    }
+
+    let walked = space.find("\\_S5_").and_then(|node| {
+        match &space.nodes[node].kind {
+            aml::Kind::Named(aml::Value::Package(p)) => Some((
+                p.first().map(|v| v.as_int()).unwrap_or(0) as u16,
+                p.get(1).map(|v| v.as_int()).unwrap_or(0) as u16,
+            )),
+            _ => None,
+        }
+    });
+    let scraped = acpi::power_off().map(|off| off.sleep_types());
+
+    match (walked, scraped) {
+        (Some(w), Some(s)) => {
+            serial_println!("  walked the namespace to _S5_ and got {}, {}", w.0, w.1);
+            serial_println!("  the byte scraper independently got  {}, {}", s.0, s.1);
+            check::record("the bytecode namespace is real", w == s,
+                "two unrelated routes to _S5_ agree on the sleep types");
+        }
+        // Not a failure of the interpreter: a machine may have no
+        // `_S5_` at all, and then there is nothing to check against.
+        (_, None) => serial_println!("  no scraped sleep types to check the walk against"),
+        (None, Some(_)) => {
+            serial_println!("  _S5_ is not in the namespace, but the scraper found it");
+            check::record("the bytecode namespace is real", false,
+                "the walk never reached a name the scraper found in the same table");
+        }
+    }
 }
 
 /// What this machine has for drawing, in as much detail as asking costs.

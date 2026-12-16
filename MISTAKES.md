@@ -810,3 +810,55 @@ module, before it had a chance to be a bug. That is the move. When a
 single-core assumption is being lifted, the first step is finding every
 other place that made it, because they were all written by someone who
 knew it was temporary and trusted a note to carry that forward.
+
+## A parser that reported success on five per cent of the table
+
+The namespace walker was written, compiled, and reported this about the
+laptop's main firmware table:
+
+    names        107
+                 0 devices, 6 methods, 19 fields, 75 values
+
+The table is 49,801 bytes and holds 1,733 names, 146 devices and 435
+methods. The walker had read 2,428 bytes of it and stopped. Nothing in
+that report says so. Every number in it is true; there are indeed 107
+names and 6 methods, and had the table been small that is exactly what a
+healthy run would look like.
+
+The cause was one decision made while writing it. A term list can hold
+declarations and statements, and the first version handled declarations
+and gave up at the first statement, on the reasoning that skipping one
+correctly needs the whole opcode table and guessing a length is worse
+than stopping. That reasoning is right. What it missed is that the very
+first byte of that table is `0xA0` - an `If` - and the second term is
+another, and after those the walker had one hundred and seven names and
+a clean exit.
+
+Two things to take from it.
+
+The first is about instrumenting. I had written, in the file's own doc
+comment, that "a parser that loses its place does not fail - it carries
+on reading whatever comes next, and the result is a namespace full of
+plausible nonsense," and that "the counts are the check". Then I printed
+counts that cannot distinguish a table fully read from a table abandoned
+at byte 2,428. The counter that found this in one run was four lines:
+record where a term list stops and how many bytes were left. The report
+now leads with `unread nothing - every term list ran to its end`,
+because that is the only line in it that can fail.
+
+A count of what was found cannot tell you what was missed. Measure the
+gap, not the haul.
+
+The second is about where the real fix was. Skipping a statement
+correctly does need the whole opcode table - that part was true - and
+the executor needs that table anyway. So the "expensive" fix was work
+already on the list, and doing it turned the honest refusal into a full
+read of all twenty-one tables with no unhandled opcodes at all. When a
+shortcut is taken because the proper thing looks expensive, it is worth
+checking whether the proper thing is already owed.
+
+Also built, afterwards: `tools/amlcheck`, which compiles
+`kernel/src/aml.rs` for this computer and runs it on tables dumped off
+the laptop. Every iteration above would have cost a reboot. It cost a
+second instead, and the harness builds the kernel's own file rather
+than a copy, so it cannot drift away from what actually ships.
