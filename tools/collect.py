@@ -51,18 +51,13 @@ def summarise(text):
     return keep
 
 
-def built_stamp():
-    """Which build the tree would produce right now."""
+def kernel_carries(path, stamp):
+    """Whether a kernel image was built with that stamp in it."""
     try:
-        commit = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
-        dirty = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
-    except Exception:
+        with open(path, "rb") as f:
+            return stamp.encode() in f.read()
+    except OSError:
         return None
-    return commit + "+changes" if dirty else commit
 
 
 def booted_stamp(text):
@@ -112,21 +107,43 @@ def main():
     # only the first had been run. Every check passed. The only sign was
     # lines missing from a log that otherwise read as a clean pass, and
     # that had to be noticed by eye.
+    # Two separate questions, asked separately because the answers mean
+    # different things.
+    #
+    # First: did this boot run the kernel that is on the stick now? If
+    # not, the stick was rewritten after the boot and the log is about
+    # something else.
+    #
+    # Second: does the stick's kernel match the one the build produced?
+    # That is the question that was answered wrongly this morning.
+    #
+    # The comparison is against the stick rather than against the commit
+    # the tree is on, because the stamp is baked into the kernel - so
+    # every commit changes the binary, including a commit that only
+    # touches a comment. Comparing to the tree would call a perfectly
+    # good boot stale as soon as anything at all was committed after it.
     booted = booted_stamp(text)
-    want = built_stamp()
+    print("")
     if booted is None:
-        print("")
-        print("  this log does not say which build it is - so it is from a kernel")
-        print("  older than the one that started stamping itself. Run tools/stick.py")
-        print("  and boot again if the new work is what was being tested.")
-    elif want is not None and booted != want:
-        print("")
-        print(f"  THIS BOOT RAN {booted}, THE TREE IS NOW {want}")
-        print("  Whatever was being tested, this log does not show it. Run")
-        print("  tools/stick.py and boot again.")
-    elif want is not None:
-        print("")
-        print(f"  build {booted} - the kernel that booted is the tree as it stands")
+        print("  this log does not say which build it is, so it is from a kernel")
+        print("  older than the one that started stamping itself. If the new work")
+        print("  is what was being tested: tools/stick.py, then boot again.")
+        return
+    print(f"  this boot ran build {booted}")
+
+    on_stick = os.path.join(stick, "kernel-x86_64")
+    if kernel_carries(on_stick, booted) is False:
+        print("  the stick now holds a different kernel than the one that booted -")
+        print("  it was rewritten since, so this log is about the older one.")
+
+    built = os.path.join(ROOT, "kernel/target/x86_64-unknown-none/release/muninn-kernel")
+    if os.path.exists(built) and os.path.exists(on_stick):
+        same = open(built, "rb").read() == open(on_stick, "rb").read()
+        if not same:
+            print("  THE STICK DOES NOT MATCH THE BUILD. Run tools/stick.py and boot")
+            print("  again - whatever was being tested, this log does not show it.")
+        else:
+            print("  and the stick matches the build, so that is the current kernel")
 
 
 if __name__ == "__main__":

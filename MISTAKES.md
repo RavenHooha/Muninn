@@ -554,3 +554,48 @@ recognising it. And the untested new code is the obvious suspect and is
 not always the culprit; the thing it talks to had a switch in it,
 already in the repository, already read, in a line whose comment
 explained the other bit in the same word.
+
+## A boot that tested the wrong kernel and said so about nothing
+
+A hardware boot came back with seventy-one checks passing and no sign of
+anything wrong. It had also tested none of the day's work.
+
+Building the bootable image and putting it on the USB stick are two
+separate commands. `cargo run -p xtask` had been run perhaps a dozen
+times over a long session; `tools/stick.py` had not been run once. So
+the stick still held the kernel from the night before, and the boot
+exercised the previous day's code - correctly, and completely
+pointlessly.
+
+Nothing announced it. The log read as a clean pass. The only evidence
+was lines that should have been in it and were not: no clock, no root
+store, no `tagged tlb`. That had to be noticed by eye, by someone who
+already knew what the log was supposed to contain.
+
+That is the most expensive shape of mistake in this project, because
+each hardware boot costs a reboot and a walk back to the desk, and this
+one spent that for nothing.
+
+The fix is that the kernel now prints the commit it was built from.
+`tools/collect.py` reads it back and compares the booted kernel against
+the one on the stick and the one in the build directory, so a stale boot
+says so in words.
+
+Then the fix was wrong on its first outing, in exactly the way it exists
+to catch. The build script found the commit itself and asked cargo to
+re-run when `.git/HEAD` changed - which sounds right and is not.
+Committing on a branch does not touch HEAD; HEAD holds `ref:
+refs/heads/main` and it is the ref underneath that moves. So the kernel
+written to the stick claimed to be the commit before the one it was
+built from, and that was only caught by checking the string in the
+binary rather than trusting the mechanism that had just been built.
+Now the build runner works the stamp out and hands it over as an
+environment variable, which cargo compares by value.
+
+Two things worth keeping. A verification step is code, and new code is
+wrong until it has been checked - including, especially, code whose job
+is to tell you when something is wrong. And the comparison has to be
+against the right thing: the obvious version compared the boot against
+the commit the tree is on, which would call a good boot stale the moment
+anything was committed after it, because the stamp is inside the binary
+and so every commit changes the kernel.
