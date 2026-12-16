@@ -463,10 +463,17 @@ static MAIL: spin::Mutex<[Mailbox; PORTS]> = spin::Mutex::new(
 );
 
 /// Claims a port so datagrams for it are kept rather than dropped.
+///
+/// A port already taken is refused rather than shared. It used to say
+/// yes, on the grounds that the caller gets what it asked for - but two
+/// name lookups that picked the same port then shared one mailbox, each
+/// could take the other's answer, and whichever finished first unbound
+/// it from under the other. The symptom is a name that does not resolve
+/// for no reason, intermittently, which is the worst kind.
 pub fn bind_udp(port: u16) -> bool {
     let mut mail = MAIL.lock();
-    if mail.iter().any(|m| m.port == port) {
-        return true;
+    if port == 0 || mail.iter().any(|m| m.port == port) {
+        return false;
     }
     for m in mail.iter_mut() {
         if m.port == 0 {
@@ -568,6 +575,10 @@ pub fn send_udp(to: [u8; 4], to_port: u16, from_port: u16, payload: &[u8]) -> bo
 pub fn dhcp(ms: u64) -> bool {
     const CLIENT: u16 = 68;
     const SERVER: u16 = 67;
+    // Released first, because this runs once at boot and again whenever
+    // somebody asks - and a port that is already ours is now refused
+    // rather than shared, so asking twice would fail the second time.
+    unbind_udp(CLIENT);
     if !bind_udp(CLIENT) {
         return false;
     }
@@ -711,6 +722,9 @@ pub fn dotted(ip: [u8; 4]) -> alloc::string::String {
 /// following compression, and a message that points at itself has to be
 /// refused rather than followed.
 pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
+    if let Some(known) = cached(name) {
+        return Some(known);
+    }
     let server = *RESOLVER.lock();
     if server == [0; 4] || name.is_empty() || name.len() > 253 {
         return None;
@@ -718,8 +732,19 @@ pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
     // A port of our own, high enough not to collide with anything that
     // listens, and different each time so a late answer to an earlier
     // question is not taken for this one's.
-    let port = 40_000 + (next_id() % 20_000);
-    if !bind_udp(port) {
+    // Somewhere nothing listens, and a different one each time so a late
+    // answer to an earlier question is not taken for this one's. Tried
+    // several times, because a port in use is now refused rather than
+    // shared.
+    let mut port = 0u16;
+    for _ in 0..16 {
+        let candidate = 40_000 + (next_id() % 20_000);
+        if bind_udp(candidate) {
+            port = candidate;
+            break;
+        }
+    }
+    if port == 0 {
         return None;
     }
 
@@ -763,7 +788,47 @@ pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
         crate::time::spin_ms(1);
     };
     unbind_udp(port);
+    if let Some(address) = found {
+        remember(name, address);
+    }
     found
+}
+
+/// What has been looked up already.
+///
+/// Eight names, replaced oldest-first. Not because memory is short but
+/// because a resolver on a home router answers a burst of questions less
+/// reliably than a few - which is how a name that resolved a minute ago
+/// comes back as "did not resolve" for no reason anybody can see.
+const NAMES: usize = 8;
+static KNOWN: spin::Mutex<[(alloc::string::String, [u8; 4]); NAMES]> = spin::Mutex::new(
+    [const { (alloc::string::String::new(), [0u8; 4]) }; NAMES],
+);
+static NEXT_NAME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn cached(name: &str) -> Option<[u8; 4]> {
+    let known = KNOWN.lock();
+    known
+        .iter()
+        .find(|(held, _)| held.as_str() == name)
+        .map(|(_, address)| *address)
+}
+
+fn remember(name: &str, address: [u8; 4]) {
+    let mut known = KNOWN.lock();
+    if known.iter().any(|(held, _)| held.as_str() == name) {
+        return;
+    }
+    let at = NEXT_NAME.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % NAMES;
+    known[at] = (alloc::string::String::from(name), address);
+}
+
+/// Forgets everything, for a machine whose network has changed under it.
+pub fn forget_names() {
+    let mut known = KNOWN.lock();
+    for entry in known.iter_mut() {
+        *entry = (alloc::string::String::new(), [0; 4]);
+    }
 }
 
 /// Steps past a name, following compression. Returns where the next
