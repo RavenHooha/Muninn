@@ -277,16 +277,29 @@ a CR3 reload, only ever affected the core that ran it, so a kernel
 mapping changed on one core was never dropped from another's cache.
 Nothing had ever told another core anything.
 
-**The tagging itself is unexercised.** Neither emulator implements it:
-the Windows hypervisor hides it even when asked for by name, and QEMU's
-own software emulation reports INVPCID without PCID. So it is off in
-every test run and can only be switched on by the real machine, whose
-processor has it. One boot of the laptop settles whether it works.
+**The tagging itself is unexercised, and cannot be exercised here.**
+Neither emulator implements it, and the laptop does not have it either:
+a Ryzen 9 6900HS reports `cpuid 1.ecx 0x76f8320b`, with bit 17 clear.
+INVPCID is there and PCID is not, which is an odd pair and a legal one -
+the invalidate instruction is useful with tag zero on its own. The best
+evidence found says AMD shipped process context identifiers starting
+with Zen 3 but only on EPYC and Threadripper, not on client parts, which
+fits what this machine reports.
+
+So the code is written, falls back cleanly, and waits for a processor
+that has the feature. That is worth keeping rather than deleting: it is
+inert, the check reads `n/a` with the reason, and the work it needed -
+telling the other cores - is live and is the half that mattered.
+
+Measured on the laptop rather than in the emulator: a shootdown to
+fifteen other cores, acknowledged by all of them, in about eight
+thousand cycles - two and a half microseconds for the whole round trip.
+The emulator took sixty thousand.
 
 What is owed now, in the order it matters:
 
-1. **One hardware boot** to find out whether tagged translations work.
-   Everything around them is tested; they are not.
+1. **A processor with PCID**, to find out whether the tagging works.
+   Nothing available has it.
 2. **Revocation.** A withdrawn certificate still verifies. OCSP
    stapling is the version that does not cost a round trip.
 3. **Interrupt-driven drivers.** The disk now has a vector and raises
