@@ -2127,12 +2127,25 @@ fn graphics(all: &[pci::Device]) {
         // hundreds of megabytes - which is itself worth knowing, because
         // mapping one is not the same job as mapping a network card's
         // sixty-four kilobytes.
-        for n in 0..6u8 {
+        //
+        // Stepping two slots for a 64-bit window, because the second
+        // slot is not a window: it is the top half of the address in the
+        // first. Reading all six in turn printed that half as though it
+        // were a base of its own, which is how a graphics card came to
+        // appear to have a region at 0xf0.
+        let mut n = 0u8;
+        while n < 6 {
+            let raw = d.at.read(0x10 + n * 4);
+            let sixty_four = raw & 1 == 0 && (raw >> 1) & 0b11 == 0b10;
             if let Some(bar) = d.bar(n) {
                 if bar != 0 {
-                    serial_println!("      bar{} {:#x}", n, bar);
+                    serial_println!("      bar{} {:#014x}  {}{}",
+                        n, bar,
+                        if raw & 1 == 1 { "ports" } else { "memory" },
+                        if sixty_four { ", 64-bit" } else { "" });
                 }
             }
+            n += if sixty_four { 2 } else { 1 };
         }
 
         let command = d.at.read(0x04) & 0xFFFF;
