@@ -1446,3 +1446,107 @@ the boot log's third line can be held against what was actually
 staged, and a stick that was never staged says so by having no file at
 all. And the order is fixed in my head: build, stage, verify the stamp,
 *then* ask.
+
+## A probe that landed on a hole, and a bit that was never evidence
+
+Two errors from the same hour, both found by a single read of real
+silicon, and both of the same kind: a thing that reads like absence
+and is not.
+
+**The probe.** The sweep samples one dword per four-kilobyte page
+across the sixteen megabytes of register space and collapses the runs,
+which is how the card's VBIOS was found and how the firmware
+processor's window was found. It reported `0x111000-0x117fff asleep
+0xbadf5040`, and I built an argument on top of that: the processor's
+second page is not powered, which is what a card whose firmware has
+never booted looks like. It read well. The register map, the offsets
+and the headers all agreed with it.
+
+The second window's lowest register is `MOD_SEL` at 0x180. Offset zero
+is a hole, and a hole on this card answers `0xbadf....` - the same
+value an unpowered block answers. The page was live the whole time.
+Reading 0x111180 at the prompt returned `rsa-3k`, which is a register
+answering, in a window I had written down as dead.
+
+So the conclusion was right and one of the four reasons for it was
+wrong, which is worse than it sounds. A wrong reason that agrees with
+the answer never gets examined. The sweep now probes four offsets
+spread across each page and calls it dead only if every one is silent;
+one read per page was cheap in a way that cost a map.
+
+**The bit.** `HWCFG2` has a `RESET_READY` flag at bit 31, and I put it
+in `looks_like_gsp` alongside "has a RISC-V core" and "memories are
+scrubbed", on the reasoning that a page of nothing cannot fake three
+things at once. Three agreeing conditions, one verdict line: *all three
+agree - this is the processor, not a page of nothing.*
+
+The GA106 returned `HWCFG2 0x000047f7`. RISC-V core yes, scrubbing
+done, reset handshake low. So the tool printed *those do not agree with
+each other. Treat the base as unproven* about a base that four separate
+sources, and every other register in the window, had just confirmed.
+
+`RESET_READY` is read in exactly one place in NVIDIA's driver -
+`kflcnPreResetWait_GA102`, which spins on it before resetting the
+engine. The comment above that function reads: "Bug 3419321: This
+sometimes may not get set by HW, so use time out." Their loop breaks on
+the timeout and resets anyway. The bit is a handshake for one moment,
+the hardware sometimes never raises it, and NVIDIA does not care. It
+was never a statement about what the part is.
+
+What the two share is that I reasoned from a register reading low to a
+fact about the world, twice, without checking what makes it read low.
+`0xbadf....` means "this read did not land" and nothing about power.
+A clear handshake bit means "not this instant" and nothing about
+identity. Both times the honest reading was narrower than the one I
+wrote down, and both times the narrow reading was available in the
+source I already had open.
+
+The value the card returned is now in the test, as a case that must be
+accepted.
+
+## The same dump, cut short three times
+
+The card's ROM was read at 256 KiB first. It parsed: a valid header, a
+PCI structure, a BIT table. It was also wrong - the image's own
+pointers reached 0x7e141, past the end of what had been read, so every
+table they indexed resolved to nothing and the board strings came back
+empty. Raised to 512 KiB, with a comment explaining why 256 had been
+the mistake.
+
+512 parsed too. Header, structures, BIT table, eighteen tokens, board
+strings, all of it. And when the falcon microcode table was finally
+needed - the table that says where FWSEC is, which is the next thing
+this work requires - it was not there. Not corrupt, not misparsed:
+absent. A scan of the whole dump for anything with the shape of that
+table found nothing.
+
+The pointer to it reads 0x7e0db, which sits inside 512 KiB, and I had
+quietly taken that as evidence the dump was long enough. It is not an
+absolute offset. It counts from the expansion ROM, which on this card
+begins 0x14800 further in, so the table is at roughly 0x928db - outside
+a 512 KiB read by about 75 kilobytes.
+
+Three readings, each one parsing cleanly, each one short. What they
+have in common is that I checked whether the dump parsed and called
+that checking whether it was complete. A video ROM is a chain of images
+and each one states how long it is; the length is not a thing to
+estimate. Worse, the chain was being walked wrongly as well: the
+standard PCI structure marks the second image as the last, and NVIDIA's
+own extension structure beside it says it is not - and the extension
+structure is the one the vendor's driver believes. So the walker
+stopped at two images and never asked for the third, which is the one
+that holds the microcode.
+
+And the honest part: the length was already known. The register sweep
+had reported it on the sixteenth, in a log read several times since -
+data to 0x391fff, a page of zeroes, then nothing from 0x393000. 588
+kilobytes, written down, two days before three guesses were made about
+it.
+
+The span is now 0x93000, taken from the sweep. `gpu rom` prints the
+chain it walked, how many images there should be, and whether the last
+one runs past what was read - so a short dump says so out loud instead
+of parsing cleanly and lying. And the walker follows the extension
+structure, with a check built around exactly the case this card
+presents: a standard structure claiming the chain ends and an extension
+structure denying it.

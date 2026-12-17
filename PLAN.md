@@ -1056,20 +1056,103 @@ Ampere, and NVIDIA's Ampere code does not override the Turing
 implementation that reads them - which is as close to a statement that
 the address did not move as the source gets.
 
-**What is next.** Writing that sequence to the card. It needs the
-write-protected region established in the card's memory and the radix3
-table built in ours - both already described in `gsp.rs` - and then the
-message transport, which is a command queue, a message queue and a
-doorbell: the same shape as the audio rings in `hda.rs`. Then NVK, then
-a D3D layer over it. Windows first by order of work, not by whose
-driver runs the card: this kernel owns the hardware, so both
-personalities reach it.
+**What the card said when asked.** `gpu gsp` ran on the GA106 and the
+base is no longer an inference. Every register in the window answered,
+including the ones in the second page, and the boot ROM's algorithm
+select at 0x111180 read `rsa-3k` - a register that exists only on a
+falcon with a boot ROM, returning the one value the header defines.
 
-One thing to be careful of when reading the card. NVIDIA's own driver
-treats a `0xbadf....` read of `BCR_CTRL` as meaning the RISC-V core
-*is* in use, because the privilege level mask refuses the read - the
-opposite of the obvious reading. `gpu gsp` says it cannot tell which,
-rather than picking one.
+What the registers say about the state of the thing:
+
+- `HWCFG 0x80420100` - 64 KiB of instruction memory. The booter's code
+  segment is 0x8300, so it fits with room to spare.
+- `CPUCTL 0x00000010` - halted. `OS 0x00000000` - no firmware has
+  reported a version. `BCR_CTRL 0x00000001` - configuration valid,
+  falcon selected, manifest fetched by the host. Taken together: the
+  processor has never been booted. Nothing of NVIDIA's is running on
+  it, which is the state this work wanted to find.
+- `DMACTL 0x00000080` - memories clean. `ENGINE 0x00000000` - out of
+  reset. All eight doorbells read zero, not `0xbadf....`.
+- `FBIF CTL 0x00000190`, all eight apertures pointing at the card's own
+  memory. Aperture zero will have to be pointed at coherent system
+  memory, physically addressed, to feed the booter in from our side.
+- `HWCFG2 0x000047f7` - RISC-V core present, memories scrubbed, reset
+  handshake low. The handshake being low is not a fault; see
+  `MISTAKES.md`.
+
+**And the thing that decides the next step.** The card's own firmware
+finished - `GFW_BOOT` progress reads `0xff`. But the stage-three
+handoff bit is clear, `WPR2` reads empty, and the FRTS size register
+says the card was asked to protect 1024 KiB that nothing has protected.
+So the write-protected region does not exist yet, and on this machine
+nothing is going to create it for us: the system firmware brings the
+card up to GFW-complete and stops. Under Windows the NVIDIA driver does
+the rest.
+
+`kgspBootstrap_TU102`, which Ampere does not override, says what the
+rest is:
+
+```c
+if (kgspGetFrtsSize_HAL(...) > 0) {
+    kflcnReset_HAL(...);
+    kvbiosExecuteFwsecFrtsCmd_HAL(..., pWprMeta->frtsOffset);
+}
+kflcnResetIntoRiscv_HAL(...);
+kgspProgramLibosBootArgsAddr_HAL(...);
+kgspExecuteBooterLoad_HAL(...);
+```
+
+FRTS size is greater than zero on this card, so FWSEC-FRTS runs first
+and the booter does not go in until it has. FWSEC is signed, and it is
+not something that has to be found: it is inside the VBIOS, which is
+already dumped to `VBIOS.ROM` and already parsed far enough to locate
+the BIT table. So the next piece of reading is the BIT table's
+`falcon ucode` entry, which is where FWSEC's image and its command
+interface live.
+
+**Where FWSEC is, and why the dump has to be read again.** The route to
+it is published: BIT token 0x70 carries a `FalconUcodeTablePtr`, the
+table holds one six-byte entry per microcode, and the entry wanted is
+application id 0x85, `FWSEC_PROD` (0x45 is the debug build, 0x05 the
+licence handler). The BIT table on this card is at 0x1b0 with eighteen
+tokens, token 0x70 is present, and its pointer reads 0x7e0db.
+
+That pointer counts from the expansion ROM, not from the start of the
+image - `pVbiosImg->expansionRomOffset + falconData.FalconUcodeTablePtr`
+in `kern_vbios.c`. The offset is the position of the first NVIDIA
+extension image less the size of the first base image, which on this
+card puts the table at roughly 0x928db. The 512 KiB dump stops about 75
+kilobytes short of it, and a scan of everything read for anything
+shaped like that table comes back empty. See `MISTAKES.md`; this is the
+third time the dump has been cut short.
+
+Two things were wrong and both are fixed. The read now covers 0x93000,
+which is what the register sweep said the ROM window holds - data to
+0x391fff, then zeroes, then nothing from 0x393000. And the chain of
+images is walked the way the vendor walks it: the standard PCI
+structure marks the second image as the last, NVIDIA's `NPDE` structure
+beside it says it is not, and `NPDE` is the one that counts. Reading
+only the standard one is how an entire third image went missing.
+`gpu rom` now prints the chain, says where the expansion ROM begins,
+and says out loud when the last image runs past what was read.
+
+**What is next.** Dump the ROM again, whole, and read the falcon table
+out of it. Then write the sequence to the card: reset, FWSEC-FRTS, reset into RISC-V, boot args,
+Booter Load. It also needs the radix3 table built in our memory - that
+much is already described in `gsp.rs` - and then the message transport,
+which is a command queue, a message queue and a doorbell: the same
+shape as the audio rings in `hda.rs`. Then NVK, then a D3D layer over
+it. Windows first by order of work, not by whose driver runs the card:
+this kernel owns the hardware, so both personalities reach it.
+
+Two things to be careful of when reading the card, both learned the
+hard way. NVIDIA's own driver treats a `0xbadf....` read of `BCR_CTRL`
+as meaning the RISC-V core *is* in use, because the privilege level
+mask refuses the read - the opposite of the obvious reading. `gpu gsp`
+says it cannot tell which, rather than picking one. And `0xbadf....`
+from a sweep means the probe found nothing at that offset, which is not
+the same as the page being unpowered: offset zero of the second falcon
+window is a hole, and the sweep called a live page dead for it.
 
 ### The graphics driver, and why it is last
 

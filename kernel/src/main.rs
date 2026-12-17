@@ -1323,6 +1323,7 @@ fn devices(
             the_card_s_message_queues_add_up();
             the_processor_s_registers_are_where_the_headers_say();
             the_booter_s_descriptor_adds_up();
+            the_rom_s_chain_is_followed_to_its_end();
         }
     }
 
@@ -3624,18 +3625,51 @@ fn firmware_bytecode(
             // the same twice, and a misread period gives the wrong
             // elapsed time.
             h.start();
+            let tsc_before = time::cycles();
             let before = h.counter();
             time::spin_ms(50);
             let after = h.counter();
+            let tsc_after = time::cycles();
             let elapsed_ns = h.to_nanos(after.wrapping_sub(before));
-            serial_println!(
-                "  counted {} ticks across a 50 ms wait, which it makes {} ms",
-                after.wrapping_sub(before), elapsed_ns / 1_000_000);
 
-            // Ten per cent either way. The wait is measured by the TSC
-            // and the ticks by the HPET, so this is two independent
-            // clocks agreeing - neither one can fake it.
-            let plausible = elapsed_ns > 45_000_000 && elapsed_ns < 55_000_000;
+            // What the other clock made of the same interval. The wait
+            // asks for 50 ms and does not always get it: under a
+            // hypervisor the host can take the core away mid-spin, and
+            // then the wait is longer than it was asked for. Measuring
+            // the interval on both clocks means a stolen moment lands
+            // on each of them equally and cancels.
+            //
+            // The old form compared the HPET against the nominal 50 ms
+            // and allowed ten per cent, which is a tolerance on the
+            // host's scheduling rather than on the timer. It passed
+            // thirteen runs at 50 to 53 ms and failed the fourteenth at
+            // 55.3, on a machine that happened to be busy - no timer
+            // misbehaved, and the check said one had.
+            let tsc_hz = time::hz();
+            let tsc_ns = if tsc_hz > 0 {
+                (tsc_after.wrapping_sub(tsc_before)) as u128 * 1_000_000_000u128
+                    / tsc_hz as u128
+            } else {
+                0
+            };
+            serial_println!(
+                "  counted {} ticks across a 50 ms wait, which it makes {} ms; \
+                 the cycle counter makes the same wait {} ms",
+                after.wrapping_sub(before), elapsed_ns / 1_000_000,
+                tsc_ns / 1_000_000);
+
+            // Ten per cent either way, between the two clocks. Neither
+            // one can fake it, and neither is asked to keep to a
+            // schedule it does not control. If the cycle counter has
+            // not been calibrated there is nothing to compare against,
+            // so fall back to the nominal window, widened to the point
+            // where only a timer that is actually wrong trips it.
+            let plausible = if tsc_ns > 0 {
+                let a = elapsed_ns as u128;
+                a * 10 > tsc_ns * 9 && a * 10 < tsc_ns * 11
+            } else {
+                elapsed_ns > 40_000_000 && elapsed_ns < 75_000_000
+            };
             check::record("a timer found only by running firmware code",
                 code.map_or(false, |n| n & 1 == 1) && plausible,
                 "its _CRS gave an address, a real timer answered there, \
@@ -7559,7 +7593,14 @@ fn the_processor_s_registers_are_where_the_headers_say() {
     for (value, want, what) in [
         (0x8000_0400u32, true, "a risc-v part, scrubbed, ready to reset"),
         (0x8000_1400, false, "still scrubbing"),
-        (0x0000_0400, false, "not ready to be reset"),
+        // Read off a GA106 at the prompt. The reset handshake is low
+        // and everything else lines up, which is a card in order - the
+        // bit is a moment's state and NVIDIA's own code tolerates it
+        // never arriving. An earlier version of this test wanted it
+        // set, and so judged a confirmed base unproven on the first
+        // piece of real silicon it ever saw.
+        (0x0000_47f7, true, "the value a real GA106 returned"),
+        (0x0000_0400, true, "a risc-v part, scrubbed, reset handshake low"),
         (0x8000_0000, false, "no risc-v core"),
         (crate::nvidia::NO_ANSWER | 0x5040, false, "a block that is not powered"),
     ] {
@@ -7709,4 +7750,120 @@ fn the_booter_s_descriptor_adds_up() {
 
     check::record("the signed booter's descriptor adds up", trouble.is_empty(),
         "both published builds account for their own image, neither for the other's");
+}
+
+/// The chain of images inside a video ROM, and the one structure that
+/// decides where it ends.
+///
+/// Built here rather than read off a card, because the case that
+/// matters is the one this card actually presents and a check that
+/// needs hardware present runs nowhere. A standard structure that
+/// marks an image as the last, and an NVIDIA extension structure
+/// beside it that says otherwise: believing the first one cost a
+/// truncated dump, and the table the whole graphics effort now waits
+/// on was in the part that went missing.
+fn the_rom_s_chain_is_followed_to_its_end() {
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    // One image, built by hand. `blocks` is its length in units of 512
+    // as the standard structure counts it, `sub` is what the extension
+    // structure says instead, and `last` is each structure's opinion of
+    // whether the chain ends.
+    let image = |at: usize, code_type: u8, blocks: u16, sub: u16,
+                 pcir_last: bool, npde_last: Option<bool>,
+                 into: &mut alloc::vec::Vec<u8>| {
+        into.resize(at + 0x100, 0);
+        into[at] = 0x55;
+        into[at + 1] = 0xAA;
+        // Where the standard structure sits, relative to the image.
+        let ptr: u16 = 0x40;
+        into[at + 0x18..at + 0x1A].copy_from_slice(&ptr.to_le_bytes());
+        let pcir = at + ptr as usize;
+        into[pcir..pcir + 4].copy_from_slice(b"PCIR");
+        let struct_len: u16 = 0x18;
+        into[pcir + 0x0A..pcir + 0x0C].copy_from_slice(&struct_len.to_le_bytes());
+        into[pcir + 0x10..pcir + 0x12].copy_from_slice(&blocks.to_le_bytes());
+        into[pcir + 0x14] = code_type;
+        into[pcir + 0x15] = if pcir_last { 0x80 } else { 0x00 };
+        if let Some(npde_last) = npde_last {
+            let npde = (pcir + struct_len as usize + 0xF) & !0xF;
+            into.resize(into.len().max(npde + 0x10), 0);
+            into[npde..npde + 4].copy_from_slice(b"NPDE");
+            into[npde + 4..npde + 6].copy_from_slice(&0x0101u16.to_le_bytes());
+            into[npde + 6..npde + 8].copy_from_slice(&0x0014u16.to_le_bytes());
+            into[npde + 8..npde + 0x0A].copy_from_slice(&sub.to_le_bytes());
+            into[npde + 0x0A] = if npde_last { 0x80 } else { 0x00 };
+        }
+    };
+
+    // This card: an x86 image of 127 blocks, then an EFI image whose
+    // standard structure claims to be the last and whose extension
+    // structure denies it, then the extension image that denial points
+    // at.
+    let mut rom: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    image(0, 0x00, 127, 127, false, Some(false), &mut rom);
+    image(127 * 512, 0x03, 164, 164, true, Some(false), &mut rom);
+    image((127 + 164) * 512, 0x70, 300, 300, true, Some(true), &mut rom);
+    rom.resize((127 + 164 + 300) * 512, 0);
+
+    let images = vbios::images_in(&rom);
+    if images.len() != 3 {
+        trouble.push(alloc::format!(
+            "a chain of three images was walked as {}", images.len()));
+    } else {
+        let want = [
+            (0usize, 0x00u8, 127 * 512usize, false),
+            (127 * 512, 0x03, 164 * 512, false),
+            ((127 + 164) * 512, 0x70, 300 * 512, true),
+        ];
+        for (n, (at, code_type, bytes, last)) in want.iter().enumerate() {
+            let got = &images[n];
+            if got.at != *at || got.code_type != *code_type
+                || got.bytes != *bytes || got.last != *last {
+                trouble.push(alloc::format!(
+                    "image {} came back as {:#x}/{:#04x}/{}/{}, wanted {:#x}/{:#04x}/{}/{}",
+                    n, got.at, got.code_type, got.bytes, got.last,
+                    at, code_type, bytes, last));
+            }
+        }
+        // And the number every falcon microcode pointer counts from.
+        let base = vbios::expansion_rom_offset(&images);
+        if base != (127 + 164) * 512 - 127 * 512 {
+            trouble.push(alloc::format!(
+                "the expansion rom offset came to {:#x}, wanted {:#x}",
+                base, (127 + 164) * 512 - 127 * 512));
+        }
+    }
+
+    // A dump that stops before the extension image reports no offset
+    // at all rather than a wrong one - but it does still have to say
+    // the chain is unfinished, which is the signal that the dump is
+    // short.
+    let short = &rom[..(127 + 164) * 512];
+    let walked = vbios::images_in(short);
+    if walked.len() != 2 {
+        trouble.push(alloc::format!(
+            "a dump cut after two images walked as {}", walked.len()));
+    } else if walked[1].last {
+        trouble.push("a cut dump called its last image the end of the chain".into());
+    }
+    if vbios::expansion_rom_offset(&walked) != 0 {
+        trouble.push("a dump with no extension image offered an offset anyway".into());
+    }
+
+    // Nothing at all, and something that is not a ROM. Neither may be
+    // walked into.
+    if !vbios::images_in(&[]).is_empty() {
+        trouble.push("an empty dump produced an image".into());
+    }
+    if !vbios::images_in(&[0xFFu8; 4096]).is_empty() {
+        trouble.push("a dump of filler produced an image".into());
+    }
+
+    check::record("the rom's chain is followed to its end", trouble.is_empty(),
+        "the vendor's own extension structure decides where the chain stops, \
+         not the standard one");
+    for t in &trouble {
+        serial_println!("  WRONG: {}", t);
+    }
 }

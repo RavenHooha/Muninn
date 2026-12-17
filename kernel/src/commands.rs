@@ -2870,6 +2870,38 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
                             None => crate::println!("    no {}", what),
                         }
                     }
+                    // The chain, because a dump that parses is not a
+                    // dump that is complete - and the only way to know
+                    // is to ask the images how many of them there
+                    // should be.
+                    let images = crate::vbios::images_in(&bytes);
+                    crate::println!("    {} image(s) in the chain:", images.len());
+                    for (n, i) in images.iter().enumerate() {
+                        crate::println!("      {}: {} at {:#x}, {} bytes{}{}",
+                            n,
+                            match i.code_type {
+                                0x00 => "x86",
+                                0x03 => "EFI",
+                                0x70 => "NVIDIA extension",
+                                _ => "unknown kind",
+                            },
+                            i.at, i.bytes,
+                            if i.extended { "" } else { ", no extension structure" },
+                            if i.last { ", last" } else { "" });
+                    }
+                    match images.last() {
+                        Some(i) if !i.last => crate::println!(
+                            "      the chain does not end - {} bytes read and more to come",
+                            bytes.len()),
+                        Some(i) if i.at + i.bytes > bytes.len() => crate::println!(
+                            "      the last image runs to {:#x} and only {:#x} was read",
+                            i.at + i.bytes, bytes.len()),
+                        _ => {}
+                    }
+                    let base = crate::vbios::expansion_rom_offset(&images);
+                    crate::println!("    the expansion rom begins at {:#x} - every falcon \
+                        microcode pointer counts from there", base);
+
                     match crate::vfs::write("VBIOS.ROM", &bytes) {
                         Some(vol) => crate::println!("    {} bytes written to VBIOS.ROM on {}",
                             bytes.len(), vol),
@@ -2989,17 +3021,23 @@ fn gsp_window(card: &crate::nvidia::Card) {
         return;
     }
 
-    crate::println!("    HWCFG2  {:#010x}  risc-v core {}, memory {}, reset {}",
+    crate::println!("    HWCFG2  {:#010x}  risc-v core {}, memory {}",
         hwcfg2,
         yes_no(hwcfg2 & regs::falcon::HAS_RISCV != 0),
-        if hwcfg2 & regs::falcon::SCRUBBING != 0 { "still scrubbing" } else { "scrubbed" },
-        if hwcfg2 & regs::falcon::RESET_READY != 0 { "ready" } else { "not ready" });
+        if hwcfg2 & regs::falcon::SCRUBBING != 0 { "still scrubbing" } else { "scrubbed" });
 
     if regs::looks_like_gsp(hwcfg2) {
-        crate::println!("    all three agree - this is the processor, not a page of nothing.");
+        crate::println!("    both agree - this is the processor, not a page of nothing.");
     } else {
         crate::println!("    those do not agree with each other. Treat the base as unproven.");
     }
+
+    // Reported, not weighed. This bit says the engine will accept a
+    // reset this instant; NVIDIA spins on it for a moment before
+    // resetting and gives up on a timeout, because their own comment
+    // says the hardware sometimes never sets it.
+    crate::println!("      reset handshake {} - a moment's state, not a fault",
+        if hwcfg2 & regs::falcon::RESET_READY != 0 { "ready" } else { "low" });
 
     let hwcfg = r(regs::at(regs::falcon::HWCFG));
     crate::println!("    HWCFG   {:#010x}  {} KiB of instruction memory",

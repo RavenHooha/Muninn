@@ -544,15 +544,24 @@ pub mod regs {
     /// Whether a window looks like this processor rather than some
     /// other page that happens to read zero.
     ///
-    /// Three things have to agree: the part admits to having a RISC-V
-    /// core, its memories are done scrubbing, and it is willing to be
-    /// reset. A page of nothing cannot fake all three, and a page that
-    /// is not powered answers `0xbadf....` to every one of them.
+    /// Two things have to agree: the part admits to having a RISC-V
+    /// core, and its memories are done scrubbing. A page that is not
+    /// powered answers `0xbadf....` to both.
+    ///
+    /// `RESET_READY` was in here as a third condition and should not
+    /// have been. It is not a statement about what the part is, it is
+    /// a handshake for one moment - `kflcnPreResetWait_GA102` spins on
+    /// it before resetting the engine and nowhere else. NVIDIA's own
+    /// comment on that function reads "Bug 3419321: This sometimes may
+    /// not get set by HW, so use time out", and their loop breaks on
+    /// the timeout and resets anyway. So a card can be perfectly
+    /// healthy with the bit clear, and the first GA106 this ran on
+    /// was: `HWCFG2 0x000047f7`, RISC-V yes, scrubbing done, and that
+    /// bit low. The tool called its own confirmed base unproven.
     pub fn looks_like_gsp(hwcfg2: u32) -> bool {
         crate::nvidia::answered(hwcfg2)
             && hwcfg2 & falcon::HAS_RISCV != 0
             && hwcfg2 & falcon::SCRUBBING == 0
-            && hwcfg2 & falcon::RESET_READY != 0
     }
 }
 

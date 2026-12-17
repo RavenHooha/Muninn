@@ -222,3 +222,108 @@ pub fn rom_providers(space: &crate::aml::Namespace) -> Vec<alloc::string::String
 pub fn find(bytes: &[u8], mark: &[u8]) -> Option<usize> {
     bytes.windows(mark.len()).position(|w| w == mark)
 }
+
+// ---- walking the chain of images -------------------------------------
+
+/// One PCI expansion ROM image inside the dump.
+pub struct Image {
+    /// Where it begins, from the start of the dump.
+    pub at: usize,
+    /// What kind of code it holds: 0 is x86, 3 is EFI, 0x70 is
+    /// NVIDIA's own extension - which is where the falcon microcode
+    /// tables live.
+    pub code_type: u8,
+    /// How long, in bytes, after the extension structure has had its
+    /// say.
+    pub bytes: usize,
+    /// Whether the chain ends here.
+    pub last: bool,
+    /// Whether an NVIDIA extension structure was found beside the
+    /// standard one.
+    pub extended: bool,
+}
+
+/// Walk the chain of images, the way the vendor's own driver walks it.
+///
+/// A PCI expansion ROM is a chain: each image states its length and
+/// whether it is the last. Reading only the standard structure is not
+/// enough and the cost of learning that was a truncated dump. NVIDIA
+/// puts a second structure, `NPDE`, immediately after the standard one,
+/// aligned up to sixteen bytes, and it carries its own length and its
+/// own last-image flag - and those are the ones that count. On this
+/// card the standard structure marks the second image as the last and
+/// `NPDE` says it is not, which is how an entire third image went
+/// missing.
+pub fn images_in(bytes: &[u8]) -> Vec<Image> {
+    let u8at = |a: usize| -> Option<u8> { bytes.get(a).copied() };
+    let u16at = |a: usize| -> Option<u16> {
+        Some(u16::from_le_bytes([*bytes.get(a)?, *bytes.get(a + 1)?]))
+    };
+
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    // Sixteen is not a limit anyone's ROM reaches; it is there so a
+    // ROM that points at itself cannot spin forever.
+    for _ in 0..16 {
+        if u16at(at) != Some(0xAA55) {
+            break;
+        }
+        let Some(ptr) = u16at(at + 0x18) else { break };
+        let pcir = at + ptr as usize;
+        if bytes.get(pcir..pcir + 4) != Some(b"PCIR") {
+            break;
+        }
+        let (Some(blocks), Some(struct_len)) = (u16at(pcir + 0x10), u16at(pcir + 0x0A))
+            else { break };
+        let (Some(code_type), Some(indicator)) = (u8at(pcir + 0x14), u8at(pcir + 0x15))
+            else { break };
+
+        let mut sub_blocks = blocks;
+        let mut last = indicator & 0x80 != 0;
+
+        // The extension structure, rounded up to the next sixteen.
+        let npde = (pcir + struct_len as usize + 0xF) & !0xF;
+        let extended = bytes.get(npde..npde + 4) == Some(b"NPDE");
+        if extended {
+            if let (Some(rev), Some(len)) = (u16at(npde + 4), u16at(npde + 6)) {
+                if rev == 0x0100 || rev == 0x0101 {
+                    if let Some(sub) = u16at(npde + 8) {
+                        sub_blocks = sub;
+                    }
+                    if 0x0B <= len as usize {
+                        if let Some(flag) = u8at(npde + 0x0A) {
+                            last = flag & 0x80 != 0;
+                        }
+                    } else if sub_blocks < blocks {
+                        last = false;
+                    }
+                }
+            }
+        }
+
+        let size = sub_blocks as usize * 512;
+        out.push(Image { at, code_type, bytes: size, last, extended });
+        if last || size == 0 {
+            break;
+        }
+        at += size;
+    }
+    out
+}
+
+/// Where the expansion ROM begins, which every falcon microcode
+/// pointer is relative to.
+///
+/// The vendor's arithmetic: the offset of the first extension image,
+/// less the size of the first base image. Zero when the dump holds no
+/// extension image, which also means a dump that stops short silently
+/// turns every one of those pointers into a wrong answer rather than a
+/// missing one.
+pub fn expansion_rom_offset(images: &[Image]) -> usize {
+    let ext = images.iter().find(|i| i.code_type == 0x70).map(|i| i.at);
+    let base = images.iter().find(|i| i.code_type == 0x00).map(|i| i.bytes);
+    match (ext, base) {
+        (Some(e), Some(b)) if e > 0 && b > 0 && e >= b => e - b,
+        _ => 0,
+    }
+}

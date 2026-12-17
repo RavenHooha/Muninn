@@ -74,13 +74,26 @@ pub const ROM_WINDOW: u64 = 0x0030_0000;
 /// - so every table it indexed resolved to nothing and the board
 /// strings came back empty.
 ///
-/// Three things agree on 512. The sweep shows data continuing past
-/// 0x380000. The pointers reach just under it. And the loader project
-/// that modifies these images notes a 512 KiB load limit for Ada and
-/// Ampere firmware. A header that says 65024 bytes describes only the
-/// first chained image, which is why believing it would have been the
-/// same mistake twice.
-pub const ROM_SPAN: u64 = 512 * 1024;
+/// 512 was wrong too, and for the third time in the same way. The
+/// image parsed, the BIT table parsed, the board strings came back -
+/// and the falcon ucode table, the one thing this is now needed for,
+/// was not in it. Its pointer reads 0x7e0db, which looked like it
+/// fitted inside 512 KiB and does not: that pointer is relative to the
+/// expansion ROM, which on this card starts 0x14800 further in, so the
+/// table is at roughly 0x928db.
+///
+/// The sweep settles the real length, and had already settled it
+/// before any of these guesses. Data runs from 0x300000 to 0x391fff,
+/// the page after that reads zero, and from 0x393000 nothing answers
+/// at all. So the ROM window is 0x93000 bytes - 588 KiB - and the last
+/// page of it is read because the table sits at the very end of what
+/// answers, not comfortably inside it.
+///
+/// What all three mistakes share: a dump that parses is not a dump
+/// that is complete, and every one of them was a pointer reaching past
+/// the end of what had been read. The length is not in the header -
+/// the 65024 it states describes only the first chained image.
+pub const ROM_SPAN: u64 = 0x93000;
 
 pub struct Card {
     pub regs: Aperture,
@@ -341,13 +354,31 @@ pub fn block(off: u64) -> &'static str {
     }
 }
 
+/// Where in each page the sweep probes.
+///
+/// Offset zero alone is not enough, and the cost of learning that was
+/// a wrong map. `NV_FALCON2_GSP_BASE` is at 0x111000 and the lowest
+/// register in that window is `MOD_SEL` at 0x180 - offset zero is a
+/// hole, and a hole answers `0xbadf....` exactly as an unpowered block
+/// does. So the sweep called the firmware processor's second page
+/// dead, and that reading went into an argument about where the
+/// processor was. The page was live the whole time; reading 0x111180
+/// at the prompt returned `rsa-3k`, which is a register answering.
+///
+/// A page is called dead only if every one of these is silent. They
+/// are spread across the page rather than bunched at the start,
+/// because a window's registers cluster wherever its designer put
+/// them and the first 256 bytes are a common place to put nothing.
+const PROBES: [u64; 4] = [0x000, 0x100, 0x180, 0x380];
+
 /// Sample the register space and report what answered where.
 ///
-/// One read per `step` bytes rather than per register. Sixteen
-/// megabytes is four million registers, each an uncached round trip
-/// across PCIe, which would be minutes - and reading every register a
-/// card has is a way to find the ones with side effects. A sample per
-/// page gives the shape of what is alive, which is the question.
+/// A handful of reads per `step` bytes rather than per register.
+/// Sixteen megabytes is four million registers, each an uncached round
+/// trip across PCIe, which would be minutes - and reading every
+/// register a card has is a way to find the ones with side effects. A
+/// few samples per page give the shape of what is alive, which is the
+/// question.
 ///
 /// Runs of the same answer are collapsed, so the result is a map of a
 /// dozen regions rather than four thousand lines.
@@ -355,7 +386,24 @@ pub fn sweep(card: &Card, step: u64) -> alloc::vec::Vec<Run> {
     let mut runs: alloc::vec::Vec<Run> = alloc::vec::Vec::new();
     let mut at = 0u64;
     while at + 4 <= card.regs.len {
-        let answer = Answer::of(card.read(at));
+        // The first probe that answers with data decides the page. If
+        // none does, the page is reported as the first probe saw it,
+        // which keeps the old behaviour for genuinely dead blocks and
+        // preserves the value that says so.
+        let mut answer = Answer::of(card.read(at));
+        for off in PROBES.iter().skip(1) {
+            if matches!(answer, Answer::Data(_)) {
+                break;
+            }
+            let probe = at + off;
+            if probe + 4 > card.regs.len || *off >= step {
+                continue;
+            }
+            let seen = Answer::of(card.read(probe));
+            if matches!(seen, Answer::Data(_)) {
+                answer = seen;
+            }
+        }
         match runs.last_mut() {
             Some(r) if r.kind.same_kind(answer) && r.to + step == at => r.to = at,
             _ => runs.push(Run {
