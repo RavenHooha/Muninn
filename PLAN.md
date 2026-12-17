@@ -1136,8 +1136,74 @@ only the standard one is how an entire third image went missing.
 `gpu rom` now prints the chain, says where the expansion ROM begins,
 and says out loud when the last image runs past what was read.
 
-**What is next.** Dump the ROM again, whole, and read the falcon table
-out of it. Then write the sequence to the card: reset, FWSEC-FRTS, reset into RISC-V, boot args,
+**FWSEC, found and extracted.** The whole ROM is 602,112 bytes and the
+table is at 0x928db: version 1, sixteen slots, descriptor version 1.
+Seven are filled, and two of them are the ones that matter - appid 0x45
+is the debug FWSEC and appid 0x85 the production build. The production
+descriptor is at 0x411ac, version 3:
+
+- stored size 0xe900, which is instruction load 0xe100 plus data load
+  0x800 exactly
+- three RSA-3072 signatures, and `44 + 3 x 384 = 1196` is precisely the
+  descriptor size the header declares
+- `UcodeId` 9, `EngineIdMask` 0x400, signature data 0x5a4 into the
+  image, interface at 0x1c
+- 57,600 bytes of instruction load against the 64 KiB of instruction
+  memory `HWCFG` reports, so it fits
+
+The strongest evidence that the offset is right is not any single
+pointer. It is that the images all touch: the debug FWSEC image ends at
+0x411ac, which is where the production descriptor begins; the
+production image ends at 0x4ff58, which is where the next entry's
+descriptor begins; and the pair at 0x49 and 0x89 do the same to each
+other. Four boundaries landing on each other cannot happen at a wrong
+base.
+
+`tools/fwsec.py` does the extraction, and the three pieces are staged on
+the stick as `FWSIMG.BIN`, `FWSDESC.BIN` and `FWSSIG.BIN`.
+
+One thing is still not understood. The offset of 0x14800 is supposed to
+come from the chain of images: the position of NVIDIA's own extension
+image, code type 0xE0, less the size of the base image. There is no
+image of that type in this dump. There are exactly two, x86 and EFI,
+and nothing else anywhere in 588 kilobytes has a valid structure - so
+the vendor's own arithmetic would come up empty here as well, which
+means they read the ROM by some route that presents an image this one
+does not. Until that is known the offset is found by looking for the
+value that makes the pointer resolve to a table that parses, and
+checked against those touching boundaries. The tool says which of the
+two it did.
+
+**How FWSEC is told what to do.** The descriptor's `InterfaceOffset`
+of 0x1c counts into the microcode's data segment - the last 0x800 bytes
+of the image, from 0xe100. At that offset is an application interface
+header: version 1, two entries of eight bytes. Entry zero has id 4,
+`DMEMMAPPER`, pointing at 0x560, and the structure there announces
+itself:
+
+- `signature 0x50414d44`, which is `DMAP`
+- version 3, size 0x40
+- `cmd_in_buffer_offset 0x7c0`, `cmd_in_buffer_size 0x40` - and 0x7c0
+  plus 0x40 is 0x800, the exact end of the data segment
+- `ucode_feature 4`, `ucode_cmd_mask0 0x44000`
+
+So a command is given by writing `init_cmd` inside that structure and
+putting the arguments at 0x7c0 before the data segment is loaded. For
+FRTS the command is 0x15 and the argument is a 44-byte
+`FWSECLIC_FRTS_CMD`: a `READ_VBIOS_DESC` of version, size, a 64-bit
+image offset, an image size and flags of 2, followed by a
+`FRTS_REGION_DESC` of version, size, the region offset in 4 KiB units,
+its size, and media type 2 for the card's own memory. NVIDIA's constant
+for that size is `FWSECLIC_FRTS_REGION_SIZE_1MB_IN_4K`, 0x100 - which is
+exactly what the FRTS register on this card reports. The result comes
+back in scratch register index 0x0E, bits 31:16, zero meaning no error.
+
+Every number in that paragraph was read either out of NVIDIA's MIT
+source or out of this card's own ROM, and three of them - the region
+size, the signature, and the end of the data segment - corroborate
+independently.
+
+**What is next.** Write the sequence to the card: reset, FWSEC-FRTS, reset into RISC-V, boot args,
 Booter Load. It also needs the radix3 table built in our memory - that
 much is already described in `gsp.rs` - and then the message transport,
 which is a command queue, a message queue and a doorbell: the same

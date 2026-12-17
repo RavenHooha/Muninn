@@ -2882,7 +2882,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
                             match i.code_type {
                                 0x00 => "x86",
                                 0x03 => "EFI",
-                                0x70 => "NVIDIA extension",
+                                crate::vbios::EXTENSION => "NVIDIA extension",
                                 _ => "unknown kind",
                             },
                             i.at, i.bytes,

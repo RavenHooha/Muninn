@@ -342,9 +342,22 @@ pub fn block(off: u64) -> &'static str {
         0x022400..=0x0227FF => "PFUSE",
         0x070000..=0x070FFF => "PFLUSH",
         0x088000..=0x08FFFF => "PPCI, configuration mirror",
-        0x100000..=0x10FFFF => "PFB, memory controller",
+        // Order matters here and did not use to. A match takes the
+        // first arm that fits, so the PMU falcon's line sat below a
+        // range that already covered it and never once printed - every
+        // sweep labelled the power microcontroller as part of the
+        // memory controller. The narrow ranges go first.
         0x10A000..=0x10AFFF => "PMU falcon",
-        0x110000..=0x11FFFF => "PFB",
+        0x100000..=0x10FFFF => "PFB, memory controller",
+        // Named from the headers, because these are now read on
+        // purpose: four pages of the firmware processor, the RISC-V
+        // half one page in, and the register the card's own firmware
+        // reports its boot progress through.
+        0x110000..=0x110FFF => "GSP falcon",
+        0x111000..=0x111FFF => "GSP risc-v",
+        0x112000..=0x113FFF => "GSP, rest of the window",
+        0x118000..=0x118FFF => "GFW boot progress",
+        0x114000..=0x11FFFF => "PFB",
         0x120000..=0x12FFFF => "PCOUNTER",
         0x137000..=0x137FFF => "PCLOCK",
         0x400000..=0x4FFFFF => "PGRAPH",

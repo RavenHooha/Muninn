@@ -225,13 +225,31 @@ pub fn find(bytes: &[u8], mark: &[u8]) -> Option<usize> {
 
 // ---- walking the chain of images -------------------------------------
 
+/// The code type NVIDIA gives its own extension image, the one that
+/// carries the falcon microcode tables.
+///
+/// Worth knowing what this does not find. On the GA106 read here there
+/// is no image of this type at all - the dump holds exactly two, x86
+/// and EFI, and nothing else has a valid structure anywhere in 588
+/// kilobytes. The microcode table is still in there, at an offset of
+/// 0x14800 past where its pointer says, so the vendor plainly reads
+/// the ROM by some route that presents an image this one does not.
+/// Until that route is known, the offset is found by looking for the
+/// value that makes the pointer resolve to a table that parses, and
+/// checked by requiring every microcode image to end exactly where the
+/// next descriptor begins. On this card they all do.
+pub const EXTENSION: u8 = 0xE0;
+
 /// One PCI expansion ROM image inside the dump.
 pub struct Image {
     /// Where it begins, from the start of the dump.
     pub at: usize,
-    /// What kind of code it holds: 0 is x86, 3 is EFI, 0x70 is
+    /// What kind of code it holds: 0 is x86, 3 is EFI, 0xE0 is
     /// NVIDIA's own extension - which is where the falcon microcode
-    /// tables live.
+    /// tables live. 0xE0 and not 0x70: 0x70 is the BIT token that
+    /// points at the microcode table, a different number for a
+    /// different thing one layer up, and using it here found nothing
+    /// and said so politely.
     pub code_type: u8,
     /// How long, in bytes, after the extension structure has had its
     /// say.
@@ -320,7 +338,7 @@ pub fn images_in(bytes: &[u8]) -> Vec<Image> {
 /// turns every one of those pointers into a wrong answer rather than a
 /// missing one.
 pub fn expansion_rom_offset(images: &[Image]) -> usize {
-    let ext = images.iter().find(|i| i.code_type == 0x70).map(|i| i.at);
+    let ext = images.iter().find(|i| i.code_type == EXTENSION).map(|i| i.at);
     let base = images.iter().find(|i| i.code_type == 0x00).map(|i| i.bytes);
     match (ext, base) {
         (Some(e), Some(b)) if e > 0 && b > 0 && e >= b => e - b,

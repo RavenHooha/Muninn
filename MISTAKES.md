@@ -1550,3 +1550,28 @@ of parsing cleanly and lying. And the walker follows the extension
 structure, with a check built around exactly the case this card
 presents: a standard structure claiming the chain ends and an extension
 structure denying it.
+
+## Two numbers that were both 0x70
+
+The extension image inside a video ROM - the one that carries the
+falcon microcode tables - has PCI code type 0xE0. The BIT token that
+points at the microcode table has id 0x70. I wrote 0x70 into the code
+that looks for the image.
+
+It did not crash and it did not warn. `expansion_rom_offset` looks for
+an image of the extension type, finds none, and returns zero, which is
+the documented behaviour for a ROM that has no extension image. So the
+kernel printed *the expansion rom begins at 0x0* with complete
+confidence, and that is also exactly what it would print if the
+constant were right and the image simply were not there.
+
+Which, as it turns out, it is not. There are two images in this card's
+ROM and neither is type 0xE0, so the right constant produces the same
+answer as the wrong one and the bug would have sat there indefinitely.
+It was caught by reading NVIDIA's header for an unrelated reason.
+
+The lesson is narrower than the usual one. Two constants in the same
+area of work had the same value for different things, and a wrong
+default that matches a plausible real case hides the error completely.
+The comment in `vbios.rs` now says the number and says what the other
+0x70 is, because the next person to read that line will be me.

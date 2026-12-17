@@ -7803,7 +7803,7 @@ fn the_rom_s_chain_is_followed_to_its_end() {
     let mut rom: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     image(0, 0x00, 127, 127, false, Some(false), &mut rom);
     image(127 * 512, 0x03, 164, 164, true, Some(false), &mut rom);
-    image((127 + 164) * 512, 0x70, 300, 300, true, Some(true), &mut rom);
+    image((127 + 164) * 512, vbios::EXTENSION, 300, 300, true, Some(true), &mut rom);
     rom.resize((127 + 164 + 300) * 512, 0);
 
     let images = vbios::images_in(&rom);
@@ -7814,7 +7814,7 @@ fn the_rom_s_chain_is_followed_to_its_end() {
         let want = [
             (0usize, 0x00u8, 127 * 512usize, false),
             (127 * 512, 0x03, 164 * 512, false),
-            ((127 + 164) * 512, 0x70, 300 * 512, true),
+            ((127 + 164) * 512, vbios::EXTENSION, 300 * 512, true),
         ];
         for (n, (at, code_type, bytes, last)) in want.iter().enumerate() {
             let got = &images[n];
