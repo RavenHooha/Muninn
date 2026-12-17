@@ -67,14 +67,26 @@ const MM_INDEX_HI: u64 = 0x18;
 /// The bit that means "device memory", not "register".
 const INDIRECT_VRAM: u32 = 0x8000_0000;
 
-/// What the discovery table begins with: `IPDS`, little-endian.
+/// What the discovery table begins with.
 ///
 /// Searched for rather than computed, because finding where the card's
 /// memory ends needs a register whose offset is in the discovery table
 /// - which is the thing being looked for. A signature breaks that
 /// circle: it is four bytes that will not appear by accident, and the
 /// structure behind it says where everything else is.
-pub const DISCOVERY_SIGNATURE: u32 = 0x5344_5049;
+///
+/// This was `0x53445049` on the reasoning that the signature spelled
+/// `IPDS`. It does not spell anything. The right value turned up in
+/// the output of the search that was looking for the wrong one: a scan
+/// of the plausible memory sizes printed what it found at each, and
+/// `0x28211407` sat at exactly the documented offset below 512 MiB
+/// while everything above read as all ones. Printing what was there
+/// rather than only whether it matched is the only reason that was
+/// visible.
+pub const DISCOVERY_SIGNATURE: u32 = 0x2821_1407;
+
+/// How far below the top of the card's memory the table sits.
+pub const DISCOVERY_BELOW_TOP: u64 = 64 * 1024;
 
 pub struct Card {
     /// `BAR5`: the register window.
@@ -235,6 +247,27 @@ pub fn find_discovery(card: &Card, top: u64, back: u64, stride: u64) -> (Option<
         at -= stride;
     }
     (None, looked)
+}
+
+/// Find where the card's memory ends, by reading it.
+///
+/// Not from a register - the register that says so is identified by
+/// the discovery table, which is below the end. So: read a dword near
+/// the top of each size an integrated adapter is plausibly given and
+/// see which ones answer. Memory that is there returns something;
+/// memory that is not returns all ones, because nothing decodes it.
+///
+/// Measured rather than assumed, and the measurement is cheap.
+pub fn memory_size(card: &Card) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    let mut biggest = 0u64;
+    for mb in [128u64, 256, 512, 1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384] {
+        let top = mb * MIB;
+        if card.read_memory(top - DISCOVERY_BELOW_TOP) != u32::MAX {
+            biggest = top;
+        }
+    }
+    biggest
 }
 
 /// Sample the register window and report it as runs.

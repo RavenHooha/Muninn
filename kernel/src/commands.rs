@@ -2069,9 +2069,13 @@ fn amd_cmd(words: &[&str], _ctx: &mut Ctx) {
 fn discover(card: &crate::amd::Card) {
     // 64 KiB below the top, which is where the driver that AMD
     // publishes looks for it.
-    const BELOW_TOP: u64 = 64 * 1024;
+    const BELOW_TOP: u64 = crate::amd::DISCOVERY_BELOW_TOP;
     const MIB: u64 = 1024 * 1024;
 
+    // How much memory there is, measured. Printed first because every
+    // other number here is relative to it.
+    let size = crate::amd::memory_size(card);
+    crate::println!("  the card answers up to {} MiB of its own memory", size / MIB);
     crate::println!("  looking at the usual sizes first:");
     for mb in [256u64, 512, 1024, 2048, 3072, 4096, 6144, 8192] {
         let top = mb * MIB;
@@ -2110,7 +2114,10 @@ fn discover(card: &crate::amd::Card) {
 /// checked later.
 fn show_discovery(card: &crate::amd::Card, at: u64) {
     crate::println!("  the table, as it is:");
-    for row in 0..8u64 {
+    // Sixteen rows rather than eight: the header is followed by a list
+    // of the tables it points at, and cutting the dump short would
+    // print the signature and hide the part that matters.
+    for row in 0..16u64 {
         let mut line = alloc::string::String::new();
         for col in 0..4u64 {
             line.push_str(&alloc::format!(" {:08x}",
