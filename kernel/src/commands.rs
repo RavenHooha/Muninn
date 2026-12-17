@@ -1909,21 +1909,23 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
 /// check for itself.
 fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
     let all = crate::pci::scan();
-    let sound: alloc::vec::Vec<&crate::pci::Device> = all
-        .iter()
-        .filter(|d| d.class == 0x04 && d.subclass == 0x03)
-        .collect();
-    if sound.is_empty() {
+    let (own, screens) = crate::audio::controllers(&all);
+    if own.is_empty() && screens.is_empty() {
         crate::println!("  no HD Audio controller on this machine.");
         return;
     }
     let mut mapper = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
 
-    // Every controller, because a laptop with a discrete graphics card
-    // has two and only one of them is wired to a speaker.
+    // The machine's own sound chip first; a graphics device's audio
+    // function only if nothing else answers, because opening one
+    // resets a controller inside the hardware driving a screen.
     let mut rigs: alloc::vec::Vec<(crate::pci::Address, crate::audio::Rig)> =
         alloc::vec::Vec::new();
-    for d in &sound {
+    for d in own.iter().chain(screens.iter()) {
+        if !rigs.is_empty() {
+            crate::println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}  a display's audio function, left alone", d.at.bus, d.at.device, d.at.function, d.vendor, d.id);
+            continue;
+        }
         let mut frames = crate::memory::GlobalFrames;
         let Some(c) = crate::hda::open(d, &mut mapper, &mut frames) else {
             crate::println!("  {:02x}:{:02x}.{}  would not reset.",

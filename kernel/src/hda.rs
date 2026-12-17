@@ -514,13 +514,12 @@ where
         + x86_64::structures::paging::Mapper<x86_64::structures::paging::Size2MiB>
         + x86_64::structures::paging::Mapper<x86_64::structures::paging::Size1GiB>,
 {
-    d.wake();
-    // Bus master, because the rings are in main memory and the
-    // controller fetches them itself. Without it the commands sit
-    // there and nothing ever answers.
-    d.enable();
-
-    // Check the window before mapping it, not after.
+    // Check the window before touching anything, not after.
+    //
+    // This used to sit below `wake` and `enable`, which meant a device
+    // that was never going to answer still had its power state and its
+    // command register written on the way to finding that out. Asking
+    // a question should not change the thing being asked.
     //
     // A device that is on the bus but not answering - a graphics
     // card's audio function with the card powered down, which is a
@@ -540,6 +539,12 @@ where
     if phys < 0x10_0000 || size < 0x180 {
         return None;
     }
+
+    d.wake();
+    // Bus master, because the rings are in main memory and the
+    // controller fetches them itself. Without it the commands sit
+    // there and nothing ever answers.
+    d.enable();
     let regs = aperture::map(phys, size, Caching::Uncached, mapper, frames)?;
 
     // 256 four-byte commands and 256 eight-byte responses. Uncached,

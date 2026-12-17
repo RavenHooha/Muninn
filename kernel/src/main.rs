@@ -2185,11 +2185,14 @@ fn a_codec_answers(
 ) {
     // Class 4, subclass 3 is HD Audio. Subclass 1 is the older AC'97,
     // which this does not speak.
-    let sound: alloc::vec::Vec<&pci::Device> = devices
-        .iter()
-        .filter(|d| d.class == 0x04 && d.subclass == 0x03)
-        .collect();
-    if sound.is_empty() {
+    //
+    // Split in two: the machine's own sound chip, and the audio
+    // functions that belong to a graphics device. The second kind is
+    // only opened if the first kind yields nothing, because opening
+    // one means resetting a controller inside hardware that is
+    // currently driving a screen.
+    let (own, screens) = audio::controllers(devices);
+    if own.is_empty() && screens.is_empty() {
         check::absent("a sound codec answers", "no HD Audio controller on this machine");
         check::absent("a stream runs", "no HD Audio controller on this machine");
         return;
@@ -2199,7 +2202,14 @@ fn a_codec_answers(
     let mut opened = 0;
     let mut rigs: alloc::vec::Vec<audio::Rig> = alloc::vec::Vec::new();
 
-    for d in &sound {
+    for d in own.iter().chain(screens.iter()) {
+        // Nothing beyond here is opened once something nearer the
+        // speakers has answered.
+        if !rigs.is_empty() {
+            serial_println!("  hda: {:02x}:{:02x}.{} {:04x}:{:04x} - left alone; it belongs to a display and something else answered first",
+                d.at.bus, d.at.device, d.at.function, d.vendor, d.id);
+            continue;
+        }
         let mut frames = memory::GlobalFrames;
         let Some(mut c) = hda::open(d, mapper, &mut frames) else {
             serial_println!("  hda: {:02x}:{:02x}.{} - would not reset, or its rings \

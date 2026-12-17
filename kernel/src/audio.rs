@@ -457,6 +457,48 @@ pub fn find_output(g: &Graph) -> Option<(i32, Route)> {
     best
 }
 
+/// Whether an HD Audio controller is part of a graphics device.
+///
+/// A graphics card's audio function is an HD Audio controller and
+/// looks like any other from the bus: same class, same registers, same
+/// codecs. What makes it different is where it is. It sits at the same
+/// bus and device number as the display controller, one function
+/// along, because it *is* that chip - and it shares the display
+/// engine's power and clock domain. Its codec's pins are the monitor
+/// outputs, and the codec holds the description the attached monitor
+/// sent back.
+///
+/// Which means resetting it is not a local act. The controller reset
+/// tears down the codec link and everything the link had learned, in
+/// hardware that something else is currently using to drive a screen.
+///
+/// So they are identified and left alone. On a machine with a sound
+/// chip of its own, they are never opened at all.
+pub fn display_audio(all: &[crate::pci::Device], d: &crate::pci::Device) -> bool {
+    all.iter().any(|o| {
+        o.class == 0x03 && o.at.bus == d.at.bus && o.at.device == d.at.device
+    })
+}
+
+/// Every HD Audio controller on the machine, the machine's own first
+/// and any that belong to a graphics device last.
+pub fn controllers(all: &[crate::pci::Device]) -> (Vec<&crate::pci::Device>, Vec<&crate::pci::Device>) {
+    let sound: Vec<&crate::pci::Device> = all
+        .iter()
+        .filter(|d| d.class == 0x04 && d.subclass == 0x03)
+        .collect();
+    let mut own = Vec::new();
+    let mut screens = Vec::new();
+    for d in sound {
+        if display_audio(all, d) {
+            screens.push(d);
+        } else {
+            own.push(d);
+        }
+    }
+    (own, screens)
+}
+
 /// A controller, a codec and a way out of it: everything needed to
 /// play something.
 pub struct Rig {
