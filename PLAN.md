@@ -911,6 +911,76 @@ megabytes costs eight page table entries instead of four thousand.
 What is left before the card can be addressed at all: its bus master
 bit is off, so it cannot reach memory.
 
+### What the cards actually said, and what is built
+
+Written 2026-12-17, after a day of asking rather than assuming. Most of
+what this file said about graphics before today was inference from PCI
+identifiers and from what the vendors are reputed to publish. Nearly
+all of it was wrong in the direction of pessimism.
+
+**The integrated adapter is not what was recorded here.** `1002:1681`
+was written down as Cezanne - Radeon Vega, GFX9. The card's own
+discovery table reports `GC 10.3.3` and `DMU 3.1.3`, which is RDNA2
+and DCN 3.1: a Radeon 680M, roughly GTX 1650 class rather than a Vega
+8. A name looked up by identifier is worth less than a version number
+read out of silicon.
+
+**AMD chips describe themselves.** There is a table in the card's
+memory, 64 KiB below the top, listing every block, its version, and
+the register bases that are in no header - AMD's own driver reads it
+from the hardware for exactly that reason. `amd discover` parses it:
+34 blocks on this machine, including the graphics core, two memory
+controllers, seven clock blocks and the security processor. Reaching
+it needs an indirect read through an address pair at the bottom of the
+register window, and the memory size is measured the same way rather
+than assumed - 512 MiB here.
+
+**NVIDIA publishes more than was assumed.** `nvidia.github.io/open-gpu-doc`
+carries MIT-licensed register references for Ampere, including the page
+tables, the instance block, the pushbuffer ring and the runlist, plus
+specifications for the devinit script bytecode, the BIOS information
+table and the display configuration block. And
+`open-gpu-kernel-modules` is MIT per file, which covers the host side
+of the resource manager and the GSP message definitions.
+
+**The discrete card's ROM is readable without touching anything.** It
+appears at offset `0x300000` of the register window this kernel already
+maps - found not in a document but in a register sweep this kernel had
+already written to a log, where the run beginning there reported
+`0xeb7faa55`: the option ROM signature, a length, and a jump
+instruction. `gpu rom` pulls all 512 KiB of it. Inside: the board's own
+identifier (`E4735 SKU 110 VGA BIOS ASID: N133GA503RM.001`), a BIT
+table with eighteen tokens, and the voltage rail, voltage policy and
+memory strap tables where the specification says they are.
+
+**What is built.** `gpuvm.rs` allocates the address space the card
+sees, which is separate from the processor's and is the most common
+silent failure in a first graphics driver. `nvmmu.rs` is the Ampere
+page table: entry formats transcribed from NVIDIA's reference, the
+five-level walk and both page sizes, a builder that makes tables in
+ordinary memory, and a reader written from the formats rather than the
+builder so that a self-check means something. `amd.rs` reads the
+Radeon's registers and has no write path at all - not a discipline, an
+absence.
+
+**Where the performance question stands.** Unknown, and the number this
+file should not quote is the 40-60% figure for the open stack: it is
+from December 2023, was measured the moment power management first
+worked, and the same post says 2024 would be the year of making games
+fast. Two years of that work have happened since. What is established
+is that on Ampere with GSP running, command submission and memory
+hand off to the firmware - nouveau's `ga102_fifo_new` returns
+`r535_fifo_new` when GSP is active - so a kernel driver has little room
+to beat the existing one. The headroom is in userspace, which means
+porting NVK gets NVK's performance and improving on it means improving
+NVK.
+
+**What is next.** The GSP boot sequence and its message transport,
+which is a command queue, a message queue and a doorbell - the same
+shape as the audio rings in `hda.rs`. Then NVK, then a D3D layer over
+it. Windows first by order of work, not by whose driver runs the card:
+this kernel owns the hardware, so both personalities reach it.
+
 ### The graphics driver, and why it is last
 
 A driver is not a program against a published interface, it is a plugin into one
