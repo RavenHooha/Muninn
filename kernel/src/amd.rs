@@ -46,6 +46,36 @@ use alloc::vec::Vec;
 /// AMD's headers count registers in dwords. Multiply.
 pub const DWORD: u64 = 4;
 
+/// The indirect access pair, at the very bottom of the register window.
+///
+/// Two registers that between them reach anything the card can address,
+/// including its own memory: an address goes in `INDEX`, and `DATA`
+/// then reads or writes whatever is there. Setting the top bit of the
+/// address selects device memory rather than register space, and
+/// `INDEX_HI` carries the bits above thirty-one.
+///
+/// This is the only write in this file, and it is a write to an
+/// address register rather than to the device proper - nothing is put
+/// anywhere, something is pointed at. `DATA` is read and never
+/// written, so there is no path here that can change the card's state
+/// beyond which address it would read next. That distinction is the
+/// whole reason this is acceptable while the display write path is
+/// still absent.
+const MM_INDEX: u64 = 0x00;
+const MM_DATA: u64 = 0x04;
+const MM_INDEX_HI: u64 = 0x18;
+/// The bit that means "device memory", not "register".
+const INDIRECT_VRAM: u32 = 0x8000_0000;
+
+/// What the discovery table begins with: `IPDS`, little-endian.
+///
+/// Searched for rather than computed, because finding where the card's
+/// memory ends needs a register whose offset is in the discovery table
+/// - which is the thing being looked for. A signature breaks that
+/// circle: it is four bytes that will not appear by accident, and the
+/// structure behind it says where everything else is.
+pub const DISCOVERY_SIGNATURE: u32 = 0x5344_5049;
+
 pub struct Card {
     /// `BAR5`: the register window.
     pub regs: Aperture,
@@ -71,6 +101,20 @@ impl Card {
     /// One register, by the dword index AMD's documentation uses.
     pub fn reg(&self, index: u64) -> u32 {
         self.read(index * DWORD)
+    }
+
+    /// Read one dword of the card's own memory, through the indirect
+    /// pair.
+    ///
+    /// # Why this is not a general-purpose accessor
+    /// It writes two address registers and reads one data register,
+    /// and there is deliberately no counterpart that writes `DATA`.
+    /// Reaching the card's memory to read it is a different act from
+    /// being able to change it, and only the first is wanted yet.
+    pub fn read_memory(&self, at: u64) -> u32 {
+        self.regs.write32(MM_INDEX_HI, (at >> 31) as u32);
+        self.regs.write32(MM_INDEX, (at as u32 & 0x7FFF_FFFF) | INDIRECT_VRAM);
+        self.regs.read32(MM_DATA)
     }
 
     pub fn describe(&self) -> String {
@@ -168,6 +212,29 @@ pub struct Run {
     pub to: u64,
     pub kind: Answer,
     pub first: u32,
+}
+
+/// Where the card's description of itself begins, if it can be found.
+///
+/// Walked from a given point downwards in strides, looking for the
+/// signature. The table lives near the top of the card's memory, and
+/// how much memory there is would normally be read from a register
+/// whose address is in the table - so the search starts from a
+/// supposed size and works down rather than assuming either.
+///
+/// Returns the address the signature was found at, and how many
+/// places were looked.
+pub fn find_discovery(card: &Card, top: u64, back: u64, stride: u64) -> (Option<u64>, u64) {
+    let mut looked = 0u64;
+    let mut at = top;
+    while at > top.saturating_sub(back) && at >= stride {
+        if card.read_memory(at) == DISCOVERY_SIGNATURE {
+            return (Some(at), looked + 1);
+        }
+        looked += 1;
+        at -= stride;
+    }
+    (None, looked)
 }
 
 /// Sample the register window and report it as runs.

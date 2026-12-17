@@ -51,6 +51,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
+    Command { name: "amd", help: "amd [sweep [step] | read <offset> | mem <address> | discover] - the integrated graphics, read-only", run: amd_cmd },
     Command { name: "audio", help: "audio [play [hz] [ms] [pin] | sweep | gpio <pin> [bits] | hdmi] - the codec's graph, and a tone out of it", run: audio_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
@@ -1900,6 +1901,132 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
 }
 
 /// A number written as decimal or as hex with 0x in front.
+/// The integrated graphics, asked about itself.
+///
+/// Reads only, with one exception named in `amd.rs`: reaching the
+/// card's own memory means writing an address register. Nothing here
+/// writes anything the card acts on.
+fn amd_cmd(words: &[&str], _ctx: &mut Ctx) {
+    let all = crate::pci::scan();
+    let Some(d) = all.iter().find(|d| d.vendor == 0x1002 && d.class == 0x03) else {
+        crate::println!("  no AMD display adapter on this machine.");
+        return;
+    };
+    let mut mapper = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
+    let mut frames = crate::memory::GlobalFrames;
+    let Some(card) = crate::amd::open(d, &mut mapper, &mut frames) else {
+        crate::println!("  its register window could not be mapped.");
+        return;
+    };
+    crate::println!("  {:02x}:{:02x}.{}  {}",
+        d.at.bus, d.at.device, d.at.function, card.describe());
+
+    match words.first().copied() {
+        Some("read") => {
+            let Some(off) = words.get(1).and_then(|w| parse_u32(w)) else {
+                crate::println!("  amd read <offset>, e.g. amd read 0x41000");
+                return;
+            };
+            crate::println!("  {:#07x} = {:#010x}", off, card.read(off as u64));
+        }
+        Some("mem") => {
+            let Some(at) = words.get(1).and_then(|w| parse_u32(w)) else {
+                crate::println!("  amd mem <address>, e.g. amd mem 0x1fff0000");
+                return;
+            };
+            crate::println!("  card memory {:#010x} = {:#010x}", at, card.read_memory(at as u64));
+        }
+        Some("discover") => discover(&card),
+        Some("sweep") => {
+            let step = words.get(1).and_then(|w| parse_u32(w)).unwrap_or(4096).max(4) as u64;
+            let runs = crate::amd::sweep(&card, step);
+            crate::println!("  {} regions, one dword per {} bytes:", runs.len(), step);
+            for r in &runs {
+                crate::println!("    {:#07x}-{:#07x}  {:<9} {}",
+                    r.from, r.to + step - 1, r.kind.name(),
+                    match r.kind {
+                        crate::amd::Answer::Data(_) => alloc::format!("{:#010x}", r.first),
+                        _ => alloc::string::String::new(),
+                    });
+            }
+        }
+        _ => {
+            crate::println!("  amd sweep [step]      sample the register window");
+            crate::println!("  amd read <offset>     one register");
+            crate::println!("  amd mem <address>     one dword of the card's own memory");
+            crate::println!("  amd discover          find the card's description of itself");
+        }
+    }
+}
+
+/// Look for the table in which the card describes its own blocks.
+///
+/// The table sits a fixed distance below the top of the card's memory,
+/// and how much memory there is would normally be read from a register
+/// whose address is in the table. So the circle is broken by trying
+/// the sizes an integrated adapter is actually given - a carve-out of
+/// system memory, always a round number - and looking at the fixed
+/// offset below each.
+///
+/// If none of them hold the signature, a strided scan follows. Slower
+/// and less certain, and worth doing because a found table answers
+/// every remaining question about this chip at once: which blocks
+/// exist, which version each is, and where its registers are. That is
+/// the difference between reading a datasheet and asking the hardware.
+fn discover(card: &crate::amd::Card) {
+    // 64 KiB below the top, which is where the driver that AMD
+    // publishes looks for it.
+    const BELOW_TOP: u64 = 64 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    crate::println!("  looking at the usual sizes first:");
+    for mb in [256u64, 512, 1024, 2048, 3072, 4096, 6144, 8192] {
+        let top = mb * MIB;
+        let at = top - BELOW_TOP;
+        let v = card.read_memory(at);
+        let hit = v == crate::amd::DISCOVERY_SIGNATURE;
+        crate::println!("    {:>5} MiB -> {:#012x} = {:#010x}{}", mb, at, v,
+            if hit { "   <- found it" } else { "" });
+        if hit {
+            show_discovery(card, at);
+            return;
+        }
+    }
+
+    crate::println!("  not at any of those. scanning backwards from 4 GiB in 1 MiB steps...");
+    let (found, looked) =
+        crate::amd::find_discovery(card, 4 * 1024 * MIB - BELOW_TOP, 4 * 1024 * MIB, MIB);
+    match found {
+        Some(at) => {
+            crate::println!("  found at {:#012x} after {} places", at, looked);
+            show_discovery(card, at);
+        }
+        None => {
+            crate::println!("  nothing in {} places. either the table is elsewhere, or the", looked);
+            crate::println!("  indirect read is not reaching the card's memory - and those");
+            crate::println!("  two look identical from here, which is worth saying out loud.");
+        }
+    }
+}
+
+/// The first words of the table, printed raw.
+///
+/// Not parsed yet. A structure read out of hardware is worth looking at
+/// before it is interpreted, because the interpretation is the part
+/// most likely to be wrong and the raw bytes are the part that can be
+/// checked later.
+fn show_discovery(card: &crate::amd::Card, at: u64) {
+    crate::println!("  the table, as it is:");
+    for row in 0..8u64 {
+        let mut line = alloc::string::String::new();
+        for col in 0..4u64 {
+            line.push_str(&alloc::format!(" {:08x}",
+                card.read_memory(at + (row * 4 + col) * 4)));
+        }
+        crate::println!("    +{:#05x} {}", row * 16, line);
+    }
+}
+
 /// The sound codec, and a tone through it.
 ///
 /// `audio` on its own surveys: every HD Audio controller on the
