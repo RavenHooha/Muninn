@@ -45,7 +45,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "roots", help: "roots [word] - the certificate authorities this machine trusts", run: roots_cmd },
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
-    Command { name: "aml", help: "aml [name | run <name> | trace <name>] - the firmware's bytecode, read or run", run: aml_cmd },
+    Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
@@ -121,13 +121,82 @@ fn aml_cmd(words: &[&str], _: &mut Ctx) {
         return;
     };
     let before = crate::heap::room().0;
-    let space = crate::aml::load_everything(crate::memory::phys_offset(), rsdp);
+    let mut space = crate::aml::load_everything(crate::memory::phys_offset(), rsdp);
     let after = crate::heap::room().0;
 
     // `aml run <name>` executes one method, `aml trace <name>` does the
     // same and narrates it. Running firmware code is a real action - it
     // reads and writes the chipset - so it takes a word of its own
     // rather than happening because a name was typed.
+    // `aml find <word>` locates a name without being told where it
+    // lives.
+    //
+    // Worth having on the machine rather than only in the harness,
+    // because the thing you want to look at is usually known by its
+    // name and not by its path - and a wrong guess at the path costs a
+    // reboot. `\\_SB.ATKD.CUMA` was such a guess; the field is at the
+    // root, `\\CUMA`, and finding that out took a trip to the laptop
+    // and back.
+    if words.first() == Some(&"find") {
+        let Some(&word) = words.get(1) else {
+            crate::serial_println!("  find what?");
+            return;
+        };
+        // Matched on the last segment, and on any part of it, because
+        // a name is four characters and the memorable part might be
+        // either end of it. Trailing underscores are padding, not
+        // part of the name.
+        let want = word.trim_end_matches('_').to_ascii_uppercase();
+        let mut found = 0;
+        for i in 0..space.nodes.len() {
+            let full = space.full_name(i);
+            let leaf = full.rsplit('.').next().unwrap_or(&full)
+                .trim_start_matches('\\')
+                .trim_end_matches('_')
+                .to_ascii_uppercase();
+            if leaf.contains(&want) {
+                crate::println!("  {}", space.describe(&full));
+                found += 1;
+                if found >= 60 {
+                    crate::println!("  ... stopping at 60");
+                    break;
+                }
+            }
+        }
+        if found == 0 {
+            crate::println!("  nothing with {} in its name", word);
+        }
+        return;
+    }
+
+    // `aml read <name>` reads one field or value through the
+    // interpreter. A field is not a method, so `run` cannot reach one,
+    // and a field is exactly the thing worth looking at when a
+    // method's answer depends on hardware - the question "what does
+    // this firmware actually see right now" has no other answer.
+    if words.first() == Some(&"read") {
+        let Some(&name) = words.get(1) else {
+            crate::serial_println!("  which name?");
+            return;
+        };
+        let Some(node) = space.find(name) else {
+            crate::serial_println!("  no such name: {}", name);
+            return;
+        };
+        let mut machine = crate::aml::Real::new(crate::memory::phys_offset());
+        crate::println!("  {}", space.describe(name));
+        match space.read_node(node, &mut machine) {
+            Ok(v) => {
+                let n = space.as_int(&v);
+                let mut text = alloc::string::String::new();
+                space.show(&mut text, &v);
+                crate::println!("  = {}   ({}, {:#x})", text, n, n);
+            }
+            Err(e) => crate::println!("  could not read it: {}", e.text()),
+        }
+        return;
+    }
+
     if let Some(&"run") | Some(&"trace") = words.first() {
         let Some(&name) = words.get(1) else {
             crate::serial_println!("  which method?");
@@ -1730,7 +1799,7 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
                         let w = if writable.contains(id) { "rw" } else { "r " };
                         match crate::asus::describe(*id) {
                             Some(k) => crate::println!("    {:<9} {:#010x} {} {}   {}{}",
-                                k.name, id, w, a.text(), k.what,
+                                k.name, id, w, a.described(k.inverted), k.what,
                                 if k.sure { "" } else { "  [unverified]" }),
                             None if a.present() =>
                                 crate::println!("    {:<9} {:#010x} {} {}", "", id, w, a.text()),
@@ -1757,7 +1826,8 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
         (Some("read"), Some(id), _) => match crate::asus::by_name(id) {
             Some(id) => match crate::asus::read(&mut space, &mut machine, id) {
                 Ok(a) => {
-                    crate::println!("  {:#010x} = {}", id, a.text());
+                    let inv = crate::asus::describe(id).map_or(false, |k| k.inverted);
+                    crate::println!("  {:#010x} = {}", id, a.described(inv));
                     if let Some(k) = crate::asus::describe(id) {
                         crate::println!("    {} - {}", k.name, k.what);
                         if !k.sure {
@@ -1780,9 +1850,9 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
                                  it cannot be written", id);
                 return;
             }
-            let before = crate::asus::read(&mut space, &mut machine, id);
-            if let Ok(a) = before {
-                crate::println!("  {:#010x} was {}", id, a.text());
+            let inv = crate::asus::describe(id).map_or(false, |k| k.inverted);
+            if let Ok(a) = crate::asus::read(&mut space, &mut machine, id) {
+                crate::println!("  {:#010x} was {}", id, a.described(inv));
             }
             match crate::asus::set(&mut space, &mut machine, id, value) {
                 Ok(a) => {
@@ -1790,7 +1860,7 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
                     // The write is a request. What the device says
                     // afterwards is the answer.
                     match crate::asus::read(&mut space, &mut machine, id) {
-                        Ok(a) => crate::println!("  {:#010x} is now {}", id, a.text()),
+                        Ok(a) => crate::println!("  {:#010x} is now {}", id, a.described(inv)),
                         Err(e) => crate::println!("  could not read it back: {}", e.text()),
                     }
                 }

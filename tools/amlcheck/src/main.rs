@@ -570,6 +570,7 @@ fn main() {
     let mut want_wmi = false;
     let mut want_round = false;
     let mut want_asus = false;
+    let mut finds: Vec<String> = Vec::new();
     let mut dump: Vec<String> = Vec::new();
     let mut want_dump = false;
     let mut trace: Vec<String> = Vec::new();
@@ -602,6 +603,8 @@ fn main() {
             want_round = true;
         } else if arg == "--asus" {
             want_asus = true;
+        } else if let Some(leaf) = arg.strip_prefix("--find=") {
+            finds.push(leaf.to_string());
         } else if arg == "--dump" {
             want_dump = true;
         } else if arg.starts_with('\\') || arg.starts_with('^') {
@@ -664,6 +667,22 @@ fn main() {
 
     if want_wmi {
         survey_wmi(&mut space);
+    }
+
+    // Every node whose last segment matches, with its full path -
+    // for when a field is known by name and not by where it lives.
+    for leaf in &finds {
+        println!("
+--- names ending in {} ---", leaf);
+        let mut hits = 0;
+        for i in 0..space.nodes.len() {
+            let n = space.full_name(i);
+            if n.trim_end_matches('_').ends_with(leaf.trim_end_matches('_')) {
+                println!("  {}", space.describe(&n));
+                hits += 1;
+            }
+        }
+        if hits == 0 { println!("  nothing"); }
     }
 
     if want_asus {

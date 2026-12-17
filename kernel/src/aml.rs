@@ -2870,7 +2870,7 @@ impl Namespace {
     }
 
     /// Reads whatever a name holds.
-    fn read_node(&mut self, node: usize, m: &mut dyn Machine) -> Result<Value, Trouble> {
+    pub fn read_node(&mut self, node: usize, m: &mut dyn Machine) -> Result<Value, Trouble> {
         match self.nodes[node].kind.clone() {
             Kind::Named(v) => Ok(v),
             Kind::Field { through, bit, bits, flags } => {

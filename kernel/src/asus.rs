@@ -83,6 +83,22 @@ impl Answer {
     pub fn on(&self) -> bool {
         self.raw & STATE != 0
     }
+    /// The answer in words.
+    ///
+    /// `inverted` is for a device whose state bit counts the opposite
+    /// way - `DGPU_DISABLE` is named for what setting it to one does,
+    /// so its bit set means the card is *off*. Reporting that as "on"
+    /// because the bit is one is how the first version of this read
+    /// `0x00010000` off a working graphics card and called it off.
+    pub fn described(&self, inverted: bool) -> String {
+        let mut s = self.text();
+        if self.present() {
+            let on = if inverted { !self.on() } else { self.on() };
+            s.push_str(if on { "  -> on" } else { "  -> off" });
+        }
+        s
+    }
+
     /// The answer in words, for a device whose meaning is not known.
     pub fn text(&self) -> String {
         if self.raw == 0 {
@@ -94,7 +110,10 @@ impl Answer {
             return s;
         }
         s.push_str("  present");
-        s.push_str(if self.on() { ", on" } else { ", off" });
+        // The bare bit, not an interpretation of it - what the bit
+        // means depends on the device, and `described` is where that
+        // gets decided.
+        s.push_str(if self.on() { ", bit set" } else { ", bit clear" });
         if self.raw & SET_BY_USER != 0 {
             s.push_str(", set by the user");
         }
@@ -177,6 +196,8 @@ pub fn set(
 pub struct Known {
     pub name: &'static str,
     pub id: u32,
+    /// Whether the state bit counts backwards - set means off.
+    pub inverted: bool,
     /// Whether what this device *is* was established on this machine,
     /// or only matches what Linux's `asus-wmi` calls the same number.
     ///
@@ -192,6 +213,7 @@ pub const KNOWN: &[Known] = &[
     Known {
         name: "mux",
         id: GPU_MUX,
+        inverted: false,
         // Established here: it is the only reference to this id in all
         // 228 KB, it returns the field DGPM, and DGPM's two values
         // were each observed alongside a different adapter holding the
@@ -202,6 +224,7 @@ pub const KNOWN: &[Known] = &[
     Known {
         name: "dgpu",
         id: DGPU_DISABLE,
+        inverted: true,
         // Established here, including which value means what.
         //
         // DSTS recognises exactly two: CUMA == 1 answers 0x00010001
@@ -217,24 +240,28 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         name: "egpu",
+        inverted: false,
         id: EGPU_ENABLE,
         sure: false,
         what: "external GPU enable, by the name Linux gives this id",
     },
     Known {
         name: "kbdlight",
+        inverted: false,
         id: 0x0005_0011,
         sure: false,
         what: "keyboard backlight, by the name Linux gives this id",
     },
     Known {
         name: "thermal",
+        inverted: false,
         id: 0x0006_0023,
         sure: false,
         what: "fan or thermal policy, by the name Linux gives this id",
     },
     Known {
         name: "charge",
+        inverted: false,
         id: 0x0012_0057,
         sure: false,
         what: "battery charge limit, by the name Linux gives this id",

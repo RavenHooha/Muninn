@@ -1078,3 +1078,34 @@ direction. "The runtime services work" was a claim about reads that I
 had no business extending to writes, and extending it is exactly what
 reporting it as working did.
 
+
+## A path remembered from compile time
+
+Renaming the checkout from `Heka` to `Munin` broke the build with "The
+directory name is invalid", from a code path that looks nothing like a
+path problem.
+
+`xtask` took the repository root from `env!("CARGO_MANIFEST_DIR")`,
+which is baked in when the binary is compiled. The binary still
+pointed at the old directory, and cargo had no reason to rebuild it -
+no source file had changed, only the folder containing them. So a
+correct program, correctly compiled, went looking for a directory that
+no longer existed.
+
+`cargo clean -p xtask` fixes it in about two seconds and leaves the
+trap set for the next rename. The root is found at runtime now, by
+walking up from wherever the tool is running until a directory holds
+both `kernel/Cargo.toml` and `xtask/Cargo.toml`.
+
+Worth keeping: `env!` is a value from the past. Anything derived from
+where the source *was* is wrong the moment it moves, and cargo will
+not notice, because cargo watches file contents and not file
+locations.
+
+The thing that caught it was `console.py` refusing to boot an image
+older than `commands.rs`. Without that guard the emulator would have
+booted a kernel built before the feature being tested existed, and the
+conclusion would have been that the feature did not work. The harness
+had no such problem - it compiles from source every run - so the two
+tools disagreed about what "current" meant, and only one of them says
+so out loud.

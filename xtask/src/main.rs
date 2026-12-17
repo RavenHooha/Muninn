@@ -30,10 +30,7 @@ fn build_stamp(root: &Path) -> String {
 
 fn main() {
     let run = std::env::args().any(|a| a == "run");
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask must live one level below the workspace root")
-        .to_path_buf();
+    let root = workspace_root();
 
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     // Run *inside* kernel/ rather than pointing at its manifest from here.
@@ -395,4 +392,36 @@ fn report_artifacts(root: &Path) {
         eprintln!("at least one artifact is missing - a boot will not match the sources");
         exit(1);
     }
+}
+
+/// Where the repository is, found now rather than remembered from when
+/// this was compiled.
+///
+/// `env!("CARGO_MANIFEST_DIR")` is baked in at build time, and that is
+/// a trap: rename the checkout and the binary still points at the old
+/// path, while cargo sees no changed source and does not rebuild. The
+/// failure is "The directory name is invalid" from somewhere that
+/// looks nothing like a path problem, and `cargo clean` fixes it in a
+/// way that teaches nobody anything.
+///
+/// So: walk up from wherever this is running until a directory holds
+/// both `kernel/Cargo.toml` and `xtask/Cargo.toml`. That is this
+/// workspace and nothing else is. The compiled-in path stays as the
+/// last resort, for a binary invoked from somewhere unrelated.
+fn workspace_root() -> PathBuf {
+    let here = std::env::current_dir().unwrap_or_default();
+    let mut at = here.as_path();
+    loop {
+        if at.join("kernel/Cargo.toml").is_file() && at.join("xtask/Cargo.toml").is_file() {
+            return at.to_path_buf();
+        }
+        match at.parent() {
+            Some(up) => at = up,
+            None => break,
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask must live one level below the workspace root")
+        .to_path_buf()
 }
