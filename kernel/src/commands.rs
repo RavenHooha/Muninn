@@ -1981,10 +1981,12 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
         crate::println!("    {:2}  {:<14} {}ch  <- {:?}{}",
             w.node, w.kind.name(), w.channels, w.inputs, pin);
     }
-    crate::println!("  path: converter {} -> {:?} -> pin {}, rated {}",
-        rig.route.dac,
-        rig.route.hops.iter().map(|(n, _)| *n).collect::<alloc::vec::Vec<_>>(),
-        rig.route.pin, rig.score);
+    for path in &rig.route.paths {
+        crate::println!("  path: converter {} -> {:?} -> pin {}, rated {}",
+            rig.route.dac,
+            path.hops.iter().map(|(n, _)| *n).collect::<alloc::vec::Vec<_>>(),
+            path.pin, rig.score);
+    }
 
     // The codec's general purpose pins. Not audio, but on a lot of
     // laptops one of them is the enable line of the chip that actually

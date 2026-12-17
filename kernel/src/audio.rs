@@ -295,21 +295,64 @@ impl Graph {
     }
 }
 
-/// A way from a converter to a pin.
-pub struct Route {
-    /// The converter. Where samples enter the codec.
-    pub dac: u8,
-    /// The pin. Where sound leaves it.
+/// One way from a converter to one pin.
+pub struct Path {
+    /// Where sound leaves the codec.
     pub pin: u8,
-    /// Everything between, pin first, each with which of its inputs
-    /// the path came in on.
+    /// Everything from the pin inwards, each with which of its inputs
+    /// the path came in on. The converter is not in here.
     pub hops: Vec<(u8, usize)>,
 }
 
+/// Everything one converter is driving.
+///
+/// More than one pin, because a laptop is more than one speaker. This
+/// one describes two: a pin in association 1 and a pin in association
+/// 2, both marked speaker, both internal, identical in every other
+/// field. That is the firmware saying there are two speaker *devices*
+/// - a tweeter pair and a woofer pair - and the right answer to "which
+/// one do I use" is both of them.
+///
+/// Picking one was the shape of the bug underneath this. Two pins
+/// scored identically, the ranking took the first, and the first was
+/// the one behind an amplifier chip nothing here knows how to switch
+/// on. Driving every speaker the firmware describes makes that
+/// question stop mattering: the pair that works carries the sound, and
+/// the pair that needs more carries it too once it gets it.
+pub struct Route {
+    /// The converter. Where samples enter the codec.
+    pub dac: u8,
+    /// The best path first, then any other pin the same converter
+    /// reaches that the firmware describes as part of the same output.
+    pub paths: Vec<Path>,
+}
+
 impl Route {
-    /// The nodes from pin to converter, in order.
+    /// The pin this route is named by - the best of them.
+    pub fn pin(&self) -> u8 {
+        self.paths.first().map(|p| p.pin).unwrap_or(0)
+    }
+
+    /// Everything between that pin and the converter.
+    pub fn hops(&self) -> &[(u8, usize)] {
+        self.paths.first().map(|p| p.hops.as_slice()).unwrap_or(&[])
+    }
+
+    /// Every pin it drives.
+    pub fn pins(&self) -> Vec<u8> {
+        self.paths.iter().map(|p| p.pin).collect()
+    }
+
+    /// Every node on every path, plus the converter, without repeats.
     pub fn nodes(&self) -> Vec<u8> {
-        let mut v: Vec<u8> = self.hops.iter().map(|(n, _)| *n).collect();
+        let mut v: Vec<u8> = Vec::new();
+        for path in &self.paths {
+            for (n, _) in &path.hops {
+                if !v.contains(n) {
+                    v.push(*n);
+                }
+            }
+        }
         v.push(self.dac);
         v
     }
@@ -499,9 +542,41 @@ pub fn find_output(g: &Graph) -> Option<(i32, Route)> {
     pins.sort_by(|a, b| b.0.cmp(&a.0));
 
     for (score, pin) in pins {
-        if let Some(r) = trace(g, pin) {
+        if let Some((dac, path)) = trace(g, pin) {
             if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
-                best = Some((score, r));
+                best = Some((score, Route { dac, paths: alloc::vec![path] }));
+            }
+        }
+    }
+
+    // And then everything else that belongs to the same output.
+    //
+    // Conservative on purpose: the same kind of device, a different
+    // association - so a second *device* rather than a second channel
+    // of this one - wired, reachable from the same converter. A pin
+    // the board does not use is still left alone, and a headphone jack
+    // is never added to a speaker set.
+    if let Some((_, route)) = best.as_mut() {
+        let Some(first) = g.widget(route.pin()).and_then(|w| w.pin) else {
+            return best;
+        };
+        let mut taken: Vec<u8> = alloc::vec![route.pin()];
+        for w in &g.widgets {
+            let Some(p) = w.pin else { continue };
+            if taken.contains(&w.node) || appeal(w) < 0 {
+                continue;
+            }
+            if p.device() != first.device()
+                || p.association() == 0
+                || p.association() == first.association()
+            {
+                continue;
+            }
+            if let Some((dac, path)) = trace(g, w.node) {
+                if dac == route.dac {
+                    taken.push(w.node);
+                    route.paths.push(path);
+                }
             }
         }
     }
@@ -603,11 +678,12 @@ pub fn rig(mut c: Controller) -> Option<Rig> {
 /// headphone jack works. Being able to say which pin turns that from
 /// a mystery into a one-word answer.
 pub fn path_to(g: &Graph, pin: u8) -> Option<Route> {
-    trace(g, pin)
+    let (dac, path) = trace(g, pin)?;
+    Some(Route { dac, paths: alloc::vec![path] })
 }
 
 /// One pin, traced back to a converter.
-fn trace(g: &Graph, pin: u8) -> Option<Route> {
+fn trace(g: &Graph, pin: u8) -> Option<(u8, Path)> {
     const DEEPEST: usize = 8;
     // Each entry is a node and the index of the next of its inputs to
     // try. When a child is pushed the parent's index has already been
@@ -625,7 +701,7 @@ fn trace(g: &Graph, pin: u8) -> Option<Route> {
                 .iter()
                 .map(|(n, i)| (*n, i - 1))
                 .collect();
-            return Some(Route { dac: node, pin, hops });
+            return Some((node, Path { pin, hops }));
         }
         if path.len() >= DEEPEST || next >= w.inputs.len() {
             path.pop();
@@ -801,44 +877,47 @@ pub fn route(c: &mut Controller, g: &Graph, r: &Route, tag: u8, fmt: u16) -> boo
         }
     }
 
-    // Inwards from the pin. Each hop was reached along one particular
-    // input, and anything that chooses between its inputs has to be
-    // told which.
-    for (node, input) in &r.hops {
-        if let Some(w) = g.widget(*node) {
-            match w.kind {
-                // A selector or a pin passes one input and has to be
-                // aimed. A mixer sums everything and has no select
-                // register at all - telling it would be an error
-                // response.
-                Kind::Selector | Kind::Pin if w.inputs.len() > 1 => {
-                    c.verb(g.codec, *node, SET_CONNECTION_SELECT, *input as u32);
+    // Every path, inwards from its pin. Each hop was reached along one
+    // particular input, and anything that chooses between its inputs
+    // has to be told which.
+    for path in &r.paths {
+        for (node, input) in &path.hops {
+            if let Some(w) = g.widget(*node) {
+                match w.kind {
+                    // A selector or a pin passes one input and has to
+                    // be aimed. A mixer sums everything and has no
+                    // select register at all - telling it would be an
+                    // error response.
+                    Kind::Selector | Kind::Pin if w.inputs.len() > 1 => {
+                        c.verb(g.codec, *node, SET_CONNECTION_SELECT, *input as u32);
+                    }
+                    _ => {}
                 }
-                _ => {}
+                // A mixer's gain is per input; everything else's is on
+                // the way out.
+                if w.kind == Kind::Mixer {
+                    amplify(c, g, *node, Some(*input));
+                }
+                amplify(c, g, *node, None);
             }
-            // A mixer's gain is per input; everything else's is on the
-            // way out.
-            if w.kind == Kind::Mixer {
-                amplify(c, g, *node, Some(*input));
+        }
+
+        // The pin's own driver, and the amplifier beyond it.
+        if let Some(p) = g.widget(path.pin).and_then(|w| w.pin) {
+            let mut control = 1 << 6;
+            if p.headphones() {
+                control |= 1 << 7;
             }
-            amplify(c, g, *node, None);
+            c.verb(g.codec, path.pin, SET_PIN_CONTROL, control);
+            if p.amplified() {
+                // Bit 1 is the external amplifier. Bit 0 is balanced
+                // output and bit 2 swaps the channels; neither is
+                // wanted.
+                c.verb(g.codec, path.pin, SET_EAPD, 1 << 1);
+            }
         }
     }
     amplify(c, g, r.dac, None);
-
-    // The pin's own driver, and the amplifier beyond it.
-    if let Some(p) = g.widget(r.pin).and_then(|w| w.pin) {
-        let mut control = 1 << 6;
-        if p.headphones() {
-            control |= 1 << 7;
-        }
-        c.verb(g.codec, r.pin, SET_PIN_CONTROL, control);
-        if p.amplified() {
-            // Bit 1 is the external amplifier. Bit 0 is balanced
-            // output and bit 2 swaps the channels; neither is wanted.
-            c.verb(g.codec, r.pin, SET_EAPD, 1 << 1);
-        }
-    }
 
     // And the two that join this to the DMA engine. Format first: a
     // converter told a stream tag before it knows the format will
@@ -857,7 +936,9 @@ pub fn route(c: &mut Controller, g: &Graph, r: &Route, tag: u8, fmt: u16) -> boo
 /// Stop the converter fetching, and stop driving the pin.
 pub fn hush(c: &mut Controller, g: &Graph, r: &Route) {
     c.verb(g.codec, r.dac, SET_CONVERTER_STREAM, 0);
-    c.verb(g.codec, r.pin, SET_PIN_CONTROL, 0);
+    for pin in r.pins() {
+        c.verb(g.codec, pin, SET_PIN_CONTROL, 0);
+    }
 }
 
 /// A sine, by Bhaskara's approximation, which needs no floating point.
@@ -916,8 +997,8 @@ pub fn mute(s: &mut hda::Stream) {
 /// the tag - read from the codec, for printing after the fact.
 pub fn settings(c: &mut Controller, g: &Graph, r: &Route) -> (u32, u32, u32, u32) {
     (
-        c.verb(g.codec, r.pin, GET_PIN_CONTROL, 0).unwrap_or(!0),
-        c.verb(g.codec, r.pin, GET_EAPD, 0).unwrap_or(!0),
+        c.verb(g.codec, r.pin(), GET_PIN_CONTROL, 0).unwrap_or(!0),
+        c.verb(g.codec, r.pin(), GET_EAPD, 0).unwrap_or(!0),
         c.verb(g.codec, r.dac, GET_CONVERTER_STREAM, 0).unwrap_or(!0),
         c.verb(g.codec, r.dac, GET_CONNECTION_SELECT, 0).unwrap_or(!0),
     )

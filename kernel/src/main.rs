@@ -2284,9 +2284,9 @@ would not start", d.at.bus, d.at.device, d.at.function);
         // Hand the controller over to the survey. Anything with no
         // codec, or no way out of one, is dropped here.
         if let Some(r) = audio::rig(c) {
-            serial_println!("       best way out: converter {} -> pin {} ({}), rated {}",
-                r.route.dac, r.route.pin,
-                r.graph.widget(r.route.pin).and_then(|w| w.pin)
+            serial_println!("       best way out: converter {} -> pin(s) {:?} ({}), rated {}",
+                r.route.dac, r.route.pins(),
+                r.graph.widget(r.route.pin()).and_then(|w| w.pin)
                     .map(|p| p.device_name()).unwrap_or("?"),
                 r.score);
             rigs.push(r);
@@ -2366,10 +2366,12 @@ fn a_stream_runs(
         serial_println!("         node {:2}: {:<14} {}ch  from {:?}{}",
             w.node, w.kind.name(), w.channels, w.inputs, pin);
     }
-    serial_println!("       playback path: converter {} -> {:?} -> pin {}",
-        route.dac,
-        route.hops.iter().map(|(n, _)| *n).collect::<alloc::vec::Vec<_>>(),
-        route.pin);
+    for path in &route.paths {
+        serial_println!("       playback path: converter {} -> {:?} -> pin {}",
+            route.dac,
+            path.hops.iter().map(|(n, _)| *n).collect::<alloc::vec::Vec<_>>(),
+            path.pin);
+    }
 
     // 48 kHz, sixteen bits, two channels - the format every codec
     // made since 2004 supports, so a refusal here is not about the
