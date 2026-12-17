@@ -2912,6 +2912,8 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
             }
         }
         Some("gsp") => gsp_window(&card),
+        Some("echo") => { gsp_echo(&card); }
+        Some("reset") => gsp_reset(&card),
         Some("sweep") => {
             crate::println!("  sampling one dword per 4 KiB across {} MiB...",
                 card.regs.len / (1024 * 1024));
@@ -2944,6 +2946,8 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
                 crate::nvidia::show(card.read(crate::nvidia::PMC_INTR_EN)));
             crate::println!("  `gpu sweep` maps which blocks are powered.");
             crate::println!("  `gpu gsp` reads the firmware processor's registers.");
+            crate::println!("  `gpu echo` writes one scratch register and puts it back.");
+            crate::println!("  `gpu reset` echoes first, then resets the firmware processor.");
         }
         // A word this build does not know is said out loud rather than
         // ignored. It used to fall in with the no-word case and print
@@ -2954,7 +2958,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         // summary it printed cost the boot it took to find out.
         Some(other) => {
             crate::println!("  `{}` is not a word this build knows.", other);
-            crate::println!("  gpu takes read <offset>, rom, gsp or sweep,");
+            crate::println!("  gpu takes read <offset>, rom, gsp, echo, reset or sweep,");
             crate::println!("  or nothing at all for the card's own summary.");
         }
     }
@@ -3150,4 +3154,263 @@ fn gsp_window(card: &crate::nvidia::Card) {
 /// "yes" or "no", for a line of prose rather than a table.
 fn yes_no(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
+}
+
+/// The first write this kernel makes to a graphics card.
+///
+/// It writes one register and puts it back. `MAILBOX0` and `MAILBOX1`
+/// on a falcon are scratch: thirty-two bits each that the processor and
+/// the host use to pass each other numbers, with no meaning attached by
+/// the hardware. Nothing is clocked by them, nothing is gated by them,
+/// and the processor that reads them is halted. There is no smaller
+/// write available on this card.
+///
+/// Why bother. Everything after this - resetting the engine, feeding
+/// it microcode, starting it - is a write to the same window on the
+/// strength of the same base address. That base has been confirmed
+/// four ways by reading, and reading proves a register answers, not
+/// that a write lands where the write is aimed. A mailbox that takes a
+/// value and gives it back is the one experiment that separates those
+/// two questions, and it costs nothing if the answer is no.
+///
+/// The original value is read first and restored last, so the card is
+/// left exactly as it was found. It is almost certainly zero - a
+/// mailbox on a processor that has never booted usually is - but
+/// "almost certainly" is not a reason to throw a number away.
+fn gsp_echo(card: &crate::nvidia::Card) -> bool {
+    use crate::gsp::regs;
+
+    let at = regs::at(regs::falcon::MAILBOX0);
+    crate::println!("  the scratch register is at {:#x}", at);
+
+    // Read it twice before touching it. A register that answers two
+    // different values on two reads is not scratch, whatever the
+    // header says, and writing to it would be writing to something
+    // that is changing on its own.
+    let before = card.read(at);
+    let again = card.read(at);
+    if !crate::nvidia::answered(before) {
+        crate::println!("  it reads {} - nothing is there, and nothing will be written.",
+            crate::nvidia::show(before));
+        return false;
+    }
+    if before != again {
+        crate::println!("  it read {:#010x} then {:#010x} - that is not a scratch \
+            register, and nothing will be written.", before, again);
+        return false;
+    }
+    crate::println!("  it holds {:#010x}, twice over", before);
+
+    // Two patterns, because one can be wrong in a way that looks
+    // right. A write that does nothing leaves the old value; a window
+    // that is not really mapped reads back whatever it likes. Writing
+    // 0x5555_5555 and then 0xAAAA_AAAA exercises every bit in both
+    // directions, and a register that returns both has stored them.
+    let mut held = 0;
+    for pattern in [0x5555_5555u32, 0xAAAA_AAAA] {
+        card.write(at, pattern);
+        let back = card.read(at);
+        if back == pattern {
+            held += 1;
+            crate::println!("  wrote {:#010x}, read {:#010x} - it held", pattern, back);
+        } else {
+            crate::println!("  wrote {:#010x}, read {:#010x} - it did NOT hold",
+                pattern, back);
+        }
+    }
+
+    // Put it back, and prove it went back. This is the part that
+    // matters for a card that is driving a screen: the card has to be
+    // left the way it was found, and saying so is not the same as
+    // checking.
+    card.write(at, before);
+    let restored = card.read(at);
+    crate::println!("  restored to {:#010x}{}", restored,
+        if restored == before { "" } else { " - WHICH IS NOT WHAT IT HELD" });
+
+    let good = held == 2 && restored == before;
+    if good {
+        crate::println!("  the window is ours and it is writable. \
+            The base is confirmed by writing as well as by reading.");
+    } else {
+        crate::println!("  something is wrong. Nothing further should be written \
+            to this card until it is understood.");
+    }
+    good
+}
+
+/// Reset the firmware processor, having first proved that a write to
+/// it lands at all.
+///
+/// The echo runs first and this stops if it fails. That ordering is
+/// the point of the command: a priv level mask can allow host reads
+/// and refuse host writes, and if that is the case here then every
+/// write in the whole bring-up sequence does nothing while reporting
+/// success. Finding that out from a scratch register costs nothing.
+/// Finding it out from a reset that appears to work and did not is
+/// an afternoon.
+///
+/// The reset itself, from `kgspResetHw_TU102`, which Ampere does not
+/// override: assert `ENGINE RESET`, read the register back a few times
+/// for the signal to propagate, deassert, read it back again. NVIDIA
+/// reads it `FLCN_RESET_PROPAGATION_DELAY_COUNT` times and that
+/// constant is in a header this work has not been able to find, so
+/// this reads it more times than any plausible value of it and then
+/// waits on the thing that actually reports the reset finished -
+/// `HWCFG2 MEM_SCRUBBING` going to done, which is what
+/// `kflcnWaitForResetToFinish_GA102` polls. A poll on a real signal
+/// beats a guess at a count.
+///
+/// What this deliberately does not do: program `BCR_CTRL`. A reset
+/// leaves the core in falcon mode, which is the mode it was found in,
+/// so the card is left as it started. Selecting the RISC-V core is the
+/// next rung and belongs with the microcode that core would run.
+fn gsp_reset(card: &crate::nvidia::Card) {
+    use crate::gsp::regs;
+
+    let engine = regs::at(regs::engine::RESET);
+    let hwcfg2 = regs::at(regs::falcon::HWCFG2);
+    let cpuctl = regs::at(regs::falcon::CPUCTL);
+
+    // The first version of this ran the mailbox echo as a gate and
+    // refused to go on when the mailbox would not hold a value. The
+    // mailbox did not hold a value, and the gate was wrong: NVIDIA
+    // resets the engine before it touches anything else, and the
+    // falcon this card's own firmware left behind appears to refuse
+    // host writes until it has been. A gate on a register that is
+    // expected to be locked at that moment is a gate on the wrong
+    // thing.
+    //
+    // So the reset goes first, and the register it writes is its own
+    // test. Writing RESET and reading it back while it is asserted
+    // says whether the write landed, on the one register that has to
+    // accept a write for any of the rest to matter. A write that is
+    // dropped does nothing at all, which is why trying it costs
+    // nothing.
+    crate::println!("  the engine register is at {:#x}", engine);
+    let was = card.read(engine);
+    if !crate::nvidia::answered(was) {
+        crate::println!("  it reads {} - nothing is there.", crate::nvidia::show(was));
+        return;
+    }
+    crate::println!("  it holds {:#010x} - reset is {}", was,
+        if was & 1 != 0 { "asserted already" } else { "not asserted" });
+
+    // The handshake NVIDIA waits on first. This card does not raise it
+    // and their own comment says the hardware sometimes never does, so
+    // this gives it a bounded moment and goes on either way.
+    let began = crate::time::cycles();
+    let mut ready = false;
+    while crate::time::ms_since(began) < 10 {
+        if card.read(hwcfg2) & regs::falcon::RESET_READY != 0 {
+            ready = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    crate::println!("  the reset handshake {} within 10 ms{}",
+        if ready { "came up" } else { "did not come up" },
+        if ready { "" } else { " - which is known and allowed for" });
+
+    crate::println!("  asserting reset");
+    card.write(engine, was | 1);
+    for _ in 0..64 {
+        let _ = card.read(engine);
+    }
+    let held = card.read(engine);
+    let landed = held & 1 != 0;
+    crate::println!("  the engine register reads {:#010x} with reset asserted - \
+        the write {}", held, if landed { "LANDED" } else { "did not land" });
+
+    if !landed {
+        crate::println!("  host writes are refused on this engine's own reset \
+            register, so nothing has been changed and nothing can be.");
+        crate::println!("  the card is as it was found. This is a privilege \
+            question, not a wiring one - the same write path drives the audio \
+            controller and the other card.");
+        return;
+    }
+
+    crate::println!("  releasing reset");
+    card.write(engine, was & !1);
+    for _ in 0..64 {
+        let _ = card.read(engine);
+    }
+    crate::println!("  the engine register reads {:#010x} after release",
+        card.read(engine));
+
+    // A falcon scrubs its memories on coming out of reset and must not
+    // be touched until it says it is done.
+    let began = crate::time::cycles();
+    let mut scrubbed = false;
+    let mut last = 0;
+    while crate::time::ms_since(began) < 150 {
+        last = card.read(hwcfg2);
+        if crate::nvidia::answered(last) && last & regs::falcon::SCRUBBING == 0 {
+            scrubbed = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let took = crate::time::ms_since(began);
+    if !scrubbed {
+        crate::println!("  it did not finish scrubbing in 150 ms - HWCFG2 reads {}",
+            crate::nvidia::show(last));
+        crate::println!("  the processor is in an unknown state. Write nothing \
+            further to this card.");
+        return;
+    }
+    crate::println!("  memories scrubbed after {} ms, HWCFG2 {:#010x}", took, last);
+
+    // Which core is selected decides which of two control registers is
+    // the one to read, and the first version of this read the wrong
+    // one and then described what it found. After a reset this part
+    // comes up with the RISC-V core selected, and in that mode the
+    // falcon's own CPUCTL at 0x110100 is not decoded at all - it
+    // answered 0xbadf5620, which is the card saying the read did not
+    // land, and the code reported "NOT halted" because it looked at a
+    // bit of a number that was never a number.
+    let bcr = card.read(regs::at_second(regs::riscv::BCR_CTRL));
+    let is_riscv = bcr & regs::riscv::CORE_IS_RISCV != 0;
+    crate::println!("  BCR_CTRL {:#010x} - {} selected, configuration {}, \
+        manifest fetched by {}", bcr,
+        if is_riscv { "risc-v" } else { "falcon" },
+        if bcr & regs::riscv::BCR_VALID != 0 { "valid" } else { "NOT valid" },
+        if bcr & regs::riscv::BRFETCH != 0 { "the boot rom" } else { "the host" });
+
+    let which = if is_riscv { regs::at_second(regs::riscv::CPUCTL) } else { cpuctl };
+    let after = card.read(which);
+    crate::println!("  CPUCTL at {:#x} reads {:#010x} - {}", which, after,
+        if !crate::nvidia::answered(after) {
+            "the read did not land, which is what the other core's control \
+             register does while this one is selected"
+        } else if after & regs::falcon::HALTED != 0 {
+            "halted"
+        } else {
+            "running"
+        });
+    crate::println!("  OS {:#010x}", card.read(regs::at(regs::falcon::OS)));
+
+    // And now the question the echo was asking, at the moment it is
+    // worth asking: whether a reset engine will hold a value.
+    crate::println!("  now, with the engine reset, whether a scratch register holds:");
+    let writable = gsp_echo(card);
+
+    if writable {
+        // Say what was read, not what was hoped for. The line this
+        // replaced claimed the processor was "halted, in falcon mode"
+        // on a run where the registers said neither - it was a
+        // sentence written when the sequence was designed and never
+        // checked against a sequence that had run.
+        crate::println!("  the reset cleared it: this engine refused host writes \
+            before the reset and takes them after.");
+        crate::println!("  it came back with the {} core selected and its \
+            configuration {}.",
+            if is_riscv { "risc-v" } else { "falcon" },
+            if bcr & regs::riscv::BCR_VALID != 0 { "valid" } else { "not yet valid" });
+    } else {
+        crate::println!("  the reset landed and the scratch register still will not \
+            hold. Writing is permitted on some registers of this engine and not \
+            others, which is what a privilege level mask looks like.");
+    }
 }

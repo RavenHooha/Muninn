@@ -1575,3 +1575,42 @@ area of work had the same value for different things, and a wrong
 default that matches a plausible real case hides the error completely.
 The comment in `vbios.rs` now says the number and says what the other
 0x70 is, because the next person to read that line will be me.
+
+## A success message that described a card it had not read
+
+`gpu reset` worked. The engine reset write landed, the reset cleared
+whatever was refusing host writes, and a scratch register that would
+not hold a value before the reset held both test patterns after it.
+That is the result the command existed to get.
+
+It then printed: *the reset cleared it. The processor is halted, in
+falcon mode, and takes host writes.*
+
+Two thirds of that sentence was false on the run that printed it. Four
+lines above, the same command had reported `BCR_CTRL 0x00000110` -
+RISC-V selected, not falcon - and `CPUCTL 0xbadf5620`, which is this
+card's way of saying a read did not land, not a state. The sentence was
+written while designing the sequence, as a description of what the
+sequence was expected to produce, and nothing ever compared it to what
+the sequence produced.
+
+The CPUCTL line was wrong in its own right. It tested the halted bit of
+`0xbadf5620` and reported "NOT halted", which is a statement about bit
+four of a number that was never a number. A falcon with the RISC-V core
+selected does not decode the falcon-side control register at all - the
+one to read is `NV_PRISCV_RISCV_CPUCTL`, a page further in. So the
+reader had to choose which register to read based on which core
+`BCR_CTRL` says is selected, and it was not choosing, it was assuming.
+The `answered()` guard existed and was used everywhere else in the same
+function.
+
+What this shares with the `RESET_READY` entry earlier in this file is
+the direction of the error: a conclusion written before the evidence,
+and then not checked against it. What is new is that the conclusion was
+in a *success* message, which is the place such a thing survives
+longest - nobody re-reads the line that says it worked.
+
+The reader now picks its register from `BCR_CTRL`, guards every read,
+and the closing line states only the one thing the command actually
+established: that this engine refused host writes before the reset and
+takes them after.

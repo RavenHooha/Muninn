@@ -209,6 +209,25 @@ impl Card {
     pub fn read(&self, off: u64) -> u32 {
         self.regs.read32(off)
     }
+
+    /// Write a register.
+    ///
+    /// The first write this kernel has ever made to a graphics card,
+    /// and it is deliberately unguarded here rather than wrapped in a
+    /// list of permitted offsets - a whitelist in this function would
+    /// be a second place to keep the same knowledge, and the place
+    /// that knows which register may be written is the code that knows
+    /// why it is writing it.
+    ///
+    /// What that means for a caller: there is no undo. This card is
+    /// driving a display. A write to the wrong offset does not
+    /// usually fault, it changes something - a clock, a power gate, a
+    /// memory timing - and the first sign of it is a machine that has
+    /// stopped. Every call to this is preceded by a read that proves
+    /// the offset is what it is believed to be.
+    pub fn write(&self, off: u64, v: u32) {
+        self.regs.write32(off, v);
+    }
 }
 
 /// Map a card's register window and ask it who it is.
