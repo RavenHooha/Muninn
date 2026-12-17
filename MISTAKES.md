@@ -1173,3 +1173,35 @@ emulator, where the emulator's configuration quietly satisfied an
 assumption nobody had written down. The other was `SetVariable`, which
 works in OVMF because OVMF writes flash directly and does not ring an
 SMI doorbell to do it.
+
+## "Not powered" was a guess wearing a fact's clothes
+
+The graphics card answers much of its register space with
+`0xBADF____`, which is NVIDIA's marker for a read that did not land. I
+wrote that up as "that block is not powered" - in the output, in the
+commit message, and in a doc comment where it would be believed later.
+
+It was plausible. The laptop was in hybrid mode, the discrete card was
+not driving the panel, and firmware idles it there. Plausible, and
+untested.
+
+The sweep in the other multiplexer mode settled it. With the panel on
+the discrete card - awake, scanning out a display, unambiguously
+powered - the same addresses return the same sentinel. Of 4,096
+sampled addresses six changed between the two modes, all in the
+display block, and not one of them changed between answering and not
+answering.
+
+So it is about access, not power. Most likely the privilege ring
+refusing reads to blocks no driver has brought up, which a running
+card does as readily as a sleeping one.
+
+The lesson is not "check before claiming", which is obvious and which
+I would have said I was doing. It is that the explanation arrived
+*with* the observation and felt like part of it. The card was idle and
+the registers were quiet, and those two facts fitted so neatly that
+the join never got examined. What exposed it was changing one variable
+and looking again - and that only happened because the next experiment
+was interesting for other reasons.
+
+What the output says now is what is known: the read did not land.

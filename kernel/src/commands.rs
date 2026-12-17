@@ -46,6 +46,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset>] - what the graphics card says about itself", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
@@ -1920,4 +1921,82 @@ fn find_however_typed(space: &crate::aml::Namespace, name: &str) -> Option<usize
         let upper: alloc::string::String = name.to_ascii_uppercase();
         space.find(&upper)
     })
+}
+
+/// What the graphics card says about itself.
+///
+/// A command rather than a boot step, deliberately. Reading a card's
+/// register space is reconnaissance into undocumented silicon: a read
+/// behind an engine that is not powered can wedge the privilege ring,
+/// and a wedged card does not report that, it stops answering. One
+/// crash and a reboot is the right price for that; a kernel that no
+/// longer boots is not.
+fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
+    let all = crate::pci::scan();
+    let Some(d) = all.iter().find(|d| d.vendor == 0x10DE && d.class == 0x03) else {
+        crate::println!("  no NVIDIA display adapter on this machine.");
+        return;
+    };
+    let mut mapper = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
+    let mut frames = crate::memory::GlobalFrames;
+    let Some(card) = crate::nvidia::open(d, &mut mapper, &mut frames) else {
+        crate::println!("  could not map its register window.");
+        return;
+    };
+
+    crate::println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}",
+        d.at.bus, d.at.device, d.at.function, d.vendor, d.id);
+    crate::println!("  PMC_BOOT_0 {:#010x} - {}", card.boot0, card.describe());
+
+    match words.first().copied() {
+        Some("read") => {
+            let Some(off) = words.get(1).and_then(|w| parse_u32(w)) else {
+                crate::println!("  gpu read <offset>, e.g. gpu read 0x200");
+                return;
+            };
+            if off as u64 + 4 > card.regs.len {
+                crate::println!("  {:#x} is past the end of a {} MiB window",
+                    off, card.regs.len / (1024 * 1024));
+                return;
+            }
+            let v = card.read(off as u64);
+            crate::println!("  {:#08x}  {}{}", off, crate::nvidia::show(v),
+                match crate::nvidia::block(off as u64) {
+                    "" => alloc::string::String::new(),
+                    b => alloc::format!("   [{}]", b),
+                });
+        }
+        Some("sweep") => {
+            crate::println!("  sampling one dword per 4 KiB across {} MiB...",
+                card.regs.len / (1024 * 1024));
+            let runs = crate::nvidia::sweep(&card, 4096);
+            crate::println!("  {} regions:", runs.len());
+            crate::println!("    {:<21} {:<8} {}", "range", "answer", "first value / block");
+            for r in &runs {
+                let span = alloc::format!("{:#08x}-{:#08x}", r.from, r.to + 4095);
+                let note = match r.kind {
+                    crate::nvidia::Answer::Data(_) | crate::nvidia::Answer::NoAnswer(_) =>
+                        alloc::format!("{:#010x}", r.first),
+                    _ => alloc::string::String::new(),
+                };
+                let name = crate::nvidia::block(r.from);
+                crate::println!("    {:<21} {:<8} {} {}",
+                    span, r.kind.name(), note, name);
+            }
+            let alive = runs.iter().filter(|r|
+                matches!(r.kind, crate::nvidia::Answer::Data(_))).count();
+            let quiet = runs.iter().filter(|r|
+                matches!(r.kind, crate::nvidia::Answer::NoAnswer(_))).count();
+            crate::println!("  {} regions answering with data, {} not answering", alive, quiet);
+        }
+        _ => {
+            crate::println!("  PMC_ENABLE  {}",
+                crate::nvidia::show(card.read(crate::nvidia::PMC_ENABLE)));
+            crate::println!("  PMC_INTR    {}",
+                crate::nvidia::show(card.read(crate::nvidia::PMC_INTR)));
+            crate::println!("  PMC_INTR_EN {}",
+                crate::nvidia::show(card.read(crate::nvidia::PMC_INTR_EN)));
+            crate::println!("  `gpu sweep` maps which blocks are powered.");
+        }
+    }
 }

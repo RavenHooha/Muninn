@@ -57,14 +57,28 @@ pub struct Card {
 /// NVIDIA's answer when a register read does not land.
 ///
 /// The host interface returns `0xBADF____` rather than failing, with
-/// the low bits saying something about why. A block that is not
-/// powered, a privilege ring that has not been started, an address
-/// behind an engine that is asleep - all of them come back in this
-/// family, and nouveau treats the whole of it as "no answer".
+/// the low bits saying something about why. This machine produces at
+/// least three: `0xBADF5040`, `0xBADF1100` and `0xBADF2024`.
 ///
 /// It matters because `0xBADF5040` looks exactly like data. Printing
 /// it as a register value invites reasoning about bits that were
 /// never read, which is worse than printing nothing.
+///
+/// ## What it does not mean
+///
+/// It was called "not powered" here, and that was wrong. Sweeping
+/// this card's register space in both multiplexer modes settled it:
+/// with the panel on the discrete card - the card demonstrably awake
+/// and scanning out a display - the same addresses return the same
+/// sentinel. Of 4,096 sampled addresses, six changed between the two
+/// modes, all of them in the display block, and none of them changed
+/// between answering and not.
+///
+/// So this is about access and not about power. The likely mechanism
+/// is the privilege ring refusing reads to blocks a driver has not
+/// brought up, which is a thing a running card does as readily as a
+/// sleeping one. Said as "no answer" below, because what is actually
+/// known is that the read did not land.
 pub const NO_ANSWER: u32 = 0xBADF_0000;
 
 pub fn answered(v: u32) -> bool {
@@ -76,7 +90,7 @@ pub fn show(v: u32) -> String {
     if answered(v) {
         format!("{:#010x}", v)
     } else {
-        format!("{:#010x} (no answer - that block is not powered)", v)
+        format!("{:#010x} (no answer - the read did not land)", v)
     }
 }
 
@@ -177,4 +191,119 @@ where
     let regs = aperture::map(phys, size, Caching::Uncached, mapper, frames)?;
     let boot0 = regs.read32(BOOT_0);
     Some(Card { regs, boot0 })
+}
+
+/// What a sampled address answered.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Answer {
+    /// A value. Something is there and powered.
+    Data(u32),
+    /// Zero, which is a legal value and also what an undriven bus
+    /// reads, so it is counted apart from data rather than with it.
+    Zero,
+    /// `0xBADF____`. The read did not land. Not necessarily a block
+    /// that is off: this card answers the same way for much of its
+    /// register space while it is awake and driving a display.
+    NoAnswer(u32),
+    /// All ones. Nothing decodes this address at all.
+    Nothing,
+}
+
+impl Answer {
+    fn of(v: u32) -> Answer {
+        if v == u32::MAX {
+            Answer::Nothing
+        } else if !answered(v) {
+            Answer::NoAnswer(v)
+        } else if v == 0 {
+            Answer::Zero
+        } else {
+            Answer::Data(v)
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Answer::Data(_) => "data",
+            Answer::Zero => "zero",
+            Answer::NoAnswer(_) => "no answer",
+            Answer::Nothing => "nothing",
+        }
+    }
+
+    fn same_kind(self, other: Answer) -> bool {
+        core::mem::discriminant(&self) == core::mem::discriminant(&other)
+    }
+}
+
+/// One stretch of the register space that answered the same way.
+pub struct Run {
+    pub from: u64,
+    pub to: u64,
+    pub kind: Answer,
+    /// The first value in the run, for a run of data.
+    pub first: u32,
+}
+
+/// The names nouveau gives the blocks of NVIDIA's register space.
+///
+/// Approximate on purpose: these are the classic base addresses and
+/// the boundaries have moved between generations. They are here to
+/// make a map readable, not to be relied on.
+pub fn block(off: u64) -> &'static str {
+    match off {
+        0x000000..=0x000FFF => "PMC, master control",
+        0x001000..=0x0017FF => "PBUS",
+        0x002000..=0x002FFF => "PFIFO, old",
+        0x009000..=0x009FFF => "PTIMER",
+        0x00A000..=0x00AFFF => "PRMIO",
+        0x00C800..=0x00CFFF => "PRIV ring",
+        0x010000..=0x01FFFF => "PGPIO and friends",
+        0x020000..=0x020FFF => "PTHERM",
+        0x021000..=0x021FFF => "PTHERM",
+        0x022400..=0x0227FF => "PFUSE",
+        0x070000..=0x070FFF => "PFLUSH",
+        0x088000..=0x08FFFF => "PPCI, configuration mirror",
+        0x100000..=0x10FFFF => "PFB, memory controller",
+        0x10A000..=0x10AFFF => "PMU falcon",
+        0x110000..=0x11FFFF => "PFB",
+        0x120000..=0x12FFFF => "PCOUNTER",
+        0x137000..=0x137FFF => "PCLOCK",
+        0x400000..=0x4FFFFF => "PGRAPH",
+        0x600000..=0x6FFFFF => "PDISPLAY",
+        0x700000..=0x7FFFFF => "PRAMIN window",
+        _ => "",
+    }
+}
+
+/// Sample the register space and report what answered where.
+///
+/// One read per `step` bytes rather than per register. Sixteen
+/// megabytes is four million registers, each an uncached round trip
+/// across PCIe, which would be minutes - and reading every register a
+/// card has is a way to find the ones with side effects. A sample per
+/// page gives the shape of what is alive, which is the question.
+///
+/// Runs of the same answer are collapsed, so the result is a map of a
+/// dozen regions rather than four thousand lines.
+pub fn sweep(card: &Card, step: u64) -> alloc::vec::Vec<Run> {
+    let mut runs: alloc::vec::Vec<Run> = alloc::vec::Vec::new();
+    let mut at = 0u64;
+    while at + 4 <= card.regs.len {
+        let answer = Answer::of(card.read(at));
+        match runs.last_mut() {
+            Some(r) if r.kind.same_kind(answer) && r.to + step == at => r.to = at,
+            _ => runs.push(Run {
+                from: at,
+                to: at,
+                kind: answer,
+                first: match answer {
+                    Answer::Data(v) | Answer::NoAnswer(v) => v,
+                    _ => 0,
+                },
+            }),
+        }
+        at += step;
+    }
+    runs
 }
