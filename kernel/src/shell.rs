@@ -100,6 +100,12 @@ impl Shell {
 
     /// Returns true if the shell should exit.
     fn dispatch(&mut self, line: &str, table: &[Command], ctx: &mut Ctx) -> bool {
+        // Into the transcript, because the prompt and the keystrokes
+        // reach the screen and the serial port and neither of those is
+        // what gets written to the disk. Without this a hardware
+        // session reads back as a list of answers with the questions
+        // missing.
+        crate::serial_note!("{}{}", PROMPT, line);
         let parts: Vec<&str> = split_words(line);
         let Some(&name) = parts.first() else { return false };
 

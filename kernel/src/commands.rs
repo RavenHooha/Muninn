@@ -1969,9 +1969,37 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
         rig.route.hops.iter().map(|(n, _)| *n).collect::<alloc::vec::Vec<_>>(),
         rig.route.pin, rig.score);
 
-    if words.first().copied() != Some("play") {
-        crate::println!("  audio play [hz] [ms] [pin] to hear it.");
-        return;
+    // The codec's general purpose pins. Not audio, but on a lot of
+    // laptops one of them is the enable line of the chip that actually
+    // drives the speakers - so a codec configured perfectly can be
+    // silent because of a bit in here, and this is the first place to
+    // look when it is.
+    let (pins, mask, dir, data) = crate::audio::gpio(&mut rig.controller, &rig.graph);
+    if pins > 0 {
+        crate::println!("  {} gpio pin(s): enabled {:#04x}, outputs {:#04x}, driving {:#04x}",
+            pins, mask, dir, data);
+    }
+
+    match words.first().copied() {
+        Some("play") => {}
+        Some("sweep") => return audio_sweep(rig, &mut mapper, words),
+        Some("gpio") => {
+            let Some(bits) = words.get(1).and_then(|w| parse_u32(w)) else {
+                crate::println!("  audio gpio <bits>, e.g. audio gpio 0x04 - and a power cycle undoes it.");
+                return;
+            };
+            let (mask, dir, data) =
+                crate::audio::set_gpio(&mut rig.controller, &rig.graph, bits);
+            crate::println!("  gpio now: enabled {:#04x}, outputs {:#04x}, driving {:#04x}",
+                mask, dir, data);
+            return;
+        }
+        _ => {
+            crate::println!("  audio play [hz] [ms] [pin]   a tone, out of one pin");
+            crate::println!("  audio sweep [ms]             a tone out of every output in turn");
+            crate::println!("  audio gpio <bits>            drive the codec's own pins high");
+            return;
+        }
     }
 
     let hz = words.get(1).and_then(|w| parse_u32(w)).unwrap_or(480).clamp(50, 12_000);
@@ -2013,6 +2041,9 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
         crate::println!("  the converter would not take the format or the tag.");
         return;
     }
+    for (node, gain, steps) in crate::audio::gains(&mut rig.controller, &rig.graph, &rig.route) {
+        crate::println!("  node {} output amp set to step {} of {}", node, gain, steps);
+    }
     rig.controller.clear_status(index);
     rig.controller.run_stream(index, true);
     crate::println!("  playing for {} ms...", ms);
@@ -2034,6 +2065,80 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
         if bad { ", could not read its list" } else { "" });
     crate::println!("  pin control {:#04x}, external amp {:#04x}, converter stream {:#04x}, \
 input {:#04x}", pin, eapd, conv, select);
+}
+
+/// A tone out of every output the codec has, one after another.
+///
+/// This exists because the ranking is a guess and the laptop it is
+/// guessing about has six pins marked "speaker", three of which can
+/// take a converter. Which of them is wired to a cone is board
+/// knowledge that lives in the manufacturer's driver, and the codec
+/// cannot be asked. So: name each one, play into it, and let an ear
+/// settle what no register will.
+///
+/// One stream, re-routed between pins rather than rebuilt. The engine
+/// keeps its buffer and its tag; only the codec's wiring changes,
+/// which is both faster and a better test - it proves the path and
+/// nothing else is what differs between a pin that sounds and one that
+/// does not.
+fn audio_sweep(
+    rig: &mut crate::audio::Rig,
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+    words: &[&str],
+) {
+    let ms = words.get(1).and_then(|w| parse_u32(w)).unwrap_or(700).clamp(100, 5_000);
+    const RATE: u32 = 48_000;
+    const HZ: u32 = 480;
+    let bytes = seamless(RATE / HZ);
+
+    let Some(fmt) = crate::hda::format(RATE, 16, 2) else { return };
+    let index = rig.controller.first_output();
+    let tag = 1;
+    let Some(mut s) =
+        crate::hda::stream(&mut rig.controller, mapper, index, tag, fmt, bytes)
+    else {
+        crate::println!("  could not take a stream buffer.");
+        return;
+    };
+    crate::audio::tone(&mut s, RATE, HZ, 8000, 2);
+
+    let pins = crate::audio::outputs(&rig.graph);
+    crate::println!("  {} Hz for {} ms out of each of {} output(s). listen.",
+        HZ, ms, pins.len());
+
+    for (score, pin) in pins {
+        let Some(route) = crate::audio::path_to(&rig.graph, pin) else {
+            crate::println!("    pin {:2}  no path from any converter", pin);
+            continue;
+        };
+        let what = rig.graph.widget(pin).and_then(|w| w.pin);
+        crate::println!("    pin {:2}  {} / {}{}  <- converter {}, rated {}",
+            pin,
+            what.map(|p| p.device_name()).unwrap_or("?"),
+            what.map(|p| p.where_name()).unwrap_or("?"),
+            if what.map(|p| p.amplified()).unwrap_or(false) { ", amplified" } else { "" },
+            route.dac, score);
+
+        if !crate::audio::route(&mut rig.controller, &rig.graph, &route, tag, fmt) {
+            crate::println!("            the converter would not take the format or the tag");
+            continue;
+        }
+        rig.controller.clear_status(index);
+        rig.controller.run_stream(index, true);
+        crate::time::spin_ms(ms as u64);
+        let (dry, bad) = rig.controller.starved(index);
+        let moved = rig.controller.completed(index);
+        rig.controller.run_stream(index, false);
+        crate::audio::hush(&mut rig.controller, &rig.graph, &route);
+        if !moved || dry || bad {
+            crate::println!("            engine: completed {}{}{}", moved,
+                if dry { ", ran dry" } else { "" },
+                if bad { ", could not read its list" } else { "" });
+        }
+        // A gap, so two pins in a row are two sounds and not one.
+        crate::time::spin_ms(250);
+    }
+    crate::println!("  done. whichever one you heard, `audio play 480 2000 <pin>`.");
 }
 
 /// Pick a buffer length that is a whole number of cycles *and* leaves

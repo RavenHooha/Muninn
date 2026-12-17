@@ -69,6 +69,20 @@ const GET_FORMAT: u32 = 0xA;
 const SET_FORMAT: u32 = 0x2;
 /// Wide: which amplifier, which channels, an index, a mute and a gain.
 const SET_GAIN: u32 = 0x3;
+/// The codec's own general purpose pins. Not audio at all - they are
+/// wires from the codec to whatever else the manufacturer put on the
+/// board, and on a great many laptops one of them is the enable line
+/// of the amplifier chip that actually drives the speakers. A codec
+/// can be configured perfectly and be inaudible because of a bit in
+/// here.
+const GET_GPIO_DATA: u32 = 0xF15;
+const SET_GPIO_DATA: u32 = 0x715;
+const GET_GPIO_MASK: u32 = 0xF16;
+const SET_GPIO_MASK: u32 = 0x716;
+const GET_GPIO_DIRECTION: u32 = 0xF17;
+const SET_GPIO_DIRECTION: u32 = 0x717;
+/// How many of them there are.
+const GPIO_COUNT: u8 = 0x11;
 
 /// What a widget is. The type field of its capabilities.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -546,18 +560,27 @@ fn wake(c: &mut Controller, codec: u8, node: u8) -> bool {
 /// considers unity - not the top of the range, which on a lot of
 /// hardware is well into distortion. If a widget does not override the
 /// range, the function group's answer is the one that applies.
-fn amplify(c: &mut Controller, g: &Graph, node: u8, input: Option<usize>) {
-    let Some(w) = g.widget(node) else { return };
+fn amplify(c: &mut Controller, g: &Graph, node: u8, input: Option<usize>) -> Option<u32> {
+    let w = g.widget(node)?;
     let which = if input.is_some() { hda::AMP_IN_CAP } else { hda::AMP_OUT_CAP };
     if input.is_some() && !w.in_amp() {
-        return;
+        return None;
     }
     if input.is_none() && !w.out_amp() {
-        return;
+        return None;
     }
 
+    // Where the range comes from, and what to do when it is not
+    // there. The widget's own answer applies when it says it
+    // overrides; otherwise the function group's does. But a group that
+    // answers zero has told us nothing, and taking that at face value
+    // writes a gain of zero - a working path, correctly configured,
+    // silent. So fall back to asking the widget directly.
     let from = if w.own_amp_range() { node } else { g.group };
-    let cap = c.parameter(g.codec, from, which).unwrap_or(0);
+    let mut cap = c.parameter(g.codec, from, which).unwrap_or(0);
+    if cap & 0x7F7F == 0 && from != node {
+        cap = c.parameter(g.codec, node, which).unwrap_or(0);
+    }
     let offset = cap & 0x7F;
     let steps = (cap >> 8) & 0x7F;
     let gain = if offset != 0 { offset } else { steps };
@@ -573,6 +596,82 @@ fn amplify(c: &mut Controller, g: &Graph, node: u8, input: Option<usize>) {
         SET_GAIN,
         select | (1 << 13) | (1 << 12) | index | (gain & 0x7F),
     );
+    Some(gain & 0x7F)
+}
+
+/// What gain each widget on a route was given, for printing.
+///
+/// Every amplifier being unmuted and above zero is one of the five
+/// things on the list that the codec will not confirm. This does not
+/// confirm it either - it reports what was written and where the
+/// number came from, which is enough to tell a muted path from a path
+/// that was told to play at nothing.
+pub fn gains(c: &mut Controller, g: &Graph, r: &Route) -> Vec<(u8, u32, u32)> {
+    let mut out = Vec::new();
+    for node in r.nodes() {
+        let Some(w) = g.widget(node) else { continue };
+        if !w.out_amp() {
+            continue;
+        }
+        let from = if w.own_amp_range() { node } else { g.group };
+        let mut cap = c.parameter(g.codec, from, hda::AMP_OUT_CAP).unwrap_or(0);
+        if cap & 0x7F7F == 0 && from != node {
+            cap = c.parameter(g.codec, node, hda::AMP_OUT_CAP).unwrap_or(0);
+        }
+        let offset = cap & 0x7F;
+        let steps = (cap >> 8) & 0x7F;
+        out.push((node, if offset != 0 { offset } else { steps }, steps));
+    }
+    out
+}
+
+/// The codec's general purpose pins: how many, which are enabled,
+/// which are outputs, and what they are driving.
+pub fn gpio(c: &mut Controller, g: &Graph) -> (u32, u32, u32, u32) {
+    let count = c.parameter(g.codec, g.group, GPIO_COUNT).unwrap_or(0) & 0xFF;
+    (
+        count,
+        c.verb(g.codec, g.group, GET_GPIO_MASK, 0).unwrap_or(0),
+        c.verb(g.codec, g.group, GET_GPIO_DIRECTION, 0).unwrap_or(0),
+        c.verb(g.codec, g.group, GET_GPIO_DATA, 0).unwrap_or(0),
+    )
+}
+
+/// Drive a set of the codec's general purpose pins high.
+///
+/// Three registers, in an order that matters: a pin has to be enabled
+/// and made an output before setting its data means anything.
+///
+/// This is a guess by design. Which pin does what is board knowledge
+/// that lives in the manufacturer's driver and nowhere else, so the
+/// way to find it is to try them - which costs nothing, because none
+/// of it survives a power cycle.
+pub fn set_gpio(c: &mut Controller, g: &Graph, bits: u32) -> (u32, u32, u32) {
+    let (_, mask, dir, data) = gpio(c, g);
+    c.verb(g.codec, g.group, SET_GPIO_MASK, mask | bits);
+    c.verb(g.codec, g.group, SET_GPIO_DIRECTION, dir | bits);
+    c.verb(g.codec, g.group, SET_GPIO_DATA, data | bits);
+    let (_, mask, dir, data) = gpio(c, g);
+    (mask, dir, data)
+}
+
+/// Every pin that could carry sound out of the machine, best first.
+///
+/// The same ranking `find_output` uses, exposed because the ranking is
+/// a guess and the way to settle a guess is to try all of them. A
+/// laptop's codec commonly has several pins marked as speakers - a
+/// woofer pair, a tweeter pair, and nodes the board does not use at
+/// all - and which one is wired to a cone is not something the codec
+/// is able to say.
+pub fn outputs(g: &Graph) -> Vec<(i32, u8)> {
+    let mut pins: Vec<(i32, u8)> = g
+        .widgets
+        .iter()
+        .map(|w| (appeal(w), w.node))
+        .filter(|(s, _)| *s >= 0)
+        .collect();
+    pins.sort_by(|a, b| b.0.cmp(&a.0));
+    pins
 }
 
 /// Set up every widget on a route so that samples arriving at the

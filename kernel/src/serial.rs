@@ -48,6 +48,14 @@ macro_rules! serial_raw {
     ($($arg:tt)*) => ($crate::serial_print!("{}\n", format_args!($($arg)*)));
 }
 
+/// Into the boot transcript alone - not the screen, not the serial
+/// port. For recording what was typed, which both of those already
+/// show and only the transcript lacks.
+#[macro_export]
+macro_rules! serial_note {
+    ($($arg:tt)*) => ($crate::serial::note(format_args!("{}\n", format_args!($($arg)*))));
+}
+
 /// Screen and serial, formatted once.
 ///
 /// Taking `Arguments` rather than expanding the macro twice: the second
@@ -62,6 +70,22 @@ pub fn _both(args: fmt::Arguments) {
     // was happening inside `_print` in the wrong order anyway.
     crate::screen::_print(args);
     _print(args);
+    log(args);
+}
+
+/// Into the transcript only, neither to the screen nor the wire.
+///
+/// For the one thing a log of this machine was missing: what was
+/// typed at the prompt. The prompt and the keystrokes go to the screen
+/// and, in the emulator, down the serial line - which is why a session
+/// under QEMU reads back as a conversation and a session on the laptop
+/// reads back as a series of answers to questions nobody wrote down.
+///
+/// That gap cost something real. A hardware boot ended with
+/// `no such command or program: no`, and with no record of the input
+/// there was no way to tell what had produced it - so I guessed, and
+/// told Sean he had typed it. He had not.
+pub fn note(args: fmt::Arguments) {
     log(args);
 }
 
