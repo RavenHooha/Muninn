@@ -2903,7 +2903,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
                 matches!(r.kind, crate::nvidia::Answer::NoAnswer(_))).count();
             crate::println!("  {} regions answering with data, {} not answering", alive, quiet);
         }
-        _ => {
+        None => {
             crate::println!("  PMC_ENABLE  {}",
                 crate::nvidia::show(card.read(crate::nvidia::PMC_ENABLE)));
             crate::println!("  PMC_INTR    {}",
@@ -2912,6 +2912,18 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
                 crate::nvidia::show(card.read(crate::nvidia::PMC_INTR_EN)));
             crate::println!("  `gpu sweep` maps which blocks are powered.");
             crate::println!("  `gpu gsp` reads the firmware processor's registers.");
+        }
+        // A word this build does not know is said out loud rather than
+        // ignored. It used to fall in with the no-word case and print
+        // the summary, which reads exactly like a command that ran -
+        // and that is what a stale kernel looks like from the far side
+        // of a reboot. `gpu gsp` was typed on hardware against a build
+        // from twenty minutes before the command existed, and the
+        // summary it printed cost the boot it took to find out.
+        Some(other) => {
+            crate::println!("  `{}` is not a word this build knows.", other);
+            crate::println!("  gpu takes read <offset>, rom, gsp or sweep,");
+            crate::println!("  or nothing at all for the card's own summary.");
         }
     }
 }

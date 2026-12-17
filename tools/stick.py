@@ -18,7 +18,9 @@ against its own sources first, and verifies the bytes afterwards.
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import programs
@@ -86,6 +88,31 @@ def newest_source(*folders):
                     if when > newest:
                         newest, which = when, at
     return newest, which
+
+
+def build_stamp():
+    """The commit this was staged from, marked when the tree is dirty.
+
+    The same string the kernel's build script bakes in and the kernel
+    prints on line three of every boot. Written to the stick so the two
+    can be compared: a boot log whose stamp is not this one booted
+    something else, and a stick with no STAGED.TXT at all was never
+    staged. Both of those have happened, and the second cost a hardware
+    boot - `gpu gsp` was typed on a kernel built twenty-two minutes
+    before that command existed, and the shell's reply to an unknown
+    word read exactly like the command working.
+    """
+    def git(*args):
+        try:
+            out = subprocess.run(["git", *args], cwd=ROOT,
+                                 capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out.stdout.strip() if out.returncode == 0 else None
+
+    commit = git("rev-parse", "--short", "HEAD") or "unknown"
+    dirty = git("status", "--porcelain")
+    return f"{commit}+changes" if dirty else commit
 
 
 def digest(path):
@@ -158,7 +185,19 @@ def main():
         print(f"  {name:<16} copied, {os.path.getsize(dst)} bytes")
         changed += 1
 
+    # What was staged, left on the stick itself. Nothing reads this at
+    # boot; it is here so that afterwards the boot log's own stamp can
+    # be held against it.
+    stamp = build_stamp()
+    note = (f"{stamp}\n"
+            f"staged {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}\n"
+            f"kernel {digest(os.path.join(ROOT, PIECES[0][1]))}\n")
+    with open(os.path.join(stick, "STAGED.TXT"), "w", encoding="ascii") as f:
+        f.write(note)
+
     print(f"{changed} file(s) updated, all verified")
+    print(f"staged build:   {stamp}")
+    print("a boot log's third line must say the same, or it booted something else")
 
 
 if __name__ == "__main__":

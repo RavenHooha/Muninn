@@ -1407,3 +1407,42 @@ early. The arithmetic being right says nothing about the prose, and the
 prose is what gets believed later.
 
 The reader now says it cannot tell which, and names both.
+
+## A command that existed only on my side of the reboot
+
+I wrote a new shell command, `gpu gsp`, ran it in the emulator four
+times, committed it, pushed it, and then asked for it to be run on the
+hardware. It was never put on the stick. The kernel over there was
+built at 15:33 from a commit made at 15:00; the command landed at
+15:55. So the word was typed into a shell that had never heard of it.
+
+What makes this worse than forgetting a step is what the shell did
+next. `gpu` dispatched on its first word, and the arm that handled "no
+word at all" also caught every word it did not recognise. So an
+unknown word printed the card's own summary - a PCI address, a chip
+name, three registers - which is a perfectly good-looking answer. It
+does not say "ran nothing". It reads like the command working and
+finding little. I spent the first minutes of looking at that log
+thinking about why the register window might have come back empty,
+which was time spent on a question that did not exist.
+
+Two things were sitting in plain view the whole time. The third line
+of every boot log is the build it came from - `build 6c47706+changes`,
+right there, forty lines above the part I was reading. And the
+staging tool, `tools/stick.py`, exists precisely for this: it was
+written after an earlier stale-build boot, it refuses to copy anything
+that is older than its sources, and it verifies every byte it writes.
+It was not run. A guard you do not invoke is not a guard.
+
+A hardware boot is the expensive unit of work here. Each one costs a
+reboot, a walk to the desk, and the trust that the next request is
+worth getting up for. Spending one to discover that I had not copied a
+file is the kind of waste that is entirely mine.
+
+Three changes. An unknown `gpu` word now says it is unknown and lists
+the ones that exist. `tools/stick.py` writes `STAGED.TXT` next to the
+kernel, holding the build stamp, the time and the kernel's hash - so
+the boot log's third line can be held against what was actually
+staged, and a stick that was never staged says so by having no file at
+all. And the order is fixed in my head: build, stage, verify the stamp,
+*then* ask.
