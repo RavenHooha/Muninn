@@ -2187,14 +2187,32 @@ fn a_codec_answers(
     // which this does not speak.
     //
     // Split in two: the machine's own sound chip, and the audio
-    // functions that belong to a graphics device. The second kind is
-    // only opened if the first kind yields nothing, because opening
-    // one means resetting a controller inside hardware that is
-    // currently driving a screen.
+    // functions that belong to a graphics device.
+    //
+    // A boot check does not open the second kind. Not "prefers not
+    // to", not "only if nothing else answers" - does not. Opening one
+    // means resetting a controller inside hardware that something else
+    // is using to drive a screen, and this kernel did exactly that on
+    // every boot for a day. The external display stopped being
+    // detected and took a full standby-rail drain to come back.
+    //
+    // The cost of refusing is one check reported as not applicable on
+    // a machine whose only sound device is a graphics card. That is a
+    // machine with no speakers. The cost of not refusing was somebody's
+    // actual monitor.
     let (own, screens) = audio::controllers(devices);
-    if own.is_empty() && screens.is_empty() {
-        check::absent("a sound codec answers", "no HD Audio controller on this machine");
-        check::absent("a stream runs", "no HD Audio controller on this machine");
+    for d in &screens {
+        serial_println!("  hda: {:02x}:{:02x}.{} {:04x}:{:04x} - a display's audio function. not opened, not reset, not touched.",
+            d.at.bus, d.at.device, d.at.function, d.vendor, d.id);
+    }
+    if own.is_empty() {
+        let note = if screens.is_empty() {
+            "no HD Audio controller on this machine"
+        } else {
+            "the only HD Audio controllers here belong to a display, and those are left alone"
+        };
+        check::absent("a sound codec answers", note);
+        check::absent("a stream runs", note);
         return;
     }
 
@@ -2202,14 +2220,7 @@ fn a_codec_answers(
     let mut opened = 0;
     let mut rigs: alloc::vec::Vec<audio::Rig> = alloc::vec::Vec::new();
 
-    for d in own.iter().chain(screens.iter()) {
-        // Nothing beyond here is opened once something nearer the
-        // speakers has answered.
-        if !rigs.is_empty() {
-            serial_println!("  hda: {:02x}:{:02x}.{} {:04x}:{:04x} - left alone; it belongs to a display and something else answered first",
-                d.at.bus, d.at.device, d.at.function, d.vendor, d.id);
-            continue;
-        }
+    for d in &own {
         let mut frames = memory::GlobalFrames;
         let Some(mut c) = hda::open(d, mapper, &mut frames) else {
             serial_println!("  hda: {:02x}:{:02x}.{} - would not reset, or its rings \

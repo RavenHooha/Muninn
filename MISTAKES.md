@@ -1294,3 +1294,54 @@ is now opened and the best way out of any of them wins.
 
 Both would have cost a boot and an evening. Neither was found by a
 test, because the only test available does not have the problem.
+
+## Three causes asserted, none established
+
+One session, one feature, three times I said what had happened instead
+of what I knew.
+
+**"You typed it."** A hardware boot ended with `no such command or
+program: no`. I reported that Sean had typed `no`. He had not, and
+BOOT.LOG could not have told me either way - the prompt and the
+keystrokes go to the screen and the serial port, and neither of those
+is what gets written to the stick. So a hardware session reads back as
+a list of answers with the questions missing, and I filled one in.
+`serial_note!` now writes the typed line into the transcript. The very
+next log showed `audio sweeep`, a typo, exactly where the mystery had
+been.
+
+**"The reset did it."** His external display stopped being detected. I
+found that the audio code had been resetting the Radeon's display-audio
+controller five times a session - true, and bad - and said that was
+probably why. Then he power-cycled and it was still broken, and I
+reasoned: a power cycle clears volatile device state, it is still
+broken, therefore my device pokes are not the cause. Both premises of
+that are fine and the conclusion was wrong, because a shutdown does not
+drain the Type-C power-delivery controller, which sits on a standby rail
+and keeps its own state. Charger out and the power button held for
+thirty seconds fixed it. It *was* the device pokes. I had used a false
+generalisation to exonerate my own change, which is the direction that
+error always runs in.
+
+**"Same bus and device means it belongs to the display."** The fix for
+all that was to identify a graphics card's audio function by topology:
+same bus, same device number as a display controller. On an AMD laptop
+that is the whole package. The Radeon is `06:00.0`, its display audio
+is `06:00.1`, and the chipset's ordinary HD Audio controller - the one
+wired to the speakers - is `06:00.6`. Three functions of one device.
+So the test called the sound chip a display's, left it alone, opened
+the Radeon's HDMI audio instead, and played a test tone down a
+DisplayPort cable. The build meant to stop touching the display touched
+it harder and went silent doing it. The vendor id separates them:
+`1002` is the graphics, `1022` is the chipset.
+
+What the three have in common is not carelessness about facts. It is
+that each explanation was *available* and I stopped there. The log, the
+standby rail and the function number were all askable, and in each case
+the answer was one command away.
+
+The last of those is also why the boot check no longer opens a
+display's audio function at all - not "prefers not to", not "only if
+nothing else answers". The cost of refusing is one check marked not
+applicable on a machine with no speakers. The cost of not refusing was
+somebody's actual monitor.

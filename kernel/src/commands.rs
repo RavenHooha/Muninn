@@ -51,7 +51,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
-    Command { name: "audio", help: "audio [play [hz] [ms] [pin]] - the codec's graph, and a tone out of it", run: audio_cmd },
+    Command { name: "audio", help: "audio [play [hz] [ms] [pin] | sweep | gpio <bits> | hdmi] - the codec's graph, and a tone out of it", run: audio_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
@@ -1916,16 +1916,30 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
     }
     let mut mapper = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
 
-    // The machine's own sound chip first; a graphics device's audio
-    // function only if nothing else answers, because opening one
-    // resets a controller inside the hardware driving a screen.
+    // A graphics device's audio function is listed and not opened.
+    // Resetting one is resetting part of a working display, and it
+    // cost a monitor and a standby-rail drain to learn that. `audio
+    // hdmi` opens them anyway, for when that is genuinely the thing
+    // you want - but it has to be asked for by name.
+    let hdmi = words.first().copied() == Some("hdmi");
+    for d in &screens {
+        crate::println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}  a display's audio function{}",
+            d.at.bus, d.at.device, d.at.function, d.vendor, d.id,
+            if hdmi { "" } else { " - not opened; `audio hdmi` if you mean it" });
+    }
+    let reach: alloc::vec::Vec<&crate::pci::Device> = if hdmi {
+        own.iter().chain(screens.iter()).copied().collect()
+    } else {
+        own.clone()
+    };
+    if reach.is_empty() {
+        crate::println!("  the only sound device here is part of a display. `audio hdmi` to open it anyway.");
+        return;
+    }
+
     let mut rigs: alloc::vec::Vec<(crate::pci::Address, crate::audio::Rig)> =
         alloc::vec::Vec::new();
-    for d in own.iter().chain(screens.iter()) {
-        if !rigs.is_empty() {
-            crate::println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}  a display's audio function, left alone", d.at.bus, d.at.device, d.at.function, d.vendor, d.id);
-            continue;
-        }
+    for d in &reach {
         let mut frames = crate::memory::GlobalFrames;
         let Some(c) = crate::hda::open(d, &mut mapper, &mut frames) else {
             crate::println!("  {:02x}:{:02x}.{}  would not reset.",
@@ -2000,6 +2014,7 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  audio play [hz] [ms] [pin]   a tone, out of one pin");
             crate::println!("  audio sweep [ms]             a tone out of every output in turn");
             crate::println!("  audio gpio <bits>            drive the codec's own pins high");
+            crate::println!("  audio hdmi                   survey a display's audio too - it resets part of the display");
             return;
         }
     }

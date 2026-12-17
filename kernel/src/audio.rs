@@ -474,9 +474,23 @@ pub fn find_output(g: &Graph) -> Option<(i32, Route)> {
 ///
 /// So they are identified and left alone. On a machine with a sound
 /// chip of its own, they are never opened at all.
+///
+/// The vendor has to match as well as the address, and that is not a
+/// belt-and-braces check - it is the whole test on an AMD laptop. On
+/// this one the Radeon is `06:00.0`, its display audio is `06:00.1`,
+/// and the chipset's ordinary HD Audio controller - the one wired to
+/// the speakers - is `06:00.6`. Same bus, same device, three
+/// functions of one package. Address alone calls the sound chip a
+/// display's and leaves it alone, which is how a version of this left
+/// the laptop silent and played a tone down an HDMI cable instead.
+/// What separates them is who made them: `1002` is the graphics,
+/// `1022` is the chipset.
 pub fn display_audio(all: &[crate::pci::Device], d: &crate::pci::Device) -> bool {
     all.iter().any(|o| {
-        o.class == 0x03 && o.at.bus == d.at.bus && o.at.device == d.at.device
+        o.class == 0x03
+            && o.vendor == d.vendor
+            && o.at.bus == d.at.bus
+            && o.at.device == d.at.device
     })
 }
 
