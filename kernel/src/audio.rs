@@ -851,10 +851,20 @@ pub fn gpio(c: &mut Controller, g: &Graph) -> (u32, u32, u32, u32) {
 /// and whatever the firmware had set is gone regardless - opening the
 /// controller resets the codec link, which clears all three of these
 /// registers before anything here runs.
-pub fn set_gpio(c: &mut Controller, g: &Graph, bits: u32) -> (u32, u32, u32) {
-    c.verb(g.codec, g.group, SET_GPIO_MASK, bits);
-    c.verb(g.codec, g.group, SET_GPIO_DIRECTION, bits);
-    c.verb(g.codec, g.group, SET_GPIO_DATA, bits);
+///
+/// Three values and not one, because a pin has three states and the
+/// first version of this could only reach two of them. It wrote the
+/// same bits to the enable, the direction and the data, so a pin was
+/// either untouched and floating, or an output driven *high*. Driven
+/// **low** - enabled, an output, data clear - was not reachable, and
+/// an amplifier enable is as likely to be active low as active high.
+/// Half the search space was missing and nothing said so.
+pub fn set_gpio(c: &mut Controller, g: &Graph, mask: u32, dir: u32, data: u32)
+    -> (u32, u32, u32)
+{
+    c.verb(g.codec, g.group, SET_GPIO_MASK, mask);
+    c.verb(g.codec, g.group, SET_GPIO_DIRECTION, dir);
+    c.verb(g.codec, g.group, SET_GPIO_DATA, data);
     let (_, mask, dir, data) = gpio(c, g);
     (mask, dir, data)
 }

@@ -2053,7 +2053,12 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
                 }
             }
             match words.get(2).and_then(|w| parse_u32(w)) {
-                Some(bits) => gpio_bits = Some(bits),
+                // A third word of `low` holds them low instead of
+                // high - the state the sweep exists to reach.
+                Some(bits) => gpio_bits = Some((
+                    bits,
+                    if words.get(3).copied() == Some("low") { 0 } else { bits },
+                )),
                 // No pattern given: try each wire on its own, then all
                 // of them, counting beeps.
                 None => return audio_gpio_sweep(rig, &mut mapper),
@@ -2116,7 +2121,7 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  audio play [hz] [ms] [pin]   a tone, out of one pin");
             crate::println!("  audio sweep [ms]             a tone out of every output in turn");
             crate::println!("  audio gpio <pin>             drive that pin alone, trying each of the codec's wires");
-            crate::println!("  audio gpio <pin> <bits>      drive that pin alone with exactly those wires high");
+            crate::println!("  audio gpio <pin> <bits> [low] drive that pin alone with exactly those wires high, or low");
             crate::println!("  audio eapd <pin>             try that pin's amplifier bits, balanced among them");
             crate::println!("  audio coef                   dump the codec's private registers");
             crate::println!("  audio coef <i> [v] [pin]     read one, or write one and play");
@@ -2176,10 +2181,11 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
     // After routing, because routing does not touch these and a codec
     // that has just been told about its pins is the right moment to
     // switch on whatever sits beyond them.
-    if let Some(bits) = gpio_bits {
-        let (mask, dir, data) = crate::audio::set_gpio(&mut rig.controller, &rig.graph, bits);
-        crate::println!("  gpio {:#04x}: enabled {:#04x}, outputs {:#04x}, driving {:#04x}",
-            bits, mask, dir, data);
+    if let Some((bits, level)) = gpio_bits {
+        let (mask, dir, data) =
+            crate::audio::set_gpio(&mut rig.controller, &rig.graph, bits, bits, level);
+        crate::println!("  gpio {:#04x} driven {}: enabled {:#04x}, outputs {:#04x}, driving {:#04x}",
+            bits, if level == 0 { "low" } else { "high" }, mask, dir, data);
     }
     if let Some((node, index, value)) = coef_set {
         match crate::audio::write_coef(&mut rig.controller, &rig.graph, node, index, value) {
@@ -2346,21 +2352,31 @@ fn audio_gpio_sweep(
         return;
     }
 
-    // Each single pin, then the lot. The last attempt is the one to
-    // listen hardest for: if a pair needs two wires held together,
-    // only the last will find it.
-    let mut tries: alloc::vec::Vec<u32> = (0..pins).map(|b| 1u32 << b).collect();
-    if pins > 1 {
-        tries.push((1u32 << pins) - 1);
+    // Each single pin high, each single pin low, then all of them
+    // each way. High and low both, because an enable line is as
+    // likely to be active low as active high and the first version of
+    // this could only drive high - it wrote the same value to the
+    // enable, the direction and the data, so "enabled, an output, and
+    // held low" was not a state it could produce. Half the search
+    // space, missing, with nothing in the output to say so.
+    let mut tries: alloc::vec::Vec<(u32, u32)> = alloc::vec::Vec::new();
+    for b in 0..pins {
+        tries.push((1u32 << b, 1u32 << b));
+        tries.push((1u32 << b, 0));
     }
-    crate::println!("  {} gpio pin(s). a tone after each, counting beeps.", pins);
+    if pins > 1 {
+        let all = (1u32 << pins) - 1;
+        tries.push((all, all));
+        tries.push((all, 0));
+    }
+    crate::println!("  {} gpio pin(s), each driven high then low. a tone after each.", pins);
 
-    for (nth, bits) in tries.iter().enumerate() {
+    for (nth, (bits, level)) in tries.iter().enumerate() {
         let beeps = nth + 1;
         let (mask, dir, data) =
-            crate::audio::set_gpio(&mut rig.controller, &rig.graph, *bits);
-        crate::println!("    gpio {:#04x}  enabled {:#04x}, outputs {:#04x}, driving {:#04x} - {} beep(s)",
-            bits, mask, dir, data, beeps);
+            crate::audio::set_gpio(&mut rig.controller, &rig.graph, *bits, *bits, *level);
+        crate::println!("    gpio {:#04x} {:<4}  enabled {:#04x}, outputs {:#04x}, driving {:#04x} - {} beep(s)",
+            bits, if level == bits { "high" } else { "low" }, mask, dir, data, beeps);
         for beep in 0..beeps {
             rig.controller.clear_status(index);
             rig.controller.run_stream(index, true);
@@ -2372,7 +2388,7 @@ fn audio_gpio_sweep(
     }
 
     // Back to how it was found, so nothing is left driven.
-    crate::audio::set_gpio(&mut rig.controller, &rig.graph, 0);
+    crate::audio::set_gpio(&mut rig.controller, &rig.graph, 0, 0, 0);
     crate::audio::hush(&mut rig.controller, &rig.graph, &rig.route);
     crate::println!("  done, and all of them put back to nothing.");
 }
