@@ -88,6 +88,20 @@ pub struct Device {
 }
 
 impl Device {
+    /// Who built the board this device is soldered to, as opposed to
+    /// who made the chip.
+    ///
+    /// Two devices with the same vendor and device id are the same
+    /// silicon; this is what says which laptop it is in. It matters
+    /// because the part of a driver that cannot be derived - which pin
+    /// goes to which speaker, which wire enables which amplifier - is
+    /// indexed by exactly this pair in every operating system that
+    /// gets it right, and there is no other key for it.
+    pub fn subsystem(&self) -> (u16, u16) {
+        let v = self.at.read(0x2C);
+        (v as u16, (v >> 16) as u16)
+    }
+
     /// Mass storage, NVM subsystem, NVM Express programming interface.
     pub fn is_nvme(&self) -> bool {
         self.class == 0x01 && self.subclass == 0x08 && self.prog_if == 0x02

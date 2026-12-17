@@ -2235,6 +2235,12 @@ would not start", d.at.bus, d.at.device, d.at.function);
             d.at.bus, d.at.device, d.at.function, d.vendor, d.id, out, inp, bidi,
             if c.wide_addresses() { "64-bit" } else { "32-bit" },
             if c.fresh { "reset by us" } else { "found already running" });
+        // The pair every quirk table in every operating system is
+        // indexed by. Worth printing where it can be read off, because
+        // the alternative to knowing it is guessing which laptop this
+        // is from a list of laptops with similar names.
+        let (sv, sd) = d.subsystem();
+        serial_println!("       subsystem {:04x}:{:04x} - the board, not the chip", sv, sd);
 
         let found = c.codecs();
         serial_println!("       codecs present: {:?}", found);
