@@ -146,11 +146,17 @@ impl Card {
 /// would be a table copied from somewhere, and the one entry that
 /// matters here was read off the bus.
 pub fn part(id: u16) -> &'static str {
+    // Corrected by the card itself. This was recorded as Cezanne,
+    // Vega, GFX9 from the device id alone; the discovery table then
+    // reported GC version 10.3.3 and a display unit at 3.1.3, which is
+    // RDNA2 and DCN 3.1 - a different architecture and a considerably
+    // faster one. An identifier looked up in a table of names is worth
+    // less than a version number read out of the silicon.
     match id {
-        0x1681 => "Cezanne - Radeon Vega, GFX9, DCN 2.1",
-        0x1638 => "Renoir - Radeon Vega, GFX9, DCN 2.1",
-        0x164C => "Lucienne",
-        0x15E7 => "Barcelo",
+        0x1681 => "Rembrandt - Radeon 680M, RDNA2 (GC 10.3), DCN 3.1",
+        0x1638 => "Cezanne - Radeon Vega, GFX9",
+        0x164C => "Lucienne - Radeon Vega, GFX9",
+        0x15E7 => "Barcelo - Radeon Vega, GFX9",
         _ => "an AMD display adapter",
     }
 }
@@ -381,6 +387,7 @@ impl Block {
             168 => "SATA",
             170 => "USB",
             200 => "XGMI",
+            216 => "XGBE, the network interface",
             255 => "MP0, the platform security processor",
             271 => "DMU, the display management unit",
             272 => "DIO, display I/O",
