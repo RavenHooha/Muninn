@@ -1141,3 +1141,35 @@ write that appears to do nothing is whether it was a write at all. The
 tool printed "was X ... is now X" several times and that is exactly
 what "you asked for what was already true" looks like. It reads the
 same as a failure and is not one.
+
+## The direct mapping covers memory, not addresses
+
+Checking the new aperture mapper read the same bytes two ways - once
+through the aperture and once through the kernel's mapping of all
+physical memory - and compared. If the aperture were off by a page, a
+bit or a shift, the two would differ.
+
+On the laptop it page-faulted at `0x37c00000000`. Subtract the
+bootloader's physical offset and that is `0xfc00000000`, which is where
+the graphics card's BAR1 lives: 1008 gigabytes, about a terabyte above
+the top of installed memory. The kernel maps *memory* at an offset. It
+does not map the whole physical address space, and a device aperture
+sits far outside what it does map. There was nothing to compare
+against and never had been.
+
+The emulator could not show this. Its largest BAR is at `0xfd000000`,
+below four gigabytes and comfortably inside the mapped range, so the
+comparison worked there every time and the assumption stayed invisible.
+
+What replaced it is better regardless. Comparing bytes *infers* a
+correct mapping from data that matches; the page tables can be asked
+outright. `translate_addr` on each address in the aperture returns the
+physical address it really resolves to, and that either is `phys +
+offset` or it is not. No device read, no second mapping, no inference,
+and it works for an aperture anywhere in the address space.
+
+Twice in one evening the same shape: something verified in the
+emulator, where the emulator's configuration quietly satisfied an
+assumption nobody had written down. The other was `SetVariable`, which
+works in OVMF because OVMF writes flash directly and does not ring an
+SMI doorbell to do it.

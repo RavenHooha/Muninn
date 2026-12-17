@@ -1303,7 +1303,7 @@ fn devices(
             }
             the_disk_raises_an_interrupt(signalling, raised);
             plain_msi_can_be_programmed(&all);
-            a_large_window_maps(&all, mapper, memory::phys_offset());
+            a_large_window_maps(&all, mapper);
         }
     }
 
@@ -2168,7 +2168,6 @@ fn the_disk_frees_a_core() {
 fn a_large_window_maps(
     devices: &[pci::Device],
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
-    phys_offset: x86_64::VirtAddr,
 ) {
     // The biggest memory BAR there is, whatever device it belongs to.
     let mut best: Option<(&pci::Device, u8, u64, u64)> = None;
@@ -2206,31 +2205,45 @@ fn a_large_window_maps(
         d.at.bus, d.at.device, d.at.function, n, phys,
         size / (1024 * 1024), a.entries, a.giant, a.huge);
 
-    // The same bytes, two ways. The kernel maps all of physical memory
-    // at an offset; this maps one window of it somewhere else. If the
-    // aperture is off by a page, by a bit, or by a shift, these differ.
+    // Ask the page tables where the aperture's addresses actually
+    // land, and compare with where they were meant to.
+    //
+    // The first version of this read the same bytes two ways - through
+    // the aperture and through the kernel's mapping of all physical
+    // memory - and that was wrong twice over. It assumed the direct
+    // mapping covers every physical address, when it covers RAM; this
+    // card's BAR is at 1008 GiB, a terabyte above the top of memory,
+    // so the comparison read an unmapped address and faulted. And even
+    // where it works it is the weaker test: it infers a correct
+    // mapping from matching data, when the page tables can simply be
+    // asked.
+    use x86_64::structures::paging::mapper::Translate;
     let mut agree = true;
-    for step in [0u64, 4, size / 2, size - 4] {
-        if step + 4 > size { continue }
-        let through_aperture = a.read32(step);
-        let through_offset = unsafe {
-            core::ptr::read_volatile((phys_offset + phys + step).as_ptr::<u32>())
-        };
-        if through_aperture != through_offset {
-            serial_println!("    at +{:#x}: aperture {:#010x}, direct {:#010x}",
-                step, through_aperture, through_offset);
-            agree = false;
+    for step in [0u64, 4096, size / 2, size - 4096] {
+        if step >= size { continue }
+        let want = x86_64::PhysAddr::new(phys + step);
+        match mapper.translate_addr(x86_64::VirtAddr::new(a.virt + step)) {
+            Some(got) if got == want => {}
+            Some(got) => {
+                serial_println!("    at +{:#x}: maps to {:#x}, should be {:#x}",
+                    step, got.as_u64(), want.as_u64());
+                agree = false;
+            }
+            None => {
+                serial_println!("    at +{:#x}: not mapped at all", step);
+                agree = false;
+            }
         }
     }
 
     let big_enough = size >= 2 * 1024 * 1024;
-    serial_println!("    {} and the direct mapping {}",
+    serial_println!("    {}, and every address resolves to {}",
         if big_enough { "large pages used" } else { "window below 2 MiB, small pages" },
-        if agree { "agree" } else { "DISAGREE" });
+        if agree { "the physical address it should" } else { "SOMEWHERE ELSE" });
 
     check::record("a large device window maps",
         agree && (!big_enough || a.huge + a.giant > 0),
-        "a whole BAR mapped, with 2 MiB pages where it could, reading the same as the direct mapping");
+        "a whole BAR mapped with large pages, every address resolving where it should");
 }
 
 /// That a plain-MSI capability can be programmed and reads back as
