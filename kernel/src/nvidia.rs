@@ -65,9 +65,22 @@ pub const PMC_INTR_EN: u64 = 0x0000_0140;
 /// went into an ACPI method for bytes that were already on disk, which
 /// is an argument for reading your own logs before writing anything.
 pub const ROM_WINDOW: u64 = 0x0030_0000;
-/// How far it runs. The sweep showed data to 0x340fff, and 256 KiB
-/// covers every video ROM anybody ships.
-pub const ROM_SPAN: u64 = 256 * 1024;
+/// How far it runs.
+///
+/// 512 KiB, and the first guess of 256 was wrong in a way that was
+/// invisible until the image was parsed: the dump had a valid header,
+/// a PCIR structure and a BIT table, and looked complete. Its own
+/// pointers then reached 0x7e141 - past the end of what had been read
+/// - so every table it indexed resolved to nothing and the board
+/// strings came back empty.
+///
+/// Three things agree on 512. The sweep shows data continuing past
+/// 0x380000. The pointers reach just under it. And the loader project
+/// that modifies these images notes a 512 KiB load limit for Ada and
+/// Ampere firmware. A header that says 65024 bytes describes only the
+/// first chained image, which is why believing it would have been the
+/// same mistake twice.
+pub const ROM_SPAN: u64 = 512 * 1024;
 
 pub struct Card {
     pub regs: Aperture,
