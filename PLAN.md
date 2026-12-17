@@ -763,9 +763,46 @@ class of device, and the graphics card's is the lower bus number - so
 taking the first would mean testing sound on an HDMI port with nothing
 plugged into it.
 
-What is left: an interrupt instead of a poll, refilling the buffer
-while it plays rather than looping it, and a device a program can
-open. None of that is hard in the way the graphics driver is hard.
+**And a program can open it.** `sound.rs` is the handover: a name,
+bytes written to it, and the kernel keeping a DMA engine fed from the
+other side. `\\.\audio` through `CreateFile` and `WriteFile` on the
+Windows side, `/dev/audio` through `open` and `write` on the other -
+one implementation, because a device reached by name needs nothing new
+from either personality, and `waveOut` can be a wrapper over it rather
+than a second path beside it.
+
+The writing is the easy half. A DMA engine walks a circular buffer
+forever: it does not stop at the end of what was written and has no
+concept of running out, it simply plays whatever is in the memory when
+it arrives. So the work is staying ahead of it - counting the position
+register's wraps into a monotonic number of bytes played, keeping a
+guard band in front of the play cursor so a write never tears across
+what is being read, waiting until there is something there before
+starting the engine at all, and when the writer does fall behind,
+zeroing the buffer and resynchronising rather than letting the engine
+replay the last trip round. A gap is honest; a loop is not.
+
+`userland/beep` is the proof: a separate program, built by an MSVC
+toolchain that has never heard of this kernel, that opens the device
+and streams two seconds of a sine wave into it. Nothing in it knows
+what an HD Audio codec is, how many speaker pins the laptop has, or
+which of them the board wired - which is the entire point of a device.
+It reports back:
+
+    opening the sound device...
+    open. playing.
+    wrote 384000 bytes, waited 329 times for room.
+    closed.
+
+Three hundred and twenty-nine waits is the part that matters. The
+hardware consumes 192,000 bytes a second and nothing can hurry it, so a
+program that generates faster *must* be made to wait - and a program
+that ignores the returned count writes over audio that is still
+playing. The back pressure is exercised, not merely present.
+
+What is left: an interrupt instead of a poll, a format other than
+48 kHz stereo, and more than one program at a time. None of that is
+hard in the way the graphics driver is hard.
 
 #### The second pair of speakers, and where that stopped
 

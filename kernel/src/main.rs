@@ -92,6 +92,7 @@ pub mod seh;
 pub mod sha512;
 pub mod shell;
 pub mod shm;
+pub mod sound;
 pub mod socket;
 pub mod smp;
 pub mod syscall;
@@ -1309,6 +1310,7 @@ fn devices(
             a_large_window_maps(&all, mapper);
             the_card_says_what_it_is(&all, mapper);
             a_codec_answers(&all, mapper);
+            sound_is_a_device(&all, mapper);
         }
     }
 
@@ -2504,6 +2506,91 @@ fn a_stream_runs(
 
     check::record("a stream runs", first != second && done && !bad_list,
         "the engine walked a buffer this kernel built and the codec took the stream");
+}
+
+/// That sound is something with a name, that takes bytes and plays
+/// them at the right speed.
+///
+/// Everything before this had the kernel deciding to make a noise.
+/// This is the handover: `sound::acquire` takes the hardware,
+/// `sound::write` is handed samples by somebody else, and the engine
+/// is fed from one side while it empties from the other.
+///
+/// What makes it checkable is the one property a sound device has that
+/// nothing else in this kernel does - **it consumes at a fixed rate
+/// whatever anybody wants**. 48 kHz, sixteen bits, two channels is
+/// 192,000 bytes a second and no amount of writing makes it faster. So
+/// the check offers far more than the buffer holds and watches two
+/// things: that a write is refused room once the buffer is full, which
+/// is the back pressure working, and that a hundred milliseconds later
+/// the play cursor has moved by something close to nineteen thousand
+/// bytes.
+///
+/// A device that accepted everything instantly would pass a naive
+/// test and be a `/dev/null` with a speaker attached.
+fn sound_is_a_device(
+    devices: &[pci::Device],
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+) {
+    let (own, _) = audio::controllers(devices);
+    if own.is_empty() {
+        check::absent("sound is a device", "no sound hardware of this machine's own");
+        return;
+    }
+    if !sound::acquire(devices, mapper) {
+        check::record("sound is a device", false, "the device would not open");
+        return;
+    }
+
+    // A tone, written a chunk at a time until the device stops taking
+    // it. Silence would do for the mechanics and a tone costs nothing,
+    // and a buffer of zeroes is indistinguishable from a buffer the
+    // writer never reached.
+    let mut chunk = [0u8; 2048];
+    for frame in 0..chunk.len() / 4 {
+        let v = audio::sine(frame as u32 % 100, 100, 6000).to_le_bytes();
+        chunk[frame * 4] = v[0];
+        chunk[frame * 4 + 1] = v[1];
+        chunk[frame * 4 + 2] = v[0];
+        chunk[frame * 4 + 3] = v[1];
+    }
+
+    let mut offered = 0usize;
+    let mut taken = 0usize;
+    let mut refused = 0usize;
+    // Enough attempts to fill a 64 KiB ring several times over.
+    for _ in 0..200 {
+        let put = sound::write(&chunk);
+        offered += chunk.len();
+        taken += put;
+        if put < chunk.len() {
+            refused += 1;
+        }
+    }
+
+    let before = sound::state().map(|(_, played, _, _)| played).unwrap_or(0);
+    time::spin_ms(100);
+    let after = sound::state().map(|(_, played, _, _)| played).unwrap_or(0);
+    let moved = after.saturating_sub(before);
+    let (written, played, underruns, running) =
+        sound::state().unwrap_or((0, 0, 0, false));
+    sound::release();
+
+    serial_println!("  sound: offered {} bytes, took {}, told to wait {} times",
+        offered, taken, refused);
+    serial_println!("         written {}, played {}, {} underrun(s), engine {}",
+        written, played, underruns,
+        if running { "running" } else { "stopped" });
+    serial_println!("         played {} bytes in 100 ms, which is {} per second",
+        moved, moved * 10);
+
+    // 192,000 bytes a second, and generous either way: the clock this
+    // is timed against and the clock the codec runs on are different
+    // crystals, and a hundred milliseconds measured by one of them is
+    // not a hundred by the other.
+    let paced = moved > 9_000 && moved < 32_000;
+    check::record("sound is a device", refused > 0 && paced && underruns == 0,
+        "it took what it could, made the writer wait, and played at 48 kHz");
 }
 
 /// What the graphics card says it is, asked of the card.

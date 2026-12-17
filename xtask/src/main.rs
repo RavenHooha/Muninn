@@ -251,6 +251,7 @@ fn build_programs(root: &Path) {
         ("threads.exe", "userland/threads"),
         ("launcher.exe", "userland/launcher"),
         ("args.exe", "userland/args"),
+        ("beep.exe", "userland/beep"),
         ("heaptest.exe", "userland/heaptest"),
         ("finddir.exe", "userland/finddir"),
         ("shared.exe", "userland/shared"),
@@ -330,7 +331,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 34] = [
+    let items: [(&str, PathBuf); 35] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -351,6 +352,7 @@ fn report_artifacts(root: &Path) {
         ("THREADS.EXE", root.join("userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe")),
         ("LAUNCHER.EXE", root.join("userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe")),
         ("ARGS.EXE", root.join("userland/args/target/x86_64-pc-windows-msvc/release/args.exe")),
+        ("BEEP.EXE", root.join("userland/beep/target/x86_64-pc-windows-msvc/release/beep.exe")),
         ("HEAPTEST.EXE", root.join("userland/heaptest/target/x86_64-pc-windows-msvc/release/heaptest.exe")),
         ("FINDDIR.EXE", root.join("userland/finddir/target/x86_64-pc-windows-msvc/release/finddir.exe")),
         ("SHARED.EXE", root.join("userland/shared/target/x86_64-pc-windows-msvc/release/shared.exe")),

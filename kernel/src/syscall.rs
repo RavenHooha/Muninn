@@ -271,6 +271,35 @@ pub struct RegRequest {
 /// what counting per pipe could not express.
 pub const PIPE_MARK: u64 = 0x5000_0000;
 
+/// A handle with this in its high byte is the sound device.
+///
+/// One device, one handle value, no table entry - because there is one
+/// sound card and a second opener would get a second DMA engine
+/// feeding the same converter, which is two drivers fighting over one
+/// wire. Everything that makes a handle an object rather than a number
+/// - duplication, independent closing, per-process ownership - is
+/// deliberately absent until something needs it, and naming that here
+/// is better than discovering it later.
+pub const AUDIO_MARK: u64 = 0x6000_0000;
+
+/// Whether a handle names the sound device.
+pub fn is_audio(handle: u64) -> bool {
+    handle & 0xFF00_0000 == AUDIO_MARK
+}
+
+/// Whether a name asks for it.
+///
+/// Three spellings, because two personalities spell it differently and
+/// a program should not have to know which kernel it is talking to.
+/// Windows reaches a device as `\\.\name`; everything else reaches it
+/// as a path under `/dev`.
+fn names_audio(name: &str) -> bool {
+    let n = name.trim();
+    n.eq_ignore_ascii_case("audio")
+        || n.eq_ignore_ascii_case("/dev/audio")
+        || n.eq_ignore_ascii_case("\\\\.\\audio")
+}
+
 /// Whether a handle is a pipe's at all.
 pub fn is_pipe(handle: u64) -> bool {
     handle & 0xFF00_0000 == PIPE_MARK
@@ -430,7 +459,16 @@ extern "C" fn dispatch(r: &mut Regs) {
             }
         }
         SYS_CLOSE => {
-            if let Some(h) = pipe_slot(r.rdi) {
+            if is_audio(r.rdi) {
+                // Drained and then stopped, because a program that
+                // wrote a sound and closed the handle meant for the
+                // sound to be heard. Stopping on the spot would cut
+                // off up to a third of a second of it, and the program
+                // has no way to know that or to wait.
+                crate::sound::drain();
+                crate::sound::release();
+                return_zero()
+            } else if let Some(h) = pipe_slot(r.rdi) {
                 // A real close again, now that a handle is its own
                 // object: two descriptors naming one end hold two
                 // handles, so dropping one says nothing about the other.
@@ -1169,6 +1207,12 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
     }
     let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
 
+    // The sound device takes what it can and says how much, which is
+    // the pipe contract and not the console one: a caller loops.
+    if is_audio(handle) {
+        return crate::sound::write(bytes) as u64;
+    }
+
     let Some((index, writing)) = pipe_end(handle) else {
         // Not a pipe. Zero, one and two are the console, and so is
         // anything else: a write to a file goes through `append`.
@@ -1297,6 +1341,19 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
 /// having to be told a convention.
 fn open(ptr: u64, len: u64) -> u64 {
     match name_from_user(ptr, len) {
+        // The sound device, before the filesystem is asked - there is
+        // no file of that name and there should not have to be.
+        Some(name) if names_audio(&name) => {
+            let mut mapper = unsafe {
+                crate::memory::page_table(crate::memory::phys_offset())
+            };
+            let devices = crate::pci::scan();
+            if crate::sound::acquire(&devices, &mut mapper) {
+                AUDIO_MARK
+            } else {
+                0
+            }
+        }
         Some(name) => crate::vfs::open(&name).unwrap_or(0),
         None => 0,
     }

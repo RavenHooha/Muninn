@@ -608,6 +608,20 @@ pub extern "win64" fn CreateFileW(
         set_error(ERROR_INVALID_PARAMETER);
         return HANDLE_INVALID as Handle;
     }
+    // A device is opened, not created. The write path below remembers
+    // a name and lets the first write make the file, which is right for
+    // a file and wrong for a thing that already exists and is not a
+    // file - so this comes first.
+    if device_name(&narrow, n) {
+        let h = unsafe { call(SYS_OPEN, narrow.as_ptr() as u64, n as u64, 0) };
+        if h == 0 || h == REFUSED {
+            set_error(ERROR_FILE_NOT_FOUND);
+            return HANDLE_INVALID as Handle;
+        }
+        set_error(ERROR_SUCCESS);
+        return h as Handle;
+    }
+
     // A handle opened for writing need not exist yet, so there is
     // nothing to open - the name is remembered and the first write
     // creates it. One opened for reading has to be there.
@@ -2768,6 +2782,28 @@ pub unsafe extern "win64" fn WriteFile(
             return ok;
         }
 
+        // The sound device. A short write is not a failure here - it
+        // means the buffer in front of the hardware is as full as it
+        // can safely be, and the caller loops. Reporting the true count
+        // rather than the asked-for one is the whole of that contract,
+        // and a caller that ignores it writes silence over itself.
+        if is_audio(handle) {
+            let put = call(
+                SYS_WRITE_TO,
+                handle as u64,
+                buffer as u64,
+                to_write as u64,
+            );
+            if put == REFUSED {
+                set_error(ERROR_NOT_SUPPORTED);
+                return 0;
+            }
+            if !written.is_null() {
+                *written = put as u32;
+            }
+            return 1;
+        }
+
         let Some(name) = name_of_handle(handle) else {
             set_error(ERROR_INVALID_HANDLE);
             return 0;
@@ -2839,6 +2875,27 @@ const PIPE_WRITER: usize = 0x0080_0000;
 
 fn is_pipe(handle: Handle) -> bool {
     (handle as usize) & 0xFF00_0000 == PIPE_MARK
+}
+
+/// The sound device's mark, matching the kernel's.
+const AUDIO_MARK: usize = 0x6000_0000;
+
+fn is_audio(handle: Handle) -> bool {
+    (handle as usize) & 0xFF00_0000 == AUDIO_MARK
+}
+
+/// Whether a name asks for a device rather than a file.
+///
+/// `CreateFile` opening a device is how Windows has always reached one,
+/// and the spelling is `\\.\name`. The other two spellings are here
+/// because a program built for either personality should find the same
+/// device - and because `audio` on its own is what somebody types at a
+/// prompt before reading any documentation.
+fn device_name(narrow: &[u8], n: usize) -> bool {
+    let name = &narrow[..n];
+    name.eq_ignore_ascii_case(b"audio")
+        || name.eq_ignore_ascii_case(b"\\\\.\\audio")
+        || name.eq_ignore_ascii_case(b"/dev/audio")
 }
 
 /// `WIN32_FIND_DATAA`, which a program reads field by field. The offsets

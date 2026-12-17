@@ -42,6 +42,9 @@ PROGRAMS = [
     ("threads", "x86_64-pc-windows-msvc", "threads.exe", "THREADS.EXE"),
     # And one that starts another program.
     ("launcher", "x86_64-pc-windows-msvc", "launcher.exe", "LAUNCHER.EXE"),
+    # And one that opens the sound device and streams a tone into it,
+    # which is the first program here to make a noise.
+    ("beep", "x86_64-pc-windows-msvc", "beep.exe", "BEEP.EXE"),
     # And one that reads its command line and its input.
     ("args", "x86_64-pc-windows-msvc", "args.exe", "ARGS.EXE"),
     # And one that churns the heap harder than a bump allocator

@@ -1345,3 +1345,35 @@ display's audio function at all - not "prefers not to", not "only if
 nothing else answers". The cost of refusing is one check marked not
 applicable on a machine with no speakers. The cost of not refusing was
 somebody's actual monitor.
+
+## A baseline assumed instead of read, twice in one file
+
+The sound device tracks how far the hardware has got by watching a
+position register that counts through the buffer and starts again.
+Every time it is seen to decrease, a trip round the buffer has passed.
+That only works if the number it is compared against is right, and
+twice it was not.
+
+**At open.** The baseline was zero, on the reasoning that a stream
+descriptor just taken out of reset starts at the beginning. The
+register disagreed - it holds the position left by whoever used that
+descriptor before, and this kernel uses it twice in one boot. So the
+first write concluded the engine had already played forty thousand
+bytes, decided the writer had fallen behind, zeroed the buffer and
+resynchronised, before a single sample had moved.
+
+**At start.** Fixed the first one by reading the register at open, and
+the same bug came back one step later: starting a stream resets the
+position, so the first reading after the start saw the counter go
+*backwards*, read that as a trip round the buffer, and credited the
+engine with twenty-five thousand bytes it never played.
+
+Neither looked like a wrong number. Both looked like an underrun -
+which is a thing that does happen, has an obvious cause, and had me
+reaching for buffer sizes and priming thresholds instead. Priming the
+buffer before starting the engine was a real improvement and fixed
+nothing, which is the most expensive kind of change.
+
+The rule that falls out: a baseline is a thing to read, and it has to
+be re-read at every point the hardware might have reset it. Not once,
+at the moment that seems like the beginning.
