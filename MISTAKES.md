@@ -1205,3 +1205,43 @@ and looking again - and that only happened because the next experiment
 was interesting for other reasons.
 
 What the output says now is what is known: the read did not land.
+
+## Two real bugs found while chasing the wrong one
+
+The sound codec answered the first question and nothing after it. The
+output said `revision 0x00000000, 0 function group(s)`, and that was
+`unwrap_or(0)` quietly turning "the verb never answered" into "the
+codec answered zero" - two different facts collapsed into one number.
+
+Reading it as a stalled ring, I went looking in the ring code and
+found two genuine bugs: `RIRBSTS` was never acknowledged, and the wait
+condition compared the controller's write pointer for *equality* with
+the next slot, which a second response steps over and never satisfies
+again. Both are real. Both are fixed. Neither was the problem.
+
+The output after fixing them was identical, which is the only reason
+it did not end there.
+
+What found it was printing the controller's own pointers instead of
+reasoning about them:
+
+```
+corb wp 2 rp 1, rirb wp 1, sts 0x00, ctl 0x02/0x02
+corb wp 3 rp 1, rirb wp 1, ...
+corb wp 4 rp 1, rirb wp 1, ...
+```
+
+The write pointer climbing, the read pointer frozen, the engine
+reporting itself running. Three facts, one explanation: the controller
+was refusing to fetch. `RINTCNT` had been set to 1, and that register
+is not only "interrupt after this many responses", it is also how many
+the controller will accept before treating the response ring as full
+and stopping. For a driver that polls, one is the worst possible
+value - and the comment above that line, written an hour earlier, had
+reasoned carefully about why it should not be zero.
+
+Two things worth keeping. `unwrap_or` on a fallible read destroys the
+distinction the caller most needs; the failure and the zero have to
+stay apart. And finding real bugs while chasing the wrong one is the
+most misleading kind of progress available, because it feels exactly
+like converging.

@@ -78,6 +78,12 @@ args = [
     # rebooting the laptop, where the graphics card is the device that
     # needs it. Nothing drives this yet; audio is a later phase.
     "-device", "intel-hda",
+    # The controller alone has nothing on its serial link, so a reset
+    # finds no codecs and there is nobody to send a verb to. This is
+    # the codec: a separate device on the HDA bus, which is exactly how
+    # the hardware is arranged.
+    "-device", "hda-duplex,audiodev=none0",
+    "-audiodev", "none,id=none0",
     "-netdev", "user,id=net0",
     "-device", "e1000,netdev=net0",
     "-serial", f"tcp:127.0.0.1:{PORT},server,nowait",

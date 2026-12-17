@@ -57,6 +57,7 @@ pub mod elf;
 pub mod exec;
 mod fat;
 pub mod gdt;
+pub mod hda;
 pub mod heap;
 pub mod hpet;
 pub mod interrupts;
@@ -1306,6 +1307,7 @@ fn devices(
             plain_msi_can_be_programmed(&all);
             a_large_window_maps(&all, mapper);
             the_card_says_what_it_is(&all, mapper);
+            a_codec_answers(&all, mapper);
         }
     }
 
@@ -2152,6 +2154,94 @@ fn the_disk_frees_a_core() {
 /// was, and that proves only that the bytes went somewhere. It is
 /// whether the controller, having been told, writes the message when it
 /// finishes a real piece of work.
+/// That a sound codec answers a question.
+///
+/// The milestone here is not sound. It is a verb leaving through
+/// `CORB` and an answer arriving through `RIRB`, which only happens
+/// if a great deal underneath is right: the controller came out of
+/// reset, both ring buffers are where it was told they are, the
+/// physical addresses handed to it are the ones it sees on the bus,
+/// bus master is on so it can fetch them at all, and something is
+/// alive on the serial link.
+///
+/// And the answer is checkable. A vendor id read back as
+/// `0x8384____` is SigmaTel, `0x10EC____` is Realtek, `0x1AF4____` is
+/// the emulator's own - all of them real assigned vendor numbers, and
+/// none of them what a ring that was never read would produce. A
+/// controller that is not working answers zero or all ones, which is
+/// neither.
+fn a_codec_answers(
+    devices: &[pci::Device],
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+) {
+    // Class 4, subclass 3 is HD Audio. Subclass 1 is the older AC'97,
+    // which this does not speak.
+    let Some(d) = devices.iter().find(|d| d.class == 0x04 && d.subclass == 0x03) else {
+        check::absent("a sound codec answers", "no HD Audio controller on this machine");
+        return;
+    };
+    let mut frames = memory::GlobalFrames;
+    let Some(mut hda) = hda::open(d, mapper, &mut frames) else {
+        check::record("a sound codec answers", false,
+            "the controller would not reset or its rings would not start");
+        return;
+    };
+
+    let (out, inp, bidi) = hda.streams();
+    serial_println!("  hda: {:02x}:{:02x}.{} - {} output, {} input, {} bidirectional streams",
+        d.at.bus, d.at.device, d.at.function, out, inp, bidi);
+
+    let found = hda.codecs();
+    serial_println!("       codecs present: {:?}", found);
+
+    let mut answered = 0;
+    for codec in &found {
+        // Widget 0 is the root node, which every codec has.
+        match hda.parameter(*codec, 0, hda::VENDOR_ID) {
+            Some(id) if id != 0 && id != u32::MAX => {
+                serial_println!("       codec {}: vendor {:#06x} device {:#06x}",
+                    codec, id >> 16, id & 0xFFFF);
+                if let Some(rev) = hda.parameter(*codec, 0, hda::REVISION_ID) {
+                    serial_println!("                 HDA {}.{}, revision {:#x}",
+                        (rev >> 20) & 0xF, (rev >> 16) & 0xF, (rev >> 8) & 0xFF);
+                }
+
+                // The codec is a tree. Node 0 says where its children
+                // start and how many there are; each child is a
+                // function group, and a function group says what kind
+                // it is. Walking one level proves the tree is real
+                // rather than a single register that answered.
+                if let Some(sub) = hda.parameter(*codec, 0, hda::SUBORDINATE_NODE_COUNT) {
+                    let first = ((sub >> 16) & 0xFF) as u8;
+                    let count = (sub & 0xFF) as u8;
+                    serial_println!("                 {} function group(s) from node {}",
+                        count, first);
+                    for node in first..first.saturating_add(count) {
+                        let kind = hda.parameter(*codec, node, hda::FUNCTION_GROUP_TYPE);
+                        let widgets = hda.parameter(*codec, node, hda::SUBORDINATE_NODE_COUNT);
+                        let name = match kind.map(|k| k & 0x7F) {
+                            Some(0x01) => "audio",
+                            Some(0x02) => "modem",
+                            Some(_) => "other",
+                            None => "no answer",
+                        };
+                        serial_println!("                   node {}: {} function group, \
+{} widget(s)", node, name,
+                            widgets.map(|w| w & 0xFF).unwrap_or(0));
+                    }
+                }
+                answered += 1;
+            }
+            Some(id) => serial_println!("       codec {}: answered {:#010x}, which is not an id",
+                codec, id),
+            None => serial_println!("       codec {}: no response", codec),
+        }
+    }
+
+    check::record("a sound codec answers", answered > 0,
+        "a verb went out through CORB and a vendor id came back through RIRB");
+}
+
 /// What the graphics card says it is, asked of the card.
 ///
 /// Everything up to here has been the bus and the firmware describing
