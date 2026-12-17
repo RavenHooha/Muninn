@@ -173,17 +173,89 @@ pub fn set(
     call(space, m, DEVS, &[device, value])
 }
 
-/// A device id and what it is, for the ones that are established.
-pub fn describe(id: u32) -> Option<&'static str> {
-    Some(match id {
-        GPU_MUX => "graphics multiplexer - which GPU drives the panel (read only here)",
-        DGPU_DISABLE => "discrete GPU power",
-        EGPU_ENABLE => "external GPU enable",
-        0x0005_0011 => "keyboard backlight",
-        0x0006_0023 => "fan or thermal policy",
-        0x0012_0075 | 0x0012_0076 => "a fan curve",
-        _ => return None,
-    })
+/// A name for a device id, so nobody has to type `0x00090020`.
+pub struct Known {
+    pub name: &'static str,
+    pub id: u32,
+    /// Whether what this device *is* was established on this machine,
+    /// or only matches what Linux's `asus-wmi` calls the same number.
+    ///
+    /// The distinction is not pedantry. A name taken from a driver
+    /// written for other models is a hypothesis about this one, and
+    /// the place it matters is a write: acting on a guessed meaning
+    /// changes hardware on the strength of something nobody checked.
+    pub sure: bool,
+    pub what: &'static str,
+}
+
+pub const KNOWN: &[Known] = &[
+    Known {
+        name: "mux",
+        id: GPU_MUX,
+        // Established here: it is the only reference to this id in all
+        // 228 KB, it returns the field DGPM, and DGPM's two values
+        // were each observed alongside a different adapter holding the
+        // framebuffer.
+        sure: true,
+        what: "which GPU drives the panel - readable only, set through the firmware variable",
+    },
+    Known {
+        name: "dgpu",
+        id: DGPU_DISABLE,
+        // Established here, including which value means what.
+        //
+        // DSTS recognises exactly two: CUMA == 1 answers 0x00010001
+        // and CUMA == 0 answers 0x00010000, and anything else falls
+        // through to a plain zero, which is how this interface says
+        // "no such device". DEVS settles the direction - on IIA1 == 1
+        // it sets WOSR and GPCE and then notifies
+        // \_SB.PCI0.GPP0.PEGP, the discrete card itself, with event
+        // 0x81. Telling the card to go away is what turning it off
+        // looks like from here.
+        sure: true,
+        what: "the discrete GPU's power - 1 turns it off, 0 turns it on",
+    },
+    Known {
+        name: "egpu",
+        id: EGPU_ENABLE,
+        sure: false,
+        what: "external GPU enable, by the name Linux gives this id",
+    },
+    Known {
+        name: "kbdlight",
+        id: 0x0005_0011,
+        sure: false,
+        what: "keyboard backlight, by the name Linux gives this id",
+    },
+    Known {
+        name: "thermal",
+        id: 0x0006_0023,
+        sure: false,
+        what: "fan or thermal policy, by the name Linux gives this id",
+    },
+    Known {
+        name: "charge",
+        id: 0x0012_0057,
+        sure: false,
+        what: "battery charge limit, by the name Linux gives this id",
+    },
+];
+
+/// A device id from a name, or from a number written either way.
+pub fn by_name(text: &str) -> Option<u32> {
+    let t = text.trim();
+    if let Some(k) = KNOWN.iter().find(|k| k.name.eq_ignore_ascii_case(t)) {
+        return Some(k.id);
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    t.parse::<u32>().ok()
+}
+
+/// What a device id is, and whether that is known or inherited.
+pub fn describe(id: u32) -> Option<&'static Known> {
+    KNOWN.iter().find(|k| k.id == id)
 }
 
 /// Every device id this firmware's `DSTS` chain mentions, read back

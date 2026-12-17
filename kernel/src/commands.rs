@@ -46,7 +46,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | run <name> | trace <name>] - the firmware's bytecode, read or run", run: aml_cmd },
-    Command { name: "asus", help: "asus [list | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
+    Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
@@ -1729,10 +1729,11 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
                         if a.present() { present += 1 }
                         let w = if writable.contains(id) { "rw" } else { "r " };
                         match crate::asus::describe(*id) {
-                            Some(what) => crate::println!("    {:#010x} {} {}   {}",
-                                id, w, a.text(), what),
+                            Some(k) => crate::println!("    {:<9} {:#010x} {} {}   {}{}",
+                                k.name, id, w, a.text(), k.what,
+                                if k.sure { "" } else { "  [unverified]" }),
                             None if a.present() =>
-                                crate::println!("    {:#010x} {} {}", id, w, a.text()),
+                                crate::println!("    {:<9} {:#010x} {} {}", "", id, w, a.text()),
                             None => {}
                         }
                     }
@@ -1742,12 +1743,27 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  {} of them are fitted on this machine", present);
             crate::println!("  (ids with nothing fitted are hidden; `asus read <id>` shows any)");
         }
-        (Some("read"), Some(id), _) => match parse_u32(id) {
+        (Some("names"), _, _) => {
+            crate::println!("  names that can be used in place of an id:");
+            for k in crate::asus::KNOWN {
+                crate::println!("    {:<9} {:#010x}  {}{}",
+                    k.name, k.id, k.what,
+                    if k.sure { "" } else { "  [unverified]" });
+            }
+            crate::println!("  [unverified] means the name matches what Linux calls that id,");
+            crate::println!("  and was not established on this machine. Fine to read, think");
+            crate::println!("  twice before writing.");
+        }
+        (Some("read"), Some(id), _) => match crate::asus::by_name(id) {
             Some(id) => match crate::asus::read(&mut space, &mut machine, id) {
                 Ok(a) => {
                     crate::println!("  {:#010x} = {}", id, a.text());
-                    if let Some(what) = crate::asus::describe(id) {
-                        crate::println!("    {}", what);
+                    if let Some(k) = crate::asus::describe(id) {
+                        crate::println!("    {} - {}", k.name, k.what);
+                        if !k.sure {
+                            crate::println!("    this name comes from Linux's driver and was \
+                                             not established on this machine");
+                        }
                     }
                 }
                 Err(e) => crate::println!("  {}", e.text()),
@@ -1755,7 +1771,7 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
             None => crate::println!("  could not read {:?} as a number", id),
         },
         (Some("set"), Some(id), Some(value)) => {
-            let (Some(id), Some(value)) = (parse_u32(id), parse_u32(value)) else {
+            let (Some(id), Some(value)) = (crate::asus::by_name(id), parse_u32(value)) else {
                 crate::println!("  could not read those as numbers");
                 return;
             };
@@ -1781,7 +1797,10 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
                 Err(e) => crate::println!("  {}", e.text()),
             }
         }
-        _ => crate::println!("  asus [list | read <id> | set <id> <value>]"),
+        _ => {
+            crate::println!("  asus [list | names | read <id> | set <id> <value>]");
+            crate::println!("  <id> may be a name from `asus names`, or 0x... , or decimal");
+        }
     }
 }
 
