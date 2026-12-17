@@ -16,6 +16,7 @@ pub mod asn1;
 pub mod asus;
 pub mod aperture;
 pub mod apic;
+pub mod amd;
 pub mod aml;
 pub mod audio;
 pub mod bench;
@@ -1311,6 +1312,7 @@ fn devices(
             the_card_says_what_it_is(&all, mapper);
             a_codec_answers(&all, mapper);
             sound_is_a_device(&all, mapper);
+            the_radeon_answers(&all, mapper);
         }
     }
 
@@ -2591,6 +2593,85 @@ fn sound_is_a_device(
     let paced = moved > 9_000 && moved < 32_000;
     check::record("sound is a device", refused > 0 && paced && underruns == 0,
         "it took what it could, made the writer wait, and played at 48 kHz");
+}
+
+/// What the integrated graphics says about itself, and which chip is
+/// actually driving the screen.
+///
+/// The second question is the one that has to be answered first.
+/// This laptop has two graphics devices and the firmware handed this
+/// kernel a framebuffer at `0xfc00000000`, which is not in either of
+/// the Radeon's apertures - it is the base of the discrete card's
+/// large window. So the obvious assumption, that the integrated chip
+/// drives the panel because the multiplexer is set to hybrid, is not
+/// supported by the one piece of evidence available.
+///
+/// It matters because writing to a chip that is scanning out a display
+/// is how this kernel broke a monitor earlier today. So: read the
+/// register window, report what answers, and let the next step be
+/// chosen from that rather than from an assumption about it.
+///
+/// Reads only. There is no write path in `amd.rs` at all - not a
+/// discipline, an absence. A guard you have to remember is not a guard.
+fn the_radeon_answers(
+    devices: &[pci::Device],
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+) {
+    let Some(d) = devices.iter().find(|d| d.vendor == 0x1002 && d.class == 0x03) else {
+        check::absent("the radeon answers", "no AMD display adapter on this machine");
+        return;
+    };
+    let mut frames = memory::GlobalFrames;
+    let Some(card) = amd::open(d, mapper, &mut frames) else {
+        check::record("the radeon answers", false,
+            "its register window could not be mapped");
+        return;
+    };
+
+    serial_println!("  amd: {:02x}:{:02x}.{} {:04x}:{:04x} - {}",
+        d.at.bus, d.at.device, d.at.function, d.vendor, d.id, card.describe());
+    serial_println!("       memory window at {:#x}, doorbells at {:#x}",
+        card.frame_aperture, card.doorbells);
+
+    // Where the firmware's screen is, relative to both devices. The
+    // one fact that says which chip owns the display.
+    let (fb_virtual, _) = screen::where_it_is();
+    let screen = {
+        use x86_64::structures::paging::Translate;
+        let m = unsafe { memory::page_table(memory::phys_offset()) };
+        m.translate_addr(x86_64::VirtAddr::new(fb_virtual))
+            .map(|p| p.as_u64())
+            .unwrap_or(0)
+    };
+    let inside = screen >= card.frame_aperture
+        && screen < card.frame_aperture + card.frame_size;
+    serial_println!("       the firmware's screen is at {:#x}, which is {} this card's memory window", screen,
+        if inside { "INSIDE" } else { "outside" });
+
+    // And the shape of the register space, measured rather than looked
+    // up. One dword per 4 KiB across 512 KiB is 128 samples.
+    let runs = amd::sweep(&card, 4096);
+    let answering = runs.iter().filter(|r| matches!(r.kind, amd::Answer::Data(_))).count();
+    let quiet = runs.iter().filter(|r| r.kind == amd::Answer::Zero).count();
+    let absent = runs.iter().filter(|r| r.kind == amd::Answer::Nothing).count();
+    serial_println!("       {} regions: {} answering, {} zero, {} all ones",
+        runs.len(), answering, quiet, absent);
+    for r in &runs {
+        serial_println!("         {:#07x}-{:#07x}  {:<9} {}",
+            r.from, r.to + 4095, r.kind.name(),
+            match r.kind {
+                amd::Answer::Data(_) => alloc::format!("{:#010x}", r.first),
+                _ => alloc::string::String::new(),
+            });
+    }
+
+    // Something has to answer. A register window that is entirely
+    // zeroes or entirely ones is a window pointed at nothing, which is
+    // the failure this check exists to catch - the address came out of
+    // configuration space and the mapping came out of this kernel, and
+    // either could be wrong without anything else noticing.
+    check::record("the radeon answers", answering > 0,
+        "its register window is mapped and parts of it read back real values");
 }
 
 /// What the graphics card says it is, asked of the card.
