@@ -1377,3 +1377,33 @@ nothing, which is the most expensive kind of change.
 The rule that falls out: a baseline is a thing to read, and it has to
 be re-read at every point the hardware might have reset it. Not once,
 at the moment that seems like the beginning.
+
+## An interpretation written before the source was finished
+
+This one was caught before it reached hardware, which is the only
+reason it is a short entry rather than a long one.
+
+The firmware processor on the graphics card has two halves of register
+window. Reading the second half on a card whose firmware has never
+booted returns `0xbadf....`, which this card uses to mean a read did
+not land. I wrote a reader that printed "the core is not powered yet,
+which is what a card whose firmware has never been booted looks like" -
+a confident sentence, and a plausible one.
+
+Then I kept reading NVIDIA's source past the point where I had what I
+needed, and found `kflcnIsRiscvSelected_GA102`, which reads exactly
+that value at exactly that register and concludes the opposite: that
+the core *is* in use, because the privilege level mask is refusing the
+read. Their comment says so outright. Both readings are possible from
+the value alone, and the honest answer is that a `0xbadf....` means we
+cannot see the register from where we are standing and nothing more.
+
+What makes it worth writing down is the order of operations. I had the
+register map, the offsets all agreed with the headers, the check
+passed, and the code was written - and only then did I read the part of
+the source that said what the value meant. Stopping at the point where
+the code compiles and the arithmetic checks out is stopping one step
+early. The arithmetic being right says nothing about the prose, and the
+prose is what gets believed later.
+
+The reader now says it cannot tell which, and names both.
