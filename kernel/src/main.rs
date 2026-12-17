@@ -107,6 +107,7 @@ pub mod tlb;
 pub mod uefi;
 pub mod ui;
 pub mod usb;
+pub mod vbios;
 mod vfs;
 pub mod window;
 pub mod wmi;

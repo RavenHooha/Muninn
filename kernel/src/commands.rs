@@ -51,6 +51,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
+    Command { name: "vbios", help: "vbios [save] - the graphics card's own ROM, through the method the platform provides", run: vbios_cmd },
     Command { name: "amd", help: "amd [sweep [step] | read <offset> | mem <address> | discover] - the integrated graphics, read-only", run: amd_cmd },
     Command { name: "audio", help: "audio [play [hz] [ms] [pin] | sweep | gpio <pin> [bits] | hdmi] - the codec's graph, and a tone out of it", run: audio_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
@@ -1901,6 +1902,98 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
 }
 
 /// A number written as decimal or as hex with 0x in front.
+/// The graphics card's own ROM.
+///
+/// Read through `_ROM` on the graphics device, which is the interface
+/// the platform publishes for precisely this - not a shadow copy, not
+/// an aperture this kernel enabled, and nothing that touches a card
+/// that may be driving the screen.
+///
+/// What is in it is the reason to want it: the device initialisation
+/// scripts in the vendor's own bytecode, the memory timings for the
+/// chips actually on this board, the clock and voltage states, and
+/// which display outputs exist and how they are wired. It is the
+/// particulars that cannot be derived from the chip, written down by
+/// the people who built the board.
+fn vbios_cmd(words: &[&str], _ctx: &mut Ctx) {
+    let Some(rsdp) = crate::acpi::rsdp() else {
+        crate::println!("  the firmware gave no root pointer.");
+        return;
+    };
+    let mut space = crate::aml::load_everything(crate::memory::phys_offset(), rsdp);
+    let mut machine = crate::aml::Real::new(crate::memory::phys_offset());
+
+    let providers = crate::vbios::rom_providers(&space);
+    if providers.is_empty() {
+        crate::println!("  no device in the namespace offers a _ROM method.");
+    } else {
+        crate::println!("  devices offering a ROM:");
+        for p in &providers {
+            crate::println!("    {}", p);
+        }
+    }
+
+    // The shadowed copies as well, because they are free and they are a
+    // cross-check: two routes to the same bytes that disagree is worth
+    // knowing about, and a shadow that is present when _ROM is absent
+    // is better than nothing.
+    let shadows = crate::vbios::images();
+    if shadows.is_empty() {
+        crate::println!("  nothing shadowed at 0xc0000.");
+    } else {
+        for r in &shadows {
+            crate::println!("  shadowed at {:#07x}: {} bytes, for {:04x}:{:04x}, \
+type {:#04x}{}",
+                r.at, r.len, r.vendor, r.device, r.kind,
+                if r.last { ", last image" } else { ", more follow" });
+        }
+    }
+
+    for device in &providers {
+        // 128 KiB is more than any video ROM and the method stops
+        // short when it runs out, so asking for too much is how you
+        // find out how much there is.
+        match crate::vbios::through_acpi(&mut space, &mut machine, device, 128 * 1024) {
+            Some(bytes) => {
+                crate::println!("  {}._ROM returned {} bytes", device, bytes.len());
+                let head = bytes.len().min(16);
+                let mut line = alloc::string::String::new();
+                for b in &bytes[..head] {
+                    line.push_str(&alloc::format!("{:02x} ", b));
+                }
+                crate::println!("    starts {}", line);
+                if bytes.len() >= 2 && bytes[0] == 0x55 && bytes[1] == 0xAA {
+                    crate::println!("    a valid option ROM signature");
+                } else {
+                    crate::println!("    NOT an option ROM signature - the method answered \
+something, but not a ROM");
+                }
+                // The marks worth reporting: the vendor string, and the
+                // table every NVIDIA ROM carries.
+                for (what, mark) in [("NVIDIA", &b"NVIDIA"[..]), ("the BIT table", &b"BIT"[..]),
+                                     ("a PCIR structure", &b"PCIR"[..])] {
+                    match crate::vbios::find(&bytes, mark) {
+                        Some(at) => crate::println!("    {} at {:#x}", what, at),
+                        None => crate::println!("    no {}", what),
+                    }
+                }
+                if words.first().copied() == Some("save") {
+                    let name = alloc::format!("VBIOS.ROM");
+                    match crate::vfs::write(&name, &bytes) {
+                        Some(vol) => crate::println!("    written to {} on {}", name, vol),
+                        None => crate::println!("    could not write it anywhere"),
+                    }
+                }
+            }
+            None => crate::println!("  {}._ROM answered nothing", device),
+        }
+    }
+
+    if words.first().copied() != Some("save") {
+        crate::println!("  `vbios save` writes it to the stick.");
+    }
+}
+
 /// The integrated graphics, asked about itself.
 ///
 /// Reads only, with one exception named in `amd.rs`: reaching the
