@@ -1970,11 +1970,12 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
         id >> 16, id & 0xFFFF, rig.graph.widgets.len(), rig.graph.group);
     for w in &rig.graph.widgets {
         let pin = match w.pin {
-            Some(p) => alloc::format!("   {} / {}{}{}{}",
-                p.device_name(), p.where_name(),
+            Some(p) => alloc::format!("   {} / {} / {}{}{}{}  cfg {:#010x} assoc {} seq {}",
+                p.device_name(), p.where_name(), p.connection_name(),
                 if p.drives_output() { ", output" } else { "" },
                 if p.takes_input() { ", input" } else { "" },
-                if p.amplified() { ", amplified" } else { "" }),
+                if p.amplified() { ", amplified" } else { "" },
+                p.config, p.association(), p.sequence()),
             None => alloc::string::String::new(),
         };
         crate::println!("    {:2}  {:<14} {}ch  <- {:?}{}",

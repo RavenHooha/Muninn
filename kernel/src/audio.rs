@@ -203,6 +203,38 @@ impl Pin {
         }
     }
 
+    /// Which functional group of pins this one belongs to.
+    ///
+    /// The firmware uses this to say "these pins are one device". A
+    /// surround set is four or five pins sharing an association, with
+    /// the sequence saying which is front and which is centre. Zero
+    /// means the board does not use this pin for anything - which is
+    /// how a codec can advertise six speaker pins when the laptop has
+    /// one pair of speakers.
+    pub fn association(self) -> u8 {
+        ((self.config >> 4) & 0xF) as u8
+    }
+    /// Where in its association it comes. Zero is the primary.
+    pub fn sequence(self) -> u8 {
+        (self.config & 0xF) as u8
+    }
+    /// What is physically on the other end of it.
+    pub fn connection_name(self) -> &'static str {
+        match (self.config >> 16) & 0xF {
+            0x0 => "unknown",
+            0x1 => "eighth inch",
+            0x2 => "quarter inch",
+            0x3 => "ATAPI",
+            0x4 => "RCA",
+            0x5 => "optical",
+            0x6 => "other digital",
+            0x7 => "other analogue",
+            0x8 => "multichannel analogue",
+            0xE => "combination",
+            _ => "other",
+        }
+    }
+
     pub fn where_name(self) -> &'static str {
         match (self.config >> 24) & 0x3F {
             // The top two bits are gross location, the low four fine.
@@ -428,6 +460,25 @@ fn appeal(w: &Widget) -> i32 {
     if w.digital() || p.hdmi() {
         score = score.min(8);
     }
+    // And then what the firmware says about how the board uses it.
+    //
+    // This is the part that was missing, and it is the only part that
+    // is not a guess. A codec advertises every pin the silicon has;
+    // the board wires a few of them. The association says which ones
+    // the board treats as a device, and zero means none - so a pin
+    // marked "speaker" with no association is a pad on the die with
+    // nothing soldered to it, sitting there looking exactly as good
+    // as the pin that reaches the cones.
+    //
+    // This laptop has two pins reading "speaker, external" with
+    // identical scores. One of them makes a sound.
+    if p.association() == 0 {
+        score -= 25;
+    }
+    // Within an association, sequence zero is the primary. A small
+    // nudge, so a front pair beats a rear pair without a surround set
+    // ever outranking a plain speaker.
+    score -= p.sequence() as i32;
     score
 }
 

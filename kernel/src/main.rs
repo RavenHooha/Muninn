@@ -2350,10 +2350,17 @@ fn a_stream_runs(
         graph.codec, graph.widgets.len(), graph.group);
     for w in &graph.widgets {
         let pin = match w.pin {
-            Some(p) => alloc::format!("  [{}, {}{}{}]",
-                p.device_name(), p.where_name(),
+            // The raw configuration default as well as the decoded
+            // parts of it. Decoding throws away whatever this kernel
+            // does not yet know to look at, and the one field that
+            // mattered - which of two identical-looking speaker pins
+            // the board actually uses - was in the part being thrown
+            // away.
+            Some(p) => alloc::format!("  [{}, {}, {}{}{}]  cfg {:#010x} assoc {} seq {}",
+                p.device_name(), p.where_name(), p.connection_name(),
                 if p.drives_output() { ", out" } else { "" },
-                if p.amplified() { ", amplified" } else { "" }),
+                if p.amplified() { ", amplified" } else { "" },
+                p.config, p.association(), p.sequence()),
             None => alloc::string::String::new(),
         };
         serial_println!("         node {:2}: {:<14} {}ch  from {:?}{}",
