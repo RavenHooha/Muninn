@@ -2914,6 +2914,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         Some("gsp") => gsp_window(&card),
         Some("echo") => { gsp_echo(&card); }
         Some("reset") => gsp_reset(&card),
+        Some("layout") => fb_layout(&card, d),
         Some("sweep") => {
             crate::println!("  sampling one dword per 4 KiB across {} MiB...",
                 card.regs.len / (1024 * 1024));
@@ -2948,6 +2949,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  `gpu gsp` reads the firmware processor's registers.");
             crate::println!("  `gpu echo` writes one scratch register and puts it back.");
             crate::println!("  `gpu reset` echoes first, then resets the firmware processor.");
+            crate::println!("  `gpu layout` reads where the card's memory regions are.");
         }
         // A word this build does not know is said out loud rather than
         // ignored. It used to fall in with the no-word case and print
@@ -2958,7 +2960,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         // summary it printed cost the boot it took to find out.
         Some(other) => {
             crate::println!("  `{}` is not a word this build knows.", other);
-            crate::println!("  gpu takes read <offset>, rom, gsp, echo, reset or sweep,");
+            crate::println!("  gpu takes read <offset>, rom, gsp, echo, reset, layout or sweep,");
             crate::println!("  or nothing at all for the card's own summary.");
         }
     }
@@ -3413,4 +3415,91 @@ fn gsp_reset(card: &crate::nvidia::Card) {
             hold. Writing is permitted on some registers of this engine and not \
             others, which is what a privilege level mask looks like.");
     }
+}
+
+/// Where the card's memory regions are, read and not written.
+///
+/// This exists because of the one number the FRTS step needs and
+/// cannot derive. FWSEC carves a write-protected megabyte out of this
+/// card's memory, and the driver chooses where: NVIDIA computes it as
+/// the top of usable memory, less the VGA workspace, less any region
+/// the video BIOS already locked, aligned down to 128 KiB, less the
+/// megabyte itself. Every term in that is a register read, and the
+/// registers it reads - usable memory size, the MMU lock bounds - are
+/// not in any header NVIDIA publishes.
+///
+/// Getting it wrong means write-protecting a megabyte of the memory
+/// this card is currently scanning a display out of. So it is not
+/// going to be guessed. This reads the neighbourhood those registers
+/// live in and prints it, and the arithmetic happens afterwards with
+/// the answers in hand.
+///
+/// Reading here is safe and that is established rather than assumed:
+/// `gpu gsp` already read 0x1fa824 and 0x1fa828 on this card and got
+/// real values back. Which is also why this command exists in this
+/// shape - the sweep reports that whole page as dead, because none of
+/// the four offsets it probes lands on a register there. Two commands
+/// in one boot log disagreeing about whether a page is alive is worth
+/// more than either of them alone.
+fn fb_layout(card: &crate::nvidia::Card, d: &crate::pci::Device) {
+    // What the host can see of the card's memory through the bus. Not
+    // the same as how much memory the card has - a window can be
+    // smaller than what it looks through - but it is a floor, and it
+    // comes from configuration space rather than from a guess.
+    for n in [1u8, 3] {
+        if let (Some(base), Some(size)) = (d.bar(n), d.bar_size(n)) {
+            if size > 0 {
+                crate::println!("  BAR{} is {} MiB at {:#x}", n, size / (1024 * 1024), base);
+            }
+        }
+    }
+
+    // The block the write-protected region descriptors live in. WPR2's
+    // bounds are at 0x1fa824 and 0x1fa828 and are known; everything
+    // else here is unlabelled on purpose, because naming a register
+    // from its neighbours is how a guess becomes a fact nobody checks.
+    crate::println!("  the region descriptor block at 0x1fa800:");
+    let mut live = 0;
+    for row in 0..16u64 {
+        let at = 0x1fa800 + row * 16;
+        let v: [u32; 4] = [
+            card.read(at), card.read(at + 4), card.read(at + 8), card.read(at + 12),
+        ];
+        if v.iter().all(|x| !crate::nvidia::answered(*x)) {
+            continue;
+        }
+        live += 1;
+        crate::println!("    {:#08x}  {:08x} {:08x} {:08x} {:08x}{}",
+            at, v[0], v[1], v[2], v[3],
+            match at {
+                0x1fa820 => "   <- WPR2 lo at +4, hi at +8",
+                _ => "",
+            });
+    }
+    if live == 0 {
+        crate::println!("    nothing in that block answered");
+    }
+
+    // Candidates for the usable memory size. nouveau reads a register
+    // in this neighbourhood that encodes it; this prints what is there
+    // without claiming which one it is.
+    crate::println!("  memory sizing candidates:");
+    for at in [0x100ce0u64, 0x100ce4, 0x100ce8, 0x100cec, 0x1fa000, 0x1fa004] {
+        let v = card.read(at);
+        crate::println!("    {:#08x}  {}", at, crate::nvidia::show(v));
+    }
+
+    // And the two this work already knows how to read, repeated here
+    // so one command's output is enough to do the arithmetic from.
+    let frts = card.read(crate::gsp::gfw::FRTS_WPR_SIZE);
+    crate::println!("  the card was asked to protect {} KiB",
+        crate::gsp::gfw::frts_bytes(frts) / 1024);
+    let lo = card.read(crate::gsp::gfw::WPR2_LO);
+    let hi = card.read(crate::gsp::gfw::WPR2_HI);
+    crate::println!("  WPR2 lo {:#010x} hi {:#010x} - {}", lo, hi,
+        if crate::gsp::gfw::region_address(lo) > crate::gsp::gfw::region_address(hi) {
+            "empty, nothing has been protected"
+        } else {
+            "a region exists"
+        });
 }
