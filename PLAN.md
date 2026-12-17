@@ -714,6 +714,15 @@ card, which needs firmware and an 802.11 stack.
 A network stack (the Realtek 8125 is already in the PCI enumeration), TLS,
 audio, and a graphics driver. An MMO needs all of it at once.
 
+Network and TLS are done. Audio has begun: `hda.rs` resets an Intel
+HD Audio controller, builds its CORB and RIRB rings in DMA memory,
+and gets a codec to answer - vendor id, revision, and a walk one level
+into its tree of function groups. That is the hard half of the
+plumbing. What remains is a stream: a buffer descriptor list, a DMA
+engine pointed at it, and the widgets configured to route a converter
+to a pin. Sound is not far from here, in a way the graphics driver is
+not.
+
 ### What a graphics driver will need, and what of it exists
 
 FreeBSD's compatibility layer works because the kernel underneath it
