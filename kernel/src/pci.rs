@@ -139,6 +139,77 @@ impl Device {
         }
     }
 
+    /// How large a BAR's window is, in bytes.
+    ///
+    /// There is no register that says. The size is discovered by
+    /// writing all ones and reading back: the device only implements
+    /// the upper address bits it actually decodes, so the low bits
+    /// come back zero, and the size is the lowest set bit of what
+    /// remains. A 256 MiB aperture reads back `0xF0000000`, whose
+    /// lowest set bit is `0x10000000`.
+    ///
+    /// This is a destructive probe - for the duration of it the BAR
+    /// holds nonsense - so memory decoding is turned off first and the
+    /// original value is put back afterwards. Leaving decoding on
+    /// while a BAR reads as all ones points the device at the top of
+    /// the address space, where on some chipsets it overlaps the local
+    /// APIC window. That is a hang, not an error.
+    ///
+    /// Returns `None` for a BAR that is not implemented, and for the
+    /// upper half of a 64-bit pair, which is not a BAR of its own.
+    pub fn bar_size(&self, n: u8) -> Option<u64> {
+        let off = 0x10 + n * 4;
+        let lo = self.at.read(off);
+        if lo == 0 {
+            return None;
+        }
+        let io = lo & 1 == 1;
+        let wide = !io && (lo >> 1) & 0b11 == 0b10;
+        let hi = if wide { self.at.read(off + 4) } else { 0 };
+
+        // Decoding off while the BAR is nonsense.
+        let command = self.at.read(0x04) & 0xFFFF;
+        self.at.write(0x04, command & !((1 << 0) | (1 << 1)));
+
+        self.at.write(off, 0xFFFF_FFFF);
+        let back_lo = self.at.read(off);
+        let back_hi = if wide {
+            self.at.write(off + 4, 0xFFFF_FFFF);
+            self.at.read(off + 4)
+        } else {
+            0
+        };
+
+        // Exactly as it was, before anything can decode again.
+        self.at.write(off, lo);
+        if wide {
+            self.at.write(off + 4, hi);
+        }
+        self.at.write(0x04, command);
+
+        let mask = if io {
+            (back_lo & !0x3) as u64
+        } else {
+            ((back_lo & !0xF) as u64) | ((back_hi as u64) << 32)
+        };
+        if mask == 0 {
+            return None;
+        }
+        // The lowest set bit of the mask is the size: every bit below
+        // it is one the device does not decode.
+        Some(1u64 << mask.trailing_zeros())
+    }
+
+    /// Whether a BAR is the upper half of the one before it, and so
+    /// not a window of its own.
+    pub fn bar_is_upper_half(&self, n: u8) -> bool {
+        if n == 0 {
+            return false;
+        }
+        let before = self.at.read(0x10 + (n - 1) * 4);
+        before & 1 == 0 && (before >> 1) & 0b11 == 0b10
+    }
+
     /// Lets the device write to memory and respond to its addresses.
     /// Firmware usually leaves this on, but it costs nothing to be sure
     /// and a driver that assumes it is silently broken when it is not.

@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod acpi;
 pub mod asn1;
 pub mod asus;
+pub mod aperture;
 pub mod apic;
 pub mod aml;
 pub mod bench;
@@ -1302,6 +1303,7 @@ fn devices(
             }
             the_disk_raises_an_interrupt(signalling, raised);
             plain_msi_can_be_programmed(&all);
+            a_large_window_maps(&all, mapper, memory::phys_offset());
         }
     }
 
@@ -2148,6 +2150,88 @@ fn the_disk_frees_a_core() {
 /// was, and that proves only that the bytes went somewhere. It is
 /// whether the controller, having been told, writes the message when it
 /// finishes a real piece of work.
+/// That a device's whole window can be mapped, however large.
+///
+/// The existing drivers map a page or two by hand, which is right for
+/// a disk controller's registers and useless for a graphics adapter,
+/// whose aperture is hundreds of megabytes. At 4 KiB a page that is
+/// tens of thousands of page table entries for one device; at 2 MiB it
+/// is a hundred and twenty-eight.
+///
+/// So this maps the largest memory window on the machine and checks
+/// three things: that the size was discovered rather than guessed,
+/// that the mapping used huge pages where it could, and that reading
+/// through it returns what reading the same physical address through
+/// the kernel's own mapping of all memory returns. That last one is
+/// the point - a mapping that is off by anything at all still reads
+/// *something*, and the something looks like data.
+fn a_large_window_maps(
+    devices: &[pci::Device],
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+    phys_offset: x86_64::VirtAddr,
+) {
+    // The biggest memory BAR there is, whatever device it belongs to.
+    let mut best: Option<(&pci::Device, u8, u64, u64)> = None;
+    for d in devices {
+        let mut n = 0u8;
+        while n < 6 {
+            let raw = d.at.read(0x10 + n * 4);
+            let sixty_four = raw & 1 == 0 && (raw >> 1) & 0b11 == 0b10;
+            if raw & 1 == 0 {
+                if let (Some(bar), Some(size)) = (d.bar(n), d.bar_size(n)) {
+                    if bar != 0 && best.map_or(true, |(_, _, _, s)| size > s) {
+                        best = Some((d, n, bar, size));
+                    }
+                }
+            }
+            n += if sixty_four { 2 } else { 1 };
+        }
+    }
+
+    let Some((d, n, phys, size)) = best else {
+        check::absent("a large device window maps", "no memory BAR on this machine");
+        return;
+    };
+
+    let mut frames = memory::GlobalFrames;
+    let Some(a) = aperture::map(phys, size, aperture::Caching::Uncached,
+                                mapper, &mut frames)
+    else {
+        check::record("a large device window maps", false,
+            "the aperture could not be mapped");
+        return;
+    };
+
+    serial_println!("  aperture: {:02x}:{:02x}.{} bar{} - {:#x}, {} KiB, {} entries ({} huge)",
+        d.at.bus, d.at.device, d.at.function, n, phys, size / 1024, a.entries, a.huge);
+
+    // The same bytes, two ways. The kernel maps all of physical memory
+    // at an offset; this maps one window of it somewhere else. If the
+    // aperture is off by a page, by a bit, or by a shift, these differ.
+    let mut agree = true;
+    for step in [0u64, 4, size / 2, size - 4] {
+        if step + 4 > size { continue }
+        let through_aperture = a.read32(step);
+        let through_offset = unsafe {
+            core::ptr::read_volatile((phys_offset + phys + step).as_ptr::<u32>())
+        };
+        if through_aperture != through_offset {
+            serial_println!("    at +{:#x}: aperture {:#010x}, direct {:#010x}",
+                step, through_aperture, through_offset);
+            agree = false;
+        }
+    }
+
+    let big_enough = size >= 2 * 1024 * 1024;
+    serial_println!("    {} and the direct mapping {}",
+        if big_enough { "huge pages used" } else { "window below 2 MiB, small pages" },
+        if agree { "agree" } else { "DISAGREE" });
+
+    check::record("a large device window maps",
+        agree && (!big_enough || a.huge > 0),
+        "a whole BAR mapped, with 2 MiB pages where it could, reading the same as the direct mapping");
+}
+
 /// That a plain-MSI capability can be programmed and reads back as
 /// programmed.
 ///
@@ -2527,10 +2611,22 @@ fn graphics(all: &[pci::Device]) {
             let sixty_four = raw & 1 == 0 && (raw >> 1) & 0b11 == 0b10;
             if let Some(bar) = d.bar(n) {
                 if bar != 0 {
-                    serial_println!("      bar{} {:#014x}  {}{}",
+                    // The size, probed rather than assumed. Nothing
+                    // in configuration space states it: the device is
+                    // asked by writing all ones and seeing which bits
+                    // it keeps.
+                    let size = d.bar_size(n);
+                    serial_println!("      bar{} {:#014x}  {}{}{}",
                         n, bar,
                         if raw & 1 == 1 { "ports" } else { "memory" },
-                        if sixty_four { ", 64-bit" } else { "" });
+                        if sixty_four { ", 64-bit" } else { "" },
+                        match size {
+                            Some(b) if b >= 1024 * 1024 =>
+                                alloc::format!(", {} MiB", b / (1024 * 1024)),
+                            Some(b) if b >= 1024 => alloc::format!(", {} KiB", b / 1024),
+                            Some(b) => alloc::format!(", {} bytes", b),
+                            None => alloc::string::String::new(),
+                        });
                 }
             }
             n += if sixty_four { 2 } else { 1 };

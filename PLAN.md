@@ -734,9 +734,16 @@ not have MSI-X - `01:00.0 10de:2520` reports `msi true, msi-x false` -
 so without `msi.rs` the graphics adapter in this laptop cannot
 interrupt at all.
 
-What is left before the card can be addressed at all: BAR1 is an
-aperture of hundreds of megabytes and mappings are capped at 24, and
-its bus master bit is off, so it cannot reach memory.
+Large windows map too. Nothing in configuration space states a BAR's
+size - the device is asked, by writing all ones and seeing which bits
+it keeps - and `aperture.rs` then maps the whole window with 2 MiB
+pages wherever the addresses allow. A device aperture is the ideal
+case for them: physically contiguous by construction, aligned to its
+own size by the standard, and uniform in what it needs. Sixteen
+megabytes costs eight page table entries instead of four thousand.
+
+What is left before the card can be addressed at all: its bus master
+bit is off, so it cannot reach memory.
 
 ### The graphics driver, and why it is last
 
