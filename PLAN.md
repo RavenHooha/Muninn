@@ -714,14 +714,58 @@ card, which needs firmware and an 802.11 stack.
 A network stack (the Realtek 8125 is already in the PCI enumeration), TLS,
 audio, and a graphics driver. An MMO needs all of it at once.
 
-Network and TLS are done. Audio has begun: `hda.rs` resets an Intel
-HD Audio controller, builds its CORB and RIRB rings in DMA memory,
-and gets a codec to answer - vendor id, revision, and a walk one level
-into its tree of function groups. That is the hard half of the
-plumbing. What remains is a stream: a buffer descriptor list, a DMA
-engine pointed at it, and the widgets configured to route a converter
-to a pin. Sound is not far from here, in a way the graphics driver is
-not.
+Network and TLS are done. **Audio plays.**
+
+`hda.rs` is the controller: it comes out of reset, builds its CORB and
+RIRB rings in DMA memory, carries verbs to the codecs and answers
+back, and owns the stream descriptors - a DMA engine, a buffer
+descriptor list, a format word and a stream tag.
+
+`audio.rs` is the sound. A codec is not a device but a small graph of
+widgets - converters, mixers, selectors, and pins that are the actual
+holes in the side of the laptop - and the shape of that graph differs
+between two machines carrying the same codec part number, because the
+wiring is the manufacturer's and only the firmware knows it. So this
+surveys rather than assumes: every widget's type, its channel count,
+which other widgets feed it, and for each pin the *configuration
+default*, a word the manufacturer programmed saying whether this one
+is a jack or the wires to the built-in speakers. Then it walks
+backwards from the most promising output pin until it reaches a
+converter, and that path is the thing it configures.
+
+Seven things have to be true for a sound to come out, and six of them
+are silent when wrong: the function group powered, every widget on the
+path powered, each selector aimed, every amplifier unmuted and above
+zero, the pin's driver on and its external amplifier enabled, the
+format identical on both sides, and the stream tag identical on both
+sides. The last two are the only ones the codec will confirm, so those
+two are read back; the rest are set and trusted, which is the honest
+description of where this stands.
+
+What a machine can check, it checks. `a stream runs` builds a
+descriptor list, fills the buffer with silence, starts the engine, and
+watches the link position register climb through it - which only
+happens if the addresses handed over are the ones the controller sees,
+the list is well formed, and the codec took the tag. It is deliberately
+silent, because a boot check that beeps is a boot check that gets
+deleted.
+
+What a machine cannot check is whether a sound came out, and `audio
+play` is for that: a sine wave, by Bhaskara's approximation so there
+is no floating point and no table, for as long as you ask, out of the
+pin it picked or one you name. Naming one matters on this laptop,
+where the built-in speakers may be driven by an amplifier chip the
+codec does not control while the headphone jack works perfectly.
+
+Every HD Audio controller on the machine is opened, not the first.
+A laptop with a discrete graphics card has two, they are the same
+class of device, and the graphics card's is the lower bus number - so
+taking the first would mean testing sound on an HDMI port with nothing
+plugged into it.
+
+What is left: an interrupt instead of a poll, refilling the buffer
+while it plays rather than looping it, and a device a program can
+open. None of that is hard in the way the graphics driver is hard.
 
 ### What a graphics driver will need, and what of it exists
 

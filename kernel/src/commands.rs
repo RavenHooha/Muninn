@@ -51,6 +51,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
+    Command { name: "audio", help: "audio [play [hz] [ms] [pin]] - the codec's graph, and a tone out of it", run: audio_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
@@ -1899,6 +1900,169 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
 }
 
 /// A number written as decimal or as hex with 0x in front.
+/// The sound codec, and a tone through it.
+///
+/// `audio` on its own surveys: every HD Audio controller on the
+/// machine, what each codec's graph looks like, and which way out this
+/// kernel would take. `audio play` takes that way out and puts a sine
+/// wave down it, which is the only part of audio a machine cannot
+/// check for itself.
+fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
+    let all = crate::pci::scan();
+    let sound: alloc::vec::Vec<&crate::pci::Device> = all
+        .iter()
+        .filter(|d| d.class == 0x04 && d.subclass == 0x03)
+        .collect();
+    if sound.is_empty() {
+        crate::println!("  no HD Audio controller on this machine.");
+        return;
+    }
+    let mut mapper = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
+
+    // Every controller, because a laptop with a discrete graphics card
+    // has two and only one of them is wired to a speaker.
+    let mut rigs: alloc::vec::Vec<(crate::pci::Address, crate::audio::Rig)> =
+        alloc::vec::Vec::new();
+    for d in &sound {
+        let mut frames = crate::memory::GlobalFrames;
+        let Some(c) = crate::hda::open(d, &mut mapper, &mut frames) else {
+            crate::println!("  {:02x}:{:02x}.{}  would not reset.",
+                d.at.bus, d.at.device, d.at.function);
+            continue;
+        };
+        let (out, inp, bidi) = c.streams();
+        let present = c.codecs();
+        crate::println!("  {:02x}:{:02x}.{}  {:04x}:{:04x}  {} out, {} in, {} bidi streams, \
+{} addressing, codecs {:?}",
+            d.at.bus, d.at.device, d.at.function, d.vendor, d.id, out, inp, bidi,
+            if c.wide_addresses() { "64-bit" } else { "32-bit" }, present);
+        match crate::audio::rig(c) {
+            Some(r) => rigs.push((d.at, r)),
+            None => crate::println!("    nothing playable behind it."),
+        }
+    }
+
+    rigs.sort_by(|a, b| b.1.score.cmp(&a.1.score));
+    let Some((at, rig)) = rigs.first_mut() else {
+        crate::println!("  no codec offers a path to a connected output.");
+        return;
+    };
+
+    let id = rig.controller.parameter(rig.graph.codec, 0, crate::hda::VENDOR_ID).unwrap_or(0);
+    crate::println!("  {:02x}:{:02x}.{} codec {}: {:#06x}:{:#06x}, {} widgets under group {}",
+        at.bus, at.device, at.function, rig.graph.codec,
+        id >> 16, id & 0xFFFF, rig.graph.widgets.len(), rig.graph.group);
+    for w in &rig.graph.widgets {
+        let pin = match w.pin {
+            Some(p) => alloc::format!("   {} / {}{}{}{}",
+                p.device_name(), p.where_name(),
+                if p.drives_output() { ", output" } else { "" },
+                if p.takes_input() { ", input" } else { "" },
+                if p.amplified() { ", amplified" } else { "" }),
+            None => alloc::string::String::new(),
+        };
+        crate::println!("    {:2}  {:<14} {}ch  <- {:?}{}",
+            w.node, w.kind.name(), w.channels, w.inputs, pin);
+    }
+    crate::println!("  path: converter {} -> {:?} -> pin {}, rated {}",
+        rig.route.dac,
+        rig.route.hops.iter().map(|(n, _)| *n).collect::<alloc::vec::Vec<_>>(),
+        rig.route.pin, rig.score);
+
+    if words.first().copied() != Some("play") {
+        crate::println!("  audio play [hz] [ms] [pin] to hear it.");
+        return;
+    }
+
+    let hz = words.get(1).and_then(|w| parse_u32(w)).unwrap_or(480).clamp(50, 12_000);
+    let ms = words.get(2).and_then(|w| parse_u32(w)).unwrap_or(1000).clamp(50, 10_000);
+
+    // A pin given by hand overrides the ranking. Worth having because
+    // the ranking cannot know whether a laptop's speakers are driven
+    // by the codec or by an amplifier chip beside it.
+    if let Some(node) = words.get(3).and_then(|w| parse_u32(w)) {
+        match crate::audio::path_to(&rig.graph, node as u8) {
+            Some(r) => {
+                crate::println!("  by hand: converter {} -> pin {}", r.dac, node);
+                rig.route = r;
+            }
+            None => {
+                crate::println!("  no path from any converter to node {}.", node);
+                return;
+            }
+        }
+    }
+
+    const RATE: u32 = 48_000;
+    let bytes = seamless((RATE / hz).max(2));
+
+    let Some(fmt) = crate::hda::format(RATE, 16, 2) else { return };
+    let index = rig.controller.first_output();
+    let tag = 1;
+    let Some(mut s) =
+        crate::hda::stream(&mut rig.controller, &mut mapper, index, tag, fmt, bytes)
+    else {
+        crate::println!("  could not take a stream buffer.");
+        return;
+    };
+    let period = crate::audio::tone(&mut s, RATE, hz, 8000, 2);
+    crate::println!("  {} Hz as {} frames a cycle, {} bytes round the buffer ({} cycles)",
+        RATE / period, period, bytes, bytes as u32 / (period * 4));
+
+    if !crate::audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt) {
+        crate::println!("  the converter would not take the format or the tag.");
+        return;
+    }
+    rig.controller.clear_status(index);
+    rig.controller.run_stream(index, true);
+    crate::println!("  playing for {} ms...", ms);
+    crate::time::spin_ms(ms as u64);
+
+    // Read what is in effect before stopping. Asking afterwards
+    // reports the state of a silenced codec, which is true and useless.
+    let (pin, eapd, conv, select) =
+        crate::audio::settings(&mut rig.controller, &rig.graph, &rig.route);
+    let where_now = rig.controller.position(index);
+    let (dry, bad) = rig.controller.starved(index);
+    let done = rig.controller.completed(index);
+    rig.controller.run_stream(index, false);
+    crate::audio::hush(&mut rig.controller, &rig.graph, &rig.route);
+
+    crate::println!("  stopped at byte {} of {}, descriptor finished {}{}{}",
+        where_now, bytes, done,
+        if dry { ", ran dry" } else { "" },
+        if bad { ", could not read its list" } else { "" });
+    crate::println!("  pin control {:#04x}, external amp {:#04x}, converter stream {:#04x}, \
+input {:#04x}", pin, eapd, conv, select);
+}
+
+/// Pick a buffer length that is a whole number of cycles *and* leaves
+/// every descriptor 128-byte aligned.
+///
+/// Both constraints are real. The hardware needs each descriptor's
+/// address aligned, which with two descriptors means the whole length
+/// must be a multiple of 256. A tone needs the buffer to hold whole
+/// cycles, or the wrap puts a step in the waveform and the speaker
+/// clicks ten times a second. One frame is four bytes, so the length
+/// is `period * 4 * k`, and the smallest `k` that makes that a
+/// multiple of 256 is `64 / gcd(period, 64)`.
+fn seamless(period: u32) -> usize {
+    let mut a = period;
+    let mut b = 64u32;
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    let mut k = 64 / a.max(1);
+    // And then big enough to be worth a round trip. Doubling keeps
+    // both properties.
+    while period * k * 4 < 16_384 {
+        k *= 2;
+    }
+    (period * k * 4) as usize
+}
+
 fn parse_u32(text: &str) -> Option<u32> {
     let t = text.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {

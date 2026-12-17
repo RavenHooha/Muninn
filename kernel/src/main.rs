@@ -17,6 +17,7 @@ pub mod asus;
 pub mod aperture;
 pub mod apic;
 pub mod aml;
+pub mod audio;
 pub mod bench;
 pub mod bigint;
 pub mod cat;
@@ -2170,76 +2171,225 @@ fn the_disk_frees_a_core() {
 /// none of them what a ring that was never read would produce. A
 /// controller that is not working answers zero or all ones, which is
 /// neither.
+///
+/// Every HD Audio controller on the machine is opened, not the first.
+/// A laptop with a discrete graphics card has two: the one wired to
+/// its speakers, and the one inside the graphics card that carries
+/// audio down an HDMI cable. They are the same class of device and
+/// the graphics card's is usually the lower bus number, so taking the
+/// first would mean testing sound on a port with nothing plugged into
+/// it.
 fn a_codec_answers(
     devices: &[pci::Device],
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
 ) {
     // Class 4, subclass 3 is HD Audio. Subclass 1 is the older AC'97,
     // which this does not speak.
-    let Some(d) = devices.iter().find(|d| d.class == 0x04 && d.subclass == 0x03) else {
+    let sound: alloc::vec::Vec<&pci::Device> = devices
+        .iter()
+        .filter(|d| d.class == 0x04 && d.subclass == 0x03)
+        .collect();
+    if sound.is_empty() {
         check::absent("a sound codec answers", "no HD Audio controller on this machine");
+        check::absent("a stream runs", "no HD Audio controller on this machine");
         return;
-    };
-    let mut frames = memory::GlobalFrames;
-    let Some(mut hda) = hda::open(d, mapper, &mut frames) else {
-        check::record("a sound codec answers", false,
-            "the controller would not reset or its rings would not start");
-        return;
-    };
-
-    let (out, inp, bidi) = hda.streams();
-    serial_println!("  hda: {:02x}:{:02x}.{} - {} output, {} input, {} bidirectional streams",
-        d.at.bus, d.at.device, d.at.function, out, inp, bidi);
-
-    let found = hda.codecs();
-    serial_println!("       codecs present: {:?}", found);
+    }
 
     let mut answered = 0;
-    for codec in &found {
-        // Widget 0 is the root node, which every codec has.
-        match hda.parameter(*codec, 0, hda::VENDOR_ID) {
-            Some(id) if id != 0 && id != u32::MAX => {
-                serial_println!("       codec {}: vendor {:#06x} device {:#06x}",
-                    codec, id >> 16, id & 0xFFFF);
-                if let Some(rev) = hda.parameter(*codec, 0, hda::REVISION_ID) {
-                    serial_println!("                 HDA {}.{}, revision {:#x}",
-                        (rev >> 20) & 0xF, (rev >> 16) & 0xF, (rev >> 8) & 0xFF);
-                }
+    let mut opened = 0;
+    let mut rigs: alloc::vec::Vec<audio::Rig> = alloc::vec::Vec::new();
 
-                // The codec is a tree. Node 0 says where its children
-                // start and how many there are; each child is a
-                // function group, and a function group says what kind
-                // it is. Walking one level proves the tree is real
-                // rather than a single register that answered.
-                if let Some(sub) = hda.parameter(*codec, 0, hda::SUBORDINATE_NODE_COUNT) {
-                    let first = ((sub >> 16) & 0xFF) as u8;
-                    let count = (sub & 0xFF) as u8;
-                    serial_println!("                 {} function group(s) from node {}",
-                        count, first);
-                    for node in first..first.saturating_add(count) {
-                        let kind = hda.parameter(*codec, node, hda::FUNCTION_GROUP_TYPE);
-                        let widgets = hda.parameter(*codec, node, hda::SUBORDINATE_NODE_COUNT);
-                        let name = match kind.map(|k| k & 0x7F) {
-                            Some(0x01) => "audio",
-                            Some(0x02) => "modem",
-                            Some(_) => "other",
-                            None => "no answer",
-                        };
-                        serial_println!("                   node {}: {} function group, \
-{} widget(s)", node, name,
-                            widgets.map(|w| w & 0xFF).unwrap_or(0));
+    for d in &sound {
+        let mut frames = memory::GlobalFrames;
+        let Some(mut c) = hda::open(d, mapper, &mut frames) else {
+            serial_println!("  hda: {:02x}:{:02x}.{} - would not reset, or its rings \
+would not start", d.at.bus, d.at.device, d.at.function);
+            continue;
+        };
+        opened += 1;
+
+        let (out, inp, bidi) = c.streams();
+        serial_println!("  hda: {:02x}:{:02x}.{} {:04x}:{:04x} - {} output, {} input, \
+{} bidirectional streams, {} addressing",
+            d.at.bus, d.at.device, d.at.function, d.vendor, d.id, out, inp, bidi,
+            if c.wide_addresses() { "64-bit" } else { "32-bit" });
+
+        let found = c.codecs();
+        serial_println!("       codecs present: {:?}", found);
+
+        for codec in &found {
+            // Widget 0 is the root node, which every codec has.
+            match c.parameter(*codec, 0, hda::VENDOR_ID) {
+                Some(id) if id != 0 && id != u32::MAX => {
+                    serial_println!("       codec {}: vendor {:#06x} device {:#06x}",
+                        codec, id >> 16, id & 0xFFFF);
+                    if let Some(rev) = c.parameter(*codec, 0, hda::REVISION_ID) {
+                        serial_println!("                 HDA {}.{}, revision {:#x}",
+                            (rev >> 20) & 0xF, (rev >> 16) & 0xF, (rev >> 8) & 0xFF);
                     }
+
+                    // The codec is a tree. Node 0 says where its
+                    // children start and how many there are; each
+                    // child is a function group, and a function group
+                    // says what kind it is. Walking one level proves
+                    // the tree is real rather than a single register
+                    // that answered.
+                    if let Some(sub) = c.parameter(*codec, 0, hda::SUBORDINATE_NODE_COUNT) {
+                        let first = ((sub >> 16) & 0xFF) as u8;
+                        let count = (sub & 0xFF) as u8;
+                        serial_println!("                 {} function group(s) from node {}",
+                            count, first);
+                        for node in first..first.saturating_add(count) {
+                            let kind = c.parameter(*codec, node, hda::FUNCTION_GROUP_TYPE);
+                            let widgets = c.parameter(*codec, node, hda::SUBORDINATE_NODE_COUNT);
+                            let name = match kind.map(|k| k & 0x7F) {
+                                Some(0x01) => "audio",
+                                Some(0x02) => "modem",
+                                Some(_) => "other",
+                                None => "no answer",
+                            };
+                            serial_println!("                   node {}: {} function group, \
+{} widget(s)", node, name, widgets.map(|w| w & 0xFF).unwrap_or(0));
+                        }
+                    }
+                    answered += 1;
                 }
-                answered += 1;
+                Some(id) => serial_println!(
+                    "       codec {}: answered {:#010x}, which is not an id", codec, id),
+                None => serial_println!("       codec {}: no response", codec),
             }
-            Some(id) => serial_println!("       codec {}: answered {:#010x}, which is not an id",
-                codec, id),
-            None => serial_println!("       codec {}: no response", codec),
+        }
+
+        // Hand the controller over to the survey. Anything with no
+        // codec, or no way out of one, is dropped here.
+        if let Some(r) = audio::rig(c) {
+            serial_println!("       best way out: converter {} -> pin {} ({}), rated {}",
+                r.route.dac, r.route.pin,
+                r.graph.widget(r.route.pin).and_then(|w| w.pin)
+                    .map(|p| p.device_name()).unwrap_or("?"),
+                r.score);
+            rigs.push(r);
+        } else {
+            serial_println!("       nothing playable behind it");
         }
     }
 
+    if opened == 0 {
+        check::record("a sound codec answers", false,
+            "no HD Audio controller would reset or start its rings");
+        check::absent("a stream runs", "no controller came up");
+        return;
+    }
     check::record("a sound codec answers", answered > 0,
         "a verb went out through CORB and a vendor id came back through RIRB");
+
+    // The best way out of the machine, across every controller on it.
+    rigs.sort_by(|a, b| b.score.cmp(&a.score));
+    match rigs.first_mut() {
+        Some(rig) => a_stream_runs(rig, mapper),
+        None => check::absent("a stream runs",
+            "no codec offered a path to an output the firmware says is connected"),
+    }
+}
+
+/// That a DMA engine reads a buffer this kernel built and hands it to
+/// a converter.
+///
+/// This is the second road through the device and it shares nothing
+/// with the first. Verbs proved the control path; none of them move a
+/// sample. What has to be true here is a longer list: a buffer
+/// descriptor list in memory at an address the controller can reach,
+/// a stream descriptor pointed at it, a format word that the engine
+/// and the codec were both given identically, a stream tag that both
+/// were given identically, and a path through the codec's graph from
+/// some converter to some pin that the manufacturer says is wired to
+/// something.
+///
+/// What is checkable is narrower than what matters. Whether a sound
+/// comes out of the speakers cannot be asked of the machine - that is
+/// what the `audio` command and a pair of ears are for. What the
+/// machine can answer is whether the engine is *reading*: the link
+/// position register climbs through the buffer, and the status bit
+/// that marks a completed descriptor latches. An engine whose
+/// addresses were wrong, or whose list was malformed, sets a
+/// descriptor error instead and goes nowhere.
+///
+/// Deliberately silent. The buffer is filled with zeroes, so the
+/// engine has a real cycle to walk and the room stays quiet - a boot
+/// check that beeps is a boot check that gets deleted.
+fn a_stream_runs(
+    rig: &mut audio::Rig,
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+) {
+    let graph = &rig.graph;
+    let route = &rig.route;
+    let hda = &mut rig.controller;
+
+    serial_println!("       codec {} graph: {} widgets under group {}",
+        graph.codec, graph.widgets.len(), graph.group);
+    for w in &graph.widgets {
+        let pin = match w.pin {
+            Some(p) => alloc::format!("  [{}, {}{}{}]",
+                p.device_name(), p.where_name(),
+                if p.drives_output() { ", out" } else { "" },
+                if p.amplified() { ", amplified" } else { "" }),
+            None => alloc::string::String::new(),
+        };
+        serial_println!("         node {:2}: {:<14} {}ch  from {:?}{}",
+            w.node, w.kind.name(), w.channels, w.inputs, pin);
+    }
+    serial_println!("       playback path: converter {} -> {:?} -> pin {}",
+        route.dac,
+        route.hops.iter().map(|(n, _)| *n).collect::<alloc::vec::Vec<_>>(),
+        route.pin);
+
+    // 48 kHz, sixteen bits, two channels - the format every codec
+    // made since 2004 supports, so a refusal here is not about the
+    // hardware being unusual.
+    let Some(fmt) = hda::format(48_000, 16, 2) else {
+        check::record("a stream runs", false, "48 kHz stereo could not be encoded");
+        return;
+    };
+    // A tenth of a second of it, cut into two descriptors.
+    const CYCLE: usize = 19_200;
+    let index = hda.first_output();
+    let tag = 1;
+    let Some(mut stream) = hda::stream(hda, mapper, index, tag, fmt, CYCLE) else {
+        check::record("a stream runs", false,
+            "no memory for the descriptor list, or the controller cannot reach it");
+        return;
+    };
+    audio::mute(&mut stream);
+    let (bdl, samples) = stream.phys();
+    serial_println!("       stream {} tag {} format {:#06x}: list at {:#x}, {} bytes at {:#x}",
+        index, tag, fmt, bdl, CYCLE, samples);
+
+    if !audio::route(hda, graph, route, tag, fmt) {
+        check::record("a stream runs", false,
+            "the converter would not take the format or the stream tag");
+        return;
+    }
+
+    hda.clear_status(index);
+    hda.run_stream(index, true);
+    // Long enough for a descriptor to finish: each is half the cycle,
+    // which is fifty milliseconds of sound.
+    time::spin_ms(30);
+    let first = hda.position(index);
+    time::spin_ms(90);
+    let second = hda.position(index);
+    let done = hda.completed(index);
+    let (starved, bad_list) = hda.starved(index);
+    hda.run_stream(index, false);
+    audio::hush(hda, graph, route);
+
+    serial_println!("       position {} then {} of {}, completed {}, fifo {} bytes{}{}",
+        first, second, CYCLE, done, hda.fifo(index),
+        if starved { ", RAN DRY" } else { "" },
+        if bad_list { ", LIST UNREADABLE" } else { "" });
+
+    check::record("a stream runs", first != second && done && !bad_list,
+        "the engine walked a buffer this kernel built and the codec took the stream");
 }
 
 /// What the graphics card says it is, asked of the card.

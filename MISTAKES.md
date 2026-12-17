@@ -1245,3 +1245,52 @@ distinction the caller most needs; the failure and the zero have to
 stay apart. And finding real bugs while chasing the wrong one is the
 most misleading kind of progress available, because it feels exactly
 like converging.
+
+## An instrument that read the thing after turning it off
+
+The `audio play` command printed, among other things, what the codec
+had been told: pin control, external amplifier, stream tag. The first
+run reported `converter stream 0x00` - no tag - after two hundred
+milliseconds of a stream that had demonstrably played.
+
+Both facts were true. The settings were read *after* the code that
+stops the stream and releases the codec, which sets the tag to zero;
+so the line was a correct report of a silenced codec, which is not
+the question anyone would be asking. One statement moved four lines
+up and it reads `0x10`, which is tag 1 in the high nibble, which is
+what was written.
+
+The same shape as the `unwrap_or(0)` mistake one file over: an
+instrument that answers plausibly and tells you nothing. That one
+collapsed two facts into one number; this one measured the right thing
+at the wrong moment. Neither looks wrong in the output, which is what
+makes them expensive.
+
+## A ranking used as a filter, twice, before the hardware saw it
+
+Two near-misses in the same hour, both caught by thinking about the
+machine this is for rather than by the emulator, which has one sound
+device and one way out of it.
+
+The first: output pins get a score - speakers above line out above
+headphones - and digital pins were scored fifteen below everything, to
+keep a tone from going down an HDMI cable to a monitor in another
+room. Scores below zero were then filtered out as "not an output".
+Which is correct until the machine's only outputs are digital, at
+which point a working sound device reports *nothing playable* and the
+check fails. A preference and a requirement are different things, and
+subtracting from a score turns one into the other as soon as something
+crosses zero. Digital pins are now capped low rather than penalised.
+
+The second, worse: the controller was found with `find(|d| d.class ==
+4 && d.subclass == 3)` - the first HD Audio controller on the bus.
+This laptop has two. One is in the AMD chipset and wired to the
+speakers; the other is inside the graphics card and carries audio down
+an HDMI cable, and it is on bus 1 while the chipset's is on bus 5. The
+first match is the wrong one, and the symptom would have been a check
+that passes, a graph that looks reasonable, and no sound - on a
+machine where every other explanation was still open. Every controller
+is now opened and the best way out of any of them wins.
+
+Both would have cost a boot and an evening. Neither was found by a
+test, because the only test available does not have the problem.
