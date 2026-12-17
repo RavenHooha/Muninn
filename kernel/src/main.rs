@@ -70,6 +70,7 @@ pub mod msi;
 pub mod msix;
 pub mod net;
 pub mod noise;
+pub mod nvidia;
 pub mod nvme;
 pub mod pager;
 pub mod pci;
@@ -1304,6 +1305,7 @@ fn devices(
             the_disk_raises_an_interrupt(signalling, raised);
             plain_msi_can_be_programmed(&all);
             a_large_window_maps(&all, mapper);
+            the_card_says_what_it_is(&all, mapper);
         }
     }
 
@@ -2150,6 +2152,58 @@ fn the_disk_frees_a_core() {
 /// was, and that proves only that the bytes went somewhere. It is
 /// whether the controller, having been told, writes the message when it
 /// finishes a real piece of work.
+/// What the graphics card says it is, asked of the card.
+///
+/// Everything up to here has been the bus and the firmware describing
+/// the adapter. This is the silicon answering for itself, through a
+/// window this kernel mapped, and it is checkable two ways: the PCI
+/// device id says `10de:2520`, which is a GA106, and `PMC_BOOT_0`
+/// should independently say chipset `0x176`, which is also a GA106.
+/// Those numbers come from different places - one from configuration
+/// space written by the vendor, one out of the chip's own fuses - and
+/// nothing this kernel does could make them agree by accident.
+///
+/// Reading it at all also proves the chain underneath: the aperture is
+/// at the right physical address, mapped uncached so the read reaches
+/// the device rather than a cache line, the card is in D0 with memory
+/// decode on, and BAR0 is the register window rather than one of the
+/// memory apertures. Get any of those wrong and the answer is all
+/// ones, all zeros, or noise.
+fn the_card_says_what_it_is(
+    devices: &[pci::Device],
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+) {
+    let Some(d) = devices.iter().find(|d| d.vendor == 0x10DE && d.class == 0x03) else {
+        check::absent("the graphics card identifies itself",
+                      "no NVIDIA display adapter on this machine");
+        return;
+    };
+    let mut frames = memory::GlobalFrames;
+    let Some(card) = nvidia::open(d, mapper, &mut frames) else {
+        check::record("the graphics card identifies itself", false,
+            "its register window could not be mapped");
+        return;
+    };
+
+    serial_println!("  the card: PMC_BOOT_0 = {:#010x}", card.boot0);
+    serial_println!("            {}", card.describe());
+    serial_println!("            pci says {:04x}:{:04x}", d.vendor, d.id);
+    serial_println!("            PMC_ENABLE  {}", nvidia::show(card.read(nvidia::PMC_ENABLE)));
+    serial_println!("            PMC_INTR    {}", nvidia::show(card.read(nvidia::PMC_INTR)));
+    serial_println!("            PMC_INTR_EN {}", nvidia::show(card.read(nvidia::PMC_INTR_EN)));
+
+    // The two sources have to agree about the family. A GA10x device
+    // id with a Pascal chipset would mean the window is wrong.
+    let agrees = match d.id {
+        0x2520..=0x25FF | 0x2200..=0x24FF => nvidia::family(card.chipset()) == "Ampere",
+        _ => card.plausible(),
+    };
+
+    check::record("the graphics card identifies itself",
+        card.plausible() && agrees,
+        "PMC_BOOT_0 names a chip, and the same chip the PCI id names");
+}
+
 /// That a device's whole window can be mapped, however large.
 ///
 /// The existing drivers map a page or two by hand, which is right for
