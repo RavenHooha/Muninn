@@ -1321,6 +1321,8 @@ fn devices(
             the_page_table_entries_are_packed_right();
             a_page_table_resolves_what_was_put_in_it();
             the_card_s_message_queues_add_up();
+            the_processor_s_registers_are_where_the_headers_say();
+            the_booter_s_descriptor_adds_up();
         }
     }
 
@@ -7465,4 +7467,204 @@ fn the_registry() {
             check::record("a program uses the registry", false, "it ended unexpectedly");
         }
     }
+}
+
+/// The firmware processor's registers are where NVIDIA's headers say.
+///
+/// Worth a check of its own, because this is the arithmetic that gets
+/// written to a live card. Every offset in the boot sequence is
+/// relative to a base, and NVIDIA's headers spell most of the same
+/// registers twice: once as an offset from a falcon's base, and once
+/// as an absolute address in the card's register window. The two
+/// spellings are independent, so adding the base to the offset and
+/// comparing against the absolute address checks the base itself.
+///
+/// The absolute values below are the ones written out in `dev_gsp.h`,
+/// `dev_riscv_pri.h` and `dev_falcon_second_pri.h`. They are not
+/// derived from anything here: they are copied from the headers, and
+/// the point is that our own arithmetic reproduces them.
+fn the_processor_s_registers_are_where_the_headers_say() {
+    use gsp::regs;
+    let mut trouble = alloc::vec::Vec::new();
+
+    // `NV_PGSP 0x113fff:0x110000` - sixteen kilobytes, four pages.
+    let span = regs::LAST + 1 - regs::BASE;
+    if span != 16 * 1024 {
+        trouble.push(alloc::format!("the window is {} bytes, not 16 KiB", span));
+    }
+    // The second processor's registers live in the same window, one
+    // page in. A base that put them outside it would be wrong on its
+    // face.
+    if regs::SECOND <= regs::BASE || regs::SECOND >= regs::LAST {
+        trouble.push(alloc::string::String::from(
+            "the second processor's registers are not inside the window"));
+    }
+    if regs::SECOND != regs::BASE + 0x1000 {
+        trouble.push(alloc::string::String::from(
+            "the second processor is not exactly one page in"));
+    }
+
+    // Our arithmetic against the headers' own absolute spellings.
+    for (got, want, what) in [
+        (regs::at(regs::falcon::MAILBOX0), 0x11_0040u64, "NV_PGSP_FALCON_MAILBOX0"),
+        (regs::at(regs::falcon::MAILBOX1), 0x11_0044, "NV_PGSP_FALCON_MAILBOX1"),
+        (regs::at(regs::engine::RESET), 0x11_03C0, "NV_PGSP_FALCON_ENGINE"),
+        (regs::at(regs::engine::MAILBOX), 0x11_0804, "NV_PGSP_MAILBOX(0)"),
+        (regs::at(regs::engine::MAILBOX + 3 * 4), 0x11_0810, "NV_PGSP_MAILBOX(3)"),
+        (regs::at(regs::engine::QUEUE_HEAD), 0x11_0C00, "NV_PGSP_QUEUE_HEAD(0)"),
+        (regs::at(regs::engine::QUEUE_HEAD + 7 * 8), 0x11_0C38, "NV_PGSP_QUEUE_HEAD(7)"),
+        (regs::at_fbif(regs::fbif::TRANSCFG), 0x11_0600, "NV_PGSP_FBIF_BASE"),
+        (regs::at_fbif(regs::fbif::CTL), 0x11_0624, "NV_PFALCON_FBIF_CTL"),
+        (regs::at_second(regs::riscv::CPUCTL), 0x11_1388, "NV_PRISCV_RISCV_CPUCTL"),
+        (regs::at_second(regs::riscv::BCR_CTRL), 0x11_1668, "NV_PRISCV_RISCV_BCR_CTRL"),
+        (regs::at_second(regs::brom::MOD_SEL), 0x11_1180, "NV_PFALCON2_FALCON_MOD_SEL"),
+    ] {
+        if got != want {
+            trouble.push(alloc::format!("{} works out to {:#x}, the header says {:#x}",
+                what, got, want));
+        }
+        if got > regs::LAST {
+            trouble.push(alloc::format!("{} at {:#x} is past the end of the window",
+                what, got));
+        }
+    }
+
+    // The doorbells are eight bytes apart and the mailboxes four. An
+    // array whose stride is assumed rather than read is a write that
+    // lands on the wrong one.
+    if regs::at(regs::engine::QUEUE_HEAD + 8) - regs::at(regs::engine::QUEUE_HEAD) != 8 {
+        trouble.push(alloc::string::String::from("the doorbells are not eight bytes apart"));
+    }
+    if regs::at(regs::engine::MAILBOX + 4) - regs::at(regs::engine::MAILBOX) != 4 {
+        trouble.push(alloc::string::String::from("the mailboxes are not four bytes apart"));
+    }
+
+    // Instruction memory is counted in 256-byte blocks in the low nine
+    // bits. The high bits of that register mean other things, so the
+    // mask has to be there: 0x40 blocks is 16 KiB either way, but a
+    // register full of ones above the field only reads right if the
+    // field is masked out of it.
+    if regs::imem_bytes(0x0000_0040) != 16 * 1024 {
+        trouble.push(alloc::string::String::from("64 blocks did not come to 16 KiB"));
+    }
+    if regs::imem_bytes(0xFFFF_FE40) != 16 * 1024 {
+        trouble.push(alloc::string::String::from(
+            "the high bits of HWCFG leaked into the memory size"));
+    }
+
+    // And the test that says a page is this processor rather than any
+    // other page that happens to read zero: three unrelated bits that
+    // all have to agree, and a block that is not powered agreeing with
+    // nothing because it answers 0xbadf.... to everything.
+    for (value, want, what) in [
+        (0x8000_0400u32, true, "a risc-v part, scrubbed, ready to reset"),
+        (0x8000_1400, false, "still scrubbing"),
+        (0x0000_0400, false, "not ready to be reset"),
+        (0x8000_0000, false, "no risc-v core"),
+        (crate::nvidia::NO_ANSWER | 0x5040, false, "a block that is not powered"),
+    ] {
+        if regs::looks_like_gsp(value) != want {
+            trouble.push(alloc::format!("{:#010x} ({}) was judged {}",
+                value, what, regs::looks_like_gsp(value)));
+        }
+    }
+
+    for t in &trouble {
+        serial_println!("         WRONG: {}", t);
+    }
+    serial_println!("  gsp: the processor's window is {:#08x}-{:#08x}, the risc-v half at {:#08x}, the doorbells at {:#08x}",
+        regs::BASE, regs::LAST, regs::SECOND, regs::at(regs::engine::QUEUE_HEAD));
+
+    check::record("the processor's registers are where the headers say",
+        trouble.is_empty(),
+        "offset plus base reproduces every absolute address NVIDIA writes out");
+}
+
+/// The signed booter's descriptor accounts for every byte of it.
+///
+/// The image, its descriptor and its signature come out of NVIDIA's
+/// published source, and the descriptor is the part that has to be read
+/// right: it says where the code is, where the data is, and where in
+/// the data the signature is patched. A word read from the wrong offset
+/// gives a plausible-looking number, so the test is not whether each
+/// field looks sane but whether all of them together account for the
+/// file exactly - code, then data, ending at the last byte.
+fn the_booter_s_descriptor_adds_up() {
+    use gsp::booter;
+    let mut trouble = alloc::vec::Vec::new();
+
+    // The production GA102 descriptor as extracted, in its own order.
+    let mut header = [0u32; booter::header::WORDS];
+    header[booter::header::OS_CODE_SIZE] = 0x100;
+    header[booter::header::OS_DATA_OFFSET] = booter::ga102::DATA_AT;
+    header[booter::header::OS_DATA_SIZE] = booter::ga102::DATA_BYTES;
+    header[booter::header::NUM_APPS] = 1;
+    header[booter::header::APP_CODE_OFFSET] = booter::ga102::CODE_AT;
+    header[booter::header::APP_CODE_SIZE] = booter::ga102::CODE_BYTES;
+    header[booter::header::APP_DATA_OFFSET] = 0x100;
+
+    // 0x100 + 0x8b00 is 0x8c00, and 0x8c00 + 0x6200 is 0xee00, which
+    // is 60,928 - the size of the file, to the byte.
+    if !booter::accounts_for(&header, booter::ga102::IMAGE_BYTES) {
+        trouble.push(alloc::format!(
+            "the descriptor does not account for a {}-byte image",
+            booter::ga102::IMAGE_BYTES));
+    }
+    // And a descriptor that does not must be refused, or the check
+    // above proves nothing.
+    let mut wrong = header;
+    wrong[booter::header::APP_CODE_SIZE] -= 0x100;
+    if booter::accounts_for(&wrong, booter::ga102::IMAGE_BYTES) {
+        trouble.push(alloc::string::String::from(
+            "a descriptor short by a block was accepted"));
+    }
+
+    // The signature lands sixteen bytes into the processor's data
+    // memory: patched at 0x8c10, data beginning at 0x8c00.
+    let sig = booter::signature_in_dmem(booter::ga102::PATCH_AT, booter::ga102::DATA_AT);
+    if sig != 0x10 {
+        trouble.push(alloc::format!("the signature works out to {:#x} into memory, wanted 0x10", sig));
+    }
+
+    // Two signatures of 384 bytes each is the 768 the archive holds.
+    if booter::SIGNATURE_BYTES * booter::ga102::SIGNATURES as usize != 768 {
+        trouble.push(alloc::string::String::from(
+            "two RSA-3072 signatures do not come to 768 bytes"));
+    }
+
+    // The transfer commands, worked out by hand from the field
+    // positions: size 256 is 6 at bits 10:8, instruction memory is bit
+    // 4, and secure is 1 at bits 3:2. So code reads as 0x614 and data,
+    // which is neither secure nor tagged, as 0x600.
+    for (got, want, what) in [
+        (booter::dma_command(true, false), 0x614u32, "code"),
+        (booter::dma_command(false, false), 0x600, "data"),
+        (booter::dma_command(false, true), 0x1_0600, "tagged data"),
+    ] {
+        if got != want {
+            trouble.push(alloc::format!("the {} transfer command is {:#x}, wanted {:#x}",
+                what, got, want));
+        }
+    }
+
+    // Bringing the core out of reset: RISC-V selected at bit 4, valid
+    // at bit 0, boot ROM fetching the manifest at bit 8.
+    if booter::boot_control(true) != 0x111 {
+        trouble.push(alloc::format!("the boot control word is {:#x}, wanted 0x111",
+            booter::boot_control(true)));
+    }
+    if booter::boot_control(false) != 0x011 {
+        trouble.push(alloc::format!("without the rom fetch it is {:#x}, wanted 0x11",
+            booter::boot_control(false)));
+    }
+
+    for t in &trouble {
+        serial_println!("         WRONG: {}", t);
+    }
+    serial_println!("  gsp: the signed booter is {} bytes - code at {:#x} for {:#x}, data at {:#x} for {:#x}, signature {:#x} into memory",
+        booter::ga102::IMAGE_BYTES, booter::ga102::CODE_AT, booter::ga102::CODE_BYTES,
+        booter::ga102::DATA_AT, booter::ga102::DATA_BYTES, sig);
+
+    check::record("the signed booter's descriptor adds up", trouble.is_empty(),
+        "code then data accounts for all 60,928 bytes, and the transfer commands match the fields");
 }

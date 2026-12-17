@@ -975,11 +975,71 @@ to beat the existing one. The headroom is in userspace, which means
 porting NVK gets NVK's performance and improving on it means improving
 NVK.
 
-**What is next.** The GSP boot sequence and its message transport,
-which is a command queue, a message queue and a doorbell - the same
-shape as the audio rings in `hda.rs`. Then NVK, then a D3D layer over
-it. Windows first by order of work, not by whose driver runs the card:
-this kernel owns the hardware, so both personalities reach it.
+**Where the firmware processor is.** `NV_PGSP` is `0x113fff:0x110000`
+- sixteen kilobytes, four pages - declared in NVIDIA's published GA102
+header. This was the one fact the whole boot sequence waited on, since
+every offset in that sequence is relative to a base and a guessed base
+means writes landing anywhere in a sixteen-megabyte window on the card
+driving the screen.
+
+It was not guessed, and it was not taken on NVIDIA's word either. Two
+things from this machine agree with the header. The register sweep,
+which samples one dword per page, shows `0x110000` answering zero while
+`0x111000` through `0x117fff` answer `0xbadf5040` - this card's way of
+saying a block is not powered. A lone powered page in a stretch of dead
+ones is the shape of a processor's register file, and it is the same
+shape that `0x10a000` has, which is the microcontroller everyone
+already knows is there. The sweep has now paid for itself twice: it
+found the VBIOS at `0x300000` and it found this.
+
+The window has two halves. The first page is a falcon - the same
+register layout every NVIDIA microcontroller has had for fifteen years
+- holding the mailboxes, the DMA engine and the reset. The second page,
+`NV_FALCON2_GSP_BASE` at `0x111000`, is the RISC-V core that actually
+runs the firmware, and its boot ROM. All of it is in `gsp::regs`, and
+`gpu gsp` reads it out without writing anything.
+
+**The signed booter, which is published.** The boot ROM checks an
+RSA-3072 signature against a key in the silicon. There is no key here
+and there is not going to be one, and for a while that looked like the
+end of the road.
+
+It is not. NVIDIA ships the signed Booter Load ucode for this exact
+chip in open-gpu-kernel-modules - image, descriptor and production
+signature - as generated arrays of 64-bit integers, MIT-licensed like
+the rest of that tree. `tools/booter.py` unpacks it: raw deflate with
+no wrapper, 60,928 bytes of image, a nine-word descriptor, and two
+RSA-3072 signatures of which the fuse version picks one. The
+descriptor accounts for the file to the byte - code at `0x100` for
+`0x8b00`, data at `0x8c00` for `0x6200`, ending exactly at 60,928 -
+which is how a misread offset gets caught. Nothing is forged and
+nothing is stepped around. The signature is genuine, which is why the
+boot ROM will take it.
+
+**The sequence, from NVIDIA's own source.** Disable the context
+requirement; point DMA aperture zero at physical system memory; pull
+code into instruction memory 256 bytes at a time, polling the queue
+before each block and for idle after the last; pull data into data
+memory the same way; write the signature's address, the engine mask and
+the ucode id into the boot ROM's registers and select RSA-3K; set the
+boot vector; write the mailboxes; start the processor; wait for it to
+halt; read the mailboxes back for its verdict. Then bring the RISC-V
+core out of reset with `BCR_CTRL`, and the firmware runs.
+
+**What is next.** Writing that sequence to the card. It needs the
+write-protected region established in the card's memory and the radix3
+table built in ours - both already described in `gsp.rs` - and then the
+message transport, which is a command queue, a message queue and a
+doorbell: the same shape as the audio rings in `hda.rs`. Then NVK, then
+a D3D layer over it. Windows first by order of work, not by whose
+driver runs the card: this kernel owns the hardware, so both
+personalities reach it.
+
+One thing to be careful of when reading the card. NVIDIA's own driver
+treats a `0xbadf....` read of `BCR_CTRL` as meaning the RISC-V core
+*is* in use, because the privilege level mask refuses the read - the
+opposite of the obvious reading. `gpu gsp` says it cannot tell which,
+rather than picking one.
 
 ### The graphics driver, and why it is last
 

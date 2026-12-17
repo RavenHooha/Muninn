@@ -46,7 +46,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
-    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom] - what the graphics card says about itself", run: gpu_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp] - what the graphics card says about itself", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
@@ -2879,6 +2879,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
                 None => crate::println!("  no option ROM signature at {:#x} - the window holds {:#010x}", crate::nvidia::ROM_WINDOW, card.read(crate::nvidia::ROM_WINDOW)),
             }
         }
+        Some("gsp") => gsp_window(&card),
         Some("sweep") => {
             crate::println!("  sampling one dword per 4 KiB across {} MiB...",
                 card.regs.len / (1024 * 1024));
@@ -2910,6 +2911,163 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  PMC_INTR_EN {}",
                 crate::nvidia::show(card.read(crate::nvidia::PMC_INTR_EN)));
             crate::println!("  `gpu sweep` maps which blocks are powered.");
+            crate::println!("  `gpu gsp` reads the firmware processor's registers.");
         }
     }
+}
+
+/// Read out the firmware processor's registers and say what they mean.
+///
+/// Reads only. Nothing here writes, which matters more than usual:
+/// this is the processor that owns clocks, power and memory on a card
+/// that is driving a display, and the first thing a wrong base address
+/// does is write somewhere arbitrary. So the base gets confirmed by
+/// reading before anything is ever written to it.
+///
+/// `NV_PGSP` is four pages. The first holds a falcon's registers and
+/// is powered whenever the card is; the second is the RISC-V core and
+/// its boot ROM, and on a card whose firmware has not been booted that
+/// page is not powered at all. This stops at the boundary rather than
+/// reading into an unpowered block - a read behind a dead block is how
+/// the privilege ring gets wedged, and a wedged card stops answering
+/// instead of saying so.
+fn gsp_window(card: &crate::nvidia::Card) {
+    use crate::gsp::regs;
+
+    let r = |off: u64| card.read(off);
+    let hwcfg2 = r(regs::at(regs::falcon::HWCFG2));
+
+    crate::println!("  the firmware processor's window: {:#08x}-{:#08x}, {} KiB",
+        regs::BASE, regs::LAST, (regs::LAST + 1 - regs::BASE) / 1024);
+
+    if !crate::nvidia::answered(hwcfg2) {
+        crate::println!("    HWCFG2 {} - this block is not powered, so there is",
+            crate::nvidia::show(hwcfg2));
+        crate::println!("    nothing here to read and nothing to conclude.");
+        return;
+    }
+
+    crate::println!("    HWCFG2  {:#010x}  risc-v core {}, memory {}, reset {}",
+        hwcfg2,
+        yes_no(hwcfg2 & regs::falcon::HAS_RISCV != 0),
+        if hwcfg2 & regs::falcon::SCRUBBING != 0 { "still scrubbing" } else { "scrubbed" },
+        if hwcfg2 & regs::falcon::RESET_READY != 0 { "ready" } else { "not ready" });
+
+    if regs::looks_like_gsp(hwcfg2) {
+        crate::println!("    all three agree - this is the processor, not a page of nothing.");
+    } else {
+        crate::println!("    those do not agree with each other. Treat the base as unproven.");
+    }
+
+    let hwcfg = r(regs::at(regs::falcon::HWCFG));
+    crate::println!("    HWCFG   {:#010x}  {} KiB of instruction memory",
+        hwcfg, regs::imem_bytes(hwcfg) / 1024);
+
+    let cpuctl = r(regs::at(regs::falcon::CPUCTL));
+    crate::println!("    CPUCTL  {:#010x}  {}{}",
+        cpuctl,
+        if cpuctl & regs::falcon::HALTED != 0 { "halted" } else { "not halted" },
+        if cpuctl & regs::falcon::ALIAS_EN != 0 { ", start bit handed to the alias" } else { "" });
+
+    let dmactl = r(regs::at(regs::falcon::DMACTL));
+    crate::println!("    DMACTL  {:#010x}  memories {}",
+        dmactl,
+        if dmactl & regs::falcon::MEM_SCRUBBING != 0 { "being scrubbed" } else { "clean" });
+
+    let reset = r(regs::at(regs::engine::RESET));
+    crate::println!("    ENGINE  {:#010x}  {}",
+        reset,
+        if reset & 1 != 0 { "held in reset" } else { "out of reset" });
+
+    let os = r(regs::at(regs::falcon::OS));
+    crate::println!("    OS      {:#010x}  {}", os,
+        if os == 0 { "no firmware has reported a version" } else { "a version is reported" });
+
+    crate::println!("    IRQSTAT {:#010x}, IRQMASK {:#010x}",
+        r(regs::at(regs::falcon::IRQSTAT)), r(regs::at(regs::falcon::IRQMASK)));
+    crate::println!("    MAILBOX {:#010x} {:#010x}",
+        r(regs::at(regs::falcon::MAILBOX0)), r(regs::at(regs::falcon::MAILBOX1)));
+
+    let mut line = alloc::string::String::new();
+    for i in 0..regs::engine::MAILBOXES as u64 {
+        line.push_str(&alloc::format!("{:#010x} ",
+            r(regs::at(regs::engine::MAILBOX + i * 4))));
+    }
+    crate::println!("    engine mailboxes: {}", line.trim_end());
+
+    let mut line = alloc::string::String::new();
+    for i in 0..regs::engine::QUEUE_HEADS as u64 {
+        line.push_str(&alloc::format!("{:#x} ",
+            r(regs::at(regs::engine::QUEUE_HEAD + i * 8))));
+    }
+    crate::println!("    doorbells at {:#08x}, eight bytes apart: {}",
+        regs::at(regs::engine::QUEUE_HEAD), line.trim_end());
+
+    crate::println!("    FBIF CTL {:#010x}, apertures:",
+        r(regs::at_fbif(regs::fbif::CTL)));
+    let mut line = alloc::string::String::new();
+    for i in 0..regs::fbif::APERTURES as u64 {
+        let cfg = r(regs::at_fbif(regs::fbif::TRANSCFG + i * 4));
+        line.push_str(&alloc::format!("{} ", match cfg & 3 {
+            0 => "card",
+            1 => "system",
+            _ => "other",
+        }));
+    }
+    crate::println!("      {}", line.trim_end());
+
+    // The second page. One read to find out whether it is there at
+    // all, and no further reads if it is not.
+    let riscv_ctl = r(regs::at_second(regs::riscv::CPUCTL));
+    crate::println!("  the risc-v core's own registers at {:#08x}:", regs::SECOND);
+    if !crate::nvidia::answered(riscv_ctl) {
+        // Worth being careful about what this means. NVIDIA's own
+        // driver reads a `0xbadf....` here as the privilege level mask
+        // refusing the read, and concludes from it that the core *is*
+        // in use - the opposite of the obvious reading. Either way the
+        // honest statement is that we cannot see the core from where we
+        // are standing, so say that and stop rather than pick one.
+        crate::println!("    CPUCTL {} - either the core is not powered,",
+            crate::nvidia::show(riscv_ctl));
+        crate::println!("    or its privilege level refuses us the read. NVIDIA's own driver");
+        crate::println!("    reads this as the core being in use. We cannot tell which from here.");
+        crate::println!("    Nothing further read: a read behind a dead block wedges the ring.");
+        return;
+    }
+
+    crate::println!("    CPUCTL  {:#010x}  {}{}",
+        riscv_ctl,
+        if riscv_ctl & regs::riscv::HALTED != 0 { "halted" } else { "running" },
+        if riscv_ctl & regs::riscv::ACTIVE != 0 { ", active" } else { "" });
+
+    let bcr = r(regs::at_second(regs::riscv::BCR_CTRL));
+    crate::println!("    BCR_CTRL {:#010x}  configuration {}, {} selected, manifest fetched by {}",
+        bcr,
+        if bcr & regs::riscv::BCR_VALID != 0 { "valid" } else { "not valid" },
+        if bcr & regs::riscv::CORE_IS_RISCV != 0 { "risc-v" } else { "falcon" },
+        if bcr & regs::riscv::BRFETCH != 0 { "the boot rom" } else { "the host" });
+
+    crate::println!("    RPC {:#010x}, trace pc {:#x}{:08x}",
+        r(regs::at_second(regs::riscv::RPC)),
+        r(regs::at_second(regs::riscv::TRACEPC_HI)),
+        r(regs::at_second(regs::riscv::TRACEPC_LO)));
+
+    let err = r(regs::at_second(regs::riscv::PRIV_ERR_STAT));
+    if err != 0 {
+        crate::println!("    a privileged access failed: stat {:#010x}, at {:#x}{:08x}, info {:#010x}",
+            err,
+            r(regs::at_second(regs::riscv::PRIV_ERR_ADDR_HI)),
+            r(regs::at_second(regs::riscv::PRIV_ERR_ADDR)),
+            r(regs::at_second(regs::riscv::PRIV_ERR_INFO)));
+    }
+
+    let algo = r(regs::at_second(regs::brom::MOD_SEL));
+    crate::println!("    the boot rom's algorithm select reads {:#010x} ({})",
+        algo,
+        if algo & 0xFF == regs::brom::MOD_SEL_RSA3K { "rsa-3k" } else { "something else" });
+}
+
+/// "yes" or "no", for a line of prose rather than a table.
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
 }

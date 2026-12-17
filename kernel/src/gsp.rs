@@ -343,3 +343,336 @@ pub fn radix3_shape(bytes: usize) -> ([usize; 3], usize) {
     let lvl0 = lvl1.div_ceil(PER_LEVEL).max(1);
     ([lvl0, lvl1, lvl2], leaves)
 }
+
+// ---- where the processor's own registers are ---------------------------
+
+/// The GSP processor's register window, and the offsets inside it.
+///
+/// This was the one fact the rest of the boot sequence was waiting on.
+/// Every offset below is relative to a base, and a base guessed wrong
+/// means writes landing somewhere arbitrary in a sixteen-megabyte
+/// window on a card that is driving a display. So it is not guessed:
+/// `NV_PGSP` is declared in NVIDIA's published GA102 register header as
+/// `0x113fff:0x110000`, upper bound first, the way their headers spell
+/// a range. Sixteen kilobytes - four pages - starting at `0x110000`.
+///
+/// Two things corroborate it without taking NVIDIA's word for it. The
+/// register sweep we already had sampled one dword per page across the
+/// whole window: `0x110000` answers zero while `0x111000` through
+/// `0x117fff` answer `0xbadf5040`, which is what this card says when a
+/// block is not powered. A lone powered page in a stretch of unpowered
+/// ones is the shape of a processor's register file - and it is the
+/// same shape, and the same zero, that `0x10a000` has, which is the
+/// microcontroller the whole industry already knows is there.
+///
+/// Headers: `dev_gsp.h`, `dev_falcon_v4.h`, `dev_riscv_pri.h`,
+/// `dev_falcon_second_pri.h`, `dev_fbif_v4.h`, all MIT.
+pub mod regs {
+    /// `NV_PGSP`. The window begins here.
+    pub const BASE: u64 = 0x0011_0000;
+    /// And ends here, inclusive, which is four pages.
+    pub const LAST: u64 = 0x0011_3FFF;
+
+    /// `NV_FALCON2_GSP_BASE`. The second page of the window is a
+    /// different processor's registers in the same aperture: the
+    /// RISC-V core, and the boot ROM that decides whether it may run.
+    pub const SECOND: u64 = 0x0011_1000;
+
+    /// `NV_PGSP_FBIF_BASE`. How the processor reaches memory.
+    pub const FBIF: u64 = 0x0011_0600;
+
+    /// Offsets within `BASE`, from `dev_falcon_v4.h`.
+    ///
+    /// These are a falcon's registers - the same layout every NVIDIA
+    /// microcontroller has had for fifteen years. On this chip the
+    /// falcon is the junior partner: it holds the mailboxes and the
+    /// reset, and the processor that actually runs the firmware is the
+    /// RISC-V core behind `SECOND`.
+    pub mod falcon {
+        /// Write-only. Bit 4 clears a halt, bit 6 clears SWGEN0.
+        pub const IRQSCLR: u64 = 0x004;
+        /// Read-only. Bit 4 halted, bit 6 the firmware's own signal.
+        pub const IRQSTAT: u64 = 0x008;
+        pub const IRQMSET: u64 = 0x010;
+        pub const IRQMCLR: u64 = 0x014;
+        pub const IRQMASK: u64 = 0x018;
+        pub const IRQDEST: u64 = 0x01C;
+        /// Where the address of the arguments is left for the firmware.
+        pub const MAILBOX0: u64 = 0x040;
+        pub const MAILBOX1: u64 = 0x044;
+        /// The firmware's version, once it is running.
+        pub const OS: u64 = 0x080;
+        pub const RM: u64 = 0x084;
+        pub const DEBUGINFO: u64 = 0x094;
+        /// Read-only. Bit 10 says the part has a RISC-V core, bit 12
+        /// that its memory has finished being scrubbed, bit 31 that it
+        /// is ready to be reset.
+        pub const HWCFG2: u64 = 0x0F4;
+        /// Read-only. Bits 8:0 are instruction memory in 256-byte
+        /// blocks.
+        pub const HWCFG: u64 = 0x108;
+        /// Bit 1 starts the processor, bit 4 reads back halted, bit 6
+        /// hands the start bit to the alias below.
+        pub const CPUCTL: u64 = 0x100;
+        pub const BOOTVEC: u64 = 0x104;
+        /// Bits 2:1 read zero when the memories are scrubbed.
+        pub const DMACTL: u64 = 0x10C;
+        pub const DMATRFBASE: u64 = 0x110;
+        pub const DMATRFMOFFS: u64 = 0x114;
+        pub const DMATRFCMD: u64 = 0x118;
+        pub const DMATRFFBOFFS: u64 = 0x11C;
+        pub const DMATRFBASE1: u64 = 0x128;
+        /// Write-only. The start bit again, at an address a lower
+        /// privilege level is allowed to write.
+        pub const CPUCTL_ALIAS: u64 = 0x130;
+
+        pub const STARTCPU: u32 = 1 << 1;
+        pub const HALTED: u32 = 1 << 4;
+        pub const ALIAS_EN: u32 = 1 << 6;
+        pub const SWGEN0: u32 = 1 << 6;
+        pub const HAS_RISCV: u32 = 1 << 10;
+        pub const SCRUBBING: u32 = 1 << 12;
+        pub const RESET_READY: u32 = 1 << 31;
+        /// Bits 2:1 of `DMACTL`: either memory still being scrubbed.
+        pub const MEM_SCRUBBING: u32 = 0b110;
+    }
+
+    /// Offsets within `BASE`, particular to this engine rather than to
+    /// falcons in general. From `dev_gsp.h`.
+    pub mod engine {
+        /// Bit 0 holds the engine in reset.
+        pub const RESET: u64 = 0x3C0;
+        /// Four more mailboxes, which is where the firmware leaves
+        /// what it wants to say before the queues are up.
+        pub const MAILBOX: u64 = 0x804;
+        pub const MAILBOXES: usize = 4;
+        /// The doorbell. Writing the slot id here is how the card is
+        /// told a command is waiting; there are eight of them, eight
+        /// bytes apart rather than four.
+        pub const QUEUE_HEAD: u64 = 0xC00;
+        pub const QUEUE_HEADS: usize = 8;
+    }
+
+    /// Offsets within `SECOND`, from `dev_riscv_pri.h`.
+    pub mod riscv {
+        /// Bit 4 halted, bit 7 running. Read-only in practice: the
+        /// core is started through the boot ROM, not from here.
+        pub const CPUCTL: u64 = 0x388;
+        pub const ICD_CMD: u64 = 0x3D0;
+        pub const ICD_ADDR0: u64 = 0x3D4;
+        pub const ICD_ADDR1: u64 = 0x3D8;
+        pub const ICD_RDATA0: u64 = 0x3E4;
+        pub const ICD_RDATA1: u64 = 0x3E8;
+        /// What the firmware is asking the host for.
+        pub const RPC: u64 = 0x3EC;
+        pub const TRACECTL: u64 = 0x400;
+        pub const TRACE_RDIDX: u64 = 0x404;
+        pub const TRACE_WTIDX: u64 = 0x408;
+        pub const TRACEPC_LO: u64 = 0x40C;
+        pub const TRACEPC_HI: u64 = 0x410;
+        /// Why a privileged read failed, and where.
+        pub const PRIV_ERR_STAT: u64 = 0x500;
+        pub const PRIV_ERR_INFO: u64 = 0x504;
+        pub const PRIV_ERR_ADDR: u64 = 0x508;
+        pub const PRIV_ERR_ADDR_HI: u64 = 0x50C;
+        pub const HUB_ERR_STAT: u64 = 0x510;
+        pub const IRQMASK: u64 = 0x528;
+        pub const IRQDEST: u64 = 0x52C;
+        pub const IRQDELEG: u64 = 0x534;
+        /// Boot control. Bit 0 reads whether the configuration took,
+        /// bit 4 chooses which of the two processors runs, bit 8 asks
+        /// the boot ROM to fetch the manifest itself.
+        pub const BCR_CTRL: u64 = 0x668;
+
+        pub const HALTED: u32 = 1 << 4;
+        pub const ACTIVE: u32 = 1 << 7;
+        pub const BCR_VALID: u32 = 1 << 0;
+        pub const CORE_IS_RISCV: u32 = 1 << 4;
+        pub const BRFETCH: u32 = 1 << 8;
+    }
+
+    /// Offsets within `SECOND`, from `dev_falcon_second_pri.h`.
+    ///
+    /// This is the boot ROM: the part that checks the signature. It is
+    /// worth having the names written down even though nothing here
+    /// gets around it, because knowing exactly where the check happens
+    /// is what tells you it cannot be stepped over rather than leaving
+    /// it a rumour. `MOD_SEL` selects the algorithm and the only value
+    /// it takes is RSA-3K.
+    pub mod brom {
+        pub const MOD_SEL: u64 = 0x180;
+        pub const MOD_SEL_RSA3K: u32 = 1;
+        pub const CURR_UCODE_ID: u64 = 0x198;
+        pub const ENGIDMASK: u64 = 0x19C;
+        pub const PARAADDR: u64 = 0x210;
+    }
+
+    /// Offsets within `FBIF`, from `dev_fbif_v4.h`. How each of the
+    /// eight DMA apertures is told which memory it refers to.
+    pub mod fbif {
+        pub const TRANSCFG: u64 = 0x000;
+        pub const APERTURES: usize = 8;
+        pub const CTL: u64 = 0x024;
+
+        pub const TARGET_LOCAL_FB: u32 = 0;
+        pub const TARGET_COHERENT_SYSMEM: u32 = 1;
+        pub const MEM_TYPE_PHYSICAL: u32 = 1 << 2;
+        pub const ALLOW_PHYS_NO_CTX: u32 = 1 << 7;
+    }
+
+    /// A falcon register's absolute address in the card's register
+    /// window.
+    pub const fn at(offset: u64) -> u64 {
+        BASE + offset
+    }
+
+    /// A RISC-V or boot-ROM register's absolute address.
+    pub const fn at_second(offset: u64) -> u64 {
+        SECOND + offset
+    }
+
+    /// An FBIF register's absolute address.
+    pub const fn at_fbif(offset: u64) -> u64 {
+        FBIF + offset
+    }
+
+    /// Instruction memory in bytes, from `HWCFG`.
+    pub fn imem_bytes(hwcfg: u32) -> usize {
+        (hwcfg & 0x1FF) as usize * 256
+    }
+
+    /// Whether a window looks like this processor rather than some
+    /// other page that happens to read zero.
+    ///
+    /// Three things have to agree: the part admits to having a RISC-V
+    /// core, its memories are done scrubbing, and it is willing to be
+    /// reset. A page of nothing cannot fake all three, and a page that
+    /// is not powered answers `0xbadf....` to every one of them.
+    pub fn looks_like_gsp(hwcfg2: u32) -> bool {
+        crate::nvidia::answered(hwcfg2)
+            && hwcfg2 & falcon::HAS_RISCV != 0
+            && hwcfg2 & falcon::SCRUBBING == 0
+            && hwcfg2 & falcon::RESET_READY != 0
+    }
+}
+
+// ---- the signed binary that starts everything else --------------------
+
+/// The booter: the one signed thing that has to run before the
+/// firmware can.
+///
+/// The processor's boot ROM checks an RSA-3072 signature against a key
+/// burned into the silicon. There is no key here and there is not
+/// going to be one - so for a long stretch of this work that looked
+/// like where the road ended.
+///
+/// It is not, because NVIDIA publishes the signed binary. Their
+/// open-gpu-kernel-modules tree ships the Booter Load ucode for this
+/// exact chip - the image, its descriptor, and its production RSA-3K
+/// signature - as generated arrays in a C source file, MIT-licensed
+/// like the rest of that tree. `tools/booter.py` unpacks it. Nothing
+/// is forged and nothing is stepped around: the signature is NVIDIA's,
+/// made by NVIDIA, published by NVIDIA, and the boot ROM will accept
+/// it because it is genuine.
+///
+/// The numbers below are from the production member of the GA102
+/// archive, read out of the extracted files rather than assumed.
+pub mod booter {
+    /// The ucode descriptor: nine 32-bit words, in this order.
+    ///
+    /// The whole image is accounted for by them, which is the check
+    /// worth making: application code runs from `APP_CODE_OFFSET` for
+    /// `APP_CODE_SIZE` bytes, the data follows immediately at
+    /// `OS_DATA_OFFSET`, and the data's end is the end of the file. A
+    /// descriptor that does not add up to the image is a descriptor
+    /// read wrong.
+    pub mod header {
+        pub const OS_CODE_OFFSET: usize = 0;
+        pub const OS_CODE_SIZE: usize = 1;
+        pub const OS_DATA_OFFSET: usize = 2;
+        pub const OS_DATA_SIZE: usize = 3;
+        pub const NUM_APPS: usize = 4;
+        pub const APP_CODE_OFFSET: usize = 5;
+        pub const APP_CODE_SIZE: usize = 6;
+        pub const APP_DATA_OFFSET: usize = 7;
+        pub const APP_DATA_SIZE: usize = 8;
+        pub const WORDS: usize = 9;
+    }
+
+    /// What the signature patch metadata says, in its own order.
+    pub mod patch {
+        pub const FUSE_VERSION: usize = 0;
+        pub const ENGINE_ID: usize = 1;
+        pub const UCODE_ID: usize = 2;
+    }
+
+    /// Transfers move 256 bytes at a time and addresses are in blocks
+    /// of this size.
+    pub const BLOCK: usize = 256;
+
+    /// One RSA-3072 signature. The archive holds two and the fuse
+    /// version read from the security processor decides which.
+    pub const SIGNATURE_BYTES: usize = 384;
+
+    /// The production Booter Load for GA102, as extracted. Written
+    /// down so a different build can be noticed rather than silently
+    /// accepted.
+    pub mod ga102 {
+        pub const IMAGE_BYTES: usize = 60_928;
+        pub const CODE_AT: u32 = 0x100;
+        pub const CODE_BYTES: u32 = 0x8B00;
+        pub const DATA_AT: u32 = 0x8C00;
+        pub const DATA_BYTES: u32 = 0x6200;
+        /// Where in the file the signature is patched in.
+        pub const PATCH_AT: u32 = 0x8C10;
+        pub const SIGNATURES: u32 = 2;
+        pub const FUSE_VERSION: u32 = 1;
+        pub const ENGINE_ID: u32 = 1;
+        pub const UCODE_ID: u32 = 3;
+    }
+
+    /// The command written to `DMATRFCMD` for one transfer.
+    ///
+    /// Reading into the processor, 256 bytes at a time, through DMA
+    /// context zero. Instruction memory is also marked secure, which
+    /// is what lets signed code land there at all; data memory is not.
+    pub fn dma_command(into_imem: bool, tag_data: bool) -> u32 {
+        let mut cmd = 6 << 8; // SIZE = 256 bytes
+        if into_imem {
+            cmd |= 1 << 4; // IMEM
+            cmd |= 1 << 2; // SEC = 1
+        } else if tag_data {
+            cmd |= 1 << 16; // SET_DMTAG
+        }
+        cmd
+    }
+
+    /// `BCR_CTRL` as written to bring the processor out of reset as a
+    /// RISC-V core with the boot ROM fetching the manifest itself.
+    ///
+    /// The valid bit is documented read-only and NVIDIA's own driver
+    /// writes it anyway; it is kept here for the same reason, which is
+    /// that the sequence is only known to work as it is written.
+    pub fn boot_control(rom_fetches: bool) -> u32 {
+        let mut v = (1 << 4) | 1; // RISC-V selected, valid
+        if rom_fetches {
+            v |= 1 << 8; // the boot ROM fetches the manifest
+        }
+        v
+    }
+
+    /// Whether a descriptor accounts for every byte of its image.
+    pub fn accounts_for(header: &[u32; header::WORDS], image: usize) -> bool {
+        let code_end = header[header::APP_CODE_OFFSET] as usize
+            + header[header::APP_CODE_SIZE] as usize;
+        let data_end = header[header::OS_DATA_OFFSET] as usize
+            + header[header::OS_DATA_SIZE] as usize;
+        code_end == header[header::OS_DATA_OFFSET] as usize && data_end == image
+    }
+
+    /// Where the signature sits once the data is in the processor's
+    /// memory: the patch point less where the data began.
+    pub fn signature_in_dmem(patch_at: u32, data_at: u32) -> u32 {
+        patch_at - data_at
+    }
+}
