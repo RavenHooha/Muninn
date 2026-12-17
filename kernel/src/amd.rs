@@ -440,10 +440,23 @@ pub fn describe(card: &Card, at: u64) -> Option<Description> {
     let major = half(&buf, 4);
     let minor = half(&buf, 6);
     let size = half(&buf, 10);
+    // Seven slots are declared, and this card fills three. The rest
+    // are not zero - the first table begins immediately after the ones
+    // that are used, so reading all seven walks into it and reports
+    // its signature bytes as a table at 0x5049. So: read until an
+    // entry would start at or past the first table's own offset.
     let mut tables = [(0u16, 0u16); 7];
+    let mut first = u16::MAX;
     for (i, t) in tables.iter_mut().enumerate() {
         let e = 12 + i * 8;
-        *t = (half(&buf, e), half(&buf, e + 4));
+        if e as u16 >= first {
+            break;
+        }
+        let at = half(&buf, e);
+        *t = (at, half(&buf, e + 4));
+        if at != 0 && at < first {
+            first = at;
+        }
     }
 
     // Table zero is the IP discovery table.
@@ -455,13 +468,16 @@ pub fn describe(card: &Card, at: u64) -> Option<Description> {
         });
     }
     let table_version = half(&buf, table + 4);
-    let dies = half(&buf, table + 10);
+    // Signature, version, size, *id*, then the die count. The id is a
+    // four-byte field and forgetting it reported 24527 dies, which is
+    // the top half of the id read as a count.
+    let dies = half(&buf, table + 12);
 
     // Each die's header sits where the die list says, as an offset
     // from the start of the whole table rather than from the IP one.
     let mut blocks = Vec::new();
     for d in 0..dies.min(16) as usize {
-        let entry = table + 12 + d * 4;
+        let entry = table + 14 + d * 4;
         let where_ = half(&buf, entry + 2) as usize;
         if where_ == 0 || where_ + 4 >= buf.len() * 4 {
             continue;
