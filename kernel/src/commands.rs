@@ -51,7 +51,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
-    Command { name: "audio", help: "audio [play [hz] [ms] [pin] | sweep | gpio <bits> | hdmi] - the codec's graph, and a tone out of it", run: audio_cmd },
+    Command { name: "audio", help: "audio [play [hz] [ms] [pin] | sweep | gpio <pin> [bits] | hdmi] - the codec's graph, and a tone out of it", run: audio_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
@@ -2014,18 +2014,55 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
     match words.first().copied() {
         Some("play") => {}
         Some("sweep") => return audio_sweep(rig, &mut mapper, words),
-        Some("gpio") => match words.get(1).and_then(|w| parse_u32(w)) {
-            Some(bits) => gpio_bits = Some(bits),
-            // No pattern given: try each pin on its own, then all of
-            // them, counting beeps. One command instead of one boot
-            // per guess.
-            None => return audio_gpio_sweep(rig, &mut mapper),
-        },
+        Some("gpio") => {
+            // A pin, first and required.
+            //
+            // The experiment is "does one of these wires wake a pin
+            // that is silent", and it can only answer that if the
+            // silent pin is the only thing playing. The first version
+            // swept the wires with the default route still in place -
+            // which by then drove both speaker pairs - so the pair
+            // that already works carried every tone and all four
+            // attempts sounded identical. A well-formed version of
+            // the question needs the pin isolated, so it is asked for
+            // rather than guessed.
+            let Some(node) = words.get(1).and_then(|w| parse_u32(w)) else {
+                crate::println!("  audio gpio <pin> [bits] - drives that pin alone and tries the codec's own wires.");
+                crate::println!("  outputs on this codec:");
+                for (score, pin) in crate::audio::outputs(&rig.graph) {
+                    let what = rig.graph.widget(pin).and_then(|w| w.pin);
+                    crate::println!("    {:2}  {} / {}{}  rated {}", pin,
+                        what.map(|p| p.device_name()).unwrap_or("?"),
+                        what.map(|p| p.where_name()).unwrap_or("?"),
+                        if what.map(|p| p.amplified()).unwrap_or(false) {
+                            ", amplified" } else { "" },
+                        score);
+                }
+                return;
+            };
+            match crate::audio::path_to(&rig.graph, node as u8) {
+                Some(r) => {
+                    crate::println!("  pin {} alone: converter {} -> pin {}",
+                        node, r.dac, node);
+                    rig.route = r;
+                }
+                None => {
+                    crate::println!("  no path from any converter to node {}.", node);
+                    return;
+                }
+            }
+            match words.get(2).and_then(|w| parse_u32(w)) {
+                Some(bits) => gpio_bits = Some(bits),
+                // No pattern given: try each wire on its own, then all
+                // of them, counting beeps.
+                None => return audio_gpio_sweep(rig, &mut mapper),
+            }
+        }
         _ => {
             crate::println!("  audio play [hz] [ms] [pin]   a tone, out of one pin");
             crate::println!("  audio sweep [ms]             a tone out of every output in turn");
-            crate::println!("  audio gpio                   try each of the codec's own pins, counting beeps");
-            crate::println!("  audio gpio <bits>            drive exactly those pins high, then play");
+            crate::println!("  audio gpio <pin>             drive that pin alone, trying each of the codec's wires");
+            crate::println!("  audio gpio <pin> <bits>      drive that pin alone with exactly those wires high");
             crate::println!("  audio hdmi                   survey a display's audio too - it resets part of the display");
             return;
         }
@@ -2122,9 +2159,14 @@ input {:#04x}", pin, eapd, conv, select);
 /// not something a datasheet will say, because it is a board
 /// decision.
 ///
-/// So: one pin at a time, exactly that pin, a tone after each, and
+/// So: one wire at a time, exactly that wire, a tone after each, and
 /// then all of them together. Beeps counted, because the answer
 /// arrives through the ears. None of it survives a power cycle.
+///
+/// The caller has already narrowed the route to a single pin. That is
+/// the part that makes this an experiment rather than a noise: with
+/// both speaker pairs driven, the pair that already works answers
+/// every attempt and the wires cannot be told apart.
 fn audio_gpio_sweep(
     rig: &mut crate::audio::Rig,
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
