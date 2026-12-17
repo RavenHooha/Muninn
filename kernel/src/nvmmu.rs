@@ -46,6 +46,29 @@ pub enum Aperture {
 }
 
 impl Aperture {
+    /// The same aperture, numbered the way a *directory* entry
+    /// numbers it.
+    ///
+    /// The two are not the same encoding, which is the kind of thing
+    /// that is easy to read past. In a page table entry the values are
+    /// video 0, peer 1, coherent 2, non-coherent 3. In a directory
+    /// entry zero means *invalid*, so everything shifts: video becomes
+    /// 1, and coherent and non-coherent happen to stay at 2 and 3.
+    ///
+    /// It only bites when page tables live in the card's own memory,
+    /// which they eventually will. Peer has no directory encoding at
+    /// all - a page table in another card's memory is not a thing -
+    /// and is reported as invalid rather than silently becoming
+    /// something else.
+    pub fn in_directory(self) -> u64 {
+        match self {
+            Aperture::Video => 1,
+            Aperture::Peer => 0,
+            Aperture::SystemCoherent => 2,
+            Aperture::SystemNonCoherent => 3,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Aperture::Video => "video",
@@ -151,14 +174,14 @@ pub fn dual_directory(
 ) -> (u64, u64) {
     let mut low = 0u64;
     if let Some((address, aperture)) = big {
-        low |= (aperture as u64) << 1;
+        low |= aperture.in_directory() << 1;
         low |= (address >> 8) << 4;
     }
     let mut high = 0u64;
     if let Some((address, aperture)) = small {
         // Bits 66:65 and 117:72 of the whole entry, which are bits
         // 2:1 and 53:8 of its second half.
-        high |= (aperture as u64) << 1;
+        high |= aperture.in_directory() << 1;
         high |= (address >> ADDRESS_SHIFT) << 8;
     }
     (low, high)
@@ -292,4 +315,214 @@ pub fn page_directory(address: u64, aperture: Aperture, big_64k: bool) -> (u32, 
         | ((address as u32) & 0xFFFF_F000);
     let high = (address >> 32) as u32;
     (low, high)
+}
+
+// ---- building a table ------------------------------------------------
+
+use alloc::vec::Vec;
+
+/// A page table being built, in ordinary memory.
+///
+/// Built here and copied to the card later, rather than written
+/// through an aperture entry by entry. A table is a few thousand
+/// eight-byte writes and doing them across a bus one at a time is
+/// slow for no reason; more importantly, a half-written table that the
+/// card walks is worse than no table at all, so it is finished before
+/// the card is told it exists.
+pub struct Table {
+    /// Which level this is, as an index into the walk.
+    pub level: usize,
+    /// Where it will live once it is handed over.
+    pub at: u64,
+    /// The entries, in order.
+    pub entries: Vec<u64>,
+    /// Which address range this table is responsible for. Kept so that
+    /// a mapping can find the table it belongs in rather than being
+    /// told, which is the sort of thing a caller gets wrong once.
+    pub covers: u64,
+}
+
+/// A whole hierarchy under construction.
+pub struct Builder {
+    /// Which page size the leaves use.
+    pub big: bool,
+    pub tables: Vec<Table>,
+    /// How many entries were refused because something above them
+    /// could not be allocated.
+    pub refused: u64,
+}
+
+impl Builder {
+    pub fn new(big: bool) -> Builder {
+        Builder { big, tables: Vec::new(), refused: 0 }
+    }
+
+    fn walk(&self) -> &'static [Level; 5] {
+        if self.big { &BIG_WALK } else { &SMALL_WALK }
+    }
+
+    /// The page size the leaves of this hierarchy map.
+    pub fn page(&self) -> u64 {
+        if self.big { BIG_PAGE } else { SMALL_PAGE }
+    }
+
+    /// Find or make the table at `level` responsible for `va`.
+    ///
+    /// `place` is asked for memory when a new table is needed, and is
+    /// given the size and alignment. It returns a physical address or
+    /// nothing; nothing means the mapping cannot be made, which is
+    /// reported rather than worked around.
+    fn table_for(
+        &mut self,
+        level: usize,
+        va: u64,
+        place: &mut dyn FnMut(usize, u64) -> Option<u64>,
+    ) -> Option<usize> {
+        let walk = self.walk();
+        // Everything above this level's index is what identifies the
+        // table: two addresses share a table exactly when their higher
+        // indices agree.
+        let above = walk[level].shift + walk[level].bits;
+        let covers = if above >= 64 { 0 } else { va >> above << above };
+
+        if let Some(i) = self.tables.iter().position(|t| t.level == level && t.covers == covers) {
+            return Some(i);
+        }
+        // A table is aligned to its own size, which for everything but
+        // the big-page leaf is a page.
+        let size = walk[level].table;
+        let at = place(size, size as u64)?;
+        self.tables.push(Table {
+            level,
+            at,
+            entries: alloc::vec![INVALID; walk[level].entries()],
+            covers,
+        });
+        Some(self.tables.len() - 1)
+    }
+
+    /// Map one page.
+    ///
+    /// Walks from the root down, making tables as it goes, and writes
+    /// the leaf. Directory entries are written on the way back up,
+    /// once the table they point at exists - because an entry pointing
+    /// at a table that has not been allocated is a valid-looking
+    /// pointer into whatever is there.
+    pub fn map(
+        &mut self,
+        va: u64,
+        physical: u64,
+        aperture: Aperture,
+        writable: bool,
+        place: &mut dyn FnMut(usize, u64) -> Option<u64>,
+    ) -> bool {
+        if va % self.page() != 0 || physical % self.page() != 0 {
+            self.refused += 1;
+            return false;
+        }
+        let depth = self.walk().len();
+        // Allocate the whole chain first. Any failure leaves the
+        // tables that were made in place - they are still correct,
+        // merely unreferenced - and reports rather than half-maps.
+        let mut chain = Vec::with_capacity(depth);
+        for level in 0..depth {
+            match self.table_for(level, va, place) {
+                Some(i) => chain.push(i),
+                None => {
+                    self.refused += 1;
+                    return false;
+                }
+            }
+        }
+
+        // The leaf.
+        let leaf = chain[depth - 1];
+        let kind = KIND_GENERIC;
+        let index = self.walk()[depth - 1].index(va);
+        self.tables[leaf].entries[index] =
+            entry(physical, aperture, writable, true, false, kind);
+
+        // And the directories above it, each pointing at the next.
+        for level in (0..depth - 1).rev() {
+            let (here, below) = (chain[level], chain[level + 1]);
+            let target = self.tables[below].at;
+            let index = self.walk()[level].index(va);
+            // The level above the leaves holds dual entries: a
+            // big-page pointer and a small-page pointer in sixteen
+            // bytes. Which half is written depends on the leaf size,
+            // and writing the wrong one produces a table the card
+            // walks into and finds nothing.
+            if self.walk()[level].entry == 16 {
+                let (low, high) = if self.big {
+                    dual_directory(Some((target, Aperture::SystemCoherent)), None)
+                } else {
+                    dual_directory(None, Some((target, Aperture::SystemCoherent)))
+                };
+                // Stored as two eight-byte entries side by side.
+                let slot = index * 2;
+                if slot + 1 < self.tables[here].entries.len() {
+                    self.tables[here].entries[slot] = low | 1;
+                    self.tables[here].entries[slot + 1] = high;
+                }
+            } else {
+                self.tables[here].entries[index] = directory(target, Aperture::SystemCoherent);
+            }
+        }
+        true
+    }
+
+    /// How much memory the tables take.
+    pub fn bytes(&self) -> usize {
+        self.tables.iter().map(|t| t.entries.len() * 8).sum()
+    }
+
+    /// Where the root is, which is what an instance block is told.
+    pub fn root(&self) -> Option<u64> {
+        self.tables.iter().find(|t| t.level == 0).map(|t| t.at)
+    }
+
+    /// Resolve an address the way the card would, for checking.
+    ///
+    /// Walks the tables that have been built and returns the physical
+    /// address a leaf entry gives. This is the only way to find out
+    /// whether a table is right without a card to walk it, and it is
+    /// deliberately written from the entry formats rather than from
+    /// the code that built them - so a mistake in the builder does not
+    /// also appear here.
+    pub fn resolve(&self, va: u64) -> Option<u64> {
+        let walk = self.walk();
+        let mut level = 0;
+        loop {
+            let above = walk[level].shift + walk[level].bits;
+            let covers = if above >= 64 { 0 } else { va >> above << above };
+            let t = self.tables.iter().find(|t| t.level == level && t.covers == covers)?;
+            let index = walk[level].index(va);
+            if level == walk.len() - 1 {
+                let e = *t.entries.get(index)?;
+                let (page, _) = decode(e)?;
+                return Some(page + (va % self.page()));
+            }
+            // Validity of a dual entry is bit zero of the *whole*
+            // sixteen bytes - so it is in the low half regardless of
+            // which half carries the pointer being followed. Checking
+            // the high half for it, as this did, finds the top bits of
+            // a small-page address where a valid bit should be and
+            // calls a perfectly good mapping invalid about half the
+            // time.
+            let valid = if walk[level].entry == 16 {
+                *t.entries.get(index * 2)? & 1
+            } else {
+                *t.entries.get(index)? & 1
+            };
+            if valid == 0 {
+                return None;
+            }
+            level += 1;
+        }
+    }
+}
+
+/// A directory entry pointing at the next level down, single form.
+pub fn directory(address: u64, aperture: Aperture) -> u64 {
+    1 | (aperture.in_directory() << 1) | ((address >> ADDRESS_SHIFT) << 8)
 }

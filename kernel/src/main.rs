@@ -1318,6 +1318,7 @@ fn devices(
             the_radeon_answers(&all, mapper);
             the_card_gets_its_own_addresses();
             the_page_table_entries_are_packed_right();
+            a_page_table_resolves_what_was_put_in_it();
         }
     }
 
@@ -2881,7 +2882,11 @@ fn the_page_table_entries_are_packed_right() {
     let (low, high) = nvmmu::dual_directory(
         Some((0x2_0000_0000, Aperture::Video)),
         Some((0x3000, Aperture::SystemCoherent)));
-    want(&mut trouble, "a directory's big half", low, 0x2000_0000);
+    // 0x2000_0000 for the address, plus 2 for the aperture: video
+    // memory is 1 in a directory entry where it is 0 in a leaf, and
+    // this constant said 0 until that was fixed. The check earned its
+    // keep by failing on a change that was correct.
+    want(&mut trouble, "a directory's big half", low, 0x2000_0002);
     want(&mut trouble, "a directory's small half", high, 0x304);
 
     // And the pointer an instance block holds. Four gigabytes, video
@@ -2948,6 +2953,100 @@ fn the_page_table_entries_are_packed_right() {
 
     check::record("the page table entries are packed right", trouble.is_empty(),
         "every field is where NVIDIA's own reference says it is");
+}
+
+/// That a page table built for the graphics card resolves addresses
+/// back to the pages that were put in it.
+///
+/// The entry formats being right is necessary and not sufficient. A
+/// table also has to have the entries in the right *places*: the walk
+/// has five levels, the one above the leaves holds double-width
+/// entries of which only one half applies, and a directory numbers its
+/// apertures differently from a leaf. Any of those wrong gives a table
+/// that is structurally valid and resolves to the wrong memory.
+///
+/// So this builds one and walks it back. The walker is written from
+/// the entry formats rather than from the builder, so an error in one
+/// does not hide in the other - which is the only way a self-check of
+/// this kind means anything.
+fn a_page_table_resolves_what_was_put_in_it() {
+    use nvmmu::{Aperture, Builder};
+    let mut trouble = alloc::vec::Vec::new();
+
+    for big in [false, true] {
+        let mut next = 0x40_0000u64;
+        let mut place = |size: usize, align: u64| -> Option<u64> {
+            next = next.div_ceil(align) * align;
+            let at = next;
+            next += size as u64;
+            Some(at)
+        };
+        let mut b = Builder::new(big);
+        let page = b.page();
+
+        // Addresses chosen to cross table boundaries: consecutive
+        // pages, then a jump that changes the index one level up, then
+        // one that changes it three levels up. A table that works for
+        // the first and not the others is the usual shape of this bug.
+        let spots: [u64; 5] = [
+            0x1_0000_0000,
+            0x1_0000_0000 + page,
+            0x1_0000_0000 + page * 2,
+            0x1_0020_0000,
+            0x9_0000_0000,
+        ];
+        for (i, va) in spots.iter().enumerate() {
+            let phys = 0x8000_0000 + (i as u64) * page;
+            if !b.map(*va, phys, Aperture::SystemCoherent, true, &mut place) {
+                trouble.push(alloc::format!("{} pages: mapping {:#x} was refused",
+                    if big { "big" } else { "small" }, va));
+                continue;
+            }
+            match b.resolve(*va) {
+                Some(got) if got == phys => {}
+                other => trouble.push(alloc::format!(
+                    "{} pages: {:#x} resolved to {:?}, wanted {:#x}",
+                    if big { "big" } else { "small" }, va, other, phys)),
+            }
+            // And an offset inside the page, which has to carry.
+            match b.resolve(va + 0x40) {
+                Some(got) if got == phys + 0x40 => {}
+                other => trouble.push(alloc::format!(
+                    "{} pages: {:#x} resolved to {:?}, wanted {:#x}",
+                    if big { "big" } else { "small" }, va + 0x40, other, phys + 0x40)),
+            }
+        }
+
+        // Something never mapped must resolve to nothing rather than
+        // to whatever its indices happen to select.
+        if b.resolve(0x5_0000_0000).is_some() {
+            trouble.push(alloc::format!("{} pages: an unmapped address resolved",
+                if big { "big" } else { "small" }));
+        }
+
+        // Misalignment is refused, not rounded.
+        if b.map(0x1_0000_0001, 0x8000_0000, Aperture::SystemCoherent, true, &mut place) {
+            trouble.push(alloc::format!("{} pages: a misaligned address was accepted",
+                if big { "big" } else { "small" }));
+        }
+
+        // Five pages in three neighbourhoods should not have cost one
+        // table per page. Three leaves plus the directories above
+        // them is the shape to expect.
+        serial_println!("  nvmmu: {} pages - {} tables, {} bytes, root at {:#x}, {} refused",
+            if big { "big" } else { "small" },
+            b.tables.len(), b.bytes(), b.root().unwrap_or(0), b.refused);
+        if b.tables.len() > 16 {
+            trouble.push(alloc::format!("{} pages: {} tables for five mappings",
+                if big { "big" } else { "small" }, b.tables.len()));
+        }
+    }
+
+    for t in &trouble {
+        serial_println!("         WRONG: {}", t);
+    }
+    check::record("a page table resolves what was put in it", trouble.is_empty(),
+        "five pages in three neighbourhoods, both page sizes, walked back by a separate reader");
 }
 
 /// What the graphics card says it is, asked of the card.
