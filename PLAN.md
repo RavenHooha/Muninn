@@ -1006,15 +1006,30 @@ end of the road.
 
 It is not. NVIDIA ships the signed Booter Load ucode for this exact
 chip in open-gpu-kernel-modules - image, descriptor and production
-signature - as generated arrays of 64-bit integers, MIT-licensed like
-the rest of that tree. `tools/booter.py` unpacks it: raw deflate with
-no wrapper, 60,928 bytes of image, a nine-word descriptor, and two
-RSA-3072 signatures of which the fuse version picks one. The
-descriptor accounts for the file to the byte - code at `0x100` for
-`0x8b00`, data at `0x8c00` for `0x6200`, ending exactly at 60,928 -
-which is how a misread offset gets caught. Nothing is forged and
-nothing is stepped around. The signature is genuine, which is why the
-boot ROM will take it.
+signature - as generated arrays, MIT-licensed like the rest of that
+tree. `tools/booter.py` unpacks it: raw deflate with no wrapper, a
+nine-word descriptor, and two RSA-3072 signatures of which the fuse
+version picks one. The descriptor accounts for the file to the byte -
+for 535.113.01, code at `0x100` for `0x8300`, data at `0x8400` for
+`0x6200`, ending exactly at 58,880 - which is how a misread offset gets
+caught. Nothing is forged and nothing is stepped around. The signature
+is genuine, which is why the boot ROM will take it.
+
+**And it checks out against a second source.** The blob linux-firmware
+distributes, which is already on the stick, turns out to be byte for
+byte the same 58,880 bytes as NVIDIA's own 535.113.01 tree - two
+independent distributions of one signed binary agreeing. It also
+settles which of the two signed variants linux-firmware ships: the
+production one. The debug-signed image is the same length and a
+different file, and nothing about the blob says which it is.
+
+**The version is the trap.** The booter has to match the firmware it
+boots. The current published source carries a 60,928-byte booter, two
+kilobytes longer in code with everything after it moved. Point that at
+a 535 firmware image and the signature is still genuine, so the boot
+ROM accepts it and the failure arrives later wearing somebody else's
+clothes. `gsp::booter` therefore holds both builds and the check
+confirms each accounts for its own image and neither for the other's.
 
 **The sequence, from NVIDIA's own source.** Disable the context
 requirement; point DMA aperture zero at physical system memory; pull

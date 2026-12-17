@@ -614,22 +614,84 @@ pub mod booter {
     /// version read from the security processor decides which.
     pub const SIGNATURE_BYTES: usize = 384;
 
-    /// The production Booter Load for GA102, as extracted. Written
-    /// down so a different build can be noticed rather than silently
-    /// accepted.
-    pub mod ga102 {
-        pub const IMAGE_BYTES: usize = 60_928;
-        pub const CODE_AT: u32 = 0x100;
-        pub const CODE_BYTES: u32 = 0x8B00;
-        pub const DATA_AT: u32 = 0x8C00;
-        pub const DATA_BYTES: u32 = 0x6200;
+    /// One build of the booter, as extracted.
+    ///
+    /// There is more than one because the booter has to match the
+    /// firmware it boots, and NVIDIA's published source moves on while
+    /// a given firmware release does not. Taking the newest booter and
+    /// pointing it at an older firmware image is a version mismatch
+    /// that would not announce itself: the signature is genuine, so the
+    /// boot ROM accepts it and the failure arrives later wearing
+    /// somebody else's clothes.
+    pub struct Build {
+        pub release: &'static str,
+        pub image: usize,
+        pub code_at: u32,
+        pub code_bytes: u32,
+        pub data_at: u32,
+        pub data_bytes: u32,
         /// Where in the file the signature is patched in.
-        pub const PATCH_AT: u32 = 0x8C10;
-        pub const SIGNATURES: u32 = 2;
-        pub const FUSE_VERSION: u32 = 1;
-        pub const ENGINE_ID: u32 = 1;
-        pub const UCODE_ID: u32 = 3;
+        pub patch_at: u32,
+        pub signatures: u32,
+        pub fuse_version: u32,
+        pub engine_id: u32,
+        pub ucode_id: u32,
     }
+
+    impl Build {
+        /// Whether the descriptor accounts for every byte of the image:
+        /// code, then data, ending at the last byte and nowhere else.
+        pub fn accounts_for_itself(&self) -> bool {
+            (self.code_at + self.code_bytes) == self.data_at
+                && (self.data_at + self.data_bytes) as usize == self.image
+        }
+
+        /// Where the signature sits once the data is in the
+        /// processor's memory: the patch point less where data began.
+        pub fn signature_in_dmem(&self) -> u32 {
+            self.patch_at - self.data_at
+        }
+    }
+
+    /// The build that matches the firmware release on the stick, and
+    /// the one this kernel should use.
+    ///
+    /// Verified two ways: NVIDIA's own 535.113.01 source tree and the
+    /// blob linux-firmware distributes are byte for byte the same
+    /// 58,880 bytes, which is two independent distributions of one
+    /// signed binary agreeing. It also settles which of the two signed
+    /// variants linux-firmware ships - the production one; the
+    /// debug-signed image is the same length and a different file.
+    pub const GA102_535_113_01: Build = Build {
+        release: "535.113.01",
+        image: 58_880,
+        code_at: 0x100,
+        code_bytes: 0x8300,
+        data_at: 0x8400,
+        data_bytes: 0x6200,
+        patch_at: 0x8410,
+        signatures: 2,
+        fuse_version: 1,
+        engine_id: 1,
+        ucode_id: 3,
+    };
+
+    /// What the current published source carries, kept so the
+    /// difference is visible rather than a surprise. Two kilobytes more
+    /// code, everything after it moved, same ids.
+    pub const GA102_CURRENT: Build = Build {
+        release: "current",
+        image: 60_928,
+        code_at: 0x100,
+        code_bytes: 0x8B00,
+        data_at: 0x8C00,
+        data_bytes: 0x6200,
+        patch_at: 0x8C10,
+        signatures: 2,
+        fuse_version: 1,
+        engine_id: 1,
+        ucode_id: 3,
+    };
 
     /// The command written to `DMATRFCMD` for one transfer.
     ///
@@ -661,19 +723,30 @@ pub mod booter {
         v
     }
 
-    /// Whether a descriptor accounts for every byte of its image.
-    pub fn accounts_for(header: &[u32; header::WORDS], image: usize) -> bool {
-        let code_end = header[header::APP_CODE_OFFSET] as usize
-            + header[header::APP_CODE_SIZE] as usize;
-        let data_end = header[header::OS_DATA_OFFSET] as usize
-            + header[header::OS_DATA_SIZE] as usize;
-        code_end == header[header::OS_DATA_OFFSET] as usize && data_end == image
-    }
-
-    /// Where the signature sits once the data is in the processor's
-    /// memory: the patch point less where the data began.
-    pub fn signature_in_dmem(patch_at: u32, data_at: u32) -> u32 {
-        patch_at - data_at
+    /// Read a build out of a descriptor and an image size, so a blob
+    /// on disk can be checked against the builds written down above
+    /// rather than trusted because it is the right length.
+    pub fn from_header(
+        release: &'static str,
+        header: &[u32; header::WORDS],
+        image: usize,
+        patch_at: u32,
+        meta: &[u32; 3],
+        signatures: u32,
+    ) -> Build {
+        Build {
+            release,
+            image,
+            code_at: header[header::APP_CODE_OFFSET],
+            code_bytes: header[header::APP_CODE_SIZE],
+            data_at: header[header::OS_DATA_OFFSET],
+            data_bytes: header[header::OS_DATA_SIZE],
+            patch_at,
+            signatures,
+            fuse_version: meta[patch::FUSE_VERSION],
+            engine_id: meta[patch::ENGINE_ID],
+            ucode_id: meta[patch::UCODE_ID],
+        }
     }
 }
 

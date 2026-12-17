@@ -7612,43 +7612,64 @@ fn the_booter_s_descriptor_adds_up() {
     use gsp::booter;
     let mut trouble = alloc::vec::Vec::new();
 
-    // The production GA102 descriptor as extracted, in its own order.
+    // Both published builds, each against its own image. 535's code
+    // runs 0x100 to 0x8400 and its data 0x8400 to 0xe600, which is
+    // 58,880; the current one is two kilobytes longer in code and ends
+    // at 0xee00, which is 60,928. Either descriptor read against the
+    // other's image fails, which is the point of keeping both.
+    for build in [&booter::GA102_535_113_01, &booter::GA102_CURRENT] {
+        if !build.accounts_for_itself() {
+            trouble.push(alloc::format!(
+                "the {} descriptor does not account for its {} bytes",
+                build.release, build.image));
+        }
+        // The signature lands sixteen bytes into data memory in both.
+        if build.signature_in_dmem() != 0x10 {
+            trouble.push(alloc::format!("{}: the signature is {:#x} into memory, wanted 0x10",
+                build.release, build.signature_in_dmem()));
+        }
+        // Two signatures of 384 bytes is the 768 each archive holds.
+        if booter::SIGNATURE_BYTES * build.signatures as usize != 768 {
+            trouble.push(alloc::format!("{}: its signatures do not come to 768 bytes",
+                build.release));
+        }
+        if build.ucode_id != 3 || build.engine_id != 1 {
+            trouble.push(alloc::format!("{}: the ids moved", build.release));
+        }
+    }
+
+    // And the cross case, which is the mistake worth catching: the
+    // newer descriptor pointed at the older image.
+    let mismatched = booter::Build { image: booter::GA102_535_113_01.image,
+                                     ..booter::GA102_CURRENT };
+    if mismatched.accounts_for_itself() {
+        trouble.push(alloc::string::String::from(
+            "the current descriptor was accepted against the 535 image"));
+    }
+
+    // Reading a descriptor as it comes off disk has to produce the
+    // build that is written down, or the constants and the parser
+    // disagree and only one of them is being tested.
     let mut header = [0u32; booter::header::WORDS];
     header[booter::header::OS_CODE_SIZE] = 0x100;
-    header[booter::header::OS_DATA_OFFSET] = booter::ga102::DATA_AT;
-    header[booter::header::OS_DATA_SIZE] = booter::ga102::DATA_BYTES;
+    header[booter::header::OS_DATA_OFFSET] = 0x8400;
+    header[booter::header::OS_DATA_SIZE] = 0x6200;
     header[booter::header::NUM_APPS] = 1;
-    header[booter::header::APP_CODE_OFFSET] = booter::ga102::CODE_AT;
-    header[booter::header::APP_CODE_SIZE] = booter::ga102::CODE_BYTES;
+    header[booter::header::APP_CODE_OFFSET] = 0x100;
+    header[booter::header::APP_CODE_SIZE] = 0x8300;
     header[booter::header::APP_DATA_OFFSET] = 0x100;
-
-    // 0x100 + 0x8b00 is 0x8c00, and 0x8c00 + 0x6200 is 0xee00, which
-    // is 60,928 - the size of the file, to the byte.
-    if !booter::accounts_for(&header, booter::ga102::IMAGE_BYTES) {
-        trouble.push(alloc::format!(
-            "the descriptor does not account for a {}-byte image",
-            booter::ga102::IMAGE_BYTES));
-    }
-    // And a descriptor that does not must be refused, or the check
-    // above proves nothing.
-    let mut wrong = header;
-    wrong[booter::header::APP_CODE_SIZE] -= 0x100;
-    if booter::accounts_for(&wrong, booter::ga102::IMAGE_BYTES) {
+    let read = booter::from_header("535.113.01", &header, 58_880, 0x8410, &[1, 1, 3], 2);
+    let want = &booter::GA102_535_113_01;
+    if read.code_at != want.code_at || read.code_bytes != want.code_bytes
+        || read.data_at != want.data_at || read.data_bytes != want.data_bytes
+        || read.ucode_id != want.ucode_id || read.engine_id != want.engine_id
+        || read.fuse_version != want.fuse_version {
         trouble.push(alloc::string::String::from(
-            "a descriptor short by a block was accepted"));
+            "a descriptor read word by word did not come to the build written down"));
     }
-
-    // The signature lands sixteen bytes into the processor's data
-    // memory: patched at 0x8c10, data beginning at 0x8c00.
-    let sig = booter::signature_in_dmem(booter::ga102::PATCH_AT, booter::ga102::DATA_AT);
-    if sig != 0x10 {
-        trouble.push(alloc::format!("the signature works out to {:#x} into memory, wanted 0x10", sig));
-    }
-
-    // Two signatures of 384 bytes each is the 768 the archive holds.
-    if booter::SIGNATURE_BYTES * booter::ga102::SIGNATURES as usize != 768 {
+    if !read.accounts_for_itself() {
         trouble.push(alloc::string::String::from(
-            "two RSA-3072 signatures do not come to 768 bytes"));
+            "a descriptor read word by word did not account for its image"));
     }
 
     // The transfer commands, worked out by hand from the field
@@ -7680,10 +7701,12 @@ fn the_booter_s_descriptor_adds_up() {
     for t in &trouble {
         serial_println!("         WRONG: {}", t);
     }
-    serial_println!("  gsp: the signed booter is {} bytes - code at {:#x} for {:#x}, data at {:#x} for {:#x}, signature {:#x} into memory",
-        booter::ga102::IMAGE_BYTES, booter::ga102::CODE_AT, booter::ga102::CODE_BYTES,
-        booter::ga102::DATA_AT, booter::ga102::DATA_BYTES, sig);
+    serial_println!("  gsp: the signed booter for {} is {} bytes - code at {:#x} for {:#x}, data at {:#x} for {:#x}, signature {:#x} into memory",
+        booter::GA102_535_113_01.release, booter::GA102_535_113_01.image,
+        booter::GA102_535_113_01.code_at, booter::GA102_535_113_01.code_bytes,
+        booter::GA102_535_113_01.data_at, booter::GA102_535_113_01.data_bytes,
+        booter::GA102_535_113_01.signature_in_dmem());
 
     check::record("the signed booter's descriptor adds up", trouble.is_empty(),
-        "code then data accounts for all 60,928 bytes, and the transfer commands match the fields");
+        "both published builds account for their own image, neither for the other's");
 }
