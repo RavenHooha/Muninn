@@ -2383,6 +2383,30 @@ fn a_stream_runs(
     // have two side by side - this kernel's, and one taken after the
     // vendor's own driver has configured the part. A baseline is
     // worthless until the day it isn't.
+    // And the state everything else was found in, before this writes
+    // any of it.
+    //
+    // Captured here because four lines further down `route` sets pin
+    // controls and amplifier enables, and after that the answer to
+    // "what did the firmware leave" is "whatever this kernel just
+    // wrote". The coefficient dump below had this right and the rest
+    // of the codec did not - which would have mattered, because an
+    // amplifier switched on through a general purpose wire leaves its
+    // evidence in exactly these registers and not in those.
+    let (count, mask, dir, data) = audio::gpio(hda, graph);
+    serial_println!("       as found: {} gpio pin(s), enabled {:#04x}, outputs {:#04x}, driving {:#04x}", count, mask, dir, data);
+    for w in &graph.widgets {
+        if w.pin.is_none() {
+            continue;
+        }
+        let control = audio::pin_control(hda, graph, w.node);
+        let eapd = audio::pin_eapd(hda, graph, w.node);
+        let power = audio::power_state(hda, graph, w.node);
+        if control != 0 || eapd != 0 {
+            serial_println!("       as found: pin {:2} control {:#04x}, amp {:#04x}, power {:#04x}", w.node, control, eapd, power);
+        }
+    }
+
     if let Some(node) = audio::coef_node(graph) {
         serial_println!("       codec's private registers at node {:#04x}:", node);
         for row in 0..8u16 {

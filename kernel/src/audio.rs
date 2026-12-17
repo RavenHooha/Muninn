@@ -869,6 +869,21 @@ pub fn set_gpio(c: &mut Controller, g: &Graph, mask: u32, dir: u32, data: u32)
     (mask, dir, data)
 }
 
+/// What a pin is set to, read rather than assumed.
+pub fn pin_control(c: &mut Controller, g: &Graph, pin: u8) -> u32 {
+    c.verb(g.codec, pin, GET_PIN_CONTROL, 0).unwrap_or(0) & 0xFF
+}
+
+/// Whether its external amplifier is on.
+pub fn pin_eapd(c: &mut Controller, g: &Graph, pin: u8) -> u32 {
+    c.verb(g.codec, pin, GET_EAPD, 0).unwrap_or(0) & 0xFF
+}
+
+/// What power state a widget is in: what it was told, and what it is.
+pub fn power_state(c: &mut Controller, g: &Graph, node: u8) -> u32 {
+    c.verb(g.codec, node, GET_POWER_STATE, 0).unwrap_or(0) & 0xFF
+}
+
 /// Which widget the processing coefficients are reached through.
 ///
 /// Node `0x20` if it is a vendor-defined widget, which is Realtek's

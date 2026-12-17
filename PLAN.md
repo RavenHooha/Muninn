@@ -767,6 +767,47 @@ What is left: an interrupt instead of a poll, refilling the buffer
 while it plays rather than looping it, and a device a program can
 open. None of that is hard in the way the graphics driver is hard.
 
+#### The second pair of speakers, and where that stopped
+
+This laptop declares two speaker devices. Pin 20 is configuration
+default `0x90170110` and pin 23 is `0x90170120` - speaker, internal,
+other analogue, sequence zero, identical in every field but the
+association. Both are driven. Pin 23 plays. Pin 20 produces a faint
+click when the stream starts and stops and nothing in between, which
+means it reaches a real transducer through an amplifier that is not
+switched on.
+
+Everything reachable has been tried, and each of these is a measured
+answer rather than an attempt that failed:
+
+- **The amplifier enable bit.** Set. Reads back set.
+- **Balanced output.** Not implemented on that pin - writing bit 0
+  reads back zero, and `0x03` and `0x07` both read `0x02`. That is the
+  pin saying it has no such mode.
+- **All three of the codec's general purpose wires**, each driven high,
+  each driven low, all three high, all three low. Eight states, every
+  one confirmed latching in the readback, every one silent.
+- **An I2C amplifier.** There is none. No `CSC3551`, no `TAS2781`,
+  nothing on the I2C controllers; the only `SPKR` device in the tables
+  is `PNP0800`, the legacy beeper.
+- **An ACPI method.** `\_SB_.PCI0.GP17.AZAL` contains an `_ADR` and
+  nothing else. The firmware describes where the controller is and
+  says nothing about what is behind it.
+- **What the vendor's driver leaves behind.** Windows, then a restart
+  without cutting power, then this kernel - which no longer resets a
+  controller it finds running, and found this one running. All 128 of
+  the codec's private registers came back byte for byte identical to
+  the cold-boot baseline. Either the platform resets the codec at POST
+  so nothing survives to be read, which the identical values suggest,
+  or the configuration is not kept there.
+
+So it is not a mystery about what to try next. It is a question that
+needs information from outside this machine: what the vendor's driver
+writes for this exact model, which on a Realtek part means a list of
+private register values that exists in one place and is not derivable.
+
+The sound works. This is the woofers.
+
 ### What a graphics driver will need, and what of it exists
 
 FreeBSD's compatibility layer works because the kernel underneath it
