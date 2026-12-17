@@ -993,6 +993,35 @@ the firmware's logic with the state bits zero because every hardware
 read is stubbed. Under the emulator, which has no `ATKD` at all, it
 says so rather than failing.
 
+**Turning the discrete GPU off, verified.** On the laptop:
+
+```
+\CUMA = 0x0
+asus set dgpu 1
+  was 0x00010000  present, bit clear  -> on
+  firmware notified \_SB_.PCI0.GPP0.PEGP of event 0x81
+  firmware notified \_SB_.PCI0.GPP0.PEGP of event 0x3
+  is now 0x00010001  present, bit set  -> off
+\CUMA = 0x1
+asus set dgpu 0   ->  back to 0x00010000, \CUMA = 0x0
+```
+
+Three independent levels agree: `DSTS` reports the change, the field
+`\CUMA` that `DEVS` writes holds the value, and it reverses. The
+`Notify` of `0x81` is the one the bytecode carries at that site.
+
+Two suspicions died here, both mine. The interpreter's `Notify` was
+never broken - an earlier `event 0x0` came from the `IIA1 == 0` branch,
+a different `Notify` entirely. And the write was never failing: every
+earlier attempt set the device to the value it already had, so nothing
+moved and there was nothing to see. Several boots went into chasing a
+no-op.
+
+What this does is set the firmware's control field and notify the
+card, which is the operating system's half of the transaction.
+Whether the silicon drops power depends on nothing else holding the
+device, and this kernel has no driver attached to it.
+
 ## Reaching the firmware's own variables
 
 Some settings are in no table, no bytecode and behind no ACPI method.

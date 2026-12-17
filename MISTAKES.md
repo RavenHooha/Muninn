@@ -1109,3 +1109,35 @@ conclusion would have been that the feature did not work. The harness
 had no such problem - it compiles from source every run - so the two
 tools disagreed about what "current" meant, and only one of them says
 so out loud.
+
+## Several boots spent chasing a no-op
+
+`asus set dgpu` appeared not to work: the state read the same before
+and after, every time. That produced a hunt through the read path's EC
+gate, a suspicion that the interpreter's `Notify` was evaluating its
+operand wrong, and a new shell command to read fields directly.
+
+The write had been setting the device to the value it already had.
+Nothing moved because nothing was asked to move.
+
+The new command is worth having and the gate was worth understanding,
+so the boots were not wasted - but the reasoning was. Two specific
+errors made it last longer than it should have.
+
+The first was a label that said the opposite of the truth. The device
+is named for what setting it to one *does* - disable - so its state
+bit set means the card is off. Printing "on" for a set bit read
+`0x00010000` off a working graphics card and reported it as off, which
+made a correct reading look like a broken one.
+
+The second was reaching for an interpreter bug on thin evidence. A
+`Notify` of `0x0` where the bytecode at the site I had read says
+`0x81` looked like a wrong operand. It was a different `Notify`, in
+the branch for the other value - which the firmware takes when asked
+to do what it has already done.
+
+What would have found it faster: the first thing to establish about a
+write that appears to do nothing is whether it was a write at all. The
+tool printed "was X ... is now X" several times and that is exactly
+what "you asked for what was already true" looks like. It reads the
+same as a failure and is not one.
