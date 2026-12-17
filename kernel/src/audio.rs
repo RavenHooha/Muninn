@@ -69,6 +69,11 @@ const GET_FORMAT: u32 = 0xA;
 const SET_FORMAT: u32 = 0x2;
 /// Wide: which amplifier, which channels, an index, a mute and a gain.
 const SET_GAIN: u32 = 0x3;
+/// And reading one back, which is a different payload shape: bit 15
+/// picks output over input, bit 13 picks left over right, and the low
+/// four bits are the index. The answer carries the mute in bit 7 and
+/// the gain in the low seven.
+const GET_GAIN: u32 = 0xB;
 /// The codec's own general purpose pins. Not audio at all - they are
 /// wires from the codec to whatever else the manufacturer put on the
 /// board, and on a great many laptops one of them is the enable line
@@ -799,6 +804,22 @@ fn amplify(c: &mut Controller, g: &Graph, node: u8, input: Option<usize>) -> Opt
     Some(gain & 0x7F)
 }
 
+/// What an amplifier is actually set to, asked of the codec.
+///
+/// Every amplifier on the path being unmuted is one of the five
+/// things in this file that gets written and never confirmed, and
+/// after a day of instruments that could not produce a result it is
+/// the obvious hole. A pin whose amplifier reads back muted explains
+/// a speaker that clicks and will not play, and nothing else in the
+/// output would say so.
+pub fn read_amp(c: &mut Controller, g: &Graph, node: u8, output: bool, left: bool)
+    -> Option<(bool, u32)>
+{
+    let payload = (if output { 1 << 15 } else { 0 }) | (if left { 1 << 13 } else { 0 });
+    let v = c.verb16(g.codec, node, GET_GAIN, payload)?;
+    Some((v & 0x80 != 0, v & 0x7F))
+}
+
 /// What gain each widget on a route was given, for printing.
 ///
 /// Every amplifier being unmuted and above zero is one of the five
@@ -821,6 +842,30 @@ pub fn gains(c: &mut Controller, g: &Graph, r: &Route) -> Vec<(u8, u32, u32)> {
         let offset = cap & 0x7F;
         let steps = (cap >> 8) & 0x7F;
         out.push((node, if offset != 0 { offset } else { steps }, steps));
+    }
+    out
+}
+
+/// What every amplifier on a route reads back as, after being set.
+///
+/// Returns the node, then the left and right output amplifiers as
+/// they are - muted or not, and at what step. Written beside what was
+/// asked for, this is the difference between "the unmute was sent"
+/// and "the unmute took".
+pub fn amp_state(c: &mut Controller, g: &Graph, r: &Route)
+    -> Vec<(u8, Option<(bool, u32)>, Option<(bool, u32)>)>
+{
+    let mut out = Vec::new();
+    for node in r.nodes() {
+        let Some(w) = g.widget(node) else { continue };
+        if !w.out_amp() {
+            continue;
+        }
+        out.push((
+            node,
+            read_amp(c, g, node, true, true),
+            read_amp(c, g, node, true, false),
+        ));
     }
     out
 }

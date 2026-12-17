@@ -2370,6 +2370,12 @@ fn a_stream_runs(
                 p.config, p.association(), p.sequence()),
             None => alloc::string::String::new(),
         };
+        // The raw pin capabilities too, for the same reason as the
+        // other two raw words on this line.
+        let caps = match w.pin {
+            Some(p) => alloc::format!("  pincap {:#010x}", p.caps),
+            None => alloc::string::String::new(),
+        };
         // The raw capability word as well as what was made of it.
         // Decoding discards whatever the reader did not know to look
         // for, and the field that mattered last time - which of two
@@ -2377,7 +2383,8 @@ fn a_stream_runs(
         // being discarded. Printing the original is how the next one
         // stays visible.
         serial_println!("         node {:2}: {:<14} {}ch  caps {:#010x}  from {:?}{}",
-            w.node, w.kind.name(), w.channels, w.caps, w.inputs, pin);
+            w.node, w.kind.name(), w.channels, w.caps, w.inputs,
+            alloc::format!("{}{}", pin, caps));
     }
     for path in &route.paths {
         serial_println!("       playback path: converter {} -> {:?} -> pin {}",
@@ -2458,6 +2465,23 @@ fn a_stream_runs(
         check::record("a stream runs", false,
             "the converter would not take the format or the stream tag");
         return;
+    }
+
+    // What the amplifiers actually say, now that they have been told.
+    //
+    // Written and never confirmed is how five of the seven settings
+    // in this path have always been, and this is the one of those five
+    // the codec will answer for. A pin that reads back muted after
+    // being unmuted explains a speaker that clicks and will not play,
+    // and nothing else printed anywhere would have said so.
+    for (node, left, right) in audio::amp_state(hda, graph, route) {
+        let show = |v: Option<(bool, u32)>| match v {
+            Some((muted, gain)) => alloc::format!("{} at {}",
+                if muted { "MUTED" } else { "open" }, gain),
+            None => alloc::string::String::from("no answer"),
+        };
+        serial_println!("       node {:2} output amp: left {}, right {}",
+            node, show(left), show(right));
     }
 
     hda.clear_status(index);
