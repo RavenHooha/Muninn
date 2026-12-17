@@ -7,3 +7,9 @@ target/heka-disk.img
 # Python leaves these beside a tool it imported.
 __pycache__/
 *.pyc
+
+# Vendor firmware. Redistributable, and not ours to carry in a source
+# repository: these are tens of megabytes of signed binaries that
+# anyone can fetch from linux-firmware, and committing them would put
+# NVIDIA blobs in a GPL-3 tree for no benefit.
+firmware/

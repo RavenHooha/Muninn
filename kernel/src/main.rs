@@ -3138,6 +3138,65 @@ fn the_card_s_message_queues_add_up() {
             "the queue offsets forgot the padding after the entry count"));
     }
 
+    // The structure the signed booter reads. Its own comment says it
+    // is padded to exactly 256 bytes, so a transcription adding up to
+    // anything else has dropped or invented a field - which is the only
+    // cross-check available without a compiler for the original.
+    if gsp::wpr::BYTES != 256 {
+        trouble.push(alloc::format!("the booter's structure is {} bytes, not 256",
+            gsp::wpr::BYTES));
+    }
+    if gsp::wpr::VERIFIED + 8 != gsp::wpr::BYTES {
+        trouble.push(alloc::string::String::from(
+            "the verified word is not the last thing in the structure"));
+    }
+    // Everything from the magic to the boot count is a 64-bit field,
+    // so they must step by eight with no gaps.
+    let eights = [
+        gsp::wpr::MAGIC, gsp::wpr::REVISION, gsp::wpr::RADIX3_ELF_ADDR,
+        gsp::wpr::RADIX3_ELF_SIZE, gsp::wpr::BOOTLOADER_ADDR,
+        gsp::wpr::BOOTLOADER_SIZE, gsp::wpr::BOOTLOADER_CODE_OFF,
+        gsp::wpr::BOOTLOADER_DATA_OFF, gsp::wpr::BOOTLOADER_MANIFEST_OFF,
+        gsp::wpr::SIGNATURE_ADDR, gsp::wpr::SIGNATURE_SIZE,
+        gsp::wpr::FW_RSVD_START, gsp::wpr::NON_WPR_HEAP_OFF,
+        gsp::wpr::NON_WPR_HEAP_SIZE, gsp::wpr::WPR_START, gsp::wpr::HEAP_OFF,
+        gsp::wpr::HEAP_SIZE, gsp::wpr::FW_OFF, gsp::wpr::BOOT_BIN_OFF,
+        gsp::wpr::FRTS_OFF, gsp::wpr::FRTS_SIZE, gsp::wpr::WPR_END,
+        gsp::wpr::FB_SIZE, gsp::wpr::VGA_WORKSPACE_OFF,
+        gsp::wpr::VGA_WORKSPACE_SIZE, gsp::wpr::BOOT_COUNT,
+    ];
+    for pair in eights.windows(2) {
+        if pair[1] != pair[0] + 8 {
+            trouble.push(alloc::format!(
+                "a 64-bit field at {:#x} is followed by one at {:#x}", pair[0], pair[1]));
+        }
+    }
+    // The second union packs an address, two 16-bit offsets and five
+    // 32-bit fields. The code offset landing at 0xdc rather than
+    // anywhere a reader would guess is the whole point of writing the
+    // offsets down.
+    if gsp::wpr::ELF_CODE_OFF != 0xDC || gsp::wpr::ELF_DATA_OFF != 0xE0 {
+        trouble.push(alloc::string::String::from(
+            "the code and data offsets are not where the union puts them"));
+    }
+
+    // The table the card's own processor walks to find its firmware.
+    // Thirty-eight megabytes is 9,288 pages, which needs nineteen
+    // bottom-level pages, one above them, and one above that.
+    let (shape, leaves) = gsp::radix3_shape(38_043_648);
+    if leaves != 9288 || shape != [1, 1, 19] {
+        trouble.push(alloc::format!(
+            "the image needs {:?} table pages for {} image pages", shape, leaves));
+    }
+    // And the degenerate case, where an off-by-one in a division that
+    // rounds up would show.
+    let (small, one) = gsp::radix3_shape(4096);
+    if one != 1 || small != [1, 1, 1] {
+        trouble.push(alloc::format!("one page needs {:?} tables, wanted [1, 1, 1]", small));
+    }
+    serial_println!("       the booter's structure is {} bytes; a {} MiB image needs {:?} pages of table for {} pages of firmware",
+        gsp::wpr::BYTES, 38_043_648 / (1024 * 1024), shape, leaves);
+
     for t in &trouble {
         serial_println!("         WRONG: {}", t);
     }

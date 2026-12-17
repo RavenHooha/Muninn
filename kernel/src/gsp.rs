@@ -236,3 +236,110 @@ pub fn header(function: u32, sequence: u32, data: usize) -> [u32; 8] {
         0, // the spare union
     ]
 }
+
+// ---- what the booter is told -----------------------------------------
+
+/// `GspFwWprMeta` - the structure the signed booter reads to find
+/// everything else.
+///
+/// Transcribed field by field from NVIDIA's MIT-licensed header. The
+/// offsets below were worked out by hand from the declaration and come
+/// to exactly 256 bytes, which is what the structure's own comment says
+/// it is padded to - so the transcription agrees with the source about
+/// its own size, which is the one cross-check available without a
+/// compiler for it.
+///
+/// Three things in here are easy to get wrong. The union at `0x48`
+/// means one pair of fields at initial boot and a different pair at
+/// resume. The union at `0xd0` packs a 64-bit address, two 16-bit
+/// offsets and five 32-bit fields into the same bytes as a crash
+/// report queue, which is why `elfCodeOffset` is at `0xdc` rather than
+/// anywhere a reader would guess. And `verified` is written by the
+/// booter, not by us - `0xa0a0a0a0a0a0a0a0` means it agreed to boot.
+pub mod wpr {
+    pub const MAGIC: usize = 0x00;
+    pub const REVISION: usize = 0x08;
+    /// Where the firmware image's page table is, in system memory.
+    pub const RADIX3_ELF_ADDR: usize = 0x10;
+    pub const RADIX3_ELF_SIZE: usize = 0x18;
+    pub const BOOTLOADER_ADDR: usize = 0x20;
+    pub const BOOTLOADER_SIZE: usize = 0x28;
+    pub const BOOTLOADER_CODE_OFF: usize = 0x30;
+    pub const BOOTLOADER_DATA_OFF: usize = 0x38;
+    pub const BOOTLOADER_MANIFEST_OFF: usize = 0x40;
+    /// At a first boot these two; at resume, a heap free-list offset.
+    pub const SIGNATURE_ADDR: usize = 0x48;
+    pub const SIGNATURE_SIZE: usize = 0x50;
+    /// Where the firmware's reserved area begins in the card's memory.
+    pub const FW_RSVD_START: usize = 0x58;
+    pub const NON_WPR_HEAP_OFF: usize = 0x60;
+    pub const NON_WPR_HEAP_SIZE: usize = 0x68;
+    pub const WPR_START: usize = 0x70;
+    pub const HEAP_OFF: usize = 0x78;
+    pub const HEAP_SIZE: usize = 0x80;
+    pub const FW_OFF: usize = 0x88;
+    pub const BOOT_BIN_OFF: usize = 0x90;
+    /// The frame buffer's reserved tail, which the security binary
+    /// establishes before anything else may use the memory.
+    pub const FRTS_OFF: usize = 0x98;
+    pub const FRTS_SIZE: usize = 0xA0;
+    pub const WPR_END: usize = 0xA8;
+    pub const FB_SIZE: usize = 0xB0;
+    pub const VGA_WORKSPACE_OFF: usize = 0xB8;
+    pub const VGA_WORKSPACE_SIZE: usize = 0xC0;
+    pub const BOOT_COUNT: usize = 0xC8;
+    /// The second union. These five are 32-bit and share bytes with a
+    /// crash report queue.
+    pub const ELF_CODE_OFF: usize = 0xDC;
+    pub const ELF_DATA_OFF: usize = 0xE0;
+    pub const ELF_CODE_SIZE: usize = 0xE4;
+    pub const ELF_DATA_SIZE: usize = 0xE8;
+    pub const LS_UCODE_VERSION: usize = 0xEC;
+    pub const HEAP_VF_PARTITIONS: usize = 0xF0;
+    /// Written by the booter. Not by us.
+    pub const VERIFIED: usize = 0xF8;
+    pub const BYTES: usize = 0x100;
+
+    /// What `verified` reads when the booter has agreed.
+    pub const VERIFIED_YES: u64 = 0xa0a0_a0a0_a0a0_a0a0;
+}
+
+// ---- the table the card's own processor walks -------------------------
+
+/// How the firmware image is described to GSP's memory unit.
+///
+/// Three levels of bare physical addresses - no valid bit, no flags,
+/// nothing but a page address per entry, which is unusual enough to be
+/// worth saying out loud. Each level is one page of eight-byte entries,
+/// so five hundred and twelve of them, and the bottom level names the
+/// pages of the image itself.
+///
+/// A thirty-eight megabyte image is 9,288 pages. That needs nineteen
+/// pages at the bottom level, one above them, and one above that:
+/// twenty-one pages of table to describe thirty-seven megabytes of
+/// firmware.
+pub struct Radix3 {
+    /// The three levels, outermost first. Each is a physical address.
+    pub levels: [u64; 3],
+    /// How many pages of table each level occupies.
+    pub pages: [usize; 3],
+    /// How many pages of image are described.
+    pub leaves: usize,
+}
+
+/// Entries that fit in one page of a level.
+pub const PER_LEVEL: usize = PAGE as usize / 8;
+
+/// How many pages each level of a radix3 table needs for an image of
+/// this size.
+///
+/// Worked out from the bottom up, because that is the direction the
+/// sizes depend on each other: the number of image pages decides how
+/// many bottom-level pages there are, which decides the level above.
+pub fn radix3_shape(bytes: usize) -> ([usize; 3], usize) {
+    let leaves = bytes.div_ceil(PAGE as usize);
+    let lvl2 = leaves.div_ceil(PER_LEVEL).max(1);
+    let lvl1 = lvl2.div_ceil(PER_LEVEL).max(1);
+    let lvl0 = lvl1.div_ceil(PER_LEVEL).max(1);
+    ([lvl0, lvl1, lvl2], leaves)
+}
