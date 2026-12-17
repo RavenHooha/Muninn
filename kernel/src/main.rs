@@ -2202,8 +2202,9 @@ fn a_large_window_maps(
         return;
     };
 
-    serial_println!("  aperture: {:02x}:{:02x}.{} bar{} - {:#x}, {} KiB, {} entries ({} huge)",
-        d.at.bus, d.at.device, d.at.function, n, phys, size / 1024, a.entries, a.huge);
+    serial_println!("  aperture: {:02x}:{:02x}.{} bar{} - {:#x}, {} MiB, {} entries ({} giant, {} huge)",
+        d.at.bus, d.at.device, d.at.function, n, phys,
+        size / (1024 * 1024), a.entries, a.giant, a.huge);
 
     // The same bytes, two ways. The kernel maps all of physical memory
     // at an offset; this maps one window of it somewhere else. If the
@@ -2224,11 +2225,11 @@ fn a_large_window_maps(
 
     let big_enough = size >= 2 * 1024 * 1024;
     serial_println!("    {} and the direct mapping {}",
-        if big_enough { "huge pages used" } else { "window below 2 MiB, small pages" },
+        if big_enough { "large pages used" } else { "window below 2 MiB, small pages" },
         if agree { "agree" } else { "DISAGREE" });
 
     check::record("a large device window maps",
-        agree && (!big_enough || a.huge > 0),
+        agree && (!big_enough || a.huge + a.giant > 0),
         "a whole BAR mapped, with 2 MiB pages where it could, reading the same as the direct mapping");
 }
 

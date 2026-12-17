@@ -38,17 +38,21 @@
 //! than obviously broken.
 
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size2MiB, Size4KiB,
+    FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size1GiB, Size2MiB, Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
 /// Where device apertures are mapped. Clear of every driver's own
 /// window and of the heap.
 const WINDOW: u64 = 0x_7800_0000_0000;
-/// How much address space each aperture is given. Two gigabytes, which
-/// is more than any consumer card's BAR and costs nothing unused -
-/// address space is not memory.
-const STRIDE: u64 = 2 * 1024 * 1024 * 1024;
+/// How much address space each aperture is given.
+///
+/// Was two gigabytes, on the reasoning that no consumer card's BAR is
+/// larger. The card this is for has one of eight: its BAR1 is the
+/// whole of video memory addressable at once, which is what resizable
+/// BAR does when firmware turns it on. So: sixteen, and the number is
+/// a guess about hardware rather than a limit worth defending.
+const STRIDE: u64 = 16 * 1024 * 1024 * 1024;
 /// How many can be mapped at once.
 const SLOTS: usize = 16;
 
@@ -90,9 +94,23 @@ pub struct Aperture {
     pub virt: u64,
     pub len: u64,
     /// How many page table entries it cost, which is the number the
-    /// 2 MiB path exists to keep small.
+    /// large-page paths exist to keep small.
     pub entries: usize,
+    /// 2 MiB entries.
     pub huge: usize,
+    /// 1 GiB entries.
+    pub giant: usize,
+}
+
+/// Whether this processor has 1 GiB pages.
+///
+/// Every x86-64 part since about 2008 does, but it is a feature bit
+/// and not an assumption: using a page size the processor does not
+/// have sets a reserved bit in the entry, and the fault that follows
+/// names the address rather than the mistake.
+fn giant_pages_exist() -> bool {
+    let cpuid = unsafe { core::arch::x86_64::__cpuid(0x8000_0001) };
+    cpuid.edx & (1 << 26) != 0
 }
 
 impl Aperture {
@@ -132,14 +150,14 @@ where
     // One mapper, both page sizes. `OffsetPageTable` is both, and
     // asking for two separate ones would mean two mutable borrows of
     // the same table.
-    M: Mapper<Size4KiB> + Mapper<Size2MiB>,
+    M: Mapper<Size4KiB> + Mapper<Size2MiB> + Mapper<Size1GiB>,
 {
     if len == 0 {
         return None;
     }
     let mut taken = TAKEN.lock();
     if let Some((_, virt)) = taken.iter().flatten().find(|(p, _)| *p == phys) {
-        return Some(Aperture { phys, virt: *virt, len, entries: 0, huge: 0 });
+        return Some(Aperture { phys, virt: *virt, len, entries: 0, huge: 0, giant: 0 });
     }
     let slot = taken.iter().position(|e| e.is_none())?;
     let base = WINDOW + slot as u64 * STRIDE;
@@ -151,6 +169,8 @@ where
     let mut done = 0u64;
     let mut small = 0usize;
     let mut huge = 0usize;
+    let mut giant = 0usize;
+    let giants = giant_pages_exist();
 
     while done < len {
         let p = phys + done;
@@ -160,6 +180,28 @@ where
         // much left to map. The virtual side is ours and always will
         // be; the physical side is the device's and almost always is,
         // because a BAR is aligned to its own size.
+        // A gigabyte page first, where it fits. Eight gigabytes of
+        // aperture is eight entries that way, four thousand at 2 MiB,
+        // and two million at 4 KiB.
+        let can_be_giant = giants
+            && p % (1024 * 1024 * 1024) == 0
+            && v % (1024 * 1024 * 1024) == 0
+            && left >= 1024 * 1024 * 1024;
+        if can_be_giant {
+            let page = Page::<Size1GiB>::containing_address(VirtAddr::new(v));
+            let frame = PhysFrame::<Size1GiB>::containing_address(PhysAddr::new(p));
+            match unsafe {
+                Mapper::<Size1GiB>::map_to(mapper, page, frame,
+                    flags | PageTableFlags::HUGE_PAGE, frames)
+            } {
+                Ok(f) => f.flush(),
+                Err(_) => x86_64::instructions::tlb::flush(VirtAddr::new(v)),
+            }
+            giant += 1;
+            done += 1024 * 1024 * 1024;
+            continue;
+        }
+
         let can_be_huge = p % (2 * 1024 * 1024) == 0
             && v % (2 * 1024 * 1024) == 0
             && left >= 2 * 1024 * 1024;
@@ -188,7 +230,11 @@ where
     }
 
     taken[slot] = Some((phys, base));
-    Some(Aperture { phys, virt: base, len, entries: small + huge, huge })
+    Some(Aperture {
+        phys, virt: base, len,
+        entries: small + huge + giant,
+        huge, giant,
+    })
 }
 
 /// How many apertures are mapped, and how much address space they cover.
