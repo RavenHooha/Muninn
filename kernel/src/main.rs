@@ -2895,6 +2895,52 @@ fn the_page_table_entries_are_packed_right() {
     let (low, _) = nvmmu::page_directory(0x1_0000_7000, Aperture::Video, true);
     want(&mut trouble, "an instance block pointer with an offset", low as u64, 0x7000 | 0x400 | 0x800);
 
+    // The walk itself: the levels have to tile the address space with
+    // no gap and no overlap, or an address resolves through the wrong
+    // entry at some level and lands somewhere plausible.
+    for (what, walk) in [("small pages", &nvmmu::SMALL_WALK),
+                         ("big pages", &nvmmu::BIG_WALK)] {
+        for i in 0..walk.len() - 1 {
+            let above = walk[i].shift;
+            let below = walk[i + 1].shift + walk[i + 1].bits;
+            if above != below {
+                trouble.push(alloc::format!(
+                    "{}: {} starts at bit {} but {} ends at {}",
+                    what, walk[i].name, above, walk[i + 1].name, below));
+            }
+        }
+        let top = walk[0].shift + walk[0].bits;
+        if top != nvmmu::ADDRESS_BITS {
+            trouble.push(alloc::format!("{}: the walk covers {} bits, not {}",
+                what, top, nvmmu::ADDRESS_BITS));
+        }
+    }
+
+    // And one address taken apart. Built by hand from the indices
+    // 2, 5, 7, 3, 9 at their respective shifts, so the expected answer
+    // is known before the code is asked for it.
+    let built = (2u64 << 47) | (5 << 38) | (7 << 29) | (3 << 21) | (9 << 12);
+    want(&mut trouble, "an address built from known indices", built, 0x1_0140_E060_9000);
+    let got: alloc::vec::Vec<usize> =
+        nvmmu::SMALL_WALK.iter().map(|l| l.index(built)).collect();
+    if got != alloc::vec![2usize, 5, 7, 3, 9] {
+        trouble.push(alloc::format!("{:#x} split into {:?}, wanted [2, 5, 7, 3, 9]",
+            built, got));
+    }
+
+    // The dual directory holds sixteen-byte entries and everything
+    // else holds eight, which is the one irregularity in the shape.
+    if nvmmu::SMALL_WALK[3].entry != 16 || nvmmu::SMALL_WALK[4].entry != 8 {
+        trouble.push(alloc::string::String::from(
+            "the dual directory is not sixteen bytes an entry"));
+    }
+    // And the big-page leaf is a 256-byte table, which is why its
+    // address is stored shifted by eight rather than twelve.
+    if nvmmu::BIG_WALK[4].table != 0x100 {
+        trouble.push(alloc::string::String::from(
+            "the big page table is not 256 bytes"));
+    }
+
     for t in &trouble {
         serial_println!("         WRONG: {}", t);
     }

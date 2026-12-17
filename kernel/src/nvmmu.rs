@@ -164,6 +164,94 @@ pub fn dual_directory(
     (low, high)
 }
 
+/// One level of the table the unit walks.
+pub struct Level {
+    /// The lowest virtual address bit this level's index starts at.
+    pub shift: u32,
+    /// How many bits of address it consumes.
+    pub bits: u32,
+    /// Bytes per entry at this level.
+    pub entry: usize,
+    /// How large the whole table is.
+    pub table: usize,
+    pub name: &'static str,
+}
+
+impl Level {
+    /// Which entry of this level an address selects.
+    pub fn index(&self, va: u64) -> usize {
+        ((va >> self.shift) & ((1 << self.bits) - 1)) as usize
+    }
+
+    /// How many entries it holds.
+    pub fn entries(&self) -> usize {
+        1 << self.bits
+    }
+}
+
+/// How much virtual address the whole walk covers.
+///
+/// Forty-nine bits, which is not a round number and is the sum of the
+/// levels rather than a choice: two at the top, nine, nine, eight, and
+/// then either nine for four-kilobyte pages or five for sixty-four.
+/// Both add to the same total, which is the arithmetic that makes the
+/// two leaf shapes interchangeable under one directory.
+pub const ADDRESS_BITS: u32 = 49;
+
+/// The walk for four-kilobyte pages, outermost first.
+///
+/// The structure is not in NVIDIA's register reference - that file
+/// gives the entry formats and stops. It is from the implementation in
+/// the nouveau driver, which is GPL-2 and therefore read for facts
+/// rather than copied: these are five numbers describing hardware, and
+/// the table below was written from them rather than lifted.
+pub const SMALL_WALK: [Level; 5] = [
+    Level { shift: 47, bits: 2, entry: 8, table: 0x1000, name: "the root" },
+    Level { shift: 38, bits: 9, entry: 8, table: 0x1000, name: "a directory" },
+    Level { shift: 29, bits: 9, entry: 8, table: 0x1000, name: "a directory" },
+    // Sixteen bytes an entry, because this level's entries are the
+    // dual kind: a pointer to a big-page table and a pointer to a
+    // small-page table side by side.
+    Level { shift: 21, bits: 8, entry: 16, table: 0x1000, name: "the dual directory" },
+    Level { shift: 12, bits: 9, entry: 8, table: 0x1000, name: "the page table" },
+];
+
+/// The walk for sixty-four-kilobyte pages.
+///
+/// Identical above the leaf, and the leaf is a *smaller* table than
+/// the small-page one - thirty-two entries of eight bytes, 256 bytes
+/// in total. That is why the dual directory stores the big-page
+/// address shifted by eight rather than twelve: the table it points at
+/// is only aligned to 256.
+pub const BIG_WALK: [Level; 5] = [
+    Level { shift: 47, bits: 2, entry: 8, table: 0x1000, name: "the root" },
+    Level { shift: 38, bits: 9, entry: 8, table: 0x1000, name: "a directory" },
+    Level { shift: 29, bits: 9, entry: 8, table: 0x1000, name: "a directory" },
+    Level { shift: 21, bits: 8, entry: 16, table: 0x1000, name: "the dual directory" },
+    Level { shift: 16, bits: 5, entry: 8, table: 0x0100, name: "the big page table" },
+];
+
+/// The big page size this kernel uses.
+///
+/// Sixty-four kilobytes. The instance block's `BIG_PAGE_SIZE` bit
+/// distinguishes it from 128 KiB, and the published references define
+/// the bit without saying which generations offer which - nothing read
+/// so far describes a 128 KiB walk at all, so this is the one that is
+/// known to exist rather than the one that is larger.
+pub const BIG_PAGE: u64 = 64 * 1024;
+
+/// Whether an address can be mapped with a two-megabyte page.
+///
+/// The dual directory's entries can themselves be leaves - the format
+/// has `IS_PTE` at bit zero at every level - so a two-megabyte region
+/// needs no page table under it at all. That saves a table per two
+/// megabytes, which for a framebuffer is the difference between a
+/// handful of entries and a thousand.
+pub fn two_meg_possible(va: u64, physical: u64, bytes: u64) -> bool {
+    const TWO_MEG: u64 = 2 * 1024 * 1024;
+    va % TWO_MEG == 0 && physical % TWO_MEG == 0 && bytes >= TWO_MEG
+}
+
 /// Field positions in the instance block, in dwords from its start.
 ///
 /// The block is one 4 KiB page. The first 128 dwords are the host's
