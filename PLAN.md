@@ -950,6 +950,49 @@ read as strings, and the `Device_ID` for the multiplexer. Both are in
 the 13,774 bytes already decoded.
 
 
+## The vendor interface
+
+`WMNB` is callable now, which was the point of stage three.
+
+Its convention came out of its own bytecode and from nowhere else:
+`Arg0` is an instance number it ignores, `Arg1` is four characters
+packed little-endian into an integer, and `Arg2` is a twenty-byte
+buffer the method carves into five 32-bit fields. Twelve codes exist;
+ten are thin wrappers and two matter - `DSTS` reads a device's state
+and `DEVS` writes one, each dispatching again on the first field, the
+device id.
+
+Which devices exist is a fact about this firmware, read back out of
+the bytecode rather than from any list: **109 ids in the `DSTS` chain,
+57 in `DEVS`**. The Rust reader and an independent scan written
+separately agree on both numbers and on every id checked.
+
+| device | id | read | write |
+|--------|-----|------|-------|
+| graphics multiplexer | `0x00090016` | yes | **no** |
+| discrete GPU power | `0x00090020` | yes | yes |
+| external GPU enable | `0x00090019` | yes | yes |
+
+The multiplexer appears exactly once in 228 kilobytes of bytecode and
+it is a read, which is why moving it needs the firmware variable
+instead. The discrete GPU's power does not - so `asus set 0x00090020 1`
+turns the card off through the firmware's own method.
+
+Reads and writes are deliberately asymmetric. `asus` and `asus read`
+are free and tell the truth about absent hardware: a device that is
+not fitted answers without its presence bit, which is different from
+one that is fitted and off. A write needs the word `set` and an
+explicit value, and is refused for any id not in this firmware's
+`DEVS` chain - so a write to the multiplexer declines rather than
+quietly doing nothing.
+
+Verified off the machine against the laptop's own tables: a `DSTS`
+call runs end to end - through `WMNB`, past the `Arg1` dispatch, into
+the device branch - and returns `0x00010000`, the presence bit set by
+the firmware's logic with the state bits zero because every hardware
+read is stubbed. Under the emulator, which has no `ATKD` at all, it
+says so rather than failing.
+
 ## Reaching the firmware's own variables
 
 Some settings are in no table, no bytecode and behind no ACPI method.

@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod acpi;
 pub mod asn1;
+pub mod asus;
 pub mod apic;
 pub mod aml;
 pub mod bench;

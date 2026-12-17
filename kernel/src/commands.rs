@@ -46,6 +46,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | run <name> | trace <name>] - the firmware's bytecode, read or run", run: aml_cmd },
+    Command { name: "asus", help: "asus [list | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
@@ -1691,5 +1692,105 @@ fn suggest(f: &crate::uefi::Firmware, name: &str) {
         for n in &close {
             crate::println!("    {}", n);
         }
+    }
+}
+
+/// The vendor interface, through the firmware's own WMNB method.
+///
+/// Reads are free: `DSTS` on a device id reports its state and tells
+/// the truth about devices this machine does not have. Writes go
+/// through `DEVS` and change hardware, so they take the word `set` and
+/// an explicit value rather than happening because an id was typed.
+fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
+    let Some(rsdp) = crate::acpi::rsdp() else {
+        crate::println!("  the firmware gave no root pointer");
+        return;
+    };
+    let mut space = crate::aml::load_everything(crate::memory::phys_offset(), rsdp);
+    let mut machine = crate::aml::Real::new(crate::memory::phys_offset());
+
+    if space.find("\\_SB.ATKD.WMNB").is_none() {
+        crate::println!("  this firmware has no \\_SB.ATKD.WMNB - nothing to call.");
+        return;
+    }
+
+    match (words.first().copied(), words.get(1), words.get(2)) {
+        // Every device the firmware's own dispatch chains mention,
+        // with what each one answers right now.
+        (Some("list"), _, _) | (None, _, _) => {
+            let readable = crate::asus::devices(&space, crate::asus::DSTS);
+            let writable = crate::asus::devices(&space, crate::asus::DEVS);
+            crate::println!("  {} devices can be read, {} can be written",
+                readable.len(), writable.len());
+            let mut present = 0;
+            for id in &readable {
+                match crate::asus::read(&mut space, &mut machine, *id) {
+                    Ok(a) => {
+                        if a.present() { present += 1 }
+                        let w = if writable.contains(id) { "rw" } else { "r " };
+                        match crate::asus::describe(*id) {
+                            Some(what) => crate::println!("    {:#010x} {} {}   {}",
+                                id, w, a.text(), what),
+                            None if a.present() =>
+                                crate::println!("    {:#010x} {} {}", id, w, a.text()),
+                            None => {}
+                        }
+                    }
+                    Err(e) => crate::println!("    {:#010x}    {}", id, e.text()),
+                }
+            }
+            crate::println!("  {} of them are fitted on this machine", present);
+            crate::println!("  (ids with nothing fitted are hidden; `asus read <id>` shows any)");
+        }
+        (Some("read"), Some(id), _) => match parse_u32(id) {
+            Some(id) => match crate::asus::read(&mut space, &mut machine, id) {
+                Ok(a) => {
+                    crate::println!("  {:#010x} = {}", id, a.text());
+                    if let Some(what) = crate::asus::describe(id) {
+                        crate::println!("    {}", what);
+                    }
+                }
+                Err(e) => crate::println!("  {}", e.text()),
+            },
+            None => crate::println!("  could not read {:?} as a number", id),
+        },
+        (Some("set"), Some(id), Some(value)) => {
+            let (Some(id), Some(value)) = (parse_u32(id), parse_u32(value)) else {
+                crate::println!("  could not read those as numbers");
+                return;
+            };
+            if !crate::asus::devices(&space, crate::asus::DEVS).contains(&id) {
+                crate::println!("  {:#010x} is not in this firmware's DEVS chain - \
+                                 it cannot be written", id);
+                return;
+            }
+            let before = crate::asus::read(&mut space, &mut machine, id);
+            if let Ok(a) = before {
+                crate::println!("  {:#010x} was {}", id, a.text());
+            }
+            match crate::asus::set(&mut space, &mut machine, id, value) {
+                Ok(a) => {
+                    crate::println!("  DEVS answered {:#010x}", a.raw);
+                    // The write is a request. What the device says
+                    // afterwards is the answer.
+                    match crate::asus::read(&mut space, &mut machine, id) {
+                        Ok(a) => crate::println!("  {:#010x} is now {}", id, a.text()),
+                        Err(e) => crate::println!("  could not read it back: {}", e.text()),
+                    }
+                }
+                Err(e) => crate::println!("  {}", e.text()),
+            }
+        }
+        _ => crate::println!("  asus [list | read <id> | set <id> <value>]"),
+    }
+}
+
+/// A number written as decimal or as hex with 0x in front.
+fn parse_u32(text: &str) -> Option<u32> {
+    let t = text.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
     }
 }

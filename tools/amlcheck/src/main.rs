@@ -25,6 +25,9 @@ mod wmi;
 #[path = "../../../kernel/src/bmof.rs"]
 mod bmof;
 
+#[path = "../../../kernel/src/asus.rs"]
+mod asus;
+
 /// A machine that does nothing and remembers everything.
 ///
 /// Running firmware methods for real writes to chipset registers. Doing
@@ -566,6 +569,7 @@ fn main() {
     let mut crs = false;
     let mut want_wmi = false;
     let mut want_round = false;
+    let mut want_asus = false;
     let mut dump: Vec<String> = Vec::new();
     let mut want_dump = false;
     let mut trace: Vec<String> = Vec::new();
@@ -596,6 +600,8 @@ fn main() {
             want_wmi = true;
         } else if arg == "--roundtrip" {
             want_round = true;
+        } else if arg == "--asus" {
+            want_asus = true;
         } else if arg == "--dump" {
             want_dump = true;
         } else if arg.starts_with('\\') || arg.starts_with('^') {
@@ -658,6 +664,30 @@ fn main() {
 
     if want_wmi {
         survey_wmi(&mut space);
+    }
+
+    if want_asus {
+        let readable = asus::devices(&space, asus::DSTS);
+        let writable = asus::devices(&space, asus::DEVS);
+        println!("
+--- the vendor interface ---");
+        println!("{} devices readable through DSTS, {} writable through DEVS",
+            readable.len(), writable.len());
+        for (label, id) in [("GPU_MUX", asus::GPU_MUX),
+                            ("DGPU_DISABLE", asus::DGPU_DISABLE),
+                            ("EGPU_ENABLE", asus::EGPU_ENABLE)] {
+            println!("  {:<13} {:#010x}  read={:<5} write={}",
+                label, id, readable.contains(&id), writable.contains(&id));
+        }
+        // Running it is the other half: with every hardware read
+        // answering zero this cannot give true states, but it does say
+        // whether the call itself works.
+        space.turn_limit = 100_000;
+        let mut w = Watcher::default();
+        match asus::read(&mut space, &mut w, asus::DGPU_DISABLE) {
+            Ok(a) => println!("  a DSTS call ran and returned {:#010x} against a stub machine", a.raw),
+            Err(e) => println!("  the call did not run: {}", e.text()),
+        }
     }
 
     // With tables loaded, the laptop's own MOF joins the test set -
