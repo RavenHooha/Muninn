@@ -60,6 +60,7 @@ pub mod exec;
 mod fat;
 pub mod gdt;
 pub mod gpuvm;
+pub mod gsp;
 pub mod hda;
 pub mod heap;
 pub mod hpet;
@@ -1319,6 +1320,7 @@ fn devices(
             the_card_gets_its_own_addresses();
             the_page_table_entries_are_packed_right();
             a_page_table_resolves_what_was_put_in_it();
+            the_card_s_message_queues_add_up();
         }
     }
 
@@ -3047,6 +3049,102 @@ fn a_page_table_resolves_what_was_put_in_it() {
     }
     check::record("a page table resolves what was put in it", trouble.is_empty(),
         "five pages in three neighbourhoods, both page sizes, walked back by a separate reader");
+}
+
+/// That the ring arithmetic for talking to the graphics card's own
+/// processor is right.
+///
+/// A ring is wrong quietly. A wrap computed one slot early is a
+/// message that vanishes; a free-space calculation that forgets the
+/// slot which must stay empty turns a full queue into one that looks
+/// empty. The sound driver made the second mistake this morning in a
+/// different file, and the symptom there was a codec that answered
+/// once and went silent.
+///
+/// None of this needs the card. The firmware that would be on the
+/// other end is not on this machine yet - the boot needs NVIDIA's
+/// signed images - but the arithmetic is the part that can be got
+/// wrong without any hardware at all, so it is checked without any.
+fn the_card_s_message_queues_add_up() {
+    let mut trouble = alloc::vec::Vec::new();
+    // Sixty-three four-kilobyte slots, which is what a 0x40000-byte
+    // queue holds once its two headers have taken a page.
+    let ring = gsp::Ring { at: 0x10_0000, phys: 0x8000_0000, slots: 63, slot: 4096 };
+
+    // Slots, including past the end where the wrap has to happen.
+    for (id, want) in [(0u32, 0x101000u64), (1, 0x102000), (62, 0x13F000),
+                       (63, 0x101000), (64, 0x102000), (126, 0x101000)] {
+        let got = ring.slot_at(id);
+        if got != want {
+            trouble.push(alloc::format!("slot {} is at {:#x}, wanted {:#x}",
+                id, got, want));
+        }
+    }
+
+    // Free space, including the slot deliberately left empty and the
+    // case where ids have wrapped past the end of a 32-bit number.
+    for (write, read, want) in [
+        (0u32, 0u32, 62u32),
+        (1, 0, 61),
+        (62, 0, 0),
+        (5, 5, 62),
+        (2, u32::MAX - 2, 57),
+    ] {
+        let got = ring.room(write, read);
+        if got != want {
+            trouble.push(alloc::format!(
+                "with write {} and read {} there is room for {}, wanted {}",
+                write, read, got, want));
+        }
+    }
+
+    // Empty and full must not look alike.
+    if ring.pending(5, 5) {
+        trouble.push(alloc::string::String::from("an empty queue reported pending"));
+    }
+    if !ring.pending(6, 5) {
+        trouble.push(alloc::string::String::from("a queue with one message reported empty"));
+    }
+
+    // The layout the firmware is handed, which is how it finds the
+    // other header and the slots.
+    let laid = ring.describe();
+    let field = |off: usize| laid.iter().find(|(o, _)| *o == off).map(|(_, v)| *v);
+    if field(gsp::tx::MSG_COUNT) != Some(63) {
+        trouble.push(alloc::string::String::from("the slot count is not what was asked for"));
+    }
+    if field(gsp::tx::RX_HDR_OFF) != Some(gsp::tx::BYTES as u32) {
+        trouble.push(alloc::string::String::from(
+            "the reading header does not follow the writing one"));
+    }
+    if field(gsp::tx::ENTRY_OFF) != Some(gsp::PAGE) {
+        trouble.push(alloc::string::String::from("the slots do not begin a page in"));
+    }
+
+    // A message's length counts its own header. One that does not is a
+    // message the far end reads thirty-two bytes short of.
+    let h = gsp::header(0x1000, 7, 64);
+    if h[2] != (gsp::rpc::BYTES + 64) as u32 {
+        trouble.push(alloc::format!("a 64-byte message says it is {} bytes long", h[2]));
+    }
+    if h[3] != 0x1000 || h[6] != 7 {
+        trouble.push(alloc::string::String::from(
+            "the function or sequence is not where it should be"));
+    }
+
+    // And the one structure whose padding is easy to leave out.
+    if gsp::init_args::CMD_QUEUE_OFFSET != 16 {
+        trouble.push(alloc::string::String::from(
+            "the queue offsets forgot the padding after the entry count"));
+    }
+
+    for t in &trouble {
+        serial_println!("         WRONG: {}", t);
+    }
+    serial_println!("  gsp: {} slots of {} bytes, {} free when empty, message element begins at {}", ring.slots, ring.slot, ring.room(0, 0), gsp::element::RPC);
+
+    check::record("the card's message queues add up", trouble.is_empty(),
+        "slots wrap, free space holds one back, and a message's length counts its header");
 }
 
 /// What the graphics card says it is, asked of the card.
