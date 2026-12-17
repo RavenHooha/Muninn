@@ -59,6 +59,7 @@ pub mod elf;
 pub mod exec;
 mod fat;
 pub mod gdt;
+pub mod gpuvm;
 pub mod hda;
 pub mod heap;
 pub mod hpet;
@@ -74,6 +75,7 @@ pub mod msix;
 pub mod net;
 pub mod noise;
 pub mod nvidia;
+pub mod nvmmu;
 pub mod nvme;
 pub mod pager;
 pub mod pci;
@@ -1314,6 +1316,8 @@ fn devices(
             a_codec_answers(&all, mapper);
             sound_is_a_device(&all, mapper);
             the_radeon_answers(&all, mapper);
+            the_card_gets_its_own_addresses();
+            the_page_table_entries_are_packed_right();
         }
     }
 
@@ -2673,6 +2677,231 @@ fn the_radeon_answers(
     // either could be wrong without anything else noticing.
     check::record("the radeon answers", answering > 0,
         "its register window is mapped and parts of it read back real values");
+}
+
+/// That the address space handed to a graphics card is bookkept
+/// correctly.
+///
+/// A card has its own memory management unit, so the same physical
+/// page has two unrelated addresses - the one the processor uses and
+/// the one the card does. A command buffer the card executes contains
+/// *card* addresses, and handing it a processor address produces a
+/// machine where every pointer looks reasonable and the screen shows
+/// noise.
+///
+/// Which makes this worth checking before any hardware is involved,
+/// because it is pure bookkeeping and because the failure it prevents
+/// is invisible. The checks are the ones that actually bite: that two
+/// allocations never overlap, that alignment is honoured, that a
+/// freed range becomes available again, that an address resolves to
+/// the page that backs it, and that the thing refuses rather than
+/// lies when it is full.
+fn the_card_gets_its_own_addresses() {
+    use gpuvm::{Placement, Space, PAGE};
+
+    // A gigabyte of address space starting well clear of zero.
+    let mut space = Space::new(0x20_0000, 0x20_0000 + 1024 * 1024 * 1024);
+    let mut trouble = alloc::vec::Vec::new();
+
+    // A spread of sizes and alignments, including the ones a real
+    // driver asks for: a ring, a page table, a framebuffer wanting
+    // large-page alignment.
+    let wants: [(u64, u64, &'static str); 6] = [
+        (4096, 4096, "a ring"),
+        (64 * 1024, 64 * 1024, "a pushbuffer"),
+        (3 * 1024 * 1024, 2 * 1024 * 1024, "a framebuffer"),
+        (4096, 4096, "a fence"),
+        (1, 4096, "one byte, rounded up"),
+        (128 * 1024, 2 * 1024 * 1024, "a page table"),
+    ];
+    let mut given = alloc::vec::Vec::new();
+    for (bytes, align, what) in wants {
+        match space.reserve(bytes, align, what) {
+            Some(at) => {
+                if at % align != 0 {
+                    trouble.push(alloc::format!("{} landed at {:#x}, not {}-aligned",
+                        what, at, align));
+                }
+                given.push((at, bytes.div_ceil(PAGE) * PAGE, what));
+            }
+            None => trouble.push(alloc::format!("{} was refused", what)),
+        }
+    }
+
+    // Nothing may overlap anything.
+    for (i, (a, alen, aw)) in given.iter().enumerate() {
+        for (b, blen, bw) in given.iter().skip(i + 1) {
+            if a < &(b + blen) && b < &(a + alen) {
+                trouble.push(alloc::format!("{} at {:#x} overlaps {} at {:#x}",
+                    aw, a, bw, b));
+            }
+        }
+    }
+
+    // Backing one, and then resolving an address inside it, which is
+    // the operation a page table entry is built from.
+    if let Some((at, len, _)) = given.first().copied() {
+        let pages: alloc::vec::Vec<u64> =
+            (0..len / PAGE).map(|i| 0x1_0000_0000 + i * PAGE).collect();
+        if !space.back(at, pages, Placement::Device) {
+            trouble.push(alloc::string::String::from("backing a reserved range failed"));
+        }
+        // Halfway into the first page: the physical address should be
+        // the page plus the offset, not the page.
+        match space.resolve(at + 0x800) {
+            Some(0x1_0000_0800) => {}
+            other => trouble.push(alloc::format!(
+                "{:#x} resolved to {:?}, wanted {:#x}", at + 0x800, other, 0x1_0000_0800u64)),
+        }
+        // And an address nobody owns must resolve to nothing rather
+        // than to whatever is nearby.
+        if space.resolve(space.limit - PAGE).is_some() {
+            trouble.push(alloc::string::String::from(
+                "an unowned address resolved to a page"));
+        }
+    }
+
+    // A wrong-sized backing must be refused: a range half-populated is
+    // a range the card faults in the middle of.
+    if let Some((at, _, _)) = given.get(1).copied() {
+        if space.back(at, alloc::vec![0x2_0000_0000], Placement::System) {
+            trouble.push(alloc::string::String::from(
+                "backing accepted the wrong number of pages"));
+        }
+    }
+
+    // Release, and the space must come back.
+    let before = space.used();
+    if let Some((at, len, _)) = given.get(2).copied() {
+        match space.release(at) {
+            Some(gone) if gone.bytes == len => {}
+            _ => trouble.push(alloc::string::String::from("release returned the wrong area")),
+        }
+        if space.used() + len != before {
+            trouble.push(alloc::string::String::from("released space was not given back"));
+        }
+        // And the gap it left must be usable again.
+        if space.reserve(len, PAGE, "the gap").is_none() {
+            trouble.push(alloc::string::String::from("the freed gap could not be reused"));
+        }
+    }
+
+    // Exhaustion: refuse, do not wrap, do not overlap.
+    let huge = space.reserve(2 * 1024 * 1024 * 1024, PAGE, "more than there is");
+    if huge.is_some() {
+        trouble.push(alloc::string::String::from(
+            "an allocation larger than the whole space succeeded"));
+    }
+
+    serial_println!("  gpuvm: {} areas, {} KiB spoken for, largest gap {} KiB, {} refused",
+        space.areas().len(), space.used() / 1024,
+        space.largest_gap() / 1024, space.refused);
+    for a in space.areas() {
+        serial_println!("         {:#012x}-{:#012x}  {:<8} {}",
+            a.gpu, a.end() - 1, a.placement.name(), a.what);
+    }
+    for t in &trouble {
+        serial_println!("         WRONG: {}", t);
+    }
+
+    check::record("the card gets its own addresses", trouble.is_empty(),
+        "reserved, aligned, backed, resolved, released and refused, without overlapping");
+}
+
+/// That a page table entry for the graphics card has its fields where
+/// the card expects them.
+///
+/// Every field in one of these is a shift and a mask, and every one is
+/// wrong in the same silent way: the card reads an entry that parses
+/// cleanly, resolves to the wrong page, and reads memory belonging to
+/// something else. No fault, no status bit, no symptom but a wrong
+/// picture.
+///
+/// So the expected values are worked out by hand from NVIDIA's own
+/// reference and written down as constants. That is laborious and it
+/// is the only method that finds a one-bit error in a field nothing
+/// ever prints - it already found one before this check first ran: the
+/// page directory pointer was encoded by shifting a page number back
+/// up twelve bits, which overflows to zero above four gigabytes and
+/// produces a valid-looking pointer to page zero.
+fn the_page_table_entries_are_packed_right() {
+    use nvmmu::{Aperture, KIND_GENERIC};
+    let mut trouble = alloc::vec::Vec::new();
+    fn want(trouble: &mut alloc::vec::Vec<alloc::string::String>,
+            name: &'static str, got: u64, expected: u64) {
+        if got != expected {
+            trouble.push(alloc::format!("{}: got {:#018x}, wanted {:#018x}",
+                name, got, expected));
+        }
+    }
+
+    // Four gigabytes in, system coherent, writable, volatile, not
+    // privileged. Worked out field by field: valid 1, aperture 2 at
+    // bit 1 is 0x4, volatile at bit 3 is 0x8, address 0x100000 at bit
+    // 8 is 0x1000_0000, kind 6 at bit 56.
+    want(&mut trouble, "a system page", nvmmu::entry(0x1_0000_0000, Aperture::SystemCoherent,
+            true, true, false, KIND_GENERIC),
+        0x0600_0000_1000_000D);
+
+    // The second page of video memory, read-only and privileged, not
+    // volatile: valid 1, privilege at bit 5 is 0x20, read-only at bit
+    // 6 is 0x40, address 1 at bit 8 is 0x100.
+    want(&mut trouble, "a privileged read-only video page", nvmmu::entry(0x1000, Aperture::Video,
+            false, false, true, KIND_GENERIC),
+        0x0600_0000_0000_0161);
+
+    // Zero must not be a valid entry, because a freshly zeroed table
+    // has to be safe to hand the card.
+    if nvmmu::decode(nvmmu::INVALID).is_some() {
+        trouble.push(alloc::string::String::from("a zero entry decoded as valid"));
+    }
+
+    // Round trip, including an address above the thirty-two bit line
+    // where a truncation would show.
+    for (address, aperture) in [
+        (0x1000u64, Aperture::Video),
+        (0x7F_FFFF_F000, Aperture::SystemNonCoherent),
+        (0x10_0000_0000, Aperture::SystemCoherent),
+    ] {
+        let e = nvmmu::entry(address, aperture, true, false, false, KIND_GENERIC);
+        match nvmmu::decode(e) {
+            Some((back, got)) if back == address && got == aperture => {}
+            Some((back, got)) => trouble.push(alloc::format!(
+                "{:#x} {} came back as {:#x} {}", address, aperture.name(),
+                back, got.name())),
+            None => trouble.push(alloc::format!("{:#x} came back invalid", address)),
+        }
+    }
+
+    // The directory entry, whose two halves use different shifts - the
+    // big-page address by eight, everything else by twelve. A big page
+    // at 8 GiB: 0x2_0000_0000 >> 8 is 0x200_0000, at bit 4 is
+    // 0x2000_0000. A small table at 0x3000, system coherent: aperture
+    // 2 at bit 1 is 0x4, and 3 at bit 8 is 0x300.
+    let (low, high) = nvmmu::dual_directory(
+        Some((0x2_0000_0000, Aperture::Video)),
+        Some((0x3000, Aperture::SystemCoherent)));
+    want(&mut trouble, "a directory's big half", low, 0x2000_0000);
+    want(&mut trouble, "a directory's small half", high, 0x304);
+
+    // And the pointer an instance block holds. Four gigabytes, video
+    // memory, 128 KiB big pages: the new-format bit at 10 is 0x400,
+    // the address contributes nothing to the low dword because its
+    // low thirty-two bits are zero, and the high dword is 1.
+    let (low, high) = nvmmu::page_directory(0x1_0000_0000, Aperture::Video, false);
+    want(&mut trouble, "an instance block pointer, low", low as u64, 0x400);
+    want(&mut trouble, "an instance block pointer, high", high as u64, 0x1);
+    // And one that does have low bits, to catch the inverse mistake.
+    let (low, _) = nvmmu::page_directory(0x1_0000_7000, Aperture::Video, true);
+    want(&mut trouble, "an instance block pointer with an offset", low as u64, 0x7000 | 0x400 | 0x800);
+
+    for t in &trouble {
+        serial_println!("         WRONG: {}", t);
+    }
+    serial_println!("  nvmmu: entry, directory and instance block fields checked against values worked out by hand");
+
+    check::record("the page table entries are packed right", trouble.is_empty(),
+        "every field is where NVIDIA's own reference says it is");
 }
 
 /// What the graphics card says it is, asked of the card.
