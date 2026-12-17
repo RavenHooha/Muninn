@@ -128,6 +128,23 @@ fn aml_cmd(words: &[&str], _: &mut Ctx) {
     // same and narrates it. Running firmware code is a real action - it
     // reads and writes the chipset - so it takes a word of its own
     // rather than happening because a name was typed.
+    // A word that belongs to another command, caught before it gets
+    // looked up as a name. `aml set dgpu 1` otherwise reports that a
+    // name called "set" is missing, which is true and unhelpful.
+    if let Some(&word) = words.first() {
+        let elsewhere = match word {
+            "set" => Some("asus set <device> <value>"),
+            "list" | "names" => Some("asus"),
+            "dump" => Some("uefi dump"),
+            _ => None,
+        };
+        if let Some(there) = elsewhere {
+            crate::println!("  `{}` is not an aml subcommand - you want `{}`", word, there);
+            crate::println!("  aml takes: find, read, run, trace, or a name");
+            return;
+        }
+    }
+
     // `aml find <word>` locates a name without being told where it
     // lives.
     //
@@ -179,12 +196,18 @@ fn aml_cmd(words: &[&str], _: &mut Ctx) {
             crate::serial_println!("  which name?");
             return;
         };
-        let Some(node) = space.find(name) else {
+        let Some(node) = find_however_typed(&space, name) else {
             crate::serial_println!("  no such name: {}", name);
+            crate::serial_println!("  `aml find {}` looks for it anywhere in the namespace",
+                name.trim_start_matches('\\'));
             return;
         };
         let mut machine = crate::aml::Real::new(crate::memory::phys_offset());
-        crate::println!("  {}", space.describe(name));
+        // Describe the node that was found, not the string that was
+        // typed - otherwise a name resolved by case prints "missing"
+        // on one line and its value on the next.
+        let full = space.full_name(node);
+        crate::println!("  {}", space.describe(&full));
         match space.read_node(node, &mut machine) {
             Ok(v) => {
                 let n = space.as_int(&v);
@@ -1882,4 +1905,19 @@ fn parse_u32(text: &str) -> Option<u32> {
     } else {
         t.parse::<u32>().ok()
     }
+}
+
+/// Find a name however it was typed.
+///
+/// Every name in AML is upper case - the encoding has room for four
+/// characters out of a restricted alphabet and lower case is not in
+/// it - so a lower case name is not a different name, it is the same
+/// name typed the easy way. Rejecting `\\cuma` because the table
+/// spells it `\\CUMA` is a tool being right and useless at once, and
+/// it cost a boot.
+fn find_however_typed(space: &crate::aml::Namespace, name: &str) -> Option<usize> {
+    space.find(name).or_else(|| {
+        let upper: alloc::string::String = name.to_ascii_uppercase();
+        space.find(&upper)
+    })
 }
