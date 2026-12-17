@@ -2370,8 +2370,14 @@ fn a_stream_runs(
                 p.config, p.association(), p.sequence()),
             None => alloc::string::String::new(),
         };
-        serial_println!("         node {:2}: {:<14} {}ch  from {:?}{}",
-            w.node, w.kind.name(), w.channels, w.inputs, pin);
+        // The raw capability word as well as what was made of it.
+        // Decoding discards whatever the reader did not know to look
+        // for, and the field that mattered last time - which of two
+        // identical speaker pins the board uses - was in the part
+        // being discarded. Printing the original is how the next one
+        // stays visible.
+        serial_println!("         node {:2}: {:<14} {}ch  caps {:#010x}  from {:?}{}",
+            w.node, w.kind.name(), w.channels, w.caps, w.inputs, pin);
     }
     for path in &route.paths {
         serial_println!("       playback path: converter {} -> {:?} -> pin {}",
