@@ -25,6 +25,32 @@ pub struct Address {
 }
 
 impl Address {
+    /// Find a capability by id, returning its offset in config space.
+    ///
+    /// The list is a chain through configuration space, and a device
+    /// with a broken one would otherwise loop forever - hence the
+    /// bound, and the refusal to follow a pointer below 0x40, which is
+    /// the standard header and cannot hold a capability.
+    pub fn capability(&self, id: u8) -> Option<u8> {
+        // Bit 20 of the status/command dword says there is a list at
+        // all. Without it, 0x34 holds whatever the device felt like.
+        if self.read(0x04) & (1 << 20) == 0 {
+            return None;
+        }
+        let mut off = (self.read(0x34) & 0xFC) as u8;
+        for _ in 0..48 {
+            if off < 0x40 {
+                return None;
+            }
+            let word = self.read(off);
+            if word & 0xFF == id as u32 {
+                return Some(off);
+            }
+            off = ((word >> 8) & 0xFC) as u8;
+        }
+        None
+    }
+
     fn encode(&self, offset: u8) -> u32 {
         // Bit 31 enables the access; the offset's low two bits are always
         // zero because configuration space is read a dword at a time.
@@ -212,22 +238,12 @@ impl Device {
     }
 
     /// Find a capability by id, returning its offset in config space.
+    ///
+    /// The walk itself needs only the address, and both MSI and MSI-X
+    /// want it from places that have one without a whole `Device`, so
+    /// the work lives on `Address` and this defers to it.
     pub fn capability(&self, id: u8) -> Option<u8> {
-        if self.at.read(0x04) & (1 << 20) == 0 {
-            return None;
-        }
-        let mut off = (self.at.read(0x34) & 0xFC) as u8;
-        for _ in 0..48 {
-            if off < 0x40 {
-                return None;
-            }
-            let word = self.at.read(off);
-            if word & 0xFF == id as u32 {
-                return Some(off);
-            }
-            off = ((word >> 8) & 0xFC) as u8;
-        }
-        None
+        self.at.capability(id)
     }
 
     /// Reset the function at the bus level.

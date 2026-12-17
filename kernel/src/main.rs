@@ -65,6 +65,7 @@ pub mod input;
 pub mod lease;
 pub mod memory;
 pub mod msc;
+pub mod msi;
 pub mod msix;
 pub mod net;
 pub mod noise;
@@ -1300,6 +1301,7 @@ fn devices(
                 x86_64::instructions::interrupts::disable();
             }
             the_disk_raises_an_interrupt(signalling, raised);
+            plain_msi_can_be_programmed(&all);
         }
     }
 
@@ -2146,6 +2148,75 @@ fn the_disk_frees_a_core() {
 /// was, and that proves only that the bytes went somewhere. It is
 /// whether the controller, having been told, writes the message when it
 /// finishes a real piece of work.
+/// That a plain-MSI capability can be programmed and reads back as
+/// programmed.
+///
+/// The graphics adapter in the laptop has only this - `msi true,
+/// msi-x false` - so without it that card cannot interrupt, and a GPU
+/// that cannot interrupt has to be polled, which is not a design.
+///
+/// What makes this worth checking rather than assuming: a 64-bit
+/// capability puts the upper address where a 32-bit one puts the data,
+/// so every field after the address moves by four bytes. Get it wrong
+/// and the vector is written into the top half of an address. Nothing
+/// faults. The device simply interrupts nothing, forever, and the
+/// first symptom is a driver that hangs waiting for a completion that
+/// was delivered to an address no processor decodes.
+///
+/// So this writes a known address and vector, reads both back out of
+/// the device, and compares. It does not prove delivery - that needs a
+/// device willing to raise one, and is the next thing - but it does
+/// prove the layout, which is the part that is silent when wrong.
+fn plain_msi_can_be_programmed(devices: &[pci::Device]) {
+    let Some(d) = devices.iter().find(|d| d.capability(0x05).is_some()) else {
+        check::absent("plain msi programs and reads back",
+                      "no device on this machine has an MSI capability");
+        return;
+    };
+    let Some(mut m) = msi::Msi::open(d.at) else {
+        check::absent("plain msi programs and reads back",
+                      "the capability vanished between finding it and opening it");
+        return;
+    };
+
+    // Remember what the firmware left, and put it back afterwards.
+    // Something may be relying on it; this check is a visitor.
+    let (was_address, was_data, was_control) = m.describe();
+    let enabled_before = m.is_enabled();
+
+    // A vector in the range this kernel hands out, on the boot core.
+    const TRY: u8 = 0x70;
+    let granted = m.aim(0, TRY, 1);
+    let (address, data, _) = m.describe();
+
+    let want_address = 0xFEE0_0000u64;
+    let address_right = address == want_address;
+    let data_right = data & 0xFF == TRY as u32;
+
+    serial_println!("  msi: {:02x}:{:02x}.{} wants {}, granted {}, {}-bit address",
+        d.at.bus, d.at.device, d.at.function, m.wanted, granted,
+        if m.wide { 64 } else { 32 });
+    serial_println!("       wrote address {:#x} vector {:#04x}, reads back {:#x} / {:#04x}",
+        want_address, TRY, address, data & 0xFF);
+
+    // Put it back exactly as found, including whether it was on.
+    m.disable();
+    d.at.write(m.capability_offset() + 0x04, was_address as u32);
+    if m.wide {
+        d.at.write(m.capability_offset() + 0x08, (was_address >> 32) as u32);
+    }
+    let whole = d.at.read(m.capability_offset());
+    d.at.write(m.capability_offset(), (whole & 0x0000_FFFF) | (was_control << 16));
+    let _ = was_data;
+    if enabled_before {
+        m.enable();
+    }
+
+    check::record("plain msi programs and reads back",
+        address_right && data_right && granted >= 1,
+        "the address and vector written to the capability are the ones it holds");
+}
+
 fn the_disk_raises_an_interrupt(signalling: Option<(u8, u16)>, raised: u64) {
     let Some((vector, _)) = signalling else { return };
     if raised > 0 {
@@ -2475,6 +2546,24 @@ fn graphics(all: &[pci::Device]) {
             d.capability(0x05).is_some(),
             d.capability(0x11).is_some(),
             d.capability(0x10).is_some());
+
+        // What a plain-MSI device is actually offering, since on this
+        // laptop that is the only way the graphics adapter can
+        // interrupt at all. Read out rather than assumed: how many
+        // vectors it wants, whether its address is 64 bits - which
+        // moves every field after it - and whether it can mask.
+        if let Some(m) = msi::Msi::open(d.at) {
+            let (address, data, control) = m.describe();
+            serial_println!(
+                "      msi: capability at {:#04x}, wants {} vector(s), {}-bit address, {}",
+                m.capability_offset(), m.wanted,
+                if m.wide { 64 } else { 32 },
+                if m.maskable { "maskable" } else { "no masking" });
+            serial_println!(
+                "           currently address {:#x} data {:#06x} control {:#06x}, {}",
+                address, data, control,
+                if m.is_enabled() { "enabled" } else { "disabled" });
+        }
     }
 
     // Which of them is holding the panel.

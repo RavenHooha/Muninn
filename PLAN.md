@@ -722,9 +722,21 @@ PCI power management. Of those: threads and virtual memory are done,
 power management is done, and interrupt routing is now real - a device
 can be given a vector of its own and raise it by writing to memory,
 which is the only way anything modern interrupts and the only way a
-graphics adapter interrupts at all. What is still ad hoc is DMA: buffers
-are scratch pages handed out by index, with no allocator that answers
-"give me sixteen megabytes the device can reach".
+graphics adapter interrupts at all. DMA is answered too: `dma.rs` hands
+out runs of contiguous physical memory with the caching a device needs,
+and reports the address a device would actually see - which is the one
+thing about a DMA buffer that can be wrong without anything noticing.
+
+Both interrupt formats exist now. MSI-X came first because it is better
+in every way: a table in device memory, thousands of vectors, each
+aimed anywhere. Plain MSI came second because the card this is for does
+not have MSI-X - `01:00.0 10de:2520` reports `msi true, msi-x false` -
+so without `msi.rs` the graphics adapter in this laptop cannot
+interrupt at all.
+
+What is left before the card can be addressed at all: BAR1 is an
+aperture of hundreds of megabytes and mappings are capped at 24, and
+its bus master bit is off, so it cannot reach memory.
 
 ### The graphics driver, and why it is last
 
