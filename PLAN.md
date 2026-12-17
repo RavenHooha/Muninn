@@ -801,12 +801,47 @@ answer rather than an attempt that failed:
   so nothing survives to be read, which the identical values suggest,
   or the configuration is not kept there.
 
-So it is not a mystery about what to try next. It is a question that
-needs information from outside this machine: what the vendor's driver
-writes for this exact model, which on a Realtek part means a list of
-private register values that exists in one place and is not derivable.
+And then the information from outside arrived, and closed it.
 
-The sound works. This is the woofers.
+The board is `1043:1c52`, "ASUS Zephyrus G15 2022". Linux maps that to
+a fixup whose entire substance is a preferred converter pairing - pin
+`0x14` to DAC `0x02` - and two software policies. No register writes,
+no wire, no amplifier enable. That pairing is exactly what this kernel
+already does for node 20. There is nothing special being done to that
+pin by anyone.
+
+Nor is there anything to do it to. Every string-form hardware id in all
+twenty-one of this machine's ACPI tables is accounted for: the
+touchpad, the I2C controller itself, and the two ASUS WMI devices. No
+Cirrus, no TI, no amplifier of any kind.
+
+What the raw pin capabilities say, once they were printed instead of
+decoded into flags:
+
+    pin 20   pincap 0x00010014   presence detect, output, EAPD
+    pin 23   pincap 0x0000001c   presence detect, output, headphone drive
+
+Pin 23 has the high-current output stage. Pin 20 does not - it has
+`EAPD`, the bit that says "there is an amplifier chip out there".
+Which is the answer: pin 20 is the weak-drive pin that expects
+something downstream to do the work, and on this unit that something
+is not populated. ASUS ships one codec configuration across the whole
+G15 2022 line; a pin marked as a speaker is not evidence of a speaker
+soldered to it.
+
+Confirmed by the last test, which was the one that should have come
+first: at 100 Hz and 150 Hz - frequencies a woofer would actually
+reproduce, where every earlier test had been at 480 Hz - pin 20
+produces nothing at all, not even the clicks heard during the sweeps.
+Pin 23 at 480 Hz in the same session plays. Those faint clicks were
+most likely crosstalk from the many rapid stream transitions a sweep
+makes, not a transducer.
+
+So: closed, and not with a shrug. Pin 20 is driven anyway, because
+driving it costs nothing and on a unit that does have the amplifier it
+would work.
+
+The sound works.
 
 ### What a graphics driver will need, and what of it exists
 
