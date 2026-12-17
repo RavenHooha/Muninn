@@ -49,6 +49,26 @@ pub const PMC_INTR: u64 = 0x0000_0100;
 /// Whether those interrupts are allowed out.
 pub const PMC_INTR_EN: u64 = 0x0000_0140;
 
+/// Where the card's own ROM appears inside its register window.
+///
+/// Not a guess and not read out of a document - found in a log this
+/// kernel had already written. The register sweep samples one dword
+/// per four kilobytes across the whole sixteen megabytes of `BAR0`,
+/// and the run beginning here reported `0xeb7faa55`. Little-endian
+/// that is `55 AA 7f eb`: the option ROM signature, a length of 127
+/// blocks of 512 bytes, and the jump instruction every option ROM
+/// starts with.
+///
+/// So the video ROM is reachable by reading the window this kernel
+/// already maps, with no configuration write, no aperture to enable,
+/// and nothing touching a card that may be driving the screen. An hour
+/// went into an ACPI method for bytes that were already on disk, which
+/// is an argument for reading your own logs before writing anything.
+pub const ROM_WINDOW: u64 = 0x0030_0000;
+/// How far it runs. The sweep showed data to 0x340fff, and 256 KiB
+/// covers every video ROM anybody ships.
+pub const ROM_SPAN: u64 = 256 * 1024;
+
 pub struct Card {
     pub regs: Aperture,
     pub boot0: u32,
@@ -191,6 +211,38 @@ where
     let regs = aperture::map(phys, size, Caching::Uncached, mapper, frames)?;
     let boot0 = regs.read32(BOOT_0);
     Some(Card { regs, boot0 })
+}
+
+impl Card {
+    /// The card's ROM, read a byte at a time out of the register
+    /// window.
+    ///
+    /// Read as dwords because the window is a register aperture and a
+    /// byte read of one is not guaranteed to be honoured - some blocks
+    /// return the containing dword regardless of the size asked for,
+    /// which turns a byte-wise copy into every fourth byte repeated.
+    pub fn rom(&self, want: usize) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::with_capacity(want);
+        let mut at = 0u64;
+        while out.len() < want && ROM_WINDOW + at + 4 <= self.regs.len {
+            let word = self.read(ROM_WINDOW + at);
+            out.extend_from_slice(&word.to_le_bytes());
+            at += 4;
+        }
+        out.truncate(want);
+        out
+    }
+
+    /// How long the ROM says it is, from its own header: a signature,
+    /// then a length in units of 512 bytes.
+    pub fn rom_length(&self) -> Option<usize> {
+        let head = self.read(ROM_WINDOW);
+        if head & 0xFFFF != 0xAA55 {
+            return None;
+        }
+        let blocks = ((head >> 16) & 0xFF) as usize;
+        if blocks == 0 { None } else { Some(blocks * 512) }
+    }
 }
 
 /// What a sampled address answered.

@@ -46,7 +46,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
-    Command { name: "gpu", help: "gpu [sweep | read <offset>] - what the graphics card says about itself", run: gpu_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom] - what the graphics card says about itself", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
@@ -2809,6 +2809,42 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
                     "" => alloc::string::String::new(),
                     b => alloc::format!("   [{}]", b),
                 });
+        }
+        Some("rom") => {
+            // The card's own ROM, read out of the register window this
+            // command already maps. No configuration write, no
+            // aperture enabled, nothing that touches a card which may
+            // be driving the screen.
+            match card.rom_length() {
+                Some(len) => {
+                    crate::println!("  a ROM at {:#x}, {} bytes by its own header",
+                        crate::nvidia::ROM_WINDOW, len);
+                    // Its header length is often short of the real
+                    // image, so take the window and trust the marks
+                    // inside it rather than the byte that says 127.
+                    let bytes = card.rom(crate::nvidia::ROM_SPAN as usize);
+                    let mut line = alloc::string::String::new();
+                    for b in &bytes[..16.min(bytes.len())] {
+                        line.push_str(&alloc::format!("{:02x} ", b));
+                    }
+                    crate::println!("    starts {}", line);
+                    for (what, mark) in [("NVIDIA", &b"NVIDIA"[..]),
+                                         ("a PCIR structure", &b"PCIR"[..]),
+                                         ("an NPDS structure", &b"NPDS"[..]),
+                                         ("the BIT table", &b"BIT"[..])] {
+                        match crate::vbios::find(&bytes, mark) {
+                            Some(at) => crate::println!("    {} at {:#x}", what, at),
+                            None => crate::println!("    no {}", what),
+                        }
+                    }
+                    match crate::vfs::write("VBIOS.ROM", &bytes) {
+                        Some(vol) => crate::println!("    {} bytes written to VBIOS.ROM on {}",
+                            bytes.len(), vol),
+                        None => crate::println!("    could not write it anywhere"),
+                    }
+                }
+                None => crate::println!("  no option ROM signature at {:#x} - the window holds {:#010x}", crate::nvidia::ROM_WINDOW, card.read(crate::nvidia::ROM_WINDOW)),
+            }
         }
         Some("sweep") => {
             crate::println!("  sampling one dword per 4 KiB across {} MiB...",

@@ -217,6 +217,16 @@ pub struct Namespace {
     /// number: the name, the table, and where the two operands start.
     /// Nothing can read through one of these until it is worked out.
     pub computed: Vec<(usize, usize, usize)>,
+    /// Regions whose address was an expression that could not be
+    /// worked out even once the executor was running.
+    ///
+    /// Kept so that a field over one of them can be refused rather
+    /// than read. That distinction is the whole point: an unresolved
+    /// region keeps offset zero, and a read through it goes to
+    /// physical address zero and *succeeds*, returning plausible
+    /// zeroes from the interrupt vector table. Weeks of this kernel's
+    /// life were spent believing firmware had told it something.
+    pub unresolved: Vec<usize>,
     /// Every buffer, in one place, so that a window onto one is a
     /// window onto the buffer itself and not onto a copy of it.
     pub buffers: Vec<Vec<u8>>,
@@ -270,6 +280,7 @@ impl Namespace {
             waiting: Vec::new(),
             statements: 0,
             computed: Vec::new(),
+            unresolved: Vec::new(),
             buffers: Vec::new(),
             turn_limit: MOST_TURNS,
             trace: false,
@@ -3124,6 +3135,67 @@ impl Namespace {
     /// reading another, and a bank field means selecting a bank. Both
     /// are side effects that have to happen in order, which is why this
     /// is not a pure lookup.
+    /// Work out a region's address, for the ones whose operands were
+    /// expressions rather than numbers.
+    ///
+    /// Firmware writes these constantly: an address that is a name set
+    /// earlier, or a sum, or a field in another structure. The loader
+    /// cannot evaluate them because there is no executor yet, so it
+    /// writes down where they sit and moves on - and for a long time
+    /// nothing ever came back for them. The region kept offset zero
+    /// and length zero, and every field over it read physical page
+    /// zero and returned success.
+    ///
+    /// Resolved on first use rather than at load, and that is the
+    /// right moment rather than a convenience: the address may be set
+    /// by `_INI` or by a vendor method, so working it out at load time
+    /// would cache a zero that was correct when it was read and wrong
+    /// by the time it mattered.
+    fn settle_region(&mut self, node: usize, m: &mut dyn Machine) -> Result<bool, Trouble> {
+        if self.unresolved.contains(&node) {
+            return Ok(false);
+        }
+        let Some(i) = self.computed.iter().position(|(n, _, _)| *n == node) else {
+            // Its operands were constants, or it has been settled
+            // already. Either way there is nothing to do.
+            return Ok(true);
+        };
+        let (_, table, starts) = self.computed[i];
+        // Taken off the list before evaluating, not after. An address
+        // that depends on a field in another deferred region would
+        // otherwise arrive back here and recurse without end.
+        self.computed.remove(i);
+
+        let mut frame = Frame {
+            locals: core::array::from_fn(|_| Value::Uninit),
+            args: Vec::new(),
+            scope: self.nodes[node].parent,
+            table,
+        };
+        let settled = (|| -> Result<(u64, u64), Trouble> {
+            let (offset, next) = self.eval(starts, &mut frame, m, 0)?;
+            let (length, _) = self.eval(next, &mut frame, m, 0)?;
+            Ok((self.as_int(&offset), self.as_int(&length)))
+        })();
+
+        match settled {
+            // A zero length is not a region. Whatever the expression
+            // evaluated to, nothing has told us where this is, so it
+            // is recorded as unreachable rather than left looking like
+            // a region at address zero.
+            Ok((_, 0)) | Err(_) => {
+                self.unresolved.push(node);
+                Ok(false)
+            }
+            Ok((offset, length)) => {
+                if let Kind::Region { space, .. } = self.nodes[node].kind {
+                    self.nodes[node].kind = Kind::Region { space, offset, length };
+                }
+                Ok(true)
+            }
+        }
+    }
+
     fn settle_window(
         &mut self,
         node: usize,
@@ -3133,6 +3205,12 @@ impl Namespace {
         match through {
             Through::Region(r) => {
                 if matches!(self.nodes[r].kind, Kind::Region { .. }) {
+                    // Resolved on demand, and refused if it will not
+                    // resolve. Returning `Ok` here with an address of
+                    // zero is what made this invisible.
+                    if !self.settle_region(r, m)? {
+                        return Err(Trouble::Unreachable(self.full_name(node)));
+                    }
                     Ok((r, 0))
                 } else {
                     Err(Trouble::Unreachable(self.full_name(node)))
