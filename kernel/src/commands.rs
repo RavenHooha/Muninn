@@ -2103,7 +2103,7 @@ fn audio_sweep(
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     words: &[&str],
 ) {
-    let ms = words.get(1).and_then(|w| parse_u32(w)).unwrap_or(700).clamp(100, 5_000);
+    let ms = words.get(1).and_then(|w| parse_u32(w)).unwrap_or(350).clamp(100, 5_000);
     const RATE: u32 = 48_000;
     const HZ: u32 = 480;
     let bytes = seamless(RATE / HZ);
@@ -2120,40 +2120,62 @@ fn audio_sweep(
     crate::audio::tone(&mut s, RATE, HZ, 8000, 2);
 
     let pins = crate::audio::outputs(&rig.graph);
-    crate::println!("  {} Hz for {} ms out of each of {} output(s). listen.",
-        HZ, ms, pins.len());
+    crate::println!("  {} Hz out of each of {} output(s). listen - and count the beeps.",
+        HZ, pins.len());
 
-    for (score, pin) in pins {
+    for (nth, (score, pin)) in pins.into_iter().enumerate() {
         let Some(route) = crate::audio::path_to(&rig.graph, pin) else {
             crate::println!("    pin {:2}  no path from any converter", pin);
             continue;
         };
         let what = rig.graph.widget(pin).and_then(|w| w.pin);
-        crate::println!("    pin {:2}  {} / {}{}  <- converter {}, rated {}",
+        // Each pin gets its own number of beeps, because watching a
+        // screen and listening at the same time is how the last
+        // attempt came back as "tone played" with no way to tell
+        // which of three it had been. One beep is the first line,
+        // two the second. No screen required.
+        let beeps = nth + 1;
+        crate::println!("    pin {:2}  {} / {}{}  <- converter {}, rated {} - {} beep(s)",
             pin,
             what.map(|p| p.device_name()).unwrap_or("?"),
             what.map(|p| p.where_name()).unwrap_or("?"),
             if what.map(|p| p.amplified()).unwrap_or(false) { ", amplified" } else { "" },
-            route.dac, score);
+            route.dac, score, beeps);
 
         if !crate::audio::route(&mut rig.controller, &rig.graph, &route, tag, fmt) {
             crate::println!("            the converter would not take the format or the tag");
             continue;
         }
-        rig.controller.clear_status(index);
-        rig.controller.run_stream(index, true);
-        crate::time::spin_ms(ms as u64);
-        let (dry, bad) = rig.controller.starved(index);
-        let moved = rig.controller.completed(index);
-        rig.controller.run_stream(index, false);
+        for (node, gain, steps) in
+            crate::audio::gains(&mut rig.controller, &rig.graph, &route)
+        {
+            crate::println!("            node {} amp at step {} of {}", node, gain, steps);
+        }
+
+        let mut moved = false;
+        let mut dry = false;
+        let mut bad = false;
+        for beep in 0..beeps {
+            rig.controller.clear_status(index);
+            rig.controller.run_stream(index, true);
+            crate::time::spin_ms(ms as u64);
+            let (d, b) = rig.controller.starved(index);
+            dry |= d;
+            bad |= b;
+            moved |= rig.controller.completed(index);
+            rig.controller.run_stream(index, false);
+            // Short between beeps, long after the last, so a group of
+            // three is heard as a group and not as three pins.
+            crate::time::spin_ms(if beep + 1 == beeps { 0 } else { 180 });
+        }
         crate::audio::hush(&mut rig.controller, &rig.graph, &route);
         if !moved || dry || bad {
             crate::println!("            engine: completed {}{}{}", moved,
                 if dry { ", ran dry" } else { "" },
                 if bad { ", could not read its list" } else { "" });
         }
-        // A gap, so two pins in a row are two sounds and not one.
-        crate::time::spin_ms(250);
+        // A clear gap, so the next pin's group is a separate thing.
+        crate::time::spin_ms(900);
     }
     crate::println!("  done. whichever one you heard, `audio play 480 2000 <pin>`.");
 }
