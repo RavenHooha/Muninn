@@ -829,11 +829,15 @@ pub fn gpio(c: &mut Controller, g: &Graph) -> (u32, u32, u32, u32) {
 /// that lives in the manufacturer's driver and nowhere else, so the
 /// way to find it is to try them - which costs nothing, because none
 /// of it survives a power cycle.
+/// Exactly these, not these as well as whatever was there. An
+/// experiment that adds a bit each time cannot tell which bit did it,
+/// and whatever the firmware had set is gone regardless - opening the
+/// controller resets the codec link, which clears all three of these
+/// registers before anything here runs.
 pub fn set_gpio(c: &mut Controller, g: &Graph, bits: u32) -> (u32, u32, u32) {
-    let (_, mask, dir, data) = gpio(c, g);
-    c.verb(g.codec, g.group, SET_GPIO_MASK, mask | bits);
-    c.verb(g.codec, g.group, SET_GPIO_DIRECTION, dir | bits);
-    c.verb(g.codec, g.group, SET_GPIO_DATA, data | bits);
+    c.verb(g.codec, g.group, SET_GPIO_MASK, bits);
+    c.verb(g.codec, g.group, SET_GPIO_DIRECTION, bits);
+    c.verb(g.codec, g.group, SET_GPIO_DATA, bits);
     let (_, mask, dir, data) = gpio(c, g);
     (mask, dir, data)
 }

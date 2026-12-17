@@ -1999,36 +1999,53 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
             pins, mask, dir, data);
     }
 
+    // Setting a general purpose pin and then playing has to happen in
+    // one command, and that is not a convenience.
+    //
+    // Every `audio` command opens the controller, opening it resets
+    // it, and resetting the controller resets the codec link - which
+    // clears the codec's general purpose pins. So `audio gpio`
+    // followed by `audio play` set the bits and threw them away before
+    // a single sample moved. The first version printed
+    // `gpio now: enabled 0x01` and returned; the next command printed
+    // `enabled 0x00`. That is a whole experiment failing quietly in
+    // two lines of a log.
+    let mut gpio_bits = None;
     match words.first().copied() {
         Some("play") => {}
         Some("sweep") => return audio_sweep(rig, &mut mapper, words),
-        Some("gpio") => {
-            let Some(bits) = words.get(1).and_then(|w| parse_u32(w)) else {
-                crate::println!("  audio gpio <bits>, e.g. audio gpio 0x04 - and a power cycle undoes it.");
-                return;
-            };
-            let (mask, dir, data) =
-                crate::audio::set_gpio(&mut rig.controller, &rig.graph, bits);
-            crate::println!("  gpio now: enabled {:#04x}, outputs {:#04x}, driving {:#04x}",
-                mask, dir, data);
-            return;
-        }
+        Some("gpio") => match words.get(1).and_then(|w| parse_u32(w)) {
+            Some(bits) => gpio_bits = Some(bits),
+            // No pattern given: try each pin on its own, then all of
+            // them, counting beeps. One command instead of one boot
+            // per guess.
+            None => return audio_gpio_sweep(rig, &mut mapper),
+        },
         _ => {
             crate::println!("  audio play [hz] [ms] [pin]   a tone, out of one pin");
             crate::println!("  audio sweep [ms]             a tone out of every output in turn");
-            crate::println!("  audio gpio <bits>            drive the codec's own pins high");
+            crate::println!("  audio gpio                   try each of the codec's own pins, counting beeps");
+            crate::println!("  audio gpio <bits>            drive exactly those pins high, then play");
             crate::println!("  audio hdmi                   survey a display's audio too - it resets part of the display");
             return;
         }
     }
 
-    let hz = words.get(1).and_then(|w| parse_u32(w)).unwrap_or(480).clamp(50, 12_000);
-    let ms = words.get(2).and_then(|w| parse_u32(w)).unwrap_or(1000).clamp(50, 10_000);
+    // With `gpio`, the argument after the verb is the bit pattern, so
+    // the tone is the default rather than something parsed out of it.
+    let (hz, ms, named) = match gpio_bits {
+        Some(_) => (480, 1200, None),
+        None => (
+            words.get(1).and_then(|w| parse_u32(w)).unwrap_or(480).clamp(50, 12_000),
+            words.get(2).and_then(|w| parse_u32(w)).unwrap_or(1000).clamp(50, 10_000),
+            words.get(3).and_then(|w| parse_u32(w)),
+        ),
+    };
 
     // A pin given by hand overrides the ranking. Worth having because
     // the ranking cannot know whether a laptop's speakers are driven
     // by the codec or by an amplifier chip beside it.
-    if let Some(node) = words.get(3).and_then(|w| parse_u32(w)) {
+    if let Some(node) = named {
         match crate::audio::path_to(&rig.graph, node as u8) {
             Some(r) => {
                 crate::println!("  by hand: converter {} -> pin {}", r.dac, node);
@@ -2061,6 +2078,15 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
         crate::println!("  the converter would not take the format or the tag.");
         return;
     }
+
+    // After routing, because routing does not touch these and a codec
+    // that has just been told about its pins is the right moment to
+    // switch on whatever sits beyond them.
+    if let Some(bits) = gpio_bits {
+        let (mask, dir, data) = crate::audio::set_gpio(&mut rig.controller, &rig.graph, bits);
+        crate::println!("  gpio {:#04x}: enabled {:#04x}, outputs {:#04x}, driving {:#04x}",
+            bits, mask, dir, data);
+    }
     for (node, gain, steps) in crate::audio::gains(&mut rig.controller, &rig.graph, &rig.route) {
         crate::println!("  node {} output amp set to step {} of {}", node, gain, steps);
     }
@@ -2085,6 +2111,78 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
         if bad { ", could not read its list" } else { "" });
     crate::println!("  pin control {:#04x}, external amp {:#04x}, converter stream {:#04x}, \
 input {:#04x}", pin, eapd, conv, select);
+}
+
+/// Try each of the codec's general purpose pins in turn, with a tone.
+///
+/// The speakers on this laptop are two devices and only one of them
+/// makes a sound. There is no I2C amplifier in its ACPI tables, so
+/// whatever switches the other pair on is either one of these three
+/// wires or nothing reachable from here - and which of three wires is
+/// not something a datasheet will say, because it is a board
+/// decision.
+///
+/// So: one pin at a time, exactly that pin, a tone after each, and
+/// then all of them together. Beeps counted, because the answer
+/// arrives through the ears. None of it survives a power cycle.
+fn audio_gpio_sweep(
+    rig: &mut crate::audio::Rig,
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+) {
+    let (pins, _, _, _) = crate::audio::gpio(&mut rig.controller, &rig.graph);
+    if pins == 0 {
+        crate::println!("  this codec has no general purpose pins.");
+        return;
+    }
+
+    const RATE: u32 = 48_000;
+    const HZ: u32 = 480;
+    let bytes = seamless(RATE / HZ);
+    let Some(fmt) = crate::hda::format(RATE, 16, 2) else { return };
+    let index = rig.controller.first_output();
+    let tag = 1;
+    let Some(mut s) =
+        crate::hda::stream(&mut rig.controller, mapper, index, tag, fmt, bytes)
+    else {
+        crate::println!("  could not take a stream buffer.");
+        return;
+    };
+    crate::audio::tone(&mut s, RATE, HZ, 8000, 2);
+
+    if !crate::audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt) {
+        crate::println!("  the converter would not take the format or the tag.");
+        return;
+    }
+
+    // Each single pin, then the lot. The last attempt is the one to
+    // listen hardest for: if a pair needs two wires held together,
+    // only the last will find it.
+    let mut tries: alloc::vec::Vec<u32> = (0..pins).map(|b| 1u32 << b).collect();
+    if pins > 1 {
+        tries.push((1u32 << pins) - 1);
+    }
+    crate::println!("  {} gpio pin(s). a tone after each, counting beeps.", pins);
+
+    for (nth, bits) in tries.iter().enumerate() {
+        let beeps = nth + 1;
+        let (mask, dir, data) =
+            crate::audio::set_gpio(&mut rig.controller, &rig.graph, *bits);
+        crate::println!("    gpio {:#04x}  enabled {:#04x}, outputs {:#04x}, driving {:#04x} - {} beep(s)",
+            bits, mask, dir, data, beeps);
+        for beep in 0..beeps {
+            rig.controller.clear_status(index);
+            rig.controller.run_stream(index, true);
+            crate::time::spin_ms(350);
+            rig.controller.run_stream(index, false);
+            crate::time::spin_ms(if beep + 1 == beeps { 0 } else { 180 });
+        }
+        crate::time::spin_ms(900);
+    }
+
+    // Back to how it was found, so nothing is left driven.
+    crate::audio::set_gpio(&mut rig.controller, &rig.graph, 0);
+    crate::audio::hush(&mut rig.controller, &rig.graph, &rig.route);
+    crate::println!("  done, and all of them put back to nothing.");
 }
 
 /// A tone out of every output the codec has, one after another.
