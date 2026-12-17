@@ -1026,6 +1026,21 @@ boot vector; write the mailboxes; start the processor; wait for it to
 halt; read the mailboxes back for its verdict. Then bring the RISC-V
 core out of reset with `BCR_CTRL`, and the firmware runs.
 
+**What the card already did.** A card is not untouched when an
+operating system reaches it: its own firmware runs at power-on and
+carves a write-protected region out of its memory. Whether that
+happened decides whether the processor can be booted or whether a
+security binary has to run first, so `gpu gsp` asks - four reads, all
+in published registers. Two of them put names to numbers this work had
+been carrying around bare: `0x118234` is the card's own boot progress,
+`0xFF` meaning finished, and bit 26 of `0x1180f8` is its third stage
+handing off, which is the `0x04000000` that had been a value with no
+meaning attached. `0x1fa824` and `0x1fa828` hold where the protected
+region ended up. Those last two are published for Turing rather than
+Ampere, and NVIDIA's Ampere code does not override the Turing
+implementation that reads them - which is as close to a statement that
+the address did not move as the source gets.
+
 **What is next.** Writing that sequence to the card. It needs the
 write-protected region established in the card's memory and the radix3
 table built in ours - both already described in `gsp.rs` - and then the

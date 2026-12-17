@@ -7569,6 +7569,25 @@ fn the_processor_s_registers_are_where_the_headers_say() {
         }
     }
 
+    // And the two registers that say what the card's own firmware did
+    // before we arrived. A region register holds its address in bits
+    // 31:4 counting four-kilobyte pages, so two gigabytes reads back as
+    // 0x800000: shifted down four for the field and up twelve for the
+    // address, with neither shift cancelling the other by accident.
+    if gsp::gfw::region_address(0x0080_0000) != 0x8000_0000 {
+        trouble.push(alloc::format!("a region register at {:#x} came to {:#x}, wanted 2 GiB",
+            0x0080_0000, gsp::gfw::region_address(0x0080_0000)));
+    }
+    // A megabyte is 0x100 pages, and the field is the low sixteen bits
+    // only.
+    if gsp::gfw::frts_bytes(0x100) != 1024 * 1024 {
+        trouble.push(alloc::string::String::from("0x100 pages did not come to a megabyte"));
+    }
+    if gsp::gfw::frts_bytes(0xFFFF_0100) != 1024 * 1024 {
+        trouble.push(alloc::string::String::from(
+            "the high bits of the protection request leaked into the size"));
+    }
+
     for t in &trouble {
         serial_println!("         WRONG: {}", t);
     }

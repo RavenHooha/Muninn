@@ -676,3 +676,61 @@ pub mod booter {
         patch_at - data_at
     }
 }
+
+// ---- what the card's own firmware did before we arrived ---------------
+
+/// Where the card records its own boot, and where the protected region
+/// ended up.
+///
+/// A card is not untouched when an operating system reaches it. Its own
+/// firmware runs at power-on, and part of what it does is carve a
+/// write-protected region out of the card's memory for secure code to
+/// live in. Whether that already happened decides whether the firmware
+/// processor can be booted at all or whether a security binary has to
+/// be run first, so it is worth asking rather than assuming - and
+/// asking is four reads.
+///
+/// These registers sit in a block the sweep shows alive: `0x118000`
+/// answers data. They are all in NVIDIA's published headers, and two of
+/// them put names to addresses that had been floating around this work
+/// as bare numbers.
+pub mod gfw {
+    /// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05(0)`, which NVIDIA's
+    /// addendum also calls `GFW_BOOT`. The low eight bits count the
+    /// card's own boot progress and `0xFF` means it finished.
+    pub const BOOT_PROGRESS: u64 = 0x0011_8234;
+    pub const COMPLETED: u32 = 0xFF;
+
+    /// `NV_PGC6_BSI_SECURE_SCRATCH_14`. Bit 26 is the third stage of
+    /// that boot handing off - which is the `0x04000000` at
+    /// `0x1180f8` that this work had been carrying around as a
+    /// number with no name.
+    pub const BOOT_STAGE_3: u64 = 0x0011_80F8;
+    pub const STAGE_3_DONE: u32 = 1 << 26;
+
+    /// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_03(0)`. How much memory the
+    /// card's firmware was asked to protect, in units of four
+    /// kilobytes, so `0x100` is a megabyte.
+    pub const FRTS_WPR_SIZE: u64 = 0x0011_8214;
+
+    /// Where the second write-protected region is, from the memory
+    /// management unit itself. Published for Turing rather than
+    /// Ampere, and NVIDIA's driver reads these same two addresses on
+    /// an Ampere card - the Ampere code does not override the Turing
+    /// implementation, which is as close to a statement that the
+    /// address did not move as the source gets.
+    pub const WPR2_LO: u64 = 0x001F_A824;
+    pub const WPR2_HI: u64 = 0x001F_A828;
+
+    /// The address a region register holds. The value lives in bits
+    /// 31:4 and counts four-kilobyte pages, so it is shifted twice:
+    /// down four to get the field, up twelve to get the address.
+    pub fn region_address(reg: u32) -> u64 {
+        ((reg >> 4) as u64) << 12
+    }
+
+    /// A size in four-kilobyte pages, as the FRTS request states it.
+    pub fn frts_bytes(reg: u32) -> u64 {
+        (reg & 0xFFFF) as u64 * 4096
+    }
+}

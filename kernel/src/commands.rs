@@ -2940,6 +2940,36 @@ fn gsp_window(card: &crate::nvidia::Card) {
     crate::println!("  the firmware processor's window: {:#08x}-{:#08x}, {} KiB",
         regs::BASE, regs::LAST, (regs::LAST + 1 - regs::BASE) / 1024);
 
+    // What the card's own firmware did before we got here. Four reads,
+    // and they decide whether the processor can be booted at all or
+    // whether a security binary has to run first.
+    {
+        use crate::gsp::gfw;
+        let progress = r(gfw::BOOT_PROGRESS);
+        crate::println!("    the card's own firmware: progress {:#04x} ({})",
+            progress & 0xFF,
+            if progress & 0xFF == gfw::COMPLETED { "finished" } else { "did not finish" });
+        let stage = r(gfw::BOOT_STAGE_3);
+        crate::println!("    stage three handoff {} ({:#010x})",
+            yes_no(stage & gfw::STAGE_3_DONE != 0), stage);
+        let asked = r(gfw::FRTS_WPR_SIZE);
+        crate::println!("    it was asked to protect {} KiB ({:#010x})",
+            gfw::frts_bytes(asked) / 1024, asked);
+        let lo = r(gfw::WPR2_LO);
+        let hi = r(gfw::WPR2_HI);
+        if !crate::nvidia::answered(lo) || !crate::nvidia::answered(hi) {
+            crate::println!("    the protected region's bounds did not answer ({}, {})",
+                crate::nvidia::show(lo), crate::nvidia::show(hi));
+        } else if (hi >> 4) == 0 {
+            crate::println!("    no protected region is set up yet (lo {:#010x}, hi {:#010x})",
+                lo, hi);
+        } else {
+            crate::println!("    the protected region runs {:#x} to {:#x}, which is {} KiB",
+                gfw::region_address(lo), gfw::region_address(hi),
+                (gfw::region_address(hi).saturating_sub(gfw::region_address(lo))) / 1024);
+        }
+    }
+
     if !crate::nvidia::answered(hwcfg2) {
         crate::println!("    HWCFG2 {} - this block is not powered, so there is",
             crate::nvidia::show(hwcfg2));
