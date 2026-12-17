@@ -2011,6 +2011,7 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
     // `enabled 0x00`. That is a whole experiment failing quietly in
     // two lines of a log.
     let mut gpio_bits = None;
+    let mut coef_set = None;
     match words.first().copied() {
         Some("play") => {}
         Some("sweep") => return audio_sweep(rig, &mut mapper, words),
@@ -2058,11 +2059,67 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
                 None => return audio_gpio_sweep(rig, &mut mapper),
             }
         }
+        Some("eapd") => {
+            let Some(node) = words.get(1).and_then(|w| parse_u32(w)) else {
+                crate::println!("  audio eapd <pin> - tries the pin's amplifier bits, balanced output among them.");
+                return;
+            };
+            match crate::audio::path_to(&rig.graph, node as u8) {
+                Some(r) => {
+                    crate::println!("  pin {} alone: converter {} -> pin {}",
+                        node, r.dac, node);
+                    rig.route = r;
+                }
+                None => {
+                    crate::println!("  no path from any converter to node {}.", node);
+                    return;
+                }
+            }
+            return audio_eapd_sweep(rig, &mut mapper);
+        }
+        Some("coef") => {
+            let Some(node) = crate::audio::coef_node(&rig.graph) else {
+                crate::println!("  this codec has no vendor widget at 0x20, so it is not a Realtek and these registers are not its.");
+                return;
+            };
+            match (words.get(1).and_then(|w| parse_u32(w)),
+                   words.get(2).and_then(|w| parse_u32(w))) {
+                (None, _) => return audio_coef_dump(rig, node),
+                (Some(i), None) => {
+                    let v = crate::audio::read_coef(&mut rig.controller, &rig.graph,
+                        node, i as u16);
+                    match v {
+                        Some(v) => crate::println!("  coef {:#04x} = {:#06x}", i, v),
+                        None => crate::println!("  coef {:#04x}: no answer", i),
+                    }
+                    return;
+                }
+                (Some(i), Some(v)) => {
+                    if let Some(p) = words.get(3).and_then(|w| parse_u32(w)) {
+                        match crate::audio::path_to(&rig.graph, p as u8) {
+                            Some(r) => {
+                                crate::println!("  pin {} alone: converter {} -> pin {}",
+                                    p, r.dac, p);
+                                rig.route = r;
+                            }
+                            None => {
+                                crate::println!("  no path to node {}.", p);
+                                return;
+                            }
+                        }
+                    }
+                    coef_set = Some((node, i as u16, v as u16));
+                }
+            }
+        }
         _ => {
             crate::println!("  audio play [hz] [ms] [pin]   a tone, out of one pin");
             crate::println!("  audio sweep [ms]             a tone out of every output in turn");
             crate::println!("  audio gpio <pin>             drive that pin alone, trying each of the codec's wires");
             crate::println!("  audio gpio <pin> <bits>      drive that pin alone with exactly those wires high");
+            crate::println!("  audio eapd <pin>             try that pin's amplifier bits, balanced among them");
+            crate::println!("  audio coef                   dump the codec's private registers");
+            crate::println!("  audio coef <i> [v] [pin]     read one, or write one and play");
             crate::println!("  audio hdmi                   survey a display's audio too - it resets part of the display");
             return;
         }
@@ -2070,9 +2127,9 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
 
     // With `gpio`, the argument after the verb is the bit pattern, so
     // the tone is the default rather than something parsed out of it.
-    let (hz, ms, named) = match gpio_bits {
-        Some(_) => (480, 1200, None),
-        None => (
+    let (hz, ms, named) = match (gpio_bits.is_some(), coef_set.is_some()) {
+        (true, _) | (_, true) => (480, 1200, None),
+        _ => (
             words.get(1).and_then(|w| parse_u32(w)).unwrap_or(480).clamp(50, 12_000),
             words.get(2).and_then(|w| parse_u32(w)).unwrap_or(1000).clamp(50, 10_000),
             words.get(3).and_then(|w| parse_u32(w)),
@@ -2124,6 +2181,14 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
         crate::println!("  gpio {:#04x}: enabled {:#04x}, outputs {:#04x}, driving {:#04x}",
             bits, mask, dir, data);
     }
+    if let Some((node, index, value)) = coef_set {
+        match crate::audio::write_coef(&mut rig.controller, &rig.graph, node, index, value) {
+            Some(back) => crate::println!("  coef {:#04x} <- {:#06x}, reads {:#06x}{}",
+                index, value, back,
+                if back == value as u32 { "" } else { "  (did not take)" }),
+            None => crate::println!("  coef {:#04x}: no answer", index),
+        }
+    }
     for (node, gain, steps) in crate::audio::gains(&mut rig.controller, &rig.graph, &rig.route) {
         crate::println!("  node {} output amp set to step {} of {}", node, gain, steps);
     }
@@ -2148,6 +2213,91 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
         if bad { ", could not read its list" } else { "" });
     crate::println!("  pin control {:#04x}, external amp {:#04x}, converter stream {:#04x}, \
 input {:#04x}", pin, eapd, conv, select);
+}
+
+/// Try a pin's external amplifier bits, with a tone after each.
+///
+/// Only one of the three has ever been set here: bit 1, the plain
+/// amplifier enable. Bit 0 is balanced output, where a speaker is
+/// driven across two pins rather than against ground - which doubles
+/// the voltage across the coil and is how a woofer is normally wired.
+/// A speaker that clicks when the stream starts and stops but plays
+/// nothing in between is what half a bridged pair sounds like.
+///
+/// Four attempts rather than all seven combinations: the enable on its
+/// own, balanced on its own, both, and everything. The route is
+/// already narrowed to one pin by the caller.
+fn audio_eapd_sweep(
+    rig: &mut crate::audio::Rig,
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
+) {
+    const RATE: u32 = 48_000;
+    const HZ: u32 = 480;
+    let bytes = seamless(RATE / HZ);
+    let Some(fmt) = crate::hda::format(RATE, 16, 2) else { return };
+    let index = rig.controller.first_output();
+    let tag = 1;
+    let Some(mut s) =
+        crate::hda::stream(&mut rig.controller, mapper, index, tag, fmt, bytes)
+    else {
+        crate::println!("  could not take a stream buffer.");
+        return;
+    };
+    crate::audio::tone(&mut s, RATE, HZ, 8000, 2);
+    if !crate::audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt) {
+        crate::println!("  the converter would not take the format or the tag.");
+        return;
+    }
+
+    let pin = rig.route.pin();
+    crate::println!("  amplifier bits on pin {}, a tone after each:", pin);
+    for (nth, bits) in [0x02u32, 0x01, 0x03, 0x07].iter().enumerate() {
+        let beeps = nth + 1;
+        let back = crate::audio::set_eapd(&mut rig.controller, &rig.graph, pin, *bits);
+        crate::println!("    {:#04x} ({}) reads {:#04x} - {} beep(s)", bits,
+            match bits { 0x02 => "enable", 0x01 => "balanced", 0x03 => "both",
+                         _ => "everything" },
+            back, beeps);
+        for beep in 0..beeps {
+            rig.controller.clear_status(index);
+            rig.controller.run_stream(index, true);
+            crate::time::spin_ms(350);
+            rig.controller.run_stream(index, false);
+            crate::time::spin_ms(if beep + 1 == beeps { 0 } else { 180 });
+        }
+        crate::time::spin_ms(900);
+    }
+    crate::audio::set_eapd(&mut rig.controller, &rig.graph, pin, 0x02);
+    crate::audio::hush(&mut rig.controller, &rig.graph, &rig.route);
+    crate::println!("  done, enable left on and the rest put back.");
+}
+
+/// Everything the codec keeps in its private registers.
+///
+/// Read only, and the reason to read them is that this is where the
+/// answer probably is. The HD Audio specification describes a codec
+/// that can be driven generically, and then every manufacturer puts
+/// the part that actually differs between two laptops somewhere the
+/// specification does not reach. For Realtek that is here: an index
+/// register, a data register, and a hundred and twenty-eight values
+/// that no public document describes.
+///
+/// Printing them all is not a fix. It is a baseline - the thing to
+/// compare against after something changes, and the only way to
+/// notice that a register moved.
+fn audio_coef_dump(rig: &mut crate::audio::Rig, node: u8) {
+    crate::println!("  processing coefficients at node {:#04x}:", node);
+    for row in 0..16u16 {
+        let mut line = alloc::string::String::new();
+        for col in 0..8u16 {
+            let i = row * 8 + col;
+            match crate::audio::read_coef(&mut rig.controller, &rig.graph, node, i) {
+                Some(v) => line.push_str(&alloc::format!(" {:04x}", v)),
+                None => line.push_str("  ----"),
+            }
+        }
+        crate::println!("    {:02x}:{}", row * 8, line);
+    }
 }
 
 /// Try each of the codec's general purpose pins in turn, with a tone.

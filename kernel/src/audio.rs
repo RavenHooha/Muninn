@@ -84,6 +84,23 @@ const SET_GPIO_DIRECTION: u32 = 0x717;
 /// How many of them there are.
 const GPIO_COUNT: u8 = 0x11;
 
+/// Realtek's processing coefficients: an index register and a data
+/// register, reached through a vendor-defined widget.
+///
+/// These are not in the HD Audio specification. They are the private
+/// configuration space of the codec, and on Realtek parts they are
+/// where board-specific behaviour lives - which amplifier is
+/// connected, how it is driven, what the second speaker pair needs.
+/// Linux's Realtek driver is largely a list of these, written per
+/// laptop model, because there is no other way to know.
+///
+/// The convention is node `0x20`. That is why a Realtek codec always
+/// has a vendor widget there.
+const SET_COEF_INDEX: u32 = 0x5;
+const GET_PROC_COEF: u32 = 0xC;
+const SET_PROC_COEF: u32 = 0x4;
+const REALTEK_COEF_NODE: u8 = 0x20;
+
 /// What a widget is. The type field of its capabilities.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -840,6 +857,48 @@ pub fn set_gpio(c: &mut Controller, g: &Graph, bits: u32) -> (u32, u32, u32) {
     c.verb(g.codec, g.group, SET_GPIO_DATA, bits);
     let (_, mask, dir, data) = gpio(c, g);
     (mask, dir, data)
+}
+
+/// Which widget the processing coefficients are reached through.
+///
+/// Node `0x20` if it is a vendor-defined widget, which is Realtek's
+/// convention and the only one this knows. Returning nothing rather
+/// than guessing: writing private registers of a codec that does not
+/// have them is not a thing to do speculatively.
+pub fn coef_node(g: &Graph) -> Option<u8> {
+    g.widget(REALTEK_COEF_NODE)
+        .filter(|w| w.kind == Kind::Vendor)
+        .map(|w| w.node)
+}
+
+/// Read one processing coefficient. Index first, then the data
+/// register - two verbs, and the index persists between them.
+pub fn read_coef(c: &mut Controller, g: &Graph, node: u8, index: u16) -> Option<u32> {
+    c.verb16(g.codec, node, SET_COEF_INDEX, index as u32)?;
+    c.verb16(g.codec, node, GET_PROC_COEF, 0).map(|v| v & 0xFFFF)
+}
+
+/// Write one, and read it back.
+pub fn write_coef(c: &mut Controller, g: &Graph, node: u8, index: u16, value: u16) -> Option<u32> {
+    c.verb16(g.codec, node, SET_COEF_INDEX, index as u32)?;
+    c.verb16(g.codec, node, SET_PROC_COEF, value as u32)?;
+    read_coef(c, g, node, index)
+}
+
+/// Set a pin's external amplifier bits to exactly this.
+///
+/// Three bits, and only one of them has been tried. Bit 1 is the
+/// amplifier enable, which is the obvious one and is already set
+/// everywhere in this file. Bit 0 is *balanced* output - a speaker
+/// driven differentially across two pins rather than against ground,
+/// which is how a woofer is usually wired because it doubles the
+/// voltage swing. Bit 2 swaps left and right.
+///
+/// A pair of speakers that clicks but will not play is exactly what a
+/// bridged output looks like when only one side of it is driven.
+pub fn set_eapd(c: &mut Controller, g: &Graph, pin: u8, bits: u32) -> u32 {
+    c.verb(g.codec, pin, SET_EAPD, bits & 0x7);
+    c.verb(g.codec, pin, GET_EAPD, 0).unwrap_or(!0) & 0xFF
 }
 
 /// Every pin that could carry sound out of the machine, best first.
