@@ -2231,9 +2231,10 @@ would not start", d.at.bus, d.at.device, d.at.function);
 
         let (out, inp, bidi) = c.streams();
         serial_println!("  hda: {:02x}:{:02x}.{} {:04x}:{:04x} - {} output, {} input, \
-{} bidirectional streams, {} addressing",
+{} bidirectional streams, {} addressing, {}",
             d.at.bus, d.at.device, d.at.function, d.vendor, d.id, out, inp, bidi,
-            if c.wide_addresses() { "64-bit" } else { "32-bit" });
+            if c.wide_addresses() { "64-bit" } else { "32-bit" },
+            if c.fresh { "reset by us" } else { "found already running" });
 
         let found = c.codecs();
         serial_println!("       codecs present: {:?}", found);
@@ -2371,6 +2372,29 @@ fn a_stream_runs(
             route.dac,
             path.hops.iter().map(|(n, _)| *n).collect::<alloc::vec::Vec<_>>(),
             path.pin);
+    }
+
+    // The codec's private registers, every boot.
+    //
+    // Eight lines of hex that mean nothing on their own, and that is
+    // exactly why they are printed. They are where a manufacturer
+    // keeps the part of a working audio setup that no public document
+    // describes, and the only way to learn anything from them is to
+    // have two side by side - this kernel's, and one taken after the
+    // vendor's own driver has configured the part. A baseline is
+    // worthless until the day it isn't.
+    if let Some(node) = audio::coef_node(graph) {
+        serial_println!("       codec's private registers at node {:#04x}:", node);
+        for row in 0..8u16 {
+            let mut line = alloc::string::String::new();
+            for col in 0..16u16 {
+                match audio::read_coef(hda, graph, node, row * 16 + col) {
+                    Some(v) => line.push_str(&alloc::format!(" {:04x}", v)),
+                    None => line.push_str("  ----"),
+                }
+            }
+            serial_println!("         {:02x}:{}", row * 16, line);
+        }
     }
 
     // 48 kHz, sixteen bits, two channels - the format every codec

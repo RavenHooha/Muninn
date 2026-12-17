@@ -175,6 +175,8 @@ pub struct Controller {
     entries: u16,
     /// Which codec addresses answered after reset.
     pub present: u16,
+    /// Whether this code reset the controller, or found it running.
+    pub fresh: bool,
 }
 
 impl Controller {
@@ -211,18 +213,35 @@ impl Controller {
     /// up before the codecs have finished announcing themselves, which
     /// is what `STATESTS` collects.
     fn reset(&mut self) -> bool {
-        // Into reset, and wait for it to be believed.
-        self.w32(GCTL, self.r32(GCTL) & !1);
-        if !self.wait(|c| c.r32(GCTL) & 1 == 0) {
-            return false;
+        // Only if it is down.
+        //
+        // A controller already out of reset is one somebody else
+        // brought up, and resetting it throws away everything behind
+        // it - the codec's power states, its pin settings and its
+        // private registers, which on a laptop is where the
+        // board-specific half of a working audio setup lives. Driving
+        // a reset into hardware that is already running is how this
+        // kernel spent a day resetting a display's audio controller
+        // for no reason at all.
+        //
+        // It also makes possible the one experiment that is not
+        // possible otherwise: boot the vendor's own operating system,
+        // let its driver configure the codec, reboot without cutting
+        // power, and read back what it left. A reset here erases the
+        // evidence before the prompt appears.
+        if self.r32(GCTL) & 1 == 0 {
+            self.w32(GCTL, self.r32(GCTL) & !1);
+            if !self.wait(|c| c.r32(GCTL) & 1 == 0) {
+                return false;
+            }
+            self.w32(GCTL, self.r32(GCTL) | 1);
+            if !self.wait(|c| c.r32(GCTL) & 1 == 1) {
+                return false;
+            }
+            self.fresh = true;
+            // The codecs need time to answer; STATESTS accumulates them.
+            crate::time::spin_ms(1);
         }
-        // Out of reset, and wait for the controller to say so.
-        self.w32(GCTL, self.r32(GCTL) | 1);
-        if !self.wait(|c| c.r32(GCTL) & 1 == 1) {
-            return false;
-        }
-        // The codecs need time to answer; STATESTS accumulates them.
-        crate::time::spin_ms(1);
         self.present = self.r16(STATESTS);
         true
     }
@@ -371,8 +390,14 @@ impl Controller {
     }
 
     /// Every codec address that answered the reset.
+    /// `STATESTS` is write-one-to-clear and latches at a reset, so a
+    /// controller that was already running may have had its bits read
+    /// and cleared by whoever brought it up. Empty there means "nobody
+    /// has asked recently", not "nothing is there" - so address zero
+    /// is tried anyway and the caller's vendor-id read is what decides.
     pub fn codecs(&self) -> Vec<u8> {
-        (0..15u8).filter(|i| self.present & (1 << i) != 0).collect()
+        let found: Vec<u8> = (0..15u8).filter(|i| self.present & (1 << i) != 0).collect();
+        if found.is_empty() { alloc::vec![0] } else { found }
     }
 
     /// Whether the controller can be handed an address above four
@@ -556,7 +581,7 @@ where
 
     let mut c = Controller {
         regs, corb, rirb,
-        corb_wp: 0, rirb_rp: 0, entries: 256, present: 0,
+        corb_wp: 0, rirb_rp: 0, entries: 256, present: 0, fresh: false,
     };
     if !c.reset() {
         return None;
