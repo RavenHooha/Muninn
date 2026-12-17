@@ -2113,6 +2113,39 @@ fn discover(card: &crate::amd::Card) {
 /// most likely to be wrong and the raw bytes are the part that can be
 /// checked later.
 fn show_discovery(card: &crate::amd::Card, at: u64) {
+    // Taken apart first, raw afterwards. The parse is the part most
+    // likely to be wrong, so the bytes stay in the log beside it to be
+    // checked against.
+    match crate::amd::describe(card, at) {
+        Some(d) => {
+            crate::println!("  the card describes itself: version {}.{}, {} bytes, {} die(s), table version {}", d.major, d.minor, d.size, d.dies, d.table_version);
+            for (i, (off, size)) in d.tables.iter().enumerate() {
+                if *off != 0 {
+                    let what = match i {
+                        0 => "the block list",
+                        1 => "graphics configuration",
+                        2 => "what was harvested",
+                        3 => "video engines",
+                        4 => "the last-level cache",
+                        5 => "memory partitions",
+                        _ => "reserved memory",
+                    };
+                    crate::println!("    table {}: {:#06x}, {} bytes - {}",
+                        i, off, size, what);
+                }
+            }
+            crate::println!("  {} blocks:", d.blocks.len());
+            for b in &d.blocks {
+                let bases: alloc::vec::Vec<alloc::string::String> =
+                    b.bases.iter().map(|a| alloc::format!("{:#010x}", a)).collect();
+                crate::println!("    {:>3}.{:<2} v{}.{}.{:<2} {:<42} {}",
+                    b.hw_id, b.instance, b.major, b.minor, b.revision,
+                    b.name(), bases.join(" "));
+            }
+        }
+        None => crate::println!("  the table would not parse."),
+    }
+
     crate::println!("  the table, as it is:");
     // Sixteen rows rather than eight: the header is followed by a list
     // of the tables it points at, and cutting the dump short would

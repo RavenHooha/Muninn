@@ -298,3 +298,203 @@ pub fn sweep(card: &Card, step: u64) -> Vec<Run> {
     }
     runs
 }
+
+// ---- what the card says it is made of --------------------------------
+
+/// The signature of the table inside the binary, as opposed to the
+/// binary's own.
+///
+/// Two signatures, and the confusion between them cost a boot. The
+/// outer header starts with `0x28211407`; the IP discovery table
+/// *inside* it starts with `0x53445049`, which does spell `IPDS`. The
+/// first search looked for the inner one at the outer one's address.
+pub const TABLE_SIGNATURE: u32 = 0x5344_5049;
+
+/// One block of the chip, as it describes itself.
+pub struct Block {
+    /// What kind of block. The numbering is AMD's and is stable across
+    /// generations, which is the whole point of it.
+    pub hw_id: u16,
+    /// Which one of them, where there is more than one.
+    pub instance: u8,
+    pub major: u8,
+    pub minor: u8,
+    pub revision: u8,
+    /// Where its registers are. More than one because a block can be
+    /// reached through several windows - a privileged one and an
+    /// unprivileged one, typically.
+    pub bases: Vec<u64>,
+}
+
+impl Block {
+    pub fn name(&self) -> &'static str {
+        match self.hw_id {
+            1 => "MP1, a microcontroller",
+            2 => "MP2, a microcontroller",
+            3 => "THM, thermal",
+            4 => "SMUIO, the system management interface",
+            5 => "FUSE",
+            6 => "CLKA, a clock block",
+            10 => "PWR, power",
+            11 => "GC, the graphics core",
+            12 => "VCN, video encode and decode",
+            13 => "AUDIO_AZ, the display audio",
+            14 => "ACP, the audio co-processor",
+            15 => "DCI, display",
+            16 => "DCO, display",
+            18 => "DCEAZ, display audio",
+            21 => "VPE, video processing",
+            24 => "IOHC, the host bridge",
+            28 => "L2IMU",
+            34 => "MMHUB, the memory hub",
+            35 => "ATHUB, the address translation hub",
+            36 => "DBGU_NBIO",
+            37 => "DFX",
+            38 => "DBGU0",
+            39 => "DBGU1",
+            40 => "OSSSYS",
+            41 => "HDP, the host data path",
+            42 => "SDMA0, a copy engine",
+            43 => "SDMA1, a copy engine",
+            44 => "ISP, the image signal processor",
+            45 => "DBGU_IO",
+            46 => "DF, the data fabric",
+            47 => "CLKB, a clock block",
+            48 => "FCH, the chipset",
+            49 => "DFX_DAP",
+            50 => "L1IMU_PCIE",
+            51 => "L1IMU_NBIF",
+            52 => "L1IMU_IOAGR",
+            67 => "FCH_USB_PD, the Type-C power delivery controller",
+            68 => "SDMA2, a copy engine",
+            69 => "SDMA3, a copy engine",
+            70 => "PCIE",
+            80 => "PCS",
+            89 => "DDCL",
+            90 => "SST",
+            91 => "LSDMA",
+            100 => "IOAGR",
+            108 => "NBIF, the bus interface",
+            124 => "IOAPIC",
+            128 => "SYSTEMHUB",
+            150 => "UMC, the memory controller",
+            168 => "SATA",
+            170 => "USB",
+            200 => "XGMI",
+            255 => "MP0, the platform security processor",
+            271 => "DMU, the display management unit",
+            272 => "DIO, display I/O",
+            274 => "DAZ, display audio",
+            294 => "ATU",
+            295 => "AIGC",
+            _ => "unknown",
+        }
+    }
+}
+
+/// What the card said about itself.
+pub struct Description {
+    pub major: u16,
+    pub minor: u16,
+    pub size: u16,
+    /// Where each of the seven tables sits, as (offset, size). Zero
+    /// offset means the card does not carry that one.
+    pub tables: [(u16, u16); 7],
+    pub table_version: u16,
+    pub dies: u16,
+    pub blocks: Vec<Block>,
+}
+
+/// Read and take apart the table the card carries describing itself.
+///
+/// Addresses here are offsets from the start of the table, which is
+/// what the card's own pointers are relative to - not from the start
+/// of its memory. Getting that wrong produces offsets that look
+/// plausible and land in the middle of nothing.
+pub fn describe(card: &Card, at: u64) -> Option<Description> {
+    // Read by dwords through the indirect pair, into a buffer, because
+    // taking a structure apart one indirect read at a time means two
+    // register writes per field.
+    let read = |off: u64| card.read_memory(at + off);
+    let byte = |buf: &Vec<u32>, off: usize| -> u8 {
+        ((buf[off / 4] >> ((off % 4) * 8)) & 0xFF) as u8
+    };
+    let half = |buf: &Vec<u32>, off: usize| -> u16 {
+        byte(buf, off) as u16 | ((byte(buf, off + 1) as u16) << 8)
+    };
+    let word = |buf: &Vec<u32>, off: usize| -> u32 {
+        half(buf, off) as u32 | ((half(buf, off + 2) as u32) << 16)
+    };
+
+    if read(0) != DISCOVERY_SIGNATURE {
+        return None;
+    }
+    // The binary header is 0x0c bytes plus seven eight-byte entries.
+    // Read enough for it and for the whole IP table, which its own
+    // size field will confirm.
+    let mut buf: Vec<u32> = Vec::new();
+    for i in 0..(16 * 1024 / 4) {
+        buf.push(read(i as u64 * 4));
+    }
+
+    let major = half(&buf, 4);
+    let minor = half(&buf, 6);
+    let size = half(&buf, 10);
+    let mut tables = [(0u16, 0u16); 7];
+    for (i, t) in tables.iter_mut().enumerate() {
+        let e = 12 + i * 8;
+        *t = (half(&buf, e), half(&buf, e + 4));
+    }
+
+    // Table zero is the IP discovery table.
+    let table = tables[0].0 as usize;
+    if table == 0 || word(&buf, table) != TABLE_SIGNATURE {
+        return Some(Description {
+            major, minor, size, tables,
+            table_version: 0, dies: 0, blocks: Vec::new(),
+        });
+    }
+    let table_version = half(&buf, table + 4);
+    let dies = half(&buf, table + 10);
+
+    // Each die's header sits where the die list says, as an offset
+    // from the start of the whole table rather than from the IP one.
+    let mut blocks = Vec::new();
+    for d in 0..dies.min(16) as usize {
+        let entry = table + 12 + d * 4;
+        let where_ = half(&buf, entry + 2) as usize;
+        if where_ == 0 || where_ + 4 >= buf.len() * 4 {
+            continue;
+        }
+        let count = half(&buf, where_ + 2);
+        let mut off = where_ + 4;
+        for _ in 0..count.min(256) {
+            if off + 8 >= buf.len() * 4 {
+                break;
+            }
+            let hw_id = half(&buf, off);
+            let instance = byte(&buf, off + 2);
+            let bases_n = byte(&buf, off + 3) as usize;
+            let major_v = byte(&buf, off + 4);
+            let minor_v = byte(&buf, off + 5);
+            let revision = byte(&buf, off + 6);
+            let mut bases = Vec::new();
+            for b in 0..bases_n.min(16) {
+                bases.push(word(&buf, off + 8 + b * 4) as u64);
+            }
+            // A record with no identity is the end of a malformed
+            // list, and walking past it invents blocks.
+            if hw_id == 0 && bases_n == 0 {
+                break;
+            }
+            blocks.push(Block {
+                hw_id, instance,
+                major: major_v, minor: minor_v, revision,
+                bases,
+            });
+            off += 8 + bases_n * 4;
+        }
+    }
+
+    Some(Description { major, minor, size, tables, table_version, dies, blocks })
+}
