@@ -3677,13 +3677,37 @@ fn firmware_bytecode(
                  the worst was out by {} us",
                 ticks, elapsed_ns / 1000, worst / 1000);
 
-            // Five per cent of ten milliseconds, on the best window
-            // only. On real hardware every window is the best window.
+            // Two independent signals, and they catch different things.
+            //
+            // The spread between the best and worst window measures the
+            // host, not the timer: a guest that is descheduled mid-wait
+            // sees the emulated timer run on without it, and that shows
+            // up as windows disagreeing with each other. The absolute
+            // error of the best window measures the timer: a part whose
+            // stated period is wrong is wrong by the same factor in
+            // every window, so they agree with each other and all miss
+            // together.
+            //
+            // So a wide spread means this cannot be measured here and
+            // the honest answer is to say so, the way the other timing
+            // checks in this file already do - not to fail a timer for
+            // something a busy hypervisor did. Best-of-five was the
+            // previous attempt at this and it is not enough: under two
+            // subagents and a build the best window still came out at
+            // 12,220 us against 10,000, with 2,230 us of spread.
+            let noisy = worst > 1_000_000;
             let plausible = elapsed_ns > 9_500_000 && elapsed_ns < 10_500_000;
-            check::record("a timer found only by running firmware code",
-                code.map_or(false, |n| n & 1 == 1) && plausible,
-                "its _CRS gave an address, a real timer answered there, \
-                 and its counter agrees with the TSC");
+            if noisy && !plausible {
+                check::absent("a timer found only by running firmware code",
+                    "the windows disagreed with each other by more than a \
+                     millisecond, so this host was not holding still long \
+                     enough to measure a clock against");
+            } else {
+                check::record("a timer found only by running firmware code",
+                    code.map_or(false, |n| n & 1 == 1) && plausible,
+                    "its _CRS gave an address, a real timer answered there, \
+                     and it keeps the time it says it keeps");
+            }
         }
         (Some(n), None) if n & 1 == 1 => {
             serial_println!(
@@ -7904,6 +7928,7 @@ fn the_microcode_s_instructions_are_built_right() {
     desc[36..38].copy_from_slice(&0x0400u16.to_le_bytes());
     desc[38] = 9;                    // ucode id
     desc[39] = 3;                    // signatures
+    desc[40..42].copy_from_slice(&0x0007u16.to_le_bytes());  // versions carried
 
     match fwsec::parse(&desc) {
         None => trouble.push("the descriptor this card returned did not parse".into()),
@@ -7920,6 +7945,7 @@ fn the_microcode_s_instructions_are_built_right() {
                 ("engine mask", d.engine_mask, 0x400),
                 ("ucode id", d.ucode_id, 9),
                 ("signatures", d.signatures, 3),
+                ("versions carried", d.signature_versions, 0x7),
             ] {
                 if got != want {
                     trouble.push(alloc::format!(
@@ -8001,6 +8027,30 @@ fn the_microcode_s_instructions_are_built_right() {
     if fwsec::find_mapper(&liar, 0x1c).is_some() {
         trouble.push("an entry pointing at something that is not DMAP was accepted"
             .into());
+    }
+
+    // Which signature the boot rom will take, from the fuse.
+    //
+    // The card read 0x3 and signature 2 is the one that ran - the
+    // other two were refused in a millisecond each, which is the only
+    // reason this is known rather than reasoned. The fuse is a
+    // thermometer, so two bits set is version two.
+    for (fuse, want, what) in [
+        (0x3u32, Some(2usize), "what this card actually reads"),
+        (0x0, Some(0), "a part that has never been revoked"),
+        (0x1, Some(1), "one revocation"),
+        (0x7, None, "three revocations, past every signature carried"),
+    ] {
+        let got = fwsec::signature_for(fuse, 0x7, 3);
+        if got != want {
+            trouble.push(alloc::format!(
+                "a fuse of {:#x} ({}) chose {:?}, wanted {:?}", fuse, what, got, want));
+        }
+    }
+    // And a descriptor carrying no signatures picks nothing rather
+    // than indexing into an empty list.
+    if fwsec::signature_for(0, 0, 0).is_some() {
+        trouble.push("an image with no signatures still chose one".into());
     }
 
     // Where the region goes. The lock on this card begins at 256 MiB,

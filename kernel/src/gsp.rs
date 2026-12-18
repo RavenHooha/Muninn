@@ -878,6 +878,9 @@ pub mod fwsec {
         pub engine_mask: u32,
         pub ucode_id: u32,
         pub signatures: u32,
+        /// Which microcode versions this image carries signatures for,
+        /// as a bitmask. 0x7 on this card: versions 0, 1 and 2.
+        pub signature_versions: u32,
     }
 
     impl Desc {
@@ -928,6 +931,7 @@ pub mod fwsec {
             engine_mask: h(36),
             ucode_id: bytes[38] as u32,
             signatures: bytes[39] as u32,
+            signature_versions: h(40),
         })
     }
 
@@ -1022,9 +1026,179 @@ pub mod fwsec {
     /// Takes the lock's raw register value rather than an address,
     /// because the caller reading that register is the caller that
     /// knows it was valid.
+    /// Which of the carried signatures the boot rom will accept.
+    ///
+    /// The fuse is a thermometer: one bit set for each revocation, so
+    /// the version in force is how many bits are set. This card reads
+    /// 0x3, which is version two, and version two is the signature
+    /// that ran - the other two were refused in a millisecond apiece.
+    ///
+    /// The walk over the version mask is NVIDIA's, from the FWSEC path
+    /// in `kvbiosPrepareFwsecCmd_TU102`, and with every low bit of the
+    /// mask set it comes out equal to the version. Their *booter* path
+    /// uses a different rule - `count - 1 - version` - which would
+    /// give zero here and be wrong. Two rules for two kinds of
+    /// microcode, and the one that matches the microcode is the one
+    /// that counts.
+    ///
+    /// An earlier version of this guessed the version was zero because
+    /// the card looked new, and then read the fuse and still got it
+    /// wrong by decoding the thermometer as a number.
+    pub fn signature_for(fuse: u32, versions: u32, count: u32) -> Option<usize> {
+        if count == 0 {
+            return None;
+        }
+        let version = fuse.count_ones();
+        let mut wanted = 1u32.checked_shl(version)?;
+        let mut mask = versions;
+        if wanted & mask == 0 {
+            return None;
+        }
+        let mut index = 0usize;
+        while wanted & mask & 1 == 0 {
+            index += (mask & 1) as usize;
+            mask >>= 1;
+            wanted >>= 1;
+        }
+        if index < count as usize { Some(index) } else { None }
+    }
+
     pub const ALIGNMENT: u64 = 128 * 1024;
     pub fn region_below(reserved_at: u64) -> u64 {
         let end = reserved_at & !(ALIGNMENT - 1);
         end.saturating_sub(SIZE_1MB_IN_4K as u64 * 4096)
+    }
+}
+
+// ---- more than one of these engines ----------------------------------
+
+/// Which microcontroller a sequence is talking to.
+///
+/// There are several of these falcons on the die and they are the same
+/// part at different addresses. Until now everything here assumed the
+/// firmware processor, because that was the only one being driven -
+/// and then the booter turned out not to run on it. NVIDIA's own code
+/// never had this problem: a `KernelFalcon` carries its three bases
+/// and the sequence takes one as an argument, so the same bring-up
+/// drives whichever engine it is handed.
+///
+/// Three bases, because a falcon's registers are in three places: its
+/// own window, a second window one page up holding the boot ROM and
+/// the RISC-V core, and the aperture block that says which memory its
+/// transfers refer to.
+#[derive(Clone, Copy)]
+pub struct Engine {
+    pub name: &'static str,
+    pub base: u64,
+    pub second: u64,
+    pub fbif: u64,
+}
+
+/// The firmware processor. `NV_PGSP`, `NV_FALCON2_GSP_BASE`,
+/// `NV_PGSP_FBIF_BASE`.
+pub const GSP: Engine = Engine {
+    name: "the firmware processor",
+    base: 0x0011_0000,
+    second: 0x0011_1000,
+    fbif: 0x0011_0600,
+};
+
+/// The security processor, which is where the booter runs.
+/// `NV_PSEC`, `NV_FALCON2_SEC_BASE`, `NV_PSEC_FBIF_BASE`.
+///
+/// `kgspExecuteBooterLoad_TU102` resets this one and runs the booter
+/// on it, not on the firmware processor - the booter's whole job is to
+/// set that processor up, so it cannot be the thing running it.
+pub const SEC2: Engine = Engine {
+    name: "the security processor",
+    base: 0x0084_0000,
+    second: 0x0084_1000,
+    fbif: 0x0084_0600,
+};
+
+impl Engine {
+    pub fn at(&self, off: u64) -> u64 {
+        self.base + off
+    }
+    pub fn at_second(&self, off: u64) -> u64 {
+        self.second + off
+    }
+    pub fn at_fbif(&self, off: u64) -> u64 {
+        self.fbif + off
+    }
+}
+
+/// The booter, as the published header describes it.
+///
+/// A different shape from the microcode in the video ROM, and worth
+/// saying why rather than discovering it: the ROM's images carry a
+/// version 3 falcon descriptor with its own field names, while the
+/// booter is published as nine bare words plus three small files
+/// beside it. Nothing about one tells you about the other.
+pub mod booter_load {
+    /// Nine words: the operating system's code and data, how many
+    /// applications follow, and the first application's code and data.
+    pub struct Header {
+        pub os_code_at: u32,
+        pub os_code_bytes: u32,
+        pub os_data_at: u32,
+        pub os_data_bytes: u32,
+        pub apps: u32,
+        pub app_code_at: u32,
+        pub app_code_bytes: u32,
+        pub app_data_at: u32,
+        pub app_data_bytes: u32,
+    }
+
+    pub fn parse(bytes: &[u8]) -> Option<Header> {
+        if bytes.len() < 36 {
+            return None;
+        }
+        let w = |n: usize| -> u32 {
+            u32::from_le_bytes([bytes[n * 4], bytes[n * 4 + 1],
+                                bytes[n * 4 + 2], bytes[n * 4 + 3]])
+        };
+        Some(Header {
+            os_code_at: w(0), os_code_bytes: w(1),
+            os_data_at: w(2), os_data_bytes: w(3),
+            apps: w(4),
+            app_code_at: w(5), app_code_bytes: w(6),
+            app_data_at: w(7), app_data_bytes: w(8),
+        })
+    }
+
+    impl Header {
+        /// Whether the header accounts for the image it describes.
+        ///
+        /// One application, and the data running to exactly the end.
+        /// NVIDIA refuses anything but one application outright, so
+        /// this does too.
+        pub fn accounts_for(&self, image: usize) -> bool {
+            self.apps == 1
+                && self.os_data_at as usize + self.os_data_bytes as usize == image
+                && self.app_code_at >= self.os_code_at
+                && (self.app_code_at + self.app_code_bytes) as usize <= image
+        }
+
+        /// What the transfer needs, from `s_allocateUcodeFromBinArchive`.
+        ///
+        /// The instruction half is the *application's* code and it
+        /// does not begin at instruction address zero - it is loaded
+        /// at the offset it has in the image, which is also where
+        /// execution starts. The data half is the *operating
+        /// system's*, loaded at zero. Mixing those up puts the code a
+        /// page out and sends the entry vector somewhere harmless.
+        pub fn imem_bytes(&self) -> u32 { self.app_code_bytes }
+        pub fn imem_at(&self) -> u32 { self.app_code_at }
+        pub fn dmem_bytes(&self) -> u32 { self.os_data_bytes }
+        pub fn data_at(&self) -> u32 { self.os_data_at }
+
+        /// Where the signature belongs, from the patch location,
+        /// which is an offset into the whole image and has to be made
+        /// relative to the data half.
+        pub fn signature_at(&self, patch_at: u32) -> Option<u32> {
+            patch_at.checked_sub(self.os_data_at)
+                .filter(|v| *v < self.os_data_bytes)
+        }
     }
 }

@@ -2916,6 +2916,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         Some("reset") => gsp_reset(&card),
         Some("layout") => fb_layout(&card, d),
         Some("fwsec") => fwsec_run(&card, d, words.get(1).and_then(|w| parse_u32(w))),
+        Some("booter") => booter_run(&card, d, words.get(1).and_then(|w| parse_u32(w))),
         Some("sweep") => {
             crate::println!("  sampling one dword per 4 KiB across {} MiB...",
                 card.regs.len / (1024 * 1024));
@@ -2953,6 +2954,8 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  `gpu layout` reads where the card's memory regions are.");
             crate::println!("  `gpu fwsec [sig]` runs the card's own signed microcode. \
                 This WRITES.");
+            crate::println!("  `gpu booter [sig]` runs the signed booter on the \
+                security processor. This WRITES.");
         }
         // A word this build does not know is said out loud rather than
         // ignored. It used to fall in with the no-word case and print
@@ -2963,7 +2966,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         // summary it printed cost the boot it took to find out.
         Some(other) => {
             crate::println!("  `{}` is not a word this build knows.", other);
-            crate::println!("  gpu takes read <offset>, rom, gsp, echo, reset, layout, fwsec or sweep,");
+            crate::println!("  gpu takes read <offset>, rom, gsp, echo, reset, layout, fwsec, booter or sweep,");
             crate::println!("  or nothing at all for the card's own summary.");
         }
     }
@@ -3537,6 +3540,9 @@ const MMU_LOCK_HI: u64 = 0x001F_A830;
 fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
              which_signature: Option<u32>) {
     use crate::gsp::{fwsec, regs};
+    // The microcode in the video ROM runs on the firmware processor
+    // itself. The booter does not - see `booter_run`.
+    let engine = crate::gsp::GSP;
 
     // ---- where the region may go, read before anything is written ----
     let lock_lo = card.read(MMU_LOCK_LO);
@@ -3626,19 +3632,18 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     // on and trying all three by hand costs nothing.
     let fuse_at = 0x0082_41C0u64 + (desc.ucode_id.saturating_sub(1) as u64) * 4;
     let fuse = card.read(fuse_at);
-    let from_fuse = if !crate::nvidia::answered(fuse) {
-        None
-    } else if fuse == 0 {
-        Some(desc.signatures.saturating_sub(1) as usize)
+    let from_fuse = if crate::nvidia::answered(fuse) {
+        fwsec::signature_for(fuse, desc.signature_versions, desc.signatures)
     } else {
-        Some((desc.signatures.saturating_sub(1) as usize)
-            .saturating_sub(32 - fuse.leading_zeros() as usize - 1))
+        None
     };
-    crate::println!("  the microcode version fuse at {:#x} reads {} - {}",
-        fuse_at, crate::nvidia::show(fuse),
+    crate::println!("  the version fuse at {:#x} reads {} - {} bit(s) set, so \
+        version {}; signatures carried {:#06x}; {}",
+        fuse_at, crate::nvidia::show(fuse), fuse.count_ones(), fuse.count_ones(),
+        desc.signature_versions,
         match from_fuse {
-            Some(i) => alloc::format!("signature {}", i),
-            None => alloc::string::String::from("no answer, so it decides nothing"),
+            Some(i) => alloc::format!("that is signature {}", i),
+            None => alloc::string::String::from("which picks none of them"),
         });
 
     let index = which_signature
@@ -3715,10 +3720,10 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     // ---- from here on, the card -------------------------------------
     crate::println!("  --- writing to the card now ---");
 
-    if !reset_the_falcon(card) {
+    if !reset_the_falcon(card, engine) {
         return;
     }
-    if !switch_to_falcon(card) {
+    if !switch_to_falcon(card, engine) {
         return;
     }
 
@@ -3812,13 +3817,13 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     }
 
     // The instruction half, then the data half.
-    if !dma_into_falcon(card, phys, desc.imem_phys, desc.imem_virt,
+    if !dma_into_falcon(card, engine, phys, desc.imem_phys, desc.imem_virt,
                         desc.imem_bytes, true) {
         crate::println!("  the instruction transfer did not finish. Stopping.");
         return;
     }
-    if !dma_into_falcon(card, phys + desc.imem_bytes as u64, desc.dmem_phys, 0,
-                        desc.dmem_bytes, false) {
+    if !dma_into_falcon(card, engine, phys + desc.imem_bytes as u64,
+                        desc.dmem_phys, 0, desc.dmem_bytes, false) {
         crate::println!("  the data transfer did not finish. Stopping.");
         return;
     }
@@ -4001,10 +4006,10 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
 /// Reset the falcon and report whether it came back. Shared by the
 /// reset command and the microcode loader, because a reset that is
 /// written twice is a reset that differs in one place eventually.
-fn reset_the_falcon(card: &crate::nvidia::Card) -> bool {
+fn reset_the_falcon(card: &crate::nvidia::Card, e: crate::gsp::Engine) -> bool {
     use crate::gsp::regs;
-    let engine = regs::at(regs::engine::RESET);
-    let hwcfg2 = regs::at(regs::falcon::HWCFG2);
+    let engine = e.at(regs::engine::RESET);
+    let hwcfg2 = e.at(regs::falcon::HWCFG2);
 
     let was = card.read(engine);
     if !crate::nvidia::answered(was) {
@@ -4035,7 +4040,7 @@ fn reset_the_falcon(card: &crate::nvidia::Card) -> bool {
             // PMC_BOOT_0. Microcode reads it to know what it is
             // running on. Costless to match them on, and the kind of
             // thing whose absence would be very hard to attribute.
-            card.write(regs::at(regs::falcon::RM), card.boot0);
+            card.write(e.at(regs::falcon::RM), card.boot0);
             return true;
         }
         core::hint::spin_loop();
@@ -4059,9 +4064,9 @@ fn reset_the_falcon(card: &crate::nvidia::Card) -> bool {
 /// comment notes this also releases privilege lockdown, which fits
 /// what this card does - it refuses host writes until it has been
 /// reset.
-fn switch_to_falcon(card: &crate::nvidia::Card) -> bool {
+fn switch_to_falcon(card: &crate::nvidia::Card, e: crate::gsp::Engine) -> bool {
     use crate::gsp::regs;
-    let at = regs::at_second(regs::riscv::BCR_CTRL);
+    let at = e.at_second(regs::riscv::BCR_CTRL);
 
     let bcr = card.read(at);
     if !crate::nvidia::answered(bcr) {
@@ -4104,12 +4109,13 @@ fn switch_to_falcon(card: &crate::nvidia::Card) -> bool {
 /// The polling is not optional and the reason is in NVIDIA's comment:
 /// writing the control registers while the request queue is full
 /// corrupts the transfer rather than stalling it.
-fn dma_into_falcon(card: &crate::nvidia::Card, source: u64, dest: u32,
+fn dma_into_falcon(card: &crate::nvidia::Card, e: crate::gsp::Engine,
+                   source: u64, dest: u32,
                    source_offset: u32, bytes: u32, into_imem: bool) -> bool {
     use crate::gsp::regs;
     const BLOCK: u32 = 256;
 
-    let cmd_reg = regs::at(regs::falcon::DMATRFCMD);
+    let cmd_reg = e.at(regs::falcon::DMATRFCMD);
     let queue_has_room = |card: &crate::nvidia::Card| -> Result<(), u32> {
         let began = crate::time::cycles();
         let mut last = 0;
@@ -4132,10 +4138,10 @@ fn dma_into_falcon(card: &crate::nvidia::Card, source: u64, dest: u32,
             DMATRFCMD {}", crate::nvidia::show(v));
         return false;
     }
-    card.write(regs::at(regs::falcon::DMATRFBASE), (source >> 8) as u32);
-    card.write(regs::at(regs::falcon::DMATRFBASE1),
+    card.write(e.at(regs::falcon::DMATRFBASE), (source >> 8) as u32);
+    card.write(e.at(regs::falcon::DMATRFBASE1),
         ((source >> 8) >> 32) as u32 & 0x1FF);
-    let base_back = card.read(regs::at(regs::falcon::DMATRFBASE));
+    let base_back = card.read(e.at(regs::falcon::DMATRFBASE));
     if base_back != (source >> 8) as u32 {
         crate::println!("    the source register reads {:#010x}, not {:#010x}",
             base_back, (source >> 8) as u32);
@@ -4152,8 +4158,8 @@ fn dma_into_falcon(card: &crate::nvidia::Card, source: u64, dest: u32,
                 DMATRFCMD {}", done, bytes, crate::nvidia::show(v));
             return false;
         }
-        card.write(regs::at(regs::falcon::DMATRFMOFFS), to);
-        card.write(regs::at(regs::falcon::DMATRFFBOFFS), from);
+        card.write(e.at(regs::falcon::DMATRFMOFFS), to);
+        card.write(e.at(regs::falcon::DMATRFFBOFFS), from);
         card.write(cmd_reg, command);
         done += BLOCK;
         to += BLOCK;
@@ -4176,4 +4182,274 @@ fn dma_into_falcon(card: &crate::nvidia::Card, source: u64, dest: u32,
     crate::println!("    every block was written and it never went idle - \
         DMATRFCMD {}", crate::nvidia::show(last));
     false
+}
+
+/// Run the signed booter on the security processor.
+///
+/// This is the binary NVIDIA publishes and linux-firmware distributes,
+/// byte for byte the same in both, and the one thing that has to run
+/// with a genuine signature before the firmware processor will accept
+/// anything. It has been extracted and verified for a long time; what
+/// was missing was the region it refuses to run without, and FWSEC has
+/// now made that.
+///
+/// It does not run on the firmware processor. `kgspExecuteBooterLoad`
+/// resets the security processor and runs it there, which makes sense
+/// the moment it is said out loud - the booter's job is to set the
+/// firmware processor up, so it cannot be the thing running on it. The
+/// whole sequence is the one FWSEC just used, pointed at a different
+/// engine.
+///
+/// What this does not yet do is hand it the layout of the firmware it
+/// is meant to install. That goes in the mailboxes as the physical
+/// address of a 256-byte structure describing where everything sits in
+/// the card's memory, and building it needs the firmware image laid
+/// out with its page tables first. Running without it will not get a
+/// working processor. It will say whether the booter authenticates and
+/// executes on this card, which is the part that has never been tried,
+/// and its complaint will come back in a mailbox.
+fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
+              which_signature: Option<u32>) {
+    use crate::gsp::{booter_load, regs};
+    let engine = crate::gsp::SEC2;
+    crate::println!("  this runs on {} at {:#x}", engine.name, engine.base);
+
+    // The region the booter will not run without. Reading it first
+    // means a run that was never going to work says so before it
+    // touches anything.
+    let lo = card.read(crate::gsp::gfw::WPR2_LO);
+    let hi = card.read(crate::gsp::gfw::WPR2_HI);
+    let region = crate::gsp::gfw::region_address(lo);
+    let region_end = crate::gsp::gfw::region_address(hi);
+    if !crate::nvidia::answered(lo) || region >= region_end {
+        crate::println!("  there is no protected region - WPR2 reads lo {:#010x} \
+            hi {:#010x}. Run `gpu fwsec` first.", lo, hi);
+        return;
+    }
+    crate::println!("  the protected region is {:#x} to {:#x}, {} KiB",
+        region, region_end, (region_end - region) / 1024);
+
+    // The engine has to be there before anything is read off a disk
+    // for it.
+    let hwcfg2 = card.read(engine.at(regs::falcon::HWCFG2));
+    if !crate::nvidia::answered(hwcfg2) {
+        crate::println!("  {} does not answer at {:#x} - {}", engine.name,
+            engine.at(regs::falcon::HWCFG2), crate::nvidia::show(hwcfg2));
+        return;
+    }
+    crate::println!("  its HWCFG2 reads {:#010x}, {} KiB of instruction memory",
+        hwcfg2, regs::imem_bytes(card.read(engine.at(regs::falcon::HWCFG))) / 1024);
+
+    let fetch = |name: &str| -> Option<alloc::vec::Vec<u8>> {
+        crate::vfs::read(&alloc::format!("FIRMWARE\\{}", name))
+            .or_else(|| crate::vfs::read(name))
+    };
+    let (Some(image), Some(header_bytes), Some(signatures),
+         Some(meta), Some(loc)) = (
+        fetch("BTRIMG.BIN"), fetch("BTRHDR.BIN"), fetch("BTRSIG.BIN"),
+        fetch("BTRMETA.BIN"), fetch("BTRLOC.BIN"),
+    ) else {
+        crate::println!("  the booter's five files are not all here - BTRIMG, \
+            BTRHDR, BTRSIG, BTRMETA and BTRLOC. `tools/booter.py` writes them.");
+        return;
+    };
+    let Some(header) = booter_load::parse(&header_bytes) else {
+        crate::println!("  that header is not nine words.");
+        return;
+    };
+    if !header.accounts_for(image.len()) {
+        crate::println!("  the header does not account for a {} byte image - \
+            {} applications, data {:#x} for {:#x}", image.len(), header.apps,
+            header.os_data_at, header.os_data_bytes);
+        return;
+    }
+    let word = |b: &[u8], n: usize| -> u32 {
+        u32::from_le_bytes([b[n * 4], b[n * 4 + 1], b[n * 4 + 2], b[n * 4 + 3]])
+    };
+    if meta.len() < 12 || loc.len() < 4 {
+        crate::println!("  the patch metadata is too short.");
+        return;
+    }
+    let (fuse_version, engine_id, ucode_id) =
+        (word(&meta, 0), word(&meta, 1), word(&meta, 2));
+    let patch_at = word(&loc, 0);
+    let Some(signature_at) = header.signature_at(patch_at) else {
+        crate::println!("  the signature's place, {:#x}, is not inside the data \
+            half.", patch_at);
+        return;
+    };
+
+    crate::println!("  booter {} bytes: code {:#x} for {:#x}, data {:#x} for {:#x}",
+        image.len(), header.imem_at(), header.imem_bytes(),
+        header.data_at(), header.dmem_bytes());
+    crate::println!("  fuse version {}, engine id {}, ucode id {}, signature {:#x} \
+        into the data", fuse_version, engine_id, ucode_id, signature_at);
+
+    // Two signatures are published for this one. Which is right is
+    // decided by a fuse for this engine, and the rule the booter uses
+    // is not the rule the video ROM's microcode uses: NVIDIA's booter
+    // path takes `count - 1 - version` where the other walks a
+    // bitmask. Rather than assume either, the default is what that
+    // rule gives for an unrevoked part and the argument overrides it -
+    // and with two to choose from, trying both costs one line of a
+    // script.
+    let count = (signatures.len() / 384).max(1);
+    let index = which_signature.map(|n| n as usize).unwrap_or(count - 1);
+    if index >= count {
+        crate::println!("  there are {} signatures, so {} is not one of them.",
+            count, index);
+        return;
+    }
+    crate::println!("  {} signatures of 384, using {}", count, index);
+
+    // Stage and patch in our memory, as before.
+    let pages = (image.len() as u64 + 4095) / 4096;
+    let Some(frame) = crate::memory::allocate_run(pages, 4096) else {
+        crate::println!("  could not find {} contiguous pages.", pages);
+        return;
+    };
+    let phys = frame.start_address().as_u64();
+    let virt = crate::memory::phys_offset().as_u64() + phys;
+    let staged = unsafe {
+        core::slice::from_raw_parts_mut(virt as *mut u8, image.len())
+    };
+    staged.copy_from_slice(&image);
+    let at = patch_at as usize;
+    if at + 384 > staged.len() {
+        crate::println!("  the signature does not fit at {:#x}.", at);
+        return;
+    }
+    staged[at..at + 384].copy_from_slice(&signatures[index * 384..index * 384 + 384]);
+
+    crate::println!("  --- writing to {} now ---", engine.name);
+    if !reset_the_falcon(card, engine) {
+        return;
+    }
+    if !switch_to_falcon(card, engine) {
+        return;
+    }
+
+    let dmactl = engine.at(regs::falcon::DMACTL);
+    let transcfg = engine.at_fbif(regs::fbif::TRANSCFG);
+    let fbif_ctl = engine.at_fbif(regs::fbif::CTL);
+    let (b_dma, b_cfg, b_ctl) =
+        (card.read(dmactl), card.read(transcfg), card.read(fbif_ctl));
+    if !crate::nvidia::answered(b_dma) || !crate::nvidia::answered(b_cfg)
+        || !crate::nvidia::answered(b_ctl) {
+        crate::println!("  its transfer registers do not answer - DMACTL {}, \
+            aperture {}, control {}", crate::nvidia::show(b_dma),
+            crate::nvidia::show(b_cfg), crate::nvidia::show(b_ctl));
+        return;
+    }
+    card.write(fbif_ctl, b_ctl | regs::fbif::ALLOW_PHYS_NO_CTX);
+    card.write(dmactl, 0);
+    let cfg = (b_cfg & !0x3) | regs::fbif::TARGET_COHERENT_SYSMEM
+        | regs::fbif::MEM_TYPE_PHYSICAL;
+    card.write(transcfg, cfg);
+    let (a_dma, a_cfg, a_ctl) =
+        (card.read(dmactl), card.read(transcfg), card.read(fbif_ctl));
+    crate::println!("  DMACTL {:#010x}, aperture {:#010x}, control {:#010x}",
+        a_dma, a_cfg, a_ctl);
+    if a_cfg != cfg || a_dma & 1 != 0
+        || a_ctl & regs::fbif::ALLOW_PHYS_NO_CTX == 0 {
+        crate::println!("  they did not take those values. Stopping.");
+        return;
+    }
+
+    let command = d.at.read(0x04) & 0xFFFF;
+    if command & (1 << 2) == 0 {
+        d.at.write(0x04, command | (1 << 2));
+    }
+    crate::println!("  the card's command register reads {:#06x}",
+        d.at.read(0x04) & 0xFFFF);
+
+    // The instruction half is the application's code, and unlike the
+    // video ROM's microcode it is not loaded at zero: it goes to
+    // instruction address zero but is read from its own offset in the
+    // image, and that offset is also where execution begins.
+    if !dma_into_falcon(card, engine, phys, 0, header.imem_at(),
+                        header.imem_bytes(), true) {
+        crate::println!("  the instruction transfer did not finish. Stopping.");
+        return;
+    }
+    if !dma_into_falcon(card, engine, phys + header.data_at() as u64, 0, 0,
+                        header.dmem_bytes(), false) {
+        crate::println!("  the data transfer did not finish. Stopping.");
+        return;
+    }
+
+    card.write(engine.at_second(regs::brom::PARAADDR), signature_at);
+    card.write(engine.at_second(regs::brom::ENGIDMASK), engine_id);
+    card.write(engine.at_second(regs::brom::CURR_UCODE_ID), ucode_id);
+    card.write(engine.at_second(regs::brom::MOD_SEL), regs::brom::MOD_SEL_RSA3K);
+    crate::println!("  the boot rom is told: signature at {:#x}, engine id {}, \
+        ucode id {}, rsa-3k", signature_at, engine_id, ucode_id);
+
+    // Execution begins at the application's offset, not at zero.
+    const SENTINEL: u32 = 0xCAFE_BEEF;
+    card.write(engine.at(regs::falcon::BOOTVEC), header.imem_at());
+    card.write(engine.at(regs::falcon::MAILBOX0), SENTINEL);
+    card.write(engine.at(regs::falcon::MAILBOX1), SENTINEL);
+
+    let cpuctl = engine.at(regs::falcon::CPUCTL);
+    let state = card.read(cpuctl);
+    let start_at = if state & regs::falcon::ALIAS_EN != 0 {
+        engine.at(regs::falcon::CPUCTL_ALIAS)
+    } else {
+        cpuctl
+    };
+    crate::println!("  starting it at {:#x}, CPUCTL {:#010x}, start goes to {:#x}",
+        header.imem_at(), state, start_at);
+    card.write(start_at, regs::falcon::STARTCPU);
+
+    let began = crate::time::cycles();
+    let mut ran = false;
+    while crate::time::ms_since(began) < 50 {
+        let v = card.read(cpuctl);
+        if crate::nvidia::answered(v) && v & regs::falcon::HALTED == 0 {
+            ran = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let mut took = 0;
+    if ran {
+        let began = crate::time::cycles();
+        while crate::time::ms_since(began) < 2000 {
+            let v = card.read(cpuctl);
+            if crate::nvidia::answered(v) && v & regs::falcon::HALTED != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        took = crate::time::ms_since(began);
+    }
+
+    let mailbox0 = card.read(engine.at(regs::falcon::MAILBOX0));
+    let mailbox1 = card.read(engine.at(regs::falcon::MAILBOX1));
+    crate::println!("  it {} and ran for {} ms, CPUCTL {:#010x}",
+        if ran { "started" } else { "never left the halted state" },
+        took, card.read(cpuctl));
+    crate::println!("  mailboxes {:#010x} {:#010x} - {}", mailbox0, mailbox1,
+        if mailbox0 == SENTINEL { "untouched" } else { "written to" });
+    crate::println!("  DEBUGINFO {:#010x}, OS {:#010x}",
+        card.read(engine.at(regs::falcon::DEBUGINFO)),
+        card.read(engine.at(regs::falcon::OS)));
+
+    // The booter's verdict is mailbox zero, and zero means it worked.
+    // A one-millisecond run with the mailbox untouched is the boot rom
+    // refusing the signature - that is what the three wrong signatures
+    // looked like on the other engine, against 227 ms for the right
+    // one.
+    if mailbox0 == SENTINEL {
+        crate::println!("  nothing wrote to the mailbox. If that came with a run \
+            of about a millisecond, the boot rom refused the signature - try the \
+            other one.");
+    } else if mailbox0 == 0 {
+        crate::println!("  the booter reports success.");
+    } else {
+        crate::println!("  the booter reports error {:#010x}.", mailbox0);
+    }
+    crate::println!("  the firmware processor's OS register reads {:#010x}",
+        card.read(crate::gsp::GSP.at(regs::falcon::OS)));
 }

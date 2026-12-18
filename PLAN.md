@@ -1267,7 +1267,47 @@ Which of the three signatures is right is decided by a fuse this work
 cannot read, so it is an argument with a default of zero. A wrong one
 is refused by the boot ROM rather than acted on.
 
-**What is next.** Run it. Then, if the region appears, the booter -
+**It ran, and the region exists.** On the GA106, `gpu fwsec 2`:
+
+```
+it started in 0 ms and halted after 227 ms, CPUCTL 0x00000010
+the card's result register reads 0x00000000 - error code 0x0 (none)
+a protected region exists: 0xff00000 to 0xffe0000, exactly where it
+was asked for
+```
+
+FWSEC loaded, authenticated against the boot rom, executed for 227
+milliseconds and carved WPR2 at the address the memory lock arithmetic
+chose. The booter's precondition is met.
+
+What made it work, after several that did not:
+
+- **The signature index.** Three signatures are carried and only one
+  is accepted. The version fuse at 0x8241e0 - unpublished; for engine
+  mask 0x400 it is 0x8241c0 indexed by microcode id - reads 0x3, and
+  it is a thermometer, so that is version two, so signature two. The
+  wrong two were refused in a millisecond each.
+- **Telling a refusal from a silence.** Seeding both mailboxes with
+  0xcafebeef before starting, which is what nouveau does. Clearing
+  them to zero said nothing, because zero is also what success leaves.
+- **Waiting for the halted bit to clear, not to be set.** A falcon is
+  halted before it is started, so the old wait returned instantly and
+  reported a halt that had never been preceded by a start.
+
+The three failures halted after 1 ms with `DEBUGINFO 0x007e0009` and
+`0x00780009`; the run that worked took 227 ms and left `0xda550000`.
+That register is not published and those values are not decoded here,
+but the difference between them is a reliable sign of a boot rom
+refusal, and worth remembering for the booter.
+
+**What is next.** The booter - and it does not run on this engine.
+`kgspExecuteBooterLoad_TU102` resets SEC2 and runs there: base
+0x840000, second window 0x841000, FBIF 0x840600. The machinery is the
+same `kgspExecuteHsFalcon` path that now works, so what changes is the
+register bases and the payload. Its mailboxes carry the physical
+address of a 256-byte `GspFwWprMeta` describing the firmware layout,
+which has to be built first, and its verdict is mailbox zero reading
+zero. Before that -
 which is already extracted, already verified against linux-firmware,
 and already staged. After that the GSP firmware itself, and the
 message transport: reset, FWSEC-FRTS, reset into RISC-V, boot args,
