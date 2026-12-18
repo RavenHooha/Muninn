@@ -5001,6 +5001,11 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
         return;
     }
     crate::println!("  the firmware is up and ready to be used.");
+    // Worth seeing on a boot that worked, not only on one that did
+    // not: the buffers are the only view into what the firmware is
+    // doing, and comparing a good boot against a bad one needs the
+    // good one to have been recorded.
+    read_the_firmware_s_log(card, regions_at);
     say_hello(card, block_at, &plan, &mut link, regions_at, app_version);
 }
 
@@ -5149,6 +5154,20 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
         crate::println!("    {} ({:#x}), {} bytes, result {:#x} ({})",
             recv::name(function), function, length, result,
             send::result_name(result));
+        if recv::is_event(function) && length as usize > rpc::BYTES
+            && length as usize <= rpc::BYTES + 16 {
+            // Short events carry a word or two. GSP_SEND_USER_SHARED_DATA
+            // is 36 bytes - four of payload - and whatever that word
+            // is, it has never been looked at.
+            let body = element::RPC + rpc::BYTES;
+            let mut text = alloc::string::String::new();
+            let mut at = body;
+            while at + 4 <= element::RPC + length as usize {
+                text.push_str(&alloc::format!("{:#010x} ", word(at)));
+                at += 4;
+            }
+            crate::println!("      carrying {}", text.trim_end());
+        }
         if recv::is_event(function) && result != 0 {
             crate::println!("      that result is not a field the host reads for \
                 an event.");
@@ -5822,7 +5841,34 @@ fn read_the_firmware_s_log(card: &crate::nvidia::Card, regions_at: u64) {
             crate::println!("  {} is empty - nothing was written to it.", tag);
             continue;
         }
-        crate::println!("  {} has {} bytes in it; the first words are:", tag, used);
+
+        // What the first word might be, tested rather than asserted.
+        //
+        // Reading it as a count of eight-byte records predicts the
+        // span exactly on some boots - 195 records gave 1568 bytes,
+        // 205 gave 1648, both 8 + 8n to the byte - and over-predicts
+        // on others, which is what would happen when the last record
+        // ends in zeroes and the span is measured by looking for the
+        // last non-zero byte. Consistent with every observation so
+        // far and proved by none of them, so the log prints the
+        // arithmetic and says whether it held rather than announcing
+        // a conclusion. If it ever comes out under, the reading is
+        // wrong and this says so.
+        let first = u64::from_le_bytes(log[0..8].try_into().unwrap());
+        let predicted = 8u64.saturating_add(first.saturating_mul(8));
+        let verdict = if first == 0 || first > (*bytes as u64) / 8 {
+            "which is not a plausible count of records"
+        } else if predicted == used as u64 {
+            "which accounts for the span exactly"
+        } else if predicted > used as u64 {
+            "which is over by a few bytes, as a record ending in zeroes would be"
+        } else {
+            "which is UNDER the span, so it is not a record count"
+        };
+        crate::println!("  {} has {} bytes in it. Its first word is {}: as a count \
+            of eight-byte records that is {} bytes, {}.",
+            tag, used, first, predicted, verdict);
+        crate::println!("    the first words are:");
         for row in 0..core::cmp::min(4, used.div_ceil(16)) {
             let from = row * 16;
             let to = core::cmp::min(from + 16, used);
@@ -6120,6 +6166,73 @@ fn whatever_it_says(reply: &[u8]) {
     }
 }
 
+/// Call one control command, and check the answer against the card's
+/// own part number.
+///
+/// `NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO` takes one word of
+/// parameters and returns a mask of the graphics processing clusters
+/// that are enabled. A GA106 has three, so three bits set is the card
+/// agreeing with the part number printed in `PMC_BOOT_0` through a
+/// completely different path - the control interface rather than a
+/// register read.
+///
+/// That is the point of asking this one first. Reading three numbers
+/// out of the tail of a structure proves the arithmetic; using them to
+/// ask a question whose answer is already known proves the structure.
+#[allow(clippy::too_many_arguments)]
+fn ask_it_a_question(card: &crate::nvidia::Card, block_at: u64,
+                     plan: &crate::gsp::shared::Plan, link: &mut Link,
+                     regions_at: u64, app_version: u32,
+                     client: u32, subdevice: u32) {
+    use crate::gsp::{control, send};
+
+    let mut call = [0u8; control::BYTES + control::GPC_INFO_BYTES];
+    let params = [0u8; control::GPC_INFO_BYTES];
+    let Some(len) = control::build(&mut call, client, subdevice,
+                                   control::GET_FERMI_GPC_INFO, &params) else {
+        crate::println!("  the control call would not build.");
+        return;
+    };
+    crate::println!("  asking it how many graphics clusters it has, through \
+        subdevice {:#010x}", subdevice);
+
+    let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+                                       app_version, send::GSP_RM_CONTROL,
+                                       &call[..len], 8000) else {
+        return;
+    };
+    let Some((status, answer)) = control::answer(&reply) else {
+        crate::println!("  the reply is {} bytes, too short to be a control \
+            answer.", reply.len());
+        return;
+    };
+    crate::println!("  it answered with status {:#010x} ({}) and {} byte(s) of \
+        parameters", status, send::result_name(status), answer.len());
+    if status != 0 {
+        crate::println!("    so it refused the question, which still means the \
+            handles reached something that could refuse.");
+        return;
+    }
+    if answer.len() < 4 {
+        crate::println!("    but no mask came back with it.");
+        return;
+    }
+    let mask = u32::from_le_bytes(answer[0..4].try_into().unwrap());
+    let clusters = mask.count_ones();
+    crate::println!("    the enabled graphics clusters are {:#010x} - {} of them.",
+        mask, clusters);
+    // The check that makes this worth asking.
+    match clusters {
+        3 => crate::println!("    three, which is what a GA106 has. The card has \
+            now agreed with its own part number through the control interface as \
+            well as through PMC_BOOT_0, and those two paths share nothing."),
+        0 => crate::println!("    none, which is not a number of clusters a \
+            working card has."),
+        n => crate::println!("    {} - a GA106 is documented with three, so either \
+            this part is cut differently or the reading is wrong.", n),
+    }
+}
+
 /// Ask the card what it is.
 fn ask_what_it_is(card: &crate::nvidia::Card, block_at: u64,
                   plan: &crate::gsp::shared::Plan, link: &mut Link,
@@ -6145,6 +6258,48 @@ fn ask_what_it_is(card: &crate::nvidia::Card, block_at: u64,
     };
     crate::println!("  it described itself in {} bytes, so GspStaticConfigInfo is \
         that long.", reply.len());
+
+    // The three handles, read from the end of the structure.
+    //
+    // This is the point of the call. GSP-RM has already made a client,
+    // a device and a subdevice, and every control call afterwards is
+    // addressed through them - so these three numbers are the door to
+    // the rest of the interface, and nothing else in the structure is
+    // needed to open it.
+    use crate::gsp::static_config;
+    match static_config::handles(&reply) {
+        None => crate::println!("  the reply is {} bytes, which cannot hold the \
+            handles at its end.", reply.len()),
+        Some(h) => {
+            crate::println!("  the handles it has already made: client {:#010x}, \
+                device {:#010x}, subdevice {:#010x}", h.0, h.1, h.2);
+            if static_config::plausible(h) {
+                crate::println!("    three different non-zero numbers, which is \
+                    what three separate objects look like.");
+            } else {
+                crate::println!("    those do not look like three separate \
+                    objects, so the offsets are probably wrong.");
+            }
+            // And then use them, which is the only way to find out
+            // whether they are handles or three numbers that look
+            // like handles.
+            if static_config::plausible(h) {
+                ask_it_a_question(card, block_at, plan, link, regions_at,
+                                  app_version, h.0, h.2);
+            }
+            if let Some((self_hosted, ats, uefi)) = static_config::flags(&reply) {
+                crate::println!("    and after them: self hosted {}, ats {}, \
+                    booted by uefi {}", yes_no(self_hosted), yes_no(ats),
+                    yes_no(uefi));
+                // One of these is checkable against something this
+                // host already knows, which is the only independent
+                // test of the tail reading available.
+                crate::println!("    this machine booted this kernel through \
+                    uefi, so that last one agreeing is a small check on \
+                    where these were read from.");
+            }
+        }
+    }
     whatever_it_says(&reply);
 }
 

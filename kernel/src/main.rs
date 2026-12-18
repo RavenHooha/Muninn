@@ -1385,6 +1385,7 @@ fn devices(
             the_firmware_s_preconditions_are_built_right();
             the_queue_s_pointers_wrap();
             a_write_through_an_index_lands();
+            the_card_s_handles_are_found_from_the_end();
             the_firmware_s_program_is_read_before_it_is_run();
         }
     }
@@ -7463,8 +7464,16 @@ fn the_published_vectors() {
 fn a_page_over_tls() {
     serial_println!("");
     serial_println!("  ---- a page over TLS ----");
+    // Said either way.
+    //
+    // This was printed only when there was no generator, so the log
+    // named the source exactly when there wasn't one. On hardware the
+    // key is real and the log never said what made it - and whether a
+    // key came from the entropy source directly or from the generator
+    // seeded by it is the distinction `random.rs` was written to care
+    // about in the first place.
+    serial_println!("  random from {}", random::describe());
     if !random::trustworthy() {
-        serial_println!("  random from {}", random::describe());
         check::absent("a page comes back over TLS",
                       "no hardware random generator - a key from a guessable seed is not a key");
         return;
@@ -8920,6 +8929,150 @@ fn the_firmware_s_preconditions_are_built_right() {
 /// `msgqTxGetFreeSpace` reports no space at all for a pointer at or
 /// above the count - which is what a free-running counter looks like
 /// from the far end once it goes round. Ours ran on.
+/// The card's handles are found from the end of what it sends.
+///
+/// `GspStaticConfigInfo` ends with three handles and three flags, and
+/// the structure aligns to eight because it contains `NvU64`s - so the
+/// flags take the last four bytes and the handles the twelve before
+/// them, whatever the twenty kilobytes in front of them turn out to
+/// be. That is the whole reason this is readable without laying out
+/// eight more headers of nested parameter blocks.
+///
+/// Built here as a structure whose tail is known and whose front is
+/// deliberately filled with values that would be mistaken for handles
+/// if the arithmetic were wrong.
+fn the_card_s_handles_are_found_from_the_end() {
+    use crate::gsp::static_config as sc;
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    // A reply of a plausible size: a lot of front, then the tail.
+    let size = 20_008usize;           // a multiple of eight, as it must be
+    let mut reply = alloc::vec![0u8; size];
+    // Fill the front with things that look like handles, so a reading
+    // that lands short does not quietly pass.
+    for (n, b) in reply.iter_mut().enumerate().take(size - 16) {
+        *b = (0xC1 + (n % 7)) as u8;
+    }
+    let put = |r: &mut alloc::vec::Vec<u8>, back: usize, v: u32| {
+        let at = r.len() - back;
+        r[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    put(&mut reply, 16, 0xC1D0_0001);
+    put(&mut reply, 12, 0xC1D0_0002);
+    put(&mut reply, 8, 0xC1D0_0003);
+    let n = reply.len();
+    reply[n - 4] = 0;   // bSelfHostedMode
+    reply[n - 3] = 1;   // bAtsSupported
+    reply[n - 2] = 1;   // bIsGpuUefi
+    reply[n - 1] = 0;   // the byte of padding alignment forces
+
+    match sc::handles(&reply) {
+        Some((0xC1D0_0001, 0xC1D0_0002, 0xC1D0_0003)) => {}
+        other => trouble.push(alloc::format!("the handles read back as {:x?}", other)),
+    }
+    match sc::flags(&reply) {
+        Some((false, true, true)) => {}
+        other => trouble.push(alloc::format!("the flags read back as {:?}", other)),
+    }
+
+    // A reply whose length is not a multiple of eight is refused
+    // rather than read, because the padding this counts back through
+    // is exactly what eight-byte alignment puts there. Without that
+    // the answer would be three plausible numbers from the wrong place,
+    // which is the failure this whole reading has to avoid.
+    for short in [size - 1, size - 2, size - 3, size + 4] {
+        let mut odd = reply.clone();
+        odd.resize(short, 0xC1);
+        if short % 8 != 0 && sc::handles(&odd).is_some() {
+            trouble.push(alloc::format!("a reply of {} bytes was read anyway",
+                short));
+        }
+    }
+    // And one too short to have a tail at all.
+    for tiny in [0usize, 8, sc::SMALLEST - 8] {
+        let small = alloc::vec![0u8; tiny];
+        if sc::handles(&small).is_some() {
+            trouble.push(alloc::format!("a {} byte reply was read as having \
+                handles", tiny));
+        }
+    }
+    if sc::SMALLEST != 16 {
+        trouble.push(alloc::format!("the smallest readable reply is {}, wanted 16",
+            sc::SMALLEST));
+    }
+
+    // Three separate objects are three different non-zero numbers, and
+    // the shapes a wrong offset actually produces - a run of zeroes, or
+    // the same byte pattern repeating - are what this is for.
+    if !sc::plausible((1, 2, 3)) {
+        trouble.push("three distinct handles were called implausible".into());
+    }
+    for bad in [(0u32, 2u32, 3u32), (1, 0, 3), (1, 2, 0), (1, 1, 3), (1, 2, 2),
+                (0xC1C1C1C1, 0xC1C1C1C1, 0xC1C1C1C1), (0, 0, 0)] {
+        if sc::plausible(bad) {
+            trouble.push(alloc::format!("{:x?} was called plausible", bad));
+        }
+    }
+
+    // And the message a control call is carried in, which is flat and
+    // six words long and is how every NV2080_CTRL_CMD_* is sent.
+    {
+        use crate::gsp::control as c;
+        let params = [0x11u8, 0x22, 0x33, 0x44];
+        let mut call = alloc::vec![0xAAu8; c::BYTES + params.len()];
+        match c::build(&mut call, 0xC1D0_0001, 0xC1D0_0003,
+                       c::GET_FERMI_GPC_INFO, &params) {
+            Some(n) if n == c::BYTES + 4 => {}
+            other => trouble.push(alloc::format!("a control call built to {:?}",
+                other)),
+        }
+        let word = |at: usize| -> u32 {
+            u32::from_le_bytes(call[at..at + 4].try_into().unwrap())
+        };
+        for (at, want, what) in [
+            (c::HCLIENT, 0xC1D0_0001u32, "the client"),
+            (c::HOBJECT, 0xC1D0_0003, "the object"),
+            (c::CMD, c::GET_FERMI_GPC_INFO, "the command"),
+            (c::STATUS, 0, "the status, which the call does not set"),
+            (c::PARAMS_SIZE, 4, "the parameter size"),
+            (c::FLAGS, 0, "the flags"),
+        ] {
+            if word(at) != want {
+                trouble.push(alloc::format!("{} came out {:#x}, wanted {:#x}",
+                    what, word(at), want));
+            }
+        }
+        if call[c::PARAMS..c::PARAMS + 4] != params {
+            trouble.push("the parameters are not after the header".into());
+        }
+        // Reading an answer back, including the one thing a reply
+        // could lie about: a parameter size larger than the reply.
+        if c::answer(&call) != Some((0, &params[..])) {
+            trouble.push("a control answer did not read back".into());
+        }
+        let mut lying = call.clone();
+        lying[c::PARAMS_SIZE..c::PARAMS_SIZE + 4]
+            .copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        if c::answer(&lying).is_some() {
+            trouble.push("a reply claiming more parameters than it holds was \
+                read anyway".into());
+        }
+        let short = alloc::vec![0u8; c::BYTES - 1];
+        if c::answer(&short).is_some() || c::build(&mut [0u8; 8], 1, 2, 3, &params).is_some() {
+            trouble.push("a buffer too small was not refused".into());
+        }
+    }
+
+    check::record("the card's handles are found from the end of what it sends",
+        trouble.is_empty(),
+        "read back from the tail of a structure whose front is filled with \
+         handle-shaped bytes, with a misaligned length refused rather than \
+         read through");
+    for t in &trouble {
+        serial_println!("  WRONG: {}", t);
+    }
+}
+
 /// A write through an `Index` lands where it was aimed.
 ///
 /// `Store(Local0, Index(PKG, 2))` is how firmware fills a package or a

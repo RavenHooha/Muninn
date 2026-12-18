@@ -1903,6 +1903,10 @@ pub mod send {
     /// afterwards is addressed through.
     pub const GET_GSP_STATIC_INFO: u32 = 65;
 
+    /// Call a control command on one of the firmware's objects. Every
+    /// NV2080_CTRL_CMD_* goes through this one message.
+    pub const GSP_RM_CONTROL: u32 = 76;
+
     /// What a result code means, for the ones worth naming.
     ///
     /// From `nvstatuscodes.h`. The point of having any of these is
@@ -2536,5 +2540,178 @@ pub mod sequencer {
             operations += 1;
         }
         Ok(operations)
+    }
+}
+
+// ---- what the card says it is ----------------------------------------
+
+/// Reading `GspStaticConfigInfo` from the end rather than the start.
+///
+/// The reply to `GET_GSP_STATIC_INFO` is the structure that describes
+/// the card, and three fields in it are the point: the client, device
+/// and subdevice handles that GSP-RM has **already created**. Every
+/// control call afterwards is addressed through those, so they are the
+/// door to the rest of the interface, and nothing else in the
+/// structure is needed to open it.
+///
+/// Computing where they sit from the front of the structure means
+/// laying out twenty kilobytes of nested parameter blocks from eight
+/// more headers - graphics caps, a GID, thirty-two GPCs of TPC and
+/// ZCULL masks, a SKU record, framebuffer regions, SR-IOV caps, engine
+/// caps whose array length is itself derived from an engine
+/// enumeration - and one arithmetic slip anywhere in that chain moves
+/// every field after it with no sign that anything is wrong.
+///
+/// From the back it is three fields:
+///
+/// ```text
+///     NvHandle hInternalClient;
+///     NvHandle hInternalDevice;
+///     NvHandle hInternalSubdevice;
+///     NvBool bSelfHostedMode;
+///     NvBool bAtsSupported;
+///     NvBool bIsGpuUefi;
+/// } GspStaticConfigInfo;
+/// ```
+///
+/// The structure contains `NvU64` fields, so it aligns to eight and
+/// its size is a multiple of eight. Three bytes of `NvBool` after the
+/// last handle therefore take one byte of padding, which fixes the
+/// whole tail: the bools are the last four bytes and the handles are
+/// the twelve before them. Whatever the front of the structure turns
+/// out to be, that holds.
+///
+/// And the size does not have to be worked out either - the reply
+/// carries its own length, so the firmware states it.
+pub mod static_config {
+    /// `hInternalClient`, `hInternalDevice`, `hInternalSubdevice`.
+    pub const HANDLES: usize = 3;
+    /// The three `NvBool`s after them, and the byte of padding that
+    /// eight-byte alignment forces.
+    pub const TAIL: usize = 4;
+
+    /// The smallest a reply could be and still have a tail to read.
+    pub const SMALLEST: usize = HANDLES * 4 + TAIL;
+
+    /// The three handles, counted back from the end.
+    ///
+    /// Returns `None` for a reply too short to hold them, or one whose
+    /// length is not a multiple of eight - because if it is not, the
+    /// padding assumption this reads by does not hold and the answer
+    /// would be three plausible-looking numbers from the wrong place.
+    pub fn handles(reply: &[u8]) -> Option<(u32, u32, u32)> {
+        if reply.len() < SMALLEST || reply.len() % 8 != 0 {
+            return None;
+        }
+        let word = |back: usize| -> u32 {
+            let at = reply.len() - back;
+            u32::from_le_bytes(reply[at..at + 4].try_into().unwrap())
+        };
+        Some((word(16), word(12), word(8)))
+    }
+
+    /// The three flags after the handles, in order.
+    pub fn flags(reply: &[u8]) -> Option<(bool, bool, bool)> {
+        if reply.len() < SMALLEST || reply.len() % 8 != 0 {
+            return None;
+        }
+        let n = reply.len();
+        Some((reply[n - 4] != 0, reply[n - 3] != 0, reply[n - 2] != 0))
+    }
+
+    /// Whether three numbers look like handles GSP-RM made rather than
+    /// like whatever happened to be at that offset.
+    ///
+    /// A client, a device and a subdevice are three separate objects,
+    /// so their handles are three different non-zero numbers. Zero is
+    /// the null handle. This does not prove the offsets are right - it
+    /// catches the reading landing in a run of zeroes or a repeated
+    /// value, which is what a wrong offset in a mostly-zero structure
+    /// looks like.
+    pub fn plausible(h: (u32, u32, u32)) -> bool {
+        let (a, b, c) = h;
+        a != 0 && b != 0 && c != 0 && a != b && b != c && a != c
+    }
+}
+
+// ---- asking the card a question --------------------------------------
+
+/// `GSP_RM_CONTROL` - call a control command on one of the firmware's
+/// own objects.
+///
+/// This is the door to the rest of the interface. Every one of the
+/// hundreds of `NV2080_CTRL_CMD_*` commands is sent through this one
+/// message: a handle to call it on, the command number, a size, and
+/// the command's own parameters after.
+///
+/// `rpc_gsp_rm_control_v03_00` is flat and six words long, which makes
+/// it the cheapest thing in this interface to get right. The expensive
+/// part is each command's parameters, and they are per-command.
+pub mod control {
+    pub const HCLIENT: usize = 0;
+    pub const HOBJECT: usize = 4;
+    pub const CMD: usize = 8;
+    pub const STATUS: usize = 12;
+    pub const PARAMS_SIZE: usize = 16;
+    pub const FLAGS: usize = 20;
+    pub const PARAMS: usize = 24;
+    pub const BYTES: usize = 24;
+
+    /// `RMAPI_RPC_FLAGS_NONE`, which is what a flat command sends.
+    /// The other flags are for serialised parameters and for copying
+    /// results back on error, neither of which applies here.
+    pub const FLAGS_NONE: u32 = 0;
+
+    /// `NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO`.
+    ///
+    /// Chosen as the first question to ask because its whole parameter
+    /// structure is one word - `NvU32 gpcMask` - and because the
+    /// answer can be checked against something already known. A GA106
+    /// has three graphics processing clusters, so a mask with three
+    /// bits set is the card agreeing with its own part number, and
+    /// that is the difference between handles that look plausible and
+    /// handles that work.
+    pub const GET_FERMI_GPC_INFO: u32 = 0x2080_0137;
+    /// Its parameters: one word, which the firmware fills in.
+    pub const GPC_INFO_BYTES: usize = 4;
+
+    /// Lay out a control call. Returns how long the message body is.
+    pub fn build(out: &mut [u8], client: u32, object: u32, cmd: u32,
+                 params: &[u8]) -> Option<usize> {
+        let total = BYTES + params.len();
+        if out.len() < total {
+            return None;
+        }
+        for b in out[..total].iter_mut() {
+            *b = 0;
+        }
+        let mut put = |at: usize, v: u32| {
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(HCLIENT, client);
+        put(HOBJECT, object);
+        put(CMD, cmd);
+        // `status` is the reply's field, not the call's.
+        put(PARAMS_SIZE, params.len() as u32);
+        put(FLAGS, FLAGS_NONE);
+        out[PARAMS..total].copy_from_slice(params);
+        Some(total)
+    }
+
+    /// What the firmware made of it, and whatever it wrote back.
+    pub fn answer(reply: &[u8]) -> Option<(u32, &[u8])> {
+        if reply.len() < BYTES {
+            return None;
+        }
+        let status = u32::from_le_bytes(reply[STATUS..STATUS + 4].try_into().ok()?);
+        let size = u32::from_le_bytes(
+            reply[PARAMS_SIZE..PARAMS_SIZE + 4].try_into().ok()?) as usize;
+        // The size it reports has to be a size the reply can hold -
+        // otherwise this would hand back a slice built from a number
+        // the card chose.
+        if BYTES + size > reply.len() {
+            return None;
+        }
+        Some((status, &reply[PARAMS..PARAMS + size]))
     }
 }
