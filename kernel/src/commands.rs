@@ -5231,17 +5231,38 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
                 let began = crate::time::cycles();
                 let limit = seq::poll_limit_us(a[3]);
                 let mut value = card.read(a[0] as u64);
+                // What the register did while we waited, which is a
+                // different fact from what it ended at. A value that
+                // never moves at all says the far end is not touching
+                // it; one that moves and never arrives says it is.
+                let first = value;
+                let mut moved = 0u32;
+                let mut last_change = value;
                 while value & a[1] != a[2] {
                     if crate::time::us_since(began) >= limit {
                         crate::println!("      {:#010x} stayed {:#010x}, wanted \
                             {:#010x} under {:#010x}, for {} us of {} - its error \
                             code is {}. Stopping.", a[0], value, a[2], a[1],
                             crate::time::us_since(began), limit, a[4]);
+                        if moved == 0 {
+                            crate::println!("      it never changed from {:#010x} \
+                                in all that time.", first);
+                        } else {
+                            crate::println!("      it changed {} time(s) while we \
+                                waited, last to {:#010x} - so the far end is \
+                                working, just not towards this.",
+                                moved, last_change);
+                        }
                         what_led_up_to_it(&words, &starts, done);
                         return false;
                     }
                     core::hint::spin_loop();
-                    value = card.read(a[0] as u64);
+                    let now = card.read(a[0] as u64);
+                    if now != value {
+                        moved = moved.saturating_add(1);
+                        last_change = now;
+                    }
+                    value = now;
                 }
                 let took = crate::time::us_since(began);
                 if took > 1000 {
@@ -5346,8 +5367,29 @@ fn look_at_the_card_s_clock(card: &crate::nvidia::Card) {
     if ptimer::looks_like_nanoseconds(ticks, OVER_US) {
         crate::println!("    which is a nanosecond clock, running. It is {} ms \
             since the card was started.", second / 1_000_000);
-        crate::println!("    the wall clock is not written to it yet - the address \
-            is now confirmed, so that is a decision and not a guess.");
+        // And now set it, which is the last step of kgspInitRm we had
+        // not done. The address was confirmed by the two reads above,
+        // in this boot, before this write - not once, in a previous
+        // boot, and trusted thereafter.
+        //
+        // The high half first and the low half second: writing the
+        // low half is what loads the pair, so the other order would
+        // load a time built from the old high half.
+        match crate::clock::now() {
+            Some(seconds) => {
+                let ns = seconds.saturating_mul(1_000_000_000);
+                card.write(ptimer::TIME_1, (ns >> 32) as u32);
+                card.write(ptimer::TIME_0, ns as u32);
+                let back = ptimer::nanoseconds(
+                    card.read(ptimer::TIME_0), card.read(ptimer::TIME_1));
+                crate::println!("    set to the wall clock: {} s, and it reads \
+                    back {} s", seconds, back / 1_000_000_000);
+                if back / 1_000_000_000 != seconds {
+                    crate::println!("    which is not what was written.");
+                }
+            }
+            None => crate::println!("    no wall clock to give it; left alone."),
+        }
     } else {
         crate::println!("    which is not a nanosecond clock. Either the address \
             is wrong or the counter is stopped, and nothing is written to it.");
