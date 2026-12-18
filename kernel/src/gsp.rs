@@ -302,6 +302,9 @@ pub mod wpr {
 
     /// What `verified` reads when the booter has agreed.
     pub const VERIFIED_YES: u64 = 0xa0a0_a0a0_a0a0_a0a0;
+    /// What the booter looks for first, and the revision it expects.
+    pub const MAGIC_VALUE: u64 = 0xdc3a_ae21_371a_60b3;
+    pub const REVISION_VALUE: u64 = 1;
 }
 
 // ---- the table the card's own processor walks -------------------------
@@ -1200,5 +1203,188 @@ pub mod booter_load {
             patch_at.checked_sub(self.os_data_at)
                 .filter(|v| *v < self.os_data_bytes)
         }
+    }
+}
+
+// ---- working out where everything goes --------------------------------
+
+/// The layout of the card's memory that the booter is handed.
+///
+/// Worked out top down, the way `kgspPopulateWprMeta_TU102` does it:
+/// start at the end of usable memory, take off the video BIOS's
+/// workspace, then the write-protected region, then the boot binary,
+/// then the firmware image, and whatever is left below that is heap.
+/// Every boundary that has an alignment has it applied here rather
+/// than assumed to fall out, because most of them do not.
+pub struct Layout {
+    pub fb_bytes: u64,
+    pub vga_workspace_at: u64,
+    pub vga_workspace_bytes: u64,
+    pub reserved_at: u64,
+    pub wpr_end: u64,
+    pub frts_at: u64,
+    pub frts_bytes: u64,
+    pub boot_bin_at: u64,
+    pub firmware_at: u64,
+    pub heap_at: u64,
+    pub heap_bytes: u64,
+    pub wpr_start: u64,
+    pub non_wpr_heap_at: u64,
+    pub non_wpr_heap_bytes: u64,
+    pub rsvd_start: u64,
+}
+
+/// A write-protected region begins on a 128 KiB boundary.
+pub const WPR_ALIGNMENT: u64 = 0x2_0000;
+/// The video BIOS's scratch space at the top of memory.
+pub const VBIOS_WORKSPACE: u64 = 0x2_0000;
+/// The smallest heap the firmware will accept, from
+/// `kgspGetFwHeapSize`. Below this it has nowhere to put anything.
+pub const MIN_HEAP: u64 = 64 << 20;
+
+/// How much memory the card has, from the memory controller.
+///
+/// `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE` at 0x100ce0 is not published,
+/// and this decode is inferred rather than read: the low four bits
+/// are a scale and the next six a magnitude, so the size in megabytes
+/// is the magnitude shifted left by the scale. This card reads 0x307,
+/// which is 48 shifted by 7 - 6144 MiB, and the part is a six
+/// gigabyte 3060, which is the only reason to believe any of it.
+///
+/// Returns nothing rather than a guess when the answer is not
+/// plausible, because a wrong size here puts the firmware somewhere
+/// arbitrary in the card's memory.
+pub fn usable_memory(range: u32) -> Option<u64> {
+    if !crate::nvidia::answered(range) || range == 0 {
+        return None;
+    }
+    let scale = (range & 0xF) as u32;
+    let magnitude = ((range >> 4) & 0x3F) as u64;
+    if magnitude == 0 || scale > 20 {
+        return None;
+    }
+    let megabytes = magnitude.checked_shl(scale)?;
+    // Between a quarter of a gigabyte and sixty-four. Anything
+    // outside that is a decode that has gone wrong, not a card.
+    if !(256..=65_536).contains(&megabytes) {
+        return None;
+    }
+    Some(megabytes << 20)
+}
+
+impl Layout {
+    /// Lay the card's memory out for a firmware image of this size.
+    ///
+    /// `reserved_at` is the lower of where the video BIOS locked
+    /// memory and where its workspace begins - the same number the
+    /// FRTS step used, and it has to be the same number or the region
+    /// already carved will not be where this says it is.
+    pub fn plan(fb_bytes: u64, reserved_at: u64, frts_at: u64, frts_bytes: u64,
+                firmware_bytes: u64, boot_bin_bytes: u64) -> Option<Layout> {
+        let vga_workspace_at = fb_bytes.checked_sub(VBIOS_WORKSPACE)?;
+        let wpr_end = reserved_at & !(WPR_ALIGNMENT - 1);
+        if frts_at + frts_bytes > wpr_end {
+            return None;
+        }
+
+        // Below the protected region, the boot binary on a page
+        // boundary, and below that the firmware image aligned to 64
+        // KiB - which NVIDIA does to dodge the alignment the image
+        // itself cares about.
+        let boot_bin_at = frts_at.checked_sub(boot_bin_bytes)? & !0xFFF;
+        let firmware_at = boot_bin_at.checked_sub(firmware_bytes)? & !0xFFFF;
+
+        // Everything left between the start of the region and the
+        // firmware is heap, and the region starts on its alignment.
+        let wpr_start = firmware_at
+            .checked_sub(MIN_HEAP)?
+            .checked_sub(wpr::BYTES as u64)?
+            & !(WPR_ALIGNMENT - 1);
+        let heap_at = wpr_start + wpr::BYTES as u64;
+        let heap_bytes = firmware_at.checked_sub(heap_at)?;
+        if heap_bytes < MIN_HEAP {
+            return None;
+        }
+
+        // And below the region, the heap that is not protected.
+        let non_wpr_heap_bytes = MIN_HEAP;
+        let non_wpr_heap_at = wpr_start.checked_sub(non_wpr_heap_bytes)?;
+
+        Some(Layout {
+            fb_bytes,
+            vga_workspace_at,
+            vga_workspace_bytes: fb_bytes - vga_workspace_at,
+            reserved_at,
+            wpr_end,
+            frts_at,
+            frts_bytes,
+            boot_bin_at,
+            firmware_at,
+            heap_at,
+            heap_bytes,
+            wpr_start,
+            non_wpr_heap_at,
+            non_wpr_heap_bytes,
+            rsvd_start: non_wpr_heap_at,
+        })
+    }
+
+    /// Whether the layout describes a memory that could exist: every
+    /// boundary in order, nothing overlapping, nothing past the end.
+    pub fn holds_together(&self) -> bool {
+        self.rsvd_start <= self.non_wpr_heap_at
+            && self.non_wpr_heap_at + self.non_wpr_heap_bytes <= self.wpr_start
+            && self.wpr_start < self.heap_at
+            && self.heap_at + self.heap_bytes <= self.firmware_at
+            && self.firmware_at < self.boot_bin_at
+            && self.boot_bin_at <= self.frts_at
+            && self.frts_at + self.frts_bytes <= self.wpr_end
+            && self.wpr_end <= self.reserved_at
+            && self.reserved_at <= self.fb_bytes
+            && self.vga_workspace_at + self.vga_workspace_bytes == self.fb_bytes
+    }
+
+    /// Write the two hundred and fifty-six bytes the booter reads.
+    ///
+    /// The addresses of the firmware's page table, the boot binary and
+    /// the signature are in our memory, not the card's, and are passed
+    /// in because this does not own them.
+    pub fn write_into(&self, out: &mut [u8], radix3_at: u64, radix3_bytes: u64,
+                      boot_at: u64, boot_bytes: u64,
+                      signature_at: u64, signature_bytes: u64) -> bool {
+        if out.len() < wpr::BYTES {
+            return false;
+        }
+        for b in out[..wpr::BYTES].iter_mut() {
+            *b = 0;
+        }
+        let mut put = |at: usize, v: u64| {
+            out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        put(wpr::MAGIC, wpr::MAGIC_VALUE);
+        put(wpr::REVISION, wpr::REVISION_VALUE);
+        put(wpr::RADIX3_ELF_ADDR, radix3_at);
+        put(wpr::RADIX3_ELF_SIZE, radix3_bytes);
+        put(wpr::BOOTLOADER_ADDR, boot_at);
+        put(wpr::BOOTLOADER_SIZE, boot_bytes);
+        put(wpr::SIGNATURE_ADDR, signature_at);
+        put(wpr::SIGNATURE_SIZE, signature_bytes);
+        put(wpr::FW_RSVD_START, self.rsvd_start);
+        put(wpr::NON_WPR_HEAP_OFF, self.non_wpr_heap_at);
+        put(wpr::NON_WPR_HEAP_SIZE, self.non_wpr_heap_bytes);
+        put(wpr::WPR_START, self.wpr_start);
+        put(wpr::HEAP_OFF, self.heap_at);
+        put(wpr::HEAP_SIZE, self.heap_bytes);
+        put(wpr::FW_OFF, self.firmware_at);
+        put(wpr::BOOT_BIN_OFF, self.boot_bin_at);
+        put(wpr::FRTS_OFF, self.frts_at);
+        put(wpr::FRTS_SIZE, self.frts_bytes);
+        put(wpr::WPR_END, self.wpr_end);
+        put(wpr::FB_SIZE, self.fb_bytes);
+        put(wpr::VGA_WORKSPACE_OFF, self.vga_workspace_at);
+        put(wpr::VGA_WORKSPACE_SIZE, self.vga_workspace_bytes);
+        put(wpr::BOOT_COUNT, 0);
+        // `verified` is left at zero. The booter writes it.
+        true
     }
 }

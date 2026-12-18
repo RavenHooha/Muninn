@@ -1325,6 +1325,7 @@ fn devices(
             the_booter_s_descriptor_adds_up();
             the_rom_s_chain_is_followed_to_its_end();
             the_microcode_s_instructions_are_built_right();
+            the_card_s_memory_is_laid_out_in_order();
         }
     }
 
@@ -8071,6 +8072,116 @@ fn the_microcode_s_instructions_are_built_right() {
     check::record("the microcode's instructions are built right", trouble.is_empty(),
         "the descriptor this card returned parses, the arguments state their own \
          sizes, and the region lands below the lock");
+    for t in &trouble {
+        serial_println!("  WRONG: {}", t);
+    }
+}
+
+/// The plan for the card's memory, built from what this card returned.
+///
+/// Every number here was read off the GA106: six gigabytes of memory,
+/// the video BIOS's lock beginning at 256 MiB, a one-megabyte region
+/// carved at 255 MiB that FWSEC has actually made, and the firmware
+/// and boot binary that are staged on the stick.
+fn the_card_s_memory_is_laid_out_in_order() {
+    use crate::gsp::{usable_memory, Layout};
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    // The memory size register. 0x307 is what this card reads and six
+    // gigabytes is what the part has, which is the whole evidence for
+    // the decode - so the implausible cases matter more than usual.
+    match usable_memory(0x307) {
+        Some(n) if n == 6 * 1024 * 1024 * 1024 => {}
+        other => trouble.push(alloc::format!(
+            "0x307 came to {:?}, wanted 6 GiB", other)),
+    }
+    for (range, what) in [
+        (0u32, "a register reading zero"),
+        (crate::nvidia::NO_ANSWER | 0x5040, "a block that is not powered"),
+        (0x00F, "a magnitude of zero"),
+    ] {
+        if usable_memory(range).is_some() {
+            trouble.push(alloc::format!("{} ({:#x}) produced a size", what, range));
+        }
+    }
+
+    let fb = 6u64 * 1024 * 1024 * 1024;
+    let frts_at = 0x0FF0_0000u64;
+    let frts_bytes = 1024 * 1024u64;
+    let Some(plan) = Layout::plan(fb, 0x1000_0000, frts_at, frts_bytes,
+                                  38_043_648, 20_588) else {
+        check::record("the card's memory is laid out in order", false,
+            "the layout this card's own numbers describe could not be built");
+        serial_println!("  WRONG: Layout::plan refused this card's own numbers");
+        return;
+    };
+
+    if !plan.holds_together() {
+        trouble.push("the boundaries are not in order".into());
+    }
+    if plan.frts_at != frts_at || plan.frts_bytes != frts_bytes {
+        trouble.push("the region moved from where FWSEC put it".into());
+    }
+    if plan.wpr_end != 0x1000_0000 {
+        trouble.push(alloc::format!(
+            "the region ends at {:#x}, wanted 256 MiB", plan.wpr_end));
+    }
+    if plan.wpr_start % crate::gsp::WPR_ALIGNMENT != 0 {
+        trouble.push("the region does not start on its alignment".into());
+    }
+    if plan.heap_bytes < crate::gsp::MIN_HEAP {
+        trouble.push("the heap is below the minimum".into());
+    }
+    if plan.vga_workspace_at + plan.vga_workspace_bytes != fb {
+        trouble.push("the workspace does not reach the end of memory".into());
+    }
+    // The firmware has to fit below the boot binary without running
+    // into the screen the firmware left at the base of memory.
+    if plan.non_wpr_heap_at < 32 * 1024 * 1024 {
+        trouble.push(alloc::format!(
+            "the lowest thing planned is at {:#x}, which is in the screen",
+            plan.non_wpr_heap_at));
+    }
+
+    // A card too small to hold the firmware must be refused, not
+    // wrapped around into a plan that looks fine.
+    if Layout::plan(64 * 1024 * 1024, 0x100_0000, 0x10_0000, 1024 * 1024,
+                    38_043_648, 20_588).is_some() {
+        trouble.push("a 64 MiB card was given a working layout".into());
+    }
+    // And a region that would not fit under the reserved area.
+    if Layout::plan(fb, 0x10_0000, 0x0FF0_0000, frts_bytes, 1024, 1024).is_some() {
+        trouble.push("a region above the reserved area was accepted".into());
+    }
+
+    // And the bytes themselves.
+    let mut out = alloc::vec![0xAAu8; crate::gsp::wpr::BYTES];
+    if !plan.write_into(&mut out, 0x1000, 0x2000, 0x3000, 20_588, 0x4000, 4096) {
+        trouble.push("the structure would not write".into());
+    }
+    let word = |at: usize| -> u64 {
+        u64::from_le_bytes(out[at..at + 8].try_into().unwrap())
+    };
+    for (at, want, what) in [
+        (crate::gsp::wpr::MAGIC, crate::gsp::wpr::MAGIC_VALUE, "the magic"),
+        (crate::gsp::wpr::REVISION, 1, "the revision"),
+        (crate::gsp::wpr::FRTS_OFF, frts_at, "the region's place"),
+        (crate::gsp::wpr::FB_SIZE, fb, "the memory size"),
+        (crate::gsp::wpr::BOOTLOADER_SIZE, 20_588, "the boot binary's size"),
+        (crate::gsp::wpr::VERIFIED, 0, "the booter's own verdict, left alone"),
+    ] {
+        if word(at) != want {
+            trouble.push(alloc::format!("{} came out {:#x}, wanted {:#x}",
+                what, word(at), want));
+        }
+    }
+    if out.len() != 256 {
+        trouble.push("the structure is not 256 bytes".into());
+    }
+
+    check::record("the card's memory is laid out in order", trouble.is_empty(),
+        "six gigabytes, the lock at 256 MiB, and every boundary in order \
+         below the region FWSEC carved");
     for t in &trouble {
         serial_println!("  WRONG: {}", t);
     }
