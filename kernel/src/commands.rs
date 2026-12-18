@@ -5136,10 +5136,25 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
 
         let function = word(element::RPC + rpc::FUNCTION);
         let length = word(element::RPC + rpc::LENGTH);
-        crate::println!("    {} ({:#x}), {} bytes, result {:#x}",
-            recv::name(function), function, length,
-            word(element::RPC + rpc::RESULT));
-        if !recv::is_event(function) && function != send::SET_GUEST_SYSTEM_INFO {
+        let result = word(element::RPC + rpc::RESULT);
+        // A bare number reads as an error whether or not it is one.
+        //
+        // GSP_INIT_DONE came back with result 0x59, which is
+        // NV_ERR_OPERATING_SYSTEM and looked like a problem for a
+        // while. `_kgspRpcRecvPoll` never reads this field - it
+        // matches on the function and nothing else - so on an event it
+        // holds whatever the firmware left there and the real driver
+        // does not act on it. Said here so the next reader does not
+        // spend the same half hour.
+        crate::println!("    {} ({:#x}), {} bytes, result {:#x} ({})",
+            recv::name(function), function, length, result,
+            send::result_name(result));
+        if recv::is_event(function) && result != 0 {
+            crate::println!("      that result is not a field the host reads for \
+                an event.");
+        }
+        if !recv::is_event(function) && !matches!(function,
+            send::SET_GUEST_SYSTEM_INFO | send::GET_GSP_STATIC_INFO) {
             crate::println!("      which is not something the firmware raises \
                 by itself.");
         }
@@ -6000,15 +6015,144 @@ fn build_the_firmware_layout(card: &crate::nvidia::Card,
 /// pointer, and rings the doorbell. The doorbell is a write of zero
 /// to `QUEUE_HEAD(0)`; there is nothing in the value, the write is the
 /// signal.
+/// Send one call and read the reply to it.
+///
+/// Everything after the greeting is this shape: frame a call into the
+/// command queue, move the write pointer, ring the doorbell, and read
+/// forward until the answer to that call comes back. Written once so
+/// that adding a call is adding a call, which is the mistake the last
+/// commit undid - a second copy of the reading, by hand, that read the
+/// wrong slot and said so confidently.
+fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
+                    plan: &crate::gsp::shared::Plan, link: &mut Link,
+                    regions_at: u64, app_version: u32,
+                    function: u32, call: &[u8], limit_ms: u64)
+                    -> Option<alloc::vec::Vec<u8>> {
+    use crate::gsp::{element, recv, regs, send, tx, PAGE};
+
+    let command_at = crate::memory::phys_offset().as_u64() + block_at
+        + plan.command_at;
+    let read = |off: usize| -> u32 {
+        unsafe { core::ptr::read_volatile((command_at + off as u64) as *const u32) }
+    };
+    let write_ptr = read(tx::WRITE_PTR);
+    let slots = read(tx::MSG_COUNT);
+    if slots == 0 {
+        crate::println!("  the command queue says it has no slots.");
+        return None;
+    }
+    // Their progress through our queue, so a full ring is noticed
+    // before it is written into rather than afterwards.
+    let theirs = unsafe {
+        core::ptr::read_volatile(
+            (link.queue + tx::BYTES as u64 + crate::gsp::rx::READ_PTR as u64)
+                as *const u32)
+    };
+    let want = send::slots(call.len()) as u32;
+    if recv::room(write_ptr, theirs, slots) < want {
+        crate::println!("  the command queue has room for {} slot(s) and this \
+            call needs {}.", recv::room(write_ptr, theirs, slots), want);
+        return None;
+    }
+
+    let Some(used) = put_in_the_queue(command_at, write_ptr, function, call) else {
+        crate::println!("  the call would not frame, or did not verify.");
+        return None;
+    };
+    let slot = command_at + PAGE as u64 + (write_ptr % slots) as u64 * PAGE as u64;
+    crate::println!("  {} ({}) into slot {} as {} slot(s), {} bytes, checksum \
+        {:#010x}", recv::name(function), function, write_ptr % slots, used,
+        call.len(),
+        unsafe {
+            core::ptr::read_volatile((slot + element::CHECKSUM as u64) as *const u32)
+        });
+
+    // The pointer moves only once the element is wholly written, and
+    // the doorbell only once the pointer has.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        core::ptr::write_volatile((command_at + tx::WRITE_PTR as u64) as *mut u32,
+                                  recv::advance(write_ptr, used as u32, slots));
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    card.write(crate::gsp::GSP.at(regs::engine::QUEUE_HEAD), 0);
+
+    drain_until(card, link, plan, regions_at, app_version, function, limit_ms)
+}
+
+/// Show whatever readable text a reply contains.
+///
+/// `GspStaticConfigInfo` is a large structure of nested parameter
+/// blocks and its exact layout needs half a dozen more headers than
+/// are fetched here. One field in it is the card's own name as ASCII,
+/// which does not need the layout at all: a run of printable bytes is
+/// findable wherever it sits, and a card that answers with its own
+/// model number is not a card that might be answering by accident.
+fn whatever_it_says(reply: &[u8]) {
+    let mut shown = 0;
+    let mut at = 0;
+    while at < reply.len() {
+        let b = reply[at];
+        if !(0x20..0x7F).contains(&b) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < reply.len() && (0x20..0x7F).contains(&reply[at]) {
+            at += 1;
+        }
+        if at - start < 8 {
+            continue;
+        }
+        if shown == 0 {
+            crate::println!("  what it says about itself:");
+        }
+        shown += 1;
+        if shown > 12 {
+            crate::println!("    ... and more");
+            return;
+        }
+        let text = core::str::from_utf8(&reply[start..at]).unwrap_or("");
+        crate::println!("    at {:>6}: {}", start, text);
+    }
+    if shown == 0 {
+        crate::println!("  no readable text in {} bytes of reply.", reply.len());
+    }
+}
+
+/// Ask the card what it is.
+fn ask_what_it_is(card: &crate::nvidia::Card, block_at: u64,
+                  plan: &crate::gsp::shared::Plan, link: &mut Link,
+                  regions_at: u64, app_version: u32) {
+    use crate::gsp::send;
+
+    // Sent with no body.
+    //
+    // `rpcGetGspStaticInfo` declares the full size of
+    // `GspStaticConfigInfo` and sends it zeroed, for the firmware to
+    // fill in. That size is not known here - the structure nests
+    // parameter blocks from half a dozen headers - and the reply
+    // carries its own length, so the reply is how the size gets
+    // learned rather than something to work out first and check
+    // against. If the firmware minds being asked this way it will say
+    // so, and that is worth knowing too.
+    crate::println!("  asking what card this is, with no body - the reply's own \
+        length is how the structure's size gets learned.");
+    let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+                                       app_version, send::GET_GSP_STATIC_INFO,
+                                       &[], 8000) else {
+        return;
+    };
+    crate::println!("  it described itself in {} bytes, so GspStaticConfigInfo is \
+        that long.", reply.len());
+    whatever_it_says(&reply);
+}
+
 fn say_hello(card: &crate::nvidia::Card, block_at: u64,
              plan: &crate::gsp::shared::Plan, link: &mut Link,
              regions_at: u64, app_version: u32) {
-    use crate::gsp::{element, regs, send, system_info, tx, PAGE};
+    use crate::gsp::{send, system_info};
 
-    let at = |phys: u64| -> u64 { crate::memory::phys_offset().as_u64() + phys };
-    let command_at = at(block_at + plan.command_at);
-
-    // The call, then the element around it.
     let mut call = [0u8; system_info::BYTES];
     let Some(len) = system_info::build(&mut call) else {
         crate::println!("  the call would not build.");
@@ -6017,80 +6161,62 @@ fn say_hello(card: &crate::nvidia::Card, block_at: u64,
     crate::println!("  saying who we are: version {:#x}.{:#x}, driver \"{}\"",
         system_info::MAJOR, system_info::MINOR, system_info::DRIVER_VERSION);
 
-    // Into the slot the write pointer names. The pointer counts up
-    // without end and the queue wraps, so the slot is the pointer
-    // modulo the count - taking it directly works until the first
-    // wrap and then addresses past the end.
-    let write_ptr = unsafe {
-        core::ptr::read_volatile((command_at + tx::WRITE_PTR as u64) as *const u32)
-    };
-    let slots = unsafe {
-        core::ptr::read_volatile((command_at + tx::MSG_COUNT as u64) as *const u32)
-    };
-    if slots == 0 {
-        crate::println!("  the command queue says it has no slots.");
-        return;
-    }
-    let Some(used) = put_in_the_queue(command_at, write_ptr,
-                                     send::SET_GUEST_SYSTEM_INFO, &call[..len])
-    else {
-        crate::println!("  the element would not frame, or did not verify.");
-        return;
-    };
-    let slot = command_at + PAGE as u64
-        + (write_ptr % slots) as u64 * PAGE as u64;
-    crate::println!("  framed into slot {} as {} slot(s), checksum {:#010x}",
-        write_ptr % slots, used,
-        unsafe {
-            core::ptr::read_volatile(
-                (slot + element::CHECKSUM as u64) as *const u32)
-        });
-
-    // The pointer moves only once the element is wholly written, and
-    // the doorbell only once the pointer has.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    unsafe {
-        core::ptr::write_volatile(
-            (command_at + tx::WRITE_PTR as u64) as *mut u32,
-            crate::gsp::recv::advance(write_ptr, used as u32, slots));
-    }
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-
-    let bell = crate::gsp::GSP.at(regs::engine::QUEUE_HEAD);
-    crate::println!("  ringing the doorbell at {:#x}", bell);
-    card.write(bell, 0);
-
-    // And read the answer through the same reader everything else
-    // goes through - checksum, sequence, consume, advance - rather
-    // than a second decoder of its own.
-    //
-    // The old one watched the status queue's write pointer for "not
-    // zero", which was already eight before the call was sent, so it
-    // reported an answer after 0 ms without one having arrived. Then
-    // it decoded entry zero of the ring: the firmware's first message,
-    // from five seconds earlier. Two bugs stacked into one confident
-    // wrong answer about a version.
-    let Some(reply) = drain_until(card, link, plan, regions_at, app_version,
-                                  send::SET_GUEST_SYSTEM_INFO, 8000) else {
+    let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+                                      app_version, send::SET_GUEST_SYSTEM_INFO,
+                                      &call[..len], 8000) else {
         return;
     };
 
     // The reply carries the version the firmware would rather speak.
+    //
     // `RmRpcSetGuestSystemInfo` treats a disagreement as a counter
-    // offer: it writes its preference into the reply and the host
-    // sends the call again with that.
+    // offer rather than a failure: the firmware writes its preference
+    // into the reply and the host sends the call again with that. So
+    // this is not a thing to report and move on from - it is a thing
+    // to do.
     match system_info::reply_version(&reply) {
+        None => {
+            crate::println!("  the reply is {} bytes, too short to hold a version.",
+                reply.len());
+            return;
+        }
         Some((major, minor)) if (major, minor)
             == (system_info::MAJOR, system_info::MINOR) => {
-            crate::println!("  it speaks version {:#x}.{:#x} - the same one it \
-                was offered.", major, minor);
+            crate::println!("  it speaks version {:#x}.{:#x} - the same one it was \
+                offered.", major, minor);
         }
         Some((major, minor)) => {
             crate::println!("  it would rather speak version {:#x}.{:#x} than the \
-                {:#x}.{:#x} it was offered, so the next call uses this.",
+                {:#x}.{:#x} it was offered. Asking again with that.",
                 major, minor, system_info::MAJOR, system_info::MINOR);
+            if !system_info::build_with(&mut call, major, minor) {
+                crate::println!("  the second call would not build.");
+                return;
+            }
+            let Some(again) = ask_the_firmware(card, block_at, plan, link,
+                                               regions_at, app_version,
+                                               send::SET_GUEST_SYSTEM_INFO,
+                                               &call[..len], 8000) else {
+                return;
+            };
+            match system_info::reply_version(&again) {
+                Some((m, n)) if (m, n) == (major, minor) => {
+                    crate::println!("  it agrees on {:#x}.{:#x}.", m, n);
+                }
+                Some((m, n)) => {
+                    crate::println!("  it now asks for {:#x}.{:#x}, which is a \
+                        third answer. Not asking again.", m, n);
+                    return;
+                }
+                None => {
+                    crate::println!("  the second reply holds no version.");
+                    return;
+                }
+            }
         }
-        None => crate::println!("  the reply is {} bytes, too short to hold a \
-            version.", reply.len()),
     }
+
+    // And then the first thing worth asking it.
+    ask_what_it_is(card, block_at, plan, link, regions_at, app_version);
 }
+

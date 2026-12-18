@@ -1897,6 +1897,36 @@ pub mod send {
     /// behalf, after which it halts until they are done.
     pub const GSP_RUN_CPU_SEQUENCER: u32 = 0x1002;
 
+    /// Ask the firmware what card this is. The reply is
+    /// `GspStaticConfigInfo` - the chip's name as a string, how much
+    /// memory it has, its engines, and the three handles everything
+    /// afterwards is addressed through.
+    pub const GET_GSP_STATIC_INFO: u32 = 65;
+
+    /// What a result code means, for the ones worth naming.
+    ///
+    /// From `nvstatuscodes.h`. The point of having any of these is
+    /// that a bare number in a log reads as an error whether or not
+    /// it is one: `result 0x59` looked alarming and turns out to be
+    /// `NV_ERR_OPERATING_SYSTEM` sitting in a field the host does not
+    /// read for events.
+    pub fn result_name(code: u32) -> &'static str {
+        match code {
+            0x0000_0000 => "NV_OK",
+            0x0000_0001 => "NV_ERR_GENERIC",
+            0x0000_0002 => "NV_ERR_BROKEN_FB",
+            0x0000_0009 => "NV_ERR_INVALID_ARGUMENT",
+            0x0000_001E => "NV_ERR_INVALID_PARAM_STRUCT",
+            0x0000_0029 => "NV_ERR_NOT_SUPPORTED",
+            0x0000_0036 => "NV_ERR_OBJECT_NOT_FOUND",
+            0x0000_0055 => "NV_ERR_TIMEOUT",
+            0x0000_0059 => "NV_ERR_OPERATING_SYSTEM",
+            0x0000_0065 => "NV_ERR_INVALID_STATE",
+            0xFFFF_FFFF => "pending, which is what a call is sent as",
+            _ => "not one of the ones named here",
+        }
+    }
+
     /// The element's own header, before the call begins.
     pub const HEADER_BYTES: usize = element::RPC;
 
@@ -2025,6 +2055,20 @@ pub mod system_info {
     /// `NV_VERSION_STRING` for this release, which is also the version
     /// of the firmware sitting on the stick.
     pub const DRIVER_VERSION: &str = "535.113.01";
+
+    /// Put a different version into a call that is already built.
+    ///
+    /// For sending the call again after the firmware has said which
+    /// version it would rather speak. Nothing else about the call
+    /// changes, so nothing else is rebuilt.
+    pub fn build_with(out: &mut [u8], major: u32, minor: u32) -> bool {
+        if out.len() < BYTES {
+            return false;
+        }
+        out[MAJOR_AT..MAJOR_AT + 4].copy_from_slice(&major.to_le_bytes());
+        out[MINOR_AT..MINOR_AT + 4].copy_from_slice(&minor.to_le_bytes());
+        true
+    }
 
     pub const MAJOR_AT: usize = 0x00;
     pub const MINOR_AT: usize = 0x04;
