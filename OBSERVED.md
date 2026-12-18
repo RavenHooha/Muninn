@@ -46,7 +46,7 @@ Three statuses, and they are the point of the file:
 | libos log buffers, first word | a count of eight-byte records | explained — 1169 → 9360 bytes, 369 → 2960 bytes, both exactly `8 + 8n`, holding across four buffers and two boots |
 | `GSP_SEND_USER_SHARED_DATA` | 36 bytes, five or six of them before the greeting | **unexplained** — the four-byte payload has never been printed |
 | `MAILBOX0` before the resume | `0x00000502` | **unexplained** — `0x80000000` is `LIBOS_INTERRUPT_PROCESSOR_SUSPENDED` and is the only value of that set NVIDIA publishes. Reads `0` after the resume, so it is transient |
-| `SET_GUEST_SYSTEM_INFO` | no reply in 8 s | **unexplained** — whether the firmware read it is the next thing the log will say |
+| `SET_GUEST_SYSTEM_INFO` | no reply in 8 s; our write pointer 3, its read pointer 2 | **unexplained** — the call sits in slot 2 unconsumed, so this is not about the message's contents. Either it was never poked, or it read it and would not take it |
 | `sizeof(GspStaticConfigInfo)` | — | **unexplained** — the reply's own length will state it |
 
 ## The program the firmware sends
@@ -84,8 +84,38 @@ being established.
 A value printed under an invented label is worse than an unprinted
 value, because it gets reasoned from. These are marked in `gsp.rs` now.
 
+## Checked against a working driver, and matching
+
+nouveau boots this firmware on this silicon. Compared field by field,
+these are the same as ours and are therefore not where the problem is:
+
+- The shared block's layout: command queue then status queue, page
+  table first, `flags = 1`, `rxHdrOff = 32`, `entryOff = 0x1000`,
+  `msgCount = (size - entryOff) / msgSize`.
+- Which block holds which read pointer under the swap flag - the
+  firmware's progress through our queue lives in *its* header, ours
+  through its queue lives in *ours*. Both cross over the same way.
+- The send sequence: write the element, a write barrier, set the write
+  pointer, a full barrier, then write zero to the doorbell at falcon
+  offset `0xc00`.
+- A poll's timeout of zero meaning four seconds, and a poll that runs
+  out of time not being an error.
+
+The sequence number is tracked differently - nouveau keeps a counter of
+its own rather than reusing the write pointer - but for the first three
+messages the two coincide, so it cannot explain a call unread at slot
+two.
+
 ## Still open
 
+- **Whether the doorbell still takes host writes.** This card has
+  refused host writes in silence twice: after its own firmware booted,
+  and again after secure microcode ran on an engine. The booter is
+  secure microcode and the processor resumed through it, so a doorbell
+  that is accepted is an assumption and has never been tested. The
+  header says the register is read-write with a readable field, so the
+  next boot writes a pattern to queue one - which nothing uses - and
+  reads it back.
 - What `0x502` is.
 - What `RPC` actually is, and whether `0x93000134` means anything.
 - The four bytes in `GSP_SEND_USER_SHARED_DATA`.

@@ -6122,6 +6122,37 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
                                   recv::advance(write_ptr, used as u32, slots));
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    // Is the host still allowed to write this register at all?
+    //
+    // Twice on this card a host write has been refused in silence -
+    // after the card's own firmware booted, and again after secure
+    // microcode ran on an engine. The booter is secure microcode and
+    // the processor resumed through it, so the doorbell being accepted
+    // is an assumption, and it is the assumption that stands between
+    // a call sitting unread in slot 2 and the firmware being poked
+    // about it.
+    //
+    // The header says this register is read-write and its field is
+    // readable, so a written value should come back. Tested on queue
+    // one, which nothing uses, rather than on queue zero, which is the
+    // one being rung - writing a value with a meaning into a register
+    // whose field is called ADDRESS is not a test, it is a second
+    // message.
+    let canary = crate::gsp::GSP.at(regs::engine::QUEUE_HEAD + 8);
+    let before = card.read(canary);
+    card.write(canary, 0x5A5A_5A5A);
+    let echoed = card.read(canary);
+    card.write(canary, before);
+    if echoed == 0x5A5A_5A5A {
+        crate::println!("    host writes to the doorbell block are taken \
+            (queue one echoed the pattern)");
+    } else {
+        crate::println!("    THE DOORBELL BLOCK IS NOT TAKING HOST WRITES - \
+            queue one was written 0x5a5a5a5a and reads {}. The ring below will \
+            do nothing, and that would be why a call sits unread.",
+            crate::nvidia::show(echoed));
+    }
+
     card.write(crate::gsp::GSP.at(regs::engine::QUEUE_HEAD), 0);
 
     // Both ends of the conversation, before and after.
@@ -6154,8 +6185,16 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
             crate::println!("    so it consumed the call and said nothing back - \
                 which makes this about the message, not the queue.");
         } else if after == theirs {
-            crate::println!("    so it never read the call at all - which makes \
-                this about the queue or the doorbell, not the message.");
+            // Said carefully. A read pointer that has not moved means
+            // the slot was not *consumed*, which is not the same as
+            // not *read*: a message read and then rejected - a bad
+            // sequence number, a checksum the far end computes
+            // differently - also leaves the pointer where it was. The
+            // first version of this line said "never read the call at
+            // all", which asserts the stronger of the two.
+            crate::println!("    so it has not consumed the call. Either it was \
+                never poked about it, or it read it and would not take it - and \
+                the doorbell test above says which of those to look at first.");
         } else {
             crate::println!("    so it read some of what was waiting but not all \
                 of it.");
