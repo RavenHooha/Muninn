@@ -8532,10 +8532,20 @@ fn a_call_to_the_firmware_is_framed_right() {
         trouble.push("the element header is not 48 bytes".into());
     }
 
+    // The signature spells VRPC in memory order, which is the cheap
+    // way to notice it has been typed in backwards.
+    if send::SIGNATURE.to_le_bytes() != *b"VRPC" {
+        trouble.push(alloc::format!("the signature {:#010x} does not spell VRPC",
+            send::SIGNATURE));
+    }
+    if send::HEADER_VERSION >> 24 != 3 {
+        trouble.push("the header version is not major three".into());
+    }
+
     // Frame something, then read it back the way the firmware would.
     let call: alloc::vec::Vec<u8> = (0..200u32).map(|n| (n * 7) as u8).collect();
     let mut buffer = alloc::vec![0xAAu8; 4 * 4096];
-    let signature = 0x5250_4356u32;  // stands in; the real one is not known
+    let signature = send::SIGNATURE;
     let Some(slots) = send::frame(&mut buffer, signature, 0x1234, 7, &call) else {
         check::record("a call to the firmware is framed right", false,
             "a two hundred byte call would not frame");

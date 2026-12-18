@@ -1755,16 +1755,25 @@ pub mod shared {
 /// element occupies - and the remote procedure call's own header
 /// follows at forty-eight.
 ///
-/// One value here is not known. The signature word that every call
-/// carries is not in any header NVIDIA publishes and is not in any of
-/// their source this work has been able to fetch, so it is a
-/// parameter rather than a constant, and nothing is sent until it is
-/// known. The firmware's own replies carry it, which makes reading it
-/// off a received message the honest way to learn it - a guess that
-/// happened to be wrong would look exactly like every other kind of
-/// silence.
 pub mod send {
     use super::{element, rpc, PAGE};
+
+    /// The word every call carries, which the far end checks first.
+    ///
+    /// `NV_VGPU_MSG_SIGNATURE_VALID`, and it is four characters:
+    /// 0x43505256 is `VRPC` with the bytes in memory order. This was
+    /// written down as unknown for a while - it is in none of the
+    /// paths the rest of this work came from - and then turned up in
+    /// `rpc_headers.h`, which is published like everything else here.
+    pub const SIGNATURE: u32 = 0x4350_5256;
+
+    /// Major three, minor zero, in the top two bytes.
+    pub const HEADER_VERSION: u32 = 0x0300_0000;
+
+    /// The first call the host makes, from `rpc_global_enums.h`.
+    pub const SET_GUEST_SYSTEM_INFO: u32 = 1;
+    /// And the event the firmware raises when it is ready to be used.
+    pub const GSP_INIT_DONE: u32 = 0x1001;
 
     /// The element's own header, before the call begins.
     pub const HEADER_BYTES: usize = element::RPC;
@@ -1810,7 +1819,7 @@ pub mod send {
         let mut put = |off: usize, v: u32| {
             into[at + off..at + off + 4].copy_from_slice(&v.to_le_bytes());
         };
-        put(rpc::HEADER_VERSION, 0x0300_0000);
+        put(rpc::HEADER_VERSION, HEADER_VERSION);
         put(rpc::SIGNATURE, signature);
         // The length a call declares is its header plus its body, not
         // the slots it is carried in.
