@@ -3608,7 +3608,43 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
         return;
     }
     let sig_size = signatures.len() / desc.signatures.max(1) as usize;
-    let index = which_signature.unwrap_or(0) as usize;
+
+    // Which signature, decided by a fuse rather than by hope.
+    //
+    // This defaulted to zero on the reasoning that a card whose
+    // microcode has never been revoked is at version zero, and that
+    // much is probably true - but the index is not the version. Two
+    // independent implementations count from the other end: NVIDIA's
+    // booter path takes `numSigs - 1 - fuseVersion`, and nouveau, for
+    // this exact VBIOS image on this exact family, takes the last
+    // signature when the fuse reads zero. Both give 2 here, not 0.
+    //
+    // The fuse register is not published. For an engine mask of 0x400
+    // it sits at 0x8241c0 indexed by microcode id, which puts id 9 at
+    // 0x8241e0. Read it and say what it says; an argument still wins
+    // over it, because a wrong signature is refused rather than acted
+    // on and trying all three by hand costs nothing.
+    let fuse_at = 0x0082_41C0u64 + (desc.ucode_id.saturating_sub(1) as u64) * 4;
+    let fuse = card.read(fuse_at);
+    let from_fuse = if !crate::nvidia::answered(fuse) {
+        None
+    } else if fuse == 0 {
+        Some(desc.signatures.saturating_sub(1) as usize)
+    } else {
+        Some((desc.signatures.saturating_sub(1) as usize)
+            .saturating_sub(32 - fuse.leading_zeros() as usize - 1))
+    };
+    crate::println!("  the microcode version fuse at {:#x} reads {} - {}",
+        fuse_at, crate::nvidia::show(fuse),
+        match from_fuse {
+            Some(i) => alloc::format!("signature {}", i),
+            None => alloc::string::String::from("no answer, so it decides nothing"),
+        });
+
+    let index = which_signature
+        .map(|n| n as usize)
+        .or(from_fuse)
+        .unwrap_or(0);
     if index >= desc.signatures as usize {
         crate::println!("  there are {} signatures, so {} is not one of them.",
             desc.signatures, index);
@@ -3798,9 +3834,19 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
 
     // Where to begin, and two mailboxes cleared so whatever is in them
     // afterwards was put there by the microcode.
+    // A value nothing would write by accident, so that an untouched
+    // mailbox is recognisable as untouched.
+    //
+    // This cleared the mailboxes to zero, then read zero afterwards,
+    // and zero is also what a successful run leaves - so the reading
+    // was worthless either way. nouveau writes 0xcafebeef here for
+    // exactly this reason. It is the difference between "nothing
+    // happened" and "something happened and reported success", which
+    // are currently indistinguishable in this command's output.
+    const SENTINEL: u32 = 0xCAFE_BEEF;
     card.write(regs::at(regs::falcon::BOOTVEC), desc.imem_virt);
-    card.write(regs::at(regs::falcon::MAILBOX0), 0);
-    card.write(regs::at(regs::falcon::MAILBOX1), 0);
+    card.write(regs::at(regs::falcon::MAILBOX0), SENTINEL);
+    card.write(regs::at(regs::falcon::MAILBOX1), SENTINEL);
 
     // Starting it is two different writes depending on one bit.
     //
@@ -3871,14 +3917,27 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
             started_in,
             if halted { "halted" } else { "was still running" }, took, state);
     } else {
+        // Careful with this one. A boot rom that refuses a signature
+        // halts the core in microseconds, which from here is
+        // indistinguishable from a core that never left the halted
+        // state at all. An earlier version of this said flatly that
+        // the core did not start, and the evidence did not support
+        // the difference. The mailbox sentinel below is what settles
+        // it.
         crate::println!("  the halted bit never cleared in 50 ms - CPUCTL {:#010x}. \
-            The core did not start.", seen);
+            Either it never started, or the boot rom refused it and halted it \
+            faster than this can see.", seen);
     }
 
     // Everything the card will say about why, whether it ran or not.
     let mailbox0 = card.read(regs::at(regs::falcon::MAILBOX0));
     let mailbox1 = card.read(regs::at(regs::falcon::MAILBOX1));
-    crate::println!("  mailboxes {:#010x} {:#010x}", mailbox0, mailbox1);
+    crate::println!("  mailboxes {:#010x} {:#010x} - {}", mailbox0, mailbox1,
+        if mailbox0 == SENTINEL && mailbox1 == SENTINEL {
+            "both untouched, so nothing wrote to them"
+        } else {
+            "written to, so something ran"
+        });
     crate::println!("  OS {:#010x}, DEBUGINFO {:#010x}, IRQSTAT {:#010x}",
         card.read(regs::at(regs::falcon::OS)),
         card.read(regs::at(regs::falcon::DEBUGINFO)),
