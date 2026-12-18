@@ -3708,18 +3708,41 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
         return;
     }
 
-    card.write(dmactl, before_dma & !1);
+    // Three writes, not two. `kflcnDisableCtxReq_TU102` sets
+    // ALLOW_PHYS_NO_CTX in the aperture block's control register and
+    // then writes DMACTL to zero outright - and the first of those is
+    // the one that gives the engine permission to address memory
+    // physically with no context bound. Doing only the second gets a
+    // transfer that starts and then stops: the queue takes thirty-two
+    // requests, none of them is permitted, nothing drains, and the
+    // engine reports itself full forever. That is what 8192 of 57600
+    // bytes looked like.
+    let fbif_ctl = regs::at_fbif(regs::fbif::CTL);
+    let before_ctl = card.read(fbif_ctl);
+    if !crate::nvidia::answered(before_ctl) {
+        crate::println!("  the aperture control register does not answer - {}",
+            crate::nvidia::show(before_ctl));
+        return;
+    }
+    card.write(fbif_ctl, before_ctl | regs::fbif::ALLOW_PHYS_NO_CTX);
+
+    card.write(dmactl, 0);
     let mut cfg = before_cfg;
     cfg &= !0x3;
     cfg |= regs::fbif::TARGET_COHERENT_SYSMEM;
     cfg |= regs::fbif::MEM_TYPE_PHYSICAL;
     card.write(transcfg, cfg);
 
-    // And read both back, because a write that is refused is silent.
+    // And read them all back, because a write that is refused is silent.
     let (after_dma, after_cfg) = (card.read(dmactl), card.read(transcfg));
+    let after_ctl = card.read(fbif_ctl);
     crate::println!("  DMACTL {:#010x} -> {:#010x}, aperture 0 {:#010x} -> {:#010x}",
         before_dma, after_dma, before_cfg, after_cfg);
-    if after_cfg != cfg || after_dma & 1 != 0 {
+    crate::println!("  aperture control {:#010x} -> {:#010x}, physical access \
+        without a context {}", before_ctl, after_ctl,
+        yes_no(after_ctl & regs::fbif::ALLOW_PHYS_NO_CTX != 0));
+    if after_cfg != cfg || after_dma & 1 != 0
+        || after_ctl & regs::fbif::ALLOW_PHYS_NO_CTX == 0 {
         crate::println!("  they did not take those values. Stopping.");
         return;
     }
