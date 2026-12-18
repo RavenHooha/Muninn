@@ -4961,6 +4961,17 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
 
     while crate::time::ms_since(began) < 20000 {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // Acknowledge the firmware's interrupt before reading what it
+        // raised the interrupt about.
+        //
+        // `kgspService_TU102` is explicit, and the comment is a
+        // warning rather than a note: "Clear edge triggered interupt
+        // BEFORE (and never after) servicing it to avoid race
+        // conditions." We had drained the queue five boots running
+        // without ever acknowledging anything - IRQSTAT read 0x40,
+        // SWGEN0, pending, for as long as the machine was up.
+        acknowledge_the_firmware(card);
+
         let write_ptr = header(tx::WRITE_PTR);
         if recv::available(write_ptr, read_ptr, slots) == 0 {
             core::hint::spin_loop();
@@ -5044,6 +5055,7 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
             crate::println!("  GSP_INIT_DONE after {} message(s) in {} ms - the \
                 firmware is up and ready to be used.",
                 seen, crate::time::ms_since(began));
+            let_it_signal_again(card);
             return true;
         }
     }
@@ -5224,6 +5236,49 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
 
     crate::println!("    all {} operation(s) performed.", operations);
     true
+}
+
+/// Clear whatever the firmware is signalling, before acting on it.
+///
+/// Two bits matter. `SWGEN0` is the firmware saying it has put
+/// something in the queue, and it is edge triggered - leaving it set
+/// means the next one may never be seen. `HALT` is part of the crash
+/// protocol: the processor stops and raises it to say the host has
+/// something to handle, and NVIDIA clears it before handling so that a
+/// second halt is not missed.
+///
+/// Both are cleared through `IRQSCLR`, which is write-only: writing a
+/// one to a bit clears it and there is nothing to read back. The
+/// evidence that it worked is `IRQSTAT` afterwards.
+fn acknowledge_the_firmware(card: &crate::nvidia::Card) -> u32 {
+    use crate::gsp::regs;
+    let gsp = crate::gsp::GSP;
+    let status = card.read(gsp.at(regs::falcon::IRQSTAT));
+    if !crate::nvidia::answered(status) {
+        return 0;
+    }
+    let interesting = status & (regs::falcon::SWGEN0 | regs::falcon::HALTED);
+    if interesting == 0 {
+        return 0;
+    }
+    if status & regs::falcon::HALTED != 0 {
+        crate::println!("    it is signalling a halt, which is how it asks for \
+            something to be handled.");
+    }
+    card.write(gsp.at(regs::falcon::IRQSCLR), interesting);
+    let after = card.read(gsp.at(regs::falcon::IRQSTAT));
+    crate::println!("    acknowledged its signal: IRQSTAT {:#010x} -> {:#010x}",
+        status, after);
+    interesting
+}
+
+/// Re-arm the engine's interrupt once its queue has been emptied.
+fn let_it_signal_again(card: &crate::nvidia::Card) {
+    use crate::gsp::regs;
+    let gsp = crate::gsp::GSP;
+    for n in 0..regs::falcon::INTR_RETRIGGERS {
+        card.write(gsp.at(regs::falcon::INTR_RETRIGGER + n * 4), 1);
+    }
 }
 
 /// Print the operations that led up to a failure.

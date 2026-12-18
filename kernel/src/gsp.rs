@@ -434,6 +434,10 @@ pub mod regs {
         /// Write-only. The start bit again, at an address a lower
         /// privilege level is allowed to write.
         pub const CPUCTL_ALIAS: u64 = 0x130;
+        /// Write-only, two of them. Re-arms the engine's interrupt so a
+        /// second one is noticed after the first has been serviced.
+        pub const INTR_RETRIGGER: u64 = 0x3E8;
+        pub const INTR_RETRIGGERS: u64 = 2;
 
         pub const STARTCPU: u32 = 1 << 1;
         pub const HALTED: u32 = 1 << 4;
