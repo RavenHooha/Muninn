@@ -2055,3 +2055,26 @@ be checked across versions were thrown away by my own staging step.
 `stick.py` now files the previous boot's log before writing over the
 stick, so it cannot be skipped by whoever is not paying attention,
 which is the only arrangement that has ever worked.
+
+## The firmware tables lived in one place, and it was the stick
+
+The reference case above was finished and tested against a table built
+for the purpose, and then the regression run against this laptop's real
+firmware could not happen: `/d/DSDT0.AML` and the twenty SSDTs beside
+it existed only on the USB stick, and the stick had just been
+reformatted for Ventoy.
+
+So the change ships with half its evidence. The synthetic table proves
+the behaviour changed - 0x33 and 0x09 before, 0x77 and 0x3c after - and
+nothing proves the three hundred and twenty-one methods that run in
+this machine's DSDT still run.
+
+This is the same shape as the boot logs earlier today, found a second
+time in a single afternoon: data that only existed in one place, and
+that place was the volume we keep overwriting. `acpi dump` writes the
+tables to whatever it booted from, and nothing ever copied them
+anywhere else.
+
+The fix is the same too - the tables belong in the repository, next to
+`tools/amlcheck`, which exists specifically so the interpreter can be
+tested without a reboot and which is useless without them.

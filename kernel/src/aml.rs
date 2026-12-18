@@ -67,6 +67,33 @@ pub enum Value {
     /// live in one place.
     Buffer(usize),
     Package(Vec<Value>),
+    /// A place that can be written, rather than what is in it.
+    ///
+    /// `Index(PKG, 2, Local0)` makes Local0 *point at* the third
+    /// element, and a later `Store(5, Local0)` writes through it. The
+    /// interpreter had no way to say that, so the pair silently did
+    /// nothing - the index was computed, the reference was dropped,
+    /// and the store landed on a local nobody read again.
+    ///
+    /// Only made when the bytecode asks for one, which is when `Index`
+    /// is given a target to put it in. Used inline - `DerefOf(Index(
+    /// PKG, 0))`, or an index straight into an expression - the
+    /// element's value comes back exactly as before, so nothing that
+    /// already worked has to learn about this.
+    Ref(Place),
+}
+
+/// Somewhere a value can be written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    /// An element of the package a named node holds. Packages carry
+    /// their elements by value, so the only writable package is one a
+    /// name owns - which is why this records the node and not a
+    /// pointer.
+    PackageElement { node: usize, index: usize },
+    /// A byte of a buffer. Buffers already have identity, so this
+    /// needs no owner.
+    BufferByte { handle: usize, index: usize },
 }
 
 impl Value {
@@ -903,7 +930,61 @@ impl Namespace {
     }
 
     /// The bytes behind a value, copied out for reading.
+    /// Write through a reference.
+    ///
+    /// A buffer has identity, so its byte can be set where the bytes
+    /// live. A package does not - `Value::Package` carries its
+    /// elements by value - so the element is changed by reading the
+    /// name that owns it, replacing the element and writing it back.
+    pub fn write_place(&mut self, place: &Place, v: &Value) {
+        match place {
+            Place::BufferByte { handle, index } => {
+                let byte = self.as_int(v) as u8;
+                if let Some(b) = self.buffers.get_mut(*handle) {
+                    if let Some(slot) = b.get_mut(*index) {
+                        *slot = byte;
+                    }
+                }
+            }
+            Place::PackageElement { node, index } => {
+                let value = self.deref(v);
+                if let Kind::Named(Value::Package(items)) = &self.nodes[*node].kind {
+                    let mut items = items.clone();
+                    if *index < items.len() {
+                        items[*index] = value;
+                        self.nodes[*node].kind = Kind::Named(Value::Package(items));
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a reference points at, or the value itself.
+    ///
+    /// Called wherever a value is actually wanted, so that a reference
+    /// sitting in a local behaves like the thing it points at
+    /// everywhere except as the target of a store. That is what
+    /// firmware expects: ACPI's own interpreter dereferences in almost
+    /// every context, and the one place it must not is the one place
+    /// this is not called.
+    pub fn deref(&self, v: &Value) -> Value {
+        let Value::Ref(place) = v else { return v.clone() };
+        match place {
+            Place::PackageElement { node, index } => {
+                match &self.nodes[*node].kind {
+                    Kind::Named(Value::Package(items)) =>
+                        items.get(*index).cloned().unwrap_or(Value::Uninit),
+                    _ => Value::Uninit,
+                }
+            }
+            Place::BufferByte { handle, index } => Value::Int(
+                self.buffers.get(*handle).and_then(|b| b.get(*index))
+                    .copied().unwrap_or(0) as u64),
+        }
+    }
+
     pub fn bytes_of(&self, v: &Value) -> Vec<u8> {
+        let v = &self.deref(v);
         match v {
             Value::Buffer(i) => self.buffers.get(*i).cloned().unwrap_or_default(),
             Value::Str(s) => s.as_bytes().to_vec(),
@@ -914,6 +995,7 @@ impl Namespace {
 
     /// A value as a number, buffers included.
     pub fn as_int(&self, v: &Value) -> u64 {
+        let v = &self.deref(v);
         match v {
             Value::Int(n) => *n,
             Value::Buffer(i) => {
@@ -1291,6 +1373,24 @@ impl Namespace {
             }
             Value::Str(s) => {
                 let _ = write!(out, "\"{}\"", s);
+            }
+            Value::Ref(place) => {
+                // Shown as what it points at, and said to be a
+                // reference, because a value that printed as its
+                // target would hide the one thing that makes it
+                // different.
+                let _ = write!(out, "reference to ");
+                match place {
+                    Place::PackageElement { node, index } => {
+                        let _ = write!(out, "{}[{}] = ",
+                            self.full_name(*node), index);
+                    }
+                    Place::BufferByte { handle, index } => {
+                        let _ = write!(out, "buffer {} byte {} = ", handle, index);
+                    }
+                }
+                let inner = self.deref(v);
+                self.show(out, &inner);
             }
             Value::Buffer(i) => {
                 let len = self.buffers.get(*i).map(|b| b.len()).unwrap_or(0);
@@ -2522,12 +2622,18 @@ impl Namespace {
             }
             0x8E => {
                 let (a, next) = self.eval(after_op, frame, m, depth + 1)?;
-                let kind = match &a {
+                // `ObjectType` of a reference is the type of the
+                // thing it points at, which is what firmware asking
+                // "is this a package" means by the question.
+                let kind = match &self.deref(&a) {
                     Value::Uninit => 0,
                     Value::Int(_) => 1,
                     Value::Str(_) => 2,
                     Value::Buffer(_) => 3,
                     Value::Package(_) => 4,
+                    // A reference to a reference is not a thing this
+                    // makes, so there is nothing sensible to say.
+                    Value::Ref(_) => 0,
                 };
                 Ok((Value::Int(kind), next))
             }
@@ -2599,6 +2705,14 @@ impl Namespace {
             // meant to be a reference; this gives back the element,
             // which is right for reading and is noted where it is not.
             0x88 => {
+                // Kept so a package can be written back to the name
+                // that owns it; packages carry their elements by value.
+                let source_node = if starts_a_name(self.byte_at(table, after_op)?) {
+                    let (path, _) = self.name_at(table, after_op)?;
+                    self.resolve(frame.scope, &path)
+                } else {
+                    None
+                };
                 let (src, next) = self.eval(after_op, frame, m, depth + 1)?;
                 let (which, next) = self.eval(next, frame, m, depth + 1)?;
                 let i = self.as_int(&which) as usize;
@@ -2616,8 +2730,44 @@ impl Namespace {
                     }
                     _ => Value::Uninit,
                 };
-                let next = self.put(next, &v, frame, m, depth + 1)?;
-                Ok((v, next))
+                // A reference, but only when there is somewhere to
+                // put one.
+                //
+                // The third operand of Index is its target. When it is
+                // the null name the bytecode is using the index inline
+                // and wants the element - which is what every working
+                // method in this laptop's firmware does today, so that
+                // path is left exactly as it was. When there is a real
+                // target, the firmware is asking to keep the place and
+                // write through it later, and that is the thing this
+                // interpreter could not say.
+                let wants_a_place = self.byte_at(table, next)? != 0x00;
+                let place = if !wants_a_place {
+                    None
+                } else {
+                    match (&source_node, &src) {
+                        (Some(node), Value::Package(_)) =>
+                            Some(Place::PackageElement { node: *node, index: i }),
+                        (_, Value::Buffer(h)) =>
+                            Some(Place::BufferByte { handle: *h, index: i }),
+                        // A package no name holds has nowhere to point
+                        // at, so the element's value goes in the target
+                        // and a later store through it is the loss this
+                        // already counts.
+                        _ => None,
+                    }
+                };
+                let handed = match place {
+                    Some(p) => Value::Ref(p),
+                    None => {
+                        if wants_a_place {
+                            self.lost_package_writes += 1;
+                        }
+                        v
+                    }
+                };
+                let next = self.put(next, &handed, frame, m, depth + 1)?;
+                Ok((handed, next))
             }
 
             // Match, which searches a package. Rare, and firmware that
@@ -2697,9 +2847,16 @@ impl Namespace {
                 let next = self.put(next, &answer, frame, m, depth + 1)?;
                 Ok((answer, next))
             }
-            0x71 | 0x83 => {
+            // RefOf passes its argument along; DerefOf follows it.
+            //
+            // These shared an arm because nothing could be followed.
+            0x71 => {
                 let (v, next) = self.eval(after_op, frame, m, depth + 1)?;
                 Ok((v, next))
+            }
+            0x83 => {
+                let (v, next) = self.eval(after_op, frame, m, depth + 1)?;
+                Ok((self.deref(&v), next))
             }
 
             // The field makers. These lay a name over a buffer, which
@@ -2862,7 +3019,21 @@ impl Namespace {
             return Ok(at + 1);
         }
         if (0x60..=0x67).contains(&first) {
-            frame.locals[(first - 0x60) as usize] = v.clone();
+            // A local holding a reference is written *through*, not
+            // over.
+            //
+            // This is the other half of `Index(PKG, 2, Local0)`
+            // followed by `Store(5, Local0)`, and the half that makes
+            // the pair mean anything. Firmware writes it constantly
+            // and ACPI's own interpreter follows the reference, so a
+            // store that replaced the local would quietly lose the
+            // write - which is the behaviour this is undoing.
+            let slot = (first - 0x60) as usize;
+            if let Value::Ref(place) = frame.locals[slot].clone() {
+                self.write_place(&place, v);
+                return Ok(at + 1);
+            }
+            frame.locals[slot] = v.clone();
             return Ok(at + 1);
         }
         if (0x68..=0x6E).contains(&first) {
