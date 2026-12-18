@@ -5092,6 +5092,20 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
     let words: alloc::vec::Vec<u32> = (0..used)
         .map(|n| word(seq::COMMAND_BUFFER + n * 4))
         .collect();
+    // Written down before anything is performed.
+    //
+    // Four hundred operations summarised is enough to see that the
+    // interpreter works and not enough to see what the program is
+    // doing, which is where the last boot left off. The whole buffer
+    // goes to the stick so it can be decoded off the machine - and it
+    // goes there first, so that a sequence which hangs rather than
+    // failing still leaves it behind.
+    match crate::vfs::write("SEQUENCE.BIN", params) {
+        Some(on) => crate::println!("    the sequence is saved to SEQUENCE.BIN \
+            on {} ({} bytes)", on, params.len()),
+        None => crate::println!("    the sequence could not be saved."),
+    }
+
     let window = card.regs.len;
     let operations = match seq::check(&words, used, window) {
         Ok(n) => n,
@@ -5104,12 +5118,14 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
     crate::println!("    {} operation(s), all of them ones we know.", operations);
 
     let mut saved = [0u32; seq::REG_SAVE_SLOTS];
+    let mut starts: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
     let mut at = 0usize;
     let mut done = 0usize;
     while at < used {
         let opcode = words[at];
         let arguments = seq::arguments(opcode).unwrap_or(0);
         let a = &words[at + 1..at + 1 + arguments];
+        starts.push(at);
         at += 1 + arguments;
         done += 1;
 
@@ -5146,6 +5162,7 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
                             {:#010x} under {:#010x}, for {} ms - its error code is \
                             {}. Stopping.", a[0], value, a[2], a[1],
                             crate::time::ms_since(began), a[4]);
+                        what_led_up_to_it(&words, &starts, done);
                         return false;
                     }
                     core::hint::spin_loop();
@@ -5211,6 +5228,39 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
 
     crate::println!("    all {} operation(s) performed.", operations);
     true
+}
+
+/// Print the operations that led up to a failure.
+///
+/// A summary is enough to see the interpreter working and not enough
+/// to see what the program is doing. The whole buffer goes to the
+/// stick to be decoded off the machine; this is the part that has to
+/// be in the log, because the log is what gets read first.
+fn what_led_up_to_it(words: &[u32], starts: &[usize], done: usize) {
+    use crate::gsp::sequencer as seq;
+
+    const SHOW: usize = 12;
+    let from = done.saturating_sub(SHOW);
+    crate::println!("      what led up to it, operations {} to {} of the {} \
+        performed:", from + 1, done, done);
+    for (n, &at) in starts.iter().enumerate().skip(from) {
+        let opcode = words[at];
+        let arguments = seq::arguments(opcode).unwrap_or(0);
+        let a = &words[at + 1..at + 1 + arguments];
+        let detail = match opcode {
+            seq::REG_WRITE => alloc::format!("{:#010x} <- {:#010x}", a[0], a[1]),
+            seq::REG_MODIFY =>
+                alloc::format!("{:#010x} &= !{:#010x} |= {:#010x}", a[0], a[1], a[2]),
+            seq::REG_POLL => alloc::format!(
+                "{:#010x} until {:#010x} under {:#010x}, {} ms, error {}",
+                a[0], a[2], a[1], a[3], a[4]),
+            seq::DELAY_US => alloc::format!("{} us", a[0]),
+            seq::REG_STORE => alloc::format!("{:#010x} -> slot {}", a[0], a[1]),
+            _ => alloc::string::String::new(),
+        };
+        crate::println!("        {:>4}  word {:>5}  {:<26} {}",
+            n + 1, at, seq::name(opcode), detail);
+    }
 }
 
 /// Give a falcon permission to address memory with no context bound.
