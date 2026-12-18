@@ -239,3 +239,36 @@ pub fn spin_ms(n: u64) {
         core::hint::spin_loop();
     }
 }
+
+/// Cycles in a given number of microseconds, with the same fallback
+/// as [`ms`].
+///
+/// Multiplied before it is divided, which [`ms`] does the other way
+/// round. At milliseconds the truncation does not matter; at
+/// microseconds the divisor is a thousand times larger and throws
+/// away a thousand times more. On this machine `hz / 1_000_000` loses
+/// 297 Hz, and a thousand microseconds built from it came out 297
+/// cycles short of the millisecond it should equal exactly. Caught by
+/// asserting the two agree.
+///
+/// `saturating_mul` because a caller asking for more than about five
+/// seconds in microseconds would otherwise overflow, and a wait that
+/// wrapped to nearly nothing is the worst of the available failures.
+pub fn us(n: u64) -> u64 {
+    let hz = HZ.load(Ordering::Relaxed);
+    if plausible(hz) { hz.saturating_mul(n) / 1_000_000 } else { n * 3_000 }
+}
+
+/// Busy-waits for a number of microseconds.
+///
+/// Counted in cycles rather than by asking how many milliseconds have
+/// passed: the device waits the firmware asks for are tens of
+/// microseconds, and a wait measured in whole milliseconds is either
+/// zero of them or a thousand times too long.
+pub fn spin_us(n: u64) {
+    let began = cycles();
+    let want = us(n);
+    while cycles().wrapping_sub(began) < want {
+        core::hint::spin_loop();
+    }
+}

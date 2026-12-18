@@ -1865,3 +1865,29 @@ worse than no check, because the next real one gets argued with.
 `stick.py` now reads the stamp out of the binary it is about to copy
 and refuses to stage when that disagrees with the tree, rather than
 reporting a stamp the kernel will not print.
+
+## Dividing before multiplying, in a unit a thousand times smaller
+
+`ms(n)` has always been `hz / 1000 * n`. Truncating the frequency to
+whole kilohertz loses under a thousandth of a percent, and nothing
+that waits in milliseconds cares.
+
+A microsecond version written the same way - `hz / 1_000_000 * n` -
+throws away a thousand times more. On this machine `hz` is
+3,294,297,xxx, so `hz / 1_000_000` is 3,294 and the 297 is gone; a
+thousand microseconds built from it came out 297 cycles short of the
+millisecond it should equal exactly.
+
+Caught by a check asserting the two functions agree, written in the
+same commit as the function. Not by anything failing - 297 cycles in
+3.3 million is 0.009% and no device wait would ever notice.
+
+The fix is multiplying first, which is exact and overflows only past
+about five seconds expressed in microseconds, where `saturating_mul`
+turns it into a wait that is too long rather than one that wrapped to
+nothing.
+
+Worth keeping for the shape: the bug arrived by copying the structure
+of a function that was correct for its own units into one where the
+divisor had grown by a thousand. The copied line was still true; the
+thing it was true about had changed.

@@ -1395,6 +1395,36 @@ pointer 32 bytes in, entries one page in, sixty-three slots, swap flag
 set. The signature word that was listed here as missing turned up in
 `rpc_headers.h` as `NV_VGPU_MSG_SIGNATURE_VALID`, and spells VRPC.
 
+**The program the firmware sends.** Before it will say it is ready,
+the processor posts `GSP_RUN_CPU_SEQUENCER` - on this card 6,256
+bytes, two slots, about 1,500 words - and halts itself. There are
+registers it cannot reach from where it sits, so instead of reaching
+them it writes down what it wants done and waits for the host to do
+it. Nine operations, published in `rmgspseq.h`: write a register;
+read-modify-write one; poll one until it matches, with a timeout;
+wait some microseconds; store a register into an eight-slot save area;
+reset the core; start it; wait for it to halt; and resume it.
+
+`CORE_RESUME` is the one with any depth to it. On Ampere it means:
+reset the processor into RISC-V, write the arguments address into its
+mailboxes again because the reset cleared them, then **start the
+security processor** - SEC2 still holds Booter Load from earlier, and
+running it again is what puts the firmware back. The test is
+`BOOT_STAGE_3_HANDOFF` in the card's scratch register reading done,
+which `gpu gsp` has printed every boot as "stage three handoff" since
+before there was a reason to care, and then SEC2's mailbox zero
+reading zero.
+
+The interpreter walks the whole buffer before performing any of it.
+The arguments are not length-prefixed - each opcode's count is known
+from the opcode alone - so an unknown opcode is not something to step
+over, it is the end of being able to find where anything after it
+begins. The walk also refuses an address outside the mapped register
+window, because the aperture asserts on its own bounds and the
+addresses came from the card: performing one would be a panic rather
+than a refusal. A sequence that fails its walk has nothing performed
+at all.
+
 After that the resource manager's own interface, which is where this
 stops being a fixed sequence with one right answer and becomes a large
 API.

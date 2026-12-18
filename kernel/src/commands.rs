@@ -4925,7 +4925,7 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
     // this card, after a GSP_SEND_USER_SHARED_DATA. Reading the first
     // message and judging it was how this read 0x101b as "something
     // else happened first" when nothing had gone wrong at all.
-    if !drain_until_greeted(block_at, status_at, &plan, regions_at) {
+    if !drain_until_greeted(card, block_at, status_at, &plan, regions_at) {
         return;
     }
     say_hello(card, block_at, &plan);
@@ -4938,7 +4938,7 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
 /// counts up by one - then consumed by moving our read pointer on and
 /// publishing it. `GSP_INIT_DONE` is consumed too; it is simply the
 /// one that ends the loop.
-fn drain_until_greeted(block_at: u64, status_at: u64,
+fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64,
                        plan: &crate::gsp::shared::Plan, regions_at: u64) -> bool {
     use crate::gsp::{element, recv, rpc, send, tx, PAGE};
 
@@ -5010,12 +5010,35 @@ fn drain_until_greeted(block_at: u64, status_at: u64,
                 by itself.");
         }
 
+        // Taken out of the queue before the slot is given back.
+        //
+        // `GspMsgQueueReceiveStatus` copies the element into a staging
+        // buffer, marks the slot consumed, and only then dispatches on
+        // it. Acting on the slot in place would be acting on memory
+        // the firmware is free to write the next message into.
+        let body_at = element::RPC + rpc::BYTES;
+        let params: alloc::vec::Vec<u8> = if length as usize > rpc::BYTES
+            && length as usize <= bytes.len() - element::RPC {
+            bytes[body_at..element::RPC + length as usize].to_vec()
+        } else {
+            alloc::vec::Vec::new()
+        };
+
         // Consumed, whatever it was. Both pointers are kept modulo
         // the slot count rather than running on for ever.
         read_ptr = recv::advance(read_ptr, count, slots);
         expect_seq = expect_seq.wrapping_add(1);
         seen += 1;
         mark_as_read(block_at, plan, read_ptr);
+
+        // And the one message that is not a notification but a job.
+        if function == send::GSP_RUN_CPU_SEQUENCER {
+            if !run_the_sequence(card, &params, regions_at) {
+                read_the_firmware_s_log(regions_at);
+                return false;
+            }
+            continue;
+        }
 
         if function == send::GSP_INIT_DONE {
             crate::println!("  GSP_INIT_DONE after {} message(s) in {} ms - the \
@@ -5028,6 +5051,301 @@ fn drain_until_greeted(block_at: u64, status_at: u64,
     crate::println!("  {} message(s) read in 20000 ms and no GSP_INIT_DONE.", seen);
     read_the_firmware_s_log(regions_at);
     false
+}
+
+/// Perform the list of operations the firmware sent, and restart it.
+///
+/// The processor halts itself and waits for this. Every operation is
+/// printed before it is performed, and the whole buffer is walked for
+/// sense before the first write - a sequence abandoned halfway at an
+/// opcode we cannot read would leave the card in a state neither side
+/// planned, and before it starts is the only moment that is avoidable.
+///
+/// `params` is a copy of the message, not the slot it arrived in. The
+/// slot is consumed before this runs, and a later message would be
+/// written over it.
+fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
+                    regions_at: u64) -> bool {
+    use crate::gsp::sequencer as seq;
+
+    let word = |at: usize| -> u32 {
+        u32::from_le_bytes(params[at..at + 4].try_into().unwrap())
+    };
+    if params.len() < seq::COMMAND_BUFFER {
+        crate::println!("    the sequence is {} bytes, too short to hold its own \
+            header.", params.len());
+        return false;
+    }
+    let size = word(seq::BUFFER_SIZE_DWORD) as usize;
+    let used = word(seq::CMD_INDEX) as usize;
+    let room = (params.len() - seq::COMMAND_BUFFER) / 4;
+    crate::println!("    the sequence declares {} word(s) of room and {} used, \
+        and {} arrived", size, used, room);
+    // Every bound NVIDIA asserts, plus the one it gets for free from
+    // having allocated the buffer itself and which we do not: that
+    // what was used actually turned up.
+    if size == 0 || used >= size || used > room {
+        crate::println!("    those do not make sense together. Nothing performed.");
+        return false;
+    }
+
+    let words: alloc::vec::Vec<u32> = (0..used)
+        .map(|n| word(seq::COMMAND_BUFFER + n * 4))
+        .collect();
+    let window = card.regs.len;
+    let operations = match seq::check(&words, used, window) {
+        Ok(n) => n,
+        Err((at, value, why)) => {
+            crate::println!("    at word {}, {:#x} is {}. Nothing performed.",
+                at, value, why);
+            return false;
+        }
+    };
+    crate::println!("    {} operation(s), all of them ones we know.", operations);
+
+    let mut saved = [0u32; seq::REG_SAVE_SLOTS];
+    let mut at = 0usize;
+    let mut done = 0usize;
+    while at < used {
+        let opcode = words[at];
+        let arguments = seq::arguments(opcode).unwrap_or(0);
+        let a = &words[at + 1..at + 1 + arguments];
+        at += 1 + arguments;
+        done += 1;
+
+        match opcode {
+            seq::REG_WRITE => {
+                card.write(a[0] as u64, a[1]);
+            }
+            seq::REG_MODIFY => {
+                let before = card.read(a[0] as u64);
+                if !crate::nvidia::answered(before) {
+                    crate::println!("      {:#010x} does not answer - {}. Stopping.",
+                        a[0], crate::nvidia::show(before));
+                    return false;
+                }
+                card.write(a[0] as u64, (before & !a[1]) | a[2]);
+            }
+            seq::REG_POLL => {
+                // The published comment says the timeout is in
+                // milliseconds; NVIDIA passes it to a function whose
+                // other callers use microseconds. Rather than pick,
+                // this waits the longer reading and reports what it
+                // actually took, which settles the question from the
+                // log the first time a poll takes any time at all.
+                let began = crate::time::cycles();
+                let limit = a[3].clamp(1, seq::LONGEST_POLL_MS) as u64;
+                if a[3] > seq::LONGEST_POLL_MS {
+                    crate::println!("      a poll asks for {} ms; waiting {}",
+                        a[3], limit);
+                }
+                let mut value = card.read(a[0] as u64);
+                while value & a[1] != a[2] {
+                    if crate::time::ms_since(began) as u64 >= limit {
+                        crate::println!("      {:#010x} stayed {:#010x}, wanted \
+                            {:#010x} under {:#010x}, for {} ms - its error code is \
+                            {}. Stopping.", a[0], value, a[2], a[1],
+                            crate::time::ms_since(began), a[4]);
+                        return false;
+                    }
+                    core::hint::spin_loop();
+                    value = card.read(a[0] as u64);
+                }
+                let took = crate::time::ms_since(began);
+                if took > 0 {
+                    crate::println!("      {:#010x} settled after {} ms (limit {})",
+                        a[0], took, a[3]);
+                }
+            }
+            seq::DELAY_US => {
+                crate::time::spin_us(a[0] as u64);
+            }
+            seq::REG_STORE => {
+                let index = a[1] as usize;
+                if index >= seq::REG_SAVE_SLOTS {
+                    crate::println!("      a store wants slot {} of {}. Stopping.",
+                        index, seq::REG_SAVE_SLOTS);
+                    return false;
+                }
+                saved[index] = card.read(a[0] as u64);
+                crate::println!("      {:#010x} saved to slot {}: {}",
+                    a[0], index, crate::nvidia::show(saved[index]));
+            }
+            seq::CORE_RESET => {
+                crate::println!("      resetting the firmware processor");
+                if !reset_the_falcon(card, crate::gsp::GSP) {
+                    return false;
+                }
+                if !let_the_falcon_address_memory(card, crate::gsp::GSP) {
+                    return false;
+                }
+            }
+            seq::CORE_START => {
+                crate::println!("      starting the firmware processor");
+                if !start_the_falcon(card, crate::gsp::GSP) {
+                    return false;
+                }
+            }
+            seq::CORE_WAIT_FOR_HALT => {
+                if !wait_for_the_falcon_to_halt(card, crate::gsp::GSP, 2000) {
+                    return false;
+                }
+            }
+            seq::CORE_RESUME => {
+                if !resume_the_firmware(card, regions_at) {
+                    return false;
+                }
+            }
+            _ => unreachable!("the buffer was checked"),
+        }
+
+        // Register work is summarised rather than printed line by
+        // line: fifteen hundred words of it would bury everything
+        // else in the log. Anything that touches the processor is
+        // printed above, because those are the ones that cannot be
+        // undone by writing a different value.
+        if !seq::touches_the_core(opcode) && done % 200 == 0 {
+            crate::println!("      {} of {} operations performed", done, operations);
+        }
+    }
+
+    crate::println!("    all {} operation(s) performed.", operations);
+    true
+}
+
+/// Give a falcon permission to address memory with no context bound.
+///
+/// `kflcnDisableCtxReq`: the aperture block's control register first,
+/// then `DMACTL` to zero. Doing only the second is a transfer that
+/// starts, fills its queue with requests none of which are permitted,
+/// and reports itself full for ever.
+fn let_the_falcon_address_memory(card: &crate::nvidia::Card,
+                                 e: crate::gsp::Engine) -> bool {
+    use crate::gsp::regs;
+    let ctl = e.at_fbif(regs::fbif::CTL);
+    let before = card.read(ctl);
+    if !crate::nvidia::answered(before) {
+        crate::println!("      the aperture control register does not answer - {}",
+            crate::nvidia::show(before));
+        return false;
+    }
+    card.write(ctl, before | regs::fbif::ALLOW_PHYS_NO_CTX);
+    card.write(e.at(regs::falcon::DMACTL), 0);
+    let after = card.read(ctl);
+    if after & regs::fbif::ALLOW_PHYS_NO_CTX == 0 {
+        crate::println!("      it would not take physical access without a \
+            context - {:#010x}", after);
+        return false;
+    }
+    true
+}
+
+/// Start a falcon, at whichever of the two registers it listens on.
+///
+/// `kflcnStartCpu`: if `ALIAS_EN` is set the start bit goes to
+/// `CPUCTL_ALIAS` and writing `CPUCTL` starts nothing. The start
+/// field is write-only, so there is not even a value to read back and
+/// notice.
+fn start_the_falcon(card: &crate::nvidia::Card, e: crate::gsp::Engine) -> bool {
+    use crate::gsp::regs;
+    let cpuctl = e.at(regs::falcon::CPUCTL);
+    let state = card.read(cpuctl);
+    if !crate::nvidia::answered(state) {
+        crate::println!("      the control register does not answer - {}",
+            crate::nvidia::show(state));
+        return false;
+    }
+    let aliased = state & regs::falcon::ALIAS_EN != 0;
+    card.write(
+        if aliased { e.at(regs::falcon::CPUCTL_ALIAS) } else { cpuctl },
+        regs::falcon::STARTCPU);
+    true
+}
+
+/// Wait for a falcon to report itself halted.
+fn wait_for_the_falcon_to_halt(card: &crate::nvidia::Card, e: crate::gsp::Engine,
+                               limit_ms: u64) -> bool {
+    use crate::gsp::regs;
+    let cpuctl = e.at(regs::falcon::CPUCTL);
+    let began = crate::time::cycles();
+    loop {
+        let state = card.read(cpuctl);
+        if crate::nvidia::answered(state) && state & regs::falcon::HALTED != 0 {
+            crate::println!("      it halted after {} ms", crate::time::ms_since(began));
+            return true;
+        }
+        if crate::time::ms_since(began) as u64 >= limit_ms {
+            crate::println!("      it did not halt in {} ms - CPUCTL {}",
+                limit_ms, crate::nvidia::show(state));
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Put the firmware back to work after it has halted itself.
+///
+/// `kgspExecuteSequencerCommand_GA102`, which is four steps and only
+/// the first one is obvious. The firmware processor is reset into
+/// RISC-V and told again where its arguments are - the reset clears
+/// the mailboxes along with everything else - and then **the security
+/// processor is started**. SEC2 still holds the booter from earlier,
+/// and running it again is what loads the firmware back into the
+/// protected region and lets it continue.
+///
+/// The test is not SEC2 halting. It is `BOOT_STAGE_3_HANDOFF` in the
+/// card's own scratch register reading done - the same bit `gpu gsp`
+/// has printed as "stage three handoff" since before there was any
+/// reason to care - and then SEC2's mailbox zero reading zero.
+fn resume_the_firmware(card: &crate::nvidia::Card, regions_at: u64) -> bool {
+    use crate::gsp::{gfw, regs};
+    let gsp = crate::gsp::GSP;
+    let sec2 = crate::gsp::SEC2;
+
+    crate::println!("      resuming: the firmware processor into risc-v");
+    if !reset_the_falcon(card, gsp) {
+        return false;
+    }
+    card.write(gsp.at_second(regs::riscv::BCR_CTRL),
+               crate::gsp::booter::boot_control(true));
+    card.write(gsp.at(regs::falcon::MAILBOX0), regions_at as u32);
+    card.write(gsp.at(regs::falcon::MAILBOX1), (regions_at >> 32) as u32);
+    let back = (card.read(gsp.at(regs::falcon::MAILBOX1)) as u64) << 32
+        | card.read(gsp.at(regs::falcon::MAILBOX0)) as u64;
+    if back != regions_at {
+        crate::println!("      it did not take its arguments back: {:#x}", back);
+        return false;
+    }
+
+    crate::println!("      and starting the security processor, which still holds \
+        the booter");
+    if !start_the_falcon(card, sec2) {
+        return false;
+    }
+
+    let began = crate::time::cycles();
+    loop {
+        let stage = card.read(gfw::BOOT_STAGE_3);
+        if crate::nvidia::answered(stage) && stage & gfw::STAGE_3_DONE != 0 {
+            break;
+        }
+        if crate::time::ms_since(began) > 4000 {
+            crate::println!("      the third stage never handed off - {} after \
+                {} ms", crate::nvidia::show(stage), crate::time::ms_since(began));
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    let took = crate::time::ms_since(began);
+    let mailbox = card.read(sec2.at(regs::falcon::MAILBOX0));
+    crate::println!("      the third stage handed off after {} ms, and the security \
+        processor reports {}", took, crate::nvidia::show(mailbox));
+    if mailbox != 0 {
+        crate::println!("      which is not success.");
+        return false;
+    }
+    crate::println!("      the firmware is running again.");
+    true
 }
 
 /// Record how much of the firmware's queue we have read.

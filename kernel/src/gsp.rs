@@ -1800,6 +1800,11 @@ pub mod send {
     pub const GSP_SET_SYSTEM_INFO: u32 = 72;
     pub const SET_REGISTRY: u32 = 73;
 
+    /// The one message that is not a notification but a job: a list
+    /// of operations for the host to perform on the firmware's
+    /// behalf, after which it halts until they are done.
+    pub const GSP_RUN_CPU_SEQUENCER: u32 = 0x1002;
+
     /// The element's own header, before the call begins.
     pub const HEADER_BYTES: usize = element::RPC;
 
@@ -2239,5 +2244,139 @@ pub mod recv {
     /// Whether a function number is one the firmware raises by itself.
     pub fn is_event(function: u32) -> bool {
         (0x1000..0x101f).contains(&function)
+    }
+}
+
+// ---- the program the firmware sends us -------------------------------
+
+/// `GSP_RUN_CPU_SEQUENCER` - a list of operations for the host to
+/// perform on the firmware's behalf.
+///
+/// There are registers the processor cannot reach from where it sits,
+/// so rather than reaching them it writes down what it wants done and
+/// halts. The host walks the list, performs each operation against
+/// the card, and the last one starts the processor again.
+///
+/// This is the most trusting thing in the interface so far: it is a
+/// program, from the firmware, run against the firmware's own
+/// registers. Everything here is therefore bounded and printed - a
+/// length that does not fit, an opcode that is not one of the nine,
+/// or a save-area index out of range stops the whole sequence rather
+/// than being skipped.
+///
+/// From `rmgspseq.h`, which publishes the whole instruction set.
+pub mod sequencer {
+    /// `rpc_run_cpu_sequencer_v17_00`.
+    pub const BUFFER_SIZE_DWORD: usize = 0;
+    pub const CMD_INDEX: usize = 4;
+    pub const REG_SAVE: usize = 8;
+    /// `GSP_SEQ_BUF_REG_SAVE_SIZE`.
+    pub const REG_SAVE_SLOTS: usize = 8;
+    pub const COMMAND_BUFFER: usize = 40;
+
+    pub const REG_WRITE: u32 = 0;
+    pub const REG_MODIFY: u32 = 1;
+    pub const REG_POLL: u32 = 2;
+    pub const DELAY_US: u32 = 3;
+    pub const REG_STORE: u32 = 4;
+    pub const CORE_RESET: u32 = 5;
+    pub const CORE_START: u32 = 6;
+    pub const CORE_WAIT_FOR_HALT: u32 = 7;
+    pub const CORE_RESUME: u32 = 8;
+
+    /// How many thirty-two bit words of argument an operation takes,
+    /// or `None` if it is not an operation.
+    ///
+    /// An unknown opcode cannot be stepped over: the arguments are
+    /// not length-prefixed, so not knowing the count means not
+    /// knowing where the next operation begins. NVIDIA's own
+    /// interpreter hands anything it does not recognise to an
+    /// architecture-specific handler and that handler returns an
+    /// error for anything but `CORE_RESUME`, so the effect is the
+    /// same - it just arrives one layer down.
+    pub fn arguments(opcode: u32) -> Option<usize> {
+        Some(match opcode {
+            REG_WRITE => 2,
+            REG_MODIFY => 3,
+            REG_POLL => 5,
+            DELAY_US => 1,
+            REG_STORE => 2,
+            CORE_RESET | CORE_START | CORE_WAIT_FOR_HALT | CORE_RESUME => 0,
+            _ => return None,
+        })
+    }
+
+    pub fn name(opcode: u32) -> &'static str {
+        match opcode {
+            REG_WRITE => "write",
+            REG_MODIFY => "modify",
+            REG_POLL => "poll",
+            DELAY_US => "delay",
+            REG_STORE => "store",
+            CORE_RESET => "reset the core",
+            CORE_START => "start the core",
+            CORE_WAIT_FOR_HALT => "wait for the core to halt",
+            CORE_RESUME => "resume the core",
+            _ => "unknown",
+        }
+    }
+
+    /// The longest a poll is ever waited, whatever it asks for.
+    ///
+    /// The published comment says the timeout is in milliseconds;
+    /// NVIDIA hands it to a function whose other callers pass
+    /// microseconds. One of those is wrong in their own source, and
+    /// waiting the longer reading of an unbounded number turns a two
+    /// second poll into half an hour of a locked-up machine. So: the
+    /// longer reading, up to this.
+    pub const LONGEST_POLL_MS: u32 = 10_000;
+
+    /// Whether an operation touches the processor rather than a
+    /// register. These are the ones that cannot be undone by writing
+    /// a different value.
+    pub fn touches_the_core(opcode: u32) -> bool {
+        matches!(opcode, CORE_RESET | CORE_START | CORE_WAIT_FOR_HALT | CORE_RESUME)
+    }
+
+    /// Walk a buffer without performing anything, and say whether
+    /// every operation in it is one we know and fits.
+    ///
+    /// Run before the first write. A sequence that is half performed
+    /// and then abandoned at an opcode we cannot read leaves the card
+    /// in a state neither side planned, and the only moment at which
+    /// that is avoidable is before it starts.
+    pub fn check(words: &[u32], used: usize, window: u64)
+                 -> Result<usize, (usize, u32, &'static str)> {
+        let mut at = 0;
+        let mut operations = 0;
+        while at < used {
+            let opcode = words[at];
+            let Some(arguments) = arguments(opcode) else {
+                return Err((at, opcode, "not an operation we know"));
+            };
+            if at + 1 + arguments > used {
+                return Err((at, opcode, "its arguments run past the end"));
+            }
+            // Every operation that names a register names it first,
+            // and the address has to be inside the window we mapped.
+            //
+            // This is not pedantry about a trusted source. The write
+            // goes through an aperture that asserts on its own bounds,
+            // so an address past the end is a kernel panic rather than
+            // a refusal - and the address came from the card. Checking
+            // it here means the question is answered before anything
+            // has been performed, which is the only point at which the
+            // answer is still useful.
+            if matches!(opcode, REG_WRITE | REG_MODIFY | REG_POLL | REG_STORE)
+                && u64::from(words[at + 1]) + 4 > window {
+                return Err((at, words[at + 1], "outside the register window"));
+            }
+            if opcode == REG_STORE && words[at + 2] as usize >= REG_SAVE_SLOTS {
+                return Err((at, words[at + 2], "not a slot in the save area"));
+            }
+            at += 1 + arguments;
+            operations += 1;
+        }
+        Ok(operations)
     }
 }

@@ -1331,6 +1331,7 @@ fn devices(
             a_call_to_the_firmware_is_framed_right();
             the_firmware_s_preconditions_are_built_right();
             the_queue_s_pointers_wrap();
+            the_firmware_s_program_is_read_before_it_is_run();
         }
     }
 
@@ -8953,6 +8954,182 @@ fn the_queue_s_pointers_wrap() {
     check::record("the queue's pointers wrap", trouble.is_empty(),
         "a ring of 63 walked twice round, the distance measured across the \
          wrap, and a pointer out of range refused rather than believed");
+    for t in &trouble {
+        serial_println!("  WRONG: {}", t);
+    }
+}
+
+/// The program the firmware sends is read before any of it is run.
+///
+/// `GSP_RUN_CPU_SEQUENCER` hands the host a list of operations to
+/// perform against the card. The arguments are not length-prefixed -
+/// each opcode's count is known from the opcode alone - so an opcode
+/// we cannot read is not something to step over, it is the end of our
+/// ability to find where anything after it begins. The whole buffer is
+/// therefore walked before the first write, because a sequence
+/// abandoned halfway leaves the card in a state neither side planned
+/// and before it starts is the only moment that is avoidable.
+fn the_firmware_s_program_is_read_before_it_is_run() {
+    use crate::gsp::sequencer as seq;
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    // Each operation's argument count, from `rmgspseq.h`.
+    for (opcode, want, what) in [
+        (seq::REG_WRITE, Some(2usize), "write"),
+        (seq::REG_MODIFY, Some(3), "modify"),
+        (seq::REG_POLL, Some(5), "poll"),
+        (seq::DELAY_US, Some(1), "delay"),
+        (seq::REG_STORE, Some(2), "store"),
+        (seq::CORE_RESET, Some(0), "reset"),
+        (seq::CORE_START, Some(0), "start"),
+        (seq::CORE_WAIT_FOR_HALT, Some(0), "wait for halt"),
+        (seq::CORE_RESUME, Some(0), "resume"),
+        (9, None, "the one past the end"),
+        (0xFFFF_FFFF, None, "a word of ones"),
+    ] {
+        if seq::arguments(opcode) != want {
+            trouble.push(alloc::format!("{} takes {:?} arguments, wanted {:?}",
+                what, seq::arguments(opcode), want));
+        }
+    }
+    if (seq::REG_WRITE, seq::CORE_RESUME) != (0, 8) {
+        trouble.push("the opcodes are not numbered from zero to eight".into());
+    }
+    if seq::COMMAND_BUFFER != 40 || seq::REG_SAVE != 8 || seq::REG_SAVE_SLOTS != 8 {
+        trouble.push("the sequence's own header is the wrong shape".into());
+    }
+
+    // A buffer of operations that all fit.
+    let good = [
+        seq::REG_WRITE, 0x1000, 0x1234,
+        seq::REG_MODIFY, 0x1004, 0xF0, 0x20,
+        seq::DELAY_US, 50,
+        seq::REG_POLL, 0x1008, 1, 1, 100, 0,
+        seq::REG_STORE, 0x100c, 3,
+        seq::CORE_RESET,
+        seq::CORE_START,
+        seq::CORE_WAIT_FOR_HALT,
+        seq::CORE_RESUME,
+    ];
+    // Sixteen megabytes, which is this card's register window.
+    const WINDOW: u64 = 16 * 1024 * 1024;
+    match seq::check(&good, good.len(), WINDOW) {
+        Ok(9) => {}
+        other => trouble.push(alloc::format!(
+            "a nine operation sequence checked as {:?}", other)),
+    }
+    // An empty one is nothing to do, not an error.
+    if seq::check(&good, 0, WINDOW) != Ok(0) {
+        trouble.push("an empty sequence was not accepted as empty".into());
+    }
+
+    // An opcode we do not know stops the walk at the word it is on,
+    // rather than being skipped or guessed at.
+    let unknown = [seq::REG_WRITE, 0x1000, 0x1234, 42, 0, 0];
+    match seq::check(&unknown, unknown.len(), WINDOW) {
+        Err((3, 42, _)) => {}
+        other => trouble.push(alloc::format!(
+            "an unknown opcode at word 3 reported {:?}", other)),
+    }
+
+    // An address outside the window we mapped is refused before
+    // anything is performed, because performing it would be a panic
+    // in the aperture rather than a refusal - and the address came
+    // from the card.
+    for (words, what) in [
+        (alloc::vec![seq::REG_WRITE, WINDOW as u32, 0], "a write just past the end"),
+        (alloc::vec![seq::REG_WRITE, WINDOW as u32 - 2, 0], "a write straddling the end"),
+        (alloc::vec![seq::REG_MODIFY, 0xFFFF_FFFF, 0, 0], "a modify at the top of memory"),
+        (alloc::vec![seq::REG_POLL, WINDOW as u32, 0, 0, 1, 0], "a poll past the end"),
+        (alloc::vec![seq::REG_STORE, WINDOW as u32, 0], "a store past the end"),
+    ] {
+        let n = words.len();
+        if seq::check(&words, n, WINDOW).is_ok() {
+            trouble.push(alloc::format!("{} was accepted", what));
+        }
+    }
+    // And the last address that does fit is not refused with them.
+    let edge = alloc::vec![seq::REG_WRITE, WINDOW as u32 - 4, 0];
+    if seq::check(&edge, 3, WINDOW) != Ok(1) {
+        trouble.push("the last register in the window was refused".into());
+    }
+
+    // A save-area index out of range, which would otherwise be found
+    // halfway through performing the sequence.
+    let far = alloc::vec![seq::REG_STORE, 0x1000, seq::REG_SAVE_SLOTS as u32];
+    if seq::check(&far, 3, WINDOW).is_ok() {
+        trouble.push("a store to a slot that does not exist was accepted".into());
+    }
+
+    // A poll is never waited for longer than this, whichever unit the
+    // number turns out to be in.
+    if seq::LONGEST_POLL_MS == 0 || seq::LONGEST_POLL_MS > 60_000 {
+        trouble.push("the longest poll is not a sane bound".into());
+    }
+    if 0xFFFF_FFFFu32.clamp(1, seq::LONGEST_POLL_MS) != seq::LONGEST_POLL_MS {
+        trouble.push("a poll of four billion was not clamped".into());
+    }
+
+    // An operation whose arguments run off the end is refused. This is
+    // the one that matters: the last opcode in a truncated buffer
+    // looks exactly like a valid one until its arguments are counted.
+    for (words, used, at) in [
+        (alloc::vec![seq::REG_WRITE, 0x1000], 2usize, 0usize),
+        (alloc::vec![seq::REG_POLL, 1, 2, 3, 4], 5, 0),
+        (alloc::vec![seq::DELAY_US], 1, 0),
+        (alloc::vec![seq::CORE_RESET, seq::REG_MODIFY, 1, 2], 4, 1),
+    ] {
+        match seq::check(&words, used, WINDOW) {
+            Err((n, _, _)) if n == at => {}
+            other => trouble.push(alloc::format!(
+                "a truncated operation at word {} reported {:?}", at, other)),
+        }
+    }
+
+    // And a buffer whose declared use is shorter than its contents is
+    // walked only as far as it declares.
+    let short = [seq::CORE_RESET, seq::CORE_START, 42, 42];
+    if seq::check(&short, 2, WINDOW) != Ok(2) {
+        trouble.push("the walk went past what the buffer declared".into());
+    }
+
+    // Which operations cannot be undone by writing a different value.
+    for opcode in [seq::CORE_RESET, seq::CORE_START, seq::CORE_WAIT_FOR_HALT,
+                   seq::CORE_RESUME] {
+        if !seq::touches_the_core(opcode) {
+            trouble.push(alloc::format!("{} was not counted as touching the core",
+                seq::name(opcode)));
+        }
+    }
+    for opcode in [seq::REG_WRITE, seq::REG_MODIFY, seq::REG_POLL, seq::DELAY_US,
+                   seq::REG_STORE] {
+        if seq::touches_the_core(opcode) {
+            trouble.push(alloc::format!("{} was counted as touching the core",
+                seq::name(opcode)));
+        }
+    }
+
+    // A microsecond wait is a microsecond wait, not nothing and not a
+    // thousand times too long.
+    {
+        let hz = crate::time::hz();
+        if crate::time::plausible(hz) {
+            let want = crate::time::us(1000);
+            let ms = crate::time::ms(1);
+            if want != ms {
+                trouble.push(alloc::format!("a thousand microseconds is {} cycles \
+                    and a millisecond is {}", want, ms));
+            }
+            if crate::time::us(1) == 0 {
+                trouble.push("one microsecond rounds to no cycles at all".into());
+            }
+        }
+    }
+
+    check::record("the firmware's program is read before it is run", trouble.is_empty(),
+        "every opcode's argument count from the published header, a truncated \
+         operation refused at the word it starts on, and an unknown one stopping \
+         the walk rather than being stepped over");
     for t in &trouble {
         serial_println!("  WRONG: {}", t);
     }
