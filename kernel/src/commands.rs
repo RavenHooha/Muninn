@@ -4993,11 +4993,15 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
     // this card, after a GSP_SEND_USER_SHARED_DATA. Reading the first
     // message and judging it was how this read 0x101b as "something
     // else happened first" when nothing had gone wrong at all.
-    if !drain_until_greeted(card, block_at, status_at, &plan, regions_at,
-                            app_version) {
+    let Some(mut link) = Link::open(block_at, status_at) else {
+        return;
+    };
+    if drain_until(card, &mut link, &plan, regions_at, app_version,
+                   crate::gsp::send::GSP_INIT_DONE, 20000).is_none() {
         return;
     }
-    say_hello(card, block_at, &plan);
+    crate::println!("  the firmware is up and ready to be used.");
+    say_hello(card, block_at, &plan, &mut link, regions_at, app_version);
 }
 
 /// Read the firmware's queue until it says it is ready.
@@ -5007,29 +5011,78 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
 /// counts up by one - then consumed by moving our read pointer on and
 /// publishing it. `GSP_INIT_DONE` is consumed too; it is simply the
 /// one that ends the loop.
-fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64,
-                       plan: &crate::gsp::shared::Plan, regions_at: u64,
-                       app_version: u32) -> bool {
-    use crate::gsp::{element, recv, rpc, send, tx, PAGE};
+/// Where we have got to in the firmware's queue.
+///
+/// This exists because there were two readers. The drain loop read a
+/// message properly - checksum, sequence, consume, advance - and
+/// `say_hello` had a second, hand-written decoder for the reply to its
+/// own call, which read entry zero of the ring instead of the slot the
+/// read pointer names. It therefore decoded the firmware's *first*
+/// message, from five seconds earlier, and read a version out of a
+/// payload that has no version in it, and said so confidently.
+///
+/// One reader now, and the cursor it needs lives here so it can be
+/// handed on rather than started again from zero.
+struct Link {
+    /// Where the shared block is, and the status queue inside it.
+    block_at: u64,
+    /// The first entry, as an address this host can read.
+    entries: u64,
+    /// The header, likewise.
+    queue: u64,
+    slots: u32,
+    read_ptr: u32,
+    expect_seq: u32,
+}
 
-    let at = |phys: u64| -> u64 { crate::memory::phys_offset().as_u64() + phys };
-    let queue = at(block_at + status_at);
-    let header = |off: usize| -> u32 {
-        unsafe { core::ptr::read_volatile((queue + off as u64) as *const u32) }
-    };
-    let slots = header(tx::MSG_COUNT);
-    let entries = queue + header(tx::ENTRY_OFF) as u64;
-    if slots == 0 {
-        crate::println!("  its queue has no slots.");
-        return false;
+impl Link {
+    fn open(block_at: u64, status_at: u64) -> Option<Link> {
+        use crate::gsp::tx;
+        let queue = crate::memory::phys_offset().as_u64() + block_at + status_at;
+        let header = |off: usize| -> u32 {
+            unsafe { core::ptr::read_volatile((queue + off as u64) as *const u32) }
+        };
+        let slots = header(tx::MSG_COUNT);
+        if slots == 0 {
+            crate::println!("  its queue has no slots.");
+            return None;
+        }
+        Some(Link {
+            block_at,
+            entries: queue + header(tx::ENTRY_OFF) as u64,
+            queue,
+            slots,
+            read_ptr: 0,
+            expect_seq: 0,
+        })
     }
 
-    let mut read_ptr = 0u32;
-    let mut expect_seq = 0u32;
+    fn write_ptr(&self) -> u32 {
+        unsafe {
+            core::ptr::read_volatile(
+                (self.queue + crate::gsp::tx::WRITE_PTR as u64) as *const u32)
+        }
+    }
+}
+
+/// Read the firmware's queue until it says the thing we are waiting
+/// for, handling whatever else turns up on the way.
+///
+/// Returns the body of the message that matched, so a caller can
+/// decode it without a second reader.
+fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
+               plan: &crate::gsp::shared::Plan, regions_at: u64,
+               app_version: u32, want: u32, limit_ms: u64)
+               -> Option<alloc::vec::Vec<u8>> {
+    use crate::gsp::{element, recv, rpc, send, PAGE};
+
+    let block_at = link.block_at;
+    let slots = link.slots;
+    let entries = link.entries;
     let began = crate::time::cycles();
     let mut seen = 0;
 
-    while crate::time::ms_since(began) < 20000 {
+    while crate::time::ms_since(began) < limit_ms {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         // Acknowledge the firmware's interrupt before reading what it
         // raised the interrupt about.
@@ -5042,13 +5095,13 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
         // SWGEN0, pending, for as long as the machine was up.
         acknowledge_the_firmware(card);
 
-        let write_ptr = header(tx::WRITE_PTR);
-        if recv::available(write_ptr, read_ptr, slots) == 0 {
+        let write_ptr = link.write_ptr();
+        if recv::available(write_ptr, link.read_ptr, slots) == 0 {
             core::hint::spin_loop();
             continue;
         }
 
-        let slot = entries + read_ptr as u64 * PAGE as u64;
+        let slot = entries + link.read_ptr as u64 * PAGE as u64;
         let word = |off: usize| -> u32 {
             unsafe { core::ptr::read_volatile((slot + off as u64) as *const u32) }
         };
@@ -5056,16 +5109,16 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
         if count == 0 || count > 16 {
             crate::println!("  a message claims {} slots. Stopping.", count);
             read_the_firmware_s_log(card, regions_at);
-            return false;
+            return None;
         }
         // Checked before it is believed, over however many slots it
         // says it occupies. An element that runs past the end of the
         // ring is read as one run here, which the far end does not
         // do - it would need joining from both ends first.
-        if read_ptr + count > slots {
+        if link.read_ptr + count > slots {
             crate::println!("  a message wraps the end of the ring, which is \
                 not read yet. Stopping.");
-            return false;
+            return None;
         }
         let bytes = unsafe {
             core::slice::from_raw_parts(slot as *const u8, count as usize * PAGE as usize)
@@ -5073,12 +5126,12 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
         if !send::verify(bytes) {
             crate::println!("  a message did not verify. Stopping.");
             read_the_firmware_s_log(card, regions_at);
-            return false;
+            return None;
         }
         let sequence = word(element::SEQ_NUM);
-        if sequence != expect_seq {
+        if sequence != link.expect_seq {
             crate::println!("  a message is sequence {}, expected {}.",
-                sequence, expect_seq);
+                sequence, link.expect_seq);
         }
 
         let function = word(element::RPC + rpc::FUNCTION);
@@ -5107,32 +5160,33 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
 
         // Consumed, whatever it was. Both pointers are kept modulo
         // the slot count rather than running on for ever.
-        read_ptr = recv::advance(read_ptr, count, slots);
-        expect_seq = expect_seq.wrapping_add(1);
+        link.read_ptr = recv::advance(link.read_ptr, count, slots);
+        link.expect_seq = link.expect_seq.wrapping_add(1);
         seen += 1;
-        mark_as_read(block_at, plan, read_ptr);
+        mark_as_read(block_at, plan, link.read_ptr);
+
+        // The one we were waiting for, handed back whole.
+        if function == want {
+            crate::println!("  {} after {} message(s) in {} ms",
+                recv::name(function), seen, crate::time::ms_since(began));
+            let_it_signal_again(card);
+            return Some(params);
+        }
 
         // And the one message that is not a notification but a job.
         if function == send::GSP_RUN_CPU_SEQUENCER {
             if !run_the_sequence(card, &params, regions_at, app_version) {
                 read_the_firmware_s_log(card, regions_at);
-                return false;
+                return None;
             }
             continue;
         }
-
-        if function == send::GSP_INIT_DONE {
-            crate::println!("  GSP_INIT_DONE after {} message(s) in {} ms - the \
-                firmware is up and ready to be used.",
-                seen, crate::time::ms_since(began));
-            let_it_signal_again(card);
-            return true;
-        }
     }
 
-    crate::println!("  {} message(s) read in 20000 ms and no GSP_INIT_DONE.", seen);
+    crate::println!("  {} message(s) read in {} ms and no {}.",
+        seen, limit_ms, recv::name(want));
     read_the_firmware_s_log(card, regions_at);
-    false
+    None
 }
 
 /// Perform the list of operations the firmware sent, and restart it.
@@ -5286,6 +5340,15 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
                         } else {
                             crate::println!("        it changed {} time(s), last to \
                                 {:#010x}. Carrying on.", moved, last_change);
+                        }
+                        // What led up to it, once. Carrying on from a
+                        // timed-out wait is right, but the operations
+                        // before it are still the context for reading
+                        // whatever happens next, and printing them
+                        // for every timeout in a long sequence would
+                        // bury the sequence.
+                        if timed_out == 1 {
+                            what_led_up_to_it(&words, &starts, done);
                         }
                         break;
                     }
@@ -5938,12 +6001,12 @@ fn build_the_firmware_layout(card: &crate::nvidia::Card,
 /// to `QUEUE_HEAD(0)`; there is nothing in the value, the write is the
 /// signal.
 fn say_hello(card: &crate::nvidia::Card, block_at: u64,
-             plan: &crate::gsp::shared::Plan) {
-    use crate::gsp::{element, regs, rpc, send, system_info, tx, PAGE};
+             plan: &crate::gsp::shared::Plan, link: &mut Link,
+             regions_at: u64, app_version: u32) {
+    use crate::gsp::{element, regs, send, system_info, tx, PAGE};
 
     let at = |phys: u64| -> u64 { crate::memory::phys_offset().as_u64() + phys };
     let command_at = at(block_at + plan.command_at);
-    let status_at = at(block_at + plan.status_at);
 
     // The call, then the element around it.
     let mut call = [0u8; system_info::BYTES];
@@ -5997,59 +6060,37 @@ fn say_hello(card: &crate::nvidia::Card, block_at: u64,
     crate::println!("  ringing the doorbell at {:#x}", bell);
     card.write(bell, 0);
 
-    // And wait to be answered.
-    let began = crate::time::cycles();
-    let mut their_write = 0u32;
-    while crate::time::ms_since(began) < 8000 {
-        their_write = unsafe {
-            core::ptr::read_volatile(
-                (status_at + tx::WRITE_PTR as u64) as *const u32)
-        };
-        if their_write != 0 {
-            break;
+    // And read the answer through the same reader everything else
+    // goes through - checksum, sequence, consume, advance - rather
+    // than a second decoder of its own.
+    //
+    // The old one watched the status queue's write pointer for "not
+    // zero", which was already eight before the call was sent, so it
+    // reported an answer after 0 ms without one having arrived. Then
+    // it decoded entry zero of the ring: the firmware's first message,
+    // from five seconds earlier. Two bugs stacked into one confident
+    // wrong answer about a version.
+    let Some(reply) = drain_until(card, link, plan, regions_at, app_version,
+                                  send::SET_GUEST_SYSTEM_INFO, 8000) else {
+        return;
+    };
+
+    // The reply carries the version the firmware would rather speak.
+    // `RmRpcSetGuestSystemInfo` treats a disagreement as a counter
+    // offer: it writes its preference into the reply and the host
+    // sends the call again with that.
+    match system_info::reply_version(&reply) {
+        Some((major, minor)) if (major, minor)
+            == (system_info::MAJOR, system_info::MINOR) => {
+            crate::println!("  it speaks version {:#x}.{:#x} - the same one it \
+                was offered.", major, minor);
         }
-        core::hint::spin_loop();
-    }
-    let took = crate::time::ms_since(began);
-
-    if their_write == 0 {
-        crate::println!("  nothing came back in {} ms.", took);
-        return;
-    }
-    crate::println!("  it answered after {} ms, its write pointer is {}",
-        took, their_write);
-
-    let reply = unsafe {
-        core::slice::from_raw_parts((status_at + PAGE as u64) as *const u8,
-                                    4 * PAGE as usize)
-    };
-    crate::println!("  the reply {} its own checksum",
-        if send::verify(reply) { "matches" } else { "does NOT match" });
-    let word = |off: usize| -> u32 {
-        u32::from_le_bytes(reply[off..off + 4].try_into().unwrap())
-    };
-    crate::println!("  element: sequence {}, slots {}",
-        word(element::SEQ_NUM), word(element::ELEM_COUNT));
-    let r = element::RPC;
-    crate::println!("  rpc: signature {:#010x}, function {}, length {}, \
-        result {:#010x}, private {:#010x}",
-        word(r + rpc::SIGNATURE), word(r + rpc::FUNCTION),
-        word(r + rpc::LENGTH), word(r + rpc::RESULT),
-        word(r + rpc::RESULT_PRIVATE));
-
-    if word(r + rpc::SIGNATURE) != send::SIGNATURE {
-        crate::println!("  that signature is not VRPC, so this is not a reply \
-            in the shape expected.");
-        return;
-    }
-    if let Some((major, minor)) =
-        system_info::reply_version(&reply[r + rpc::BYTES..]) {
-        crate::println!("  it wants to speak version {:#x}.{:#x}{}",
-            major, minor,
-            if major == system_info::MAJOR && minor == system_info::MINOR {
-                " - the same one it was offered"
-            } else {
-                " - which is not what it was offered, so the next call uses this"
-            });
+        Some((major, minor)) => {
+            crate::println!("  it would rather speak version {:#x}.{:#x} than the \
+                {:#x}.{:#x} it was offered, so the next call uses this.",
+                major, minor, system_info::MAJOR, system_info::MINOR);
+        }
+        None => crate::println!("  the reply is {} bytes, too short to hold a \
+            version.", reply.len()),
     }
 }
