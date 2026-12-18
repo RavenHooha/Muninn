@@ -9196,6 +9196,44 @@ fn the_firmware_s_program_is_read_before_it_is_run() {
         }
     }
 
+    // Whether the firmware has left a crash report, which is read
+    // from one register in a published format.
+    {
+        use crate::gsp::crashcat;
+        // The value this card has actually been reporting, which is
+        // not a report: 0xda550000 has 0x0000 where the signature goes.
+        if crashcat::published(0xda55_0000) {
+            trouble.push("0xda550000 was read as a crash report".into());
+        }
+        if crashcat::signature(0xda55_0000) != 0 {
+            trouble.push("the signature is not the bottom sixteen bits".into());
+        }
+        // And one that is: signature 0xdead, version 1, level one in
+        // group C.
+        let wfl0 = 0x0031_DEADu32;
+        if !crashcat::published(wfl0) {
+            trouble.push("a published report was not recognised".into());
+        }
+        if (crashcat::version(wfl0), crashcat::next_level_in(wfl0)) != (1, 3) {
+            trouble.push(alloc::format!("version and group came out {} and {}, \
+                wanted 1 and 3", crashcat::version(wfl0),
+                crashcat::next_level_in(wfl0)));
+        }
+        if crashcat::group_name(3) != "C" || crashcat::group_name(0) != "none" {
+            trouble.push("the scratch groups are not named right".into());
+        }
+        // The wayfinder is DEBUGINFO, which is where
+        // kcrashcatEngineGetWFL0Offset_TU102 points.
+        if crashcat::WAYFINDER != 0x094 {
+            trouble.push("the wayfinder is not DEBUGINFO".into());
+        }
+        // A zeroed register is not a report, which matters because
+        // that is what an unconfigured engine reads.
+        if crashcat::published(0) {
+            trouble.push("a zeroed register was read as a crash report".into());
+        }
+    }
+
     check::record("the firmware's program is read before it is run", trouble.is_empty(),
         "every opcode's argument count from the published header, a truncated \
          operation refused at the word it starts on, and an unknown one stopping \

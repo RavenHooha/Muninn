@@ -3126,6 +3126,27 @@ fn gsp_window(card: &crate::nvidia::Card) {
     // The second page. One read to find out whether it is there at
     // all, and no further reads if it is not.
     let riscv_ctl = r(regs::at_second(regs::riscv::CPUCTL));
+    // Whether the firmware has left a crash report, which is a
+    // question this dump has never asked. GA102 enables CrashCat and
+    // kgspHealthCheck consults it before anything else; the mailbox
+    // error word we had been reading is the fallback for cards where
+    // it is off.
+    {
+        use crate::gsp::crashcat;
+        let wfl0 = r(regs::at(crashcat::WAYFINDER));
+        let what = if !crate::nvidia::answered(wfl0) {
+            alloc::string::String::from("no answer")
+        } else if crashcat::published(wfl0) {
+            alloc::format!("A CRASH REPORT IS PUBLISHED - version {}, the next \
+                level is in scratch group {}", crashcat::version(wfl0),
+                crashcat::group_name(crashcat::next_level_in(wfl0)))
+        } else {
+            alloc::format!("signature {:#06x}, not {:#06x} - no crash report",
+                crashcat::signature(wfl0), crashcat::SIGNATURE)
+        };
+        crate::println!("    WAYFINDER {}  {}", crate::nvidia::show(wfl0), what);
+    }
+
     crate::println!("  the risc-v core's own registers at {:#08x}:", regs::SECOND);
     if !crate::nvidia::answered(riscv_ctl) {
         // Worth being careful about what this means. NVIDIA's own
@@ -4958,7 +4979,7 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
             crate::println!("  it said nothing in {} ms. It has read {} slot(s).",
                 crate::time::ms_since(began),
                 read_u32(rx_at + crate::gsp::rx::READ_PTR as u64));
-            read_the_firmware_s_log(regions_at);
+            read_the_firmware_s_log(card, regions_at);
             return;
         }
         crate::println!("  it spoke after {} ms.", crate::time::ms_since(began));
@@ -5031,7 +5052,7 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
         let count = word(element::ELEM_COUNT);
         if count == 0 || count > 16 {
             crate::println!("  a message claims {} slots. Stopping.", count);
-            read_the_firmware_s_log(regions_at);
+            read_the_firmware_s_log(card, regions_at);
             return false;
         }
         // Checked before it is believed, over however many slots it
@@ -5048,7 +5069,7 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
         };
         if !send::verify(bytes) {
             crate::println!("  a message did not verify. Stopping.");
-            read_the_firmware_s_log(regions_at);
+            read_the_firmware_s_log(card, regions_at);
             return false;
         }
         let sequence = word(element::SEQ_NUM);
@@ -5091,7 +5112,7 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
         // And the one message that is not a notification but a job.
         if function == send::GSP_RUN_CPU_SEQUENCER {
             if !run_the_sequence(card, &params, regions_at) {
-                read_the_firmware_s_log(regions_at);
+                read_the_firmware_s_log(card, regions_at);
                 return false;
             }
             continue;
@@ -5107,7 +5128,7 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
     }
 
     crate::println!("  {} message(s) read in 20000 ms and no GSP_INIT_DONE.", seen);
-    read_the_firmware_s_log(regions_at);
+    read_the_firmware_s_log(card, regions_at);
     false
 }
 
@@ -5570,8 +5591,25 @@ fn mark_as_read(block_at: u64, plan: &crate::gsp::shared::Plan, upto: u32) {
 /// shape of it. A buffer that is still zero says the firmware never
 /// reached its own logging; one with records in it says it ran and
 /// had something to say, and gives us something to decode later.
-fn read_the_firmware_s_log(regions_at: u64) {
-    use crate::gsp::libos;
+fn read_the_firmware_s_log(card: &crate::nvidia::Card, regions_at: u64) {
+    use crate::gsp::{crashcat, libos, regs};
+
+    // Whether it crashed, which is the first thing to know about a
+    // processor that has stopped. One register, published format.
+    let wfl0 = card.read(crate::gsp::GSP.at(crashcat::WAYFINDER));
+    if crate::nvidia::answered(wfl0) && crashcat::published(wfl0) {
+        crate::println!("  it has published a crash report: wayfinder {:#010x}, \
+            version {}, the next level is in scratch group {}", wfl0,
+            crashcat::version(wfl0),
+            crashcat::group_name(crashcat::next_level_in(wfl0)));
+    } else {
+        crate::println!("  no crash report: the wayfinder at {:#x} reads {} and \
+            its signature is not {:#06x}, so it stopped on purpose rather than \
+            falling over.",
+            crate::gsp::GSP.at(crashcat::WAYFINDER), crate::nvidia::show(wfl0),
+            crashcat::SIGNATURE);
+    }
+    let _ = regs::SECOND;
 
     let at = |phys: u64| -> *const u8 {
         (crate::memory::phys_offset().as_u64() + phys) as *const u8

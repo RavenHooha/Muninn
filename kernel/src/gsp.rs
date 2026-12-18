@@ -789,6 +789,56 @@ pub mod booter {
 /// answers data. They are all in NVIDIA's published headers, and two of
 /// them put names to addresses that had been floating around this work
 /// as bare numbers.
+/// Where the firmware says it has left a crash report.
+///
+/// GA102 turns this on - `kgspConfigureFalcon_GA102` sets
+/// `crashcatEngConfig.bEnable` and gives it a page of queue - and
+/// `kgspHealthCheck` checks it *first*, falling back to the mailbox
+/// error word only when CrashCat is not configured. So on this card
+/// the mailbox error path is the one that is never used, and a
+/// firmware that has crashed reports it somewhere we have not been
+/// looking.
+///
+/// The entry point is one register. `kcrashcatEngineGetWFL0Offset`
+/// returns `NV_PFALCON_FALCON_DEBUGINFO` - 0x094 in the falcon window,
+/// so 0x110094 for the firmware processor - and the sixteen bits at
+/// the bottom of it are a signature that says whether anything is
+/// there at all.
+///
+/// Reading it costs nothing and settles a question that has been open
+/// for several boots: whether a processor that has gone inactive
+/// stopped on purpose or fell over.
+pub mod crashcat {
+    /// `NV_PFALCON_FALCON_DEBUGINFO`, which is the wayfinder.
+    pub const WAYFINDER: u64 = 0x094;
+
+    /// `NV_CRASHCAT_SIGNATURE`, in the bottom sixteen bits.
+    pub const SIGNATURE: u32 = 0xDEAD;
+
+    pub fn signature(wfl0: u32) -> u32 {
+        wfl0 & 0xFFFF
+    }
+    pub fn published(wfl0: u32) -> bool {
+        signature(wfl0) == SIGNATURE
+    }
+    pub fn version(wfl0: u32) -> u32 {
+        (wfl0 >> 16) & 0xF
+    }
+    /// Which group of scratch registers the next level is in. Zero is
+    /// `NV_CRASHCAT_SCRATCH_GROUP_ID_NONE`.
+    pub fn next_level_in(wfl0: u32) -> u32 {
+        (wfl0 >> 20) & 0x7
+    }
+    pub fn group_name(id: u32) -> &'static str {
+        match id {
+            0 => "none",
+            1 => "A", 2 => "B", 3 => "C", 4 => "D", 5 => "E", 6 => "F",
+            7 => "implementation defined",
+            _ => "out of range",
+        }
+    }
+}
+
 /// The card's own nanosecond clock.
 ///
 /// `tmrSetCurrentTime` writes the wall clock here before the firmware
