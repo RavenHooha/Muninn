@@ -197,6 +197,16 @@ def main():
         if newest > os.path.getmtime(at):
             rel = os.path.relpath(which, ROOT)
             stale.append(f"{name}: older than {rel}")
+    # The kernel's own stamp, which is a staleness question and belongs
+    # with the others. Checked here rather than at the end: the first
+    # version refused *after* copying, which left the stick holding a
+    # new kernel and an old STAGED.TXT - the half-staged state this
+    # file's own comment calls worse than none.
+    stamp = build_stamp()
+    baked = baked_stamp(os.path.join(ROOT, PIECES[0][1]), stamp)
+    if baked != stamp:
+        stale.append(f"kernel-x86_64: built from {baked}, tree says {stamp}")
+
     if stale:
         print("refusing to copy - the build is not current:")
         for s in stale:
@@ -222,13 +232,6 @@ def main():
     # What was staged, left on the stick itself. Nothing reads this at
     # boot; it is here so that afterwards the boot log's own stamp can
     # be held against it.
-    stamp = build_stamp()
-    baked = baked_stamp(os.path.join(ROOT, PIECES[0][1]), stamp)
-    if baked != stamp:
-        print(f"the tree says {stamp} but the kernel was built from {baked}.")
-        print("the binary is older than the commit - what boots would print the")
-        print("second of those, and STAGED.TXT would have claimed the first.")
-        sys.exit("run `cargo run -p xtask` to rebuild, then stage again")
     note = (f"{stamp}\n"
             f"staged {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}\n"
             f"kernel {digest(os.path.join(ROOT, PIECES[0][1]))}\n")
