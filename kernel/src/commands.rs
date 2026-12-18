@@ -3576,13 +3576,21 @@ fn fwsec_run(card: &crate::nvidia::Card, which_signature: Option<u32>) {
         (region_at - keep_clear) / (1024 * 1024));
 
     // ---- the microcode, from the stick --------------------------------
+    // In the firmware folder, or beside the kernel. A bare name only
+    // looks in the root - the path walker stops there when there is no
+    // separator - and the extraction puts these in FIRMWARE, so asking
+    // for the bare name alone finds nothing and reports it as a missing
+    // file rather than as a name looked for in the wrong place.
+    let fetch = |name: &str| -> Option<alloc::vec::Vec<u8>> {
+        crate::vfs::read(&alloc::format!("FIRMWARE\\{}", name))
+            .or_else(|| crate::vfs::read(name))
+    };
     let (Some(image), Some(desc_bytes), Some(signatures)) = (
-        crate::vfs::read("FWSIMG.BIN"),
-        crate::vfs::read("FWSDESC.BIN"),
-        crate::vfs::read("FWSSIG.BIN"),
+        fetch("FWSIMG.BIN"), fetch("FWSDESC.BIN"), fetch("FWSSIG.BIN"),
     ) else {
-        crate::println!("  FWSIMG.BIN, FWSDESC.BIN and FWSSIG.BIN are not all on \
-            this volume. `tools/fwsec.py` writes them out of a ROM dump.");
+        crate::println!("  FWSIMG.BIN, FWSDESC.BIN and FWSSIG.BIN are not all in \
+            FIRMWARE or in the root of this volume. `tools/fwsec.py` writes them \
+            out of a ROM dump.");
         return;
     };
     let Some(desc) = fwsec::parse(&desc_bytes) else {
