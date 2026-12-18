@@ -1660,3 +1660,72 @@ of them, because the explanation was written *as part of fixing* an
 earlier instance of the same thing, and it made the code longer, slower
 and no more correct while reading as though it had been reasoned
 through.
+
+## Three goes at a check that could not work
+
+The timer check compares a high precision timer's count against how
+long it should have taken. It failed, and the fix failed, and the fix
+for that failed.
+
+First it compared the timer against a nominal fifty milliseconds and
+allowed ten per cent. A busy host pushed it to 55.3 ms. The diagnosis
+was right - that is a tolerance on the host's scheduling, not on the
+timer.
+
+So it read the cycle counter either side of the same wait and compared
+the two, on the reasoning that a stolen moment lands on both clocks
+and cancels. The next run printed the timer at 62 ms and the cycle
+counter at 50. Exactly fifty, every time, by construction: `spin_ms`
+is driven by the cycle counter and exits when *that* says fifty. I had
+measured a clock against itself and written "two independent clocks
+agreeing" in the comment.
+
+So it took the best of five short windows, on the reasoning that being
+descheduled is bursty and the quietest window tells the truth, and
+reported itself unmeasurable when the windows disagreed by more than a
+millisecond. That run came back 9.2 per cent out with 929 microseconds
+of spread. Sustained load is not bursty. Every window was wrong by
+about the same amount, so they agreed with each other and all missed
+together, and the spread test waved them through.
+
+Three fixes, each one reasoned from the failure in front of it, none
+of them touching the actual problem: a guest cannot measure a clock
+rate. It is descheduled and the emulated timer keeps tracking the
+host's, so the quantity being measured is the host's scheduler. There
+is no tolerance, no sampling strategy and no spread test that recovers
+a number that is not there.
+
+It now asks CPUID whether it is virtualised at all, and asserts the
+rate only where it is real. Which is what the comment in `bench.rs`
+has said about its own measurements since long before any of this.
+
+What this is really about is the shape of the error. Each fix was a
+response to the most recent symptom rather than to the question "can
+this be measured here at all", and each one made the code longer while
+leaving it as wrong as it was. Two of the three were committed with
+confident explanations in the commit message.
+
+## Initialising the far end's half of a queue
+
+The firmware boots and posts nothing. The status queue's write pointer
+stays at zero for four seconds.
+
+The queue block holds two queues, and I wrote a header into both -
+version, size, element size, slot count, where the entries begin. It
+seemed obviously right: the memory is ours to lay out and both queues
+need headers, so write both.
+
+The status queue is the firmware's transmit side. NVIDIA zeroes the
+whole block and calls `msgqTxCreate` on the command queue *only*;
+`GspStatusQueueInit` then spins in `msgqRxLink` waiting for the other
+end to run its own init on the status queue. The header appearing
+there is the signal. Writing one in advance stamps on exactly the
+thing being waited for.
+
+Leaving it zero is not an omission. It is how the firmware's header is
+recognised when it arrives.
+
+The related error, in the same hour: the wait watched the write
+pointer rather than the size field, so even once the firmware did
+initialise its end, a queue that was set up and empty would have read
+as a queue that had said nothing. Two different states, one reading.

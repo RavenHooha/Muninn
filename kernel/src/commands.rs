@@ -4687,19 +4687,33 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
         }
     };
 
+    // Wait for the firmware to write its own header there.
+    //
+    // Not for the write pointer to move - that was watching the wrong
+    // thing. The status queue is the firmware's transmit side and it
+    // starts as four pages of zero; the firmware running its own init
+    // on it is what `msgqRxLink` spins for, and a size appearing
+    // where there was none is that having happened.
     let began = crate::time::cycles();
-    let mut moved = 0u32;
-    while crate::time::ms_since(began) < 4000 {
-        moved = read_u32(tx::WRITE_PTR as u64);
-        if moved != 0 {
+    let mut size = 0u32;
+    while crate::time::ms_since(began) < 8000 {
+        size = read_u32(tx::SIZE as u64);
+        if size != 0 {
             break;
         }
         core::hint::spin_loop();
     }
     let took = crate::time::ms_since(began);
+    let moved = read_u32(tx::WRITE_PTR as u64);
 
-    crate::println!("  the status queue's write pointer is {} after {} ms",
-        moved, took);
+    crate::println!("  after {} ms the status queue says it is {:#x} bytes, \
+        write pointer {}", took, size, moved);
+    if size == 0 {
+        crate::println!("  the firmware has not set up its end of the queue.");
+        crate::println!("  it is running, and it took the address out of the \
+            mailboxes, so what it has not done is finish starting.");
+        return;
+    }
     crate::println!("  its header: version {}, size {:#x}, element {:#x}, \
         slots {}, entries begin {:#x}",
         read_u32(tx::VERSION as u64), read_u32(tx::SIZE as u64),
@@ -4707,9 +4721,9 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
         read_u32(tx::ENTRY_OFF as u64));
 
     if moved == 0 {
-        crate::println!("  the firmware has not posted anything. It is running \
-            but either has not finished starting or has not been told where to \
-            write.");
+        crate::println!("  its end of the queue is set up and empty. The link is \
+            made; nothing has been said yet, and nothing will be until it is \
+            asked something.");
         return;
     }
 

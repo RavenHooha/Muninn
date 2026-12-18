@@ -1711,9 +1711,19 @@ pub mod shared {
             block[at..at + 8].copy_from_slice(&address.to_le_bytes());
         }
 
-        // And a header at the front of each queue.
-        for (at, bytes) in [(plan.command_at, COMMAND_BYTES),
-                            (plan.status_at, STATUS_BYTES)] {
+        // And a header at the front of the command queue only.
+        //
+        // The status queue is the firmware's transmit side and the
+        // firmware writes its header, not us. NVIDIA zeroes the whole
+        // block and calls `msgqTxCreate` on the command queue alone;
+        // `GspStatusQueueInit` then spins in `msgqRxLink` waiting for
+        // the other end to have run its own init on the status queue.
+        //
+        // The first version of this wrote a header into both, which
+        // is the kind of helpful that stamps on the thing it is
+        // waiting for. Leaving it zero is not an omission - it is how
+        // the firmware's header is recognised when it appears.
+        for (at, bytes) in [(plan.command_at, COMMAND_BYTES)] {
             let base = at as usize;
             let slots = (bytes / page - 1) as u32;
             let mut put = |off: usize, v: u32| {
@@ -1731,5 +1741,130 @@ pub mod shared {
             put(super::tx::ENTRY_OFF, PAGE);
         }
         true
+    }
+}
+
+// ---- saying something to the firmware ---------------------------------
+
+/// Framing a command for the command queue.
+///
+/// An element is a whole number of four-kilobyte slots. The first
+/// forty-eight bytes are the queue's own header - a tag and an
+/// authentication buffer used only when the card is in confidential
+/// mode, then a checksum, a sequence number and how many slots the
+/// element occupies - and the remote procedure call's own header
+/// follows at forty-eight.
+///
+/// One value here is not known. The signature word that every call
+/// carries is not in any header NVIDIA publishes and is not in any of
+/// their source this work has been able to fetch, so it is a
+/// parameter rather than a constant, and nothing is sent until it is
+/// known. The firmware's own replies carry it, which makes reading it
+/// off a received message the honest way to learn it - a guess that
+/// happened to be wrong would look exactly like every other kind of
+/// silence.
+pub mod send {
+    use super::{element, rpc, PAGE};
+
+    /// The element's own header, before the call begins.
+    pub const HEADER_BYTES: usize = element::RPC;
+
+    /// How many slots a call of this length occupies.
+    pub fn slots(call_bytes: usize) -> usize {
+        (HEADER_BYTES + call_bytes).div_ceil(PAGE as usize)
+    }
+
+    /// NVIDIA's checksum: exclusive-or of the element as sixty-four
+    /// bit words, folded in half.
+    ///
+    /// Over the whole element including its padding to a slot
+    /// boundary, with the checksum field itself zero while it is
+    /// computed - a checksum that covered itself could never be
+    /// written down.
+    pub fn checksum(bytes: &[u8]) -> u32 {
+        let mut sum = 0u64;
+        for word in bytes.chunks_exact(8) {
+            sum ^= u64::from_le_bytes(word.try_into().unwrap());
+        }
+        (sum >> 32) as u32 ^ sum as u32
+    }
+
+    /// Lay a call into a buffer and return how many slots it took.
+    ///
+    /// `into` must be at least `slots(call.len())` slots long, and is
+    /// zeroed first: the checksum covers the padding, so whatever was
+    /// in that memory before would be part of it.
+    pub fn frame(into: &mut [u8], signature: u32, function: u32,
+                 sequence: u32, call: &[u8]) -> Option<usize> {
+        let slots = slots(call.len());
+        let bytes = slots * PAGE as usize;
+        if into.len() < bytes {
+            return None;
+        }
+        for b in into[..bytes].iter_mut() {
+            *b = 0;
+        }
+
+        // The call's own header, then its body.
+        let at = element::RPC;
+        let mut put = |off: usize, v: u32| {
+            into[at + off..at + off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(rpc::HEADER_VERSION, 0x0300_0000);
+        put(rpc::SIGNATURE, signature);
+        // The length a call declares is its header plus its body, not
+        // the slots it is carried in.
+        put(rpc::LENGTH, (rpc::BYTES + call.len()) as u32);
+        put(rpc::FUNCTION, function);
+        put(rpc::RESULT, 0xFFFF_FFFF);
+        put(rpc::RESULT_PRIVATE, 0xFFFF_FFFF);
+        put(rpc::SEQUENCE, sequence);
+        into[at + rpc::BYTES..at + rpc::BYTES + call.len()].copy_from_slice(call);
+
+        // Then the element's header around it, and the checksum last
+        // because it covers everything else.
+        into[element::SEQ_NUM..element::SEQ_NUM + 4]
+            .copy_from_slice(&sequence.to_le_bytes());
+        into[element::ELEM_COUNT..element::ELEM_COUNT + 4]
+            .copy_from_slice(&(slots as u32).to_le_bytes());
+        let sum = checksum(&into[..bytes]);
+        into[element::CHECKSUM..element::CHECKSUM + 4]
+            .copy_from_slice(&sum.to_le_bytes());
+        Some(slots)
+    }
+
+    /// Whether a framed element checks out, which is what the far end
+    /// does to it on arrival.
+    pub fn verify(bytes: &[u8]) -> bool {
+        if bytes.len() < HEADER_BYTES {
+            return false;
+        }
+        let slots = u32::from_le_bytes(
+            bytes[element::ELEM_COUNT..element::ELEM_COUNT + 4]
+                .try_into().unwrap()) as usize;
+        let span = slots * PAGE as usize;
+        if slots == 0 || bytes.len() < span {
+            return false;
+        }
+        // Zero the checksum the way the sender did, without disturbing
+        // the caller's bytes.
+        let mut sum = 0u64;
+        for (n, word) in bytes[..span].chunks_exact(8).enumerate() {
+            let mut w = u64::from_le_bytes(word.try_into().unwrap());
+            if n * 8 == element::CHECKSUM {
+                // The checksum is at offset 32, which is eight-byte
+                // aligned, so it is the *low* half of that word and
+                // the sequence number above it is the high half. Only
+                // the low half is cleared. This had the index four
+                // bytes early and cleared the wrong half, which would
+                // have rejected every element that was in fact fine.
+                w &= 0xFFFF_FFFF_0000_0000;
+            }
+            sum ^= w;
+        }
+        let want = (sum >> 32) as u32 ^ sum as u32;
+        let got = u32::from_le_bytes(
+            bytes[element::CHECKSUM..element::CHECKSUM + 4].try_into().unwrap());
+        want == got
     }
 }

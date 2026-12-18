@@ -1300,7 +1300,77 @@ That register is not published and those values are not decoded here,
 but the difference between them is a reliable sign of a boot rom
 refusal, and worth remembering for the booter.
 
-**What is next.** The booter - and it does not run on this engine.
+**The booter ran, and the firmware is up.** On the GA106:
+
+```
+it started and ran for 150 ms
+the booter reports success.
+...
+the risc-v core's own registers at 0x111000:
+  CPUCTL  0x00000080  running, active
+  BCR_CTRL 0x00000111  valid, risc-v selected, manifest fetched by the boot rom
+```
+
+The booter took the layout it was handed and did what it describes.
+`WPR2` had been the one megabyte FWSEC carved at 0xff00000; it now
+runs 0x5900000 to 0xffe0000 - 167 megabytes beginning exactly at the
+`gspFwWprStart` the structure specified. It protected the region,
+installed thirty-eight megabytes of firmware into it, and started the
+processor, which is executing.
+
+So the chain is complete: FWSEC out of the card's own ROM carves the
+region; the signed booter authenticates on the security processor and
+installs the firmware; the firmware processor runs it. Nothing forged
+and no keys - every signature is NVIDIA's own, on binaries they
+publish.
+
+What it took, in the order the failures came:
+
+- Resetting the engine before anything, because the card's own GFW
+  boot leaves the falcon refusing host writes.
+- Bus mastering, which had never been enabled for this device -
+  register access is the host reaching the card, a transfer is the
+  card reaching the host, and only the second needs it.
+- `ALLOW_PHYS_NO_CTX`, without which the engine takes thirty-two DMA
+  requests, refuses all of them, and reports itself full forever.
+- Signature two of three, chosen by a thermometer fuse at 0x8241e0.
+- Four alignments: the structure's own space is a megabyte, the heap
+  is placed before the region's start rather than after it, and the
+  region's bounds are the ones FWSEC was asked for rather than the
+  page-granular values read back from WPR2.
+- Resetting the firmware processor into risc-v *before* programming
+  its mailboxes, because a falcon returns to privilege lockdown after
+  a secure microcode has run on it.
+
+**Where the messages go.** The firmware is handed a short array of
+regions whose address goes in its own mailboxes before the booter
+runs - three log buffers and the arguments, `LOGINIT` first because
+early logging does not work otherwise. The arguments carry the
+address of a block holding both queues: a page table naming every
+page of itself, then 256 KiB of command queue, then 256 KiB of
+status queue. Sixty-three slots of four kilobytes each way, which is
+the number the ring arithmetic at the top of `gsp.rs` was written
+against long before there was any firmware to check it on.
+
+The status queue is left entirely zero. It is the firmware's
+transmit side and the firmware writes its header; the host spins
+waiting for that to appear. See `MISTAKES.md`.
+
+**What is next.** Send something. The framing is built and checked -
+an element is a whole number of slots, forty-eight bytes of queue
+header then the call's own, and a checksum that is an exclusive-or of
+the whole element folded in half. One value is missing: the signature
+word every call carries is in no header NVIDIA publishes and in none
+of their source this work has been able to fetch. It is a parameter,
+not a guess, and the firmware's own replies carry it - so reading it
+off a received message is the way to learn it.
+
+After that the init handshake, and then the resource manager's own
+interface, which is where this stops being a fixed sequence with one
+right answer and becomes a large API.
+
+**The older note on the booter, kept because it is still true.** It
+does not run on this engine.
 `kgspExecuteBooterLoad_TU102` resets SEC2 and runs there: base
 0x840000, second window 0x841000, FBIF 0x840600. The machinery is the
 same `kgspExecuteHsFalcon` path that now works, so what changes is the
