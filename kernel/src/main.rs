@@ -8628,6 +8628,58 @@ fn a_call_to_the_firmware_is_framed_right() {
         trouble.push("a call was framed into a buffer too small for it".into());
     }
 
+    // And the first call's own payload, which is the one place a
+    // version number for the wrong driver release would sit.
+    {
+        use crate::gsp::system_info as si;
+        let mut body = alloc::vec![0xAAu8; si::BYTES];
+        match si::build(&mut body) {
+            Some(n) if n == 792 => {}
+            other => trouble.push(alloc::format!(
+                "the call built to {:?} bytes, wanted 792", other)),
+        }
+        let word = |at: usize| -> u32 {
+            u32::from_le_bytes(body[at..at + 4].try_into().unwrap())
+        };
+        // 0x23.05 is this firmware release. A current driver wants
+        // 0x30.0c, and the two headers live under different paths,
+        // which is how the wrong pair nearly went in.
+        if (word(si::MAJOR_AT), word(si::MINOR_AT)) != (0x23, 0x05) {
+            trouble.push(alloc::format!("the version is {:#x}.{:#x}, wanted 0x23.0x05",
+                word(si::MAJOR_AT), word(si::MINOR_AT)));
+        }
+        // The lengths are the buffer size, not the text's length.
+        for at in [si::DRIVER_LEN_AT, si::VERSION_LEN_AT, si::TITLE_LEN_AT] {
+            if word(at) != 256 {
+                trouble.push(alloc::format!("a buffer length is {}, wanted 256",
+                    word(at)));
+            }
+        }
+        // The driver version is the one on the stick, zero padded,
+        // and the two strings after it are left empty rather than
+        // running into each other.
+        let text = si::DRIVER_VERSION.as_bytes();
+        if &body[si::DRIVER_AT..si::DRIVER_AT + text.len()] != text {
+            trouble.push("the driver version is not where it should be".into());
+        }
+        if body[si::DRIVER_AT + text.len()..si::VERSION_AT].iter().any(|b| *b != 0) {
+            trouble.push("the driver version is not zero padded".into());
+        }
+        if si::VERSION_AT != si::DRIVER_AT + 256
+            || si::TITLE_AT != si::VERSION_AT + 256 {
+            trouble.push("the three strings do not sit 256 apart".into());
+        }
+        // A buffer one byte short is refused rather than written past.
+        let mut tight = alloc::vec![0u8; si::BYTES - 1];
+        if si::build(&mut tight).is_some() {
+            trouble.push("the call was built into a buffer too small".into());
+        }
+        // And it fits in one slot with the element and rpc headers.
+        if send::slots(si::BYTES + crate::gsp::rpc::BYTES) != 1 {
+            trouble.push("the first call does not fit in one slot".into());
+        }
+    }
+
     check::record("a call to the firmware is framed right", trouble.is_empty(),
         "framed, then verified the way the far end verifies it, and every \
          bent bit caught");

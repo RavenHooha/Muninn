@@ -4721,9 +4721,9 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
         read_u32(tx::ENTRY_OFF as u64));
 
     if moved == 0 {
-        crate::println!("  its end of the queue is set up and empty. The link is \
-            made; nothing has been said yet, and nothing will be until it is \
-            asked something.");
+        crate::println!("  its end of the queue is set up and empty - the link \
+            is made. Nothing will be said until it is asked something.");
+        say_hello(card, block_at, &plan);
         return;
     }
 
@@ -4912,4 +4912,139 @@ fn build_the_firmware_layout(card: &crate::nvidia::Card,
     crate::println!("  the structure is at {:#x}, magic {:#x}", meta_at,
         u64::from_le_bytes(meta[0..8].try_into().unwrap()));
     Some(meta_at)
+}
+
+/// Say the first thing.
+///
+/// `SET_GUEST_SYSTEM_INFO`: who we are and which version of the
+/// interface we speak. It is the call NVIDIA's driver makes first and
+/// the firmware answers with the version it wants to speak, which may
+/// not be the one it was offered - so a disagreement here is a
+/// negotiation and not a failure.
+///
+/// Writes one element into the command queue, advances the write
+/// pointer, and rings the doorbell. The doorbell is a write of zero
+/// to `QUEUE_HEAD(0)`; there is nothing in the value, the write is the
+/// signal.
+fn say_hello(card: &crate::nvidia::Card, block_at: u64,
+             plan: &crate::gsp::shared::Plan) {
+    use crate::gsp::{element, regs, rpc, send, system_info, tx, PAGE};
+
+    let at = |phys: u64| -> u64 { crate::memory::phys_offset().as_u64() + phys };
+    let command_at = at(block_at + plan.command_at);
+    let status_at = at(block_at + plan.status_at);
+
+    // The call, then the element around it.
+    let mut call = [0u8; system_info::BYTES];
+    let Some(len) = system_info::build(&mut call) else {
+        crate::println!("  the call would not build.");
+        return;
+    };
+    crate::println!("  saying who we are: version {:#x}.{:#x}, driver \"{}\"",
+        system_info::MAJOR, system_info::MINOR, system_info::DRIVER_VERSION);
+
+    // Into the slot the write pointer names. The pointer counts up
+    // without end and the queue wraps, so the slot is the pointer
+    // modulo the count - taking it directly works until the first
+    // wrap and then addresses past the end.
+    let write_ptr = unsafe {
+        core::ptr::read_volatile((command_at + tx::WRITE_PTR as u64) as *const u32)
+    };
+    let slots = unsafe {
+        core::ptr::read_volatile((command_at + tx::MSG_COUNT as u64) as *const u32)
+    };
+    if slots == 0 {
+        crate::println!("  the command queue says it has no slots.");
+        return;
+    }
+    let slot = command_at + PAGE as u64
+        + (write_ptr % slots) as u64 * PAGE as u64;
+    let element_bytes = unsafe {
+        core::slice::from_raw_parts_mut(slot as *mut u8, 4 * PAGE as usize)
+    };
+    let Some(used) = send::frame(element_bytes, send::SIGNATURE,
+                                 send::SET_GUEST_SYSTEM_INFO, write_ptr,
+                                 &call[..len]) else {
+        crate::println!("  the element would not frame.");
+        return;
+    };
+    if !send::verify(element_bytes) {
+        crate::println!("  what was framed does not verify. Not sending it.");
+        return;
+    }
+    crate::println!("  framed into slot {} as {} slot(s), checksum {:#010x}",
+        write_ptr % slots, used,
+        u32::from_le_bytes(
+            element_bytes[element::CHECKSUM..element::CHECKSUM + 4]
+                .try_into().unwrap()));
+
+    // The pointer moves only once the element is wholly written, and
+    // the doorbell only once the pointer has.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        core::ptr::write_volatile(
+            (command_at + tx::WRITE_PTR as u64) as *mut u32,
+            write_ptr.wrapping_add(used as u32));
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+    let bell = crate::gsp::GSP.at(regs::engine::QUEUE_HEAD);
+    crate::println!("  ringing the doorbell at {:#x}", bell);
+    card.write(bell, 0);
+
+    // And wait to be answered.
+    let began = crate::time::cycles();
+    let mut their_write = 0u32;
+    while crate::time::ms_since(began) < 8000 {
+        their_write = unsafe {
+            core::ptr::read_volatile(
+                (status_at + tx::WRITE_PTR as u64) as *const u32)
+        };
+        if their_write != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let took = crate::time::ms_since(began);
+
+    if their_write == 0 {
+        crate::println!("  nothing came back in {} ms.", took);
+        return;
+    }
+    crate::println!("  it answered after {} ms, its write pointer is {}",
+        took, their_write);
+
+    let reply = unsafe {
+        core::slice::from_raw_parts((status_at + PAGE as u64) as *const u8,
+                                    4 * PAGE as usize)
+    };
+    crate::println!("  the reply {} its own checksum",
+        if send::verify(reply) { "matches" } else { "does NOT match" });
+    let word = |off: usize| -> u32 {
+        u32::from_le_bytes(reply[off..off + 4].try_into().unwrap())
+    };
+    crate::println!("  element: sequence {}, slots {}",
+        word(element::SEQ_NUM), word(element::ELEM_COUNT));
+    let r = element::RPC;
+    crate::println!("  rpc: signature {:#010x}, function {}, length {}, \
+        result {:#010x}, private {:#010x}",
+        word(r + rpc::SIGNATURE), word(r + rpc::FUNCTION),
+        word(r + rpc::LENGTH), word(r + rpc::RESULT),
+        word(r + rpc::RESULT_PRIVATE));
+
+    if word(r + rpc::SIGNATURE) != send::SIGNATURE {
+        crate::println!("  that signature is not VRPC, so this is not a reply \
+            in the shape expected.");
+        return;
+    }
+    if let Some((major, minor)) =
+        system_info::reply_version(&reply[r + rpc::BYTES..]) {
+        crate::println!("  it wants to speak version {:#x}.{:#x}{}",
+            major, minor,
+            if major == system_info::MAJOR && minor == system_info::MINOR {
+                " - the same one it was offered"
+            } else {
+                " - which is not what it was offered, so the next call uses this"
+            });
+    }
 }

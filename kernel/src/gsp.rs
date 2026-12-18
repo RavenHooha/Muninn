@@ -1877,3 +1877,78 @@ pub mod send {
         want == got
     }
 }
+
+/// The first thing the host says: who it is.
+///
+/// `rpc_set_guest_system_info_v03_00` - two version numbers, three
+/// buffer lengths, a changelist, and three fixed 256-byte strings.
+/// 792 bytes, which fits inside one slot with room to spare.
+///
+/// The version numbers are the ones for this firmware release and not
+/// another: 535.113.01 wants 0x23 and 0x05, where a current driver
+/// wants 0x30 and 0x0c. Those are different enough that taking the
+/// wrong pair would have been a handshake failure with nothing to
+/// point at - and the paths the two live under are different too,
+/// which is how the wrong ones nearly got used.
+///
+/// It is a negotiation rather than a match, which is worth knowing
+/// before worrying about the numbers. If the firmware disagrees it
+/// writes the version it wants into the reply and the host sends
+/// again with that.
+pub mod system_info {
+    pub const MAJOR: u32 = 0x23;
+    pub const MINOR: u32 = 0x05;
+    /// `NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE`.
+    pub const BUFFER: usize = 256;
+    /// `NV_VERSION_STRING` for this release, which is also the version
+    /// of the firmware sitting on the stick.
+    pub const DRIVER_VERSION: &str = "535.113.01";
+
+    pub const MAJOR_AT: usize = 0x00;
+    pub const MINOR_AT: usize = 0x04;
+    pub const DRIVER_LEN_AT: usize = 0x08;
+    pub const VERSION_LEN_AT: usize = 0x0C;
+    pub const TITLE_LEN_AT: usize = 0x10;
+    pub const CHANGELIST_AT: usize = 0x14;
+    pub const DRIVER_AT: usize = 0x18;
+    pub const VERSION_AT: usize = DRIVER_AT + BUFFER;
+    pub const TITLE_AT: usize = VERSION_AT + BUFFER;
+    pub const BYTES: usize = TITLE_AT + BUFFER;
+
+    /// Build it. The strings are fixed-width and zero padded; the
+    /// lengths are the buffer size, not the text's length, which is
+    /// what the sending code does and is the sort of field that looks
+    /// wrong until you read why.
+    pub fn build(into: &mut [u8]) -> Option<usize> {
+        if into.len() < BYTES {
+            return None;
+        }
+        for b in into[..BYTES].iter_mut() {
+            *b = 0;
+        }
+        let mut put = |at: usize, v: u32| {
+            into[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(MAJOR_AT, MAJOR);
+        put(MINOR_AT, MINOR);
+        put(DRIVER_LEN_AT, BUFFER as u32);
+        put(VERSION_LEN_AT, BUFFER as u32);
+        put(TITLE_LEN_AT, BUFFER as u32);
+        put(CHANGELIST_AT, 0);
+        let text = DRIVER_VERSION.as_bytes();
+        into[DRIVER_AT..DRIVER_AT + text.len()].copy_from_slice(text);
+        Some(BYTES)
+    }
+
+    /// What the firmware put back, which is the version it wants to
+    /// speak rather than an echo of ours.
+    pub fn reply_version(reply: &[u8]) -> Option<(u32, u32)> {
+        if reply.len() < MINOR_AT + 4 {
+            return None;
+        }
+        Some((
+            u32::from_le_bytes(reply[MAJOR_AT..MAJOR_AT + 4].try_into().ok()?),
+            u32::from_le_bytes(reply[MINOR_AT..MINOR_AT + 4].try_into().ok()?),
+        ))
+    }
+}
