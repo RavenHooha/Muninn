@@ -3802,9 +3802,33 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     card.write(regs::at(regs::falcon::MAILBOX0), 0);
     card.write(regs::at(regs::falcon::MAILBOX1), 0);
 
-    crate::println!("  starting it");
+    // Starting it is two different writes depending on one bit.
+    //
+    // `kflcnStartCpu_TU102` reads `CPUCTL` and, if `ALIAS_EN` is set,
+    // writes the start bit to `CPUCTL_ALIAS` at 0x130 instead of to
+    // `CPUCTL` at 0x100. This wrote `CPUCTL` unconditionally, which on
+    // a part with aliasing enabled starts nothing at all and reports
+    // nothing either - the start field is write-only, so there is not
+    // even a value to read back and notice.
+    //
+    // Found by reading ahead rather than by a boot, which is the whole
+    // argument for reading ahead.
     let cpuctl = regs::at(regs::falcon::CPUCTL);
-    card.write(cpuctl, regs::falcon::STARTCPU);
+    let state = card.read(cpuctl);
+    if !crate::nvidia::answered(state) {
+        crate::println!("  the control register does not answer - {}",
+            crate::nvidia::show(state));
+        return;
+    }
+    let aliased = state & regs::falcon::ALIAS_EN != 0;
+    let start_at = if aliased {
+        regs::at(regs::falcon::CPUCTL_ALIAS)
+    } else {
+        cpuctl
+    };
+    crate::println!("  starting it: CPUCTL {:#010x}, aliasing {}, so the start goes \
+        to {:#x}", state, yes_no(aliased), start_at);
+    card.write(start_at, regs::falcon::STARTCPU);
 
     // Wait for it to stop. A second is far longer than this takes and
     // far shorter than a person will wait before deciding the machine
@@ -3844,14 +3868,28 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     let at = crate::gsp::gfw::region_address(lo);
     let end = crate::gsp::gfw::region_address(hi);
     crate::println!("  WPR2 now reads lo {:#010x} hi {:#010x}", lo, hi);
-    if at < end {
-        crate::println!("  a protected region exists: {:#x} to {:#x}, {} KiB",
-            at, end, (end - at) / 1024);
-        if code == 0 {
-            crate::println!("  FWSEC ran and the region the booter needs is there.");
-        }
+
+    // The vendor checks three things here and so does this: that the
+    // upper bound is no longer zero, that a region exists at all, and
+    // that it begins exactly where it was asked to. The last one
+    // matters - microcode that carved a megabyte somewhere else has
+    // not done what was wanted, and a region in the wrong place is
+    // worse than none.
+    let want_field = (region_at >> 12) as u32;
+    let got_field = lo >> 4;
+    if hi >> 4 == 0 {
+        crate::println!("  the upper bound is still zero - no region was created.");
+    } else if at >= end {
+        crate::println!("  the bounds do not describe a region: {:#x} to {:#x}", at, end);
+    } else if got_field != want_field {
+        crate::println!("  a region exists but at {:#x}, and {:#x} was asked for.",
+            at, region_at);
     } else {
-        crate::println!("  no protected region was created.");
+        crate::println!("  a protected region exists: {:#x} to {:#x}, {} KiB, \
+            exactly where it was asked for", at, end, (end - at) / 1024);
+        if code == 0 {
+            crate::println!("  FWSEC ran. The region the booter needs is there.");
+        }
     }
 }
 
@@ -3887,6 +3925,12 @@ fn reset_the_falcon(card: &crate::nvidia::Card) -> bool {
         if crate::nvidia::answered(v) && v & regs::falcon::SCRUBBING == 0 {
             crate::println!("  the engine was reset and finished scrubbing in {} ms",
                 crate::time::ms_since(began));
+            // What the vendor leaves in the engine's spare register
+            // after every reset: the chip's own identity, from
+            // PMC_BOOT_0. Microcode reads it to know what it is
+            // running on. Costless to match them on, and the kind of
+            // thing whose absence would be very hard to attribute.
+            card.write(regs::at(regs::falcon::RM), card.boot0);
             return true;
         }
         core::hint::spin_loop();
