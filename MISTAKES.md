@@ -1966,3 +1966,54 @@ before it, which is exactly what a write going nowhere looks like from
 inside the method. And the 435 methods in this laptop's DSDT run
 identically either way - 321 ran, 14 stopped - so nothing that worked
 before depended on the write being dropped.
+
+## Treating "reference only" as "do not look"
+
+The licensing position has been right all session: nouveau is GPL-2,
+this work is GPL-3, so its code cannot be copied. What I did with that
+was stop reading it.
+
+Which is the wrong conclusion from the right premise. Copying
+expression is the thing that is not allowed. Reading an implementation
+to learn the order of operations, and treating register values and
+structure layouts as the facts they are, is exactly what has been done
+with NVIDIA's own source for days.
+
+The cost was measurable. Several hardware boots went into narrowing by
+inference why the firmware's program stopped on its first operation,
+and a trace of a working driver was being planned as a two-hour
+expedition with a USB stick, when the answer was forty lines of C that
+could have been read at any point:
+
+```c
+u32 usec = cmd->payload.regPoll.timeout ?: 4000000;
+nvkm_rd32(device, addr);
+nvkm_usec(device, usec,
+        if ((nvkm_rd32(device, addr) & mask) == data)
+                break;
+);
+```
+
+Two answers in one place. The `?: 4000000` independently confirms that
+a timeout of zero means four seconds, which had been worked out the
+long way from `GPU_TIMEOUT_DEFAULT` and `osGetTimeoutParams`. And the
+return value of `nvkm_usec` is never looked at - a poll that runs out
+of time is not a failure, and the sequence carries on. So is
+`CORE_WAIT_FOR_HALT`. Only the stage-three handoff inside `CORE_RESUME`
+and SEC2's mailbox afterwards are checked.
+
+Our interpreter stopped the whole sequence on a failed poll, which is
+the first operation of the buffer, which on a cold boot can never
+succeed - it waits for the processor to suspend, and there is nothing
+to suspend from until the resume path replays the same buffer against
+a running processor.
+
+The shape of the error is familiar from two other entries today: a
+defensive choice, argued for in a comment, about a mechanism whose
+tolerances had not been checked. "A sequence abandoned halfway leaves
+the card in a state neither side planned" is a true sentence that
+turned out to describe the wrong failure.
+
+What is worth keeping is the self-imposed part. The constraint was
+real, the conclusion drawn from it was broader than the constraint, and
+nothing ever re-examined it because it felt like rigour.

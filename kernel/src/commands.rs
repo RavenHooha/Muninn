@@ -4645,7 +4645,7 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
 
     // And whether it has said anything.
     if mailbox0 == 0 {
-        wait_for_the_firmware(card, queues_at);
+        wait_for_the_firmware(card, queues_at, app_version);
     }
 }
 
@@ -4864,7 +4864,8 @@ fn build_the_message_queues() -> Option<(u64, u64)> {
 /// up, and the only question here is whether anything arrives - a
 /// write pointer that moves off zero is the firmware saying it has
 /// something, and is the first thing it will ever have said to us.
-fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
+fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
+                         app_version: u32) {
     use crate::gsp::{init_args, shared, tx};
 
     // Back out of the arguments to find the status queue, rather than
@@ -4992,7 +4993,8 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
     // this card, after a GSP_SEND_USER_SHARED_DATA. Reading the first
     // message and judging it was how this read 0x101b as "something
     // else happened first" when nothing had gone wrong at all.
-    if !drain_until_greeted(card, block_at, status_at, &plan, regions_at) {
+    if !drain_until_greeted(card, block_at, status_at, &plan, regions_at,
+                            app_version) {
         return;
     }
     say_hello(card, block_at, &plan);
@@ -5006,7 +5008,8 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
 /// publishing it. `GSP_INIT_DONE` is consumed too; it is simply the
 /// one that ends the loop.
 fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64,
-                       plan: &crate::gsp::shared::Plan, regions_at: u64) -> bool {
+                       plan: &crate::gsp::shared::Plan, regions_at: u64,
+                       app_version: u32) -> bool {
     use crate::gsp::{element, recv, rpc, send, tx, PAGE};
 
     let at = |phys: u64| -> u64 { crate::memory::phys_offset().as_u64() + phys };
@@ -5111,7 +5114,7 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
 
         // And the one message that is not a notification but a job.
         if function == send::GSP_RUN_CPU_SEQUENCER {
-            if !run_the_sequence(card, &params, regions_at) {
+            if !run_the_sequence(card, &params, regions_at, app_version) {
                 read_the_firmware_s_log(card, regions_at);
                 return false;
             }
@@ -5144,7 +5147,7 @@ fn drain_until_greeted(card: &crate::nvidia::Card, block_at: u64, status_at: u64
 /// slot is consumed before this runs, and a later message would be
 /// written over it.
 fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
-                    regions_at: u64) -> bool {
+                    regions_at: u64, app_version: u32) -> bool {
     use crate::gsp::sequencer as seq;
 
     let word = |at: usize| -> u32 {
@@ -5197,6 +5200,7 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
     crate::println!("    {} operation(s), all of them ones we know.", operations);
 
     let mut saved = [0u32; seq::REG_SAVE_SLOTS];
+    let mut timed_out = 0usize;
     let mut starts: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
     let mut at = 0usize;
     let mut done = 0usize;
@@ -5240,21 +5244,50 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
                 let mut last_change = value;
                 while value & a[1] != a[2] {
                     if crate::time::us_since(began) >= limit {
+                        // A poll that runs out of time is not a
+                        // failure, and treating it as one is what has
+                        // stopped this sequence on its first
+                        // operation for several boots.
+                        //
+                        // nouveau boots this firmware on this silicon
+                        // and its REG_POLL is a bare
+                        //
+                        //     nvkm_usec(device, usec, if (...) break;);
+                        //
+                        // whose return value is never looked at. The
+                        // same for CORE_WAIT_FOR_HALT. The only waits
+                        // the working driver treats as errors are the
+                        // stage-three handoff inside CORE_RESUME and
+                        // SEC2's mailbox afterwards.
+                        //
+                        // Which makes sense of the first operation
+                        // being a wait for the processor to suspend:
+                        // on a cold boot it has not suspended and
+                        // never will, because there is nothing to
+                        // suspend from. The poll is there for the
+                        // resume path, where the same buffer is
+                        // replayed against a processor that *is*
+                        // running, and on a first boot it is meant to
+                        // time out.
+                        //
+                        // Stopping on it was a defensive choice,
+                        // argued for in a comment, about a mechanism
+                        // whose tolerances had not been checked. It
+                        // is the same shape as clamping the timeout.
+                        timed_out += 1;
                         crate::println!("      {:#010x} stayed {:#010x}, wanted \
-                            {:#010x} under {:#010x}, for {} us of {} - its error \
-                            code is {}. Stopping.", a[0], value, a[2], a[1],
+                            {:#010x} under {:#010x}, for {} us of {} - error code \
+                            {}.", a[0], value, a[2], a[1],
                             crate::time::us_since(began), limit, a[4]);
                         if moved == 0 {
-                            crate::println!("      it never changed from {:#010x} \
-                                in all that time.", first);
+                            crate::println!("        it never changed from {:#010x}. \
+                                Carrying on, which is what the working driver does.",
+                                first);
                         } else {
-                            crate::println!("      it changed {} time(s) while we \
-                                waited, last to {:#010x} - so the far end is \
-                                working, just not towards this.",
-                                moved, last_change);
+                            crate::println!("        it changed {} time(s), last to \
+                                {:#010x}. Carrying on.", moved, last_change);
                         }
-                        what_led_up_to_it(&words, &starts, done);
-                        return false;
+                        break;
                     }
                     core::hint::spin_loop();
                     let now = card.read(a[0] as u64);
@@ -5300,12 +5333,15 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
                 }
             }
             seq::CORE_WAIT_FOR_HALT => {
+                // Not an error either, for the same reason: nouveau's
+                // nvkm_msec here has its result ignored too.
                 if !wait_for_the_falcon_to_halt(card, crate::gsp::GSP, 2000) {
-                    return false;
+                    timed_out += 1;
+                    crate::println!("        carrying on without the halt.");
                 }
             }
             seq::CORE_RESUME => {
-                if !resume_the_firmware(card, regions_at) {
+                if !resume_the_firmware(card, regions_at, app_version) {
                     return false;
                 }
             }
@@ -5322,7 +5358,12 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
         }
     }
 
-    crate::println!("    all {} operation(s) performed.", operations);
+    if timed_out == 0 {
+        crate::println!("    all {} operation(s) performed.", operations);
+    } else {
+        crate::println!("    all {} operation(s) performed; {} wait(s) ran out of \
+            time and were carried on from.", operations, timed_out);
+    }
     true
 }
 
@@ -5556,7 +5597,8 @@ fn wait_for_the_falcon_to_halt(card: &crate::nvidia::Card, e: crate::gsp::Engine
 /// card's own scratch register reading done - the same bit `gpu gsp`
 /// has printed as "stage three handoff" since before there was any
 /// reason to care - and then SEC2's mailbox zero reading zero.
-fn resume_the_firmware(card: &crate::nvidia::Card, regions_at: u64) -> bool {
+fn resume_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
+                       app_version: u32) -> bool {
     use crate::gsp::{gfw, regs};
     let gsp = crate::gsp::GSP;
     let sec2 = crate::gsp::SEC2;
@@ -5603,7 +5645,15 @@ fn resume_the_firmware(card: &crate::nvidia::Card, regions_at: u64) -> bool {
         crate::println!("      which is not success.");
         return false;
     }
-    crate::println!("      the firmware is running again.");
+    // The version, written here as well as after the booter. nouveau
+    // writes it inside the resume - `wr32(&gsp->falcon, 0x080,
+    // gsp->boot.app_version)` after the handoff and before checking
+    // the core is active - and NVIDIA's GA102 bootstrap writes it
+    // after Booter Load. Both, then: it is the same value and the
+    // write is idempotent.
+    card.write(gsp.at(regs::falcon::OS), app_version);
+    crate::println!("      the firmware is running again, told it is version \
+        {:#x}.", app_version);
     true
 }
 
