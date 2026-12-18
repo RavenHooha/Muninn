@@ -6138,19 +6138,47 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
     // one being rung - writing a value with a meaning into a register
     // whose field is called ADDRESS is not a test, it is a second
     // message.
-    let canary = crate::gsp::GSP.at(regs::engine::QUEUE_HEAD + 8);
-    let before = card.read(canary);
-    card.write(canary, 0x5A5A_5A5A);
-    let echoed = card.read(canary);
-    card.write(canary, before);
-    if echoed == 0x5A5A_5A5A {
-        crate::println!("    host writes to the doorbell block are taken \
-            (queue one echoed the pattern)");
+    // Every doorbell but the one being rung, each with a different
+    // pattern.
+    //
+    // One canary answers "is the block locked". Several answer a
+    // better question: whether queue zero is special. A block that
+    // refuses every write and a block where only the live queue
+    // behaves differently are different problems, and one register
+    // cannot tell them apart. There are eight of these -
+    // NV_PGSP_QUEUE_HEAD__SIZE_1 - and seven of them are unused.
+    //
+    // The pattern differs per queue so that a register echoing its
+    // neighbour's value, or every read returning the last thing
+    // written anywhere, shows up as itself rather than as success.
+    let mut taken = 0;
+    let mut refused = 0;
+    for n in 1..8u64 {
+        let at = crate::gsp::GSP.at(regs::engine::QUEUE_HEAD + n * 8);
+        let before = card.read(at);
+        let pattern = 0x5A5A_0000 | (n as u32) << 8 | n as u32;
+        card.write(at, pattern);
+        let echoed = card.read(at);
+        card.write(at, before);
+        if echoed == pattern {
+            taken += 1;
+        } else {
+            refused += 1;
+            crate::println!("    queue {} was written {:#010x} and reads {}",
+                n, pattern, crate::nvidia::show(echoed));
+        }
+    }
+    if refused == 0 {
+        crate::println!("    all {} unused doorbells took a host write and gave \
+            it back, so the block is not locked.", taken);
+    } else if taken == 0 {
+        crate::println!("    NONE of the {} unused doorbells took a host write. \
+            The ring below will do nothing, and that would be why a call sits \
+            unread.", refused);
     } else {
-        crate::println!("    THE DOORBELL BLOCK IS NOT TAKING HOST WRITES - \
-            queue one was written 0x5a5a5a5a and reads {}. The ring below will \
-            do nothing, and that would be why a call sits unread.",
-            crate::nvidia::show(echoed));
+        crate::println!("    {} of the unused doorbells took a host write and {} \
+            did not, which is not a locked block and not a working one.",
+            taken, refused);
     }
 
     card.write(crate::gsp::GSP.at(regs::engine::QUEUE_HEAD), 0);
