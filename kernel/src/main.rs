@@ -1330,6 +1330,7 @@ fn devices(
             the_firmware_is_told_where_to_write();
             a_call_to_the_firmware_is_framed_right();
             the_firmware_s_preconditions_are_built_right();
+            the_queue_s_pointers_wrap();
         }
     }
 
@@ -8851,6 +8852,107 @@ fn the_firmware_s_preconditions_are_built_right() {
     check::record("the firmware's preconditions are built right", trouble.is_empty(),
         "the machine description at 664 bytes, the hypervisor not left saying \
          Xen, and the queue carrying both calls before the processor starts");
+    for t in &trouble {
+        serial_println!("  WRONG: {}", t);
+    }
+}
+
+/// The queue pointers wrap, and the ring distance is never a
+/// subtraction.
+///
+/// `msgqTxSubmitBuffers` and `msgqRxMarkConsumed` both keep their
+/// pointer modulo the slot count rather than letting it run on, and
+/// `msgqTxGetFreeSpace` reports no space at all for a pointer at or
+/// above the count - which is what a free-running counter looks like
+/// from the far end once it goes round. Ours ran on.
+fn the_queue_s_pointers_wrap() {
+    use crate::gsp::recv;
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    // A pointer moved past the end comes back to the start.
+    for (ptr, n, slots, want) in [
+        (0u32, 1u32, 63u32, 1u32),
+        (61, 1, 63, 62),
+        (62, 1, 63, 0),
+        (62, 2, 63, 1),
+        (0, 63, 63, 0),
+    ] {
+        if recv::advance(ptr, n, slots) != want {
+            trouble.push(alloc::format!("{} + {} of {} gave {}, wanted {}",
+                ptr, n, slots, recv::advance(ptr, n, slots), want));
+        }
+    }
+
+    // What is waiting to be read, including across the wrap.
+    for (write_ptr, read_ptr, slots, want) in [
+        (0u32, 0u32, 63u32, 0u32),
+        (2, 0, 63, 2),
+        (0, 62, 63, 1),
+        (1, 62, 63, 2),
+        (62, 0, 63, 62),
+    ] {
+        if recv::available(write_ptr, read_ptr, slots) != want {
+            trouble.push(alloc::format!("write {} read {} of {} had {} waiting, \
+                wanted {}", write_ptr, read_ptr, slots,
+                recv::available(write_ptr, read_ptr, slots), want));
+        }
+    }
+
+    // A ring holds one fewer than its slots, or full and empty would
+    // read the same.
+    if recv::room(0, 0, 63) != 62 {
+        trouble.push(alloc::format!("an empty ring of 63 had room for {}, wanted 62",
+            recv::room(0, 0, 63)));
+    }
+    if recv::room(62, 0, 63) != 0 {
+        trouble.push("a full ring reported room".into());
+    }
+    // And a pointer out of range is a broken queue, not a big number.
+    for (write_ptr, read_ptr) in [(63u32, 0u32), (0, 63), (999, 999)] {
+        if recv::available(write_ptr, read_ptr, 63) != 0
+            || recv::room(write_ptr, read_ptr, 63) != 0 {
+            trouble.push(alloc::format!("an out of range pointer ({}, {}) was \
+                treated as valid", write_ptr, read_ptr));
+        }
+    }
+    if recv::available(1, 0, 0) != 0 || recv::advance(1, 1, 0) != 0 {
+        trouble.push("a queue with no slots was not refused".into());
+    }
+
+    // Walking the whole ring twice lands back where it started, and
+    // never names a slot that does not exist.
+    let mut ptr = 0u32;
+    for _ in 0..126 {
+        ptr = recv::advance(ptr, 1, 63);
+        if ptr >= 63 {
+            trouble.push(alloc::format!("walking the ring reached slot {}", ptr));
+            break;
+        }
+    }
+    if ptr != 0 {
+        trouble.push(alloc::format!("two laps of the ring ended at {}", ptr));
+    }
+
+    // The names the log prints, including the one that was read as a
+    // failure when it is a normal part of starting up.
+    for (function, want) in [
+        (0x1001u32, "GSP_INIT_DONE"),
+        (0x101b, "GSP_SEND_USER_SHARED_DATA"),
+        (72, "GSP_SET_SYSTEM_INFO"),
+        (73, "SET_REGISTRY"),
+    ] {
+        if recv::name(function) != want {
+            trouble.push(alloc::format!("{:#x} is called {}, wanted {}",
+                function, recv::name(function), want));
+        }
+    }
+    if !recv::is_event(0x101b) || !recv::is_event(0x1001) || recv::is_event(72) {
+        trouble.push("an event was not told apart from a call".into());
+    }
+
+    check::record("the queue's pointers wrap", trouble.is_empty(),
+        "a ring of 63 walked twice round, the distance measured across the \
+         wrap, and a pointer out of range refused rather than believed");
     for t in &trouble {
         serial_println!("  WRONG: {}", t);
     }

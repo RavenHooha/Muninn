@@ -4668,6 +4668,10 @@ fn stuff_the_queue(d: &crate::pci::Device, block_at: u64) -> bool {
     // Both into the queue, back to back, and the pointer moved once
     // at the end. Nothing is reading it yet, so the ordering is for
     // our own sake rather than the firmware's.
+    let slots = unsafe {
+        core::ptr::read_volatile(
+            (command_at + crate::gsp::tx::MSG_COUNT as u64) as *const u32)
+    };
     let mut write_ptr = 0u32;
     for (what, function, call) in [
         ("the machine", send::GSP_SET_SYSTEM_INFO, &info[..info_len]),
@@ -4680,7 +4684,7 @@ fn stuff_the_queue(d: &crate::pci::Device, block_at: u64) -> bool {
         };
         crate::println!("    {} into slot {} as {} slot(s), {} bytes",
             what, write_ptr, used, call.len());
-        write_ptr = write_ptr.wrapping_add(used as u32);
+        write_ptr = crate::gsp::recv::advance(write_ptr, used as u32, slots);
     }
 
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -4914,34 +4918,116 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
         crate::println!("  it spoke after {} ms.", crate::time::ms_since(began));
     }
 
-    // The first element, read as the header this file already
-    // describes rather than as bytes.
-    let element = block_at + status_at + crate::gsp::PAGE as u64;
-    let word = |off: usize| -> u32 {
-        unsafe { core::ptr::read_volatile(at(element + off as u64) as *const u32) }
-    };
-    crate::println!("  the first message: checksum {:#010x}, sequence {}, \
-        elements {}", word(crate::gsp::element::CHECKSUM),
-        word(crate::gsp::element::SEQ_NUM), word(crate::gsp::element::ELEM_COUNT));
-    let rpc = crate::gsp::element::RPC;
-    crate::println!("  its rpc: signature {:#010x}, length {}, function {}, \
-        result {:#x}",
-        word(rpc + crate::gsp::rpc::SIGNATURE),
-        word(rpc + crate::gsp::rpc::LENGTH),
-        word(rpc + crate::gsp::rpc::FUNCTION),
-        word(rpc + crate::gsp::rpc::RESULT));
-    let function = word(rpc + crate::gsp::rpc::FUNCTION);
-    if function == crate::gsp::send::GSP_INIT_DONE {
-        crate::println!("  which is GSP_INIT_DONE - the firmware is up and \
-            ready to be used.");
-        // Tell it we have read that, then say who we are.
-        mark_as_read(block_at, &plan, moved);
-        say_hello(card, block_at, &plan);
-    } else {
-        crate::println!("  which is not GSP_INIT_DONE ({}), so something else \
-            happened first.", crate::gsp::send::GSP_INIT_DONE);
-        read_the_firmware_s_log(regions_at);
+    // And now read everything it has to say until it greets us.
+    //
+    // The firmware does not answer and stop. It posts events as it
+    // comes up and the greeting arrives somewhere after them - on
+    // this card, after a GSP_SEND_USER_SHARED_DATA. Reading the first
+    // message and judging it was how this read 0x101b as "something
+    // else happened first" when nothing had gone wrong at all.
+    if !drain_until_greeted(block_at, status_at, &plan, regions_at) {
+        return;
     }
+    say_hello(card, block_at, &plan);
+}
+
+/// Read the firmware's queue until it says it is ready.
+///
+/// Every message is checked the way the far end checks ours - the
+/// whole element exclusive-ored to zero, and a sequence number that
+/// counts up by one - then consumed by moving our read pointer on and
+/// publishing it. `GSP_INIT_DONE` is consumed too; it is simply the
+/// one that ends the loop.
+fn drain_until_greeted(block_at: u64, status_at: u64,
+                       plan: &crate::gsp::shared::Plan, regions_at: u64) -> bool {
+    use crate::gsp::{element, recv, rpc, send, tx, PAGE};
+
+    let at = |phys: u64| -> u64 { crate::memory::phys_offset().as_u64() + phys };
+    let queue = at(block_at + status_at);
+    let header = |off: usize| -> u32 {
+        unsafe { core::ptr::read_volatile((queue + off as u64) as *const u32) }
+    };
+    let slots = header(tx::MSG_COUNT);
+    let entries = queue + header(tx::ENTRY_OFF) as u64;
+    if slots == 0 {
+        crate::println!("  its queue has no slots.");
+        return false;
+    }
+
+    let mut read_ptr = 0u32;
+    let mut expect_seq = 0u32;
+    let began = crate::time::cycles();
+    let mut seen = 0;
+
+    while crate::time::ms_since(began) < 20000 {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let write_ptr = header(tx::WRITE_PTR);
+        if recv::available(write_ptr, read_ptr, slots) == 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+
+        let slot = entries + read_ptr as u64 * PAGE as u64;
+        let word = |off: usize| -> u32 {
+            unsafe { core::ptr::read_volatile((slot + off as u64) as *const u32) }
+        };
+        let count = word(element::ELEM_COUNT);
+        if count == 0 || count > 16 {
+            crate::println!("  a message claims {} slots. Stopping.", count);
+            read_the_firmware_s_log(regions_at);
+            return false;
+        }
+        // Checked before it is believed, over however many slots it
+        // says it occupies. An element that runs past the end of the
+        // ring is read as one run here, which the far end does not
+        // do - it would need joining from both ends first.
+        if read_ptr + count > slots {
+            crate::println!("  a message wraps the end of the ring, which is \
+                not read yet. Stopping.");
+            return false;
+        }
+        let bytes = unsafe {
+            core::slice::from_raw_parts(slot as *const u8, count as usize * PAGE as usize)
+        };
+        if !send::verify(bytes) {
+            crate::println!("  a message did not verify. Stopping.");
+            read_the_firmware_s_log(regions_at);
+            return false;
+        }
+        let sequence = word(element::SEQ_NUM);
+        if sequence != expect_seq {
+            crate::println!("  a message is sequence {}, expected {}.",
+                sequence, expect_seq);
+        }
+
+        let function = word(element::RPC + rpc::FUNCTION);
+        let length = word(element::RPC + rpc::LENGTH);
+        crate::println!("    {} ({:#x}), {} bytes, result {:#x}",
+            recv::name(function), function, length,
+            word(element::RPC + rpc::RESULT));
+        if !recv::is_event(function) && function != send::SET_GUEST_SYSTEM_INFO {
+            crate::println!("      which is not something the firmware raises \
+                by itself.");
+        }
+
+        // Consumed, whatever it was. Both pointers are kept modulo
+        // the slot count rather than running on for ever.
+        read_ptr = recv::advance(read_ptr, count, slots);
+        expect_seq = expect_seq.wrapping_add(1);
+        seen += 1;
+        mark_as_read(block_at, plan, read_ptr);
+
+        if function == send::GSP_INIT_DONE {
+            crate::println!("  GSP_INIT_DONE after {} message(s) in {} ms - the \
+                firmware is up and ready to be used.",
+                seen, crate::time::ms_since(began));
+            return true;
+        }
+    }
+
+    crate::println!("  {} message(s) read in 20000 ms and no GSP_INIT_DONE.", seen);
+    read_the_firmware_s_log(regions_at);
+    false
 }
 
 /// Record how much of the firmware's queue we have read.
@@ -5234,7 +5320,7 @@ fn say_hello(card: &crate::nvidia::Card, block_at: u64,
     unsafe {
         core::ptr::write_volatile(
             (command_at + tx::WRITE_PTR as u64) as *mut u32,
-            write_ptr.wrapping_add(used as u32));
+            crate::gsp::recv::advance(write_ptr, used as u32, slots));
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 

@@ -2144,3 +2144,100 @@ pub mod registry {
         Some(BYTES)
     }
 }
+
+// ---- listening ------------------------------------------------------
+
+/// Reading the firmware's side of the link.
+///
+/// The firmware does not answer a question and stop. It posts events
+/// as it starts up, in order, and the greeting that says it is ready
+/// comes somewhere after them - on this card, after a
+/// `GSP_SEND_USER_SHARED_DATA`. Reading one message and judging it is
+/// not enough; the queue has to be drained until the greeting turns
+/// up, which is what `_kgspRpcDrainEvents` does.
+pub mod recv {
+    /// How many slots are waiting to be read.
+    ///
+    /// Both pointers are kept *modulo* the slot count rather than
+    /// free-running, so this is a ring distance and never a
+    /// subtraction. `msgqTxGetFreeSpace` treats a pointer at or above
+    /// the count as a broken queue and reports no space at all, which
+    /// is what a free-running counter would eventually look like from
+    /// the far end.
+    pub fn available(write_ptr: u32, read_ptr: u32, slots: u32) -> u32 {
+        if slots == 0 || write_ptr >= slots || read_ptr >= slots {
+            return 0;
+        }
+        (write_ptr + slots - read_ptr) % slots
+    }
+
+    /// Move a pointer on by `n` slots, wrapping.
+    pub fn advance(ptr: u32, n: u32, slots: u32) -> u32 {
+        if slots == 0 {
+            return 0;
+        }
+        (ptr + n) % slots
+    }
+
+    /// How much room is left for us to write into.
+    ///
+    /// One slot is always held back: a full ring and an empty one
+    /// would otherwise have the same two pointers.
+    pub fn room(write_ptr: u32, read_ptr: u32, slots: u32) -> u32 {
+        if slots == 0 || write_ptr >= slots || read_ptr >= slots {
+            return 0;
+        }
+        (read_ptr + slots - write_ptr - 1) % slots
+    }
+
+    /// What a function number is called, for the log.
+    ///
+    /// Events are everything from 0x1000 up, and they are the ones
+    /// that arrive unasked. The handful of call numbers below that
+    /// are the ones this driver sends.
+    pub fn name(function: u32) -> &'static str {
+        match function {
+            1 => "SET_GUEST_SYSTEM_INFO",
+            65 => "GET_GSP_STATIC_INFO",
+            72 => "GSP_SET_SYSTEM_INFO",
+            73 => "SET_REGISTRY",
+            0x1000 => "FIRST_EVENT",
+            0x1001 => "GSP_INIT_DONE",
+            0x1002 => "GSP_RUN_CPU_SEQUENCER",
+            0x1003 => "POST_EVENT",
+            0x1004 => "RC_TRIGGERED",
+            0x1005 => "MMU_FAULT_QUEUED",
+            0x1006 => "OS_ERROR_LOG",
+            0x1007 => "RG_LINE_INTR",
+            0x1008 => "GPUACCT_PERFMON_UTIL_SAMPLES",
+            0x1009 => "SIM_READ",
+            0x100a => "SIM_WRITE",
+            0x100b => "SEMAPHORE_SCHEDULE_CALLBACK",
+            0x100c => "UCODE_LIBOS_PRINT",
+            0x100d => "VGPU_GSP_PLUGIN_TRIGGERED",
+            0x100e => "PERF_GPU_BOOST_SYNC_LIMITS_CALLBACK",
+            0x100f => "PERF_BRIDGELESS_INFO_UPDATE",
+            0x1010 => "VGPU_CONFIG",
+            0x1011 => "DISPLAY_MODESET",
+            0x1012 => "EXTDEV_INTR_SERVICE",
+            0x1013 => "NVLINK_INBAND_RECEIVED_DATA_256",
+            0x1014 => "NVLINK_INBAND_RECEIVED_DATA_512",
+            0x1015 => "NVLINK_INBAND_RECEIVED_DATA_1024",
+            0x1016 => "NVLINK_INBAND_RECEIVED_DATA_2048",
+            0x1017 => "NVLINK_INBAND_RECEIVED_DATA_4096",
+            0x1018 => "TIMED_SEMAPHORE_RELEASE",
+            0x1019 => "NVLINK_IS_GPU_DEGRADED",
+            0x101a => "PFM_REQ_HNDLR_STATE_SYNC_CALLBACK",
+            0x101b => "GSP_SEND_USER_SHARED_DATA",
+            0x101c => "NVLINK_FAULT_UP",
+            0x101d => "GSP_LOCKDOWN_NOTICE",
+            0x101e => "MIG_CI_CONFIG_UPDATE",
+            _ => "unknown",
+        }
+    }
+
+    /// Whether a function number is one the firmware raises by itself.
+    pub fn is_event(function: u32) -> bool {
+        (0x1000..0x101f).contains(&function)
+    }
+}

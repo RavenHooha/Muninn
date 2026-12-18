@@ -1790,3 +1790,78 @@ Caught by reading the enum rather than assuming, which only happened
 because the whole structure was being transcribed field by field. In a
 buffer that is deliberately mostly zeros there is nothing to make one
 wrong zero look different from all the right ones.
+
+## The same mistake again, one commit later
+
+The entry above this one is about printing a guess as a finding. The
+very next hardware boot produced:
+
+```
+which is not GSP_INIT_DONE (4097), so something else happened first.
+```
+
+Function 0x101b is `GSP_SEND_USER_SHARED_DATA`. Nothing else happened
+first. It is a routine event the firmware posts while starting up, and
+the greeting comes after it. `_kgspRpcDrainEvents` loops, handling
+whatever arrives, until the one it is waiting for turns up; I had
+written a one-shot read that took the first message, compared it
+against the one I wanted, and reported the difference as a problem.
+
+So the shape is identical to the previous entry - a line that explains
+away an observation, written in the same voice as the checked lines
+around it - and it was written *while documenting that exact habit*.
+Knowing the name of a failure mode does not stop it. What stops it is
+not having anywhere to put the guess: the log now prints the event's
+name and number and nothing about what it means.
+
+Worth noting what was not wrong: the card had done everything asked of
+it. Both stuffed messages read, its queue header matching ours field
+for field, and it spoke after 793 ms.
+
+## A pointer that runs on in a ring that wraps
+
+Our write pointer did `wrapping_add` on a `u32` - free-running, with
+the slot worked out as `pointer % slots` at the point of use. That is
+a perfectly reasonable ring, and it is not the one at the other end of
+this link.
+
+`msgqTxSubmitBuffers` and `msgqRxMarkConsumed` both keep the pointer
+itself modulo the slot count:
+
+```c
+pQueue->tx.writePtr += n;
+if (pQueue->tx.writePtr >= pQueue->tx.msgCount)
+    pQueue->tx.writePtr -= pQueue->tx.msgCount;
+```
+
+and `msgqTxGetFreeSpace` returns **zero** for a pointer at or above
+the count - it reads an out-of-range pointer as a broken queue rather
+than as a number to take a modulus of. A free-running counter looks
+exactly like that from the far end, the first time it goes round.
+
+Which it would have, on message sixty-four, having worked perfectly
+for sixty-three. Found by reading `msgq.c` for something else
+entirely, not by anything failing.
+
+## A check that cried wolf
+
+The boot log said `c7fbafe+changes`. `STAGED.TXT` said
+`d4777ba+changes`. The rule - the third line of a boot log must match
+what was staged, or something else booted - is there because a boot
+that tests the wrong kernel and says nothing is the most expensive
+mistake available here.
+
+The kernel was fine. It had been built at 08:12 with the fixes in the
+working tree; the commit went in at 08:16. `build.rs` bakes in what
+git said at *compile* time and `stick.py` wrote what git said at
+*staging* time, and between those two moments something was committed.
+Both numbers were right about different instants.
+
+The cost was not a wasted boot. It was ten minutes spent establishing
+that a kernel was not stale, at the start of a session where the
+actual question was interesting. A check that produces false alarms is
+worse than no check, because the next real one gets argued with.
+
+`stick.py` now reads the stamp out of the binary it is about to copy
+and refuses to stage when that disagrees with the tree, rather than
+reporting a stamp the kernel will not print.

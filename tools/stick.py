@@ -17,6 +17,7 @@ against its own sources first, and verifies the bytes afterwards.
 """
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -115,6 +116,39 @@ def build_stamp():
     return f"{commit}+changes" if dirty else commit
 
 
+def baked_stamp(path, expect):
+    """The stamp the kernel will actually print, read out of the kernel.
+
+    `build_stamp` asks git what the tree looks like *now*. The kernel
+    prints what `build.rs` baked in when it was *compiled*. Those are
+    the same answer right up until something is committed between the
+    build and the staging, and then STAGED.TXT says one commit and the
+    boot log says the one before it.
+
+    That happened, and the cost was not a wasted boot - the binary was
+    fine, it held the right code - but a false alarm that read exactly
+    like the real failure this whole mechanism exists to catch. Ten
+    minutes went on establishing that the kernel was not stale. A check
+    that cries wolf is worse than no check, because the next real one
+    is argued with.
+
+    So: confirm the expected stamp is in the binary. If it is not,
+    find what is, and say so.
+    """
+    try:
+        with open(path, "rb") as f:
+            image = f.read()
+    except OSError:
+        return None
+    if expect.encode("ascii") in image:
+        return expect
+    # Not there. Find the stamp that is, so the message can name it.
+    found = re.findall(rb"\b[0-9a-f]{7,12}\+changes\b", image)
+    if not found:
+        found = [m for m in re.findall(rb"\b[0-9a-f]{7}\b", image)]
+    return found[0].decode("ascii") if found else "unreadable"
+
+
 def digest(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -189,6 +223,12 @@ def main():
     # boot; it is here so that afterwards the boot log's own stamp can
     # be held against it.
     stamp = build_stamp()
+    baked = baked_stamp(os.path.join(ROOT, PIECES[0][1]), stamp)
+    if baked != stamp:
+        print(f"the tree says {stamp} but the kernel was built from {baked}.")
+        print("the binary is older than the commit - what boots would print the")
+        print("second of those, and STAGED.TXT would have claimed the first.")
+        sys.exit("run `cargo run -p xtask` to rebuild, then stage again")
     note = (f"{stamp}\n"
             f"staged {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}\n"
             f"kernel {digest(os.path.join(ROOT, PIECES[0][1]))}\n")
