@@ -4031,6 +4031,31 @@ fn reset_the_falcon(card: &crate::nvidia::Card, e: crate::gsp::Engine) -> bool {
         crate::println!("  the engine register did not answer.");
         return false;
     }
+
+    // Ask first whether it is ready to be reset.
+    //
+    // `kflcnPreResetWait_GA10X` polls `HWCFG2_RESET_READY` before
+    // touching the reset, and resets anyway if it never arrives - the
+    // timeout path returns NV_OK and simply breaks out. So this is a
+    // courtesy rather than a gate, which is why it is not fatal here
+    // either; it was missing entirely, and an engine reset issued
+    // while the engine says it is not ready is the kind of thing that
+    // works until it does not.
+    let began = crate::time::cycles();
+    let mut ready = false;
+    while crate::time::ms_since(began) < 150 {
+        let v = card.read(hwcfg2);
+        if crate::nvidia::answered(v) && v & regs::falcon::RESET_READY != 0 {
+            ready = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !ready {
+        crate::println!("  it never said it was ready to reset; resetting anyway, \
+            which is what the vendor does too.");
+    }
+
     card.write(engine, was | 1);
     for _ in 0..64 {
         let _ = card.read(engine);
@@ -4338,13 +4363,26 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     }
     staged[at..at + 384].copy_from_slice(&signatures[index * 384..index * 384 + 384]);
 
+    // Is the card's clock running, and is it where we think it is?
+    //
+    // `kgspInitRm` writes the wall clock into the card's nanosecond
+    // timer before the firmware is loaded, and we have never done it.
+    // The addresses are not in the published headers - only
+    // ALARM_INTR is - so they are read and checked here rather than
+    // written to. A clock will be counting; a wrong address will not.
+    look_at_the_card_s_clock(card);
+
     // ---- what the booter is being asked to install -------------------
     //
     // All of this is in our memory and none of it touches the card.
     // If any of it is not right the run stops here, which is cheaper
     // than a run that starts an engine first.
+    let app_version;
     layout_address = match build_the_firmware_layout(card, region, region_end) {
-        Some(at) => Some(at),
+        Some((at, version)) => {
+            app_version = version;
+            Some(at)
+        }
         None => return,
     };
 
@@ -4573,7 +4611,15 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     } else {
         crate::println!("  the booter reports error {:#010x}.", mailbox0);
     }
-    crate::println!("  the firmware processor's OS register reads {:#010x}",
+    // What the firmware is told it is running, which GA102 does and
+    // Turing does not: `kgspBootstrapRiscvOSEarly_GA102` writes the
+    // boot ucode descriptor's `appVersion` into `FALCON_OS` after the
+    // booter has finished. On this release that number is zero, so
+    // the write changes nothing - but the step was missing rather
+    // than deliberately skipped, and a later firmware would notice.
+    card.write(crate::gsp::GSP.at(regs::falcon::OS), app_version);
+    crate::println!("  the firmware processor is told it is version {:#x}, and \
+        its OS register reads {:#010x}", app_version,
         card.read(crate::gsp::GSP.at(regs::falcon::OS)));
 
     // And whether it has said anything.
@@ -5238,6 +5284,55 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
     true
 }
 
+/// Read the card's nanosecond clock twice and say whether it is one.
+///
+/// Read-only, and deliberately so. `tmrSetCurrentTime` writes the wall
+/// clock into `PTIMER_TIME_1` then `TIME_0` before the firmware is
+/// loaded - the write to the low half is what loads the pair - and
+/// this host has never done it. But those two addresses are not in any
+/// header NVIDIA publishes; the open ones carry `ALARM_INTR` at 0x9140
+/// for this whole block and nothing else.
+///
+/// So the address is checked before it is trusted. A nanosecond clock
+/// read twice across a known wait will have advanced by about that
+/// many nanoseconds, which no unrelated register will do. Once the
+/// log says it has, writing to it is a decision about a known address
+/// rather than a poke at a guessed one.
+fn look_at_the_card_s_clock(card: &crate::nvidia::Card) {
+    use crate::gsp::ptimer;
+
+    let read = || -> u64 {
+        // The low half first, then the high. A clock read the other
+        // way round can roll over between the two halves and give a
+        // value four seconds out.
+        let lo = card.read(ptimer::TIME_0);
+        let hi = card.read(ptimer::TIME_1);
+        ptimer::nanoseconds(lo, hi)
+    };
+    let first = read();
+    if !crate::nvidia::answered((first & 0xFFFF_FFFF) as u32) {
+        crate::println!("  the clock's address does not answer - nothing is \
+            written to it.");
+        return;
+    }
+    const OVER_US: u64 = 2000;
+    crate::time::spin_us(OVER_US);
+    let second = read();
+    let ticks = second.wrapping_sub(first);
+
+    crate::println!("  the card's clock reads {} then {} - {} tick(s) over {} us",
+        first, second, ticks, OVER_US);
+    if ptimer::looks_like_nanoseconds(ticks, OVER_US) {
+        crate::println!("    which is a nanosecond clock, running. It is {} ms \
+            since the card was started.", second / 1_000_000);
+        crate::println!("    the wall clock is not written to it yet - the address \
+            is now confirmed, so that is a decision and not a guess.");
+    } else {
+        crate::println!("    which is not a nanosecond clock. Either the address \
+            is wrong or the counter is stopped, and nothing is written to it.");
+    }
+}
+
 /// Clear whatever the firmware is signalling, before acting on it.
 ///
 /// Two bits matter. `SWGEN0` is the firmware saying it has put
@@ -5519,7 +5614,7 @@ fn read_the_firmware_s_log(regions_at: u64) {
 /// Returns the physical address of that structure, which is what the
 /// booter reads out of its mailboxes.
 fn build_the_firmware_layout(card: &crate::nvidia::Card,
-                             region: u64, region_end: u64) -> Option<u64> {
+                             region: u64, region_end: u64) -> Option<(u64, u32)> {
     use crate::gsp::{bootloader, radix3_build, radix3_plan, wpr, Layout};
 
     let fetch = |name: &str| -> Option<alloc::vec::Vec<u8>> {
@@ -5672,7 +5767,7 @@ fn build_the_firmware_layout(card: &crate::nvidia::Card,
 
     crate::println!("  the structure is at {:#x}, magic {:#x}", meta_at,
         u64::from_le_bytes(meta[0..8].try_into().unwrap()));
-    Some(meta_at)
+    Some((meta_at, boot.app_version))
 }
 
 /// Say the first thing.

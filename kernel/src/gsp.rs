@@ -789,6 +789,44 @@ pub mod booter {
 /// answers data. They are all in NVIDIA's published headers, and two of
 /// them put names to addresses that had been floating around this work
 /// as bare numbers.
+/// The card's own nanosecond clock.
+///
+/// `tmrSetCurrentTime` writes the wall clock here before the firmware
+/// is loaded - the high half first, then the low half, because writing
+/// the low half is what loads the pair. NVIDIA's own comment says the
+/// real time of day is not really needed, so what matters is that it
+/// is running and not that it is right.
+///
+/// These two addresses are **not** in the published headers, which
+/// carry only `NV_PTIMER_ALARM_INTR` at 0x9140 for this block. They
+/// are read and checked before anything is written to them: a clock
+/// at this address will be counting nanoseconds, which is a thing that
+/// can be confirmed by reading it twice. Writing a guessed address on
+/// a card that is driving a display is how this work has agreed not to
+/// behave.
+pub mod ptimer {
+    pub const TIME_0: u64 = 0x0000_9400;
+    pub const TIME_1: u64 = 0x0000_9410;
+
+    /// Put the two halves together. `TIME_0` is the low half.
+    pub fn nanoseconds(lo: u32, hi: u32) -> u64 {
+        ((hi as u64) << 32) | lo as u64
+    }
+
+    /// Whether a measured tick rate looks like a nanosecond clock.
+    ///
+    /// Generous either way: the host's own wait is only accurate to a
+    /// few per cent, and the question being asked is "is this a clock
+    /// at all", not "how fast is it".
+    pub fn looks_like_nanoseconds(ticks: u64, over_us: u64) -> bool {
+        if over_us == 0 || ticks == 0 {
+            return false;
+        }
+        let want = over_us * 1000;
+        ticks > want / 2 && ticks < want * 2
+    }
+}
+
 pub mod gfw {
     /// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05(0)`, which NVIDIA's
     /// addendum also calls `GFW_BOOT`. The low eight bits count the
