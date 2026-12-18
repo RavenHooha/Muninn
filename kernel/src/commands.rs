@@ -3830,32 +3830,78 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
         to {:#x}", state, yes_no(aliased), start_at);
     card.write(start_at, regs::falcon::STARTCPU);
 
-    // Wait for it to stop. A second is far longer than this takes and
-    // far shorter than a person will wait before deciding the machine
-    // is gone.
+    // Whether it ran at all, which is a different question from
+    // whether it halted.
+    //
+    // A falcon is halted before it is started. Waiting for the halted
+    // bit to be set therefore returns immediately whether the core ran
+    // or not, and the first version of this did exactly that: it
+    // reported "it halted after 1 ms" about a core that had never
+    // left the state it was already in. The honest test is whether the
+    // bit ever cleared.
     let began = crate::time::cycles();
-    let mut halted = false;
-    let mut state = 0;
-    while crate::time::ms_since(began) < 1000 {
-        state = card.read(cpuctl);
-        if crate::nvidia::answered(state) && state & regs::falcon::HALTED != 0 {
-            halted = true;
+    let mut ran = false;
+    let mut seen = 0;
+    while crate::time::ms_since(began) < 50 {
+        seen = card.read(cpuctl);
+        if crate::nvidia::answered(seen) && seen & regs::falcon::HALTED == 0 {
+            ran = true;
             break;
         }
         core::hint::spin_loop();
     }
-    let took = crate::time::ms_since(began);
+    let started_in = crate::time::ms_since(began);
 
+    // And then for it to finish, if it started.
+    let mut took = 0;
+    let mut state = seen;
+    if ran {
+        let began = crate::time::cycles();
+        let mut halted = false;
+        while crate::time::ms_since(began) < 1000 {
+            state = card.read(cpuctl);
+            if crate::nvidia::answered(state) && state & regs::falcon::HALTED != 0 {
+                halted = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        took = crate::time::ms_since(began);
+        crate::println!("  it started in {} ms and {} after {} ms, CPUCTL {:#010x}",
+            started_in,
+            if halted { "halted" } else { "was still running" }, took, state);
+    } else {
+        crate::println!("  the halted bit never cleared in 50 ms - CPUCTL {:#010x}. \
+            The core did not start.", seen);
+    }
+
+    // Everything the card will say about why, whether it ran or not.
     let mailbox0 = card.read(regs::at(regs::falcon::MAILBOX0));
     let mailbox1 = card.read(regs::at(regs::falcon::MAILBOX1));
-    if !halted {
-        crate::println!("  it did not halt within a second - CPUCTL {}",
-            crate::nvidia::show(state));
-        crate::println!("  mailboxes {:#010x} {:#010x}", mailbox0, mailbox1);
-        return;
-    }
-    crate::println!("  it halted after {} ms, CPUCTL {:#010x}", took, state);
     crate::println!("  mailboxes {:#010x} {:#010x}", mailbox0, mailbox1);
+    crate::println!("  OS {:#010x}, DEBUGINFO {:#010x}, IRQSTAT {:#010x}",
+        card.read(regs::at(regs::falcon::OS)),
+        card.read(regs::at(regs::falcon::DEBUGINFO)),
+        card.read(regs::at(regs::falcon::IRQSTAT)));
+
+    // What the boot rom was told, read back. These were written and
+    // never checked, and a write that is refused on this card is
+    // silent - which has been the lesson of the whole evening.
+    crate::println!("  the boot rom now reads: signature at {:#010x}, mask {:#010x}, \
+        ucode id {:#010x}, algorithm {:#010x}",
+        card.read(regs::at_second(regs::brom::PARAADDR)),
+        card.read(regs::at_second(regs::brom::ENGIDMASK)),
+        card.read(regs::at_second(regs::brom::CURR_UCODE_ID)),
+        card.read(regs::at_second(regs::brom::MOD_SEL)));
+    crate::println!("  privilege errors: stat {:#010x} info {:#010x} addr {:#010x}",
+        card.read(regs::at_second(regs::riscv::PRIV_ERR_STAT)),
+        card.read(regs::at_second(regs::riscv::PRIV_ERR_INFO)),
+        card.read(regs::at_second(regs::riscv::PRIV_ERR_ADDR)));
+
+    if !ran {
+        crate::println!("  nothing ran, so nothing below is a result - it is the \
+            state the card was left in.");
+    }
 
     // ---- and what it did ---------------------------------------------
     let result = card.read(fwsec::RESULT_SCRATCH);
