@@ -3681,19 +3681,48 @@ fn fwsec_run(card: &crate::nvidia::Card, which_signature: Option<u32>) {
     if !reset_the_falcon(card) {
         return;
     }
+    if !switch_to_falcon(card) {
+        return;
+    }
 
     // Stop it demanding a context for its transfers, and point its
     // first aperture at memory of ours, addressed physically.
+    //
+    // Both reads are checked before either write. The first attempt at
+    // this did not check them: it read 0xbadf5620 from the aperture
+    // register, printed that, and wrote to it anyway - because the
+    // core had come out of reset as a RISC-V and the falcon's DMA
+    // registers are not decoded in that mode. The writes went nowhere,
+    // the transfer then had nothing to work with, and the failure
+    // surfaced three steps later as a transfer that would not finish.
+    // The value that explained it was on the screen the whole time.
     let dmactl = regs::at(regs::falcon::DMACTL);
-    card.write(dmactl, card.read(dmactl) & !1);
     let transcfg = regs::at_fbif(regs::fbif::TRANSCFG);
-    let mut cfg = card.read(transcfg);
+    let (before_dma, before_cfg) = (card.read(dmactl), card.read(transcfg));
+    if !crate::nvidia::answered(before_dma) || !crate::nvidia::answered(before_cfg) {
+        crate::println!("  the transfer registers do not answer - DMACTL {}, \
+            aperture {}", crate::nvidia::show(before_dma),
+            crate::nvidia::show(before_cfg));
+        crate::println!("  nothing has been written to them. Stopping.");
+        return;
+    }
+
+    card.write(dmactl, before_dma & !1);
+    let mut cfg = before_cfg;
     cfg &= !0x3;
     cfg |= regs::fbif::TARGET_COHERENT_SYSMEM;
     cfg |= regs::fbif::MEM_TYPE_PHYSICAL;
     card.write(transcfg, cfg);
-    crate::println!("  aperture 0 now reads {:#010x}, memory for it at {:#x}",
-        card.read(transcfg), phys);
+
+    // And read both back, because a write that is refused is silent.
+    let (after_dma, after_cfg) = (card.read(dmactl), card.read(transcfg));
+    crate::println!("  DMACTL {:#010x} -> {:#010x}, aperture 0 {:#010x} -> {:#010x}",
+        before_dma, after_dma, before_cfg, after_cfg);
+    if after_cfg != cfg || after_dma & 1 != 0 {
+        crate::println!("  they did not take those values. Stopping.");
+        return;
+    }
+    crate::println!("  memory for the transfer at {:#x}", phys);
 
     // The instruction half, then the data half.
     if !dma_into_falcon(card, phys, desc.imem_phys, desc.imem_virt,
@@ -3812,6 +3841,55 @@ fn reset_the_falcon(card: &crate::nvidia::Card) -> bool {
         core::hint::spin_loop();
     }
     crate::println!("  it did not finish scrubbing within 150 ms.");
+    false
+}
+
+/// Put the core back into falcon mode, which is how FWSEC must run.
+///
+/// A reset does not leave this part where it was found. It comes back
+/// with the RISC-V core selected and its configuration not yet valid,
+/// and in that state the falcon's own control, DMA and aperture
+/// registers are not decoded - they answer `0xbadf....`, the same as a
+/// block that is not there. Engine-level registers like `HWCFG2` and
+/// the reset itself keep answering throughout, which is what makes the
+/// half-dead window confusing to read.
+///
+/// `kflcnSwitchToFalcon_GA102`: write the core select field as falcon
+/// and wait for the part to report its configuration valid again. Its
+/// comment notes this also releases privilege lockdown, which fits
+/// what this card does - it refuses host writes until it has been
+/// reset.
+fn switch_to_falcon(card: &crate::nvidia::Card) -> bool {
+    use crate::gsp::regs;
+    let at = regs::at_second(regs::riscv::BCR_CTRL);
+
+    let bcr = card.read(at);
+    if !crate::nvidia::answered(bcr) {
+        crate::println!("  the boot configuration register did not answer.");
+        return false;
+    }
+    if bcr & regs::riscv::CORE_IS_RISCV == 0 {
+        crate::println!("  the falcon core is already selected (BCR {:#010x})", bcr);
+        return true;
+    }
+
+    // Core select falcon is zero, and nothing else in the register is
+    // ours to set here.
+    card.write(at, 0);
+    let began = crate::time::cycles();
+    while crate::time::ms_since(began) < 100 {
+        let now = card.read(at);
+        if crate::nvidia::answered(now)
+            && now & regs::riscv::CORE_IS_RISCV == 0
+            && now & regs::riscv::BCR_VALID != 0 {
+            crate::println!("  switched to the falcon core in {} ms, BCR {:#010x}",
+                crate::time::ms_since(began), now);
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    crate::println!("  it would not switch to the falcon core - BCR {}",
+        crate::nvidia::show(card.read(at)));
     false
 }
 
