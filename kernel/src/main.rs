@@ -1324,6 +1324,7 @@ fn devices(
             the_processor_s_registers_are_where_the_headers_say();
             the_booter_s_descriptor_adds_up();
             the_rom_s_chain_is_followed_to_its_end();
+            the_microcode_s_instructions_are_built_right();
         }
     }
 
@@ -3625,51 +3626,60 @@ fn firmware_bytecode(
             // the same twice, and a misread period gives the wrong
             // elapsed time.
             h.start();
-            let tsc_before = time::cycles();
-            let before = h.counter();
-            time::spin_ms(50);
-            let after = h.counter();
-            let tsc_after = time::cycles();
-            let elapsed_ns = h.to_nanos(after.wrapping_sub(before));
 
-            // What the other clock made of the same interval. The wait
-            // asks for 50 ms and does not always get it: under a
-            // hypervisor the host can take the core away mid-spin, and
-            // then the wait is longer than it was asked for. Measuring
-            // the interval on both clocks means a stolen moment lands
-            // on each of them equally and cancels.
+            // Several short windows, and the closest agreement wins.
             //
-            // The old form compared the HPET against the nominal 50 ms
-            // and allowed ten per cent, which is a tolerance on the
-            // host's scheduling rather than on the timer. It passed
-            // thirteen runs at 50 to 53 ms and failed the fourteenth at
-            // 55.3, on a machine that happened to be busy - no timer
-            // misbehaved, and the check said one had.
-            let tsc_hz = time::hz();
-            let tsc_ns = if tsc_hz > 0 {
-                (tsc_after.wrapping_sub(tsc_before)) as u128 * 1_000_000_000u128
-                    / tsc_hz as u128
-            } else {
-                0
-            };
+            // The version before this measured the cycle counter across
+            // the same wait and compared the two, on the reasoning that
+            // a stolen moment would land on both clocks equally. It
+            // does not, and the reasoning was circular besides:
+            // `spin_ms` is itself driven by the cycle counter, so that
+            // side reads 50 ms by construction however long the wait
+            // really took. The run that showed it up reported the HPET
+            // at 62 ms and the cycle counter at 50 - a clock measured
+            // against itself, dressed up as two clocks agreeing.
+            //
+            // What actually happens under this hypervisor is that the
+            // guest's cycle counter stops while the guest is off the
+            // processor and the emulated timer keeps tracking the
+            // host's wall clock, so the two legitimately diverge by
+            // however long the guest was descheduled. No tolerance
+            // makes that go away, because it is a fact about the host
+            // and not about the timer.
+            //
+            // Sampling several times does, though. Being descheduled is
+            // sporadic, so the window with the least divergence is the
+            // one that ran uninterrupted, and that window reports the
+            // true rate. A timer whose stated period is actually wrong
+            // is off in every window, best included - which is the
+            // thing this check is for.
+            let mut closest = u64::MAX;
+            let mut worst = 0u64;
+            let mut ticks = 0u64;
+            for _ in 0..5 {
+                let before = h.counter();
+                time::spin_ms(10);
+                let after = h.counter();
+                let span = after.wrapping_sub(before);
+                let ns = h.to_nanos(span);
+                let off = if ns > 10_000_000 { ns - 10_000_000 } else { 10_000_000 - ns };
+                if off < closest {
+                    closest = off;
+                    ticks = span;
+                }
+                if off > worst {
+                    worst = off;
+                }
+            }
+            let elapsed_ns = h.to_nanos(ticks);
             serial_println!(
-                "  counted {} ticks across a 50 ms wait, which it makes {} ms; \
-                 the cycle counter makes the same wait {} ms",
-                after.wrapping_sub(before), elapsed_ns / 1_000_000,
-                tsc_ns / 1_000_000);
+                "  its best 10 ms window counted {} ticks, which it makes {} us; \
+                 the worst was out by {} us",
+                ticks, elapsed_ns / 1000, worst / 1000);
 
-            // Ten per cent either way, between the two clocks. Neither
-            // one can fake it, and neither is asked to keep to a
-            // schedule it does not control. If the cycle counter has
-            // not been calibrated there is nothing to compare against,
-            // so fall back to the nominal window, widened to the point
-            // where only a timer that is actually wrong trips it.
-            let plausible = if tsc_ns > 0 {
-                let a = elapsed_ns as u128;
-                a * 10 > tsc_ns * 9 && a * 10 < tsc_ns * 11
-            } else {
-                elapsed_ns > 40_000_000 && elapsed_ns < 75_000_000
-            };
+            // Five per cent of ten milliseconds, on the best window
+            // only. On real hardware every window is the best window.
+            let plausible = elapsed_ns > 9_500_000 && elapsed_ns < 10_500_000;
             check::record("a timer found only by running firmware code",
                 code.map_or(false, |n| n & 1 == 1) && plausible,
                 "its _CRS gave an address, a real timer answered there, \
@@ -7863,6 +7873,154 @@ fn the_rom_s_chain_is_followed_to_its_end() {
     check::record("the rom's chain is followed to its end", trouble.is_empty(),
         "the vendor's own extension structure decides where the chain stops, \
          not the standard one");
+    for t in &trouble {
+        serial_println!("  WRONG: {}", t);
+    }
+}
+
+/// What FWSEC is told, and where its region goes.
+///
+/// Built from the numbers this card's own ROM actually returned, so a
+/// change that breaks the parsing breaks this rather than breaking a
+/// hardware run - and a hardware run is the expensive unit here.
+fn the_microcode_s_instructions_are_built_right() {
+    use crate::gsp::fwsec;
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    // The production descriptor out of the GA106's ROM, word for word.
+    let mut desc = [0u8; 44];
+    let put = |d: &mut [u8; 44], n: usize, v: u32| {
+        d[n..n + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    put(&mut desc, 0, 0x04ac_0301);  // header: version 3, size 1196
+    put(&mut desc, 4, 0xe900);       // stored size
+    put(&mut desc, 8, 0x5a4);        // signature goes here in the data
+    put(&mut desc, 12, 0x1c);        // interface table is here
+    put(&mut desc, 16, 0);           // instruction destination
+    put(&mut desc, 20, 0xe100);      // instruction bytes
+    put(&mut desc, 24, 0);           // instruction entry
+    put(&mut desc, 28, 0);           // data destination
+    put(&mut desc, 32, 0x800);       // data bytes
+    desc[36..38].copy_from_slice(&0x0400u16.to_le_bytes());
+    desc[38] = 9;                    // ucode id
+    desc[39] = 3;                    // signatures
+
+    match fwsec::parse(&desc) {
+        None => trouble.push("the descriptor this card returned did not parse".into()),
+        Some(d) => {
+            if !d.adds_up() {
+                trouble.push("it did not account for its own image".into());
+            }
+            for (what, got, want) in [
+                ("stored size", d.stored_size, 0xe900u32),
+                ("instruction bytes", d.imem_bytes, 0xe100),
+                ("data bytes", d.dmem_bytes, 0x800),
+                ("signature offset", d.signature_at, 0x5a4),
+                ("interface offset", d.interface_at, 0x1c),
+                ("engine mask", d.engine_mask, 0x400),
+                ("ucode id", d.ucode_id, 9),
+                ("signatures", d.signatures, 3),
+            ] {
+                if got != want {
+                    trouble.push(alloc::format!(
+                        "{} came back {:#x}, wanted {:#x}", what, got, want));
+                }
+            }
+            if d.data_at() != 0xe100 {
+                trouble.push("the data half did not start where the loads say".into());
+            }
+        }
+    }
+
+    // A version 2 descriptor must be refused rather than read as a
+    // version 3 one. The two differ in length and in field order, and
+    // reading one as the other produces numbers that look like numbers.
+    let mut v2 = desc;
+    put(&mut v2, 0, 0x003c_0201);
+    if fwsec::parse(&v2).is_some() {
+        trouble.push("a version 2 descriptor was read as a version 3 one".into());
+    }
+    // And a descriptor whose halves do not add up.
+    let mut wrong = desc;
+    put(&mut wrong, 32, 0x900);
+    if fwsec::parse(&wrong).map_or(false, |d| d.adds_up()) {
+        trouble.push("a descriptor whose loads overrun its image was accepted".into());
+    }
+
+    // The arguments. Two structures end to end, each stating its own
+    // size, with the region's position counted in four-kilobyte pages.
+    let at = 0x0FF0_0000u64;
+    let cmd = fwsec::frts_command(at);
+    let word = |n: usize| -> u32 {
+        u32::from_le_bytes([cmd[n], cmd[n + 1], cmd[n + 2], cmd[n + 3]])
+    };
+    for (what, got, want) in [
+        ("the first structure's version", word(0), 1u32),
+        ("the first structure's size", word(4), 24),
+        ("the read flags", word(20), fwsec::READ_VBIOS_FLAGS),
+        ("the region structure's version", word(24), 1),
+        ("the region structure's size", word(28), 20),
+        ("the region's page", word(32), (at >> 12) as u32),
+        ("the region's size", word(36), fwsec::SIZE_1MB_IN_4K),
+        ("the region's medium", word(40), fwsec::MEDIA_FB),
+    ] {
+        if got != want {
+            trouble.push(alloc::format!("{} was {:#x}, wanted {:#x}", what, got, want));
+        }
+    }
+    // The two structures state 24 and 20, which is the 44 bytes the
+    // card's own interface says it has room for.
+    if word(4) + word(28) != cmd.len() as u32 {
+        trouble.push("the two structures do not add up to the buffer".into());
+    }
+
+    // Finding the structure that carries the command word. Built to
+    // match the data half of the real image: an interface table at
+    // 0x1c with two entries of eight bytes, the first of which is the
+    // one wanted and points at 0x560, where the signature reads DMAP.
+    let mut data = alloc::vec![0u8; 0x800];
+    data[0x1c] = 1;      // version
+    data[0x1d] = 4;      // header size
+    data[0x1e] = 8;      // entry size
+    data[0x1f] = 2;      // entries
+    data[0x20..0x24].copy_from_slice(&fwsec::ENTRY_DMEMMAPPER.to_le_bytes());
+    data[0x24..0x28].copy_from_slice(&0x560u32.to_le_bytes());
+    data[0x28..0x2c].copy_from_slice(&5u32.to_le_bytes());
+    data[0x2c..0x30].copy_from_slice(&0x7acu32.to_le_bytes());
+    data[0x560..0x564].copy_from_slice(&fwsec::DMAP.to_le_bytes());
+    match fwsec::find_mapper(&data, 0x1c) {
+        Some(0x560) => {}
+        other => trouble.push(alloc::format!(
+            "the DMAP structure was found at {:?}, wanted 0x560", other)),
+    }
+    // A table whose entry points somewhere that is not that structure
+    // must be refused, not returned. An offset that lands anywhere is
+    // not the same as an offset that lands on this.
+    let mut liar = data.clone();
+    liar[0x560..0x564].copy_from_slice(&0u32.to_le_bytes());
+    if fwsec::find_mapper(&liar, 0x1c).is_some() {
+        trouble.push("an entry pointing at something that is not DMAP was accepted"
+            .into());
+    }
+
+    // Where the region goes. The lock on this card begins at 256 MiB,
+    // and the region is the megabyte below it, aligned to 128 KiB.
+    if fwsec::region_below(0x1000_0000) != 0x0FF0_0000 {
+        trouble.push(alloc::format!("the region came out at {:#x}, wanted {:#x}",
+            fwsec::region_below(0x1000_0000), 0x0FF0_0000u64));
+    }
+    // An unaligned reserved address is aligned down first, not after.
+    if fwsec::region_below(0x1000_1000) != 0x0FF0_0000 {
+        trouble.push("an unaligned reservation was not aligned down".into());
+    }
+    // And nothing underflows when the reservation is below the region.
+    if fwsec::region_below(0x1000) != 0 {
+        trouble.push("a reservation smaller than the region did not clamp".into());
+    }
+
+    check::record("the microcode's instructions are built right", trouble.is_empty(),
+        "the descriptor this card returned parses, the arguments state their own \
+         sizes, and the region lands below the lock");
     for t in &trouble {
         serial_println!("  WRONG: {}", t);
     }

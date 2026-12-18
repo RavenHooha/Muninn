@@ -2915,6 +2915,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         Some("echo") => { gsp_echo(&card); }
         Some("reset") => gsp_reset(&card),
         Some("layout") => fb_layout(&card, d),
+        Some("fwsec") => fwsec_run(&card, words.get(1).and_then(|w| parse_u32(w))),
         Some("sweep") => {
             crate::println!("  sampling one dword per 4 KiB across {} MiB...",
                 card.regs.len / (1024 * 1024));
@@ -2950,6 +2951,8 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  `gpu echo` writes one scratch register and puts it back.");
             crate::println!("  `gpu reset` echoes first, then resets the firmware processor.");
             crate::println!("  `gpu layout` reads where the card's memory regions are.");
+            crate::println!("  `gpu fwsec [sig]` runs the card's own signed microcode. \
+                This WRITES.");
         }
         // A word this build does not know is said out loud rather than
         // ignored. It used to fall in with the no-word case and print
@@ -2960,7 +2963,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         // summary it printed cost the boot it took to find out.
         Some(other) => {
             crate::println!("  `{}` is not a word this build knows.", other);
-            crate::println!("  gpu takes read <offset>, rom, gsp, echo, reset, layout or sweep,");
+            crate::println!("  gpu takes read <offset>, rom, gsp, echo, reset, layout, fwsec or sweep,");
             crate::println!("  or nothing at all for the card's own summary.");
         }
     }
@@ -3502,4 +3505,369 @@ fn fb_layout(card: &crate::nvidia::Card, d: &crate::pci::Device) {
         } else {
             "a region exists"
         });
+}
+
+/// Where the video BIOS has locked the card's memory, if it has.
+const MMU_LOCK_LO: u64 = 0x001F_A82C;
+const MMU_LOCK_HI: u64 = 0x001F_A830;
+
+/// Load the card's own signed microcode and have it carve the
+/// write-protected region the booter needs.
+///
+/// This writes to the card. Everything it writes is either a falcon
+/// register this work has read and named, or the contents of the
+/// card's own memory above the 255-megabyte mark - which is 232
+/// megabytes clear of the framebuffer the firmware is scanning out of,
+/// and that separation is read from registers at the start of every
+/// run rather than assumed.
+///
+/// The sequence, from `kgspExecuteHsFalcon_GA102`: reset the engine,
+/// stop it demanding a context, point its first aperture at coherent
+/// system memory addressed physically, transfer the instruction half
+/// and then the data half 256 bytes at a time, tell the boot ROM where
+/// the signature is and which microcode this claims to be, point the
+/// entry vector at the start, and start it. Then wait for it to halt
+/// and ask the card what happened.
+///
+/// The optional argument picks which of the three signatures to use.
+/// Which one is right is decided by a fuse this work cannot read, and
+/// a wrong one is refused by the boot ROM rather than acted on, so the
+/// cost of guessing is a run that reports a rejection. Zero is right
+/// for a card whose microcode has never been revoked.
+fn fwsec_run(card: &crate::nvidia::Card, which_signature: Option<u32>) {
+    use crate::gsp::{fwsec, regs};
+
+    // ---- where the region may go, read before anything is written ----
+    let lock_lo = card.read(MMU_LOCK_LO);
+    let lock_hi = card.read(MMU_LOCK_HI);
+    if !crate::nvidia::answered(lock_lo) || !crate::nvidia::answered(lock_hi) {
+        crate::println!("  the memory lock registers did not answer. Stopping.");
+        return;
+    }
+    let lock_at = crate::gsp::gfw::region_address(lock_lo);
+    let lock_end = crate::gsp::gfw::region_address(lock_hi);
+    if lock_at >= lock_end {
+        crate::println!("  the video BIOS has locked nothing, so where the region \
+            belongs cannot be worked out from the lock alone. Stopping - this needs \
+            the VGA workspace address, which this work has not found.");
+        return;
+    }
+    let region_at = fwsec::region_below(lock_at);
+    crate::println!("  the video BIOS locked {:#x} to {:#x}", lock_at, lock_end);
+    crate::println!("  so the region goes at {:#x} - {} MiB in, {} MiB below the lock",
+        region_at, region_at / (1024 * 1024), (lock_at - region_at) / (1024 * 1024));
+
+    // The one collision that would matter, checked against the screen
+    // this machine actually has rather than against a resolution
+    // written down here. The firmware left its screen at the base of
+    // this card's memory window, so the surface's offset into the
+    // card's memory is zero and it runs for as long as the surface
+    // does. Doubled, because a surface can be scanned from a back
+    // buffer above the one being drawn into.
+    let (_, screen_bytes) = crate::screen::where_it_is();
+    let keep_clear = screen_bytes.saturating_mul(2);
+    if region_at < keep_clear {
+        crate::println!("  the screen the firmware left runs to {:#x} and the region \
+            would go at {:#x}. Stopping.", keep_clear, region_at);
+        return;
+    }
+    crate::println!("  the firmware's screen is {} KiB from the base of that memory, \
+        so the region clears it by {} MiB", screen_bytes / 1024,
+        (region_at - keep_clear) / (1024 * 1024));
+
+    // ---- the microcode, from the stick --------------------------------
+    let (Some(image), Some(desc_bytes), Some(signatures)) = (
+        crate::vfs::read("FWSIMG.BIN"),
+        crate::vfs::read("FWSDESC.BIN"),
+        crate::vfs::read("FWSSIG.BIN"),
+    ) else {
+        crate::println!("  FWSIMG.BIN, FWSDESC.BIN and FWSSIG.BIN are not all on \
+            this volume. `tools/fwsec.py` writes them out of a ROM dump.");
+        return;
+    };
+    let Some(desc) = fwsec::parse(&desc_bytes) else {
+        crate::println!("  that descriptor is not a version 3 descriptor.");
+        return;
+    };
+    if !desc.adds_up() {
+        crate::println!("  the descriptor does not account for its own image.");
+        return;
+    }
+    if image.len() < desc.stored_size as usize {
+        crate::println!("  the image is {} bytes and the descriptor says {}.",
+            image.len(), desc.stored_size);
+        return;
+    }
+    let sig_size = signatures.len() / desc.signatures.max(1) as usize;
+    let index = which_signature.unwrap_or(0) as usize;
+    if index >= desc.signatures as usize {
+        crate::println!("  there are {} signatures, so {} is not one of them.",
+            desc.signatures, index);
+        return;
+    }
+    crate::println!("  microcode {} bytes: {:#x} of instructions, {:#x} of data",
+        desc.stored_size, desc.imem_bytes, desc.dmem_bytes);
+    crate::println!("  ucode id {}, engine mask {:#x}, signature {} of {} at {:#x} \
+        in the data", desc.ucode_id, desc.engine_mask, index, desc.signatures,
+        desc.signature_at);
+
+    // ---- build the image this card will be given ----------------------
+    // Written into memory of our own first, patched there, and only
+    // then handed over. Nothing is assembled on the card.
+    let pages = (desc.stored_size as u64 + 4095) / 4096;
+    let Some(frame) = crate::memory::allocate_run(pages, 4096) else {
+        crate::println!("  could not find {} contiguous pages for it.", pages);
+        return;
+    };
+    let phys = frame.start_address().as_u64();
+    let virt = crate::memory::phys_offset().as_u64() + phys;
+    let staged = unsafe {
+        core::slice::from_raw_parts_mut(virt as *mut u8, desc.stored_size as usize)
+    };
+    staged.copy_from_slice(&image[..desc.stored_size as usize]);
+
+    let data_at = desc.data_at();
+    let data = &mut staged[data_at..];
+
+    // The signature goes where the descriptor says, in the data half.
+    let from = index * sig_size;
+    if from + sig_size > signatures.len()
+        || desc.signature_at as usize + sig_size > data.len() {
+        crate::println!("  the signature does not fit where it is meant to go.");
+        return;
+    }
+    data[desc.signature_at as usize..desc.signature_at as usize + sig_size]
+        .copy_from_slice(&signatures[from..from + sig_size]);
+
+    // And the command, into the structure that announces itself DMAP.
+    let Some(mapper) = fwsec::find_mapper(data, desc.interface_at as usize) else {
+        crate::println!("  no DMAP structure at interface offset {:#x} - the image \
+            is not laid out the way this expects.", desc.interface_at);
+        return;
+    };
+    let at = |n: usize| -> usize { mapper + n };
+    let cmd_buffer = u32::from_le_bytes([
+        data[at(fwsec::mapper::CMD_IN_OFFSET)],
+        data[at(fwsec::mapper::CMD_IN_OFFSET) + 1],
+        data[at(fwsec::mapper::CMD_IN_OFFSET) + 2],
+        data[at(fwsec::mapper::CMD_IN_OFFSET) + 3]]) as usize;
+    let room = u32::from_le_bytes([
+        data[at(fwsec::mapper::CMD_IN_SIZE)],
+        data[at(fwsec::mapper::CMD_IN_SIZE) + 1],
+        data[at(fwsec::mapper::CMD_IN_SIZE) + 2],
+        data[at(fwsec::mapper::CMD_IN_SIZE) + 3]]) as usize;
+    let command = fwsec::frts_command(region_at);
+    crate::println!("  DMAP structure at {:#x} in the data, arguments go to {:#x} \
+        with {:#x} of room for {} bytes", mapper, cmd_buffer, room, command.len());
+    if room < command.len() || cmd_buffer + command.len() > data.len() {
+        crate::println!("  the arguments do not fit. Stopping.");
+        return;
+    }
+    data[at(fwsec::mapper::INIT_CMD)..at(fwsec::mapper::INIT_CMD) + 4]
+        .copy_from_slice(&fwsec::CMD_FRTS.to_le_bytes());
+    data[cmd_buffer..cmd_buffer + command.len()].copy_from_slice(&command);
+
+    // ---- from here on, the card -------------------------------------
+    crate::println!("  --- writing to the card now ---");
+
+    if !reset_the_falcon(card) {
+        return;
+    }
+
+    // Stop it demanding a context for its transfers, and point its
+    // first aperture at memory of ours, addressed physically.
+    let dmactl = regs::at(regs::falcon::DMACTL);
+    card.write(dmactl, card.read(dmactl) & !1);
+    let transcfg = regs::at_fbif(regs::fbif::TRANSCFG);
+    let mut cfg = card.read(transcfg);
+    cfg &= !0x3;
+    cfg |= regs::fbif::TARGET_COHERENT_SYSMEM;
+    cfg |= regs::fbif::MEM_TYPE_PHYSICAL;
+    card.write(transcfg, cfg);
+    crate::println!("  aperture 0 now reads {:#010x}, memory for it at {:#x}",
+        card.read(transcfg), phys);
+
+    // The instruction half, then the data half.
+    if !dma_into_falcon(card, phys, desc.imem_phys, desc.imem_virt,
+                        desc.imem_bytes, true) {
+        crate::println!("  the instruction transfer did not finish. Stopping.");
+        return;
+    }
+    if !dma_into_falcon(card, phys + desc.imem_bytes as u64, desc.dmem_phys, 0,
+                        desc.dmem_bytes, false) {
+        crate::println!("  the data transfer did not finish. Stopping.");
+        return;
+    }
+    crate::println!("  {} bytes transferred", desc.stored_size);
+
+    // What the boot ROM needs to check the signature.
+    card.write(regs::at_second(regs::brom::PARAADDR), desc.signature_at);
+    card.write(regs::at_second(regs::brom::ENGIDMASK), desc.engine_mask);
+    card.write(regs::at_second(regs::brom::CURR_UCODE_ID), desc.ucode_id);
+    card.write(regs::at_second(regs::brom::MOD_SEL), regs::brom::MOD_SEL_RSA3K);
+    crate::println!("  the boot rom is told: signature at {:#x}, engine mask {:#x}, \
+        ucode id {}, rsa-3k", desc.signature_at, desc.engine_mask, desc.ucode_id);
+
+    // Where to begin, and two mailboxes cleared so whatever is in them
+    // afterwards was put there by the microcode.
+    card.write(regs::at(regs::falcon::BOOTVEC), desc.imem_virt);
+    card.write(regs::at(regs::falcon::MAILBOX0), 0);
+    card.write(regs::at(regs::falcon::MAILBOX1), 0);
+
+    crate::println!("  starting it");
+    let cpuctl = regs::at(regs::falcon::CPUCTL);
+    card.write(cpuctl, regs::falcon::STARTCPU);
+
+    // Wait for it to stop. A second is far longer than this takes and
+    // far shorter than a person will wait before deciding the machine
+    // is gone.
+    let began = crate::time::cycles();
+    let mut halted = false;
+    let mut state = 0;
+    while crate::time::ms_since(began) < 1000 {
+        state = card.read(cpuctl);
+        if crate::nvidia::answered(state) && state & regs::falcon::HALTED != 0 {
+            halted = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let took = crate::time::ms_since(began);
+
+    let mailbox0 = card.read(regs::at(regs::falcon::MAILBOX0));
+    let mailbox1 = card.read(regs::at(regs::falcon::MAILBOX1));
+    if !halted {
+        crate::println!("  it did not halt within a second - CPUCTL {}",
+            crate::nvidia::show(state));
+        crate::println!("  mailboxes {:#010x} {:#010x}", mailbox0, mailbox1);
+        return;
+    }
+    crate::println!("  it halted after {} ms, CPUCTL {:#010x}", took, state);
+    crate::println!("  mailboxes {:#010x} {:#010x}", mailbox0, mailbox1);
+
+    // ---- and what it did ---------------------------------------------
+    let result = card.read(fwsec::RESULT_SCRATCH);
+    let code = (result >> 16) & 0xFFFF;
+    crate::println!("  the card's result register reads {:#010x} - error code {:#x}{}",
+        result, code, if code == 0 { " (none)" } else { "" });
+
+    let lo = card.read(crate::gsp::gfw::WPR2_LO);
+    let hi = card.read(crate::gsp::gfw::WPR2_HI);
+    let at = crate::gsp::gfw::region_address(lo);
+    let end = crate::gsp::gfw::region_address(hi);
+    crate::println!("  WPR2 now reads lo {:#010x} hi {:#010x}", lo, hi);
+    if at < end {
+        crate::println!("  a protected region exists: {:#x} to {:#x}, {} KiB",
+            at, end, (end - at) / 1024);
+        if code == 0 {
+            crate::println!("  FWSEC ran and the region the booter needs is there.");
+        }
+    } else {
+        crate::println!("  no protected region was created.");
+    }
+}
+
+/// Reset the falcon and report whether it came back. Shared by the
+/// reset command and the microcode loader, because a reset that is
+/// written twice is a reset that differs in one place eventually.
+fn reset_the_falcon(card: &crate::nvidia::Card) -> bool {
+    use crate::gsp::regs;
+    let engine = regs::at(regs::engine::RESET);
+    let hwcfg2 = regs::at(regs::falcon::HWCFG2);
+
+    let was = card.read(engine);
+    if !crate::nvidia::answered(was) {
+        crate::println!("  the engine register did not answer.");
+        return false;
+    }
+    card.write(engine, was | 1);
+    for _ in 0..64 {
+        let _ = card.read(engine);
+    }
+    if card.read(engine) & 1 == 0 {
+        crate::println!("  the reset write was refused.");
+        return false;
+    }
+    card.write(engine, was & !1);
+    for _ in 0..64 {
+        let _ = card.read(engine);
+    }
+
+    let began = crate::time::cycles();
+    while crate::time::ms_since(began) < 150 {
+        let v = card.read(hwcfg2);
+        if crate::nvidia::answered(v) && v & regs::falcon::SCRUBBING == 0 {
+            crate::println!("  the engine was reset and finished scrubbing in {} ms",
+                crate::time::ms_since(began));
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    crate::println!("  it did not finish scrubbing within 150 ms.");
+    false
+}
+
+/// Transfer one half of a microcode image into the falcon's memory.
+///
+/// The engine reads from our memory itself; nothing is pushed into it a
+/// word at a time. `DMATRFBASE` takes the source address shifted right
+/// eight, which is why the staging memory is page-aligned, and the
+/// transfer then proceeds 256 bytes at a time with a destination
+/// offset, a source offset and a command written per block.
+///
+/// The polling is not optional and the reason is in NVIDIA's comment:
+/// writing the control registers while the request queue is full
+/// corrupts the transfer rather than stalling it.
+fn dma_into_falcon(card: &crate::nvidia::Card, source: u64, dest: u32,
+                   source_offset: u32, bytes: u32, into_imem: bool) -> bool {
+    use crate::gsp::regs;
+    const BLOCK: u32 = 256;
+
+    let cmd_reg = regs::at(regs::falcon::DMATRFCMD);
+    let queue_has_room = |card: &crate::nvidia::Card| -> bool {
+        let began = crate::time::cycles();
+        while crate::time::ms_since(began) < 100 {
+            let v = card.read(cmd_reg);
+            if crate::nvidia::answered(v) && v & 1 == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    };
+
+    if !queue_has_room(card) {
+        return false;
+    }
+    card.write(regs::at(regs::falcon::DMATRFBASE), (source >> 8) as u32);
+    card.write(regs::at(regs::falcon::DMATRFBASE1),
+        ((source >> 8) >> 32) as u32 & 0x1FF);
+
+    let command = crate::gsp::booter::dma_command(into_imem, false);
+    let mut done = 0;
+    let mut to = dest;
+    let mut from = source_offset;
+    while done < bytes {
+        if !queue_has_room(card) {
+            return false;
+        }
+        card.write(regs::at(regs::falcon::DMATRFMOFFS), to);
+        card.write(regs::at(regs::falcon::DMATRFFBOFFS), from);
+        card.write(cmd_reg, command);
+        done += BLOCK;
+        to += BLOCK;
+        from += BLOCK;
+    }
+
+    // And wait for the engine itself to go idle, which on this
+    // generation has to happen before the next transfer starts.
+    let began = crate::time::cycles();
+    while crate::time::ms_since(began) < 200 {
+        let v = card.read(cmd_reg);
+        if crate::nvidia::answered(v) && v & (1 << 1) != 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
 }

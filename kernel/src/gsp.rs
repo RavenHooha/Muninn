@@ -816,3 +816,215 @@ pub mod gfw {
         (reg & 0xFFFF) as u64 * 4096
     }
 }
+
+// ---- the microcode in the card's own ROM -------------------------------
+
+/// FWSEC: the signed thing that has to run before the booter can.
+///
+/// The booter will not run until a write-protected region exists in the
+/// card's memory, and nothing on this machine creates it. The system
+/// firmware brings the card as far as its own GFW boot and stops; under
+/// Windows the vendor's driver does the rest. The rest is this: run
+/// FWSEC with the FRTS command, and FWSEC carves the region.
+///
+/// FWSEC is signed, and it does not have to be found anywhere - it is
+/// in the ROM soldered to the board. `tools/fwsec.py` takes it out:
+/// a 44-byte descriptor, three RSA-3072 signatures, and 59,648 bytes of
+/// image whose instruction and data halves add up to exactly that.
+///
+/// How it is told what to do, which is the part that is not obvious.
+/// The image's data half contains an application interface table. One
+/// of its entries is a structure that announces itself with the ASCII
+/// `DMAP`, and inside that structure is a command word and the offset
+/// of a buffer for the command's arguments. Both are patched in system
+/// memory, before the data is ever transferred to the card. The card
+/// receives a microcode image that already knows what it is for.
+pub mod fwsec {
+    /// Build the write-protected region. There is also a command 0x19
+    /// for secure boot, which this work has no use for.
+    pub const CMD_FRTS: u32 = 0x15;
+    /// The entry in the interface table that carries the command word.
+    pub const ENTRY_DMEMMAPPER: u32 = 4;
+    /// What that entry's structure says about itself: `DMAP`, as four
+    /// ASCII bytes little-endian. Checking it is the difference between
+    /// having found the structure and having found an offset.
+    pub const DMAP: u32 = 0x5041_4D44;
+    /// Put the region in the card's own memory, not in ours.
+    pub const MEDIA_FB: u32 = 2;
+    /// One megabyte, counted in four-kilobyte pages. This card's own
+    /// firmware asked for exactly this, which is the only independent
+    /// confirmation of the constant there is.
+    pub const SIZE_1MB_IN_4K: u32 = 0x100;
+    /// The flags word of the structure that tells FWSEC to read the
+    /// video ROM itself rather than be handed it.
+    pub const READ_VBIOS_FLAGS: u32 = 2;
+    /// Where the result lands: VBIOS scratch index 0x0E, error code in
+    /// the top half, zero meaning it worked.
+    pub const RESULT_SCRATCH: u64 = 0x1400 + 0x0E * 4;
+
+    /// A version 3 falcon microcode descriptor, as the ROM stores it.
+    #[derive(Clone, Copy, Default)]
+    pub struct Desc {
+        pub stored_size: u32,
+        /// Where in the data half the signature belongs.
+        pub signature_at: u32,
+        /// Where in the data half the interface table begins.
+        pub interface_at: u32,
+        pub imem_phys: u32,
+        pub imem_bytes: u32,
+        pub imem_virt: u32,
+        pub dmem_phys: u32,
+        pub dmem_bytes: u32,
+        pub engine_mask: u32,
+        pub ucode_id: u32,
+        pub signatures: u32,
+    }
+
+    impl Desc {
+        /// Whether the descriptor accounts for the image it describes.
+        ///
+        /// The two loads have to add up to the stored size, with nothing
+        /// over. On the production FWSEC in this card's ROM they do -
+        /// 0xe100 of instructions and 0x800 of data make 0xe900 - and a
+        /// descriptor read at a wrong offset does not pass this by
+        /// accident.
+        pub fn adds_up(&self) -> bool {
+            self.stored_size != 0
+                && self.imem_bytes.checked_add(self.dmem_bytes) == Some(self.stored_size)
+                && self.signatures > 0
+                && self.signature_at < self.dmem_bytes
+        }
+
+        /// Where the data half starts inside the image.
+        pub fn data_at(&self) -> usize {
+            self.imem_bytes as usize
+        }
+    }
+
+    /// Read a descriptor out of the 44 bytes the extraction wrote.
+    pub fn parse(bytes: &[u8]) -> Option<Desc> {
+        if bytes.len() < 44 {
+            return None;
+        }
+        let w = |n: usize| -> u32 {
+            u32::from_le_bytes([bytes[n], bytes[n + 1], bytes[n + 2], bytes[n + 3]])
+        };
+        let h = |n: usize| -> u32 { u16::from_le_bytes([bytes[n], bytes[n + 1]]) as u32 };
+        // The header word carries the version in its second byte. Only
+        // version 3 is this layout; refusing anything else is cheaper
+        // than reading a version 2 descriptor as though it were one.
+        if (w(0) >> 8) & 0xFF != 3 {
+            return None;
+        }
+        Some(Desc {
+            stored_size: w(4),
+            signature_at: w(8),
+            interface_at: w(12),
+            imem_phys: w(16),
+            imem_bytes: w(20),
+            imem_virt: w(24),
+            dmem_phys: w(28),
+            dmem_bytes: w(32),
+            engine_mask: h(36),
+            ucode_id: bytes[38] as u32,
+            signatures: bytes[39] as u32,
+        })
+    }
+
+    /// The 44 bytes FWSEC reads as its instructions.
+    ///
+    /// Two structures end to end. The first tells it to go and read the
+    /// video ROM itself - version 1, its own size, no image handed over,
+    /// flags of 2. The second describes the region to carve: version 1,
+    /// its own size, where it goes in four-kilobyte pages, how big, and
+    /// that it belongs in the card's memory.
+    pub fn frts_command(region_at: u64) -> [u8; 44] {
+        let mut out = [0u8; 44];
+        let mut put = |n: usize, v: u32| {
+            out[n..n + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // FWSECLIC_READ_VBIOS_DESC
+        put(0, 1);                      // version
+        put(4, 24);                     // size of this structure
+        put(8, 0);                      // image offset, low
+        put(12, 0);                     // image offset, high
+        put(16, 0);                     // image size
+        put(20, READ_VBIOS_FLAGS);
+        // FWSECLIC_FRTS_REGION_DESC
+        put(24, 1);                     // version
+        put(28, 20);                    // size of this structure
+        put(32, (region_at >> 12) as u32);
+        put(36, SIZE_1MB_IN_4K);
+        put(40, MEDIA_FB);
+        out
+    }
+
+    /// Find the structure that carries the command word.
+    ///
+    /// The interface table is a four-byte header - version, header
+    /// size, entry size, entry count - and then entries of an id and an
+    /// offset. The one wanted has id 4. Returns where its structure
+    /// begins in the data half, having checked that the structure says
+    /// `DMAP`, because an offset that lands anywhere is not the same as
+    /// an offset that lands on this.
+    pub fn find_mapper(data: &[u8], interface_at: usize) -> Option<usize> {
+        if interface_at + 4 > data.len() {
+            return None;
+        }
+        let header_size = data[interface_at + 1] as usize;
+        let entry_size = data[interface_at + 2] as usize;
+        let count = data[interface_at + 3] as usize;
+        if entry_size < 8 || count < 2 {
+            return None;
+        }
+        for i in 0..count {
+            let at = interface_at + header_size + i * entry_size;
+            if at + 8 > data.len() {
+                return None;
+            }
+            let id = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+            let off = u32::from_le_bytes(
+                [data[at + 4], data[at + 5], data[at + 6], data[at + 7]]) as usize;
+            if id != ENTRY_DMEMMAPPER {
+                continue;
+            }
+            if off + 0x40 > data.len() {
+                return None;
+            }
+            let signature = u32::from_le_bytes(
+                [data[off], data[off + 1], data[off + 2], data[off + 3]]);
+            if signature != DMAP {
+                return None;
+            }
+            return Some(off);
+        }
+        None
+    }
+
+    /// Byte offsets inside that structure, counted from its start.
+    pub mod mapper {
+        /// Where the arguments go, and how much room is there for them.
+        pub const CMD_IN_OFFSET: usize = 0x08;
+        pub const CMD_IN_SIZE: usize = 0x0C;
+        /// The command word itself.
+        pub const INIT_CMD: usize = 0x2C;
+    }
+
+    /// Where the protected region goes.
+    ///
+    /// The vendor takes the lowest of two addresses - where the video
+    /// BIOS has locked memory, and where the VGA workspace begins -
+    /// aligns down to 128 KiB, and puts the region immediately below.
+    /// On this card the lock begins at 256 MiB, which is far below any
+    /// workspace at the top of a six-gigabyte framebuffer, so the lock
+    /// decides it and the framebuffer's size does not come into it.
+    ///
+    /// Takes the lock's raw register value rather than an address,
+    /// because the caller reading that register is the caller that
+    /// knows it was valid.
+    pub const ALIGNMENT: u64 = 128 * 1024;
+    pub fn region_below(reserved_at: u64) -> u64 {
+        let end = reserved_at & !(ALIGNMENT - 1);
+        end.saturating_sub(SIZE_1MB_IN_4K as u64 * 4096)
+    }
+}

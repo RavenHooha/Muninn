@@ -1614,3 +1614,49 @@ The reader now picks its register from `BCR_CTRL`, guards every read,
 and the closing line states only the one thing the command actually
 established: that this engine refused host writes before the reset and
 takes them after.
+
+## A clock measured against itself
+
+The HPET check failed on a busy host. It compared the timer's count
+against a nominal fifty-millisecond wait and allowed ten per cent, and
+a loaded machine pushed it to 55.3 ms. The diagnosis was easy and
+right: a tolerance on the host's scheduling, not on the timer.
+
+The fix was wrong, and wrong in a way worth writing down. I read the
+cycle counter either side of the same wait and compared the two
+elapsed times, on the reasoning that if the host steals a moment it
+lands on both clocks equally and cancels. I wrote that reasoning into
+the comment as settled fact. The next run printed:
+
+    counted 6241370 ticks across a 50 ms wait, which it makes 62 ms;
+    the cycle counter makes the same wait 50 ms
+
+Fifty exactly. Not approximately fifty - exactly, every run, by
+construction, because `spin_ms` is itself driven by the cycle counter
+and exits the moment that counter says fifty milliseconds have passed.
+I had measured a clock against itself and presented it as two
+independent clocks agreeing. The number I added carried no information
+at all, and the check was still comparing the timer against a constant
+50 ms with a different sentence written above it.
+
+The real effect is the one the first failure hinted at and I stopped
+short of: under this hypervisor the guest's cycle counter stops while
+the guest is off the processor, and the emulated timer keeps tracking
+the host's wall clock. They diverge by exactly how long the guest was
+descheduled. That is a fact about the host. No tolerance removes it and
+no second reading of the same clock detects it.
+
+What does work is sampling. Being descheduled is sporadic, so taking
+several short windows and keeping the one with the least divergence
+finds a window that ran uninterrupted, and that window reports the
+timer's true rate. A timer whose stated period is genuinely wrong is
+wrong in every window, the best one included, which is the failure the
+check exists to catch. The output now also prints the worst window, so
+the host's interference is visible rather than silently discarded.
+
+Three entries in this file now share one shape: an explanation written
+before the evidence and not checked against it. This one is the worst
+of them, because the explanation was written *as part of fixing* an
+earlier instance of the same thing, and it made the code longer, slower
+and no more correct while reading as though it had been reasoned
+through.

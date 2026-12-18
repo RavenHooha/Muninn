@@ -1203,7 +1203,74 @@ source or out of this card's own ROM, and three of them - the region
 size, the signature, and the end of the data segment - corroborate
 independently.
 
-**What is next.** Write the sequence to the card: reset, FWSEC-FRTS, reset into RISC-V, boot args,
+**What the card said when written to.** The first write this kernel ever
+made to a graphics card was refused. A scratch mailbox took neither
+test pattern while every read of the window kept working - and the same
+write path drives the audio controller and the other card, so it was
+never a wiring fault. The gate was simply in the wrong place: NVIDIA
+resets the engine before touching anything else, and this part refuses
+host writes until it has been. Reordered so the reset is tried first
+and its own register is its own test, the reset write landed, and the
+mailbox then held both patterns. So the card's own GFW boot leaves the
+falcon locked, and the reset is not a tidying step at the front of the
+sequence - it is what makes the sequence possible.
+
+NVIDIA's header names the mechanism: every one of these registers has a
+`__PRIV_LEVEL_MASK` companion, at 0x1fa7c8 and 0x1fa7cc for the memory
+region pair.
+
+The reset also leaves the part with the RISC-V core selected and its
+configuration not yet valid, which is why the falcon's own `CPUCTL` at
+0x110100 then answers `0xbadf....` - in that mode it is not decoded at
+all and the register to read is `NV_PRISCV_RISCV_CPUCTL`, a page
+further in.
+
+**Where the protected region goes, read rather than guessed.** The
+registers behind NVIDIA's arithmetic are not in any published header,
+so `gpu layout` reads the neighbourhood and the arithmetic happens
+afterwards. On this card:
+
+- `MMU_WPR1` and `MMU_WPR2` both read empty - lo at the maximum, hi at
+  zero.
+- `MMU_LOCK_ADDR_LO` at 0x1fa82c reads 0x00100000 and `_HI` at 0x1fa830
+  reads 0x016ffff0, which with the 31:4 field and its twelve-bit
+  alignment is a locked range from 256 MiB to 5.75 GiB. The video BIOS
+  locked it; it is valid.
+- BAR1 is 8 GiB, and the screen the firmware left is at 0xfc00000000,
+  which is BAR1's base exactly. So the live framebuffer sits at offset
+  zero of this card's memory and runs for 23,040 KiB.
+
+NVIDIA takes the lower of the lock and the VGA workspace, aligns down
+to 128 KiB and puts the region immediately below. The lock at 256 MiB
+is far below any workspace at the top of a six-gigabyte framebuffer, so
+the lock decides it and the framebuffer's size never enters into it:
+the region goes at **0x0ff00000**, 255 MiB in. That is 232 MiB clear of
+the screen being scanned out, and the loader re-reads both numbers and
+refuses to run if that separation is not there.
+
+**The loader.** `gpu fwsec` does the whole thing. It reads the lock
+registers and works out the region; reads the three files off the
+stick; checks the descriptor accounts for its own image; stages the
+microcode in contiguous memory of ours and patches it there - the
+chosen signature into the data half where the descriptor says, then the
+command word and its arguments into the structure that announces itself
+`DMAP`. Only then does it touch the card: reset, stop the engine
+demanding a context, point aperture zero at coherent system memory
+addressed physically, transfer the instruction half and the data half
+256 bytes at a time, tell the boot ROM where the signature is and which
+microcode this claims to be, point the entry vector at the start, clear
+both mailboxes, and start it. Then wait for the halt and ask the card
+what happened - the error code in the top half of VBIOS scratch index
+0x0e, and whether `WPR2` now describes a region.
+
+Which of the three signatures is right is decided by a fuse this work
+cannot read, so it is an argument with a default of zero. A wrong one
+is refused by the boot ROM rather than acted on.
+
+**What is next.** Run it. Then, if the region appears, the booter -
+which is already extracted, already verified against linux-firmware,
+and already staged. After that the GSP firmware itself, and the
+message transport: reset, FWSEC-FRTS, reset into RISC-V, boot args,
 Booter Load. It also needs the radix3 table built in our memory - that
 much is already described in `gsp.rs` - and then the message transport,
 which is a command queue, a message queue and a doorbell: the same
