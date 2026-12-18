@@ -1238,9 +1238,24 @@ pub struct Layout {
 pub const WPR_ALIGNMENT: u64 = 0x2_0000;
 /// The video BIOS's scratch space at the top of memory.
 pub const VBIOS_WORKSPACE: u64 = 0x2_0000;
-/// The smallest heap the firmware will accept, from
-/// `kgspGetFwHeapSize`. Below this it has nowhere to put anything.
+/// The smallest heap the firmware will accept. Below this it has
+/// nowhere to put anything.
 pub const MIN_HEAP: u64 = 64 << 20;
+
+/// What to give it.
+///
+/// NVIDIA computes this from a per-architecture base, a per-gigabyte
+/// term and a client allocation chunk, then clamps it between a
+/// minimum and a maximum - and none of those four constants are in
+/// any header they publish. So this is a choice rather than a
+/// reproduction, and it is said plainly rather than dressed up as
+/// their arithmetic: generous, a whole number of megabytes, and well
+/// above the minimum. If the firmware wants a particular size it will
+/// say so, and then this becomes a number read rather than picked.
+pub const DEFAULT_HEAP: u64 = 128 << 20;
+
+/// The heap outside the protected region. Same caveat as above.
+pub const NON_WPR_HEAP: u64 = 16 << 20;
 
 /// How much memory the card has, from the memory controller.
 ///
@@ -1281,33 +1296,42 @@ impl Layout {
     /// already carved will not be where this says it is.
     pub fn plan(fb_bytes: u64, reserved_at: u64, frts_at: u64, frts_bytes: u64,
                 firmware_bytes: u64, boot_bin_bytes: u64) -> Option<Layout> {
+        const MB: u64 = 1 << 20;
+        let align_down = |v: u64, to: u64| v & !(to - 1);
+        let align_up = |v: u64, to: u64| (v + to - 1) & !(to - 1);
+
         let vga_workspace_at = fb_bytes.checked_sub(VBIOS_WORKSPACE)?;
-        let wpr_end = reserved_at & !(WPR_ALIGNMENT - 1);
+        let wpr_end = align_down(reserved_at, WPR_ALIGNMENT);
         if frts_at + frts_bytes > wpr_end {
             return None;
         }
 
-        // Below the protected region, the boot binary on a page
-        // boundary, and below that the firmware image aligned to 64
-        // KiB - which NVIDIA does to dodge the alignment the image
-        // itself cares about.
-        let boot_bin_at = frts_at.checked_sub(boot_bin_bytes)? & !0xFFF;
-        let firmware_at = boot_bin_at.checked_sub(firmware_bytes)? & !0xFFFF;
+        // Downwards from the region: the boot binary on a page
+        // boundary, then the firmware image on a 64 KiB one.
+        let boot_bin_at = align_down(frts_at.checked_sub(boot_bin_bytes)?, 0x1000);
+        let firmware_at = align_down(boot_bin_at.checked_sub(firmware_bytes)?, 0x10000);
 
-        // Everything left between the start of the region and the
-        // firmware is heap, and the region starts on its alignment.
-        let wpr_start = firmware_at
-            .checked_sub(MIN_HEAP)?
-            .checked_sub(wpr::BYTES as u64)?
-            & !(WPR_ALIGNMENT - 1);
-        let heap_at = wpr_start + wpr::BYTES as u64;
-        let heap_bytes = firmware_at.checked_sub(heap_at)?;
+        // And then the three that this had in the wrong order and at
+        // the wrong alignment.
+        //
+        // The structure's own space is a whole megabyte - `ALIGN_UP64(
+        // sizeof(*pWprMeta), MB)` - not the 256 bytes it occupies.
+        // The heap is placed first, aligned down to a megabyte, and
+        // the start of the protected region is derived *below* it;
+        // this had the start first and put the heap 256 bytes above
+        // it, which left every boundary from there down unaligned.
+        // NVIDIA's comment says why the padding goes inside: so that
+        // it sits in the protected region rather than in the gap
+        // underneath it.
+        let meta_bytes = align_up(wpr::BYTES as u64, MB);
+        let heap_bytes = align_down(DEFAULT_HEAP, MB);
+        let heap_at = align_down(firmware_at.checked_sub(heap_bytes)?, MB);
+        let heap_bytes = align_down(firmware_at.checked_sub(heap_at)?, MB);
         if heap_bytes < MIN_HEAP {
             return None;
         }
-
-        // And below the region, the heap that is not protected.
-        let non_wpr_heap_bytes = MIN_HEAP;
+        let wpr_start = heap_at.checked_sub(meta_bytes)?;
+        let non_wpr_heap_bytes = align_up(NON_WPR_HEAP, MB);
         let non_wpr_heap_at = wpr_start.checked_sub(non_wpr_heap_bytes)?;
 
         Some(Layout {
@@ -1335,6 +1359,12 @@ impl Layout {
         self.rsvd_start <= self.non_wpr_heap_at
             && self.non_wpr_heap_at + self.non_wpr_heap_bytes <= self.wpr_start
             && self.wpr_start < self.heap_at
+            && self.heap_at % (1 << 20) == 0
+            && self.wpr_start % (1 << 20) == 0
+            && self.non_wpr_heap_at % (1 << 20) == 0
+            && self.firmware_at % 0x10000 == 0
+            && self.boot_bin_at % 0x1000 == 0
+            && self.wpr_end % WPR_ALIGNMENT == 0
             && self.heap_at + self.heap_bytes <= self.firmware_at
             && self.firmware_at < self.boot_bin_at
             && self.boot_bin_at <= self.frts_at

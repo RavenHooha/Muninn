@@ -4591,22 +4591,45 @@ fn build_the_firmware_layout(card: &crate::nvidia::Card,
         &boot_file[boot.at..boot.at + boot.bytes])?;
     let signature_at = place("the signature", &signature)?;
 
-    // And the plan for the card's own memory. The region has to be
-    // the one FWSEC actually made, not a freshly computed guess at
-    // where it would have gone - if those two ever disagree the
-    // firmware is told about memory that is not protected.
-    let Some(layout) = Layout::plan(fb_bytes, region + (region_end - region),
-                                    region, region_end - region,
+    // And the plan for the card's own memory.
+    //
+    // The region's bounds come from the same arithmetic FWSEC was
+    // given, not from reading WPR2 back. That sounds backwards and
+    // is not: the register's upper bound is the last page of the
+    // region, so reading it back and subtracting gives 896 KiB for a
+    // megabyte that was asked for, and 0xffe0000 for a region that
+    // ends at 0x10000000. Feeding those derived numbers in produced a
+    // structure whose `frtsSize` disagreed with what the card had
+    // actually been told, and NVIDIA's own code puts the requested
+    // size here, not a measured one.
+    //
+    // What the readback is good for is checking, which is done
+    // above: the region exists and begins where it was asked to.
+    let lock_lo = card.read(0x001F_A82C);
+    let reserved_at = crate::gsp::gfw::region_address(lock_lo);
+    let frts_at = crate::gsp::fwsec::region_below(reserved_at);
+    let frts_bytes = crate::gsp::fwsec::SIZE_1MB_IN_4K as u64 * 4096;
+    if frts_at != region {
+        crate::println!("  the region is at {:#x} and this arithmetic says \
+            {:#x} - they have to agree. Stopping.", region, frts_at);
+        return None;
+    }
+    let Some(layout) = Layout::plan(fb_bytes, reserved_at, frts_at, frts_bytes,
                                     firmware.len() as u64, boot.bytes as u64)
         .filter(|l| l.holds_together()) else {
         crate::println!("  the card's memory cannot be divided to hold this \
             firmware below a region at {:#x}. Stopping.", region);
         return None;
     };
-    crate::println!("  the card's memory: heap {:#x} for {} MiB, firmware {:#x}, \
-        boot binary {:#x}, region {:#x}, end {:#x}",
+    crate::println!("  the card's memory, bottom up: reserved {:#x}, heap \
+        outside {:#x} for {} MiB, region starts {:#x}",
+        layout.rsvd_start, layout.non_wpr_heap_at,
+        layout.non_wpr_heap_bytes / (1024 * 1024), layout.wpr_start);
+    crate::println!("    heap {:#x} for {} MiB, firmware {:#x}, boot binary \
+        {:#x}, protected {:#x} for {} KiB, end {:#x}",
         layout.heap_at, layout.heap_bytes / (1024 * 1024), layout.firmware_at,
-        layout.boot_bin_at, layout.frts_at, layout.wpr_end);
+        layout.boot_bin_at, layout.frts_at, layout.frts_bytes / 1024,
+        layout.wpr_end);
 
     let Some(frame) = crate::memory::allocate_run(1, 4096) else {
         crate::println!("  could not find a page for the structure.");

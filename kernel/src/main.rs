@@ -8127,8 +8127,32 @@ fn the_card_s_memory_is_laid_out_in_order() {
         trouble.push(alloc::format!(
             "the region ends at {:#x}, wanted 256 MiB", plan.wpr_end));
     }
-    if plan.wpr_start % crate::gsp::WPR_ALIGNMENT != 0 {
-        trouble.push("the region does not start on its alignment".into());
+    // Every alignment NVIDIA applies, checked rather than assumed to
+    // fall out. The first version of this put the heap 256 bytes above
+    // the start of the region, because the structure's own space is a
+    // megabyte and not the 256 bytes it occupies - and that left every
+    // boundary below it off its alignment while the check passed,
+    // because the check only looked at one of them.
+    const MB: u64 = 1 << 20;
+    for (v, to, what) in [
+        (plan.wpr_start, MB, "the region's start"),
+        (plan.heap_at, MB, "the heap"),
+        (plan.non_wpr_heap_at, MB, "the heap outside the region"),
+        (plan.heap_bytes, MB, "the heap's size"),
+        (plan.firmware_at, 0x10000, "the firmware"),
+        (plan.boot_bin_at, 0x1000, "the boot binary"),
+        (plan.wpr_end, crate::gsp::WPR_ALIGNMENT, "the region's end"),
+    ] {
+        if v % to != 0 {
+            trouble.push(alloc::format!("{} is at {:#x}, not a multiple of {:#x}",
+                what, v, to));
+        }
+    }
+    // And the structure's own megabyte sits between them.
+    if plan.heap_at - plan.wpr_start != MB {
+        trouble.push(alloc::format!(
+            "the structure has {:#x} of room, wanted a megabyte",
+            plan.heap_at - plan.wpr_start));
     }
     if plan.heap_bytes < crate::gsp::MIN_HEAP {
         trouble.push("the heap is below the minimum".into());
