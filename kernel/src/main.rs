@@ -1326,6 +1326,7 @@ fn devices(
             the_rom_s_chain_is_followed_to_its_end();
             the_microcode_s_instructions_are_built_right();
             the_card_s_memory_is_laid_out_in_order();
+            the_firmware_s_page_table_walks_to_the_firmware();
         }
     }
 
@@ -8182,6 +8183,125 @@ fn the_card_s_memory_is_laid_out_in_order() {
     check::record("the card's memory is laid out in order", trouble.is_empty(),
         "six gigabytes, the lock at 256 MiB, and every boundary in order \
          below the region FWSEC carved");
+    for t in &trouble {
+        serial_println!("  WRONG: {}", t);
+    }
+}
+
+/// The table the card's memory unit walks, checked by walking it.
+///
+/// Not by comparing it against the arithmetic that built it, which
+/// would only prove the arithmetic agrees with itself. The test
+/// descends the three levels the way the hardware does - read an
+/// entry, treat it as a page address, go there - and requires the
+/// bytes at the bottom to be the bytes of the image.
+fn the_firmware_s_page_table_walks_to_the_firmware() {
+    use crate::gsp::{radix3_plan, radix3_build, PAGE};
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    let page = PAGE as usize;
+
+    // The shape the real firmware needs. Thirty-eight megabytes is
+    // 9,288 pages, which wants nineteen pages of bottom level, one
+    // above them and one above that.
+    match radix3_plan(38_043_648) {
+        None => trouble.push("the real firmware's size produced no plan".into()),
+        Some(p) => {
+            if p.pages != [1, 1, 19] || p.leaves != 9288 {
+                trouble.push(alloc::format!(
+                    "38 MiB planned as {:?} tables over {} pages, wanted [1,1,19] \
+                     over 9288", p.pages, p.leaves));
+            }
+            if p.at != [0, 1, 2, 21] || p.total != 9309 {
+                trouble.push(alloc::format!(
+                    "its parts sit at {:?} in {} pages, wanted [0,1,2,21] in 9309",
+                    p.at, p.total));
+            }
+        }
+    }
+
+    // An image too large for three levels must be refused rather than
+    // silently described by a table that cannot reach it. Three levels
+    // of 512 reach 512^3 pages, so one more than that is too many.
+    let too_big = (512usize * 512 * 512 + 1) * page;
+    if radix3_plan(too_big).is_some() {
+        trouble.push("an image past what three levels can reach was planned".into());
+    }
+    if radix3_plan(0).is_some() {
+        trouble.push("an empty image was planned".into());
+    }
+
+    // And now build one and walk it. Small enough to hold in memory
+    // here, large enough to need more than one bottom-level page:
+    // 513 pages of image forces two.
+    let image_pages = 513usize;
+    let mut image = alloc::vec![0u8; image_pages * page];
+    for (n, chunk) in image.chunks_mut(page).enumerate() {
+        // Each page carries its own number, so a walk that lands on
+        // the wrong page says which one it landed on.
+        chunk[..8].copy_from_slice(&(n as u64).to_le_bytes());
+    }
+    let Some(plan) = radix3_plan(image.len()) else {
+        check::record("the firmware's page table walks to the firmware", false,
+            "a 513 page image could not be planned");
+        return;
+    };
+    if plan.pages[2] != 2 {
+        trouble.push(alloc::format!(
+            "513 pages wanted two bottom-level pages, got {}", plan.pages[2]));
+    }
+
+    // A pretend physical base. Nothing is mapped at it; the walk below
+    // turns addresses back into offsets, which is exactly what the
+    // card's memory unit does with real ones.
+    let phys = 0x4000_0000u64;
+    let mut buffer = alloc::vec![0xAAu8; plan.total * page];
+    if radix3_build(phys, &mut buffer, &image).is_none() {
+        trouble.push("the table would not build".into());
+    }
+
+    let entry = |buffer: &[u8], at: usize| -> u64 {
+        u64::from_le_bytes(buffer[at..at + 8].try_into().unwrap())
+    };
+    let to_offset = |address: u64| -> Option<usize> {
+        let offset = address.checked_sub(phys)? as usize;
+        if offset % page == 0 && offset < buffer.len() { Some(offset) } else { None }
+    };
+
+    // Walk every page of the image the way the hardware would.
+    let mut walked = 0usize;
+    for n in 0..image_pages {
+        // Level 0 is one page; the index into it is the level-1 page.
+        let i1 = n / (512 * 512);
+        let i2 = (n / 512) % 512;
+        let i3 = n % 512;
+        let Some(l1) = to_offset(entry(&buffer, i1 * 8)) else {
+            trouble.push(alloc::format!("page {}: level 0 entry is not a page", n));
+            break;
+        };
+        let Some(l2) = to_offset(entry(&buffer, l1 + i2 * 8)) else {
+            trouble.push(alloc::format!("page {}: level 1 entry is not a page", n));
+            break;
+        };
+        let Some(data) = to_offset(entry(&buffer, l2 + i3 * 8)) else {
+            trouble.push(alloc::format!("page {}: level 2 entry is not a page", n));
+            break;
+        };
+        let found = u64::from_le_bytes(buffer[data..data + 8].try_into().unwrap());
+        if found != n as u64 {
+            trouble.push(alloc::format!(
+                "walking to page {} arrived at page {}", n, found));
+            break;
+        }
+        walked += 1;
+    }
+    if walked != image_pages {
+        trouble.push(alloc::format!("walked {} of {} pages", walked, image_pages));
+    }
+
+    check::record("the firmware's page table walks to the firmware",
+        trouble.is_empty(),
+        "every page of an image reached by descending three levels of bare \
+         physical addresses, as the card's memory unit would");
     for t in &trouble {
         serial_println!("  WRONG: {}", t);
     }

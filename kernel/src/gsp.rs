@@ -1388,3 +1388,90 @@ impl Layout {
         true
     }
 }
+
+/// Where each part of a radix3 buffer sits, in pages from its start.
+///
+/// One allocation holds all of it: three levels of table and then the
+/// image itself. NVIDIA's working array has four entries for exactly
+/// this reason - the fourth is the data, and treating the bottom level
+/// of the table as though it were the data is the obvious way to get
+/// this wrong.
+pub struct Radix3Plan {
+    /// Table pages at each level, outermost first.
+    pub pages: [usize; 3],
+    /// Pages of image.
+    pub leaves: usize,
+    /// Page offsets of each level and of the data.
+    pub at: [usize; 4],
+    /// Pages in the whole buffer.
+    pub total: usize,
+}
+
+pub fn radix3_plan(bytes: usize) -> Option<Radix3Plan> {
+    let (pages, leaves) = radix3_shape(bytes);
+    // The outermost level has to be a single page. It is the address
+    // handed to the card, and there is nowhere to put a second one.
+    if pages[0] != 1 || leaves == 0 {
+        return None;
+    }
+    let at = [
+        0,
+        pages[0],
+        pages[0] + pages[1],
+        pages[0] + pages[1] + pages[2],
+    ];
+    Some(Radix3Plan { pages, leaves, at, total: at[3] + leaves })
+}
+
+/// Build the table the card's own memory unit walks, over an image
+/// copied into the same buffer.
+///
+/// `buffer` must be physically contiguous and begin at `phys`, which
+/// is what makes the entries simple to compute: page *n* of the buffer
+/// is at `phys + n * 4096`. NVIDIA's buffer is deliberately not
+/// contiguous - the table exists precisely so it need not be - and
+/// ours being contiguous changes nothing about the table, which still
+/// has to be there and still has to be right.
+///
+/// Entries are bare physical addresses, eight bytes each, no valid bit
+/// and no flags. A level's page holds five hundred and twelve of them.
+///
+/// Returns where the image ends up in the buffer, for a caller that
+/// wants to check it.
+pub fn radix3_build(phys: u64, buffer: &mut [u8], image: &[u8]) -> Option<Radix3Plan> {
+    let plan = radix3_plan(image.len())?;
+    let page = PAGE as usize;
+    if buffer.len() < plan.total * page {
+        return None;
+    }
+
+    // Every table page starts empty. A stale entry is a page the card
+    // will read anyway.
+    for b in buffer[..plan.at[3] * page].iter_mut() {
+        *b = 0;
+    }
+
+    // The image, and the tail of its last page cleared so the card is
+    // not handed whatever was in that memory before.
+    let data_at = plan.at[3] * page;
+    buffer[data_at..data_at + image.len()].copy_from_slice(image);
+    for b in buffer[data_at + image.len()..plan.total * page].iter_mut() {
+        *b = 0;
+    }
+
+    // Each level names the pages of the one below it, and the bottom
+    // level names the pages of the image.
+    let mut fill = |level: usize, first_page: usize, count: usize| {
+        let base = plan.at[level] * page;
+        for n in 0..count {
+            let entry = base + n * 8;
+            let address = phys + ((first_page + n) as u64) * PAGE as u64;
+            buffer[entry..entry + 8].copy_from_slice(&address.to_le_bytes());
+        }
+    };
+    fill(0, plan.at[1], plan.pages[1]);
+    fill(1, plan.at[2], plan.pages[2]);
+    fill(2, plan.at[3], plan.leaves);
+
+    Some(plan)
+}
