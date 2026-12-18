@@ -106,6 +106,30 @@ its own rather than reusing the write pointer - but for the first three
 messages the two coincide, so it cannot explain a call unread at slot
 two.
 
+## What a GSP client actually sends
+
+nouveau sends five functions in its entire lifetime:
+
+| function | when |
+|---|---|
+| `GSP_SET_SYSTEM_INFO` (72) | stuffed into the queue before the booter runs |
+| `SET_REGISTRY` (73) | the same |
+| `GET_GSP_STATIC_INFO` (65) | the first call after `GSP_INIT_DONE` |
+| `UNLOADING_GUEST_DRIVER` | teardown |
+| `CONTINUATION_RECORD` | framing for a message too big for one element |
+
+`SET_GUEST_SYSTEM_INFO` (1) is **not among them**, and four boots went
+by waiting for a reply to it. It is a vGPU call - a guest driver
+announcing itself to a hypervisor. NVIDIA's `kgspInitRm` sends it
+because RM shares code between the GSP-client path and the vGPU-guest
+path; a driver that is only a GSP client has no reason to.
+
+The lesson for which source to read: NVIDIA's driver does everything,
+so its order of operations includes things that are only there for
+configurations we are not in. nouveau is in the same position we are -
+GSP client, no RM, no vGPU - so where the two disagree, nouveau is the
+one describing our situation.
+
 ## Still open
 
 - **Whether the doorbell still takes host writes.** This card has

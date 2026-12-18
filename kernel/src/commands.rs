@@ -5007,6 +5007,34 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
     // doing, and comparing a good boot against a bad one needs the
     // good one to have been recorded.
     read_the_firmware_s_log(card, regions_at);
+
+    // What the card is, first.
+    //
+    // This used to send SET_GUEST_SYSTEM_INFO first, because that is
+    // what `kgspInitRm` does, and four boots went by waiting for a
+    // reply to it. nouveau sends five functions in its whole
+    // lifetime - GSP_SET_SYSTEM_INFO and SET_REGISTRY stuffed before
+    // boot, GET_GSP_STATIC_INFO as the first call after the greeting,
+    // UNLOADING_GUEST_DRIVER at teardown, and CONTINUATION_RECORD for
+    // framing - and SET_GUEST_SYSTEM_INFO is not among them.
+    //
+    // Function 1 is a vGPU call: a guest driver announcing itself to a
+    // hypervisor. NVIDIA's host sends it because RM shares code
+    // between the GSP-client path and the vGPU-guest path. A driver
+    // that is only a GSP client, which is what this is and what
+    // nouveau is, has no reason to.
+    ask_what_it_is(card, block_at, &plan, &mut link, regions_at, app_version);
+
+    // And then the call that went unanswered, kept and sent last
+    // rather than deleted.
+    //
+    // If the static info above came back, everything needed is already
+    // in hand and this costs a few seconds to settle a question: does
+    // it go unconsumed because the firmware has no handler for it, or
+    // for some other reason? Sending it after the thing that works
+    // means the answer is about this call and not about the queue.
+    crate::println!("  and the call that went unanswered, now that something \
+        else has worked:");
     say_hello(card, block_at, &plan, &mut link, regions_at, app_version);
 }
 
@@ -6478,7 +6506,5 @@ fn say_hello(card: &crate::nvidia::Card, block_at: u64,
         }
     }
 
-    // And then the first thing worth asking it.
-    ask_what_it_is(card, block_at, plan, link, regions_at, app_version);
 }
 
