@@ -10,6 +10,8 @@ trace of it is the list of what it does, in order, with values.
     tools/mmiotrace.py gsp-trace.txt --block GSP     # one block
     tools/mmiotrace.py gsp-trace.txt --at 0x110040   # one register
     tools/mmiotrace.py gsp-trace.txt --summary       # counts only
+    tools/mmiotrace.py gsp-trace.txt --story         # the GSP window, in order
+    tools/mmiotrace.py gsp-trace.txt --around 0x110c00   # one register, in context
 
 The format is from Documentation/trace/mmiotrace.rst. Rather than
 assume which column is which, the first MAP line found is reported so
@@ -95,6 +97,8 @@ def main():
     want_block = None
     want_at = None
     summary = False
+    story = False
+    around = None
     i = 0
     while i < len(args):
         a = args[i]
@@ -106,6 +110,11 @@ def main():
             want_at = int(args[i], 0)
         elif a == "--summary":
             summary = True
+        elif a == "--story":
+            story = True
+        elif a == "--around":
+            i += 1
+            around = int(args[i], 0)
         else:
             path = a
         i += 1
@@ -226,6 +235,53 @@ def main():
         return
 
     base = maps.get(bar0, (0, 0))[0]
+
+    # The questions this was built to answer, asked directly.
+    #
+    # Our driver gets the firmware booted and greeted and then it stops
+    # reading the command queue - a queue it can plainly reach, because
+    # it writes nine messages into the same shared block. So the
+    # question is not what the queue looks like. mmiotrace cannot see
+    # the queue at all: it is ordinary system memory, not registers.
+    #
+    # The question is what makes the firmware *look*. That is a
+    # register poke, and registers are exactly what this captures.
+    if story:
+        base = maps.get(bar0, (0, 0))[0]
+        gsp = [(k, w, t, off - base if off >= base else off, v)
+               for k, w, t, m, off, v in rows if m == bar0
+               and 0x110000 <= (off - base if off >= base else off) < 0x114000]
+        print(f'{len(gsp)} access(es) in the GSP window, in order:')
+        print()
+        last = None
+        for k, w, t, off, v in gsp:
+            gap = '' if last is None else f'  (+{(t - last) * 1000:.3f} ms)'
+            print(f'  {t:>12.6f}{gap:<16} {k} {w}  {off:#08x}  {v:#010x}'
+                  f'  {NAMED.get(off, "")}')
+            last = t
+        print()
+        print('what to read out of that:')
+        print('  - every write to 0x110c00 is a doorbell ring; count them and')
+        print('    note what else happens immediately before each one')
+        print('  - writes to 0x110004 are interrupt acknowledgements')
+        print('  - anything in the GSP window we never touch is the answer')
+        return
+
+    if around is not None:
+        base = maps.get(bar0, (0, 0))[0]
+        seq = [(k, w, t, off - base if off >= base else off, v)
+               for k, w, t, m, off, v in rows if m == bar0]
+        hits = [i for i, r in enumerate(seq) if r[3] == around]
+        print(f'{len(hits)} access(es) to {around:#08x} '
+              f'({NAMED.get(around, "unnamed")}), with context:')
+        for h in hits:
+            print()
+            for i in range(max(0, h - 6), min(len(seq), h + 7)):
+                k, w, t, off, v = seq[i]
+                mark = '>>' if i == h else '  '
+                print(f'  {mark} {t:>12.6f}  {k} {w}  {off:#08x}  {v:#010x}'
+                      f'  {NAMED.get(off, "")}')
+        return
 
     n = 0
     for kind, width, when, mid, off, val in rows:
