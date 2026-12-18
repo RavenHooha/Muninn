@@ -2321,15 +2321,37 @@ pub mod sequencer {
         }
     }
 
-    /// The longest a poll is ever waited, whatever it asks for.
+    /// What a poll's timeout means, settled from the source rather
+    /// than from the comment above it.
     ///
-    /// The published comment says the timeout is in milliseconds;
-    /// NVIDIA hands it to a function whose other callers pass
-    /// microseconds. One of those is wrong in their own source, and
-    /// waiting the longer reading of an unbounded number turns a two
-    /// second poll into half an hour of a locked-up machine. So: the
-    /// longer reading, up to this.
-    pub const LONGEST_POLL_MS: u32 = 10_000;
+    /// Two things were wrong here, and the second one mattered.
+    ///
+    /// The unit is **microseconds**. `rmgspseq.h` says "the timeout in
+    /// MS", and `gpuSetTimeout` takes `NvU32 timeoutUs`. The comment
+    /// is wrong; the parameter name is right.
+    ///
+    /// And zero does not mean zero. `GPU_TIMEOUT_DEFAULT` *is* zero -
+    /// it is the sentinel for "use the platform default", which
+    /// `osGetTimeoutParams` gives as four seconds for a graphics-mode
+    /// card. Every one of the 101 polls in this card's sequence asks
+    /// for zero, so this is not a corner: it is the whole of it.
+    ///
+    /// The first version clamped the timeout to at least one
+    /// millisecond, reasoning that a poll should not be given no time
+    /// at all. That turned "wait the longest" into "wait the
+    /// shortest", and the very first operation of the program - a
+    /// handshake on the mailbox - was abandoned after a millisecond.
+    pub const DEFAULT_POLL_US: u64 = 4_000_000;
+
+    /// And a ceiling, so a number we have misread cannot become half
+    /// an hour of a locked machine.
+    pub const LONGEST_POLL_US: u64 = 10_000_000;
+
+    /// How long to wait for a poll that asks for `timeout`.
+    pub fn poll_limit_us(timeout: u32) -> u64 {
+        let want = if timeout == 0 { DEFAULT_POLL_US } else { timeout as u64 };
+        want.min(LONGEST_POLL_US)
+    }
 
     /// Whether an operation touches the processor rather than a
     /// register. These are the ones that cannot be undone by writing

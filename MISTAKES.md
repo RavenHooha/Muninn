@@ -1891,3 +1891,43 @@ Worth keeping for the shape: the bug arrived by copying the structure
 of a function that was correct for its own units into one where the
 divisor had grown by a thousand. The copied line was still true; the
 thing it was true about had changed.
+
+## Clamping a sentinel into its own opposite
+
+The firmware's program opens with a poll: wait for bit 31 of the GSP
+mailbox, timeout 0.
+
+I had written `timeout.clamp(1, LONGEST_POLL_MS)`, reasoning that a
+poll should not be given no time at all to succeed. The first
+operation of the program was abandoned after one millisecond, 416
+operations never ran, and the log said the card had stopped
+responding.
+
+`GPU_TIMEOUT_DEFAULT` is 0. It is the sentinel for "use the platform
+default", which `osGetTimeoutParams` gives as four seconds for a
+graphics-mode card. Zero does not mean no time; it means the most
+time. Clamping it to a minimum turned the longest wait available into
+the shortest, which is as close to exactly backwards as a one-line
+guard can get.
+
+And it was not a corner case. **All 101 polls in this sequence ask for
+zero.** The sentinel was not an edge of the input space, it was the
+whole of it - the clamp applied to every poll in the program.
+
+Two smaller things fell out of the same reading. The unit is
+microseconds, not the milliseconds `rmgspseq.h`'s comment claims -
+`gpuSetTimeout` takes `NvU32 timeoutUs`, and the parameter name beats
+the prose above it. And the earlier note here that said "one of those
+is wrong in their own source" was itself a guess dressed as a finding,
+of exactly the kind this file already has two entries about; the
+answer was in `gpu_timeout.h` and I had not looked.
+
+What makes this worth keeping is that the guard was *defensive*. It
+was added to stop a bad input causing a hang, it was reasoned about
+for a sentence in a comment, and it broke the only input that ever
+arrives. A bound on a value whose meaning you have not checked is not
+a safety measure, it is an assumption with a guard's uniform on.
+
+The check now asserts that the default poll is *longer* than an
+explicit millisecond one, which is the shape of the error rather than
+the value.

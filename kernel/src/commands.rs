@@ -5150,28 +5150,24 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
                 // actually took, which settles the question from the
                 // log the first time a poll takes any time at all.
                 let began = crate::time::cycles();
-                let limit = a[3].clamp(1, seq::LONGEST_POLL_MS) as u64;
-                if a[3] > seq::LONGEST_POLL_MS {
-                    crate::println!("      a poll asks for {} ms; waiting {}",
-                        a[3], limit);
-                }
+                let limit = seq::poll_limit_us(a[3]);
                 let mut value = card.read(a[0] as u64);
                 while value & a[1] != a[2] {
-                    if crate::time::ms_since(began) as u64 >= limit {
+                    if crate::time::us_since(began) >= limit {
                         crate::println!("      {:#010x} stayed {:#010x}, wanted \
-                            {:#010x} under {:#010x}, for {} ms - its error code is \
-                            {}. Stopping.", a[0], value, a[2], a[1],
-                            crate::time::ms_since(began), a[4]);
+                            {:#010x} under {:#010x}, for {} us of {} - its error \
+                            code is {}. Stopping.", a[0], value, a[2], a[1],
+                            crate::time::us_since(began), limit, a[4]);
                         what_led_up_to_it(&words, &starts, done);
                         return false;
                     }
                     core::hint::spin_loop();
                     value = card.read(a[0] as u64);
                 }
-                let took = crate::time::ms_since(began);
-                if took > 0 {
-                    crate::println!("      {:#010x} settled after {} ms (limit {})",
-                        a[0], took, a[3]);
+                let took = crate::time::us_since(began);
+                if took > 1000 {
+                    crate::println!("      {:#010x} settled after {} us (limit {})",
+                        a[0], took, limit);
                 }
             }
             seq::DELAY_US => {

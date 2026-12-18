@@ -9114,13 +9114,30 @@ fn the_firmware_s_program_is_read_before_it_is_run() {
         trouble.push("a store to a slot that does not exist was accepted".into());
     }
 
-    // A poll is never waited for longer than this, whichever unit the
-    // number turns out to be in.
-    if seq::LONGEST_POLL_MS == 0 || seq::LONGEST_POLL_MS > 60_000 {
-        trouble.push("the longest poll is not a sane bound".into());
+    // What a poll's timeout means. Zero is the sentinel for "use the
+    // platform default", which is four seconds - not an instruction to
+    // wait no time at all. Clamping it up to a millisecond, which is
+    // what this did, turned the longest wait into the shortest, and
+    // abandoned the first operation of the program after 1 ms.
+    for (timeout, want, what) in [
+        (0u32, seq::DEFAULT_POLL_US, "zero, the default"),
+        (1, 1, "one microsecond"),
+        (500_000, 500_000, "half a second"),
+        (0xFFFF_FFFF, seq::LONGEST_POLL_US, "four billion, clamped"),
+    ] {
+        if seq::poll_limit_us(timeout) != want {
+            trouble.push(alloc::format!("{} gave {} us, wanted {}",
+                what, seq::poll_limit_us(timeout), want));
+        }
     }
-    if 0xFFFF_FFFFu32.clamp(1, seq::LONGEST_POLL_MS) != seq::LONGEST_POLL_MS {
-        trouble.push("a poll of four billion was not clamped".into());
+    // The default must be the longest of the ordinary waits, not the
+    // shortest. This is the assertion that would have caught it.
+    if seq::poll_limit_us(0) <= seq::poll_limit_us(1000) {
+        trouble.push("the default poll is shorter than a millisecond one".into());
+    }
+    if seq::DEFAULT_POLL_US != 4_000_000 {
+        trouble.push("the default poll is not the four seconds \
+                      osGetTimeoutParams gives".into());
     }
 
     // An operation whose arguments run off the end is refused. This is

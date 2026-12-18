@@ -259,6 +259,13 @@ pub fn us(n: u64) -> u64 {
     if plausible(hz) { hz.saturating_mul(n) / 1_000_000 } else { n * 3_000 }
 }
 
+/// How many microseconds have passed since a cycle count.
+pub fn us_since(then: u64) -> u64 {
+    let hz = HZ.load(Ordering::Relaxed);
+    let cycles = cycles().wrapping_sub(then);
+    if plausible(hz) { cycles / (hz / 1_000_000).max(1) } else { cycles / 3_000 }
+}
+
 /// Busy-waits for a number of microseconds.
 ///
 /// Counted in cycles rather than by asking how many milliseconds have
