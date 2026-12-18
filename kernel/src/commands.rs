@@ -5297,8 +5297,14 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
                     }
                     value = now;
                 }
+                // Only if it actually matched. Breaking out of the
+                // wait above falls through to here, so the first
+                // version printed "settled after 4044380 us" about
+                // the same poll it had just reported as timed out -
+                // two contradictory lines about one event, which is
+                // the kind of thing that gets read as two events.
                 let took = crate::time::us_since(began);
-                if took > 1000 {
+                if value & a[1] == a[2] && took > 1000 {
                     crate::println!("      {:#010x} settled after {} us (limit {})",
                         a[0], took, limit);
                 }
@@ -5320,6 +5326,25 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
             seq::CORE_RESET => {
                 crate::println!("      resetting the firmware processor");
                 if !reset_the_falcon(card, crate::gsp::GSP) {
+                    return false;
+                }
+                // And put the core back into falcon mode before
+                // touching a falcon register.
+                //
+                // This file already knew this and the sequencer did
+                // not use it. A reset leaves the RISC-V core selected
+                // with its configuration not yet valid, and in that
+                // state the falcon's own control, DMA and aperture
+                // registers are not decoded at all - they answer
+                // 0xbadf...., exactly like a block that is not there.
+                // That is what "the aperture control register does
+                // not answer - 0xbadf5620" was.
+                //
+                // It is also what the sequence wants: everything
+                // after this loads falcon microcode into instruction
+                // memory and runs it, so the falcon is the core that
+                // has to be selected.
+                if !switch_to_falcon(card, crate::gsp::GSP) {
                     return false;
                 }
                 if !let_the_falcon_address_memory(card, crate::gsp::GSP) {
