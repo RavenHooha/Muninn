@@ -45,6 +45,9 @@ impl Shell {
     /// which is the same bargain the keyboard driver already made.
     pub fn run(&mut self, table: &[Command], ctx: &mut Ctx) {
         crate::i8042::drain();
+        if self.autorun(table, ctx) {
+            return;
+        }
         crate::serial_print!("\n{}", PROMPT);
         crate::screen::_print(format_args!("{}", PROMPT));
 
@@ -151,6 +154,58 @@ impl Shell {
 
 /// Parses a number, accepting 0x for hex because half of what gets
 /// typed at a kernel prompt is an address.
+impl Shell {
+    /// Run a list of commands from the volume before the prompt opens.
+    ///
+    /// A boot of the machine this is really for costs a reboot and a
+    /// walk back to the desk, and for most of a night that bought one
+    /// command's worth of answer each time. It does not have to: the
+    /// expensive part is the trip, not the typing, so a trip should be
+    /// able to carry a whole experiment.
+    ///
+    /// `AUTORUN.TXT` in the root of any mounted volume, one command per
+    /// line. Blank lines and lines beginning with `#` are ignored, and
+    /// each command is echoed with the prompt in front of it so the
+    /// boot log reads exactly like a session somebody sat and typed.
+    /// A command that ends the shell ends the run, which is how a
+    /// script finishes with `poweroff` and the machine puts itself
+    /// away.
+    ///
+    /// Returns whether the shell should stop rather than open a prompt.
+    fn autorun(&mut self, table: &[Command], ctx: &mut Ctx) -> bool {
+        let Some(bytes) = crate::vfs::read("AUTORUN.TXT") else {
+            return false;
+        };
+        let Ok(text) = core::str::from_utf8(&bytes) else {
+            crate::println!("  AUTORUN.TXT is not text, so it was not run.");
+            return false;
+        };
+
+        let lines: alloc::vec::Vec<&str> = text
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        if lines.is_empty() {
+            return false;
+        }
+        crate::serial_println!("");
+        crate::println!("  AUTORUN.TXT: {} command(s)", lines.len());
+
+        for line in lines {
+            crate::serial_println!("");
+            crate::serial_print!("{}", PROMPT);
+            crate::serial_println!("{}", line);
+            crate::screen::_print(format_args!("\n{}{}\n", PROMPT, line));
+            self.history.push(String::from(line));
+            if self.dispatch(line, table, ctx) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub fn number(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(h) = s.strip_prefix("0x") {
