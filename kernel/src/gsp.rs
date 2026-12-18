@@ -1475,3 +1475,79 @@ pub fn radix3_build(phys: u64, buffer: &mut [u8], image: &[u8]) -> Option<Radix3
 
     Some(plan)
 }
+
+// ---- the firmware's own bootloader ------------------------------------
+
+/// The RISC-V bootloader that the booter installs, as linux-firmware
+/// ships it.
+///
+/// Not a raw image. Three things end to end: a twenty-four byte
+/// wrapper whose first word is 0x10de, an eighty-four word descriptor,
+/// and then the image. The wrapper's own arithmetic checks out on this
+/// card's file - data at 108 for 20,480 bytes is exactly its length -
+/// and that agreement is what makes the rest of it trustworthy.
+pub mod bootloader {
+    /// NVIDIA's vendor id, used here as a file magic.
+    pub const MAGIC: u32 = 0x10DE;
+
+    pub struct Image {
+        /// Where the image begins in the file, and how long it is.
+        pub at: usize,
+        pub bytes: usize,
+        /// The version the firmware processor is told it is running,
+        /// written to `FALCON_OS` after the booter has finished.
+        pub app_version: u32,
+        /// Offsets within the image, which is what the structure the
+        /// booter reads wants - not addresses.
+        pub code_at: u32,
+        pub data_at: u32,
+        pub manifest_at: u32,
+        pub manifest_bytes: u32,
+    }
+
+    pub fn parse(file: &[u8]) -> Option<Image> {
+        if file.len() < 24 {
+            return None;
+        }
+        let w = |at: usize| -> u32 {
+            u32::from_le_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]])
+        };
+        if w(0) != MAGIC {
+            return None;
+        }
+        let header_at = w(12) as usize;
+        let data_at = w(16) as usize;
+        let data_bytes = w(20) as usize;
+        // The one check worth making on a file from a disk: it has to
+        // account for its own length.
+        if data_at.checked_add(data_bytes)? != file.len() {
+            return None;
+        }
+        // Twenty-one words of descriptor, which is exactly the gap the
+        // wrapper leaves before the image.
+        if header_at + 84 > file.len() || header_at + 84 != data_at {
+            return None;
+        }
+        let d = |n: usize| -> u32 { w(header_at + n * 4) };
+        let image = Image {
+            at: data_at,
+            bytes: data_bytes,
+            app_version: d(7),
+            manifest_at: d(8),
+            manifest_bytes: d(9),
+            data_at: d(10),
+            code_at: d(12),
+        };
+        // The monitor's code and data and the manifest all have to sit
+        // inside the image they claim to be part of.
+        let ends = [
+            image.manifest_at + image.manifest_bytes,
+            image.data_at + d(11),
+            image.code_at + d(13),
+        ];
+        if ends.iter().any(|e| *e as usize > data_bytes) {
+            return None;
+        }
+        Some(image)
+    }
+}

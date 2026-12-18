@@ -4210,8 +4210,8 @@ fn dma_into_falcon(card: &crate::nvidia::Card, e: crate::gsp::Engine,
 /// and its complaint will come back in a mailbox.
 fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
               which_signature: Option<u32>) {
-    // Where the firmware layout structure lives, once there is one.
-    let layout_address: Option<u64> = None;
+    // Built below, out of the firmware on the stick.
+    let layout_address: Option<u64>;
     use crate::gsp::{booter_load, regs};
     let engine = crate::gsp::SEC2;
     crate::println!("  this runs on {} at {:#x}", engine.name, engine.base);
@@ -4322,6 +4322,16 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
         return;
     }
     staged[at..at + 384].copy_from_slice(&signatures[index * 384..index * 384 + 384]);
+
+    // ---- what the booter is being asked to install -------------------
+    //
+    // All of this is in our memory and none of it touches the card.
+    // If any of it is not right the run stops here, which is cheaper
+    // than a run that starts an engine first.
+    layout_address = match build_the_firmware_layout(card, region, region_end) {
+        Some(at) => Some(at),
+        None => return,
+    };
 
     crate::println!("  --- writing to {} now ---", engine.name);
     if !reset_the_falcon(card, engine) {
@@ -4483,4 +4493,149 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     }
     crate::println!("  the firmware processor's OS register reads {:#010x}",
         card.read(crate::gsp::GSP.at(regs::falcon::OS)));
+}
+
+/// Put the firmware where the booter can find it, and describe it.
+///
+/// Three allocations in our own memory and a page to describe them.
+/// The firmware image goes into a buffer with its page table built
+/// over it; the processor's own bootloader and the signature go into
+/// buffers of their own; and the two hundred and fifty-six byte
+/// structure says where all three are and how the card's memory is to
+/// be divided.
+///
+/// Returns the physical address of that structure, which is what the
+/// booter reads out of its mailboxes.
+fn build_the_firmware_layout(card: &crate::nvidia::Card,
+                             region: u64, region_end: u64) -> Option<u64> {
+    use crate::gsp::{bootloader, radix3_build, radix3_plan, wpr, Layout};
+
+    let fetch = |name: &str| -> Option<alloc::vec::Vec<u8>> {
+        crate::vfs::read(&alloc::format!("FIRMWARE\\{}", name))
+            .or_else(|| crate::vfs::read(name))
+    };
+
+    // How much memory the card has. Without this there is nowhere to
+    // put anything, and a guess would put it somewhere arbitrary.
+    let range = card.read(0x0010_0CE0);
+    let Some(fb_bytes) = crate::gsp::usable_memory(range) else {
+        crate::println!("  the memory size register at 0x100ce0 reads {} and \
+            that does not decode to a plausible size. Stopping.",
+            crate::nvidia::show(range));
+        return None;
+    };
+    crate::println!("  the card has {} MiB of memory", fb_bytes / (1024 * 1024));
+
+    let (Some(firmware), Some(boot_file), Some(signature)) =
+        (fetch("GSPIMAGE.BIN"), fetch("GSPBOOT.BIN"), fetch("GSPSIG.BIN")) else {
+        crate::println!("  GSPIMAGE.BIN, GSPBOOT.BIN and GSPSIG.BIN are not all \
+            here. Stopping.");
+        return None;
+    };
+    let Some(boot) = bootloader::parse(&boot_file) else {
+        crate::println!("  GSPBOOT.BIN does not account for itself - {} bytes, \
+            first word {:#x}. Stopping.", boot_file.len(),
+            u32::from_le_bytes([boot_file[0], boot_file[1], boot_file[2],
+                                boot_file[3]]));
+        return None;
+    };
+    crate::println!("  firmware {} bytes, bootloader {} bytes at {} in its file",
+        firmware.len(), boot.bytes, boot.at);
+    crate::println!("  its code is {:#x} into the image, data {:#x}, manifest \
+        {:#x} for {:#x}; it calls itself version {:#x}",
+        boot.code_at, boot.data_at, boot.manifest_at, boot.manifest_bytes,
+        boot.app_version);
+
+    // The firmware and its page table, in one buffer.
+    let Some(plan) = radix3_plan(firmware.len()) else {
+        crate::println!("  a {} byte image cannot be described by three levels.",
+            firmware.len());
+        return None;
+    };
+    let Some(frame) = crate::memory::allocate_run(plan.total as u64, 4096) else {
+        crate::println!("  could not find {} contiguous pages for the firmware \
+            and its table.", plan.total);
+        return None;
+    };
+    let radix3_at = frame.start_address().as_u64();
+    let buffer = unsafe {
+        core::slice::from_raw_parts_mut(
+            (crate::memory::phys_offset().as_u64() + radix3_at) as *mut u8,
+            plan.total * 4096)
+    };
+    if radix3_build(radix3_at, buffer, &firmware).is_none() {
+        crate::println!("  the page table would not build.");
+        return None;
+    };
+    crate::println!("  the firmware is at {:#x}: {} pages of table over {} pages \
+        of image, {} in all", radix3_at, plan.at[3], plan.leaves, plan.total);
+
+    // The bootloader and the signature, each in its own.
+    let mut place = |what: &str, bytes: &[u8]| -> Option<u64> {
+        let pages = (bytes.len() as u64 + 4095) / 4096;
+        let frame = crate::memory::allocate_run(pages, 4096)?;
+        let at = frame.start_address().as_u64();
+        let into = unsafe {
+            core::slice::from_raw_parts_mut(
+                (crate::memory::phys_offset().as_u64() + at) as *mut u8,
+                (pages * 4096) as usize)
+        };
+        into[..bytes.len()].copy_from_slice(bytes);
+        for b in into[bytes.len()..].iter_mut() {
+            *b = 0;
+        }
+        crate::println!("  {} at {:#x}, {} bytes", what, at, bytes.len());
+        Some(at)
+    };
+    let boot_at = place("the bootloader",
+        &boot_file[boot.at..boot.at + boot.bytes])?;
+    let signature_at = place("the signature", &signature)?;
+
+    // And the plan for the card's own memory. The region has to be
+    // the one FWSEC actually made, not a freshly computed guess at
+    // where it would have gone - if those two ever disagree the
+    // firmware is told about memory that is not protected.
+    let Some(layout) = Layout::plan(fb_bytes, region + (region_end - region),
+                                    region, region_end - region,
+                                    firmware.len() as u64, boot.bytes as u64)
+        .filter(|l| l.holds_together()) else {
+        crate::println!("  the card's memory cannot be divided to hold this \
+            firmware below a region at {:#x}. Stopping.", region);
+        return None;
+    };
+    crate::println!("  the card's memory: heap {:#x} for {} MiB, firmware {:#x}, \
+        boot binary {:#x}, region {:#x}, end {:#x}",
+        layout.heap_at, layout.heap_bytes / (1024 * 1024), layout.firmware_at,
+        layout.boot_bin_at, layout.frts_at, layout.wpr_end);
+
+    let Some(frame) = crate::memory::allocate_run(1, 4096) else {
+        crate::println!("  could not find a page for the structure.");
+        return None;
+    };
+    let meta_at = frame.start_address().as_u64();
+    let meta = unsafe {
+        core::slice::from_raw_parts_mut(
+            (crate::memory::phys_offset().as_u64() + meta_at) as *mut u8, 4096)
+    };
+    for b in meta.iter_mut() {
+        *b = 0;
+    }
+    if !layout.write_into(meta, radix3_at, firmware.len() as u64,
+                          boot_at, boot.bytes as u64,
+                          signature_at, signature.len() as u64) {
+        crate::println!("  the structure would not write.");
+        return None;
+    }
+    // The three offsets that come from the bootloader's own
+    // descriptor rather than from the layout.
+    let mut put = |at: usize, v: u64| {
+        meta[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    put(wpr::BOOTLOADER_CODE_OFF, boot.code_at as u64);
+    put(wpr::BOOTLOADER_DATA_OFF, boot.data_at as u64);
+    put(wpr::BOOTLOADER_MANIFEST_OFF, boot.manifest_at as u64);
+
+    crate::println!("  the structure is at {:#x}, magic {:#x}", meta_at,
+        u64::from_le_bytes(meta[0..8].try_into().unwrap()));
+    Some(meta_at)
 }
