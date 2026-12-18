@@ -3055,11 +3055,26 @@ fn gsp_window(card: &crate::nvidia::Card) {
     crate::println!("    HWCFG   {:#010x}  {} KiB of instruction memory",
         hwcfg, regs::imem_bytes(hwcfg) / 1024);
 
+    // Which of the two control registers is decoded depends on which
+    // core is selected, and this read the falcon's unconditionally.
+    // Once the booter had started the RISC-V core it printed "CPUCTL
+    // 0xbadf5720 not halted" - a statement about bit four of a value
+    // that means the read did not land. The booter path was fixed for
+    // exactly this and the fix was not carried back here, which is
+    // its own small lesson about fixing a thing in one place.
     let cpuctl = r(regs::at(regs::falcon::CPUCTL));
     crate::println!("    CPUCTL  {:#010x}  {}{}",
         cpuctl,
-        if cpuctl & regs::falcon::HALTED != 0 { "halted" } else { "not halted" },
-        if cpuctl & regs::falcon::ALIAS_EN != 0 { ", start bit handed to the alias" } else { "" });
+        if !crate::nvidia::answered(cpuctl) {
+            "not decoded, which is what this does while the other core runs"
+        } else if cpuctl & regs::falcon::HALTED != 0 {
+            "halted"
+        } else {
+            "not halted"
+        },
+        if crate::nvidia::answered(cpuctl) && cpuctl & regs::falcon::ALIAS_EN != 0 {
+            ", start bit handed to the alias"
+        } else { "" });
 
     let dmactl = r(regs::at(regs::falcon::DMACTL));
     crate::println!("    DMACTL  {:#010x}  memories {}",
@@ -4333,6 +4348,30 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
         None => return,
     };
 
+    // Where the firmware is to post its messages, told to the
+    // firmware processor and not to this one.
+    //
+    // `kgspProgramLibosBootArgsAddr_TU102` writes the address into
+    // NV_PGSP_FALCON_MAILBOX0 and 1 - the firmware processor's
+    // mailboxes - before the booter runs. The booter's own mailboxes
+    // carry its own argument and are a different pair of registers on
+    // a different engine. Confusing the two gives a firmware that
+    // boots and has nowhere to talk.
+    let Some(queues_at) = build_the_message_queues() else {
+        return;
+    };
+    let gsp = crate::gsp::GSP;
+    card.write(gsp.at(regs::falcon::MAILBOX0), queues_at as u32);
+    card.write(gsp.at(regs::falcon::MAILBOX1), (queues_at >> 32) as u32);
+    let back = (card.read(gsp.at(regs::falcon::MAILBOX1)) as u64) << 32
+        | card.read(gsp.at(regs::falcon::MAILBOX0)) as u64;
+    crate::println!("  the firmware processor is told its arguments are at \
+        {:#x}, and reads back {:#x}", queues_at, back);
+    if back != queues_at {
+        crate::println!("  it did not take that. Stopping.");
+        return;
+    }
+
     crate::println!("  --- writing to {} now ---", engine.name);
     if !reset_the_falcon(card, engine) {
         return;
@@ -4493,6 +4532,166 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     }
     crate::println!("  the firmware processor's OS register reads {:#010x}",
         card.read(crate::gsp::GSP.at(regs::falcon::OS)));
+
+    // And whether it has said anything.
+    if mailbox0 == 0 {
+        wait_for_the_firmware(card, queues_at);
+    }
+}
+
+/// Lay out the memory the firmware and this kernel pass messages
+/// through, and the arguments that tell it where they are.
+///
+/// Four regions: three log buffers that the firmware writes its own
+/// diagnostics into, and the arguments, which carry the address of
+/// the shared block and the offsets of the two queues inside it. The
+/// log buffers come first and `LOGINIT` first of those, because
+/// NVIDIA's comment says early logging does not work otherwise - the
+/// sort of requirement whose absence produces a firmware that boots
+/// and is silent.
+///
+/// Returns the physical address of the argument array.
+fn build_the_message_queues() -> Option<u64> {
+    use crate::gsp::{libos, shared, init_args};
+
+    let page = |pages: u64| -> Option<(u64, &'static mut [u8])> {
+        let frame = crate::memory::allocate_run(pages, 4096)?;
+        let at = frame.start_address().as_u64();
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (crate::memory::phys_offset().as_u64() + at) as *mut u8,
+                (pages * 4096) as usize)
+        };
+        for b in bytes.iter_mut() {
+            *b = 0;
+        }
+        Some((at, bytes))
+    };
+
+    // The queues themselves.
+    let plan = shared::plan();
+    let (block_at, block) = page(plan.total / 4096)?;
+    if !shared::write_into(block_at, block, &plan) {
+        crate::println!("  the shared block would not lay out.");
+        return None;
+    }
+    crate::println!("  the queues are at {:#x}: {} pages, a table of {} entries, \
+        commands at {:#x}, status at {:#x}", block_at, plan.total / 4096,
+        plan.entries, plan.command_at, plan.status_at);
+
+    // The arguments that describe them.
+    let (args_at, args) = page(1)?;
+    fn put(args: &mut [u8], off: usize, v: u64) {
+        args[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    put(args, init_args::SHARED_MEM_PHYS, block_at);
+    args[init_args::PAGE_TABLE_ENTRIES..init_args::PAGE_TABLE_ENTRIES + 4]
+        .copy_from_slice(&(plan.entries as u32).to_le_bytes());
+    put(args, init_args::CMD_QUEUE_OFFSET, plan.command_at);
+    put(args, init_args::STAT_QUEUE_OFFSET, plan.status_at);
+    put(args, init_args::LOCKLESS_CMD_OFFSET, 0);
+    put(args, init_args::LOCKLESS_STAT_OFFSET, 0);
+
+    // Three log buffers and then the arguments, in that order.
+    let (regions_at, regions) = page(1)?;
+    let mut n = 0;
+    for (tag, bytes) in libos::LOGS {
+        let (log_at, _) = page(bytes / 4096)?;
+        libos::entry(regions, n, tag, log_at, bytes);
+        crate::println!("  {} at {:#x}, {} KiB", tag, log_at, bytes / 1024);
+        n += 1;
+    }
+    libos::entry(regions, n, libos::ARGUMENTS, args_at, 4096);
+    crate::println!("  {} at {:#x}; {} regions in all at {:#x}",
+        libos::ARGUMENTS, args_at, n + 1, regions_at);
+
+    Some(regions_at)
+}
+
+/// Watch the status queue for the firmware's first word.
+///
+/// Nothing is sent. The firmware posts of its own accord once it is
+/// up, and the only question here is whether anything arrives - a
+/// write pointer that moves off zero is the firmware saying it has
+/// something, and is the first thing it will ever have said to us.
+fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
+    use crate::gsp::{init_args, shared, tx};
+
+    // Back out of the arguments to find the status queue, rather than
+    // recomputing it - if the firmware was told something different
+    // from what is read here, reading here is the one that is wrong.
+    let at = |phys: u64| -> *const u8 {
+        (crate::memory::phys_offset().as_u64() + phys) as *const u8
+    };
+    let plan = shared::plan();
+    let args_at = unsafe {
+        let regions = core::slice::from_raw_parts(at(regions_at), 4096);
+        // The arguments are the fourth region.
+        let base = 3 * crate::gsp::libos::ENTRY_BYTES + crate::gsp::libos::PA;
+        u64::from_le_bytes(regions[base..base + 8].try_into().unwrap())
+    };
+    let (block_at, status_at) = unsafe {
+        let args = core::slice::from_raw_parts(at(args_at), 4096);
+        (u64::from_le_bytes(
+            args[init_args::SHARED_MEM_PHYS..init_args::SHARED_MEM_PHYS + 8]
+                .try_into().unwrap()),
+         u64::from_le_bytes(
+            args[init_args::STAT_QUEUE_OFFSET..init_args::STAT_QUEUE_OFFSET + 8]
+                .try_into().unwrap()))
+    };
+    crate::println!("  watching the status queue at {:#x} + {:#x}",
+        block_at, status_at);
+
+    let read_u32 = |off: u64| -> u32 {
+        unsafe {
+            core::ptr::read_volatile(
+                at(block_at + status_at + off) as *const u32)
+        }
+    };
+
+    let began = crate::time::cycles();
+    let mut moved = 0u32;
+    while crate::time::ms_since(began) < 4000 {
+        moved = read_u32(tx::WRITE_PTR as u64);
+        if moved != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let took = crate::time::ms_since(began);
+
+    crate::println!("  the status queue's write pointer is {} after {} ms",
+        moved, took);
+    crate::println!("  its header: version {}, size {:#x}, element {:#x}, \
+        slots {}, entries begin {:#x}",
+        read_u32(tx::VERSION as u64), read_u32(tx::SIZE as u64),
+        read_u32(tx::MSG_SIZE as u64), read_u32(tx::MSG_COUNT as u64),
+        read_u32(tx::ENTRY_OFF as u64));
+
+    if moved == 0 {
+        crate::println!("  the firmware has not posted anything. It is running \
+            but either has not finished starting or has not been told where to \
+            write.");
+        return;
+    }
+
+    // The first element, read as the header this file already
+    // describes rather than as bytes.
+    let element = block_at + status_at + crate::gsp::PAGE as u64;
+    let word = |off: usize| -> u32 {
+        unsafe { core::ptr::read_volatile(at(element + off as u64) as *const u32) }
+    };
+    crate::println!("  the first message: checksum {:#010x}, sequence {}, \
+        elements {}", word(crate::gsp::element::CHECKSUM),
+        word(crate::gsp::element::SEQ_NUM), word(crate::gsp::element::ELEM_COUNT));
+    let rpc = crate::gsp::element::RPC;
+    crate::println!("  its rpc: signature {:#010x}, length {}, function {}, \
+        result {:#x}",
+        word(rpc + crate::gsp::rpc::SIGNATURE),
+        word(rpc + crate::gsp::rpc::LENGTH),
+        word(rpc + crate::gsp::rpc::FUNCTION),
+        word(rpc + crate::gsp::rpc::RESULT));
+    let _ = card;
 }
 
 /// Put the firmware where the booter can find it, and describe it.

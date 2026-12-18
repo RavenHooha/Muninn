@@ -1327,6 +1327,7 @@ fn devices(
             the_microcode_s_instructions_are_built_right();
             the_card_s_memory_is_laid_out_in_order();
             the_firmware_s_page_table_walks_to_the_firmware();
+            the_firmware_is_told_where_to_write();
         }
     }
 
@@ -8326,6 +8327,146 @@ fn the_firmware_s_page_table_walks_to_the_firmware() {
         trouble.is_empty(),
         "every page of an image reached by descending three levels of bare \
          physical addresses, as the card's memory unit would");
+    for t in &trouble {
+        serial_println!("  WRONG: {}", t);
+    }
+}
+
+/// What the firmware is handed so that it can answer.
+///
+/// Two things: the short array of regions whose address goes into the
+/// firmware processor's mailboxes, and the block the two queues live
+/// in. Both are built here and read back the way the firmware would.
+fn the_firmware_is_told_where_to_write() {
+    use crate::gsp::{libos, shared, tx};
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    // The tag encoding puts the first character in the top byte,
+    // which is the opposite of how eight bytes in memory read, and is
+    // the sort of thing that silently matches nothing.
+    for (name, want) in [
+        ("LOGINIT", 0x004C_4F47_494E_4954u64),
+        ("RMARGS", 0x0000_524D_4152_4753),
+    ] {
+        if libos::id8(name) != want {
+            trouble.push(alloc::format!("{} packed to {:#018x}, wanted {:#018x}",
+                name, libos::id8(name), want));
+        }
+    }
+    // Nine characters must take the first eight, not overflow.
+    if libos::id8("ABCDEFGHI") != libos::id8("ABCDEFGH") {
+        trouble.push("a long name was not cut to eight characters".into());
+    }
+
+    // The block. Two hundred and fifty-six kilobytes each way is 128
+    // pages of queue, one more page for the table that names them,
+    // and the table rounds up to a page so the command queue starts
+    // aligned.
+    let plan = shared::plan();
+    if plan.entries != 129 || plan.table_bytes != 4096 {
+        trouble.push(alloc::format!("the table is {} entries in {:#x} bytes, \
+            wanted 129 in 0x1000", plan.entries, plan.table_bytes));
+    }
+    if plan.command_at != 0x1000 || plan.status_at != 0x41000
+        || plan.total != 0x81000 {
+        trouble.push(alloc::format!(
+            "commands at {:#x}, status at {:#x}, {:#x} in all - wanted \
+             0x1000, 0x41000, 0x81000",
+            plan.command_at, plan.status_at, plan.total));
+    }
+    if plan.total % 4096 != 0 || plan.total / 4096 != plan.entries as u64 {
+        trouble.push("the table does not name exactly the pages there are".into());
+    }
+
+    let phys = 0x8000_0000u64;
+    let mut block = alloc::vec![0xAAu8; plan.total as usize];
+    if !shared::write_into(phys, &mut block, &plan) {
+        trouble.push("the block would not lay out".into());
+    }
+
+    // Every page named, in order, starting with the table's own.
+    for n in 0..plan.entries {
+        let at = n * 8;
+        let got = u64::from_le_bytes(block[at..at + 8].try_into().unwrap());
+        let want = phys + n as u64 * 4096;
+        if got != want {
+            trouble.push(alloc::format!("entry {} names {:#x}, wanted {:#x}",
+                n, got, want));
+            break;
+        }
+    }
+
+    // And a header at the front of each queue saying the same thing
+    // the ring arithmetic at the top of gsp.rs was written against.
+    for (what, at, bytes) in [
+        ("commands", plan.command_at, shared::COMMAND_BYTES),
+        ("status", plan.status_at, shared::STATUS_BYTES),
+    ] {
+        let base = at as usize;
+        let word = |off: usize| -> u32 {
+            u32::from_le_bytes(block[base + off..base + off + 4].try_into().unwrap())
+        };
+        if word(tx::SIZE) != bytes as u32 {
+            trouble.push(alloc::format!("the {} queue says it is {:#x} bytes",
+                what, word(tx::SIZE)));
+        }
+        if word(tx::MSG_SIZE) != 4096 {
+            trouble.push(alloc::format!("the {} queue's element is {:#x}",
+                what, word(tx::MSG_SIZE)));
+        }
+        if word(tx::MSG_COUNT) != 63 {
+            trouble.push(alloc::format!("the {} queue has {} slots, wanted 63",
+                what, word(tx::MSG_COUNT)));
+        }
+        if word(tx::ENTRY_OFF) != 4096 {
+            trouble.push(alloc::format!("the {} queue's entries begin at {:#x}",
+                what, word(tx::ENTRY_OFF)));
+        }
+        if word(tx::WRITE_PTR) != 0 {
+            trouble.push(alloc::format!("the {} queue starts with something in it",
+                what));
+        }
+        if word(tx::RX_HDR_OFF) != tx::BYTES as u32 {
+            trouble.push(alloc::format!("the {} queue's read pointer is at {:#x}",
+                what, word(tx::RX_HDR_OFF)));
+        }
+    }
+
+    // The regions themselves, written and read back.
+    let mut regions = alloc::vec![0u8; 4096];
+    let mut n = 0;
+    for (tag, bytes) in libos::LOGS {
+        libos::entry(&mut regions, n, tag, 0x1000_0000 + n as u64 * 0x10000, bytes);
+        n += 1;
+    }
+    libos::entry(&mut regions, n, libos::ARGUMENTS, 0x2000_0000, 4096);
+    // LOGINIT has to be first; NVIDIA's comment says early logging
+    // does not work otherwise, and a firmware that boots silently is
+    // the hardest kind to make sense of.
+    let first = u64::from_le_bytes(
+        regions[libos::ID8..libos::ID8 + 8].try_into().unwrap());
+    if first != libos::id8("LOGINIT") {
+        trouble.push("LOGINIT is not the first region".into());
+    }
+    let last = libos::ENTRY_BYTES * 3;
+    if u64::from_le_bytes(
+        regions[last..last + 8].try_into().unwrap()) != libos::id8("RMARGS") {
+        trouble.push("the arguments are not the fourth region".into());
+    }
+    if regions[last + libos::KIND] != libos::KIND_CONTIGUOUS
+        || regions[last + libos::LOC] != libos::LOC_SYSMEM {
+        trouble.push("a region is not contiguous system memory".into());
+    }
+    // And the fifth entry is still empty, which is how the firmware
+    // knows where the list stops.
+    if regions[libos::ENTRY_BYTES * 4..libos::ENTRY_BYTES * 5]
+        .iter().any(|b| *b != 0) {
+        trouble.push("there is something after the last region".into());
+    }
+
+    check::record("the firmware is told where to write", trouble.is_empty(),
+        "four regions with the logs first, and a block whose table names \
+         every page of itself");
     for t in &trouble {
         serial_println!("  WRONG: {}", t);
     }

@@ -1581,3 +1581,155 @@ pub mod bootloader {
         Some(image)
     }
 }
+
+// ---- telling the firmware where to talk to us -------------------------
+
+/// The regions the firmware is handed at boot.
+///
+/// A short array in system memory whose physical address goes into the
+/// firmware processor's own mailboxes *before* the booter runs. Four
+/// entries: three log buffers and the arguments, each tagged with up
+/// to eight characters packed into a sixty-four bit word.
+///
+/// The ordering is not ours to choose. NVIDIA's comment is "LOGINIT
+/// must be first for early init logging to work", which is the sort of
+/// requirement that produces a firmware that boots and says nothing.
+pub mod libos {
+    /// `LibosMemoryRegionInitArgument`: a tag, an address, a size, and
+    /// two bytes saying what kind of memory it is. Twenty-six bytes
+    /// that the compiler pads to thirty-two.
+    pub const ID8: usize = 0x00;
+    pub const PA: usize = 0x08;
+    pub const SIZE: usize = 0x10;
+    pub const KIND: usize = 0x18;
+    pub const LOC: usize = 0x19;
+    pub const ENTRY_BYTES: usize = 0x20;
+
+    pub const KIND_CONTIGUOUS: u8 = 1;
+    pub const LOC_SYSMEM: u8 = 1;
+
+    /// Pack a name into the tag the firmware matches on.
+    ///
+    /// `id = (id << 8) | c` over at most eight characters, which puts
+    /// the first character in the most significant byte - the
+    /// opposite of how eight ASCII bytes in memory would read.
+    pub fn id8(name: &str) -> u64 {
+        let mut id = 0u64;
+        for c in name.bytes().take(8) {
+            id = (id << 8) | c as u64;
+        }
+        id
+    }
+
+    /// Write one entry.
+    pub fn entry(into: &mut [u8], n: usize, tag: &str, at: u64, bytes: u64) {
+        let base = n * ENTRY_BYTES;
+        into[base + ID8..base + ID8 + 8].copy_from_slice(&id8(tag).to_le_bytes());
+        into[base + PA..base + PA + 8].copy_from_slice(&at.to_le_bytes());
+        into[base + SIZE..base + SIZE + 8].copy_from_slice(&bytes.to_le_bytes());
+        into[base + KIND] = KIND_CONTIGUOUS;
+        into[base + LOC] = LOC_SYSMEM;
+    }
+
+    /// The three log buffers, in the order the firmware wants them,
+    /// and how big each is on a release build.
+    pub const LOGS: [(&str, u64); 3] = [
+        ("LOGINIT", 0x10000),
+        ("LOGINTR", 0x10000),
+        ("LOGRM", 0x10000),
+    ];
+    /// And the arguments, which carry the queues.
+    pub const ARGUMENTS: &str = "RMARGS";
+}
+
+/// The memory the two queues live in.
+///
+/// One block, laid out as NVIDIA lays it out: a page table, then the
+/// command queue, then the status queue, each page aligned. The page
+/// table names every page of the block including its own, which is
+/// what lets the firmware map the whole thing from one address.
+///
+/// Two hundred and fifty-six kilobytes each way. That leaves sixty
+/// three slots of four kilobytes in each queue once the first page has
+/// been taken by the header, which is the number the ring arithmetic
+/// at the top of this file was written against.
+pub mod shared {
+    use super::PAGE;
+
+    pub const COMMAND_BYTES: u64 = 0x40000;
+    pub const STATUS_BYTES: u64 = 0x40000;
+
+    /// How the block is divided.
+    pub struct Plan {
+        pub entries: usize,
+        pub table_bytes: u64,
+        pub command_at: u64,
+        pub status_at: u64,
+        pub total: u64,
+    }
+
+    /// Worked out the way `_gspMsgQueueCalculateSize` does it: one
+    /// entry per page of queue, then more entries for the pages those
+    /// entries themselves need, then the table rounded up to a page so
+    /// that the command queue starts aligned.
+    pub fn plan() -> Plan {
+        let page = PAGE as u64;
+        let queues = COMMAND_BYTES + STATUS_BYTES;
+        let mut entries = queues / page;
+        entries += (entries * 8).div_ceil(page);
+        let table_bytes = (entries * 8).div_ceil(page) * page;
+        Plan {
+            entries: entries as usize,
+            table_bytes,
+            command_at: table_bytes,
+            status_at: table_bytes + COMMAND_BYTES,
+            total: table_bytes + queues,
+        }
+    }
+
+    /// Fill in the page table and both queue headers.
+    ///
+    /// The headers are deliberately minimal: a version, the size, how
+    /// big an element is and how many there are, and where the other
+    /// end's read pointer lives. Everything else is zero because
+    /// nothing has been sent yet, and a queue that has had something
+    /// written into it before the firmware has seen it is a queue the
+    /// firmware will read garbage from.
+    pub fn write_into(phys: u64, block: &mut [u8], plan: &Plan) -> bool {
+        let page = PAGE as u64;
+        if (block.len() as u64) < plan.total {
+            return false;
+        }
+        for b in block[..plan.total as usize].iter_mut() {
+            *b = 0;
+        }
+
+        // Every page of the block, named in order from its start.
+        for n in 0..plan.entries {
+            let at = n * 8;
+            let address = phys + n as u64 * page;
+            block[at..at + 8].copy_from_slice(&address.to_le_bytes());
+        }
+
+        // And a header at the front of each queue.
+        for (at, bytes) in [(plan.command_at, COMMAND_BYTES),
+                            (plan.status_at, STATUS_BYTES)] {
+            let base = at as usize;
+            let slots = (bytes / page - 1) as u32;
+            let mut put = |off: usize, v: u32| {
+                block[base + off..base + off + 4].copy_from_slice(&v.to_le_bytes());
+            };
+            put(super::tx::VERSION, 0);
+            put(super::tx::SIZE, bytes as u32);
+            put(super::tx::MSG_SIZE, PAGE);
+            put(super::tx::MSG_COUNT, slots);
+            put(super::tx::WRITE_PTR, 0);
+            put(super::tx::FLAGS, 0);
+            // The other end's read pointer sits immediately after this
+            // header, and the elements start a whole page in.
+            put(super::tx::RX_HDR_OFF, super::tx::BYTES as u32);
+            put(super::tx::ENTRY_OFF, PAGE);
+        }
+        true
+    }
+}
