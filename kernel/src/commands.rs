@@ -2915,7 +2915,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         Some("echo") => { gsp_echo(&card); }
         Some("reset") => gsp_reset(&card),
         Some("layout") => fb_layout(&card, d),
-        Some("fwsec") => fwsec_run(&card, words.get(1).and_then(|w| parse_u32(w))),
+        Some("fwsec") => fwsec_run(&card, d, words.get(1).and_then(|w| parse_u32(w))),
         Some("sweep") => {
             crate::println!("  sampling one dword per 4 KiB across {} MiB...",
                 card.regs.len / (1024 * 1024));
@@ -3534,7 +3534,8 @@ const MMU_LOCK_HI: u64 = 0x001F_A830;
 /// a wrong one is refused by the boot ROM rather than acted on, so the
 /// cost of guessing is a run that reports a rejection. Zero is right
 /// for a card whose microcode has never been revoked.
-fn fwsec_run(card: &crate::nvidia::Card, which_signature: Option<u32>) {
+fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
+             which_signature: Option<u32>) {
     use crate::gsp::{fwsec, regs};
 
     // ---- where the region may go, read before anything is written ----
@@ -3724,6 +3725,33 @@ fn fwsec_run(card: &crate::nvidia::Card, which_signature: Option<u32>) {
     }
     crate::println!("  memory for the transfer at {:#x}", phys);
 
+    // The card has to be allowed to fetch from our memory at all.
+    //
+    // Everything up to here is the host reaching the card, which needs
+    // only its memory decode - and firmware left that on, because the
+    // card is driving a display. A transfer is the opposite direction:
+    // the card reaching our memory, which needs bus mastering, and
+    // nothing in this kernel had ever turned it on for this device.
+    // `nvidia::open` calls `wake` and not `enable`, so the card could
+    // be read and written all evening and still not fetch a byte.
+    //
+    // The failure that cost was silent. The engine simply never
+    // completed, and "the instruction transfer did not finish" is what
+    // a device that is not permitted to fetch looks like from here.
+    let command = d.at.read(0x04) & 0xFFFF;
+    crate::println!("  the card's command register reads {:#06x} - memory {}, \
+        bus mastering {}", command,
+        yes_no(command & (1 << 1) != 0), yes_no(command & (1 << 2) != 0));
+    if command & (1 << 2) == 0 {
+        d.at.write(0x04, command | (1 << 2));
+        let now = d.at.read(0x04) & 0xFFFF;
+        if now & (1 << 2) == 0 {
+            crate::println!("  it would not take bus mastering. Stopping.");
+            return;
+        }
+        crate::println!("  bus mastering turned on, it now reads {:#06x}", now);
+    }
+
     // The instruction half, then the data half.
     if !dma_into_falcon(card, phys, desc.imem_phys, desc.imem_virt,
                         desc.imem_bytes, true) {
@@ -3910,31 +3938,46 @@ fn dma_into_falcon(card: &crate::nvidia::Card, source: u64, dest: u32,
     const BLOCK: u32 = 256;
 
     let cmd_reg = regs::at(regs::falcon::DMATRFCMD);
-    let queue_has_room = |card: &crate::nvidia::Card| -> bool {
+    let queue_has_room = |card: &crate::nvidia::Card| -> Result<(), u32> {
         let began = crate::time::cycles();
+        let mut last = 0;
         while crate::time::ms_since(began) < 100 {
-            let v = card.read(cmd_reg);
-            if crate::nvidia::answered(v) && v & 1 == 0 {
-                return true;
+            last = card.read(cmd_reg);
+            if crate::nvidia::answered(last) && last & 1 == 0 {
+                return Ok(());
             }
             core::hint::spin_loop();
         }
-        false
+        Err(last)
     };
 
-    if !queue_has_room(card) {
+    // Which wait gave up, and what the register said while it did.
+    // The first version of this returned a bare false from three
+    // different places, so a failure meant one boot spent finding out
+    // which of them it was.
+    if let Err(v) = queue_has_room(card) {
+        crate::println!("    the queue was not ready before it started - \
+            DMATRFCMD {}", crate::nvidia::show(v));
         return false;
     }
     card.write(regs::at(regs::falcon::DMATRFBASE), (source >> 8) as u32);
     card.write(regs::at(regs::falcon::DMATRFBASE1),
         ((source >> 8) >> 32) as u32 & 0x1FF);
+    let base_back = card.read(regs::at(regs::falcon::DMATRFBASE));
+    if base_back != (source >> 8) as u32 {
+        crate::println!("    the source register reads {:#010x}, not {:#010x}",
+            base_back, (source >> 8) as u32);
+        return false;
+    }
 
     let command = crate::gsp::booter::dma_command(into_imem, false);
     let mut done = 0;
     let mut to = dest;
     let mut from = source_offset;
     while done < bytes {
-        if !queue_has_room(card) {
+        if let Err(v) = queue_has_room(card) {
+            crate::println!("    the queue stayed full after {} of {} bytes - \
+                DMATRFCMD {}", done, bytes, crate::nvidia::show(v));
             return false;
         }
         card.write(regs::at(regs::falcon::DMATRFMOFFS), to);
@@ -3948,12 +3991,17 @@ fn dma_into_falcon(card: &crate::nvidia::Card, source: u64, dest: u32,
     // And wait for the engine itself to go idle, which on this
     // generation has to happen before the next transfer starts.
     let began = crate::time::cycles();
+    let mut last = 0;
     while crate::time::ms_since(began) < 200 {
-        let v = card.read(cmd_reg);
-        if crate::nvidia::answered(v) && v & (1 << 1) != 0 {
+        last = card.read(cmd_reg);
+        if crate::nvidia::answered(last) && last & (1 << 1) != 0 {
+            crate::println!("    {} bytes in {} blocks, idle after {} ms",
+                bytes, bytes / BLOCK, crate::time::ms_since(began));
             return true;
         }
         core::hint::spin_loop();
     }
+    crate::println!("    every block was written and it never went idle - \
+        DMATRFCMD {}", crate::nvidia::show(last));
     false
 }
