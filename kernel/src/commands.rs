@@ -4361,6 +4361,44 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
         return;
     };
     let gsp = crate::gsp::GSP;
+
+    // And the step before that, which was missing entirely.
+    //
+    // `kgspBootstrap` calls `kflcnResetIntoRiscv` *then*
+    // `kgspProgramLibosBootArgsAddr`. The reset matters for two
+    // reasons. It leaves the core selected and configured the way the
+    // booter expects to find it - risc-v, valid, with the boot rom
+    // fetching the manifest. And it clears the privilege lockdown the
+    // engine falls back into after a secure microcode has run on it,
+    // which FWSEC just did.
+    //
+    // Without it the mailboxes still held 0xcafebeef from FWSEC's own
+    // run and the write to them was refused in silence, which is the
+    // same wall this evening opened with.
+    crate::println!("  resetting {} into risc-v first", gsp.name);
+    if !reset_the_falcon(card, gsp) {
+        return;
+    }
+    let bcr_at = gsp.at_second(regs::riscv::BCR_CTRL);
+    card.write(bcr_at, crate::gsp::booter::boot_control(true));
+    let began = crate::time::cycles();
+    let mut bcr = 0;
+    while crate::time::ms_since(began) < 100 {
+        bcr = card.read(bcr_at);
+        if crate::nvidia::answered(bcr) && bcr & regs::riscv::BCR_VALID != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    crate::println!("  BCR_CTRL {:#010x} - {} selected, configuration {}", bcr,
+        if bcr & regs::riscv::CORE_IS_RISCV != 0 { "risc-v" } else { "falcon" },
+        if bcr & regs::riscv::BCR_VALID != 0 { "valid" } else { "NOT valid" });
+    if bcr & regs::riscv::BCR_VALID == 0
+        || bcr & regs::riscv::CORE_IS_RISCV == 0 {
+        crate::println!("  it would not come up as a risc-v. Stopping.");
+        return;
+    }
+
     card.write(gsp.at(regs::falcon::MAILBOX0), queues_at as u32);
     card.write(gsp.at(regs::falcon::MAILBOX1), (queues_at >> 32) as u32);
     let back = (card.read(gsp.at(regs::falcon::MAILBOX1)) as u64) << 32
