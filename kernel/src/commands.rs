@@ -4709,7 +4709,17 @@ fn put_in_the_queue(command_at: u64, write_ptr: u32, function: u32,
         return None;
     }
     let want = send::slots(call.len());
-    let at = command_at + PAGE as u64 + (write_ptr % slots) as u64 * PAGE as u64;
+    let slot = write_ptr % slots;
+    // An element is written as one run of slots, so one that starts
+    // near the end of the ring would be written off the end of it.
+    // NVIDIA takes the slots one at a time for exactly this reason.
+    // Nothing sent so far is more than one slot and the ring is
+    // sixty-three long, so this has never been reachable - which is
+    // the kind of thing that stays unreachable until it isn't.
+    if slot as usize + want > slots as usize {
+        return None;
+    }
+    let at = command_at + PAGE as u64 + slot as u64 * PAGE as u64;
     let element = unsafe {
         core::slice::from_raw_parts_mut(at as *mut u8, want * PAGE as usize)
     };
@@ -4865,7 +4875,13 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
     // through *our* queue is recorded in *its* block, immediately
     // after its own header. Two slots consumed means it read both of
     // the messages that were waiting when it started.
-    let eaten = read_u32(tx::RX_HDR_OFF as u64 + crate::gsp::rx::READ_PTR as u64);
+    // Where its read pointer is, as it says, rather than where the
+    // field that says so lives. RX_HDR_OFF is the offset *of* the
+    // field in the header - 24 - and the pointer is at the value it
+    // holds - 32. Reading at 24 reads the field itself, which is a
+    // plausible small number and would have been printed as progress.
+    let rx_at = read_u32(tx::RX_HDR_OFF as u64) as u64;
+    let eaten = read_u32(rx_at + crate::gsp::rx::READ_PTR as u64);
     crate::println!("  it has read {} slot(s) of the two we left it.", eaten);
 
     if moved == 0 {
@@ -4891,7 +4907,7 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
         if moved == 0 {
             crate::println!("  it said nothing in {} ms. It has read {} slot(s).",
                 crate::time::ms_since(began),
-                read_u32(tx::RX_HDR_OFF as u64 + crate::gsp::rx::READ_PTR as u64));
+                read_u32(rx_at + crate::gsp::rx::READ_PTR as u64));
             read_the_firmware_s_log(regions_at);
             return;
         }
