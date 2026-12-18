@@ -4745,7 +4745,8 @@ fn stuff_the_queue(d: &crate::pci::Device, block_at: u64) -> bool {
         ("the machine", send::GSP_SET_SYSTEM_INFO, &info[..info_len]),
         ("the registry", send::SET_REGISTRY, &table[..table_len]),
     ] {
-        let Some(used) = put_in_the_queue(command_at, write_ptr, function, call)
+        let Some(used) = put_in_the_queue(command_at, write_ptr, write_ptr,
+                                          function, call)
         else {
             crate::println!("  {} would not go into the queue.", what);
             return false;
@@ -4770,7 +4771,7 @@ fn stuff_the_queue(d: &crate::pci::Device, block_at: u64) -> bool {
 ///
 /// Returns how many slots it took. Does not move the pointer - the
 /// caller does that, once, after everything is written.
-fn put_in_the_queue(command_at: u64, write_ptr: u32, function: u32,
+fn put_in_the_queue(command_at: u64, write_ptr: u32, sequence: u32, function: u32,
                     call: &[u8]) -> Option<usize> {
     use crate::gsp::{send, tx, PAGE};
 
@@ -4795,7 +4796,7 @@ fn put_in_the_queue(command_at: u64, write_ptr: u32, function: u32,
     let element = unsafe {
         core::slice::from_raw_parts_mut(at as *mut u8, want * PAGE as usize)
     };
-    let used = send::frame(element, send::SIGNATURE, function, write_ptr, call)?;
+    let used = send::frame(element, send::SIGNATURE, function, sequence, call)?;
     if !send::verify(element) {
         return None;
     }
@@ -5751,6 +5752,7 @@ fn wait_for_the_falcon_to_halt(card: &crate::nvidia::Card, e: crate::gsp::Engine
 fn resume_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
                        app_version: u32) -> bool {
     use crate::gsp::{gfw, regs};
+    use core::sync::atomic::Ordering;
     let gsp = crate::gsp::GSP;
     let sec2 = crate::gsp::SEC2;
 
@@ -5803,8 +5805,10 @@ fn resume_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
     // after Booter Load. Both, then: it is the same value and the
     // write is idempotent.
     card.write(gsp.at(regs::falcon::OS), app_version);
+    // Its receive counter is believed to restart here, so ours does.
+    SEQUENCE.store(0, Ordering::Relaxed);
     crate::println!("      the firmware is running again, told it is version \
-        {:#x}.", app_version);
+        {:#x}. Counting sequences from zero again.", app_version);
     true
 }
 
@@ -6090,6 +6094,16 @@ fn build_the_firmware_layout(card: &crate::nvidia::Card,
 /// pointer, and rings the doorbell. The doorbell is a write of zero
 /// to `QUEUE_HEAD(0)`; there is nothing in the value, the write is the
 /// signal.
+/// What the firmware is expecting next, counted from the resume.
+///
+/// Reset to zero when `CORE_RESUME` restarts GSP-RM, because that is
+/// when its own receive counter is believed to restart.
+static SEQUENCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn used_slots_of(call: &[u8]) -> u32 {
+    crate::gsp::send::slots(call.len()) as u32
+}
+
 /// Send one call and read the reply to it.
 ///
 /// Everything after the greeting is this shape: frame a call into the
@@ -6130,7 +6144,32 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
         return None;
     }
 
-    let Some(used) = put_in_the_queue(command_at, write_ptr, function, call) else {
+    // The sequence the firmware is expecting, which is not the write
+    // pointer.
+    //
+    // Those two coincided for the first three messages and have been
+    // the same variable here since the start. They are not the same
+    // thing: nouveau keeps `gsp->cmdq.seq`, a counter of its own, and
+    // the read pointer is a position in a ring.
+    //
+    // The distinction matters because of what happened at the resume.
+    // GSP-RM restarted, and its receive counter restarted with it,
+    // while the read pointer lives in shared memory and did not - so
+    // it is sitting at slot 2 expecting sequence 0 and finding 2,
+    // rejecting it, and never consuming the slot. That is the one
+    // mechanism left that fits every observation: the doorbell takes
+    // writes, the element verifies, the length is right, the function
+    // is one a GSP client sends, and the firmware can plainly reach
+    // the memory because it posted nine messages into it.
+    //
+    // A guess, but a falsifiable one with a named mechanism, which is
+    // the only kind worth a boot.
+    let sequence = SEQUENCE.fetch_add(used_slots_of(call), Ordering::Relaxed);
+    crate::println!("  sending it as sequence {} rather than as write pointer {} \
+        - the firmware restarted at the resume and its counter with it.",
+        sequence, write_ptr);
+    let Some(used) = put_in_the_queue(command_at, write_ptr, sequence, function,
+                                      call) else {
         crate::println!("  the call would not frame, or did not verify.");
         return None;
     };
