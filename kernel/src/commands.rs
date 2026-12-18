@@ -6123,7 +6123,46 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     card.write(crate::gsp::GSP.at(regs::engine::QUEUE_HEAD), 0);
 
-    drain_until(card, link, plan, regions_at, app_version, function, limit_ms)
+    // Both ends of the conversation, before and after.
+    //
+    // A call that gets no answer has two very different causes and the
+    // log could not tell them apart: the firmware never read it, or it
+    // read it and said nothing. The first is a queue or doorbell
+    // problem, the second is the message. One number separates them -
+    // the firmware's read pointer through our queue - and with the
+    // swap flag set it lives in the firmware's own block, after its
+    // header.
+    // The address, not the struct: a closure that borrowed `link` to
+    // read this would still be holding that borrow when `drain_until`
+    // asks for it mutably, and the two cannot overlap.
+    let theirs_at = link.queue + tx::BYTES as u64 + crate::gsp::rx::READ_PTR as u64;
+    let theirs_now = move || -> u32 {
+        unsafe { core::ptr::read_volatile(theirs_at as *const u32) }
+    };
+    let ours_now = recv::advance(write_ptr, used as u32, slots);
+    crate::println!("    our queue is at {}, theirs was at {} when it went out",
+        ours_now, theirs);
+
+    let answer = drain_until(card, link, plan, regions_at, app_version,
+                             function, limit_ms);
+    if answer.is_none() {
+        let after = theirs_now();
+        crate::println!("    our queue is at {} and it has read up to {}.",
+            ours_now, after);
+        if after == ours_now {
+            crate::println!("    so it consumed the call and said nothing back - \
+                which makes this about the message, not the queue.");
+        } else if after == theirs {
+            crate::println!("    so it never read the call at all - which makes \
+                this about the queue or the doorbell, not the message.");
+        } else {
+            crate::println!("    so it read some of what was waiting but not all \
+                of it.");
+        }
+        crate::println!("    its own queue is at {}, and we have read up to {}.",
+            link.write_ptr(), link.read_ptr);
+    }
+    answer
 }
 
 /// Show whatever readable text a reply contains.
