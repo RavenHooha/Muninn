@@ -6374,25 +6374,71 @@ fn ask_what_it_is(card: &crate::nvidia::Card, block_at: u64,
                   regions_at: u64, app_version: u32) {
     use crate::gsp::send;
 
-    // Sent with no body.
+    // Sent at its full length, zeroed, for the firmware to fill in.
     //
-    // `rpcGetGspStaticInfo` declares the full size of
-    // `GspStaticConfigInfo` and sends it zeroed, for the firmware to
-    // fill in. That size is not known here - the structure nests
-    // parameter blocks from half a dozen headers - and the reply
-    // carries its own length, so the reply is how the size gets
-    // learned rather than something to work out first and check
-    // against. If the firmware minds being asked this way it will say
-    // so, and that is worth knowing too.
-    crate::println!("  asking what card this is, with no body - the reply's own \
-        length is how the structure's size gets learned.");
+    // The length is not a formality. It is how the firmware knows
+    // there is room to write the answer into, which is why
+    // `rpcGetGspStaticInfo` declares the whole structure and why
+    // nouveau does the same. Sending no body and expecting two
+    // kilobytes back is what left this call unread for four boots -
+    // an hour of header arithmetic traded for a reboot, and both lost.
+    use crate::gsp::static_config as sc;
+    let mut body = alloc::vec![0u8; sc::BYTES];
+    crate::println!("  asking what card this is: {} bytes, computed from the \
+        published headers.", sc::BYTES);
     let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
                                        app_version, send::GET_GSP_STATIC_INFO,
-                                       &[], 8000) else {
+                                       &body, 8000) else {
         return;
     };
-    crate::println!("  it described itself in {} bytes, so GspStaticConfigInfo is \
-        that long.", reply.len());
+    body.clear();
+
+    // The card checking our arithmetic, rather than us trusting it.
+    if reply.len() == sc::BYTES {
+        crate::println!("  it answered with {} bytes, which is exactly what the \
+            headers said the structure is.", reply.len());
+    } else {
+        crate::println!("  it answered with {} bytes and the headers said {} - so \
+            the layout below is wrong by {} and nothing read out of it should be \
+            believed.", reply.len(), sc::BYTES,
+            (reply.len() as i64 - sc::BYTES as i64).abs());
+    }
+
+    // What it says it is, from offsets the whole layout had to be
+    // computed to know.
+    if let Some(name) = sc::name(&reply, sc::GPU_NAME) {
+        crate::println!("  it calls itself \"{}\"", name);
+    }
+    if let Some(short) = sc::name(&reply, sc::GPU_SHORT_NAME) {
+        if !short.is_empty() {
+            crate::println!("    and for short, \"{}\"", short);
+        }
+    }
+    if let (Some(fb), Some(width), Some(ram), Some(l2)) = (
+        sc::long(&reply, sc::FB_LENGTH), sc::word(&reply, sc::FB_BUS_WIDTH),
+        sc::word(&reply, sc::FB_RAM_TYPE), sc::word(&reply, sc::L2_CACHE_SIZE)) {
+        crate::println!("    {} MiB of memory on a {}-bit bus, ram type {}, {} KiB \
+            of level two cache", fb / (1024 * 1024), width, ram, l2 / 1024);
+    }
+    if let Some((gpcs, tpcs)) = sc::clusters(&reply) {
+        crate::println!("    {} graphics cluster(s) holding {} texture cluster(s)",
+            gpcs, tpcs);
+        // A 3060 is documented with 3 GPCs and 28 SMs enabled. The
+        // texture clusters are half that count on Ampere.
+        if gpcs == 3 {
+            crate::println!("      three, which is what a GA106 has.");
+        }
+    }
+    if let (Some(bar1), Some(bar2)) = (sc::long(&reply, sc::BAR1_PDE_BASE),
+                                       sc::long(&reply, sc::BAR2_PDE_BASE)) {
+        crate::println!("    its page directories: bar1 at {:#x}, bar2 at {:#x}",
+            bar1, bar2);
+    }
+    if let (Some(v), Some(d)) = (sc::word(&reply, sc::VBIOS_SUB_VENDOR),
+                                 sc::word(&reply, sc::VBIOS_SUB_DEVICE)) {
+        crate::println!("    the board its video BIOS claims: {:#06x}:{:#06x}",
+            v & 0xFFFF, d & 0xFFFF);
+    }
 
     // The three handles, read from the end of the structure.
     //
@@ -6410,7 +6456,9 @@ fn ask_what_it_is(card: &crate::nvidia::Card, block_at: u64,
                 device {:#010x}, subdevice {:#010x}", h.0, h.1, h.2);
             if static_config::plausible(h) {
                 crate::println!("    three different non-zero numbers, which is \
-                    what three separate objects look like.");
+                    what three separate objects look like. Counted back from the \
+                    end, and the forward layout puts hInternalClient at {} of {} \
+                    - the two agree.", sc::BYTES - 16, sc::BYTES);
             } else {
                 crate::println!("    those do not look like three separate \
                     objects, so the offsets are probably wrong.");

@@ -2619,6 +2619,65 @@ pub mod sequencer {
 /// And the size does not have to be worked out either - the reply
 /// carries its own length, so the firmware states it.
 pub mod static_config {
+    /// How long the structure is, worked out from the published
+    /// headers rather than guessed at or avoided.
+    ///
+    /// This number is the request's own length - `rpcGetGspStaticInfo`
+    /// declares the whole structure and sends it zeroed, and nouveau
+    /// does the same, because it is how the firmware knows there is
+    /// room to write the answer into. Sending a request of no length
+    /// and expecting two kilobytes back is why four boots went by with
+    /// a call sitting unread.
+    ///
+    /// Composed from eleven nested parameter blocks across eight
+    /// headers, every count cited:
+    ///
+    /// ```text
+    ///   grCapsBits[23]                 ctrl0080gr.h
+    ///   gidInfo        268 bytes       u8 data[0x100], ctrl2080gpu.h
+    ///   tpcInfo[32]    8 each          MAX_GPC_COUNT, rpc_headers.h
+    ///   zcullInfo[32]  8 each
+    ///   SKUInfo        32              ctrl2080bios.h
+    ///   fbRegion[16]   48 each         17 mem types, 8-aligned u64s
+    ///   sriovCaps      72              ctrl0080gpu.h
+    ///   engineCaps[2]  (0x3e-1)/32+1   gpu_engine_type.h, nvbitmask.h
+    ///   gfxpBuffer[5]  CONTEXT_POOL    ctrl2080gr.h
+    ///   name[64] x2 + unicode[64]      NV2080_GPU_MAX_NAME_STRING_LENGTH
+    /// ```
+    ///
+    /// It comes to 2168, which puts the whole call in one slot. The
+    /// boot prints this against the length the firmware's reply
+    /// declares, so the arithmetic is checked by the card rather than
+    /// trusted.
+    pub const BYTES: usize = 2168;
+
+    /// Where each field worth reading sits. Offsets from the front,
+    /// which only exist because the whole layout was computed.
+    pub const GID_INFO: usize = 24;
+    pub const GPC_MASK: usize = 292;
+    pub const TPC_INFO: usize = 296;
+    pub const ZCULL_INFO: usize = 552;
+    pub const SKU_INFO: usize = 808;
+    pub const ENGINE_CAPS: usize = 1700;
+    pub const SM_INFO: usize = 1708;
+    pub const FB_LENGTH: usize = 1752;
+    pub const FB_BUS_WIDTH: usize = 1764;
+    pub const FB_RAM_TYPE: usize = 1768;
+    pub const L2_CACHE_SIZE: usize = 1776;
+    pub const GPU_NAME: usize = 1820;
+    pub const GPU_SHORT_NAME: usize = 1884;
+    pub const IS_MOBILE: usize = 2084;
+    pub const BAR1_PDE_BASE: usize = 2088;
+    pub const BAR2_PDE_BASE: usize = 2096;
+    pub const VBIOS_SUB_VENDOR: usize = 2108;
+    pub const VBIOS_SUB_DEVICE: usize = 2112;
+    /// Names are 64 bytes, NUL padded.
+    pub const NAME_BYTES: usize = 64;
+    /// One `NV2080_CTRL_GPU_GET_FERMI_TPC_INFO_PARAMS` per cluster:
+    /// a gpc id and a mask of its texture clusters.
+    pub const PER_GPC: usize = 8;
+    pub const MAX_GPC: usize = 32;
+
     /// `hInternalClient`, `hInternalDevice`, `hInternalSubdevice`.
     pub const HANDLES: usize = 3;
     /// The three `NvBool`s after them, and the byte of padding that
@@ -2652,6 +2711,45 @@ pub mod static_config {
         }
         let n = reply.len();
         Some((reply[n - 4] != 0, reply[n - 3] != 0, reply[n - 2] != 0))
+    }
+
+    /// A NUL-padded name out of the structure.
+    pub fn name(reply: &[u8], at: usize) -> Option<&str> {
+        let end = at.checked_add(NAME_BYTES)?;
+        if reply.len() < end {
+            return None;
+        }
+        let bytes = &reply[at..end];
+        let text = &bytes[..bytes.iter().position(|b| *b == 0).unwrap_or(NAME_BYTES)];
+        core::str::from_utf8(text).ok()
+    }
+
+    pub fn word(reply: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(reply.get(at..at + 4)?.try_into().ok()?))
+    }
+
+    pub fn long(reply: &[u8], at: usize) -> Option<u64> {
+        Some(u64::from_le_bytes(reply.get(at..at + 8)?.try_into().ok()?))
+    }
+
+    /// How many texture clusters the enabled graphics clusters hold.
+    ///
+    /// Counted the way nouveau counts it: a cluster contributes only
+    /// if its bit is set in the mask, and then its own mask is
+    /// counted. Reading every entry regardless would add the clusters
+    /// that are fused off.
+    pub fn clusters(reply: &[u8]) -> Option<(u32, u32)> {
+        let mask = word(reply, GPC_MASK)?;
+        let mut gpcs = 0;
+        let mut tpcs = 0;
+        for n in 0..MAX_GPC {
+            if mask >> n & 1 == 0 {
+                continue;
+            }
+            gpcs += 1;
+            tpcs += word(reply, TPC_INFO + n * PER_GPC + 4)?.count_ones();
+        }
+        Some((gpcs, tpcs))
     }
 
     /// Whether three numbers look like handles GSP-RM made rather than

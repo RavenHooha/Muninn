@@ -9063,6 +9063,97 @@ fn the_card_s_handles_are_found_from_the_end() {
         }
     }
 
+    // The forward layout, which exists because the whole structure was
+    // computed rather than worked around.
+    //
+    // Two independent derivations of the same three handles: counted
+    // back from the end, and counted forward from the start through
+    // eleven nested parameter blocks. They share no arithmetic, so
+    // agreeing is worth something. This is the check that would have
+    // caught the size being wrong, which is what left a call unread
+    // for four boots.
+    {
+        use crate::gsp::static_config as sc;
+        if sc::BYTES != 2168 {
+            trouble.push(alloc::format!("the structure is {} bytes, wanted 2168",
+                sc::BYTES));
+        }
+        // The two derivations have to land on the same three words.
+        for (n, forward) in [(16usize, 2152usize), (12, 2156), (8, 2160)] {
+            if sc::BYTES - n != forward {
+                trouble.push(alloc::format!("size-{} is {} and the forward layout \
+                    says {}", n, sc::BYTES - n, forward));
+            }
+        }
+        // Every offset has to sit inside the structure, and in order.
+        let mut last = 0usize;
+        for (at, what) in [
+            (sc::GID_INFO, "the gid"), (sc::GPC_MASK, "the cluster mask"),
+            (sc::TPC_INFO, "the texture clusters"), (sc::ZCULL_INFO, "zcull"),
+            (sc::SKU_INFO, "the sku"), (sc::ENGINE_CAPS, "the engine caps"),
+            (sc::SM_INFO, "the sm info"), (sc::FB_LENGTH, "the memory size"),
+            (sc::FB_BUS_WIDTH, "the bus width"), (sc::FB_RAM_TYPE, "the ram type"),
+            (sc::L2_CACHE_SIZE, "the cache size"), (sc::GPU_NAME, "the name"),
+            (sc::GPU_SHORT_NAME, "the short name"), (sc::IS_MOBILE, "mobile"),
+            (sc::BAR1_PDE_BASE, "bar1"), (sc::BAR2_PDE_BASE, "bar2"),
+            (sc::VBIOS_SUB_VENDOR, "the subsystem vendor"),
+            (sc::VBIOS_SUB_DEVICE, "the subsystem device"),
+        ] {
+            if at <= last {
+                trouble.push(alloc::format!("{} is at {}, not after {}",
+                    what, at, last));
+            }
+            if at >= sc::BYTES {
+                trouble.push(alloc::format!("{} is at {}, past the end", what, at));
+            }
+            last = at;
+        }
+        // The texture cluster table has to fit between its own start
+        // and the one after it.
+        if sc::TPC_INFO + sc::MAX_GPC * sc::PER_GPC != sc::ZCULL_INFO {
+            trouble.push("the texture cluster table does not end where zcull \
+                begins".into());
+        }
+        // And the names must not overlap.
+        if sc::GPU_NAME + sc::NAME_BYTES != sc::GPU_SHORT_NAME {
+            trouble.push("the two name buffers overlap or leave a gap".into());
+        }
+
+        // Reading a built reply back, including a name that fills its
+        // buffer with no terminator.
+        let mut reply = alloc::vec![0u8; sc::BYTES];
+        reply[sc::GPU_NAME..sc::GPU_NAME + 23]
+            .copy_from_slice(b"NVIDIA GeForce RTX 3060");
+        for b in reply[sc::GPU_SHORT_NAME..sc::GPU_SHORT_NAME + sc::NAME_BYTES]
+            .iter_mut() { *b = b'x'; }
+        if sc::name(&reply, sc::GPU_NAME) != Some("NVIDIA GeForce RTX 3060") {
+            trouble.push("a NUL-padded name did not read back".into());
+        }
+        if sc::name(&reply, sc::GPU_SHORT_NAME).map(|t| t.len()) != Some(64) {
+            trouble.push("a name filling its buffer was not read to the end".into());
+        }
+        if sc::name(&reply[..sc::GPU_NAME + 8], sc::GPU_NAME).is_some() {
+            trouble.push("a name running past the reply was read anyway".into());
+        }
+
+        // Three clusters with four texture clusters each, and one
+        // cluster fused off that must not be counted.
+        reply[sc::GPC_MASK..sc::GPC_MASK + 4].copy_from_slice(&0b1011u32.to_le_bytes());
+        for n in [0usize, 1, 3] {
+            let at = sc::TPC_INFO + n * sc::PER_GPC + 4;
+            reply[at..at + 4].copy_from_slice(&0b1111u32.to_le_bytes());
+        }
+        // Cluster 2 is not in the mask but has a full table, which a
+        // reading that ignored the mask would add.
+        let at = sc::TPC_INFO + 2 * sc::PER_GPC + 4;
+        reply[at..at + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        match sc::clusters(&reply) {
+            Some((3, 12)) => {}
+            other => trouble.push(alloc::format!("three clusters of four counted \
+                as {:?}, wanted (3, 12)", other)),
+        }
+    }
+
     check::record("the card's handles are found from the end of what it sends",
         trouble.is_empty(),
         "read back from the tail of a structure whose front is filled with \
