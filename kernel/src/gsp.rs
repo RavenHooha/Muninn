@@ -72,6 +72,12 @@ pub mod tx {
     pub const BYTES: usize = 32;
 }
 
+/// Flags in a queue header, from `msgq.h`.
+pub mod msgq {
+    /// Each side's read pointer lives in the other side's block.
+    pub const SWAP_RX: u32 = 1;
+}
+
 /// `msgqRxHeader`, the reading end. One field: the id of the last
 /// message read.
 pub mod rx {
@@ -1734,7 +1740,19 @@ pub mod shared {
             put(super::tx::MSG_SIZE, PAGE);
             put(super::tx::MSG_COUNT, slots);
             put(super::tx::WRITE_PTR, 0);
-            put(super::tx::FLAGS, 0);
+            // `MSGQ_FLAGS_SWAP_RX`, which is what NVIDIA passes.
+            //
+            // The flag decides which side's memory holds which read
+            // pointer. Swapped - and both ends have to set it for it
+            // to take - our report of how much of the firmware's
+            // queue we have read lives in *our* block, and the
+            // firmware's report of how much of ours it has consumed
+            // lives in *its*. A zero here was self-consistent, since
+            // neither side would swap, but it was not the arrangement
+            // the firmware is built and tested against, and it moved
+            // the one number worth watching - the firmware's progress
+            // through our queue - to the wrong address.
+            put(super::tx::FLAGS, super::msgq::SWAP_RX);
             // The other end's read pointer sits immediately after this
             // header, and the elements start a whole page in.
             put(super::tx::RX_HDR_OFF, super::tx::BYTES as u32);
@@ -1774,6 +1792,13 @@ pub mod send {
     pub const SET_GUEST_SYSTEM_INFO: u32 = 1;
     /// And the event the firmware raises when it is ready to be used.
     pub const GSP_INIT_DONE: u32 = 0x1001;
+
+    /// The two that go in before the processor is started.
+    ///
+    /// Seventy-two and seventy-three, and the order is theirs: the
+    /// machine first, then what to override about it.
+    pub const GSP_SET_SYSTEM_INFO: u32 = 72;
+    pub const SET_REGISTRY: u32 = 73;
 
     /// The element's own header, before the call begins.
     pub const HEADER_BYTES: usize = element::RPC;
@@ -1950,5 +1975,172 @@ pub mod system_info {
             u32::from_le_bytes(reply[MAJOR_AT..MAJOR_AT + 4].try_into().ok()?),
             u32::from_le_bytes(reply[MINOR_AT..MINOR_AT + 4].try_into().ok()?),
         ))
+    }
+}
+
+// ---- the two things said before the firmware starts ------------------
+
+/// `GspSystemInfo`, which the firmware reads before it has an OBJGPU.
+///
+/// This and [`registry`] are put into the command queue *before the
+/// booter runs* - before the processor is started at all. NVIDIA's
+/// comment on the pair is exact about why:
+///
+/// ```text
+/// // Stuff the message queue with async init messages that will be
+/// // run before OBJGPU is created.
+/// ```
+///
+/// Which makes them a precondition rather than a conversation. The
+/// firmware comes up, reads them out of a queue that was filled while
+/// it was still halted, builds its idea of the machine from them, and
+/// only then says `GSP_INIT_DONE`. Booting it into an empty queue
+/// gets a processor that runs, sets up its end of the link, and then
+/// waits for a message that is never coming - which is exactly what
+/// this card did, for eight seconds, while we waited back.
+///
+/// ## The layout
+///
+/// Offsets are the C structure's, computed from the published header
+/// with natural alignment: `NvBool` is a byte, `NV_STATUS` is four,
+/// and the three byte-wide flags between `Chipset` and `FHBBusInfo`
+/// leave the two `BUSINFO`s sitting at an odd-looking 100 and 110
+/// because `BUSINFO` aligns to two, not four.
+///
+/// Nearly all of it is legitimately zero on a machine like this one:
+/// no simulation buffer, no negotiated atomics, no bridge, no
+/// virtual functions, no cached ACPI methods. What is *not* zero is
+/// listed in [`build`].
+pub mod gsp_system_info {
+    pub const GPU_PHYS_ADDR: usize = 0;
+    pub const GPU_PHYS_FB_ADDR: usize = 8;
+    pub const GPU_PHYS_INST_ADDR: usize = 16;
+    pub const DOMAIN_BUS_DEVICE_FUNC: usize = 24;
+    pub const SIM_ACCESS_BUF: usize = 32;
+    pub const PCIE_ATOMICS_MASK: usize = 40;
+    pub const CONSOLE_MEM_SIZE: usize = 48;
+    pub const MAX_USER_VA: usize = 56;
+    pub const PCI_MIRROR_BASE: usize = 64;
+    pub const PCI_MIRROR_SIZE: usize = 68;
+    pub const OOR_ARCH: usize = 72;
+    pub const CL_PDB_PROPERTIES: usize = 80;
+    pub const CHIPSET: usize = 88;
+    pub const GPU_BEHIND_BRIDGE: usize = 92;
+    pub const MNOC_AVAILABLE: usize = 93;
+    pub const UPSTREAM_L0S_UNSUPPORTED: usize = 94;
+    pub const UPSTREAM_L1_UNSUPPORTED: usize = 95;
+    pub const UPSTREAM_L1_POR_SUPPORTED: usize = 96;
+    pub const UPSTREAM_L1_POR_MOBILE_ONLY: usize = 97;
+    pub const UPSTREAM_ADDRESS_VALID: usize = 98;
+    pub const FHB_BUS_INFO: usize = 100;
+    pub const CHIPSET_ID_INFO: usize = 110;
+    pub const ACPI_METHOD_DATA: usize = 120;
+    pub const HYPERVISOR_TYPE: usize = 604;
+    pub const IS_PASSTHRU: usize = 608;
+    pub const SYS_TIMER_OFFSET_NS: usize = 616;
+    pub const VF_INFO: usize = 624;
+    pub const BYTES: usize = 664;
+
+    /// `OOR_ARCH_X86_64`, which is the one that happens to be zero.
+    pub const ARCH_X86_64: u8 = 0;
+
+    /// `OS_HYPERVISOR_UNKNOWN`, meaning there is no hypervisor.
+    ///
+    /// Four, and this is a trap worth naming. The enum begins
+    /// `OS_HYPERVISOR_XEN = 0`, so a zeroed field does not say "bare
+    /// metal" - it says Xen. Every other field in this structure is
+    /// correct when left alone and this one is actively wrong, which
+    /// is the hardest kind of mistake to see in a buffer that is
+    /// mostly zeros on purpose.
+    pub const HYPERVISOR_NONE: u32 = 4;
+
+    /// `DEVICE_BASE(NV_PCFG)` - the card's own PCI configuration
+    /// space, mirrored into the register window so it can be reached
+    /// without going out to the bus.
+    pub const PCI_MIRROR_BASE_VALUE: u32 = 0x0008_8000;
+    /// `DEVICE_EXTENT(NV_PCFG) - DEVICE_BASE(NV_PCFG) + 1`.
+    pub const PCI_MIRROR_SIZE_VALUE: u32 = 0x1000;
+
+    /// Pack a bus address the way `gpuEncodeDomainBusDevice` does.
+    ///
+    /// Domain in the top thirty-two bits, bus at 15:8, device at 7:0.
+    /// The function number is not in it, despite the field being
+    /// called `nvDomainBusDeviceFunc`.
+    pub fn bus_address(domain: u32, bus: u8, device: u8) -> u64 {
+        ((domain as u64) << 32) | ((bus as u64) << 8) | device as u64
+    }
+
+    /// Fill in the structure. Returns how many bytes it occupies.
+    ///
+    /// `console_bytes` is the memory the card's own firmware is using
+    /// for the screen, which this host is still looking at.
+    /// `max_user_va` is the top of our user address space, which the
+    /// firmware uses to tell a user pointer from a kernel one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(out: &mut [u8], bar0: u64, bar1: u64, bar2: u64,
+                 domain: u32, bus: u8, device: u8,
+                 console_bytes: u64, max_user_va: u64) -> Option<usize> {
+        if out.len() < BYTES {
+            return None;
+        }
+        for b in out[..BYTES].iter_mut() {
+            *b = 0;
+        }
+        let mut put64 = |at: usize, v: u64| {
+            out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        put64(GPU_PHYS_ADDR, bar0);
+        put64(GPU_PHYS_FB_ADDR, bar1);
+        put64(GPU_PHYS_INST_ADDR, bar2);
+        put64(DOMAIN_BUS_DEVICE_FUNC, bus_address(domain, bus, device));
+        put64(CONSOLE_MEM_SIZE, console_bytes);
+        put64(MAX_USER_VA, max_user_va);
+        let mut put32 = |at: usize, v: u32| {
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put32(PCI_MIRROR_BASE, PCI_MIRROR_BASE_VALUE);
+        put32(PCI_MIRROR_SIZE, PCI_MIRROR_SIZE_VALUE);
+        put32(HYPERVISOR_TYPE, HYPERVISOR_NONE);
+        out[OOR_ARCH] = ARCH_X86_64;
+        Some(BYTES)
+    }
+}
+
+/// `PACKED_REGISTRY_TABLE` - the driver's configuration overrides.
+///
+/// Two counted fields and then a variable array. We send it empty:
+/// a size of eight and no entries, which says there is nothing to
+/// override and the firmware should use its own defaults. There is
+/// nothing we would want to override yet, and inventing a key to put
+/// in it would be inventing a value for it too.
+///
+/// NVIDIA's host actually *fails* this call when it has no entries -
+/// `RmPackageRegistry` returns `NV_WARN_NOTHING_TO_DO`, which is not
+/// `NV_OK`, and `rpcSetRegistry` treats anything but `NV_OK` as an
+/// error. That is a statement about their registry always having
+/// something in it on a real Linux box, not about the firmware
+/// minding an empty table.
+pub mod registry {
+    pub const SIZE: usize = 0;
+    pub const NUM_ENTRIES: usize = 4;
+    pub const BYTES: usize = 8;
+
+    /// One entry, for when there is ever something to say.
+    pub mod entry {
+        pub const NAME_OFFSET: usize = 0;
+        pub const TYPE: usize = 4;
+        pub const DATA: usize = 8;
+        pub const LENGTH: usize = 12;
+        pub const BYTES: usize = 16;
+        pub const TYPE_DWORD: u8 = 1;
+    }
+
+    pub fn build(out: &mut [u8]) -> Option<usize> {
+        if out.len() < BYTES {
+            return None;
+        }
+        out[SIZE..SIZE + 4].copy_from_slice(&(BYTES as u32).to_le_bytes());
+        out[NUM_ENTRIES..NUM_ENTRIES + 4].copy_from_slice(&0u32.to_le_bytes());
+        Some(BYTES)
     }
 }

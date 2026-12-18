@@ -4357,9 +4357,14 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     // carry its own argument and are a different pair of registers on
     // a different engine. Confusing the two gives a firmware that
     // boots and has nowhere to talk.
-    let Some(queues_at) = build_the_message_queues() else {
+    let Some((queues_at, block_at)) = build_the_message_queues() else {
         return;
     };
+
+    // Then fill the queue before anything can read it.
+    if !stuff_the_queue(d, block_at) {
+        return;
+    }
     let gsp = crate::gsp::GSP;
 
     // And the step before that, which was missing entirely.
@@ -4589,7 +4594,133 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
 /// and is silent.
 ///
 /// Returns the physical address of the argument array.
-fn build_the_message_queues() -> Option<u64> {
+/// Put the firmware's preconditions into the queue before it starts.
+///
+/// Two calls, in NVIDIA's order: what machine this is, and what to
+/// override about it. Neither is answered and neither needs to be -
+/// they are asynchronous, they are written while the processor is
+/// still halted, and the firmware reads them as the first thing it
+/// does once the booter lets it run.
+///
+/// There is no doorbell here, which is the part that reads oddly.
+/// NVIDIA rings one from `_kgspRpcSendMessage` for every call, this
+/// one included, and at this point in the sequence that write goes to
+/// an engine that is not running. It is a write into the void and
+/// costs nothing; what carries the message is the write pointer,
+/// sitting in memory, waiting to be read.
+fn stuff_the_queue(d: &crate::pci::Device, block_at: u64) -> bool {
+    use crate::gsp::{gsp_system_info, registry, send, shared};
+
+    let plan = shared::plan();
+    let command_at = crate::memory::phys_offset().as_u64() + block_at + plan.command_at;
+
+    // The card's three windows, found the way the host driver finds
+    // them: walk the slots in order, and a sixty-four bit window eats
+    // the slot above it. Taking slots 0, 1 and 2 would read the top
+    // half of the framebuffer window's address as though it were the
+    // instance window's.
+    let mut windows = [0u64; 3];
+    let mut found = 0;
+    let mut slot = 0u8;
+    while slot < 6 && found < 3 {
+        if let Some(address) = d.bar(slot) {
+            windows[found] = address;
+            found += 1;
+            if d.bar_is_64(slot) {
+                slot += 1;
+            }
+        }
+        slot += 1;
+    }
+    if found < 3 {
+        crate::println!("  the card has {} memory windows, not three.", found);
+        return false;
+    }
+    let (_, screen_bytes) = crate::screen::where_it_is();
+    let max_user_va = crate::process::USER_BASE + crate::process::SLOT_SIZE;
+
+    crate::println!("  telling it what machine this is:");
+    crate::println!("    registers {:#x}, framebuffer {:#x}, instance {:#x}",
+        windows[0], windows[1], windows[2]);
+    crate::println!("    bus {:02x}:{:02x}.{}, so its address is {:#x}",
+        d.at.bus, d.at.device, d.at.function,
+        gsp_system_info::bus_address(0, d.at.bus, d.at.device));
+    crate::println!("    its own config space mirrored at {:#x} for {:#x}, \
+        console {} KiB, user memory ends {:#x}",
+        gsp_system_info::PCI_MIRROR_BASE_VALUE,
+        gsp_system_info::PCI_MIRROR_SIZE_VALUE,
+        screen_bytes / 1024, max_user_va);
+
+    let mut info = [0u8; gsp_system_info::BYTES];
+    let Some(info_len) = gsp_system_info::build(
+        &mut info, windows[0], windows[1], windows[2],
+        0, d.at.bus, d.at.device, screen_bytes, max_user_va) else {
+        crate::println!("  the machine description would not build.");
+        return false;
+    };
+
+    let mut table = [0u8; registry::BYTES];
+    let Some(table_len) = registry::build(&mut table) else {
+        crate::println!("  the registry table would not build.");
+        return false;
+    };
+
+    // Both into the queue, back to back, and the pointer moved once
+    // at the end. Nothing is reading it yet, so the ordering is for
+    // our own sake rather than the firmware's.
+    let mut write_ptr = 0u32;
+    for (what, function, call) in [
+        ("the machine", send::GSP_SET_SYSTEM_INFO, &info[..info_len]),
+        ("the registry", send::SET_REGISTRY, &table[..table_len]),
+    ] {
+        let Some(used) = put_in_the_queue(command_at, write_ptr, function, call)
+        else {
+            crate::println!("  {} would not go into the queue.", what);
+            return false;
+        };
+        crate::println!("    {} into slot {} as {} slot(s), {} bytes",
+            what, write_ptr, used, call.len());
+        write_ptr = write_ptr.wrapping_add(used as u32);
+    }
+
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        core::ptr::write_volatile(
+            (command_at + crate::gsp::tx::WRITE_PTR as u64) as *mut u32,
+            write_ptr);
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    crate::println!("  the queue holds {} slot(s), waiting to be read.", write_ptr);
+    true
+}
+
+/// Frame one call into the slot a write pointer names, and verify it.
+///
+/// Returns how many slots it took. Does not move the pointer - the
+/// caller does that, once, after everything is written.
+fn put_in_the_queue(command_at: u64, write_ptr: u32, function: u32,
+                    call: &[u8]) -> Option<usize> {
+    use crate::gsp::{send, tx, PAGE};
+
+    let slots = unsafe {
+        core::ptr::read_volatile((command_at + tx::MSG_COUNT as u64) as *const u32)
+    };
+    if slots == 0 {
+        return None;
+    }
+    let want = send::slots(call.len());
+    let at = command_at + PAGE as u64 + (write_ptr % slots) as u64 * PAGE as u64;
+    let element = unsafe {
+        core::slice::from_raw_parts_mut(at as *mut u8, want * PAGE as usize)
+    };
+    let used = send::frame(element, send::SIGNATURE, function, write_ptr, call)?;
+    if !send::verify(element) {
+        return None;
+    }
+    Some(used)
+}
+
+fn build_the_message_queues() -> Option<(u64, u64)> {
     use crate::gsp::{libos, shared, init_args};
 
     let page = |pages: u64| -> Option<(u64, &'static mut [u8])> {
@@ -4643,7 +4774,7 @@ fn build_the_message_queues() -> Option<u64> {
     crate::println!("  {} at {:#x}; {} regions in all at {:#x}",
         libos::ARGUMENTS, args_at, n + 1, regions_at);
 
-    Some(regions_at)
+    Some((regions_at, block_at))
 }
 
 /// Watch the status queue for the firmware's first word.
@@ -4704,7 +4835,7 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
         core::hint::spin_loop();
     }
     let took = crate::time::ms_since(began);
-    let moved = read_u32(tx::WRITE_PTR as u64);
+    let mut moved = read_u32(tx::WRITE_PTR as u64);
 
     crate::println!("  after {} ms the status queue says it is {:#x} bytes, \
         write pointer {}", took, size, moved);
@@ -4719,12 +4850,52 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
         read_u32(tx::VERSION as u64), read_u32(tx::SIZE as u64),
         read_u32(tx::MSG_SIZE as u64), read_u32(tx::MSG_COUNT as u64),
         read_u32(tx::ENTRY_OFF as u64));
+    // The two fields this used to leave unprinted, which are the two
+    // we have no independent way to check. The firmware's own header
+    // is a worked example of the format sitting in our memory: if it
+    // disagrees with what we wrote into ours, it is us that is wrong.
+    crate::println!("    its flags {:#x}, read pointer {:#x} in - ours say \
+        {:#x} and {:#x}",
+        read_u32(tx::FLAGS as u64), read_u32(tx::RX_HDR_OFF as u64),
+        crate::gsp::msgq::SWAP_RX, crate::gsp::tx::BYTES);
+
+    // How far it has got through what we left for it.
+    //
+    // With the swap flag set on both sides, the firmware's progress
+    // through *our* queue is recorded in *its* block, immediately
+    // after its own header. Two slots consumed means it read both of
+    // the messages that were waiting when it started.
+    let eaten = read_u32(tx::RX_HDR_OFF as u64 + crate::gsp::rx::READ_PTR as u64);
+    crate::println!("  it has read {} slot(s) of the two we left it.", eaten);
 
     if moved == 0 {
-        crate::println!("  its end of the queue is set up and empty - the link \
-            is made. Nothing will be said until it is asked something.");
-        say_hello(card, block_at, &plan);
-        return;
+        crate::println!("  its end of the queue is set up and empty.");
+        // And now wait to be greeted, which is the right way round.
+        //
+        // `kgspBootstrapRiscvOSEarly` ends in `kgspWaitForRmInitDone`,
+        // which blocks on `GSP_INIT_DONE` arriving - the firmware
+        // speaks first, unprompted, once it has read the messages
+        // that were stuffed in before it started and built its idea
+        // of the machine from them. This used to print that nothing
+        // would be said until the firmware was asked something, and
+        // then ask it something, which had the conversation exactly
+        // backwards and papered over a queue we had never filled.
+        let began = crate::time::cycles();
+        while crate::time::ms_since(began) < 15000 {
+            moved = read_u32(tx::WRITE_PTR as u64);
+            if moved != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if moved == 0 {
+            crate::println!("  it said nothing in {} ms. It has read {} slot(s).",
+                crate::time::ms_since(began),
+                read_u32(tx::RX_HDR_OFF as u64 + crate::gsp::rx::READ_PTR as u64));
+            read_the_firmware_s_log(regions_at);
+            return;
+        }
+        crate::println!("  it spoke after {} ms.", crate::time::ms_since(began));
     }
 
     // The first element, read as the header this file already
@@ -4743,7 +4914,76 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64) {
         word(rpc + crate::gsp::rpc::LENGTH),
         word(rpc + crate::gsp::rpc::FUNCTION),
         word(rpc + crate::gsp::rpc::RESULT));
-    let _ = card;
+    let function = word(rpc + crate::gsp::rpc::FUNCTION);
+    if function == crate::gsp::send::GSP_INIT_DONE {
+        crate::println!("  which is GSP_INIT_DONE - the firmware is up and \
+            ready to be used.");
+        // Tell it we have read that, then say who we are.
+        mark_as_read(block_at, &plan, moved);
+        say_hello(card, block_at, &plan);
+    } else {
+        crate::println!("  which is not GSP_INIT_DONE ({}), so something else \
+            happened first.", crate::gsp::send::GSP_INIT_DONE);
+        read_the_firmware_s_log(regions_at);
+    }
+}
+
+/// Record how much of the firmware's queue we have read.
+///
+/// With the swap flag set, our read pointer lives in our own block,
+/// immediately after the header of the queue we transmit on. The
+/// firmware will not reuse a slot until this moves, so leaving it at
+/// zero would stall the conversation after sixty-two messages - and,
+/// more immediately, is what the far end checks to know it was heard.
+fn mark_as_read(block_at: u64, plan: &crate::gsp::shared::Plan, upto: u32) {
+    use crate::gsp::{rx, tx};
+    let at = crate::memory::phys_offset().as_u64() + block_at + plan.command_at
+        + tx::BYTES as u64 + rx::READ_PTR as u64;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    unsafe { core::ptr::write_volatile(at as *mut u32, upto) };
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Show what the firmware has written into its own log buffer.
+///
+/// Three buffers were handed to it - `LOGINIT`, `LOGINTR`, `LOGRM` -
+/// and it writes into them from the moment it starts. Decoding them
+/// properly needs the format strings out of the firmware's debug
+/// sections, which are not in the image we load; what can be had
+/// without that is whether there is anything there at all, and the
+/// shape of it. A buffer that is still zero says the firmware never
+/// reached its own logging; one with records in it says it ran and
+/// had something to say, and gives us something to decode later.
+fn read_the_firmware_s_log(regions_at: u64) {
+    use crate::gsp::libos;
+
+    let at = |phys: u64| -> *const u8 {
+        (crate::memory::phys_offset().as_u64() + phys) as *const u8
+    };
+    let regions = unsafe { core::slice::from_raw_parts(at(regions_at), 4096) };
+    for (n, (tag, bytes)) in libos::LOGS.iter().enumerate() {
+        let base = n * libos::ENTRY_BYTES;
+        let log_at = u64::from_le_bytes(
+            regions[base + libos::PA..base + libos::PA + 8].try_into().unwrap());
+        let log = unsafe {
+            core::slice::from_raw_parts(at(log_at), *bytes as usize)
+        };
+        let used = log.iter().rposition(|b| *b != 0).map_or(0, |n| n + 1);
+        if used == 0 {
+            crate::println!("  {} is empty - nothing was written to it.", tag);
+            continue;
+        }
+        crate::println!("  {} has {} bytes in it; the first words are:", tag, used);
+        for row in 0..core::cmp::min(4, used.div_ceil(16)) {
+            let from = row * 16;
+            let to = core::cmp::min(from + 16, used);
+            let mut line = alloc::string::String::new();
+            for b in &log[from..to] {
+                line.push_str(&alloc::format!("{:02x} ", b));
+            }
+            crate::println!("    {:#06x}  {}", from, line);
+        }
+    }
 }
 
 /// Put the firmware where the booter can find it, and describe it.
@@ -4957,26 +5197,20 @@ fn say_hello(card: &crate::nvidia::Card, block_at: u64,
         crate::println!("  the command queue says it has no slots.");
         return;
     }
+    let Some(used) = put_in_the_queue(command_at, write_ptr,
+                                     send::SET_GUEST_SYSTEM_INFO, &call[..len])
+    else {
+        crate::println!("  the element would not frame, or did not verify.");
+        return;
+    };
     let slot = command_at + PAGE as u64
         + (write_ptr % slots) as u64 * PAGE as u64;
-    let element_bytes = unsafe {
-        core::slice::from_raw_parts_mut(slot as *mut u8, 4 * PAGE as usize)
-    };
-    let Some(used) = send::frame(element_bytes, send::SIGNATURE,
-                                 send::SET_GUEST_SYSTEM_INFO, write_ptr,
-                                 &call[..len]) else {
-        crate::println!("  the element would not frame.");
-        return;
-    };
-    if !send::verify(element_bytes) {
-        crate::println!("  what was framed does not verify. Not sending it.");
-        return;
-    }
     crate::println!("  framed into slot {} as {} slot(s), checksum {:#010x}",
         write_ptr % slots, used,
-        u32::from_le_bytes(
-            element_bytes[element::CHECKSUM..element::CHECKSUM + 4]
-                .try_into().unwrap()));
+        unsafe {
+            core::ptr::read_volatile(
+                (slot + element::CHECKSUM as u64) as *const u32)
+        });
 
     // The pointer moves only once the element is wholly written, and
     // the doorbell only once the pointer has.

@@ -153,6 +153,18 @@ impl Device {
         }
     }
 
+    /// Whether a window's address is sixty-four bits wide, and so
+    /// takes the slot above it as well.
+    ///
+    /// Bits 2:1 of the register say which: `0b10` is the wide kind.
+    /// This has to be asked before walking to the next slot, because
+    /// the upper half of a wide address looks exactly like the base
+    /// of another window and reads as a perfectly plausible one.
+    pub fn bar_is_64(&self, n: u8) -> bool {
+        let lo = self.at.read(0x10 + n * 4);
+        lo & 1 == 0 && (lo >> 1) & 0b11 == 0b10
+    }
+
     /// How large a BAR's window is, in bytes.
     ///
     /// There is no register that says. The size is discovered by

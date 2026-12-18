@@ -1329,6 +1329,7 @@ fn devices(
             the_firmware_s_page_table_walks_to_the_firmware();
             the_firmware_is_told_where_to_write();
             a_call_to_the_firmware_is_framed_right();
+            the_firmware_s_preconditions_are_built_right();
         }
     }
 
@@ -8683,6 +8684,173 @@ fn a_call_to_the_firmware_is_framed_right() {
     check::record("a call to the firmware is framed right", trouble.is_empty(),
         "framed, then verified the way the far end verifies it, and every \
          bent bit caught");
+    for t in &trouble {
+        serial_println!("  WRONG: {}", t);
+    }
+}
+
+/// The two messages the firmware has to find already waiting for it.
+///
+/// `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` go into the command queue
+/// before the booter runs, and the firmware reads them before it will
+/// say anything at all. Both were missing, which is why the card went
+/// quiet after coming up: it had set up its end of the link and had
+/// nothing to read.
+fn the_firmware_s_preconditions_are_built_right() {
+    use crate::gsp::{gsp_system_info as gsi, registry, send, shared, tx};
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    // The structure is 664 bytes with natural alignment, and the
+    // fields land where padding puts them rather than where a reader
+    // of the header would guess. `BUSINFO` aligns to two, so the two
+    // of them sit at 100 and 110, not 104 and 116.
+    if gsi::BYTES != 664 {
+        trouble.push(alloc::format!("the machine description is {} bytes, wanted 664",
+            gsi::BYTES));
+    }
+    for (at, want, what) in [
+        (gsi::GPU_PHYS_ADDR, 0usize, "the register window"),
+        (gsi::GPU_PHYS_FB_ADDR, 8, "the framebuffer window"),
+        (gsi::GPU_PHYS_INST_ADDR, 16, "the instance window"),
+        (gsi::DOMAIN_BUS_DEVICE_FUNC, 24, "the bus address"),
+        (gsi::PCI_MIRROR_BASE, 64, "the config mirror"),
+        (gsi::OOR_ARCH, 72, "the architecture"),
+        (gsi::CL_PDB_PROPERTIES, 80, "the chipset properties"),
+        (gsi::FHB_BUS_INFO, 100, "the host bridge's ids"),
+        (gsi::CHIPSET_ID_INFO, 110, "the chipset's ids"),
+        (gsi::ACPI_METHOD_DATA, 120, "the cached acpi methods"),
+        (gsi::HYPERVISOR_TYPE, 604, "the hypervisor"),
+        (gsi::SYS_TIMER_OFFSET_NS, 616, "the timer offset"),
+        (gsi::VF_INFO, 624, "the virtual function info"),
+    ] {
+        if at != want {
+            trouble.push(alloc::format!("{} is at {}, wanted {}", what, at, want));
+        }
+    }
+
+    // Bus one, device zero, function zero - this card - packs to
+    // 0x100. The function number is not in it at all, despite the
+    // field's name saying otherwise.
+    if gsi::bus_address(0, 1, 0) != 0x100 {
+        trouble.push(alloc::format!("01:00.0 packed to {:#x}, wanted 0x100",
+            gsi::bus_address(0, 1, 0)));
+    }
+    if gsi::bus_address(2, 0x3b, 0x1f) != 0x0000_0002_0000_3b1f {
+        trouble.push("a domain and bus did not pack where they belong".into());
+    }
+
+    let mut info = alloc::vec![0xAAu8; gsi::BYTES];
+    let built = gsi::build(&mut info, 0xF000_0000, 0xFC00_0000_0000,
+                           0xFB00_0000_0000, 0, 1, 0, 23_592_960, 0x880_0000_0000);
+    if built != Some(664) {
+        trouble.push(alloc::format!("the description built to {:?} bytes", built));
+    }
+    let word = |at: usize| -> u32 {
+        u32::from_le_bytes(info[at..at + 4].try_into().unwrap())
+    };
+    let long = |at: usize| -> u64 {
+        u64::from_le_bytes(info[at..at + 8].try_into().unwrap())
+    };
+    for (at, want, what) in [
+        (gsi::GPU_PHYS_ADDR, 0xF000_0000u64, "the register window"),
+        (gsi::GPU_PHYS_FB_ADDR, 0xFC00_0000_0000, "the framebuffer window"),
+        (gsi::GPU_PHYS_INST_ADDR, 0xFB00_0000_0000, "the instance window"),
+        (gsi::DOMAIN_BUS_DEVICE_FUNC, 0x100, "the bus address"),
+        (gsi::CONSOLE_MEM_SIZE, 23_592_960, "the console size"),
+        (gsi::MAX_USER_VA, 0x880_0000_0000, "the top of user memory"),
+    ] {
+        if long(at) != want {
+            trouble.push(alloc::format!("{} came out {:#x}, wanted {:#x}",
+                what, long(at), want));
+        }
+    }
+    if word(gsi::PCI_MIRROR_BASE) != 0x8_8000 || word(gsi::PCI_MIRROR_SIZE) != 0x1000 {
+        trouble.push("the config space mirror is not 0x88000 for 0x1000".into());
+    }
+
+    // The one field in the whole structure that is wrong when it is
+    // zero. `OS_HYPERVISOR_XEN` is the zero of that enum, so a
+    // cleared field claims to be running under Xen.
+    if word(gsi::HYPERVISOR_TYPE) != 4 {
+        trouble.push(alloc::format!("the hypervisor reads {}, wanted 4 - zero \
+            there says Xen", word(gsi::HYPERVISOR_TYPE)));
+    }
+    if gsi::ARCH_X86_64 != 0 || info[gsi::OOR_ARCH] != 0 {
+        trouble.push("the architecture is not x86-64".into());
+    }
+    // Everything that should be zero is, including the whole of the
+    // acpi block and the virtual function block. 0xAA was in the
+    // buffer first, so an untouched byte shows up as that.
+    for (from, to, what) in [
+        (gsi::SIM_ACCESS_BUF, gsi::SIM_ACCESS_BUF + 8, "the simulation buffer"),
+        (gsi::PCIE_ATOMICS_MASK, gsi::PCIE_ATOMICS_MASK + 8, "the atomics mask"),
+        (gsi::ACPI_METHOD_DATA, gsi::HYPERVISOR_TYPE, "the acpi block"),
+        (gsi::VF_INFO, gsi::BYTES, "the virtual function block"),
+        (gsi::GPU_BEHIND_BRIDGE, gsi::FHB_BUS_INFO, "the link flags"),
+    ] {
+        if info[from..to].iter().any(|b| *b != 0) {
+            trouble.push(alloc::format!("{} is not zero", what));
+        }
+    }
+    let mut tight = alloc::vec![0u8; gsi::BYTES - 1];
+    if gsi::build(&mut tight, 0, 0, 0, 0, 0, 0, 0, 0).is_some() {
+        trouble.push("the description was built into a buffer too small".into());
+    }
+
+    // The registry table, which we send empty.
+    let mut table = alloc::vec![0xAAu8; registry::BYTES];
+    if registry::build(&mut table) != Some(8) {
+        trouble.push("the registry table is not eight bytes".into());
+    }
+    if u32::from_le_bytes(table[0..4].try_into().unwrap()) != 8
+        || u32::from_le_bytes(table[4..8].try_into().unwrap()) != 0 {
+        trouble.push("the empty table does not say size 8, no entries".into());
+    }
+
+    // Both fit in one slot each, which is what lets the pointer go
+    // straight to two.
+    for (what, bytes) in [("the machine", gsi::BYTES), ("the registry", registry::BYTES)] {
+        if send::slots(bytes + crate::gsp::rpc::BYTES) != 1 {
+            trouble.push(alloc::format!("{} does not fit in one slot", what));
+        }
+    }
+    if (send::GSP_SET_SYSTEM_INFO, send::SET_REGISTRY) != (72, 73) {
+        trouble.push("the two function numbers are not 72 and 73".into());
+    }
+
+    // And the queue header now carries the swap flag, because a zero
+    // there puts the firmware's progress through our queue at an
+    // address we would not be reading.
+    {
+        let plan = shared::plan();
+        let mut block = alloc::vec![0u8; plan.total as usize];
+        if !shared::write_into(0x1000, &mut block, &plan) {
+            trouble.push("the shared block would not lay out".into());
+        } else {
+            let at = plan.command_at as usize;
+            let field = |off: usize| -> u32 {
+                u32::from_le_bytes(block[at + off..at + off + 4].try_into().unwrap())
+            };
+            if field(tx::FLAGS) != crate::gsp::msgq::SWAP_RX {
+                trouble.push(alloc::format!("the queue flags are {:#x}, wanted {:#x}",
+                    field(tx::FLAGS), crate::gsp::msgq::SWAP_RX));
+            }
+            if field(tx::RX_HDR_OFF) != 32 || field(tx::ENTRY_OFF) != 4096 {
+                trouble.push("the read pointer or the entries are in the wrong place"
+                    .into());
+            }
+            // And the status queue is still untouched, because the
+            // firmware's header appearing there is the signal.
+            let status = plan.status_at as usize;
+            if block[status..status + tx::BYTES].iter().any(|b| *b != 0) {
+                trouble.push("the status queue was written into".into());
+            }
+        }
+    }
+
+    check::record("the firmware's preconditions are built right", trouble.is_empty(),
+        "the machine description at 664 bytes, the hypervisor not left saying \
+         Xen, and the queue carrying both calls before the processor starts");
     for t in &trouble {
         serial_println!("  WRONG: {}", t);
     }

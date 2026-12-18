@@ -1729,3 +1729,64 @@ The related error, in the same hour: the wait watched the write
 pointer rather than the size field, so even once the firmware did
 initialise its end, a queue that was set up and empty would have read
 as a queue that had said nothing. Two different states, one reading.
+
+## Writing a conclusion into the log and then believing it
+
+The firmware came up, set up its end of the link, and said nothing.
+The log said:
+
+```
+its end of the queue is set up and empty - the link is made.
+Nothing will be said until it is asked something.
+```
+
+and then asked it something, waited eight seconds, and reported
+silence.
+
+Every clause of that line is wrong. The firmware speaks first.
+`kgspBootstrapRiscvOSEarly` ends in `kgspWaitForRmInitDone`, which
+blocks on `GSP_INIT_DONE` arriving unprompted; NVIDIA's host does not
+send a single message until it has been greeted. And the greeting is
+conditional on two calls - `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` -
+that are written into the command queue *before the booter runs*,
+while the processor is still halted, with a comment saying exactly
+that:
+
+```c
+// Stuff the message queue with async init messages that will be run
+// before OBJGPU is created.
+```
+
+So the card was behaving correctly throughout. It booted, found an
+empty queue, and waited for the machine description it needs before it
+can build anything. We waited back.
+
+The thing worth keeping is not the protocol error. It is that the
+sentence was printed as a finding, in the same confident register as
+the lines around it that had been checked against the source, and it
+had not been checked against anything. I wrote down what would explain
+the silence and then read it back as the reason for the silence. Three
+hardware boots went past with that line in the log.
+
+A log line that states why something is the way it is carries the same
+weight as a check, and it gets believed the same way - by me, on the
+next read, with no memory of having guessed. If it has not been
+verified it should be phrased as the question it actually is.
+
+## A field that is wrong when it is zero
+
+`GspSystemInfo` is 664 bytes and almost all of it is legitimately zero
+on a desktop: no simulation buffer, no negotiated atomics, no bridge,
+no virtual functions, no cached ACPI methods. Zeroing the structure
+and filling in the six fields that matter is the obvious approach and
+is nearly right.
+
+`hypervisorType` is the exception. The enum begins
+`OS_HYPERVISOR_XEN = 0`, and "none" is `OS_HYPERVISOR_UNKNOWN = 4`. A
+cleared field does not say bare metal - it says Xen, to firmware that
+will act on it.
+
+Caught by reading the enum rather than assuming, which only happened
+because the whole structure was being transcribed field by field. In a
+buffer that is deliberately mostly zeros there is nothing to make one
+wrong zero look different from all the right ones.

@@ -1356,18 +1356,48 @@ The status queue is left entirely zero. It is the firmware's
 transmit side and the firmware writes its header; the host spins
 waiting for that to appear. See `MISTAKES.md`.
 
-**What is next.** Send something. The framing is built and checked -
-an element is a whole number of slots, forty-eight bytes of queue
-header then the call's own, and a checksum that is an exclusive-or of
-the whole element folded in half. One value is missing: the signature
-word every call carries is in no header NVIDIA publishes and in none
-of their source this work has been able to fetch. It is a parameter,
-not a guess, and the firmware's own replies carry it - so reading it
-off a received message is the way to learn it.
+**The order of the conversation.** This was had backwards once and
+is worth stating plainly. The firmware speaks first. Two calls are
+written into the command queue *before the booter runs*, while the
+processor is still halted -
+`GSP_SET_SYSTEM_INFO` (function 72) and `SET_REGISTRY` (73) - and the
+firmware reads them as the first thing it does. Only then does it post
+`GSP_INIT_DONE` of its own accord, and only then does the host say
+anything, starting with `SET_GUEST_SYSTEM_INFO` (1). Booting it into
+an empty queue gets a processor that comes up, initialises its end of
+the link, and waits for a machine description that never arrives.
 
-After that the init handshake, and then the resource manager's own
-interface, which is where this stops being a fixed sequence with one
-right answer and becomes a large API.
+There is no doorbell for those first two, or rather there is one and
+it goes nowhere: NVIDIA rings it for every call including these, and
+at that point in the sequence it is a write to an engine that is not
+running. What carries the message is the write pointer sitting in
+memory, read once the processor starts.
+
+**What the machine description carries.** `GspSystemInfo`, 664 bytes,
+and nearly all of it is correctly zero on a desktop. What is not: the
+three window addresses out of the card's own BARs, the bus address
+packed as domain:bus:device with the function left out despite the
+field's name, the card's configuration space mirrored into the
+register window at 0x88000 for 0x1000, the size of the console the
+card's firmware is still drawing, the top of our user address space,
+and `hypervisorType`, which is the one field in the structure that is
+*wrong* when it is zero - that enum starts at Xen. The registry table
+goes in empty: eight bytes saying there is nothing to override.
+
+**The framing is settled.** An element is a whole number of slots,
+forty-eight bytes of queue header then the call's own thirty-two, and
+a checksum that is an exclusive-or of the whole element as 64-bit
+words folded in half, computed with its own field zeroed so the
+receiver's total comes out zero. Every field has been checked against
+`rpcWriteCommonHeader` and `msgqTxCreate`: header version 0x03000000,
+signature 0x43505256, both result fields 0xFFFFFFFF, spare zero, read
+pointer 32 bytes in, entries one page in, sixty-three slots, swap flag
+set. The signature word that was listed here as missing turned up in
+`rpc_headers.h` as `NV_VGPU_MSG_SIGNATURE_VALID`, and spells VRPC.
+
+After that the resource manager's own interface, which is where this
+stops being a fixed sequence with one right answer and becomes a large
+API.
 
 **The older note on the booter, kept because it is still true.** It
 does not run on this engine.
