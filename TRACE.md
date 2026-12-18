@@ -17,6 +17,50 @@ might be — it is the list, in order, with values.
 This runs entirely from a live USB and writes its output to RAM and
 then to a second USB stick.
 
+## Doing it with one stick
+
+The procedure below assumes two USB sticks - one to boot Linux from,
+one to carry the trace back. Ventoy collapses that into one: it
+installs a bootloader plus a large writable data partition, boots ISO
+and raw image files placed on that partition, and the partition stays
+writable from inside the live session, so the trace can be written
+straight back to the stick it booted from.
+
+**Installing Ventoy erases the stick.** On this machine the Muninn
+stick is a Windows installation USB with Muninn's UEFI loader dropped
+in place of Windows' - `efi/boot/bootx64.efi`, with the original kept
+beside it as `bootx64.efi.windows` - and 6.4 GB of Windows installer
+in `sources/`. Muninn is reproducible from this repo; the Windows
+installer is not, and rebuilding it means the Media Creation Tool and
+a download.
+
+1. Get **Ventoy** from ventoy.net, and a **Fedora Workstation Live**
+   ISO. Any distro will do if its kernel is 6.9 or newer; Fedora's is
+   well past that.
+2. Run `Ventoy2Disk.exe`, choose the stick, Install. This erases it.
+3. Copy onto the big Ventoy partition:
+   - the Fedora ISO
+   - `target/muninn-stick.img` from this repo, so the material to put
+     Muninn back is on the stick itself
+   A 2.5 GB ISO and a 257 MB image leave about 4.5 GB for the trace,
+   which is several times what it needs.
+4. Boot the stick, pick Fedora from the Ventoy menu, then follow the
+   steps below - including the `modprobe.blacklist=nouveau` edit,
+   which is the one that decides whether the capture is worth
+   anything.
+5. Write the trace to the Ventoy partition rather than to a second
+   stick. In a Fedora live session it mounts at something like
+   `/run/media/liveuser/Ventoy`; `lsblk -o NAME,SIZE,MOUNTPOINT` will
+   say.
+
+**Putting Muninn back afterwards.** Write `muninn-stick.img` to the
+stick with Rufus or `dd`, then run `tools/stick.py`, which copies the
+kernel, the programs and the firmware from this repo. Ventoy can also
+boot a raw `.img` directly, so leaving the image on the Ventoy
+partition may work without reflashing at all - worth trying, not worth
+relying on, because Muninn writes its boot log back to the volume it
+booted from and that path through Ventoy is untested here.
+
 ## What you need
 
 - A Linux live USB with **kernel 6.9 or newer**. Ampere's GSP path was
