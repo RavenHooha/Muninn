@@ -2017,3 +2017,41 @@ turned out to describe the wrong failure.
 What is worth keeping is the self-imposed part. The constraint was
 real, the conclusion drawn from it was broader than the constraint, and
 nothing ever re-examined it because it felt like rigour.
+
+## Four tools that already existed
+
+In one day:
+
+- `nouveau`'s GSP implementation was read once, opportunistically,
+  after days of narrowing the same problem by inference. The read took
+  twenty minutes and answered it.
+- `random.rs` already implemented `RDSEED` properly - CPUID detection,
+  carry-flag retries, a refusal to half-fill a key buffer - and I
+  proposed writing it, from an emulator log line saying there was no
+  generator.
+- `random::describe()` existed and was called only in the branch where
+  there was no generator, so the log named the entropy source exactly
+  when there wasn't one.
+- `tools/collect.py` files the boot log into `runs/` with
+  deduplication, and warns when the stick no longer matches what
+  booted. It was never run. Eleven hardware boots in one day
+  overwrote each other's logs while it sat in the same directory, and
+  the stamp comparison it does automatically was being done by hand
+  from `STAGED.TXT` every single time.
+
+The common shape is not forgetting. It is that each of these was
+*reachable from where I was standing* and I did not look, because the
+thing in front of me was a problem to solve rather than a repository to
+know. A codebase of this size has more facility in it than anyone holds
+in their head, and the cost of re-deriving something that exists is
+paid in the most expensive currency here - reboots.
+
+The one with a real cost attached is the last. The logs are gone. Every
+value in `OBSERVED.md` that turned out to matter looked like noise when
+it was first printed - the poll timeout, the log buffers' first word,
+the stage-three handoff bit - and the boots that would have let those
+be checked across versions were thrown away by my own staging step.
+
+`stick.py` now files the previous boot's log before writing over the
+stick, so it cannot be skipped by whoever is not paying attention,
+which is the only arrangement that has ever worked.

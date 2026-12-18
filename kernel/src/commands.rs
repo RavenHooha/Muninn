@@ -3175,7 +3175,8 @@ fn gsp_window(card: &crate::nvidia::Card) {
         if bcr & regs::riscv::CORE_IS_RISCV != 0 { "risc-v" } else { "falcon" },
         if bcr & regs::riscv::BRFETCH != 0 { "the boot rom" } else { "the host" });
 
-    crate::println!("    RPC {:#010x}, trace pc {:#x}{:08x}",
+    crate::println!("    RPC {:#010x} - not a published register, the name is a \
+        guess and only that it changes is known - trace pc {:#x}{:08x}",
         r(regs::at_second(regs::riscv::RPC)),
         r(regs::at_second(regs::riscv::TRACEPC_HI)),
         r(regs::at_second(regs::riscv::TRACEPC_LO)));

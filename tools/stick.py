@@ -168,9 +168,40 @@ def find_stick():
     sys.exit("no stick found - pass the drive, e.g. tools/stick.py E:/")
 
 
+def keep_the_last_boot(stick):
+    """File the boot log that is on the stick before overwriting it.
+
+    The kernel writes one BOOT.LOG to the volume it booted from, so
+    staging a new kernel is the moment the previous boot's log stops
+    being recoverable. `tools/collect.py` has always been able to file
+    it into runs/, with deduplication so the same boot is not filed
+    twice - and it was being run by hand, which meant it mostly was
+    not. Eleven hardware boots in one day overwrote each other while
+    the tool to keep them sat in the same directory.
+
+    A log nobody reads today is not useless; it is waiting for a
+    question nobody has asked yet. Every value in OBSERVED.md that
+    turned out to matter looked like noise when it was first printed.
+    """
+    at = os.path.join(stick, "BOOT.LOG")
+    if not os.path.exists(at):
+        return
+    out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "collect.py")],
+                         cwd=ROOT, capture_output=True, text=True, timeout=60)
+    for line in out.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("runs/") or "already filed" in line:
+            print(f"  kept the last boot: {line}")
+            return
+    print("  the last boot's log could not be filed - staging anyway")
+
+
 def main():
     stick = find_stick()
     print(f"stick: {stick}")
+
+    # Before anything is written over.
+    keep_the_last_boot(stick)
 
     # The one file nothing builds. Written rather than copied, from the
     # same bytes the image packer uses, because the copy here was

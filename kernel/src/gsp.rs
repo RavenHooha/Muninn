@@ -467,34 +467,69 @@ pub mod regs {
     }
 
     /// Offsets within `SECOND`, from `dev_riscv_pri.h`.
+    /// The RISC-V half of the processor.
+    ///
+    /// **Four of these are published and the rest are not.** GA102's
+    /// `dev_riscv_pri.h` defines `CPUCTL` at 0x388, `IRQMASK` at
+    /// 0x528, `IRQDEST` at 0x52c and `BCR_CTRL` at 0x668, with their
+    /// fields. Everything else below is at an address from somewhere
+    /// other than that header, and the descriptions were written as
+    /// though they were known.
+    ///
+    /// That matters for one of them in particular. `RPC` is live - it
+    /// reads 0x001019b4 when the firmware is stuck and 0x93000134 when
+    /// it is running - and the dump has been printing it under "what
+    /// the firmware is asking the host for" without that having been
+    /// established anywhere. A changing number under an invented label
+    /// is worse than no number, because it gets reasoned from.
+    ///
+    /// The unpublished ones are marked. Reading them is harmless;
+    /// believing the labels is not.
     pub mod riscv {
-        /// Bit 4 halted, bit 7 running. Read-only in practice: the
-        /// core is started through the boot ROM, not from here.
+        /// Published. Bit 7 is `ACTIVE_STAT`, and 1 there means
+        /// active - so 0x80 is running. Bit 4 reading as halted is
+        /// the falcon's meaning borrowed, and is not in the header
+        /// for this register.
         pub const CPUCTL: u64 = 0x388;
+        /// Not published. Debug interface, by the look of the
+        /// addresses, and never written to here.
         pub const ICD_CMD: u64 = 0x3D0;
         pub const ICD_ADDR0: u64 = 0x3D4;
         pub const ICD_ADDR1: u64 = 0x3D8;
         pub const ICD_RDATA0: u64 = 0x3E4;
         pub const ICD_RDATA1: u64 = 0x3E8;
-        /// What the firmware is asking the host for.
+        /// **Not published, and the name is a guess.**
+        ///
+        /// It changes with the firmware's state, which is the only
+        /// thing actually known about it: 0x001019b4 while stuck at
+        /// the mailbox poll, 0x93000134 once GSP-RM is running. Called
+        /// `RPC` here because that is what it was called when it was
+        /// written down, not because anything says so.
         pub const RPC: u64 = 0x3EC;
+        /// Not published. The trace registers read as a plausible
+        /// program counter, which is weak evidence and all there is.
         pub const TRACECTL: u64 = 0x400;
         pub const TRACE_RDIDX: u64 = 0x404;
         pub const TRACE_WTIDX: u64 = 0x408;
         pub const TRACEPC_LO: u64 = 0x40C;
         pub const TRACEPC_HI: u64 = 0x410;
-        /// Why a privileged read failed, and where.
+        /// Not published. Said to be why a privileged read failed
+        /// and where; has read zero every time it has been looked at,
+        /// so even that is unconfirmed.
         pub const PRIV_ERR_STAT: u64 = 0x500;
         pub const PRIV_ERR_INFO: u64 = 0x504;
         pub const PRIV_ERR_ADDR: u64 = 0x508;
         pub const PRIV_ERR_ADDR_HI: u64 = 0x50C;
         pub const HUB_ERR_STAT: u64 = 0x510;
+        /// Published.
         pub const IRQMASK: u64 = 0x528;
+        /// Published.
         pub const IRQDEST: u64 = 0x52C;
+        /// Not published.
         pub const IRQDELEG: u64 = 0x534;
-        /// Boot control. Bit 0 reads whether the configuration took,
-        /// bit 4 chooses which of the two processors runs, bit 8 asks
-        /// the boot ROM to fetch the manifest itself.
+        /// Published, with its fields: `VALID`, `CORE_SELECT` where
+        /// 1 is risc-v, and `BRFETCH` asking the boot ROM to fetch the
+        /// manifest itself.
         pub const BCR_CTRL: u64 = 0x668;
 
         pub const HALTED: u32 = 1 << 4;
