@@ -1931,3 +1931,38 @@ a safety measure, it is an assumption with a guard's uniform on.
 The check now asserts that the default poll is *longer* than an
 explicit millisecond one, which is the shape of the error rather than
 the value.
+
+## A gap that documented itself and sat there
+
+`put` - the function that writes a value to wherever the bytecode
+aimed it - ended like this:
+
+```rust
+// Anything else is an expression that names a place - an Index
+// into a package, most often. Evaluated for its position, and
+// the write is not yet done through one of these.
+```
+
+So the write was parsed, the position was computed, and then the
+value was dropped. Every boot printed "writes through an Index into a
+package do not land" in its list of known gaps, and that line had been
+read many times without anyone acting on it, including by me, several
+times today while looking for something else in the same file.
+
+The fix is about eighty lines and needed no new concepts: a buffer
+already has identity so a byte can be set directly, and a package lives
+on a namespace node so the element is changed by reading the name,
+replacing the element and writing it back.
+
+What is worth keeping is the shape of the delay. The gap was not
+hidden, not subtle, and not hard - it was *labelled*, in the code and
+in the boot output, and a clear label is apparently a good place for
+something to sit untouched. "Known gap" reads like a decision when it
+is often just a note.
+
+Verified both ways rather than asserted: a 116-byte table built for
+the purpose returns 0x42 and 0x5a after the change and 0x22 and 0x09
+before it, which is exactly what a write going nowhere looks like from
+inside the method. And the 435 methods in this laptop's DSDT run
+identically either way - 321 ran, 14 stopped - so nothing that worked
+before depended on the write being dropped.

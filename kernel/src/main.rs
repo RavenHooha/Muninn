@@ -1384,6 +1384,7 @@ fn devices(
             a_call_to_the_firmware_is_framed_right();
             the_firmware_s_preconditions_are_built_right();
             the_queue_s_pointers_wrap();
+            a_write_through_an_index_lands();
             the_firmware_s_program_is_read_before_it_is_run();
         }
     }
@@ -8919,6 +8920,94 @@ fn the_firmware_s_preconditions_are_built_right() {
 /// `msgqTxGetFreeSpace` reports no space at all for a pointer at or
 /// above the count - which is what a free-running counter looks like
 /// from the far end once it goes round. Ours ran on.
+/// A write through an `Index` lands where it was aimed.
+///
+/// `Store(Local0, Index(PKG, 2))` is how firmware fills a package or a
+/// buffer element by element. The interpreter used to evaluate the
+/// target expression for its position and then throw the write away -
+/// the comment in `put` said so - which meant a method that filled a
+/// package read its own zeroes back and the boot report said "writes
+/// through an Index do not land" as a known gap.
+///
+/// Checked against a table built here rather than against the
+/// machine's own firmware, because the question is about the
+/// interpreter and not about this laptop: a hundred and sixteen bytes
+/// declaring a package and a buffer, and two methods that each write
+/// one element and return it. Before the fix they returned the
+/// original values - 0x22 and 0x09 - which is what the write going
+/// nowhere looks like from inside.
+fn a_write_through_an_index_lands() {
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    // DSDT: Name(PKG_, Package(3){0x11,0x22,0x33})
+    //       Name(BUF_, Buffer(3){9,9,9})
+    //       Method(TEST) { Store(0x42, Index(PKG_,1)); Return(Index(PKG_,1)) }
+    //       Method(BUFT) { Store(0x5A, Index(BUF_,2)); Return(Index(BUF_,2)) }
+    const TABLE: &[u8] = &[
+        0x44, 0x53, 0x44, 0x54, 0x74, 0x00, 0x00, 0x00, 0x02, 0xAD, 0x4D, 0x55,
+        0x4E, 0x49, 0x4E, 0x4E, 0x41, 0x4D, 0x4C, 0x54, 0x45, 0x53, 0x54, 0x31,
+        0x01, 0x00, 0x00, 0x00, 0x4D, 0x4E, 0x49, 0x4E, 0x01, 0x00, 0x00, 0x00,
+        0x08, 0x50, 0x4B, 0x47, 0x5F, 0x12, 0x08, 0x03, 0x0A, 0x11, 0x0A, 0x22,
+        0x0A, 0x33, 0x08, 0x42, 0x55, 0x46, 0x5F, 0x11, 0x06, 0x0A, 0x03, 0x09,
+        0x09, 0x09, 0x14, 0x1A, 0x54, 0x45, 0x53, 0x54, 0x00, 0x70, 0x0A, 0x42,
+        0x88, 0x50, 0x4B, 0x47, 0x5F, 0x0A, 0x01, 0x00, 0xA4, 0x88, 0x50, 0x4B,
+        0x47, 0x5F, 0x0A, 0x01, 0x00, 0x14, 0x1A, 0x42, 0x55, 0x46, 0x54, 0x00,
+        0x70, 0x0A, 0x5A, 0x88, 0x42, 0x55, 0x46, 0x5F, 0x0A, 0x02, 0x00, 0xA4,
+        0x88, 0x42, 0x55, 0x46, 0x5F, 0x0A, 0x02, 0x00,
+    ];
+    // The table has to be well formed before anything it says means
+    // anything: a checksum that does not come to zero would make every
+    // result below a statement about a corrupt table.
+    let sum = TABLE.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+    if sum != 0 {
+        trouble.push(alloc::format!("the table's checksum comes to {:#04x}", sum));
+    }
+
+    /// Nothing is read or written: the table has no regions.
+    struct Nowhere;
+    impl aml::Machine for Nowhere {
+        fn read_memory(&mut self, _at: u64, _width: u8) -> u64 { 0 }
+        fn write_memory(&mut self, _at: u64, _width: u8, _value: u64) {}
+        fn read_port(&mut self, _port: u16, _width: u8) -> u64 { 0 }
+        fn write_port(&mut self, _port: u16, _width: u8, _value: u64) {}
+    }
+
+    let mut space = aml::Namespace::new();
+    space.load(TABLE.to_vec());
+    let mut machine = Nowhere;
+
+    for (name, want) in [("\\TEST", 0x42u64), ("\\BUFT", 0x5A)] {
+        match space.find(name) {
+            None => trouble.push(alloc::format!("{} is not in the namespace", name)),
+            Some(node) => match space.run_method(node, &[], &mut machine) {
+                Ok(v) => {
+                    let got = v.as_int();
+                    if got != want {
+                        trouble.push(alloc::format!(
+                            "{} returned {:#x}, wanted {:#x} - the write did not land",
+                            name, got, want));
+                    }
+                }
+                Err(e) => trouble.push(alloc::format!("{} stopped: {}", name, e.text())),
+            },
+        }
+    }
+
+    // And a package no name holds is counted rather than written to
+    // silently, because there is nowhere to write it back to.
+    if space.lost_package_writes != 0 {
+        trouble.push(alloc::format!("{} write(s) went nowhere",
+            space.lost_package_writes));
+    }
+
+    check::record("a write through an Index lands", trouble.is_empty(),
+        "a package element and a buffer byte each written through an Index and \
+         read back as what was written, from a table built here");
+    for t in &trouble {
+        serial_println!("  WRONG: {}", t);
+    }
+}
+
 fn the_queue_s_pointers_wrap() {
     use crate::gsp::recv;
     let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();

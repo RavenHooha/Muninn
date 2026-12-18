@@ -230,6 +230,15 @@ pub struct Namespace {
     /// Every buffer, in one place, so that a window onto one is a
     /// window onto the buffer itself and not onto a copy of it.
     pub buffers: Vec<Vec<u8>>,
+    /// Writes through an `Index` into a package that no name holds.
+    ///
+    /// `Value::Package` carries its elements by value, so a package
+    /// produced by an expression has nowhere to be written back to.
+    /// Counted rather than dropped in silence: if this is ever not
+    /// zero on a real machine, packages need identity the way buffers
+    /// already have it, and that is a bigger change than it is worth
+    /// making against a number nobody has seen yet.
+    pub lost_package_writes: usize,
     /// How many times a loop may go round before it is called stuck.
     pub turn_limit: usize,
     /// Whether to narrate what is being executed.
@@ -282,6 +291,7 @@ impl Namespace {
             computed: Vec::new(),
             unresolved: Vec::new(),
             buffers: Vec::new(),
+            lost_package_writes: 0,
             turn_limit: MOST_TURNS,
             trace: false,
             stops: Vec::new(),
@@ -1182,6 +1192,11 @@ impl Namespace {
                 let _ = write!(out, " t{}+{:#x}({})", t, at, n);
             }
             let _ = writeln!(out);
+        }
+        if self.lost_package_writes != 0 {
+            let _ = writeln!(out,
+                "lost         {} write(s) through an Index into a package that no \
+                 name holds", self.lost_package_writes);
         }
         if self.unknown.is_empty() {
             let _ = writeln!(out, "unhandled    none");
@@ -2870,14 +2885,102 @@ impl Namespace {
         if first == OP_EXT && self.byte_at(table, at + 1)? == 0x31 {
             return Ok(at + 2);
         }
-        // Anything else is an expression that names a place - an Index
-        // into a package, most often. Evaluated for its position, and
-        // the write is not yet done through one of these.
+        // An Index into a package or a buffer, used as the place to
+        // write. `Store(Local0, Index(PKG, 2))` is the common shape.
+        //
+        // This used to evaluate the expression for its position and
+        // throw the write away, which is what "writes through an Index
+        // do not land" in the boot report meant. A method that filled
+        // a package element by element saw every write vanish and read
+        // its own zeroes back.
+        if first == 0x88 {
+            return self.put_through_index(at, v, frame, m, depth);
+        }
+
+        // Anything else is an expression that names a place. Evaluated
+        // for its position; the write is not done through one of these.
         let next = self
             .skip(table, at, frame.scope)
             .ok_or(Trouble::OffTheEnd(at))?;
         let _ = (m, depth);
         Ok(next)
+    }
+
+    /// Write through `Index(source, which)` used as a target.
+    ///
+    /// Two kinds of thing can be written into. A buffer already has
+    /// identity - the value is a handle and the bytes live in one
+    /// place - so a byte can be set without knowing where the buffer
+    /// came from. A package does not: `Value::Package` carries its
+    /// elements by value, so the only writable package is one that a
+    /// name holds, and the element is changed by reading the name,
+    /// replacing the element and writing it back.
+    ///
+    /// An index past the end is ignored rather than refused, which is
+    /// what firmware that computes an index off by one expects: the
+    /// specification makes it an error, and every real interpreter
+    /// lets it pass.
+    fn put_through_index(
+        &mut self,
+        at: usize,
+        v: &Value,
+        frame: &mut Frame,
+        m: &mut dyn Machine,
+        depth: usize,
+    ) -> Result<usize, Trouble> {
+        let table = frame.table;
+        let after_op = at + 1;
+
+        // The source, kept as a name where it is one so the package it
+        // holds can be written back.
+        let first = self.byte_at(table, after_op)?;
+        let (node, source, next) = if starts_a_name(first) {
+            let (path, after) = self.name_at(table, after_op)?;
+            let node = self.resolve(frame.scope, &path).ok_or_else(|| {
+                Trouble::NoSuchName(alloc::format!("{:?}", path.segs))
+            })?;
+            let value = self.read_node(node, m)?;
+            (Some(node), value, after)
+        } else {
+            let (value, after) = self.eval(after_op, frame, m, depth + 1)?;
+            (None, value, after)
+        };
+
+        let (which, next) = self.eval(next, frame, m, depth + 1)?;
+        let i = self.as_int(&which) as usize;
+
+        let element = match &source {
+            Value::Buffer(h) => {
+                // The byte, written where the bytes actually live.
+                let byte = self.as_int(v) as u8;
+                if let Some(b) = self.buffers.get_mut(*h) {
+                    if let Some(slot) = b.get_mut(i) {
+                        *slot = byte;
+                    }
+                }
+                Value::Int(byte as u64)
+            }
+            Value::Package(items) => {
+                let mut items = items.clone();
+                if i < items.len() {
+                    items[i] = v.clone();
+                }
+                let element = items.get(i).cloned().unwrap_or(Value::Uninit);
+                match node {
+                    Some(node) => self.write_node(node, &Value::Package(items), m)?,
+                    // A package that came from an expression has
+                    // nowhere to be written back to. Saying so beats
+                    // dropping the write in silence, which is the
+                    // habit this whole change is undoing.
+                    None => self.lost_package_writes += 1,
+                }
+                element
+            }
+            _ => Value::Uninit,
+        };
+
+        // Index's own optional target, which receives the element.
+        self.put(next, &element, frame, m, depth + 1)
     }
 
     /// Reads whatever a name holds.
