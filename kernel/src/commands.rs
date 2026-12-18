@@ -4210,6 +4210,8 @@ fn dma_into_falcon(card: &crate::nvidia::Card, e: crate::gsp::Engine,
 /// and its complaint will come back in a mailbox.
 fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
               which_signature: Option<u32>) {
+    // Where the firmware layout structure lives, once there is one.
+    let layout_address: Option<u64> = None;
     use crate::gsp::{booter_load, regs};
     let engine = crate::gsp::SEC2;
     crate::println!("  this runs on {} at {:#x}", engine.name, engine.base);
@@ -4386,10 +4388,29 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
         ucode id {}, rsa-3k", signature_at, engine_id, ucode_id);
 
     // Execution begins at the application's offset, not at zero.
-    const SENTINEL: u32 = 0xCAFE_BEEF;
+    //
+    // The mailboxes are the booter's argument, not a scratch pad. They
+    // carry the physical address of the structure describing the
+    // firmware it is to install - low half in one, high half in the
+    // other. The first version of this wrote 0xcafebeef into both as a
+    // sentinel for detecting execution, which worked and also handed
+    // the booter 0xcafebeefcafebeef as an address. It read it, hated
+    // it, and said 0x89. That error was mine.
+    //
+    // There is no sentinel here now and none is needed: a run leaves
+    // DEBUGINFO at 0xda550000 and a boot rom refusal leaves 0x007x0009,
+    // which has now held across two engines and two signed binaries.
+    // The argument is zero until the structure exists to point at.
+    let argument = layout_address.unwrap_or(0);
     card.write(engine.at(regs::falcon::BOOTVEC), header.imem_at());
-    card.write(engine.at(regs::falcon::MAILBOX0), SENTINEL);
-    card.write(engine.at(regs::falcon::MAILBOX1), SENTINEL);
+    card.write(engine.at(regs::falcon::MAILBOX0), argument as u32);
+    card.write(engine.at(regs::falcon::MAILBOX1), (argument >> 32) as u32);
+    crate::println!("  its argument is {:#x}{}", argument,
+        if argument == 0 {
+            " - no layout structure has been built yet, so it is told nothing"
+        } else {
+            ""
+        });
 
     let cpuctl = engine.at(regs::falcon::CPUCTL);
     let state = card.read(cpuctl);
@@ -4427,13 +4448,25 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
 
     let mailbox0 = card.read(engine.at(regs::falcon::MAILBOX0));
     let mailbox1 = card.read(engine.at(regs::falcon::MAILBOX1));
+    let debug = card.read(engine.at(regs::falcon::DEBUGINFO));
     crate::println!("  it {} and ran for {} ms, CPUCTL {:#010x}",
         if ran { "started" } else { "never left the halted state" },
         took, card.read(cpuctl));
-    crate::println!("  mailboxes {:#010x} {:#010x} - {}", mailbox0, mailbox1,
-        if mailbox0 == SENTINEL { "untouched" } else { "written to" });
-    crate::println!("  DEBUGINFO {:#010x}, OS {:#010x}",
-        card.read(engine.at(regs::falcon::DEBUGINFO)),
+    crate::println!("  mailboxes {:#010x} {:#010x}", mailbox0, mailbox1);
+
+    // Not a published register, and these are not decoded values -
+    // they are two readings that have now been seen on two engines
+    // running two different signed binaries, and they have never
+    // disagreed with what the rest of the run said happened.
+    let refused = debug & 0xFF00_FFFF == 0x0000_0009;
+    crate::println!("  DEBUGINFO {:#010x} - {}, OS {:#010x}", debug,
+        if debug == 0xDA55_0000 {
+            "the shape this takes when the code has run"
+        } else if refused {
+            "the shape this takes when the boot rom has refused a signature"
+        } else {
+            "a value this work has not seen before"
+        },
         card.read(engine.at(regs::falcon::OS)));
 
     // The booter's verdict is mailbox zero, and zero means it worked.
@@ -4441,10 +4474,8 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     // refusing the signature - that is what the three wrong signatures
     // looked like on the other engine, against 227 ms for the right
     // one.
-    if mailbox0 == SENTINEL {
-        crate::println!("  nothing wrote to the mailbox. If that came with a run \
-            of about a millisecond, the boot rom refused the signature - try the \
-            other one.");
+    if refused {
+        crate::println!("  the boot rom refused this signature. Try the other one.");
     } else if mailbox0 == 0 {
         crate::println!("  the booter reports success.");
     } else {
