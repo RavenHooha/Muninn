@@ -1164,6 +1164,100 @@ pub mod alloc {
         }
     }
 
+    /// `FERMI_VASPACE_A` - an address space for the card to see memory
+    /// through.
+    ///
+    /// The first object on the only road to running code: a VA space,
+    /// then a channel group, then a channel, then an engine. Nothing
+    /// executes without one.
+    ///
+    /// It carries no RPC flag in `resource_list.h`, and that is the
+    /// trap worth naming. Filtering the class table by RPC flag was how
+    /// this driver chose `NV20_SUBDEVICE_DIAG` as a control - correct
+    /// for that purpose - but it is the wrong filter for finding what
+    /// to build next, because the classes that matter RPC from their
+    /// **own constructors** rather than through the table.
+    /// `vaspace_api.c` reaches `GSP_RM_ALLOC` directly. Filter by the
+    /// flag and you get a debugger, a profiler, an I2C controller and
+    /// the display stack; everything on the path to a running program
+    /// is invisible.
+    ///
+    /// So this goes through the same door already proven on the metal -
+    /// function 103, under a client, device and subdevice this driver
+    /// made and whose control call returned the right answer. The only
+    /// new variable is whether the firmware will build a stateful,
+    /// engine-backed object for us, which a parameterless diagnostic
+    /// shim does not establish.
+    pub const FERMI_VASPACE_A: u32 = 0x0000_90f1;
+
+    /// `NV_VASPACE_ALLOCATION_PARAMETERS`, 48 bytes.
+    ///
+    /// ```c
+    /// NvU32 index;             //  0
+    /// NvV32 flags;             //  4
+    /// NvU64 vaSize;            //  8, aligned 8
+    /// NvU64 vaStartInternal;   // 16
+    /// NvU64 vaLimitInternal;   // 24
+    /// NvU32 bigPageSize;       // 32
+    /// NvU64 vaBase;            // 40, aligned 8 - so 36 is padding
+    /// ```
+    ///
+    /// **`vaBase` and `vaSize` are `[in, out]`.** Send them zero and
+    /// the firmware fills in the base and size it actually chose, which
+    /// is the same class of evidence as `limit == size - 1`: a reply it
+    /// had no reason to make self-consistent unless it parsed the
+    /// structure. That is what makes this worth sending rather than
+    /// merely possible to send.
+    pub mod vaspace {
+        pub const INDEX: usize = 0;
+        pub const FLAGS: usize = 4;
+        pub const VA_SIZE: usize = 8;
+        pub const VA_START_INTERNAL: usize = 16;
+        pub const VA_LIMIT_INTERNAL: usize = 24;
+        pub const BIG_PAGE_SIZE: usize = 32;
+        pub const VA_BASE: usize = 40;
+        pub const BYTES: usize = 48;
+
+        /// `NV_VASPACE_ALLOCATION_INDEX_GPU_NEW` - make a new one.
+        pub const NEW: u32 = 0x00;
+        /// `NV_VASPACE_ALLOCATION_FLAGS_NONE`.
+        pub const NO_FLAGS: u32 = 0x0000_0000;
+        /// `NV_VASPACE_ALLOCATION_FLAGS_IS_FLA`, bit 9, which must stay
+        /// clear: `vaspace_api.c` suppresses the RPC entirely when it
+        /// is set, so a mistake here produces a local success, no wire
+        /// traffic, and nothing to notice.
+        pub const IS_FLA: u32 = 1 << 9;
+
+        /// Everything zero but the index: no flags, no size or base
+        /// asked for, and a big page size of zero which the header says
+        /// means the system default - 64 KiB on this part, matching
+        /// `nvmmu::BIG_PAGE`.
+        pub fn build(out: &mut [u8]) -> Option<usize> {
+            if out.len() < BYTES {
+                return None;
+            }
+            for b in out[..BYTES].iter_mut() {
+                *b = 0;
+            }
+            out[INDEX..INDEX + 4].copy_from_slice(&NEW.to_le_bytes());
+            out[FLAGS..FLAGS + 4].copy_from_slice(&NO_FLAGS.to_le_bytes());
+            Some(BYTES)
+        }
+
+        pub fn long(reply: &[u8], at: usize) -> Option<u64> {
+            if reply.len() < at + 8 {
+                return None;
+            }
+            Some(u64::from_le_bytes(reply[at..at + 8].try_into().ok()?))
+        }
+        pub fn word(reply: &[u8], at: usize) -> Option<u32> {
+            if reply.len() < at + 4 {
+                return None;
+            }
+            Some(u32::from_le_bytes(reply[at..at + 4].try_into().ok()?))
+        }
+    }
+
     /// `NV01_MEMORY_LOCAL_USER` - a piece of the card's own memory.
     pub const NV01_MEMORY_LOCAL_USER: u32 = 0x0040;
     /// `NV01_MEMORY_SYSTEM` - a piece of the host's, lent to the card.

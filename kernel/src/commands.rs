@@ -5561,9 +5561,15 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
         return;
     };
     // Before taking the namespace down, use it for something.
-    crate::println!("    asking for a piece of the card's memory:");
-    ask_for_some_memory(card, block_at, plan, link, regions_at, app_version,
-                        alloc::OUR_DEVICE, alloc::OUR_SUBDEVICE);
+    //
+    // The memory attempt is gone from here. It was answered: both
+    // classes returned NOT_SUPPORTED, a parameterless class succeeded
+    // in the same boot, and the division of labour is settled - the
+    // firmware reports the map, the host owns the heap. Re-earning two
+    // 0x56s would cost a reboot and teach nothing, which is the whole
+    // objection this project has to silent failures.
+    ask_for_an_address_space(card, block_at, plan, link, regions_at,
+                             app_version);
 
     crate::println!("    freeing client {:#010x}, which takes the device and \
         the subdevice with it:", alloc::OUR_CLIENT);
@@ -5925,6 +5931,125 @@ fn where_the_memory_is(reply: &[u8]) {
         crate::println!("      so {} MiB is accounted for nowhere in the \
             table, which is the firmware's own carve-out at the top of \
             memory.", short_by / (1024 * 1024));
+    }
+}
+
+/// Ask the card for an address space to see memory through.
+///
+/// The first object on the only road to running code - VA space, then a
+/// channel group, then a channel, then an engine - and the first thing
+/// this driver has asked the firmware to build that holds state.
+///
+/// `NV20_SUBDEVICE_DIAG` proved the transport. It does not prove this:
+/// a parameterless diagnostic shim and a stateful, engine-backed
+/// address space are different asks, and only one of them is on the
+/// path to a triangle.
+///
+/// ## Why the reply is worth more than its status
+///
+/// `vaBase` and `vaSize` are `[in, out]`. Sent as zero, they come back
+/// holding the base and size the firmware actually chose. That is the
+/// same class of evidence as `limit == size - 1` on a memory handle: a
+/// reply the firmware had no reason to make self-consistent unless it
+/// parsed the structure it was sent. A status of `NV_OK` beside two
+/// zeros would mean something took the message and filled in nothing.
+fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
+                            plan: &crate::gsp::shared::Plan, link: &mut Link,
+                            regions_at: u64, app_version: u32) {
+    use crate::gsp::alloc::{self, vaspace};
+    use crate::gsp::send;
+
+    let mut params = [0u8; vaspace::BYTES];
+    let Some(n) = vaspace::build(&mut params) else {
+        crate::println!("    the address space's parameters would not build.");
+        return;
+    };
+    let handle = alloc::OUR_PREFIX | 0x0020;
+    crate::println!("    asking for an address space: handle {:#010x}, class \
+        {:#06x}, parent {:#010x}, index {} (a new one), no flags, big page \
+        size 0 (the system's default)",
+        handle, alloc::FERMI_VASPACE_A, alloc::OUR_DEVICE, vaspace::NEW);
+
+    let mut body = [0u8; alloc::BYTES + vaspace::BYTES];
+    let Some(len) = alloc::build(&mut body, alloc::OUR_CLIENT,
+                                 alloc::OUR_DEVICE, handle,
+                                 alloc::FERMI_VASPACE_A, &params[..n]) else {
+        crate::println!("    the allocation would not build.");
+        return;
+    };
+    let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link,
+                                            regions_at, app_version,
+                                            send::GSP_RM_ALLOC, &body[..len],
+                                            8000) else {
+        return;
+    };
+    let Some((status, _)) = alloc::answer(&reply) else {
+        crate::println!("      the reply is {} bytes, too short to be an \
+            allocation answer.", reply.len());
+        return;
+    };
+    if status != 0 {
+        crate::println!("      refused: {:#010x} ({}){}", status,
+            send::result_name(status), why_a_memory_request_fails(status));
+        return;
+    }
+
+    // What it chose, out of the two fields it fills in.
+    let at = |o: usize| alloc::PARAMS + o;
+    let base = vaspace::long(&reply, at(vaspace::VA_BASE));
+    let size = vaspace::long(&reply, at(vaspace::VA_SIZE));
+    let big = vaspace::word(&reply, at(vaspace::BIG_PAGE_SIZE));
+    crate::println!("      **made.** {:#010x} is an address space, and ours.",
+        handle);
+    match (base, size) {
+        (Some(b), Some(sz)) if sz != 0 => {
+            crate::println!("      it chose base {:#x} and {} GiB of address \
+                space, ending at {:#x}", b, sz / (1024 * 1024 * 1024),
+                b.wrapping_add(sz).wrapping_sub(1));
+            // The card's own memory is six gibibytes. An address space
+            // far larger than that is the expected answer and the
+            // interesting one: it means this is a *virtual* range the
+            // card will map into, not a view of what it physically has.
+            const FB: u64 = 6144 * 1024 * 1024;
+            if sz > FB {
+                crate::println!("        which is larger than the {} MiB the \
+                    card physically has - so this is a range to map into \
+                    rather than a window onto what exists, which is what an \
+                    address space is for.", FB / (1024 * 1024));
+            }
+        }
+        (Some(_), Some(_)) => crate::println!("      but it filled in a size of \
+            zero, so something took the message and chose nothing. The status \
+            says yes and the body says nothing was decided."),
+        _ => crate::println!("      and the reply is too short to hold the base \
+            and size it chose."),
+    }
+    if let Some(b) = big {
+        crate::println!("      big page size {} KiB{}", b / 1024,
+            if b == crate::nvmmu::BIG_PAGE as u32 {
+                " - which is what this driver's page tables already assume"
+            } else {
+                " - which is not what this driver's page tables assume"
+            });
+    }
+
+    // And give it back, which is also the last check: the firmware
+    // cannot destroy an object it does not believe in.
+    let mut free_body = [0u8; alloc::free::BYTES];
+    if let Some(fl) = alloc::free::build(&mut free_body, alloc::OUR_CLIENT, 0,
+                                        handle) {
+        if let Some((_, r)) = ask_the_firmware(card, block_at, plan, link,
+                                               regions_at, app_version,
+                                               send::FREE, &free_body[..fl],
+                                               8000) {
+            match alloc::free::answer(&r) {
+                Some(0) => crate::println!("      and freed - so the firmware \
+                    held a real object under that name."),
+                Some(e) => crate::println!("      but it would not take it \
+                    back: {:#010x} ({})", e, send::result_name(e)),
+                None => {}
+            }
+        }
     }
 }
 
