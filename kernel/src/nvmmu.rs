@@ -458,10 +458,14 @@ impl Builder {
                 } else {
                     dual_directory(None, Some((target, Aperture::SystemCoherent)))
                 };
-                // Stored as two eight-byte entries side by side.
+                // Stored as two eight-byte entries side by side. The
+                // low half gets no valid bit, for the same reason as
+                // the single form: there is no such field in a dual
+                // PDE, and bit zero set would make this level's entry
+                // a 2 MiB leaf.
                 let slot = index * 2;
                 if slot + 1 < self.tables[here].entries.len() {
-                    self.tables[here].entries[slot] = low | 1;
+                    self.tables[here].entries[slot] = low;
                     self.tables[here].entries[slot + 1] = high;
                 }
             } else {
@@ -502,19 +506,43 @@ impl Builder {
                 let (page, _) = decode(e)?;
                 return Some(page + (va % self.page()));
             }
-            // Validity of a dual entry is bit zero of the *whole*
-            // sixteen bytes - so it is in the low half regardless of
-            // which half carries the pointer being followed. Checking
-            // the high half for it, as this did, finds the top bits of
-            // a small-page address where a valid bit should be and
-            // calls a perfectly good mapping invalid about half the
-            // time.
-            let valid = if walk[level].entry == 16 {
-                *t.entries.get(index * 2)? & 1
+            // A directory entry is valid when its aperture is not
+            // INVALID - there is no valid bit in any PDE form, and the
+            // first version of this checked an invented one at bit
+            // zero, which the builder had also invented, so the two
+            // agreed with each other and not with the hardware.
+            //
+            // For a dual entry the aperture examined is the one in the
+            // half being followed: bits 2:1 of the low half for the
+            // big-page pointer, bits 66:65 of the whole entry - 2:1 of
+            // the high half - for the small one.
+            let half = if walk[level].entry == 16 {
+                let slot = index * 2;
+                if self.big {
+                    *t.entries.get(slot)?
+                } else {
+                    *t.entries.get(slot + 1)?
+                }
             } else {
-                *t.entries.get(index)? & 1
+                *t.entries.get(index)?
             };
-            if valid == 0 {
+            if (half >> 1) & 0x3 == 0 {
+                return None;
+            }
+            // And nothing outside the named fields may be set. Bit
+            // zero is a PTE's valid bit, not a PDE's, and a stray bit
+            // here is not cosmetic - on this part the middle levels
+            // may legally hold PTEs, so a stray bit zero turns a
+            // pointer into a huge page. The address field differs by
+            // half: 53:4 for a dual entry's big pointer (shifted by 8,
+            // so a 256-byte-aligned big page table fits), 53:8 for the
+            // small pointer and the single form (shifted by 12).
+            let named = if walk[level].entry == 16 && self.big {
+                0b1110 | (((1u64 << 50) - 1) << 4)
+            } else {
+                0b1110 | (((1u64 << 46) - 1) << 8)
+            };
+            if half & !named != 0 {
                 return None;
             }
             level += 1;
@@ -523,6 +551,20 @@ impl Builder {
 }
 
 /// A directory entry pointing at the next level down, single form.
+///
+/// **No valid bit.** A directory entry's validity is its aperture
+/// field being nonzero - `kgmmuFmtInitPde_GP10X` gives a PDE aperture,
+/// address and volatile fields and nothing else, and `INVALID` is
+/// aperture value zero. Bit zero belongs to the *PTE* format, where it
+/// is `NV_MMU_VER2_PTE_VALID` - and on GA10x the 512 MiB and 2 MiB
+/// levels are allowed to hold PTEs (`bPageTable` is set on them), so a
+/// directory entry with bit zero set is read by the hardware as a
+/// huge-page leaf whose "address" is a table pointer. This function
+/// used to set it. The first submitted work faulted the MMU on its
+/// first fetch, because the walk ended three levels early at what the
+/// card correctly read as a 512 MiB page of garbage. The emulator
+/// resolver checked the same invented bit, which is why two readings
+/// agreed with each other and not with the silicon.
 pub fn directory(address: u64, aperture: Aperture) -> u64 {
-    1 | (aperture.in_directory() << 1) | ((address >> ADDRESS_SHIFT) << 8)
+    (aperture.in_directory() << 1) | ((address >> ADDRESS_SHIFT) << 8)
 }

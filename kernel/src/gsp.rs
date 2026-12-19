@@ -4813,6 +4813,38 @@ pub fn check_the_layouts() {
            gpfifo::GP_GET == 0x88 && gpfifo::GP_PUT == 0x8c,
            "GPGet at 0x88 read-only, GPPut at 0x8c ours, both entry indices");
 
+    // ---- what a directory entry must not contain ----------------------
+    //
+    // The regression check for the first submitted work's MMU fault.
+    // kgmmuFmtInitPde_GP10X gives a PDE aperture, address and volatile
+    // fields and nothing else - no valid bit. Bit zero is the PTE's
+    // valid bit, and on this part the middle levels may legally hold
+    // PTEs, so a directory entry with bit zero set is read as a
+    // huge-page leaf. The builder and the resolver both invented that
+    // bit, agreed with each other, and disagreed with the silicon.
+    record("a directory entry carries no valid bit",
+           crate::nvmmu::directory(0x1234_5000,
+               crate::nvmmu::Aperture::SystemCoherent) & 1 == 0,
+           "validity is the aperture field being nonzero; bit zero would \
+            make the entry a PTE and end the walk early");
+    {
+        let (big_half, small_half) = crate::nvmmu::dual_directory(
+            Some((0x1234_5000, crate::nvmmu::Aperture::SystemCoherent)),
+            Some((0x6789_a000, crate::nvmmu::Aperture::SystemCoherent)));
+        record("neither half of a dual entry carries one either",
+               big_half & 1 == 0 && small_half & 1 == 0,
+               "same format rule, sixteen-byte form; bit zero set at the \
+                dual level is a 2 MiB page, not a pointer");
+        record("a dual entry splits its address fields the published way",
+               big_half & 0b1111 == 0b100
+               && (big_half >> 4) & ((1 << 50) - 1) == 0x1234_5000 >> 8
+               && small_half & 0b1111 == 0b100
+               && (small_half >> 8) & ((1 << 46) - 1) == 0x6789_a000 >> 12,
+               "the big pointer is stored shifted 8 at bit 4, the small \
+                shifted 12 at bit 8 - one field is four bits wider; both \
+                apertures sit at 2:1 under their own address");
+    }
+
     // ---- the flag that makes that call legal at all ------------------
     record("shared management is bit 2",
            alloc::vaspace::SHARED_MANAGEMENT == 0b100,

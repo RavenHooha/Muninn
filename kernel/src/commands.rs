@@ -6860,6 +6860,67 @@ mod shared_page {
 /// landed - a translation problem, and the firmware will say so with
 /// an `RC_TRIGGERED` on the message queue, which the teardown's next
 /// queue walk will surface.
+/// Read what the MMU has to say about the last fault, if anything.
+///
+/// `NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_*` - the same register block the
+/// interrupt tree lives in, at +0x3080. A snapshot of the most recent
+/// fault: the virtual address that failed, the instance block of the
+/// channel it failed in, and an INFO word whose five-bit type says
+/// *which level of the walk* refused. That last field is the entire
+/// reason this exists: "PDE" versus "PTE" versus "unsupported aperture"
+/// localises a page-table bug to one function without burning another
+/// boot on a guess.
+fn what_the_mmu_faulted_on(card: &crate::nvidia::Card) {
+    const BASE: u64 = crate::nvintr::BASE;
+    const ADDR_LO: u64 = BASE + 0x3080;
+    const ADDR_HI: u64 = BASE + 0x3084;
+    const INST_LO: u64 = BASE + 0x3088;
+    const INST_HI: u64 = BASE + 0x308c;
+    const INFO: u64 = BASE + 0x3090;
+
+    let info = card.read(INFO);
+    if !crate::nvidia::answered(info) {
+        crate::println!("      the fault registers did not answer.");
+        return;
+    }
+    if info & (1 << 31) == 0 {
+        crate::println!("      the MMU's fault snapshot says no fault is \
+            recorded (INFO {:#010x}) - whatever was queued, the snapshot \
+            has moved on or the firmware consumed it.", info);
+        return;
+    }
+    let (lo, hi) = (card.read(ADDR_LO) as u64, card.read(ADDR_HI) as u64);
+    let va = (hi << 32) | (lo & 0xffff_f000);
+    let (ilo, ihi) = (card.read(INST_LO) as u64, card.read(INST_HI) as u64);
+    let instance = ((ihi << 32) | (ilo & 0xffff_f000),
+                    ilo & 0x1ff, (ilo >> 10) & 0x3);
+    let kind = info & 0x1f;
+    let name = match kind {
+        0x0 => "PDE - a directory entry was invalid",
+        0x1 => "PDE_SIZE",
+        0x2 => "PTE - the leaf was invalid",
+        0x3 => "VA_LIMIT_VIOLATION - past the address space's end",
+        0x4 => "UNBOUND_INST_BLOCK",
+        0x5 => "PRIV_VIOLATION",
+        0x6 => "RO_VIOLATION",
+        0x7 => "WO_VIOLATION",
+        0x8 => "PITCH_MASK_VIOLATION",
+        0x9 => "WORK_CREATION",
+        0xa => "UNSUPPORTED_APERTURE",
+        0xb => "COMPRESSION_FAILURE",
+        0xc => "UNSUPPORTED_KIND",
+        0xd => "REGION_VIOLATION",
+        0xe => "POISONED",
+        0xf => "ATOMIC_VIOLATION",
+        _ => "(not in the published list)",
+    };
+    crate::println!("      the MMU's snapshot of the fault:");
+    crate::println!("        at {:#x}, type {} ({}), access {}, client {}",
+        va, kind, name, (info >> 16) & 0xf, (info >> 8) & 0x7f);
+    crate::println!("        in the channel whose instance block is at \
+        {:#x} (aperture {}, engine {})", instance.0, instance.2, instance.1);
+}
+
 fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
                        usermode: u32, token: u32) -> bool {
     use crate::gsp::gpfifo;
@@ -6958,6 +7019,7 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
                     will surface on the next queue walk, which the \
                     teardown below does.",
             });
+            what_the_mmu_faulted_on(card);
             return false;
         }
         core::hint::spin_loop();
@@ -7152,47 +7214,17 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
         crate::println!("    so there is a channel on runlist {}, with a copy \
             engine on it, scheduled.", runlist);
 
-        // The doorbell token, asked rather than computed. The formula
-        // on this part is believed to be (runlist << 16) | channel id,
-        // but the firmware hands the real one back through a control
-        // on the channel itself, and a constant that could have been a
-        // question is how this driver has lost most of its days.
-        const GET_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
-        let computed = (runlist << 16) | CHANNEL_ID;
-        let mut token = computed;
-        let mut call = [0u8; control::BYTES + 4];
-        if let Some(len) = control::build(&mut call, alloc::OUR_CLIENT,
-                                          CHANNEL, GET_WORK_SUBMIT_TOKEN,
-                                          &[0u8; 4]) {
-            if let Some((_, r)) = ask_the_firmware(card, block_at, plan, link,
-                                                   regions_at, app_version,
-                                                   send::GSP_RM_CONTROL,
-                                                   &call[..len], 8000) {
-                match control::answer(&r) {
-                    Some((0, answer)) => {
-                        if let Some(t) = answer.get(..4)
-                            .and_then(|b| b.try_into().ok())
-                            .map(u32::from_le_bytes)
-                        {
-                            crate::println!("      the firmware says the work \
-                                submit token is {:#010x}{}", t,
-                                if t == computed {
-                                    " - the same number the formula gives"
-                                } else {
-                                    " - NOT what the formula gives, so the \
-                                     formula is wrong and the firmware wins"
-                                });
-                            token = t;
-                        }
-                    }
-                    Some((status, _)) => crate::println!("      the token \
-                        could not be asked for: {:#010x} ({}) - falling back \
-                        to the computed {:#010x}", status,
-                        send::result_name(status), computed),
-                    None => {}
-                }
-            }
-        }
+        // The doorbell token, computed. It was asked for once -
+        // GET_WORK_SUBMIT_TOKEN on the channel - and the firmware
+        // refused with INVALID_STATE and tripped one of its own
+        // assertions doing so (gspAssertCount moved), so the public
+        // control is evidently not meant to be sent to the firmware
+        // directly. The formula stands on better evidence anyway: the
+        // boot that used token zero produced an MMU fault in *our*
+        // channel's address space moments after the doorbell, which is
+        // a wrong page table reached through the right channel - the
+        // token worked.
+        let token = (runlist << 16) | CHANNEL_ID;
 
         if ring_is_mapped {
             good &= release_a_semaphore(card, memory, usermode, token);
