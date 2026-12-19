@@ -5568,6 +5568,11 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
     // firmware reports the map, the host owns the heap. Re-earning two
     // 0x56s would cost a reboot and teach nothing, which is the whole
     // objection this project has to silent failures.
+    // What a channel will need, before anything tries to build one.
+    what_a_channel_needs_to_know(card, block_at, plan, link, regions_at,
+                                 app_version, alloc::OUR_CLIENT,
+                                 alloc::OUR_SUBDEVICE);
+
     ask_for_an_address_space(card, block_at, plan, link, regions_at,
                              app_version);
 
@@ -6052,6 +6057,130 @@ fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
         }
     }
 }
+
+/// Ask the card the three things a channel needs to know.
+///
+/// None of this builds anything. It is the layer under the channel, and
+/// it goes first because every one of these answers is a number that
+/// would otherwise be a constant in the source - and a constant that
+/// should have been a question is how this driver has lost most of its
+/// days.
+///
+/// - **Where the doorbell is.** `regBases[USERMODE]` rather than a
+///   hardcoded `0x810000`.
+/// - **How big the method buffer is.** The firmware asserts the
+///   descriptor has a non-zero size, and the size is its to state.
+/// - **Which runlist the copy engine is on.** That id goes into the
+///   doorbell token, so a wrong one rings a bell nobody is listening
+///   for - silently, which is this project's recurring failure.
+///
+/// Returns what it learned, or nothing if any of it could not be had.
+fn what_a_channel_needs_to_know(card: &crate::nvidia::Card, block_at: u64,
+                                plan: &crate::gsp::shared::Plan,
+                                link: &mut Link, regions_at: u64,
+                                app_version: u32, client: u32,
+                                subdevice: u32)
+    -> Option<(u32, u32, u32)>
+{
+    use crate::gsp::control::discovery as d;
+    use crate::gsp::{control, send};
+
+    crate::println!("  asking what a channel needs to know:");
+
+    // A control call with a body of `n` zero bytes, answered or not.
+    let mut ask = |what: &str, cmd: u32, params_len: usize,
+                   link: &mut Link| -> Option<alloc::vec::Vec<u8>> {
+        let mut call = alloc::vec![0u8; control::BYTES + params_len];
+        let params = alloc::vec![0u8; params_len];
+        let len = control::build(&mut call, client, subdevice, cmd, &params)?;
+        let (_, reply) = ask_the_firmware(card, block_at, plan, link,
+                                         regions_at, app_version,
+                                         send::GSP_RM_CONTROL, &call[..len],
+                                         8000)?;
+        let (status, answer) = control::answer(&reply)?;
+        if status != 0 {
+            crate::println!("    {}: refused, {:#010x} ({})", what, status,
+                send::result_name(status));
+            return None;
+        }
+        Some(answer.to_vec())
+    };
+
+    // ---- where the doorbell is ---------------------------------------
+    let chip = ask("the chip's register bases", d::CHIP_INFO, d::chip::BYTES,
+                   link)?;
+    let usermode = d::chip::reg_base(&chip, d::chip::USERMODE)?;
+    crate::println!("    the usermode register base is {:#x}, so the doorbell \
+        is at {:#x}", usermode, usermode + DOORBELL_IN_USERMODE);
+    // Free, and from a path that shares nothing with this one: the
+    // device id this call reports has to be the one found in
+    // configuration space before any of this existed.
+    let word = |at: usize| -> Option<u32> {
+        chip.get(at..at + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    if let Some(did) = word(d::chip::PCI_DEVICE_ID) {
+        crate::println!("    it calls itself pci device {:#06x}{}",
+            did & 0xFFFF,
+            if did & 0xFFFF == 0x2520 {
+                " - the same 10de:2520 found in configuration space, by a \
+                 path that shares nothing with this one"
+            } else {
+                " - which is NOT the 0x2520 configuration space reported, so \
+                 one of the two readings is wrong"
+            });
+    }
+    if let Some(bar1) = word(d::chip::BAR1_SIZE) {
+        crate::println!("    and bar1 is {} MiB", bar1 / (1024 * 1024));
+    }
+
+    // ---- how big the method buffer is --------------------------------
+    let mb = ask("the copy engine's method buffer size",
+                 d::CE_METHOD_BUFFER_SIZE, d::METHOD_BUFFER_BYTES, link)?;
+    let method_bytes = u32::from_le_bytes(mb.get(..4)?.try_into().ok()?);
+    crate::println!("    a copy engine's fault method buffer wants {} byte(s)",
+        method_bytes);
+    if method_bytes == 0 {
+        crate::println!("      which is zero, and the firmware asserts this \
+            is not zero when a channel is built. Something is wrong with the \
+            question rather than the answer.");
+        return None;
+    }
+
+    // ---- which runlist the copy engine is on -------------------------
+    let table = ask("the engine table", d::DEVICE_INFO_TABLE,
+                    d::devices::BYTES, link)?;
+    let count = d::devices::count(&table)?;
+    crate::println!("    {} engine(s) on this card:", count);
+    let mut copy0 = None;
+    for n in 0..count {
+        let kind = d::devices::data(&table, n, d::devices::RM_ENGINE_TYPE)
+            .unwrap_or(0);
+        let runlist = d::devices::data(&table, n, d::devices::RUNLIST)
+            .unwrap_or(0);
+        let name = d::devices::name(&table, n);
+        crate::println!("      {:<10} engine type {:>3}, runlist {}",
+            name, kind, runlist);
+        if kind == crate::gsp::alloc::ENGINE_COPY0 && copy0.is_none() {
+            copy0 = Some(runlist);
+        }
+    }
+    let Some(runlist) = copy0 else {
+        crate::println!("    but no copy engine is in the table, and that is \
+            the engine a first channel was going to be bound to.");
+        return None;
+    };
+    crate::println!("    the first copy engine is on runlist {}, so a channel \
+        on it is woken with token {:#010x}", runlist,
+        (runlist << 16) | 0);
+
+    Some((usermode, method_bytes, runlist))
+}
+
+/// `NVC361_NOTIFY_CHANNEL_PENDING`, the offset of the doorbell inside
+/// the usermode aperture. The base is asked for; this is fixed.
+const DOORBELL_IN_USERMODE: u32 = 0x90;
 
 /// Tell the firmware the host is leaving.
 ///

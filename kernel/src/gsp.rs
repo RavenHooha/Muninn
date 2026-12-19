@@ -3867,6 +3867,126 @@ pub mod control {
     /// Its parameters: one word, which the firmware fills in.
     pub const GPC_INFO_BYTES: usize = 4;
 
+    /// What a channel needs to know before it can be built, in three
+    /// questions the card can answer through the control path that
+    /// already works.
+    pub mod discovery {
+        /// `NV2080_CTRL_CMD_INTERNAL_GPU_GET_CHIP_INFO`. 92 bytes.
+        ///
+        /// Wanted for one field: `regBases[NV_REG_BASE_USERMODE]`,
+        /// which is where the doorbell lives. Reading it beats
+        /// hardcoding `0x810000`, and the rest of the structure is a
+        /// free cross-check - `pciDeviceId` has to match the 0x2520
+        /// this driver already found in configuration space, through a
+        /// path that shares nothing with this one.
+        pub const CHIP_INFO: u32 = 0x2080_0a36;
+        pub mod chip {
+            pub const CHIP_SUB_REV: usize = 0;
+            pub const EMULATION_REV1: usize = 4;
+            pub const IS_CMP_SKU: usize = 8;
+            pub const BAR1_SIZE: usize = 12;
+            pub const PCI_DEVICE_ID: usize = 16;
+            pub const PCI_SUB_DEVICE_ID: usize = 20;
+            pub const PCI_REVISION_ID: usize = 24;
+            pub const REG_BASES: usize = 28;
+            pub const REG_BASE_COUNT: usize = 16;
+            pub const BYTES: usize = 92;
+
+            /// `NV_REG_BASE_USERMODE`, counted off the enum rather than
+            /// taken on trust.
+            pub const USERMODE: usize = 4;
+
+            pub fn reg_base(reply: &[u8], which: usize) -> Option<u32> {
+                if which >= REG_BASE_COUNT {
+                    return None;
+                }
+                let at = REG_BASES + which * 4;
+                if reply.len() < at + 4 {
+                    return None;
+                }
+                Some(u32::from_le_bytes(reply[at..at + 4].try_into().ok()?))
+            }
+        }
+
+        /// `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE`. One word.
+        ///
+        /// The method buffer is not optional - the firmware asserts the
+        /// descriptor has a non-zero base and size - and its size is
+        /// the firmware's to state, so it is asked for rather than
+        /// assumed.
+        pub const CE_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
+        pub const METHOD_BUFFER_BYTES: usize = 4;
+
+        /// `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE`. 3212 bytes.
+        ///
+        /// Which engine is on which runlist. The runlist id goes into
+        /// the doorbell token, so getting it wrong rings a bell nobody
+        /// is listening for.
+        ///
+        /// A 32-entry table of 100-byte entries behind three words, and
+        /// comfortably inside the ~64 KiB a message can carry.
+        pub const DEVICE_INFO_TABLE: u32 = 0x2080_1112;
+        pub mod devices {
+            pub const BASE_INDEX: usize = 0;
+            pub const NUM_ENTRIES: usize = 4;
+            pub const B_MORE: usize = 8;
+            pub const ENTRIES: usize = 12;
+            pub const PER_ENTRY: usize = 100;
+            pub const MAX_ENTRIES: usize = 32;
+            pub const BYTES: usize = ENTRIES + MAX_ENTRIES * PER_ENTRY;
+
+            /// Within an entry.
+            pub const ENGINE_DATA: usize = 0;
+            pub const PBDMA_IDS: usize = 64;
+            pub const PBDMA_FAULT_IDS: usize = 72;
+            pub const NUM_PBDMAS: usize = 80;
+            pub const ENGINE_NAME: usize = 84;
+            pub const NAME_BYTES: usize = 16;
+
+            /// Indices into `engineData`, counted off the enum in
+            /// `g_kernel_fifo_nvoc.h` rather than taken from a summary:
+            /// `ENG_DESC` is 0, `FIFO_TAG` 1, and so on.
+            pub const RM_ENGINE_TYPE: usize = 2;
+            pub const RUNLIST: usize = 3;
+            pub const RUNLIST_PRI_BASE: usize = 11;
+            pub const CHRAM_PRI_BASE: usize = 14;
+
+            pub fn count(reply: &[u8]) -> Option<usize> {
+                if reply.len() < BYTES {
+                    return None;
+                }
+                let n = u32::from_le_bytes(
+                    reply[NUM_ENTRIES..NUM_ENTRIES + 4].try_into().ok()?)
+                    as usize;
+                if n > MAX_ENTRIES { None } else { Some(n) }
+            }
+
+            pub fn data(reply: &[u8], entry: usize, which: usize)
+                -> Option<u32>
+            {
+                if entry >= MAX_ENTRIES || which >= 16 {
+                    return None;
+                }
+                let at = ENTRIES + entry * PER_ENTRY + ENGINE_DATA + which * 4;
+                if reply.len() < at + 4 {
+                    return None;
+                }
+                Some(u32::from_le_bytes(reply[at..at + 4].try_into().ok()?))
+            }
+
+            pub fn name(reply: &[u8], entry: usize) -> &str {
+                let at = ENTRIES + entry * PER_ENTRY + ENGINE_NAME;
+                let end = core::cmp::min(at + NAME_BYTES, reply.len());
+                if at >= end {
+                    return "";
+                }
+                let bytes = &reply[at..end];
+                let n = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                core::str::from_utf8(&bytes[..n]).unwrap_or("")
+            }
+        }
+    }
+
     /// `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE`.
     ///
     /// Which interrupt vector belongs to which engine. The host does
