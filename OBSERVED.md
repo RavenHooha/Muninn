@@ -287,6 +287,87 @@ function is not in the field despite it being called
 for `01:00.0`, which is the only device the check tested, so it never
 showed. There is a check for `01:00.1` now.
 
+## 0x502 is a lost race, and the loss was ours (2026-12-19)
+
+`MAILBOX0` reading `0x00000502` at the sequencer's first poll is not a
+state, an error code or a difference between this card and nouveau's. It
+is what the firmware leaves there **after** it has already set and
+withdrawn `LIBOS_INTERRUPT_PROCESSOR_SUSPENDED`. Arriving to find `0x502`
+means arriving late.
+
+StelluxOS, another from-scratch host, hit this on a GA102 and measured it
+with a diagnostic build that ran no sequencer: the bit is set about
+**0.4 ms** after the firmware sends `GSP_RUN_CPU_SEQUENCER` and is
+replaced by `0x502` about **10 ms** later, after which it never changes.
+Their fix was to run the sequence straight off the message with no log
+line in between; the sequencer then ran in 6 of 6 boots where it had
+failed in 3 of 4, and went on to a clean `GSP_INIT_DONE` with result 0.
+
+Their program is described as 1546 words - 312 register writes, 101 polls
+and one each of the four falcon steps. That is 417 operations in 1546
+words, the same shape as the program this card sends us, which the log
+records as `1546 used, 1546 arrived` and `417 operation(s)`.
+
+### What we were doing inside that window
+
+Between taking the message off the queue and performing operation one:
+
+| | cost |
+|---|---|
+| a ~95-character serial line at 115200 | ~8 ms |
+| `SEQUENCE.BIN`, 6,224 bytes, to a USB stick with FAT metadata | milliseconds at best |
+| two further serial lines | more |
+
+Against about ten. The poll could not have landed inside the window on
+any boot, and had not, across every boot that reached it.
+
+The comment that put the USB write first said it went there "so that a
+sequence which hangs rather than failing still leaves it behind". That is
+sound in isolation. Nothing in our model said the sequencer had a
+deadline, so nothing flagged it.
+
+### And a belief in the code that was simply false
+
+The timeout handler carried this reasoning:
+
+> the first operation is a wait for the processor to suspend: on a cold
+> boot it has not suspended and never will, because there is nothing to
+> suspend from ... on a first boot it is meant to time out.
+
+The firmware sets that bit on a cold boot, 0.4 ms in. The poll was never
+meant to time out. That paragraph is why a lost race read as normal
+behaviour for nine boots, and it is why "carrying on, which is what the
+working driver does" went unchallenged - nouveau's poll *succeeds*, so
+nouveau never exercises the path whose existence we were citing.
+
+### What this rules out
+
+Four candidates died, three of them on data already in hand.
+
+| candidate | why not |
+|---|---|
+| port to 570.144 | the fix predates 535.113.01; a Zephyrus G15 one generation back worked at 530.41.03 |
+| GSP-RM heap too small | we give 128 MiB; the computed requirement for a 6 GB GA106M is 125, range 84-276 |
+| `writePtr >= msgCount` silently emptying the queue | ours was 3, `msgCount` is 63 |
+| the interrupt tree gating command consumption | not required - NVIDIA's send path is `GspMsgQueueSendCommand` then one register write, and both nouveau and nova-core complete RPCs with the tree untouched |
+| `acpiMethodData` zeroed | weak - nouveau's 570 path ships `muxMethodData` entirely zero on Optimus laptops in production, and the only `bValid` check in the open tree is a feature gate whose return value is discarded |
+
+### And a correction to this file
+
+An earlier section here said `GSP_INIT_DONE`'s result is not a field the
+host reads, citing `_kgspRpcRecvPoll`. That is true of `_kgspRpcRecvPoll`
+and false of its caller: `kgspWaitForRmInitDone_IMPL` ends with
+`NV_ASSERT_OK_OR_RETURN(RPC_HDR->rpc_result)`, and field logs from
+NVIDIA's own driver show it firing - "Assertion failed: Generic operating
+system error ... returned from ((rpc_message_header_v *)...)->rpc_result
+@ kernel_gsp.c:2061". So 0x59 is read, and is fatal, in the reference
+driver. The claim in this file was wrong.
+
+It is still a *consequence* rather than the fault: GSP-RM reported init
+failure because the sequence it asked for was performed against a
+processor that had never suspended, and everything after - the resumed
+core, the ignored command queue - follows from that.
+
 ## Still open
 
 - ~~Whether the doorbell still takes host writes.~~ Answered: the

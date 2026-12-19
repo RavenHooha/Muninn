@@ -5205,10 +5205,20 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
         // read zero; by the sequencer's first poll they do not.
         let mbox0 = card.read(crate::gsp::GSP.at(crate::gsp::regs::falcon::MAILBOX0));
         let mbox1 = card.read(crate::gsp::GSP.at(crate::gsp::regs::falcon::MAILBOX1));
-        crate::println!("    {} ({:#x}), {} bytes, result {:#x} ({}), \
+
+        // Nothing is printed for this message until after it has been
+        // dispatched. The line below is about ninety-five characters,
+        // which at 115200 baud is some eight milliseconds, and the
+        // window in which the sequencer's first operation can succeed
+        // is about ten from when the firmware sent its message. The
+        // report is deferred to `say_what_arrived` below, after the
+        // one handler that is latency-critical has run.
+        let report = || crate::println!("    {} ({:#x}), {} bytes, result {:#x} ({}), \
             mailboxes {:#010x} {:#010x}",
             recv::name(function), function, length, result,
             send::result_name(result), mbox0, mbox1);
+        let say_what_arrived = || {
+        report();
         if recv::is_event(function) && length as usize > rpc::BYTES
             && length as usize <= rpc::BYTES + 16 {
             // Short events carry a word or two. GSP_SEND_USER_SHARED_DATA
@@ -5232,6 +5242,7 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
             crate::println!("      which is not something the firmware raises \
                 by itself.");
         }
+        };
 
         // Taken out of the queue before the slot is given back.
         //
@@ -5254,6 +5265,24 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
         seen += 1;
         mark_as_read(block_at, plan, link.read_ptr);
 
+        // The one message that is not a notification but a job, and the
+        // only one with a deadline. The firmware sets the bit its first
+        // operation polls for about 0.4 ms after sending this and drops
+        // it about 10 ms later, so everything between the queue and
+        // that poll has to be arithmetic. The report comes after.
+        if function == send::GSP_RUN_CPU_SEQUENCER {
+            let arrived = crate::time::cycles();
+            let ok = run_the_sequence(card, &params, regions_at, app_version,
+                                      arrived);
+            say_what_arrived();
+            if !ok {
+                read_the_firmware_s_log(card, regions_at);
+                return None;
+            }
+            continue;
+        }
+        say_what_arrived();
+
         // The one we were waiting for, handed back whole.
         if function == want {
             crate::println!("  {} after {} message(s) in {} ms",
@@ -5262,14 +5291,6 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
             return Some(params);
         }
 
-        // And the one message that is not a notification but a job.
-        if function == send::GSP_RUN_CPU_SEQUENCER {
-            if !run_the_sequence(card, &params, regions_at, app_version) {
-                read_the_firmware_s_log(card, regions_at);
-                return None;
-            }
-            continue;
-        }
     }
 
     crate::println!("  {} message(s) read in {} ms and no {}.",
@@ -5290,7 +5311,7 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
 /// slot is consumed before this runs, and a later message would be
 /// written over it.
 fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
-                    regions_at: u64, app_version: u32) -> bool {
+                    regions_at: u64, app_version: u32, arrived: u64) -> bool {
     use crate::gsp::sequencer as seq;
 
     let word = |at: usize| -> u32 {
@@ -5304,8 +5325,6 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
     let size = word(seq::BUFFER_SIZE_DWORD) as usize;
     let used = word(seq::CMD_INDEX) as usize;
     let room = (params.len() - seq::COMMAND_BUFFER) / 4;
-    crate::println!("    the sequence declares {} word(s) of room and {} used, \
-        and {} arrived", size, used, room);
     // Every bound NVIDIA asserts, plus the one it gets for free from
     // having allocated the buffer itself and which we do not: that
     // what was used actually turned up.
@@ -5317,20 +5336,29 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
     let words: alloc::vec::Vec<u32> = (0..used)
         .map(|n| word(seq::COMMAND_BUFFER + n * 4))
         .collect();
-    // Written down before anything is performed.
+    // NOTHING GOES BETWEEN THE MESSAGE AND OPERATION ONE.
     //
-    // Four hundred operations summarised is enough to see that the
-    // interpreter works and not enough to see what the program is
-    // doing, which is where the last boot left off. The whole buffer
-    // goes to the stick so it can be decoded off the machine - and it
-    // goes there first, so that a sequence which hangs rather than
-    // failing still leaves it behind.
-    match crate::vfs::write("SEQUENCE.BIN", params) {
-        Some(on) => crate::println!("    the sequence is saved to SEQUENCE.BIN \
-            on {} ({} bytes)", on, params.len()),
-        None => crate::println!("    the sequence could not be saved."),
-    }
-
+    // This used to write the whole 6,224-byte buffer to the USB stick
+    // here, and print three lines, before performing anything. The
+    // reasoning was that a sequence which hangs rather than failing
+    // should still leave its program behind, which is sound in
+    // isolation and was fatal here.
+    //
+    // Operation one of this program polls MAILBOX0 for bit 31,
+    // LIBOS_INTERRUPT_PROCESSOR_SUSPENDED. The firmware sets that bit
+    // about 0.4 ms after it sends the sequencer message and replaces
+    // it with 0x502 about 10 ms later, after which it never changes
+    // again - measured by StelluxOS, another from-scratch host, on a
+    // GA102, whose program is 417 operations in 1546 words, the same
+    // shape as this one, and which hit the same 0x502 until they ran
+    // the sequence straight off the message with no log line in
+    // between.
+    //
+    // A USB mass-storage write with its FAT metadata cannot fit in
+    // that window and neither can three lines of serial at 115200.
+    // So the save and the summary happen after the sequence, and the
+    // only thing between the message and the first register access is
+    // arithmetic.
     let window = card.regs.len;
     let operations = match seq::check(&words, used, window) {
         Ok(n) => n,
@@ -5340,10 +5368,10 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
             return false;
         }
     };
-    crate::println!("    {} operation(s), all of them ones we know.", operations);
 
     let mut saved = [0u32; seq::REG_SAVE_SLOTS];
     let mut timed_out = 0usize;
+    let mut slow_polls = 0usize;
     let mut starts: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
     let mut at = 0usize;
     let mut done = 0usize;
@@ -5403,25 +5431,34 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
                         // stage-three handoff inside CORE_RESUME and
                         // SEC2's mailbox afterwards.
                         //
-                        // Which makes sense of the first operation
-                        // being a wait for the processor to suspend:
-                        // on a cold boot it has not suspended and
-                        // never will, because there is nothing to
-                        // suspend from. The poll is there for the
-                        // resume path, where the same buffer is
-                        // replayed against a processor that *is*
-                        // running, and on a first boot it is meant to
-                        // time out.
+                        // What used to be written here was that the
+                        // first operation is meant to time out on a
+                        // cold boot, because the processor has not
+                        // suspended and never will, there being
+                        // nothing to suspend from. That is wrong. The
+                        // firmware sets bit 31 about 0.4 ms after
+                        // sending this program and holds it for about
+                        // ten, on a cold boot - measured elsewhere on
+                        // a GA102 running a program of the same 417
+                        // operations in the same 1546 words. A poll
+                        // that reads 0x502 did not fail; it arrived
+                        // after the window closed.
                         //
-                        // Stopping on it was a defensive choice,
-                        // argued for in a comment, about a mechanism
-                        // whose tolerances had not been checked. It
-                        // is the same shape as clamping the timeout.
+                        // So a timeout here is now a latency report
+                        // about this driver, not a fact about the
+                        // firmware, and the elapsed time from the
+                        // message is printed with it.
                         timed_out += 1;
                         crate::println!("      {:#010x} stayed {:#010x}, wanted \
                             {:#010x} under {:#010x}, for {} us of {} - error code \
                             {}.", a[0], value, a[2], a[1],
                             crate::time::us_since(began), limit, a[4]);
+                        if done == 1 {
+                            crate::println!("        this poll began {} us after \
+                                the message was read. The firmware holds the bit \
+                                it wants for about 10000 us.",
+                                crate::time::us_since(arrived));
+                        }
                         if moved == 0 {
                             crate::println!("        it never changed from {:#010x}. \
                                 Carrying on, which is what the working driver does.",
@@ -5455,10 +5492,13 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
                 // the same poll it had just reported as timed out -
                 // two contradictory lines about one event, which is
                 // the kind of thing that gets read as two events.
+                // Counted, not printed. There are 101 polls in this
+                // program and a serial line between operations is the
+                // same latency mistake as the one above, one
+                // hundredth the size.
                 let took = crate::time::us_since(began);
                 if value & a[1] == a[2] && took > 1000 {
-                    crate::println!("      {:#010x} settled after {} us (limit {})",
-                        a[0], took, limit);
+                    slow_polls += 1;
                 }
             }
             seq::DELAY_US => {
@@ -5530,16 +5570,33 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
         // else in the log. Anything that touches the processor is
         // printed above, because those are the ones that cannot be
         // undone by writing a different value.
-        if !seq::touches_the_core(opcode) && done % 200 == 0 {
-            crate::println!("      {} of {} operations performed", done, operations);
-        }
+        // The periodic progress line is gone from here for the same
+        // reason as the rest: it is a serial write between register
+        // operations. The count is reported once at the end.
+        let _ = done;
     }
 
+    // Everything the critical path is not allowed to do, now that it
+    // is over: the summary, and the program itself onto the stick.
+    crate::println!("    the sequence declared {} word(s) of room and {} used, \
+        and {} arrived; {} operation(s), all of them ones we know. The first \
+        register access came {} us after the message was read.",
+        size, used, room, operations, crate::time::us_since(arrived));
+    if slow_polls > 0 {
+        crate::println!("    {} poll(s) took more than a millisecond but settled.",
+            slow_polls);
+    }
     if timed_out == 0 {
-        crate::println!("    all {} operation(s) performed.", operations);
+        crate::println!("    all {} operation(s) performed, nothing timed out.",
+            operations);
     } else {
         crate::println!("    all {} operation(s) performed; {} wait(s) ran out of \
             time and were carried on from.", operations, timed_out);
+    }
+    match crate::vfs::write("SEQUENCE.BIN", params) {
+        Some(on) => crate::println!("    the sequence is saved to SEQUENCE.BIN \
+            on {} ({} bytes)", on, params.len()),
+        None => crate::println!("    the sequence could not be saved."),
     }
     true
 }
