@@ -61,6 +61,49 @@ partition may work without reflashing at all - worth trying, not worth
 relying on, because Muninn writes its boot log back to the volume it
 booted from and that path through Ventoy is untested here.
 
+## Running it from a script instead
+
+`tools/capture-trace.sh` does steps 2 through 10 below in one go, and
+`tools/trace-stick-readme.txt` is the short version to copy onto the
+stick as `READ-ME-FIRST.txt`. Copy the script onto the Ventoy partition
+too, then in the live session:
+
+```
+sudo -i
+bash /run/media/liveuser/Ventoy/capture-trace.sh
+```
+
+It refuses to start if nouveau is already loaded, which is the one
+mistake that quietly ruins the capture; checks the kernel version and
+that mmiotrace is compiled in; sizes the trace buffer against this
+machine's RAM and cpu count rather than a flat number; and keeps a log
+of its own run beside the trace, so a capture still completes if the
+display drops when nouveau takes over the framebuffer.
+
+It collects more than the three files the manual steps do - the kernel
+command line, the loaded modules, nouveau's parameters, `/proc/iomem`,
+`/proc/interrupts`, the full `lspci` for every device, and the
+contents of the GSP firmware directory. None of it is needed to answer
+today's question. It costs nothing to take while the machine is
+already booted and sitting there.
+
+### What it writes to, and what it will not
+
+Everything it writes goes to the Ventoy partition on the USB stick, or
+to `/tmp`, which in a live session is RAM.
+
+A live session can auto-mount the computer's internal Windows
+partitions, so the script will not accept a directory unless the disk
+underneath it reports itself removable - it reads
+`/sys/block/<disk>/removable` and refuses otherwise, with the message
+saying why. There is no `dd`, `mkfs`, `fdisk`, `parted` or `wipefs`
+anywhere in it. The only `mount` it performs is the Ventoy partition,
+found by its label, plus debugfs. The only disk it touches is the
+stick.
+
+Installing Ventoy earlier is the one step that does erase something,
+and it erases the USB stick only.
+
 ## What you need
 
 - A Linux live USB with **kernel 6.9 or newer**. Ampere's GSP path was
