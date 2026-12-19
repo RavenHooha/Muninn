@@ -6120,19 +6120,33 @@ fn what_a_channel_needs_to_know(card: &crate::nvidia::Card, block_at: u64,
             .and_then(|b| b.try_into().ok())
             .map(u32::from_le_bytes)
     };
-    if let Some(did) = word(d::chip::PCI_DEVICE_ID) {
-        crate::println!("    it calls itself pci device {:#06x}{}",
-            did & 0xFFFF,
-            if did & 0xFFFF == 0x2520 {
-                " - the same 10de:2520 found in configuration space, by a \
-                 path that shares nothing with this one"
+    // This word is PCI configuration dword zero - `(device << 16) |
+    // vendor` - and the reference driver pulls both halves out of it.
+    // The first version of this masked the low half, printed NVIDIA's
+    // vendor id 0x10de, and declared that one of the two readings must
+    // be wrong. The data was right and the reading was not, which is
+    // the exact shape of mistake this project spent a day writing down:
+    // a confident line that sends the reader somewhere else.
+    if let Some(ids) = word(d::chip::PCI_DEVICE_ID) {
+        let (vendor, device) = (ids & 0xFFFF, ids >> 16);
+        crate::println!("    it calls itself {:04x}:{:04x}{}", vendor, device,
+            if (vendor, device) == (0x10de, 0x2520) {
+                " - the same pair read out of configuration space before any \
+                 of this existed, by a path that shares nothing with it"
             } else {
-                " - which is NOT the 0x2520 configuration space reported, so \
-                 one of the two readings is wrong"
+                " - which is not the 10de:2520 configuration space reported"
             });
     }
+    // In megabytes, not bytes. Dividing by a mebibyte turned this
+    // card's 8192 into the zero the first run printed.
     if let Some(bar1) = word(d::chip::BAR1_SIZE) {
-        crate::println!("    and bar1 is {} MiB", bar1 / (1024 * 1024));
+        crate::println!("    and bar1 is {} MiB{}", bar1,
+            if bar1 == 8192 {
+                " - which is what the bar itself measures, so the firmware \
+                 and the bus agree"
+            } else {
+                ""
+            });
     }
 
     // ---- how big the method buffer is --------------------------------
