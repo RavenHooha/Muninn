@@ -67,6 +67,10 @@ AUTORUN = (
     "# exercise the bytecode interpreter gets on real firmware. After\r\n"
     "# the GPU work, so it cannot interfere with it.\r\n"
     "acpi dump\r\n"
+    "# Nothing is typed at the prompt. Every open question that needs\r\n"
+    "# this card to answer it is asked by `gpu booter 0` above, in one\r\n"
+    "# pass, because a reboot costs a working display and ten minutes and\r\n"
+    "# a question that needs its own boot is a question nobody asks.\r\n"
     "poweroff\r\n"
 )
 

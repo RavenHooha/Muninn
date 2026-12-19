@@ -5079,6 +5079,270 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
     // Last, because by now the firmware has had every reason to raise
     // one: whether anything actually arrived.
     what_the_tree_did(card);
+
+    // Everything left that only this card can answer, in one pass.
+    run_the_experiments(card, &mut link);
+
+    // And then say goodbye, which this driver has never done.
+    say_goodbye(card, block_at, &plan, &mut link, regions_at, app_version);
+}
+
+/// Every question left that only this card can answer, asked in one
+/// pass.
+///
+/// Each of these was going to cost its own boot, and a boot costs a
+/// working display and ten minutes. A question that needs its own boot
+/// is a question nobody asks, so they are all here and none of them
+/// needs anything typed.
+///
+/// They run after everything that matters has already worked, so a
+/// failure in here cannot cost the boot its result, and in an order
+/// where nothing earlier disturbs anything later.
+fn run_the_experiments(card: &crate::nvidia::Card, link: &mut Link) {
+    use crate::gsp::{regs, GSP};
+    use crate::nvintr;
+
+    let Some(vector) = gsp_vector() else {
+        crate::println!("  no experiments: the firmware's vector is unknown.");
+        return;
+    };
+    let leaf_index = nvintr::leaf_of(vector);
+    let bit = nvintr::bit_of(vector);
+    let falcon = |off: u64| card.read(GSP.at(off));
+    crate::println!("  four questions this card has to answer:");
+
+    // ---- one: is the leaf bit its own latch, or a mirror of SWGEN0?
+    //
+    // Everything concluded about the firmware not announcing its
+    // replies rests on "the leaf would have latched and stayed
+    // latched". If the bit instead tracks SWGEN0's level, a signal the
+    // firmware raised and cleared itself would leave no trace at all,
+    // and the whole negative result is an artifact.
+    //
+    // Three accesses settle it: raise SWGEN0, confirm the leaf
+    // followed, then clear SWGEN0 *alone* and read the leaf without
+    // writing it.
+    crate::println!("    1. is leaf {} bit {} its own latch, or a mirror of \
+        SWGEN0?", leaf_index, vector % 32);
+    card.write(GSP.at(regs::falcon::IRQSCLR), regs::falcon::SWGEN0);
+    card.write(nvintr::leaf(leaf_index), bit);
+    card.write(GSP.at(regs::falcon::IRQSSET), regs::falcon::SWGEN0);
+    let with_source = card.read(nvintr::leaf(leaf_index));
+    if with_source & bit == 0 {
+        crate::println!("       raising SWGEN0 did not set it this time - leaf \
+            {} reads {:#010x}. Nothing below means anything.",
+            leaf_index, with_source);
+    } else {
+        // Clear the source and nothing else.
+        card.write(GSP.at(regs::falcon::IRQSCLR), regs::falcon::SWGEN0);
+        let after = card.read(nvintr::leaf(leaf_index));
+        crate::println!("       SWGEN0 set it ({:#010x}), then clearing SWGEN0 \
+            alone left {:#010x} - IRQSTAT now {:#010x}",
+            with_source, after, falcon(regs::falcon::IRQSTAT));
+        if after & bit != 0 {
+            crate::println!("       **its own latch.** The bit outlived the \
+                cause, so a signal the firmware raised and withdrew would \
+                still have left this bit set. The reply result stands.");
+        } else {
+            crate::println!("       **a mirror.** The bit followed SWGEN0 down, \
+                so a signal raised and withdrawn by the firmware leaves no \
+                trace here - and 'the leaf never latched' is not evidence that \
+                nothing was raised. The reply result then rests only on the \
+                acknowledgement counter, which is still three for three \
+                unsolicited messages and zero for every reply.");
+        }
+        card.write(nvintr::leaf(leaf_index), bit);
+    }
+
+    // ---- two: does a retrigger on an idle engine invent an interrupt?
+    //
+    // The handler writes INTR_RETRIGGER after a pass that cleared
+    // everything it read, deliberately not on a pass that found
+    // nothing. NVIDIA writes it unconditionally. Whether the
+    // conditional version is caution or superstition depends on what an
+    // idle engine does with it, which is one measurement.
+    crate::println!("    2. does a retrigger on an idle engine invent an \
+        interrupt?");
+    card.write(GSP.at(regs::falcon::IRQSCLR), regs::falcon::SWGEN0);
+    card.write(nvintr::leaf(leaf_index), bit);
+    nvintr::close_the_window();
+    let empty_before = nvintr::empty_passes();
+    let events_before = nvintr::events(vector);
+    let was_listening = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::enable();
+    for _ in 0..10 {
+        let_it_signal_again(card);
+        crate::time::spin_us(200);
+    }
+    if !was_listening {
+        x86_64::instructions::interrupts::disable();
+    }
+    let invented = nvintr::events(vector) - events_before;
+    let empties = nvintr::empty_passes() - empty_before;
+    crate::println!("       ten retriggers on an engine with nothing pending: \
+        {} event(s) on vector {}, {} empty pass(es), leaf {} reads {:#010x}",
+        invented, vector, empties, leaf_index,
+        card.read(nvintr::leaf(leaf_index)));
+    if invented == 0 && empties == 0 {
+        crate::println!("       nothing. So a retrigger with no cause behind it \
+            is a no-op and the handler's gating is caution rather than \
+            necessity - it could be written unconditionally, as the vendor \
+            does.");
+    } else {
+        crate::println!("       it invents them. So the gating is load-bearing: \
+            retriggering a pass that found nothing of ours would be a loop \
+            this driver builds for itself.");
+    }
+
+    // ---- three: what does the handler cost?
+    //
+    // Every argument that an interrupt is affordable inside the
+    // sequencer's ten-millisecond window rests on this being
+    // microseconds. It is a dozen MMIO accesses and four of them are
+    // reads, which are round trips across the bus.
+    crate::println!("    3. what does one service pass cost?");
+    let mut worst = 0u64;
+    let mut total = 0u64;
+    let mut taken = 0u64;
+    let was_listening = x86_64::instructions::interrupts::are_enabled();
+    for _ in 0..8 {
+        let before = nvintr::events(vector);
+        let began = crate::time::cycles();
+        x86_64::instructions::interrupts::disable();
+        nvintr::trigger(card, vector);
+        x86_64::instructions::interrupts::enable();
+        let deadline = crate::time::cycles();
+        while nvintr::events(vector) == before
+            && crate::time::us_since(deadline) < 10_000
+        {
+            core::hint::spin_loop();
+        }
+        if nvintr::events(vector) != before {
+            let took = crate::time::us_since(began);
+            total += took;
+            taken += 1;
+            if took > worst {
+                worst = took;
+            }
+        }
+    }
+    if !was_listening {
+        x86_64::instructions::interrupts::disable();
+    }
+    if taken == 0 {
+        crate::println!("       none of eight triggers came back, which \
+            contradicts the delivery test above.");
+    } else {
+        crate::println!("       {} of 8 triggers delivered; {} us on average \
+            from trigger to handler finished, worst {} us. The sequencer's \
+            window is about 10000.", taken, total / taken, worst);
+    }
+
+    // ---- four: does the firmware ever announce anything unprompted?
+    //
+    // The question the whole interrupt path exists for, and the one
+    // every previous attempt has failed to actually ask: the last
+    // listening window exited on its first event and the event was this
+    // driver's own. Nothing pending, nothing asked of the card, ten
+    // seconds, and the write pointer watched alongside the interrupts -
+    // because a message that arrives without an interrupt and an
+    // interrupt that arrives without a message mean opposite things.
+    crate::println!("    4. does the firmware say anything unprompted in ten \
+        seconds?");
+    card.write(GSP.at(regs::falcon::IRQSCLR), regs::falcon::SWGEN0);
+    card.write(nvintr::leaf(leaf_index), bit);
+    card.write(regs::config_mirror::REARM_MSI, 0);
+    nvintr::close_the_window();
+    let queue_before = link.write_ptr();
+    let events_before = nvintr::events(vector);
+    let was_listening = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::enable();
+    let began = crate::time::cycles();
+    let mut moved_at = None;
+    while crate::time::us_since(began) < 10_000_000 {
+        if moved_at.is_none() && link.write_ptr() != queue_before {
+            moved_at = Some(crate::time::us_since(began));
+        }
+        core::hint::spin_loop();
+    }
+    if !was_listening {
+        x86_64::instructions::interrupts::disable();
+    }
+    let events = nvintr::events(vector) - events_before;
+    let queue_after = link.write_ptr();
+    crate::println!("       write pointer {} -> {}, {} event(s) on vector {}, \
+        {} pass(es), falcon IRQSTAT {:#010x}, leaf {} {:#010x}",
+        queue_before, queue_after, events, vector, nvintr::close_the_window(),
+        falcon(regs::falcon::IRQSTAT), leaf_index,
+        card.read(nvintr::leaf(leaf_index)));
+    match (queue_after != queue_before, events > 0) {
+        (true, true) => crate::println!("       **it announces its own \
+            messages.** The queue moved{} and the interrupt came with it. \
+            Polling is a choice from here.",
+            match moved_at { Some(us) => alloc::format!(" after {} us", us),
+                             None => alloc::string::String::new() }),
+        (true, false) => crate::println!("       it posted a message and said \
+            nothing. So the queue has to be watched, and an interrupt is not \
+            how this firmware tells anyone about it."),
+        (false, true) => crate::println!("       an interrupt with no message \
+            behind it, and nothing of ours raised one this time - worth \
+            knowing what else can."),
+        (false, false) => crate::println!("       silence, and an empty queue. \
+            The firmware had nothing to say in ten seconds, which is not \
+            evidence either way - it is the absence of a sample."),
+    }
+}
+
+/// Tell the firmware the host is leaving.
+///
+/// Every boot so far has gone from a working GSP-RM straight to
+/// `poweroff`: firmware running, vector armed, host simply gone. The
+/// machine then boots Windows, whose driver inherits a card in the
+/// middle of somebody else's session - and the display has come back
+/// wrong twice.
+///
+/// That is not proof this is the cause. The boot also resets two
+/// falcons and re-carves the write-protected region, either of which
+/// could leave the display engine somewhere Windows has to recover
+/// from. But `UNLOADING_GUEST_DRIVER` is one of only five functions
+/// nouveau ever sends, it is the one difference from the working driver
+/// that costs nothing to remove, and a driver that exits without
+/// telling the firmware is leaving the next one to guess.
+///
+/// Also the last useful measurement of the interrupt question: this is
+/// the only message where the firmware has a reason to say something
+/// back unprompted - it is tearing down - so the leaf is read after it.
+fn say_goodbye(card: &crate::nvidia::Card, block_at: u64,
+               plan: &crate::gsp::shared::Plan, link: &mut Link,
+               regions_at: u64, app_version: u32) {
+    use crate::gsp::{send, send::unloading};
+
+    let mut call = [0u8; unloading::BYTES];
+    let Some(len) = unloading::build(&mut call) else {
+        crate::println!("  the goodbye would not build.");
+        return;
+    };
+    crate::println!("  telling the firmware the host is leaving - not a power \
+        transition, not GC6, no level to go to:");
+
+    let before = gsp_vector().map_or(0, crate::nvintr::events);
+    let answered = ask_the_firmware(card, block_at, plan, link, regions_at,
+                                    app_version, send::UNLOADING_GUEST_DRIVER,
+                                    &call[..len], 8000);
+    match answered {
+        Some(_) => crate::println!("  it acknowledged the unload, so the \
+            firmware knows the host is gone rather than finding out."),
+        None => crate::println!("  no answer to the unload. The firmware may \
+            not reply to this one; the message was still delivered."),
+    }
+    if let Some(v) = gsp_vector() {
+        let leaf_index = crate::nvintr::leaf_of(v);
+        crate::println!("  after the unload: falcon IRQSTAT {:#010x}, leaf {} \
+            {:#010x}, {} event(s) on vector {} during it",
+            card.read(crate::gsp::GSP.at(crate::gsp::regs::falcon::IRQSTAT)),
+            leaf_index, card.read(crate::nvintr::leaf(leaf_index)),
+            crate::nvintr::events(v) - before, v);
+    }
 }
 
 /// Read the firmware's queue until it says it is ready.
@@ -5158,6 +5422,23 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
     let entries = link.entries;
     let began = crate::time::cycles();
     let mut seen = 0;
+
+    // Close the rate window before settling in to read.
+    //
+    // The storm guard counts passes within a window and masks the tree
+    // when one window holds too many. The window is closed by whoever
+    // is watching the card, because the handler has no clock and an
+    // interrupt is the wrong place to read one. Nothing was closing it
+    // outside a diagnostic, so the count accumulated for the life of
+    // the boot and the ten-thousandth pass would have masked the tree
+    // in the middle of ordinary work.
+    //
+    // Which is the bug this guard replaced, reintroduced by a different
+    // route: the version before it compared a *lifetime* count against
+    // a hundred thousand. Making it a window and then never closing the
+    // window is the same mistake wearing a different hat, and it was
+    // written in the same morning as the fix.
+    crate::nvintr::close_the_window();
 
     while crate::time::ms_since(began) < limit_ms {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -7153,11 +7434,61 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
     }
 
     GSP_VECTOR.store(stall + 1, core::sync::atomic::Ordering::SeqCst);
+
+    // What the handler needs, registered before the vector is enabled.
+    //
+    // These used to be registered three hundred lines further down,
+    // after the delivery test - which enables interrupts - and after a
+    // whole control round trip. In between, the firmware's vector was
+    // armed with no source-clear registered: the handler would have
+    // cleared leaf 4 bit 27 with SWGEN0 still latched underneath, the
+    // leaf would have re-asserted, and every pass would have counted as
+    // handled - so the consecutive-empty guard could never see it and
+    // only the rate guard would, after ten thousand interrupts.
+    //
+    // It survived the boot that found it only because the polling drain
+    // had already cleared SWGEN0 three times, so nothing was latched
+    // under the leaf. A dependency on polling having run first, in the
+    // code path whose whole purpose is to stop polling.
+    if !register_what_the_handler_needs(card, stall as usize) {
+        return;
+    }
+
+    // Then clear the latch, so the next thing the firmware posts is an
+    // edge rather than a level nobody can see, and re-arm the PCI side
+    // so it is willing to carry it. nouveau's order, from the trace.
+    card.write(crate::gsp::GSP.at(crate::gsp::regs::falcon::IRQSCLR),
+               crate::gsp::regs::falcon::SWGEN0);
     nvintr::arm(card, stall as usize);
-    crate::println!("    armed. Leaf {} now reads {:#010x} and top reads \
-        {:#010x}.", nvintr::leaf_of(stall as usize),
+    card.write(crate::gsp::regs::config_mirror::REARM_MSI, 0);
+    crate::println!("    armed, latch cleared, pci side re-armed. Leaf {} now \
+        reads {:#010x} and top reads {:#010x}.", nvintr::leaf_of(stall as usize),
         card.read(nvintr::leaf(nvintr::leaf_of(stall as usize))),
         card.read(nvintr::TOP));
+
+    // And then read the queue once, whether or not anything says to.
+    //
+    // Clearing the latch is what makes the *next* raise an edge. It
+    // does nothing for a message the firmware posted before it, which
+    // is now sitting in the ring with its announcement thrown away and
+    // no edge left to make another. Nobody will ever be told about it.
+    //
+    // Both of the agents asked to look at this arrived at the same
+    // missing step independently, which is the only reason it is here
+    // and not found on some later boot as a message that went missing.
+    use crate::gsp::recv;
+    let waiting = link.write_ptr();
+    if recv::available(waiting, link.read_ptr, link.slots) != 0 {
+        crate::println!("    and the queue already holds {} slot(s) posted \
+            before the latch was cleared - reading them now, because their \
+            announcement is gone and no edge will replace it.",
+            recv::available(waiting, link.read_ptr, link.slots));
+        drain_until(card, link, plan, regions_at, app_version,
+                    send::GSP_RUN_CPU_SEQUENCER, 50);
+    } else {
+        crate::println!("    the queue is empty, so nothing was stranded by \
+            clearing the latch.");
+    }
 
     // And now the delivery test, which could not run before this call
     // because until now no vector was known to exist.
@@ -7461,13 +7792,6 @@ fn route_the_firmware_s_interrupt(card: &crate::nvidia::Card, block_at: u64,
             routing its signal to this host and nothing below can arrive.");
     }
 
-    // And tell the handler to clear the source, not only the leaf.
-    //
-    // SWGEN0 is level-triggered. Clearing leaf 4 bit 27 while the
-    // falcon still holds SWGEN0 sets the leaf again immediately, and
-    // every pass would report having handled something - so the empty-
-    // pass guard would never see it and the machine would deliver
-    // interrupts as fast as the card can send them.
     // The handoff from polling to interrupts, in the order nouveau does
     // it on this card at 133.1286 in the trace - four writes, seventeen
     // microseconds apart:
@@ -7479,35 +7803,37 @@ fn route_the_firmware_s_interrupt(card: &crate::nvidia::Card, block_at: u64,
     //
     // This driver was doing the first two.
     //
-    // SWGEN0 is a latch, and a falcon signals the tree only when its
-    // set of host-routed causes goes from empty to non-empty. The
+    // Which model this follows, since this file briefly carried both in
+    // adjacent comments: **edge**. SWGEN0 is a latch, and a falcon
+    // signals the tree only when its set of host-routed causes goes
+    // from empty to non-empty. That is the only model that explains
+    // five boots of silence after draining without clearing, and the
+    // only one that explains why INTR_RETRIGGER exists at all. The
+    // level reading - clear the leaf under a held SWGEN0 and it sets
+    // again at once - predicts a storm, and the failure actually
+    // observed is the opposite of a storm. Clearing the source before
+    // the leaf is correct under either, so the code never diverged; the
+    // comments did.
+    //
+    // The
     // firmware raised SWGEN0 during boot, this driver drained those
     // messages by polling the queue and never cleared it, so the set
     // never returned to empty and no message after that could produce
     // an edge. nouveau's single IRQSCLR write is that clear, done
     // deliberately; it was read here as a leftover.
-    let ack = nvintr::also_clear(vector, GSP.at(regs::falcon::IRQSCLR),
-                                 regs::falcon::SWGEN0);
-    let rearm = nvintr::rearm_at(regs::config_mirror::REARM_MSI);
-    let retrigger = nvintr::retrigger_at(GSP.at(regs::falcon::INTR_RETRIGGER));
-    if !(ack && rearm && retrigger) {
-        crate::println!("    one of the handler's three registrations would \
-            not take (clear {}, re-arm {}, retrigger {}), so the handoff is \
-            not attempted.", yes_no(ack), yes_no(rearm), yes_no(retrigger));
-        return;
+    // The handoff already happened, where the vector was armed. What is
+    // left here is the experiment.
+    match (nvintr::clears_too(), nvintr::rearms_at(), nvintr::retriggers_at()) {
+        (Some(_), Some(_), Some(_)) => {}
+        _ => {
+            crate::println!("    the handler is not fully registered, so the \
+                vector should not be armed and this experiment would be \
+                measuring the wrong thing.");
+            return;
+        }
     }
-    crate::println!("    the handler will clear SWGEN0 at {:#x}, re-arm the \
-        pci side at {:#x}, and retrigger at {:#x}.",
-        GSP.at(regs::falcon::IRQSCLR), regs::config_mirror::REARM_MSI,
-        GSP.at(regs::falcon::INTR_RETRIGGER));
-
-    // Clear the latch, then re-arm, so the next thing the firmware
-    // posts is an edge and the pci side is willing to carry it.
-    card.write(GSP.at(regs::falcon::IRQSCLR), regs::falcon::SWGEN0);
-    card.write(nvintr::leaf(leaf_index), bit);
-    card.write(regs::config_mirror::REARM_MSI, 0);
-    crate::println!("    cleared the latch and re-armed: falcon IRQSTAT \
-        {:#010x}, leaf {} {:#010x}", falcon(regs::falcon::IRQSTAT), leaf_index,
+    crate::println!("    starting from: falcon IRQSTAT {:#010x}, leaf {} \
+        {:#010x}", falcon(regs::falcon::IRQSTAT), leaf_index,
         card.read(nvintr::leaf(leaf_index)));
 
     // And now a question with a known answer, as the stimulus.
@@ -7650,15 +7976,34 @@ fn route_the_firmware_s_interrupt(card: &crate::nvidia::Card, block_at: u64,
     // Two seconds, because the firmware's own schedule is what is being
     // waited on and fifty milliseconds of it is not a sample.
     let queue_before = link.write_ptr();
+    // Closed here so the count below is this window's and not every
+    // pass since the tree came up - the first version of this reported
+    // "3 pass(es) in the window" for a window that held one, because it
+    // was also counting the trigger test's pass and the self-addressed
+    // interrupt's.
+    nvintr::close_the_window();
     crate::println!("    listening for two seconds with nothing asked of it. \
         The queue's write pointer is at {} and {} event(s) have arrived.",
         queue_before, before_events);
+    // The whole two seconds, not until the first event.
+    //
+    // The first version of this exited as soon as `events` moved - and
+    // the hand-raised SWGEN0 above was deliberately left pending, so it
+    // was delivered the instant interrupts came on and the loop left.
+    // The window lasted microseconds and the log reported "something
+    // raised the vector that was not a queue message", which was true
+    // and was us. Nothing unsolicited was ever tested.
+    //
+    // So: clear our own raise first, then sit for the whole window.
+    card.write(GSP.at(regs::falcon::IRQSCLR), regs::falcon::SWGEN0);
+    card.write(nvintr::leaf(leaf_index), bit);
+    let before_events = nvintr::events(vector);
+    let before_firings = crate::interrupts::firings(
+        TREE_VECTOR.load(core::sync::atomic::Ordering::Relaxed) as u8);
     let was_listening = x86_64::instructions::interrupts::are_enabled();
     x86_64::instructions::interrupts::enable();
     let began = crate::time::cycles();
-    while nvintr::events(vector) == before_events
-        && crate::time::us_since(began) < 2_000_000
-    {
+    while crate::time::us_since(began) < 2_000_000 {
         core::hint::spin_loop();
     }
     if !was_listening {
@@ -7699,6 +8044,44 @@ fn route_the_firmware_s_interrupt(card: &crate::nvidia::Card, block_at: u64,
     crate::println!("    left: falcon IRQSTAT {:#010x}, leaf {} {:#010x}",
         falcon(regs::falcon::IRQSTAT), leaf_index,
         card.read(nvintr::leaf(leaf_index)));
+}
+
+/// Tell the handler how to service the firmware's vector, before any
+/// vector is enabled.
+///
+/// Three registrations and all three must take, because each one covers
+/// a different way for the interrupt path to go wrong:
+///
+/// - the source under the leaf, or the handler clears a bit whose cause
+///   is still asserting and the leaf sets again immediately;
+/// - the PCI re-arm, or exactly one interrupt arrives per boot;
+/// - the retrigger, or an edge destroyed by clearing the leaf is gone
+///   for good.
+///
+/// Each is bounds-checked against the mapped window inside `nvintr`,
+/// because the handler cannot check anything.
+fn register_what_the_handler_needs(card: &crate::nvidia::Card, vector: usize)
+    -> bool
+{
+    use crate::gsp::{regs, GSP};
+    let _ = card;
+    let ack = crate::nvintr::also_clear(vector, GSP.at(regs::falcon::IRQSCLR),
+                                        regs::falcon::SWGEN0);
+    let rearm = crate::nvintr::rearm_at(regs::config_mirror::REARM_MSI);
+    let retrigger =
+        crate::nvintr::retrigger_at(GSP.at(regs::falcon::INTR_RETRIGGER));
+    if ack && rearm && retrigger {
+        crate::println!("    the handler will clear SWGEN0 at {:#x}, re-arm \
+            the pci side at {:#x}, and retrigger at {:#x}.",
+            GSP.at(regs::falcon::IRQSCLR), regs::config_mirror::REARM_MSI,
+            GSP.at(regs::falcon::INTR_RETRIGGER));
+        return true;
+    }
+    crate::println!("    one of the handler's three registrations would not \
+        take (clear {}, re-arm {}, retrigger {}), so nothing is armed - a \
+        vector enabled without them is worse than one that never fires.",
+        yes_no(ack), yes_no(rearm), yes_no(retrigger));
+    false
 }
 
 fn ask_it_a_question(card: &crate::nvidia::Card, block_at: u64,

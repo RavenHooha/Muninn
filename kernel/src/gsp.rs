@@ -2011,6 +2011,48 @@ pub mod send {
     /// And the event the firmware raises when it is ready to be used.
     pub const GSP_INIT_DONE: u32 = 0x1001;
 
+    /// `NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER`, 47.
+    ///
+    /// Saying goodbye. One of only five functions nouveau ever sends,
+    /// and the one this driver has never sent: every boot so far has
+    /// gone straight from a working GSP-RM to `poweroff` with the
+    /// firmware still running, the tree still armed and the host simply
+    /// gone.
+    ///
+    /// `rpc_unloading_guest_driver_v1F_07` is three fields:
+    ///
+    /// ```c
+    /// NvBool bInPMTransition;   // not a suspend
+    /// NvBool bGc6Entering;      // not entering GC6 either
+    /// NvU32  newLevel;          // and no power level to go to
+    /// ```
+    ///
+    /// NVIDIA's own teardown sends `(NV_FALSE, NV_FALSE, 0)` -
+    /// `kernel_gsp.c:2561` - which is what an ordinary driver unload
+    /// looks like as opposed to a power transition. `NvBool` is one
+    /// byte and `NvU32` is four aligned to four, so the body is eight
+    /// bytes with two of padding after the two flags.
+    pub const UNLOADING_GUEST_DRIVER: u32 = 47;
+
+    /// Its parameters, built the way the reference driver builds them.
+    pub mod unloading {
+        pub const BYTES: usize = 8;
+        pub const IN_PM_TRANSITION: usize = 0;
+        pub const GC6_ENTERING: usize = 1;
+        pub const NEW_LEVEL: usize = 4;
+
+        /// An ordinary unload: not a power transition, not GC6.
+        pub fn build(out: &mut [u8]) -> Option<usize> {
+            if out.len() < BYTES {
+                return None;
+            }
+            for b in out[..BYTES].iter_mut() {
+                *b = 0;
+            }
+            Some(BYTES)
+        }
+    }
+
     /// The two that go in before the processor is started.
     ///
     /// Seventy-two and seventy-three, and the order is theirs: the

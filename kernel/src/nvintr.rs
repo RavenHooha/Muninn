@@ -26,6 +26,29 @@
 //! are real pending bits for engines nouveau has not enabled, and
 //! clearing them is not its business.
 //!
+//! **But a leaf bit is not always a latch the host alone can clear**,
+//! and this file said otherwise for a day. In the same trace, at
+//! 144.659575, nouveau reads leaf 4 as `0x05000040` - bit 24 set -
+//! writes back only `0x04000000`, and six milliseconds later bit 24 is
+//! gone. Nothing on the host cleared it. Our own boots do the same
+//! thing with bit 30: `0x40000040` before the firmware is loaded and
+//! `0x08000040` after, in four runs out of four, with no host write to
+//! `LEAF(4)` in between.
+//!
+//! So some bits track a level, or on-card software writes these
+//! registers, or both. Three consequences, and none of them is
+//! optional:
+//!
+//! - never read-modify-write `LEAF` - write only the bits being
+//!   cleared, which this file already does;
+//! - never conclude "we handled it" from a bit having gone away;
+//! - do not be surprised by bits nobody armed, and do not treat their
+//!   appearance or disappearance as evidence of anything.
+//!
+//! What *is* established for bit 27, the firmware processor's, is
+//! narrower and tested: it held its value across four reads and a write
+//! of zero, and cleared on a write of one.
+//!
 //! Names and offsets are from NVIDIA's own
 //! `src/common/inc/swref/published/ampere/ga100/dev_vm.h`, which is MIT
 //! licensed. The block is `NV_VIRTUAL_FUNCTION_PRIV`, based at
@@ -503,8 +526,21 @@ pub fn arm(card: &crate::nvidia::Card, vector: usize) {
     }
     let (index, bit) = (leaf_of(vector), bit_of(vector));
     card.write(leaf(index), bit);
+    // Claimed before it is enabled, and that order is not cosmetic.
+    //
+    // The other way round leaves a window where the vector is enabled
+    // and unclaimed. A delivery in it gives `ours == 0`, so the handler
+    // does not clear the leaf, does not count the pass as handled - and
+    // does re-arm the PCI side, because it re-arms on every path. The
+    // leaf is still set, `TOP` still names the subtree, so the next
+    // message is delivered at once and the pass repeats. On this core
+    // it would heal in a few instructions; from another core it is a
+    // loop bounded only by the storm guard.
+    //
+    // Two stores and a window of about four instructions, which is the
+    // kind of race that never shows up until the machine is busy.
+    OWNED[index].fetch_or(bit, Ordering::SeqCst);
     card.write(leaf_en_set(index), bit);
-    OWNED[index].fetch_or(bit, Ordering::Relaxed);
 }
 
 /// Disable a vector. Does not clear it: a latched bit on a disabled
