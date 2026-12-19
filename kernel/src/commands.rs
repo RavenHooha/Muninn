@@ -7271,8 +7271,11 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                 // arrives in the next 400 ms belongs to the submission
                 // and nothing else.
                 crate::println!("    listening for what the firmware has to                     say about it:");
+                // A second longer than before: OS_ERROR_LOG - the
+                // event that carries the faulting address as text -
+                // did not make the 400 ms window last boot.
                 let _ = drain_until(card, link, plan, regions_at, app_version,
-                                    u32::MAX, 400);
+                                    u32::MAX, 1500);
             }
         } else {
             crate::println!("    nothing will be submitted to it: its ring \

@@ -1465,9 +1465,14 @@ pub mod alloc {
             pub id: u32,
         }
 
-        /// How big an instance block is, and therefore how much of the
-        /// card's memory the two descriptors that point into it cover.
+        /// How big an instance block is.
         pub const INSTANCE_BYTES: u64 = 4096;
+
+        /// How much of it is RAMFC. The reference driver describes the
+        /// RAMFC region as exactly these 512 bytes at the block's base,
+        /// not the whole page, and the firmware builds the channel's
+        /// state from what the descriptor says.
+        pub const RAMFC_BYTES: u64 = 0x200;
 
         /// USERD is 512 bytes, and the firmware is told so.
         pub const USERD_BYTES: u64 = 512;
@@ -1529,7 +1534,7 @@ pub mod alloc {
             // physically and nothing on the host caches them.
             memdesc::put(out, INSTANCE_MEM, s.instance_at, INSTANCE_BYTES,
                          memdesc::FBMEM, memdesc::UNCACHED);
-            memdesc::put(out, RAMFC_MEM, s.instance_at, INSTANCE_BYTES,
+            memdesc::put(out, RAMFC_MEM, s.instance_at, RAMFC_BYTES,
                          memdesc::FBMEM, memdesc::UNCACHED);
             // Host memory. USERD uncached because the processor writes
             // GPPut into it to say "look now" - a write-combine buffer
@@ -4733,9 +4738,11 @@ pub fn check_the_layouts() {
            == (INSTANCE, channel::INSTANCE_BYTES, alloc::memdesc::FBMEM,
                alloc::memdesc::UNCACHED),
            "FBMEM is 2 and UNCACHED is 1 - both were inverted once");
-    record("ramfc points at the same page as the instance block",
-           desc(channel::RAMFC_MEM) == desc(channel::INSTANCE_MEM),
-           "RAMFC is the first 512 bytes of that block, not its own buffer");
+    record("ramfc is the first 512 bytes of the instance block",
+           desc(channel::RAMFC_MEM)
+           == (INSTANCE, channel::RAMFC_BYTES, alloc::memdesc::FBMEM,
+               alloc::memdesc::UNCACHED),
+           "same base as instanceMem, 0x200 long - the size the reference             driver describes, not the whole page");
     record("userd is described as 512 bytes of uncached host memory",
            desc(channel::USERD_MEM)
            == (USERD, channel::USERD_BYTES, alloc::memdesc::SYSMEM,
