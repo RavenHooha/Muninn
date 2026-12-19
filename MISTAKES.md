@@ -2120,3 +2120,54 @@ separately, because it turns out to be worth having.
 The general version: moving a print changes what every relative
 measurement inside it means, and `us_since(x)` is a relative
 measurement wearing an absolute name.
+
+
+## A guard that fires when the thing starts working
+
+Written twice in one morning, four hours apart, with the second version
+written as the fix for the first.
+
+The interrupt handler needed a floor under a storm: a vector behind a
+source nothing can acknowledge re-asserts the moment the tree is
+unmasked, and the machine then delivers interrupts as fast as the card
+can send them while the main thread advances a few instructions between
+each. From outside that is a hang with no cause.
+
+The first version compared the handler's **lifetime** pass count against
+a hundred thousand. nouveau's own trace is 5,127 passes in three seconds
+of driver load - about 1,700 a second - so an hour of ordinary use
+crosses a hundred thousand, and the count was never reset, so every
+interrupt after that re-tripped it. The guard would have masked the tree
+permanently, roughly an hour after the card started working properly.
+
+An agent found it and the fix was to make it a rate: passes within a
+window, the window closed by whoever is watching the card, because the
+handler has no clock and an interrupt is the wrong place to read one.
+That is the right shape.
+
+Nothing closed the window. `close_the_window` was called from exactly
+one place - inside a diagnostic that runs once - so `IN_WINDOW`
+accumulated for the life of the boot and the ten-thousandth pass would
+have masked the tree in the middle of ordinary work. The same bug,
+reachable by a different route, written in the same morning as its own
+fix, and found by a second agent reading the same file.
+
+Two things worth keeping from it.
+
+**A guard that fires when the system starts working is worse than no
+guard**, because it fires at the exact moment somebody concludes the
+driver is finished and stops looking. Both versions had that property
+and both were written while thinking about the failure case and not
+about the success case.
+
+**Changing a counter's meaning is not the same as changing its
+resets.** The fix changed "lifetime" to "per window" in the comparison
+and in the comment, and left the only caller of the reset where it
+already was - in a diagnostic. The comment was correct about what the
+guard measured and silent about who was supposed to close it, which is
+the kind of thing a comment cannot catch and a test can.
+
+`tools/intrcheck` now has both: a busy card driven through 20,000 passes
+across 40 closed windows which must survive, and the same traffic with
+nobody closing the window, which must trip. Reintroducing the lifetime
+version fails three checks.

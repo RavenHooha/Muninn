@@ -639,6 +639,106 @@ path is a queue slot and one doorbell write. The tree is how the card
 says "look now" instead of being asked, and it is needed to stop
 polling, not to make the firmware work.
 
+## Four questions the card answered (2026-12-19)
+
+Asked automatically at the end of `gpu booter 0`, because a question
+that needs its own boot is a question nobody asks.
+
+### Leaf 4 bit 27 is its own latch
+
+```text
+SWGEN0 set it (0x08000040), then clearing SWGEN0 alone left 0x08000040
+- IRQSTAT now 0x00000000
+```
+
+The bit outlived its cause. This matters because every conclusion about
+the firmware not announcing its replies rests on "the leaf would have
+latched and stayed latched". If the bit tracked `SWGEN0`'s level
+instead, a signal the firmware raised and withdrew would have left no
+trace and the whole negative result would be an artifact. It does not,
+so the result stands.
+
+Note this is specific to bit 27, and deliberately so: bit 24 in
+nouveau's trace and bit 30 in ours both cleared with no host write, so
+"leaves latch" is not a property of the register, only of this bit as
+tested.
+
+### A service pass costs two microseconds
+
+```text
+8 of 8 triggers delivered; 2 us on average from trigger to handler
+finished, worst 3 us. The sequencer's window is about 10000.
+```
+
+This is the number that moved the interrupt handoff earlier in the boot.
+The argument for keeping interrupts off throughout - that an interrupt
+in the sequencer's window would cost the race lost nine times - was
+made twice in this repository and is wrong by three orders of
+magnitude. Two microseconds is 0.02% of the window.
+
+### A retrigger on an idle engine: one empty pass in ten
+
+```text
+ten retriggers on an engine with nothing pending: 0 event(s) on vector
+155, 1 empty pass(es)
+```
+
+The printed conclusion was "it invents them", which overstates what was
+measured: one empty pass out of ten retriggers, not ten. The handler
+keeps its gating, because the cost of being wrong in that direction is a
+loop the driver builds for itself, but this is n=1 and should be
+measured again rather than cited.
+
+### Ten seconds of silence, and then the unload
+
+The ten-second idle listen saw nothing: write pointer unmoved, no
+events, empty queue. Correctly reported as the absence of a sample
+rather than evidence.
+
+The answer arrived from `UNLOADING_GUEST_DRIVER` instead, which was sent
+in the same boot for the first time:
+
+```text
+unknown (47) into slot 7 as sequence 7
+  UCODE_LIBOS_PRINT (0x100c), 72 bytes, result 0x0 (NV_OK)
+  unknown (0x2f), 32 bytes, result 0x0 (NV_OK)
+acknowledged 1 signal(s) from the firmware (SWGEN0) while reading its queue
+```
+
+Saying goodbye made the firmware say something back - an unsolicited
+`UCODE_LIBOS_PRINT` alongside the reply - and it raised `SWGEN0` to
+announce it. That is the fourth signal caught, and all four accompanied
+unsolicited messages. The firmware had nothing to say for ten seconds
+because nothing had given it a reason.
+
+## What the emulator cannot test, and what now tests it
+
+The whole GPU path has no coverage in the emulator suite. QEMU has no
+GA106 in it, so the two GPU checks that run are arithmetic against
+NVIDIA's headers and the rest print "no NVIDIA display adapter on this
+machine". A verdict of "112 of 112" is honest about 112 things and
+silent about every line of `nvintr.rs`.
+
+In one day that silence allowed: two storm guards that would each have
+masked the tree at the moment the card started working, a vector enabled
+before it was claimed, a delivery test that cleared the display's and
+the fault engines' pending interrupts, and a listening window that
+exited in microseconds on the driver's own signal. All four were found
+by somebody reading the code, hours apart, after a reboot.
+
+`tools/intrcheck` builds `kernel/src/nvintr.rs` - that file - for an
+ordinary computer and runs the real handler against a model of the
+register block written from this document rather than from the driver.
+Sixteen checks, under a second, in the pre-commit hook.
+
+The measurement that justifies it: today's three bugs were put back one
+at a time, and the harness caught the first and third. **It did not
+catch the second** - fifteen of fifteen against a driver that would have
+gone deaf on its first spurious interrupt, because a pass that finds
+nothing of ours must still re-arm the PCI side or no further message is
+ever delivered. The check for that exists only because the bug was
+reintroduced deliberately to see whether the harness noticed.
+
 ## Still open
 
 - ~~Whether the doorbell still takes host writes.~~ Answered: the
