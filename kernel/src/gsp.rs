@@ -1671,11 +1671,22 @@ pub mod alloc {
         /// bits at shift 47, so one entry covers 2^47.
         pub const TOP_PDE_COVERAGE: u64 = 1 << 47;
 
-        /// Everything zero but the index: no flags, no size or base
-        /// asked for, and a big page size of zero which the header says
-        /// means the system default - 64 KiB on this part, matching
-        /// `nvmmu::BIG_PAGE`.
-        pub fn build(out: &mut [u8]) -> Option<usize> {
+        /// Everything zero but the index and the flags: no size or
+        /// base asked for, and a big page size of zero which the header
+        /// says means the system default - 64 KiB on this part,
+        /// matching `nvmmu::BIG_PAGE`.
+        ///
+        /// The flags are the caller's because they are the design
+        /// decision: zero makes an address space whose page tables the
+        /// firmware owns and which this driver can never put a mapping
+        /// into, since there is no map RPC on this part and no memory
+        /// objects in this firmware. `IS_EXTERNALLY_OWNED` makes one
+        /// whose page tables are ours, handed over through
+        /// `SET_PAGE_DIRECTORY` - which is the actual division of
+        /// labour in NVIDIA's own GSP mode: the host writes every PDE
+        /// and PTE, the firmware only programs instance blocks from
+        /// the root it was told about.
+        pub fn build(out: &mut [u8], flags: u32) -> Option<usize> {
             if out.len() < BYTES {
                 return None;
             }
@@ -1683,7 +1694,7 @@ pub mod alloc {
                 *b = 0;
             }
             out[INDEX..INDEX + 4].copy_from_slice(&NEW.to_le_bytes());
-            out[FLAGS..FLAGS + 4].copy_from_slice(&NO_FLAGS.to_le_bytes());
+            out[FLAGS..FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
             Some(BYTES)
         }
 
@@ -4231,6 +4242,21 @@ pub mod control {
         /// stop existing is exactly the kind of parting gift that has
         /// already brought the display back wrong twice.
         pub const UNSET_PAGE_DIRECTORY: u32 = 0x0080_1814;
+
+        /// `NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS` - eight bytes,
+        /// the address space handle and a broadcast subdevice id.
+        pub const UNSET_BYTES: usize = 8;
+
+        pub fn unset_page_directory(out: &mut [u8], vaspace: u32)
+            -> Option<usize>
+        {
+            if out.len() < UNSET_BYTES {
+                return None;
+            }
+            out[..4].copy_from_slice(&vaspace.to_le_bytes());
+            out[4..8].copy_from_slice(&0u32.to_le_bytes());
+            Some(UNSET_BYTES)
+        }
 
         pub fn set_page_directory(out: &mut [u8], at: u64, entries: u32,
                                   aperture: u32, vaspace: u32)

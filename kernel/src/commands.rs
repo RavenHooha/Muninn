@@ -5480,6 +5480,119 @@ fn arm_before_the_firmware_speaks(card: &crate::nvidia::Card) {
 /// parent exists first. So the failure this is most likely to produce
 /// is not a crash but `NV_ERR_INVALID_OBJECT_PARENT` or
 /// `NV_ERR_INSUFFICIENT_PERMISSIONS`, and either of those is an answer.
+/// Hand the firmware our page directory.
+///
+/// `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` on the **device**, naming
+/// an address space allocated `IS_EXTERNALLY_OWNED`. On the firmware's
+/// side of this call there is almost nothing: the externally-owned
+/// branch stores the root's address against the address space and
+/// returns - no walk, no copying, no translation shootdown. From then
+/// on, any channel built on that address space gets its instance block
+/// programmed with **our** root, and every PDE and PTE below it is
+/// already ours. That is the entire division of labour in GSP mode;
+/// there is no map RPC and there are no memory objects, so this call
+/// is the one door through which a host page becomes visible to the
+/// GPU.
+///
+/// `numEntries` is 4 and cannot be less: the firmware checks that the
+/// handed-over root covers the space's whole internal limit, which for
+/// a default-sized space is 2^49 - 1, and one root entry covers 2^47.
+/// Four entries of eight bytes - the root the handover describes is 32
+/// bytes of the 4096 this driver allocated for it.
+///
+/// Whether the firmware's device object even exports this control is
+/// the one link nobody could prove from source - the export tables are
+/// generated per build and the firmware's is not in the open tree. So
+/// the refusal is reported in full, because "not exported" and
+/// "exported but unhappy" lead different places.
+fn hand_over_the_page_directory(card: &crate::nvidia::Card, block_at: u64,
+                                plan: &crate::gsp::shared::Plan,
+                                link: &mut Link, regions_at: u64,
+                                app_version: u32, root_at: u64,
+                                vaspace: u32) -> bool
+{
+    use crate::gsp::{alloc, control, send};
+
+    crate::println!("    handing over the page directory: root {:#x}, 4 \
+        entries, coherent system memory, for address space {:#010x}",
+        root_at, vaspace);
+    let mut p = [0u8; control::dma::BYTES];
+    let Some(n) = control::dma::set_page_directory(
+        &mut p, root_at, 4, control::dma::APERTURE_SYSMEM_COHERENT, vaspace)
+    else {
+        return false;
+    };
+    let mut call = [0u8; control::BYTES + control::dma::BYTES];
+    let Some(len) = control::build(&mut call, alloc::OUR_CLIENT,
+                                   alloc::OUR_DEVICE,
+                                   control::dma::SET_PAGE_DIRECTORY, &p[..n])
+    else {
+        return false;
+    };
+    let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link,
+                                            regions_at, app_version,
+                                            send::GSP_RM_CONTROL, &call[..len],
+                                            8000) else {
+        return false;
+    };
+    match control::answer(&reply) {
+        Some((0, _)) => {
+            crate::println!("      **taken.** The GPU's view of that address \
+                space is now the page tables this kernel built in its own \
+                memory - the mapping question is closed.");
+            true
+        }
+        Some((status, _)) => {
+            crate::println!("      refused: {:#010x} ({}){}", status,
+                send::result_name(status),
+                if status == 0x56 {
+                    " - NOT_SUPPORTED from a device control most likely \
+                     means the firmware's device object does not export \
+                     it, which was the one unprovable link"
+                } else {
+                    ""
+                });
+            false
+        }
+        None => false,
+    }
+}
+
+/// And take it back, before the memory under it stops meaning anything.
+fn take_back_the_page_directory(card: &crate::nvidia::Card, block_at: u64,
+                                plan: &crate::gsp::shared::Plan,
+                                link: &mut Link, regions_at: u64,
+                                app_version: u32, vaspace: u32)
+{
+    use crate::gsp::{alloc, control, send};
+
+    let mut p = [0u8; control::dma::UNSET_BYTES];
+    let Some(n) = control::dma::unset_page_directory(&mut p, vaspace) else {
+        return;
+    };
+    let mut call = [0u8; control::BYTES + control::dma::UNSET_BYTES];
+    let Some(len) = control::build(&mut call, alloc::OUR_CLIENT,
+                                   alloc::OUR_DEVICE,
+                                   control::dma::UNSET_PAGE_DIRECTORY,
+                                   &p[..n])
+    else {
+        return;
+    };
+    if let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link,
+                                               regions_at, app_version,
+                                               send::GSP_RM_CONTROL,
+                                               &call[..len], 8000) {
+        match control::answer(&reply) {
+            Some((0, _)) => crate::println!("    the page directory is handed \
+                back."),
+            Some((status, _)) => crate::println!("    the page directory \
+                would not go back: {:#010x} ({})", status,
+                send::result_name(status)),
+            None => {}
+        }
+    }
+}
+
 /// `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO` - the region table as the
 /// firmware would show it to a client, reserved regions filtered out.
 ///
@@ -5709,36 +5822,17 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                 memory.userd.phys, memory.method_buffer.phys,
                 memory.shared.phys, memory.shared_va, memory.page_directory);
 
-            // The address space, and then a channel on it.
-            //
-            // The ring address passed in is **not mapped**, and that is
-            // deliberate rather than an oversight. Whose job it is to
-            // map a host page into this space is still an open
-            // question - the firmware's, through a memory object, or
-            // this driver's, through a page directory handed over
-            // under SHARED_MANAGEMENT - and the answer is not in yet.
-            //
-            // A channel can still be built and scheduled without it.
-            // Nothing is submitted, so `GPPut` stays equal to `GPGet`,
-            // so the host engine never fetches, so the unmapped
-            // address is never translated. What that tests is the part
-            // that does not depend on the answer: whether the firmware
-            // accepts a 360-byte channel structure built from four
-            // memory descriptors, binds a copy engine to it, and puts
-            // it on a runlist.
-            if let Some(vaspace) = ask_for_an_address_space(card, block_at,
-                                                            plan, link,
-                                                            regions_at,
-                                                            app_version)
-            {
-                build_a_channel(card, block_at, plan, link, regions_at,
-                                app_version, &memory, vaspace,
-                                memory.shared_va + shared_page::RING_AT,
-                                alloc::ENGINE_COPY0, runlist, usermode);
-
-                // Now the address space can go, and the free is still
-                // the check it always was: the firmware cannot destroy
-                // an object it does not believe in.
+            // The address space - externally owned, because that is
+            // what GSP mode *is*: there are no memory objects in this
+            // firmware and no map RPC on this part, so the only way a
+            // host page becomes visible to the GPU is for the host to
+            // own the page tables outright and hand the firmware the
+            // root. Which this driver can do, because the tables are
+            // already built and verified above.
+            let mut free_the_space = |vaspace: u32, link: &mut Link| {
+                // The free is still the check it always was: the
+                // firmware cannot destroy an object it does not
+                // believe in.
                 let mut fb = [0u8; alloc::free::BYTES];
                 if let Some(fl) = alloc::free::build(&mut fb,
                                                      alloc::OUR_CLIENT, 0,
@@ -5751,8 +5845,7 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                                                             &fb[..fl], 8000) {
                         match alloc::free::answer(&r) {
                             Some(0) => crate::println!("    the address space \
-                                is freed - so the firmware held a real object \
-                                under that name."),
+                                {:#010x} is freed.", vaspace),
                             Some(e) => crate::println!("    the address space \
                                 would not free: {:#010x} ({})", e,
                                 send::result_name(e)),
@@ -5760,6 +5853,62 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                         }
                     }
                 }
+            };
+
+            let mut handed = false;
+            let vaspace = match ask_for_an_address_space(
+                card, block_at, plan, link, regions_at, app_version,
+                crate::gsp::alloc::vaspace::IS_EXTERNALLY_OWNED,
+                "externally owned - the page tables are ours")
+            {
+                Some(v) => {
+                    handed = hand_over_the_page_directory(
+                        card, block_at, plan, link, regions_at, app_version,
+                        memory.page_directory, v);
+                    if handed {
+                        Some(v)
+                    } else {
+                        // The structure test should not die with the
+                        // handover. An externally-owned space whose
+                        // root was never handed over would fail the
+                        // channel's own construction - the firmware
+                        // checks the root exists before it builds a
+                        // subcontext - so fall back to a plain space.
+                        // The ring address is then unmapped, and that
+                        // is survivable for the same reason as before:
+                        // nothing is submitted, so nothing is fetched,
+                        // so nothing is translated.
+                        crate::println!("    falling back to a plain address \
+                            space so the channel structure is still \
+                            exercised; its ring will be unmapped and \
+                            nothing will be submitted to it.");
+                        free_the_space(v, link);
+                        ask_for_an_address_space(
+                            card, block_at, plan, link, regions_at,
+                            app_version,
+                            crate::gsp::alloc::vaspace::NO_FLAGS,
+                            "plain - the firmware's own tables")
+                    }
+                }
+                None => None,
+            };
+
+            if let Some(vaspace) = vaspace {
+                build_a_channel(card, block_at, plan, link, regions_at,
+                                app_version, &memory, vaspace,
+                                memory.shared_va + shared_page::RING_AT,
+                                alloc::ENGINE_COPY0, runlist, usermode);
+
+                if handed {
+                    // Before the space goes, take the root back - the
+                    // firmware should not keep an address into host
+                    // memory that this kernel is about to stop
+                    // meaning.
+                    take_back_the_page_directory(card, block_at, plan, link,
+                                                 regions_at, app_version,
+                                                 vaspace);
+                }
+                free_the_space(vaspace, link);
             }
 
             // Leaked for the same reason the page tables are: the card
@@ -6177,20 +6326,22 @@ fn where_the_memory_is(reply: &[u8]) {
 /// zeros would mean something took the message and filled in nothing.
 fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
                             plan: &crate::gsp::shared::Plan, link: &mut Link,
-                            regions_at: u64, app_version: u32) -> Option<u32> {
+                            regions_at: u64, app_version: u32, flags: u32,
+                            what: &str) -> Option<u32> {
     use crate::gsp::alloc::{self, vaspace};
     use crate::gsp::send;
 
     let mut params = [0u8; vaspace::BYTES];
-    let Some(n) = vaspace::build(&mut params) else {
+    let Some(n) = vaspace::build(&mut params, flags) else {
         crate::println!("    the address space's parameters would not build.");
         return None;
     };
     let handle = alloc::OUR_PREFIX | 0x0020;
     crate::println!("    asking for an address space: handle {:#010x}, class \
-        {:#06x}, parent {:#010x}, index {} (a new one), no flags, big page \
-        size 0 (the system's default)",
-        handle, alloc::FERMI_VASPACE_A, alloc::OUR_DEVICE, vaspace::NEW);
+        {:#06x}, parent {:#010x}, index {} (a new one), flags {:#x} ({}), big \
+        page size 0 (the system's default)",
+        handle, alloc::FERMI_VASPACE_A, alloc::OUR_DEVICE, vaspace::NEW,
+        flags, what);
 
     let mut body = [0u8; alloc::BYTES + vaspace::BYTES];
     let Some(len) = alloc::build(&mut body, alloc::OUR_CLIENT,
