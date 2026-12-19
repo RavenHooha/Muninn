@@ -7121,6 +7121,10 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
     // disarms whatever it used, and this is the one thing here that is
     // not a test.
     nvintr::arm(card, stall as usize);
+
+    // And the experiment the proven delivery path makes attributable.
+    route_the_firmware_s_interrupt(card, block_at, plan, link, regions_at,
+                                   app_version, client, subdevice);
 }
 
 /// What the tree did, printed once at the end of a run.
@@ -7168,8 +7172,13 @@ fn what_the_tree_did(card: &crate::nvidia::Card) {
         nvintr::passes(), nvintr::empty_passes(),
         crate::interrupts::firings(vector), vector);
     if nvintr::stormed() {
-        crate::println!("    and the subtrees were turned off: something behind \
-            an armed vector kept asserting and could not be cleared.");
+        crate::println!("    and the subtrees were turned off: either nothing \
+            of ours was pending for a thousand passes in a row, or there were \
+            more passes in this boot than any working driver produces.");
+    }
+    if let Some((v, at, bits)) = nvintr::clears_too() {
+        crate::println!("    servicing vector {} also clears {:#010x} at \
+            {:#x}", v, bits, at);
     }
     if let Some(v) = gsp_vector() {
         crate::println!("    the firmware processor's vector {} fired {} time(s)",
@@ -7293,6 +7302,189 @@ fn where_was_it_lost(vector: u8) {
         crate::println!("      and bus mastering is off again, so the card \
             cannot write anywhere.");
     }
+}
+
+/// Unmask `SWGEN0` and see whether a message announces itself.
+///
+/// `SWGEN0` is the falcon's "software generated interrupt zero" - on a
+/// GSP it is the firmware saying it has put something in the host's
+/// queue. This driver already reads it: every message so far has been
+/// found by polling the queue and then acknowledged with
+/// `IRQSCLR = 0x40`. What has never happened is the other direction, a
+/// message arriving without being looked for.
+///
+/// The reason appears in the mmiotrace. nouveau touches this falcon's
+/// interrupt registers three times in 30,913 accesses:
+///
+/// ```text
+/// W 0x0110004 = 0x00000040   IRQSCLR, clearing SWGEN0, once
+/// W 0x0110014 = 0xffffffff   IRQMCLR, masking everything off, twice
+/// ```
+///
+/// and never reads `IRQSTAT`, never writes `IRQDEST`, and never touches
+/// the RISC-V core's own interrupt block. So the working driver turns
+/// this off deliberately and polls, and nothing in it depends on the
+/// firmware raising anything.
+///
+/// Going beyond what the reference driver does is a reason for care and
+/// not a reason against: a host meant to run this card alongside
+/// everything else cannot spend a core on a queue pointer forever. The
+/// care taken here is that every register is printed before and after,
+/// and read back rather than assumed.
+///
+/// Two registers do the routing, and the manual's letters say which is
+/// which. `IRQMASK` is `R--4R` - read-only - so unmasking is a write to
+/// `IRQMSET`, not to the mask. `IRQDEST` is `RW-4R`, and its low
+/// sixteen bits say host or falcon per source while its high sixteen
+/// pick which host path. Bit 6 and bit 22 are `SWGEN0`'s.
+fn route_the_firmware_s_interrupt(card: &crate::nvidia::Card, block_at: u64,
+                                  plan: &crate::gsp::shared::Plan,
+                                  link: &mut Link, regions_at: u64,
+                                  app_version: u32, client: u32,
+                                  subdevice: u32) {
+    use crate::gsp::{regs, GSP};
+    use crate::nvintr;
+
+    let Some(vector) = gsp_vector() else {
+        crate::println!("  the firmware's vector is not known, so there is \
+            nothing to route it to.");
+        return;
+    };
+    let leaf_index = nvintr::leaf_of(vector);
+    let bit = nvintr::bit_of(vector);
+
+    let falcon = |off: u64| card.read(GSP.at(off));
+    // The RISC-V block is a plain offset in BAR0, not one of the
+    // falcon engines, so it is addressed directly.
+    let riscv = |off: u64| card.read(regs::SECOND + off);
+
+    crate::println!("  routing the firmware's own signal to this host:");
+    crate::println!("    before: falcon IRQSTAT {:#010x}, IRQMASK {:#010x}, \
+        IRQDEST {:#010x}", falcon(regs::falcon::IRQSTAT),
+        falcon(regs::falcon::IRQMASK), falcon(regs::falcon::IRQDEST));
+    crate::println!("            risc-v IRQMASK {:#010x}, IRQDEST {:#010x} \
+        - the risc-v mask is read-only from here, so it is the firmware's",
+        riscv(regs::riscv::IRQMASK), riscv(regs::riscv::IRQDEST));
+
+    // The destination first, then the mask. The other order would
+    // unmask a source still pointed at the falcon's own core, which is
+    // a moment where the firmware is interrupting itself.
+    let dest = falcon(regs::falcon::IRQDEST);
+    if !crate::nvidia::answered(dest) {
+        crate::println!("    IRQDEST does not answer - {}. Not routing.",
+            crate::nvidia::show(dest));
+        return;
+    }
+    // Bit 6 to the host; bit 22 cleared, which is the stalling path.
+    // The card's own table gives the firmware processor no non-stalling
+    // vector at all, so the stalling one is the only destination it has.
+    let want = (dest | regs::falcon::SWGEN0) & !(regs::falcon::SWGEN0 << 16);
+    card.write(GSP.at(regs::falcon::IRQDEST), want);
+    card.write(GSP.at(regs::falcon::IRQMSET), regs::falcon::SWGEN0);
+
+    let after_dest = falcon(regs::falcon::IRQDEST);
+    let after_mask = falcon(regs::falcon::IRQMASK);
+    crate::println!("    after:  falcon IRQMASK {:#010x}, IRQDEST {:#010x} \
+        (wanted {:#010x})", after_mask, after_dest, want);
+    if after_dest != want {
+        crate::println!("    the destination did not take - it reads {:#010x} \
+            and {:#010x} was written. Whatever follows is about a register \
+            that did not change.", after_dest, want);
+    }
+    if after_mask & regs::falcon::SWGEN0 == 0 {
+        crate::println!("    and SWGEN0 is still masked, so the firmware \
+            cannot signal. Either IRQMSET is not at {:#x} or something else \
+            holds this mask.", regs::falcon::IRQMSET);
+    }
+
+    // And tell the handler to clear the source, not only the leaf.
+    //
+    // SWGEN0 is level-triggered. Clearing leaf 4 bit 27 while the
+    // falcon still holds SWGEN0 sets the leaf again immediately, and
+    // every pass would report having handled something - so the empty-
+    // pass guard would never see it and the machine would deliver
+    // interrupts as fast as the card can send them.
+    nvintr::also_clear(vector, GSP.at(regs::falcon::IRQSCLR),
+                       regs::falcon::SWGEN0);
+    crate::println!("    the handler will clear SWGEN0 at {:#x} before it \
+        clears the leaf, because the leaf is downstream of it.",
+        GSP.at(regs::falcon::IRQSCLR));
+
+    // Clear anything already pending, so what follows is attributable.
+    card.write(GSP.at(regs::falcon::IRQSCLR), regs::falcon::SWGEN0);
+    card.write(nvintr::leaf(leaf_index), bit);
+    crate::println!("    cleared what was pending: falcon IRQSTAT {:#010x}, \
+        leaf {} {:#010x}", falcon(regs::falcon::IRQSTAT), leaf_index,
+        card.read(nvintr::leaf(leaf_index)));
+
+    // And now a question with a known answer, as the stimulus.
+    //
+    // GET_FERMI_GPC_INFO was answered earlier in this same boot, so a
+    // reply is not in doubt and the only thing being measured is
+    // whether the reply announces itself.
+    let before_events = nvintr::events(vector);
+    let before_firings = crate::interrupts::firings(
+        TREE_VECTOR.load(core::sync::atomic::Ordering::Relaxed) as u8);
+
+    use crate::gsp::{control, send};
+    let mut call = [0u8; control::BYTES + control::GPC_INFO_BYTES];
+    let params = [0u8; control::GPC_INFO_BYTES];
+    let Some(len) = control::build(&mut call, client, subdevice,
+                                   control::GET_FERMI_GPC_INFO, &params) else {
+        crate::println!("    the stimulus would not build.");
+        return;
+    };
+    crate::println!("    asking it the cluster question again, as something \
+        with a known answer to announce:");
+    let answered = ask_the_firmware(card, block_at, plan, link, regions_at,
+                                    app_version, send::GSP_RM_CONTROL,
+                                    &call[..len], 8000).is_some();
+
+    // Read the hardware before letting any interrupt in. The latch is
+    // the measurement; delivery is a separate question and already
+    // answered.
+    let stat = falcon(regs::falcon::IRQSTAT);
+    let leaf_now = card.read(nvintr::leaf(leaf_index));
+    let top_now = card.read(nvintr::TOP);
+    crate::println!("    it {} the question. falcon IRQSTAT {:#010x}, leaf {} \
+        {:#010x}, top {:#010x}", if answered { "answered" } else { "did not answer" },
+        stat, leaf_index, leaf_now, top_now);
+
+    if leaf_now & bit != 0 {
+        crate::println!("    **the firmware raised its own vector.** Bit {} of \
+            leaf {} is set and this driver did not set it. A message now \
+            announces itself.", vector % 32, leaf_index);
+    } else if stat & regs::falcon::SWGEN0 != 0 {
+        crate::println!("    SWGEN0 is set in the falcon but bit {} of leaf {} \
+            is not, so the firmware did signal and the signal does not reach \
+            the tree. The routing between them is somewhere else - most \
+            likely the risc-v core's own IRQDEST, which is writable and which \
+            this did not touch.", vector % 32, leaf_index);
+    } else {
+        crate::println!("    neither SWGEN0 nor bit {} of leaf {} is set, so \
+            the firmware answered without signalling at all. On this release \
+            it may simply not use SWGEN0 for a reply to a synchronous call - \
+            the host asked, so the host is already looking.",
+            vector % 32, leaf_index);
+    }
+
+    // Then let anything through and see whether it was delivered too.
+    let was_listening = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::enable();
+    let began = crate::time::cycles();
+    while nvintr::events(vector) == before_events
+        && crate::time::us_since(began) < 50_000
+    {
+        core::hint::spin_loop();
+    }
+    if !was_listening {
+        x86_64::instructions::interrupts::disable();
+    }
+    let vector_host = TREE_VECTOR.load(core::sync::atomic::Ordering::Relaxed) as u8;
+    crate::println!("    after fifty milliseconds of listening: {} event(s) on \
+        vector {}, {} host interrupt(s) on {:#04x}",
+        nvintr::events(vector) - before_events, vector,
+        crate::interrupts::firings(vector_host) - before_firings, vector_host);
 }
 
 fn ask_it_a_question(card: &crate::nvidia::Card, block_at: u64,

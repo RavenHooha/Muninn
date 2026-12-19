@@ -216,6 +216,56 @@ static STORMED: AtomicU32 = AtomicU32::new(0);
 /// of them with something in it.
 const STORM: u64 = 1000;
 
+/// A cap on passes in total, for a storm the one above cannot see.
+///
+/// `EMPTY_IN_A_ROW` catches a vector nobody can acknowledge. It does
+/// not catch the opposite: a vector this driver *does* clear in the leaf
+/// while whatever raised it is still asserting underneath. Every pass
+/// then reports having handled something, the counter above never
+/// accumulates, and the machine delivers interrupts at the rate the
+/// card can send them while the main thread advances a few instructions
+/// between each.
+///
+/// That is exactly the shape of routing `SWGEN0` into the tree without
+/// also clearing it in the falcon. `also_clear` is the fix; this is the
+/// floor under the fix being wrong.
+///
+/// A hundred thousand against nouveau's 5,127 in three seconds of
+/// driver load. Nothing legitimate in a boot of this length comes near
+/// it.
+const TOTAL_STORM: u64 = 100_000;
+
+/// A register to clear when one particular vector is serviced, and the
+/// bits to write into it.
+///
+/// The tree's leaf bit is downstream of whatever actually raised it. On
+/// the firmware processor that is `SWGEN0` in the falcon's own
+/// `IRQSTAT`, which is level-triggered: clearing the leaf alone leaves
+/// the source asserting and the leaf sets again immediately.
+///
+/// One vector's worth, because one is what is needed and an array of
+/// 256 would be 6 KiB of mostly zero. Stored as the vector plus one so
+/// that zero means "nothing registered".
+static ACK_VECTOR: AtomicU32 = AtomicU32::new(0);
+static ACK_AT: AtomicU64 = AtomicU64::new(0);
+static ACK_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Have the handler clear `bits` at BAR0 offset `at` whenever `vector`
+/// is serviced, before it clears the leaf.
+pub fn also_clear(vector: usize, at: u64, bits: u32) {
+    ACK_AT.store(at, Ordering::SeqCst);
+    ACK_BITS.store(bits, Ordering::SeqCst);
+    ACK_VECTOR.store(vector as u32 + 1, Ordering::SeqCst);
+}
+
+pub fn clears_too() -> Option<(usize, u64, u32)> {
+    match ACK_VECTOR.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some((v as usize - 1, ACK_AT.load(Ordering::Relaxed),
+                   ACK_BITS.load(Ordering::Relaxed))),
+    }
+}
+
 #[inline]
 fn read_at(window: u64, offset: u64) -> u32 {
     // Safety: `window` is only ever set by `start`, from a mapped
@@ -272,6 +322,16 @@ pub fn serviced() {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 COUNTS[leaf_index * 32 + bit].fetch_add(1, Ordering::Relaxed);
+                // The source under the leaf, where one is registered.
+                // Before the leaf, because clearing the leaf first
+                // leaves a window in which the still-asserting source
+                // sets it again and the write below clears a bit that
+                // was set after it was read.
+                let want = ACK_VECTOR.load(Ordering::Relaxed);
+                if want != 0 && want as usize - 1 == leaf_index * 32 + bit {
+                    write_at(window, ACK_AT.load(Ordering::Relaxed),
+                             ACK_BITS.load(Ordering::Relaxed));
+                }
             }
             // Write-one-to-clear, and only ours. A read-modify-write
             // here would clear every pending bit in the leaf including
@@ -282,6 +342,10 @@ pub fn serviced() {
         }
     }
 
+    if PASSES.load(Ordering::Relaxed) >= TOTAL_STORM {
+        STORMED.store(1, Ordering::Relaxed);
+        return;
+    }
     if handled {
         EMPTY_IN_A_ROW.store(0, Ordering::Relaxed);
     } else {
@@ -318,6 +382,7 @@ pub fn quieten(card: &crate::nvidia::Card) {
     }
     STORMED.store(0, Ordering::Relaxed);
     EMPTY_IN_A_ROW.store(0, Ordering::Relaxed);
+    ACK_VECTOR.store(0, Ordering::Relaxed);
     card.write(TOP_EN_SET, ALL_SUBTREES);
 }
 
