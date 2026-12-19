@@ -874,26 +874,38 @@ pub const WHAT_NOUVEAU_READS: &[(u64, &str, &str)] = &[
     (0x1668, "risc-v BCR_CTRL", "0x00000110, 0x00000111, 0x00000001"),
 ];
 
-/// The top-level interrupt tree, which this driver does not implement.
+/// The two interrupt-tree registers worth printing beside nouveau's.
 ///
-/// GA100 and later route engine interrupts through a second tree;
-/// nouveau's `subdev/mc/ga100.c` names these. Reading the status is
-/// safe - the clearing is a write - and it answers whether the firmware
-/// is trying to signal us at all while we sit waiting on memory.
+/// The tree itself lives in `crate::nvintr` now. What is left here is
+/// the comparison: the same three registers, with what nouveau held in
+/// them, so a boot can be read against a working driver's.
+///
+/// These were labelled "leaf 0" and "leaf 1" for as long as they were
+/// only being read. They are leaves **4 and 5**: `LEAF(i)` is at
+/// `0xb81000 + 4i`, so `0xb81010` is the fifth of them. The label was
+/// never load-bearing and the arithmetic was never done, which is how
+/// it survived.
 ///
 /// Absolute offsets in BAR0, not offsets into the GSP block.
 pub mod intr_tree {
-    /// Top-level status. Bit 2 gates the leaves below.
+    /// Top-level status. Bit 2 is the subtree holding leaves 4 and 5.
     pub const TOP: u64 = 0x0b81600;
-    /// Leaf status, read then written back to clear.
-    pub const LEAF0: u64 = 0x0b81010;
-    /// Leaf status, second word.
-    pub const LEAF1: u64 = 0x0b81014;
-    /// What nouveau saw at each, for comparison.
+    /// `LEAF(4)`, which holds the firmware processor at bit 27 and the
+    /// display at bit 26.
+    pub const LEAF4: u64 = 0x0b81010;
+    /// `LEAF(5)`.
+    pub const LEAF5: u64 = 0x0b81014;
+    /// What nouveau held in each, for comparison.
+    ///
+    /// Bit 26 in leaf 4 is what nouveau serviced 5,126 times, and the
+    /// card's own interrupt table says vector 154 is
+    /// `MC_ENGINE_IDX_DISP`. So that column is a panel refreshing, and
+    /// bit 27 - vector 155, the firmware processor - fired no times in
+    /// the whole of nouveau's trace.
     pub const SEEN: &[(u64, &str, &str)] = &[
         (TOP, "intr top", "0x00000004 x5127, 0x00000001 x19"),
-        (LEAF0, "intr leaf 0", "0x04000000, 0x04000040"),
-        (LEAF1, "intr leaf 1", "0x000001ef"),
+        (LEAF4, "intr leaf 4", "0x04000000, 0x04000040 - bit 26 is the display"),
+        (LEAF5, "intr leaf 5", "0x000001ef - pending, never enabled"),
     ];
 }
 

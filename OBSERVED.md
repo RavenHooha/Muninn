@@ -421,10 +421,14 @@ operation to performing all 417.
 
 ### What is still not explained
 
-The interrupt tree is still unserviced and `intr leaf 0` reads
-`0x08000040` where nouveau reads `0x04000040` - bit 27 is the GSP event
-we never acknowledge. Bit 30, the PRIVRING bit latched in the earlier
-comparison, is not set in this boot. Three registers still read
+The interrupt tree is still unserviced and `intr leaf 4` reads
+`0x08000040` where nouveau reads `0x04000040`. Answered since: bit 27
+is the firmware processor and bit 26 is the display, so those two
+readings are not the same event seen differently - they are different
+events, and ours is the right one. Bit 30 was latched at bring-up
+(`0x40000040` before anything was written) and gone by the end of the
+boot, which is still unexplained; `MC_ENGINE_IDX_PRIVRING` is 13 and
+did not appear in the table. Three registers still read
 `0xbadf5720` (`0x110048`, falcon `CPUCTL`, FBIF `TRANSCFG`); the
 firmware is in RISC-V mode and these are the falcon core's, so this is
 most likely correct behaviour rather than a fault, but it is not proven.
@@ -493,18 +497,50 @@ silent:
   of `LEAF` would clear every pending bit in it, including bits
   belonging to engines nobody has enabled.
 
-### The firmware's vector is not a constant
+### The firmware's vector, asked for and answered
 
 nouveau armed leaf 4 bit 27 (vector 155) at 133.128, then leaf 4 bit 26
 (vector 154) at 133.974. Bit 26 fired 5,126 times; **bit 27 never fired
-at all.** Our own boot latched bit 27 and not bit 26. Two drivers, one
-card, different bits.
+at all.** Our own boots latched bit 27 and not bit 26.
 
-So it is assigned, and `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE`
-(`0x20800a5c`) is where the assignment is published: per engine, a
-stalling vector and a non-stalling one. `MC_ENGINE_IDX_GSP` is 49. The
-two vectors nouveau armed are adjacent, which is what a stall /
-non-stall pair looks like, but that is a guess until the card answers.
+That was read here as "two drivers, one card, different bits, so the
+assignment must be dynamic". The card was asked, through
+`NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`0x20800a5c`), and the
+answer is flatter and more useful than that:
+
+```text
+engine  49 firmware processor (gsp)   stall 155 (leaf 4 bit 27)
+engine   2 display                    stall 154 (leaf 4 bit 26)
+engine  58 replayable fault           stall  64 (leaf 2 bit 0)
+engine  59 access counter             stall  72 (leaf 2 bit 8)
+```
+
+Twenty-five engines in all. So the two bits are two different things,
+not one thing moving:
+
+- **Bit 27 is the firmware processor**, and it is the bit *our* boots
+  have been latching. What this file called an unexplained difference
+  from nouveau was the firmware doing exactly what it should.
+- **Bit 26 is the display.** nouveau's 5,126 serviced interrupts are a
+  laptop panel refreshing.
+- And therefore, across three seconds of nouveau loading with a working
+  GSP-RM, **the firmware processor raised its own vector no times at
+  all.** Both drivers poll the message queue; nothing in either depends
+  on this vector.
+
+The non-stalling column is `0xffffffff` - the table's "none" - for most
+engines, but SEC2 and the copy engines have small numbers there: 2, 7,
+8, 10. Those are vectors in leaf 0, and they are exactly the bits
+nouveau arms in leaf 0 at 133.161. The table reads correctly.
+
+The subtree map that comes with it:
+
+```text
+category 1 (esched driven engine)              subtree 3
+category 2 (esched driven engine notification) subtree 0
+category 5 (uvm owned)                         subtree 1
+category 6 (uvm shared)                        subtree 2
+```
 
 ### Why there is a software trigger in this driver
 
@@ -516,6 +552,22 @@ test walks it in an order where each failure means something different:
 a disabled vector latches; writing zero does not clear it and writing
 the bit does; `TOP` stays silent while it is disabled and names the
 subtree once it is enabled; and then the message arrives.
+
+**The first attempt at it did not latch**, and the reason appears to be
+the choice of vector. It picked vector 95 - leaf 2 bit 31 - on the
+reasoning that a leaf reading zero cannot be confused with an engine's
+traffic. But the table above lists leaf 2's real vectors as bits 0 and
+8, and nothing on this part appears to be wired to bit 31: a vector no
+source implements is one the trigger has nothing to raise. So the leaf
+was quiet for the same reason the trigger failed.
+
+The test now takes its candidates from the table, firmware processor
+first, and reports each one that does not latch instead of stopping. Of
+the three things that boot could have told us - the registers behave as
+documented, an MSI from this card can reach the host, and the firmware's
+vector - it answered the third and left the first two open. The MSI is
+programmed and the capability reads back enabled (`address 0xfee00000
+data 0x0051 control 0x0081`); nothing has yet crossed it.
 
 ### What it is not
 

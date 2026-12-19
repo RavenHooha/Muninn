@@ -1889,21 +1889,36 @@ mmiotrace of nouveau on this same card, recorded in `OBSERVED.md`.
 Two things that file settles. The enables gate delivery and not
 latching - a vector nobody enabled still sets its bit, which is why one
 leaf reads the same non-zero value for the whole of nouveau's trace and
-is never written. And the firmware's own vector is not a constant:
-nouveau armed leaf 4 bit 27 and then leaf 4 bit 26 on this card and only
-bit 26 ever fired, while our own boot latched bit 27. So it is asked for
-rather than assumed -
-`NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` publishes a stalling
-and a non-stalling vector per engine, and the firmware processor is
-engine 49.
+is never written. And the firmware's own vector is asked for rather than
+assumed: `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` publishes a
+stalling and a non-stalling vector per engine, and the card has now
+answered it. Twenty-five engines; the firmware processor is engine 49
+and owns vector 155, which is leaf 4 bit 27.
+
+That answer corrected a reading taken from the trace. nouveau armed bit
+27 and then bit 26, and bit 26 fired 5,126 times while bit 27 never
+fired, which had been read as the assignment moving. It is not: 155 is
+the firmware processor and 154 is the display. The five thousand
+interrupts are a panel refreshing, the bit our own boots latch is the
+firmware processor doing exactly what it should, and across three
+seconds of nouveau loading with a working GSP-RM the firmware processor
+raised its own vector no times at all. Both drivers poll.
 
 The card has a software trigger, `LEAF_TRIGGER`, which raises any vector
 in hardware as an engine would. So the whole delivery path - leaf,
-enable, subtree, top, MSI, APIC, IDT, handler - is tested on a cold card
-with no firmware running, in an order where each failure means something
+enable, subtree, top, MSI, APIC, IDT, handler - can be tested with no
+firmware running, in an order where each failure means something
 different. Without it, "no interrupt arrived" and "no interrupt was
 raised" are the same observation, and telling those apart is most of
 what an interrupt driver needs to know.
+
+It has not worked yet. The first attempt picked a vector in a leaf that
+read zero, reasoning that a quiet leaf cannot be confused with an
+engine's traffic - and nothing on this part appears to be wired to that
+bit, so the leaf was quiet for the same reason the trigger had nothing
+to raise. The candidates now come from the card's table, firmware
+processor first. The MSI itself is programmed and the capability reads
+back enabled; nothing has crossed it.
 
 The firmware boot itself still polls, with interrupts off, deliberately:
 an interrupt taken between a sequencer message and its first operation

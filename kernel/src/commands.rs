@@ -2914,8 +2914,10 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         Some("gsp") => gsp_window(&card),
         Some("intr") => {
             match bring_up_the_tree(&card, d) {
-                Some(vector) => {
-                    test_the_tree(&card, vector);
+                Some(_) => {
+                    crate::println!("  the delivery test needs the card's own \
+                        vector table, which only GSP-RM can give - run \
+                        `gpu booter 0`.");
                     what_the_tree_did(&card);
                 }
                 None => crate::println!("  the tree did not come up."),
@@ -4313,9 +4315,11 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     // hand: this is the command that starts the firmware, and a tree
     // that only exists when `gpu fwsec` ran first would be a tree that
     // works for the autorun file and nowhere else.
-    if let Some(vector) = bring_up_the_tree(card, d) {
-        test_the_tree(card, vector);
-    }
+    // The test that needs the card's table is not here. Before the
+    // firmware runs there is no table, so the only vectors available to
+    // raise are guesses - and the first guess, a bit in a leaf that
+    // read zero, was wrong precisely because it read zero.
+    bring_up_the_tree(card, d);
 
     // The engine has to be there before anything is read off a disk
     // for it.
@@ -6751,50 +6755,64 @@ fn bring_up_the_tree(card: &crate::nvidia::Card, d: &crate::pci::Device)
 ///    boot - leaf 4 held bit 27 pending while `TOP` read zero - and is
 ///    worth confirming deliberately rather than inferring.
 /// 4. The message arrives and the handler runs.
-fn test_the_tree(card: &crate::nvidia::Card, vector: u8) {
+fn test_the_tree(card: &crate::nvidia::Card, vector: u8, candidates: &[usize]) {
     use crate::nvintr;
 
-    // Somewhere quiet. A leaf reading zero whose subtree is absent from
-    // TOP, so that nothing in the test is confused by an engine. Leaves
-    // 2 and 3 were touched by neither nouveau nor this driver in any
-    // trace taken; leaf 1 reads zero throughout nouveau's.
-    let top = card.read(nvintr::TOP);
-    let candidates = [95usize, 127, 63, 31];
-    let mut chosen = None;
-    for want in candidates {
+    // Which vector to raise.
+    //
+    // The first attempt at this picked a leaf that read zero - vector
+    // 95, leaf 2 bit 31 - on the reasoning that a quiet leaf cannot be
+    // confused with an engine's traffic. The trigger did not latch, and
+    // the most likely reason is the reasoning itself: that leaf was
+    // quiet because nothing on this part is wired to that bit, and a
+    // vector no source implements is one the trigger has nothing to
+    // raise. The card's own table lists twenty-five engines and the
+    // vectors they own, and those are the bits known to exist.
+    //
+    // So the caller passes the vectors to try, most-known-to-exist
+    // first, and each one that does not latch is reported rather than
+    // ending the test. Which of them works is itself the answer to
+    // "does this register do anything at all".
+    let mut found = None;
+    for &want in candidates {
+        if want >= nvintr::VECTORS {
+            continue;
+        }
         let index = nvintr::leaf_of(want);
-        if card.read(nvintr::leaf(index)) == 0
-            && top & (1 << nvintr::subtree_of(index)) == 0
-        {
-            chosen = Some(want);
+        let bit = nvintr::bit_of(want);
+        // From a known state: disabled, and not already latched.
+        nvintr::disarm(card, want);
+        card.write(nvintr::leaf(index), bit);
+        if card.read(nvintr::leaf(index)) & bit != 0 {
+            crate::println!("    vector {} (leaf {} bit {}) will not clear, so \
+                it cannot be told apart from one the trigger set. Trying the \
+                next.", want, index, want % 32);
+            continue;
+        }
+        nvintr::trigger(card, want);
+        let after = card.read(nvintr::leaf(index));
+        if after & bit != 0 {
+            crate::println!("    vector {} latched while disabled - leaf {} \
+                reads {:#010x}. Testing on this one.", want, index, after);
+            found = Some(want);
             break;
         }
+        crate::println!("    vector {} (leaf {} bit {}) did not latch - leaf {} \
+            reads {:#010x}.", want, index, want % 32, index, after);
     }
-    let Some(test) = chosen else {
-        crate::println!("    every candidate leaf has something in it, so there \
-            is nowhere quiet to test. Not testing.");
+    let Some(test) = found else {
+        crate::println!("    none of the {} candidate vector(s) latched when \
+            written to the trigger at {:#x}. Either that register is not what \
+            the header says it is, or it needs something this driver has not \
+            done. The tree is still readable and armable; what is untested is \
+            delivery.", candidates.len(), nvintr::LEAF_TRIGGER);
         return;
     };
     let index = nvintr::leaf_of(test);
     let bit = nvintr::bit_of(test);
-    crate::println!("    testing on vector {} - leaf {} bit {}, subtree {}",
-        test, index, test % 32, nvintr::subtree_of(index));
 
-    // 1. A disabled vector latches.
-    nvintr::trigger(card, test);
-    let after = card.read(nvintr::leaf(index));
-    if after & bit == 0 {
-        crate::println!("      the trigger did not latch: leaf {} reads {:#010x} \
-            and bit {} is not in it. Either the trigger register is not at \
-            {:#x} or it does not do this.", index, after, test % 32,
-            nvintr::LEAF_TRIGGER);
-        return;
-    }
-    crate::println!("      latched while disabled - leaf {} reads {:#010x}",
-        index, after);
-
-    // 3a. And TOP says nothing about it, because the enables gate the
-    // tree above the leaf even though they do not gate the latch.
+    // And TOP says nothing about it, because the enables gate the tree
+    // above the leaf even though they do not gate the latch.
     let quiet = card.read(nvintr::TOP);
     if quiet & (1 << nvintr::subtree_of(index)) == 0 {
         crate::println!("      and top still reads {:#010x} - a latched vector \
@@ -6807,7 +6825,7 @@ fn test_the_tree(card: &crate::nvidia::Card, vector: u8) {
             reading of our own boot was wrong.", quiet);
     }
 
-    // 2. Writing a zero does nothing; writing the bit clears it.
+    // Writing a zero does nothing; writing the bit clears it.
     card.write(nvintr::leaf(index), 0);
     if card.read(nvintr::leaf(index)) & bit == 0 {
         crate::println!("      writing zero cleared it, so this register is not \
@@ -6824,7 +6842,7 @@ fn test_the_tree(card: &crate::nvidia::Card, vector: u8) {
     crate::println!("      write-one-to-clear confirmed: a zero left it alone \
         and the bit cleared it.");
 
-    // 3b and 4. Arm it, trigger it, and see whether it arrives.
+    // Arm it, trigger it, and see whether it arrives.
     nvintr::arm(card, test);
     let passes = nvintr::passes();
     let empty = nvintr::empty_passes();
@@ -6937,18 +6955,36 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
     };
     crate::println!("  it listed {} engine(s):", count);
 
+    // Every row, named or not. The first version printed only the ones
+    // this driver has a name for, which hid that the small numbers in
+    // the non-stalling column - 2, 7, 8, 10 - are vectors in leaf 0,
+    // and that those are exactly the bits nouveau arms there.
+    //
+    // A vector of 0xffffffff is the table's "none"; printing it as a
+    // number gives "leaf 134217727 bit 31", which is arithmetic on a
+    // sentinel and reads as a parsing failure.
+    let show = |v: u32| -> alloc::string::String {
+        if (v as usize) < nvintr::VECTORS {
+            alloc::format!("{} (leaf {} bit {})", v,
+                nvintr::leaf_of(v as usize), v % 32)
+        } else if v == u32::MAX {
+            alloc::string::String::from("none")
+        } else {
+            alloc::format!("{} - outside the {} this part has", v,
+                nvintr::VECTORS)
+        }
+    };
     let mut gsp = None;
+    let mut known: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
     for index in 0..count {
         let Some(e) = it::entry(answer, index) else { break };
-        let name = nvintr::engine_name(e.engine);
-        // Only the ones with a name worth printing, plus every one
-        // whose vectors land in a leaf this driver might touch. A
-        // hundred unnamed copy-engine rows would bury the two that
-        // matter.
-        if !name.is_empty() {
-            crate::println!("    engine {:>3} {:<26} stall {:>3} (leaf {} bit \
-                {:>2}), non-stall {:>3}", e.engine, name, e.stall,
-                nvintr::leaf_of(e.stall as usize), e.stall % 32, e.non_stall);
+        crate::println!("    engine {:>3} {:<26} stall {:<18} non-stall {}",
+            e.engine, nvintr::engine_name(e.engine), show(e.stall),
+            show(e.non_stall));
+        for v in [e.stall, e.non_stall] {
+            if (v as usize) < nvintr::VECTORS && !known.contains(&(v as usize)) {
+                known.push(v as usize);
+            }
         }
         if e.engine == nvintr::ENGINE_GSP {
             gsp = Some((e.stall, e.non_stall));
@@ -6975,16 +7011,6 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
         nvintr::ENGINE_GSP, stall, nvintr::leaf_of(stall as usize), stall % 32,
         non_stall);
 
-    // Which bit nouveau armed and which bit fired, now that there is
-    // something authoritative to compare them against.
-    match stall {
-        155 => crate::println!("    155 is leaf 4 bit 27 - the bit our first \
-            boot latched, and the bit nouveau armed first and never saw fire."),
-        154 => crate::println!("    154 is leaf 4 bit 26 - the bit nouveau armed \
-            second and serviced five thousand times."),
-        _ => {}
-    }
-
     if stall as usize >= nvintr::VECTORS {
         crate::println!("    which is outside the {} vectors this part has, so \
             it is not armed.", nvintr::VECTORS);
@@ -6995,12 +7021,61 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
             to arm it in.");
         return;
     }
+
+    // What this settles about the trace, which had been read the other
+    // way round.
+    //
+    // nouveau armed leaf 4 bit 27 and then leaf 4 bit 26, and bit 26
+    // fired 5,126 times while bit 27 never fired at all. That was read
+    // here as "the firmware's vector is whichever one fires". It is
+    // not: 155 is bit 27 and 154 is bit 26, and the card says 155 is
+    // the firmware processor and 154 is the display. So the five
+    // thousand interrupts in that trace are a laptop panel refreshing,
+    // and in three seconds of driver load with a working GSP-RM, the
+    // firmware processor raised its own vector **no times at all**.
+    //
+    // Which also means the bit latched in our boots - bit 27, with no
+    // enable behind it - was the firmware processor, and the one thing
+    // this file previously called an unexplained difference from
+    // nouveau was the firmware doing exactly what it should.
+    if stall == 155 {
+        crate::println!("    155 is leaf 4 bit 27 - the bit our own boots have \
+            been latching all along. nouveau's 5,126 interrupts were on bit 26, \
+            which this table says is the display, not the firmware.");
+    }
+
     GSP_VECTOR.store(stall + 1, core::sync::atomic::Ordering::SeqCst);
     nvintr::arm(card, stall as usize);
     crate::println!("    armed. Leaf {} now reads {:#010x} and top reads \
         {:#010x}.", nvintr::leaf_of(stall as usize),
         card.read(nvintr::leaf(nvintr::leaf_of(stall as usize))),
         card.read(nvintr::TOP));
+
+    // And now the delivery test, which could not run before this call
+    // because until now no vector was known to exist.
+    //
+    // The firmware processor's own vector first, because it is the one
+    // this driver needs and because it is certainly implemented - it
+    // has been latching on every boot. Then the rest of the table,
+    // which gives the test somewhere else to go if the trigger turns
+    // out to need something a stalling vector does not have.
+    let vector = TREE_VECTOR.load(core::sync::atomic::Ordering::Relaxed);
+    if vector == 0 {
+        return;
+    }
+    let mut order = alloc::vec![stall as usize];
+    for v in known {
+        if v != stall as usize {
+            order.push(v);
+        }
+    }
+    crate::println!("  testing delivery, {} vector(s) to try:", order.len());
+    test_the_tree(card, vector as u8, &order);
+
+    // However that went, the firmware's vector is left armed: the test
+    // disarms whatever it used, and this is the one thing here that is
+    // not a test.
+    nvintr::arm(card, stall as usize);
 }
 
 /// What the tree did, printed once at the end of a run.
