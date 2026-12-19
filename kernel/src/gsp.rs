@@ -1416,7 +1416,25 @@ pub mod alloc {
         /// and is hard-asserted.
         pub fn flags_for(channel_id: u32) -> u32 {
             ((channel_id % 8) << 8) | ((channel_id / 8) << 12) | (1 << 21)
+                | PRIVILEGED
         }
+
+        /// `NVOS04_FLAGS_PRIVILEGED_CHANNEL`, bit 5. The reference
+        /// driver sets it on its own kernel-made channels, and ours are
+        /// nothing else.
+        pub const PRIVILEGED: u32 = 1 << 5;
+
+        /// `internalFlags`: the word that cost two firmware assertions
+        /// a boot. It is not reserved at all - it encodes PRIVILEGE in
+        /// bits 1:0 (USER 0, ADMIN 1, KERNEL 2) and the two error
+        /// notifier types in 3:2 and 5:4, where **zero means UNKNOWN,
+        /// not none** - NONE is 1. A zero word therefore declares both
+        /// notifier types unknown, and the firmware's construct path
+        /// asserts on each (kernel_channel.c:556-557, "error context
+        /// types should be set on all RM configurations") while still
+        /// returning NV_OK. Admin privilege, no notifier, no ECC
+        /// notifier: 1 | (1 << 2) | (1 << 4).
+        pub const INTERNAL_ADMIN_NO_NOTIFIERS: u32 = 0x15;
 
         /// Everything the firmware has to be told to build a channel.
         ///
@@ -1505,6 +1523,7 @@ pub mod alloc {
             word(out, FLAGS, flags_for(s.id));
             word(out, HVASPACE, s.vaspace);
             word(out, ENGINE_TYPE, s.engine);
+            word(out, INTERNAL_FLAGS, INTERNAL_ADMIN_NO_NOTIFIERS);
 
             // The card's own memory, uncached: the GPU reaches these
             // physically and nothing on the host caches them.
@@ -4738,13 +4757,17 @@ pub fn check_the_layouts() {
     }
     record("the reserved tail is left alone", tail_clear,
            "process ids, both IVs and the nonce stay zero");
+    record("the internal flags say admin, and notifiers none-not-unknown",
+           word(channel::INTERNAL_FLAGS) == 0x15,
+           "zero here means notifier type UNKNOWN twice over, which is             two firmware assertions per allocation");
 
     // ---- the channel id, which travels in the flags ------------------
-    record("channel zero's flags are just the fixed bit",
-           channel::flags_for(0) == 1 << 21,
-           "USERD_INDEX_PAGE_FIXED, with both index values zero");
+    record("channel zero's flags are the fixed bit and the privilege",
+           channel::flags_for(0) == (1 << 21) | (1 << 5),
+           "USERD_INDEX_PAGE_FIXED and PRIVILEGED_CHANNEL, index values zero");
     record("channel nine splits across both index fields",
-           channel::flags_for(9) == (1 << 8) | (1 << 12) | (1 << 21),
+           channel::flags_for(9)
+           == (1 << 8) | (1 << 12) | (1 << 21) | (1 << 5),
            "9 % 8 = 1 into bits 10:8, 9 / 8 = 1 into bits 20:12");
     record("the channel type stays physical",
            channel::flags_for(0) & 0b11 == 0,
@@ -4836,13 +4859,68 @@ pub fn check_the_layouts() {
                "same format rule, sixteen-byte form; bit zero set at the \
                 dual level is a 2 MiB page, not a pointer");
         record("a dual entry splits its address fields the published way",
-               big_half & 0b1111 == 0b100
+               big_half & 0b1111 == 0b1100
                && (big_half >> 4) & ((1 << 50) - 1) == 0x1234_5000 >> 8
-               && small_half & 0b1111 == 0b100
+               && small_half & 0b1111 == 0b1100
                && (small_half >> 8) & ((1 << 46) - 1) == 0x6789_a000 >> 12,
                "the big pointer is stored shifted 8 at bit 4, the small \
                 shifted 12 at bit 8 - one field is four bits wider; both \
-                apertures sit at 2:1 under their own address");
+                apertures sit at 2:1 under their own address, with VOL at \
+                3 because these tables live in host memory");
+    }
+
+    // ---- where the walk actually writes --------------------------------
+    //
+    // The builder and the resolver share one index helper, so a wrong
+    // shift in it would move an entry and its check together and
+    // nothing would notice - the same shape as the invented valid bit.
+    // So the indices here are hand arithmetic from the published level
+    // layout, not calls into the code under test: VA 0x2000000000 is
+    // bit 37, which is index 0 at shifts 47 and 38, index 256 at shift
+    // 29, and index 0 at 21 and 12.
+    {
+        let mut tables = crate::nvmmu::Builder::new(false);
+        let mut n = 0u64;
+        let mut place = |_level: usize, _bytes: u64| -> Option<u64> {
+            n += 1;
+            Some(0x10_0000 * n)
+        };
+        let mapped = tables.map(0x20_0000_0000, 0xf00_e000,
+                                crate::nvmmu::Aperture::SystemCoherent, true,
+                                &mut place);
+        let only_at = |level: usize, want: usize| -> bool {
+            let Some(t) = tables.tables.iter().find(|t| t.level == level)
+            else {
+                return false;
+            };
+            t.entries.iter().enumerate().all(|(i, e)| {
+                if *e == 0 {
+                    i != want
+                } else {
+                    i == want
+                }
+            })
+        };
+        record("the walk writes each level at the hand-computed index",
+               mapped
+               && only_at(0, 0) && only_at(1, 0) && only_at(2, 256)
+               && only_at(4, 0),
+               "VA 0x2000000000 is bit 37: index 256 at the shift-29 level \
+                - byte 0x800, not byte 8 - and 0 everywhere else");
+        let dual_ok = tables.tables.iter().find(|t| t.level == 3)
+            .map(|t| {
+                t.entries.iter().enumerate().all(|(i, e)| {
+                    if *e == 0 { i != 1 } else { i == 1 }
+                })
+            })
+            .unwrap_or(false);
+        record("the dual level writes the small half of slot zero",
+               dual_ok,
+               "sixteen-byte entries stored as qword pairs: index 0 is \
+                entries 0 and 1, and only the small (odd) half is written");
+        record("and the walk still resolves to the page",
+               tables.resolve(0x20_0000_0000) == Some(0xf00_e000),
+               "the strict resolver, over the audited tables");
     }
 
     // ---- the flag that makes that call legal at all ------------------

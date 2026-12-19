@@ -69,6 +69,20 @@ impl Aperture {
         }
     }
 
+    /// Whether a directory entry pointing at a table in this memory
+    /// sets its VOL bit. The reference driver and nouveau both mark
+    /// tables in host memory volatile - the card then rereads them
+    /// rather than trusting its L2 - and leave video-memory tables
+    /// cacheable. Ours are all in host memory today, so this is every
+    /// entry; it exists as a function so the day tables move into the
+    /// card's memory nothing has to remember this rule.
+    pub fn volatile_bit(self) -> u64 {
+        match self {
+            Aperture::SystemCoherent | Aperture::SystemNonCoherent => 1,
+            Aperture::Video | Aperture::Peer => 0,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Aperture::Video => "video",
@@ -175,13 +189,16 @@ pub fn dual_directory(
     let mut low = 0u64;
     if let Some((address, aperture)) = big {
         low |= aperture.in_directory() << 1;
+        low |= aperture.volatile_bit() << 3;
         low |= (address >> 8) << 4;
     }
     let mut high = 0u64;
     if let Some((address, aperture)) = small {
         // Bits 66:65 and 117:72 of the whole entry, which are bits
-        // 2:1 and 53:8 of its second half.
+        // 2:1 and 53:8 of its second half - and VOL_SMALL at 67,
+        // which is bit 3 of the half.
         high |= aperture.in_directory() << 1;
+        high |= aperture.volatile_bit() << 3;
         high |= (address >> ADDRESS_SHIFT) << 8;
     }
     (low, high)
@@ -566,5 +583,6 @@ impl Builder {
 /// resolver checked the same invented bit, which is why two readings
 /// agreed with each other and not with the silicon.
 pub fn directory(address: u64, aperture: Aperture) -> u64 {
-    (aperture.in_directory() << 1) | ((address >> ADDRESS_SHIFT) << 8)
+    (aperture.in_directory() << 1) | (aperture.volatile_bit() << 3)
+        | ((address >> ADDRESS_SHIFT) << 8)
 }

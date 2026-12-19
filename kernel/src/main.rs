@@ -2956,7 +2956,11 @@ fn the_page_table_entries_are_packed_right() {
     // this constant said 0 until that was fixed. The check earned its
     // keep by failing on a change that was correct.
     want(&mut trouble, "a directory's big half", low, 0x2000_0002);
-    want(&mut trouble, "a directory's small half", high, 0x304);
+    // The small half points at a table in host memory, and tables in
+    // host memory are marked volatile the way the reference driver and
+    // nouveau both mark them - so VOL at bit 3 joins the aperture.
+    // This constant said 0x304 until that was matched.
+    want(&mut trouble, "a directory's small half", high, 0x30C);
 
     // And the pointer an instance block holds. Four gigabytes, video
     // memory, 128 KiB big pages: the new-format bit at 10 is 0x400,
