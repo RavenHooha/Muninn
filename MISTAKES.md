@@ -2227,3 +2227,38 @@ And: a constant that can be looked up is never to be guessed. It is not
 a shortcut, it is a fabrication with a plausible shape. The status table
 is generated from the header now, and the only correct way to extend it
 is to generate it again.
+
+## The verifier that shared the author's head (2026-12-19)
+
+The first work ever submitted to the GPU faulted the MMU on its first
+fetch. The page tables were wrong: every directory entry carried a
+"valid bit" at bit zero. No PDE form has one - a directory entry is
+valid when its aperture field is nonzero, and bit zero belongs to the
+PTE format. On GA10x the middle levels may legally hold PTEs, so the
+invented bit turned a pointer into a 512 MiB page and the walk ended
+three levels early, in garbage.
+
+The part worth writing down is not the bit. It is that the resolver -
+built specifically to walk the tables "the way the card would" and
+praised in its own comment for being "written from the entry formats
+rather than from the code that built them" - checked the same invented
+bit. The builder and its checker were two transcriptions of one
+misreading. Every emulator run agreed with every other emulator run,
+and the first reader that had not been written by this project's
+author - the silicon - refused at the first opportunity.
+
+### The rule it produces
+
+**A verifier is only as independent as its source.** Two readings of
+the same wrong memory agree. Where possible the check must be pinned to
+the published artifact itself - the header's field names and positions,
+quoted - not to an understanding of it, however careful. The fix added
+exactly that: the resolver now rejects any bit outside the fields the
+header names, which is the check that would have refused the invention
+the day it was written.
+
+And the counterpart: when the hardware is the only independent reader,
+arrange for its refusal to be *articulate*. The MMU fault snapshot
+registers were added the same hour - fault address, fault type by
+name, faulting channel - so the next wrong walk names its own broken
+level instead of costing a guess and a reboot.
