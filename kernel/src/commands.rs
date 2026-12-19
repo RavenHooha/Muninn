@@ -5084,6 +5084,11 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
     // Everything left that only this card can answer, in one pass.
     run_the_experiments(card, &mut link);
 
+    // And the first thing this driver has ever asked the firmware to
+    // make, rather than to describe.
+    make_our_own_objects(card, block_at, &plan, &mut link, regions_at,
+                         app_version);
+
     // And then say goodbye, which this driver has never done.
     say_goodbye(card, block_at, &plan, &mut link, regions_at, app_version);
 }
@@ -5400,6 +5405,180 @@ fn arm_before_the_firmware_speaks(card: &crate::nvidia::Card) {
     crate::println!("    vector {} armed, and the card is routing SWGEN0. The \
         table will be asked once the firmware is up and this corrected if it \
         disagrees.", EXPECTED_GSP_VECTOR);
+}
+
+/// Make something, rather than ask about something.
+///
+/// The first allocation this driver has ever sent. Everything up to now
+/// has been `GSP_RM_CONTROL` - questions about objects GSP-RM made for
+/// itself - and the card has answered all of them. This is the other
+/// door: `GSP_RM_ALLOC`, function 103, which creates.
+///
+/// ## Why a client of our own
+///
+/// GSP-RM has already made a client, a device and a subdevice, and
+/// `GET_GSP_STATIC_INFO` handed us all three handles. Control calls go
+/// through them and work. So this is not about getting *a* handle - it
+/// is about owning one.
+///
+/// The internal client is the firmware's. Objects under it are
+/// GSP-RM's own accounting, and a host that allocates there is writing
+/// into somebody else's namespace and relying on the numbers not
+/// colliding. A driver that is going to allocate memory, an address
+/// space and a channel needs a namespace it controls, and the root of
+/// one is `NV01_ROOT`.
+///
+/// ## The three handles are names we choose
+///
+/// Not addresses, and not handed out by the firmware: the host picks
+/// them, and the only rules are uniqueness within a client and that the
+/// parent exists first. So the failure this is most likely to produce
+/// is not a crash but `NV_ERR_INVALID_OBJECT_PARENT` or
+/// `NV_ERR_INSUFFICIENT_PERMISSIONS`, and either of those is an answer.
+fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
+                        plan: &crate::gsp::shared::Plan, link: &mut Link,
+                        regions_at: u64, app_version: u32) {
+    use crate::gsp::{alloc, send};
+
+    crate::println!("  making objects of our own, through GSP_RM_ALLOC ({}):",
+        send::GSP_RM_ALLOC);
+
+    // One helper, because all three allocations are the same shape and
+    // the differences are the interesting part.
+    let mut make = |what: &str, parent: u32, object: u32, class: u32,
+                    params: &[u8], link: &mut Link| -> bool {
+        // Fixed rather than heap: the largest of the three parameter
+        // structures is the client's 120 bytes, and `gsp::alloc` shadows
+        // the `alloc` crate inside this function anyway.
+        const ROOM: usize = alloc::BYTES + alloc::root::BYTES + 32;
+        let mut body = [0u8; ROOM];
+        let mut call;
+        match alloc::build(&mut body, alloc::OUR_CLIENT, parent, object,
+                           class, params) {
+            Some(n) => call = n,
+            None => {
+                crate::println!("    the {} would not build.", what);
+                return false;
+            }
+        }
+        crate::println!("    {}: handle {:#010x}, class {:#06x}, parent \
+            {:#010x}, {} byte(s) of parameters", what, object, class, parent,
+            params.len());
+
+        let Some(reply) = ask_the_firmware(card, block_at, plan, link,
+                                           regions_at, app_version,
+                                           send::GSP_RM_ALLOC, &body[..call],
+                                           8000) else {
+            return false;
+        };
+        let Some((status, made)) = alloc::answer(&reply) else {
+            crate::println!("      the reply is {} bytes, too short to be an \
+                allocation answer.", reply.len());
+            return false;
+        };
+        if status != 0 {
+            crate::println!("      it refused with {:#010x} ({}).",
+                status, send::result_name(status));
+            return false;
+        }
+        if made != object {
+            crate::println!("      it reports handle {:#010x} where {:#010x} \
+                was asked for, so the reply is not about what was sent.",
+                made, object);
+            return false;
+        }
+        crate::println!("      made. {:#010x} exists and is ours.", object);
+        true
+    };
+
+    // The root of our own namespace. Its parent is itself: a client has
+    // nothing above it, and the reference driver passes the client's own
+    // handle for both.
+    let mut params = [0u8; alloc::root::BYTES];
+    let Some(n) = alloc::root::build(&mut params, alloc::OUR_CLIENT, "muninn")
+    else {
+        crate::println!("    the client's parameters would not build.");
+        return;
+    };
+    if !make("a client", alloc::OUR_CLIENT, alloc::OUR_CLIENT,
+             alloc::NV01_ROOT, &params[..n], link) {
+        crate::println!("    so there is no namespace to hang anything in, \
+            and nothing below would mean anything.");
+        return;
+    }
+
+    // The card, under our client.
+    let mut params = [0u8; alloc::device::BYTES];
+    let Some(n) = alloc::device::build(&mut params, 0) else { return };
+    if !make("a device", alloc::OUR_CLIENT, alloc::OUR_DEVICE,
+             alloc::NV01_DEVICE_0, &params[..n], link) {
+        return;
+    }
+
+    // And the GPU within it, which is where control calls are
+    // addressed - so the next thing is to ask our own subdevice a
+    // question we have already had answered through the firmware's.
+    let mut params = [0u8; alloc::subdevice::BYTES];
+    let Some(n) = alloc::subdevice::build(&mut params, 0) else { return };
+    if !make("a subdevice", alloc::OUR_DEVICE, alloc::OUR_SUBDEVICE,
+             alloc::NV20_SUBDEVICE_0, &params[..n], link) {
+        return;
+    }
+
+    // The check that makes the three worth making.
+    //
+    // A handle the firmware accepted is not yet a handle that works.
+    // The cluster question has already been answered once through
+    // GSP-RM's own subdevice and the answer was three, which agrees with
+    // what PMC_BOOT_0 says this part is. Asking the same question
+    // through a subdevice this driver created, under a client this
+    // driver created, is the difference between "the firmware took our
+    // allocation" and "our allocation is a usable object".
+    crate::println!("    asking our own subdevice the question the firmware's \
+        has already answered:");
+    ask_it_a_question(card, block_at, plan, link, regions_at, app_version,
+                      alloc::OUR_CLIENT, alloc::OUR_SUBDEVICE);
+
+    // And then take them down, because we are the ones who put them up.
+    //
+    // Freeing the client frees everything under it, so this is one call
+    // for three objects. It is done rather than left to
+    // `UNLOADING_GUEST_DRIVER`, which would also clean them up: a
+    // driver that tells the firmware it is leaving while still holding
+    // objects is asking the firmware to tidy up after it, and the whole
+    // reason for owning a namespace is being the one who closes it.
+    //
+    // It is also the only check available on whether the handles were
+    // ever real. The firmware cannot free an object it does not
+    // believe in, so a refusal here would say the three successes above
+    // were about a reply and not about an object.
+    let mut body = [0u8; alloc::free::BYTES];
+    // `hObjectParent` is zero, not the parent. Both reference drivers
+    // set `NV01_NULL_OBJECT` here whatever is being freed.
+    let Some(n) = alloc::free::build(&mut body, alloc::OUR_CLIENT, 0,
+                                     alloc::OUR_CLIENT)
+    else {
+        return;
+    };
+    crate::println!("    freeing client {:#010x}, which takes the device and \
+        the subdevice with it:", alloc::OUR_CLIENT);
+    let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+                                       app_version, send::FREE, &body[..n],
+                                       8000) else {
+        crate::println!("      no answer to the free. The objects outlive this \
+            boot, and the unload below will have to account for them.");
+        return;
+    };
+    match alloc::free::answer(&reply) {
+        Some(0) => crate::println!("      freed. The firmware knew what we were \
+            talking about, which is the last thing those three handles had \
+            left to prove."),
+        Some(status) => crate::println!("      it refused with {:#010x} ({}) - \
+            so whatever was made above, the firmware does not think it is \
+            ours to destroy.", status, send::result_name(status)),
+        None => crate::println!("      the reply is {} bytes, too short to hold \
+            a status.", reply.len()),
+    }
 }
 
 /// Tell the firmware the host is leaving.

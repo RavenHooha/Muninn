@@ -934,6 +934,264 @@ pub mod intr_tree {
     ];
 }
 
+/// Making objects, rather than asking about them.
+///
+/// `rpc_gsp_rm_alloc_v03_00` is eight words and then the class's own
+/// parameters:
+///
+/// ```c
+/// NvHandle hClient;      // 0  whose object this is
+/// NvHandle hParent;      // 4  what it hangs under
+/// NvHandle hObject;      // 8  the handle being created - the host picks it
+/// NvU32    hClass;       // 12 what kind of thing
+/// NvU32    status;       // 16 the firmware's answer
+/// NvU32    paramsSize;   // 20
+/// NvU32    flags;        // 24
+/// NvU8     reserved[4];  // 28
+/// NvU8     params[];     // 32
+/// ```
+///
+/// The host chooses the handles. That is the part worth saying out
+/// loud: these are not addresses and the firmware does not hand them
+/// out - they are names, and the only rules are that they are unique
+/// within a client and that the parent exists already. nouveau names
+/// its clients `0xc1d00000 | n`, which is "cid" with a counter, and
+/// GSP-RM's own internal client on this card is `0xc2000005`, so those
+/// two namespaces are kept apart by convention rather than by anything
+/// enforcing it.
+pub mod alloc {
+    pub const HCLIENT: usize = 0;
+    pub const HPARENT: usize = 4;
+    pub const HOBJECT: usize = 8;
+    pub const HCLASS: usize = 12;
+    pub const STATUS: usize = 16;
+    pub const PARAMS_SIZE: usize = 20;
+    pub const FLAGS: usize = 24;
+    pub const PARAMS: usize = 32;
+    pub const BYTES: usize = 32;
+
+    /// `NV01_ROOT` - a client, the root of a handle namespace. Class
+    /// zero, which is not a placeholder.
+    pub const NV01_ROOT: u32 = 0x0000;
+    /// `NV01_DEVICE_0` - one physical GPU under a client.
+    pub const NV01_DEVICE_0: u32 = 0x0080;
+    /// `NV20_SUBDEVICE_0` - one GPU within a device, which on a card
+    /// with one GPU is the same thing wearing a different hat and is
+    /// still where most control calls are addressed.
+    pub const NV20_SUBDEVICE_0: u32 = 0x2080;
+
+    /// Where this driver's handles live. nouveau uses `0xc1d00000`;
+    /// this picks a different prefix so that a handle in a log says
+    /// which driver made it without anybody having to work it out.
+    pub const OUR_PREFIX: u32 = 0x4d550000;
+    pub const OUR_CLIENT: u32 = OUR_PREFIX | 0x0001;
+    pub const OUR_DEVICE: u32 = OUR_PREFIX | 0x0002;
+    pub const OUR_SUBDEVICE: u32 = OUR_PREFIX | 0x0003;
+
+    /// Lay out an allocation. Returns how long the message body is.
+    pub fn build(out: &mut [u8], client: u32, parent: u32, object: u32,
+                 class: u32, params: &[u8]) -> Option<usize> {
+        let total = BYTES + params.len();
+        if out.len() < total {
+            return None;
+        }
+        for b in out[..total].iter_mut() {
+            *b = 0;
+        }
+        let mut put = |at: usize, v: u32| {
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(HCLIENT, client);
+        put(HPARENT, parent);
+        put(HOBJECT, object);
+        put(HCLASS, class);
+        // `status` is the reply's field.
+        put(PARAMS_SIZE, params.len() as u32);
+        put(FLAGS, 0);
+        out[PARAMS..total].copy_from_slice(params);
+        Some(total)
+    }
+
+    /// What the firmware made of it.
+    pub fn answer(reply: &[u8]) -> Option<(u32, u32)> {
+        if reply.len() < BYTES {
+            return None;
+        }
+        let status = u32::from_le_bytes(reply[STATUS..STATUS + 4].try_into().ok()?);
+        let object = u32::from_le_bytes(reply[HOBJECT..HOBJECT + 4].try_into().ok()?);
+        Some((status, object))
+    }
+
+    /// `NVOS00_PARAMETERS_v03_00`, which is the whole of `rpc_free_v`.
+    ///
+    /// ```c
+    /// NvHandle hRoot;          // 0  the client
+    /// NvHandle hObjectParent;  // 4
+    /// NvHandle hObjectOld;     // 8  the thing being destroyed
+    /// NvV32    status;         // 12 the firmware's answer
+    /// ```
+    ///
+    /// Four words, and the only RPC in this driver whose whole body is
+    /// its parameters - `rpc_free_v03_00` is a struct containing
+    /// nothing but this.
+    ///
+    /// Freeing a client frees everything under it, so the three
+    /// allocations come down with one call. Done anyway rather than
+    /// left to `UNLOADING_GUEST_DRIVER`: a driver that tells the
+    /// firmware it is leaving while still holding objects is asking the
+    /// firmware to clean up after it, and the point of owning a
+    /// namespace is being the one who closes it.
+    pub mod free {
+        pub const HROOT: usize = 0;
+        pub const HOBJECT_PARENT: usize = 4;
+        pub const HOBJECT_OLD: usize = 8;
+        pub const STATUS: usize = 12;
+        pub const BYTES: usize = 16;
+
+        /// `parent` is `NV01_NULL_OBJECT` - zero - for everything,
+        /// including a client. Both reference drivers set it
+        /// unconditionally and regardless of what is being freed:
+        /// `rpcRmApiFree_GSP` writes `NV01_NULL_OBJECT`, and nouveau
+        /// writes a literal `0`. Passing the real parent here reads as
+        /// reasonable and produces a refusal, which would then look
+        /// exactly like "the objects were never real" - the one wrong
+        /// conclusion this call exists to rule out.
+        pub fn build(out: &mut [u8], client: u32, parent: u32, object: u32)
+            -> Option<usize>
+        {
+            if out.len() < BYTES {
+                return None;
+            }
+            for b in out[..BYTES].iter_mut() {
+                *b = 0;
+            }
+            let mut put = |at: usize, v: u32| {
+                out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            };
+            put(HROOT, client);
+            put(HOBJECT_PARENT, parent);
+            put(HOBJECT_OLD, object);
+            Some(BYTES)
+        }
+
+        pub fn answer(reply: &[u8]) -> Option<u32> {
+            if reply.len() < BYTES {
+                return None;
+            }
+            Some(u32::from_le_bytes(reply[STATUS..STATUS + 4].try_into().ok()?))
+        }
+    }
+
+    /// `NV0000_ALLOC_PARAMETERS`, the client's own.
+    ///
+    /// On **535.113.01**, which is the firmware this drives:
+    ///
+    /// ```c
+    /// NvHandle hClient;                              // 0
+    /// NvU32    processID;                            // 4
+    /// char     processName[NV_PROC_NAME_MAX_LENGTH]; // 8, 100 bytes
+    /// ```
+    ///
+    /// `NV_PROC_NAME_MAX_LENGTH` is 100, every member aligns to four,
+    /// and there is no padding anywhere: **108 bytes**.
+    ///
+    /// This was written as 120 with an `NvP64 pOsPidInfo` at 112, read
+    /// out of a header that turned out to be **570.144** - the tree it
+    /// came from says `NVIDIA_VERSION = 570.144` in its own
+    /// `version.mk`, and the class headers under it are all the 570
+    /// ones. That field was added after 535. nouveau carries two copies
+    /// of this struct, one headed "535.113.01" with three members and
+    /// one headed "570.144" with four, precisely because the size
+    /// differs per firmware - which is as clear a warning as a
+    /// reference driver can leave.
+    ///
+    /// It is not a cosmetic difference. RM hardcodes `paramsSize =
+    /// sizeof(NV0000_ALLOC_PARAMETERS)` for this class, so the
+    /// version-correct size is exactly what goes on the wire, and 120
+    /// would have sent twelve trailing bytes the firmware has no field
+    /// for.
+    ///
+    /// The comment in `cl0000.h` says `hClient` must stay first, which
+    /// is a thing worth not rearranging.
+    pub mod root {
+        pub const NAME_BYTES: usize = 100;
+        pub const HCLIENT: usize = 0;
+        pub const PROCESS_ID: usize = 4;
+        pub const PROCESS_NAME: usize = 8;
+        pub const BYTES: usize = 108;
+
+        /// `processID` of `~0` is what the reference driver sends for a
+        /// kernel-side client - there is no process to name.
+        pub const NO_PROCESS: u32 = 0xFFFF_FFFF;
+
+        pub fn build(out: &mut [u8], client: u32, name: &str) -> Option<usize> {
+            if out.len() < BYTES {
+                return None;
+            }
+            for b in out[..BYTES].iter_mut() {
+                *b = 0;
+            }
+            out[HCLIENT..HCLIENT + 4].copy_from_slice(&client.to_le_bytes());
+            out[PROCESS_ID..PROCESS_ID + 4]
+                .copy_from_slice(&NO_PROCESS.to_le_bytes());
+            // Truncated to fit and left NUL-terminated: the field is
+            // fixed and a name that filled it would not be a string.
+            let bytes = name.as_bytes();
+            let n = core::cmp::min(bytes.len(), NAME_BYTES - 1);
+            out[PROCESS_NAME..PROCESS_NAME + n].copy_from_slice(&bytes[..n]);
+            Some(BYTES)
+        }
+    }
+
+    /// `NV0080_ALLOC_PARAMETERS`, the device's.
+    ///
+    /// ```c
+    /// NvU32    deviceId;         // 0
+    /// NvHandle hClientShare;     // 4
+    /// NvHandle hTargetClient;    // 8
+    /// NvHandle hTargetDevice;    // 12
+    /// NvV32    flags;            // 16
+    /// NvU64    vaSpaceSize;      // 24, aligned 8
+    /// NvU64    vaStartInternal;  // 32
+    /// NvU64    vaLimitInternal;  // 40
+    /// NvV32    vaMode;           // 48
+    /// ```
+    ///
+    /// Everything zero but `deviceId` asks for the default: no shared
+    /// address space, no target to inherit from, and the firmware's own
+    /// choice of virtual address range.
+    pub mod device {
+        pub const DEVICE_ID: usize = 0;
+        pub const BYTES: usize = 56;
+
+        pub fn build(out: &mut [u8], device_id: u32) -> Option<usize> {
+            if out.len() < BYTES {
+                return None;
+            }
+            for b in out[..BYTES].iter_mut() {
+                *b = 0;
+            }
+            out[DEVICE_ID..DEVICE_ID + 4]
+                .copy_from_slice(&device_id.to_le_bytes());
+            Some(BYTES)
+        }
+    }
+
+    /// `NV2080_ALLOC_PARAMETERS`: one word, and that word is zero on a
+    /// card with one GPU in it.
+    pub mod subdevice {
+        pub const BYTES: usize = 4;
+
+        pub fn build(out: &mut [u8], which: u32) -> Option<usize> {
+            if out.len() < BYTES {
+                return None;
+            }
+            out[..BYTES].copy_from_slice(&which.to_le_bytes());
+            Some(BYTES)
+        }
+    }
+}
+
 pub mod crashcat {
     /// `NV_PFALCON_FALCON_DEBUGINFO`, which is the wayfinder.
     pub const WAYFINDER: u64 = 0x094;
@@ -2010,6 +2268,18 @@ pub mod send {
     pub const SET_GUEST_SYSTEM_INFO: u32 = 1;
     /// And the event the firmware raises when it is ready to be used.
     pub const GSP_INIT_DONE: u32 = 0x1001;
+
+    /// `NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC`, 103.
+    ///
+    /// The other door. `GSP_RM_CONTROL` asks the firmware questions
+    /// about things that already exist; this one makes things. Every
+    /// piece of a working GPU - memory, an address space, a channel, an
+    /// engine - is an object allocated through here, and until this
+    /// exists the card can be asked anything and given nothing to do.
+    pub const GSP_RM_ALLOC: u32 = 103;
+
+    /// `NV_VGPU_MSG_FUNCTION_FREE`, 10. The other half of it.
+    pub const FREE: u32 = 10;
 
     /// `NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER`, 47.
     ///
