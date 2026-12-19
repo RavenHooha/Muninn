@@ -936,6 +936,27 @@ pub mod intr_tree {
 
 /// Making objects, rather than asking about them.
 ///
+/// ## Read the version before you read the struct
+///
+/// Every parameter layout in here is **535.113.01**, which is the
+/// firmware this driver boots. That is not a formality. NVIDIA changes
+/// these structures between releases: `NV0000_ALLOC_PARAMETERS` gained
+/// an `NvP64 pOsPidInfo` after 535, which took it from 108 bytes to
+/// 120, and RM hardcodes `paramsSize = sizeof(...)` for that class - so
+/// the wrong version's size is wrong on the wire, not merely wrong in a
+/// comment.
+///
+/// That bug was written here, from a header in an extracted tree whose
+/// own `version.mk` said `NVIDIA_VERSION = 570.144`. nouveau carries
+/// two copies of that one struct, headed "535.113.01" and "570.144",
+/// for exactly this reason - the warning was in a file already to hand.
+///
+/// So: check `version.mk` first, every time, and cross-check anything
+/// load-bearing against nouveau's version-labelled excerpts. A
+/// structure that is the right shape for the wrong firmware fails in
+/// the worst available way - accepted, `NV_OK`, and not what it looks
+/// like.
+///
 /// `rpc_gsp_rm_alloc_v03_00` is eight words and then the class's own
 /// parameters:
 ///
@@ -1140,6 +1161,94 @@ pub mod alloc {
             let n = core::cmp::min(bytes.len(), NAME_BYTES - 1);
             out[PROCESS_NAME..PROCESS_NAME + n].copy_from_slice(&bytes[..n]);
             Some(BYTES)
+        }
+    }
+
+    /// `NV01_MEMORY_LOCAL_USER` - a piece of the card's own memory.
+    pub const NV01_MEMORY_LOCAL_USER: u32 = 0x0040;
+    /// `NV01_MEMORY_SYSTEM` - a piece of the host's, lent to the card.
+    pub const NV01_MEMORY_SYSTEM: u32 = 0x003E;
+
+    /// `NV_MEMORY_ALLOCATION_PARAMS`, for either memory class.
+    ///
+    /// Eleven words, then the eight-byte members, then four more
+    /// words:
+    ///
+    /// ```c
+    /// NvU32 owner;  NvU32 type;   NvU32 flags;      //  0  4  8
+    /// NvU32 width;  NvU32 height; NvS32 pitch;      // 12 16 20
+    /// NvU32 attr;   NvU32 attr2;                    // 24 28
+    /// NvU32 format; NvU32 comprCovg; NvU32 zcullCovg; // 32 36 40
+    /// NvU64 rangeLo, rangeHi;                       // 48 56
+    /// NvU64 size, alignment, offset, limit;         // 64 72 80 88
+    /// NvP64 address;                                // 96
+    /// NvU32 ctagOffset; NvHandle hVASpace;          // 104 108
+    /// NvU32 internalflags; NvU32 tag;               // 112 116
+    /// ```
+    ///
+    /// Eleven words reach 44, `NV_ALIGN_BYTES(8)` on `rangeLo` pads to
+    /// 48, seven eight-byte members reach 104, four words reach 120,
+    /// and 120 is already a multiple of eight. **120 bytes.**
+    ///
+    /// Several of these are `[IN/OUT]`: `pitch`, `attr`, `attr2`,
+    /// `format`, `comprCovg`, `size` and `offset` are requests on the
+    /// way in and answers on the way out, which is what makes this
+    /// allocation checkable rather than merely accepted.
+    pub mod memory {
+        pub const OWNER: usize = 0;
+        pub const TYPE: usize = 4;
+        pub const FLAGS: usize = 8;
+        pub const WIDTH: usize = 12;
+        pub const HEIGHT: usize = 16;
+        pub const PITCH: usize = 20;
+        pub const ATTR: usize = 24;
+        pub const ATTR2: usize = 28;
+        pub const FORMAT: usize = 32;
+        pub const COMPR_COVG: usize = 36;
+        pub const ZCULL_COVG: usize = 40;
+        pub const RANGE_LO: usize = 48;
+        pub const RANGE_HI: usize = 56;
+        pub const SIZE: usize = 64;
+        pub const ALIGNMENT: usize = 72;
+        pub const OFFSET: usize = 80;
+        pub const LIMIT: usize = 88;
+        pub const ADDRESS: usize = 96;
+        pub const CTAG_OFFSET: usize = 104;
+        pub const HVASPACE: usize = 108;
+        pub const INTERNAL_FLAGS: usize = 112;
+        pub const TAG: usize = 116;
+        pub const BYTES: usize = 120;
+
+        /// `NVOS32_TYPE_IMAGE`, which is the ordinary surface type and
+        /// is zero.
+        pub const TYPE_IMAGE: u32 = 0;
+
+        /// `NVOS32_ATTR_PHYSICALITY_CONTIGUOUS` in bits 28:27.
+        ///
+        /// Contiguous because the first allocation this driver makes
+        /// should be the one with the fewest moving parts: a
+        /// discontiguous allocation is a list of pages and needs a page
+        /// table to be of any use.
+        pub const ATTR_CONTIGUOUS: u32 = 2 << 27;
+        /// `NVOS32_ATTR_LOCATION_VIDMEM` in bits 26:25, which is zero -
+        /// written out because a zero that means something is worth
+        /// naming.
+        pub const ATTR_VIDMEM: u32 = 0 << 25;
+        /// `NVOS32_ATTR_FORMAT_PITCH` in bits 17:16, also zero.
+        pub const ATTR_PITCH: u32 = 0 << 16;
+
+        /// What comes back.
+        pub fn read(reply: &[u8], at: usize) -> Option<u64> {
+            if reply.len() < at + 8 {
+                return None;
+            }
+            Some(u64::from_le_bytes(reply[at..at + 8].try_into().ok()?))
+        }
+        pub fn word(reply: &[u8], at: usize) -> Option<u32> {
+            if reply.len() < at + 4 {
+                return None;
+            }
+            Some(u32::from_le_bytes(reply[at..at + 4].try_into().ok()?))
         }
     }
 

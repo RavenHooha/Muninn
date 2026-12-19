@@ -5560,6 +5560,11 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
     else {
         return;
     };
+    // Before taking the namespace down, use it for something.
+    crate::println!("    asking for a piece of the card's memory:");
+    ask_for_some_memory(card, block_at, plan, link, regions_at, app_version,
+                        alloc::OUR_DEVICE, alloc::OUR_SUBDEVICE);
+
     crate::println!("    freeing client {:#010x}, which takes the device and \
         the subdevice with it:", alloc::OUR_CLIENT);
     let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
@@ -5578,6 +5583,207 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
             ours to destroy.", status, send::result_name(status)),
         None => crate::println!("      the reply is {} bytes, too short to hold \
             a status.", reply.len()),
+    }
+}
+
+/// Ask the card for a piece of its own memory.
+///
+/// The first allocation with a body worth reading. The client, device
+/// and subdevice came back as a status and an echoed handle; this class
+/// has seven `[IN/OUT]` fields - `size`, `offset`, `pitch`, `attr`,
+/// `attr2`, `format` and `comprCovg` - so the reply says what was
+/// actually given, not merely that something was.
+///
+/// ## Several attempts, on purpose
+///
+/// The parameter words for this class are mostly zero, and a structure
+/// whose right answer is mostly zeros is where a missing required field
+/// hides. Rather than guess once and spend a boot finding out, this
+/// tries the plausible variants in order and stops at the first that
+/// works, printing the refusal for each that does not. Every attempt is
+/// one RPC, each takes about forty milliseconds, and a refusal is an
+/// answer - so four attempts cost a sixth of a second and settle four
+/// questions instead of one.
+///
+/// The variants differ in exactly one thing each, so a success names
+/// its own cause:
+///
+/// 1. the obvious reading - contiguous video memory, size and nothing
+///    else;
+/// 2. the same with `IGNORE_BANK_PLACEMENT`, which the reference driver
+///    sets almost everywhere and which may not be optional;
+/// 3. the same addressed to the subdevice rather than the device, in
+///    case this class hangs under the GPU and not the card;
+/// 4. host memory instead of card memory, which would say the
+///    framebuffer heap is not a GSP client's to draw on.
+fn ask_for_some_memory(card: &crate::nvidia::Card, block_at: u64,
+                       plan: &crate::gsp::shared::Plan, link: &mut Link,
+                       regions_at: u64, app_version: u32,
+                       device: u32, subdevice: u32) -> bool {
+    use crate::gsp::alloc::{self, memory};
+    use crate::gsp::send;
+
+    /// A megabyte: big enough to be a real allocation, small enough
+    /// that a framebuffer with six thousand of them will not notice.
+    const WANT: u64 = 1024 * 1024;
+    /// `NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT`.
+    const IGNORE_BANK: u32 = 0x0000_0001;
+
+    let attempts: [(&str, u32, u32, u32, u32); 4] = [
+        ("contiguous video memory",
+         alloc::NV01_MEMORY_LOCAL_USER, device,
+         memory::ATTR_CONTIGUOUS | memory::ATTR_VIDMEM | memory::ATTR_PITCH, 0),
+        ("the same, ignoring bank placement",
+         alloc::NV01_MEMORY_LOCAL_USER, device,
+         memory::ATTR_CONTIGUOUS | memory::ATTR_VIDMEM | memory::ATTR_PITCH,
+         IGNORE_BANK),
+        ("the same, under the subdevice instead",
+         alloc::NV01_MEMORY_LOCAL_USER, subdevice,
+         memory::ATTR_CONTIGUOUS | memory::ATTR_VIDMEM | memory::ATTR_PITCH,
+         IGNORE_BANK),
+        ("host memory rather than the card's",
+         alloc::NV01_MEMORY_SYSTEM, device,
+         memory::ATTR_CONTIGUOUS | memory::ATTR_PITCH, IGNORE_BANK),
+    ];
+
+    let handle = alloc::OUR_PREFIX | 0x0010;
+    for (n, (what, class, parent, attr, flags)) in attempts.iter().enumerate() {
+        let mut params = [0u8; memory::BYTES];
+        let put = |p: &mut [u8], at: usize, v: u32| {
+            p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let put64 = |p: &mut [u8], at: usize, v: u64| {
+            p[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut params, memory::TYPE, memory::TYPE_IMAGE);
+        put(&mut params, memory::FLAGS, *flags);
+        put(&mut params, memory::ATTR, *attr);
+        put64(&mut params, memory::SIZE, WANT);
+        // `rangeHi` of zero may mean "no limit" or "limit zero" and the
+        // header does not say which. The whole framebuffer is named
+        // instead, which means the same thing under either reading.
+        put64(&mut params, memory::RANGE_HI, u64::MAX);
+        // A tag, so the allocation is identifiable in anything that
+        // dumps the heap later. Four characters, as the field is used
+        // for elsewhere.
+        put(&mut params, memory::TAG, u32::from_le_bytes(*b"MUNI"));
+
+        crate::println!("    attempt {}: {} - class {:#06x}, parent {:#010x}, \
+            attr {:#010x}, flags {:#010x}, {} byte(s) asked for",
+            n + 1, what, class, parent, attr, flags, WANT);
+
+        let mut body = [0u8; alloc::BYTES + memory::BYTES];
+        let Some(len) = alloc::build(&mut body, alloc::OUR_CLIENT, *parent,
+                                     handle, *class, &params) else {
+            crate::println!("      it would not build.");
+            continue;
+        };
+        let Some(reply) = ask_the_firmware(card, block_at, plan, link,
+                                           regions_at, app_version,
+                                           send::GSP_RM_ALLOC, &body[..len],
+                                           8000) else {
+            continue;
+        };
+        let Some((status, _)) = alloc::answer(&reply) else {
+            crate::println!("      the reply is {} bytes, too short.",
+                reply.len());
+            continue;
+        };
+        if status != 0 {
+            crate::println!("      refused: {:#010x} ({}){}", status,
+                send::result_name(status), why_a_memory_request_fails(status));
+            continue;
+        }
+
+        // What it actually gave, out of the fields it fills in.
+        crate::println!("      **made.** {:#010x} is a megabyte of the card's \
+            memory, and ours.", handle);
+        let body_at = alloc::PARAMS;
+        let at = |o: usize| body_at + o;
+        if let (Some(size), Some(offset), Some(limit)) = (
+            memory::read(&reply, at(memory::SIZE)),
+            memory::read(&reply, at(memory::OFFSET)),
+            memory::read(&reply, at(memory::LIMIT))) {
+            crate::println!("      it gave {} byte(s) at offset {:#x}, limit \
+                {:#x}", size, offset, limit);
+            if size == WANT {
+                crate::println!("        exactly what was asked for.");
+            } else if size > WANT {
+                crate::println!("        rounded up by {} byte(s), which is \
+                    what a heap with a page size does.", size - WANT);
+            }
+            // The check worth having: the card says it has 6144 MiB,
+            // and an offset inside its own memory has to be inside
+            // that. Independent of anything this allocation reported.
+            const FB: u64 = 6144 * 1024 * 1024;
+            if *class == alloc::NV01_MEMORY_LOCAL_USER {
+                if offset < FB && offset + size <= FB {
+                    crate::println!("        and it lies inside the {} MiB the \
+                        card said it has, which nothing in this reply had to \
+                        agree with.", FB / (1024 * 1024));
+                } else {
+                    crate::println!("        but that is outside the {} MiB the \
+                        card reported, so one of the two is wrong.",
+                        FB / (1024 * 1024));
+                }
+            }
+            if limit != 0 && limit + 1 - offset != size {
+                crate::println!("        though limit minus offset is {} and \
+                    the size is {}, which do not agree.",
+                    limit + 1 - offset, size);
+            }
+        }
+        if let (Some(attr_out), Some(attr2_out)) = (
+            memory::word(&reply, at(memory::ATTR)),
+            memory::word(&reply, at(memory::ATTR2))) {
+            crate::println!("      attr came back {:#010x} where {:#010x} was \
+                asked, attr2 {:#010x}", attr_out, attr, attr2_out);
+        }
+
+        // And give it back.
+        let mut free_body = [0u8; alloc::free::BYTES];
+        if let Some(n) = alloc::free::build(&mut free_body, alloc::OUR_CLIENT,
+                                            0, handle) {
+            if let Some(r) = ask_the_firmware(card, block_at, plan, link,
+                                              regions_at, app_version,
+                                              send::FREE, &free_body[..n],
+                                              8000) {
+                match alloc::free::answer(&r) {
+                    Some(0) => crate::println!("      and given back."),
+                    Some(e) => crate::println!("      but it would not take it \
+                        back: {:#010x}", e),
+                    None => {}
+                }
+            }
+        }
+        return true;
+    }
+    crate::println!("    none of the four were accepted, so the parameters are \
+        wrong in a way none of them varied - or a GSP client does not allocate \
+        memory this way at all.");
+    false
+}
+
+/// What a refusal of a memory request is likely to mean.
+///
+/// A hex code is a dead end in a log somebody reads a week later. These
+/// are the ones this call can plausibly return and what each would say
+/// about where to look next.
+fn why_a_memory_request_fails(status: u32) -> &'static str {
+    match status {
+        // NV_ERR_INVALID_ARGUMENT
+        0x0000_0001 => " - a field is wrong rather than the idea",
+        // NV_ERR_INVALID_OBJECT_PARENT
+        0x0000_001a => " - wrong parent, so try the other handle",
+        // NV_ERR_NO_MEMORY
+        0x0000_0051 => " - the heap is up and has nothing to give",
+        // NV_ERR_INSUFFICIENT_PERMISSIONS
+        0x0000_0057 => " - the heap is not a GSP client's to draw on",
+        // NV_ERR_INVALID_CLASS
+        0x0000_0017 => " - this firmware does not make this class",
+        // NV_ERR_INVALID_STATE
+        0x0000_0020 => " - something has to happen before this can",
+        _ => "",
     }
 }
 
