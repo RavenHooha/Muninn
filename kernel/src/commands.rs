@@ -6871,14 +6871,7 @@ mod shared_page {
 /// localises a page-table bug to one function without burning another
 /// boot on a guess.
 fn what_the_mmu_faulted_on(card: &crate::nvidia::Card) {
-    const BASE: u64 = crate::nvintr::BASE;
-    const ADDR_LO: u64 = BASE + 0x3080;
-    const ADDR_HI: u64 = BASE + 0x3084;
-    const INST_LO: u64 = BASE + 0x3088;
-    const INST_HI: u64 = BASE + 0x308c;
-    const INFO: u64 = BASE + 0x3090;
-
-    let info = card.read(INFO);
+    let info = card.read(fault::INFO);
     if !crate::nvidia::answered(info) {
         crate::println!("      the fault registers did not answer.");
         return;
@@ -6889,11 +6882,27 @@ fn what_the_mmu_faulted_on(card: &crate::nvidia::Card) {
             has moved on or the firmware consumed it.", info);
         return;
     }
-    let (lo, hi) = (card.read(ADDR_LO) as u64, card.read(ADDR_HI) as u64);
-    let va = (hi << 32) | (lo & 0xffff_f000);
-    let (ilo, ihi) = (card.read(INST_LO) as u64, card.read(INST_HI) as u64);
-    let instance = ((ihi << 32) | (ilo & 0xffff_f000),
-                    ilo & 0x1ff, (ilo >> 10) & 0x3);
+    let lo = card.read(fault::ADDR_LO);
+    let hi = card.read(fault::ADDR_HI);
+    let ilo = card.read(fault::INST_LO);
+    let ihi = card.read(fault::INST_HI);
+    say_what_the_mmu_said(info, lo, hi, ilo, ihi);
+}
+
+/// The fault snapshot registers, `NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_*`.
+mod fault {
+    pub const ADDR_LO: u64 = crate::nvintr::BASE + 0x3080;
+    pub const ADDR_HI: u64 = crate::nvintr::BASE + 0x3084;
+    pub const INST_LO: u64 = crate::nvintr::BASE + 0x3088;
+    pub const INST_HI: u64 = crate::nvintr::BASE + 0x308c;
+    pub const INFO: u64 = crate::nvintr::BASE + 0x3090;
+}
+
+/// Decode a snapshot already in hand - latched mid-poll or read late.
+fn say_what_the_mmu_said(info: u32, lo: u32, hi: u32, ilo: u32, ihi: u32) {
+    let va = ((hi as u64) << 32) | (lo as u64 & 0xffff_f000);
+    let instance = (((ihi as u64) << 32) | (ilo as u64 & 0xffff_f000),
+                    ilo as u64 & 0x1ff, (ilo as u64 >> 10) & 0x3);
     let kind = info & 0x1f;
     let name = match kind {
         0x0 => "PDE - a directory entry was invalid",
@@ -6975,12 +6984,33 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
     // executed. Both are plain uncached reads from here.
     let began = crate::time::cycles();
     let mut fetched_at = None;
+    // The fault snapshot, latched the moment it appears. The firmware
+    // services the fault interrupt within microseconds and consumes the
+    // snapshot, so a read after the two-second poll finds VALID clear -
+    // the previous boot proved it. Reading INFO every pass races the
+    // firmware for it, and the race is winnable because the poll's
+    // whole body is a handful of uncached reads.
+    let mut mmu: Option<(u32, u32, u32, u32, u32)> = None;
     loop {
         let get = unsafe {
             core::ptr::read_volatile(userd.add(gpfifo::GP_GET) as *const u32)
         };
         if get != 0 && fetched_at.is_none() {
             fetched_at = Some(crate::time::us_since(began));
+        }
+        if mmu.is_none() {
+            let info = card.read(fault::INFO);
+            if crate::nvidia::answered(info) && info & (1 << 31) != 0 {
+                mmu = Some((info,
+                            card.read(fault::ADDR_LO),
+                            card.read(fault::ADDR_HI),
+                            card.read(fault::INST_LO),
+                            card.read(fault::INST_HI)));
+                crate::println!("      an MMU fault appeared {} us after \
+                    the doorbell:", crate::time::us_since(began));
+                let (i, l, h, il, ih) = mmu.unwrap();
+                say_what_the_mmu_said(i, l, h, il, ih);
+            }
         }
         let sem = unsafe {
             core::ptr::read_volatile(
@@ -7019,7 +7049,9 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
                     will surface on the next queue walk, which the \
                     teardown below does.",
             });
-            what_the_mmu_faulted_on(card);
+            if mmu.is_none() {
+                what_the_mmu_faulted_on(card);
+            }
             return false;
         }
         core::hint::spin_loop();
@@ -7227,7 +7259,21 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
         let token = (runlist << 16) | CHANNEL_ID;
 
         if ring_is_mapped {
-            good &= release_a_semaphore(card, memory, usermode, token);
+            let released = release_a_semaphore(card, memory, usermode, token);
+            good &= released;
+            if !released {
+                // Listen before touching anything. The fault events the
+                // firmware raises arrive on the same queue as replies,
+                // and the previous boot read them one exchange late -
+                // folded into the unschedule, where they could belong
+                // to either. Listening here, with the channel still
+                // scheduled and nothing else in flight, means whatever
+                // arrives in the next 400 ms belongs to the submission
+                // and nothing else.
+                crate::println!("    listening for what the firmware has to                     say about it:");
+                let _ = drain_until(card, link, plan, regions_at, app_version,
+                                    u32::MAX, 400);
+            }
         } else {
             crate::println!("    nothing will be submitted to it: its ring \
                 address is not mapped, because the page directory handover \
