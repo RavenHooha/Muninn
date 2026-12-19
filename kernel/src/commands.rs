@@ -5372,6 +5372,12 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
     let mut saved = [0u32; seq::REG_SAVE_SLOTS];
     let mut timed_out = 0usize;
     let mut slow_polls = 0usize;
+    // Stamped just before operation one runs, so the reported latency
+    // is the latency the firmware's deadline cares about. Taking it
+    // after the sequence instead measured the whole sequence and
+    // called it the first access - 565 ms on the boot that worked,
+    // which read as a lost race in a log that had just won one.
+    let mut first_access = arrived;
     let mut starts: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
     let mut at = 0usize;
     let mut done = 0usize;
@@ -5382,6 +5388,9 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
         starts.push(at);
         at += 1 + arguments;
         done += 1;
+        if done == 1 {
+            first_access = crate::time::cycles();
+        }
 
         match opcode {
             seq::REG_WRITE => {
@@ -5579,9 +5588,11 @@ fn run_the_sequence(card: &crate::nvidia::Card, params: &[u8],
     // Everything the critical path is not allowed to do, now that it
     // is over: the summary, and the program itself onto the stick.
     crate::println!("    the sequence declared {} word(s) of room and {} used, \
-        and {} arrived; {} operation(s), all of them ones we know. The first \
-        register access came {} us after the message was read.",
-        size, used, room, operations, crate::time::us_since(arrived));
+        and {} arrived; {} operation(s), all of them ones we know. Operation one \
+        began {} us after the message was read, and all of them took {} us.",
+        size, used, room, operations,
+        crate::time::us_between(arrived, first_access),
+        crate::time::us_since(arrived));
     if slow_polls > 0 {
         crate::println!("    {} poll(s) took more than a millisecond but settled.",
             slow_polls);

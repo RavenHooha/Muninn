@@ -261,8 +261,18 @@ pub fn us(n: u64) -> u64 {
 
 /// How many microseconds have passed since a cycle count.
 pub fn us_since(then: u64) -> u64 {
+    us_between(then, cycles())
+}
+
+/// How many microseconds lie between two cycle counts.
+///
+/// Separate from `us_since` so a span can be measured at the moment it
+/// ends and reported later. Reporting it with `us_since` instead
+/// measures up to the report, which is a different span, and on the
+/// GSP sequencer those two differ by five hundred milliseconds.
+pub fn us_between(then: u64, now: u64) -> u64 {
     let hz = HZ.load(Ordering::Relaxed);
-    let cycles = cycles().wrapping_sub(then);
+    let cycles = now.wrapping_sub(then);
     if plausible(hz) { cycles / (hz / 1_000_000).max(1) } else { cycles / 3_000 }
 }
 

@@ -368,6 +368,67 @@ failure because the sequence it asked for was performed against a
 processor that had never suspended, and everything after - the resumed
 core, the ignored command queue - follows from that.
 
+## The firmware came up (2026-12-19)
+
+The boot after the latency fix. Nothing else changed in it.
+
+```
+all 417 operation(s) performed, nothing timed out.
+GSP_RUN_CPU_SEQUENCER (0x1002), 6256 bytes, result 0x0 (NV_OK)
+GSP_INIT_DONE (0x1001), 32 bytes, result 0x0 (NV_OK)
+GSP_INIT_DONE after 6 message(s) in 1047 ms
+the firmware is up and ready to be used.
+```
+
+`GSP_INIT_DONE` had carried `0x59` (`NV_ERR_OPERATING_SYSTEM`) on every
+boot that reached it. It now carries zero. Three RPCs sent afterwards
+were each consumed on attempt one, at the sequence number we sent, and
+each answered:
+
+- `GET_GSP_STATIC_INFO` - 2168 bytes, exactly the size the published
+  headers give. The card calls itself **"NVIDIA GeForce RTX 3060 Laptop
+  GPU"**, short name `GA106-A`, 6144 MiB on a 192-bit bus, ram type 17,
+  3072 KiB of L2, 3 graphics clusters holding 15 texture clusters, bar1
+  page directory at `0x4609000` and bar2 at `0x4893000`. It had already
+  made a client (`0xc2000005`), a device (`0xabcd0080`) and a subdevice
+  (`0xabcd2080`).
+- `0x4c`, asking the subdevice how many graphics clusters it has - the
+  enabled mask is `0x00000007`, three. The card has now agreed with its
+  own part number through the control interface as well as through
+  `PMC_BOOT_0`, and those two paths share nothing. The same reply says
+  self-hosted no, ATS no, booted by UEFI yes, and this machine did boot
+  through UEFI.
+- `SET_GUEST_SYSTEM_INFO`, the call that had gone unanswered for nine
+  boots - `NV_OK`, and it speaks back version `0x23.0x5`, the one it was
+  offered.
+
+None of the 101 polls in the sequence took as long as a millisecond.
+Previously the first one burned the full four-second timeout.
+
+**The latency number in that boot log is wrong and says 565247 us.** The
+print was moved to after the sequence, as it had to be, but it still
+called `us_since(arrived)`, which at that point measures the whole
+sequence - the four falcon steps in it reset and reload the processor
+through the booter, which takes most of half a second. It is now stamped
+before operation one and reported with `us_between`, and the sequence
+duration is reported separately. A log that had just won the race
+appeared to report losing it by a factor of fifty.
+
+So the race is confirmed by the outcome, not by that figure: removing a
+serial line and a USB write from between the message and operation one
+is the only change, and it took the sequence from failing on its first
+operation to performing all 417.
+
+### What is still not explained
+
+The interrupt tree is still unserviced and `intr leaf 0` reads
+`0x08000040` where nouveau reads `0x04000040` - bit 27 is the GSP event
+we never acknowledge. Bit 30, the PRIVRING bit latched in the earlier
+comparison, is not set in this boot. Three registers still read
+`0xbadf5720` (`0x110048`, falcon `CPUCTL`, FBIF `TRANSCFG`); the
+firmware is in RISC-V mode and these are the falcon core's, so this is
+most likely correct behaviour rather than a fault, but it is not proven.
+
 ## Still open
 
 - ~~Whether the doorbell still takes host writes.~~ Answered: the
@@ -377,10 +438,15 @@ core, the ignored command queue - follows from that.
   trace moves the question here and cannot answer it, because
   mmiotrace sees registers and the queue lives in system memory.
 - What `0xb830a0`/`0xb830b0` are.
-- Whether moving to `570.144` would be worth it, to compare against a
-  firmware nouveau is known to drive on this card.
-- What `0x502` is.
+- ~~Whether moving to `570.144` would be worth it.~~ Not for this: the
+  fix predates `535.113.01`. Still open as a separate question.
+- ~~What `0x502` is.~~ Answered: the value the firmware leaves in
+  `MAILBOX0` after withdrawing `LIBOS_INTERRUPT_PROCESSOR_SUSPENDED`.
+  Reading it means arriving late.
 - What `RPC` actually is, and whether `0x93000134` means anything.
 - The four bytes in `GSP_SEND_USER_SHARED_DATA`.
-- Whether `GET_GSP_STATIC_INFO` is accepted with no body.
-- The forward layout of `GspStaticConfigInfo` — only its tail is read.
+- ~~Whether `GET_GSP_STATIC_INFO` is accepted with no body.~~ Moot: it
+  is accepted with the body we send, and answered.
+- The forward layout of `GspStaticConfigInfo` — the name and the GPC
+  count are read out of it correctly, but most of its 2168 bytes are
+  still unparsed.
