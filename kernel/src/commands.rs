@@ -4704,7 +4704,6 @@ fn stuff_the_queue(d: &crate::pci::Device, block_at: u64) -> bool {
         crate::println!("  the card has {} memory windows, not three.", found);
         return false;
     }
-    let (_, screen_bytes) = crate::screen::where_it_is();
     let max_user_va = crate::process::USER_BASE + crate::process::SLOT_SIZE;
 
     crate::println!("  telling it what machine this is:");
@@ -4712,17 +4711,18 @@ fn stuff_the_queue(d: &crate::pci::Device, block_at: u64) -> bool {
         windows[0], windows[1], windows[2]);
     crate::println!("    bus {:02x}:{:02x}.{}, so its address is {:#x}",
         d.at.bus, d.at.device, d.at.function,
-        gsp_system_info::bus_address(0, d.at.bus, d.at.device));
+        gsp_system_info::bus_address(0, d.at.bus, d.at.device,
+                                     d.at.function));
     crate::println!("    its own config space mirrored at {:#x} for {:#x}, \
-        console {} KiB, user memory ends {:#x}",
+        user memory ends {:#x}. The console size and the hypervisor type \
+        are left zero, as nouveau leaves them.",
         gsp_system_info::PCI_MIRROR_BASE_VALUE,
-        gsp_system_info::PCI_MIRROR_SIZE_VALUE,
-        screen_bytes / 1024, max_user_va);
+        gsp_system_info::PCI_MIRROR_SIZE_VALUE, max_user_va);
 
     let mut info = [0u8; gsp_system_info::BYTES];
     let Some(info_len) = gsp_system_info::build(
         &mut info, windows[0], windows[1], windows[2],
-        0, d.at.bus, d.at.device, screen_bytes, max_user_va) else {
+        0, d.at.bus, d.at.device, d.at.function, max_user_va) else {
         crate::println!("  the machine description would not build.");
         return false;
     };

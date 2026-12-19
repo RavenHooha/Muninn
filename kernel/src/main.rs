@@ -8797,19 +8797,30 @@ fn the_firmware_s_preconditions_are_built_right() {
     }
 
     // Bus one, device zero, function zero - this card - packs to
-    // 0x100. The function number is not in it at all, despite the
-    // field's name saying otherwise.
-    if gsi::bus_address(0, 1, 0) != 0x100 {
+    // 0x100, which it did under the old reading too. The function
+    // number IS in it: nouveau passes pci_dev_id(), which is
+    // (bus << 8) | devfn, and devfn is (device << 3) | function. The
+    // comment here used to say the opposite, and the two readings
+    // agree on exactly one kind of device - function zero - which is
+    // the kind this card is.
+    if gsi::bus_address(0, 1, 0, 0) != 0x100 {
         trouble.push(alloc::format!("01:00.0 packed to {:#x}, wanted 0x100",
-            gsi::bus_address(0, 1, 0)));
+            gsi::bus_address(0, 1, 0, 0)));
     }
-    if gsi::bus_address(2, 0x3b, 0x1f) != 0x0000_0002_0000_3b1f {
-        trouble.push("a domain and bus did not pack where they belong".into());
+    // The case that tells the two readings apart.
+    if gsi::bus_address(0, 1, 0, 1) != 0x101 {
+        trouble.push(alloc::format!("01:00.1 packed to {:#x}, wanted 0x101 - \
+            the function number is not reaching the low bits",
+            gsi::bus_address(0, 1, 0, 1)));
+    }
+    if gsi::bus_address(2, 0x3b, 0x1f, 0x7) != 0x0000_0002_0000_3bff {
+        trouble.push(alloc::format!("a domain, bus and devfn packed to {:#x}, \
+            wanted 0x20000_3bff", gsi::bus_address(2, 0x3b, 0x1f, 0x7)));
     }
 
     let mut info = alloc::vec![0xAAu8; gsi::BYTES];
     let built = gsi::build(&mut info, 0xF000_0000, 0xFC00_0000_0000,
-                           0xFB00_0000_0000, 0, 1, 0, 23_592_960, 0x880_0000_0000);
+                           0xFB00_0000_0000, 0, 1, 0, 0, 0x880_0000_0000);
     if built != Some(664) {
         trouble.push(alloc::format!("the description built to {:?} bytes", built));
     }
@@ -8824,7 +8835,6 @@ fn the_firmware_s_preconditions_are_built_right() {
         (gsi::GPU_PHYS_FB_ADDR, 0xFC00_0000_0000, "the framebuffer window"),
         (gsi::GPU_PHYS_INST_ADDR, 0xFB00_0000_0000, "the instance window"),
         (gsi::DOMAIN_BUS_DEVICE_FUNC, 0x100, "the bus address"),
-        (gsi::CONSOLE_MEM_SIZE, 23_592_960, "the console size"),
         (gsi::MAX_USER_VA, 0x880_0000_0000, "the top of user memory"),
     ] {
         if long(at) != want {
@@ -8836,12 +8846,19 @@ fn the_firmware_s_preconditions_are_built_right() {
         trouble.push("the config space mirror is not 0x88000 for 0x1000".into());
     }
 
-    // The one field in the whole structure that is wrong when it is
-    // zero. `OS_HYPERVISOR_XEN` is the zero of that enum, so a
-    // cleared field claims to be running under Xen.
-    if word(gsi::HYPERVISOR_TYPE) != 4 {
-        trouble.push(alloc::format!("the hypervisor reads {}, wanted 4 - zero \
-            there says Xen", word(gsi::HYPERVISOR_TYPE)));
+    // Two fields this used to fill in and no longer does, because the
+    // driver that boots this card does not fill them in either. The
+    // check is kept, inverted: they must now be zero. The boot that
+    // changed this had GSP-RM answer GSP_INIT_DONE with
+    // NV_ERR_OPERATING_SYSTEM and then decline every command.
+    if word(gsi::HYPERVISOR_TYPE) != 0 {
+        trouble.push(alloc::format!("the hypervisor reads {}, wanted 0 - \
+            nouveau does not write this field", word(gsi::HYPERVISOR_TYPE)));
+    }
+    if long(gsi::CONSOLE_MEM_SIZE) != 0 {
+        trouble.push(alloc::format!("the console size reads {:#x}, wanted 0 - \
+            nouveau does not write this field either",
+            long(gsi::CONSOLE_MEM_SIZE)));
     }
     if gsi::ARCH_X86_64 != 0 || info[gsi::OOR_ARCH] != 0 {
         trouble.push("the architecture is not x86-64".into());
@@ -8917,8 +8934,10 @@ fn the_firmware_s_preconditions_are_built_right() {
     }
 
     check::record("the firmware's preconditions are built right", trouble.is_empty(),
-        "the machine description at 664 bytes, the hypervisor not left saying \
-         Xen, and the queue carrying both calls before the processor starts");
+        "the machine description at 664 bytes, only the fields nouveau fills \
+         and the two it does not left at zero, a device function that reaches \
+         the low bits, and the queue carrying both calls before the processor \
+         starts");
     for t in &trouble {
         serial_println!("  WRONG: {}", t);
     }

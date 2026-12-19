@@ -2252,14 +2252,18 @@ pub mod gsp_system_info {
     /// `OOR_ARCH_X86_64`, which is the one that happens to be zero.
     pub const ARCH_X86_64: u8 = 0;
 
-    /// `OS_HYPERVISOR_UNKNOWN`, meaning there is no hypervisor.
+    /// `OS_HYPERVISOR_UNKNOWN`. **Not written any more.**
     ///
-    /// Four, and this is a trap worth naming. The enum begins
-    /// `OS_HYPERVISOR_XEN = 0`, so a zeroed field does not say "bare
-    /// metal" - it says Xen. Every other field in this structure is
-    /// correct when left alone and this one is actively wrong, which
-    /// is the hardest kind of mistake to see in a buffer that is
-    /// mostly zeros on purpose.
+    /// The reasoning for writing it was that the enum begins
+    /// `OS_HYPERVISOR_XEN = 0`, so a zeroed field says Xen rather than
+    /// bare metal. That reasoning is wrong, or at least does not
+    /// matter: nouveau's `r535_gsp_rpc_set_system_info` does not touch
+    /// this field at all, and it boots GSP-RM on this exact card. A
+    /// field the working driver leaves zero is not a field we should be
+    /// inventing a value for.
+    ///
+    /// Kept as a constant because the enum is still worth recording.
+    #[allow(dead_code)]
     pub const HYPERVISOR_NONE: u32 = 4;
 
     /// `DEVICE_BASE(NV_PCFG)` - the card's own PCI configuration
@@ -2269,25 +2273,52 @@ pub mod gsp_system_info {
     /// `DEVICE_EXTENT(NV_PCFG) - DEVICE_BASE(NV_PCFG) + 1`.
     pub const PCI_MIRROR_SIZE_VALUE: u32 = 0x1000;
 
-    /// Pack a bus address the way `gpuEncodeDomainBusDevice` does.
+    /// Pack a bus address the way nouveau does.
     ///
-    /// Domain in the top thirty-two bits, bus at 15:8, device at 7:0.
-    /// The function number is not in it, despite the field being
-    /// called `nvDomainBusDeviceFunc`.
-    pub fn bus_address(domain: u32, bus: u8, device: u8) -> u64 {
-        ((domain as u64) << 32) | ((bus as u64) << 8) | device as u64
+    /// nouveau passes `pci_dev_id()`, which is `(bus << 8) | devfn`,
+    /// and `devfn` is `(device << 3) | function`. So the function
+    /// number *is* in it, which the field name said all along; an
+    /// earlier comment here claimed otherwise.
+    ///
+    /// It made no difference on this card, where the device is
+    /// 01:00.0 and both readings give 0x100. It would on any device
+    /// that is not function zero.
+    ///
+    /// The domain is kept in the top thirty-two bits for the field's
+    /// own name, and is zero on this machine. nouveau does not encode
+    /// it at all.
+    pub fn bus_address(domain: u32, bus: u8, device: u8, function: u8) -> u64 {
+        ((domain as u64) << 32) | ((bus as u64) << 8)
+            | (((device as u64) << 3) | (function as u64 & 7))
     }
 
     /// Fill in the structure. Returns how many bytes it occupies.
     ///
-    /// `console_bytes` is the memory the card's own firmware is using
-    /// for the screen, which this host is still looking at.
+    /// Only the fields nouveau's `r535_gsp_rpc_set_system_info` fills,
+    /// and no others. The rest of the 664 bytes stay zero.
+    ///
+    /// This used to set two more: `consoleMemSize`, with the size of
+    /// the framebuffer the card's own firmware left on the screen, and
+    /// `hypervisorType`. Neither is touched by the driver that boots
+    /// this card. The boot that found this reported
+    /// `GSP_INIT_DONE ... result 0x59 (NV_ERR_OPERATING_SYSTEM)` and
+    /// then refused every command, having first parked `0x00000502` in
+    /// `MAILBOX0` - a value that appears nowhere in 111 mailbox
+    /// accesses in an mmiotrace of nouveau, where the same poll reads
+    /// `0x80000000` and succeeds.
+    ///
+    /// `acpiMethodData` at 120 is the remaining difference: nouveau
+    /// fills it from the platform's `_DSM` methods and this leaves it
+    /// zero, which is what nouveau itself compiles to without
+    /// `CONFIG_ACPI`. Left for now, and named here so it is not
+    /// forgotten.
+    ///
     /// `max_user_va` is the top of our user address space, which the
     /// firmware uses to tell a user pointer from a kernel one.
     #[allow(clippy::too_many_arguments)]
-    pub fn build(out: &mut [u8], bar0: u64, bar1: u64, bar2: u64,
-                 domain: u32, bus: u8, device: u8,
-                 console_bytes: u64, max_user_va: u64) -> Option<usize> {
+    pub fn build(out: &mut [u8], bar0: u64, bar1: u64, bar3: u64,
+                 domain: u32, bus: u8, device: u8, function: u8,
+                 max_user_va: u64) -> Option<usize> {
         if out.len() < BYTES {
             return None;
         }
@@ -2297,19 +2328,23 @@ pub mod gsp_system_info {
         let mut put64 = |at: usize, v: u64| {
             out[at..at + 8].copy_from_slice(&v.to_le_bytes());
         };
+        // BAR0, BAR1 and BAR3 - the third is the instance window,
+        // which is resource 3 and not resource 2. The parameter was
+        // called bar2 for a while; the value passed was always right.
         put64(GPU_PHYS_ADDR, bar0);
         put64(GPU_PHYS_FB_ADDR, bar1);
-        put64(GPU_PHYS_INST_ADDR, bar2);
-        put64(DOMAIN_BUS_DEVICE_FUNC, bus_address(domain, bus, device));
-        put64(CONSOLE_MEM_SIZE, console_bytes);
+        put64(GPU_PHYS_INST_ADDR, bar3);
+        put64(DOMAIN_BUS_DEVICE_FUNC,
+              bus_address(domain, bus, device, function));
         put64(MAX_USER_VA, max_user_va);
         let mut put32 = |at: usize, v: u32| {
             out[at..at + 4].copy_from_slice(&v.to_le_bytes());
         };
         put32(PCI_MIRROR_BASE, PCI_MIRROR_BASE_VALUE);
         put32(PCI_MIRROR_SIZE, PCI_MIRROR_SIZE_VALUE);
-        put32(HYPERVISOR_TYPE, HYPERVISOR_NONE);
-        out[OOR_ARCH] = ARCH_X86_64;
+        // OOR_ARCH is OOR_ARCH_X86_64, which is zero, so the zeroed
+        // buffer already says it. Writing it was a no-op dressed as a
+        // decision.
         Some(BYTES)
     }
 }

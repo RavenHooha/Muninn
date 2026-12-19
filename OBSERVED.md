@@ -216,6 +216,77 @@ be presented as the fix.
   `535.113.01`. Register sequences compare; RPC struct layouts and
   function numbers do not.
 
+## What the firmware says when it will not take commands (2026-12-19)
+
+The boot that swept the sequence number answered three things.
+
+**The sequence number is not it.** The slot was republished with 2, 3,
+4, 5, 6, 7, 8 and 9 in turn, each rung and given 250 ms, and the
+firmware consumed none of them - for `GET_GSP_STATIC_INFO` and again
+for `SET_GUEST_SYSTEM_INFO`. The three sequence fixes in `e71c572` were
+right on their own terms and were not the blocker. The queue mechanics
+are sound: `it has read 2 slot(s) of the two we left it`.
+
+**`GSP_INIT_DONE` carries an error, and we were reading it as success.**
+
+```
+GSP_INIT_DONE (0x1001), 32 bytes, result 0x59 (NV_ERR_OPERATING_SYSTEM)
+```
+
+It was dismissed in the log by a line of ours saying the result is not a
+field the host reads for an event. It arrived; it arrived saying
+initialisation failed. A firmware that failed to initialise and then
+declines to serve RPCs is not refusing us for a reason we have to
+find - it is reporting the reason and being ignored.
+
+**`MAILBOX0` said the same thing two and a half seconds earlier.** The
+CPU sequencer's first operation polls `0x110040` for bit 31 and ours
+reads `0x00000502` for the full four seconds. Against nouveau, from the
+mmiotrace:
+
+| value at `0x110040` | nouveau | ours |
+|---|---|---|
+| `0x00000000` | 97 reads, 10 writes | never |
+| `0x80000000` | 1 read - the poll succeeding | never |
+| `0x7bfa7000` | 2 writes - the args address | we write `0xefd6000` |
+| `0x000000fe` | 1 write | never |
+| `0x00000502` | **never, in 111 accesses** | every read |
+
+nouveau writes the args address into the mailbox, and by poll time the
+firmware has zeroed it and set bit 31. We write ours, read it back
+correctly, and by poll time the firmware has put `0x502` there instead.
+So `0x502` is not a value this register takes in normal operation; it is
+something our processor put there after reading what we gave it.
+
+### GspSystemInfo, against nouveau's `r535_gsp_rpc_set_system_info`
+
+nouveau sets seven fields and leaves the other 664 bytes zero. Ours set
+nine. The two extra:
+
+| offset | field | nouveau | ours, before |
+|---|---|---|---|
+| 48 | `consoleMemSize` | left zero | the framebuffer size, 23,040 KiB |
+| 604 | `hypervisorType` | left zero | `4`, `OS_HYPERVISOR_UNKNOWN` |
+
+The justification for the second was that the enum starts
+`OS_HYPERVISOR_XEN = 0`, so a zeroed field claims Xen. That is what the
+header says and it is not what the firmware needs: nouveau leaves it
+zero and boots GSP-RM on this card. Reading a header tells you what a
+value means, not what the far end requires. Both are now left alone.
+
+`acpiMethodData` at 120 is the remaining difference - nouveau fills it
+from the platform's `_DSM` methods, we leave it zero, which is also what
+nouveau compiles to without `CONFIG_ACPI`. Left as it is, and named in
+the code so it is not forgotten.
+
+A real bug found alongside: `bus_address` packed the device number into
+the low byte and left the function out, with a comment asserting the
+function is not in the field despite it being called
+`nvDomainBusDeviceFunc`. nouveau passes `pci_dev_id()`, which is
+`(bus << 8) | ((device << 3) | function)`. Both readings give `0x100`
+for `01:00.0`, which is the only device the check tested, so it never
+showed. There is a check for `01:00.1` now.
+
 ## Still open
 
 - ~~Whether the doorbell still takes host writes.~~ Answered: the

@@ -58,6 +58,11 @@ AUTORUN = (
     "gpu fwsec 2\r\n"
     "gpu booter 0\r\n"
     "gpu gsp\r\n"
+    "# The ACPI tables, written back to this volume. They lived only on\r\n"
+    "# the stick and went with it when it was reformatted; tools/amlcheck\r\n"
+    "# has nothing to run against until they are dumped again. After the\r\n"
+    "# GPU work, so it cannot interfere with it.\r\n"
+    "acpi dump\r\n"
     "poweroff\r\n"
 )
 
