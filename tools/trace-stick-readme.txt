@@ -26,15 +26,22 @@ on the computer's own disks is written to.
 5.  Open a terminal.  Press the Super key (Windows key), type
     "terminal", press Enter.
 
-6.  Run these two lines:
+6.  Run this one line, as one line:
 
-        sudo -i
-        bash /run/media/liveuser/Ventoy/capture-trace.sh
+        su -c 'mkdir -p /mnt/v && mount $(losetup -f --show /dev/sda1) /mnt/v && bash /mnt/v/capture-trace.sh'
 
-    If that path is not found, the stick mounted somewhere else.  Run
-    this to find it, then use the path it prints:
+    Why it looks like that: Ventoy keeps the USB partition claimed while
+    it is serving the ISO you booted, so mounting it the ordinary way is
+    refused ("Can't open blockdev").  Going through a loop device opens
+    the same partition without claiming it, and works.
 
-        ls -d /run/media/*/*
+    The loop device is created fresh on each boot, so the mount and the
+    script have to run in the same session - that is why this is one line
+    and not three.
+
+    If /dev/sda1 is not the stick, find it with:
+
+        lsblk -o NAME,SIZE,LABEL,FSTYPE
 
 7.  The script does the rest - it checks the kernel, starts the
     tracer, loads the graphics driver, waits, stops the tracer, and

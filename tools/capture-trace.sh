@@ -16,12 +16,28 @@ die()  { printf '\nSTOP: %s\n\n' "$*" >&2; exit 1; }
 
 # True only if the given path sits on a disk the kernel calls removable.
 # Used to keep every write on the USB stick and off the computer's own SSD.
+#
+# A loop device has to be followed to whatever backs it. Ventoy keeps the
+# USB partition claimed through its own device-mapper node, so the only
+# way to mount that partition is through a loop - and a loop device has no
+# parent disk of its own, which made an earlier version of this check call
+# the stick "fixed" and refuse to write to it.
 removable() {
-    local src disk
+    local src back disk
     src="$(findmnt -no SOURCE --target "$1" 2>/dev/null)" || return 1
+    [ -n "$src" ] || return 1
+
+    if [ "${src#/dev/loop}" != "$src" ]; then
+        back="$(losetup -nO BACK-FILE "$src" 2>/dev/null)"
+        [ -n "$back" ] || return 1
+        [ -b "$back" ] || return 1      # loop over a plain file, not a disk
+        src="$back"
+        note "$1 is on $src by way of a loop device"
+    fi
+
     case "$src" in
         /dev/*) ;;
-        *) return 1 ;;                 # tmpfs, overlay, anything not a disk
+        *) return 1 ;;                  # tmpfs, overlay, anything not a disk
     esac
     disk="$(lsblk -no PKNAME "$src" 2>/dev/null | head -1)"
     [ -n "$disk" ] || disk="$(basename "$src" | sed 's/p\?[0-9]*$//')"
@@ -39,25 +55,37 @@ VENTOY="$(blkid -L Ventoy 2>/dev/null || true)"
 if [ -n "$VENTOY" ]; then
     note "Ventoy partition is $VENTOY"
     MP="$(lsblk -no MOUNTPOINT "$VENTOY" 2>/dev/null | head -1)"
-    if [ -z "$MP" ]; then
+    if [ -n "$MP" ]; then
+        note "already mounted at $MP"
+    else
         mkdir -p /mnt/trace
         if mount "$VENTOY" /mnt/trace 2>/dev/null; then
             MP=/mnt/trace
             note "mounted it at /mnt/trace"
         else
-            note "could not mount it"
+            # Ventoy holds the partition open, so a second claim on it is
+            # refused outright. A loop device opens the same partition
+            # without claiming it exclusively, and mounts.
+            note "a direct mount was refused - the partition is held open"
+            LOOP="$(losetup -f --show "$VENTOY" 2>/dev/null || true)"
+            if [ -n "$LOOP" ] && mount "$LOOP" /mnt/trace 2>/dev/null; then
+                MP=/mnt/trace
+                note "mounted it at /mnt/trace through $LOOP"
+            else
+                note "could not mount it, by either route"
+            fi
         fi
-    else
-        note "already mounted at $MP"
     fi
     [ -n "$MP" ] && [ -w "$MP" ] && OUT="$MP/gsp-trace"
 fi
-# Fall back to any other mounted volume - but only if it sits on a
-# REMOVABLE disk.  A live session can auto-mount the computer's internal
+
+# Fall back to anything else already mounted - but only if it sits on a
+# REMOVABLE disk. A live session can auto-mount the computer's internal
 # Windows partitions, and this must never write to one of those.
 if [ -z "$OUT" ]; then
-    for d in /run/media/*/*; do
+    for d in /run/media/*/* /mnt/*; do
         [ -d "$d" ] && [ -w "$d" ] || continue
+        case "$d" in /mnt/trace) continue ;; esac
         if removable "$d"; then
             OUT="$d/gsp-trace"
             note "using $d (removable)"
@@ -66,25 +94,29 @@ if [ -z "$OUT" ]; then
         note "skipping $d - it is on a fixed disk, not a removable one"
     done
 fi
+
 if [ -z "$OUT" ]; then
     OUT=/tmp/gsp-trace
     note "NOTHING WRITABLE FOUND - writing to $OUT, which is RAM."
     note "Copy it off before shutting down or the capture is lost."
 fi
-mkdir -p "$OUT" || die "cannot create $OUT"
 
-# Last line of defence.  Whatever route got us here, refuse to write to a
-# fixed disk - that would mean the computer's own Windows drive.
+# Check before creating anything. A wrong answer here must leave nothing
+# behind on a disk we were told not to touch, so this cannot come after
+# the mkdir - which is the mistake the first version of this script made.
 case "$OUT" in
     /tmp/*) ;;                         # RAM in a live session, fine
-    *) removable "$OUT" || die "$OUT is on a fixed disk, not the USB stick.
-     Refusing to write there.  Nothing on the computer's own drive should
-     be touched by this.  Plug the Ventoy stick in and run this again." ;;
+    *) removable "$OUT" || removable "$(dirname "$OUT")" \
+        || die "$OUT is on a fixed disk, not the USB stick.
+     Refusing to write there. Nothing on the computer's own drive should
+     be touched by this. Plug the Ventoy stick in and run this again." ;;
 esac
+
+mkdir -p "$OUT" || die "cannot create $OUT"
 note "results go to $OUT"
 
-# Keep our own log beside the trace.  If nouveau takes over the
-# framebuffer and the terminal goes with it, the script carries on and
+# Keep our own log beside the trace, from here on. If nouveau takes over
+# the framebuffer and the terminal goes with it, the script carries on and
 # the log on the stick says what happened.
 exec > >(tee -p -i "$OUT/capture-log.txt") 2>&1
 trap '' PIPE
