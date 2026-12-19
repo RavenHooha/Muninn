@@ -1912,13 +1912,24 @@ different. Without it, "no interrupt arrived" and "no interrupt was
 raised" are the same observation, and telling those apart is most of
 what an interrupt driver needs to know.
 
-It has not worked yet. The first attempt picked a vector in a leaf that
-read zero, reasoning that a quiet leaf cannot be confused with an
-engine's traffic - and nothing on this part appears to be wired to that
-bit, so the leaf was quiet for the same reason the trigger had nothing
-to raise. The candidates now come from the card's table, firmware
-processor first. The MSI itself is programmed and the capability reads
-back enabled; nothing has crossed it.
+The first attempt picked a vector in a leaf that read zero, reasoning
+that a quiet leaf cannot be confused with an engine's traffic - and
+nothing on this part is wired to that bit, so the leaf was quiet for the
+same reason the trigger had nothing to raise. With the candidates taken
+from the card's own table instead, every link is confirmed separately:
+the leaf latches a disabled vector, the enables gate `TOP` and not the
+latch, `LEAF` is write-one-to-clear, a self-addressed interrupt proves
+the IDT entry and handler are live without the card taking part,
+enabling puts the subtree in `TOP`, the card's MSI reaches the local
+APIC, and the handler clears what woke it. Two host interrupts, two
+service passes, one empty, and the empty one is the self-addressed test.
+
+So an MSI from this card reaches this host, and AMD-Vi is not blocking
+it. What has not happened is the firmware announcing a message of its
+own: the vector has fired once in two boots and that once was this
+driver raising it by hand. nouveau masks every interrupt on that falcon
+off and polls, and so does this; whether unmasking `SWGEN0` routes a
+queue message into leaf 4 bit 27 is the next experiment.
 
 The firmware boot itself still polls, with interrupts off, deliberately:
 an interrupt taken between a sequencer message and its first operation

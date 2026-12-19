@@ -419,6 +419,19 @@ serial line and a USB write from between the message and operation one
 is the only change, and it took the sequence from failing on its first
 operation to performing all 417.
 
+**Measured properly two boots later**, once the print was stamped where
+the span ends rather than where it is printed:
+
+```text
+Operation one began 3 us after the message was read, and all of them
+took 565048 us.
+```
+
+Three microseconds against a window the firmware holds for about ten
+thousand. And the 565,048 is the same number the broken print was
+reporting - the whole sequence, whose four falcon steps reset and reload
+the processor through the booter.
+
 ### What is still not explained
 
 The interrupt tree is still unserviced and `intr leaf 4` reads
@@ -553,21 +566,70 @@ a disabled vector latches; writing zero does not clear it and writing
 the bit does; `TOP` stays silent while it is disabled and names the
 subtree once it is enabled; and then the message arrives.
 
-**The first attempt at it did not latch**, and the reason appears to be
-the choice of vector. It picked vector 95 - leaf 2 bit 31 - on the
-reasoning that a leaf reading zero cannot be confused with an engine's
-traffic. But the table above lists leaf 2's real vectors as bits 0 and
-8, and nothing on this part appears to be wired to bit 31: a vector no
-source implements is one the trigger has nothing to raise. So the leaf
-was quiet for the same reason the trigger failed.
+**The first attempt at it did not latch**, and the reason was the choice
+of vector. It picked vector 95 - leaf 2 bit 31 - on the reasoning that a
+leaf reading zero cannot be confused with an engine's traffic. But the
+table above lists leaf 2's real vectors as bits 0 and 8, and nothing on
+this part is wired to bit 31: a vector no source implements is one the
+trigger has nothing to raise. The leaf was quiet for the same reason the
+trigger failed, and the reasoning picked the one bit guaranteed not to
+work.
 
-The test now takes its candidates from the table, firmware processor
-first, and reports each one that does not latch instead of stopping. Of
-the three things that boot could have told us - the registers behave as
-documented, an MSI from this card can reach the host, and the firmware's
-vector - it answered the third and left the first two open. The MSI is
-programmed and the capability reads back enabled (`address 0xfee00000
-data 0x0051 control 0x0081`); nothing has yet crossed it.
+With the candidates taken from the card's own table instead, the whole
+path is proven:
+
+```text
+testing delivery, 15 vector(s) to try:
+  vector 155 latched while disabled - leaf 4 reads 0x08000040.
+    and top still reads 0x00000000 - a latched vector that is not
+      enabled does not reach it.
+    write-one-to-clear confirmed: a zero left it alone and the bit
+      cleared it.
+    a self-addressed interrupt on 0x51 arrived, so the vector, the idt
+      entry and the handler are live.
+    armed and triggered: top reads 0x00000004 and names subtree 2
+    it arrived after 0 us - 1 event(s) on vector 155, 1 service pass(es)
+    and the handler cleared it: leaf 4 reads 0x00000040, top reads
+      0x00000000.
+```
+
+Seven links, each confirmed separately: the leaf latches a disabled
+vector, the enables gate `TOP` and not the latch, `LEAF` is
+write-one-to-clear, the IDT entry and handler are live, enabling puts
+the subtree in `TOP`, the card's MSI reaches the local APIC, and the
+handler clears what woke it. The accounting closes exactly - two host
+interrupts on `0x51`, two service passes, one of them empty, and the
+empty one is the self-addressed test.
+
+So **an MSI from this card does reach this host**, and AMD-Vi is not
+blocking it.
+
+### What still does not arrive: the firmware's own messages
+
+The tree works and the firmware processor's vector is armed, and across
+two boots of GSP-RM answering RPCs it has fired **once** - when this
+driver raised it by hand. `SET_GUEST_SYSTEM_INFO` was sent and answered
+after the vector was armed and did not raise it.
+
+The trace says why, or close to it. In 30,913 accesses nouveau touches
+the GSP falcon's own interrupt registers three times:
+
+```text
+W 0x0110004 = 0x00000040   IRQSCLR, clearing SWGEN0, once
+W 0x0110014 = 0xffffffff   IRQMCLR, masking every interrupt off, twice
+```
+
+and never reads `IRQSTAT`. So the working driver masks that falcon's
+interrupts off and polls the message queue in memory, which is what this
+driver does too, and neither one has ever had a queue message announce
+itself. Our own `IRQMASK` reads `0x01000000` - bit 24, not bit 6 - so
+`SWGEN0` is masked here as well.
+
+Whether unmasking it routes a queue message into leaf 4 bit 27 is an
+open question and the next experiment. It goes beyond what nouveau does,
+which is a reason for care and not a reason against: a host that wants
+the card running alongside everything else cannot spend a core on a
+queue pointer forever.
 
 ### What it is not
 
