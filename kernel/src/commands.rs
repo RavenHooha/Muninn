@@ -5191,9 +5191,24 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
         // holds whatever the firmware left there and the real driver
         // does not act on it. Said here so the next reader does not
         // spend the same half hour.
-        crate::println!("    {} ({:#x}), {} bytes, result {:#x} ({})",
+        //
+        // Still true, and it is about what the *host* does, which is a
+        // narrower claim than it reads as. It says 0x59 is not a signal
+        // we are meant to act on. It does not say the firmware is
+        // healthy. The thing that says otherwise is MAILBOX0, printed
+        // below: ours holds 0x00000502 where nouveau's holds zero and
+        // then 0x80000000, and that value appears nowhere in 111
+        // mailbox accesses in a trace of nouveau booting this card.
+        //
+        // The mailboxes are printed with every message so that the one
+        // 0x502 first appears with can be named. After the booter they
+        // read zero; by the sequencer's first poll they do not.
+        let mbox0 = card.read(crate::gsp::GSP.at(crate::gsp::regs::falcon::MAILBOX0));
+        let mbox1 = card.read(crate::gsp::GSP.at(crate::gsp::regs::falcon::MAILBOX1));
+        crate::println!("    {} ({:#x}), {} bytes, result {:#x} ({}), \
+            mailboxes {:#010x} {:#010x}",
             recv::name(function), function, length, result,
-            send::result_name(result));
+            send::result_name(result), mbox0, mbox1);
         if recv::is_event(function) && length as usize > rpc::BYTES
             && length as usize <= rpc::BYTES + 16 {
             // Short events carry a word or two. GSP_SEND_USER_SHARED_DATA
@@ -5928,6 +5943,29 @@ fn read_the_firmware_s_log(card: &crate::nvidia::Card, regions_at: u64) {
                 line.push_str(&alloc::format!("{:02x} ", b));
             }
             crate::println!("    {:#06x}  {}", from, line);
+        }
+
+        // The whole buffer, onto the volume.
+        //
+        // Four rows of sixteen bytes is sixty-four of nine thousand -
+        // and this is the firmware's own account of what it did and
+        // why it stopped. On the boot that found GSP_INIT_DONE
+        // answering NV_ERR_OPERATING_SYSTEM, LOGRM held 369 records
+        // and we read four lines of it. The decoder for these needs
+        // the firmware's log metadata, which is a separate job; what
+        // is not a separate job is keeping the bytes, so that when
+        // there is a decoder there is something to decode, and so one
+        // boot can be held against another.
+        //
+        // Written whole rather than trimmed to the last non-zero byte:
+        // a record that ends in zeroes is still a record, and the
+        // trimming is what makes the span arithmetic above uncertain.
+        let name = alloc::format!("{}.BIN", tag);
+        match crate::vfs::write(&name, log) {
+            Some(vol) => crate::println!("    all {} bytes saved to {} on {}",
+                log.len(), name, vol),
+            None => crate::println!("    {} could not be written - no writable \
+                volume", name),
         }
     }
 }
