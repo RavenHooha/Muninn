@@ -4554,6 +4554,79 @@ pub mod control {
     }
 }
 
+/// The pushbuffer: what actually goes down the channel.
+///
+/// Everything in here is encoding, no I/O - the format of a method
+/// header, of a GPFIFO entry, and of the one method sequence this
+/// driver knows how to say: *write this value to this address and tell
+/// me when you have*. All of it from `clc56f.h` at 535.183.01, read
+/// rather than remembered, because this class carries **two** semaphore
+/// method families with opposite encodings - `SEMAPHORED`'s RELEASE is
+/// 0x2 and its WFI field reads EN=0/DIS=1, while `SEM_EXECUTE`'s
+/// RELEASE is 0x1 and its WFI field reads DIS=0/EN=1. Two research
+/// agents each brought back one family as "the" encoding, and only
+/// their disagreement sent anyone to the header. This driver uses the
+/// `SEM_ADDR_LO..SEM_EXECUTE` family at 0x5c-0x6c.
+pub mod gpfifo {
+    /// A method header: `SEC_OP_INC_METHOD` in bits 31:29, the count
+    /// of data words in 28:16, the subchannel in 15:13, and the method
+    /// address **divided by four** in 11:0. Incrementing, so `count`
+    /// consecutive methods take `count` data words after this one.
+    pub fn header(method: u32, count: u32, subchannel: u32) -> u32 {
+        (1 << 29) | (count << 16) | (subchannel << 13) | (method >> 2)
+    }
+
+    /// The host semaphore methods. Host methods: the PBDMA itself
+    /// executes them, no engine involved, which is what makes a
+    /// semaphore release the first thing worth submitting - it tests
+    /// the whole road (ring, fetch, method decode, address
+    /// translation, memory write) with no engine on the far end to be
+    /// wrong about.
+    pub const SEM_ADDR_LO: u32 = 0x5c;
+    pub const SEM_ADDR_HI: u32 = 0x60;
+    pub const SEM_PAYLOAD_LO: u32 = 0x64;
+    pub const SEM_PAYLOAD_HI: u32 = 0x68;
+    pub const SEM_EXECUTE: u32 = 0x6c;
+
+    /// `SEM_EXECUTE` for a plain 32-bit release: OPERATION_RELEASE is
+    /// **0x1** in bits 2:0 (not the 0x2 of the other family), WFI
+    /// disabled (0 in bit 20 - there is no engine work to wait for),
+    /// 32-bit payload (0 in bit 24), no timestamp (0 in bit 25).
+    pub const EXECUTE_RELEASE: u32 = 0x1;
+
+    /// The five data words of a release, in method order. The address
+    /// is split low/high with the low word's bottom two bits clear -
+    /// the field is 31:2 - and the high field is eight bits, which
+    /// also says how big an address the hardware will take: 40 bits.
+    pub fn release(semaphore_va: u64, payload: u32) -> [u32; 6] {
+        [
+            header(SEM_ADDR_LO, 5, 0),
+            (semaphore_va & 0xffff_fffc) as u32,
+            ((semaphore_va >> 32) & 0xff) as u32,
+            payload,
+            0,
+            EXECUTE_RELEASE,
+        ]
+    }
+
+    /// A GPFIFO entry: 64 bits naming a pushbuffer segment.
+    ///
+    /// The low word is the segment's address, bits 31:2, with bit 0 as
+    /// FETCH_UNCONDITIONAL = 0. The high word is address bits 39:32 in
+    /// 7:0, the length **in words** in 30:10, LEVEL_MAIN = 0 in bit 9
+    /// and SYNC_PROCEED = 0 in bit 31.
+    pub fn entry(pushbuffer_va: u64, words: u32) -> (u32, u32) {
+        ((pushbuffer_va & 0xffff_fffc) as u32,
+         (((pushbuffer_va >> 32) & 0xff) as u32) | (words << 10))
+    }
+
+    /// Where the two ring pointers live inside USERD. `GPGet` the
+    /// hardware's, read-only to us; `GPPut` ours. Both are entry
+    /// indices, not byte offsets.
+    pub const GP_GET: usize = 0x88;
+    pub const GP_PUT: usize = 0x8c;
+}
+
 /// Check the byte layouts that a boot cannot check for us.
 ///
 /// Every structure in this file is a set of offsets copied out of a
@@ -4718,6 +4791,27 @@ pub fn check_the_layouts() {
               == (control::dma::APERTURE_SYSMEM_COHERENT
                   | control::dma::ALL_CHANNELS),
            "physAddress is 8-aligned, so numEntries is at 8 and hVASpace at 16");
+
+    // ---- the pushbuffer encodings -------------------------------------
+    record("a method header packs the way the class says",
+           gpfifo::header(gpfifo::SEM_ADDR_LO, 5, 0)
+           == (1 << 29) | (5 << 16) | 0x17,
+           "SEC_OP_INC_METHOD, five words, subchannel 0, address 0x5c/4");
+    let words = gpfifo::release(0x20_0000_0800, 0x600d_f00d);
+    record("a release is six words in method order",
+           words == [(1 << 29) | (5 << 16) | 0x17, 0x800, 0x20,
+                     0x600d_f00d, 0, 1],
+           "address split 31:2 and 39:32, payload low then high, then \
+            EXECUTE with OPERATION_RELEASE = 1 - the 0x5c family, not the \
+            0x10 family whose RELEASE is 2");
+    let (lo, hi) = gpfifo::entry(0x20_0000_0400, 6);
+    record("a ring entry names the segment and its length",
+           lo == 0x400 && hi == 0x20 | (6 << 10),
+           "FETCH_UNCONDITIONAL, LEVEL_MAIN, SYNC_PROCEED all zero; length \
+            counted in words at 30:10");
+    record("the ring pointers are where the control structure says",
+           gpfifo::GP_GET == 0x88 && gpfifo::GP_PUT == 0x8c,
+           "GPGet at 0x88 read-only, GPPut at 0x8c ours, both entry indices");
 
     // ---- the flag that makes that call legal at all ------------------
     record("shared management is bit 2",

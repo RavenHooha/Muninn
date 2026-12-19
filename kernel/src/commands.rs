@@ -5897,7 +5897,8 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                 build_a_channel(card, block_at, plan, link, regions_at,
                                 app_version, &memory, vaspace,
                                 memory.shared_va + shared_page::RING_AT,
-                                alloc::ENGINE_COPY0, runlist, usermode);
+                                alloc::ENGINE_COPY0, runlist, usermode,
+                                handed);
 
                 if handed {
                     // Before the space goes, take the root back - the
@@ -6837,6 +6838,132 @@ mod shared_page {
     pub const SEMAPHORE_AT: u64 = 2048;
 }
 
+/// Ask the GPU to write one word into host memory, and watch for it.
+///
+/// The first work this driver has ever submitted. Five methods -
+/// semaphore address low and high, payload low and high, and an
+/// execute whose operation is RELEASE - written into the pushbuffer,
+/// one ring entry naming them, `GPPut` moved from 0 to 1, and the
+/// doorbell rung with the token the firmware itself handed back.
+///
+/// A host semaphore release is the smallest possible round trip
+/// through everything built this week: the PBDMA has to fetch the ring
+/// entry from host memory (through our page tables), fetch the methods
+/// (same), decode them, translate the semaphore's address (same
+/// tables, third address), and write the payload back into host
+/// memory. No engine is involved - the PBDMA executes semaphore
+/// methods itself - so there is nothing on the far end to be
+/// misconfigured. If a word arrives, the whole road is real. If it
+/// does not, the two ring pointers say how far it got: a `GPGet` still
+/// at zero means the doorbell or the schedule, a `GPGet` at one with
+/// no payload means the methods were fetched and the write never
+/// landed - a translation problem, and the firmware will say so with
+/// an `RC_TRIGGERED` on the message queue, which the teardown's next
+/// queue walk will surface.
+fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
+                       usermode: u32, token: u32) -> bool {
+    use crate::gsp::gpfifo;
+    use core::sync::atomic::{fence, Ordering};
+
+    /// Worth recognising in a hex dump, and not mistakable for an
+    /// address or a count.
+    const PAYLOAD: u32 = 0x600d_f00d;
+
+    let sem_va = memory.shared_va + shared_page::SEMAPHORE_AT;
+    let push_va = memory.shared_va + shared_page::PUSH_AT;
+    let words = gpfifo::release(sem_va, PAYLOAD);
+
+    crate::println!("    submitting a semaphore release: write {:#010x} to \
+        {:#x}, said in {} words at {:#x}", PAYLOAD, sem_va, words.len(),
+        push_va);
+    crate::println!("      {:#010x} {:#010x} {:#010x} {:#010x} {:#010x} \
+        {:#010x}", words[0], words[1], words[2], words[3], words[4],
+        words[5]);
+
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    let userd = memory.userd.at.as_mut_ptr::<u8>();
+    unsafe {
+        // The methods, then the ring entry that names them, then a
+        // zero where the payload will land - all in the one uncached
+        // page, so every write below is already visible to the device
+        // when it looks.
+        let push = base.add(shared_page::PUSH_AT as usize) as *mut u32;
+        for (n, word) in words.iter().enumerate() {
+            core::ptr::write_volatile(push.add(n), *word);
+        }
+        let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
+        let ring = base.add(shared_page::RING_AT as usize) as *mut u32;
+        core::ptr::write_volatile(ring, lo);
+        core::ptr::write_volatile(ring.add(1), hi);
+        let sem = base.add(shared_page::SEMAPHORE_AT as usize) as *mut u32;
+        core::ptr::write_volatile(sem, 0);
+        fence(Ordering::SeqCst);
+
+        // The hardware's half begins here: GPPut says entry 0 is
+        // ready, the doorbell says look.
+        let put = userd.add(gpfifo::GP_PUT) as *mut u32;
+        core::ptr::write_volatile(put, 1);
+        fence(Ordering::SeqCst);
+    }
+    card.write(usermode as u64 + DOORBELL_IN_USERMODE as u64, token);
+    crate::println!("      GPPut 0 -> 1, doorbell {:#x} rung with token \
+        {:#010x}", usermode + DOORBELL_IN_USERMODE as u32, token);
+
+    // And watch. Two things can move, in order: GPGet when the PBDMA
+    // has fetched the entry, and the payload when the release has
+    // executed. Both are plain uncached reads from here.
+    let began = crate::time::cycles();
+    let mut fetched_at = None;
+    loop {
+        let get = unsafe {
+            core::ptr::read_volatile(userd.add(gpfifo::GP_GET) as *const u32)
+        };
+        if get != 0 && fetched_at.is_none() {
+            fetched_at = Some(crate::time::us_since(began));
+        }
+        let sem = unsafe {
+            core::ptr::read_volatile(
+                base.add(shared_page::SEMAPHORE_AT as usize) as *const u32)
+        };
+        if sem == PAYLOAD {
+            let took = crate::time::us_since(began);
+            crate::println!("      **the card wrote back.** {:#010x} is in \
+                host memory at {:#x}, {} us after the doorbell{}", sem,
+                sem_va, took,
+                match fetched_at {
+                    Some(f) => alloc::format!(", GPGet moved at {} us", f),
+                    None => alloc::string::String::from(
+                        ", GPGet moving between polls"),
+                });
+            crate::println!("      every link held: the ring entry was \
+                fetched through this kernel's page tables, five methods \
+                were decoded, a third address was translated, and the \
+                write came back through the same tables. The GPU does \
+                what this kernel asks.");
+            return true;
+        }
+        if crate::time::ms_since(began) > 2000 {
+            let get = unsafe {
+                core::ptr::read_volatile(
+                    userd.add(gpfifo::GP_GET) as *const u32)
+            };
+            crate::println!("      nothing after 2000 ms: GPGet {}, the \
+                semaphore reads {:#010x}.", get, sem);
+            crate::println!("      {}", match (get, fetched_at) {
+                (0, _) => "GPGet never moved, so the PBDMA never fetched \
+                    the entry - the doorbell, the token, or the schedule.",
+                _ => "GPGet moved and the write never landed - the methods \
+                    were fetched and the semaphore address did not \
+                    translate. If the firmware noticed, an RC_TRIGGERED \
+                    will surface on the next queue walk, which the \
+                    teardown below does.",
+            });
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Build a channel, bind an engine to it, and put it on a runlist.
 ///
 /// Everything here is route-agnostic on purpose: it is handed an
@@ -6870,7 +6997,8 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                    plan: &crate::gsp::shared::Plan, link: &mut Link,
                    regions_at: u64, app_version: u32,
                    memory: &ChannelMemory, vaspace: u32, ring_va: u64,
-                   engine: u32, runlist: u32, usermode: u32) -> bool
+                   engine: u32, runlist: u32, usermode: u32,
+                   ring_is_mapped: bool) -> bool
 {
     use crate::gsp::alloc::{self, channel, copy_engine};
     use crate::gsp::{control, send};
@@ -7022,14 +7150,58 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
 
     if good {
         crate::println!("    so there is a channel on runlist {}, with a copy \
-            engine on it, scheduled. Its doorbell is {:#x} and the token that \
-            rings it is {:#010x}.", runlist,
-            usermode + DOORBELL_IN_USERMODE as u32,
-            (runlist << 16) | CHANNEL_ID);
-        crate::println!("    nothing has been submitted to it. An empty ring \
-            on a live runlist is the right place to stop: it says the \
-            firmware built a real channel without asking the GPU to fetch \
-            from a mapping that is still an open question.");
+            engine on it, scheduled.", runlist);
+
+        // The doorbell token, asked rather than computed. The formula
+        // on this part is believed to be (runlist << 16) | channel id,
+        // but the firmware hands the real one back through a control
+        // on the channel itself, and a constant that could have been a
+        // question is how this driver has lost most of its days.
+        const GET_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
+        let computed = (runlist << 16) | CHANNEL_ID;
+        let mut token = computed;
+        let mut call = [0u8; control::BYTES + 4];
+        if let Some(len) = control::build(&mut call, alloc::OUR_CLIENT,
+                                          CHANNEL, GET_WORK_SUBMIT_TOKEN,
+                                          &[0u8; 4]) {
+            if let Some((_, r)) = ask_the_firmware(card, block_at, plan, link,
+                                                   regions_at, app_version,
+                                                   send::GSP_RM_CONTROL,
+                                                   &call[..len], 8000) {
+                match control::answer(&r) {
+                    Some((0, answer)) => {
+                        if let Some(t) = answer.get(..4)
+                            .and_then(|b| b.try_into().ok())
+                            .map(u32::from_le_bytes)
+                        {
+                            crate::println!("      the firmware says the work \
+                                submit token is {:#010x}{}", t,
+                                if t == computed {
+                                    " - the same number the formula gives"
+                                } else {
+                                    " - NOT what the formula gives, so the \
+                                     formula is wrong and the firmware wins"
+                                });
+                            token = t;
+                        }
+                    }
+                    Some((status, _)) => crate::println!("      the token \
+                        could not be asked for: {:#010x} ({}) - falling back \
+                        to the computed {:#010x}", status,
+                        send::result_name(status), computed),
+                    None => {}
+                }
+            }
+        }
+
+        if ring_is_mapped {
+            good &= release_a_semaphore(card, memory, usermode, token);
+        } else {
+            crate::println!("    nothing will be submitted to it: its ring \
+                address is not mapped, because the page directory handover \
+                was refused. The channel structure itself is still the \
+                test.");
+        }
     }
 
     // ---- and take it down --------------------------------------------
