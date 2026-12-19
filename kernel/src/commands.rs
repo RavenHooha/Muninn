@@ -7631,6 +7631,45 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
             {:#x} ({}), mailboxes {:#010x} {:#010x}",
             recv::name(function), function, length, result,
             send::result_name(result), mbox0, mbox1));
+        // The two fault events, decoded rather than named. RC_TRIGGERED
+        // carries five words - engine, channel, exception type, scope,
+        // partition - and the exception type is the fault's class.
+        // OS_ERROR_LOG carries the same Xid string the vendor's driver
+        // prints to dmesg, which on an MMU fault names the faulting
+        // address in text.
+        if function == 0x1004 && length as usize >= rpc::BYTES + 16 {
+            let body = element::RPC + rpc::BYTES;
+            let except = word(body + 8);
+            out.push(alloc::format!("      engine {}, channel {}, exception \
+                {} ({}), scope {}", word(body), word(body + 4), except,
+                match except {
+                    13 => "GR exception",
+                    31 => "FIFO: MMU fault",
+                    32 => "PBDMA error",
+                    38 => "FIFO: idle timeout",
+                    _ => "see ROBUST_CHANNEL_* for the name",
+                },
+                word(body + 12)));
+        }
+        if function == 0x1006 && length as usize > rpc::BYTES + 12 {
+            let body = element::RPC + rpc::BYTES;
+            out.push(alloc::format!("      exception {}, runlist {}, \
+                channel {}", word(body), word(body + 4), word(body + 8)));
+            let from = body + 12;
+            let to = (element::RPC + length as usize).min(from + 256);
+            let mut text = alloc::string::String::new();
+            for &b in &bytes[from..to] {
+                if b == 0 {
+                    break;
+                }
+                text.push(if (0x20..0x7f).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                });
+            }
+            out.push(alloc::format!("      \"{}\"", text));
+        }
         if recv::is_event(function) && length as usize > rpc::BYTES
             && length as usize <= rpc::BYTES + 16 {
             // Short events carry a word or two. GSP_SEND_USER_SHARED_DATA
