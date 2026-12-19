@@ -6625,6 +6625,26 @@ static TREE_VECTOR: core::sync::atomic::AtomicU32 =
 /// so that zero means "not known yet" and vector zero is still sayable.
 static GSP_VECTOR: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
+/// Where the card is in configuration space, packed, plus one in the
+/// top byte so that 00:00.0 is not mistaken for "not set".
+///
+/// Kept here rather than threaded through the firmware boot: the
+/// delivery test runs after GSP-RM has answered, and the four functions
+/// between it and the command that has the device all exist for other
+/// reasons.
+static TREE_DEVICE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+fn tree_device() -> Option<crate::pci::Address> {
+    match TREE_DEVICE.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        packed => Some(crate::pci::Address {
+            bus: (packed >> 16) as u8,
+            device: (packed >> 8) as u8,
+            function: packed as u8,
+        }),
+    }
+}
 
 pub fn gsp_vector() -> Option<usize> {
     match GSP_VECTOR.load(core::sync::atomic::Ordering::Relaxed) {
@@ -6732,6 +6752,8 @@ fn bring_up_the_tree(card: &crate::nvidia::Card, d: &crate::pci::Device)
     }
 
     TREE_VECTOR.store(vector as u32, Ordering::SeqCst);
+    TREE_DEVICE.store((1 << 24) | ((d.at.bus as u32) << 16)
+        | ((d.at.device as u32) << 8) | d.at.function as u32, Ordering::SeqCst);
     Some(vector)
 }
 
@@ -6842,6 +6864,28 @@ fn test_the_tree(card: &crate::nvidia::Card, vector: u8, candidates: &[usize]) {
     crate::println!("      write-one-to-clear confirmed: a zero left it alone \
         and the bit cleared it.");
 
+    // Before asking the card to deliver anything: can anything be
+    // delivered to this vector at all?
+    //
+    // A self-addressed interrupt from the local APIC enters the same
+    // IDT entry the card's message would, runs the same handler, and
+    // increments the same counter - without the card, the PCI fabric or
+    // the IOMMU being involved. So it splits the delivery chain in half
+    // at the one point where the halves have different owners.
+    //
+    // If this does not arrive, nothing the card does can, and the card
+    // is innocent. If it does and the card's message does not, then
+    // everything from the IDT inwards works and the message is being
+    // lost between the card and the local APIC - which on this machine
+    // means the capability, bus mastering, or AMD-Vi.
+    if !prove_the_vector_is_live(vector) {
+        crate::println!("      so nothing is asked of the card: a message it \
+            sent correctly would be lost in the same place.");
+        nvintr::disarm(card, test);
+        card.write(nvintr::leaf(index), bit);
+        return;
+    }
+
     // Arm it, trigger it, and see whether it arrives.
     nvintr::arm(card, test);
     let passes = nvintr::passes();
@@ -6884,6 +6928,7 @@ fn test_the_tree(card: &crate::nvidia::Card, vector: u8, candidates: &[usize]) {
         crate::println!("      the card still holds leaf {} at {:#010x} and top \
             at {:#010x}", index, card.read(nvintr::leaf(index)),
             card.read(nvintr::TOP));
+        where_was_it_lost(vector);
     } else {
         crate::println!("      it arrived after {} us - {} event(s) on vector \
             {}, {} service pass(es), {} of them with nothing of ours in them.",
@@ -7141,6 +7186,113 @@ fn what_the_tree_did(card: &crate::nvidia::Card) {
             ours {:#010x}", index, seen, last, ours);
     }
     show_the_tree(card);
+}
+
+/// Whether an interrupt on this vector reaches the handler at all.
+///
+/// Sent by the local APIC to itself. The card, the PCI fabric and the
+/// IOMMU take no part, so a failure here is this kernel's and a success
+/// means everything from the IDT entry inwards is working.
+fn prove_the_vector_is_live(vector: u8) -> bool {
+    let before = crate::interrupts::firings(vector);
+    let was_listening = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::enable();
+    crate::apic::ipi_fixed(crate::apic::id(), vector);
+    let began = crate::time::cycles();
+    while crate::interrupts::firings(vector) == before
+        && crate::time::us_since(began) < 10_000
+    {
+        core::hint::spin_loop();
+    }
+    if !was_listening {
+        x86_64::instructions::interrupts::disable();
+    }
+    let arrived = crate::interrupts::firings(vector) - before;
+    if arrived == 0 {
+        crate::println!("      a self-addressed interrupt on {:#04x} did not \
+            arrive in 10000 us, so the idt entry, the vector or this core's \
+            apic is wrong.", vector);
+        return false;
+    }
+    // The handler will have run a tree pass and found nothing of ours,
+    // which counts as an empty pass. Said here so that the count is not
+    // read later as the card misbehaving.
+    crate::println!("      a self-addressed interrupt on {:#04x} arrived, so \
+        the vector, the idt entry and the handler are live. One of the empty \
+        passes below is this.", vector);
+    true
+}
+
+/// Where a message that did not arrive was lost.
+///
+/// Three readings, each of which rules out a different half of the
+/// chain. None of them is conclusive alone; between them they say which
+/// end to look at next.
+fn where_was_it_lost(vector: u8) {
+    // Did the message land on a different vector? The data field is
+    // written as one dword with the top half preserved, and getting
+    // that wrong puts the vector somewhere this driver is not looking.
+    let mut elsewhere = false;
+    for index in 0..crate::interrupts::DEVICE_COUNT {
+        let v = crate::interrupts::DEVICE_FIRST + index as u8;
+        if v == vector {
+            continue;
+        }
+        let n = crate::interrupts::firings(v);
+        if n > 0 {
+            crate::println!("      vector {:#04x} has taken {} interrupt(s) - \
+                not ours, but worth knowing while one of ours is missing.",
+                v, n);
+            elsewhere = true;
+        }
+    }
+    if !elsewhere {
+        crate::println!("      no other device vector has taken anything, so \
+            the message did not simply land somewhere else.");
+    }
+
+    let Some(at) = tree_device() else { return };
+
+    // Did the card try and get refused? The status half of the command
+    // register latches a master abort, which is what a write the
+    // fabric would not carry looks like from the card's side.
+    let status = (at.read(0x04) >> 16) & 0xFFFF;
+    crate::println!("      the card's status register reads {:#06x}", status);
+    for (bit, what) in [(13u32, "master abort"), (12, "target abort received"),
+                        (11, "target abort signalled"),
+                        (14, "system error signalled"),
+                        (15, "parity error detected")] {
+        if status & (1 << bit) != 0 {
+            crate::println!("        and bit {} is set - {}. The card tried and \
+                the write did not land.", bit, what);
+        }
+    }
+    if status & 0xF800 == 0 {
+        crate::println!("        no abort or error bits, so either the write \
+            landed and was dropped after the card, or the card never made it.");
+    }
+
+    // And what the capability holds now, read back rather than
+    // remembered, in case something has rewritten it.
+    if let Some(msi) = crate::msi::Msi::open(at) {
+        let (address, data, control) = msi.describe();
+        crate::println!("      its MSI capability now reads address {:#x} data \
+            {:#06x} control {:#06x}, {}", address, data, control,
+            if msi.is_enabled() { "still enabled" } else { "NO LONGER enabled" });
+        let want = 0xFEE0_0000u64 | ((crate::apic::id() as u64) << 12);
+        if address != want {
+            crate::println!("        which is not the {:#x} it was given.", want);
+        }
+        if data as u8 != vector {
+            crate::println!("        and its vector is {:#04x}, not the {:#04x} \
+                it was given.", data as u8, vector);
+        }
+    }
+    let command = at.read(0x04) & 0xFFFF;
+    if command & (1 << 2) == 0 {
+        crate::println!("      and bus mastering is off again, so the card \
+            cannot write anywhere.");
+    }
 }
 
 fn ask_it_a_question(card: &crate::nvidia::Card, block_at: u64,
