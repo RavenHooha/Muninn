@@ -8612,7 +8612,8 @@ fn a_call_to_the_firmware_is_framed_right() {
     let call: alloc::vec::Vec<u8> = (0..200u32).map(|n| (n * 7) as u8).collect();
     let mut buffer = alloc::vec![0xAAu8; 4 * 4096];
     let signature = send::SIGNATURE;
-    let Some(slots) = send::frame(&mut buffer, signature, 0x1234, 7, &call) else {
+    let Some(slots) = send::frame(&mut buffer, signature, 0x1234, 7,
+                                 send::Waiting::ForAnAnswer, &call) else {
         check::record("a call to the firmware is framed right", false,
             "a two hundred byte call would not frame");
         return;
@@ -8673,7 +8674,8 @@ fn a_call_to_the_firmware_is_framed_right() {
     // covers all of them and not just the first.
     let big: alloc::vec::Vec<u8> = (0..9000u32).map(|n| n as u8).collect();
     let mut wide = alloc::vec![0u8; 4 * 4096];
-    match send::frame(&mut wide, signature, 1, 1, &big) {
+    match send::frame(&mut wide, signature, 1, 1, send::Waiting::ForAnAnswer,
+                      &big) {
         Some(3) => {
             if !send::verify(&wide) {
                 trouble.push("a three slot element did not verify".into());
@@ -8690,7 +8692,8 @@ fn a_call_to_the_firmware_is_framed_right() {
 
     // And a buffer too small is refused rather than written past.
     let mut tiny = alloc::vec![0u8; 4096];
-    if send::frame(&mut tiny, signature, 1, 1, &big).is_some() {
+    if send::frame(&mut tiny, signature, 1, 1, send::Waiting::ForAnAnswer,
+                   &big).is_some() {
         trouble.push("a call was framed into a buffer too small for it".into());
     }
 

@@ -1989,13 +1989,35 @@ pub mod send {
         (sum >> 32) as u32 ^ sum as u32
     }
 
+    /// Which of the two sequence numbers a call puts in its RPC header.
+    ///
+    /// There are two, and they do not follow the same rule. The
+    /// element header's `seqNum` is a transport counter that advances
+    /// on every send, whatever the call is. The RPC header has its own
+    /// `sequence` field, and Open RM puts the counter there only for a
+    /// call it then waits on; a call it fires and forgets carries zero.
+    ///
+    /// `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` are the fire-and-forget
+    /// ones, and they are exactly the two we send before the firmware
+    /// is running. Writing the counter into both fields - which this
+    /// did until now - sent those two with inner sequences 0 and 1
+    /// where Open RM sends 0 for both.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Waiting {
+        /// A command whose answer is read back. The counter goes in.
+        ForAnAnswer,
+        /// Fire and forget. The RPC header carries zero.
+        NotAtAll,
+    }
+
     /// Lay a call into a buffer and return how many slots it took.
     ///
     /// `into` must be at least `slots(call.len())` slots long, and is
     /// zeroed first: the checksum covers the padding, so whatever was
     /// in that memory before would be part of it.
     pub fn frame(into: &mut [u8], signature: u32, function: u32,
-                 sequence: u32, call: &[u8]) -> Option<usize> {
+                 sequence: u32, waiting: Waiting, call: &[u8])
+                 -> Option<usize> {
         let slots = slots(call.len());
         let bytes = slots * PAGE as usize;
         if into.len() < bytes {
@@ -2018,11 +2040,17 @@ pub mod send {
         put(rpc::FUNCTION, function);
         put(rpc::RESULT, 0xFFFF_FFFF);
         put(rpc::RESULT_PRIVATE, 0xFFFF_FFFF);
-        put(rpc::SEQUENCE, sequence);
+        // The inner field, which is not the outer one.
+        put(rpc::SEQUENCE, match waiting {
+            Waiting::ForAnAnswer => sequence,
+            Waiting::NotAtAll => 0,
+        });
         into[at + rpc::BYTES..at + rpc::BYTES + call.len()].copy_from_slice(call);
 
         // Then the element's header around it, and the checksum last
-        // because it covers everything else.
+        // because it covers everything else. `seqNum` here is the
+        // transport counter and always carries it, however the RPC
+        // header above was filled in.
         into[element::SEQ_NUM..element::SEQ_NUM + 4]
             .copy_from_slice(&sequence.to_le_bytes());
         into[element::ELEM_COUNT..element::ELEM_COUNT + 4]

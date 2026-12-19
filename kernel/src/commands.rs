@@ -4745,14 +4745,22 @@ fn stuff_the_queue(d: &crate::pci::Device, block_at: u64) -> bool {
         ("the machine", send::GSP_SET_SYSTEM_INFO, &info[..info_len]),
         ("the registry", send::SET_REGISTRY, &table[..table_len]),
     ] {
-        let Some(used) = put_in_the_queue(command_at, write_ptr, write_ptr,
+        // The counter, not the write pointer. These two coincided
+        // here - one slot each, starting from zero - which is how they
+        // came to be the same argument, and they are not the same
+        // thing. After these two the firmware's counter stands at two,
+        // and that is the number the first command after the resume
+        // has to carry.
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let Some(used) = put_in_the_queue(command_at, write_ptr, sequence,
+                                          send::Waiting::NotAtAll,
                                           function, call)
         else {
             crate::println!("  {} would not go into the queue.", what);
             return false;
         };
-        crate::println!("    {} into slot {} as {} slot(s), {} bytes",
-            what, write_ptr, used, call.len());
+        crate::println!("    {} into slot {} as sequence {}, {} slot(s), \
+            {} bytes", what, write_ptr, sequence, used, call.len());
         write_ptr = crate::gsp::recv::advance(write_ptr, used as u32, slots);
     }
 
@@ -4771,7 +4779,8 @@ fn stuff_the_queue(d: &crate::pci::Device, block_at: u64) -> bool {
 ///
 /// Returns how many slots it took. Does not move the pointer - the
 /// caller does that, once, after everything is written.
-fn put_in_the_queue(command_at: u64, write_ptr: u32, sequence: u32, function: u32,
+fn put_in_the_queue(command_at: u64, write_ptr: u32, sequence: u32,
+                    waiting: crate::gsp::send::Waiting, function: u32,
                     call: &[u8]) -> Option<usize> {
     use crate::gsp::{send, tx, PAGE};
 
@@ -4796,7 +4805,8 @@ fn put_in_the_queue(command_at: u64, write_ptr: u32, sequence: u32, function: u3
     let element = unsafe {
         core::slice::from_raw_parts_mut(at as *mut u8, want * PAGE as usize)
     };
-    let used = send::frame(element, send::SIGNATURE, function, sequence, call)?;
+    let used = send::frame(element, send::SIGNATURE, function, sequence,
+                           waiting, call)?;
     if !send::verify(element) {
         return None;
     }
@@ -5805,10 +5815,18 @@ fn resume_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
     // after Booter Load. Both, then: it is the same value and the
     // write is idempotent.
     card.write(gsp.at(regs::falcon::OS), app_version);
-    // Its receive counter is believed to restart here, so ours does.
-    SEQUENCE.store(0, Ordering::Relaxed);
+    // The counter is NOT reset here any more.
+    //
+    // It used to be, on the belief that GSP-RM's receive counter
+    // restarts when CORE_RESUME restarts it - and the comment said
+    // "believed", which is what it was. Open RM describes `seqNum` as
+    // a transport counter that advances on every send, with nothing
+    // about a restart, and the two messages sent before the booter ran
+    // leave it at two. Resetting to zero made every command after the
+    // resume carry a number the firmware had already seen.
     crate::println!("      the firmware is running again, told it is version \
-        {:#x}. Counting sequences from zero again.", app_version);
+        {:#x}. The sequence counter stands at {} and is not reset.",
+        app_version, SEQUENCE.load(Ordering::Relaxed));
     true
 }
 
@@ -6100,8 +6118,77 @@ fn build_the_firmware_layout(card: &crate::nvidia::Card,
 /// when its own receive counter is believed to restart.
 static SEQUENCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-fn used_slots_of(call: &[u8]) -> u32 {
-    crate::gsp::send::slots(call.len()) as u32
+/// Whether the host can still write this block of registers.
+///
+/// Twice on this card a host write has been refused in silence - after
+/// the card's own firmware booted, and again after secure microcode ran
+/// on an engine. Pulled out of the send path so that a sweep which
+/// rings the doorbell several times still probes only once.
+///
+/// An mmiotrace of nouveau has since shown it ringing the same register
+/// with the same value 627 times, so this is no longer the open question
+/// it was. It is cheap and it is evidence, so it stays.
+fn probe_the_doorbells(card: &crate::nvidia::Card) {
+    use crate::gsp::regs;
+    // Is the host still allowed to write this register at all?
+    //
+    // Twice on this card a host write has been refused in silence -
+    // after the card's own firmware booted, and again after secure
+    // microcode ran on an engine. The booter is secure microcode and
+    // the processor resumed through it, so the doorbell being accepted
+    // is an assumption, and it is the assumption that stands between
+    // a call sitting unread in slot 2 and the firmware being poked
+    // about it.
+    //
+    // The header says this register is read-write and its field is
+    // readable, so a written value should come back. Tested on queue
+    // one, which nothing uses, rather than on queue zero, which is the
+    // one being rung - writing a value with a meaning into a register
+    // whose field is called ADDRESS is not a test, it is a second
+    // message.
+    // Every doorbell but the one being rung, each with a different
+    // pattern.
+    //
+    // One canary answers "is the block locked". Several answer a
+    // better question: whether queue zero is special. A block that
+    // refuses every write and a block where only the live queue
+    // behaves differently are different problems, and one register
+    // cannot tell them apart. There are eight of these -
+    // NV_PGSP_QUEUE_HEAD__SIZE_1 - and seven of them are unused.
+    //
+    // The pattern differs per queue so that a register echoing its
+    // neighbour's value, or every read returning the last thing
+    // written anywhere, shows up as itself rather than as success.
+    let mut taken = 0;
+    let mut refused = 0;
+    for n in 1..8u64 {
+        let at = crate::gsp::GSP.at(regs::engine::QUEUE_HEAD + n * 8);
+        let before = card.read(at);
+        let pattern = 0x5A5A_0000 | (n as u32) << 8 | n as u32;
+        card.write(at, pattern);
+        let echoed = card.read(at);
+        card.write(at, before);
+        if echoed == pattern {
+            taken += 1;
+        } else {
+            refused += 1;
+            crate::println!("    queue {} was written {:#010x} and reads {}",
+                n, pattern, crate::nvidia::show(echoed));
+        }
+    }
+    if refused == 0 {
+        crate::println!("    all {} unused doorbells took a host write and gave \
+            it back, so the block is not locked.", taken);
+    } else if taken == 0 {
+        crate::println!("    NONE of the {} unused doorbells took a host write. \
+            The ring below will do nothing, and that would be why a call sits \
+            unread.", refused);
+    } else {
+        crate::println!("    {} of the unused doorbells took a host write and {} \
+            did not, which is not a locked block and not a working one.",
+            taken, refused);
+    }
+
 }
 
 /// Send one call and read the reply to it.
@@ -6164,108 +6251,119 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
     //
     // A guess, but a falsifiable one with a named mechanism, which is
     // the only kind worth a boot.
-    let sequence = SEQUENCE.fetch_add(used_slots_of(call), Ordering::Relaxed);
-    crate::println!("  sending it as sequence {} rather than as write pointer {} \
-        - the firmware restarted at the resume and its counter with it.",
-        sequence, write_ptr);
-    let Some(used) = put_in_the_queue(command_at, write_ptr, sequence, function,
-                                      call) else {
-        crate::println!("  the call would not frame, or did not verify.");
-        return None;
-    };
-    let slot = command_at + PAGE as u64 + (write_ptr % slots) as u64 * PAGE as u64;
-    crate::println!("  {} ({}) into slot {} as {} slot(s), {} bytes, checksum \
-        {:#010x}", recv::name(function), function, write_ptr % slots, used,
-        call.len(),
-        unsafe {
-            core::ptr::read_volatile((slot + element::CHECKSUM as u64) as *const u32)
-        });
+    // Find the firmware's counter by trying, rather than by guessing.
+    //
+    // The number it expects is not readable. What *is* readable is
+    // whether it consumed the slot, so the counter can be found: frame
+    // the element with a sequence, ring, and if its read pointer has
+    // not moved, rewrite the slot with the next number and ring again.
+    // The first number it takes names the counter exactly, and that
+    // answer survives in the log whether or not the call then works.
+    //
+    // Why this is worth a boot rather than one more guess: the record
+    // says the sequence number was already eliminated - "sent as 0,
+    // still refused". That experiment tested whether the sequence had
+    // to equal the write pointer. It did not test whether it has to
+    // continue from where the firmware's counter actually stands, and
+    // if that is two then zero fails in precisely the way that makes
+    // the whole field look irrelevant.
+    //
+    // This is not a clean design and is not meant to stay. Once the
+    // write pointer has moved the slot is formally the firmware's, and
+    // rewriting it risks it reading a half-written element. The
+    // firmware ignoring the slot completely is the state we are
+    // already in, so the trade is worth a diagnostic boot - but it is a
+    // real risk, not a tidy design.
+    const ATTEMPTS: u32 = 8;
+    /// How long to let it pick a slot up before trying the next number.
+    const SETTLE_US: u64 = 250_000;
 
-    // The pointer moves only once the element is wholly written, and
-    // the doorbell only once the pointer has.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    unsafe {
-        core::ptr::write_volatile((command_at + tx::WRITE_PTR as u64) as *mut u32,
-                                  recv::advance(write_ptr, used as u32, slots));
-    }
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    // Is the host still allowed to write this register at all?
-    //
-    // Twice on this card a host write has been refused in silence -
-    // after the card's own firmware booted, and again after secure
-    // microcode ran on an engine. The booter is secure microcode and
-    // the processor resumed through it, so the doorbell being accepted
-    // is an assumption, and it is the assumption that stands between
-    // a call sitting unread in slot 2 and the firmware being poked
-    // about it.
-    //
-    // The header says this register is read-write and its field is
-    // readable, so a written value should come back. Tested on queue
-    // one, which nothing uses, rather than on queue zero, which is the
-    // one being rung - writing a value with a meaning into a register
-    // whose field is called ADDRESS is not a test, it is a second
-    // message.
-    // Every doorbell but the one being rung, each with a different
-    // pattern.
-    //
-    // One canary answers "is the block locked". Several answer a
-    // better question: whether queue zero is special. A block that
-    // refuses every write and a block where only the live queue
-    // behaves differently are different problems, and one register
-    // cannot tell them apart. There are eight of these -
-    // NV_PGSP_QUEUE_HEAD__SIZE_1 - and seven of them are unused.
-    //
-    // The pattern differs per queue so that a register echoing its
-    // neighbour's value, or every read returning the last thing
-    // written anywhere, shows up as itself rather than as success.
-    let mut taken = 0;
-    let mut refused = 0;
-    for n in 1..8u64 {
-        let at = crate::gsp::GSP.at(regs::engine::QUEUE_HEAD + n * 8);
-        let before = card.read(at);
-        let pattern = 0x5A5A_0000 | (n as u32) << 8 | n as u32;
-        card.write(at, pattern);
-        let echoed = card.read(at);
-        card.write(at, before);
-        if echoed == pattern {
-            taken += 1;
-        } else {
-            refused += 1;
-            crate::println!("    queue {} was written {:#010x} and reads {}",
-                n, pattern, crate::nvidia::show(echoed));
-        }
-    }
-    if refused == 0 {
-        crate::println!("    all {} unused doorbells took a host write and gave \
-            it back, so the block is not locked.", taken);
-    } else if taken == 0 {
-        crate::println!("    NONE of the {} unused doorbells took a host write. \
-            The ring below will do nothing, and that would be why a call sits \
-            unread.", refused);
-    } else {
-        crate::println!("    {} of the unused doorbells took a host write and {} \
-            did not, which is not a locked block and not a working one.",
-            taken, refused);
-    }
+    let first = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    crate::println!("  sending it as sequence {} rather than as write pointer \
+        {} - these are different things, and the counter is no longer reset \
+        at the resume.", first, write_ptr);
 
-    card.write(crate::gsp::GSP.at(regs::engine::QUEUE_HEAD), 0);
-
-    // Both ends of the conversation, before and after.
-    //
-    // A call that gets no answer has two very different causes and the
-    // log could not tell them apart: the firmware never read it, or it
-    // read it and said nothing. The first is a queue or doorbell
-    // problem, the second is the message. One number separates them -
-    // the firmware's read pointer through our queue - and with the
-    // swap flag set it lives in the firmware's own block, after its
-    // header.
     // The address, not the struct: a closure that borrowed `link` to
-    // read this would still be holding that borrow when `drain_until`
+    // read this would still be holding that borrow when the drain below
     // asks for it mutably, and the two cannot overlap.
-    let theirs_at = link.queue + tx::BYTES as u64 + crate::gsp::rx::READ_PTR as u64;
+    let theirs_at = link.queue + tx::BYTES as u64
+        + crate::gsp::rx::READ_PTR as u64;
     let theirs_now = move || -> u32 {
         unsafe { core::ptr::read_volatile(theirs_at as *const u32) }
     };
+
+    let mut used = 0usize;
+    let mut accepted: Option<u32> = None;
+    let mut sequence;
+    for attempt in 0..ATTEMPTS {
+        sequence = first.wrapping_add(attempt);
+        let Some(n) = put_in_the_queue(command_at, write_ptr, sequence,
+                                       send::Waiting::ForAnAnswer, function,
+                                       call)
+        else {
+            crate::println!("  the call would not frame, or did not verify.");
+            return None;
+        };
+        used = n;
+        let slot = command_at + PAGE as u64
+            + (write_ptr % slots) as u64 * PAGE as u64;
+        crate::println!("  {} ({}) into slot {} as sequence {}, {} slot(s), {} \
+            bytes, checksum {:#010x}", recv::name(function), function,
+            write_ptr % slots, sequence, used, call.len(),
+            unsafe {
+                core::ptr::read_volatile(
+                    (slot + element::CHECKSUM as u64) as *const u32)
+            });
+
+        if attempt == 0 {
+            // The pointer moves only once the element is wholly
+            // written, and the doorbell only once the pointer has.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            unsafe {
+                core::ptr::write_volatile(
+                    (command_at + tx::WRITE_PTR as u64) as *mut u32,
+                    recv::advance(write_ptr, used as u32, slots));
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            probe_the_doorbells(card);
+        } else {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+
+        card.write(crate::gsp::GSP.at(regs::engine::QUEUE_HEAD), 0);
+
+        let began = crate::time::cycles();
+        loop {
+            if theirs_now() != theirs {
+                accepted = Some(sequence);
+                break;
+            }
+            if crate::time::us_since(began) >= SETTLE_US {
+                break;
+            }
+            crate::time::spin_us(500);
+        }
+        if let Some(took) = accepted {
+            crate::println!("    it consumed the slot at sequence {}, on \
+                attempt {}. Its counter was {}.", took, attempt + 1, took);
+            break;
+        }
+        if attempt + 1 < ATTEMPTS {
+            crate::println!("    nothing consumed at sequence {} after {} ms; \
+                rewriting the slot as {}.", sequence, SETTLE_US / 1000,
+                sequence.wrapping_add(1));
+        }
+    }
+
+    match accepted {
+        // Carry on from the number it took, so the next call follows it.
+        Some(took) => SEQUENCE.store(took.wrapping_add(1), Ordering::Relaxed),
+        None => crate::println!("    it took none of the {} sequence numbers \
+            from {} to {}. Either the counter is not what is wrong, or it is \
+            not the only thing wrong.", ATTEMPTS, first,
+            first.wrapping_add(ATTEMPTS - 1)),
+    }
+
     let ours_now = recv::advance(write_ptr, used as u32, slots);
     crate::println!("    our queue is at {}, theirs was at {} when it went out",
         ours_now, theirs);
