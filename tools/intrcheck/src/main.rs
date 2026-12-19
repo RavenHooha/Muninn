@@ -250,6 +250,36 @@ block\n");
         && spun < 50_000,
         format!("{} pass(es) then masked, instead of forever", spun));
 
+    // A storm trip must be recoverable, because nothing else puts the
+    // subtrees back: TOP_EN_SET is written by the handler's normal exit
+    // and by `quieten`, and `quieten` is unreachable once the tree is
+    // up. Without recovery a trip leaves the tree silently off for the
+    // life of the boot while the log keeps saying it is armed.
+    bring_up();
+    nvintr::arm(GSP);
+    model::with(|b| {
+        b.top_enabled = 0xf;
+        b.level_source = true;
+    });
+    assert!(nvintr::also_clear(GSP, model::BASE + 0x1F00, 1 << 6));
+    model::firmware_signals();
+    deliver();
+    let masked = model::with(|b| b.top_enabled) == 0 && nvintr::stormed();
+    // Put it right the way the driver does, and check the card agrees.
+    model::with(|b| {
+        b.level_source = false;
+        b.source = 0;
+        b.status[4] = 0;
+    });
+    assert!(nvintr::also_clear(GSP, model::IRQSCLR, 1 << 6));
+    nvintr::arm(GSP);
+    let recovered = model::with(|b| b.top_enabled) == 0xf && !nvintr::stormed();
+    model::firmware_signals();
+    let after_storm = deliver();
+    check("a storm is recoverable", masked && recovered && after_storm == 1,
+        format!("masked {}, subtrees back {}, next signal delivered {} time(s)",
+            masked, recovered, after_storm));
+
     // ---- the retrigger -------------------------------------------------
     bring_up();
     nvintr::arm(GSP);

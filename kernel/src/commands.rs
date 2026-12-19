@@ -4674,6 +4674,7 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
 
     // And whether it has said anything.
     if mailbox0 == 0 {
+        arm_before_the_firmware_speaks(card);
         wait_for_the_firmware(card, queues_at, app_version);
     }
 }
@@ -5293,6 +5294,85 @@ fn run_the_experiments(card: &crate::nvidia::Card, link: &mut Link) {
     }
 }
 
+/// Arm the firmware's interrupt, just before it starts talking.
+///
+/// ## Why here and not earlier
+///
+/// The firmware raises `SWGEN0` three times while it comes up - once
+/// for each of two `GSP_SEND_USER_SHARED_DATA` and once for
+/// `GSP_INIT_DONE`. Every one of those was latched and discarded,
+/// because nothing was armed until four hundred lines later.
+///
+/// The first attempt at fixing that armed in `bring_up_the_tree`,
+/// before the booter loads anything, on the reasoning that earlier is
+/// safer. It is not earlier in any way that helps: **GSP-RM raises
+/// those signals, so they cannot happen before the RISC-V core is
+/// running.** Arming before the booter buys nothing over arming here
+/// and costs three things:
+///
+/// - twenty early returns in `booter_run` sit between there and the
+///   point where the guessed vector gets checked, so on every path
+///   where the guess matters it is never checked at all;
+/// - `reset_the_falcon` runs twice in between, and a posted write to
+///   the falcon's `IRQSCLR` while it is in reset is silently dropped -
+///   which is exactly the input to a storm, since the handler would
+///   then clear the leaf under a cause that never cleared;
+/// - the rate window is closed by `drain_until`, which does not run
+///   until after the booter, so that whole stretch has no rate guard.
+///
+/// Here, both resets are behind us, `BCR_CTRL` is valid, the engine is
+/// out of reset, and all three signals are still ahead. All of the
+/// benefit, almost none of the exposure.
+///
+/// ## Why the vector is not simply trusted
+///
+/// It cannot be asked for: the assignment is the firmware's and reading
+/// it needs GSP-RM up, which is what this is waiting for. So the number
+/// is a constant and the constant is a memory.
+///
+/// What makes that honest is not the later comparison - that only runs
+/// when everything already worked. It is the read below: the
+/// host-visible cause set on a RISC-V falcon is
+/// `IRQSTAT & RISCV_IRQMASK & RISCV_IRQDEST`, the firmware owns all
+/// three, and if `SWGEN0` is not in it then nothing this driver arms
+/// can ever fire. That turns "what this card said last boot" into "what
+/// this card is routing right now", which is a fact rather than a
+/// recollection - and it refuses rather than arming on a card that
+/// disagrees.
+fn arm_before_the_firmware_speaks(card: &crate::nvidia::Card) {
+    use crate::gsp::regs;
+    use core::sync::atomic::Ordering;
+
+    if !crate::nvintr::is_up() {
+        return;
+    }
+    let mask = card.read(regs::SECOND + regs::riscv::IRQMASK);
+    let dest = card.read(regs::SECOND + regs::riscv::IRQDEST);
+    if !crate::nvidia::answered(mask) || !crate::nvidia::answered(dest) {
+        crate::println!("  the risc-v core's interrupt routing does not answer \
+            yet ({}), so nothing is armed.", crate::nvidia::show(mask));
+        return;
+    }
+    let routed = mask & dest;
+    crate::println!("  the firmware routes {:#010x} to this host (IRQMASK \
+        {:#010x} and IRQDEST {:#010x})", routed, mask, dest);
+    if routed & regs::falcon::SWGEN0 == 0 {
+        crate::println!("    and SWGEN0 is not in it, so arming vector {} \
+            would arm something that cannot fire. Not armed.",
+            EXPECTED_GSP_VECTOR);
+        return;
+    }
+    if !register_what_the_handler_needs(card, EXPECTED_GSP_VECTOR) {
+        return;
+    }
+    crate::nvintr::arm(EXPECTED_GSP_VECTOR);
+    card.write(regs::config_mirror::REARM_MSI, 0);
+    ARMED_EARLY.store(1, Ordering::SeqCst);
+    crate::println!("    vector {} armed, and the card is routing SWGEN0. The \
+        table will be asked once the firmware is up and this corrected if it \
+        disagrees.", EXPECTED_GSP_VECTOR);
+}
+
 /// Tell the firmware the host is leaving.
 ///
 /// Every boot so far has gone from a working GSP-RM straight to
@@ -5423,6 +5503,12 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
     let began = crate::time::cycles();
     let mut seen = 0;
 
+    // Reports for messages already dispatched, waiting for a moment
+    // when saying them costs nothing. Flushed in the empty-queue branch
+    // and before every return.
+    let mut pending: alloc::vec::Vec<alloc::string::String> =
+        alloc::vec::Vec::new();
+
     // Close the rate window before settling in to read.
     //
     // The storm guard counts passes within a window and masks the tree
@@ -5472,6 +5558,13 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
             //
             // Left exactly as it was found afterwards, so a caller that
             // wants them off keeps them off.
+            // Anything owed from a message already dispatched. This is
+            // the only place in the loop where a console line is free:
+            // the queue is empty, so there is nothing whose deadline it
+            // could be spending.
+            for line in pending.drain(..) {
+                crate::println!("{}", line);
+            }
             let was_on = x86_64::instructions::interrupts::are_enabled();
             if !was_on {
                 x86_64::instructions::interrupts::enable();
@@ -5482,7 +5575,16 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
             }
             continue;
         }
-        // From here to the end of the dispatch, interrupts stay off.
+
+        // From here to the end of the dispatch, interrupts stay off -
+        // established rather than assumed. The branch above only
+        // enables them when it found them off, so a caller that arrived
+        // with them on would otherwise carry them straight through the
+        // slot read and into the sequencer's critical path, in code
+        // whose comment says the opposite. No caller does that today.
+        // This is one instruction and it means no caller can.
+        let caller_was_listening = x86_64::instructions::interrupts::are_enabled();
+        x86_64::instructions::interrupts::disable();
 
         let slot = entries + link.read_ptr as u64 * PAGE as u64;
         let word = |off: usize| -> u32 {
@@ -5544,19 +5646,46 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
         let mbox0 = card.read(crate::gsp::GSP.at(crate::gsp::regs::falcon::MAILBOX0));
         let mbox1 = card.read(crate::gsp::GSP.at(crate::gsp::regs::falcon::MAILBOX1));
 
-        // Nothing is printed for this message until after it has been
-        // dispatched. The line below is about ninety-five characters,
-        // which at 115200 baud is some eight milliseconds, and the
-        // window in which the sequencer's first operation can succeed
-        // is about ten from when the firmware sent its message. The
-        // report is deferred to `say_what_arrived` below, after the
-        // one handler that is latency-critical has run.
-        let report = || crate::println!("    {} ({:#x}), {} bytes, result {:#x} ({}), \
-            mailboxes {:#010x} {:#010x}",
+        // Nothing is printed for any message until the queue is empty.
+        //
+        // The first version of this deferred only the sequencer's own
+        // report, on the reasoning that it is the one message with a
+        // deadline. That closed the wrong half. `mark_as_read` above
+        // gives the slot back, which is what frees the firmware to post
+        // the *next* message - and then the report for the message just
+        // consumed is printed before the loop goes back to look. The
+        // message immediately before the sequencer, on every boot
+        // logged, is GSP_SEND_USER_SHARED_DATA, whose report is two
+        // lines.
+        //
+        // Two lines is not cheap here. This machine's framebuffer is
+        // 2560x1440 and the boot log measures it: `redraw 2106 us`,
+        // scrolling one line at a time, and by the time the firmware
+        // boots every printed line scrolls. So four to ten
+        // milliseconds sit between giving the slot back and looking for
+        // what came next, inside a window of ten, with the firmware
+        // free to post at the start of it.
+        //
+        // That it has never happened is luck and the firmware needing
+        // longer than that to prepare a six-kilobyte program. The
+        // measurement that says "operation one began three
+        // microseconds after the message was read" cannot see any of
+        // it: the clock it reports starts after the slot is read, and
+        // the printing happens before that. Measuring from the wrong
+        // end of the same span, twice in one day.
+        //
+        // So the reports are collected and flushed where printing is
+        // genuinely free - the branch where the queue is empty and the
+        // host is waiting anyway.
+        // Takes the buffer rather than capturing it: two nested
+        // closures both wanting it mutably is a fight with the borrow
+        // checker that this does not need to have.
+        type Lines = alloc::vec::Vec<alloc::string::String>;
+        let say_what_arrived = |out: &mut Lines| {
+        out.push(alloc::format!("    {} ({:#x}), {} bytes, result \
+            {:#x} ({}), mailboxes {:#010x} {:#010x}",
             recv::name(function), function, length, result,
-            send::result_name(result), mbox0, mbox1);
-        let say_what_arrived = || {
-        report();
+            send::result_name(result), mbox0, mbox1));
         if recv::is_event(function) && length as usize > rpc::BYTES
             && length as usize <= rpc::BYTES + 16 {
             // Short events carry a word or two. GSP_SEND_USER_SHARED_DATA
@@ -5569,16 +5698,16 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
                 text.push_str(&alloc::format!("{:#010x} ", word(at)));
                 at += 4;
             }
-            crate::println!("      carrying {}", text.trim_end());
+            out.push(alloc::format!("      carrying {}", text.trim_end()));
         }
         if recv::is_event(function) && result != 0 {
-            crate::println!("      that result is not a field the host reads for \
-                an event.");
+            out.push(alloc::string::String::from("      that result is not a \
+                field the host reads for an event."));
         }
         if !recv::is_event(function) && !matches!(function,
             send::SET_GUEST_SYSTEM_INFO | send::GET_GSP_STATIC_INFO) {
-            crate::println!("      which is not something the firmware raises \
-                by itself.");
+            out.push(alloc::string::String::from("      which is not something \
+                the firmware raises by itself."));
         }
         };
 
@@ -5612,27 +5741,48 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
             let arrived = crate::time::cycles();
             let ok = run_the_sequence(card, &params, regions_at, app_version,
                                       arrived);
-            say_what_arrived();
+            say_what_arrived(&mut pending);
             if !ok {
+                for line in pending.drain(..) {
+                    crate::println!("{}", line);
+                }
+                if caller_was_listening {
+                    x86_64::instructions::interrupts::enable();
+                }
                 say_what_was_acknowledged();
                 read_the_firmware_s_log(card, regions_at);
                 return None;
             }
+            if caller_was_listening {
+                x86_64::instructions::interrupts::enable();
+            }
             continue;
         }
-        say_what_arrived();
+        say_what_arrived(&mut pending);
 
         // The one we were waiting for, handed back whole.
         if function == want {
+            for line in pending.drain(..) {
+                crate::println!("{}", line);
+            }
             crate::println!("  {} after {} message(s) in {} ms",
                 recv::name(function), seen, crate::time::ms_since(began));
             say_what_was_acknowledged();
             let_it_signal_again(card);
+            if caller_was_listening {
+                x86_64::instructions::interrupts::enable();
+            }
             return Some(params);
         }
 
+        if caller_was_listening {
+            x86_64::instructions::interrupts::enable();
+        }
     }
 
+    for line in pending.drain(..) {
+        crate::println!("{}", line);
+    }
     crate::println!("  {} message(s) read in {} ms and no {}.",
         seen, limit_ms, recv::name(want));
     say_what_was_acknowledged();
@@ -7126,44 +7276,6 @@ fn bring_up_the_tree(card: &crate::nvidia::Card, d: &crate::pci::Device)
     TREE_DEVICE.store((1 << 24) | ((d.at.bus as u32) << 16)
         | ((d.at.device as u32) << 8) | d.at.function as u32, Ordering::SeqCst);
 
-    // And arm the firmware's vector now, before the firmware exists.
-    //
-    // Why this is here at all: a service pass costs two microseconds,
-    // measured on this card - eight triggers, worst case three - and
-    // the sequencer's window is about ten thousand. The argument for
-    // keeping interrupts off through the whole firmware boot was that
-    // an interrupt in that window would cost the race this driver lost
-    // nine times. It would cost 0.02% of it. That argument was wrong by
-    // three orders of magnitude and it was made twice.
-    //
-    // What it buys: the firmware raises SWGEN0 three times while it
-    // boots, once each for two GSP_SEND_USER_SHARED_DATA and once for
-    // GSP_INIT_DONE. Every one of those was latched and never
-    // delivered, because nothing was armed yet.
-    //
-    // Why it is a guess, and how the guess is kept honest: the vector
-    // is the firmware's to assign and the only way to learn it is
-    // NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE, which needs
-    // GSP-RM up - so before the boot there is nothing to ask. This arms
-    // what this card answered last time, and
-    // `ask_for_the_interrupt_table` checks it against what the card
-    // says this time and corrects it if they differ. A guess checked in
-    // the same boot that made it is not the guess that went wrong
-    // before; that one was never checked at all.
-    //
-    // The falcon's own IRQ registers do not survive the GSP reset that
-    // the boot performs, which is why no latch is cleared here - the
-    // reset clears IRQSTAT itself, which is the same thing. The tree at
-    // 0xb80000 and the re-arm in the config mirror both survive it.
-    if register_what_the_handler_needs(card, EXPECTED_GSP_VECTOR) {
-        crate::nvintr::arm(EXPECTED_GSP_VECTOR);
-        card.write(crate::gsp::regs::config_mirror::REARM_MSI, 0);
-        ARMED_EARLY.store(1, Ordering::SeqCst);
-        crate::println!("    vector {} armed before the firmware, on the \
-            strength of what this card said last boot. The table will be \
-            asked again and this corrected if it disagrees.",
-            EXPECTED_GSP_VECTOR);
-    }
     Some(vector)
 }
 
@@ -7410,7 +7522,8 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
     };
     if status != 0 {
         crate::println!("  it refused with {:#010x} ({}), so the vector \
-            assignment stays unknown and nothing is armed.",
+            assignment stays unknown. Whatever was armed before the firmware \
+            spoke stays armed and unverified.",
             status, send::result_name(status));
         return;
     }
@@ -7469,8 +7582,9 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
 
     // And the point of the call.
     let Some((stall, non_stall)) = gsp else {
-        crate::println!("  the firmware processor is not in its own table, which \
-            is not something this driver can work around. Nothing armed.");
+        crate::println!("  the firmware processor is not in its own table, \
+            which is not something this driver can work around. Whatever was \
+            armed before it spoke stays armed and unverified.");
         return;
     };
     crate::println!("  the firmware processor is engine {} and owns vector {} - \
@@ -7479,8 +7593,9 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
         non_stall);
 
     if stall as usize >= nvintr::VECTORS {
-        crate::println!("    which is outside the {} vectors this part has, so \
-            it is not armed.", nvintr::VECTORS);
+        crate::println!("    which is outside the {} vectors this part has. \
+            Whatever was armed before the firmware spoke stays armed and \
+            unverified.", nvintr::VECTORS);
         return;
     }
     if !nvintr::is_up() {
@@ -7502,8 +7617,9 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
                 latched.", EXPECTED_GSP_VECTOR);
         } else {
             crate::println!("    which is NOT the {} armed before the firmware \
-                ran. Disarming that and arming this - and whatever the \
-                firmware raised during the boot went to the wrong vector.",
+                spoke. Disarming that and arming this. Nothing was misdelivered \
+                - the firmware raised the right vector and nobody was listening \
+                on it, which is where this driver was yesterday.",
                 EXPECTED_GSP_VECTOR);
             nvintr::disarm(EXPECTED_GSP_VECTOR);
         }

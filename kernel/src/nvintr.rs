@@ -282,8 +282,17 @@ static IN_WINDOW: AtomicU64 = AtomicU64::new(0);
 ///
 /// The tree's leaf bit is downstream of whatever actually raised it. On
 /// the firmware processor that is `SWGEN0` in the falcon's own
-/// `IRQSTAT`, which is level-triggered: clearing the leaf alone leaves
-/// the source asserting and the leaf sets again immediately.
+/// `IRQSTAT`.
+///
+/// This comment used to say `SWGEN0` is level-triggered and that
+/// clearing the leaf under a held cause sets it again at once. The
+/// settled reading is the other one - **edge**: a falcon signals the
+/// tree when its set of host-routed causes goes from empty to
+/// non-empty, which is why five boots of draining without clearing
+/// produced silence rather than a storm, and why `INTR_RETRIGGER`
+/// exists at all. Clearing the source before the leaf is right under
+/// either model, so the code never diverged; this sentence did, and it
+/// sat in the file a reader would take as authoritative.
 ///
 /// One vector's worth, because one is what is needed and an array of
 /// 256 would be 6 KiB of mostly zero. Stored as the vector plus one so
@@ -563,6 +572,30 @@ pub fn arm(vector: usize) {
     }
     let w = window();
     let (index, bit) = (leaf_of(vector), bit_of(vector));
+    // A storm trip leaves every subtree masked and nothing puts them
+    // back: `TOP_EN_SET` is written here and in `quieten`, and
+    // `quieten` is unreachable once the tree is up. Without this, a trip
+    // anywhere leaves the tree silently off for the life of the boot
+    // while every later line in the log says it is armed.
+    if STORMED.swap(0, Ordering::SeqCst) != 0 {
+        IN_WINDOW.store(0, Ordering::SeqCst);
+        EMPTY_IN_A_ROW.store(0, Ordering::SeqCst);
+        write_at(w, TOP_EN_SET, ALL_SUBTREES);
+        // Both of them. The storm path withholds the subtree enables
+        // *and* the PCI re-arm, and putting back only the first leaves
+        // a tree that looks armed in every register and delivers
+        // nothing, because the PCI side is still waiting to be told it
+        // may carry another message.
+        //
+        // The first version of this recovery put back only the enables.
+        // The harness caught it in the same minute it was written,
+        // which is the second time today it has found something a
+        // reboot would have taken an hour to find and a reading of the
+        // code had already missed.
+        if let 1.. = REARM_AT.load(Ordering::Relaxed) {
+            write_at(w, REARM_AT.load(Ordering::Relaxed) - 1, 0);
+        }
+    }
     write_at(w, leaf(index), bit);
     // Claimed before it is enabled, and that order is not cosmetic.
     //
