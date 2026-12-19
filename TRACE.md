@@ -110,6 +110,27 @@ and it erases the USB stick only.
   broken before 6.8 and fixed in 6.9. On **6.18 and newer** nouveau
   uses GSP by default; before that it is opt-in. Fedora Workstation
   Live is a good choice.
+- That kernel must have been **built with `CONFIG_MMIOTRACE`**, which
+  is not a given and is the one thing that cannot be fixed from inside
+  the live session. Fedora's stock x86_64 kernel has it:
+  `redhat/configs/fedora/generic/x86/CONFIG_MMIOTRACE` in kernel-ark
+  reads `CONFIG_MMIOTRACE=y`, and no `debug/` or `x86_64/` file
+  overrides it, so it applies to the ordinary kernel and not only to
+  `kernel-debug`.
+
+  Worth writing down because the searchable history says the opposite.
+  Fedora turned the option on for x86 in March 2009 and then removed it
+  from the non-debug configs that April, and a Fedora users thread from
+  2014 still says "the standard fedora kernels aren't built with
+  mmiotrace configured". Both were true when written. Neither is true
+  now, and taking either at face value would have meant going looking
+  for a different distribution for no reason.
+
+  The check is one line on any running system:
+
+  ```
+  grep MMIOTRACE /boot/config-$(uname -r)
+  ```
 - A second USB stick with a few hundred megabytes free, to carry the
   trace back.
 
