@@ -871,6 +871,86 @@ labelled "wrong parent" when `0x1a` is `INSUFFICIENT_RESOURCES`.
 Guessing a constant that can be looked up is not a shortcut, it is a
 fabrication with a plausible shape.
 
+## Two semaphore families, with opposite encodings (2026-12-19)
+
+`AMPERE_CHANNEL_GPFIFO_A` has **two** semaphore mechanisms, and their
+fields mean opposite things:
+
+| | `SEMAPHOREA..D`, 0x10-0x1c | `SEM_ADDR_LO..SEM_EXECUTE`, 0x5c-0x6c |
+| --- | --- | --- |
+| `OPERATION_RELEASE` | **0x02** | **0x01** |
+| `RELEASE_WFI_EN` | **0** (`_DIS` is 1) | **1** (`_DIS` is 0) |
+
+From `clc56f.h:76-101` and `:206-228`. Two agents researching different
+questions each described one of them correctly, and the disagreement is
+what exposed the pair. Mixing their values gives a message wrong in both
+fields at once - and wrong in a way that produces no fault, because the
+bits are individually legal.
+
+Note also that `RELEASE_WFI_EN` is zero in the older family. "Enable
+wait-for-idle" is written by *not* setting the bit, so a driver that ORs
+in a constant named `_EN` gets the opposite of what it reads like.
+
+## What a channel actually needs, which is less than expected
+
+Read out of 535.113.01. Three findings that shrink the work:
+
+**No channel group, no context share.** When the channel's parent is the
+Device, RM allocates the `KEPLER_CHANNEL_GROUP_A` itself with
+`RMAPI_ALLOC_FLAGS_SKIP_RPC` - "there is no point in mirroring this
+allocation in the host, as the channel is already mirrored" - and
+creates its own `FERMI_CONTEXT_SHARE_A`. The firmware does the same on
+its side. Two objects and two parameter structures that do not have to
+be built. This is the path NVIDIA's own scrubber channel uses.
+
+**Nothing needs BAR1.** The instance block must be in framebuffer, but
+the GPU reaches it *physically*, through the channel's instance pointer,
+not through any mapping - so the host only needs to zero 4 KiB of it,
+which BAR0's `PRAMIN` window does: `NV_PBUS_BAR0_WINDOW` at `0x1700`
+takes `base = physAddr >> 16` with `TARGET = VID_MEM`, and the bytes
+appear at `BAR0 + 0x700000 + (physAddr & 0xFFFF)`.
+
+Everything else - USERD, the GPFIFO ring, the pushbuffer, the semaphore
+target, the method buffer - can live in system memory. Only three of
+those need GPU page-table entries (ring, pushbuffer, semaphore) and they
+fit in **one 4 KiB page**, which is one PTE under five levels that
+`nvmmu.rs` already encodes.
+
+**`paramsSize` is not the caller's to choose.** `rpcRmApiAlloc_GSP`
+ignores the size it is passed and uses
+`rmapiGetClassAllocParamSize`, which returns the size of the structure
+named for that class in `resource_list.h`. So the wire size is fixed per
+class: 56 for the device, 4 for the subdevice, 48 for the address space,
+**360** for the channel, 8 for the copy engine. Which independently
+confirms the three this driver already sends, and explains why
+`NV01_ROOT` is special-cased - the 108-versus-120 bug was in the one
+class with a hardcoded exception.
+
+### The error channel, and it is better than expected
+
+As a GSP client the firmware clears the host's error-notifier
+descriptors before using them, so the notifier is not the channel. The
+events are:
+
+- `RC_TRIGGERED` (0x1004), 20 bytes: engine type, channel id,
+  `exceptType`, scope, attribution. `exceptType` 31 is an MMU fault - a
+  bad ring address, pushbuffer address or missing PTE - and 32 is a
+  PBDMA error, meaning a malformed GP entry or method header.
+- `OS_ERROR_LOG` (0x1006): `exceptType`, runlist, channel, and
+  **`char errString[0x100]`** - the firmware hands over a
+  human-readable error string. Print it verbatim.
+- `MMU_FAULT_QUEUED` (0x1005).
+
+`drain_until` already walks the queue these arrive on, so the whole
+error channel is reachable with no new mechanism and no interrupt
+handler.
+
+And one free bisection: USERD's `GPGet` at byte 0x88, read with an
+ordinary load from system memory. If it advances from 0 to 1 the host
+engine fetched the entry - which separates "the GPU never looked at the
+ring" from "it looked and the methods were wrong", the single most
+useful split there is, for nothing.
+
 ## Still open
 
 - ~~Whether the doorbell still takes host writes.~~ Answered: the
