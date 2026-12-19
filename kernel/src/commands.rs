@@ -7647,10 +7647,11 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
                 {} ({}), scope {}", word(body), word(body + 4), except,
                 match except {
                     13 => "GR exception",
-                    31 => "FIFO: MMU fault",
-                    32 => "PBDMA error",
-                    38 => "FIFO: idle timeout",
-                    _ => "see ROBUST_CHANNEL_* for the name",
+                    31 => "FIFO: MMU fault - even a PBDMA one reports as 31",
+                    32 => "PBDMA error - methods, not memory",
+                    45 => "preemptive removal - an administrative teardown",
+                    69 => "GR class error",
+                    _ => "see ROBUST_CHANNEL_* in nverror.h for the name",
                 },
                 word(body + 12)));
         }
