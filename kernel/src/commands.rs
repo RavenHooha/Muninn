@@ -3562,6 +3562,49 @@ fn fb_layout(card: &crate::nvidia::Card, d: &crate::pci::Device) {
 const MMU_LOCK_LO: u64 = 0x001F_A82C;
 const MMU_LOCK_HI: u64 = 0x001F_A830;
 
+/// What the memory lock reads right now, and whether it is moving.
+///
+/// The one reading this driver has - 0x10000000 to 0x16ffff000, taken
+/// early in one boot - is a strange shape for a permanent reservation:
+/// the middle five and a half gigabytes of the card, with a quarter
+/// gigabyte free at each end. It is not a strange shape for a scrubber
+/// that is still running, and which end of that question the truth is
+/// on decides where the firmware's carveout belongs. So: read it twice,
+/// half a second apart, every time the GSP work starts and again when
+/// it finishes. A lock that shrinks between readings is a progress bar,
+/// not a wall; a lock that never moves across minutes is a wall.
+fn what_the_lock_reads(card: &crate::nvidia::Card, when: &str) {
+    let read = || {
+        let lo = card.read(MMU_LOCK_LO);
+        let hi = card.read(MMU_LOCK_HI);
+        if !crate::nvidia::answered(lo) || !crate::nvidia::answered(hi) {
+            return None;
+        }
+        Some((crate::gsp::gfw::region_address(lo),
+              crate::gsp::gfw::region_address(hi)))
+    };
+    let Some((at, end)) = read() else {
+        crate::println!("  the lock registers did not answer ({})", when);
+        return;
+    };
+    crate::time::spin_ms(500);
+    let Some((at2, end2)) = read() else { return };
+    if at == 0 && end == 0 {
+        crate::println!("  the memory lock reads empty ({}).", when);
+    } else {
+        crate::println!("  the memory lock reads {:#x} to {:#x} ({}){}",
+            at2, end2, when,
+            if (at, end) != (at2, end2) {
+                alloc::format!(" - and it MOVED in half a second, from \
+                    {:#x}..{:#x}. That is a scrubber, not a reservation.",
+                    at, end)
+            } else {
+                alloc::string::String::from(" - and did not move in half \
+                    a second.")
+            });
+    }
+}
+
 /// Load the card's own signed microcode and have it carve the
 /// write-protected region the booter needs.
 ///
@@ -4674,8 +4717,10 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
 
     // And whether it has said anything.
     if mailbox0 == 0 {
+        what_the_lock_reads(card, "before the firmware is waited on");
         arm_before_the_firmware_speaks(card);
         wait_for_the_firmware(card, queues_at, app_version);
+        what_the_lock_reads(card, "after the goodbye");
     }
 }
 
@@ -5435,6 +5480,73 @@ fn arm_before_the_firmware_speaks(card: &crate::nvidia::Card) {
 /// parent exists first. So the failure this is most likely to produce
 /// is not a crash but `NV_ERR_INVALID_OBJECT_PARENT` or
 /// `NV_ERR_INSUFFICIENT_PERMISSIONS`, and either of those is an answer.
+/// `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO` - the region table as the
+/// firmware would show it to a client, reserved regions filtered out.
+///
+/// 776 bytes: a count, four bytes of alignment padding, then sixteen
+/// 48-byte entries of the same shape the static info carries.
+fn ask_for_the_public_map(card: &crate::nvidia::Card, block_at: u64,
+                          plan: &crate::gsp::shared::Plan, link: &mut Link,
+                          regions_at: u64, app_version: u32) {
+    use crate::gsp::{alloc, control, send};
+
+    const CMD: u32 = 0x2080_1320;
+    const BYTES: usize = 776;
+    const FIRST: usize = 8;
+    const PER: usize = 48;
+
+    crate::println!("  the public view of the same map:");
+    // Fixed rather than heap: `gsp::alloc` shadows the `alloc` crate
+    // in this function, which is the same collision written down once
+    // already - and 800 bytes of stack is nothing.
+    let mut call = [0u8; control::BYTES + BYTES];
+    let params = [0u8; BYTES];
+    let Some(len) = control::build(&mut call, alloc::OUR_CLIENT,
+                                   alloc::OUR_SUBDEVICE, CMD, &params) else {
+        return;
+    };
+    let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link,
+                                            regions_at, app_version,
+                                            send::GSP_RM_CONTROL, &call[..len],
+                                            8000) else {
+        return;
+    };
+    let Some((status, answer)) = control::answer(&reply) else { return };
+    if status != 0 {
+        crate::println!("    refused: {:#010x} ({}){}", status,
+            send::result_name(status),
+            if status == 0x56 {
+                " - and NOT_SUPPORTED here has a precise meaning: the \
+                 handler returns it when no region survives the filter, \
+                 so the firmware is saying it has nothing to offer a \
+                 client"
+            } else {
+                ""
+            });
+        return;
+    }
+    let word = |at: usize| -> Option<u32> {
+        answer.get(at..at + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    let long = |at: usize| -> Option<u64> {
+        answer.get(at..at + 8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+    };
+    let Some(count) = word(0) else { return };
+    crate::println!("    {} region(s) survive the firmware's own filter:",
+        count);
+    for n in 0..count.min(16) as usize {
+        let at = FIRST + n * PER;
+        let (Some(base), Some(limit), Some(reserved)) =
+            (long(at), long(at + 8), long(at + 16)) else { break };
+        crate::println!("      {:#x} to {:#x}, reserved {:#x}", base, limit,
+            reserved);
+    }
+}
+
 fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                         plan: &crate::gsp::shared::Plan, link: &mut Link,
                         regions_at: u64, app_version: u32) {
@@ -5568,6 +5680,19 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
     // firmware reports the map, the host owns the heap. Re-earning two
     // 0x56s would cost a reboot and teach nothing, which is the whole
     // objection this project has to silent failures.
+    // The same map, through the public door. The static-info table is
+    // GSP-RM's *internal* region list; `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO`
+    // is the public one, and CPU-RM's handler for it filters out
+    // reserved and internal-only regions before answering. So the two
+    // views differ on purpose, and the difference is the diagnosis:
+    // if the public view returns one region that matches our region 1,
+    // the firmware stands by its table. If it returns NOT_SUPPORTED,
+    // the firmware believes there is no publicly allocatable memory on
+    // this card at all - which, with 33 usable MiB out of 6144, is
+    // close to what it already said.
+    ask_for_the_public_map(card, block_at, plan, link, regions_at,
+                           app_version);
+
     // What a channel will need, before anything tries to build one -
     // and then the memory itself, which needs the method buffer size
     // that call returns and the region table from the static info.
@@ -5980,9 +6105,18 @@ fn where_the_memory_is(reply: &[u8]) {
         let span = limit.saturating_sub(base).saturating_add(1);
         crate::println!("    {}: {:#x} to {:#x}, {} MiB{}", n, base, limit,
             span / (1024 * 1024),
-            if reserved != 0 {
-                alloc::format!(" - {} MiB of it reserved by the firmware, so \
-                    the whole region is out", reserved / (1024 * 1024))
+            if reserved == span {
+                alloc::format!(" - reserved = {:#x}, exactly the region's \
+                    size, so the whole region is out", reserved)
+            } else if reserved != 0 {
+                // A number smaller than the region would mean the
+                // firmware wants a piece, not the whole - CPU-RM still
+                // excludes the region, but the right response would be
+                // a split. Printed exactly because the two cases call
+                // for different code.
+                alloc::format!(" - reserved = {:#x} of {:#x}, a piece rather \
+                    than the whole, which the exclusion rule rounds up", 
+                    reserved, span)
             } else {
                 alloc::string::String::new()
             });
