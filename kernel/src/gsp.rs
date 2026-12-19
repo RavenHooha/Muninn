@@ -2489,6 +2489,30 @@ pub mod send {
     /// number can be looked up, and the name stops the reader looking.
     /// So this is generated, and the only right way to extend it is to
     /// generate it again.
+    /// `NV_VGPU_MSG_EVENT_GSP_SEND_USER_SHARED_DATA`. Named in
+    /// `recv::name` since the first boot that saw one, and given a
+    /// constant now that something branches on it.
+    pub const GSP_SEND_USER_SHARED_DATA: u32 = 0x101b;
+
+    /// What `GSP_SEND_USER_SHARED_DATA` is carrying.
+    ///
+    /// The body is `GspUserSharedData`, and on this release its only
+    /// member is `gspAssertCount` - the firmware's running total of
+    /// assertions it has tripped. The host's own handler for this event
+    /// copies that word and does nothing else with it.
+    ///
+    /// Which makes it a free per-call channel: an increment says what
+    /// the host just sent made something inside the firmware assert, and
+    /// no increment says it was declined by a branch that returned
+    /// cleanly. Those are different problems with different fixes, and
+    /// nothing else in the interface distinguishes them.
+    pub fn assert_count(body: &[u8]) -> Option<u32> {
+        if body.len() < 4 {
+            return None;
+        }
+        Some(u32::from_le_bytes(body[..4].try_into().ok()?))
+    }
+
     pub fn result_name(code: u32) -> &'static str {
         match code {
             0x00000000 => "NV_OK",
@@ -3345,6 +3369,83 @@ pub mod sequencer {
 /// And the size does not have to be worked out either - the reply
 /// carries its own length, so the firmware states it.
 pub mod static_config {
+    /// Where the card's memory actually is, and which of it is ours.
+    ///
+    /// `fbRegionInfoParams` sits at byte 840 of `GspStaticConfigInfo` -
+    /// inside the 2168 bytes `GET_GSP_STATIC_INFO` already returns, so
+    /// this table has been arriving in a reply this driver holds every
+    /// boot and nobody had read it. No RPC, no reboot.
+    ///
+    /// It matters because the division of labour turned out to be the
+    /// reverse of the assumption: the firmware reports the *map* of the
+    /// framebuffer and the host owns the heap. `NV01_MEMORY_LOCAL_USER`
+    /// and `NV01_MEMORY_SYSTEM` both came back `NV_ERR_NOT_SUPPORTED`
+    /// from the card. This is the table CPU-RM's own
+    /// `memmgrInitBaseFbRegions_FWCLIENT` consumes to build its heap,
+    /// and taking that function's job is what the host has to do.
+    ///
+    /// Sixteen entries of forty-eight bytes behind a count, with four
+    /// bytes of padding the eight-byte alignment forces.
+    pub mod fb_regions {
+        /// `numFBRegions`.
+        pub const COUNT: usize = 840;
+        /// `fbRegion[0]`.
+        pub const FIRST: usize = 848;
+        pub const PER_REGION: usize = 48;
+        /// `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_MAX_ENTRIES`, which is
+        /// also `MAX_FB_REGIONS`.
+        pub const MAX: usize = 16;
+
+        /// `base` and `limit` are **inclusive** physical offsets, so a
+        /// region holds `limit - base + 1` bytes.
+        pub const BASE: usize = 0;
+        pub const LIMIT: usize = 8;
+        /// Not a flag - a **byte count** of how much of this region the
+        /// firmware has reserved for itself. CPU-RM treats any non-zero
+        /// value as "exclude this whole region", which is the rule to
+        /// copy rather than improve on.
+        pub const RESERVED: usize = 16;
+        pub const PERFORMANCE: usize = 24;
+        /// One byte each.
+        pub const SUPPORT_COMPRESSED: usize = 28;
+        /// False means display, cursor and video surfaces are banned
+        /// here. Irrelevant for a compute block, and a useful hint
+        /// about where the scanout buffer lives.
+        pub const SUPPORT_ISO: usize = 29;
+        pub const PROTECTED: usize = 30;
+        /// `NvBool[17]`, one per `NVOS32_TYPE_*`.
+        pub const BLACK_LIST: usize = 31;
+
+        pub fn count(reply: &[u8]) -> Option<u32> {
+            if reply.len() < COUNT + 4 {
+                return None;
+            }
+            let n = u32::from_le_bytes(reply[COUNT..COUNT + 4].try_into().ok()?);
+            // Zero is a hard error in the reference driver and so is
+            // anything above sixteen; either means this is not the
+            // table.
+            if n == 0 || n as usize > MAX { None } else { Some(n) }
+        }
+
+        pub fn at(reply: &[u8], n: usize) -> Option<usize> {
+            if n >= MAX {
+                return None;
+            }
+            let at = FIRST + n * PER_REGION;
+            if reply.len() < at + PER_REGION { None } else { Some(at) }
+        }
+
+        pub fn long(reply: &[u8], at: usize) -> u64 {
+            u64::from_le_bytes(reply[at..at + 8].try_into().unwrap_or([0; 8]))
+        }
+        pub fn word(reply: &[u8], at: usize) -> u32 {
+            u32::from_le_bytes(reply[at..at + 4].try_into().unwrap_or([0; 4]))
+        }
+        pub fn flag(reply: &[u8], at: usize) -> bool {
+            reply.get(at).copied().unwrap_or(0) != 0
+        }
+    }
+
     /// How long the structure is, worked out from the published
     /// headers rather than guessed at or avoided.
     ///

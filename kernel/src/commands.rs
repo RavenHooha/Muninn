@@ -5465,7 +5465,7 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
             {:#010x}, {} byte(s) of parameters", what, object, class, parent,
             params.len());
 
-        let Some(reply) = ask_the_firmware(card, block_at, plan, link,
+        let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link,
                                            regions_at, app_version,
                                            send::GSP_RM_ALLOC, &body[..call],
                                            8000) else {
@@ -5567,7 +5567,7 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
 
     crate::println!("    freeing client {:#010x}, which takes the device and \
         the subdevice with it:", alloc::OUR_CLIENT);
-    let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+    let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link, regions_at,
                                        app_version, send::FREE, &body[..n],
                                        8000) else {
         crate::println!("      no answer to the free. The objects outlive this \
@@ -5719,7 +5719,7 @@ fn ask_for_some_memory(card: &crate::nvidia::Card, block_at: u64,
             crate::println!("      it would not build.");
             continue;
         };
-        let Some(reply) = ask_the_firmware(card, block_at, plan, link,
+        let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link,
                                            regions_at, app_version,
                                            send::GSP_RM_ALLOC, &body[..len],
                                            8000) else {
@@ -5804,7 +5804,7 @@ fn ask_for_some_memory(card: &crate::nvidia::Card, block_at: u64,
         let mut free_body = [0u8; alloc::free::BYTES];
         if let Some(fl) = alloc::free::build(&mut free_body, alloc::OUR_CLIENT,
                                             0, handle) {
-            if let Some(r) = ask_the_firmware(card, block_at, plan, link,
+            if let Some((_, r)) = ask_the_firmware(card, block_at, plan, link,
                                               regions_at, app_version,
                                               send::FREE, &free_body[..fl],
                                               8000) {
@@ -5852,6 +5852,79 @@ fn why_a_memory_request_fails(status: u32) -> &'static str {
             block that fits, which is the only refusal here that would mean \
             the path works",
         _ => "",
+    }
+}
+
+/// The map of the card's memory, out of a reply already in hand.
+///
+/// `fbRegionInfoParams` is at byte 840 of `GspStaticConfigInfo`, inside
+/// the 2168 bytes `GET_GSP_STATIC_INFO` returns - so this table has
+/// been arriving every boot since that call started working and nobody
+/// read it. No RPC, no reboot, no risk.
+///
+/// It matters because the division of labour is the reverse of what
+/// this driver assumed. Asking the firmware for memory returned
+/// `NV_ERR_NOT_SUPPORTED` twice: the firmware reports the map and the
+/// host owns the heap. This is the table CPU-RM's own
+/// `memmgrInitBaseFbRegions_FWCLIENT` consumes, and taking that
+/// function's job is the work in front of us.
+fn where_the_memory_is(reply: &[u8]) {
+    use crate::gsp::static_config::{self as sc, fb_regions as fb};
+
+    let Some(count) = fb::count(reply) else {
+        crate::println!("  the memory map is not where it was expected, or \
+            reports a count it cannot have.");
+        return;
+    };
+    crate::println!("  the card's memory, in {} region(s) as the firmware \
+        reports them:", count);
+
+    let mut usable = 0u64;
+    let mut reserved_bytes = 0u64;
+    for n in 0..count as usize {
+        let Some(at) = fb::at(reply, n) else { break };
+        let base = fb::long(reply, at + fb::BASE);
+        let limit = fb::long(reply, at + fb::LIMIT);
+        let reserved = fb::long(reply, at + fb::RESERVED);
+        // base and limit are inclusive, so the span is limit - base + 1.
+        let span = limit.saturating_sub(base).saturating_add(1);
+        crate::println!("    {}: {:#x} to {:#x}, {} MiB{}", n, base, limit,
+            span / (1024 * 1024),
+            if reserved != 0 {
+                alloc::format!(" - {} MiB of it reserved by the firmware, so \
+                    the whole region is out", reserved / (1024 * 1024))
+            } else {
+                alloc::string::String::new()
+            });
+        crate::println!("       performance {}, compressed {}, iso {}, \
+            protected {}", fb::word(reply, at + fb::PERFORMANCE),
+            yes_no(fb::flag(reply, at + fb::SUPPORT_COMPRESSED)),
+            yes_no(fb::flag(reply, at + fb::SUPPORT_ISO)),
+            yes_no(fb::flag(reply, at + fb::PROTECTED)));
+        if reserved == 0 {
+            usable += span;
+        } else {
+            reserved_bytes += span;
+        }
+    }
+
+    // The cross-check, against a number from a different field of the
+    // same structure rather than from this table's own arithmetic.
+    //
+    // `fb_length` is the gross size of the card's memory. The regions
+    // are already net of what the firmware kept for itself, so the two
+    // are *supposed* to disagree, and the size of the disagreement
+    // should land near the reserved region this driver placed itself.
+    // Agreement to the byte would be the surprising result.
+    if let Some(gross) = sc::long(reply, sc::FB_LENGTH) {
+        crate::println!("    {} MiB usable across the regions, {} MiB in \
+            reserved ones, against {} MiB the card reports in total",
+            usable / (1024 * 1024), reserved_bytes / (1024 * 1024),
+            gross / (1024 * 1024));
+        let short_by = gross.saturating_sub(usable + reserved_bytes);
+        crate::println!("      so {} MiB is accounted for nowhere in the \
+            table, which is the firmware's own carve-out at the top of \
+            memory.", short_by / (1024 * 1024));
     }
 }
 
@@ -5976,7 +6049,7 @@ impl Link {
 fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
                plan: &crate::gsp::shared::Plan, regions_at: u64,
                app_version: u32, want: u32, limit_ms: u64)
-               -> Option<alloc::vec::Vec<u8>> {
+               -> Option<(u32, alloc::vec::Vec<u8>)> {
     use crate::gsp::{element, recv, rpc, send, PAGE};
 
     let block_at = link.block_at;
@@ -6181,6 +6254,39 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
                 at += 4;
             }
             out.push(alloc::format!("      carrying {}", text.trim_end()));
+            // And what that word actually is, for the one event that
+            // carries something readable.
+            //
+            // `GSP_SEND_USER_SHARED_DATA`'s payload is
+            // `GspUserSharedData`, whose sole member is
+            // `gspAssertCount` - the firmware's running count of its
+            // own tripped assertions. So this is not an opaque number:
+            // it says whether what the host just sent made something
+            // inside the firmware assert, or was declined by a
+            // validation branch that returned cleanly.
+            //
+            // Calibrated on this card in one boot: two refused memory
+            // allocations bumped it 0x2 -> 0x3, one for each, because
+            // `stdmemValidateParams` opens with an NV_ASSERT_OR_RETURN.
+            // The successful allocation in between produced no event at
+            // all. A known-quiet case and a known-asserting case from
+            // the same run, which is what makes the signal worth
+            // reading rather than guessing at.
+            if function == crate::gsp::send::GSP_SEND_USER_SHARED_DATA {
+                if let Some(count) = crate::gsp::send::assert_count(
+                    &bytes[element::RPC + rpc::BYTES..]) {
+                    let before = ASSERTS.swap(count, Ordering::Relaxed);
+                    if before != 0 && count > before {
+                        out.push(alloc::format!("      the firmware's assert \
+                            count went {} -> {}: something the host just sent \
+                            tripped {} assertion(s) inside it", before, count,
+                            count - before));
+                    } else {
+                        out.push(alloc::format!("      the firmware's assert \
+                            count stands at {}", count));
+                    }
+                }
+            }
         }
         if recv::is_event(function) && result != 0 {
             out.push(alloc::string::String::from("      that result is not a \
@@ -6254,7 +6360,7 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
             if caller_was_listening {
                 x86_64::instructions::interrupts::enable();
             }
-            return Some(params);
+            return Some((result, params));
         }
 
         if caller_was_listening {
@@ -6699,6 +6805,10 @@ fn acknowledge_the_firmware(card: &crate::nvidia::Card) -> u32 {
 /// The register work is two MMIO accesses and stays where
 /// `kgspService_TU102` says it belongs - "Clear edge triggered interupt
 /// BEFORE (and never after) servicing it". Only the talking moves.
+/// The firmware's own count of assertions it has tripped, as of the
+/// last `GSP_SEND_USER_SHARED_DATA` it sent.
+static ASSERTS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 static ACKNOWLEDGED: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 static ACKNOWLEDGED_HALT: core::sync::atomic::AtomicU32 =
@@ -7349,7 +7459,7 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
                     plan: &crate::gsp::shared::Plan, link: &mut Link,
                     regions_at: u64, app_version: u32,
                     function: u32, call: &[u8], limit_ms: u64)
-                    -> Option<alloc::vec::Vec<u8>> {
+                    -> Option<(u32, alloc::vec::Vec<u8>)> {
     use crate::gsp::{element, recv, regs, send, tx, PAGE};
 
     let command_at = crate::memory::phys_offset().as_u64() + block_at
@@ -7992,7 +8102,7 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
     crate::println!("  asking which interrupt vector belongs to which engine: \
         {} bytes of parameters", it::BYTES);
 
-    let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+    let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link, regions_at,
                                        app_version, send::GSP_RM_CONTROL,
                                        &call[..len], 8000) else {
         return;
@@ -8796,7 +8906,7 @@ fn ask_it_a_question(card: &crate::nvidia::Card, block_at: u64,
     crate::println!("  asking it how many graphics clusters it has, through \
         subdevice {:#010x}", subdevice);
 
-    let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+    let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link, regions_at,
                                        app_version, send::GSP_RM_CONTROL,
                                        &call[..len], 8000) else {
         return;
@@ -8851,7 +8961,7 @@ fn ask_what_it_is(card: &crate::nvidia::Card, block_at: u64,
     let mut body = alloc::vec![0u8; sc::BYTES];
     crate::println!("  asking what card this is: {} bytes, computed from the \
         published headers.", sc::BYTES);
-    let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+    let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link, regions_at,
                                        app_version, send::GET_GSP_STATIC_INFO,
                                        &body, 8000) else {
         return;
@@ -8934,7 +9044,11 @@ fn ask_what_it_is(card: &crate::nvidia::Card, block_at: u64,
             if static_config::plausible(h) {
                 ask_it_a_question(card, block_at, plan, link, regions_at,
                                   app_version, h.0, h.2);
-                // And then the one question whose answer this driver
+                              // The map of the card's own memory, which has been
+                // arriving in this very reply every boot.
+                where_the_memory_is(&reply);
+
+  // And then the one question whose answer this driver
                 // cannot work out for itself.
                 ask_for_the_interrupt_table(card, block_at, plan, link,
                                             regions_at, app_version, h.0, h.2);
@@ -8968,7 +9082,7 @@ fn say_hello(card: &crate::nvidia::Card, block_at: u64,
     crate::println!("  saying who we are: version {:#x}.{:#x}, driver \"{}\"",
         system_info::MAJOR, system_info::MINOR, system_info::DRIVER_VERSION);
 
-    let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+    let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link, regions_at,
                                       app_version, send::SET_GUEST_SYSTEM_INFO,
                                       &call[..len], 8000) else {
         return;
@@ -9000,7 +9114,7 @@ fn say_hello(card: &crate::nvidia::Card, block_at: u64,
                 crate::println!("  the second call would not build.");
                 return;
             }
-            let Some(again) = ask_the_firmware(card, block_at, plan, link,
+            let Some((_, again)) = ask_the_firmware(card, block_at, plan, link,
                                                regions_at, app_version,
                                                send::SET_GUEST_SYSTEM_INFO,
                                                &call[..len], 8000) else {
