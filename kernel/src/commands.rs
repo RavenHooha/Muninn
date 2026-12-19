@@ -5298,10 +5298,39 @@ fn run_the_experiments(card: &crate::nvidia::Card, link: &mut Link) {
 ///
 /// ## Why here and not earlier
 ///
-/// The firmware raises `SWGEN0` three times while it comes up - once
-/// for each of two `GSP_SEND_USER_SHARED_DATA` and once for
-/// `GSP_INIT_DONE`. Every one of those was latched and discarded,
-/// because nothing was armed until four hundred lines later.
+/// ## It refuses, and the refusal is the answer
+///
+/// This was written to catch three signals the firmware raises while it
+/// comes up - one for each of two `GSP_SEND_USER_SHARED_DATA` and one
+/// for `GSP_INIT_DONE`, every one of them latched and discarded because
+/// nothing was armed until four hundred lines later.
+///
+/// It does not catch them, and it cannot. On the first boot with the
+/// routing check in place:
+///
+/// ```text
+/// the firmware routes 0x01000000 to this host
+///   (IRQMASK 0x01040002 and IRQDEST 0x01000000)
+///   and SWGEN0 is not in it, so arming vector 155 would arm something
+///   that cannot fire. Not armed.
+/// ```
+///
+/// and after GSP-RM has initialised, the same registers read
+/// `0x01049042 & 0x01000040 = 0x01000040` - bit 6 present. **The
+/// firmware does not route its own signal to the host until it has
+/// programmed that routing itself**, which happens inside the
+/// initialisation these three signals are reporting the progress of.
+///
+/// So the signals are real - the drain acknowledges three of them every
+/// boot - and they are unroutable while they happen. No arming time
+/// would have delivered them. The benefit this function was moved
+/// earlier to collect does not exist, and the two register reads below
+/// are what found that out, on a path that would otherwise have armed a
+/// vector and reported success.
+///
+/// Kept rather than deleted: it costs two reads, it says plainly why it
+/// is not arming, and a firmware that routed earlier would be caught by
+/// the same code without anybody having to notice.
 ///
 /// The first attempt at fixing that armed in `bring_up_the_tree`,
 /// before the booter loads anything, on the reasoning that earlier is

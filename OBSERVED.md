@@ -739,6 +739,58 @@ nothing of ours must still re-arm the PCI side or no further message is
 ever delivered. The check for that exists only because the bug was
 reintroduced deliberately to see whether the harness noticed.
 
+## The firmware routes its own signal, and not before it is ready
+
+Read just before `wait_for_the_firmware` - booter handed off, RISC-V
+core running, `BCR_CTRL` valid:
+
+```text
+the firmware routes 0x01000000 to this host
+  (IRQMASK 0x01040002 and IRQDEST 0x01000000)
+  and SWGEN0 is not in it
+```
+
+Read again once GSP-RM has initialised:
+
+```text
+the firmware routes 0x01000040 to this host
+  (IRQMASK 0x01049042 and IRQDEST 0x01000040)
+```
+
+On a RISC-V falcon the host-visible cause set is
+`IRQSTAT & RISCV_IRQMASK & RISCV_IRQDEST`, all three owned by the
+firmware, and `RISCV_IRQMASK` is read-only from the host. So **the
+firmware does not route `SWGEN0` to the host until it has programmed
+that routing itself**, and it does that inside the initialisation whose
+progress the three boot-time signals are reporting.
+
+Those three signals are real. The drain acknowledges exactly three
+every boot and in the older logs they fall immediately before
+`GSP_SEND_USER_SHARED_DATA`, the second one, and `GSP_INIT_DONE`.
+`IRQSTAT` reflects a cause whether or not it is routed; routing decides
+whether it reaches the tree. So the signals happen, they are visible by
+polling, and they are **unroutable while they happen**.
+
+Which kills a day's worth of reasoning about when to arm. The handoff
+was moved earlier to collect those three, twice - the first time on an
+argument about interrupt cost that was wrong by three orders of
+magnitude, the second on the correct observation that GSP-RM raises them
+and therefore they cannot precede the RISC-V core. Both were arguments
+about *timing*. The obstacle is not timing; the routing is not the
+host's to set, and it is not set yet.
+
+What the tree is for, then: unsolicited messages after initialisation,
+where no host call is outstanding and polling means a core spinning on a
+queue pointer. Not the boot. Replies are never signalled on this
+firmware - confirmed four ways now, including 627 doorbell rings in
+nouveau's trace with vector 155 armed and the GSP falcon's `IRQSTAT`
+read zero times in thirty-two seconds.
+
+The two register reads that found this were nearly left out. They were
+added to make arming on a remembered constant honest - and what they
+established is that the thing being made honest should not happen at
+all.
+
 ## Still open
 
 - ~~Whether the doorbell still takes host writes.~~ Answered: the
