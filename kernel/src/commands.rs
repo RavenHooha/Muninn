@@ -6059,13 +6059,23 @@ fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
         _ => crate::println!("      and the reply is too short to hold the base \
             and size it chose."),
     }
-    if let Some(b) = big {
-        crate::println!("      big page size {} KiB{}", b / 1024,
-            if b == crate::nvmmu::BIG_PAGE as u32 {
-                " - which is what this driver's page tables already assume"
-            } else {
-                " - which is not what this driver's page tables assume"
-            });
+    match big {
+        // Zero is what was sent, and the header says zero means the
+        // system default - so an echoed zero is the firmware declining
+        // to name it rather than choosing nothing. The first version of
+        // this line read it as a disagreement with the page tables,
+        // which is the same confident-wrong-sentence mistake again.
+        Some(0) => crate::println!("      and it echoed back a big page size \
+            of zero, which is what was sent and means the system's default. \
+            It does not say what that default is, so the 64 KiB this \
+            driver's page tables assume is still unconfirmed from the card."),
+        Some(b) if b as u64 == crate::nvmmu::BIG_PAGE => crate::println!(
+            "      big page size {} KiB, which is what this driver's page \
+            tables already assume", b / 1024),
+        Some(b) => crate::println!("      big page size {} KiB, which is not \
+            the {} KiB this driver's page tables assume", b / 1024,
+            crate::nvmmu::BIG_PAGE / 1024),
+        None => {}
     }
 
     // And give it back, which is also the last check: the firmware
@@ -6302,26 +6312,54 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32)
             region to take a page from.");
         return None;
     }
-    // Past the console, doubled because a surface can be scanned from a
-    // back buffer above the one being drawn into - and rounded to the
-    // window's stride so PRAMIN can reach the whole block without being
-    // moved mid-write.
+    // From the top of the usable region, downwards.
+    //
+    // The first version took the bottom and moved up past twice the
+    // console, on the reasoning that a surface can be scanned from a
+    // back buffer above the one being drawn into. On this card that
+    // arithmetic excludes the whole region: the screen is 23,040 KiB -
+    // the framebuffer's stride is padded to 4096 pixels, not the 2560
+    // it displays - and twice that is 45 MiB against a usable region
+    // ending at 35.
+    //
+    // The table is also stranger than expected. Region 1 is the only
+    // one the firmware offers, `0x1c0000` to `0x22dffff`, and the
+    // console occupies zero to 22.5 MiB - *inside* it. So the
+    // firmware's idea of usable does not account for the console the
+    // panel is scanning, and a driver that trusted the table alone
+    // would allocate on top of the picture.
+    //
+    // Taking the top of the region answers both: it is inside what the
+    // firmware says is ours, and it is as far from the console as the
+    // region allows. The console is still checked explicitly rather
+    // than assumed to be below, because "as far as possible" is not the
+    // same as "clear".
     let (_, screen) = crate::screen::where_it_is();
-    let after_console = (screen as u64).saturating_mul(2);
-    let start = core::cmp::max(base, after_console);
     let stride = crate::gsp::regs::pramin::STRIDE;
-    let start = (start + stride - 1) & !(stride - 1);
-    let chosen = if start + INSTANCE_BLOCK_BYTES <= limit + 1 {
-        Some((0usize, start))
-    } else {
-        crate::println!("    the usable region {:#x}..{:#x} has no room above \
-            the console for an instance block.", base, limit);
+    // The last stride-aligned block that fits inside the region.
+    let top = (limit + 1).saturating_sub(INSTANCE_BLOCK_BYTES) & !(stride - 1);
+    let chosen = if top < base {
+        crate::println!("    the usable region {:#x}..{:#x} is smaller than \
+            the window's stride, so nothing stride-aligned fits in it.",
+            base, limit);
         None
+    } else if top < screen {
+        crate::println!("    the top of the usable region is {:#x}, which is \
+            still inside the {} KiB the panel is scanning from zero. There is \
+            nowhere in this region that is both the firmware's to give and \
+            not on screen.", top, screen / 1024);
+        None
+    } else {
+        crate::println!("    the usable region is {:#x}..{:#x} and the console \
+            runs to {:#x}, so the top of the region clears it by {} MiB",
+            base, limit, screen, (top - screen) / (1024 * 1024));
+        Some((0usize, top))
     };
     let (region, instance_at) = chosen?;
+    let _ = region;
     crate::println!("    the instance block goes at {:#x} in the card's own \
-        memory, in region {} and above the {} KiB the panel is scanning",
-        instance_at, region, after_console / 1024);
+        memory - the top of the only region the firmware offers, and {} MiB \
+        clear of the picture", instance_at, (instance_at - screen) / (1024 * 1024));
 
     // Zeroed, because the firmware requires it of an instance block and
     // says so in as many words.
