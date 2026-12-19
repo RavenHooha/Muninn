@@ -491,6 +491,87 @@ pub mod regs {
     ///
     /// The unpublished ones are marked. Reading them is harmless;
     /// believing the labels is not.
+    /// A window onto the card's own memory, through BAR0.
+    ///
+    /// The host has to write the channel's instance block, and the
+    /// instance block has to be in the framebuffer - the firmware
+    /// insists on it for a GSP client, and the GPU reaches it
+    /// physically rather than through any mapping. So there must be
+    /// some way for the processor to put 4 KiB of zeros there, and
+    /// this is the one that needs nothing built first.
+    ///
+    /// `NV_PRAMIN` is a megabyte of BAR0 that is a sliding view onto
+    /// video memory. `NV_PBUS_BAR0_WINDOW` says which part: `BASE` in
+    /// bits 23:0 is the offset shifted right by sixteen, and `TARGET`
+    /// in 25:24 picks video memory. The bytes then appear at
+    /// `PRAMIN + (offset & 0xFFFF)`.
+    ///
+    /// The reference driver asserts the offset is 64 KiB-aligned
+    /// before writing the base, which is the same thing as saying only
+    /// the low sixteen bits are left to the window. This follows that.
+    ///
+    /// Not a long-term answer - a BAR1 mapping is faster and is what a
+    /// real driver uses for bulk work - but a BAR1 mapping needs page
+    /// tables, and page tables need memory, and this is how the first
+    /// memory gets written.
+    pub mod pramin {
+        /// `NV_PRAMIN`, a megabyte at the top of BAR0's first eight.
+        pub const WINDOW: u64 = 0x0070_0000;
+        pub const WINDOW_BYTES: u64 = 0x0010_0000;
+        /// `NV_PBUS_BAR0_WINDOW`.
+        pub const CONTROL: u64 = 0x0000_1700;
+        /// What the window can reach without being moved.
+        pub const STRIDE: u64 = 0x0001_0000;
+
+        /// `_TARGET_VID_MEM`, in bits 25:24.
+        pub const TARGET_VIDEO: u32 = 0 << 24;
+
+        /// Point the window at a 64 KiB-aligned offset in the card's
+        /// memory. Returns where in BAR0 that offset now appears.
+        pub fn aim(card: &crate::nvidia::Card, offset: u64) -> Option<u64> {
+            if offset % STRIDE != 0 {
+                return None;
+            }
+            card.write(CONTROL, ((offset >> 16) as u32) | TARGET_VIDEO);
+            // Read it back: this register is in a different block from
+            // the window itself, and a write that did not land would
+            // otherwise be discovered by writing to the wrong place.
+            let back = card.read(CONTROL);
+            if back & 0x00FF_FFFF != (offset >> 16) as u32 {
+                return None;
+            }
+            Some(WINDOW)
+        }
+
+        /// Fill a span of the card's memory with one value.
+        ///
+        /// Moves the window as it goes, because a span can cross the
+        /// 64 KiB the window reaches.
+        pub fn fill(card: &crate::nvidia::Card, at: u64, bytes: u64, with: u32)
+            -> bool
+        {
+            if at % 4 != 0 || bytes % 4 != 0 {
+                return false;
+            }
+            let mut done = 0;
+            while done < bytes {
+                let here = at + done;
+                let base = here & !(STRIDE - 1);
+                let Some(window) = aim(card, base) else { return false };
+                let into = here - base;
+                let room = STRIDE - into;
+                let take = core::cmp::min(room, bytes - done);
+                let mut n = 0;
+                while n < take {
+                    card.write(window + into + n, with);
+                    n += 4;
+                }
+                done += take;
+            }
+            true
+        }
+    }
+
     /// BAR0's mirror of the card's PCI configuration space.
     ///
     /// `NV_PCFG` is based at `0x88000` and `NV_XVE_CYA_2` sits at

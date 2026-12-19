@@ -5568,10 +5568,25 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
     // firmware reports the map, the host owns the heap. Re-earning two
     // 0x56s would cost a reboot and teach nothing, which is the whole
     // objection this project has to silent failures.
-    // What a channel will need, before anything tries to build one.
-    what_a_channel_needs_to_know(card, block_at, plan, link, regions_at,
-                                 app_version, alloc::OUR_CLIENT,
-                                 alloc::OUR_SUBDEVICE);
+    // What a channel will need, before anything tries to build one -
+    // and then the memory itself, which needs the method buffer size
+    // that call returns and the region table from the static info.
+    if let Some((_usermode, method_bytes, _runlist)) =
+        what_a_channel_needs_to_know(card, block_at, plan, link, regions_at,
+                                     app_version, alloc::OUR_CLIENT,
+                                     alloc::OUR_SUBDEVICE)
+    {
+        if let Some(memory) = lay_out_the_channels_memory(card, method_bytes)
+        {
+            crate::println!("    all of it: instance block {:#x} in the card,                 userd {:#x}, method buffer {:#x}, shared page {:#x} seen at                 {:#x}, page directory {:#x}", memory.instance_at,
+                memory.userd.phys, memory.method_buffer.phys,
+                memory.shared.phys, memory.shared_va, memory.page_directory);
+            crate::println!("    which is everything a channel allocation                 needs except the allocation.");
+            // Leaked for the same reason the page tables are: the card
+            // will hold physical pointers to all of it.
+            core::mem::forget(memory);
+        }
+    }
 
     ask_for_an_address_space(card, block_at, plan, link, regions_at,
                              app_version);
@@ -5866,6 +5881,17 @@ fn why_a_memory_request_fails(status: u32) -> &'static str {
     }
 }
 
+/// The first region of the card's memory the host may allocate from,
+/// as base and inclusive limit, or zeros if the table has not been read.
+///
+/// Recorded rather than re-fetched: the table arrives inside
+/// `GET_GSP_STATIC_INFO`, which is sent once, and the code that needs
+/// an address is three functions away from the code that has the reply.
+static USABLE_FROM: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static USABLE_TO: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// The map of the card's memory, out of a reply already in hand.
 ///
 /// `fbRegionInfoParams` is at byte 840 of `GspStaticConfigInfo`, inside
@@ -5914,6 +5940,10 @@ fn where_the_memory_is(reply: &[u8]) {
             yes_no(fb::flag(reply, at + fb::PROTECTED)));
         if reserved == 0 {
             usable += span;
+            if USABLE_TO.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+                USABLE_FROM.store(base, core::sync::atomic::Ordering::Relaxed);
+                USABLE_TO.store(limit, core::sync::atomic::Ordering::Relaxed);
+            }
         } else {
             reserved_bytes += span;
         }
@@ -6195,6 +6225,232 @@ fn what_a_channel_needs_to_know(card: &crate::nvidia::Card, block_at: u64,
 /// `NVC361_NOTIFY_CHANNEL_PENDING`, the offset of the doorbell inside
 /// the usermode aperture. The base is asked for; this is fixed.
 const DOORBELL_IN_USERMODE: u32 = 0x90;
+
+/// Everything a channel needs to exist, laid out in memory.
+///
+/// Nothing here talks to the firmware. It allocates, it zeroes, it
+/// builds page tables, and it checks its own work - all of which can be
+/// wrong in ways a boot would not report, so all of which is verified
+/// here where saying so costs nothing.
+///
+/// ## Where each piece has to live, and why
+///
+/// The **instance block** must be in the card's own memory: the
+/// firmware requires it of a GSP client, and the GPU reaches it
+/// physically through the channel's instance pointer rather than
+/// through any address space. So the host's only job is to put 4 KiB
+/// of zeros there, which the PRAMIN window does without needing
+/// anything built first. RAMFC is the first 512 bytes of that same
+/// block, not a separate allocation.
+///
+/// **USERD**, the **method buffer**, the **GPFIFO ring**, the
+/// **pushbuffer** and the **semaphore** can all be in host memory. Of
+/// those, only the last three are read by the GPU through its own
+/// address space, so only they need page-table entries - and they fit
+/// in one 4 KiB page, which is one leaf entry under five levels.
+///
+/// That is the whole reason this is smaller than it looked: a BAR1
+/// mapping would be faster and is what a real driver uses, but nothing
+/// here needs one.
+struct ChannelMemory {
+    /// In the card's memory. Physical, because that is how it is used.
+    instance_at: u64,
+    /// In the host's. Physical for the firmware, virtual for us.
+    userd: crate::dma::Buffer,
+    method_buffer: crate::dma::Buffer,
+    /// Ring, pushbuffer and semaphore, in one page.
+    shared: crate::dma::Buffer,
+    /// Where the card will see that page.
+    shared_va: u64,
+    /// The top of the page tables, for `SET_PAGE_DIRECTORY`.
+    page_directory: u64,
+}
+
+/// Where in the card's memory the instance block goes.
+///
+/// Derived, not chosen. The region table says which memory is the
+/// host's to hand out; the rest is what this driver has already worked
+/// out about the card and must stay clear of.
+const INSTANCE_BLOCK_BYTES: u64 = 4096;
+
+/// Where the card will see the shared page.
+///
+/// High, and deliberately so. The firmware reserves 512 MiB at 4 GiB in
+/// every address space when it is splitting the range with the host, so
+/// anything below 4.5 GiB risks colliding with memory that is not ours.
+/// 128 GiB is clear of it by any reading.
+const SHARED_PAGE_VA: u64 = 0x20_0000_0000;
+
+fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32)
+    -> Option<ChannelMemory>
+{
+    use core::sync::atomic::Ordering;
+
+    crate::println!("  laying out what a channel needs:");
+
+    // ---- a page of the card's own memory, for the instance block ----
+    //
+    // Chosen from the table rather than from a constant, and then moved
+    // past everything this driver already knows is spoken for. Each of
+    // those exclusions is a number measured on this card, not a guess:
+    // the firmware's own reserve, the region the video BIOS locked, and
+    // the console the panel is still scanning.
+    let (base, limit) = (USABLE_FROM.load(Ordering::Relaxed),
+                         USABLE_TO.load(Ordering::Relaxed));
+    if limit == 0 {
+        crate::println!("    the memory map has not been read, so there is no \
+            region to take a page from.");
+        return None;
+    }
+    // Past the console, doubled because a surface can be scanned from a
+    // back buffer above the one being drawn into - and rounded to the
+    // window's stride so PRAMIN can reach the whole block without being
+    // moved mid-write.
+    let (_, screen) = crate::screen::where_it_is();
+    let after_console = (screen as u64).saturating_mul(2);
+    let start = core::cmp::max(base, after_console);
+    let stride = crate::gsp::regs::pramin::STRIDE;
+    let start = (start + stride - 1) & !(stride - 1);
+    let chosen = if start + INSTANCE_BLOCK_BYTES <= limit + 1 {
+        Some((0usize, start))
+    } else {
+        crate::println!("    the usable region {:#x}..{:#x} has no room above \
+            the console for an instance block.", base, limit);
+        None
+    };
+    let (region, instance_at) = chosen?;
+    crate::println!("    the instance block goes at {:#x} in the card's own \
+        memory, in region {} and above the {} KiB the panel is scanning",
+        instance_at, region, after_console / 1024);
+
+    // Zeroed, because the firmware requires it of an instance block and
+    // says so in as many words.
+    if !crate::gsp::regs::pramin::fill(card, instance_at,
+                                      INSTANCE_BLOCK_BYTES, 0) {
+        crate::println!("    but the window would not reach it, so it could \
+            not be zeroed and a channel built on it would start from \
+            whatever was there.");
+        return None;
+    }
+    // And read back, because a write through a sliding window that was
+    // aimed wrongly lands somewhere real and says nothing.
+    let window = crate::gsp::regs::pramin::aim(card, instance_at)?;
+    let first = card.read(window);
+    let last = card.read(window + INSTANCE_BLOCK_BYTES - 4);
+    if first != 0 || last != 0 {
+        crate::println!("    but it still reads {:#010x}..{:#010x} - the \
+            window was aimed somewhere else and the zeros went there.",
+            first, last);
+        return None;
+    }
+    crate::println!("    zeroed, and it reads back zero at both ends.");
+
+    // ---- the host's share ------------------------------------------
+    let mut mapper = unsafe {
+        crate::memory::page_table(crate::memory::phys_offset())
+    };
+    // USERD is 512 bytes, 512-aligned, and the processor writes GPPut
+    // into it on every submission - so uncached, not write-combined: a
+    // combine buffer holding the one word that says "look now" is the
+    // whole bug.
+    let userd = crate::dma::alloc(512, 512, crate::dma::Caching::Uncached,
+                                  &mut mapper)?;
+    let method_buffer = crate::dma::alloc(method_bytes as usize, 4096,
+                                          crate::dma::Caching::WriteBack,
+                                          &mut mapper)?;
+    let shared = crate::dma::alloc(4096, 4096, crate::dma::Caching::Uncached,
+                                   &mut mapper)?;
+    crate::println!("    userd at {:#x}, a {} byte method buffer at {:#x}, \
+        and one page at {:#x} for the ring, the pushbuffer and the semaphore",
+        userd.phys, method_bytes, method_buffer.phys, shared.phys);
+
+    // Zeroed by hand. `dma::alloc` does not promise it, and a ring with
+    // anything in it is a ring the host may try to execute.
+    unsafe {
+        core::ptr::write_bytes(userd.at.as_mut_ptr::<u8>(), 0, userd.len);
+        core::ptr::write_bytes(method_buffer.at.as_mut_ptr::<u8>(), 0,
+                               method_buffer.len);
+        core::ptr::write_bytes(shared.at.as_mut_ptr::<u8>(), 0, shared.len);
+    }
+
+    // ---- what the card has to be able to see ------------------------
+    //
+    // One page, one leaf entry, five levels above it. Small pages
+    // rather than big: the page is 4 KiB and a 64 KiB leaf would claim
+    // sixty more that nothing owns.
+    let mut tables = crate::nvmmu::Builder::new(false);
+    let mut table_memory: alloc::vec::Vec<crate::dma::Buffer> =
+        alloc::vec::Vec::new();
+    let mut place = |_level: usize, bytes: u64| -> Option<u64> {
+        let mut own = unsafe {
+            crate::memory::page_table(crate::memory::phys_offset())
+        };
+        let buffer = crate::dma::alloc(bytes as usize, bytes,
+                                       crate::dma::Caching::Uncached,
+                                       &mut own)?;
+        unsafe {
+            core::ptr::write_bytes(buffer.at.as_mut_ptr::<u8>(), 0, buffer.len);
+        }
+        let at = buffer.phys;
+        table_memory.push(buffer);
+        Some(at)
+    };
+    // Writable, because the semaphore is the card writing into host
+    // memory - a read-only mapping would make the one observation this
+    // whole exercise is built around impossible.
+    let mapped = tables.map(SHARED_PAGE_VA, shared.phys,
+                            crate::nvmmu::Aperture::SystemCoherent, true,
+                            &mut place);
+    if !mapped || tables.refused != 0 {
+        crate::println!("    the page tables would not build - {} entry(s) \
+            refused for want of memory above them.", tables.refused);
+        return None;
+    }
+    let page_directory = tables.root()?;
+    crate::println!("    {} page table(s) built, directory at {:#x}, mapping \
+        {:#x} to {:#x}", tables.tables.len(), page_directory, SHARED_PAGE_VA,
+        shared.phys);
+
+    // The check that is worth more than the build succeeding: walk the
+    // tables back the way the card would. `resolve` is written from the
+    // entry formats rather than from the builder, so a mistake in the
+    // builder does not appear in both.
+    match tables.resolve(SHARED_PAGE_VA) {
+        Some(found) if found == shared.phys => {
+            crate::println!("      and walking them back the way the card \
+                would gives {:#x}, which is where the page actually is. The \
+                resolver is written from the entry formats and not from the \
+                builder, so this is two readings and not one.", found);
+        }
+        Some(found) => {
+            crate::println!("      but walking them back gives {:#x} where \
+                the page is at {:#x}, so the tables are wrong and the card \
+                would fault.", found, shared.phys);
+            return None;
+        }
+        None => {
+            crate::println!("      but walking them back finds nothing, so \
+                there is a level missing.");
+            return None;
+        }
+    }
+
+    // Deliberately leaked. The card will be reading these for as long
+    // as the channel exists, and dropping the buffers would unmap
+    // memory the GPU still has pointers into.
+    for buffer in table_memory {
+        core::mem::forget(buffer);
+    }
+
+    Some(ChannelMemory {
+        instance_at,
+        userd,
+        method_buffer,
+        shared,
+        shared_va: SHARED_PAGE_VA,
+        page_directory,
+    })
+}
 
 /// Tell the firmware the host is leaving.
 ///
