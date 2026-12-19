@@ -1164,6 +1164,144 @@ pub mod alloc {
         }
     }
 
+    /// Where a buffer is, as the channel allocation describes it.
+    ///
+    /// `NV_MEMORY_DESC_PARAMS`: base, size, address space, cache
+    /// attribute. 24 bytes.
+    ///
+    /// **Both enumerations here were reported backwards and both are
+    /// verified.** An agent gave `ADDR_FBMEM = 1, ADDR_SYSMEM = 2` and
+    /// `UNCACHED = 0, CACHED = 1`, and flagged both as read from usage
+    /// sites rather than from a declaration. They are the reverse:
+    /// `ctrl0080fb.h:167-169` spells the address spaces out with the
+    /// enum names in its comments, and `nv_memory_type.h:30-32` gives
+    /// the cache attributes.
+    ///
+    /// Getting either wrong tells the firmware a buffer is somewhere it
+    /// is not - an instance block declared as system memory when it
+    /// sits in the framebuffer - and a channel built against the wrong
+    /// address space fails the way everything here fails: quietly.
+    pub mod memdesc {
+        pub const BASE: usize = 0;
+        pub const SIZE: usize = 8;
+        pub const ADDRESS_SPACE: usize = 16;
+        pub const CACHE_ATTRIB: usize = 20;
+        pub const BYTES: usize = 24;
+
+        /// `ADDR_UNKNOWN`.
+        pub const UNKNOWN: u32 = 0;
+        /// `ADDR_SYSMEM` - the host's memory.
+        pub const SYSMEM: u32 = 1;
+        /// `ADDR_FBMEM` - the card's own.
+        pub const FBMEM: u32 = 2;
+
+        /// `NV_MEMORY_CACHED`.
+        pub const CACHED: u32 = 0;
+        /// `NV_MEMORY_UNCACHED`.
+        pub const UNCACHED: u32 = 1;
+        /// `NV_MEMORY_WRITECOMBINED`.
+        pub const WRITE_COMBINED: u32 = 2;
+
+        pub fn put(out: &mut [u8], at: usize, base: u64, size: u64,
+                   space: u32, cache: u32) {
+            out[at + BASE..at + BASE + 8].copy_from_slice(&base.to_le_bytes());
+            out[at + SIZE..at + SIZE + 8].copy_from_slice(&size.to_le_bytes());
+            out[at + ADDRESS_SPACE..at + ADDRESS_SPACE + 4]
+                .copy_from_slice(&space.to_le_bytes());
+            out[at + CACHE_ATTRIB..at + CACHE_ATTRIB + 4]
+                .copy_from_slice(&cache.to_le_bytes());
+        }
+    }
+
+    /// `AMPERE_CHANNEL_GPFIFO_A` - somewhere to put commands.
+    pub const AMPERE_CHANNEL_GPFIFO_A: u32 = 0x0000_C56F;
+    /// `AMPERE_DMA_COPY_B` - a copy engine, the simplest thing that can
+    /// be bound to a channel and asked to do work.
+    pub const AMPERE_DMA_COPY_B: u32 = 0x0000_C7B5;
+    /// `AMPERE_B` - the 3D class on a GA106. Not `0xC597`, which is
+    /// `TURING_A`, and not `0xC697`, which is GA100 only.
+    pub const AMPERE_B: u32 = 0x0000_C797;
+    /// `AMPERE_COMPUTE_B`.
+    pub const AMPERE_COMPUTE_B: u32 = 0x0000_C7C0;
+
+    /// `NV2080_ENGINE_TYPE_COPY0`.
+    pub const ENGINE_COPY0: u32 = 0x0000_0009;
+
+    /// `NV_CHANNEL_ALLOC_PARAMS`, 360 bytes.
+    ///
+    /// Verified field by field against `alloc_channel.h`: two handles,
+    /// a 64-bit offset at 8, two words, two handles, eight handles,
+    /// eight 64-bit offsets at 64, four words, **four 24-byte memory
+    /// descriptors at 144, 168, 192 and 216**, two words, two more
+    /// descriptors, two words, and three arrays of 3, 3 and 8 words.
+    ///
+    /// The size is not ours to choose: `rpcRmApiAlloc_GSP` ignores the
+    /// size it is passed and uses the one `resource_list.h` names for
+    /// the class. For this class that is 360, so 360 is what goes out
+    /// whatever the caller thinks.
+    ///
+    /// ## What the firmware throws away
+    ///
+    /// `hPhysChannelGroup`, `internalFlags`, both error-notifier
+    /// descriptors, both process ids and all three crypto arrays are
+    /// cleared by `kchannelConstruct_IMPL` before anything reads them.
+    /// The four descriptors above are not in that list and survive -
+    /// consistent with them being exactly what the firmware's own
+    /// `_kchannelDescribeMemDescsFromParams` reads.
+    ///
+    /// So they are sent as zero and the error reporting comes from the
+    /// `RC_TRIGGERED` and `OS_ERROR_LOG` events instead, which arrive
+    /// on the queue this driver already drains.
+    pub mod channel {
+        pub const HOBJECT_ERROR: usize = 0;
+        pub const HOBJECT_BUFFER: usize = 4;
+        pub const GPFIFO_OFFSET: usize = 8;
+        pub const GPFIFO_ENTRIES: usize = 16;
+        pub const FLAGS: usize = 20;
+        pub const HCONTEXT_SHARE: usize = 24;
+        pub const HVASPACE: usize = 28;
+        pub const HUSERD_MEMORY: usize = 32;
+        pub const USERD_OFFSET: usize = 64;
+        pub const ENGINE_TYPE: usize = 128;
+        pub const CID: usize = 132;
+        pub const SUBDEVICE_ID: usize = 136;
+        pub const HOBJECT_ECC_ERROR: usize = 140;
+        pub const INSTANCE_MEM: usize = 144;
+        pub const USERD_MEM: usize = 168;
+        pub const RAMFC_MEM: usize = 192;
+        pub const MTHDBUF_MEM: usize = 216;
+        pub const HPHYS_CHANNEL_GROUP: usize = 240;
+        pub const INTERNAL_FLAGS: usize = 244;
+        pub const ERROR_NOTIFIER_MEM: usize = 248;
+        pub const ECC_ERROR_NOTIFIER_MEM: usize = 272;
+        pub const PROCESS_ID: usize = 296;
+        pub const SUB_PROCESS_ID: usize = 300;
+        pub const ENCRYPT_IV: usize = 304;
+        pub const DECRYPT_IV: usize = 316;
+        pub const HMAC_NONCE: usize = 328;
+        pub const BYTES: usize = 360;
+
+        /// The channel id the host is dictating, encoded into `flags`.
+        ///
+        /// The host has to choose it, because `ALLOC_CHANNEL` does not
+        /// hand one back - the reference driver accepts a channel-id
+        /// argument on that RPC and discards it. So the id travels in
+        /// the flags word instead:
+        ///
+        /// ```text
+        /// USERD_INDEX_VALUE       10:8   id % 8
+        /// USERD_INDEX_FIXED       11:11  0 - the firmware asserts this
+        /// USERD_INDEX_PAGE_VALUE  20:12  id / 8
+        /// USERD_INDEX_PAGE_FIXED  21:21  1
+        /// ```
+        ///
+        /// `CHANNEL_TYPE` in bits 1:0 must be `PHYSICAL`, which is zero
+        /// and is hard-asserted.
+        pub fn flags_for(channel_id: u32) -> u32 {
+            ((channel_id % 8) << 8) | ((channel_id / 8) << 12) | (1 << 21)
+        }
+    }
+
     /// `FERMI_VASPACE_A` - an address space for the card to see memory
     /// through.
     ///
