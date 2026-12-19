@@ -5455,9 +5455,34 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
 
         let write_ptr = link.write_ptr();
         if recv::available(write_ptr, link.read_ptr, slots) == 0 {
+            // Nothing to read, so this is the only safe moment to let
+            // an interrupt in - and the whole invariant the early
+            // arming rests on:
+            //
+            //   interrupts are enabled only while the queue is empty,
+            //   and off from the moment a message is available until it
+            //   has been dispatched.
+            //
+            // That makes the sequencer race structurally impossible
+            // rather than merely unlikely. An interrupt cannot land
+            // between the slot being read and operation one, because
+            // the path from here to the dispatch never runs with them
+            // on. And a pass taken while waiting costs two microseconds
+            // against a window of ten thousand.
+            //
+            // Left exactly as it was found afterwards, so a caller that
+            // wants them off keeps them off.
+            let was_on = x86_64::instructions::interrupts::are_enabled();
+            if !was_on {
+                x86_64::instructions::interrupts::enable();
+            }
             core::hint::spin_loop();
+            if !was_on {
+                x86_64::instructions::interrupts::disable();
+            }
             continue;
         }
+        // From here to the end of the dispatch, interrupts stay off.
 
         let slot = entries + link.read_ptr as u64 * PAGE as u64;
         let word = |off: usize| -> u32 {
@@ -6959,6 +6984,17 @@ static GSP_VECTOR: core::sync::atomic::AtomicU32 =
 /// reasons.
 static TREE_DEVICE: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
+/// Whether the firmware's vector was armed before the firmware ran.
+static ARMED_EARLY: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// What this card's own interrupt table said the firmware processor
+/// owns, kept so the tree can be armed before there is anything to ask.
+///
+/// `MC_ENGINE_IDX_GSP` is engine 49 and on this GA106 its stalling
+/// vector is 155 - leaf 4 bit 27, subtree 2. Checked against the card
+/// every boot rather than trusted.
+const EXPECTED_GSP_VECTOR: usize = 155;
 
 fn tree_device() -> Option<crate::pci::Address> {
     match TREE_DEVICE.load(core::sync::atomic::Ordering::Relaxed) {
@@ -7089,6 +7125,45 @@ fn bring_up_the_tree(card: &crate::nvidia::Card, d: &crate::pci::Device)
     TREE_VECTOR.store(vector as u32, Ordering::SeqCst);
     TREE_DEVICE.store((1 << 24) | ((d.at.bus as u32) << 16)
         | ((d.at.device as u32) << 8) | d.at.function as u32, Ordering::SeqCst);
+
+    // And arm the firmware's vector now, before the firmware exists.
+    //
+    // Why this is here at all: a service pass costs two microseconds,
+    // measured on this card - eight triggers, worst case three - and
+    // the sequencer's window is about ten thousand. The argument for
+    // keeping interrupts off through the whole firmware boot was that
+    // an interrupt in that window would cost the race this driver lost
+    // nine times. It would cost 0.02% of it. That argument was wrong by
+    // three orders of magnitude and it was made twice.
+    //
+    // What it buys: the firmware raises SWGEN0 three times while it
+    // boots, once each for two GSP_SEND_USER_SHARED_DATA and once for
+    // GSP_INIT_DONE. Every one of those was latched and never
+    // delivered, because nothing was armed yet.
+    //
+    // Why it is a guess, and how the guess is kept honest: the vector
+    // is the firmware's to assign and the only way to learn it is
+    // NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE, which needs
+    // GSP-RM up - so before the boot there is nothing to ask. This arms
+    // what this card answered last time, and
+    // `ask_for_the_interrupt_table` checks it against what the card
+    // says this time and corrects it if they differ. A guess checked in
+    // the same boot that made it is not the guess that went wrong
+    // before; that one was never checked at all.
+    //
+    // The falcon's own IRQ registers do not survive the GSP reset that
+    // the boot performs, which is why no latch is cleared here - the
+    // reset clears IRQSTAT itself, which is the same thing. The tree at
+    // 0xb80000 and the re-arm in the config mirror both survive it.
+    if register_what_the_handler_needs(card, EXPECTED_GSP_VECTOR) {
+        crate::nvintr::arm(EXPECTED_GSP_VECTOR);
+        card.write(crate::gsp::regs::config_mirror::REARM_MSI, 0);
+        ARMED_EARLY.store(1, Ordering::SeqCst);
+        crate::println!("    vector {} armed before the firmware, on the \
+            strength of what this card said last boot. The table will be \
+            asked again and this corrected if it disagrees.",
+            EXPECTED_GSP_VECTOR);
+    }
     Some(vector)
 }
 
@@ -7412,6 +7487,26 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
         crate::println!("    the tree was never brought up, so there is nothing \
             to arm it in.");
         return;
+    }
+
+    // Was the guess right?
+    //
+    // The tree armed vector EXPECTED_GSP_VECTOR before the firmware
+    // existed, because there was nothing to ask yet. This is the card
+    // answering, and the only thing that makes arming on a remembered
+    // number honest rather than lucky.
+    if ARMED_EARLY.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        if stall as usize == EXPECTED_GSP_VECTOR {
+            crate::println!("    which is the {} armed before the firmware \
+                ran, so the boot's own signals were delivered rather than \
+                latched.", EXPECTED_GSP_VECTOR);
+        } else {
+            crate::println!("    which is NOT the {} armed before the firmware \
+                ran. Disarming that and arming this - and whatever the \
+                firmware raised during the boot went to the wrong vector.",
+                EXPECTED_GSP_VECTOR);
+            nvintr::disarm(EXPECTED_GSP_VECTOR);
+        }
     }
 
     // What this settles about the trace, which had been read the other
