@@ -173,6 +173,9 @@ pub fn engine_name(index: u16) -> &'static str {
 /// built at compile time. So the window it needs is here, and the
 /// handler reads it rather than being handed it.
 static WINDOW: AtomicU64 = AtomicU64::new(0);
+/// How long that window is, so an offset registered from outside this
+/// file can be checked against it.
+static LIMIT: AtomicU64 = AtomicU64::new(0);
 
 /// Which bits in each leaf this driver has armed, and will therefore
 /// clear. Bits outside this are read and reported and left alone: they
@@ -230,10 +233,26 @@ const STORM: u64 = 1000;
 /// also clearing it in the falcon. `also_clear` is the fix; this is the
 /// floor under the fix being wrong.
 ///
-/// A hundred thousand against nouveau's 5,127 in three seconds of
-/// driver load. Nothing legitimate in a boot of this length comes near
-/// it.
-const TOTAL_STORM: u64 = 100_000;
+/// A rate and not a total.
+///
+/// The first version of this compared the *lifetime* pass count against
+/// a hundred thousand, on the reasoning that nouveau managed 5,127 in
+/// three seconds of driver load so a hundred thousand must be a storm.
+/// That reasoning has no time in it. 1,700 interrupts a second is
+/// nouveau *working*, and at that rate an hour of ordinary use crosses
+/// a hundred thousand and masks the tree permanently - and because
+/// `PASSES` was never reset, every interrupt after that re-tripped it.
+/// A guard that fires once the card starts working is worse than no
+/// guard, because it fires at exactly the moment somebody concludes the
+/// driver is finished.
+///
+/// So: passes within one window, and the window is closed by whoever
+/// asks. Ten thousand in a window is far above a working card and far
+/// below what a wedged one produces in the same time.
+const STORM_PER_WINDOW: u64 = 10_000;
+
+/// Passes since the window was last closed.
+static IN_WINDOW: AtomicU64 = AtomicU64::new(0);
 
 /// A register to clear when one particular vector is serviced, and the
 /// bits to write into it.
@@ -250,12 +269,79 @@ static ACK_VECTOR: AtomicU32 = AtomicU32::new(0);
 static ACK_AT: AtomicU64 = AtomicU64::new(0);
 static ACK_BITS: AtomicU32 = AtomicU32::new(0);
 
+/// Where to re-arm the PCI side, plus one, or zero for not registered.
+///
+/// A message-signalled interrupt is delivered **once per edge**, and on
+/// this family the PCI side delivers no further interrupt until the CPU
+/// re-arms it. The register is `NV_XVE_CYA_2` in BAR0's mirror of
+/// configuration space and the value written does not matter.
+///
+/// This was the whole of why one interrupt arrived and then nothing
+/// ever did again. nouveau writes it 5,147 times in the mmiotrace -
+/// once per service pass, which is every pass it makes - and the tally
+/// that missed it only looked inside `0xb81000`-`0xb82000`, so the
+/// answer was in the file and the filter excluded it.
+///
+/// Written on **every** path out of the handler, including the path
+/// that finds nothing of ours pending. A handler that skips the re-arm
+/// on its quiet path receives no further interrupts, which is the same
+/// silence as a broken card.
+static REARM_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Where to re-trigger the engine's message into the tree, plus one.
+///
+/// Clearing a leaf bit while the cause underneath is still latched
+/// destroys the edge and no further one is possible. This register
+/// makes the engine send its message again, which re-creates it.
+///
+/// Only written on a pass that cleared every cause it read: on a cause
+/// that will not clear, re-triggering is how a storm is built.
+static RETRIGGER_AT: AtomicU64 = AtomicU64::new(0);
+
 /// Have the handler clear `bits` at BAR0 offset `at` whenever `vector`
 /// is serviced, before it clears the leaf.
-pub fn also_clear(vector: usize, at: u64, bits: u32) {
+pub fn also_clear(vector: usize, at: u64, bits: u32) -> bool {
+    // Bounded here, because the handler cannot be. `start` checks the
+    // window once and the handler's comment calls that the only bounds
+    // check it gets - an offset arriving through this function would go
+    // straight through that check and turn a stale address into an
+    // unmapped write from inside an interrupt.
+    let window = WINDOW.load(Ordering::Relaxed);
+    if window == 0 || vector >= VECTORS || at + 4 > LIMIT.load(Ordering::Relaxed) {
+        return false;
+    }
     ACK_AT.store(at, Ordering::SeqCst);
     ACK_BITS.store(bits, Ordering::SeqCst);
     ACK_VECTOR.store(vector as u32 + 1, Ordering::SeqCst);
+    true
+}
+
+/// Where the handler re-arms the PCI side after every pass.
+///
+/// `at` is a BAR0 offset. Checked against the mapped window here
+/// because the handler cannot check anything.
+pub fn rearm_at(at: u64) -> bool {
+    if WINDOW.load(Ordering::Relaxed) == 0 || at + 4 > LIMIT.load(Ordering::Relaxed) {
+        return false;
+    }
+    REARM_AT.store(at + 1, Ordering::SeqCst);
+    true
+}
+
+/// Where the handler re-triggers the engine's message into the tree.
+pub fn retrigger_at(at: u64) -> bool {
+    if WINDOW.load(Ordering::Relaxed) == 0 || at + 4 > LIMIT.load(Ordering::Relaxed) {
+        return false;
+    }
+    RETRIGGER_AT.store(at + 1, Ordering::SeqCst);
+    true
+}
+
+pub fn rearms_at() -> Option<u64> {
+    match REARM_AT.load(Ordering::Relaxed) { 0 => None, v => Some(v - 1) }
+}
+pub fn retriggers_at() -> Option<u64> {
+    match RETRIGGER_AT.load(Ordering::Relaxed) { 0 => None, v => Some(v - 1) }
 }
 
 pub fn clears_too() -> Option<(usize, u64, u32)> {
@@ -342,23 +428,44 @@ pub fn serviced() {
         }
     }
 
-    if PASSES.load(Ordering::Relaxed) >= TOTAL_STORM {
+    if IN_WINDOW.fetch_add(1, Ordering::Relaxed) + 1 >= STORM_PER_WINDOW {
         STORMED.store(1, Ordering::Relaxed);
+        // Masked on purpose and the PCI side deliberately not re-armed:
+        // there is nothing to come back for.
         return;
     }
     if handled {
         EMPTY_IN_A_ROW.store(0, Ordering::Relaxed);
+        // The leaf bit this pass cleared sat downstream of a cause that
+        // is now also cleared, so the edge this pass consumed can be
+        // safely re-created. Without it, a cause that asserted between
+        // the read of the leaf and the write of it is latched with no
+        // way left to announce itself.
+        //
+        // Only on this path. Re-triggering a cause that will not clear
+        // is how a storm is built rather than avoided.
+        if let 1.. = RETRIGGER_AT.load(Ordering::Relaxed) {
+            write_at(window, RETRIGGER_AT.load(Ordering::Relaxed) - 1, 1);
+        }
     } else {
         EMPTY_PASSES.fetch_add(1, Ordering::Relaxed);
         if EMPTY_IN_A_ROW.fetch_add(1, Ordering::Relaxed) + 1 >= STORM {
-            // Left masked deliberately. Whoever brought the tree up can
-            // see `stormed` and say so; turning it back on from here
-            // would just do this again.
+            // Left masked deliberately, and not re-armed. Whoever
+            // brought the tree up can see `stormed` and say so; turning
+            // it back on from here would just do this again.
             STORMED.store(1, Ordering::Relaxed);
             return;
         }
     }
     write_at(window, TOP_EN_SET, ALL_SUBTREES);
+
+    // And last, on every path that expects another interrupt: the PCI
+    // side. Once per delivered message, including the quiet pass -
+    // skipping it there is the same silence as a card that has stopped
+    // working, and harder to find.
+    if let 1.. = REARM_AT.load(Ordering::Relaxed) {
+        write_at(window, REARM_AT.load(Ordering::Relaxed) - 1, 0);
+    }
 }
 
 // ---- bringing it up -------------------------------------------------
@@ -382,7 +489,10 @@ pub fn quieten(card: &crate::nvidia::Card) {
     }
     STORMED.store(0, Ordering::Relaxed);
     EMPTY_IN_A_ROW.store(0, Ordering::Relaxed);
+    IN_WINDOW.store(0, Ordering::Relaxed);
     ACK_VECTOR.store(0, Ordering::Relaxed);
+    REARM_AT.store(0, Ordering::Relaxed);
+    RETRIGGER_AT.store(0, Ordering::Relaxed);
     card.write(TOP_EN_SET, ALL_SUBTREES);
 }
 
@@ -432,6 +542,7 @@ pub fn start(card: &crate::nvidia::Card) -> bool {
     if card.regs.len < needed {
         return false;
     }
+    LIMIT.store(card.regs.len, Ordering::SeqCst);
     WINDOW.store(card.regs.virt, Ordering::SeqCst);
     true
 }
@@ -450,6 +561,17 @@ pub fn events(vector: usize) -> u64 {
 }
 pub fn passes() -> u64 {
     PASSES.load(Ordering::Relaxed)
+}
+
+/// Close the rate window and say how many passes were in it.
+///
+/// Called from anywhere with a clock - this module has none, and a
+/// handler is the wrong place to read one. Whoever is watching the card
+/// closes the window, which makes the rate "per look" rather than per
+/// second; that is enough to tell a wedged card from a busy one and
+/// costs the handler one atomic.
+pub fn close_the_window() -> u64 {
+    IN_WINDOW.swap(0, Ordering::Relaxed)
 }
 pub fn empty_passes() -> u64 {
     EMPTY_PASSES.load(Ordering::Relaxed)

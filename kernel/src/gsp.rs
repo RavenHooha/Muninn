@@ -491,6 +491,25 @@ pub mod regs {
     ///
     /// The unpublished ones are marked. Reading them is harmless;
     /// believing the labels is not.
+    /// BAR0's mirror of the card's PCI configuration space.
+    ///
+    /// `NV_PCFG` is based at `0x88000` and `NV_XVE_CYA_2` sits at
+    /// `0x704` inside it. Writing it re-arms message-signalled
+    /// interrupt delivery, and the value written does not matter.
+    ///
+    /// Plain MSI is delivered once per edge on this family and the PCI
+    /// side sends nothing further until the host re-arms. NVIDIA's own
+    /// driver does it on every interrupt exit, and nouveau writes this
+    /// register 5,147 times in the mmiotrace of this card - once for
+    /// every service pass it makes. A driver that arms a vector and
+    /// never re-arms the PCI side receives exactly one interrupt and
+    /// then silence, which is what this one did.
+    pub mod config_mirror {
+        pub const BASE: u64 = 0x0008_8000;
+        /// `NV_XVE_CYA_2`.
+        pub const REARM_MSI: u64 = BASE + 0x704;
+    }
+
     pub mod riscv {
         /// Published. Bit 7 is `ACTIVE_STAT`, and 1 there means
         /// active - so 0x80 is running. Bit 4 reading as halted is

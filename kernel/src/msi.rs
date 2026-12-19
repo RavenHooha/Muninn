@@ -132,6 +132,23 @@ impl Msi {
         // Address: the APIC window with the destination in bits 12 and
         // up. Written low half first; the high half is only present,
         // and only meaningful, on a 64-bit capability.
+        //
+        // The destination field is eight bits wide - 19:12 - because
+        // this is the xAPIC message format, and the format is the
+        // processor's, not the device's. An id of 256 or more shifts
+        // into bit 20 and lands outside the window: the device would
+        // write to an address nothing decodes and interrupt nothing,
+        // silently and forever. `apic::id()` returns the full 32-bit
+        // x2APIC id, so on a machine with enough cores this is
+        // reachable. Addressing those ids needs interrupt remapping and
+        // not a wider shift, so this refuses rather than truncating -
+        // a truncated id aims at the wrong core, which is worse than
+        // not aiming.
+        if apic_id > 0xFF {
+            crate::println!("  msi: apic id {} does not fit the eight bits an \
+                MSI address has for it. Not aimed.", apic_id);
+            return 0;
+        }
         let address = APIC_WINDOW | ((apic_id as u64) << 12);
         self.at.write(self.capability + 0x04, address as u32);
         if self.wide {
@@ -151,6 +168,20 @@ impl Msi {
         let control = self.control();
         self.set_control((control & !GRANTED) | ((log << 4) & GRANTED));
         self.granted = want;
+
+        // And unmask what was just aimed.
+        //
+        // Per-vector masking is optional, and where a device has it the
+        // mask bits are whatever the last owner left. Firmware that
+        // used this device and masked it on the way out hands over a
+        // capability that reads back enabled, correctly addressed, and
+        // delivers nothing - which is the failure this module's own
+        // header warns about and which nothing here was doing anything
+        // about. `mask` is a no-op on a device without the register, so
+        // this is free where it does not apply.
+        for n in 0..want {
+            self.mask(n, false);
+        }
         want
     }
 
