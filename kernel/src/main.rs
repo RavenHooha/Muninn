@@ -76,6 +76,7 @@ pub mod msix;
 pub mod net;
 pub mod noise;
 pub mod nvidia;
+pub mod nvintr;
 pub mod nvmmu;
 pub mod nvme;
 pub mod pager;

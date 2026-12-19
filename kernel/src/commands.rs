@@ -46,7 +46,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
-    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp] - what the graphics card says about itself", run: gpu_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr] - what the graphics card says about itself", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
@@ -2912,6 +2912,15 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
             }
         }
         Some("gsp") => gsp_window(&card),
+        Some("intr") => {
+            match bring_up_the_tree(&card, d) {
+                Some(vector) => {
+                    test_the_tree(&card, vector);
+                    what_the_tree_did(&card);
+                }
+                None => crate::println!("  the tree did not come up."),
+            }
+        }
         Some("echo") => { gsp_echo(&card); }
         Some("reset") => gsp_reset(&card),
         Some("layout") => fb_layout(&card, d),
@@ -4293,6 +4302,21 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     crate::println!("  the protected region is {:#x} to {:#x}, {} KiB",
         region, region_end, (region_end - region) / 1024);
 
+    // The interrupt tree before the firmware, which is the order the
+    // working driver uses: nouveau sets the tree up at 131.374 in the
+    // trace and does not start the firmware processor until 133.1. A
+    // tree brought up afterwards would have to clear whatever the
+    // firmware had already raised, and could not tell that from
+    // whatever the video BIOS and the booter left.
+    //
+    // Here rather than in `fwsec_run`, which also has the device to
+    // hand: this is the command that starts the firmware, and a tree
+    // that only exists when `gpu fwsec` ran first would be a tree that
+    // works for the autorun file and nowhere else.
+    if let Some(vector) = bring_up_the_tree(card, d) {
+        test_the_tree(card, vector);
+    }
+
     // The engine has to be there before anything is read off a disk
     // for it.
     let hwcfg2 = card.read(engine.at(regs::falcon::HWCFG2));
@@ -5047,6 +5071,10 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
     crate::println!("  and the call that went unanswered, now that something \
         else has worked:");
     say_hello(card, block_at, &plan, &mut link, regions_at, app_version);
+
+    // Last, because by now the firmware has had every reason to raise
+    // one: whether anything actually arrived.
+    what_the_tree_did(card);
 }
 
 /// Read the firmware's queue until it says it is ready.
@@ -6584,6 +6612,462 @@ fn whatever_it_says(reply: &[u8]) {
 /// out of the tail of a structure proves the arithmetic; using them to
 /// ask a question whose answer is already known proves the structure.
 #[allow(clippy::too_many_arguments)]
+// ---- the interrupt tree ---------------------------------------------
+
+/// The vector this driver's handler was given, or zero.
+static TREE_VECTOR: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+/// The card vector the firmware processor was found to own, plus one,
+/// so that zero means "not known yet" and vector zero is still sayable.
+static GSP_VECTOR: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+pub fn gsp_vector() -> Option<usize> {
+    match GSP_VECTOR.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        n => Some(n as usize - 1),
+    }
+}
+
+/// Print every leaf and the top, with the bits this driver has armed.
+fn show_the_tree(card: &crate::nvidia::Card) {
+    use crate::nvintr;
+    let top = card.read(nvintr::TOP);
+    crate::println!("    top {:#010x}{}", top,
+        if top == 0 { " - no subtree has anything in it" } else { ":" });
+    for subtree in 0..nvintr::SUBTREES {
+        if top & (1 << subtree) != 0 {
+            crate::println!("      subtree {} - leaves {} and {}",
+                subtree, subtree * 2, subtree * 2 + 1);
+        }
+    }
+    for index in 0..nvintr::LEAVES {
+        let status = card.read(nvintr::leaf(index));
+        let enabled = card.read(nvintr::leaf_en_set(index));
+        let ours = nvintr::owned(index);
+        if status == 0 && enabled == 0 && ours == 0 {
+            continue;
+        }
+        crate::println!("      leaf {} status {:#010x}  enable reads {:#010x}  \
+            ours {:#010x}", index, status, enabled, ours);
+    }
+}
+
+/// Bring the tree up and give the card an interrupt to raise.
+///
+/// Returns the host vector, or nothing if there was none to be had.
+/// Doing this twice is harmless and returns the same vector: the
+/// claim happens once and the quietening is idempotent.
+fn bring_up_the_tree(card: &crate::nvidia::Card, d: &crate::pci::Device)
+    -> Option<u8>
+{
+    use core::sync::atomic::Ordering;
+    // Claimed already. Device vectors start at 0x50, so zero is a
+    // usable "not yet" and this cannot be mistaken for a real one.
+    match TREE_VECTOR.load(Ordering::Relaxed) {
+        0 => {}
+        already => return Some(already as u8),
+    }
+
+    crate::println!("  bringing up the interrupt tree:");
+    crate::println!("    what it holds before anything is written:");
+    show_the_tree(card);
+
+    // Quietening first, and only then handing the handler its window.
+    // The other order would arm a handler against a tree still holding
+    // whatever the video BIOS and the booter left in it, and the first
+    // thing it did would be to clear bits it never armed.
+    crate::nvintr::quieten(card);
+    if !crate::nvintr::start(card) {
+        crate::println!("    BAR0 is only {} KiB, which does not reach the \
+            interrupt block at {:#x}.", card.regs.len / 1024,
+            crate::nvintr::BASE);
+        return None;
+    }
+
+    let Some(vector) = crate::interrupts::claim_vector(crate::nvintr::serviced)
+    else {
+        crate::println!("    no host interrupt vector free - the tree is \
+            readable but nothing can be delivered.");
+        return None;
+    };
+
+    // The card has plain MSI and not MSI-X, which is the whole reason
+    // msi.rs exists.
+    let Some(mut msi) = crate::msi::Msi::open(d.at) else {
+        crate::println!("    the card has no MSI capability, so there is no way \
+            to deliver this. Releasing the vector.");
+        crate::interrupts::release_vector(vector);
+        return None;
+    };
+    let core = crate::apic::id();
+    let granted = msi.aim(core, vector, 1);
+    msi.enable();
+    crate::println!("    vector {:#04x} on apic {}, {} of {} message(s) granted, \
+        {} masking", vector, core, granted, msi.wanted,
+        if msi.maskable { "with" } else { "without" });
+    let (address, data, control) = msi.describe();
+    crate::println!("    the card holds address {:#x} data {:#06x} control \
+        {:#06x} - {}", address, data, control,
+        if msi.is_enabled() { "enabled" } else { "NOT enabled, so nothing will \
+            arrive" });
+    if !msi.is_enabled() {
+        crate::interrupts::release_vector(vector);
+        crate::nvintr::stop();
+        return None;
+    }
+
+    // Bus mastering, or the message is never put on the bus. The card
+    // had it turned on for the firmware's own DMA, but a boot that
+    // reaches here another way would not.
+    let command = d.at.read(0x04) & 0xFFFF;
+    if command & (1 << 2) == 0 {
+        crate::println!("    bus mastering was off - turning it on, or the \
+            message is never put on the bus.");
+        d.at.write(0x04, command | (1 << 2));
+    }
+
+    TREE_VECTOR.store(vector as u32, Ordering::SeqCst);
+    Some(vector)
+}
+
+/// Prove the delivery path with the card's own trigger register.
+///
+/// `NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF_TRIGGER` raises a vector in
+/// hardware exactly as an engine would, so every step from the leaf
+/// register to this driver's handler can be tested with no firmware
+/// running and no engine asked to do anything. Without it, "no
+/// interrupt arrived" and "no interrupt was raised" look identical, and
+/// that is the question an interrupt driver spends its life asking.
+///
+/// Four things, in an order where each one's failure means something
+/// different:
+///
+/// 1. A disabled vector still latches. If this fails the register is
+///    not what the header says it is and nothing below is meaningful.
+/// 2. Writing the bit clears it, and writing a zero does not.
+/// 3. `TOP` is silent for a latched but disabled vector, and names the
+///    subtree once it is enabled. This is read out of our own first
+///    boot - leaf 4 held bit 27 pending while `TOP` read zero - and is
+///    worth confirming deliberately rather than inferring.
+/// 4. The message arrives and the handler runs.
+fn test_the_tree(card: &crate::nvidia::Card, vector: u8) {
+    use crate::nvintr;
+
+    // Somewhere quiet. A leaf reading zero whose subtree is absent from
+    // TOP, so that nothing in the test is confused by an engine. Leaves
+    // 2 and 3 were touched by neither nouveau nor this driver in any
+    // trace taken; leaf 1 reads zero throughout nouveau's.
+    let top = card.read(nvintr::TOP);
+    let candidates = [95usize, 127, 63, 31];
+    let mut chosen = None;
+    for want in candidates {
+        let index = nvintr::leaf_of(want);
+        if card.read(nvintr::leaf(index)) == 0
+            && top & (1 << nvintr::subtree_of(index)) == 0
+        {
+            chosen = Some(want);
+            break;
+        }
+    }
+    let Some(test) = chosen else {
+        crate::println!("    every candidate leaf has something in it, so there \
+            is nowhere quiet to test. Not testing.");
+        return;
+    };
+    let index = nvintr::leaf_of(test);
+    let bit = nvintr::bit_of(test);
+    crate::println!("    testing on vector {} - leaf {} bit {}, subtree {}",
+        test, index, test % 32, nvintr::subtree_of(index));
+
+    // 1. A disabled vector latches.
+    nvintr::trigger(card, test);
+    let after = card.read(nvintr::leaf(index));
+    if after & bit == 0 {
+        crate::println!("      the trigger did not latch: leaf {} reads {:#010x} \
+            and bit {} is not in it. Either the trigger register is not at \
+            {:#x} or it does not do this.", index, after, test % 32,
+            nvintr::LEAF_TRIGGER);
+        return;
+    }
+    crate::println!("      latched while disabled - leaf {} reads {:#010x}",
+        index, after);
+
+    // 3a. And TOP says nothing about it, because the enables gate the
+    // tree above the leaf even though they do not gate the latch.
+    let quiet = card.read(nvintr::TOP);
+    if quiet & (1 << nvintr::subtree_of(index)) == 0 {
+        crate::println!("      and top still reads {:#010x} - a latched vector \
+            that is not enabled does not reach it. This is why our first boot \
+            could hold a pending firmware interrupt with top reading zero.",
+            quiet);
+    } else {
+        crate::println!("      but top reads {:#010x}, which has this subtree in \
+            it - so the enables do not gate the top after all, and the earlier \
+            reading of our own boot was wrong.", quiet);
+    }
+
+    // 2. Writing a zero does nothing; writing the bit clears it.
+    card.write(nvintr::leaf(index), 0);
+    if card.read(nvintr::leaf(index)) & bit == 0 {
+        crate::println!("      writing zero cleared it, so this register is not \
+            write-one-to-clear and every clear in this driver is wrong.");
+        return;
+    }
+    card.write(nvintr::leaf(index), bit);
+    let cleared = card.read(nvintr::leaf(index));
+    if cleared & bit != 0 {
+        crate::println!("      writing the bit did not clear it - leaf {} still \
+            reads {:#010x}.", index, cleared);
+        return;
+    }
+    crate::println!("      write-one-to-clear confirmed: a zero left it alone \
+        and the bit cleared it.");
+
+    // 3b and 4. Arm it, trigger it, and see whether it arrives.
+    nvintr::arm(card, test);
+    let passes = nvintr::passes();
+    let empty = nvintr::empty_passes();
+    let before = nvintr::events(test);
+    let was_listening = x86_64::instructions::interrupts::are_enabled();
+
+    nvintr::trigger(card, test);
+    // Read the top before letting the interrupt in, so that the pending
+    // state is observed rather than inferred from a handler that has
+    // already cleared it.
+    let raised = card.read(nvintr::TOP);
+    if raised & (1 << nvintr::subtree_of(index)) != 0 {
+        crate::println!("      armed and triggered: top reads {:#010x} and names \
+            subtree {}", raised, nvintr::subtree_of(index));
+    } else {
+        crate::println!("      armed and triggered, but top reads {:#010x} and \
+            does not name subtree {} - so the message cannot be on its way.",
+            raised, nvintr::subtree_of(index));
+    }
+
+    x86_64::instructions::interrupts::enable();
+    let began = crate::time::cycles();
+    while nvintr::events(test) == before
+        && crate::time::us_since(began) < 100_000
+    {
+        core::hint::spin_loop();
+    }
+    let took = crate::time::us_since(began);
+    if !was_listening {
+        x86_64::instructions::interrupts::disable();
+    }
+
+    let arrived = nvintr::events(test) - before;
+    if arrived == 0 {
+        crate::println!("      nothing arrived in {} us. The vector latched and \
+            the top named it, so the tree is right and the delivery is not: \
+            {} host interrupt(s) have been taken on {:#04x} in total.",
+            took, crate::interrupts::firings(vector), vector);
+        crate::println!("      the card still holds leaf {} at {:#010x} and top \
+            at {:#010x}", index, card.read(nvintr::leaf(index)),
+            card.read(nvintr::TOP));
+    } else {
+        crate::println!("      it arrived after {} us - {} event(s) on vector \
+            {}, {} service pass(es), {} of them with nothing of ours in them.",
+            took, arrived, test, nvintr::passes() - passes,
+            nvintr::empty_passes() - empty);
+        let left = card.read(nvintr::leaf(index));
+        if left & bit == 0 {
+            crate::println!("      and the handler cleared it: leaf {} reads \
+                {:#010x}, top reads {:#010x}. The whole path works - leaf, \
+                enable, subtree, top, msi, apic, idt, handler.",
+                index, left, card.read(nvintr::TOP));
+        } else {
+            crate::println!("      but leaf {} still reads {:#010x}, so the \
+                handler ran without clearing what woke it.", index, left);
+        }
+    }
+    nvintr::disarm(card, test);
+    card.write(nvintr::leaf(index), bit);
+}
+
+/// Ask the firmware which interrupt vector belongs to which engine.
+///
+/// The one question whose answer cannot be derived, guessed from a
+/// trace, or read out of a register. On GA100 and later the host does
+/// not assign vectors - the firmware does - and the proof that it is
+/// not a constant is in our own two traces: nouveau armed leaf 4 bit 27
+/// and then leaf 4 bit 26 on this card and only bit 26 ever fired,
+/// while our first boot latched bit 27.
+fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
+                               plan: &crate::gsp::shared::Plan, link: &mut Link,
+                               regions_at: u64, app_version: u32,
+                               client: u32, subdevice: u32) {
+    use crate::gsp::control::{self, intr_table as it};
+    use crate::gsp::send;
+    use crate::nvintr;
+
+    let mut call = alloc::vec![0u8; control::BYTES + it::BYTES];
+    let params = alloc::vec![0u8; it::BYTES];
+    let Some(len) = control::build(&mut call, client, subdevice,
+                                   control::INTERNAL_INTR_GET_KERNEL_TABLE,
+                                   &params) else {
+        crate::println!("  the interrupt table call would not build.");
+        return;
+    };
+    crate::println!("  asking which interrupt vector belongs to which engine: \
+        {} bytes of parameters", it::BYTES);
+
+    let Some(reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+                                       app_version, send::GSP_RM_CONTROL,
+                                       &call[..len], 8000) else {
+        return;
+    };
+    let Some((status, answer)) = control::answer(&reply) else {
+        crate::println!("  the reply is {} bytes, too short to be a control \
+            answer.", reply.len());
+        return;
+    };
+    if status != 0 {
+        crate::println!("  it refused with {:#010x} ({}), so the vector \
+            assignment stays unknown and nothing is armed.",
+            status, send::result_name(status));
+        return;
+    }
+    let Some(count) = it::length(answer) else {
+        crate::println!("  it answered with {} byte(s) and the structure is {} - \
+            or the length it reports is not one the table can hold.",
+            answer.len(), it::BYTES);
+        return;
+    };
+    crate::println!("  it listed {} engine(s):", count);
+
+    let mut gsp = None;
+    for index in 0..count {
+        let Some(e) = it::entry(answer, index) else { break };
+        let name = nvintr::engine_name(e.engine);
+        // Only the ones with a name worth printing, plus every one
+        // whose vectors land in a leaf this driver might touch. A
+        // hundred unnamed copy-engine rows would bury the two that
+        // matter.
+        if !name.is_empty() {
+            crate::println!("    engine {:>3} {:<26} stall {:>3} (leaf {} bit \
+                {:>2}), non-stall {:>3}", e.engine, name, e.stall,
+                nvintr::leaf_of(e.stall as usize), e.stall % 32, e.non_stall);
+        }
+        if e.engine == nvintr::ENGINE_GSP {
+            gsp = Some((e.stall, e.non_stall));
+        }
+    }
+    for category in 0..it::CATEGORIES {
+        if let Some((from, to)) = it::category(answer, category) {
+            if from == 0xFF {
+                continue;
+            }
+            crate::println!("    category {} ({}) owns subtree(s) {}..{}",
+                category, it::category_name(category), from, to);
+        }
+    }
+
+    // And the point of the call.
+    let Some((stall, non_stall)) = gsp else {
+        crate::println!("  the firmware processor is not in its own table, which \
+            is not something this driver can work around. Nothing armed.");
+        return;
+    };
+    crate::println!("  the firmware processor is engine {} and owns vector {} - \
+        leaf {} bit {}. Its non-stalling vector is {}.",
+        nvintr::ENGINE_GSP, stall, nvintr::leaf_of(stall as usize), stall % 32,
+        non_stall);
+
+    // Which bit nouveau armed and which bit fired, now that there is
+    // something authoritative to compare them against.
+    match stall {
+        155 => crate::println!("    155 is leaf 4 bit 27 - the bit our first \
+            boot latched, and the bit nouveau armed first and never saw fire."),
+        154 => crate::println!("    154 is leaf 4 bit 26 - the bit nouveau armed \
+            second and serviced five thousand times."),
+        _ => {}
+    }
+
+    if stall as usize >= nvintr::VECTORS {
+        crate::println!("    which is outside the {} vectors this part has, so \
+            it is not armed.", nvintr::VECTORS);
+        return;
+    }
+    if !nvintr::is_up() {
+        crate::println!("    the tree was never brought up, so there is nothing \
+            to arm it in.");
+        return;
+    }
+    GSP_VECTOR.store(stall + 1, core::sync::atomic::Ordering::SeqCst);
+    nvintr::arm(card, stall as usize);
+    crate::println!("    armed. Leaf {} now reads {:#010x} and top reads \
+        {:#010x}.", nvintr::leaf_of(stall as usize),
+        card.read(nvintr::leaf(nvintr::leaf_of(stall as usize))),
+        card.read(nvintr::TOP));
+}
+
+/// What the tree did, printed once at the end of a run.
+fn what_the_tree_did(card: &crate::nvidia::Card) {
+    use crate::nvintr;
+    if !nvintr::is_up() {
+        return;
+    }
+    crate::println!("  the interrupt tree:");
+    let vector = TREE_VECTOR.load(core::sync::atomic::Ordering::Relaxed) as u8;
+
+    // A moment of listening before reporting.
+    //
+    // The firmware boot above runs with interrupts off and polls, on
+    // purpose: an interrupt taken between a sequencer message being
+    // read and its first operation is the ten-millisecond race this
+    // driver lost on nine boots, and re-introducing it to collect a
+    // statistic would be a poor trade. So the card's messages are
+    // latched in the local APIC rather than delivered, and this is
+    // where they are let in.
+    //
+    // Fifty milliseconds because this is a report and not a wait: the
+    // firmware has already answered everything it was asked.
+    let was_listening = x86_64::instructions::interrupts::are_enabled();
+    let before = nvintr::passes();
+    x86_64::instructions::interrupts::enable();
+    let began = crate::time::cycles();
+    while crate::time::us_since(began) < 50_000 {
+        core::hint::spin_loop();
+    }
+    if !was_listening {
+        x86_64::instructions::interrupts::disable();
+    }
+    if nvintr::passes() > before {
+        crate::println!("    {} pass(es) arrived in the fifty milliseconds this \
+            spent listening - the boot itself polls with interrupts off, so \
+            anything the firmware raised was waiting in the local apic.",
+            nvintr::passes() - before);
+    } else {
+        crate::println!("    nothing was waiting when interrupts were let in for \
+            fifty milliseconds.");
+    }
+    crate::println!("    {} service pass(es), {} of them with nothing of ours \
+        in them; {} host interrupt(s) taken on vector {:#04x}",
+        nvintr::passes(), nvintr::empty_passes(),
+        crate::interrupts::firings(vector), vector);
+    if nvintr::stormed() {
+        crate::println!("    and the subtrees were turned off: something behind \
+            an armed vector kept asserting and could not be cleared.");
+    }
+    if let Some(v) = gsp_vector() {
+        crate::println!("    the firmware processor's vector {} fired {} time(s)",
+            v, nvintr::events(v));
+    }
+    crate::println!("    top has held {:#010x} in total", nvintr::top_seen());
+    for index in 0..nvintr::LEAVES {
+        let (seen, last, ours) =
+            (nvintr::seen(index), nvintr::last(index), nvintr::owned(index));
+        if seen == 0 && ours == 0 {
+            continue;
+        }
+        crate::println!("      leaf {} has held {:#010x}, last read {:#010x}, \
+            ours {:#010x}", index, seen, last, ours);
+    }
+    show_the_tree(card);
+}
+
 fn ask_it_a_question(card: &crate::nvidia::Card, block_at: u64,
                      plan: &crate::gsp::shared::Plan, link: &mut Link,
                      regions_at: u64, app_version: u32,
@@ -6738,6 +7222,10 @@ fn ask_what_it_is(card: &crate::nvidia::Card, block_at: u64,
             if static_config::plausible(h) {
                 ask_it_a_question(card, block_at, plan, link, regions_at,
                                   app_version, h.0, h.2);
+                // And then the one question whose answer this driver
+                // cannot work out for itself.
+                ask_for_the_interrupt_table(card, block_at, plan, link,
+                                            regions_at, app_version, h.0, h.2);
             }
             if let Some((self_hosted, ats, uefi)) = static_config::flags(&reply) {
                 crate::println!("    and after them: self hosted {}, ats {}, \

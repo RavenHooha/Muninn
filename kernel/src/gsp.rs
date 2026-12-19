@@ -2925,6 +2925,122 @@ pub mod control {
     /// Its parameters: one word, which the firmware fills in.
     pub const GPC_INFO_BYTES: usize = 4;
 
+    /// `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE`.
+    ///
+    /// Which interrupt vector belongs to which engine. The host does
+    /// not get to choose and cannot derive it: on GA100 and later the
+    /// assignment is the firmware's, and the only way to learn it is to
+    /// ask. An mmiotrace of nouveau on this card shows it arming leaf 4
+    /// bit 27 and later leaf 4 bit 26, and only bit 26 ever firing,
+    /// while our own boot latched bit 27 - two drivers, one card,
+    /// different bits. So a constant here would be a guess that
+    /// happened to work on one trace.
+    pub const INTERNAL_INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
+
+    /// `NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS`.
+    ///
+    /// ```c
+    /// typedef struct {
+    ///     NvU16 engineIdx;
+    ///     NvU32 pmcIntrMask;
+    ///     NvU32 vectorStall;
+    ///     NvU32 vectorNonStall;
+    /// } ..._ENTRY;                           // 16 bytes, aligned to 4
+    ///
+    /// typedef struct {
+    ///     NvU32 tableLen;                    // at 0
+    ///     ..._ENTRY table[128];              // at 4, 2048 bytes
+    ///     NV2080_INTR_CATEGORY_SUBTREE_MAP subtreeMap[7];  // at 2052
+    /// } ..._PARAMS;                          // 2066, padded to 2068
+    /// ```
+    ///
+    /// `engineIdx` is two bytes followed by two of padding, which is
+    /// the only part of this worth getting wrong: reading it as a word
+    /// gives an engine index with the bottom of `pmcIntrMask` in it.
+    pub mod intr_table {
+        pub const MAX_ENTRIES: usize = 128;
+        pub const CATEGORIES: usize = 7;
+        pub const ENTRY_BYTES: usize = 16;
+        pub const TABLE_LEN: usize = 0;
+        pub const TABLE: usize = 4;
+        pub const SUBTREE_MAP: usize = TABLE + MAX_ENTRIES * ENTRY_BYTES;
+        pub const BYTES: usize = {
+            let unpadded = SUBTREE_MAP + CATEGORIES * 2;
+            (unpadded + 3) & !3
+        };
+
+        pub struct Entry {
+            pub engine: u16,
+            pub pmc_mask: u32,
+            pub stall: u32,
+            pub non_stall: u32,
+        }
+
+        /// How many entries the firmware says it filled in, clamped to
+        /// what the structure can hold - a length it cannot be is a
+        /// reason to stop reading, not a reason to read past the end.
+        pub fn length(params: &[u8]) -> Option<usize> {
+            if params.len() < BYTES {
+                return None;
+            }
+            let n = u32::from_le_bytes(
+                params[TABLE_LEN..TABLE_LEN + 4].try_into().ok()?) as usize;
+            if n > MAX_ENTRIES { None } else { Some(n) }
+        }
+
+        pub fn entry(params: &[u8], index: usize) -> Option<Entry> {
+            if index >= MAX_ENTRIES || params.len() < BYTES {
+                return None;
+            }
+            let at = TABLE + index * ENTRY_BYTES;
+            let word = |o: usize| -> u32 {
+                u32::from_le_bytes(params[at + o..at + o + 4].try_into().unwrap())
+            };
+            Some(Entry {
+                engine: u16::from_le_bytes(
+                    params[at..at + 2].try_into().ok()?),
+                pmc_mask: word(4),
+                stall: word(8),
+                non_stall: word(12),
+            })
+        }
+
+        /// The subtree range for one of the seven interrupt categories.
+        /// `NV2080_INTR_INVALID_SUBTREE` is 0xff.
+        pub fn category(params: &[u8], index: usize) -> Option<(u8, u8)> {
+            if index >= CATEGORIES || params.len() < BYTES {
+                return None;
+            }
+            let at = SUBTREE_MAP + index * 2;
+            Some((params[at], params[at + 1]))
+        }
+
+        pub fn category_name(index: usize) -> &'static str {
+            match index {
+                0 => "default",
+                1 => "esched driven engine",
+                2 => "esched driven engine notification",
+                3 => "runlist",
+                4 => "runlist notification",
+                5 => "uvm owned",
+                6 => "uvm shared",
+                _ => "out of range",
+            }
+        }
+
+        /// Find one engine's vectors.
+        pub fn vectors_for(params: &[u8], engine: u16) -> Option<(u32, u32)> {
+            let n = length(params)?;
+            for index in 0..n {
+                let e = entry(params, index)?;
+                if e.engine == engine {
+                    return Some((e.stall, e.non_stall));
+                }
+            }
+            None
+        }
+    }
+
     /// Lay out a control call. Returns how long the message body is.
     pub fn build(out: &mut [u8], client: u32, object: u32, cmd: u32,
                  params: &[u8]) -> Option<usize> {

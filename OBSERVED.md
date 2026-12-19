@@ -429,14 +429,110 @@ comparison, is not set in this boot. Three registers still read
 firmware is in RISC-V mode and these are the falcon core's, so this is
 most likely correct behaviour rather than a fault, but it is not proven.
 
+## The interrupt tree, read out of nouveau's trace (2026-12-19)
+
+Thirty thousand nine hundred and thirteen accesses in
+`0xb81000`-`0xb82000` across the mmiotrace, and the whole of nouveau's
+behaviour is four shapes. Register names from NVIDIA's
+`swref/published/ampere/ga100/dev_vm.h`, which is MIT licensed;
+`NV_VIRTUAL_FUNCTION_PRIV` is based at `0xb80000` in BAR0.
+
+| what | offset | from the header |
+| --- | --- | --- |
+| `LEAF(i)`, 8 of them | `0xb81000 + 4i` | status, write-one-to-clear |
+| `LEAF_EN_SET(i)` | `0xb81200 + 4i` | write a one to enable |
+| `LEAF_EN_CLEAR(i)` | `0xb81400 + 4i` | write a one to disable |
+| `TOP` | `0xb81600` | which subtrees have anything |
+| `TOP_EN_SET` | `0xb81608` | |
+| `TOP_EN_CLEAR` | `0xb81610` | |
+| `LEAF_TRIGGER` | `0xb81640` | raise a vector, 12 bits of it |
+
+Eight leaves of thirty-two vectors, paired into four subtrees: subtree
+*n* covers leaves *2n* and *2n+1*. Confirmed both ways in the trace -
+`TOP` reading `0x4` is followed by reads of `0xb81010` and `0xb81014`
+(leaves 4 and 5), and `TOP` reading `0x1` by reads of `0xb81000` and
+`0xb81004`.
+
+**Setting up**, once, at 131.374:
+
+```text
+W 0x0b81610 0x0000000f      every subtree off
+W 0x0b81400 0xffffffff      leaf 0, every vector off
+W 0x0b81200 0x00000000      ... and a write of zero to the set register
+  ... the same pair for leaves 1 to 7 ...
+W 0x0b81608 0x0000000f      every subtree on
+```
+
+**Arming one vector**, two writes:
+
+```text
+W 0x0b81010 0x08000000      clear it if it is stale
+W 0x0b81210 0x08000000      enable it
+```
+
+**Servicing**, 5,127 times:
+
+```text
+W 0x0b81610 0x0000000f      mask the whole tree
+R 0x0b81600 -> 0x00000004   subtree 2
+R 0x0b81010 -> 0x04000040   leaf 4: bits 26 and 6
+R 0x0b81014 -> 0x000001ef   leaf 5, read even though nothing in it is enabled
+W 0x0b81010 0x04000000      clear bit 26 and nothing else
+W 0x0b81608 0x0000000f      unmask
+```
+
+Two things in that are worth stating because getting either wrong is
+silent:
+
+- **The enables gate delivery, not latching.** Leaf 5 reads `0x1ef` for
+  the whole trace and is never written - real pending bits for engines
+  nouveau has not enabled. Our own first boot is the other half of the
+  proof: leaf 4 held bit 27 pending while `TOP` read `0x00000000`, so a
+  latched bit that is not enabled does not reach the top either.
+- **Only the driver's own bits are written back.** A read-modify-write
+  of `LEAF` would clear every pending bit in it, including bits
+  belonging to engines nobody has enabled.
+
+### The firmware's vector is not a constant
+
+nouveau armed leaf 4 bit 27 (vector 155) at 133.128, then leaf 4 bit 26
+(vector 154) at 133.974. Bit 26 fired 5,126 times; **bit 27 never fired
+at all.** Our own boot latched bit 27 and not bit 26. Two drivers, one
+card, different bits.
+
+So it is assigned, and `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE`
+(`0x20800a5c`) is where the assignment is published: per engine, a
+stalling vector and a non-stalling one. `MC_ENGINE_IDX_GSP` is 49. The
+two vectors nouveau armed are adjacent, which is what a stall /
+non-stall pair looks like, but that is a guess until the card answers.
+
+### Why there is a software trigger in this driver
+
+`LEAF_TRIGGER` raises a vector in hardware exactly as an engine would,
+on a cold card, with no firmware running. Without it, "no interrupt
+arrived" and "no interrupt was raised" are the same observation, and
+that distinction is most of what an interrupt driver needs to know. The
+test walks it in an order where each failure means something different:
+a disabled vector latches; writing zero does not clear it and writing
+the bit does; `TOP` stays silent while it is disabled and names the
+subtree once it is enabled; and then the message arrives.
+
+### What it is not
+
+Not a gate on command consumption, which the boot above settles: every
+RPC was consumed and answered with the tree untouched. The host's send
+path is a queue slot and one doorbell write. The tree is how the card
+says "look now" instead of being asked, and it is needed to stop
+polling, not to make the firmware work.
+
 ## Still open
 
 - ~~Whether the doorbell still takes host writes.~~ Answered: the
   trace shows nouveau using the same register with the same value, and
   our own probe of the seven unused doorbells came back clean.
-- **What exactly differs in the memory we hand the firmware.** The
-  trace moves the question here and cannot answer it, because
-  mmiotrace sees registers and the queue lives in system memory.
+- ~~What exactly differs in the memory we hand the firmware.~~
+  Nothing did. The queue was right the whole time and the
+  sequencer was late.
 - What `0xb830a0`/`0xb830b0` are.
 - ~~Whether moving to `570.144` would be worth it.~~ Not for this: the
   fix predates `535.113.01`. Still open as a separate question.

@@ -2078,3 +2078,45 @@ anywhere else.
 The fix is the same too - the tables belong in the repository, next to
 `tools/amlcheck`, which exists specifically so the interpreter can be
 tested without a reboot and which is useless without them.
+
+
+## The print that measured the wrong thing and named the right one
+
+The fix for the sequencer race moved the summary print from before the
+sequence to after it, which was the whole point: a serial write between
+taking the message and performing operation one is the bug. But the
+print still read
+
+```rust
+crate::time::us_since(arrived)
+```
+
+and called the result "the first register access came {} us after the
+message was read". Moved to after the sequence, `us_since(arrived)`
+measures the whole sequence - and the four falcon steps in this program
+reset and reload the processor through the booter, which takes most of
+half a second.
+
+So the boot that finally won the race reported losing it by a factor of
+fifty: 565,247 us against a ten-millisecond window. I read the log,
+saw `GSP_INIT_DONE` return zero and the card name itself, and then read
+a number saying the thing that caused all of it was still happening.
+
+Two separate errors in one line, and only one of them is arithmetic:
+
+- The span was measured at the wrong moment. A span has two ends and
+  this took one of them wherever the print happened to sit, which is
+  exactly the thing the change was about.
+- The sentence asserted what the number was. "The first register
+  access came" is a claim, and nothing checked it against the
+  expression beside it. A print that said "{} us elapsed" would have
+  been useless but not wrong.
+
+Fixed by stamping `first_access` before operation one runs and adding
+`time::us_between`, so a span can be measured when it ends and reported
+when there is room to report it. The sequence duration is printed
+separately, because it turns out to be worth having.
+
+The general version: moving a print changes what every relative
+measurement inside it means, and `us_since(x)` is a relative
+measurement wearing an absolute name.

@@ -1821,7 +1821,91 @@ anything runs; writes through an `Index` into a package do not land;
 and one interpreter runs at a time, so `Acquire` always succeeds, which
 is the right answer for one thread and the wrong one for two.
 
+Writes through an `Index` were on that list until `Index` learned to
+yield a reference rather than a copy. `Value::Ref(Place)` names either a
+package element or a byte of a buffer, `DerefOf` is its own opcode
+rather than a synonym for `RefOf`, and a store through one lands where
+it points: `\REFT` evaluates to `0x77` where it used to give `0x33`,
+and `\RBUF` to `0x3c` where it gave `0x09`. That went in untested
+against real firmware, because the dumped tables had been wiped off the
+stick. They are dumped again and committed under `acpi-2026-12-19` now:
+twenty tables, 227,931 bytes, 3,674 names, every term list running to
+its end and nothing unhandled.
+
 `tools/amlcheck` compiles `kernel/src/aml.rs` for this computer and
 runs it against tables dumped by `acpi dump`, so a parser change is
 tested in a second instead of a reboot. It builds the kernel's own file,
 not a copy.
+
+
+## The firmware processor answers (2026-12-19)
+
+GSP-RM initialised, and the card named itself through its own control
+interface: `NVIDIA GeForce RTX 3060 Laptop GPU`, `GA106-A`, 6144 MiB on
+a 192-bit bus, three graphics clusters of fifteen texture clusters. The
+enabled cluster mask came back as `0x7` through a path that shares
+nothing with `PMC_BOOT_0`, so the card has now agreed with its own part
+number twice by two routes.
+
+What stood in the way for nine boots was not the queue, the heap, the
+firmware version, the machine description or the interrupt tree. All of
+those were investigated and all of them were fine. It was a deadline
+nothing in the model knew about: the firmware sends
+`GSP_RUN_CPU_SEQUENCER`, whose first operation polls for a bit it sets
+about 0.4 ms later and withdraws about 10 ms after that. Between taking
+that message off the queue and performing operation one, this driver was
+writing a ninety-five character serial line - eight milliseconds at
+115200 - and 6,224 bytes to a USB stick. The race was lost
+deterministically, every boot, and the 4-second timeout, the sequence
+run against a processor that had never suspended, and
+`GSP_INIT_DONE` returning `NV_ERR_OPERATING_SYSTEM` all followed from
+it.
+
+The fix is that the dispatch now happens immediately after the slot is
+consumed, with nothing between it and the first register access but
+arithmetic. The save and the summary happen afterwards. All 417
+operations now perform and none of the 101 polls in the program takes as
+long as a millisecond.
+
+**What is now possible and was not.** Any of the hundreds of
+`NV2080_CTRL_CMD_*` commands, sent through `GSP_RM_CONTROL` and
+answered. That is the control plane entire.
+
+**What is still missing to put the card to work.** Object allocation.
+Memory, channels and engines are made with `NV_RM_ALLOC`, which is a
+different RPC and is not implemented. Until it is, the card can be asked
+anything and given nothing to do.
+
+### The interrupt tree
+
+Built next, because every event the firmware raises on its own arrives
+through it and the alternative is a core spinning on a queue pointer.
+`kernel/src/nvintr.rs`: eight leaves of thirty-two vectors in four
+subtrees, write-one-to-clear status, separate set and clear registers
+for the enables, and a handler that clears only the bits this driver
+armed. The sequences are taken from 30,913 accesses to the block in an
+mmiotrace of nouveau on this same card, recorded in `OBSERVED.md`.
+
+Two things that file settles. The enables gate delivery and not
+latching - a vector nobody enabled still sets its bit, which is why one
+leaf reads the same non-zero value for the whole of nouveau's trace and
+is never written. And the firmware's own vector is not a constant:
+nouveau armed leaf 4 bit 27 and then leaf 4 bit 26 on this card and only
+bit 26 ever fired, while our own boot latched bit 27. So it is asked for
+rather than assumed -
+`NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` publishes a stalling
+and a non-stalling vector per engine, and the firmware processor is
+engine 49.
+
+The card has a software trigger, `LEAF_TRIGGER`, which raises any vector
+in hardware as an engine would. So the whole delivery path - leaf,
+enable, subtree, top, MSI, APIC, IDT, handler - is tested on a cold card
+with no firmware running, in an order where each failure means something
+different. Without it, "no interrupt arrived" and "no interrupt was
+raised" are the same observation, and telling those apart is most of
+what an interrupt driver needs to know.
+
+The firmware boot itself still polls, with interrupts off, deliberately:
+an interrupt taken between a sequencer message and its first operation
+is the race above, and re-introducing it to collect a statistic would be
+a poor trade.
