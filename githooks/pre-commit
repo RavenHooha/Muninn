@@ -46,4 +46,22 @@ for dir in $(ls -d userland/*/ | sed 's:/$::' | sort); do
     echo ok
 done
 
+# And the interrupt-tree driver against a model of the register block.
+#
+# Here rather than left to be remembered, because the three bugs it was
+# written to catch were all introduced and committed on the same day,
+# each one found hours later by somebody reading the file after a reboot
+# that cost a working display. A harness that has to be remembered gets
+# remembered until the morning it matters.
+#
+# Seconds, not minutes: it builds the kernel's own nvintr.rs for this
+# computer and runs the real handler against a model that implements
+# the semantics the file documents.
+printf 'pre-commit: interrupt tree... '
+cargo run -q -p intrcheck >/tmp/muninn-hook.$$ 2>&1 \
+    || { cat /tmp/muninn-hook.$$; rm -f /tmp/muninn-hook.$$; \
+         fail "the interrupt tree"; }
+grep -c '\[ok' /tmp/muninn-hook.$$ | tr -d '\n'
+echo ' checks'
+
 rm -f /tmp/muninn-hook.$$

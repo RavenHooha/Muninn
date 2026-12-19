@@ -375,6 +375,21 @@ pub fn clears_too() -> Option<(usize, u64, u32)> {
     }
 }
 
+/// Read a register in the block.
+///
+/// Every access in this file goes through this and `write_at`, which is
+/// what lets the whole module run on a desktop against a model of the
+/// register block instead of a card. It used to have two paths - the
+/// handler went through volatile pointers and everything else went
+/// through `Card::write` - and the handler is the part with the races
+/// in it, so the part that could not be tested was the part that needed
+/// testing.
+///
+/// On the kernel this is the volatile access it always was. On a hosted
+/// build it is a call into `crate::model`, which implements the
+/// semantics this file documents: status latches, write-one-to-clear,
+/// enables gating `TOP`, subtree *n* covering leaves *2n* and *2n+1*.
+#[cfg(target_os = "none")]
 #[inline]
 fn read_at(window: u64, offset: u64) -> u32 {
     // Safety: `window` is only ever set by `start`, from a mapped
@@ -383,10 +398,31 @@ fn read_at(window: u64, offset: u64) -> u32 {
     unsafe { core::ptr::read_volatile((window + offset) as *const u32) }
 }
 
+#[cfg(target_os = "none")]
 #[inline]
 fn write_at(window: u64, offset: u64, value: u32) {
     // Safety: as above.
     unsafe { core::ptr::write_volatile((window + offset) as *mut u32, value) }
+}
+
+#[cfg(not(target_os = "none"))]
+#[inline]
+fn read_at(window: u64, offset: u64) -> u32 {
+    crate::model::read(window, offset)
+}
+
+#[cfg(not(target_os = "none"))]
+#[inline]
+fn write_at(window: u64, offset: u64, value: u32) {
+    crate::model::write(window, offset, value)
+}
+
+/// The window, or zero. Every public function below reads it rather
+/// than being handed a card, so that setting up the tree and servicing
+/// it are the same accesses in the same order.
+#[inline]
+fn window() -> u64 {
+    WINDOW.load(Ordering::Relaxed)
 }
 
 /// The interrupt handler.
@@ -500,14 +536,15 @@ pub fn serviced() {
 /// when every leaf is known to be disabled. A card coming out of
 /// firmware has bits latched from whatever the video BIOS and the
 /// booter did.
-pub fn quieten(card: &crate::nvidia::Card) {
-    card.write(TOP_EN_CLEAR, ALL_SUBTREES);
+pub fn quieten() {
+    let w = window();
+    write_at(w, TOP_EN_CLEAR, ALL_SUBTREES);
     for index in 0..LEAVES {
-        card.write(leaf_en_clear(index), 0xFFFF_FFFF);
+        write_at(w, leaf_en_clear(index), 0xFFFF_FFFF);
         // Writing zero to a set register sets nothing. The working
         // driver does it and so does this, so that a trace of the two
         // can be compared without a missing line to account for.
-        card.write(leaf_en_set(index), 0);
+        write_at(w, leaf_en_set(index), 0);
         OWNED[index].store(0, Ordering::Relaxed);
     }
     STORMED.store(0, Ordering::Relaxed);
@@ -516,16 +553,17 @@ pub fn quieten(card: &crate::nvidia::Card) {
     ACK_VECTOR.store(0, Ordering::Relaxed);
     REARM_AT.store(0, Ordering::Relaxed);
     RETRIGGER_AT.store(0, Ordering::Relaxed);
-    card.write(TOP_EN_SET, ALL_SUBTREES);
+    write_at(w, TOP_EN_SET, ALL_SUBTREES);
 }
 
 /// Clear a vector if it is latched, then enable it.
-pub fn arm(card: &crate::nvidia::Card, vector: usize) {
+pub fn arm(vector: usize) {
     if vector >= VECTORS {
         return;
     }
+    let w = window();
     let (index, bit) = (leaf_of(vector), bit_of(vector));
-    card.write(leaf(index), bit);
+    write_at(w, leaf(index), bit);
     // Claimed before it is enabled, and that order is not cosmetic.
     //
     // The other way round leaves a window where the vector is enabled
@@ -540,17 +578,17 @@ pub fn arm(card: &crate::nvidia::Card, vector: usize) {
     // Two stores and a window of about four instructions, which is the
     // kind of race that never shows up until the machine is busy.
     OWNED[index].fetch_or(bit, Ordering::SeqCst);
-    card.write(leaf_en_set(index), bit);
+    write_at(w, leaf_en_set(index), bit);
 }
 
 /// Disable a vector. Does not clear it: a latched bit on a disabled
 /// vector is information, and the next `arm` clears it anyway.
-pub fn disarm(card: &crate::nvidia::Card, vector: usize) {
+pub fn disarm(vector: usize) {
     if vector >= VECTORS {
         return;
     }
     let (index, bit) = (leaf_of(vector), bit_of(vector));
-    card.write(leaf_en_clear(index), bit);
+    write_at(window(), leaf_en_clear(index), bit);
     OWNED[index].fetch_and(!bit, Ordering::Relaxed);
 }
 
@@ -560,8 +598,20 @@ pub fn disarm(card: &crate::nvidia::Card, vector: usize) {
 /// bits. This is the only way to test the delivery path without an
 /// engine's cooperation, and the only way to tell an interrupt that was
 /// never delivered from one that was never raised.
-pub fn trigger(card: &crate::nvidia::Card, vector: usize) {
-    card.write(LEAF_TRIGGER, (vector as u32) & 0xFFF);
+pub fn trigger(vector: usize) {
+    write_at(window(), LEAF_TRIGGER, (vector as u32) & 0xFFF);
+}
+
+/// Read one register in the block, for whoever is reporting.
+pub fn peek(offset: u64) -> u32 {
+    read_at(window(), offset)
+}
+
+/// Clear bits in a leaf - write-one-to-clear, so only these go.
+pub fn clear(index: usize, bits: u32) {
+    if index < LEAVES {
+        write_at(window(), leaf(index), bits);
+    }
 }
 
 /// Hand the handler its window. Called once the card's BAR0 is mapped
@@ -573,13 +623,12 @@ pub fn trigger(card: &crate::nvidia::Card, vector: usize) {
 /// offset into a panic with an interrupt frame on top of it. Checking
 /// once here, where there is somebody to tell, is worth more than
 /// checking on every access where there is not.
-pub fn start(card: &crate::nvidia::Card) -> bool {
-    let needed = LEAF_TRIGGER + 4;
-    if card.regs.len < needed {
+pub fn start(virt: u64, len: u64) -> bool {
+    if len < LEAF_TRIGGER + 4 {
         return false;
     }
-    LIMIT.store(card.regs.len, Ordering::SeqCst);
-    WINDOW.store(card.regs.virt, Ordering::SeqCst);
+    LIMIT.store(len, Ordering::SeqCst);
+    WINDOW.store(virt, Ordering::SeqCst);
     true
 }
 

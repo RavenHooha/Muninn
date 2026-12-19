@@ -88,15 +88,16 @@ put(VOL + 6 * SECTOR, bs)              # the backup copy Windows keeps
 fsi = bytearray(SECTOR)
 struct.pack_into("<I", fsi, 0, 0x41615252)
 struct.pack_into("<I", fsi, 484, 0x61417272)
-struct.pack_into("<I", fsi, 488, clusters - 6)   # free count
-struct.pack_into("<I", fsi, 492, 6)              # next free cluster
+struct.pack_into("<I", fsi, 488, clusters - 7)   # free count
+struct.pack_into("<I", fsi, 492, 7)              # next free cluster
 struct.pack_into("<I", fsi, 508, 0xAA550000)
 put(VOL + SECTOR, fsi)
 
 # ---- the allocation table --------------------------------------------
-# Clusters 2 (root), 3 (HELLO.TXT), 4-5 (the long-named file).
+# Clusters 2 (root), 3 (HELLO.TXT), 4-5 (the long-named file),
+# 6 (AUTORUN.TXT).
 END = 0x0FFFFFFF
-chain = {2: END, 3: END, 4: 5, 5: END}
+chain = {2: END, 3: END, 4: 5, 5: END, 6: END}
 for fat in range(FATS):
     at = VOL + (RESERVED + fat * fat_sectors) * SECTOR
     struct.pack_into("<I", img, at + 0, 0x0FFFFFF8)
@@ -155,6 +156,24 @@ pos = 0
 
 hello = b"Muninn read this off a partitioned stick, past an MBR.\n"
 
+# So the emulator puts itself away.
+#
+# Without this the shell opens a prompt and QEMU sits there until
+# something kills it, which meant every suite run needed a timeout, died
+# with exit 143, and left a QEMU process behind to be found later. The
+# checks all run before the shell starts, so a `poweroff` here costs
+# nothing and the run ends with an exit code that means something.
+#
+# Not the real stick's AUTORUN.TXT, which tools/firmware.py writes and
+# which drives the graphics card. This volume is the emulator's and the
+# emulator has no card.
+autorun = (
+    b"# The emulator's own, written by tools/mkstick.py. The checks have\r\n"
+    b"# already run by the time the shell reads this; this is only so\r\n"
+    b"# that QEMU exits instead of waiting at a prompt nobody is at.\r\n"
+    b"poweroff\r\n"
+)
+
 
 def add(entry):
     global pos
@@ -167,6 +186,7 @@ add(short_entry("HELLO", "TXT", 3, len(hello)))
 for e in lfn_entries("a long file name.txt", "ALONGF~1TXT"):
     add(e)
 add(short_entry("ALONGF~1", "TXT", 4, 5000))
+add(short_entry("AUTORUN", "TXT", 6, len(autorun)))
 # A deleted slot is the easy place for a new file to land, which means
 # leaving one here hides the hard case. Pass --no-deleted to force the
 # writer to claim the end-of-directory marker instead.
@@ -186,8 +206,10 @@ put(cluster_offset(2), root)
 # otherwise.
 put(cluster_offset(3), hello)
 put(cluster_offset(4), bytes(5000)[:SPC * SECTOR])
+put(cluster_offset(6), autorun)
 
 io.open(PATH, "wb").write(img)
 print(f"{PATH}: partition at LBA {PART_START}, {VOLUME_SECTORS} sectors, "
       f"{clusters} clusters, fat at {RESERVED}, data at {data_start}, "
-      f"free hint 6, HELLO.TXT = {len(hello)} bytes")
+      f"free hint 7, HELLO.TXT = {len(hello)} bytes, "
+      f"AUTORUN.TXT = {len(autorun)} bytes")

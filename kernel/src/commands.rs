@@ -5209,7 +5209,7 @@ fn run_the_experiments(card: &crate::nvidia::Card, link: &mut Link) {
         let before = nvintr::events(vector);
         let began = crate::time::cycles();
         x86_64::instructions::interrupts::disable();
-        nvintr::trigger(card, vector);
+        nvintr::trigger(vector);
         x86_64::instructions::interrupts::enable();
         let deadline = crate::time::cycles();
         while nvintr::events(vector) == before
@@ -7026,13 +7026,16 @@ fn bring_up_the_tree(card: &crate::nvidia::Card, d: &crate::pci::Device)
     // The other order would arm a handler against a tree still holding
     // whatever the video BIOS and the booter left in it, and the first
     // thing it did would be to clear bits it never armed.
-    crate::nvintr::quieten(card);
-    if !crate::nvintr::start(card) {
+    // The window first, then the quietening - the module reaches the
+    // card through the window now, so there is nothing to write before
+    // it knows where to write.
+    if !crate::nvintr::start(card.regs.virt, card.regs.len) {
         crate::println!("    BAR0 is only {} KiB, which does not reach the \
             interrupt block at {:#x}.", card.regs.len / 1024,
             crate::nvintr::BASE);
         return None;
     }
+    crate::nvintr::quieten();
 
     let Some(vector) = crate::interrupts::claim_vector(crate::nvintr::serviced)
     else {
@@ -7134,7 +7137,7 @@ fn test_the_tree(card: &crate::nvidia::Card, vector: u8, candidates: &[usize]) {
         }
         let index = nvintr::leaf_of(want);
         let bit = nvintr::bit_of(want);
-        nvintr::disarm(card, want);
+        nvintr::disarm(want);
         // From a known state - but *without* clearing it to get there.
         //
         // This used to write the bit first, to make sure a latch
@@ -7155,7 +7158,7 @@ fn test_the_tree(card: &crate::nvidia::Card, vector: u8, candidates: &[usize]) {
                 Trying the next.", want, index, want % 32);
             continue;
         }
-        nvintr::trigger(card, want);
+        nvintr::trigger(want);
         let after = card.read(nvintr::leaf(index));
         if after & bit != 0 {
             crate::println!("    vector {} latched while disabled - leaf {} \
@@ -7225,19 +7228,19 @@ fn test_the_tree(card: &crate::nvidia::Card, vector: u8, candidates: &[usize]) {
     if !prove_the_vector_is_live(vector) {
         crate::println!("      so nothing is asked of the card: a message it \
             sent correctly would be lost in the same place.");
-        nvintr::disarm(card, test);
+        nvintr::disarm(test);
         card.write(nvintr::leaf(index), bit);
         return;
     }
 
     // Arm it, trigger it, and see whether it arrives.
-    nvintr::arm(card, test);
+    nvintr::arm(test);
     let passes = nvintr::passes();
     let empty = nvintr::empty_passes();
     let before = nvintr::events(test);
     let was_listening = x86_64::instructions::interrupts::are_enabled();
 
-    nvintr::trigger(card, test);
+    nvintr::trigger(test);
     // Read the top before letting the interrupt in, so that the pending
     // state is observed rather than inferred from a handler that has
     // already cleared it.
@@ -7289,7 +7292,7 @@ fn test_the_tree(card: &crate::nvidia::Card, vector: u8, candidates: &[usize]) {
                 handler ran without clearing what woke it.", index, left);
         }
     }
-    nvintr::disarm(card, test);
+    nvintr::disarm(test);
     card.write(nvintr::leaf(index), bit);
 }
 
@@ -7459,7 +7462,7 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
     // so it is willing to carry it. nouveau's order, from the trace.
     card.write(crate::gsp::GSP.at(crate::gsp::regs::falcon::IRQSCLR),
                crate::gsp::regs::falcon::SWGEN0);
-    nvintr::arm(card, stall as usize);
+    nvintr::arm(stall as usize);
     card.write(crate::gsp::regs::config_mirror::REARM_MSI, 0);
     crate::println!("    armed, latch cleared, pci side re-armed. Leaf {} now \
         reads {:#010x} and top reads {:#010x}.", nvintr::leaf_of(stall as usize),
@@ -7514,7 +7517,7 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
     // However that went, the firmware's vector is left armed: the test
     // disarms whatever it used, and this is the one thing here that is
     // not a test.
-    nvintr::arm(card, stall as usize);
+    nvintr::arm(stall as usize);
 
     // And the experiment the proven delivery path makes attributable.
     route_the_firmware_s_interrupt(card, block_at, plan, link, regions_at,

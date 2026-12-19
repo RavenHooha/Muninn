@@ -1,0 +1,9 @@
+[package]
+name = "intrcheck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "intrcheck"
+path = "src/main.rs"

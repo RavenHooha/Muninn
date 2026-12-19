@@ -3,7 +3,8 @@
 # workspace cannot hold two default targets without a fight.
 [workspace]
 resolver = "2"
-members = ["xtask", "tools/amlcheck"]
+members = ["xtask", "tools/amlcheck",
+    "tools/intrcheck"]
 # Same again for the user programs: they build for bare metal too,
 # and are not part of the kernel in any sense - that is the point
 # of them.
