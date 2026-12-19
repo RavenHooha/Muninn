@@ -53,13 +53,49 @@ a download.
    `/run/media/liveuser/Ventoy`; `lsblk -o NAME,SIZE,MOUNTPOINT` will
    say.
 
-**Putting Muninn back afterwards.** Write `muninn-stick.img` to the
-stick with Rufus or `dd`, then run `tools/stick.py`, which copies the
-kernel, the programs and the firmware from this repo. Ventoy can also
-boot a raw `.img` directly, so leaving the image on the Ventoy
-partition may work without reflashing at all - worth trying, not worth
-relying on, because Muninn writes its boot log back to the volume it
-booted from and that path through Ventoy is untested here.
+**Putting Muninn back afterwards.** This is written out here because
+getting it wrong cost an evening.
+
+`target/muninn-stick.img` is **not** a bootable Muninn stick. It is the
+emulator's data volume, built by `tools/mkstick.py` as a deliberately
+awkward FAT32 fixture, and `cargo run -p xtask run` rewrites it on every
+emulator run. An earlier version of this file said it was the image that
+puts Muninn back; it was flashed on that advice, and what came up was a
+255 MB volume holding the emulator's own `BOOT.LOG` and no loader at
+all.
+
+The stick needs four things:
+
+1. **A FAT32 volume.** Flashing `muninn-stick.img` happens to produce
+   one of the right size, which is the only reason that step is not
+   wasted.
+2. **The UEFI loader at `EFI/BOOT/BOOTX64.EFI`.** It lives inside
+   `target/muninn-uefi.img`, which `cargo run -p xtask` builds - a GPT
+   disk with one FAT12 partition holding `efi/boot/bootx64.efi` and the
+   kernel. Extract that one file; 168,448 bytes, a PE image.
+3. **`tools/stick.py D:/`**, for the kernel, the programs and the
+   libraries. It refuses if the build is not current, which is what you
+   want.
+4. **`tools/firmware.py`**, which `stick.py` now calls, for the eleven
+   firmware files under `FIRMWARE\` and for `AUTORUN.TXT`.
+
+The firmware is the part that was nearly lost. The kernel reads it under
+8.3 names - `FWSIMG.BIN`, `BTRIMG.BIN`, `GSPIMAGE.BIN` and the rest -
+which are not the names anything in this tree writes, and the rename had
+only ever been done by hand with nothing recording it. Reconstructing it
+meant reading an old boot log to find that the signed booter was 58,880
+bytes, which is the size of `firmware/booter535/image_prod.bin` and not
+of `firmware/booter/image_prod.bin`. `tools/firmware.py` now holds that
+mapping, with the reasoning next to it.
+
+`AUTORUN.TXT` went the same way - four lines, on the stick only, and
+recovered from the prompts echoed in `runs/20261218-162633-hardware.log`.
+It is in `tools/firmware.py` now too.
+
+Still gone, and only recoverable from the machine: `DSDT0.AML` and the
+twenty `SSDT*.AML` files, which `acpi dump` writes back to whatever
+volume it booted from. They are not needed for the GPU work, and
+`tools/amlcheck` has nothing to chew on until they are re-dumped.
 
 ## Running it from a script instead
 

@@ -25,6 +25,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import programs
+import firmware
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -268,6 +269,13 @@ def main():
             f"kernel {digest(os.path.join(ROOT, PIECES[0][1]))}\n")
     with open(os.path.join(stick, "STAGED.TXT"), "w", encoding="ascii") as f:
         f.write(note)
+
+    # The card's firmware, under the 8.3 names the kernel reads it with.
+    # This used to be a hand rename nothing recorded, and when the stick
+    # was wiped the mapping had to be dug back out of a boot log.
+    if not firmware.stage(stick, quiet=True):
+        sys.exit("the firmware did not stage - the stick is not bootable for "
+                 "the GPU work")
 
     print(f"{changed} file(s) updated, all verified")
     print(f"staged build:   {stamp}")

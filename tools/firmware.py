@@ -1,0 +1,111 @@
+"""Stages the card's firmware onto the stick, under the names the kernel asks for.
+
+The kernel reads eleven files through `fetch`, which looks in `FIRMWARE\\`
+on the volume and then in its root. They are not named there the way they
+are named here: `tools/fwsec.py` writes `image.bin`, `desc.bin` and
+`sig.bin`, `tools/booter.py` writes `image_prod.bin` and its siblings, and
+the kernel wants `FWSIMG.BIN`, `BTRIMG.BIN` and so on - 8.3 names, because
+that is what it reads them with.
+
+That rename used to be done by hand. Nothing recorded it, so when the
+stick was wiped the mapping had to be reconstructed out of a boot log -
+reading which image was 58,880 bytes to work out that `booter535` was the
+right directory and `booter` was the 570 one. That is a bad way to find
+out, and it is why this file exists.
+
+Run it directly, or let `tools/stick.py` call it.
+
+    tools/firmware.py D:/
+"""
+import os, shutil, sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# What the kernel asks for -> where it actually is.
+#
+# The booter is the 535 one because that is the version in
+# gsp.rs::DRIVER_VERSION, and a boot log confirms it: "the signed booter
+# for 535.113.01 is 58880 bytes", which is the size of
+# booter535/image_prod.bin exactly. firmware/booter is 60,928 and belongs
+# to 570.
+#
+# Production signatures rather than debug. The images differ, the headers
+# do not, and the signatures differ - so the choice is real, and a retail
+# board takes the production set.
+PIECES = {
+    # FWSEC, pulled from the card's own ROM by tools/fwsec.py.
+    "FWSIMG.BIN":   "firmware/fwsec/image.bin",
+    "FWSDESC.BIN":  "firmware/fwsec/desc.bin",
+    "FWSSIG.BIN":   "firmware/fwsec/sig.bin",
+    # The signed booter for 535.113.01.
+    "BTRIMG.BIN":   "firmware/booter535/image_prod.bin",
+    "BTRHDR.BIN":   "firmware/booter535/header_prod.bin",
+    "BTRSIG.BIN":   "firmware/booter535/sig_prod.bin",
+    "BTRMETA.BIN":  "firmware/booter535/patch_meta.bin",
+    "BTRLOC.BIN":   "firmware/booter535/patch_loc.bin",
+    # GSP-RM itself, already staged under the names the kernel uses.
+    "GSPIMAGE.BIN": "firmware/stage/GSPIMAGE.BIN",
+    "GSPBOOT.BIN":  "firmware/stage/GSPBOOT.BIN",
+    "GSPSIG.BIN":   "firmware/stage/GSPSIG.BIN",
+}
+
+# What the last hardware boot ran, recovered from runs/. Written here so a
+# wiped stick does not take the sequence with it.
+AUTORUN = (
+    "# Run at the prompt by the shell, one command per line.\r\n"
+    "# FWSEC carves the write-protected region, the booter brings the\r\n"
+    "# processor up through it, and then GSP-RM itself.\r\n"
+    "gpu fwsec 2\r\n"
+    "gpu booter 0\r\n"
+    "gpu gsp\r\n"
+    "poweroff\r\n"
+)
+
+
+def stage(stick, quiet=False):
+    """Copy the firmware onto `stick`. Returns False if anything is missing."""
+    missing = [src for src in PIECES.values()
+               if not os.path.exists(os.path.join(ROOT, src))]
+    if missing:
+        print("firmware is not staged in this tree:")
+        for m in missing:
+            print(f"  {m}")
+        print("run tools/fwsec.py on a ROM dump and tools/booter.py on the "
+              "firmware headers first")
+        return False
+
+    out = os.path.join(stick, "FIRMWARE")
+    os.makedirs(out, exist_ok=True)
+    total = copied = 0
+    for name, src in sorted(PIECES.items()):
+        at = os.path.join(ROOT, src)
+        to = os.path.join(out, name)
+        size = os.path.getsize(at)
+        total += size
+        # Compared rather than copied blindly: GSPIMAGE.BIN is 36 MiB and
+        # this runs on every stage.
+        if os.path.exists(to) and os.path.getsize(to) == size and \
+                open(to, "rb").read() == open(at, "rb").read():
+            if not quiet:
+                print(f"  {name:<14} already current, {size} bytes")
+            continue
+        shutil.copyfile(at, to)
+        copied += 1
+        print(f"  {name:<14} copied from {src}, {size} bytes")
+
+    run = os.path.join(stick, "AUTORUN.TXT")
+    want = AUTORUN.encode("ascii")
+    if not os.path.exists(run) or open(run, "rb").read() != want:
+        with open(run, "wb") as f:
+            f.write(want)
+        print(f"  {'AUTORUN.TXT':<14} written, {len(want)} bytes")
+
+    print(f"  firmware: {copied} of {len(PIECES)} file(s) copied, "
+          f"{total / (1 << 20):.1f} MiB in all")
+    return True
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: tools/firmware.py <stick>, e.g. tools/firmware.py D:/")
+    sys.exit(0 if stage(sys.argv[1]) else 1)
