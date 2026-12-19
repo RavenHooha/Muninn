@@ -2171,3 +2171,59 @@ the kind of thing a comment cannot catch and a test can.
 across 40 closed windows which must survive, and the same traffic with
 nobody closing the window, which must trip. Reintroducing the lifetime
 version fails three checks.
+
+
+## The failure was being taught nothing
+
+Three things in one session, and the common shape is the point rather
+than any one of them.
+
+**A status table where nine of ten entries named the wrong error.**
+`result_name` had been printing `NV_ERR_NOT_SUPPORTED` for `0x29`,
+which is `INVALID_FLAGS`; `INVALID_ARGUMENT` for `0x09`, which is
+`DMA_MEM_NOT_UNLOCKED`; `TIMEOUT` for `0x55`, which is `NOT_READY`. It
+had done so in every log this driver has ever written. Only `0x59` was
+right, and only by luck - it is the one that mattered.
+
+**A decoder written beside it, in the same hour, with all six values
+wrong.** Including `0x1a` labelled "wrong parent, so try the other
+handle" when `0x1a` is `INSUFFICIENT_RESOURCES`. Written to make
+refusals legible; it would have made them misleading.
+
+**Two latency prints that measured the wrong span.** Both reported
+accurate numbers under sentences asserting they measured something
+else: one called a whole sequence "the first register access", the
+other anchored a race at the moment the host read a message when the
+firmware's clock starts when the firmware sends it.
+
+### What they have in common
+
+None of them is a wrong *number*. They are wrong numbers that are
+**self-consistent and confidently labelled**, which is the only kind
+that survives. A log that says `result 0x56` is a question somebody
+looks up. A log that says `result 0x56 (NV_ERR_INVALID_FLAGS)` is an
+answer, and the reader stops.
+
+Sean put it better than this file had: *us getting taught nothing was
+the failure*. The wrong constant costs nothing by itself. The cost is a
+session's worth of logs that read as information and contain none, and
+a reader - including the author - who had no reason to check.
+
+### The rule it produces
+
+**Anything a log asserts has to be checkable against something that did
+not come from the same place.** Worked examples from the same session:
+
+- `limit == size - 1` - the firmware sets it, so the two agreeing means
+  the field offsets were read from the right place. No outside fact
+  needed and one wrong offset breaks it.
+- The graphics-cluster count from a control call, against the part
+  number from `PMC_BOOT_0`. Two paths that share nothing.
+- `0x208f` succeeding in the same boot that `0x0040` was refused. One
+  refusal is "something is wrong"; a refusal beside a success is
+  "*this* is wrong".
+
+And: a constant that can be looked up is never to be guessed. It is not
+a shortcut, it is a fabrication with a plausible shape. The status table
+is generated from the header now, and the only correct way to extend it
+is to generate it again.
