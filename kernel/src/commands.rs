@@ -5625,56 +5625,97 @@ fn ask_for_some_memory(card: &crate::nvidia::Card, block_at: u64,
 
     /// A megabyte: big enough to be a real allocation, small enough
     /// that a framebuffer with six thousand of them will not notice.
-    const WANT: u64 = 1024 * 1024;
-    /// `NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT`.
-    const IGNORE_BANK: u32 = 0x0000_0001;
+    /// Sixty-four kilobytes, not a megabyte and not a page.
+    ///
+    /// That is the granularity the heap actually works in - PMA's
+    /// minimum is 64 KiB and the page size for a client allocation with
+    /// no page-size attribute lands on BIG, which is 64 KiB on a GA106.
+    /// Asking for 4096 would come back as 65536 and muddy the one
+    /// number worth checking.
+    const WANT: u64 = 64 * 1024;
+    /// `NV20_SUBDEVICE_DIAG`, which takes no parameters at all.
+    const NV20_SUBDEVICE_DIAG: u32 = 0x0000_208f;
 
-    let attempts: [(&str, u32, u32, u32, u32); 4] = [
-        ("contiguous video memory",
-         alloc::NV01_MEMORY_LOCAL_USER, device,
-         memory::ATTR_CONTIGUOUS | memory::ATTR_VIDMEM | memory::ATTR_PITCH, 0),
-        ("the same, ignoring bank placement",
-         alloc::NV01_MEMORY_LOCAL_USER, device,
-         memory::ATTR_CONTIGUOUS | memory::ATTR_VIDMEM | memory::ATTR_PITCH,
-         IGNORE_BANK),
-        ("the same, under the subdevice instead",
-         alloc::NV01_MEMORY_LOCAL_USER, subdevice,
-         memory::ATTR_CONTIGUOUS | memory::ATTR_VIDMEM | memory::ATTR_PITCH,
-         IGNORE_BANK),
+    // Three attempts, each answering something the others cannot.
+    //
+    // The previous version had four and two of them were going to fail
+    // for reasons unrelated to what they varied: `owner` was zero,
+    // which `standard_mem.c` rejects outright with INVALID_OWNER, and
+    // `rangeHi` was all ones. That second one was reasoned as "name
+    // everything, which means the same under either reading of a zero".
+    // It is neither reading: when `USE_BEGIN_END` is clear there is an
+    // assert that **both** range fields are zero, so all ones is
+    // refused before anything looks at it. Four attempts, four
+    // refusals, nothing learned - exactly the failure that having four
+    // was supposed to avoid.
+    let attempts: [(&str, u32, u32, u32, usize); 3] = [
+        // By the book, from the 535 source: contiguous video memory,
+        // owner non-zero, ranges zero, no flags, size at the 64 KiB
+        // granularity the heap actually uses.
+        ("video memory, by the book",
+         alloc::NV01_MEMORY_LOCAL_USER, device, memory::ATTR_CONTIGUOUS,
+         memory::BYTES),
+        // The discriminator, and the reason this boot is worth taking.
+        //
+        // NV20_SUBDEVICE_DIAG is RS_NONE - zero parameter bytes, so
+        // nothing in it can be the wrong shape - and its flags in
+        // resource_list.h include RS_FLAGS_ALLOC_RPC_TO_ALL, so the
+        // reference driver demonstrably sends this one to GSP and GSP
+        // demonstrably implements it. NV01_MEMORY_LOCAL_USER carries no
+        // RPC flag at all.
+        //
+        // So if the memory class is refused and this one is accepted in
+        // the same boot, that separates "the firmware does not serve
+        // memory classes" from "this driver's allocation path is
+        // broken" - and those two have completely different next steps.
+        ("a diagnostic object, which has no parameters at all",
+         NV20_SUBDEVICE_DIAG, subdevice, 0, 0),
+        // And host memory, to say whether it is memory classes in
+        // general or video memory in particular.
         ("host memory rather than the card's",
-         alloc::NV01_MEMORY_SYSTEM, device,
-         memory::ATTR_CONTIGUOUS | memory::ATTR_PITCH, IGNORE_BANK),
+         alloc::NV01_MEMORY_SYSTEM, device, memory::ATTR_CONTIGUOUS,
+         memory::BYTES),
     ];
 
     let handle = alloc::OUR_PREFIX | 0x0010;
-    for (n, (what, class, parent, attr, flags)) in attempts.iter().enumerate() {
+    for (n, (what, class, parent, attr, params_len)) in
+        attempts.iter().enumerate()
+    {
         let mut params = [0u8; memory::BYTES];
-        let put = |p: &mut [u8], at: usize, v: u32| {
-            p[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        };
-        let put64 = |p: &mut [u8], at: usize, v: u64| {
-            p[at..at + 8].copy_from_slice(&v.to_le_bytes());
-        };
-        put(&mut params, memory::TYPE, memory::TYPE_IMAGE);
-        put(&mut params, memory::FLAGS, *flags);
-        put(&mut params, memory::ATTR, *attr);
-        put64(&mut params, memory::SIZE, WANT);
-        // `rangeHi` of zero may mean "no limit" or "limit zero" and the
-        // header does not say which. The whole framebuffer is named
-        // instead, which means the same thing under either reading.
-        put64(&mut params, memory::RANGE_HI, u64::MAX);
-        // A tag, so the allocation is identifiable in anything that
-        // dumps the heap later. Four characters, as the field is used
-        // for elsewhere.
-        put(&mut params, memory::TAG, u32::from_le_bytes(*b"MUNI"));
+        if *params_len > 0 {
+            let put = |p: &mut [u8], at: usize, v: u32| {
+                p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            };
+            let put64 = |p: &mut [u8], at: usize, v: u64| {
+                p[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            };
+            // Non-zero, not all ones, and outside the reserved
+            // 0xdeaf0000..0xdeaf0009 range, or it is INVALID_OWNER
+            // before anything else is looked at. The client handle is
+            // legal and says in a log who asked.
+            put(&mut params, memory::OWNER, alloc::OUR_CLIENT);
+            put(&mut params, memory::TYPE, memory::TYPE_IMAGE);
+            // No flags. `size` is read unconditionally - there is no
+            // flag that makes it meaningful - and `alignment` is
+            // ignored unless an alignment flag is set, which is why it
+            // is left zero rather than set to a page size.
+            put(&mut params, memory::FLAGS, 0);
+            put(&mut params, memory::ATTR, *attr);
+            put64(&mut params, memory::SIZE, WANT);
+            // rangeLo and rangeHi stay zero: with USE_BEGIN_END clear
+            // there is an assert that both are, and a non-zero value is
+            // refused rather than interpreted.
+            put(&mut params, memory::TAG, 0);
+        }
+        let params = &params[..*params_len];
 
         crate::println!("    attempt {}: {} - class {:#06x}, parent {:#010x}, \
-            attr {:#010x}, flags {:#010x}, {} byte(s) asked for",
-            n + 1, what, class, parent, attr, flags, WANT);
+            attr {:#010x}, {} byte(s) of parameters",
+            n + 1, what, class, parent, attr, params.len());
 
         let mut body = [0u8; alloc::BYTES + memory::BYTES];
         let Some(len) = alloc::build(&mut body, alloc::OUR_CLIENT, *parent,
-                                     handle, *class, &params) else {
+                                     handle, *class, params) else {
             crate::println!("      it would not build.");
             continue;
         };
@@ -5690,63 +5731,82 @@ fn ask_for_some_memory(card: &crate::nvidia::Card, block_at: u64,
             continue;
         };
         if status != 0 {
-            crate::println!("      refused: {:#010x} ({}){}", status,
-                send::result_name(status), why_a_memory_request_fails(status));
+            crate::println!("      refused: {:#010x}{}", status,
+                why_a_memory_request_fails(status));
             continue;
         }
 
-        // What it actually gave, out of the fields it fills in.
-        crate::println!("      **made.** {:#010x} is a megabyte of the card's \
-            memory, and ours.", handle);
-        let body_at = alloc::PARAMS;
-        let at = |o: usize| body_at + o;
+        if params.is_empty() {
+            crate::println!("      **made**, and it has no parameters to get \
+                wrong - so the firmware does serve a class this driver \
+                allocates, and anything refused above is about the class and \
+                not about this path.");
+            let mut free_body = [0u8; alloc::free::BYTES];
+            if let Some(fl) = alloc::free::build(&mut free_body,
+                                                alloc::OUR_CLIENT, 0, handle) {
+                let _ = ask_the_firmware(card, block_at, plan, link,
+                                         regions_at, app_version, send::FREE,
+                                         &free_body[..fl], 8000);
+            }
+            continue;
+        }
+
+        crate::println!("      **made.** {:#010x} is {} byte(s) of memory, and \
+            ours.", handle, WANT);
+        let at = |o: usize| alloc::PARAMS + o;
         if let (Some(size), Some(offset), Some(limit)) = (
             memory::read(&reply, at(memory::SIZE)),
             memory::read(&reply, at(memory::OFFSET)),
             memory::read(&reply, at(memory::LIMIT))) {
             crate::println!("      it gave {} byte(s) at offset {:#x}, limit \
                 {:#x}", size, offset, limit);
-            if size == WANT {
-                crate::println!("        exactly what was asked for.");
-            } else if size > WANT {
-                crate::println!("        rounded up by {} byte(s), which is \
-                    what a heap with a page size does.", size - WANT);
+            // The strongest check, and it needs no outside fact: the
+            // firmware sets limit to size - 1, so these two agreeing
+            // means the field offsets are right. One wrong offset
+            // breaks it.
+            if size > 0 && limit == size - 1 {
+                crate::println!("        limit is size minus one, which is what \
+                    the firmware sets it to - so the three fields were read \
+                    from the right places.");
+            } else {
+                crate::println!("        but limit is not size minus one, so \
+                    one of these is being read from the wrong offset and none \
+                    of them should be believed.");
             }
-            // The check worth having: the card says it has 6144 MiB,
-            // and an offset inside its own memory has to be inside
-            // that. Independent of anything this allocation reported.
+            if size == WANT {
+                crate::println!("        and exactly what was asked for.");
+            } else if size > WANT {
+                crate::println!("        rounded up by {} byte(s).",
+                    size - WANT);
+            }
+            // And the one fact from elsewhere: a real offset into the
+            // card's own memory has to be inside what the card said it
+            // has, which came from a different call entirely.
             const FB: u64 = 6144 * 1024 * 1024;
             if *class == alloc::NV01_MEMORY_LOCAL_USER {
-                if offset < FB && offset + size <= FB {
-                    crate::println!("        and it lies inside the {} MiB the \
-                        card said it has, which nothing in this reply had to \
-                        agree with.", FB / (1024 * 1024));
+                if offset + size <= FB && offset % WANT == 0 {
+                    crate::println!("        it lies inside the {} MiB the card \
+                        reported and is {} KiB aligned - neither of which this \
+                        reply had to agree with.", FB / (1024 * 1024),
+                        WANT / 1024);
                 } else {
-                    crate::println!("        but that is outside the {} MiB the \
-                        card reported, so one of the two is wrong.",
+                    crate::println!("        but that does not fit inside the \
+                        {} MiB the card reported, so one of the two is wrong.",
                         FB / (1024 * 1024));
                 }
             }
-            if limit != 0 && limit + 1 - offset != size {
-                crate::println!("        though limit minus offset is {} and \
-                    the size is {}, which do not agree.",
-                    limit + 1 - offset, size);
-            }
         }
-        if let (Some(attr_out), Some(attr2_out)) = (
-            memory::word(&reply, at(memory::ATTR)),
-            memory::word(&reply, at(memory::ATTR2))) {
-            crate::println!("      attr came back {:#010x} where {:#010x} was \
-                asked, attr2 {:#010x}", attr_out, attr, attr2_out);
+        if let Some(attr_out) = memory::word(&reply, at(memory::ATTR)) {
+            crate::println!("      attr came back {:#010x} where {:#010x} went \
+                out", attr_out, attr);
         }
 
-        // And give it back.
         let mut free_body = [0u8; alloc::free::BYTES];
-        if let Some(n) = alloc::free::build(&mut free_body, alloc::OUR_CLIENT,
+        if let Some(fl) = alloc::free::build(&mut free_body, alloc::OUR_CLIENT,
                                             0, handle) {
             if let Some(r) = ask_the_firmware(card, block_at, plan, link,
                                               regions_at, app_version,
-                                              send::FREE, &free_body[..n],
+                                              send::FREE, &free_body[..fl],
                                               8000) {
                 match alloc::free::answer(&r) {
                     Some(0) => crate::println!("      and given back."),
@@ -5758,31 +5818,39 @@ fn ask_for_some_memory(card: &crate::nvidia::Card, block_at: u64,
         }
         return true;
     }
-    crate::println!("    none of the four were accepted, so the parameters are \
-        wrong in a way none of them varied - or a GSP client does not allocate \
-        memory this way at all.");
+
+    crate::println!("    none of the three were accepted.");
     false
 }
 
-/// What a refusal of a memory request is likely to mean.
+/// What a refusal means, from `nvstatuscodes.h` for this firmware.
 ///
-/// A hex code is a dead end in a log somebody reads a week later. These
-/// are the ones this call can plausibly return and what each would say
-/// about where to look next.
+/// Every value in the first version of this was guessed and every one
+/// was wrong - `INVALID_ARGUMENT` was written as `0x1` and is `0x1f`,
+/// and `0x1a`, labelled "wrong parent", is actually
+/// `INSUFFICIENT_RESOURCES`. A confidently wrong sentence beside a
+/// correct code is worse than the bare code, because the code can still
+/// be looked up and the sentence sends the reader somewhere else.
 fn why_a_memory_request_fails(status: u32) -> &'static str {
     match status {
-        // NV_ERR_INVALID_ARGUMENT
-        0x0000_0001 => " - a field is wrong rather than the idea",
-        // NV_ERR_INVALID_OBJECT_PARENT
-        0x0000_001a => " - wrong parent, so try the other handle",
-        // NV_ERR_NO_MEMORY
-        0x0000_0051 => " - the heap is up and has nothing to give",
-        // NV_ERR_INSUFFICIENT_PERMISSIONS
-        0x0000_0057 => " - the heap is not a GSP client's to draw on",
-        // NV_ERR_INVALID_CLASS
-        0x0000_0017 => " - this firmware does not make this class",
-        // NV_ERR_INVALID_STATE
-        0x0000_0020 => " - something has to happen before this can",
+        0x0000_0056 => " - NOT_SUPPORTED: this build of the firmware has no \
+            kernel layer, so no client memory resources. Not a parameter \
+            problem, and no retry will help",
+        0x0000_0022 => " - INVALID_CLASS: the firmware has no descriptor for \
+            this class at all",
+        0x0000_0036 => " - INVALID_OBJECT_PARENT: an object-graph problem, not \
+            a parameter one",
+        0x0000_0039 => " - INVALID_OWNER: owner is zero, all ones, or inside \
+            the reserved 0xdeaf0000 range",
+        0x0000_001f => " - INVALID_ARGUMENT: a field is wrong rather than the \
+            idea",
+        0x0000_001b => " - INSUFFICIENT_PERMISSIONS",
+        0x0000_0040 => " - INVALID_STATE: the code is there and the heap is \
+            not",
+        0x0000_0051 => " - NO_MEMORY: an internal allocation failed",
+        0x0000_001a => " - INSUFFICIENT_RESOURCES: the heap is real and has no \
+            block that fits, which is the only refusal here that would mean \
+            the path works",
         _ => "",
     }
 }
