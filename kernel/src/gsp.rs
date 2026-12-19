@@ -1296,6 +1296,42 @@ pub mod alloc {
 
     /// `AMPERE_CHANNEL_GPFIFO_A` - somewhere to put commands.
     pub const AMPERE_CHANNEL_GPFIFO_A: u32 = 0x0000_C56F;
+    /// `NVB0B5_ALLOCATION_PARAMETERS`, eight bytes.
+    ///
+    /// ```c
+    /// NvU32 version;     // 0
+    /// NvU32 engineType;  // 4
+    /// ```
+    ///
+    /// `resource_list.h` marks these **optional**, so the object can be
+    /// made with no parameters at all - and that is the trap, because
+    /// an omitted `version` is `VERSION_0`, under which `engineType` is
+    /// read as a *copy engine instance* rather than as an engine type.
+    /// Instance 9 is not CE0; it is off the end of the copy engines on
+    /// this part. `VERSION_1` is the one that reads the field the way
+    /// the device info table reports it.
+    pub mod copy_engine {
+        pub const VERSION: usize = 0;
+        pub const ENGINE_TYPE: usize = 4;
+        pub const BYTES: usize = 8;
+
+        /// Interpret `engineType` as a copy engine instance.
+        pub const VERSION_0: u32 = 0;
+        /// Interpret `engineType` as an `NV2080_ENGINE_TYPE` ordinal,
+        /// which is what this driver has.
+        pub const VERSION_1: u32 = 1;
+
+        pub fn build(out: &mut [u8], engine: u32) -> Option<usize> {
+            if out.len() < BYTES {
+                return None;
+            }
+            out[VERSION..VERSION + 4].copy_from_slice(&VERSION_1.to_le_bytes());
+            out[ENGINE_TYPE..ENGINE_TYPE + 4]
+                .copy_from_slice(&engine.to_le_bytes());
+            Some(BYTES)
+        }
+    }
+
     /// `AMPERE_DMA_COPY_B` - a copy engine, the simplest thing that can
     /// be bound to a channel and asked to do work.
     pub const AMPERE_DMA_COPY_B: u32 = 0x0000_C7B5;
@@ -1381,6 +1417,150 @@ pub mod alloc {
         pub fn flags_for(channel_id: u32) -> u32 {
             ((channel_id % 8) << 8) | ((channel_id / 8) << 12) | (1 << 21)
         }
+
+        /// Everything the firmware has to be told to build a channel.
+        ///
+        /// A struct rather than fourteen arguments, because every one of
+        /// these is an address or a handle and transposing two of them
+        /// would build a channel pointed at the wrong memory - which the
+        /// firmware would accept and the GPU would fault on later,
+        /// somewhere else.
+        pub struct Setup {
+            /// The address space the channel reads through.
+            pub vaspace: u32,
+            /// Where the GPU will see the GPFIFO ring. A *virtual*
+            /// address, in that space.
+            pub ring_va: u64,
+            /// How many eight-byte entries the ring holds.
+            pub ring_entries: u32,
+            /// The instance block, in the card's own memory, physical.
+            pub instance_at: u64,
+            /// USERD, in host memory, physical.
+            pub userd_at: u64,
+            /// The fault method buffer, in host memory, physical.
+            pub method_at: u64,
+            /// How big the firmware said that buffer must be.
+            pub method_bytes: u64,
+            /// Which engine, as an `NV2080_ENGINE_TYPE_*`.
+            pub engine: u32,
+            /// The channel id, which the host chooses.
+            pub id: u32,
+        }
+
+        /// How big an instance block is, and therefore how much of the
+        /// card's memory the two descriptors that point into it cover.
+        pub const INSTANCE_BYTES: u64 = 4096;
+
+        /// USERD is 512 bytes, and the firmware is told so.
+        pub const USERD_BYTES: u64 = 512;
+
+        /// Lay out `NV_CHANNEL_ALLOC_PARAMS`.
+        ///
+        /// ## What is deliberately zero
+        ///
+        /// - `hObjectError`, `hObjectEccError` and both notifier
+        ///   descriptors. The header marks the last two reserved, and
+        ///   an error notifier is a context DMA this driver has no way
+        ///   to make yet. A channel without one still runs; it just
+        ///   reports its faults through `RC_TRIGGERED` on the message
+        ///   queue instead, which this driver already reads.
+        /// - `hContextShare`. `resource_list.h` lists `Device` itself
+        ///   as a legal parent for `AMPERE_CHANNEL_GPFIFO_A`, so no
+        ///   channel group and no context share is needed for one
+        ///   channel. That is worth stating because the obvious reading
+        ///   of NVIDIA's own driver - which always makes a TSG - is
+        ///   that a group is mandatory. It is not.
+        /// - `hUserdMemory[0]` and `userdOffset[0]`. The header says
+        ///   the handle is ignored when it is zero, and USERD then
+        ///   comes from the `userdMem` descriptor instead - which is
+        ///   what a GSP client has to use, having no memory object to
+        ///   name.
+        /// - `cid`, `subDeviceId`, `hPhysChannelGroup`,
+        ///   `internalFlags`, the process ids, and the three
+        ///   confidential-computing fields.
+        ///
+        /// ## RAMFC
+        ///
+        /// `ramfcMem` points at the **same page** as `instanceMem`.
+        /// RAMFC lives in the first 512 bytes of the instance block
+        /// rather than in an allocation of its own, so two descriptors
+        /// naming one address is correct here and not a copy-paste.
+        pub fn build(out: &mut [u8], s: &Setup) -> Option<usize> {
+            use super::memdesc;
+            if out.len() < BYTES {
+                return None;
+            }
+            for b in out[..BYTES].iter_mut() {
+                *b = 0;
+            }
+            let word = |out: &mut [u8], at: usize, v: u32| {
+                out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            };
+            let long = |out: &mut [u8], at: usize, v: u64| {
+                out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            };
+
+            long(out, GPFIFO_OFFSET, s.ring_va);
+            word(out, GPFIFO_ENTRIES, s.ring_entries);
+            word(out, FLAGS, flags_for(s.id));
+            word(out, HVASPACE, s.vaspace);
+            word(out, ENGINE_TYPE, s.engine);
+
+            // The card's own memory, uncached: the GPU reaches these
+            // physically and nothing on the host caches them.
+            memdesc::put(out, INSTANCE_MEM, s.instance_at, INSTANCE_BYTES,
+                         memdesc::FBMEM, memdesc::UNCACHED);
+            memdesc::put(out, RAMFC_MEM, s.instance_at, INSTANCE_BYTES,
+                         memdesc::FBMEM, memdesc::UNCACHED);
+            // Host memory. USERD uncached because the processor writes
+            // GPPut into it to say "look now" - a write-combine buffer
+            // holding that one word is the whole bug.
+            memdesc::put(out, USERD_MEM, s.userd_at, USERD_BYTES,
+                         memdesc::SYSMEM, memdesc::UNCACHED);
+            // The method buffer is only ever read by the card after a
+            // fault, so it may be cached on the host side.
+            memdesc::put(out, MTHDBUF_MEM, s.method_at, s.method_bytes,
+                         memdesc::SYSMEM, memdesc::CACHED);
+            Some(BYTES)
+        }
+
+        /// `NVA06F_CTRL_CMD_BIND` - name the engine before scheduling.
+        ///
+        /// The header says this "alleviates the need to call
+        /// GPFIFO_SCHEDULE after objects have been allocated", and in
+        /// exchange requires the caller to know which engine it wants.
+        /// We do: the device info table named the copy engines and
+        /// their runlists.
+        pub const BIND: u32 = 0xa06f_0104;
+        /// `NVA06F_CTRL_BIND_PARAMS` - one word, the engine type.
+        pub const BIND_BYTES: usize = 4;
+
+        pub fn bind_params(out: &mut [u8], engine: u32) -> Option<usize> {
+            if out.len() < BIND_BYTES {
+                return None;
+            }
+            out[..4].copy_from_slice(&engine.to_le_bytes());
+            Some(BIND_BYTES)
+        }
+
+        /// `NVA06F_CTRL_CMD_GPFIFO_SCHEDULE` - put it on the runlist.
+        pub const SCHEDULE: u32 = 0xa06f_0103;
+        /// `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS` - two `NvBool`, which
+        /// is to say **two bytes**, not two words. `NvBool` is a byte
+        /// and the struct has no padding, so a four-byte `paramsSize`
+        /// would describe a structure the firmware does not have.
+        pub const SCHEDULE_BYTES: usize = 2;
+
+        pub fn schedule_params(out: &mut [u8], enable: bool) -> Option<usize> {
+            if out.len() < SCHEDULE_BYTES {
+                return None;
+            }
+            out[0] = u8::from(enable);
+            // `bSkipSubmit` false: let the firmware do the submit it
+            // would normally do.
+            out[1] = 0;
+            Some(SCHEDULE_BYTES)
+        }
     }
 
     /// `FERMI_VASPACE_A` - an address space for the card to see memory
@@ -1446,6 +1626,50 @@ pub mod alloc {
         /// is set, so a mistake here produces a local success, no wire
         /// traffic, and nothing to notice.
         pub const IS_FLA: u32 = 1 << 9;
+
+        /// `NV_VASPACE_ALLOCATION_FLAGS_SHARED_MANAGEMENT`, bit 2.
+        ///
+        /// The flag that decides who owns the page tables, and the one
+        /// this driver got wrong by not setting it. With it clear - as
+        /// the first address space was allocated - the firmware owns
+        /// every level, and the only way to get a host page mapped is
+        /// to ask the firmware to map it. With it set, the range
+        /// `vaBase..vaSize` stays the firmware's and **everything
+        /// outside that range is the host's**, page tables included.
+        ///
+        /// `nvos.h` spells out the handover in four steps: the firmware
+        /// makes a page directory, the host may replace it with its own
+        /// through `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` (which
+        /// copies the firmware's entries across), the host may replace
+        /// it again, and the host may hand it back with
+        /// `UNSET_PAGE_DIRECTORY`.
+        ///
+        /// The constraint to watch is the alignment: the firmware's
+        /// range "must be aligned to a top-level PDE's VA coverage",
+        /// and on this part the root level has **two bits** - four
+        /// entries of 2^47 each. So the split is coarse: 128 TiB at a
+        /// time, and any host address has to be above the firmware's
+        /// range rather than merely somewhere high.
+        pub const SHARED_MANAGEMENT: u32 = 1 << 2;
+
+        /// `NV_VASPACE_ALLOCATION_FLAGS_IS_EXTERNALLY_OWNED`, bit 3.
+        ///
+        /// "RM will not own the pagetables for this vaspace." Stronger
+        /// than shared management and, for our purpose, probably worse:
+        /// `SET_PAGE_DIRECTORY` documents that the address space "must
+        /// have been created in SHARED_MANAGEMENT mode", so this flag
+        /// takes away the firmware's tables without obviously
+        /// providing a door to hand ours over.
+        pub const IS_EXTERNALLY_OWNED: u32 = 1 << 3;
+
+        /// `NV_VASPACE_ALLOCATION_FLAGS_ALLOW_ZERO_ADDRESS`, bit 8.
+        /// Needed if the firmware's range is to start at zero, since
+        /// zero is otherwise reserved to mean a null pointer.
+        pub const ALLOW_ZERO_ADDRESS: u32 = 1 << 8;
+
+        /// A top-level PDE's VA coverage: the root level consumes two
+        /// bits at shift 47, so one entry covers 2^47.
+        pub const TOP_PDE_COVERAGE: u64 = 1 << 47;
 
         /// Everything zero but the index: no flags, no size or base
         /// asked for, and a big page size of zero which the header says
@@ -3951,6 +4175,85 @@ pub mod control {
     /// What a channel needs to know before it can be built, in three
     /// questions the card can answer through the control path that
     /// already works.
+    /// Controls on the **device**, about address spaces.
+    ///
+    /// These go to the device handle, not the subdevice - the interface
+    /// id in the command number says so (`0x8018xx` is
+    /// `FINN_NV01_DEVICE_0_DMA_INTERFACE_ID`), and sending one to the
+    /// subdevice gets an object-handle error rather than anything
+    /// informative.
+    pub mod dma {
+        /// `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY`.
+        ///
+        /// "Move an existing VA space to an externally-managed
+        /// top-level page directory. **The VA space must have been
+        /// created in SHARED_MANAGEMENT mode.**" - which is the whole
+        /// finding, quoted because the first address space this driver
+        /// made was allocated with no flags at all, so this call could
+        /// never have worked on it.
+        ///
+        /// The header also warns that every channel on the space must
+        /// be idle and unscheduled across this call, and that it is the
+        /// caller's job to ensure it. Doing this before any channel
+        /// exists satisfies that trivially.
+        pub const SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
+
+        /// `NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS`:
+        ///
+        /// ```c
+        /// NvU64    physAddress;  //  0, aligned 8
+        /// NvU32    numEntries;   //  8
+        /// NvU32    flags;        // 12
+        /// NvHandle hVASpace;     // 16
+        /// NvU32    chId;         // 20
+        /// NvU32    subDeviceId;  // 24  - id + 1, or 0 for broadcast
+        /// NvU32    pasid;        // 28
+        /// ```
+        pub const PHYS_ADDRESS: usize = 0;
+        pub const NUM_ENTRIES: usize = 8;
+        pub const FLAGS: usize = 12;
+        pub const HVASPACE: usize = 16;
+        pub const CH_ID: usize = 20;
+        pub const SUB_DEVICE_ID: usize = 24;
+        pub const PASID: usize = 28;
+        pub const BYTES: usize = 32;
+
+        /// Which aperture the page directory itself sits in.
+        pub const APERTURE_VIDMEM: u32 = 0;
+        pub const APERTURE_SYSMEM_COHERENT: u32 = 1;
+        pub const APERTURE_SYSMEM_NONCOHERENT: u32 = 2;
+        /// Update every channel on the space and ignore `chId`.
+        pub const ALL_CHANNELS: u32 = 1 << 3;
+
+        /// `NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY` - hand the tables
+        /// back. Worth having because leaving the firmware pointed at a
+        /// page directory in host memory that this kernel is about to
+        /// stop existing is exactly the kind of parting gift that has
+        /// already brought the display back wrong twice.
+        pub const UNSET_PAGE_DIRECTORY: u32 = 0x0080_1814;
+
+        pub fn set_page_directory(out: &mut [u8], at: u64, entries: u32,
+                                  aperture: u32, vaspace: u32)
+            -> Option<usize>
+        {
+            if out.len() < BYTES {
+                return None;
+            }
+            for b in out[..BYTES].iter_mut() {
+                *b = 0;
+            }
+            out[PHYS_ADDRESS..PHYS_ADDRESS + 8]
+                .copy_from_slice(&at.to_le_bytes());
+            out[NUM_ENTRIES..NUM_ENTRIES + 4]
+                .copy_from_slice(&entries.to_le_bytes());
+            out[FLAGS..FLAGS + 4]
+                .copy_from_slice(&(aperture | ALL_CHANNELS).to_le_bytes());
+            out[HVASPACE..HVASPACE + 4]
+                .copy_from_slice(&vaspace.to_le_bytes());
+            Some(BYTES)
+        }
+    }
+
     pub mod discovery {
         /// `NV2080_CTRL_CMD_INTERNAL_GPU_GET_CHIP_INFO`. 92 bytes.
         ///
@@ -4223,4 +4526,182 @@ pub mod control {
         }
         Some((status, &reply[PARAMS..PARAMS + size]))
     }
+}
+
+/// Check the byte layouts that a boot cannot check for us.
+///
+/// Every structure in this file is a set of offsets copied out of a
+/// header, and a transposed pair of them produces a channel pointed at
+/// the wrong memory - which the firmware accepts, because the fields
+/// are all plausible addresses, and which the GPU faults on later,
+/// somewhere else, with nothing to connect the fault to the cause.
+///
+/// So the layouts are checked here instead, where it is arithmetic and
+/// costs nothing. None of this touches a card: it runs in the emulator
+/// alongside everything else, which is the point - the one structure
+/// that must be right before the next boot is the one the emulator has
+/// no hardware to exercise.
+pub fn check_the_layouts() {
+    use crate::check::record;
+    // `self::alloc`, not the `alloc` crate: this module has its own.
+    use crate::gsp::alloc::{self, channel};
+    use crate::gsp::control;
+
+    // ---- the sizes the headers state -------------------------------
+    record("a channel's parameters are 360 bytes",
+           channel::BYTES == 360,
+           "NV_CHANNEL_ALLOC_PARAMS: 328 for the fields, then an 8-dword \
+            hmacNonce");
+    record("a memory descriptor is 24 bytes",
+           alloc::memdesc::BYTES == 24,
+           "two 8-byte addresses and two words");
+    record("the four descriptors tile the structure",
+           channel::USERD_MEM - channel::INSTANCE_MEM == alloc::memdesc::BYTES
+           && channel::RAMFC_MEM - channel::USERD_MEM == alloc::memdesc::BYTES
+           && channel::MTHDBUF_MEM - channel::RAMFC_MEM == alloc::memdesc::BYTES,
+           "instance, userd, ramfc and mthdbuf are consecutive at 144");
+
+    // ---- what build() actually writes -------------------------------
+    //
+    // Distinctive values, so a field landing in the wrong place is a
+    // value that could not have got there any other way.
+    const VASPACE: u32 = 0xAAAA_0001;
+    const RING_VA: u64 = 0x0000_1234_5678_9000;
+    const INSTANCE: u64 = 0x0000_0000_0222_D000;
+    const USERD: u64 = 0x0000_0001_1111_1000;
+    const METHOD: u64 = 0x0000_0002_2222_2000;
+    const METHOD_BYTES: u64 = 20480;
+    const ENGINE: u32 = 9;
+
+    let setup = channel::Setup {
+        vaspace: VASPACE,
+        ring_va: RING_VA,
+        ring_entries: 32,
+        instance_at: INSTANCE,
+        userd_at: USERD,
+        method_at: METHOD,
+        method_bytes: METHOD_BYTES,
+        engine: ENGINE,
+        id: 0,
+    };
+    let mut p = [0u8; channel::BYTES];
+    let built = channel::build(&mut p, &setup);
+    record("a channel's parameters build", built == Some(channel::BYTES),
+           "360 bytes written");
+
+    let word = |at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+    let long = |at: usize| u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
+
+    record("the ring address lands at offset 8", long(channel::GPFIFO_OFFSET) == RING_VA,
+           "gpFifoOffset is 8-aligned, so gpFifoEntries is at 16 and not 12");
+    record("the entry count lands at offset 16", word(channel::GPFIFO_ENTRIES) == 32,
+           "32 entries");
+    record("the address space lands at offset 28", word(channel::HVASPACE) == VASPACE,
+           "hContextShare at 24 stays zero - no channel group is needed");
+    record("the context share stays zero", word(channel::HCONTEXT_SHARE) == 0,
+           "Device is a legal parent, so no TSG");
+    record("the engine type lands at offset 128", word(channel::ENGINE_TYPE) == ENGINE,
+           "after eight userd handles and eight userd offsets");
+    record("the userd handle stays zero", word(channel::HUSERD_MEMORY) == 0,
+           "zero means 'use the descriptor', which is all a GSP client has");
+
+    // The descriptors, each checked in all four of its fields.
+    let desc = |at: usize| (long(at + alloc::memdesc::BASE),
+                            long(at + alloc::memdesc::SIZE),
+                            word(at + alloc::memdesc::ADDRESS_SPACE),
+                            word(at + alloc::memdesc::CACHE_ATTRIB));
+    record("the instance block is described as the card's own memory",
+           desc(channel::INSTANCE_MEM)
+           == (INSTANCE, channel::INSTANCE_BYTES, alloc::memdesc::FBMEM,
+               alloc::memdesc::UNCACHED),
+           "FBMEM is 2 and UNCACHED is 1 - both were inverted once");
+    record("ramfc points at the same page as the instance block",
+           desc(channel::RAMFC_MEM) == desc(channel::INSTANCE_MEM),
+           "RAMFC is the first 512 bytes of that block, not its own buffer");
+    record("userd is described as 512 bytes of uncached host memory",
+           desc(channel::USERD_MEM)
+           == (USERD, channel::USERD_BYTES, alloc::memdesc::SYSMEM,
+               alloc::memdesc::UNCACHED),
+           "SYSMEM is 1; uncached because GPPut is written into it");
+    record("the method buffer carries the size the firmware asked for",
+           desc(channel::MTHDBUF_MEM)
+           == (METHOD, METHOD_BYTES, alloc::memdesc::SYSMEM,
+               alloc::memdesc::CACHED),
+           "the firmware asserts this size is not zero");
+
+    // And that nothing else was written. The reserved tail is where a
+    // stray write would be invisible.
+    let mut tail_clear = true;
+    for at in channel::PROCESS_ID..channel::BYTES {
+        if p[at] != 0 {
+            tail_clear = false;
+        }
+    }
+    record("the reserved tail is left alone", tail_clear,
+           "process ids, both IVs and the nonce stay zero");
+
+    // ---- the channel id, which travels in the flags ------------------
+    record("channel zero's flags are just the fixed bit",
+           channel::flags_for(0) == 1 << 21,
+           "USERD_INDEX_PAGE_FIXED, with both index values zero");
+    record("channel nine splits across both index fields",
+           channel::flags_for(9) == (1 << 8) | (1 << 12) | (1 << 21),
+           "9 % 8 = 1 into bits 10:8, 9 / 8 = 1 into bits 20:12");
+    record("the channel type stays physical",
+           channel::flags_for(0) & 0b11 == 0,
+           "PHYSICAL is zero and the firmware hard-asserts it");
+
+    // ---- the two controls -------------------------------------------
+    let mut b = [0u8; 8];
+    record("bind carries one word",
+           channel::bind_params(&mut b, ENGINE) == Some(4)
+           && u32::from_le_bytes(b[..4].try_into().unwrap()) == ENGINE,
+           "NVA06F_CTRL_BIND_PARAMS is a single engineType");
+    let mut sc = [0u8; 8];
+    record("schedule carries two bytes, not two words",
+           channel::schedule_params(&mut sc, true) == Some(2)
+           && sc[0] == 1 && sc[1] == 0,
+           "NvBool is a byte; a paramsSize of 4 would describe a struct the \
+            firmware does not have");
+
+    // ---- the engine object ------------------------------------------
+    let mut ce = [0u8; alloc::copy_engine::BYTES];
+    let ce_built = alloc::copy_engine::build(&mut ce, ENGINE);
+    record("a copy engine object asks for version 1",
+           ce_built == Some(8)
+           && u32::from_le_bytes(ce[..4].try_into().unwrap())
+              == alloc::copy_engine::VERSION_1
+           && u32::from_le_bytes(ce[4..8].try_into().unwrap()) == ENGINE,
+           "version 0 would read engineType as a copy engine instance, and \
+            instance 9 is off the end of this part");
+
+    // ---- handing over a page directory -------------------------------
+    let mut pd = [0u8; control::dma::BYTES];
+    let pd_built = control::dma::set_page_directory(
+        &mut pd, 0x1234_5000, 4, control::dma::APERTURE_SYSMEM_COHERENT,
+        VASPACE);
+    let pw = |at: usize| u32::from_le_bytes(pd[at..at + 4].try_into().unwrap());
+    record("a page directory handover is 32 bytes in the right order",
+           pd_built == Some(32)
+           && u64::from_le_bytes(
+                pd[control::dma::PHYS_ADDRESS..control::dma::PHYS_ADDRESS + 8]
+                    .try_into().unwrap()) == 0x1234_5000
+           && pw(control::dma::NUM_ENTRIES) == 4
+           && pw(control::dma::HVASPACE) == VASPACE
+           && pw(control::dma::FLAGS)
+              == (control::dma::APERTURE_SYSMEM_COHERENT
+                  | control::dma::ALL_CHANNELS),
+           "physAddress is 8-aligned, so numEntries is at 8 and hVASpace at 16");
+
+    // ---- the flag that makes that call legal at all ------------------
+    record("shared management is bit 2",
+           alloc::vaspace::SHARED_MANAGEMENT == 0b100,
+           "SET_PAGE_DIRECTORY requires it, and the first address space this \
+            driver made was allocated with no flags at all");
+    record("a top-level PDE covers 2^47",
+           alloc::vaspace::TOP_PDE_COVERAGE == 1 << 47
+           && alloc::vaspace::TOP_PDE_COVERAGE
+              == 1 << crate::nvmmu::SMALL_WALK[0].shift,
+           "the root level consumes two bits at shift 47, so the firmware's \
+            range can only be split 128 TiB at a time");
 }

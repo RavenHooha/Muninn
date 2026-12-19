@@ -5571,25 +5571,78 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
     // What a channel will need, before anything tries to build one -
     // and then the memory itself, which needs the method buffer size
     // that call returns and the region table from the static info.
-    if let Some((_usermode, method_bytes, _runlist)) =
+    if let Some((usermode, method_bytes, runlist)) =
         what_a_channel_needs_to_know(card, block_at, plan, link, regions_at,
                                      app_version, alloc::OUR_CLIENT,
                                      alloc::OUR_SUBDEVICE)
     {
         if let Some(memory) = lay_out_the_channels_memory(card, method_bytes)
         {
-            crate::println!("    all of it: instance block {:#x} in the card,                 userd {:#x}, method buffer {:#x}, shared page {:#x} seen at                 {:#x}, page directory {:#x}", memory.instance_at,
+            crate::println!("    all of it: instance block {:#x} in the card, \
+                userd {:#x}, method buffer {:#x}, shared page {:#x} seen at \
+                {:#x}, page directory {:#x}", memory.instance_at,
                 memory.userd.phys, memory.method_buffer.phys,
                 memory.shared.phys, memory.shared_va, memory.page_directory);
-            crate::println!("    which is everything a channel allocation                 needs except the allocation.");
+
+            // The address space, and then a channel on it.
+            //
+            // The ring address passed in is **not mapped**, and that is
+            // deliberate rather than an oversight. Whose job it is to
+            // map a host page into this space is still an open
+            // question - the firmware's, through a memory object, or
+            // this driver's, through a page directory handed over
+            // under SHARED_MANAGEMENT - and the answer is not in yet.
+            //
+            // A channel can still be built and scheduled without it.
+            // Nothing is submitted, so `GPPut` stays equal to `GPGet`,
+            // so the host engine never fetches, so the unmapped
+            // address is never translated. What that tests is the part
+            // that does not depend on the answer: whether the firmware
+            // accepts a 360-byte channel structure built from four
+            // memory descriptors, binds a copy engine to it, and puts
+            // it on a runlist.
+            if let Some(vaspace) = ask_for_an_address_space(card, block_at,
+                                                            plan, link,
+                                                            regions_at,
+                                                            app_version)
+            {
+                build_a_channel(card, block_at, plan, link, regions_at,
+                                app_version, &memory, vaspace,
+                                memory.shared_va + shared_page::RING_AT,
+                                alloc::ENGINE_COPY0, runlist, usermode);
+
+                // Now the address space can go, and the free is still
+                // the check it always was: the firmware cannot destroy
+                // an object it does not believe in.
+                let mut fb = [0u8; alloc::free::BYTES];
+                if let Some(fl) = alloc::free::build(&mut fb,
+                                                     alloc::OUR_CLIENT, 0,
+                                                     vaspace) {
+                    if let Some((_, r)) = ask_the_firmware(card, block_at,
+                                                            plan, link,
+                                                            regions_at,
+                                                            app_version,
+                                                            send::FREE,
+                                                            &fb[..fl], 8000) {
+                        match alloc::free::answer(&r) {
+                            Some(0) => crate::println!("    the address space \
+                                is freed - so the firmware held a real object \
+                                under that name."),
+                            Some(e) => crate::println!("    the address space \
+                                would not free: {:#010x} ({})", e,
+                                send::result_name(e)),
+                            None => {}
+                        }
+                    }
+                }
+            }
+
             // Leaked for the same reason the page tables are: the card
-            // will hold physical pointers to all of it.
+            // may hold physical pointers to all of it, and this kernel
+            // has no way to know the firmware has finished with them.
             core::mem::forget(memory);
         }
     }
-
-    ask_for_an_address_space(card, block_at, plan, link, regions_at,
-                             app_version);
 
     crate::println!("    freeing client {:#010x}, which takes the device and \
         the subdevice with it:", alloc::OUR_CLIENT);
@@ -5990,14 +6043,14 @@ fn where_the_memory_is(reply: &[u8]) {
 /// zeros would mean something took the message and filled in nothing.
 fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
                             plan: &crate::gsp::shared::Plan, link: &mut Link,
-                            regions_at: u64, app_version: u32) {
+                            regions_at: u64, app_version: u32) -> Option<u32> {
     use crate::gsp::alloc::{self, vaspace};
     use crate::gsp::send;
 
     let mut params = [0u8; vaspace::BYTES];
     let Some(n) = vaspace::build(&mut params) else {
         crate::println!("    the address space's parameters would not build.");
-        return;
+        return None;
     };
     let handle = alloc::OUR_PREFIX | 0x0020;
     crate::println!("    asking for an address space: handle {:#010x}, class \
@@ -6010,23 +6063,23 @@ fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
                                  alloc::OUR_DEVICE, handle,
                                  alloc::FERMI_VASPACE_A, &params[..n]) else {
         crate::println!("    the allocation would not build.");
-        return;
+        return None;
     };
     let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link,
                                             regions_at, app_version,
                                             send::GSP_RM_ALLOC, &body[..len],
                                             8000) else {
-        return;
+        return None;
     };
     let Some((status, _)) = alloc::answer(&reply) else {
         crate::println!("      the reply is {} bytes, too short to be an \
             allocation answer.", reply.len());
-        return;
+        return None;
     };
     if status != 0 {
         crate::println!("      refused: {:#010x} ({}){}", status,
             send::result_name(status), why_a_memory_request_fails(status));
-        return;
+        return None;
     }
 
     // What it chose, out of the two fields it fills in.
@@ -6078,24 +6131,12 @@ fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
         None => {}
     }
 
-    // And give it back, which is also the last check: the firmware
-    // cannot destroy an object it does not believe in.
-    let mut free_body = [0u8; alloc::free::BYTES];
-    if let Some(fl) = alloc::free::build(&mut free_body, alloc::OUR_CLIENT, 0,
-                                        handle) {
-        if let Some((_, r)) = ask_the_firmware(card, block_at, plan, link,
-                                               regions_at, app_version,
-                                               send::FREE, &free_body[..fl],
-                                               8000) {
-            match alloc::free::answer(&r) {
-                Some(0) => crate::println!("      and freed - so the firmware \
-                    held a real object under that name."),
-                Some(e) => crate::println!("      but it would not take it \
-                    back: {:#010x} ({})", e, send::result_name(e)),
-                None => {}
-            }
-        }
-    }
+    // Deliberately *not* freed here any more. A channel is built on an
+    // address space and cannot outlive it, so the free moved out to the
+    // caller - which now has something to do with the handle in
+    // between. Proving the firmware will destroy it is still worth
+    // having; it just happens later.
+    Some(handle)
 }
 
 /// Ask the card the three things a channel needs to know.
@@ -6488,6 +6529,258 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32)
         shared_va: SHARED_PAGE_VA,
         page_directory,
     })
+}
+
+/// How the one shared page is divided.
+///
+/// Three things live in it and all three are read or written by the
+/// GPU, so they share a page to share a single page-table entry. The
+/// offsets are generous rather than tight: there is no pressure on
+/// 4096 bytes, and a semaphore that shares a cache line with a ring the
+/// host is writing is a debugging session nobody needs.
+mod shared_page {
+    /// The GPFIFO ring. Entries are two words each.
+    pub const RING_AT: u64 = 0;
+    /// Thirty-two entries, 256 bytes. The count must be a power of two
+    /// because the hardware wraps `GPPut` by masking rather than by
+    /// comparing.
+    pub const RING_ENTRIES: u32 = 32;
+    /// The pushbuffer - the actual methods.
+    pub const PUSH_AT: u64 = 1024;
+    /// The semaphore the card will write, and the one observation this
+    /// whole exercise is built around.
+    pub const SEMAPHORE_AT: u64 = 2048;
+}
+
+/// Build a channel, bind an engine to it, and put it on a runlist.
+///
+/// Everything here is route-agnostic on purpose: it is handed an
+/// address space and the GPU address the ring will be seen at, and does
+/// not care whether the firmware mapped that page or this driver did.
+/// That split is deliberate - the mapping question is still open, and
+/// writing this against a decision not yet made would mean rewriting it
+/// when the decision lands.
+///
+/// ## The order, and why it is this order
+///
+/// 1. **The channel**, under the **device**. Not the subdevice:
+///    `resource_list.h` lists `Device` and `KernelChannelGroupApi` as
+///    the only legal parents of `AMPERE_CHANNEL_GPFIFO_A`. That also
+///    settles a question this driver carried for a while - a channel
+///    group is *not* required for one channel, however reliably
+///    NVIDIA's own driver makes one.
+/// 2. **The engine object**, under the channel. `KernelChannel` is its
+///    only legal parent.
+/// 3. **Bind**, naming the engine. The header says this removes the
+///    need to schedule separately, but scheduling is cheap and says
+///    something distinct, so both are sent.
+/// 4. **Schedule**, which is what puts it on the runlist and is the
+///    first point at which the hardware could act on any of it.
+///
+/// Nothing is submitted here. A channel on a runlist with an empty ring
+/// is the correct end state for this step: it proves the firmware built
+/// a real channel without asking the GPU to execute anything out of
+/// memory whose mapping is still in question.
+fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
+                   plan: &crate::gsp::shared::Plan, link: &mut Link,
+                   regions_at: u64, app_version: u32,
+                   memory: &ChannelMemory, vaspace: u32, ring_va: u64,
+                   engine: u32, runlist: u32, usermode: u32) -> bool
+{
+    use crate::gsp::alloc::{self, channel, copy_engine};
+    use crate::gsp::{control, send};
+
+    crate::println!("  building a channel:");
+
+    const CHANNEL: u32 = alloc::OUR_PREFIX | 0x0030;
+    const ENGINE_OBJECT: u32 = alloc::OUR_PREFIX | 0x0031;
+    // The host picks it, because the allocation does not hand one back.
+    const CHANNEL_ID: u32 = 0;
+
+    // ---- the channel ------------------------------------------------
+    let setup = channel::Setup {
+        vaspace,
+        ring_va,
+        ring_entries: shared_page::RING_ENTRIES,
+        instance_at: memory.instance_at,
+        userd_at: memory.userd.phys,
+        method_at: memory.method_buffer.phys,
+        method_bytes: memory.method_buffer.len as u64,
+        engine,
+        id: CHANNEL_ID,
+    };
+    let mut params = [0u8; channel::BYTES];
+    let Some(n) = channel::build(&mut params, &setup) else {
+        crate::println!("    the channel's parameters would not build.");
+        return false;
+    };
+    crate::println!("    handle {:#010x}, class {:#06x}, under the device \
+        {:#010x} - not the subdevice, which is what the class table allows",
+        CHANNEL, alloc::AMPERE_CHANNEL_GPFIFO_A, alloc::OUR_DEVICE);
+    crate::println!("      ring at {:#x} in the card's address space, {} \
+        entries, flags {:#010x} for channel {}", ring_va,
+        shared_page::RING_ENTRIES, channel::flags_for(CHANNEL_ID), CHANNEL_ID);
+    crate::println!("      instance block {:#x} in the card's memory, userd \
+        {:#x} and a {} byte method buffer at {:#x} in the host's",
+        memory.instance_at, memory.userd.phys, memory.method_buffer.len,
+        memory.method_buffer.phys);
+
+    let mut body = [0u8; alloc::BYTES + channel::BYTES];
+    let Some(len) = alloc::build(&mut body, alloc::OUR_CLIENT, alloc::OUR_DEVICE,
+                                 CHANNEL, alloc::AMPERE_CHANNEL_GPFIFO_A,
+                                 &params[..n]) else {
+        crate::println!("    the channel allocation would not build.");
+        return false;
+    };
+    let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link,
+                                            regions_at, app_version,
+                                            send::GSP_RM_ALLOC, &body[..len],
+                                            8000) else {
+        return false;
+    };
+    match alloc::answer(&reply) {
+        Some((0, _)) => crate::println!("      **made.** {:#010x} is a \
+            channel, and ours.", CHANNEL),
+        Some((status, _)) => {
+            crate::println!("      refused: {:#010x} ({}){}", status,
+                send::result_name(status), why_a_memory_request_fails(status));
+            return false;
+        }
+        None => {
+            crate::println!("      the reply is {} bytes, too short to be an \
+                allocation answer.", reply.len());
+            return false;
+        }
+    }
+
+    // From here on there is something to clean up, so every failure
+    // path has to go through the free rather than returning.
+    let mut good = true;
+
+    // ---- the engine object ------------------------------------------
+    let mut ce = [0u8; copy_engine::BYTES];
+    if let Some(cn) = copy_engine::build(&mut ce, engine) {
+        crate::println!("    a copy engine on it: handle {:#010x}, class \
+            {:#06x}, version 1 so the engine type is read as the {} the \
+            device table reported", ENGINE_OBJECT, alloc::AMPERE_DMA_COPY_B,
+            engine);
+        let mut eb = [0u8; alloc::BYTES + copy_engine::BYTES];
+        if let Some(el) = alloc::build(&mut eb, alloc::OUR_CLIENT, CHANNEL,
+                                       ENGINE_OBJECT, alloc::AMPERE_DMA_COPY_B,
+                                       &ce[..cn]) {
+            match ask_the_firmware(card, block_at, plan, link, regions_at,
+                                   app_version, send::GSP_RM_ALLOC,
+                                   &eb[..el], 8000) {
+                Some((_, r)) => match alloc::answer(&r) {
+                    Some((0, _)) => crate::println!("      **made.** There is \
+                        a copy engine bound into our channel."),
+                    Some((status, _)) => {
+                        crate::println!("      refused: {:#010x} ({})", status,
+                            send::result_name(status));
+                        good = false;
+                    }
+                    None => good = false,
+                },
+                None => good = false,
+            }
+        }
+    }
+
+    // ---- bind and schedule -------------------------------------------
+    //
+    // Both are controls on the channel itself, and both are small
+    // enough that the interesting part is the `paramsSize`: two bytes
+    // for the schedule, because `NvBool` is a byte and the structure
+    // holds two of them with no padding. A four-byte size there would
+    // describe a structure the firmware does not have.
+    let mut say = |what: &str, cmd: u32, p: &[u8], link: &mut Link| -> bool {
+        let mut call = [0u8; control::BYTES + 8];
+        let Some(len) = control::build(&mut call, alloc::OUR_CLIENT, CHANNEL,
+                                       cmd, p) else {
+            crate::println!("    the {} would not build.", what);
+            return false;
+        };
+        let Some((_, r)) = ask_the_firmware(card, block_at, plan, link,
+                                            regions_at, app_version,
+                                            send::GSP_RM_CONTROL, &call[..len],
+                                            8000) else {
+            return false;
+        };
+        match control::answer(&r) {
+            Some((0, _)) => {
+                crate::println!("      {}: NV_OK", what);
+                true
+            }
+            Some((status, _)) => {
+                crate::println!("      {}: refused, {:#010x} ({})", what,
+                    status, send::result_name(status));
+                false
+            }
+            None => false,
+        }
+    };
+
+    if good {
+        let mut bp = [0u8; channel::BIND_BYTES];
+        if let Some(bn) = channel::bind_params(&mut bp, engine) {
+            good &= say("bind to the copy engine", channel::BIND, &bp[..bn],
+                        link);
+        }
+    }
+    if good {
+        let mut sp = [0u8; channel::SCHEDULE_BYTES];
+        if let Some(sn) = channel::schedule_params(&mut sp, true) {
+            good &= say("schedule it on the runlist", channel::SCHEDULE,
+                        &sp[..sn], link);
+        }
+    }
+
+    if good {
+        crate::println!("    so there is a channel on runlist {}, with a copy \
+            engine on it, scheduled. Its doorbell is {:#x} and the token that \
+            rings it is {:#010x}.", runlist,
+            usermode + DOORBELL_IN_USERMODE as u32,
+            (runlist << 16) | CHANNEL_ID);
+        crate::println!("    nothing has been submitted to it. An empty ring \
+            on a live runlist is the right place to stop: it says the \
+            firmware built a real channel without asking the GPU to fetch \
+            from a mapping that is still an open question.");
+    }
+
+    // ---- and take it down --------------------------------------------
+    //
+    // In reverse, and unconditionally. A scheduled channel left behind
+    // is worse than a failed one: the next operating system to boot
+    // inherits a runlist with an entry pointing at memory that no
+    // longer means anything.
+    let mut undo = |what: &str, handle: u32, link: &mut Link| {
+        let mut fb = [0u8; alloc::free::BYTES];
+        if let Some(fl) = alloc::free::build(&mut fb, alloc::OUR_CLIENT, 0,
+                                            handle) {
+            if let Some((_, r)) = ask_the_firmware(card, block_at, plan, link,
+                                                    regions_at, app_version,
+                                                    send::FREE, &fb[..fl],
+                                                    8000) {
+                match alloc::free::answer(&r) {
+                    Some(0) => crate::println!("    the {} is freed.", what),
+                    Some(e) => crate::println!("    the {} would not free: \
+                        {:#010x} ({})", what, e, send::result_name(e)),
+                    None => {}
+                }
+            }
+        }
+    };
+    // Unschedule first. Freeing a channel that is still on a runlist is
+    // asking the firmware to tear down something the hardware may be
+    // looking at.
+    let mut sp = [0u8; channel::SCHEDULE_BYTES];
+    if let Some(sn) = channel::schedule_params(&mut sp, false) {
+        say("take it off the runlist", channel::SCHEDULE, &sp[..sn], link);
+    }
+    undo("copy engine", ENGINE_OBJECT, link);
+    undo("channel", CHANNEL, link);
+
+    good
 }
 
 /// Tell the firmware the host is leaving.

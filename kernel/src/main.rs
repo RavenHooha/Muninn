@@ -3942,6 +3942,12 @@ fn graphics(all: &[pci::Device]) {
         }
     }
 
+    // The byte layouts the GPU work depends on, checked where it is
+    // arithmetic rather than a reboot. Nothing here touches a card.
+    serial_println!("");
+    serial_println!("  ---- what a channel is made of ----");
+    gsp::check_the_layouts();
+
     // Which of them is holding the panel.
     //
     // The firmware set up a screen before any of this ran and told the
