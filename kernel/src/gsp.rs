@@ -843,6 +843,60 @@ pub mod booter {
 /// Reading it costs nothing and settles a question that has been open
 /// for several boots: whether a processor that has gone inactive
 /// stopped on purpose or fell over.
+/// Every register in the GSP block that nouveau reads, and what it reads.
+///
+/// From an mmiotrace of nouveau booting this same GA106 to a working
+/// framebuffer - `trace-2026-12-18/`. Twenty-eight registers in
+/// `0x110000..0x112000` are touched; these are the thirteen it *reads*,
+/// which is the safe set. A register nouveau only ever writes is not one
+/// to go reading on a hunch: some of this block is read-to-clear, and a
+/// diagnostic that changes what it measures is worse than no diagnostic.
+///
+/// The values are what nouveau saw, most frequent first, so our own
+/// reading can be held against them at a glance. They are not
+/// requirements - nouveau's boot passes through states ours does not -
+/// but a register of ours sitting somewhere nouveau never sat is worth
+/// knowing about, and that is exactly how `MAILBOX0` holding `0x502`
+/// was found.
+pub const WHAT_NOUVEAU_READS: &[(u64, &str, &str)] = &[
+    (0x040, "MAILBOX0",        "0x00000000 x97, 0x80000000 x1"),
+    (0x044, "MAILBOX1",        "0x00000000"),
+    (0x048, "unnamed",         "0x00000000, 0xbadf5720"),
+    (0x0f4, "unnamed, 164 reads", "0x000047f7, 0x000067f7, 0x000077f7"),
+    (0x100, "CPUCTL",          "0x00000000, 0x00000010, 0x00000002"),
+    (0x108, "unnamed",         "0x80420100"),
+    (0x118, "DMATRFCMD",       "0x00000614, 0x00000616, 0x00000602"),
+    (0x12c, "unnamed",         "0xca101136"),
+    (0x3c0, "unnamed",         "0x00000000, 0x00000001"),
+    (0x600, "FBIF TRANSCFG",   "0x00000110, 0x00000115, 0x00000114"),
+    (0x624, "FBIF CTL",        "0x00000110, 0x00000190"),
+    (0x1388, "risc-v CPUCTL",  "0x00000080"),
+    (0x1668, "risc-v BCR_CTRL", "0x00000110, 0x00000111, 0x00000001"),
+];
+
+/// The top-level interrupt tree, which this driver does not implement.
+///
+/// GA100 and later route engine interrupts through a second tree;
+/// nouveau's `subdev/mc/ga100.c` names these. Reading the status is
+/// safe - the clearing is a write - and it answers whether the firmware
+/// is trying to signal us at all while we sit waiting on memory.
+///
+/// Absolute offsets in BAR0, not offsets into the GSP block.
+pub mod intr_tree {
+    /// Top-level status. Bit 2 gates the leaves below.
+    pub const TOP: u64 = 0x0b81600;
+    /// Leaf status, read then written back to clear.
+    pub const LEAF0: u64 = 0x0b81010;
+    /// Leaf status, second word.
+    pub const LEAF1: u64 = 0x0b81014;
+    /// What nouveau saw at each, for comparison.
+    pub const SEEN: &[(u64, &str, &str)] = &[
+        (TOP, "intr top", "0x00000004 x5127, 0x00000001 x19"),
+        (LEAF0, "intr leaf 0", "0x04000000, 0x04000040"),
+        (LEAF1, "intr leaf 1", "0x000001ef"),
+    ];
+}
+
 pub mod crashcat {
     /// `NV_PFALCON_FALCON_DEBUGINFO`, which is the wayfinder.
     pub const WAYFINDER: u64 = 0x094;

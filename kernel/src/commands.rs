@@ -5871,8 +5871,34 @@ fn mark_as_read(block_at: u64, plan: &crate::gsp::shared::Plan, upto: u32) {
 /// shape of it. A buffer that is still zero says the firmware never
 /// reached its own logging; one with records in it says it ran and
 /// had something to say, and gives us something to decode later.
+/// Read exactly what nouveau reads, and print ours beside its values.
+///
+/// Read-only. The set is the thirteen registers in the GSP block that
+/// nouveau *reads* in `trace-2026-12-18/`, plus the three status
+/// registers of the interrupt tree. Registers nouveau only writes are
+/// left alone: some of this block is read-to-clear and a diagnostic
+/// that changes what it measures is worse than none.
+fn look_at_what_nouveau_looks_at(card: &crate::nvidia::Card) {
+    crate::println!("  the same registers nouveau reads, ours against its:");
+    for (off, name, theirs) in crate::gsp::WHAT_NOUVEAU_READS {
+        let at = crate::gsp::GSP.at(*off);
+        let ours = card.read(at);
+        crate::println!("    {:#09x} {:<18} ours {}   nouveau {}",
+            at, name, crate::nvidia::show(ours), theirs);
+    }
+    crate::println!("  the interrupt tree we do not service, in case it is \
+        trying to signal:");
+    for (at, name, theirs) in crate::gsp::intr_tree::SEEN {
+        let ours = card.read(*at);
+        crate::println!("    {:#09x} {:<18} ours {}   nouveau {}",
+            at, name, crate::nvidia::show(ours), theirs);
+    }
+}
+
 fn read_the_firmware_s_log(card: &crate::nvidia::Card, regions_at: u64) {
     use crate::gsp::{crashcat, libos, regs};
+
+    look_at_what_nouveau_looks_at(card);
 
     // Whether it crashed, which is the first thing to know about a
     // processor that has stopped. One register, published format.
