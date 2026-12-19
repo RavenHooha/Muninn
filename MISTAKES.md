@@ -2262,3 +2262,26 @@ arrange for its refusal to be *articulate*. The MMU fault snapshot
 registers were added the same hour - fault address, fault type by
 name, faulting channel - so the next wrong walk names its own broken
 level instead of costing a guess and a reboot.
+
+## The commit that described code that did not exist (2026-12-19, evening)
+
+A script that was to add two diagnostics died on an anchor assertion -
+inside a command that had been moved to the background. The build
+chained after it with a semicolon, so the command's exit code was the
+build's, which was zero. Only the tail of the output file was checked:
+"build done". The commit went out with a message describing the probe
+and the echo in detail. Neither was in it. Two hardware boots then
+flew without the main diagnostic, and their logs were read as "the
+probe silently failed" when the truth was "the probe was never there".
+
+### The rules it produces
+
+- **A chained script's success is not the chain's success.** The edit
+  and the build must fail together or be checked separately - `&&`
+  between them, or read the whole output, not its tail.
+- **Before committing a change that a message describes, grep the
+  staged diff for the thing described.** Thirty seconds against two
+  boot cycles and a false history. The message is a claim about the
+  code; claims get checked against something that did not come from
+  the same head that wrote them - the same rule the page tables
+  taught, wearing different clothes.
