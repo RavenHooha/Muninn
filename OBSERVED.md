@@ -791,6 +791,86 @@ added to make arming on a remembered constant honest - and what they
 established is that the thing being made honest should not happen at
 all.
 
+## The firmware does not serve memory classes (2026-12-19)
+
+Three allocations in one boot, each answering what the others could
+not:
+
+```text
+attempt 1: video memory, by the book - class 0x0040, parent 0x4d550002
+  refused: 0x00000056 - NOT_SUPPORTED
+attempt 2: a diagnostic object, which has no parameters at all
+           - class 0x208f, parent 0x4d550003, 0 byte(s) of parameters
+  **made**
+attempt 3: host memory rather than the card's - class 0x003e
+  refused: 0x00000056 - NOT_SUPPORTED
+```
+
+So the two possibilities are separated by evidence rather than
+argument: **this driver's allocation path is correct and the firmware
+does not serve memory classes.** `NV20_SUBDEVICE_DIAG` is `RS_NONE` -
+zero parameter bytes, nothing in it can be the wrong shape - and its
+flags in `resource_list.h` include `RS_FLAGS_ALLOC_RPC_TO_ALL`, so the
+reference driver sends it to the firmware and the firmware implements
+it. It was made and freed, both `NV_OK`.
+
+Which matches the source exactly. Neither memory class carries
+`RS_FLAGS_ALLOC_RPC_TO_PHYS_RM`: of 144 classes in `resource_list.h`,
+28 are RPC'd to the firmware and not one is a memory class. And
+`stdmemValidateParams` opens with
+`NV_ASSERT_OR_RETURN(RMCFG_FEATURE_KERNEL_RM, NV_ERR_NOT_SUPPORTED)`,
+a feature the GSP firmware build does not have.
+
+The division of labour, then: **the firmware reports the map of the
+framebuffer and the host owns the heap.** CPU-RM builds its FB region
+table from `GspStaticConfigInfo.fbRegionInfoParams` and creates the
+heap and PMA itself. The host allocates, and then *tells* the firmware
+about a block with a different RPC - `ALLOC_MEMORY`, function 4,
+carrying `NV01_MEMORY_LIST_FBMEM`.
+
+### A refused allocation makes the firmware speak
+
+Incidental and worth recording. Both refusals were accompanied by an
+unsolicited `GSP_SEND_USER_SHARED_DATA` - payloads `0x00000002` and
+`0x00000003`, counting up - and an acknowledged `SWGEN0`. The
+successful allocation produced neither.
+
+So that is a fifth occasion of the firmware raising its own signal, all
+five accompanying unsolicited messages, and the first one that can be
+produced on demand: ask for something it will not give, and it says
+something about it.
+
+## Every status name this driver printed was wrong but one
+
+The `result_name` table had ten entries and nine named the wrong error:
+
+| written | actually |
+| --- | --- |
+| `0x01` GENERIC | `BROKEN_FB` |
+| `0x02` BROKEN_FB | `BUFFER_TOO_SMALL` |
+| `0x09` INVALID_ARGUMENT | `DMA_MEM_NOT_UNLOCKED` |
+| `0x1e` INVALID_PARAM_STRUCT | `INVALID_ADDRESS` |
+| `0x29` NOT_SUPPORTED | `INVALID_FLAGS` |
+| `0x36` OBJECT_NOT_FOUND | `INVALID_OBJECT_PARENT` |
+| `0x55` TIMEOUT | `NOT_READY` |
+| `0x65` INVALID_STATE | `TIMEOUT` |
+
+Only `0x59 NV_ERR_OPERATING_SYSTEM` was right - which is the one that
+mattered, the `GSP_INIT_DONE` result this driver spent a morning on, so
+that diagnosis stands. Every other status printed in every log of this
+driver has named a different error than the one that occurred.
+
+A wrong name beside a correct number is worse than no name at all: the
+number can be looked up, and the name stops the reader looking. The
+table is generated from `nvstatuscodes.h` now, all 133 codes, and the
+only correct way to extend it is to generate it again.
+
+The same mistake, twice in an hour: the memory-refusal decoder written
+beside it had every one of its six values wrong too, including `0x1a`
+labelled "wrong parent" when `0x1a` is `INSUFFICIENT_RESOURCES`.
+Guessing a constant that can be looked up is not a shortcut, it is a
+fabrication with a plausible shape.
+
 ## Still open
 
 - ~~Whether the doorbell still takes host writes.~~ Answered: the
