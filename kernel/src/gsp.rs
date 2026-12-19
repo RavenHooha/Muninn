@@ -398,6 +398,12 @@ pub mod regs {
     /// reset, and the processor that actually runs the firmware is the
     /// RISC-V core behind `SECOND`.
     pub mod falcon {
+        /// Write-only. Writing a one *raises* that interrupt, which is
+        /// how the host can make the falcon think a source fired
+        /// without the source firing. The only way to test whether a
+        /// signal routes anywhere when the thing that would send it
+        /// will not.
+        pub const IRQSSET: u64 = 0x000;
         /// Write-only. Bit 4 clears a halt, bit 6 clears SWGEN0.
         pub const IRQSCLR: u64 = 0x004;
         /// Read-only. Bit 4 halted, bit 6 the firmware's own signal.

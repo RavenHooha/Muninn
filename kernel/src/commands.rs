@@ -7466,6 +7466,64 @@ fn route_the_firmware_s_interrupt(card: &crate::nvidia::Card, block_at: u64,
             it may simply not use SWGEN0 for a reply to a synchronous call - \
             the host asked, so the host is already looking.",
             vector % 32, leaf_index);
+
+        // Which leaves the question this cannot answer: does SWGEN0
+        // route to the tree at all? "The firmware does not signal" and
+        // "the signal goes nowhere" look identical from here, and they
+        // are the same confusion the leaf trigger exists to resolve,
+        // one layer further up.
+        //
+        // IRQSSET is the answer. Writing a one to it raises the
+        // interrupt as the source would, so the falcon believes SWGEN0
+        // fired without the firmware having fired it.
+        crate::println!("    raising SWGEN0 by hand, to tell \"the firmware \
+            does not signal\" from \"the signal goes nowhere\":");
+        card.write(GSP.at(regs::falcon::IRQSSET), regs::falcon::SWGEN0);
+        let raised = falcon(regs::falcon::IRQSTAT);
+        let leaf_raised = card.read(nvintr::leaf(leaf_index));
+        crate::println!("      falcon IRQSTAT {:#010x}, leaf {} {:#010x}, top \
+            {:#010x}", raised, leaf_index, leaf_raised,
+            card.read(nvintr::TOP));
+
+        if raised & regs::falcon::SWGEN0 == 0 {
+            crate::println!("      IRQSSET did not even set it, so the write \
+                did not land or that register is not at {:#x}.",
+                regs::falcon::IRQSSET);
+        } else if leaf_raised & bit != 0 {
+            crate::println!("      **SWGEN0 routes to the tree.** The host set \
+                it and leaf {} bit {} followed, so the wiring is right and the \
+                firmware simply does not use it for this. Something else \
+                announces an unsolicited message, or nothing does and polling \
+                is the interface.", leaf_index, vector % 32);
+        } else {
+            // One more thing between the falcon and the tree, and it
+            // is already in this driver: NVIDIA writes INTR_RETRIGGER
+            // after servicing so that a message arriving mid-service is
+            // not lost. nouveau never writes it, because nouveau never
+            // routes any of this.
+            crate::println!("      SWGEN0 is set and leaf {} bit {} is not. \
+                Retriggering, which is the one step left between them:",
+                leaf_index, vector % 32);
+            let_it_signal_again(card);
+            let after_retrigger = card.read(nvintr::leaf(leaf_index));
+            if after_retrigger & bit != 0 {
+                crate::println!("      and now it is set. The firmware's signal \
+                    reaches the tree only through INTR_RETRIGGER, so that write \
+                    belongs on every path that wants an interrupt and not only \
+                    after a drain.");
+            } else {
+                crate::println!("      still not set - leaf {} reads {:#010x}. \
+                    So SWGEN0 does not reach this leaf, and the route from the \
+                    firmware processor to the host interrupt tree is somewhere \
+                    this driver has not found. The risc-v core's own IRQDEST at \
+                    {:#x} is writable and untouched, and is the next place to \
+                    look.", leaf_index, after_retrigger,
+                    regs::SECOND + regs::riscv::IRQDEST);
+            }
+        }
+        // However it went, leave nothing of ours pending.
+        card.write(GSP.at(regs::falcon::IRQSCLR), regs::falcon::SWGEN0);
+        card.write(nvintr::leaf(leaf_index), bit);
     }
 
     // Then let anything through and see whether it was delivered too.
