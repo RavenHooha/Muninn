@@ -1935,3 +1935,92 @@ The firmware boot itself still polls, with interrupts off, deliberately:
 an interrupt taken between a sequencer message and its first operation
 is the race above, and re-introducing it to collect a statistic would be
 a poor trade.
+
+
+## The road to the first picture (2026-12-19)
+
+The decision is to write this ourselves as far as a first triangle and
+then choose about porting Mesa, with a working channel in hand rather
+than a guess. Everything below is needed either way - a Vulkan driver's
+kernel backend wants exactly these pieces - so nothing here is spent if
+the answer later is "port it".
+
+### Not a clear first. A semaphore.
+
+The obvious first target is a surface cleared to a colour, because it
+needs no shaders. It is the wrong first target, and the reason is the
+same one this project keeps relearning: **a clear has eight ways to come
+back blank for reasons that have nothing to do with whether the GPU
+ran.**
+
+An unaligned pitch or base. A surface clip left zero-sized. Zero colour
+targets selected. A target format of `V_DISABLED`, which is what a
+zeroed context looks like. Zero layers in the third dimension.
+Conditional-render state inherited from an uninitialised context. The
+clear's own RGBA enable bits clear. Or a stale CPU view of memory that
+was in fact written. Every one of those produces no fault, no error
+notifier, no signal - a channel that completes normally and a surface
+that is unchanged.
+
+A **host semaphore release** has none of them. Five methods, six dwords:
+`SEM_ADDR_LO`, `SEM_ADDR_HI`, `SEM_PAYLOAD_LO`, `SEM_PAYLOAD_HI`, then
+`SEM_EXECUTE` with `RELEASE | RELEASE_WFI_EN`. No engine object, no
+`SET_OBJECT`, no graphics context, no render target. It is a host/PBDMA
+method, so it executes even when everything about the engine is wrong,
+and `RELEASE_WFI_EN` orders it after everything ahead of it in the
+stream.
+
+What that buys is the thing worth having: it isolates **everything this
+driver has never done** - GPU page tables, a BAR1 mapping, channel
+creation, GPFIFO entry encoding, USERD `GPPut`, the doorbell, the
+work-submit token - from **everything about the graphics engine**. The
+bugs will be in the first group. A distinctive payload appearing at a
+pre-zeroed address proves the whole submission path in one observation,
+and its absence points at one layer instead of three.
+
+So: semaphore, then `SET_OBJECT` plus a report semaphore from the engine,
+then the clear. By the third stage every silent failure above is
+attributable to render-target state alone, because the first two have
+already excluded the submission path and the engine.
+
+### Allocate an error notifier before the first submission
+
+This driver is a GSP client, and **GSP writes the error notifier into
+the host's memory directly** rather than the host deriving it from an
+interrupt. The address is passed at channel allocation. The record's
+`status` field is written last, so poll that and then read `info32`,
+which carries a `ROBUST_CHANNEL_*` code - a wrong class, an MMU fault,
+an illegal method, a PBDMA error.
+
+It turns most of the loud failures from "something went wrong somewhere"
+into one polled dword naming which. Worth an hour before the first
+submission rather than after the first mystery.
+
+### Facts, against guesses that were wrong
+
+The 3D class on a GA106 is **`AMPERE_B`, 0xC797**. `0xC597` is
+`TURING_A` and `0xC697` is GA100 only, so a plausible-looking guess at
+"the Ampere 3D class" lands on the wrong chip generation in both
+directions. The channel is `AMPERE_CHANNEL_GPFIFO_A` 0xC56F, compute is
+`AMPERE_COMPUTE_B` 0xC7C0, the copy engine `AMPERE_DMA_COPY_B` 0xC7B5.
+
+There is **no** `NV2080_CTRL_CMD_GPU_GET_CLASSLIST`. The call is
+`NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2`, 0x800292, and it is on the
+*device* rather than the subdevice; V1 passes a user pointer and should
+be avoided. Ask the card rather than hardcoding the class.
+
+**`SET_OBJECT` does not take a class id.** It takes an opaque
+`classEngineID` returned by `NVA06F_CTRL_GET_CLASS_ENGINEID`,
+0xa06f0101, called on the channel. Writing 0xC797 there would be wrong
+in a way that looks right.
+
+And with a linear layout, **`SET_COLOR_TARGET_WIDTH` is the row pitch in
+bytes, not a pixel count**, with both base address and pitch required to
+be 128-byte aligned. That is stated nowhere in NVIDIA's kernel tree - it
+exists only as an assertion in Mesa. It is the single fact most likely
+to cost a day.
+
+The method definitions themselves *are* in the kernel tree, MIT
+licensed, at `src/common/sdk/nvidia/inc/class/clc797.h` - 4,481 lines of
+generated method and field definitions. No reverse engineering required
+for any address in the stream.
