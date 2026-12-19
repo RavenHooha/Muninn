@@ -225,10 +225,17 @@ for i in $(seq 30); do printf '.'; sleep 1; done; printf '\n'
 echo "MUNINN nouveau settled" > "$TR/trace_marker"
 
 say "stopping the tracer"
-echo nop > "$TR/current_tracer"
-sleep 1
+# Order matters. Setting the tracer back to nop while trace_pipe is
+# still open fails with EBUSY - the first run printed "echo: write error:
+# Device or resource busy" here - and it would also throw away whatever
+# is still sitting in the buffer. Stop recording, let the reader drain,
+# then close it, then release the tracer.
+echo 0 > "$TR/tracing_on" 2>/dev/null || true
+sleep 2
 kill "$PIPE" 2>/dev/null
 wait "$PIPE" 2>/dev/null
+echo nop > "$TR/current_tracer" 2>/dev/null || true
+echo 1 > "$TR/tracing_on" 2>/dev/null || true
 note "trace is $(wc -l < "$OUT/gsp-trace.txt") lines, $(du -h "$OUT/gsp-trace.txt" | cut -f1)"
 
 LOST="$(grep -c 'LOST' "$OUT/gsp-trace.txt" || true)"

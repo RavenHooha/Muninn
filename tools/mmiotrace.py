@@ -200,6 +200,17 @@ def main():
     print()
 
     # Which mapping is the register window: the 16 or 32 MiB one.
+    #
+    # Selecting accesses by map id is wrong, and wrong in a way that
+    # quietly discards most of a trace. A driver may ioremap BAR0 more
+    # than once - this card's trace has it as both map 1 and map 22 -
+    # and may also map sub-windows that fall inside BAR0's own physical
+    # range. Each of those is a separate id, and all of them are the
+    # register window.
+    #
+    # The R and W lines carry absolute physical addresses, so the id is
+    # not needed: what belongs to BAR0 is whatever lands inside its
+    # physical range, however it was mapped.
     bar0 = None
     for mid, (phys, length) in maps.items():
         if length in (0x1000000, 0x2000000):
@@ -208,14 +219,31 @@ def main():
     if bar0 is None and maps:
         bar0 = max(maps, key=lambda m: maps[m][1])
 
+    window_base, window_len = maps.get(bar0, (0, 0))
+    window_end = window_base + window_len
+
+    def in_bar0(off):
+        """True for an access inside the register window, by address."""
+        return window_base <= off < window_end
+
+    if window_len:
+        inside = sum(1 for r in rows if in_bar0(r[4]))
+        byid = {}
+        for r in rows:
+            if in_bar0(r[4]):
+                byid[r[3]] = byid.get(r[3], 0) + 1
+        print(f"register window {window_base:#x}-{window_end - 1:#x}: "
+              f"{inside} access(es) through {len(byid)} mapping(s) "
+              f"({', '.join(f'map {m}: {n}' for m, n in sorted(byid.items(), key=lambda kv: -kv[1]))})")
+        print()
+
     if summary:
-        base = maps.get(bar0, (0, 0))[0]
+        base = window_base
         counts = {}
         for kind, _, _, mid, off, _ in rows:
-            if mid != bar0:
+            if not in_bar0(off):
                 continue
-            if off >= base:
-                off -= base
+            off -= base
             counts[off] = counts.get(off, 0) + 1
         byblock = {}
         for off, n in counts.items():

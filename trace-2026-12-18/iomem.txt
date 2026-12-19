@@ -1,0 +1,112 @@
+00000000-00000fff : Reserved
+00001000-0009ffff : System RAM
+000a0000-000fffff : Reserved
+  000a0000-000dffff : PCI Bus 0000:00
+  000f0000-000fffff : System ROM
+00100000-09afefff : System RAM
+09aff000-09ffffff : Reserved
+0a000000-0a1fffff : System RAM
+0a200000-0a213fff : ACPI Non-volatile Storage
+0a214000-6b199fff : System RAM
+6b19a000-6b242fff : Reserved
+6b243000-6e758fff : System RAM
+6e759000-6e759fff : Reserved
+6e75a000-7118bfff : System RAM
+7118c000-73ce4fff : Reserved
+  73cc5000-73cc8fff : MSFT0101:00
+    73cc5000-73cc8fff : MSFT0101:00
+  73cc9000-73cccfff : MSFT0101:00
+    73cc9000-73cccfff : MSFT0101:00
+73ce5000-73d5cfff : ACPI Tables
+73d5d000-79091fff : ACPI Non-volatile Storage
+  7908fe75-79090e74 : USBC000:00
+79092000-7a3fdfff : Reserved
+7a3fe000-7a3fefff : System RAM
+7a3ff000-7a3fffff : Reserved
+7a400000-7bffcfff : System RAM
+7bffd000-7cffffff : Reserved
+7d800000-7fffffff : Reserved
+80000000-fcffffff : PCI Bus 0000:00
+  e0000000-efffffff : PCI ECAM 0000 [bus 00-ff]
+    e0000000-efffffff : PNP0C01:00
+  fb000000-fc0fffff : PCI Bus 0000:01
+    fb000000-fbffffff : 0000:01:00.0
+    fc000000-fc07ffff : 0000:01:00.0
+    fc080000-fc083fff : 0000:01:00.1
+      fc080000-fc083fff : ICH HD audio
+  fc200000-fc5fffff : PCI Bus 0000:06
+    fc200000-fc2fffff : 0000:06:00.4
+      fc200000-fc2fffff : xhci-hcd
+    fc300000-fc3fffff : 0000:06:00.3
+      fc300000-fc3fffff : xhci-hcd
+    fc400000-fc4fffff : 0000:06:00.2
+      fc400000-fc4fffff : ccp
+    fc500000-fc57ffff : 0000:06:00.0
+    fc580000-fc5bffff : 0000:06:00.5
+      fc580000-fc5bffff : AMD ACP3x audio
+        fc580000-fc590200 : acp_iomem
+    fc5c0000-fc5c7fff : 0000:06:00.6
+      fc5c0000-fc5c7fff : ICH HD audio
+    fc5c8000-fc5cbfff : 0000:06:00.1
+      fc5c8000-fc5cbfff : ICH HD audio
+    fc5cc000-fc5cdfff : 0000:06:00.2
+      fc5cc000-fc5cdfff : ccp
+  fc600000-fc8fffff : PCI Bus 0000:07
+    fc600000-fc6fffff : 0000:07:00.4
+      fc600000-fc6fffff : xhci-hcd
+    fc700000-fc7fffff : 0000:07:00.3
+      fc700000-fc7fffff : xhci-hcd
+    fc800000-fc8fffff : 0000:07:00.0
+      fc800000-fc8fffff : xhci-hcd
+  fc900000-fc9fffff : PCI Bus 0000:05
+    fc900000-fc903fff : 0000:05:00.0
+      fc900000-fc903fff : nvme
+  fca00000-fcafffff : PCI Bus 0000:04
+    fca00000-fca007ff : 0000:04:00.0
+    fca01000-fca01fff : 0000:04:00.0
+      fca01000-fca01fff : mmc0
+  fcb00000-fcbfffff : PCI Bus 0000:03
+    fcb00000-fcb07fff : 0000:03:00.0
+  fcc00000-fccfffff : PCI Bus 0000:02
+    fcc00000-fcc0ffff : 0000:02:00.0
+      fcc00000-fcc0ffff : r8169
+    fcc10000-fcc13fff : 0000:02:00.0
+  fcf00000-fcffffff : PCI Bus 0000:03
+    fcf00000-fcffffff : 0000:03:00.0
+      fcf00000-fcffffff : 0000:03:00.0
+fd210510-fd21053f : MSFT0101:00
+fd400000-fd47ffff : amd_iommu
+feb00000-feb00007 : SB800 TCO
+fec00000-fec003ff : IOAPIC 0
+fec01000-fec013ff : IOAPIC 1
+fec10000-fec10fff : PNP0C02:01
+fed00000-fed003ff : PNP0103:00
+fed81500-fed818ff : AMDI0030:00
+  fed81500-fed818ff : AMDI0030:00 AMDI0030:00
+fedc0000-fedc0fff : PNP0C02:01
+fedc3000-fedc3fff : AMDI0010:01
+  fedc3000-fedc3fff : AMDI0010:01 AMDI0010:01
+fee00000-fee00fff : Reserved
+  fee00000-fee00fff : PNP0C02:01
+ff000000-ffffffff : PNP0C02:01
+100000000-100ffffff : Reserved
+101000000-1ffffffff : System RAM
+200000000-2000fffff : Reserved
+200100000-2ffffffff : System RAM
+300000000-3000fffff : Reserved
+300100000-3ffffffff : System RAM
+  3d6800000-3d7fe3cdf : Kernel code
+  3d8000000-3d9237fff : Kernel rodata
+  3d9400000-3d98b3cbf : Kernel data
+  3da3e3000-3da7fffff : Kernel bss
+400000000-4000fffff : Reserved
+400100000-45e2fffff : System RAM
+45e300000-45f33ffff : RAM buffer
+45f340000-47fffffff : Reserved
+480000000-ffffffffff : PCI Bus 0000:00
+  fc00000000-fe01ffffff : PCI Bus 0000:01
+    fc00000000-fdffffffff : 0000:01:00.0
+    fe00000000-fe01ffffff : 0000:01:00.0
+  fe10000000-fe201fffff : PCI Bus 0000:06
+    fe10000000-fe1fffffff : 0000:06:00.0
+    fe20000000-fe201fffff : 0000:06:00.0

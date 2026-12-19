@@ -1,0 +1,200 @@
+Module                  Size  Used by
+nouveau              3989504  4
+drm_gpuvm              57344  1 nouveau
+mxm_wmi                12288  1 nouveau
+exfat                 147456  1
+vfat                   24576  0
+fat                   126976  1 vfat
+uinput                 28672  0
+rfcomm                122880  4
+snd_seq_dummy          16384  0
+snd_hrtimer            16384  1
+nf_conntrack_netbios_ns    12288  1
+nf_conntrack_broadcast    12288  1 nf_conntrack_netbios_ns
+nft_fib_inet           12288  1
+nft_fib_ipv4           12288  1 nft_fib_inet
+nft_fib_ipv6           12288  1 nft_fib_inet
+nft_fib                12288  3 nft_fib_ipv6,nft_fib_ipv4,nft_fib_inet
+nft_reject_inet        12288  6
+nf_reject_ipv4         16384  1 nft_reject_inet
+nf_reject_ipv6         24576  1 nft_reject_inet
+nft_reject             12288  1 nft_reject_inet
+nft_ct                 32768  9
+nft_chain_nat          12288  3
+nf_nat                 65536  1 nft_chain_nat
+nf_conntrack          221184  4 nf_nat,nft_ct,nf_conntrack_netbios_ns,nf_conntrack_broadcast
+nf_defrag_ipv6         24576  1 nf_conntrack
+nf_defrag_ipv4         12288  1 nf_conntrack
+nf_tables             434176  266 nft_ct,nft_reject_inet,nft_fib_ipv6,nft_fib_ipv4,nft_chain_nat,nft_reject,nft_fib,nft_fib_inet
+qrtr                   57344  2
+bnep                   36864  2
+mt7921e                28672  0
+mt7921_common          98304  1 mt7921e
+mt792x_lib             86016  2 mt7921e,mt7921_common
+snd_soc_dmic           12288  0
+snd_acp6x_pdm_dma      16384  0
+snd_soc_acp6x_mach     53248  0
+snd_sof_amd_acp70      16384  0
+mt76_connac_lib       122880  3 mt792x_lib,mt7921e,mt7921_common
+snd_sof_amd_acp63      16384  0
+snd_sof_amd_vangogh    16384  0
+snd_sof_amd_rembrandt    16384  0
+snd_sof_amd_renoir     16384  0
+mt76                  188416  4 mt792x_lib,mt7921e,mt7921_common,mt76_connac_lib
+snd_sof_amd_acp        77824  5 snd_sof_amd_acp70,snd_sof_amd_rembrandt,snd_sof_amd_vangogh,snd_sof_amd_acp63,snd_sof_amd_renoir
+snd_sof_pci            24576  5 snd_sof_amd_acp70,snd_sof_amd_rembrandt,snd_sof_amd_vangogh,snd_sof_amd_acp63,snd_sof_amd_renoir
+snd_sof_xtensa_dsp     16384  1 snd_sof_amd_acp
+snd_sof               552960  2 snd_sof_amd_acp,snd_sof_pci
+mac80211             2084864  4 mt792x_lib,mt76,mt7921_common,mt76_connac_lib
+snd_sof_utils          16384  1 snd_sof
+snd_pci_acp7x          20480  0
+snd_pci_ps             36864  0
+snd_soc_acpi_amd_match    28672  3 snd_sof_amd_acp70,snd_sof_amd_acp63,snd_pci_ps
+snd_amd_sdw_acpi       16384  2 snd_sof_amd_acp,snd_pci_ps
+soundwire_amd          61440  2 snd_sof_amd_acp,snd_pci_ps
+soundwire_generic_allocation    24576  1 soundwire_amd
+soundwire_bus        1216512  2 soundwire_generic_allocation,soundwire_amd
+snd_hda_codec_alc269   159744  1
+snd_soc_sdca          167936  2 snd_soc_acpi_amd_match,soundwire_bus
+snd_hda_codec_realtek_lib    69632  1 snd_hda_codec_alc269
+amd_atl                81920  1
+intel_rapl_msr         24576  0
+snd_hda_scodec_component    20480  1 snd_hda_codec_alc269
+intel_rapl_common      53248  1 intel_rapl_msr
+snd_hda_codec_generic   139264  2 snd_hda_codec_realtek_lib,snd_hda_codec_alc269
+snd_hda_codec_atihdmi    24576  1
+snd_hda_codec_nvhdmi    16384  1
+snd_soc_core          516096  6 snd_soc_acp6x_mach,snd_sof,snd_soc_sdca,snd_acp6x_pdm_dma,soundwire_amd,snd_soc_dmic
+snd_hda_codec_hdmi     69632  2 snd_hda_codec_nvhdmi,snd_hda_codec_atihdmi
+edac_mce_amd           40960  0
+snd_hda_intel          73728  6
+btusb                  90112  0
+snd_hda_codec         241664  7 snd_hda_codec_generic,snd_hda_codec_hdmi,snd_hda_intel,snd_hda_codec_nvhdmi,snd_hda_codec_realtek_lib,snd_hda_codec_alc269,snd_hda_codec_atihdmi
+kvm_amd               278528  0
+btmtk                  40960  1 btusb
+btrtl                  40960  1 btusb
+snd_compress           36864  1 snd_soc_core
+ac97_bus               12288  1 snd_soc_core
+snd_pcm_dmaengine      20480  1 snd_soc_core
+btbcm                  24576  1 btusb
+btintel                86016  1 btusb
+uvcvideo              200704  2
+snd_hda_core          163840  7 snd_hda_codec_generic,snd_hda_codec_hdmi,snd_hda_intel,snd_hda_codec,snd_hda_codec_realtek_lib,snd_hda_codec_alc269,snd_hda_codec_atihdmi
+snd_acp_pci            16384  0
+kvm                  1568768  1 kvm_amd
+cfg80211             1691648  4 mt76,mac80211,mt7921_common,mt76_connac_lib
+bluetooth            1212416  34 btrtl,btmtk,btintel,btbcm,bnep,btusb,rfcomm
+snd_amd_acpi_mach      12288  1 snd_acp_pci
+snd_acp_legacy_common    28672  1 snd_acp_pci
+uvc                    12288  1 uvcvideo
+snd_intel_dspcfg       49152  2 snd_hda_intel,snd_sof
+videobuf2_vmalloc      20480  1 uvcvideo
+snd_intel_sdw_acpi     16384  1 snd_intel_dspcfg
+videobuf2_memops       16384  1 videobuf2_vmalloc
+snd_pci_acp6x          20480  0
+videobuf2_v4l2         45056  1 uvcvideo
+snd_hwdep              24576  1 snd_hda_codec
+snd_seq               143360  7 snd_seq_dummy
+videobuf2_common      106496  4 videobuf2_vmalloc,videobuf2_v4l2,uvcvideo,videobuf2_memops
+videodev              450560  2 videobuf2_v4l2,uvcvideo
+snd_seq_device         16384  1 snd_seq
+snd_pcm               221184  16 snd_sof_amd_acp,snd_hda_codec_hdmi,snd_pci_acp6x,snd_acp_legacy_common,snd_hda_intel,snd_hda_codec,snd_sof,snd_soc_sdca,snd_acp6x_pdm_dma,snd_compress,snd_soc_core,snd_sof_utils,soundwire_amd,snd_hda_core,snd_pci_ps,snd_pcm_dmaengine
+amd_pmf               110592  0
+snd_timer              57344  3 snd_seq,snd_hrtimer,snd_pcm
+amdtee                 36864  0
+snd_pci_acp5x          20480  0
+asus_nb_wmi            32768  0
+mc                     98304  6 videodev,videobuf2_v4l2,uvcvideo,videobuf2_common
+amd_sfh                77824  1 amd_pmf
+snd_rn_pci_acp3x       24576  0
+snd                   159744  29 snd_hda_codec_generic,snd_seq,snd_seq_device,snd_hda_codec_hdmi,snd_hwdep,snd_hda_intel,snd_hda_codec,snd_sof,snd_soc_sdca,snd_timer,snd_hda_codec_realtek_lib,snd_compress,snd_hda_codec_alc269,snd_soc_core,snd_pcm
+snd_acp_config         24576  11 snd_rn_pci_acp3x,snd_sof_amd_acp70,snd_pci_acp7x,snd_pci_acp6x,snd_pci_acp5x,snd_sof_amd_rembrandt,snd_sof_amd_vangogh,snd_sof_amd_acp63,snd_acp_pci,snd_pci_ps,snd_sof_amd_renoir
+asus_armoury          122880  0
+snd_soc_acpi           16384  5 snd_sof_amd_acp,snd_acp_legacy_common,snd_acp_config,snd_amd_acpi_mach,snd_pci_ps
+spd5118                16384  0
+tee                    69632  2 amd_pmf,amdtee
+i2c_piix4              40960  0
+amd_pmc                65536  0
+irqbypass              16384  1 kvm
+firmware_attributes_class    12288  1 asus_armoury
+rapl                   20480  0
+snd_pci_acp3x          20480  0
+joydev                 32768  0
+libarc4                12288  1 mac80211
+soundcore              12288  1 snd
+pcspkr                 12288  0
+wmi_bmof               12288  0
+i2c_smbus              20480  1 i2c_piix4
+k10temp                16384  0
+tun                    77824  0
+zram                   77824  1
+lz4hc_compress         20480  1 zram
+overlay               262144  1
+erofs                 176128  1
+isofs                  69632  1
+uas                    40960  0
+usb_storage            98304  4 uas
+typec_displayport      24576  0
+amdgpu              23453696  10
+drm_buddy              12288  1 amdgpu
+hid_asus               49152  0
+amdxcp                 12288  1 amdgpu
+drm_panel_backlight_quirks    12288  1 amdgpu
+sdhci_pci             118784  0
+asus_wmi              122880  3 asus_armoury,asus_nb_wmi,hid_asus
+ucsi_acpi              16384  0
+gpu_sched              77824  2 amdgpu,nouveau
+typec_ucsi             94208  1 ucsi_acpi
+sdhci_uhs2             40960  1 sdhci_pci
+drm_ttm_helper         20480  2 amdgpu,nouveau
+sparse_keymap          12288  1 asus_wmi
+ttm                   167936  3 amdgpu,drm_ttm_helper,nouveau
+sdhci                 110592  2 sdhci_uhs2,sdhci_pci
+nvme_tcp              102400  0
+r8169                 163840  0
+typec                 143360  2 typec_displayport,typec_ucsi
+drm_exec               12288  3 drm_gpuvm,amdgpu,nouveau
+nvme                   81920  0
+i2c_algo_bit           24576  2 amdgpu,nouveau
+rfkill                 45056  10 mt7921e,asus_wmi,bluetooth,cfg80211
+nvme_fabrics           49152  1 nvme_tcp
+cqhci                  45056  1 sdhci_pci
+drm_suballoc_helper    24576  1 amdgpu
+hid_multitouch         45056  0
+mmc_core              327680  4 sdhci_uhs2,sdhci,cqhci,sdhci_pci
+video                  81920  4 asus_wmi,amdgpu,asus_nb_wmi,nouveau
+thunderbolt           647168  1 typec
+drm_display_helper    368640  2 amdgpu,nouveau
+sp5100_tco             20480  0
+nvme_core             299008  3 nvme_tcp,nvme,nvme_fabrics
+realtek                65536  1
+phy_package            16384  1 realtek
+i2c_hid_acpi           12288  0
+i2c_hid                49152  1 i2c_hid_acpi
+wmi                    40960  6 video,asus_armoury,asus_wmi,wmi_bmof,mxm_wmi,nouveau
+cec                   110592  2 drm_display_helper,amdgpu
+nvme_keyring           20480  3 nvme_tcp,nvme_core,nvme_fabrics
+serio_raw              20480  0
+nvme_auth              36864  1 nvme_core
+sunrpc                974848  1
+be2iscsi              233472  0
+bnx2i                  94208  0
+cnic                  102400  1 bnx2i
+uio                    32768  1 cnic
+cxgb4i                 73728  0
+cxgb4                 790528  1 cxgb4i
+tls                   155648  1 cxgb4
+cxgb3i                 53248  0
+cxgb3                 266240  1 cxgb3i
+mdio                   12288  1 cxgb3
+libcxgbi              110592  2 cxgb4i,cxgb3i
+libcxgb                32768  2 libcxgbi,cxgb3i
+qla4xxx               520192  0
+iscsi_boot_sysfs       20480  2 be2iscsi,qla4xxx
+iscsi_tcp              28672  0
+libiscsi_tcp           40960  4 libcxgbi,iscsi_tcp,cxgb4i,cxgb3i
+libiscsi               98304  8 be2iscsi,libiscsi_tcp,bnx2i,libcxgbi,iscsi_tcp,qla4xxx,cxgb4i,cxgb3i
+scsi_transport_iscsi   196608  7 be2iscsi,libiscsi_tcp,bnx2i,libcxgbi,iscsi_tcp,qla4xxx,libiscsi
+loop                   45056  4
+fuse                  315392  5
+i2c_dev                28672  0

@@ -1,0 +1,91 @@
+
+=== checking this kernel can do it
+    kernel 7.2.11-300.fc45.x86_64
+    mmiotrace: CONFIG_MMIOTRACE=y # CONFIG_MMIOTRACE_TEST is not set CONFIG_HAVE_MMIOTRACE_SUPPORT=y
+
+=== checking nouveau is NOT loaded yet
+    not loaded - good
+
+=== checking the GSP firmware is present
+total 73608
+drwxr-xr-x. 2 root root      329 Oct 28 20:30 .
+drwxr-xr-x. 7 root root      104 Oct 28 20:30 ..
+-rw-r--r--. 1 root root    33592 Sep 16 00:00 booter_load-535.113.01.bin.xz
+-rw-r--r--. 1 root root    35616 Sep 16 00:00 booter_load-570.144.bin.xz
+-rw-r--r--. 1 root root    19200 Sep 16 00:00 booter_unload-535.113.01.bin.xz
+-rw-r--r--. 1 root root    20628 Sep 16 00:00 booter_unload-570.144.bin.xz
+-rw-r--r--. 1 root root    16688 Sep 16 00:00 bootloader-535.113.01.bin.xz
+-rw-r--r--. 1 root root    18076 Sep 16 00:00 bootloader-570.144.bin.xz
+-rw-r--r--. 1 root root 25639648 Sep 16 00:00 gsp-535.113.01.bin.xz
+-rw-r--r--. 1 root root 51324396 Sep 16 00:00 gsp-570.144.bin.xz
+
+=== looking at the card
+01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA106M [GeForce RTX 3060 Mobile / Max-Q] [10de:2520] (rev a1)
+01:00.1 Audio device [0403]: NVIDIA Corporation GA106 High Definition Audio Controller [10de:228e] (rev a1)
+    using 01:00.0
+    BARs:
+        	Region 0: Memory at fb000000 (32-bit, non-prefetchable) [size=16M]
+        	Region 1: Memory at fc00000000 (64-bit, prefetchable) [size=8G]
+        	Region 3: Memory at fe00000000 (64-bit, prefetchable) [size=32M]
+        	Region 5: I/O ports at f000 [size=128]
+
+=== starting the tracer
+    tracing filesystem: /sys/kernel/tracing
+    16 cpus, 15206 MB of ram - asking for 16384 kb per cpu
+    trace buffer: 16387 kb per cpu
+    tracer is now: mmiotrace
+
+=== loading nouveau with the GSP path asked for
+    modprobe returned 0
+
+=== giving it 30 seconds to boot the firmware
+..............................
+
+=== stopping the tracer
+/mnt/v/capture-trace.sh: line 228: echo: write error: Device or resource busy
+    trace is 1125440 lines, 45M
+
+=== collecting everything else worth having
+
+=== did the firmware actually boot?
+[    0.000000] Command line: BOOT_IMAGE=(cd0)/boot/x86_64/loader/linux quiet rhgb root=live:CDLABEL=Fedora-WS-Live-45 rd.live.image rd.live.check modprobe.blacklist=nouveau
+[    0.029349] Kernel command line: BOOT_IMAGE=(cd0)/boot/x86_64/loader/linux quiet rhgb root=live:CDLABEL=Fedora-WS-Live-45 rd.live.image rd.live.check modprobe.blacklist=nouveau
+[  127.481891] nouveau: detected PR support, will not use DSM
+[  127.482013] nouveau 0000:01:00.0: NVIDIA GA106 (b76000a1)
+[  130.837664] nouveau 0000:01:00.0: gsp: RM version: 570.144
+[  131.349998] nouveau 0000:01:00.0: bios: version 94.06.39.00.07
+[  131.357213] nouveau 0000:01:00.0: vgaarb: deactivate vga console
+[  133.143249] nouveau 0000:01:00.0: drm: VRAM: 6144 MiB
+[  133.143254] nouveau 0000:01:00.0: drm: GART: 536870912 MiB
+[  133.947761] nouveau 0000:01:00.0: drm: MM: using COPY for buffer copies
+[  133.985264] snd_hda_intel 0000:01:00.1: bound 0000:01:00.0 (ops nv50_audio_component_bind_ops [nouveau])
+[  133.988530] nouveau 0000:01:00.0: drm: [DRM/0000000a:kmsOutp] [BL_GET level:0] (ret:-22)
+[  133.988657] nouveau 0000:01:00.0: [drm] Registered 4 planes with drm panic
+[  133.988659] [drm] Initialized nouveau 1.4.2 for 0000:01:00.0 on minor 2
+[  134.027860] fbcon: nouveaudrmfb (fb0) is primary device
+[  134.027867] nouveau 0000:01:00.0: [drm] fb0: nouveaudrmfb frame buffer device
+    
+    nouveau bound the card and said nothing about a GSP failure.
+
+=== done
+    everything is in /mnt/v/gsp-trace
+        total 46528
+        drwxr-xr-x. 2 root root    32768 Dec 19 04:11 .
+        drwxr-xr-x. 4 root root    32768 Dec 19 04:11 ..
+        -rwxr-xr-x. 1 root root     3558 Dec 19 04:12 capture-log.txt
+        -rwxr-xr-x. 1 root root      144 Dec 19 04:11 cmdline.txt
+        -rwxr-xr-x. 1 root root   120965 Dec 19 04:11 dmesg.txt
+        -rwxr-xr-x. 1 root root      691 Dec 19 04:11 firmware.txt
+        -rwxr-xr-x. 1 root root 46931407 Dec 19 04:11 gsp-trace.txt
+        -rwxr-xr-x. 1 root root     4077 Dec 19 04:11 interrupts.txt
+        -rwxr-xr-x. 1 root root     3915 Dec 19 04:11 iomem.txt
+        -rwxr-xr-x. 1 root root     9986 Dec 19 04:11 lsmod.txt
+        -rwxr-xr-x. 1 root root   103358 Dec 19 04:11 lspci-all.txt
+        -rwxr-xr-x. 1 root root     5530 Dec 19 04:11 lspci.txt
+        -rwxr-xr-x. 1 root root        0 Dec 19 04:11 modprobe.txt
+        -rwxr-xr-x. 1 root root     1359 Dec 19 04:11 nouveau-dmesg.txt
+        -rwxr-xr-x. 1 root root      250 Dec 19 04:11 nouveau-parameters.txt
+        -rwxr-xr-x. 1 root root      231 Dec 19 04:11 nvidia-devices.txt
+        -rwxr-xr-x. 1 root root      113 Dec 19 04:11 uname.txt
+    
+    If that path is under /tmp it is in RAM and will vanish on shutdown.

@@ -13,3 +13,7 @@ __pycache__/
 # anyone can fetch from linux-firmware, and committing them would put
 # NVIDIA blobs in a GPL-3 tree for no benefit.
 firmware/
+
+# The raw mmiotrace is kept gzipped; 45 MB of text expands from the 6 MB
+# that is committed. tools/mmiotrace.py reads the uncompressed file.
+trace-*/gsp-trace.txt

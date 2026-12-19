@@ -130,16 +130,103 @@ configurations we are not in. nouveau is in the same position we are -
 GSP client, no RM, no vGPU - so where the two disagree, nouveau is the
 one describing our situation.
 
+## What an mmiotrace of nouveau says (2026-12-18)
+
+`trace-2026-12-18/` holds a capture of nouveau booting this same card
+successfully - `RM version: 570.144`, VRAM sized, framebuffer up -
+taken from a Fedora 45 live session with nouveau held back at boot and
+loaded by hand under the tracer. 1,125,216 register accesses, 425,850
+of them inside BAR0 at `0xfb000000`, bracketed by two markers around
+the `modprobe`.
+
+Read it with `tools/mmiotrace.py`. nouveau maps BAR0 **twice** and also
+maps sub-windows that fall inside BAR0's physical range, so accesses
+are selected by address rather than by mapping id; selecting by id
+silently discards most of a trace.
+
+### It settles the doorbell
+
+nouveau writes `0x00000000` to `NV_PGSP_QUEUE_HEAD(0)` at `0x110c00`,
+627 times. We write the same value to the same register. The question
+of whether the doorbell write is shaped right is closed.
+
+Two of those 627 land before the firmware is running, back to back at
+131.436794 and 131.436802, and 625 after. We post two messages before
+the booter runs and ring twice. That matches.
+
+### It rules out the explanation we were chasing
+
+The position going in was that the firmware ignores our commands
+because of *a register we are not touching*. The trace says there is no
+such register. Between servicing one interrupt and ringing the
+doorbell, nouveau touches nothing:
+
+```
+140.186369  W 0xb81608  0x0000000f    rearm
+140.189634  W 0x110c00  0x00000000    doorbell
+```
+
+To send a command with the GSP up, nouveau writes the message into
+system memory and writes zero to the doorbell. That is the whole
+register-level mechanism, and we do both already.
+
+So the fault is in **what we put in memory** - framing, write-pointer
+bookkeeping, or where the queue lives - and not in a missing poke. Six
+explanations were eliminated by experiment and the seventh by
+measurement.
+
+### The interrupt tree at `0xb81000`, which we do not implement
+
+A block we had never touched; the only `0xb8` in our source was an
+unrelated VGA workspace constant. Identified against nouveau's
+`subdev/mc/ga100.c`, and the trace agrees with every role:
+
+| register | role | seen in the trace |
+|---|---|---|
+| `0xb81600` | top-level status, bit 2 gates the leaves | 5146 reads, `0x4` / `0x1` |
+| `0xb81010` | leaf status, read then written back to clear | 5127 r / 5129 w, `0x04000000`, `0x04000040` |
+| `0xb81014` | leaf status, second word | 5127 reads, `0x000001ef` |
+| `0xb81200`-`0xb8121c` | mask set, eight leaves | written once at 131.374 |
+| `0xb81400`-`0xb8141c` | mask clear, eight leaves | `0xffffffff` each, once at 131.374 |
+| `0xb81608` | intr_rearm | 5147 writes of `0x0000000f` |
+| `0xb81610` | intr_unarm | 5148 writes of `0x0000000f` |
+
+The service sequence is unarm, read `0xb81600`, read the leaf, write
+the leaf back to clear, rearm. Turing added this tree alongside the
+original one; Ampere keeps eight leaves of 32 bits.
+
+This is the host's **receive** path - how nouveau learns the firmware
+has answered. It is needed for event-driven operation and we will want
+it. It is not why the firmware ignores what we send, and it should not
+be presented as the fix.
+
+### Smaller things the trace fixes or confirms
+
+- **PTIMER is read 124,060 times** across `0x9400` and `0x9410`, which
+  is what a timeout helper reading the card clock looks like. Our own
+  use of it is the same shape.
+- `0xb830a0` / `0xb830a4` / `0xb830b0`: 336 accesses each from 133.157,
+  the first carrying what look like addresses and the last a
+  busy-or-done bit in bit 31. Unidentified.
+- `0x110100` (GSP `CPUCTL`) is read 16,751 times - polling, not setup.
+- **CONFIG_MMIOTRACE is enabled in Fedora's stock kernel**, contrary to
+  a 2009 config commit and a 2014 mailing list thread that both say
+  otherwise. See TRACE.md.
+- The firmware versions differ: nouveau ran `gsp-570.144`, we run
+  `535.113.01`. Register sequences compare; RPC struct layouts and
+  function numbers do not.
+
 ## Still open
 
-- **Whether the doorbell still takes host writes.** This card has
-  refused host writes in silence twice: after its own firmware booted,
-  and again after secure microcode ran on an engine. The booter is
-  secure microcode and the processor resumed through it, so a doorbell
-  that is accepted is an assumption and has never been tested. The
-  header says the register is read-write with a readable field, so the
-  next boot writes a pattern to queue one - which nothing uses - and
-  reads it back.
+- ~~Whether the doorbell still takes host writes.~~ Answered: the
+  trace shows nouveau using the same register with the same value, and
+  our own probe of the seven unused doorbells came back clean.
+- **What exactly differs in the memory we hand the firmware.** The
+  trace moves the question here and cannot answer it, because
+  mmiotrace sees registers and the queue lives in system memory.
+- What `0xb830a0`/`0xb830b0` are.
+- Whether moving to `570.144` would be worth it, to compare against a
+  firmware nouveau is known to drive on this card.
 - What `0x502` is.
 - What `RPC` actually is, and whether `0x93000134` means anything.
 - The four bytes in `GSP_SEND_USER_SHARED_DATA`.

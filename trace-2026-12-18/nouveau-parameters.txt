@@ -1,0 +1,16 @@
+atomic = 0
+config = NvGspRm=1
+debug = (null)
+duallink = 1
+hdmimhz = 0
+ignorelid = 0
+keep_gsp_logging = N
+kms_vram_pushbuf = -1
+modeset = -1
+mst = 1
+noaccel = 0
+NVreg_RegistryDwords = (null)
+runpm = -1
+tv_disable = 0
+tv_norm = (null)
+vram_pushbuf = 0

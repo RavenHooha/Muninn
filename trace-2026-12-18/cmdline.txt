@@ -1,0 +1,1 @@
+BOOT_IMAGE=(cd0)/boot/x86_64/loader/linux quiet rhgb root=live:CDLABEL=Fedora-WS-Live-45 rd.live.image rd.live.check modprobe.blacklist=nouveau

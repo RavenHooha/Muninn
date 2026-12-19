@@ -1,0 +1,11 @@
+total 73608
+drwxr-xr-x. 2 root root      329 Oct 28 20:30 .
+drwxr-xr-x. 7 root root      104 Oct 28 20:30 ..
+-rw-r--r--. 1 root root    33592 Sep 16 00:00 booter_load-535.113.01.bin.xz
+-rw-r--r--. 1 root root    35616 Sep 16 00:00 booter_load-570.144.bin.xz
+-rw-r--r--. 1 root root    19200 Sep 16 00:00 booter_unload-535.113.01.bin.xz
+-rw-r--r--. 1 root root    20628 Sep 16 00:00 booter_unload-570.144.bin.xz
+-rw-r--r--. 1 root root    16688 Sep 16 00:00 bootloader-535.113.01.bin.xz
+-rw-r--r--. 1 root root    18076 Sep 16 00:00 bootloader-570.144.bin.xz
+-rw-r--r--. 1 root root 25639648 Sep 16 00:00 gsp-535.113.01.bin.xz
+-rw-r--r--. 1 root root 51324396 Sep 16 00:00 gsp-570.144.bin.xz

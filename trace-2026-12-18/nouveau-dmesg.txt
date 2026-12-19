@@ -1,0 +1,16 @@
+[    0.000000] Command line: BOOT_IMAGE=(cd0)/boot/x86_64/loader/linux quiet rhgb root=live:CDLABEL=Fedora-WS-Live-45 rd.live.image rd.live.check modprobe.blacklist=nouveau
+[    0.029349] Kernel command line: BOOT_IMAGE=(cd0)/boot/x86_64/loader/linux quiet rhgb root=live:CDLABEL=Fedora-WS-Live-45 rd.live.image rd.live.check modprobe.blacklist=nouveau
+[  127.481891] nouveau: detected PR support, will not use DSM
+[  127.482013] nouveau 0000:01:00.0: NVIDIA GA106 (b76000a1)
+[  130.837664] nouveau 0000:01:00.0: gsp: RM version: 570.144
+[  131.349998] nouveau 0000:01:00.0: bios: version 94.06.39.00.07
+[  131.357213] nouveau 0000:01:00.0: vgaarb: deactivate vga console
+[  133.143249] nouveau 0000:01:00.0: drm: VRAM: 6144 MiB
+[  133.143254] nouveau 0000:01:00.0: drm: GART: 536870912 MiB
+[  133.947761] nouveau 0000:01:00.0: drm: MM: using COPY for buffer copies
+[  133.985264] snd_hda_intel 0000:01:00.1: bound 0000:01:00.0 (ops nv50_audio_component_bind_ops [nouveau])
+[  133.988530] nouveau 0000:01:00.0: drm: [DRM/0000000a:kmsOutp] [BL_GET level:0] (ret:-22)
+[  133.988657] nouveau 0000:01:00.0: [drm] Registered 4 planes with drm panic
+[  133.988659] [drm] Initialized nouveau 1.4.2 for 0000:01:00.0 on minor 2
+[  134.027860] fbcon: nouveaudrmfb (fb0) is primary device
+[  134.027867] nouveau 0000:01:00.0: [drm] fb0: nouveaudrmfb frame buffer device
