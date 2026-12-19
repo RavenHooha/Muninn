@@ -972,3 +972,35 @@ useful split there is, for nothing.
 - The forward layout of `GspStaticConfigInfo` — the name and the GPC
   count are read out of it correctly, but most of its 2168 bytes are
   still unparsed.
+
+## The first two submissions (2026-12-19, boots at 16:55 and 17:24)
+
+Both boots: channel made under the device, copy engine made under the
+channel, bind NV_OK, schedule NV_OK, page directory handover **taken**
+(externally-owned vaspace, our root). Six words submitted - a host
+semaphore release - GPPut 0 to 1, doorbell 0xbb0090, token 0.
+
+- **Boot A** (invented PDE bit 0 still present): `MMU_FAULT_QUEUED`
+  arrived in the exchange after the doorbell. GPGet stayed 0. Fully
+  explained by the page-table bug: directory entries with bit 0 set
+  read as huge-page leaves on this part's PTE-capable mid levels.
+- **Boot B** (bit fixed): *still* `MMU_FAULT_QUEUED`, still GPGet 0,
+  semaphore unwritten. The fault snapshot registers read VALID=0 two
+  seconds later - the firmware consumes the snapshot within its own
+  interrupt latency, so a late read learns nothing. The event itself
+  arrived one exchange late, folded into the unschedule.
+- **Both boots**: the `AMPERE_CHANNEL_GPFIFO_A` allocation itself
+  moves `gspAssertCount` by **two** in its own exchange while
+  returning NV_OK and a handle that works. Our `internalFlags` is 0;
+  NVIDIA's driver encodes privilege level and error-notifier types
+  there.
+- `GET_WORK_SUBMIT_TOKEN` (0xc36f0108) on the channel: INVALID_STATE,
+  plus one firmware assert. Removed from the path.
+- The lock pair 0x1fa82c/0x1fa830 read 0x10000000..0x16ffff000 before
+  the firmware ran (static across 500 ms), and lo>hi ("nothing
+  locked") after the session - the firmware scrubs the middle of
+  memory during init and lifts the fence itself.
+
+Open, pending the next boot's latched snapshot: the faulting VA and
+fault type. Open with it: what the two channel-alloc assertions are,
+and whether token 0 is the real work-submit token on this part.
