@@ -7146,8 +7146,33 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
         return false;
     };
     match alloc::answer(&reply) {
-        Some((0, _)) => crate::println!("      **made.** {:#010x} is a \
-            channel, and ours.", CHANNEL),
+        Some((0, _)) => {
+            crate::println!("      **made.** {:#010x} is a \
+                channel, and ours.", CHANNEL);
+            // What the firmware wrote back into the structure. The id
+            // this driver asked for travels in the USERD index fields
+            // of `flags`, and research says it is a hard demand the
+            // firmware either honors or fails loudly - so the echo
+            // should agree with what was sent, and a disagreement
+            // would mean the doorbell token and the GPPut slot are
+            // aimed at somebody else's channel.
+            let w = |o: usize| reply.get(alloc::PARAMS + o..alloc::PARAMS + o + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes);
+            if let (Some(flags), Some(cid)) =
+                (w(channel::FLAGS), w(channel::CID))
+            {
+                let index = (flags >> 8) & 0x7;
+                let page = (flags >> 12) & 0x1ff;
+                crate::println!("      it echoed flags {:#010x} - userd \
+                    index {} page {}, so channel id {} - and cid {}",
+                    flags, index, page, page * 8 + index, cid);
+            } else {
+                crate::println!("      the echo is too short to carry the \
+                    flags and cid, which is itself worth knowing: {} bytes.",
+                    reply.len());
+            }
+        }
         Some((status, _)) => {
             crate::println!("      refused: {:#010x} ({}){}", status,
                 send::result_name(status), why_a_memory_request_fails(status));
@@ -7270,12 +7295,65 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                 // scheduled and nothing else in flight, means whatever
                 // arrives in the next 400 ms belongs to the submission
                 // and nothing else.
-                crate::println!("    listening for what the firmware has to                     say about it:");
+                crate::println!("    listening for what the firmware \
+                    has to say about it:");
                 // A second longer than before: OS_ERROR_LOG - the
                 // event that carries the faulting address as text -
                 // did not make the 400 ms window last boot.
                 let _ = drain_until(card, link, plan, regions_at, app_version,
                                     u32::MAX, 1500);
+
+                // And ask the channel itself. GET_MMU_FAULT_INFO is
+                // the per-channel fault record the firmware fills at
+                // RC time - the faulting address split high/low, a
+                // type, and a 32-character name - and the research
+                // says the firmware serves it and clears it on read.
+                // One shot, one exchange, and it names the address the
+                // events do not carry.
+                const GET_MMU_FAULT_INFO: u32 = 0x906f_0106;
+                const INFO_BYTES: usize = 104;
+                let mut call = [0u8; control::BYTES + INFO_BYTES];
+                if let Some(len) = control::build(&mut call,
+                                                  alloc::OUR_CLIENT, CHANNEL,
+                                                  GET_MMU_FAULT_INFO,
+                                                  &[0u8; INFO_BYTES]) {
+                    if let Some((_, r)) = ask_the_firmware(
+                        card, block_at, plan, link, regions_at, app_version,
+                        send::GSP_RM_CONTROL, &call[..len], 8000)
+                    {
+                        match control::answer(&r) {
+                            Some((0, a)) => {
+                                let w = |at: usize| a.get(at..at + 4)
+                                    .and_then(|b| b.try_into().ok())
+                                    .map(u32::from_le_bytes)
+                                    .unwrap_or(0);
+                                let va = ((w(0) as u64) << 32) | w(4) as u64;
+                                // `::alloc`, the crate - `gsp::alloc` shadows it here.
+                                let mut text = ::alloc::string::String::new();
+                                for &b in a.get(12..44).unwrap_or(&[]) {
+                                    if b == 0 {
+                                        break;
+                                    }
+                                    text.push(
+                                        if (0x20..0x7f).contains(&b) {
+                                            b as char
+                                        } else {
+                                            '.'
+                                        });
+                                }
+                                crate::println!("    the channel's own fault \
+                                    record: {:#x}, type {} (\"{}\")", va,
+                                    w(8), text);
+                            }
+                            Some((status, _)) => crate::println!("    the \
+                                channel's fault record was refused: \
+                                {:#010x} ({})", status,
+                                send::result_name(status)),
+                            None => crate::println!("    the fault record's \
+                                reply was too short to parse."),
+                        }
+                    }
+                }
             }
         } else {
             crate::println!("    nothing will be submitted to it: its ring \
