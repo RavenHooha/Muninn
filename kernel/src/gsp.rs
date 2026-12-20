@@ -4649,6 +4649,58 @@ pub mod gpfifo {
     /// indices, not byte offsets.
     pub const GP_GET: usize = 0x88;
     pub const GP_PUT: usize = 0x8c;
+
+    // ---- the copy engine's own release ---------------------------------
+    //
+    // The host semaphore proved the road; this proves an *engine*
+    // drives on it. The methods are the copy engine class's own -
+    // `clc7b5.h` - sent on the engine's subchannel, and the release is
+    // a LAUNCH_DMA that transfers nothing: DATA_TRANSFER_TYPE_NONE
+    // with SEMAPHORE_TYPE_RELEASE_ONE_WORD_SEMAPHORE, which makes the
+    // engine's whole job "write this word here and flush".
+
+    /// Host method 0: name the class an engine's subchannel speaks.
+    /// The data is not the class number - it is the `classEngineID`
+    /// the firmware computes for the object, asked for through
+    /// `NV906F_CTRL_GET_CLASS_ENGINEID` on the channel, which is
+    /// exactly what the vendor's own push library does before it
+    /// speaks to any engine.
+    pub const SET_OBJECT: u32 = 0x0000;
+
+    /// The fixed subchannel for the copy engine. Since Kepler the
+    /// subchannel-to-engine routing is a convention of the hardware:
+    /// graphics on 0, compute on 1, the copy engine on 4, software on
+    /// 5 through 7.
+    pub const COPY_SUBCHANNEL: u32 = 4;
+
+    /// `NVC7B5_SET_SEMAPHORE_A` - address bits 48:32 in a 17-bit field.
+    pub const CE_SEMAPHORE_A: u32 = 0x240;
+    /// `.._B` - address bits 31:0. `.._PAYLOAD` follows at 0x248.
+    pub const CE_SEMAPHORE_B: u32 = 0x244;
+    /// `NVC7B5_LAUNCH_DMA`.
+    pub const CE_LAUNCH: u32 = 0x300;
+
+    /// LAUNCH_DMA for a bare release: transfer type NONE (1:0 = 0),
+    /// FLUSH_ENABLE at bit 2, SEMAPHORE_TYPE at 4:3 = 1 for a one-word
+    /// release, interrupt NONE.
+    pub const CE_LAUNCH_RELEASE: u32 = (1 << 2) | (1 << 3);
+
+    /// The eight words that ask the copy engine itself to write a
+    /// word: name the class, say where and what, and launch a transfer
+    /// of nothing whose side effect is the write.
+    pub fn engine_release(class_engine_id: u32, semaphore_va: u64,
+                          payload: u32) -> [u32; 8] {
+        [
+            header(SET_OBJECT, 1, COPY_SUBCHANNEL),
+            class_engine_id,
+            header(CE_SEMAPHORE_A, 3, COPY_SUBCHANNEL),
+            ((semaphore_va >> 32) & 0x1_ffff) as u32,
+            (semaphore_va & 0xffff_ffff) as u32,
+            payload,
+            header(CE_LAUNCH, 1, COPY_SUBCHANNEL),
+            CE_LAUNCH_RELEASE,
+        ]
+    }
 }
 
 /// Check the byte layouts that a boot cannot check for us.
@@ -4842,6 +4894,18 @@ pub fn check_the_layouts() {
     record("the ring pointers are where the control structure says",
            gpfifo::GP_GET == 0x88 && gpfifo::GP_PUT == 0x8c,
            "GPGet at 0x88 read-only, GPPut at 0x8c ours, both entry indices");
+    let engine = gpfifo::engine_release(0x0001_c7b5, 0x20_0000_0810,
+                                        0xce00_f00d);
+    record("an engine release is eight words on subchannel four",
+           engine == [(1 << 29) | (1 << 16) | (4 << 13) | 0,
+                      0x0001_c7b5,
+                      (1 << 29) | (3 << 16) | (4 << 13) | (0x240 >> 2),
+                      0x20, 0x0000_0810, 0xce00_f00d,
+                      (1 << 29) | (1 << 16) | (4 << 13) | (0x300 >> 2),
+                      0b1100],
+           "SET_OBJECT with the firmware's classEngineID, the semaphore \
+            address split 48:32 and 31:0, the payload, and a LAUNCH_DMA \
+            of transfer-NONE + flush + release-one-word");
 
     // ---- what a directory entry must not contain ----------------------
     //

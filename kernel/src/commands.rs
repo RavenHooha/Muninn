@@ -6880,6 +6880,9 @@ mod shared_page {
     /// The semaphore the card will write, and the one observation this
     /// whole exercise is built around.
     pub const SEMAPHORE_AT: u64 = 2048;
+    /// Where the *engine's* release lands - separate from the host's,
+    /// so the two successes cannot be mistaken for each other.
+    pub const ENGINE_SEMAPHORE_AT: u64 = 2064;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -6975,36 +6978,71 @@ fn say_what_the_mmu_said(info: u32, lo: u32, hi: u32, ilo: u32, ihi: u32) {
 }
 
 fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
-                       usermode: u32, token: u32) -> bool {
+                       usermode: u32, token: u32,
+                       class_engine: Option<u32>) -> bool {
     use crate::gsp::gpfifo;
     use core::sync::atomic::{fence, Ordering};
 
     /// Worth recognising in a hex dump, and not mistakable for an
     /// address or a count.
     const PAYLOAD: u32 = 0x600d_f00d;
+    /// The engine's word, distinct from the host's so the two
+    /// successes cannot be mistaken for one another.
+    const ENGINE_PAYLOAD: u32 = 0xce00_f00d;
 
     let sem_va = memory.shared_va + shared_page::SEMAPHORE_AT;
+    let engine_sem_va = memory.shared_va + shared_page::ENGINE_SEMAPHORE_AT;
     let push_va = memory.shared_va + shared_page::PUSH_AT;
-    let words = gpfifo::release(sem_va, PAYLOAD);
 
-    crate::println!("    submitting a semaphore release: write {:#010x} to \
-        {:#x}, said in {} words at {:#x}", PAYLOAD, sem_va, words.len(),
-        push_va);
-    crate::println!("      {:#010x} {:#010x} {:#010x} {:#010x} {:#010x} \
-        {:#010x}", words[0], words[1], words[2], words[3], words[4],
-        words[5]);
+    // One segment, two authors: the host's five methods first - the
+    // road already proven - then, if the firmware named the object's
+    // classEngineID, the copy engine's eight: name the class on the
+    // engine's subchannel, say where and what, and launch a transfer
+    // of nothing whose side effect is the write.
+    let host = gpfifo::release(sem_va, PAYLOAD);
+    let mut words = [0u32; 14];
+    words[..6].copy_from_slice(&host);
+    let count = match class_engine {
+        Some(id) => {
+            words[6..14].copy_from_slice(
+                &gpfifo::engine_release(id, engine_sem_va, ENGINE_PAYLOAD));
+            14
+        }
+        None => 6,
+    };
+    let words = &words[..count];
+
+    crate::println!("    submitting: the host writes {:#010x} to {:#x}{}, \
+        said in {} words at {:#x}", PAYLOAD, sem_va,
+        if class_engine.is_some() {
+            alloc::format!(", then the copy engine writes {:#010x} to {:#x}",
+                ENGINE_PAYLOAD, engine_sem_va)
+        } else {
+            alloc::string::String::new()
+        },
+        count, push_va);
+    for chunk in words.chunks(6) {
+        let mut line = alloc::string::String::from("     ");
+        for w in chunk {
+            line.push_str(&alloc::format!(" {:#010x}", w));
+        }
+        crate::println!("{}", line);
+    }
 
     let base = memory.shared.at.as_mut_ptr::<u8>();
     let userd = memory.userd.at.as_mut_ptr::<u8>();
     unsafe {
         // The methods, then the ring entry that names them, then a
-        // zero where the payload will land - all in the one uncached
+        // zero where each payload will land - all in the one uncached
         // page, so every write below is already visible to the device
         // when it looks.
         let push = base.add(shared_page::PUSH_AT as usize) as *mut u32;
         for (n, word) in words.iter().enumerate() {
             core::ptr::write_volatile(push.add(n), *word);
         }
+        let engine_sem =
+            base.add(shared_page::ENGINE_SEMAPHORE_AT as usize) as *mut u32;
+        core::ptr::write_volatile(engine_sem, 0);
         let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
         let ring = base.add(shared_page::RING_AT as usize) as *mut u32;
         core::ptr::write_volatile(ring, lo);
@@ -7028,6 +7066,8 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
     // executed. Both are plain uncached reads from here.
     let began = crate::time::cycles();
     let mut fetched_at = None;
+    let mut host_at: Option<u64> = None;
+    let mut engine_at: Option<u64> = None;
     // The fault snapshot, latched the moment it appears. The firmware
     // services the fault interrupt within microseconds and consumes the
     // snapshot, so a read after the two-second poll finds VALID clear -
@@ -7060,21 +7100,38 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
             core::ptr::read_volatile(
                 base.add(shared_page::SEMAPHORE_AT as usize) as *const u32)
         };
-        if sem == PAYLOAD {
-            let took = crate::time::us_since(began);
-            crate::println!("      **the card wrote back.** {:#010x} is in \
-                host memory at {:#x}, {} us after the doorbell{}", sem,
-                sem_va, took,
+        if sem == PAYLOAD && host_at.is_none() {
+            host_at = Some(crate::time::us_since(began));
+            crate::println!("      **the host wrote back.** {:#010x} at \
+                {:#x}, {} us after the doorbell{}", sem, sem_va,
+                host_at.unwrap(),
                 match fetched_at {
                     Some(f) => alloc::format!(", GPGet moved at {} us", f),
                     None => alloc::string::String::from(
                         ", GPGet moving between polls"),
                 });
-            crate::println!("      every link held: the ring entry was \
-                fetched through this kernel's page tables, five methods \
-                were decoded, a third address was translated, and the \
-                write came back through the same tables. The GPU does \
-                what this kernel asks.");
+        }
+        if class_engine.is_some() && engine_at.is_none() {
+            let got = unsafe {
+                core::ptr::read_volatile(
+                    base.add(shared_page::ENGINE_SEMAPHORE_AT as usize)
+                        as *const u32)
+            };
+            if got == ENGINE_PAYLOAD {
+                engine_at = Some(crate::time::us_since(began));
+                crate::println!("      **the engine wrote back.** {:#010x} \
+                    at {:#x}, {} us after the doorbell - the copy engine \
+                    took SET_OBJECT, three semaphore methods and a LAUNCH \
+                    of nothing, and did what they said.", got,
+                    engine_sem_va, engine_at.unwrap());
+            }
+        }
+        if host_at.is_some()
+            && (class_engine.is_none() || engine_at.is_some())
+        {
+            crate::println!("      every link held, and this time the last \
+                hand on the pen was an engine's. The GPU does what this \
+                kernel asks, through the machinery games use.");
             return true;
         }
         if crate::time::ms_since(began) > 2000 {
@@ -7082,8 +7139,29 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
                 core::ptr::read_volatile(
                     userd.add(gpfifo::GP_GET) as *const u32)
             };
-            crate::println!("      nothing after 2000 ms: GPGet {}, the \
-                semaphore reads {:#010x}.", get, sem);
+            crate::println!("      not everything landed in 2000 ms: \
+                GPGet {}, the host's word reads {:#010x}{}{}.", get, sem,
+                if host_at.is_some() {
+                    " (which did arrive)"
+                } else {
+                    ""
+                },
+                if class_engine.is_some() {
+                    if engine_at.is_some() {
+                        alloc::format!(", the engine's arrived")
+                    } else {
+                        alloc::format!(", the engine's reads {:#010x} and \
+                            never arrived - the host half worked, so \
+                            suspect the subchannel, the SET_OBJECT data, \
+                            or the launch word", unsafe {
+                                core::ptr::read_volatile(base.add(
+                                    shared_page::ENGINE_SEMAPHORE_AT
+                                    as usize) as *const u32)
+                            })
+                    }
+                } else {
+                    alloc::string::String::new()
+                });
             crate::println!("      {}", match (get, fetched_at) {
                 (0, _) => "GPGet never moved - which does not say where it \
                     stopped: a first fetch that faults also leaves GPGet at \
@@ -7332,7 +7410,47 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
         let token = (runlist << 16) | CHANNEL_ID;
 
         if ring_is_mapped {
-            let released = release_a_semaphore(card, memory, usermode, token);
+            // What SET_OBJECT's data must be: the firmware's own
+            // encoding of class-and-engine for our object, asked for
+            // the way the vendor's push library asks before it speaks
+            // to any engine. A refusal is spoken and the engine half
+            // of the submission is skipped rather than guessed at.
+            const GET_CLASS_ENGINEID: u32 = 0x906f_0101;
+            let mut class_engine = None;
+            let mut p = [0u8; 16];
+            p[..4].copy_from_slice(&ENGINE_OBJECT.to_le_bytes());
+            let mut call = [0u8; control::BYTES + 16];
+            if let Some(len) = control::build(&mut call, alloc::OUR_CLIENT,
+                                              CHANNEL, GET_CLASS_ENGINEID,
+                                              &p) {
+                if let Some((_, r)) = ask_the_firmware(card, block_at, plan,
+                                                       link, regions_at,
+                                                       app_version,
+                                                       send::GSP_RM_CONTROL,
+                                                       &call[..len], 8000) {
+                    match control::answer(&r) {
+                        Some((0, a)) => {
+                            let w = |at: usize| a.get(at..at + 4)
+                                .and_then(|b| b.try_into().ok())
+                                .map(u32::from_le_bytes)
+                                .unwrap_or(0);
+                            crate::println!("      the firmware says object \
+                                {:#010x} is class {:#06x} on engine {}, \
+                                classEngineID {:#010x}", ENGINE_OBJECT,
+                                w(8), w(12), w(4));
+                            class_engine = Some(w(4));
+                        }
+                        Some((status, _)) => crate::println!("      the \
+                            classEngineID was refused: {:#010x} ({}) - the \
+                            engine half of the submission will be skipped.",
+                            status, send::result_name(status)),
+                        None => {}
+                    }
+                }
+            }
+
+            let released = release_a_semaphore(card, memory, usermode, token,
+                                               class_engine);
             good &= released;
             if !released {
                 // Listen before touching anything. The fault events the
