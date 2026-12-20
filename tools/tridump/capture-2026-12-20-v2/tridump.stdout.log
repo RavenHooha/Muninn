@@ -1,0 +1,20 @@
+device 0: NVIDIA GeForce RTX 3060 Laptop GPU (NVK GA106)  vendor 0x10de device 0x2520  driver "NVK" Mesa 26.2.3
+device 1: AMD Radeon 680M (RADV REMBRANDT)  vendor 0x1002 device 0x1681  driver "radv" Mesa 26.2.3
+device 2: llvmpipe (LLVM 23.1.0, 256 bits)  vendor 0x10005 device 0  driver "llvmpipe" Mesa 26.2.3 (LLVM 23.1.0)
+VK_EXT_shader_object: present
+render target tiling: OPTIMAL (blocklinear - linear attachment not offered)
+centre pixel: 255 0 0 255 (want 255 0 0 255)
+corner pixel: 0 0 0 255 (want 0 0 0 255)
+wrote out.ppm
+wrote tri.vert.nvkbin (1158 bytes)
+wrote tri.frag.nvkbin (1190 bytes)
+quad upper-left quarter: 255 255 255 (want 255 255 255)
+quad upper-right quarter: 0 0 255 (want 0 0 255)
+wrote quad.vert.nvkbin (1206 bytes)
+wrote quad.frag.nvkbin (1254 bytes)
+colour centre: 63 65 127 (want a three-way blend)
+wrote col.vert.nvkbin (1206 bytes)
+wrote col.frag.nvkbin (1334 bytes)
+QUAD OK
+COLOUR OK
+TRIANGLE OK - the dump on stderr describes streams that really drew
