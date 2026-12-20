@@ -25,10 +25,12 @@ fi
 # The USB stick is FAT: nothing on it is executable. Build in /tmp and
 # copy the results back.
 WORK=$(mktemp -d)
-cp "$HERE/tridump.c" "$HERE/tri.vert" "$HERE/tri.frag" "$WORK/"
+cp "$HERE/tridump.c" "$HERE"/*.vert "$HERE"/*.frag "$WORK/"
 cd "$WORK"
-glslangValidator -V tri.vert -o tri.vert.spv
-glslangValidator -V tri.frag -o tri.frag.spv
+for sh in tri quad col; do
+    glslangValidator -V $sh.vert -o $sh.vert.spv
+    glslangValidator -V $sh.frag -o $sh.frag.spv
+done
 gcc -O1 -Wall -o tridump tridump.c -lvulkan
 
 # ---- the environment the dump needs -----------------------------------
@@ -52,7 +54,10 @@ NVK_DEBUG=push_dump NAK_DEBUG=print NV50_PROG_DEBUG=true ./tridump \
 
 # ---- bring it all home -------------------------------------------------
 for f in tridump.stdout$TAG.log tridump.stderr$TAG.log system$TAG.log \
-         out.ppm tri.vert.spv tri.frag.spv tri.vert.nvkbin tri.frag.nvkbin
+         out.ppm out-quad.ppm out-col.ppm \
+         tri.vert.spv tri.frag.spv tri.vert.nvkbin tri.frag.nvkbin \
+         quad.vert.spv quad.frag.spv quad.vert.nvkbin quad.frag.nvkbin \
+         col.vert.spv col.frag.spv col.vert.nvkbin col.frag.nvkbin
 do
     [ -f "$f" ] && cp "$f" "$HERE/out/"
 done

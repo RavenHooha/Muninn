@@ -62,6 +62,46 @@ static uint32_t memory_type(VkPhysicalDevice pdev, uint32_t bits,
     exit(2);
 }
 
+/* Create one shader object, pull its binary, write it out. */
+static void export_one(VkDevice dev,
+                       PFN_vkCreateShadersEXT create_shaders,
+                       PFN_vkGetShaderBinaryDataEXT get_binary,
+                       PFN_vkDestroyShaderEXT destroy_shader,
+                       VkShaderStageFlagBits stage, VkShaderStageFlags next,
+                       const void *spv, size_t len,
+                       const VkDescriptorSetLayout *sets, uint32_t set_count,
+                       const char *name) {
+    VkShaderCreateInfoEXT sci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+        .stage = stage,
+        .nextStage = next,
+        .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT,
+        .codeSize = len,
+        .pCode = spv,
+        .pName = "main",
+        .setLayoutCount = set_count,
+        .pSetLayouts = sets,
+    };
+    VkShaderEXT sh;
+    if (create_shaders(dev, 1, &sci, NULL, &sh) != VK_SUCCESS) {
+        printf("no shader object for %s\n", name);
+        return;
+    }
+    size_t sz = 0;
+    if (get_binary(dev, sh, &sz, NULL) == VK_SUCCESS && sz > 0) {
+        void *blob = malloc(sz);
+        if (get_binary(dev, sh, &sz, blob) == VK_SUCCESS) {
+            FILE *f = fopen(name, "wb");
+            fwrite(blob, 1, sz, f);
+            fclose(f);
+            printf("wrote %s (%zu bytes)\n", name, sz);
+        }
+        free(blob);
+    }
+    if (destroy_shader)
+        destroy_shader(dev, sh, NULL);
+}
+
 int main(void) {
     /* ---- instance ---------------------------------------------------- */
     VkApplicationInfo app = {
@@ -542,12 +582,472 @@ int main(void) {
                "NV50_PROG_DEBUG hex dump on stderr (debug Mesa builds)\n");
     }
 
-    if (centre_ok && corner_ok) {
-        printf("TRIANGLE OK - the dump on stderr describes a stream that "
+    /* =================================================================
+     * Phase 2: the textured quad - the compositor's primitive. A 2x2
+     * checkerboard sampled across a quad, verified at the quarter
+     * points, and the push dump on stderr now carries the texture
+     * header pool setup for this exact GPU.
+     * ================================================================= */
+    int quad_ok = 0;
+    {
+        size_t qvs_len, qfs_len;
+        void *qvs = read_file("quad.vert.spv", &qvs_len);
+        void *qfs = read_file("quad.frag.spv", &qfs_len);
+        VkShaderModuleCreateInfo mci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = qvs_len, .pCode = qvs,
+        };
+        VkShaderModule qvs_mod, qfs_mod;
+        CHECK(vkCreateShaderModule(dev, &mci, NULL, &qvs_mod));
+        mci.codeSize = qfs_len; mci.pCode = qfs;
+        CHECK(vkCreateShaderModule(dev, &mci, NULL, &qfs_mod));
+
+        VkSamplerCreateInfo smp = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = VK_FILTER_NEAREST,
+            .minFilter = VK_FILTER_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        };
+        VkSampler sampler;
+        CHECK(vkCreateSampler(dev, &smp, NULL, &sampler));
+
+        VkDescriptorSetLayoutBinding bind = {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        };
+        VkDescriptorSetLayoutCreateInfo dslci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1, .pBindings = &bind,
+        };
+        VkDescriptorSetLayout dsl;
+        CHECK(vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl));
+        VkPipelineLayoutCreateInfo plci2 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1, .pSetLayouts = &dsl,
+        };
+        VkPipelineLayout layout2;
+        CHECK(vkCreatePipelineLayout(dev, &plci2, NULL, &layout2));
+        VkDescriptorPoolSize psz = {
+            .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+        };
+        VkDescriptorPoolCreateInfo dpci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &psz,
+        };
+        VkDescriptorPool dpool;
+        CHECK(vkCreateDescriptorPool(dev, &dpci, NULL, &dpool));
+        VkDescriptorSetAllocateInfo dsai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = dpool,
+            .descriptorSetCount = 1, .pSetLayouts = &dsl,
+        };
+        VkDescriptorSet dset;
+        CHECK(vkAllocateDescriptorSets(dev, &dsai, &dset));
+
+        /* The texture: 64x64, a 2x2 checker of white and blue. */
+        enum { TW = 64, TH = 64, BLOCK = 32 };
+        VkBufferCreateInfo stci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = TW * TH * 4,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        };
+        VkBuffer staging;
+        CHECK(vkCreateBuffer(dev, &stci, NULL, &staging));
+        VkMemoryRequirements smr;
+        vkGetBufferMemoryRequirements(dev, staging, &smr);
+        VkMemoryAllocateInfo smai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = smr.size,
+            .memoryTypeIndex = memory_type(pdev, smr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        };
+        VkDeviceMemory staging_mem;
+        CHECK(vkAllocateMemory(dev, &smai, NULL, &staging_mem));
+        CHECK(vkBindBufferMemory(dev, staging, staging_mem, 0));
+        unsigned char *tex;
+        CHECK(vkMapMemory(dev, staging_mem, 0, VK_WHOLE_SIZE, 0,
+                          (void **)&tex));
+        for (int y = 0; y < TH; y++) {
+            for (int x = 0; x < TW; x++) {
+                int white = ((x / BLOCK) + (y / BLOCK)) % 2 == 0;
+                unsigned char *p = tex + (y * TW + x) * 4;
+                p[0] = white ? 255 : 0;
+                p[1] = white ? 255 : 0;
+                p[2] = 255; /* blue everywhere, white where white */
+                p[3] = 255;
+            }
+        }
+        vkUnmapMemory(dev, staging_mem);
+
+        VkImageCreateInfo tci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = { TW, TH, 1 },
+            .mipLevels = 1, .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        VkImage timg;
+        CHECK(vkCreateImage(dev, &tci, NULL, &timg));
+        VkMemoryRequirements tmr;
+        vkGetImageMemoryRequirements(dev, timg, &tmr);
+        VkMemoryAllocateInfo tmai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = tmr.size,
+            .memoryTypeIndex = memory_type(pdev, tmr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        };
+        VkDeviceMemory timg_mem;
+        CHECK(vkAllocateMemory(dev, &tmai, NULL, &timg_mem));
+        CHECK(vkBindImageMemory(dev, timg, timg_mem, 0));
+        VkImageViewCreateInfo tvci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = timg,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        };
+        VkImageView tview;
+        CHECK(vkCreateImageView(dev, &tvci, NULL, &tview));
+        VkDescriptorImageInfo dii = {
+            .sampler = sampler,
+            .imageView = tview,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        VkWriteDescriptorSet wds = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = dset,
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &dii,
+        };
+        vkUpdateDescriptorSets(dev, 1, &wds, 0, NULL);
+
+        /* The quad: two triangles, positions and coordinates. */
+        float quad[24] = {
+            -0.9f, -0.9f, 0, 0,   0.9f, -0.9f, 1, 0,  -0.9f, 0.9f, 0, 1,
+             0.9f, -0.9f, 1, 0,   0.9f,  0.9f, 1, 1,  -0.9f, 0.9f, 0, 1,
+        };
+        VkBufferCreateInfo qvci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = sizeof(quad),
+            .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        };
+        VkBuffer qvb;
+        CHECK(vkCreateBuffer(dev, &qvci, NULL, &qvb));
+        VkMemoryRequirements qmr;
+        vkGetBufferMemoryRequirements(dev, qvb, &qmr);
+        VkMemoryAllocateInfo qmai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = qmr.size,
+            .memoryTypeIndex = memory_type(pdev, qmr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        };
+        VkDeviceMemory qvb_mem;
+        CHECK(vkAllocateMemory(dev, &qmai, NULL, &qvb_mem));
+        CHECK(vkBindBufferMemory(dev, qvb, qvb_mem, 0));
+        void *qmap;
+        CHECK(vkMapMemory(dev, qvb_mem, 0, sizeof(quad), 0, &qmap));
+        memcpy(qmap, quad, sizeof(quad));
+        vkUnmapMemory(dev, qvb_mem);
+
+        VkPipelineShaderStageCreateInfo qstages[2] = {
+            { .sType =
+                  VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_VERTEX_BIT,
+              .module = qvs_mod, .pName = "main" },
+            { .sType =
+                  VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+              .module = qfs_mod, .pName = "main" },
+        };
+        VkVertexInputBindingDescription qbind = {
+            .binding = 0, .stride = 16,
+            .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+        };
+        VkVertexInputAttributeDescription qattrs[2] = {
+            { .location = 0, .binding = 0,
+              .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0 },
+            { .location = 1, .binding = 0,
+              .format = VK_FORMAT_R32G32_SFLOAT, .offset = 8 },
+        };
+        VkPipelineVertexInputStateCreateInfo qvin = {
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            .vertexBindingDescriptionCount = 1,
+            .pVertexBindingDescriptions = &qbind,
+            .vertexAttributeDescriptionCount = 2,
+            .pVertexAttributeDescriptions = qattrs,
+        };
+        VkGraphicsPipelineCreateInfo qpci = gpci;
+        qpci.pStages = qstages;
+        qpci.pVertexInputState = &qvin;
+        qpci.layout = layout2;
+        VkPipeline qpipe;
+        CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &qpci,
+                                        NULL, &qpipe));
+
+        VkCommandBuffer cmd2;
+        CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd2));
+        CHECK(vkBeginCommandBuffer(cmd2, &cbbi));
+        VkImageMemoryBarrier up = to_rt;
+        up.image = timg;
+        up.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        up.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        vkCmdPipelineBarrier(cmd2, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &up);
+        VkBufferImageCopy tcopy = {
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { TW, TH, 1 },
+        };
+        vkCmdCopyBufferToImage(cmd2, staging, timg,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &tcopy);
+        VkImageMemoryBarrier rd = up;
+        rd.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        rd.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        rd.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        rd.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vkCmdPipelineBarrier(cmd2, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &rd);
+        VkImageMemoryBarrier rt2 = to_rt;
+        rt2.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        vkCmdPipelineBarrier(cmd2, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             0, 0, NULL, 0, NULL, 1, &rt2);
+        vkCmdBeginRendering(cmd2, &ri);
+        vkCmdBindPipeline(cmd2, VK_PIPELINE_BIND_POINT_GRAPHICS, qpipe);
+        vkCmdBindDescriptorSets(cmd2, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                layout2, 0, 1, &dset, 0, NULL);
+        vkCmdBindVertexBuffers(cmd2, 0, 1, &qvb, &zero);
+        vkCmdDraw(cmd2, 6, 1, 0, 0);
+        vkCmdEndRendering(cmd2);
+        VkImageMemoryBarrier src2 = to_src;
+        vkCmdPipelineBarrier(cmd2,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &src2);
+        vkCmdCopyImageToBuffer(cmd2, img,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1,
+                               &copy);
+        vkCmdPipelineBarrier(cmd2, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, NULL, 1, &to_host, 0, NULL);
+        CHECK(vkEndCommandBuffer(cmd2));
+        CHECK(vkResetFences(dev, 1, &fence));
+        VkSubmitInfo si2 = si;
+        si2.pCommandBuffers = &cmd2;
+        CHECK(vkQueueSubmit(queue, 1, &si2, fence));
+        CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE,
+                              10ull * 1000 * 1000 * 1000));
+
+        unsigned char *qpx;
+        CHECK(vkMapMemory(dev, rb_mem, 0, VK_WHOLE_SIZE, 0,
+                          (void **)&qpx));
+        unsigned char *a = qpx + ((H / 4) * W + W / 4) * 4;
+        unsigned char *b = qpx + ((H / 4) * W + 3 * W / 4) * 4;
+        int a_white = a[0] == 255 && a[1] == 255 && a[2] == 255;
+        int b_blue = b[0] == 0 && b[1] == 0 && b[2] == 255;
+        printf("quad upper-left quarter: %u %u %u (want 255 255 255)\n",
+               a[0], a[1], a[2]);
+        printf("quad upper-right quarter: %u %u %u (want 0 0 255)\n",
+               b[0], b[1], b[2]);
+        quad_ok = a_white && b_blue;
+        FILE *q = fopen("out-quad.ppm", "wb");
+        if (q) {
+            fprintf(q, "P6\n%d %d\n255\n", W, H);
+            for (int i = 0; i < W * H; i++)
+                fwrite(qpx + i * 4, 1, 3, q);
+            fclose(q);
+        }
+        vkUnmapMemory(dev, rb_mem);
+
+        if (have_shader_object) {
+            PFN_vkCreateShadersEXT cs = (PFN_vkCreateShadersEXT)
+                vkGetDeviceProcAddr(dev, "vkCreateShadersEXT");
+            PFN_vkGetShaderBinaryDataEXT gb =
+                (PFN_vkGetShaderBinaryDataEXT)
+                vkGetDeviceProcAddr(dev, "vkGetShaderBinaryDataEXT");
+            PFN_vkDestroyShaderEXT ds = (PFN_vkDestroyShaderEXT)
+                vkGetDeviceProcAddr(dev, "vkDestroyShaderEXT");
+            export_one(dev, cs, gb, ds, VK_SHADER_STAGE_VERTEX_BIT,
+                       VK_SHADER_STAGE_FRAGMENT_BIT, qvs, qvs_len,
+                       NULL, 0, "quad.vert.nvkbin");
+            export_one(dev, cs, gb, ds, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       qfs, qfs_len, &dsl, 1, "quad.frag.nvkbin");
+        }
+    }
+
+    /* =================================================================
+     * Phase 3: the colour triangle - interpolation across a varying.
+     * ================================================================= */
+    int col_ok = 0;
+    {
+        size_t cvs_len, cfs_len;
+        void *cvs = read_file("col.vert.spv", &cvs_len);
+        void *cfs = read_file("col.frag.spv", &cfs_len);
+        VkShaderModuleCreateInfo mci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = cvs_len, .pCode = cvs,
+        };
+        VkShaderModule cvs_mod, cfs_mod;
+        CHECK(vkCreateShaderModule(dev, &mci, NULL, &cvs_mod));
+        mci.codeSize = cfs_len; mci.pCode = cfs;
+        CHECK(vkCreateShaderModule(dev, &mci, NULL, &cfs_mod));
+
+        float tri[15] = {
+            -0.8f,  0.8f, 1, 0, 0,
+             0.8f,  0.8f, 0, 1, 0,
+             0.0f, -0.8f, 0, 0, 1,
+        };
+        VkBufferCreateInfo cvci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = sizeof(tri),
+            .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        };
+        VkBuffer cvb;
+        CHECK(vkCreateBuffer(dev, &cvci, NULL, &cvb));
+        VkMemoryRequirements cmr;
+        vkGetBufferMemoryRequirements(dev, cvb, &cmr);
+        VkMemoryAllocateInfo cmai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = cmr.size,
+            .memoryTypeIndex = memory_type(pdev, cmr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        };
+        VkDeviceMemory cvb_mem;
+        CHECK(vkAllocateMemory(dev, &cmai, NULL, &cvb_mem));
+        CHECK(vkBindBufferMemory(dev, cvb, cvb_mem, 0));
+        void *cmap;
+        CHECK(vkMapMemory(dev, cvb_mem, 0, sizeof(tri), 0, &cmap));
+        memcpy(cmap, tri, sizeof(tri));
+        vkUnmapMemory(dev, cvb_mem);
+
+        VkPipelineShaderStageCreateInfo cstages[2] = {
+            { .sType =
+                  VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_VERTEX_BIT,
+              .module = cvs_mod, .pName = "main" },
+            { .sType =
+                  VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+              .module = cfs_mod, .pName = "main" },
+        };
+        VkVertexInputBindingDescription cbind = {
+            .binding = 0, .stride = 20,
+            .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+        };
+        VkVertexInputAttributeDescription cattrs[2] = {
+            { .location = 0, .binding = 0,
+              .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0 },
+            { .location = 1, .binding = 0,
+              .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 8 },
+        };
+        VkPipelineVertexInputStateCreateInfo cvin = {
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            .vertexBindingDescriptionCount = 1,
+            .pVertexBindingDescriptions = &cbind,
+            .vertexAttributeDescriptionCount = 2,
+            .pVertexAttributeDescriptions = cattrs,
+        };
+        VkGraphicsPipelineCreateInfo cpci = gpci;
+        cpci.pStages = cstages;
+        cpci.pVertexInputState = &cvin;
+        VkPipeline cpipe;
+        CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &cpci,
+                                        NULL, &cpipe));
+
+        VkCommandBuffer cmd3;
+        CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd3));
+        CHECK(vkBeginCommandBuffer(cmd3, &cbbi));
+        VkImageMemoryBarrier rt3 = to_rt;
+        rt3.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        vkCmdPipelineBarrier(cmd3, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             0, 0, NULL, 0, NULL, 1, &rt3);
+        vkCmdBeginRendering(cmd3, &ri);
+        vkCmdBindPipeline(cmd3, VK_PIPELINE_BIND_POINT_GRAPHICS, cpipe);
+        vkCmdBindVertexBuffers(cmd3, 0, 1, &cvb, &zero);
+        vkCmdDraw(cmd3, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd3);
+        vkCmdPipelineBarrier(cmd3,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &to_src);
+        vkCmdCopyImageToBuffer(cmd3, img,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1,
+                               &copy);
+        vkCmdPipelineBarrier(cmd3, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, NULL, 1, &to_host, 0, NULL);
+        CHECK(vkEndCommandBuffer(cmd3));
+        CHECK(vkResetFences(dev, 1, &fence));
+        VkSubmitInfo si3 = si;
+        si3.pCommandBuffers = &cmd3;
+        CHECK(vkQueueSubmit(queue, 1, &si3, fence));
+        CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE,
+                              10ull * 1000 * 1000 * 1000));
+
+        unsigned char *cpx;
+        CHECK(vkMapMemory(dev, rb_mem, 0, VK_WHOLE_SIZE, 0,
+                          (void **)&cpx));
+        unsigned char *m = cpx + ((H / 2) * W + W / 2) * 4;
+        int sum = m[0] + m[1] + m[2];
+        col_ok = m[0] > 20 && m[1] > 20 && m[2] > 20
+                 && sum > 150 && sum < 450;
+        printf("colour centre: %u %u %u (want a three-way blend)\n",
+               m[0], m[1], m[2]);
+        FILE *o = fopen("out-col.ppm", "wb");
+        if (o) {
+            fprintf(o, "P6\n%d %d\n255\n", W, H);
+            for (int i = 0; i < W * H; i++)
+                fwrite(cpx + i * 4, 1, 3, o);
+            fclose(o);
+        }
+        vkUnmapMemory(dev, rb_mem);
+
+        if (have_shader_object) {
+            PFN_vkCreateShadersEXT cs = (PFN_vkCreateShadersEXT)
+                vkGetDeviceProcAddr(dev, "vkCreateShadersEXT");
+            PFN_vkGetShaderBinaryDataEXT gb =
+                (PFN_vkGetShaderBinaryDataEXT)
+                vkGetDeviceProcAddr(dev, "vkGetShaderBinaryDataEXT");
+            PFN_vkDestroyShaderEXT ds = (PFN_vkDestroyShaderEXT)
+                vkGetDeviceProcAddr(dev, "vkDestroyShaderEXT");
+            export_one(dev, cs, gb, ds, VK_SHADER_STAGE_VERTEX_BIT,
+                       VK_SHADER_STAGE_FRAGMENT_BIT, cvs, cvs_len,
+                       NULL, 0, "col.vert.nvkbin");
+            export_one(dev, cs, gb, ds, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       cfs, cfs_len, NULL, 0, "col.frag.nvkbin");
+        }
+    }
+
+    printf(quad_ok ? "QUAD OK\n" : "QUAD WRONG\n");
+    printf(col_ok ? "COLOUR OK\n" : "COLOUR WRONG\n");
+    if (centre_ok && corner_ok && quad_ok && col_ok) {
+        printf("TRIANGLE OK - the dump on stderr describes streams that "
                "really drew\n");
         return 0;
     }
-    printf("TRIANGLE WRONG - pixels did not verify; the dump still "
-           "captured whatever the driver did\n");
+    printf("TRIANGLE %s - something did not verify; the dump still "
+           "captured whatever the driver did\n",
+           (centre_ok && corner_ok) ? "OK, BUT A LATER PHASE FAILED"
+                                    : "WRONG");
     return 1;
 }
