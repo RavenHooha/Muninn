@@ -5022,6 +5022,59 @@ pub mod gpfifo {
     /// release, interrupt NONE.
     pub const CE_LAUNCH_RELEASE: u32 = (1 << 2) | (1 << 3);
 
+    /// A host semaphore acquire: the channel's method processor
+    /// stops at this word until the memory reads exactly the
+    /// payload. The one ordering tool a single channel needs when
+    /// two engines share it - the copy below must not start until
+    /// the draw above has retired, and the draw's own report
+    /// semaphore is the fence.
+    pub const EXECUTE_ACQUIRE: u32 = 0x0;
+
+    pub fn acquire(semaphore_va: u64, payload: u32) -> [u32; 6] {
+        [
+            header(SEM_ADDR_LO, 5, 0),
+            (semaphore_va & 0xffff_fffc) as u32,
+            ((semaphore_va >> 32) & 0xff) as u32,
+            payload,
+            0,
+            EXECUTE_ACQUIRE,
+        ]
+    }
+
+    /// The copy engine's real work: a pitch-linear surface copied to
+    /// another, line by line. `OFFSET_IN_UPPER` through `LINE_COUNT`
+    /// are eight consecutive methods; the launch word asks for a
+    /// non-pipelined multi-line transfer between two pitch layouts in
+    /// virtual addresses, flushed, with a one-word semaphore release
+    /// to say when the frame has truly moved.
+    pub const CE_OFFSET_IN_UPPER: u32 = 0x400;
+    pub const CE_LAUNCH_BLIT: u32 = 2 | (1 << 2) | (1 << 3) | (1 << 7)
+        | (1 << 8) | (1 << 9);
+
+    pub fn ce_blit(class_engine_id: u32, src_va: u64, dst_va: u64,
+                   pitch: u32, lines: u32, semaphore_va: u64,
+                   payload: u32) -> [u32; 17] {
+        [
+            header(SET_OBJECT, 1, COPY_SUBCHANNEL),
+            class_engine_id,
+            header(CE_OFFSET_IN_UPPER, 8, COPY_SUBCHANNEL),
+            (src_va >> 32) as u32 & 0xff,
+            src_va as u32,
+            (dst_va >> 32) as u32 & 0xff,
+            dst_va as u32,
+            pitch,
+            pitch,
+            pitch,
+            lines,
+            header(CE_SEMAPHORE_A, 3, COPY_SUBCHANNEL),
+            ((semaphore_va >> 32) & 0x1_ffff) as u32,
+            (semaphore_va & 0xffff_ffff) as u32,
+            payload,
+            header(CE_LAUNCH, 1, COPY_SUBCHANNEL),
+            CE_LAUNCH_BLIT,
+        ]
+    }
+
     /// The eight words that ask the copy engine itself to write a
     /// word: name the class, say where and what, and launch a transfer
     /// of nothing whose side effect is the write.
@@ -5675,6 +5728,28 @@ pub fn check_the_layouts() {
            "SET_OBJECT with the firmware's classEngineID, the semaphore \
             address split 48:32 and 31:0, the payload, and a LAUNCH_DMA \
             of transfer-NONE + flush + release-one-word");
+
+    let acq = gpfifo::acquire(0x20_0000_0890, 0xdac0_0007);
+    record("an acquire is a release with operation zero",
+           acq == [(1 << 29) | (5 << 16) | (0x5c >> 2),
+                   0x0000_0890, 0x20, 0xdac0_0007, 0, 0],
+           "the channel stops at this word until the memory agrees");
+
+    let blit = gpfifo::ce_blit(0x0001_c7b5, 0x80_0000_0000, 0x50_0000_0000,
+                               16384, 1440, 0x20_0000_0890, 0xdac0_0007);
+    record("a blit is seventeen words on subchannel four",
+           blit == [(1 << 29) | (1 << 16) | (4 << 13),
+                    0x0001_c7b5,
+                    (1 << 29) | (8 << 16) | (4 << 13) | (0x400 >> 2),
+                    0x80, 0, 0x50, 0,
+                    16384, 16384, 16384, 1440,
+                    (1 << 29) | (3 << 16) | (4 << 13) | (0x240 >> 2),
+                    0x20, 0x0000_0890, 0xdac0_0007,
+                    (1 << 29) | (1 << 16) | (4 << 13) | (0x300 >> 2),
+                    0x38e],
+           "offsets split, both pitches, line length and count, the \
+            completion semaphore, and a non-pipelined pitch-to-pitch \
+            multi-line launch with flush and release");
 
     // The clear stream, against an independently computed expectation -
     // every header worked out by hand from the method addresses in

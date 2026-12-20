@@ -6950,6 +6950,10 @@ struct ChannelMemory {
     shaders: Option<(u64, u64)>,
     /// The compute page - (physical, virtual) - code then QMD.
     compute: Option<(u64, u64)>,
+    /// The back buffer: a full screen's worth of the card's memory,
+    /// mapped but never scanned out. Frames are drawn here and
+    /// copied to the glass whole.
+    back: Option<u64>,
 }
 
 /// Where in the card's address space the context buffers are seen.
@@ -6971,6 +6975,10 @@ const SHADER_VA: u64 = 0x60_0000_0000;
 /// Where the compute page is seen: the kernel's code at the bottom,
 /// the QMD at +0x100.
 const COMPUTE_VA: u64 = 0x70_0000_0000;
+
+/// Where the back buffer is seen - a full screen the panel never
+/// scans, so a frame is only ever copied to the glass finished.
+const BACK_VA: u64 = 0x80_0000_0000;
 
 /// What the render target is filled with before the clear, so a
 /// readback can tell a cleared pixel from an untouched one. Not a
@@ -7200,6 +7208,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     let mut scanout: Option<(u64, u32, u32, u32)> = None;
     let mut shader_slot: Option<(u64, u64)> = None;
     let mut compute_slot: Option<(u64, u64)> = None;
+    let mut back = None;
     if let Some(sizes) = context {
         use crate::gsp::control::gr;
         crate::println!("    the graphics context's buffers:");
@@ -7404,6 +7413,36 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                     COMPUTE_VA);
             }
         }
+
+        // ---- the back buffer ------------------------------------------
+        //
+        // The same size as what the panel scans, in memory the panel
+        // never reads. Drawing straight into the scanout raced the
+        // beam - the vibrating bars were the clear and the triangle
+        // caught mid-sweep - so frames are composed here and moved to
+        // the glass by the copy engine in one pass.
+        if w != 0 && h != 0 {
+            let bytes = screen as u64;
+            if let Some(at) = carve.take(bytes, 0x1000, "the back buffer") {
+                let pages = (bytes + 0xfff) / 0x1000;
+                let mut held = true;
+                for page in 0..pages {
+                    if !tables.map(BACK_VA + page * 0x1000,
+                                   at + page * 0x1000,
+                                   crate::nvmmu::Aperture::Video, true,
+                                   false, &mut place) {
+                        held = false;
+                        break;
+                    }
+                }
+                if held {
+                    back = Some(BACK_VA);
+                    crate::println!("    a back buffer at {:#x}, seen at \
+                        {:#x}: {} pages the panel never scans", at,
+                        BACK_VA, pages);
+                }
+            }
+        }
     }
 
     // And now the step four boots went without, which cost each of
@@ -7469,6 +7508,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         push2,
         shaders: shader_slot,
         compute: compute_slot,
+        back,
         context: gr_entries,
     })
 }
@@ -7521,6 +7561,9 @@ mod shared_page {
     pub const COMPUTE_PUSH_AT: u64 = 1792;
     pub const COMPUTE_SEMAPHORE_AT: u64 = 2160;
     pub const COMPUTE_STORE_AT: u64 = 2176;
+    /// The dance's per-frame completion - released by the copy
+    /// engine once the finished frame has moved to the glass.
+    pub const DANCE_SEMAPHORE_AT: u64 = 2192;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -8370,7 +8413,8 @@ fn dispatch_a_kernel(card: &crate::nvidia::Card, memory: &ChannelMemory,
 /// The measurement rides along: how long each frame took the
 /// hardware, which is the number every compositor budget starts from.
 fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
-         usermode: u32, token: u32, gr_class_engine: u32) -> bool {
+         usermode: u32, token: u32, gr_class_engine: u32,
+         ce_class_engine: Option<u32>) -> bool {
     use crate::gsp::gpfifo::{self, draw};
     use core::sync::atomic::{fence, Ordering};
 
@@ -8385,15 +8429,32 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
     /// Degrees per frame, times two - 1.5 orbits over the ten seconds.
     const HALF_DEGREES: u32 = 3;
 
+    // Compose on the back buffer when there is one and a copy engine
+    // to move it; the panel then only ever sees finished frames. The
+    // direct path stays as the fallback, tearing and all, because a
+    // dance that cannot happen is worse than one with seams.
+    let blit = match (memory.back, ce_class_engine) {
+        (Some(back_va), Some(ce)) => Some((back_va, ce)),
+        _ => None,
+    };
     crate::println!("    and now it dances: {} frames at sixty a second, \
-        a fresh clear and a fresh triangle each, the ring wrapping as it \
-        goes", FRAMES);
+        a fresh clear and a fresh triangle each{}", FRAMES,
+        if blit.is_some() {
+            ", composed on the back buffer and moved to the glass whole"
+        } else {
+            ", straight onto the scanout - no back buffer this boot"
+        });
 
-    // The stream, once: clear to black, then the draw. The clear's own
-    // semaphore is constant and ignored; the draw's is patched per
-    // frame and polled.
+    // The stream, once: clear to black, then the draw - and with a
+    // back buffer, a fence and a copy. The per-frame words are found
+    // by sentinel rather than counted, so the builders can grow
+    // without this arithmetic quietly rotting.
+    let draw_at = match blit {
+        Some((back_va, _)) => back_va,
+        None => sc_va,
+    };
     let target = gpfifo::ClearTarget {
-        va: sc_va,
+        va: draw_at,
         pitch: sc_pitch,
         height: sc_h,
     };
@@ -8428,7 +8489,35 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
     words.extend_from_slice(&draw::stream(&triangle));
     // The payload is the second-to-last word of the report semaphore
     // tail; everything else in the stream never changes.
-    let payload_at = words.len() - 2;
+    let mut payload_slots = ::alloc::vec![words.len() - 2];
+    let mut poll_at = shared_page::SCANOUT_DRAW_SEMAPHORE_AT;
+    if let Some((back_va, ce)) = blit {
+        // The channel stops until the draw's semaphore carries this
+        // frame's word - the copy must not outrun the raster - then
+        // the engine moves the finished frame and signs for it.
+        const SENTINEL: u32 = 0x5e17_13e1;
+        let fence_words = gpfifo::acquire(
+            memory.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
+            SENTINEL);
+        let copy = gpfifo::ce_blit(
+            ce, back_va, sc_va, sc_pitch, sc_h,
+            memory.shared_va + shared_page::DANCE_SEMAPHORE_AT, SENTINEL);
+        let before = words.len();
+        words.extend_from_slice(&fence_words);
+        words.extend_from_slice(&copy);
+        for (n, w) in words.iter().enumerate().skip(before) {
+            if *w == SENTINEL {
+                payload_slots.push(n);
+            }
+        }
+        // The draw's payload, the fence's, and the copy's: three.
+        if payload_slots.len() != 3 {
+            crate::println!("      the frame stream's patch points did \
+                not line up; the dance stays home.");
+            return false;
+        }
+        poll_at = shared_page::DANCE_SEMAPHORE_AT;
+    }
     let offset = (shared_page::SCANOUT_DRAW_PUSH_AT - 4096) as usize;
     if offset + words.len() * 4 > 4096 {
         crate::println!("      the frame stream does not fit its page.");
@@ -8472,7 +8561,9 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
         }
 
         let payload = 0xdac0_0000 | frame;
-        words[payload_at] = payload;
+        for &at in &payload_slots {
+            words[at] = payload;
+        }
         unsafe {
             let push = push2.add(offset) as *mut u32;
             for (n, word) in words.iter().enumerate() {
@@ -8480,6 +8571,9 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
             }
             core::ptr::write_volatile(
                 base.add(shared_page::SCANOUT_DRAW_SEMAPHORE_AT as usize)
+                    as *mut u32, 0);
+            core::ptr::write_volatile(
+                base.add(shared_page::DANCE_SEMAPHORE_AT as usize)
                     as *mut u32, 0);
             let put = core::ptr::read_volatile(
                 userd.add(crate::gsp::gpfifo::GP_PUT) as *const u32);
@@ -8500,9 +8594,8 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
         let submitted = crate::time::cycles();
         loop {
             let got = unsafe {
-                core::ptr::read_volatile(base.add(
-                    shared_page::SCANOUT_DRAW_SEMAPHORE_AT as usize)
-                    as *const u32)
+                core::ptr::read_volatile(
+                    base.add(poll_at as usize) as *const u32)
             };
             if got == payload {
                 break;
@@ -9070,7 +9163,7 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                             good &= drawn;
                             if drawn {
                                 good &= dance(card, memory, usermode,
-                                              token, id);
+                                              token, id, class_engine);
                             }
                             if !drawn {
                                 crate::println!("    listening for what \
