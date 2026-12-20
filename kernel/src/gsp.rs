@@ -5258,6 +5258,18 @@ pub mod gpfifo {
         pub const BIND_GROUP_STRIDE: u32 = 32;
         /// A vec2 of floats: R32_G32 is 4 in 26:21, NUM_FLOAT 7.
         pub const ATTRIBUTE_VEC2_FLOAT: u32 = (4 << 21) | (7 << 27);
+        /// The blend: per-target enables at 0x1360, the equation at
+        /// 0x1340 - op, colour source and dest coefficients, alpha
+        /// op and alpha source consecutive, alpha dest apart at
+        /// 0x1358. OGL encodings: FUNC_ADD 0x8006, ONE 0x4001,
+        /// SRC_ALPHA 0x4302, ONE_MINUS_SRC_ALPHA 0x4303.
+        pub const SET_BLEND: u32 = 0x1360;
+        pub const SET_BLEND_COLOR_OP: u32 = 0x1340;
+        pub const SET_BLEND_ALPHA_DEST_COEFF: u32 = 0x1358;
+        pub const BLEND_ADD: u32 = 0x8006;
+        pub const BLEND_ONE: u32 = 0x4001;
+        pub const BLEND_SRC_ALPHA: u32 = 0x4302;
+        pub const BLEND_ONE_MINUS_SRC_ALPHA: u32 = 0x4303;
 
         /// Everything one textured quad needs named, over and above
         /// what the triangle taught us.
@@ -5283,6 +5295,12 @@ pub mod gpfifo {
             /// slot the shader's own cbuf map names.
             pub descriptor_va: u64,
             pub descriptor_slot: u32,
+            /// The pools' MAXIMUM_INDEX: highest valid entry.
+            pub tic_limit: u32,
+            /// Source-over: the drawn colour weighted by its alpha
+            /// against what the target already holds. Off, the quad
+            /// is opaque and the blend unit is explicitly disabled.
+            pub blend: bool,
             pub semaphore_va: u64,
             pub payload: u32,
         }
@@ -5326,7 +5344,8 @@ pub mod gpfifo {
 
             // ---- the texture -----------------------------------------
             m(SET_TEX_HEADER_POOL_A,
-              &[(t.tic_pool_va >> 32) as u32, t.tic_pool_va as u32, 0]);
+              &[(t.tic_pool_va >> 32) as u32, t.tic_pool_va as u32,
+                t.tic_limit]);
             m(SET_TEX_SAMPLER_POOL_A,
               &[(t.tsc_pool_va >> 32) as u32, t.tsc_pool_va as u32, 0]);
             m(INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, &[0]);
@@ -5339,6 +5358,16 @@ pub mod gpfifo {
             m(BIND_GROUP_CONSTANT_BUFFER
               + PIXEL_BINDING * BIND_GROUP_STRIDE,
               &[1 | (t.descriptor_slot << 4)]);
+
+            // ---- the blend -------------------------------------------
+            m(SET_BLEND, &[t.blend as u32]);
+            if t.blend {
+                m(SET_BLEND_COLOR_OP,
+                  &[BLEND_ADD, BLEND_SRC_ALPHA,
+                    BLEND_ONE_MINUS_SRC_ALPHA, BLEND_ADD, BLEND_ONE]);
+                m(SET_BLEND_ALPHA_DEST_COEFF,
+                  &[BLEND_ONE_MINUS_SRC_ALPHA]);
+            }
 
             // ---- the target ------------------------------------------
             m(GR_SET_SURFACE_CLIP,
@@ -5469,6 +5498,7 @@ pub mod gpfifo {
             }
 
             // ---- the target ------------------------------------------
+            m(SET_BLEND, &[0]);
             m(GR_SET_SURFACE_CLIP,
               &[t.width << 16, t.height << 16]);
             m(GR_SET_CT_SELECT, &[1]);
@@ -6089,9 +6119,9 @@ pub fn check_the_layouts() {
             at += 1 + ((h >> 16) & 0x1fff) as usize;
         }
         record("the draw stream parses from end to end",
-               sound && at == s.len() && ran_clean && s.len() == 220,
+               sound && at == s.len() && ran_clean && s.len() == 222,
                "every header INC on subchannel 0, every count landing on \
-                the next header, 220 words in all");
+                the next header, 222 words in all");
 
         let v = |method: u32, n: usize| -> u32 {
             find(method).and_then(|i| s.get(i + n)).copied()
@@ -6200,6 +6230,8 @@ pub fn check_the_layouts() {
             tsc_pool_va: 0x90_0004_0100,
             descriptor_va: 0x90_0004_0200,
             descriptor_slot: 1,
+            tic_limit: 1,
+            blend: false,
             semaphore_va: 0x20_0000_08a0,
             payload: 0x7e87_0001,
         };
@@ -6230,10 +6262,11 @@ pub fn check_the_layouts() {
                 .unwrap_or(u32::MAX)
         };
         record("the textured stream parses and names the texture",
-               sound && at == w.len() && w.len() == 240
+               sound && at == w.len() && w.len() == 242
                && v(gpfifo::draw::SET_TEX_HEADER_POOL_A, 0) == 0x90
                && v(gpfifo::draw::SET_TEX_HEADER_POOL_A, 1) == 0x0004_0000
-               && v(gpfifo::draw::SET_TEX_HEADER_POOL_A, 2) == 0
+               && v(gpfifo::draw::SET_TEX_HEADER_POOL_A, 2) == 1
+               && v(gpfifo::draw::SET_BLEND, 0) == 0
                && v(gpfifo::draw::SET_TEX_SAMPLER_POOL_A, 1)
                    == 0x0004_0100
                && v(gpfifo::draw::SET_CONSTANT_BUFFER_SELECTOR_A, 0)
@@ -6249,9 +6282,40 @@ pub fn check_the_layouts() {
                    == 0x3880_0400
                && v(gpfifo::draw::SET_VERTEX_STREAM_A_FORMAT, 0) == 0x1010
                && v(gpfifo::draw::DRAW_VERTEX_ARRAY_BEGIN_END_A, 1) == 6,
-               "240 words; both pools with their caches invalidated, the \
-                handle buffer bound valid at slot 1 of group 4, two vec2 \
-                attributes at offsets 0 and 8, stride 16, six vertices");
+               "242 words; both pools with their caches invalidated, the \
+                handle buffer bound valid at slot 1 of group 4, blending \
+                explicitly off, two vec2 attributes at offsets 0 and 8, \
+                stride 16, six vertices");
+
+        // And blended: source-over, the compositor's equation.
+        let mut q2 = q;
+        q2.blend = true;
+        let w2 = gpfifo::draw::textured(&q2);
+        record("the blended stream adds source-over and nothing else",
+               w2.len() == 250
+               && {
+                   let f = |method: u32, k: usize| -> u32 {
+                       let mut n = 0usize;
+                       while n < w2.len() {
+                           let h = w2[n];
+                           if (h & 0xfff) << 2 == method {
+                               return w2.get(n + 1 + k).copied()
+                                   .unwrap_or(u32::MAX);
+                           }
+                           n += 1 + ((h >> 16) & 0x1fff) as usize;
+                       }
+                       u32::MAX
+                   };
+                   f(gpfifo::draw::SET_BLEND, 0) == 1
+                   && f(gpfifo::draw::SET_BLEND_COLOR_OP, 0) == 0x8006
+                   && f(gpfifo::draw::SET_BLEND_COLOR_OP, 1) == 0x4302
+                   && f(gpfifo::draw::SET_BLEND_COLOR_OP, 2) == 0x4303
+                   && f(gpfifo::draw::SET_BLEND_COLOR_OP, 4) == 0x4001
+                   && f(gpfifo::draw::SET_BLEND_ALPHA_DEST_COEFF, 0)
+                       == 0x4303
+               },
+               "enable, add, source-alpha over one-minus, alpha one \
+                over one-minus - eight words more than opaque");
     }
 
     // ---- the compute dispatch ---------------------------------------------

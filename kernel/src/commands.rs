@@ -7472,9 +7472,9 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         // at +0x40000, the TSC pool at +0x40100, the handle buffer at
         // +0x40200. Mapped read-only - the sampler reads, the window
         // writes.
-        if let Some(at) = carve.take(0x41000, 0x1000, "the texture page") {
+        if let Some(at) = carve.take(0x45000, 0x1000, "the texture page") {
             let mut held = true;
-            for page in 0..(0x41000u64 / 0x1000) {
+            for page in 0..(0x45000u64 / 0x1000) {
                 if !tables.map(TEXTURE_VA + page * 0x1000,
                                at + page * 0x1000,
                                crate::nvmmu::Aperture::Video, false, false,
@@ -7615,6 +7615,10 @@ mod shared_page {
     pub const DANCE_SEMAPHORE_AT: u64 = 2192;
     /// The textured quad's.
     pub const QUAD_SEMAPHORE_AT: u64 = 2208;
+    /// The blended quad's.
+    pub const BLEND_SEMAPHORE_AT: u64 = 2224;
+    /// The second quad's six vertices, past the first's slot.
+    pub const VERTEX2_AT: u64 = 3200;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -8502,19 +8506,42 @@ fn draw_a_textured_quad(card: &crate::nvidia::Card,
         }
     }
 
-    // The descriptors: TIC 0, TSC 0, and the one-word handle.
+    // The second image: 64x64 of half-transparent red, pitch 256 -
+    // the alpha rides in the texture, which is why no new shader is
+    // needed to blend.
+    let mut red = [0u8; 256];
+    for x in 0..64usize {
+        red[x * 4] = 255;
+        red[x * 4 + 3] = 128;
+    }
+    for y in 0..64u64 {
+        if !crate::gsp::regs::pramin::write(
+            card, tex_phys + 0x41000 + y * 256, &red) {
+            crate::println!("      the red pane would not write.");
+            return false;
+        }
+    }
+
+    // The descriptors: TIC 0 the checker, TIC 1 the red pane, TSC 0,
+    // and two one-word handles - draw one reads the first buffer,
+    // draw two the second.
     let tic = tex::tic_2d_linear(tex_va, SIDE, SIDE, PITCH);
+    let tic2 = tex::tic_2d_linear(tex_va + 0x41000, 64, 64, 256);
     let tsc = tex::tsc_nearest_clamp();
-    let mut page = [0u8; 0x240];
+    let mut page = [0u8; 0x400];
     for (n, w) in tic.iter().enumerate() {
         page[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    for (n, w) in tic2.iter().enumerate() {
+        page[0x20 + n * 4..0x20 + n * 4 + 4]
+            .copy_from_slice(&w.to_le_bytes());
     }
     for (n, w) in tsc.iter().enumerate() {
         page[0x100 + n * 4..0x100 + n * 4 + 4]
             .copy_from_slice(&w.to_le_bytes());
     }
-    // The handle: tic index 0, tsc index 0 - zero, written anyway.
     page[0x200..0x204].copy_from_slice(&0u32.to_le_bytes());
+    page[0x300..0x304].copy_from_slice(&1u32.to_le_bytes());
     if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40000, &page) {
         crate::println!("      the descriptors would not write.");
         return false;
@@ -8566,6 +8593,8 @@ fn draw_a_textured_quad(card: &crate::nvidia::Card,
         tsc_pool_va: tex_va + 0x40100,
         descriptor_va: tex_va + 0x40200,
         descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
+        tic_limit: 1,
+        blend: false,
         semaphore_va: memory.shared_va + shared_page::QUAD_SEMAPHORE_AT,
         payload: PAYLOAD,
     };
@@ -8613,6 +8642,106 @@ fn draw_a_textured_quad(card: &crate::nvidia::Card,
     crate::println!("      **all four quarters agree.** The sampler read \
         a texture this kernel described, through descriptors it packed, \
         found by a handle it placed - the compositor's primitive, whole.");
+
+    // ---- and over it, a half-transparent pane -------------------------
+    //
+    // The second quad covers the middle of the target, textured with
+    // half-alpha red, blended source-over - one window over another,
+    // which is the whole compositor in one sentence.
+    const BLEND_PAYLOAD: u32 = 0xb1e4_0001;
+    let verts2: [f32; 24] = [
+        -0.45, -0.45, 0.0, 0.0,   0.45, -0.45, 1.0, 0.0,
+        -0.45,  0.45, 0.0, 1.0,   0.45, -0.45, 1.0, 0.0,
+         0.45,  0.45, 1.0, 1.0,  -0.45,  0.45, 0.0, 1.0,
+    ];
+    unsafe {
+        let vb = base.add(shared_page::VERTEX2_AT as usize) as *mut u32;
+        for (n, v) in verts2.iter().enumerate() {
+            core::ptr::write_volatile(vb.add(n), v.to_bits());
+        }
+    }
+    let pane = draw::TexturedQuad {
+        class_engine: gr_class_engine,
+        target: gpfifo::ClearTarget {
+            va: rt_va,
+            pitch: rt_pitch,
+            height: rt_h,
+        },
+        width: rt_w,
+        height: rt_h,
+        zero_va: memory.shared_va + shared_page::ZERO_AT,
+        vertex_buffer_va: memory.shared_va + shared_page::VERTEX2_AT,
+        vs_va: qv_va,
+        vs_registers: crate::shaders::QUAD_VERTEX_REGISTERS,
+        vs_prefetch: crate::shaders::prefetch(
+            crate::shaders::QUAD_VERTEX.len()),
+        fs_va: qf_va,
+        fs_registers: crate::shaders::QUAD_FRAGMENT_REGISTERS,
+        fs_prefetch: crate::shaders::prefetch(
+            crate::shaders::QUAD_FRAGMENT.len()),
+        tic_pool_va: tex_va + 0x40000,
+        tsc_pool_va: tex_va + 0x40100,
+        descriptor_va: tex_va + 0x40300,
+        descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
+        tic_limit: 1,
+        blend: true,
+        semaphore_va: memory.shared_va + shared_page::BLEND_SEMAPHORE_AT,
+        payload: BLEND_PAYLOAD,
+    };
+    crate::println!("    and over it, a half-transparent red pane, \
+        blended source-over");
+    let words = draw::textured(&pane);
+    let Some(took) = submit_on_the_channel(
+        card, memory, usermode, token, &words, shared_page::DRAW_PUSH_AT,
+        shared_page::BLEND_SEMAPHORE_AT, BLEND_PAYLOAD,
+        "the blended pane", false)
+    else {
+        return false;
+    };
+    crate::println!("      the report semaphore landed {} us after the \
+        doorbell. Now the arithmetic:", took);
+
+    // Under the pane, red at half weight over the checker:
+    // over white, (255, 127, 127); over blue, (128, 0, 127) - give
+    // or take the blend unit's rounding. Outside the pane, the
+    // checker untouched.
+    let close = |got: u32, want: u32| -> bool {
+        let db = (got & 0xff) as i32 - (want & 0xff) as i32;
+        let dg = ((got >> 8) & 0xff) as i32 - ((want >> 8) & 0xff) as i32;
+        let dr = ((got >> 16) & 0xff) as i32 - ((want >> 16) & 0xff) as i32;
+        db.abs() <= 2 && dg.abs() <= 2 && dr.abs() <= 2
+    };
+    let expect: [(u64, u32, bool, &str); 4] = [
+        ((96 * rt_pitch as u64) + 96 * 4, 0xffff_7f7f, true,
+         "pane over white"),
+        ((96 * rt_pitch as u64) + 160 * 4, 0xff80_007f, true,
+         "pane over blue"),
+        ((rt_h as u64 / 4) * rt_pitch as u64 + (rt_w as u64 / 4) * 4,
+         WHITE, false, "outside, upper left"),
+        ((3 * rt_h as u64 / 4) * rt_pitch as u64
+         + (3 * rt_w as u64 / 4) * 4,
+         WHITE, false, "outside, lower right"),
+    ];
+    let mut agreed = 0;
+    for (offset, want, near, name) in expect {
+        match crate::gsp::regs::pramin::read(card, rt_phys + offset) {
+            Some(got) if (near && close(got, want))
+                || (!near && got == want) => agreed += 1,
+            Some(got) => crate::println!("      {} reads {:#010x}, \
+                wanted about {:#010x}", name, got, want),
+            None => crate::println!("      {} would not read through \
+                the window", name),
+        }
+    }
+    if agreed != 4 {
+        crate::println!("      {} of 4 points as asked - the pane \
+            retired but the arithmetic is off. Blend coefficients or \
+            the second TIC.", agreed);
+        return false;
+    }
+    crate::println!("      **the blend arithmetic agrees.** One surface \
+        weighted over another by its own alpha - a window over a \
+        window. The compositor's second and last primitive, proven.");
     true
 }
 
