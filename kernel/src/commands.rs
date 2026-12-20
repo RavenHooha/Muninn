@@ -8882,6 +8882,25 @@ fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
         return false;
     }
 
+    // A witness for the sampler: a red block stamped onto the scanout
+    // before the capture, 128 pixels square at (256..384, 96..224).
+    // Red is the color the first desktop frame's swizzle bug turned
+    // blue, so finding this block red inside the window is proof the
+    // console TIC reads the scanout's own byte order - a probe can
+    // check that; eyes should not have to.
+    {
+        let mut row = [0u8; 512];
+        for px in row.chunks_exact_mut(4) {
+            px.copy_from_slice(&0xffff_0000u32.to_le_bytes());
+        }
+        for y in 96u64..224 {
+            if !crate::gsp::regs::pramin::write(
+                card, y * sc_pitch as u64 + 256 * 4, &row) {
+                return false;
+            }
+        }
+    }
+
     // The window: the console's own pixels, sampled. The TIC points
     // at the scanout as it stands this instant, so the frame shows
     // the log that built it.
@@ -8949,6 +8968,15 @@ fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
                                                 + 16 * 4);
     let border = crate::gsp::regs::pramin::read(
         card, 115 * sc_pitch as u64 + (sc_w as u64 / 2) * 4);
+    // The red block, found again through the sampler. The window maps
+    // scanout pixel (px, py) to glass pixel (0.08w + 0.84px,
+    // 0.085h + 0.83py) - the quad spans x -0.84..0.84, y -0.83..0.83
+    // with the full texture across it - so the block's center (320,
+    // 160) lands here, in integer hundredths.
+    let wx = (8 * sc_w as u64 + 84 * 320) / 100;
+    let wy = (85 * sc_h as u64 + 830 * 160) / 1000;
+    let through = crate::gsp::regs::pramin::read(
+        card, wy * sc_pitch as u64 + wx * 4);
     let shown = crate::time::cycles();
     while crate::time::ms_since(shown) < 5000 {
         core::hint::spin_loop();
@@ -8962,21 +8990,24 @@ fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
         d(got, want, 0).abs() <= 3 && d(got, want, 8).abs() <= 3
             && d(got, want, 16).abs() <= 3
     };
-    // 0.04/0.06/0.12 and 0.33/0.36/0.42 in UNORM8.
+    // 0.04/0.06/0.12 and 0.33/0.36/0.42 in UNORM8, and pure red.
     let wallpaper_ok = close(corner, 0xff0a_0f1f);
     let border_ok = close(border, 0xff54_5c6b);
+    let window_ok = close(through, 0xffff_0000);
     crate::println!("      wallpaper corner reads {:#010x}, border \
-        {:#010x}", corner.unwrap_or(0), border.unwrap_or(0));
-    if wallpaper_ok && border_ok {
+        {:#010x}, the red block through the sampler {:#010x}",
+        corner.unwrap_or(0), border.unwrap_or(0), through.unwrap_or(0));
+    if wallpaper_ok && border_ok && window_ok {
         crate::println!("      **that was a desktop.** A wallpaper this \
             kernel shaded, a border it placed, and its own console \
-            looking back at it from inside a window - composed, synced \
-            and presented by the machinery of the last two days.");
+            looking back at it from inside a window - red still red \
+            through the glass - composed, synced and presented by the \
+            machinery of the last two days.");
         true
     } else {
         crate::println!("      the frame presented but the probes \
-            disagree - gradient or border arithmetic, or the present \
-            missed.");
+            disagree - gradient or border arithmetic, the present \
+            missed, or the window's swizzle is lying about red again.");
         false
     }
 }
