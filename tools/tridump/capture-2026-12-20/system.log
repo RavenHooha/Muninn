@@ -1,0 +1,27 @@
+Sun Dec 20 03:13:17 PM UTC 2026
+Linux localhost-live 7.2.11-300.fc45.x86_64 #1 SMP PREEMPT_DYNAMIC Thu Oct 15 17:29:26 UTC 2026 x86_64 GNU/Linux
+NAME="Fedora Linux"
+VERSION="45 (Workstation Edition)"
+WARNING: [Loader Message] Code 0 : terminator_CreateInstance: Received return code -9 from call to vkCreateInstance in ICD /usr/lib64/libvulkan_dzn.so. Skipping this driver.
+VK_LUNARG_direct_driver_loading        : extension revision 1
+	apiVersion         = 1.4.354
+	driverVersion      = 26.2.3
+	deviceName         = NVIDIA GeForce RTX 3060 Laptop GPU (NVK GA106)
+	driverID           = DRIVER_ID_MESA_NVK
+	driverName         = NVK
+	driverInfo         = Mesa 26.2.3
+	driverUUID         = 0ea0e846-0cea-0f25-36f3-bd1569e00c64
+	apiVersion         = 1.4.354
+	driverVersion      = 26.2.3
+	deviceName         = AMD Radeon 680M (RADV REMBRANDT)
+	driverID           = DRIVER_ID_MESA_RADV
+	driverName         = radv
+	driverInfo         = Mesa 26.2.3
+	driverUUID         = 414d442d-4d45-5341-2d44-525600000000
+	apiVersion         = 1.4.354
+	driverVersion      = 26.2.3
+	deviceName         = llvmpipe (LLVM 23.1.0, 256 bits)
+	driverID           = DRIVER_ID_MESA_LLVMPIPE
+	driverName         = llvmpipe
+	driverInfo         = Mesa 26.2.3 (LLVM 23.1.0)
+	driverUUID         = 6c6c766d-7069-7065-5555-494400000000
