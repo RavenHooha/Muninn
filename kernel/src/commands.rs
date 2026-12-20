@@ -3562,6 +3562,113 @@ fn fb_layout(card: &crate::nvidia::Card, d: &crate::pci::Device) {
 const MMU_LOCK_LO: u64 = 0x001F_A82C;
 const MMU_LOCK_HI: u64 = 0x001F_A830;
 
+/// Where the firmware's region belongs: immediately below the video
+/// BIOS's workspace, at the **top** of the card's memory.
+///
+/// The first placement put it at the bottom, 255 MiB in, below the MMU
+/// lock - and that rule turned out to be a GA100-only branch applied
+/// to a GA106. Neither reference driver reads the lock on this part at
+/// all. The vendor flow is: wait for the GFW's boot-complete handshake,
+/// read where the VGA workspace sits, and hang everything from there -
+/// inside the top 256 MiB, which is the only memory contractually
+/// scrubbed at boot. The lock, it turned out, was the fence over the
+/// *unscrubbed middle*, which the firmware scrubs and clears during its
+/// own init; placing below it meant telling the firmware its carveout
+/// began at 76 MiB, and its convention - carveout runs from there to
+/// the end - wrote off 6071 of 6144 MiB.
+///
+/// Returns the card's memory size and the anchor, or speaks and
+/// returns nothing.
+fn where_the_region_belongs(card: &crate::nvidia::Card)
+    -> Option<(u64, u64)>
+{
+    const MB: u64 = 1 << 20;
+
+    let range = card.read(0x0010_0CE0);
+    let Some(fb_bytes) = crate::gsp::usable_memory(range) else {
+        crate::println!("  the memory size register reads {} and does not \
+            decode. Stopping.", crate::nvidia::show(range));
+        return None;
+    };
+
+    // The GFW handshake: its scratch group's privilege mask must have
+    // been opened by FWSEC-at-POST, and the progress byte must read
+    // complete. Both drivers poll this before touching memory; by the
+    // time this kernel runs it is long settled, so a single read each
+    // is a check, not a wait.
+    const GFW_PLM: u64 = 0x0011_8128;
+    const GFW_BOOT: u64 = 0x0011_8234;
+    let plm = card.read(GFW_PLM);
+    let progress = card.read(GFW_BOOT);
+    if !crate::nvidia::answered(plm) || plm & 1 == 0 {
+        crate::println!("  the GFW scratch registers are not readable \
+            (mask {}), so boot-complete cannot be checked. Stopping.",
+            crate::nvidia::show(plm));
+        return None;
+    }
+    if progress & 0xff != 0xff {
+        crate::println!("  the GFW reports boot progress {:#04x}, not \
+            complete - the card's own firmware is still working. Stopping.",
+            progress & 0xff);
+        return None;
+    }
+
+    // The workspace. STATUS is bit 3; the address is bits 31:8 in
+    // 64 KiB units. The vendor's rule: a valid address is kept unless
+    // it sits below (memory - 1 MiB), in which case memory - 128 KiB;
+    // no valid address at all means memory - 1 MiB.
+    const VGA_WORKSPACE: u64 = 0x0062_5F04;
+    let raw = card.read(VGA_WORKSPACE);
+    let anchor = if crate::nvidia::answered(raw) && raw & (1 << 3) != 0 {
+        let at = ((raw & 0xffff_ff00) as u64) << 8;
+        if at < fb_bytes - MB {
+            crate::println!("  the VGA workspace claims {:#x}, below the \
+                last megabyte - the vendor's rule for that is the top 128 \
+                KiB instead.", at);
+            fb_bytes - 128 * 1024
+        } else {
+            crate::println!("  the VGA workspace is at {:#x}, {} KiB under \
+                the top of {} MiB", at, (fb_bytes - at) / 1024,
+                fb_bytes / (1024 * 1024));
+            at
+        }
+    } else {
+        crate::println!("  the VGA workspace register reads {} - no display, \
+            or not valid - so the anchor is the top megabyte.",
+            crate::nvidia::show(raw));
+        fb_bytes - MB
+    };
+
+    // The lock is no longer the rule, but it still marks memory the
+    // card's firmware considers unscrubbed, and the region must not
+    // intersect it. Gated on its own privilege mask; an unreadable
+    // lock is reported and not trusted either way.
+    const LOCK_PLM: u64 = 0x001F_A7C8;
+    let lock_plm = card.read(LOCK_PLM);
+    if crate::nvidia::answered(lock_plm) && lock_plm & 1 != 0 {
+        let lo = crate::gsp::gfw::region_address(card.read(MMU_LOCK_LO));
+        let hi = crate::gsp::gfw::region_address(card.read(MMU_LOCK_HI));
+        if lo < hi {
+            let region_at = crate::gsp::fwsec::region_below(anchor);
+            if region_at < hi && anchor > lo {
+                crate::println!("  the locked range {:#x}..{:#x} overlaps \
+                    the region at {:#x} - the top of memory is not \
+                    scrubbed on this card, and placing there would write \
+                    into memory the firmware has fenced. Stopping.",
+                    lo, hi, region_at);
+                return None;
+            }
+            crate::println!("  the lock reads {:#x}..{:#x} and the region \
+                clears it.", lo, hi);
+        } else {
+            crate::println!("  the lock reads empty - the whole of memory \
+                is scrubbed.");
+        }
+    }
+
+    Some((fb_bytes, anchor))
+}
+
 /// What the memory lock reads right now, and whether it is moving.
 ///
 /// The one reading this driver has - 0x10000000 to 0x16ffff000, taken
@@ -3636,24 +3743,25 @@ fn fwsec_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     let engine = crate::gsp::GSP;
 
     // ---- where the region may go, read before anything is written ----
-    let lock_lo = card.read(MMU_LOCK_LO);
-    let lock_hi = card.read(MMU_LOCK_HI);
-    if !crate::nvidia::answered(lock_lo) || !crate::nvidia::answered(lock_hi) {
-        crate::println!("  the memory lock registers did not answer. Stopping.");
+    //
+    // A region from a previous session that was never torn down would
+    // make FWSEC refuse or, worse, build on top of it. Cold boots
+    // clear it; this check is for every other kind of boot.
+    let wpr2_hi = card.read(crate::gsp::gfw::WPR2_HI);
+    if crate::nvidia::answered(wpr2_hi) && wpr2_hi & 0xffff_fff0 != 0 {
+        crate::println!("  a protected region is already up (WPR2 hi reads \
+            {:#010x}) - a previous session's, never torn down. FWSEC will \
+            not place a second one. Stopping; a cold boot clears it.",
+            wpr2_hi);
         return;
     }
-    let lock_at = crate::gsp::gfw::region_address(lock_lo);
-    let lock_end = crate::gsp::gfw::region_address(lock_hi);
-    if lock_at >= lock_end {
-        crate::println!("  the video BIOS has locked nothing, so where the region \
-            belongs cannot be worked out from the lock alone. Stopping - this needs \
-            the VGA workspace address, which this work has not found.");
+    let Some((fb_bytes, anchor)) = where_the_region_belongs(card) else {
         return;
-    }
-    let region_at = fwsec::region_below(lock_at);
-    crate::println!("  the video BIOS locked {:#x} to {:#x}", lock_at, lock_end);
-    crate::println!("  so the region goes at {:#x} - {} MiB in, {} MiB below the lock",
-        region_at, region_at / (1024 * 1024), (lock_at - region_at) / (1024 * 1024));
+    };
+    let region_at = fwsec::region_below(anchor);
+    crate::println!("  so the region goes at {:#x} - {} KiB under the top \
+        of {} MiB", region_at, (fb_bytes - region_at) / 1024,
+        fb_bytes / (1024 * 1024));
 
     // The one collision that would matter, checked against the screen
     // this machine actually has rather than against a resolution
@@ -8975,8 +9083,9 @@ fn build_the_firmware_layout(card: &crate::nvidia::Card,
     //
     // What the readback is good for is checking, which is done
     // above: the region exists and begins where it was asked to.
-    let lock_lo = card.read(0x001F_A82C);
-    let reserved_at = crate::gsp::gfw::region_address(lock_lo);
+    let Some((_, reserved_at)) = where_the_region_belongs(card) else {
+        return None;
+    };
     let frts_at = crate::gsp::fwsec::region_below(reserved_at);
     let frts_bytes = crate::gsp::fwsec::SIZE_1MB_IN_4K as u64 * 4096;
     if frts_at != region {

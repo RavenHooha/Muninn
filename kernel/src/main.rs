@@ -8210,10 +8210,20 @@ fn the_card_s_memory_is_laid_out_in_order() {
         }
     }
 
+    // The top-of-memory layout, with this card's own numbers: the
+    // anchor is the VGA workspace 128 KiB under the top, FRTS a
+    // megabyte below that, and everything hangs downward inside the
+    // top 256 MiB - the only memory contractually scrubbed at boot.
+    // These were 0x1000_0000 and 0x0FF0_0000 when the layout hung from
+    // the bottom, below a lock that turned out to be a GA100-only rule
+    // misapplied; the firmware's region table then wrote off 6071 of
+    // 6144 MiB, because its carveout convention runs from rsvdStart to
+    // the end of memory.
     let fb = 6u64 * 1024 * 1024 * 1024;
-    let frts_at = 0x0FF0_0000u64;
+    let anchor = fb - 0x20000;
+    let frts_at = anchor - 0x10_0000;
     let frts_bytes = 1024 * 1024u64;
-    let Some(plan) = Layout::plan(fb, 0x1000_0000, frts_at, frts_bytes,
+    let Some(plan) = Layout::plan(fb, anchor, frts_at, frts_bytes,
                                   38_043_648, 20_588) else {
         check::record("the card's memory is laid out in order", false,
             "the layout this card's own numbers describe could not be built");
@@ -8227,9 +8237,15 @@ fn the_card_s_memory_is_laid_out_in_order() {
     if plan.frts_at != frts_at || plan.frts_bytes != frts_bytes {
         trouble.push("the region moved from where FWSEC put it".into());
     }
-    if plan.wpr_end != 0x1000_0000 {
+    if plan.wpr_end != anchor {
         trouble.push(alloc::format!(
-            "the region ends at {:#x}, wanted 256 MiB", plan.wpr_end));
+            "the region ends at {:#x}, wanted the workspace at {:#x}",
+            plan.wpr_end, anchor));
+    }
+    if plan.rsvd_start < fb - (256 << 20) {
+        trouble.push(alloc::format!(
+            "the carveout begins at {:#x}, outside the top 256 MiB the \
+             firmware guarantees scrubbed", plan.rsvd_start));
     }
     // Every alignment NVIDIA applies, checked rather than assumed to
     // fall out. The first version of this put the heap 256 bytes above

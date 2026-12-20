@@ -2453,17 +2453,23 @@ pub fn usable_memory(range: u32) -> Option<u64> {
 impl Layout {
     /// Lay the card's memory out for a firmware image of this size.
     ///
-    /// `reserved_at` is the lower of where the video BIOS locked
-    /// memory and where its workspace begins - the same number the
-    /// FRTS step used, and it has to be the same number or the region
-    /// already carved will not be where this says it is.
+    /// `reserved_at` is where the video BIOS's workspace begins, at
+    /// the top of memory - the same number the FRTS step used, and it
+    /// has to be the same number or the region already carved will not
+    /// be where this says it is. Everything hangs downward from it:
+    /// FRTS immediately below, then the boot binary, the firmware, the
+    /// heap, the structure, and the heap outside the region - which is
+    /// `gspFwRsvdStart`, and the firmware's convention is that its
+    /// carveout runs from there to the end of memory. Hung from the
+    /// top, that convention writes off ~170 MiB. Hung from the bottom,
+    /// as the first nine GSP boots did, it wrote off 6071 of 6144.
     pub fn plan(fb_bytes: u64, reserved_at: u64, frts_at: u64, frts_bytes: u64,
                 firmware_bytes: u64, boot_bin_bytes: u64) -> Option<Layout> {
         const MB: u64 = 1 << 20;
         let align_down = |v: u64, to: u64| v & !(to - 1);
         let align_up = |v: u64, to: u64| (v + to - 1) & !(to - 1);
 
-        let vga_workspace_at = fb_bytes.checked_sub(VBIOS_WORKSPACE)?;
+        let vga_workspace_at = reserved_at;
         let wpr_end = align_down(reserved_at, WPR_ALIGNMENT);
         if frts_at + frts_bytes > wpr_end {
             return None;
@@ -2519,7 +2525,15 @@ impl Layout {
     /// Whether the layout describes a memory that could exist: every
     /// boundary in order, nothing overlapping, nothing past the end.
     pub fn holds_together(&self) -> bool {
-        self.rsvd_start <= self.non_wpr_heap_at
+        // The pre-scrubbed contract: at boot only the top 256 MiB of
+        // memory is guaranteed scrubbed - "no memory outside of this
+        // region may be used until the FW RM has scrubbed the
+        // remainder", in the vendor's own words - so the whole
+        // carveout must sit inside it. The bottom layout survived
+        // outside this contract by luck; the check makes the contract
+        // load-bearing.
+        self.rsvd_start >= self.fb_bytes.saturating_sub(256 << 20)
+            && self.rsvd_start <= self.non_wpr_heap_at
             && self.non_wpr_heap_at + self.non_wpr_heap_bytes <= self.wpr_start
             && self.wpr_start < self.heap_at
             && self.heap_at % (1 << 20) == 0
