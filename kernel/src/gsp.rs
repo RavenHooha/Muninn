@@ -570,6 +570,20 @@ pub mod regs {
             }
             true
         }
+
+        /// Read one word of the card's memory.
+        ///
+        /// The same window as `fill`, aimed and read once. For
+        /// verifying what an engine wrote where no mapping exists -
+        /// slow per word and honest for it.
+        pub fn read(card: &crate::nvidia::Card, at: u64) -> Option<u32> {
+            if at % 4 != 0 {
+                return None;
+            }
+            let base = at & !(STRIDE - 1);
+            let window = aim(card, base)?;
+            Some(card.read(window + (at - base)))
+        }
     }
 
     /// BAR0's mirror of the card's PCI configuration space.
@@ -4821,6 +4835,116 @@ pub mod gpfifo {
         ]
     }
 
+    // ---- the clear ------------------------------------------------------
+    //
+    // The first work with a visible result: point a render target at
+    // memory, bound it with the surface clip, and ask the ROP to fill
+    // it with a colour. Every method and field below is from
+    // `clc797.h` (the 535 tree, MIT); the two facts that are not in
+    // any header - WIDTH is the row pitch in **bytes** under
+    // LAYOUT_PITCH, and the clear values are **f32s** - are from
+    // Mesa, where an integer where a float belongs clears to black
+    // and a pixel width where bytes belong skews every row.
+
+    /// `NVC797_SET_COLOR_CLEAR_VALUE(0)` - four f32s, R G B A.
+    pub const GR_SET_COLOR_CLEAR_VALUE: u32 = 0x0d80;
+    /// `NVC797_SET_SURFACE_CLIP_HORIZONTAL` / `_VERTICAL` - x | w<<16,
+    /// then y | h<<16. This, not the scissor, is what bounds a
+    /// CLEAR_SURFACE when the control word below is zero.
+    pub const GR_SET_SURFACE_CLIP: u32 = 0x0ff4;
+    /// `NVC797_SET_CLEAR_SURFACE_CONTROL` - zero: no stencil mask, no
+    /// clear rect, no scissor, no viewport clip. The surface clip
+    /// alone bounds the clear.
+    pub const GR_SET_CLEAR_SURFACE_CONTROL: u32 = 0x10f8;
+    /// `NVC797_SET_CT_SELECT` - how many colour targets, in bits 3:0.
+    pub const GR_SET_CT_SELECT: u32 = 0x121c;
+    /// `NVC797_SET_COLOR_TARGET_A(0)` - nine consecutive methods:
+    /// address upper (7:0) and lower, WIDTH, HEIGHT, FORMAT, MEMORY,
+    /// THIRD_DIMENSION, ARRAY_PITCH, LAYER.
+    pub const GR_SET_COLOR_TARGET: u32 = 0x0800;
+    /// `NVC797_SET_ZT_SELECT` - zero depth targets.
+    pub const GR_SET_ZT_SELECT: u32 = 0x1538;
+    /// `NVC797_SET_ANTI_ALIAS` - SAMPLES_MODE_1X1 is zero.
+    pub const GR_SET_ANTI_ALIAS: u32 = 0x15d0;
+    /// `NVC797_SET_RENDER_ENABLE_OVERRIDE` - MODE_ALWAYS_RENDER, so no
+    /// unknown render-enable state in the golden image can veto the
+    /// clear silently.
+    pub const GR_SET_RENDER_ENABLE_OVERRIDE: u32 = 0x1944;
+    pub const GR_OVERRIDE_ALWAYS: u32 = 1;
+    /// `NVC797_CLEAR_SURFACE`.
+    pub const GR_CLEAR_SURFACE: u32 = 0x19d0;
+    /// R, G, B and A enables - bits 2 through 5. MRT_SELECT zero
+    /// names colour target 0.
+    pub const GR_CLEAR_RGBA: u32 = 0x3c;
+    /// `_FORMAT_V_A8R8G8B8` - the one that matches a BGRX-in-memory
+    /// scanout. Its R/B-swapped twin paints the wrong colour, which
+    /// reads as a half-failure and wastes a boot.
+    pub const GR_FORMAT_A8R8G8B8: u32 = 0xcf;
+    /// `_MEMORY_LAYOUT_PITCH` at bit 12. Everything else in the
+    /// MEMORY word stays zero for a linear target.
+    pub const GR_LAYOUT_PITCH: u32 = 1 << 12;
+
+    /// A pitch-linear render target. `pitch` is bytes per row, and
+    /// both it and `va` must be 128-byte aligned - the reference
+    /// drivers use 256 and so does this one.
+    pub struct ClearTarget {
+        pub va: u64,
+        pub pitch: u32,
+        pub height: u32,
+    }
+
+    /// The thirty-seven words that clear a rectangle of a target.
+    ///
+    /// State first - every known silent-failure mode gets an explicit
+    /// write - then CLEAR_SURFACE, then the report semaphore, whose
+    /// end-of-pipe ordering means its payload lands only after the
+    /// clear retired. `clip` is x, y, width, height in pixels;
+    /// `rgba` is the four clear values as f32 bit patterns.
+    pub fn gr_clear(class_engine_id: u32, target: &ClearTarget,
+                    clip: (u32, u32, u32, u32), rgba: [u32; 4],
+                    semaphore_va: u64, payload: u32) -> [u32; 37] {
+        let (x, y, w, h) = clip;
+        [
+            header(SET_OBJECT, 1, GR_SUBCHANNEL),
+            class_engine_id,
+            header(GR_SET_COLOR_CLEAR_VALUE, 4, GR_SUBCHANNEL),
+            rgba[0],
+            rgba[1],
+            rgba[2],
+            rgba[3],
+            header(GR_SET_SURFACE_CLIP, 2, GR_SUBCHANNEL),
+            (x & 0xffff) | (w << 16),
+            (y & 0xffff) | (h << 16),
+            header(GR_SET_CLEAR_SURFACE_CONTROL, 1, GR_SUBCHANNEL),
+            0,
+            header(GR_SET_CT_SELECT, 1, GR_SUBCHANNEL),
+            1,
+            header(GR_SET_COLOR_TARGET, 9, GR_SUBCHANNEL),
+            ((target.va >> 32) & 0xff) as u32,
+            (target.va & 0xffff_ffff) as u32,
+            target.pitch,
+            target.height,
+            GR_FORMAT_A8R8G8B8,
+            GR_LAYOUT_PITCH,
+            1, // THIRD_DIMENSION: one layer. Zero layers is a no-op.
+            0, // ARRAY_PITCH: irrelevant with one layer.
+            0, // LAYER: the zeroth.
+            header(GR_SET_ZT_SELECT, 1, GR_SUBCHANNEL),
+            0,
+            header(GR_SET_ANTI_ALIAS, 1, GR_SUBCHANNEL),
+            0,
+            header(GR_SET_RENDER_ENABLE_OVERRIDE, 1, GR_SUBCHANNEL),
+            GR_OVERRIDE_ALWAYS,
+            header(GR_CLEAR_SURFACE, 1, GR_SUBCHANNEL),
+            GR_CLEAR_RGBA,
+            header(GR_REPORT_SEMAPHORE_A, 4, GR_SUBCHANNEL),
+            ((semaphore_va >> 32) & 0xff) as u32,
+            (semaphore_va & 0xffff_ffff) as u32,
+            payload,
+            GR_REPORT_D_RELEASE_ONE_WORD,
+        ]
+    }
+
     /// Where the two ring pointers live inside USERD. `GPGet` the
     /// hardware's, read-only to us; `GPPut` ours. Both are entry
     /// indices, not byte offsets.
@@ -5137,6 +5261,35 @@ pub fn check_the_layouts() {
            "SET_OBJECT with the firmware's classEngineID, the semaphore \
             address split 48:32 and 31:0, the payload, and a LAUNCH_DMA \
             of transfer-NONE + flush + release-one-word");
+
+    // The clear stream, against an independently computed expectation -
+    // every header worked out by hand from the method addresses in
+    // clc797.h, every value from the fields' own definitions.
+    let clear = gpfifo::gr_clear(
+        0x0001_c797,
+        &gpfifo::ClearTarget { va: 0x40_0000_0000, pitch: 1024, height: 256 },
+        (0, 0, 256, 256),
+        [0, 0x3f80_0000, 0, 0x3f80_0000],
+        0x20_0000_0830, 0xc1ea_0001);
+    record("the clear is thirty-seven words in method order",
+           clear == [0x2001_0000, 0x0001_c797,
+                     0x2004_0360, 0, 0x3f80_0000, 0, 0x3f80_0000,
+                     0x2002_03fd, 0x0100_0000, 0x0100_0000,
+                     0x2001_043e, 0,
+                     0x2001_0487, 1,
+                     0x2009_0200, 0x40, 0, 0x400, 0x100, 0xcf, 0x1000,
+                     1, 0, 0,
+                     0x2001_054e, 0,
+                     0x2001_0574, 0,
+                     0x2001_0651, 1,
+                     0x2001_0674, 0x3c,
+                     0x2004_06c0, 0x20, 0x0000_0830, 0xc1ea_0001,
+                     0x1000_f000],
+           "clear values as f32 bits, the surface clip bounding, control \
+            zero, one colour target - address split, WIDTH carrying the \
+            byte pitch, A8R8G8B8, LAYOUT_PITCH, one layer - no depth, no \
+            anti-alias, render forced on, RGBA clear, then the report \
+            semaphore ordered behind it all");
 
     // ---- what a directory entry must not contain ----------------------
     //

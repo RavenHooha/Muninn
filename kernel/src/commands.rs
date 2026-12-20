@@ -6884,12 +6884,32 @@ struct ChannelMemory {
     /// (promote id, physical, virtual or 0 for the unmapped one, size,
     /// initialise).
     context: Option<[(u16, u64, u64, u64, bool); 9]>,
+    /// An offscreen render target, carved and mapped when the context
+    /// was: (physical, virtual, pitch in bytes, width, height).
+    rt: Option<(u64, u64, u32, u32, u32)>,
+    /// The live scanout, mapped into the same address space:
+    /// (virtual, pitch in bytes, width, height). Physical is zero -
+    /// the GOP surface sits at the bottom of the card's memory.
+    scanout: Option<(u64, u32, u32, u32)>,
 }
 
 /// Where in the card's address space the context buffers are seen.
 /// Above the shared page's 128 GiB, clear of everything else, and with
 /// room under it for the attribute buffer's power-of-two alignment.
 const CONTEXT_VA: u64 = 0x30_0000_0000;
+
+/// Where the offscreen render target is seen. Its own region, so a
+/// clear that runs wild cannot reach the context buffers below it.
+const RT_VA: u64 = 0x40_0000_0000;
+
+/// Where the live scanout is seen - the console's own pixels, mapped
+/// so the 3D engine can paint where the panel is looking.
+const SCANOUT_VA: u64 = 0x50_0000_0000;
+
+/// What the render target is filled with before the clear, so a
+/// readback can tell a cleared pixel from an untouched one. Not a
+/// plausible colour, address or count.
+const RT_SENTINEL: u32 = 0xa5a5_a5a5;
 
 /// Where in the card's memory the instance block goes.
 ///
@@ -7101,6 +7121,8 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     // work. The one unmapped buffer is the priv-access map, which the
     // golden pass hands over by physical address alone.
     let mut gr_entries: Option<[(u16, u64, u64, u64, bool); 9]> = None;
+    let mut rt: Option<(u64, u64, u32, u32, u32)> = None;
+    let mut scanout: Option<(u64, u32, u32, u32)> = None;
     if let Some(sizes) = context {
         use crate::gsp::control::gr;
         crate::println!("    the graphics context's buffers:");
@@ -7172,6 +7194,68 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         crate::println!("      all nine placed; the card's memory now holds \
             a graphics context nobody has built yet.");
         gr_entries = Some(entries);
+
+        // ---- an offscreen render target, and the scanout ------------
+        //
+        // The target the clear is verified against: 256 by 256, pitch
+        // 1024 - base and pitch both past the 128-byte floor the
+        // linear-layout path requires. Pre-filled with a sentinel so
+        // the readback can tell "cleared" from "never touched": a
+        // clear that silently no-ops leaves the sentinel, a clip or
+        // pitch mistake leaves some of it, and only the real thing
+        // leaves none.
+        const RT_PITCH: u32 = 1024;
+        const RT_SIDE: u32 = 256;
+        let rt_bytes = (RT_PITCH as u64) * (RT_SIDE as u64);
+        let rt_at = carve.take(rt_bytes, 0x1000, "the render target")?;
+        if !crate::gsp::regs::pramin::fill(card, rt_at, rt_bytes,
+                                           RT_SENTINEL) {
+            crate::println!("      the render target would not take the \
+                sentinel through the window.");
+            return None;
+        }
+        for page in 0..(rt_bytes / 0x1000) {
+            if !tables.map(RT_VA + page * 0x1000, rt_at + page * 0x1000,
+                           crate::nvmmu::Aperture::Video, true, false,
+                           &mut place) {
+                crate::println!("      the render target would not map at \
+                    {:#x}.", RT_VA + page * 0x1000);
+                return None;
+            }
+        }
+        rt = Some((rt_at, RT_VA, RT_PITCH, RT_SIDE, RT_SIDE));
+        crate::println!("    a {}x{} render target at {:#x}, seen at {:#x}, \
+            filled with the sentinel {:#010x}", RT_SIDE, RT_SIDE, rt_at,
+            RT_VA, RT_SENTINEL);
+
+        // The scanout: the pixels the panel is showing, from the
+        // bottom of the card's memory, mapped so a verified clear can
+        // then be pointed at the screen itself. Mapping is harmless -
+        // whether anything is ever drawn through it is decided later,
+        // and only after the offscreen target verifies.
+        let (w, h, _, _) = crate::screen::geometry();
+        if w != 0 && h != 0 && screen as u64 % h as u64 == 0 {
+            let pitch = (screen as u64 / h as u64) as u32;
+            let pages = (screen as u64 + 0xfff) / 0x1000;
+            let mut held = true;
+            for page in 0..pages {
+                if !tables.map(SCANOUT_VA + page * 0x1000, page * 0x1000,
+                               crate::nvmmu::Aperture::Video, true, false,
+                               &mut place) {
+                    held = false;
+                    break;
+                }
+            }
+            if held {
+                scanout = Some((SCANOUT_VA, pitch, w as u32, h as u32));
+                crate::println!("    the scanout - {}x{}, pitch {} - mapped \
+                    at {:#x}: {} pages of the picture itself", w, h, pitch,
+                    SCANOUT_VA, pages);
+            } else {
+                crate::println!("    the scanout would not map; the screen \
+                    stays out of reach this boot.");
+            }
+        }
     }
 
     // And now the step four boots went without, which cost each of
@@ -7232,6 +7316,8 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         shared,
         shared_va: SHARED_PAGE_VA,
         page_directory,
+        rt,
+        scanout,
         context: gr_entries,
     })
 }
@@ -7260,6 +7346,13 @@ mod shared_page {
     pub const ENGINE_SEMAPHORE_AT: u64 = 2064;
     /// And the graphics engine's, separate from both.
     pub const GR_SEMAPHORE_AT: u64 = 2080;
+    /// The clear's own pushbuffer segment and semaphore - the release
+    /// keeps its 21 words at `PUSH_AT`, the clear gets its own ground.
+    pub const CLEAR_PUSH_AT: u64 = 1280;
+    pub const CLEAR_SEMAPHORE_AT: u64 = 2096;
+    /// The scanout clear's, separate again.
+    pub const SCANOUT_PUSH_AT: u64 = 1536;
+    pub const SCANOUT_SEMAPHORE_AT: u64 = 2112;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -7592,6 +7685,220 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
             return false;
         }
         core::hint::spin_loop();
+    }
+}
+
+/// Ask the 3D engine to fill memory with a colour, and look at the memory.
+///
+/// Two legs. The first clears the 256x256 offscreen target that the
+/// layout pre-filled with a sentinel, then reads five points back
+/// through the window - four corners and the centre - because the
+/// three ways a clear fails are distinguishable there: all-sentinel is
+/// a state no-op, a partial clear is the clip or the pitch (and which
+/// corners changed says which), and all-colour is the step done. The
+/// second leg runs only if the first verified, and points the same
+/// methods at the scanout: a band of the screen the panel is showing,
+/// painted red by the 3D engine, held for three seconds before the
+/// console is allowed to scroll over it.
+fn clear_a_surface(card: &crate::nvidia::Card, memory: &ChannelMemory,
+                   usermode: u32, token: u32, gr_class_engine: u32) -> bool {
+    use crate::gsp::gpfifo;
+    use core::sync::atomic::{fence, Ordering};
+
+    let Some((rt_phys, rt_va, rt_pitch, rt_w, rt_h)) = memory.rt else {
+        return false;
+    };
+
+    // The clear values are f32s - the hardware converts to the target
+    // format. An integer 0xFF here would be a denormal, which clears
+    // to black and reads as a no-op. Green and red are exact in
+    // UNORM8, so the readback compares whole words, no tolerance.
+    const ONE: u32 = 0x3f80_0000;
+    const GREEN: [u32; 4] = [0, ONE, 0, ONE];
+    const GREEN_PIXEL: u32 = 0xff00_ff00;
+    const RED: [u32; 4] = [ONE, 0, 0, ONE];
+    const RED_PIXEL: u32 = 0xffff_0000;
+    const CLEAR_PAYLOAD: u32 = 0xc1ea_0001;
+    const SCANOUT_PAYLOAD: u32 = 0xc1ea_0002;
+
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    let userd = memory.userd.at.as_mut_ptr::<u8>();
+
+    // One submission: its own pushbuffer segment, its own semaphore,
+    // the next ring slot. `quiet` defers every print until after the
+    // caller has read what it needs - a println scrolls the console,
+    // and a scroll rewrites the very pixels the scanout leg verifies.
+    let submit = |words: &[u32], push_at: u64, sem_at: u64, payload: u32,
+                  slot: u32, what: &str, quiet: bool| -> Option<u64> {
+        let push_va = memory.shared_va + push_at;
+        unsafe {
+            let push = base.add(push_at as usize) as *mut u32;
+            for (n, word) in words.iter().enumerate() {
+                core::ptr::write_volatile(push.add(n), *word);
+            }
+            let sem = base.add(sem_at as usize) as *mut u32;
+            core::ptr::write_volatile(sem, 0);
+            let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
+            let ring = (base.add(shared_page::RING_AT as usize) as *mut u32)
+                .add(slot as usize * 2);
+            core::ptr::write_volatile(ring, lo);
+            core::ptr::write_volatile(ring.add(1), hi);
+            fence(Ordering::SeqCst);
+            let put = userd.add(gpfifo::GP_PUT) as *mut u32;
+            core::ptr::write_volatile(put, slot + 1);
+            fence(Ordering::SeqCst);
+        }
+        card.write(usermode as u64 + DOORBELL_IN_USERMODE as u64, token);
+        if !quiet {
+            crate::println!("      GPPut {} -> {}, doorbell rung: {} words \
+                for {}", slot, slot + 1, words.len(), what);
+        }
+        let began = crate::time::cycles();
+        let mut mmu_seen = false;
+        loop {
+            let got = unsafe {
+                core::ptr::read_volatile(
+                    base.add(sem_at as usize) as *const u32)
+            };
+            if got == payload {
+                return Some(crate::time::us_since(began));
+            }
+            if !mmu_seen {
+                let info = card.read(fault::INFO);
+                if crate::nvidia::answered(info) && info & (1 << 31) != 0 {
+                    mmu_seen = true;
+                    crate::println!("      an MMU fault appeared {} us \
+                        after the doorbell:",
+                        crate::time::us_since(began));
+                    say_what_the_mmu_said(info, card.read(fault::ADDR_LO),
+                                          card.read(fault::ADDR_HI),
+                                          card.read(fault::INST_LO),
+                                          card.read(fault::INST_HI));
+                }
+            }
+            if crate::time::ms_since(began) > 3000 {
+                let get = unsafe {
+                    core::ptr::read_volatile(
+                        userd.add(gpfifo::GP_GET) as *const u32)
+                };
+                crate::println!("      {} did not retire in 3000 ms: GPGet \
+                    {}, its semaphore reads {:#010x}.", what, get, got);
+                if !mmu_seen {
+                    what_the_mmu_faulted_on(card);
+                }
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+    };
+
+    // ---- the offscreen leg ---------------------------------------------
+    crate::println!("    the clear: {}x{} of the offscreen target to green, \
+        bounded by the surface clip alone", rt_w, rt_h);
+    let target = gpfifo::ClearTarget {
+        va: rt_va,
+        pitch: rt_pitch,
+        height: rt_h,
+    };
+    let words = gpfifo::gr_clear(
+        gr_class_engine, &target, (0, 0, rt_w, rt_h), GREEN,
+        memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, CLEAR_PAYLOAD);
+    let Some(took) = submit(&words, shared_page::CLEAR_PUSH_AT,
+                            shared_page::CLEAR_SEMAPHORE_AT, CLEAR_PAYLOAD,
+                            1, "the offscreen clear", false) else {
+        return false;
+    };
+    crate::println!("      the report semaphore landed {} us after the \
+        doorbell - the clear retired. Now the memory:", took);
+
+    let points = [
+        (0u64, "top left"),
+        ((rt_w as u64 - 1) * 4, "top right"),
+        ((rt_h as u64 - 1) * rt_pitch as u64, "bottom left"),
+        ((rt_h as u64 - 1) * rt_pitch as u64 + (rt_w as u64 - 1) * 4,
+         "bottom right"),
+        ((rt_h as u64 / 2) * rt_pitch as u64 + (rt_w as u64 / 2) * 4,
+         "centre"),
+    ];
+    let mut coloured = 0;
+    for (offset, name) in points {
+        match crate::gsp::regs::pramin::read(card, rt_phys + offset) {
+            Some(GREEN_PIXEL) => coloured += 1,
+            Some(RT_SENTINEL) => crate::println!("      {} still holds the \
+                sentinel", name),
+            Some(other) => crate::println!("      {} reads {:#010x}, \
+                neither sentinel nor colour", name, other),
+            None => crate::println!("      {} would not read through the \
+                window", name),
+        }
+    }
+    match coloured {
+        5 => crate::println!("      **all five points read {:#010x}.** The \
+            3D engine filled memory with a colour this kernel chose - the \
+            first pixels this driver has ever made.", GREEN_PIXEL),
+        0 => {
+            crate::println!("      no point took the colour: the clear \
+                retired and touched nothing. A state no-op - the render \
+                target or clip words, not the plumbing.");
+            return false;
+        }
+        n => {
+            crate::println!("      a partial clear: {} of 5 points took \
+                the colour. The clip or the pitch is wrong, and which \
+                corners changed says which.", n);
+            return false;
+        }
+    }
+
+    // ---- the visible leg ------------------------------------------------
+    let Some((sc_va, sc_pitch, sc_w, sc_h)) = memory.scanout else {
+        return true;
+    };
+    let band = sc_h.min(256);
+    crate::println!("    and now the screen itself: a {} pixel band across \
+        the top, red, from the 3D engine", band);
+    let target = gpfifo::ClearTarget {
+        va: sc_va,
+        pitch: sc_pitch,
+        height: sc_h,
+    };
+    let words = gpfifo::gr_clear(
+        gr_class_engine, &target, (0, 0, sc_w, band), RED,
+        memory.shared_va + shared_page::SCANOUT_SEMAPHORE_AT,
+        SCANOUT_PAYLOAD);
+    // Quiet: between the doorbell and the readback nothing may print,
+    // because a print scrolls the console and a scroll rewrites the
+    // pixel being verified.
+    let Some(took) = submit(&words, shared_page::SCANOUT_PUSH_AT,
+                            shared_page::SCANOUT_SEMAPHORE_AT,
+                            SCANOUT_PAYLOAD, 2, "the scanout clear", true)
+    else {
+        return false;
+    };
+    let pixel = crate::gsp::regs::pramin::read(card, 0);
+    // Hold the band on screen before the verdict scrolls over it.
+    let shown = crate::time::cycles();
+    while crate::time::ms_since(shown) < 3000 {
+        core::hint::spin_loop();
+    }
+    match pixel {
+        Some(RED_PIXEL) => {
+            crate::println!("      pixel (0,0) read {:#010x} {} us after \
+                the doorbell: **the 3D engine painted the screen you were \
+                just looking at.**", RED_PIXEL, took);
+            true
+        }
+        Some(other) => {
+            crate::println!("      the semaphore landed {} us after the \
+                doorbell but pixel (0,0) reads {:#010x}, not the red that \
+                was asked for.", took, other);
+            false
+        }
+        None => {
+            crate::println!("      pixel (0,0) would not read back through \
+                the window.");
+            false
+        }
     }
 }
 
@@ -8043,6 +8350,28 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                                 send::result_name(status)),
                             None => crate::println!("    the fault record's \
                                 reply was too short to parse."),
+                        }
+                    }
+                }
+            }
+
+            // ---- the clear ------------------------------------------
+            //
+            // Only on a channel whose three semaphores all landed, and
+            // only when the graphics object answered to its name: the
+            // next rung stands on the one below it.
+            if released && gr_alive {
+                if let Some(id) = gr_class_engine {
+                    if memory.rt.is_some() {
+                        let cleared = clear_a_surface(card, memory,
+                                                      usermode, token, id);
+                        good &= cleared;
+                        if !cleared {
+                            crate::println!("    listening for what the \
+                                firmware has to say about the clear:");
+                            let _ = drain_until(card, link, plan,
+                                                regions_at, app_version,
+                                                u32::MAX, 1500);
                         }
                     }
                 }
