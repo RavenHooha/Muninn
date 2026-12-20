@@ -29,6 +29,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "input", help: "every bus a keyboard can be on", run: input },
     Command { name: "verdict", help: "write VERDICT.TXT to the stick again", run: verdict },
     Command { name: "keys", help: "dump raw keyboard reports for 10 seconds", run: keys },
+    Command { name: "mouse", help: "watch the mouse move for 5 seconds", run: mouse },
     Command { name: "ui", help: "watch the machine - escape returns", run: ui },
     Command { name: "diag", help: "the hardware dump again, a page at a time", run: diag },
     Command { name: "trace", help: "trace [n] - the last n events, oldest first", run: trace },
@@ -851,6 +852,10 @@ fn usb(_: &[&str], _ctx: &mut Ctx) {
             crate::serial_println!("    keyboard on slot {}, port {}, {} halts recovered",
                                    k.dev.slot, k.dev.port, k.stalls);
         }
+        if let Some(m) = stack.mouse.as_ref() {
+            crate::serial_println!("    mouse on slot {}, port {}, buttons {:#05b}, {} halts recovered",
+                                   m.dev.slot, m.dev.port, m.buttons, m.stalls);
+        }
         if let Some(d) = stack.disk.as_ref() {
             crate::serial_println!("    disk {} blocks of {}", d.blocks, d.block_size);
         }
@@ -943,6 +948,32 @@ fn keys(_: &[&str], _ctx: &mut Ctx) {
         }
     }
     crate::serial_println!("  {} reports in 10 seconds.", n);
+}
+
+/// Watch the mouse: five seconds of accumulated motion as it arrives.
+fn mouse(_: &[&str], _ctx: &mut Ctx) {
+    if crate::usb::poll_mouse().is_none() {
+        crate::serial_println!("  no usb mouse.");
+        return;
+    }
+    crate::serial_println!("  move it - five seconds, a line a tenth:");
+    let deadline = crate::time::cycles() + crate::time::ms(5_000);
+    while crate::time::cycles() < deadline {
+        if let Some((dx, dy, wheel, buttons, presses)) =
+            crate::usb::poll_mouse()
+        {
+            if dx != 0 || dy != 0 || wheel != 0 || presses != 0 {
+                crate::serial_println!(
+                    "   dx {:>5} dy {:>5} wheel {:>3} buttons {:#05b} presses {}",
+                    dx, dy, wheel, buttons, presses);
+            }
+        }
+        // Pace the prints; the mouse accumulates between them.
+        let t = crate::time::cycles();
+        while crate::time::ms_since(t) < 100 {
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// The screen, rather than the log.
@@ -9125,6 +9156,47 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
     };
     let mut compose = clear.to_vec();
     compose.extend_from_slice(&draw::stream(&triangle));
+
+    // The pointer, if a mouse came up: one more coloured quad on the
+    // same stream, its vertices rewritten each frame from the mouse's
+    // accumulated motion. The poll here also discards whatever the
+    // mouse gathered while nobody was asking. Both quads report to the
+    // same semaphore; the pointer draws last, so the payload the fence
+    // waits on is patched into its report and the triangle's writes a
+    // harmless zero first.
+    let pointer = match (memory.col_shaders, crate::usb::poll_mouse()) {
+        (Some(shaders), Some(_)) => Some(shaders),
+        _ => None,
+    };
+    if let Some((cv_va, cf_va)) = pointer {
+        let cursor = draw::ColouredQuad {
+            class_engine: gr_class_engine,
+            target: gpfifo::ClearTarget {
+                va: draw_at,
+                pitch: sc_pitch,
+                height: sc_h,
+            },
+            width: sc_w,
+            height: sc_h,
+            zero_va: memory.shared_va + shared_page::ZERO_AT,
+            vertex_buffer_va: memory.shared_va + shared_page::VERTEX2_AT,
+            vs_va: cv_va,
+            vs_registers: crate::shaders::COL_VERTEX_REGISTERS,
+            vs_prefetch: crate::shaders::prefetch(
+                crate::shaders::COL_VERTEX.len()),
+            fs_va: cf_va,
+            fs_registers: crate::shaders::COL_FRAGMENT_REGISTERS,
+            fs_prefetch: crate::shaders::prefetch(
+                crate::shaders::COL_FRAGMENT.len()),
+            blend: false,
+            semaphore_va: memory.shared_va
+                + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
+            payload: 0,
+        };
+        compose.extend_from_slice(&draw::coloured(&cursor));
+        crate::println!("    and a pointer rides the frames - the mouse \
+            is live, move it");
+    }
     let compose_payload_at = compose.len() - 2;
     let compose_offset = (shared_page::SCANOUT_DRAW_PUSH_AT - 4096) as usize;
     if compose_offset + compose.len() * 4 > 4096 {
@@ -9199,6 +9271,14 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
     let began = crate::time::cycles();
     let mut compose_us = 0u64;
     let mut present_us = 0u64;
+    // The pointer starts centered; motion and clicks are tallied for
+    // the verdict, since a boot check cannot require a hand on the
+    // mouse - it can only report what the hand did.
+    let mut cx = sc_w as i32 / 2;
+    let mut cy = sc_h as i32 / 2;
+    let mut moved = 0u64;
+    let mut clicks = 0u32;
+    let mut held = 0u8;
     for frame in 0..FRAMES {
         let frame_began = crate::time::cycles();
 
@@ -9219,6 +9299,43 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
                     (sin * 0.7).to_bits());
                 core::ptr::write_volatile(
                     vb.add(corner as usize * 3 + 2), 0);
+            }
+        }
+
+        if pointer.is_some() {
+            if let Some((dx, dy, _, buttons, presses)) =
+                crate::usb::poll_mouse()
+            {
+                cx = (cx + dx).clamp(0, sc_w as i32 - 1);
+                cy = (cy + dy).clamp(0, sc_h as i32 - 1);
+                moved += dx.unsigned_abs() as u64
+                    + dy.unsigned_abs() as u64;
+                clicks += presses;
+                held = buttons;
+            }
+            // A 12 by 18 block at the pointer, red while the left
+            // button is down, white otherwise.
+            let x0 = cx as f32 / sc_w as f32 * 2.0 - 1.0;
+            let y0 = cy as f32 / sc_h as f32 * 2.0 - 1.0;
+            let x1 = (cx + 12).min(sc_w as i32) as f32
+                / sc_w as f32 * 2.0 - 1.0;
+            let y1 = (cy + 18).min(sc_h as i32) as f32
+                / sc_h as f32 * 2.0 - 1.0;
+            let (r, g, b) = if held & 1 != 0 {
+                (1.0f32, 0.2f32, 0.2f32)
+            } else {
+                (1.0, 1.0, 1.0)
+            };
+            let v: [f32; 30] = [
+                x0, y0, r, g, b,  x1, y0, r, g, b,  x0, y1, r, g, b,
+                x1, y0, r, g, b,  x1, y1, r, g, b,  x0, y1, r, g, b,
+            ];
+            unsafe {
+                let vb = base.add(shared_page::VERTEX2_AT as usize)
+                    as *mut u32;
+                for (n, f) in v.iter().enumerate() {
+                    core::ptr::write_volatile(vb.add(n), f.to_bits());
+                }
             }
         }
 
@@ -9279,6 +9396,15 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
         } else {
             0
         });
+    if pointer.is_some() {
+        crate::println!("      and the pointer: {} counts of motion, {} \
+            click(s){}.", moved, clicks,
+            if moved == 0 {
+                " - nobody moved it, which the driver cannot help"
+            } else {
+                " - a mouse this kernel read, on a frame it composed"
+            });
+    }
     true
 }
 

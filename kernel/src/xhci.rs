@@ -222,6 +222,14 @@ pub struct Xhci {
     next_page: u64,
     /// The last port status change the controller reported, if any.
     pub port_changed: bool,
+    /// Transfer completions pulled off the event ring while something
+    /// else was being waited for. One event ring serves every endpoint,
+    /// so whoever polls sees everyone's completions; discarding another
+    /// endpoint's is what kills it - its driver never sees the event,
+    /// so it never queues the next read. At most one completion can be
+    /// outstanding per endpoint, because nothing here queues a second
+    /// read before consuming the first, so eight slots covers the bus.
+    stash: [Option<Trb>; 8],
 }
 
 impl Xhci {
@@ -381,6 +389,7 @@ impl Xhci {
             dcbaa: VirtAddr::new(0),
             next_page: 0,
             port_changed: false,
+            stash: [None; 8],
         };
 
         // Ask the firmware for the controller before touching it.
@@ -771,7 +780,54 @@ impl Xhci {
                 }
                 if e.kind() == TRB_PORT_STATUS {
                     self.port_changed = true;
+                } else if e.kind() == TRB_TRANSFER_EVENT {
+                    self.put_aside(e);
                 }
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    /// Keep a transfer completion for whoever it belongs to.
+    fn put_aside(&mut self, e: Trb) {
+        if let Some(slot) = self.stash.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(e);
+        }
+        // A full stash drops the event and starves its endpoint, which
+        // cannot happen while every endpoint has at most one read in
+        // flight. If a driver ever queues deeper, grow the stash.
+    }
+
+    /// The completed transfer for one endpoint, if it has arrived.
+    ///
+    /// Other endpoints' completions are put aside, not dropped. A
+    /// keyboard and a mouse both armed share the event ring, and the
+    /// one being polled sees the other's reports first.
+    pub fn transfer_for(&mut self, slot: u8, dci: u8) -> Option<Trb> {
+        for s in self.stash.iter_mut() {
+            if s.map(|e| e.slot() == slot && e.endpoint() == dci)
+                .unwrap_or(false)
+            {
+                return s.take();
+            }
+        }
+        while let Some(e) = self.poll_transfer() {
+            if e.slot() == slot && e.endpoint() == dci {
+                return Some(e);
+            }
+            self.put_aside(e);
+        }
+        None
+    }
+
+    /// Wait for one endpoint's completion, up to a deadline.
+    fn await_transfer(&mut self, slot: u8, dci: u8, millis: u64)
+        -> Option<Trb> {
+        let deadline = time::cycles() + time::ms(millis);
+        while time::cycles() < deadline {
+            if let Some(e) = self.transfer_for(slot, dci) {
+                return Some(e);
             }
             core::hint::spin_loop();
         }
@@ -1148,7 +1204,10 @@ impl Xhci {
         });
         self.doorbell(dev.slot, 1);
 
-        let e = self.await_event(TRB_TRANSFER_EVENT, 1000)?;
+        // Waited for by endpoint, not by kind: with interrupt endpoints
+        // armed, the first transfer event on the ring is as likely to
+        // be a mouse report as this control transfer's completion.
+        let e = self.await_transfer(dev.slot, 1, 1000)?;
         // 1 is success, 13 is a short packet — which for a descriptor
         // read is the device telling us it is smaller than we guessed,
         // not a failure.
@@ -1287,7 +1346,7 @@ impl Xhci {
             });
         }
         self.doorbell(dev.slot, dci);
-        let e = self.await_event(TRB_TRANSFER_EVENT, 2000)?;
+        let e = self.await_transfer(dev.slot, dci, 2000)?;
         if e.code() != 1 && e.code() != 13 {
             return None;
         }

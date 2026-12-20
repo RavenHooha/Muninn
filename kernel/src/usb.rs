@@ -90,6 +90,21 @@ impl Info {
             .or_else(|| self.interfaces.iter().copied().find(usable))
     }
 
+    /// A mouse, if this device has one.
+    ///
+    /// Class 3 and protocol 2, with the boot subclass preferred for the
+    /// same reason as the keyboard's: subclass 1 is the promise that
+    /// SET_PROTOCOL buys the fixed layout - buttons, then X and Y as
+    /// signed bytes, then on most mice a wheel.
+    pub fn mouse(&self) -> Option<Interface> {
+        let usable = |i: &Interface| i.class == 3 && i.protocol == 2 && i.endpoint != 0;
+        self.interfaces
+            .iter()
+            .copied()
+            .find(|i| usable(i) && i.subclass == 1)
+            .or_else(|| self.interfaces.iter().copied().find(usable))
+    }
+
     /// A bulk-only mass storage interface, if this device has one.
     pub fn storage(&self) -> Option<Interface> {
         self.interfaces.iter().copied().find(|i| i.is_storage())
@@ -97,7 +112,7 @@ impl Info {
 
     /// A HID interface we are not driving, for saying so.
     pub fn unclaimed_hid(&self) -> Option<Interface> {
-        if self.keyboard().is_some() {
+        if self.keyboard().is_some() || self.mouse().is_some() {
             return None;
         }
         self.interfaces.iter().copied().find(|i| i.class == 3)
@@ -106,6 +121,9 @@ impl Info {
     pub fn what(&self) -> &'static str {
         if self.keyboard().is_some() {
             return "keyboard";
+        }
+        if self.mouse().is_some() {
+            return "mouse";
         }
         if self.storage().is_some() {
             return "disk";
@@ -444,10 +462,10 @@ impl Keyboard {
     /// cost one boot.
     pub fn next_report(&mut self, c: &mut Xhci) -> Option<([u8; 8], u32)> {
         loop {
-            let e = c.poll_transfer()?;
-            if e.slot() != self.dev.slot || e.endpoint() != self.dci {
-                continue;
-            }
+            // By endpoint, so that a mouse report arriving first is put
+            // aside for the mouse instead of being thrown away - a
+            // discarded report is an endpoint that never re-arms.
+            let e = c.transfer_for(self.dev.slot, self.dci)?;
             let mut r = [0u8; 8];
             for i in 0..8 {
                 r[i] = unsafe {
@@ -497,6 +515,131 @@ impl Keyboard {
             }
         }
         self.last = report;
+        out
+    }
+}
+
+/// A mouse, configured and accumulating.
+///
+/// The boot report is buttons, then X and Y as signed bytes, then on
+/// most mice a wheel. A mouse with no read queued accumulates motion
+/// and sends the total when one is, so polling slower than the report
+/// rate loses immediacy and nothing else. Idle rate zero means it only
+/// reports when something changed - a still mouse is a silent one.
+pub struct Mouse {
+    pub dev: Device,
+    dci: u8,
+    report_phys: u64,
+    report: x86_64::VirtAddr,
+    len: u32,
+    /// Buttons as of the last report: bit 0 left, 1 right, 2 middle.
+    pub buttons: u8,
+    /// Motion, wheel and press edges folded up since the last take().
+    dx: i32,
+    dy: i32,
+    wheel: i32,
+    presses: u32,
+    pub stalls: u32,
+}
+
+impl Mouse {
+    pub fn attach(
+        c: &mut Xhci,
+        mut dev: Device,
+        iface: Interface,
+        mapper: &mut impl Mapper<Size4KiB>,
+        frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
+    ) -> Option<Self> {
+        let interval = interval_exponent(dev.speed, iface.interval);
+        let dci = c.configure_endpoint(
+            &mut dev,
+            iface.endpoint,
+            3,
+            iface.packet.max(8),
+            interval,
+            mapper,
+            frames,
+        )?;
+
+        // Boot protocol and no idle limit, same as the keyboard. For a
+        // mouse, idle zero also means no report while nothing moves.
+        c.control(&mut dev, hid_request(0x0B, 0, iface.number), 0);
+        c.control(&mut dev, hid_request(0x0A, 0, iface.number), 0);
+
+        let report = dev.buf + 2048u64;
+        let report_phys = dev.buf_phys + 2048;
+        let len = (iface.packet.max(8) as u32).min(64);
+        let mut m = Mouse {
+            dev,
+            dci,
+            report_phys,
+            report,
+            len,
+            buttons: 0,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+            presses: 0,
+            stalls: 0,
+        };
+        m.arm(c);
+        Some(m)
+    }
+
+    fn arm(&mut self, c: &mut Xhci) {
+        unsafe {
+            core::ptr::write_bytes(self.report.as_mut_ptr::<u8>(), 0,
+                                   self.len as usize)
+        };
+        c.queue_in(&mut self.dev, self.dci, self.report_phys, self.len);
+    }
+
+    /// Fold in every report that has arrived. True if anything did.
+    pub fn drain(&mut self, c: &mut Xhci) -> bool {
+        let mut any = false;
+        loop {
+            let Some(e) = c.transfer_for(self.dev.slot, self.dci) else {
+                return any;
+            };
+            if e.code() != 1 && e.code() != 13 {
+                self.stalls += 1;
+                c.reset_endpoint(&mut self.dev, self.dci);
+                self.arm(c);
+                continue;
+            }
+            let got = self.len - e.residue().min(self.len);
+            let mut r = [0u8; 4];
+            for (i, b) in r.iter_mut().enumerate() {
+                *b = unsafe {
+                    core::ptr::read_volatile(
+                        (self.report.as_u64() as usize + i) as *const u8)
+                };
+            }
+            self.arm(c);
+            // Anything shorter than buttons-X-Y is not a boot report.
+            if got < 3 {
+                continue;
+            }
+            self.presses += (r[0] & !self.buttons & 0x07).count_ones();
+            self.buttons = r[0];
+            self.dx += r[1] as i8 as i32;
+            self.dy += r[2] as i8 as i32;
+            if got >= 4 {
+                self.wheel += r[3] as i8 as i32;
+            }
+            any = true;
+        }
+    }
+
+    /// The motion since last asked - dx, dy, wheel, buttons held now,
+    /// presses counted - and a fresh start.
+    pub fn take(&mut self) -> (i32, i32, i32, u8, u32) {
+        let out = (self.dx, self.dy, self.wheel, self.buttons,
+                   self.presses);
+        self.dx = 0;
+        self.dy = 0;
+        self.wheel = 0;
+        self.presses = 0;
         out
     }
 }
@@ -558,14 +701,15 @@ fn translate(key: u8, shift: bool) -> Option<char> {
     Some(c)
 }
 
-/// Bring up everything attached and return the keyboards among them.
+/// Bring up everything attached and return what we drive.
 pub fn scan(
     c: &mut Xhci,
     mapper: &mut impl Mapper<Size4KiB>,
     frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
-) -> (Vec<(u8, Info)>, Option<Keyboard>, Option<Storage>) {
+) -> (Vec<(u8, Info)>, Option<Keyboard>, Option<Mouse>, Option<Storage>) {
     let mut found = Vec::new();
     let mut keyboard = None;
+    let mut mouse = None;
     let mut disk = None;
     for port in c.connected() {
         if !c.reset_port(port) {
@@ -587,17 +731,21 @@ pub fn scan(
         let Some(mut dev) = addressed else { continue };
         let Some(info) = enumerate(c, &mut dev) else { continue };
         let as_keyboard = info.keyboard();
+        let as_mouse = info.mouse();
         let as_disk = info.storage();
         found.push((port, info));
-        // A device is claimed by at most one driver. Taking the keyboard
-        // first is arbitrary and nothing has both.
+        // A device is claimed by at most one driver, keyboard first. A
+        // device describing both a keyboard and a mouse interface loses
+        // its mouse half here; the ones on this desk are separate.
         if let (Some(f), true) = (as_keyboard, keyboard.is_none()) {
             keyboard = Keyboard::attach(c, dev, f, mapper, frames);
+        } else if let (Some(f), true) = (as_mouse, mouse.is_none()) {
+            mouse = Mouse::attach(c, dev, f, mapper, frames);
         } else if let (Some(f), true) = (as_disk, disk.is_none()) {
             disk = Storage::attach(c, dev, f, mapper, frames);
         }
     }
-    (found, keyboard, disk)
+    (found, keyboard, mouse, disk)
 }
 
 /// The live stack.
@@ -609,6 +757,7 @@ pub fn scan(
 pub struct Stack {
     pub c: Xhci,
     pub kbd: Option<Keyboard>,
+    pub mouse: Option<Mouse>,
     pub disk: Option<Storage>,
     pub devices: Vec<(u8, Info)>,
 }
@@ -621,11 +770,31 @@ pub static STACK: Mutex<Vec<Stack>> = Mutex::new(Vec::new());
 pub fn poll_char() -> Option<char> {
     let mut held = STACK.try_lock()?;
     for stack in held.iter_mut() {
-        let Stack { c, kbd, .. } = stack;
+        let Stack { c, kbd, mouse, .. } = stack;
+        // The mouse rides along on every keyboard poll, so its motion
+        // keeps folding up - and its endpoint keeps re-arming - while
+        // the shell only asks for keys.
+        if let Some(m) = mouse.as_mut() {
+            m.drain(c);
+        }
         if let Some(k) = kbd.as_mut() {
             if let Some(ch) = k.poll(c) {
                 return Some(ch);
             }
+        }
+    }
+    None
+}
+
+/// What the mouse has done since last asked: dx, dy, wheel, buttons
+/// held, presses. None when no mouse is attached or the stack is busy.
+pub fn poll_mouse() -> Option<(i32, i32, i32, u8, u32)> {
+    let mut held = STACK.try_lock()?;
+    for stack in held.iter_mut() {
+        let Stack { c, mouse, .. } = stack;
+        if let Some(m) = mouse.as_mut() {
+            m.drain(c);
+            return Some(m.take());
         }
     }
     None

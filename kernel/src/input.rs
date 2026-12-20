@@ -162,15 +162,16 @@ pub fn survey(
 
     // USB first, because by this point it has already been brought up
     // and the answer is known.
-    let usb_keyboard = crate::usb::STACK
+    let (usb_keyboard, usb_mouse) = crate::usb::STACK
         .try_lock()
-        .map(|s| s.iter().any(|s| s.kbd.is_some()))
-        .unwrap_or(false);
-    crate::println!("  usb    {}", if usb_keyboard {
+        .map(|s| (s.iter().any(|s| s.kbd.is_some()),
+                  s.iter().any(|s| s.mouse.is_some())))
+        .unwrap_or((false, false));
+    crate::println!("  usb    {}{}", if usb_keyboard {
         "keyboard attached"
     } else {
         "no keyboard on any root port"
-    });
+    }, if usb_mouse { ", mouse attached" } else { "" });
 
     // PS/2, brought up properly rather than read and hoped at.
     // Probed, not reset. The full init happens later, once the gentle

@@ -1143,6 +1143,7 @@ fn usb_bringup(
     let mut any_up = false;
     let mut any_devices = false;
     let mut any_keyboard = false;
+    let mut any_mouse = false;
 
     for d in usb.iter().filter(|d| d.prog_if == 0x30) {
         d.enable();
@@ -1193,7 +1194,7 @@ fn usb_bringup(
                      c.has_port_switches());
         }
 
-        let (devices, kbd, mut disk) = usb::scan(&mut c, mapper, frames);
+        let (devices, kbd, mouse, mut disk) = usb::scan(&mut c, mapper, frames);
         for (port, info) in devices.iter() {
             println!("    port {:<2} {:<5} {:04x}:{:04x}  {:<9} {}",
                      port, xhci::Xhci::speed_name(c.port_speed(*port)),
@@ -1224,6 +1225,10 @@ fn usb_bringup(
             any_keyboard = true;
             println!("    keyboard attached - the shell will take input from it.");
         }
+        if mouse.is_some() {
+            any_mouse = true;
+            println!("    mouse attached - boot protocol, motion accumulating.");
+        }
         if let Some(disk) = disk.as_mut() {
             println!("    disk {}  {} blocks of {} bytes",
                      disk.name(), disk.blocks, disk.block_size);
@@ -1242,7 +1247,7 @@ fn usb_bringup(
                 None => println!("    no FAT32 volume we can mount on it."),
             }
         }
-        stacks.push(usb::Stack { c, kbd, disk, devices });
+        stacks.push(usb::Stack { c, kbd, mouse, disk, devices });
     }
 
     check::record("xhci controller", any_up,
@@ -1258,6 +1263,11 @@ fn usb_bringup(
     } else if any_up {
         println!("  no usb keyboard found. plug one in, or the");
         println!("  built-in one is not on this bus.");
+    }
+    // Recorded only when present: a boot without a mouse plugged in is
+    // not a failing boot.
+    if any_mouse {
+        check::record("usb mouse", true, "boot protocol, interrupt endpoint armed");
     }
 
     *usb::STACK.lock() = stacks;
