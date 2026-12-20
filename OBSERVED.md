@@ -1080,3 +1080,32 @@ method retirement is ~46 ms from cold; the report-semaphore path is
 
 Step 10's engine rung is done for GR too. Next: the clear (step 11) -
 render-target state plus CLEAR_SURFACE - then the triangle.
+
+## The clear (2026-12-19, ~22:36, build b65aa27)
+
+Step 11, first try, both legs:
+
+1. **Offscreen**: a 256x256 pitch-linear target pre-filled with
+   0xa5a5a5a5, cleared to green by a 37-word stream on subchannel 0.
+   The report semaphore landed 0 us after the doorbell and **all five
+   readback points - four corners and the centre - read exactly
+   0xff00ff00** through the PRAMIN window. No sentinel anywhere: full
+   coverage, right pitch, right clip.
+2. **The screen itself**: the same methods pointed at the scanout
+   (2560x1440, pitch 16384, 5760 pages mapped at 0x5000000000), a
+   256-pixel red band across the top, clip-bounded. Pixel (0,0) read
+   back **0xffff0000** 579 us after the doorbell - and Sean watched
+   the band appear on the panel. First visible output this driver has
+   ever produced, seen by machine and human at once.
+
+What the boot pinned down: the defensive state set is sufficient on a
+bare golden context (surface clip + control 0 + CT_SELECT 1 + 9-word
+colour target + ZT off + AA off + render-override ALWAYS); f32 clear
+values convert correctly to A8R8G8B8; WIDTH-as-byte-pitch under
+LAYOUT_PITCH is right; the live GOP scanout takes ROP writes with no
+display-engine interference; a second and third GP entry on the same
+channel submit cleanly (ring slots 1 and 2, GPPut 2 and 3).
+
+Teardown clean. Eleven of twelve. What remains is the triangle:
+vertex buffer, ~150 state methods, and two shaders - obtained
+offline via Mesa tooling or hand-assembled.
