@@ -622,6 +622,42 @@ pub mod regs {
         }
     }
 
+    /// The display front end's vblank line, over BAR0.
+    ///
+    /// Three registers per head, from the GSP-era reference display
+    /// code (MIT): a write-1-to-clear status at 0x611800, the
+    /// latching stat the CPU side owns at 0x611c00 bit 1, and the
+    /// enable at 0x611d80 whose bit 1 - only bit 1; bit 2 is the
+    /// firmware's own parallel line - arms it. GSP-RM forwards no
+    /// vblank event; this is not the fallback, it is the design.
+    pub mod vblank {
+        pub const ACK: u64 = 0x61_1800;
+        pub const STAT: u64 = 0x61_1c00;
+        pub const ENABLE: u64 = 0x61_1d80;
+
+        /// Arm one head's vblank: clear anything stale, then set the
+        /// one bit that is ours. Read-modify-write, touching nothing
+        /// else in the register.
+        pub fn arm(card: &crate::nvidia::Card, head: u64) {
+            card.write(ACK + head * 4, 0x2);
+            let was = card.read(ENABLE + head * 4);
+            if crate::nvidia::answered(was) {
+                card.write(ENABLE + head * 4, was | 0x2);
+            }
+        }
+
+        /// Whether a vblank has arrived since last asked; acked on
+        /// the way out so each edge is seen once.
+        pub fn pulse(card: &crate::nvidia::Card, head: u64) -> bool {
+            let stat = card.read(STAT + head * 4);
+            if crate::nvidia::answered(stat) && stat & 0x2 != 0 {
+                card.write(ACK + head * 4, 0x2);
+                return true;
+            }
+            false
+        }
+    }
+
     /// BAR0's mirror of the card's PCI configuration space.
     ///
     /// `NV_PCFG` is based at `0x88000` and `NV_XVE_CYA_2` sits at

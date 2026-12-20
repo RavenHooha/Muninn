@@ -8400,22 +8400,24 @@ fn dispatch_a_kernel(card: &crate::nvidia::Card, memory: &ChannelMemory,
 
 /// Ten seconds of the compositor's heartbeat.
 ///
-/// Rewrite three vertices, submit, wait for the report semaphore,
-/// again - sixty times a second, six hundred times. The per-frame
-/// stream is built once: a full-screen clear to black, then the
-/// triangle whose vertices live in the shared page; each frame
-/// rewrites the vertices, patches the semaphore payload so no frame
-/// can be mistaken for the one before, points the next ring entry at
-/// the stream and rings. The ring wraps for the first time here -
-/// six hundred entries through a ring of thirty-two, safe because
-/// every frame is retired before the next is submitted.
+/// Each frame: compose - a full-screen clear and the triangle, drawn
+/// into the back buffer the panel never scans - then wait for the
+/// panel's own vertical blank, then let the copy engine move the
+/// finished frame to the glass while the beam is away. The vblank
+/// line is three BAR0 registers the GSP-era reference driver uses
+/// the same way; no firmware object is allocated and the console's
+/// scanout is never reconfigured.
 ///
-/// The measurement rides along: how long each frame took the
-/// hardware, which is the number every compositor budget starts from.
+/// The ring wraps for the first time here - twelve hundred entries
+/// through thirty-two slots, safe because every submission retires
+/// before the next. The measurement rides along: the hardware's
+/// compose time, the copy's time, and the panel's real refresh rate,
+/// which nothing in this kernel has ever known before.
 fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
          usermode: u32, token: u32, gr_class_engine: u32,
          ce_class_engine: Option<u32>) -> bool {
     use crate::gsp::gpfifo::{self, draw};
+    use crate::gsp::regs::vblank;
     use core::sync::atomic::{fence, Ordering};
 
     let Some((sc_va, sc_pitch, sc_w, sc_h)) = memory.scanout else {
@@ -8426,29 +8428,51 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
     };
 
     const FRAMES: u32 = 600;
-    /// Degrees per frame, times two - 1.5 orbits over the ten seconds.
+    /// Degrees per frame, times two.
     const HALF_DEGREES: u32 = 3;
 
-    // Compose on the back buffer when there is one and a copy engine
-    // to move it; the panel then only ever sees finished frames. The
-    // direct path stays as the fallback, tearing and all, because a
-    // dance that cannot happen is worse than one with seams.
     let blit = match (memory.back, ce_class_engine) {
         (Some(back_va), Some(ce)) => Some((back_va, ce)),
         _ => None,
     };
-    crate::println!("    and now it dances: {} frames at sixty a second, \
-        a fresh clear and a fresh triangle each{}", FRAMES,
+
+    // Find the head whose vblank pulses. The panel is almost always
+    // head 0, but asking costs forty milliseconds once and removes
+    // the guess: arm each head in turn and watch for the latch.
+    let mut head = None;
+    if blit.is_some() {
+        'heads: for h in 0..4u64 {
+            vblank::arm(card, h);
+            let began = crate::time::cycles();
+            while crate::time::ms_since(began) < 40 {
+                if vblank::pulse(card, h) {
+                    head = Some(h);
+                    break 'heads;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        match head {
+            Some(h) => crate::println!("    head {}'s vertical blank \
+                answers; frames will move to the glass while the beam \
+                is away", h),
+            None => crate::println!("    no head's vertical blank \
+                answered in 160 ms; the dance runs unsynced"),
+        }
+    }
+
+    crate::println!("    and now it dances: {} frames, a fresh clear and \
+        a fresh triangle each{}", FRAMES,
         if blit.is_some() {
-            ", composed on the back buffer and moved to the glass whole"
+            ", composed on the back buffer"
         } else {
             ", straight onto the scanout - no back buffer this boot"
         });
 
-    // The stream, once: clear to black, then the draw - and with a
-    // back buffer, a fence and a copy. The per-frame words are found
-    // by sentinel rather than counted, so the builders can grow
-    // without this arithmetic quietly rotting.
+    // The compose stream, once: clear to black, then the draw. With a
+    // back buffer both aim there; without one, at the glass, tearing
+    // and all, because a dance that cannot happen is worse than one
+    // with seams.
     let draw_at = match blit {
         Some((back_va, _)) => back_va,
         None => sc_va,
@@ -8465,7 +8489,7 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
     let triangle = draw::Triangle {
         class_engine: gr_class_engine,
         target: gpfifo::ClearTarget {
-            va: sc_va,
+            va: draw_at,
             pitch: sc_pitch,
             height: sc_h,
         },
@@ -8485,58 +8509,82 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
             + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
         payload: 0,
     };
-    let mut words = clear.to_vec();
-    words.extend_from_slice(&draw::stream(&triangle));
-    // The payload is the second-to-last word of the report semaphore
-    // tail; everything else in the stream never changes.
-    let mut payload_slots = ::alloc::vec![words.len() - 2];
-    let mut poll_at = shared_page::SCANOUT_DRAW_SEMAPHORE_AT;
-    if let Some((back_va, ce)) = blit {
-        // The channel stops until the draw's semaphore carries this
-        // frame's word - the copy must not outrun the raster - then
-        // the engine moves the finished frame and signs for it.
-        const SENTINEL: u32 = 0x5e17_13e1;
-        let fence_words = gpfifo::acquire(
-            memory.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
-            SENTINEL);
-        let copy = gpfifo::ce_blit(
-            ce, back_va, sc_va, sc_pitch, sc_h,
-            memory.shared_va + shared_page::DANCE_SEMAPHORE_AT, SENTINEL);
-        let before = words.len();
-        words.extend_from_slice(&fence_words);
-        words.extend_from_slice(&copy);
-        for (n, w) in words.iter().enumerate().skip(before) {
-            if *w == SENTINEL {
-                payload_slots.push(n);
-            }
-        }
-        // The draw's payload, the fence's, and the copy's: three.
-        if payload_slots.len() != 3 {
-            crate::println!("      the frame stream's patch points did \
-                not line up; the dance stays home.");
-            return false;
-        }
-        poll_at = shared_page::DANCE_SEMAPHORE_AT;
-    }
-    let offset = (shared_page::SCANOUT_DRAW_PUSH_AT - 4096) as usize;
-    if offset + words.len() * 4 > 4096 {
-        crate::println!("      the frame stream does not fit its page.");
+    let mut compose = clear.to_vec();
+    compose.extend_from_slice(&draw::stream(&triangle));
+    let compose_payload_at = compose.len() - 2;
+    let compose_offset = (shared_page::SCANOUT_DRAW_PUSH_AT - 4096) as usize;
+    if compose_offset + compose.len() * 4 > 4096 {
+        crate::println!("      the compose stream does not fit its page.");
         return false;
     }
-    let push_va = memory.shared_va + shared_page::SCANOUT_DRAW_PUSH_AT;
+
+    // The present, once: a fence on the draw's semaphore - belt and
+    // braces, the processor also waits - then the copy and its own
+    // signature. It reuses the one-shot draw's slice of the page,
+    // which has done its work by now.
+    let mut present = ::alloc::vec::Vec::new();
+    if let Some((back_va, ce)) = blit {
+        present.extend_from_slice(&gpfifo::acquire(
+            memory.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT, 0));
+        present.extend_from_slice(&gpfifo::ce_blit(
+            ce, back_va, sc_va, sc_pitch, sc_h,
+            memory.shared_va + shared_page::DANCE_SEMAPHORE_AT, 0));
+    }
+    // acquire's payload is its fourth word; the copy's is the
+    // fifteenth of its own seventeen.
+    let present_payloads = [3usize, 6 + 14];
 
     let base = memory.shared.at.as_mut_ptr::<u8>();
     let push2 = memory.push2.at.as_mut_ptr::<u8>();
     let userd = memory.userd.at.as_mut_ptr::<u8>();
 
-    // The triangle's reach: 0.7 of the screen's height, the x extent
-    // scaled by the aspect so the orbit looks like a circle rather
-    // than the NDC square stretched to the panel.
+    // One more submission on the already-running channel, wrapping
+    // the ring as it goes.
+    let fire = |words: &[u32], page_offset: usize, sem_at: u64,
+                payload: u32| -> bool {
+        let push_va = memory.shared_va + 4096 + page_offset as u64;
+        unsafe {
+            let push = push2.add(page_offset) as *mut u32;
+            for (n, word) in words.iter().enumerate() {
+                core::ptr::write_volatile(push.add(n), *word);
+            }
+            core::ptr::write_volatile(
+                base.add(sem_at as usize) as *mut u32, 0);
+            let put = core::ptr::read_volatile(
+                userd.add(gpfifo::GP_PUT) as *const u32);
+            let slot = put % shared_page::RING_ENTRIES;
+            let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
+            let ring = (base.add(shared_page::RING_AT as usize)
+                as *mut u32).add(slot as usize * 2);
+            core::ptr::write_volatile(ring, lo);
+            core::ptr::write_volatile(ring.add(1), hi);
+            fence(Ordering::SeqCst);
+            core::ptr::write_volatile(
+                userd.add(gpfifo::GP_PUT) as *mut u32,
+                (put + 1) % shared_page::RING_ENTRIES);
+            fence(Ordering::SeqCst);
+        }
+        card.write(usermode as u64 + DOORBELL_IN_USERMODE as u64, token);
+        let submitted = crate::time::cycles();
+        loop {
+            let got = unsafe {
+                core::ptr::read_volatile(
+                    base.add(sem_at as usize) as *const u32)
+            };
+            if got == payload {
+                return true;
+            }
+            if crate::time::ms_since(submitted) > 500 {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    };
+
     let aspect = sc_h as f32 / sc_w as f32;
     let began = crate::time::cycles();
-    let mut slowest = 0u64;
-    let mut fastest = u64::MAX;
-    let mut total_us = 0u64;
+    let mut compose_us = 0u64;
+    let mut present_us = 0u64;
     for frame in 0..FRAMES {
         let frame_began = crate::time::cycles();
 
@@ -8549,82 +8597,74 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
                 let sin = crate::audio::sine(a, 360, 32000) as f32 / 32000.0;
                 let cos = crate::audio::sine((a + 90) % 360, 360, 32000)
                     as f32 / 32000.0;
-                let x = cos * 0.7 * aspect;
-                let y = sin * 0.7;
                 core::ptr::write_volatile(
-                    vb.add(corner as usize * 3), x.to_bits());
+                    vb.add(corner as usize * 3),
+                    (cos * 0.7 * aspect).to_bits());
                 core::ptr::write_volatile(
-                    vb.add(corner as usize * 3 + 1), y.to_bits());
+                    vb.add(corner as usize * 3 + 1),
+                    (sin * 0.7).to_bits());
                 core::ptr::write_volatile(
                     vb.add(corner as usize * 3 + 2), 0);
             }
         }
 
         let payload = 0xdac0_0000 | frame;
-        for &at in &payload_slots {
-            words[at] = payload;
+        compose[compose_payload_at] = payload;
+        let t0 = crate::time::cycles();
+        if !fire(&compose, compose_offset,
+                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload) {
+            crate::println!("      frame {} never composed; the dance \
+                stops here.", frame);
+            return false;
         }
-        unsafe {
-            let push = push2.add(offset) as *mut u32;
-            for (n, word) in words.iter().enumerate() {
-                core::ptr::write_volatile(push.add(n), *word);
-            }
-            core::ptr::write_volatile(
-                base.add(shared_page::SCANOUT_DRAW_SEMAPHORE_AT as usize)
-                    as *mut u32, 0);
-            core::ptr::write_volatile(
-                base.add(shared_page::DANCE_SEMAPHORE_AT as usize)
-                    as *mut u32, 0);
-            let put = core::ptr::read_volatile(
-                userd.add(crate::gsp::gpfifo::GP_PUT) as *const u32);
-            let slot = put % shared_page::RING_ENTRIES;
-            let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
-            let ring = (base.add(shared_page::RING_AT as usize)
-                as *mut u32).add(slot as usize * 2);
-            core::ptr::write_volatile(ring, lo);
-            core::ptr::write_volatile(ring.add(1), hi);
-            fence(Ordering::SeqCst);
-            core::ptr::write_volatile(
-                userd.add(crate::gsp::gpfifo::GP_PUT) as *mut u32,
-                (put + 1) % shared_page::RING_ENTRIES);
-            fence(Ordering::SeqCst);
-        }
-        card.write(usermode as u64 + DOORBELL_IN_USERMODE as u64, token);
+        compose_us += crate::time::us_since(t0);
 
-        let submitted = crate::time::cycles();
-        loop {
-            let got = unsafe {
-                core::ptr::read_volatile(
-                    base.add(poll_at as usize) as *const u32)
-            };
-            if got == payload {
-                break;
+        if !present.is_empty() {
+            // The finished frame waits for the beam to leave.
+            if let Some(h) = head {
+                let waited = crate::time::cycles();
+                while !vblank::pulse(card, h) {
+                    if crate::time::ms_since(waited) > 50 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
             }
-            if crate::time::ms_since(submitted) > 500 {
-                crate::println!("      frame {} never retired; the dance \
-                    stops here.", frame);
+            for &at in &present_payloads {
+                present[at] = payload;
+            }
+            let t1 = crate::time::cycles();
+            if !fire(&present, 0, shared_page::DANCE_SEMAPHORE_AT,
+                     payload) {
+                crate::println!("      frame {} never presented; the \
+                    dance stops here.", frame);
                 return false;
             }
-            core::hint::spin_loop();
-        }
-        let took = crate::time::us_since(submitted);
-        slowest = slowest.max(took);
-        fastest = fastest.min(took);
-        total_us += took;
-
-        // Hold the beat: sixty a second, not as-fast-as-possible.
-        while crate::time::ms_since(frame_began) < 16 {
-            core::hint::spin_loop();
+            present_us += crate::time::us_since(t1);
+        } else {
+            // Unsynced and unbuffered: hold sixty a second by the
+            // clock instead.
+            while crate::time::ms_since(frame_began) < 16 {
+                core::hint::spin_loop();
+            }
         }
     }
     let elapsed_ms = crate::time::ms_since(began).max(1);
-    crate::println!("      {} frames in {} ms - {} a second on screen, \
-        and the hardware took {} us a frame on average ({} fastest, {} \
-        slowest): room for {} a second unpaced. The pipeline has a \
-        heartbeat.", FRAMES, elapsed_ms,
-        (FRAMES as u64 * 1000) / elapsed_ms,
-        total_us / FRAMES as u64, fastest, slowest,
-        1_000_000 / (total_us / FRAMES as u64).max(1));
+    let fps = (FRAMES as u64 * 1000) / elapsed_ms;
+    crate::println!("      {} frames in {} ms - {} a second{}. Composing \
+        took {} us a frame, presenting {} us.", FRAMES, elapsed_ms, fps,
+        if head.is_some() {
+            " paced by the panel's own blank, which makes that number \
+             the panel's refresh rate, measured"
+        } else {
+            ""
+        },
+        compose_us / FRAMES as u64,
+        if FRAMES > 0 && !present.is_empty() {
+            present_us / FRAMES as u64
+        } else {
+            0
+        });
     true
 }
 
