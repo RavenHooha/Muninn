@@ -1,4 +1,4 @@
-//! FAT32, read-only.
+//! FAT32.
 //!
 //! Chosen for being ugly and universal. Every machine can already read
 //! it, which means a disk written here can be read by the laptop it came
@@ -411,8 +411,18 @@ impl Fat {
         }
 
         // And only now the record that makes it visible.
-        let displaced = self.put_entry(dev, dir, &base, &ext,
-                                       chain[0], data.len() as u32, 0x20)?;
+        let Some(displaced) = self.put_entry(dev, dir, &base, &ext,
+                                             chain[0], data.len() as u32,
+                                             0x20)
+        else {
+            // The chain is nobody's if the directory never learned of
+            // it. Without this, every failed create leaked its
+            // clusters - the stick carries a little row of orphaned
+            // end-of-chain markers from the days when it happened
+            // twice a boot.
+            self.release(dev, chain[0]);
+            return None;
+        };
 
         // The clusters the old copy of this file used are nobody's now.
         // Without this, rewriting the same file every boot leaks a
@@ -499,8 +509,34 @@ impl Fat {
             }
             match self.next(dev, c) {
                 Some(n) => c = n,
-                // The root is full and extending it is another job.
-                None => return None,
+                None => {
+                    // The directory is out of slots. It grows the way
+                    // any file does: one more cluster on its chain.
+                    //
+                    // This used to be refused as "another job", and
+                    // the refusal stayed invisible until the stick's
+                    // root crossed exactly one cluster of records -
+                    // then every create failed while every replace
+                    // worked, for days of verdict tables, and the
+                    // first unrelated Windows copy that grew the
+                    // directory "fixed" it. A full directory is not
+                    // an error; it is Tuesday.
+                    let hint = self.free_hint(dev);
+                    let grown = self.find_free(dev, hint)?;
+                    if !self.set_entry(dev, grown, END) {
+                        return None;
+                    }
+                    // Zeroed before it is linked: a fresh directory
+                    // cluster holding stale bytes is a directory full
+                    // of ghost records.
+                    if !self.write_cluster(dev, grown, &[])
+                        || !self.set_entry(dev, c, grown)
+                    {
+                        self.set_entry(dev, grown, 0);
+                        return None;
+                    }
+                    c = grown;
+                }
             }
         }
     }

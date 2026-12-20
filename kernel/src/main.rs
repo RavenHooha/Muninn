@@ -5505,8 +5505,42 @@ fn file_writes() {
         let _ = vfs::remove("FULLDIR");
     }
 
+    // A directory must grow past its first cluster. The boot stick's
+    // root crossed exactly one cluster of records one night and every
+    // create started failing while every replace worked - it sat in
+    // the verdict table for days as "append could not create", and an
+    // unrelated Windows copy that happened to grow the directory
+    // "fixed" it. So: more records than one 4 KiB cluster holds,
+    // every one placed, every one listed, every one removed.
+    if vfs::mkdir("GROWDIR").is_some() {
+        let mut placed = 0u32;
+        for n in 0..140u32 {
+            let name = alloc::format!("GROWDIR/F{:03}.X", n);
+            if vfs::write(&name, b"x").is_some() {
+                placed += 1;
+            }
+        }
+        let mut listed = 0usize;
+        while vfs::entry("GROWDIR", listed).is_some() {
+            listed += 1;
+        }
+        for n in 0..140u32 {
+            let name = alloc::format!("GROWDIR/F{:03}.X", n);
+            let _ = vfs::remove(&name);
+        }
+        let _ = vfs::remove("GROWDIR");
+        if placed != 140 || listed != 140 {
+            serial_println!("  {} of 140 placed, {} listed", placed, listed);
+            check::record("files can be changed", false,
+                          "a directory would not grow past its first cluster");
+            return;
+        }
+        serial_println!("  a directory grew to hold 140 records");
+    }
+
     check::record("files can be changed", true,
-                  "appended, emptied, renamed and deleted, and refused a full directory");
+                  "appended, emptied, renamed and deleted, refused a full \
+                   directory, and grew one past its first cluster");
 }
 
 /// Checks the C runtime against what the standard says it produces.
