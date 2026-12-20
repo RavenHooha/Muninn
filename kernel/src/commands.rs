@@ -8003,19 +8003,15 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
     }
 }
 
-/// One more submission on a channel that is already scheduled.
-///
-/// Writes a method stream into its slice of the two pushbuffer pages,
-/// points the next free ring entry at it, advances GPPut by one, rings
-/// the doorbell, and watches one semaphore with the MMU-fault latch
-/// running. Returns how long retirement took, or `None` with the
-/// diagnosis printed. `quiet` defers the success-path prints: a
-/// println scrolls the console, and a scroll rewrites the very pixels
-/// some callers go on to verify.
-fn submit_on_the_channel(card: &crate::nvidia::Card, memory: &ChannelMemory,
-                         usermode: u32, token: u32, words: &[u32],
-                         push_at: u64, sem_at: u64, payload: u32,
-                         what: &str, quiet: bool) -> Option<u64> {
+/// The submission half: write a method stream into its slice of the
+/// two pushbuffer pages, zero its semaphore, point the next free ring
+/// entry at it, advance GPPut, ring the doorbell. Returns the cycle
+/// reading at the doorbell, for whoever waits - the spinner below, or
+/// a sleeper with the non-stall interrupt armed.
+fn push_on_the_channel(card: &crate::nvidia::Card, memory: &ChannelMemory,
+                       usermode: u32, token: u32, words: &[u32],
+                       push_at: u64, sem_at: u64, what: &str,
+                       quiet: bool) -> Option<u64> {
     use crate::gsp::gpfifo;
     use core::sync::atomic::{fence, Ordering};
 
@@ -8062,7 +8058,27 @@ fn submit_on_the_channel(card: &crate::nvidia::Card, memory: &ChannelMemory,
         crate::println!("      GPPut {} -> {}, doorbell rung: {} words for \
             {}", slot, slot + 1, words.len(), what);
     }
-    let began = crate::time::cycles();
+    Some(crate::time::cycles())
+}
+
+/// One more submission on a channel that is already scheduled.
+///
+/// Writes a method stream into its slice of the two pushbuffer pages,
+/// points the next free ring entry at it, advances GPPut by one, rings
+/// the doorbell, and watches one semaphore with the MMU-fault latch
+/// running. Returns how long retirement took, or `None` with the
+/// diagnosis printed. `quiet` defers the success-path prints: a
+/// println scrolls the console, and a scroll rewrites the very pixels
+/// some callers go on to verify.
+fn submit_on_the_channel(card: &crate::nvidia::Card, memory: &ChannelMemory,
+                         usermode: u32, token: u32, words: &[u32],
+                         push_at: u64, sem_at: u64, payload: u32,
+                         what: &str, quiet: bool) -> Option<u64> {
+    use crate::gsp::gpfifo;
+    let began = push_on_the_channel(card, memory, usermode, token, words,
+                                    push_at, sem_at, what, quiet)?;
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    let userd = memory.userd.at.as_mut_ptr::<u8>();
     let mut mmu_seen = false;
     loop {
         let got = unsafe {
@@ -9043,6 +9059,160 @@ fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
     }
 }
 
+/// The first sleep this kernel takes on the card's word.
+///
+/// Everything the GPU has done so far was waited for by a spinning
+/// read: a core held hostage per frame. The non-stalling interrupt is
+/// the other half of the semaphore - a release that also raises the
+/// engine's vector, a handler that wakes, a thread that sleeps. The
+/// firmware's table named the vectors at boot; nothing anywhere says
+/// which of them a given channel's releases raise, so every one is
+/// armed and the counters say afterwards which fired.
+///
+/// Two legs, one per engine: a real copy whose launch asks for the
+/// non-blocking interrupt, then a clear whose report carries AWAKEN.
+/// Both waits arm before they check and sleep after - a wake landing
+/// between the two cancels the sleep instead of being lost - and the
+/// sleep's own 1 ms backstop turns a wake that never comes into a slow
+/// poll. Memory stays the authority; the interrupt is only the alarm
+/// clock.
+fn a_wake_instead_of_a_wait(card: &crate::nvidia::Card,
+                            memory: &ChannelMemory, usermode: u32,
+                            token: u32, gr_class_engine: u32,
+                            ce_class_engine: Option<u32>) -> bool {
+    use core::sync::atomic::Ordering;
+    use crate::gsp::gpfifo;
+
+    let (Some(back_va), Some(ce), Some((sc_va, sc_pitch, _, sc_h))) =
+        (memory.back, ce_class_engine, memory.scanout)
+    else {
+        return true;
+    };
+
+    // The vectors the table listed. None stashed means the table call
+    // never ran - the emulator - or was refused; either way there is
+    // nothing to arm and nothing to prove.
+    let mut listed: [usize; 16] = [0; 16];
+    let mut n = 0;
+    for slot in NON_STALL_VECTORS.iter() {
+        let v = slot.load(Ordering::SeqCst);
+        if v != 0 && n < listed.len() {
+            listed[n] = v as usize - 1;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return true;
+    }
+    let vectors = &listed[..n];
+
+    crate::println!("    a wake instead of a wait: {} non-stalling \
+        vector(s) armed, and this thread will sleep on the card's word",
+        n);
+    for &v in vectors {
+        crate::nvintr::wake_on(v);
+        crate::nvintr::arm(v);
+    }
+    let mut before = [0u64; 16];
+    for (i, &v) in vectors.iter().enumerate() {
+        before[i] = crate::nvintr::events(v);
+    }
+
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    let wait_asleep = |sem_at: u64, payload: u32, began: u64,
+                       what: &str| -> Option<(u64, u32)> {
+        let mut sleeps = 0u32;
+        loop {
+            crate::thread::arm(crate::thread::Wait::Gpu);
+            let got = unsafe {
+                core::ptr::read_volatile(
+                    base.add(sem_at as usize) as *const u32)
+            };
+            if got == payload {
+                crate::thread::disarm();
+                return Some((crate::time::us_since(began), sleeps));
+            }
+            if crate::time::ms_since(began) > 3000 {
+                crate::thread::disarm();
+                crate::println!("      {} never signalled: its semaphore \
+                    reads {:#010x} after 3000 ms.", what, got);
+                what_the_mmu_faulted_on(card);
+                return None;
+            }
+            crate::thread::sleep();
+            sleeps += 1;
+        }
+    };
+
+    // The copy engine, asked to interrupt: a real copy, scanout to
+    // back buffer, nothing the eye can see.
+    let sem = shared_page::SCANOUT_SEMAPHORE_AT;
+    let words = gpfifo::ce_blit_awaken(
+        ce, sc_va, back_va, sc_pitch, sc_h,
+        memory.shared_va + sem, 0xa3a3_0001);
+    let Some(began) = push_on_the_channel(
+        card, memory, usermode, token, &words,
+        shared_page::SCANOUT_DRAW_PUSH_AT, sem, "the awakened copy",
+        false)
+    else {
+        return false;
+    };
+    let Some((copy_us, copy_sleeps)) =
+        wait_asleep(sem, 0xa3a3_0001, began, "the awakened copy")
+    else {
+        return false;
+    };
+
+    // Graphics, asked to awaken: a small clear in the back buffer's
+    // corner, its report flagged.
+    let words = gpfifo::gr_clear_awaken(
+        gr_class_engine,
+        &gpfifo::ClearTarget { va: back_va, pitch: sc_pitch,
+                               height: sc_h },
+        (0, 0, 64, 64), [0, 0, 0, 0x3f80_0000],
+        memory.shared_va + sem, 0xa3a3_0002);
+    let Some(began) = push_on_the_channel(
+        card, memory, usermode, token, &words,
+        shared_page::SCANOUT_DRAW_PUSH_AT, sem, "the awakened clear",
+        false)
+    else {
+        return false;
+    };
+    let Some((clear_us, clear_sleeps)) =
+        wait_asleep(sem, 0xa3a3_0002, began, "the awakened clear")
+    else {
+        return false;
+    };
+
+    // The verdict is in the counters: a semaphore that signalled while
+    // every armed vector stayed quiet was the backstop poll working,
+    // not the interrupt.
+    let mut fired = 0u64;
+    for (i, &v) in vectors.iter().enumerate() {
+        let d = crate::nvintr::events(v).saturating_sub(before[i]);
+        if d != 0 {
+            crate::println!("      vector {} (leaf {} bit {}) fired {} \
+                time(s)", v, crate::nvintr::leaf_of(v),
+                crate::nvintr::bit_of(v).trailing_zeros(), d);
+            fired += d;
+        }
+    }
+    crate::println!("      the copy: {} us from doorbell to its word, \
+        {} sleep(s); the clear: {} us, {} sleep(s)",
+        copy_us, copy_sleeps, clear_us, clear_sleeps);
+    if fired == 0 {
+        crate::println!("      no armed vector fired - both waits were \
+            served by the sleep's 1 ms backstop. The fallback works; \
+            the interrupt does not, and that is the finding.");
+        return false;
+    }
+    crate::println!("      **the card can wake this kernel.** A release \
+        that interrupts, a handler that wakes, a thread that slept \
+        instead of spinning - a compositor no longer has to hold a \
+        core to hold a frame.");
+    true
+}
+
 /// The pointer, drawn: a classic arrow, 12 by 18 cells in a 16 by 24
 /// R,G,B,A image, black outline around a white fill, transparent
 /// elsewhere. The sampler scales it on the way to the glass, so the
@@ -10009,6 +10179,9 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                                 good &= draw_a_textured_quad(
                                     card, memory, usermode, token, id);
                                 good &= first_desktop_frame(
+                                    card, memory, usermode, token, id,
+                                    class_engine);
+                                good &= a_wake_instead_of_a_wait(
                                     card, memory, usermode, token, id,
                                     class_engine);
                                 good &= dance(card, memory, usermode,
@@ -11933,6 +12106,24 @@ static GSP_VECTOR: core::sync::atomic::AtomicU32 =
 /// reasons.
 static TREE_DEVICE: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
+
+/// The non-stalling vectors the firmware's table listed, deduplicated,
+/// plus one each so zero means an empty slot. Stashed when the table is
+/// read during boot, armed when something first wants to sleep on the
+/// card instead of spinning at it.
+static NON_STALL_VECTORS: [core::sync::atomic::AtomicU32; 16] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 16];
+
+/// What the interrupt tree's handler is registered as: the generic
+/// service pass, then the one thing the tree module cannot do itself -
+/// it also runs hosted against a register model, where there is no
+/// scheduler - turning a wake-marked delivery into a scheduler wake.
+fn gpu_interrupt() {
+    crate::nvintr::serviced();
+    if crate::nvintr::take_wake() {
+        crate::thread::wake(crate::thread::Wait::Gpu);
+    }
+}
 /// Whether the firmware's vector was armed before the firmware ran.
 static ARMED_EARLY: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
@@ -12022,7 +12213,7 @@ fn bring_up_the_tree(card: &crate::nvidia::Card, d: &crate::pci::Device)
     }
     crate::nvintr::quieten();
 
-    let Some(vector) = crate::interrupts::claim_vector(crate::nvintr::serviced)
+    let Some(vector) = crate::interrupts::claim_vector(gpu_interrupt)
     else {
         crate::println!("    no host interrupt vector free - the tree is \
             readable but nothing can be delivered.");
@@ -12363,6 +12554,22 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
         for v in [e.stall, e.non_stall] {
             if (v as usize) < nvintr::VECTORS && !known.contains(&(v as usize)) {
                 known.push(v as usize);
+            }
+        }
+        // The non-stalling ones, kept for whoever first wants to sleep
+        // on the card: the firmware never says which of these a
+        // channel's releases raise, so the sleeper arms them all and
+        // the counters say afterwards which one fired.
+        if (e.non_stall as usize) < nvintr::VECTORS {
+            use core::sync::atomic::Ordering;
+            let keep = e.non_stall + 1;
+            for slot in NON_STALL_VECTORS.iter() {
+                match slot.compare_exchange(0, keep, Ordering::SeqCst,
+                                            Ordering::SeqCst) {
+                    Ok(_) => break,
+                    Err(held) if held == keep => break,
+                    Err(_) => continue,
+                }
             }
         }
         if e.engine == nvintr::ENGINE_GSP {

@@ -4894,6 +4894,12 @@ pub mod gpfifo {
     pub const GR_REPORT_SEMAPHORE_A: u32 = 0x1b00;
     pub const GR_REPORT_D_RELEASE_ONE_WORD: u32 = 0x1000_f000;
 
+    /// The same release with AWAKEN at bit 20: the report also raises
+    /// the engine's non-stalling interrupt, so a sleeping waiter is
+    /// woken instead of a spinning one noticing.
+    pub const GR_REPORT_D_RELEASE_AWAKEN: u32 =
+        GR_REPORT_D_RELEASE_ONE_WORD | (1 << 20);
+
     pub fn gr_release(class_engine_id: u32, semaphore_va: u64,
                       payload: u32) -> [u32; 7] {
         [
@@ -5017,6 +5023,18 @@ pub mod gpfifo {
         ]
     }
 
+    /// The same clear whose report also interrupts: word 36 - the
+    /// REPORT_SEMAPHORE_D - gains AWAKEN, nothing else moves. Kept as
+    /// a delegate so the two cannot drift apart.
+    pub fn gr_clear_awaken(class_engine_id: u32, target: &ClearTarget,
+                           clip: (u32, u32, u32, u32), rgba: [u32; 4],
+                           semaphore_va: u64, payload: u32) -> [u32; 37] {
+        let mut words = gr_clear(class_engine_id, target, clip, rgba,
+                                 semaphore_va, payload);
+        words[36] = GR_REPORT_D_RELEASE_AWAKEN;
+        words
+    }
+
     /// Where the two ring pointers live inside USERD. `GPGet` the
     /// hardware's, read-only to us; `GPPut` ours. Both are entry
     /// indices, not byte offsets.
@@ -5087,6 +5105,11 @@ pub mod gpfifo {
     pub const CE_LAUNCH_BLIT: u32 = 2 | (1 << 2) | (1 << 3) | (1 << 7)
         | (1 << 8) | (1 << 9);
 
+    /// The same launch with INTERRUPT_TYPE at 6:5 = NON_BLOCKING(2):
+    /// the copy's completion also raises the engine's non-stalling
+    /// interrupt.
+    pub const CE_LAUNCH_BLIT_AWAKEN: u32 = CE_LAUNCH_BLIT | (2 << 5);
+
     pub fn ce_blit(class_engine_id: u32, src_va: u64, dst_va: u64,
                    pitch: u32, lines: u32, semaphore_va: u64,
                    payload: u32) -> [u32; 17] {
@@ -5109,6 +5132,17 @@ pub mod gpfifo {
             header(CE_LAUNCH, 1, COPY_SUBCHANNEL),
             CE_LAUNCH_BLIT,
         ]
+    }
+
+    /// The same blit whose completion also interrupts: word 16 - the
+    /// launch - gains NON_BLOCKING, nothing else moves.
+    pub fn ce_blit_awaken(class_engine_id: u32, src_va: u64, dst_va: u64,
+                          pitch: u32, lines: u32, semaphore_va: u64,
+                          payload: u32) -> [u32; 17] {
+        let mut words = ce_blit(class_engine_id, src_va, dst_va, pitch,
+                                lines, semaphore_va, payload);
+        words[16] = CE_LAUNCH_BLIT_AWAKEN;
+        words
     }
 
     /// The eight words that ask the copy engine itself to write a
@@ -6173,6 +6207,14 @@ pub fn check_the_layouts() {
            "offsets split, both pitches, line length and count, the \
             completion semaphore, and a non-pipelined pitch-to-pitch \
             multi-line launch with flush and release");
+    let awakened = gpfifo::ce_blit_awaken(0x0001_c7b5, 0x80_0000_0000,
+                                          0x50_0000_0000, 16384, 1440,
+                                          0x20_0000_0890, 0xdac0_0007);
+    record("an awakened blit differs only in its launch",
+           awakened[16] == 0x3ce && awakened[..16] == blit[..16],
+           "INTERRUPT_TYPE 6:5 = NON_BLOCKING(2) joins the launch word - \
+            0x38e to 0x3ce - so the completion also raises the copy \
+            engine's non-stalling vector; every other word is the blit's");
 
     // The clear stream, against an independently computed expectation -
     // every header worked out by hand from the method addresses in
@@ -6202,6 +6244,17 @@ pub fn check_the_layouts() {
             byte pitch, A8R8G8B8, LAYOUT_PITCH, one layer - no depth, no \
             anti-alias, render forced on, RGBA clear, then the report \
             semaphore ordered behind it all");
+    let awakened = gpfifo::gr_clear_awaken(
+        0x0001_c797,
+        &gpfifo::ClearTarget { va: 0x40_0000_0000, pitch: 1024, height: 256 },
+        (0, 0, 256, 256),
+        [0, 0x3f80_0000, 0, 0x3f80_0000],
+        0x20_0000_0830, 0xc1ea_0001);
+    record("an awakened clear differs only in its report",
+           awakened[36] == 0x1010_f000 && awakened[..36] == clear[..36],
+           "AWAKEN at bit 20 joins REPORT_SEMAPHORE_D - 0x1000f000 to \
+            0x1010f000 - so the release also raises graphics' \
+            non-stalling vector; every other word is the clear's");
 
     // ---- the draw stream ------------------------------------------------
     //

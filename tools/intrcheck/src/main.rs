@@ -323,6 +323,31 @@ block\n");
         !nvintr::start(WINDOW, 0x1000),
         format!("needs {:#x}", nvintr::LEAF_TRIGGER + 4));
 
+    // ---- wake marks ----------------------------------------------------
+    //
+    // A wake-marked vector's delivery raises the flag the host wrapper
+    // turns into a scheduler wake; an unmarked one does not, and the
+    // flag reads once per taking.
+    bring_up();
+    nvintr::arm(GSP);
+    nvintr::wake_on(GSP);
+    model::with(|b| b.top_enabled = 0xf);
+    model::firmware_signals();
+    deliver();
+    let first = nvintr::take_wake();
+    let second = nvintr::take_wake();
+    check("a wake-marked delivery raises the flag once",
+        first && !second,
+        format!("first take {}, second take {}", first, second));
+    bring_up();
+    nvintr::arm(GSP);
+    model::with(|b| b.top_enabled = 0xf);
+    model::firmware_signals();
+    deliver();
+    check("an unmarked delivery does not",
+        !nvintr::take_wake(),
+        "the same vector, serviced without the mark".to_string());
+
     // ---- the arithmetic ------------------------------------------------
     let mapping_ok = (0..nvintr::VECTORS).all(|v| {
         let (l, b) = (nvintr::leaf_of(v), nvintr::bit_of(v));

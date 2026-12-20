@@ -206,6 +206,16 @@ static LIMIT: AtomicU64 = AtomicU64::new(0);
 /// taking something that is not ours.
 static OWNED: [AtomicU32; LEAVES] = [const { AtomicU32::new(0) }; LEAVES];
 
+/// Vectors whose firing should wake sleeping threads, as leaf masks.
+/// The handler cannot call into the scheduler itself - this module
+/// also runs hosted, against the model, where there is no scheduler -
+/// so it raises `WOKE` and whoever registered the host vector turns
+/// that into a wake after `serviced` returns.
+static WAKE: [AtomicU32; LEAVES] = [const { AtomicU32::new(0) }; LEAVES];
+
+/// Set by the handler when a wake-marked vector fired this pass.
+static WOKE: AtomicU32 = AtomicU32::new(0);
+
 /// How many times each vector has been serviced.
 static COUNTS: [AtomicU64; VECTORS] = [const { AtomicU64::new(0) }; VECTORS];
 
@@ -471,6 +481,9 @@ pub fn serviced() {
             if ours == 0 {
                 continue;
             }
+            if ours & WAKE[leaf_index].load(Ordering::Relaxed) != 0 {
+                WOKE.store(1, Ordering::Release);
+            }
             let mut bits = ours;
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
@@ -555,7 +568,9 @@ pub fn quieten() {
         // can be compared without a missing line to account for.
         write_at(w, leaf_en_set(index), 0);
         OWNED[index].store(0, Ordering::Relaxed);
+        WAKE[index].store(0, Ordering::Relaxed);
     }
+    WOKE.store(0, Ordering::Relaxed);
     STORMED.store(0, Ordering::Relaxed);
     EMPTY_IN_A_ROW.store(0, Ordering::Relaxed);
     IN_WINDOW.store(0, Ordering::Relaxed);
@@ -563,6 +578,21 @@ pub fn quieten() {
     REARM_AT.store(0, Ordering::Relaxed);
     RETRIGGER_AT.store(0, Ordering::Relaxed);
     write_at(w, TOP_EN_SET, ALL_SUBTREES);
+}
+
+/// Mark a vector as one whose firing wakes sleeping threads. Arming is
+/// separate and still required; this only adds the wake on delivery.
+pub fn wake_on(vector: usize) {
+    if vector >= VECTORS {
+        return;
+    }
+    WAKE[leaf_of(vector)].fetch_or(bit_of(vector), Ordering::SeqCst);
+}
+
+/// Whether a wake-marked vector has fired since last asked. Cleared by
+/// the asking, so each delivery produces at most one wake.
+pub fn take_wake() -> bool {
+    WOKE.swap(0, Ordering::AcqRel) != 0
 }
 
 /// Clear a vector if it is latched, then enable it.

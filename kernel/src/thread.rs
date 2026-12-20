@@ -706,6 +706,14 @@ pub enum Wait {
     /// through an interrupt, which is the whole point of giving it a
     /// vector of its own.
     Disk(u16),
+    /// A GPU semaphore release, announced by a non-stall interrupt.
+    ///
+    /// One kind for the whole card on purpose: the waiter re-checks its
+    /// own semaphore word on waking, so memory stays the authority and
+    /// a wake meant for another submission costs one read. Spurious and
+    /// lost wakes are both absorbed by that design plus the sleep
+    /// backstop.
+    Gpu,
     /// A moment, as a reading of the cycle counter. The only wait that
     /// needs no waker - the scheduler compares the clock.
     Until(u64),
@@ -727,6 +735,7 @@ impl Wait {
             Wait::Thread(h) => (3, h.as_u64()),
             Wait::Disk(n) => (4, n as u64),
             Wait::Until(_) => (5, 0),
+            Wait::Gpu => (6, 0),
         };
         (tag << 56) | (subject & 0x00FF_FFFF_FFFF_FFFF)
     }
