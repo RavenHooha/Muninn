@@ -7160,9 +7160,14 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                 }
                 va += pages * 0x1000;
             }
-            // Golden pass: every entry initialises - physical address,
-            // size and aperture all travel.
-            entries[n] = (*id, at, seen, *size, true);
+            // Only the buffers the contract says start zeroed are
+            // *initialised* - physical address, size and aperture
+            // travel. The four global circular buffers go over as a
+            // virtual address alone, even in the golden pass: the
+            // reference GSP client never sets bInitialize on them, and
+            // the firmware refused the whole promote as
+            // INVALID_ARGUMENT when this driver did.
+            entries[n] = (*id, at, seen, *size, *zero);
         }
         crate::println!("      all nine placed; the card's memory now holds \
             a graphics context nobody has built yet.");
@@ -7529,8 +7534,15 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
             && (gr_class_engine.is_none() || gr_at.is_some())
         {
             crate::println!("      every link held, and the last hand on \
-                the pen was the 3D engine's. The GPU does what this kernel \
-                asks, through the machinery games use.");
+                the pen was the {}. The GPU does what this kernel \
+                asks, through the machinery games use.",
+                if gr_class_engine.is_some() {
+                    "3D engine's"
+                } else if class_engine.is_some() {
+                    "copy engine's"
+                } else {
+                    "host's"
+                });
             return true;
         }
         if crate::time::ms_since(began) > 2000 {

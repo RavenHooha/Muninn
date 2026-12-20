@@ -5104,6 +5104,25 @@ pub fn check_the_layouts() {
                && p[e + 30] == 1 && p[e + 31] == 0,
                "physical, virtual, size, vidmem-uncached attr, id, \
                 initialise set, nonmapped clear when a VA travels");
+
+        // The global circular buffers go over as a virtual address
+        // alone - the reference client leaves physical, size and
+        // attribute at zero when initialise is clear, and the firmware
+        // refused the promote outright when this driver filled them.
+        control::gr::entry(&mut p, 2, control::gr::ID_PAGEPOOL, 0x1234_5000,
+                           0x30_0001_0000, 0x20000, false);
+        let w2 = |at: usize| u32::from_le_bytes(
+            p[at..at + 4].try_into().unwrap());
+        let l2 = |at: usize| u64::from_le_bytes(
+            p[at..at + 8].try_into().unwrap());
+        let e2 = control::gr::P_ENTRIES + 2 * control::gr::E_BYTES;
+        record("a buffer not initialised travels as a VA alone",
+               l2(e2) == 0 && l2(e2 + 8) == 0x30_0001_0000 && l2(e2 + 16) == 0
+               && w2(e2 + 24) == 0
+               && p[e2 + 28] == control::gr::ID_PAGEPOOL as u8
+               && p[e2 + 30] == 0 && p[e2 + 31] == 0,
+               "no physical, no size, no attr; just the address, the id, \
+                and both flags clear");
     }
 
     let engine = gpfifo::engine_release(0x0001_c7b5, 0x20_0000_0810,
