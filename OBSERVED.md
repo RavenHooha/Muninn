@@ -1230,3 +1230,31 @@ on this hardware, all first-boot. Today began with the triangle
 still unproven; it ends with the toolkit whole, vsync at the
 panel's measured 165 Hz, and the specs for BAR1, page flipping,
 non-stall interrupts and the road to the game banked behind it.
+
+## The first desktop frame (2026-12-21, builds 6623858, d613f2f)
+
+A wallpaper the kernel shaded - charcoal-indigo into warm
+near-black - a slate window border, and inside the border the
+machine's own console, captured as a texture and drawn as a window.
+Composed in the back buffer, presented behind the beam, held five
+seconds, verdicts scrolling in after.
+
+The first boot shipped it with a lie in the glass: the window showed
+red things blue. The scanout is A8R8G8B8 - bytes B,G,R,A - and its
+TIC used the identity sources that suit the R,G,B,A test images, so
+the sampler sat red in blue's seat. The probes passed anyway,
+because they checked only the directly-drawn wallpaper and border;
+the sampled content was graded by eye, and the eye objected.
+
+Two commits answered. The console's TIC now swaps its red and blue
+sources (one dword, 0x58d24908 to 0x54e24908), and the frame stamps
+a red block onto the scanout before capturing it, then probes the
+presented glass where the window maps that block. Second boot: the
+witness came back 0xffff0000 exactly - red still red through the
+sampler - and the console sat in its window in true color.
+
+Facts pinned: an A8R8G8B8 render target or scanout must be sampled
+with X and Z sources exchanged; a zero-FAIL boot only vouches for
+what a probe actually reads, so every new path through the GPU gets
+a witness a probe can check - eyes are the last check, not the only
+one.
