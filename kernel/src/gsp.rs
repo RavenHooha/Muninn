@@ -4079,6 +4079,22 @@ pub mod static_config {
     pub const L2_CACHE_SIZE: usize = 1776;
     pub const GPU_NAME: usize = 1820;
     pub const GPU_SHORT_NAME: usize = 1884;
+
+    /// The firmware's own three handles, for internal controls.
+    ///
+    /// Some controls - the context-buffer sizes among them - are
+    /// "internal": the firmware serves them only to the client it made
+    /// for itself at boot, and it names that client, device and
+    /// subdevice here in the static info rather than anywhere else.
+    /// The offsets are computed from the struct at 535.113.01 and
+    /// pinned by two measurements: `gpuNameString` lands at 1820,
+    /// which is where this card's name has been read from every boot,
+    /// and the whole struct comes to 2168, which is the reply length
+    /// every boot has observed.
+    pub const INTERNAL_CLIENT: usize = 2152;
+    pub const INTERNAL_DEVICE: usize = 2156;
+    pub const INTERNAL_SUBDEVICE: usize = 2160;
+
     pub const IS_MOBILE: usize = 2084;
     pub const BAR1_PDE_BASE: usize = 2088;
     pub const BAR2_PDE_BASE: usize = 2096;
@@ -4315,6 +4331,129 @@ pub mod control {
             out[HVASPACE..HVASPACE + 4]
                 .copy_from_slice(&vaspace.to_le_bytes());
             Some(BYTES)
+        }
+    }
+
+    /// The graphics engine's context machinery, over two controls.
+    ///
+    /// A graphics channel does not run on goodwill: before the first
+    /// `AMPERE_B` object can exist, the *client* must allocate every
+    /// context buffer the engine will ever touch - the firmware
+    /// allocates none of them - and tell the firmware where they are.
+    /// The firmware then builds the golden context image itself, on
+    /// the first 3D-class allocation, with no FECS methods and no
+    /// submitted work from this side. Two controls carry the whole
+    /// arrangement.
+    pub mod gr {
+        /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO`.
+        ///
+        /// Internal: the firmware answers it only on its own internal
+        /// subdevice, whose handle rides in the static info at 2160.
+        /// The reply is 8 engines x 25 buffers x {size, alignment} -
+        /// 1600 bytes - and GR0 is engine 0. An entry of 0 or
+        /// 0xffffffff means "no such buffer on this part".
+        pub const CONTEXT_BUFFERS_INFO: u32 = 0x2080_0a32;
+        pub const INFO_BYTES: usize = 1600;
+        /// Within engine 0: buffer index `i` sits at `i * 8`.
+        pub fn info(reply: &[u8], index: usize) -> Option<(u32, u32)> {
+            let at = index * 8;
+            let size = reply.get(at..at + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)?;
+            let align = reply.get(at + 4..at + 8)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)?;
+            Some((size, align))
+        }
+
+        /// Indices into that table, from `ctrl0080fifo.h`'s
+        /// `ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_*`.
+        pub const IDX_MAIN: usize = 0x00;
+        pub const IDX_PATCH: usize = 0x10;
+        pub const IDX_BUNDLE_CB: usize = 0x11;
+        pub const IDX_PAGEPOOL: usize = 0x0d;
+        pub const IDX_ATTRIBUTE_CB: usize = 0x13;
+        pub const IDX_RTV_CB: usize = 0x14;
+        pub const IDX_FECS_EVENT: usize = 0x17;
+        pub const IDX_PRIV_ACCESS: usize = 0x18;
+
+        /// `NV2080_CTRL_CMD_GPU_PROMOTE_CTX` - handing the buffer list
+        /// over. Issued on **our own subdevice**, naming the channel.
+        pub const PROMOTE_CTX: u32 = 0x2080_012b;
+        /// 0x30 of header, then sixteen 32-byte entries.
+        pub const PROMOTE_BYTES: usize = 0x30 + 16 * 32;
+        pub const P_ENGINE_TYPE: usize = 0x00;
+        pub const P_HCHANCLIENT: usize = 0x0c;
+        pub const P_HOBJECT: usize = 0x10;
+        pub const P_ENTRY_COUNT: usize = 0x28;
+        pub const P_ENTRIES: usize = 0x30;
+
+        /// One entry: where a buffer is, physically and virtually.
+        pub const E_PHYS: usize = 0x00;
+        pub const E_VIRT: usize = 0x08;
+        pub const E_SIZE: usize = 0x10;
+        pub const E_PHYS_ATTR: usize = 0x18;
+        pub const E_BUFFER_ID: usize = 0x1c;
+        pub const E_INIT: usize = 0x1e;
+        pub const E_NONMAPPED: usize = 0x1f;
+        pub const E_BYTES: usize = 32;
+
+        /// physAttr: aperture in bits 1:0 (VIDMEM 0), GPU_CACHEABLE_NO
+        /// at bit 2 - the value the reference stack passes for every
+        /// vidmem context buffer.
+        pub const ATTR_VIDMEM_UNCACHED: u32 = 4;
+
+        /// The PROMOTE buffer ids, from `ctrl2080gpu.h`.
+        pub const ID_MAIN: u16 = 0;
+        pub const ID_PATCH: u16 = 2;
+        pub const ID_BUNDLE_CB: u16 = 3;
+        pub const ID_PAGEPOOL: u16 = 4;
+        pub const ID_ATTRIBUTE_CB: u16 = 5;
+        pub const ID_RTV_CB: u16 = 6;
+        pub const ID_FECS_EVENT: u16 = 9;
+        pub const ID_PRIV_ACCESS: u16 = 10;
+        pub const ID_UNRESTRICTED: u16 = 11;
+
+        /// Write the fixed head of the params.
+        pub fn begin(out: &mut [u8], client: u32, channel: u32,
+                     entries: u32) -> Option<usize> {
+            if out.len() < PROMOTE_BYTES {
+                return None;
+            }
+            for b in out[..PROMOTE_BYTES].iter_mut() {
+                *b = 0;
+            }
+            out[P_ENGINE_TYPE..P_ENGINE_TYPE + 4]
+                .copy_from_slice(&1u32.to_le_bytes());
+            out[P_HCHANCLIENT..P_HCHANCLIENT + 4]
+                .copy_from_slice(&client.to_le_bytes());
+            out[P_HOBJECT..P_HOBJECT + 4]
+                .copy_from_slice(&channel.to_le_bytes());
+            out[P_ENTRY_COUNT..P_ENTRY_COUNT + 4]
+                .copy_from_slice(&entries.to_le_bytes());
+            Some(PROMOTE_BYTES)
+        }
+
+        /// Write entry `n`. A `virt` of zero with `initialise` set
+        /// marks the entry non-mapped, which is how the one buffer the
+        /// golden pass does not map travels.
+        pub fn entry(out: &mut [u8], n: usize, id: u16, phys: u64,
+                     virt: u64, size: u64, initialise: bool) {
+            let at = P_ENTRIES + n * E_BYTES;
+            if initialise {
+                out[at + E_PHYS..at + E_PHYS + 8]
+                    .copy_from_slice(&phys.to_le_bytes());
+                out[at + E_SIZE..at + E_SIZE + 8]
+                    .copy_from_slice(&size.to_le_bytes());
+                out[at + E_PHYS_ATTR..at + E_PHYS_ATTR + 4]
+                    .copy_from_slice(&ATTR_VIDMEM_UNCACHED.to_le_bytes());
+            }
+            out[at + E_VIRT..at + E_VIRT + 8]
+                .copy_from_slice(&virt.to_le_bytes());
+            out[at + E_BUFFER_ID..at + E_BUFFER_ID + 2]
+                .copy_from_slice(&id.to_le_bytes());
+            out[at + E_INIT] = u8::from(initialise);
+            out[at + E_NONMAPPED] = u8::from(virt == 0);
         }
     }
 
@@ -4658,6 +4797,30 @@ pub mod gpfifo {
          (((pushbuffer_va >> 32) & 0xff) as u32) | (words << 10))
     }
 
+    /// The graphics engine's proof of life: `SET_OBJECT` on
+    /// subchannel 0 - the 3D engine's fixed slot - then the four
+    /// report-semaphore methods at 0x1b00. D is OPERATION_RELEASE with
+    /// PIPELINE_LOCATION_ALL in bits 15:12 and STRUCTURE_SIZE_ONE_WORD
+    /// at bit 28: order the release behind everything in the pipe, and
+    /// write just the payload word. The exact GR analog of the copy
+    /// engine's LAUNCH of nothing.
+    pub const GR_SUBCHANNEL: u32 = 0;
+    pub const GR_REPORT_SEMAPHORE_A: u32 = 0x1b00;
+    pub const GR_REPORT_D_RELEASE_ONE_WORD: u32 = 0x1000_f000;
+
+    pub fn gr_release(class_engine_id: u32, semaphore_va: u64,
+                      payload: u32) -> [u32; 7] {
+        [
+            header(SET_OBJECT, 1, GR_SUBCHANNEL),
+            class_engine_id,
+            header(GR_REPORT_SEMAPHORE_A, 4, GR_SUBCHANNEL),
+            ((semaphore_va >> 32) & 0xff) as u32,
+            (semaphore_va & 0xffff_ffff) as u32,
+            payload,
+            GR_REPORT_D_RELEASE_ONE_WORD,
+        ]
+    }
+
     /// Where the two ring pointers live inside USERD. `GPGet` the
     /// hardware's, read-only to us; `GPPut` ours. Both are entry
     /// indices, not byte offsets.
@@ -4908,6 +5071,41 @@ pub fn check_the_layouts() {
     record("the ring pointers are where the control structure says",
            gpfifo::GP_GET == 0x88 && gpfifo::GP_PUT == 0x8c,
            "GPGet at 0x88 read-only, GPPut at 0x8c ours, both entry indices");
+    let graphics = gpfifo::gr_release(0x0001_c797, 0x20_0000_0820,
+                                      0x3d00_f00d);
+    record("a graphics release is seven words on subchannel zero",
+           graphics == [(1 << 29) | (1 << 16) | (0 << 13),
+                        0x0001_c797,
+                        (1 << 29) | (4 << 16) | (0 << 13) | (0x1b00 >> 2),
+                        0x20, 0x0000_0820, 0x3d00_f00d,
+                        0x1000_f000],
+           "SET_OBJECT then the four report-semaphore methods; D is \
+            RELEASE ordered behind the whole pipeline, one word");
+    {
+        use alloc::{channel as _, *};
+        let mut p = ::alloc::vec![0u8; control::gr::PROMOTE_BYTES];
+        let ok = control::gr::begin(&mut p, 0x4d55_0001, 0x4d55_0030, 9)
+            .is_some();
+        control::gr::entry(&mut p, 1, control::gr::ID_PATCH, 0x1234_5000,
+                           0x30_0000_0000, 0x6000, true);
+        let w = |at: usize| u32::from_le_bytes(
+            p[at..at + 4].try_into().unwrap());
+        let l = |at: usize| u64::from_le_bytes(
+            p[at..at + 8].try_into().unwrap());
+        let e = control::gr::P_ENTRIES + control::gr::E_BYTES;
+        record("a promoted buffer entry is 32 bytes in the right order",
+               ok && w(control::gr::P_ENGINE_TYPE) == 1
+               && w(control::gr::P_ENTRY_COUNT) == 9
+               && l(e) == 0x1234_5000
+               && l(e + 8) == 0x30_0000_0000
+               && l(e + 16) == 0x6000
+               && w(e + 24) == 4
+               && p[e + 28] == control::gr::ID_PATCH as u8
+               && p[e + 30] == 1 && p[e + 31] == 0,
+               "physical, virtual, size, vidmem-uncached attr, id, \
+                initialise set, nonmapped clear when a VA travels");
+    }
+
     let engine = gpfifo::engine_release(0x0001_c7b5, 0x20_0000_0810,
                                         0xce00_f00d);
     record("an engine release is eight words on subchannel four",
@@ -4972,7 +5170,7 @@ pub fn check_the_layouts() {
         };
         let mapped = tables.map(0x20_0000_0000, 0xf00_e000,
                                 crate::nvmmu::Aperture::SystemCoherent, true,
-                                &mut place);
+                                false, &mut place);
         let only_at = |level: usize, want: usize| -> bool {
             let Some(t) = tables.tables.iter().find(|t| t.level == level)
             else {

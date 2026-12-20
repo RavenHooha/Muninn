@@ -438,6 +438,7 @@ impl Builder {
         physical: u64,
         aperture: Aperture,
         writable: bool,
+        privileged: bool,
         place: &mut dyn FnMut(usize, u64) -> Option<u64>,
     ) -> bool {
         if va % self.page() != 0 || physical % self.page() != 0 {
@@ -464,7 +465,7 @@ impl Builder {
         let kind = KIND_GENERIC;
         let index = self.walk()[depth - 1].index(va);
         self.tables[leaf].entries[index] =
-            entry(physical, aperture, writable, true, false, kind);
+            entry(physical, aperture, writable, true, privileged, kind);
 
         // And the directories above it, each pointing at the next.
         for level in (0..depth - 1).rev() {

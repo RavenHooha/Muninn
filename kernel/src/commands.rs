@@ -5922,7 +5922,14 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                                      app_version, alloc::OUR_CLIENT,
                                      alloc::OUR_SUBDEVICE)
     {
-        if let Some(memory) = lay_out_the_channels_memory(card, method_bytes)
+        // The graphics context's sizes, before the layout that carves
+        // for them. Refusal is spoken and survivable: the boot then
+        // proves everything except graphics, exactly as it did before
+        // graphics existed.
+        let context = ask_for_the_context_sizes(card, block_at, plan, link,
+                                                regions_at, app_version);
+        if let Some(memory) = lay_out_the_channels_memory(card, method_bytes,
+                                                          context.as_ref())
         {
             crate::println!("    all of it: instance block {:#x} in the card, \
                 userd {:#x}, method buffer {:#x}, shared page {:#x} seen at \
@@ -6323,6 +6330,61 @@ fn why_a_memory_request_fails(status: u32) -> &'static str {
 /// Recorded rather than re-fetched: the table arrives inside
 /// `GET_GSP_STATIC_INFO`, which is sent once, and the code that needs
 /// an address is three functions away from the code that has the reply.
+/// The card's memory, handed out from the top down.
+///
+/// A bump allocator and nothing more: `next` is the lowest byte still
+/// free, `floor` is where the region (or the console) begins, and
+/// every take moves down. Nothing is ever given back - everything
+/// carved here is for structures the GPU holds pointers into for the
+/// life of a session, and a session ends with the firmware unloading,
+/// not with frees. Tops out where the instance block went, since that
+/// was placed first at the very top of the usable region.
+///
+/// Memory from here is NOT zeroed by the allocator. The firmware
+/// scrubbed the whole region during its init - that is what the lock
+/// over the middle of memory meant - and zeroing tens of megabytes
+/// through the one-megabyte PRAMIN window costs seconds per buffer.
+/// A caller that needs guaranteed zeros for a small structure zeroes
+/// it itself.
+struct FbCarve {
+    next: u64,
+    floor: u64,
+}
+
+impl FbCarve {
+    /// From the usable region's bounds and the first thing already
+    /// placed in it (the instance block, at the top).
+    fn under(instance_at: u64, region_base: u64, console_end: u64) -> Self {
+        FbCarve {
+            next: instance_at,
+            floor: region_base.max(console_end),
+        }
+    }
+
+    /// Carve `bytes`, aligned down to `align`, or say what was left.
+    fn take(&mut self, bytes: u64, align: u64, what: &str) -> Option<u64> {
+        let at = self.next.checked_sub(bytes)? & !(align - 1);
+        if at < self.floor {
+            crate::println!("    {} wants {} KiB and only {} KiB remain \
+                above the floor.", what, bytes / 1024,
+                (self.next - self.floor) / 1024);
+            return None;
+        }
+        self.next = at;
+        crate::println!("    {} KiB for {} at {:#x}", bytes / 1024, what, at);
+        Some(at)
+    }
+}
+
+/// The firmware's own three handles, stashed when the static info
+/// passes through. Internal controls - the context-buffer sizes among
+/// them - are served only to the client the firmware made for itself,
+/// and these are its names for it.
+static INTERNAL_CLIENT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static INTERNAL_SUBDEVICE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
 static USABLE_FROM: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static USABLE_TO: core::sync::atomic::AtomicU64 =
@@ -6343,6 +6405,22 @@ static USABLE_TO: core::sync::atomic::AtomicU64 =
 /// function's job is the work in front of us.
 fn where_the_memory_is(reply: &[u8]) {
     use crate::gsp::static_config::{self as sc, fb_regions as fb};
+
+    // The internal handles ride in the same reply, 300 bytes after the
+    // name this driver has read from it every boot.
+    let handle = |at: usize| reply.get(at..at + 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0);
+    let (hc, hs) = (handle(sc::INTERNAL_CLIENT),
+                    handle(sc::INTERNAL_SUBDEVICE));
+    if hc != 0 && hs != 0 {
+        INTERNAL_CLIENT.store(hc, core::sync::atomic::Ordering::Relaxed);
+        INTERNAL_SUBDEVICE.store(hs, core::sync::atomic::Ordering::Relaxed);
+        crate::println!("  the firmware's internal client is {:#010x}, its \
+            subdevice {:#010x} - the address internal controls answer to",
+            hc, hs);
+    }
 
     let Some(count) = fb::count(reply) else {
         crate::println!("  the memory map is not where it was expected, or \
@@ -6533,6 +6611,99 @@ fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
     Some(handle)
 }
 
+/// What a graphics context is made of, by the firmware's own account.
+///
+/// The nine buffers the client owes the graphics engine, with the
+/// sizes and alignments the firmware wants for them. Asked through the
+/// internal subdevice - the firmware's own, named in the static info -
+/// because this control is one the firmware only answers to itself.
+struct ContextSizes {
+    /// (promote id, table index, needs zeroing, mapped into the VAS)
+    /// resolved to (id, size, alignment, zero, mapped).
+    buffers: [(u16, u64, u64, bool, bool); 9],
+}
+
+fn ask_for_the_context_sizes(card: &crate::nvidia::Card, block_at: u64,
+                             plan: &crate::gsp::shared::Plan,
+                             link: &mut Link, regions_at: u64,
+                             app_version: u32) -> Option<ContextSizes> {
+    use crate::gsp::control::{self, gr};
+    use crate::gsp::send;
+    use core::sync::atomic::Ordering;
+
+    let client = INTERNAL_CLIENT.load(Ordering::Relaxed);
+    let subdevice = INTERNAL_SUBDEVICE.load(Ordering::Relaxed);
+    if client == 0 || subdevice == 0 {
+        crate::println!("  the firmware's internal handles were never seen, \
+            so the context sizes cannot be asked for.");
+        return None;
+    }
+
+    crate::println!("  asking what a graphics context is made of:");
+    let mut call = alloc::vec![0u8; control::BYTES + gr::INFO_BYTES];
+    let params = alloc::vec![0u8; gr::INFO_BYTES];
+    let len = control::build(&mut call, client, subdevice,
+                             gr::CONTEXT_BUFFERS_INFO, &params)?;
+    let (_, reply) = ask_the_firmware(card, block_at, plan, link, regions_at,
+                                      app_version, send::GSP_RM_CONTROL,
+                                      &call[..len], 8000)?;
+    let (status, answer) = control::answer(&reply)?;
+    if status != 0 {
+        crate::println!("    refused: {:#010x} ({})", status,
+            send::result_name(status));
+        return None;
+    }
+
+    // Engine 0 is GR0. Print the whole table once - every row is a
+    // fact about this part nobody outside NVIDIA has written down.
+    for n in 0..25 {
+        if let Some((size, align)) = gr::info(answer, n) {
+            if size != 0 && size != u32::MAX {
+                crate::println!("    buffer {:#04x}: {} KiB, aligned {:#x}",
+                    n, size / 1024, align);
+            }
+        }
+    }
+
+    // The nine, in promote order. PRIV_ACCESS appears twice - the
+    // unrestricted copy is the same size - and is the one buffer that
+    // goes over unmapped.
+    let want: [(u16, usize, bool, bool); 9] = [
+        (gr::ID_MAIN, gr::IDX_MAIN, true, true),
+        (gr::ID_PATCH, gr::IDX_PATCH, true, true),
+        (gr::ID_BUNDLE_CB, gr::IDX_BUNDLE_CB, false, true),
+        (gr::ID_PAGEPOOL, gr::IDX_PAGEPOOL, false, true),
+        (gr::ID_ATTRIBUTE_CB, gr::IDX_ATTRIBUTE_CB, false, true),
+        (gr::ID_RTV_CB, gr::IDX_RTV_CB, false, true),
+        (gr::ID_FECS_EVENT, gr::IDX_FECS_EVENT, true, true),
+        (gr::ID_PRIV_ACCESS, gr::IDX_PRIV_ACCESS, true, false),
+        (gr::ID_UNRESTRICTED, gr::IDX_PRIV_ACCESS, true, true),
+    ];
+    let mut buffers = [(0u16, 0u64, 0u64, false, false); 9];
+    for (n, (id, index, zero, mapped)) in want.iter().enumerate() {
+        let (size, align) = gr::info(answer, *index)?;
+        if size == 0 || size == u32::MAX {
+            crate::println!("    buffer index {:#04x} reads {:#x}, which \
+                means this part does not have it - and the set was \
+                supposed to be universal. Stopping.", index, size);
+            return None;
+        }
+        let mut size = size as u64;
+        // The main context gets the subcontext headers appended: 64
+        // VEIDs, each header page-aligned, after the context itself is
+        // page-aligned - the reference drivers both do this arithmetic
+        // and the firmware expects its result.
+        if *id == gr::ID_MAIN {
+            size = ((size + 0xfff) & !0xfff) + 64 * 0x1000;
+        }
+        buffers[n] = (*id, size, (align as u64).max(0x1000), *zero, *mapped);
+    }
+    let total: u64 = buffers.iter().map(|b| b.1).sum();
+    crate::println!("    nine buffers, {} KiB in all, the main context \
+        carrying 64 subcontext headers", total / 1024);
+    Some(ContextSizes { buffers })
+}
+
 /// Ask the card the three things a channel needs to know.
 ///
 /// None of this builds anything. It is the layer under the channel, and
@@ -6709,7 +6880,16 @@ struct ChannelMemory {
     shared_va: u64,
     /// The top of the page tables, for `SET_PAGE_DIRECTORY`.
     page_directory: u64,
+    /// The graphics context's nine buffers, if sizes were known:
+    /// (promote id, physical, virtual or 0 for the unmapped one, size,
+    /// initialise).
+    context: Option<[(u16, u64, u64, u64, bool); 9]>,
 }
+
+/// Where in the card's address space the context buffers are seen.
+/// Above the shared page's 128 GiB, clear of everything else, and with
+/// room under it for the attribute buffer's power-of-two alignment.
+const CONTEXT_VA: u64 = 0x30_0000_0000;
 
 /// Where in the card's memory the instance block goes.
 ///
@@ -6726,7 +6906,8 @@ const INSTANCE_BLOCK_BYTES: u64 = 4096;
 /// 128 GiB is clear of it by any reading.
 const SHARED_PAGE_VA: u64 = 0x20_0000_0000;
 
-fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32)
+fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
+                               context: Option<&ContextSizes>)
     -> Option<ChannelMemory>
 {
     use core::sync::atomic::Ordering;
@@ -6873,7 +7054,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32)
     // whole exercise is built around impossible.
     let mapped = tables.map(SHARED_PAGE_VA, shared.phys,
                             crate::nvmmu::Aperture::SystemCoherent, true,
-                            &mut place);
+                            false, &mut place);
     if !mapped || tables.refused != 0 {
         crate::println!("    the page tables would not build - {} entry(s) \
             refused for want of memory above them.", tables.refused);
@@ -6906,6 +7087,86 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32)
                 there is a level missing.");
             return None;
         }
+    }
+
+    // ---- the graphics context's nine buffers --------------------------
+    //
+    // The client owes the graphics engine its entire context before
+    // the first 3D object can exist: the firmware allocates none of
+    // it. Nine buffers, sized by the firmware's own table, carved from
+    // the card's memory below the instance block, the ones the
+    // contract says start zeroed zeroed through the window, and all
+    // but one mapped into this address space with privileged entries -
+    // the engine reaches them as the firmware's agent, not as user
+    // work. The one unmapped buffer is the priv-access map, which the
+    // golden pass hands over by physical address alone.
+    let mut gr_entries: Option<[(u16, u64, u64, u64, bool); 9]> = None;
+    if let Some(sizes) = context {
+        use crate::gsp::control::gr;
+        crate::println!("    the graphics context's buffers:");
+        let mut carve = FbCarve::under(instance_at, base, screen as u64);
+        let mut entries = [(0u16, 0u64, 0u64, 0u64, false); 9];
+        let mut va = CONTEXT_VA;
+        for (n, (id, size, align, zero, mapped)) in
+            sizes.buffers.iter().enumerate()
+        {
+            let name = match *id {
+                gr::ID_MAIN => "the main context",
+                gr::ID_PATCH => "the patch buffer",
+                gr::ID_BUNDLE_CB => "the bundle buffer",
+                gr::ID_PAGEPOOL => "the page pool",
+                gr::ID_ATTRIBUTE_CB => "the attribute buffer",
+                gr::ID_RTV_CB => "the render-target-view buffer",
+                gr::ID_FECS_EVENT => "the FECS event buffer",
+                gr::ID_PRIV_ACCESS => "the priv access map",
+                _ => "the unrestricted priv access map",
+            };
+            let at = carve.take(*size, *align, name)?;
+            if *zero {
+                let began = crate::time::cycles();
+                if !crate::gsp::regs::pramin::fill(card, at, *size, 0) {
+                    crate::println!("      {} would not zero through the \
+                        window.", name);
+                    return None;
+                }
+                crate::println!("      zeroed in {} ms",
+                    crate::time::ms_since(began));
+            }
+            let mut seen = 0u64;
+            if *mapped {
+                // The attribute buffer's address must be aligned to
+                // the next power of two of its size; everything else
+                // to its own alignment. In the *virtual* space, where
+                // alignment costs nothing but address range.
+                let va_align = if *id == gr::ID_ATTRIBUTE_CB {
+                    size.next_power_of_two()
+                } else {
+                    (*align).max(0x1000)
+                };
+                va = (va + va_align - 1) & !(va_align - 1);
+                seen = va;
+                let pages = (*size + 0xfff) / 0x1000;
+                // The unrestricted priv map is mapped read-only; the
+                // rest the engine writes.
+                let writable = *id != gr::ID_UNRESTRICTED;
+                for page in 0..pages {
+                    if !tables.map(va + page * 0x1000, at + page * 0x1000,
+                                   crate::nvmmu::Aperture::Video, writable,
+                                   true, &mut place) {
+                        crate::println!("      {} would not map at {:#x}.",
+                            name, va + page * 0x1000);
+                        return None;
+                    }
+                }
+                va += pages * 0x1000;
+            }
+            // Golden pass: every entry initialises - physical address,
+            // size and aperture all travel.
+            entries[n] = (*id, at, seen, *size, true);
+        }
+        crate::println!("      all nine placed; the card's memory now holds \
+            a graphics context nobody has built yet.");
+        gr_entries = Some(entries);
     }
 
     // And now the step four boots went without, which cost each of
@@ -6966,6 +7227,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32)
         shared,
         shared_va: SHARED_PAGE_VA,
         page_directory,
+        context: gr_entries,
     })
 }
 
@@ -6991,6 +7253,8 @@ mod shared_page {
     /// Where the *engine's* release lands - separate from the host's,
     /// so the two successes cannot be mistaken for each other.
     pub const ENGINE_SEMAPHORE_AT: u64 = 2064;
+    /// And the graphics engine's, separate from both.
+    pub const GR_SEMAPHORE_AT: u64 = 2080;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -7087,7 +7351,8 @@ fn say_what_the_mmu_said(info: u32, lo: u32, hi: u32, ilo: u32, ihi: u32) {
 
 fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
                        usermode: u32, token: u32,
-                       class_engine: Option<u32>) -> bool {
+                       class_engine: Option<u32>,
+                       gr_class_engine: Option<u32>) -> bool {
     use crate::gsp::gpfifo;
     use core::sync::atomic::{fence, Ordering};
 
@@ -7097,9 +7362,12 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
     /// The engine's word, distinct from the host's so the two
     /// successes cannot be mistaken for one another.
     const ENGINE_PAYLOAD: u32 = 0xce00_f00d;
+    /// The graphics engine's, distinct from both.
+    const GR_PAYLOAD: u32 = 0x3d00_f00d;
 
     let sem_va = memory.shared_va + shared_page::SEMAPHORE_AT;
     let engine_sem_va = memory.shared_va + shared_page::ENGINE_SEMAPHORE_AT;
+    let gr_sem_va = memory.shared_va + shared_page::GR_SEMAPHORE_AT;
     let push_va = memory.shared_va + shared_page::PUSH_AT;
 
     // One segment, two authors: the host's five methods first - the
@@ -7108,16 +7376,19 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
     // engine's subchannel, say where and what, and launch a transfer
     // of nothing whose side effect is the write.
     let host = gpfifo::release(sem_va, PAYLOAD);
-    let mut words = [0u32; 14];
+    let mut words = [0u32; 21];
     words[..6].copy_from_slice(&host);
-    let count = match class_engine {
-        Some(id) => {
-            words[6..14].copy_from_slice(
-                &gpfifo::engine_release(id, engine_sem_va, ENGINE_PAYLOAD));
-            14
-        }
-        None => 6,
-    };
+    let mut count = 6;
+    if let Some(id) = class_engine {
+        words[count..count + 8].copy_from_slice(
+            &gpfifo::engine_release(id, engine_sem_va, ENGINE_PAYLOAD));
+        count += 8;
+    }
+    if let Some(id) = gr_class_engine {
+        words[count..count + 7].copy_from_slice(
+            &gpfifo::gr_release(id, gr_sem_va, GR_PAYLOAD));
+        count += 7;
+    }
     let words = &words[..count];
 
     crate::println!("    submitting: the host writes {:#010x} to {:#x}{}, \
@@ -7151,6 +7422,9 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
         let engine_sem =
             base.add(shared_page::ENGINE_SEMAPHORE_AT as usize) as *mut u32;
         core::ptr::write_volatile(engine_sem, 0);
+        let gr_sem =
+            base.add(shared_page::GR_SEMAPHORE_AT as usize) as *mut u32;
+        core::ptr::write_volatile(gr_sem, 0);
         let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
         let ring = base.add(shared_page::RING_AT as usize) as *mut u32;
         core::ptr::write_volatile(ring, lo);
@@ -7176,6 +7450,7 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
     let mut fetched_at = None;
     let mut host_at: Option<u64> = None;
     let mut engine_at: Option<u64> = None;
+    let mut gr_at: Option<u64> = None;
     // The fault snapshot, latched the moment it appears. The firmware
     // services the fault interrupt within microseconds and consumes the
     // snapshot, so a read after the two-second poll finds VALID clear -
@@ -7234,12 +7509,28 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
                     engine_sem_va, engine_at.unwrap());
             }
         }
+        if gr_class_engine.is_some() && gr_at.is_none() {
+            let got = unsafe {
+                core::ptr::read_volatile(
+                    base.add(shared_page::GR_SEMAPHORE_AT as usize)
+                        as *const u32)
+            };
+            if got == GR_PAYLOAD {
+                gr_at = Some(crate::time::us_since(began));
+                crate::println!("      **the graphics engine wrote back.** \
+                    {:#010x} at {:#x}, {} us after the doorbell - the 3D \
+                    engine switched in a context this kernel laid out, ran \
+                    four report-semaphore methods, and signed its name.",
+                    got, gr_sem_va, gr_at.unwrap());
+            }
+        }
         if host_at.is_some()
             && (class_engine.is_none() || engine_at.is_some())
+            && (gr_class_engine.is_none() || gr_at.is_some())
         {
-            crate::println!("      every link held, and this time the last \
-                hand on the pen was an engine's. The GPU does what this \
-                kernel asks, through the machinery games use.");
+            crate::println!("      every link held, and the last hand on \
+                the pen was the 3D engine's. The GPU does what this kernel \
+                asks, through the machinery games use.");
             return true;
         }
         if crate::time::ms_since(began) > 2000 {
@@ -7339,6 +7630,12 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
     const CHANNEL_ID: u32 = 0;
 
     // ---- the channel ------------------------------------------------
+    // A channel that will carry graphics is a graphics channel: the
+    // engine type feeds the internal channel group the firmware wraps
+    // around it. The copy engine coexists on the same runlist and is
+    // still driven through subchannel 4, which is exactly the shape
+    // of the vendor's own display push channel.
+    let channel_engine = if memory.context.is_some() { 1 } else { engine };
     let setup = channel::Setup {
         vaspace,
         ring_va,
@@ -7347,7 +7644,7 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
         userd_at: memory.userd.phys,
         method_at: memory.method_buffer.phys,
         method_bytes: memory.method_buffer.len as u64,
-        engine,
+        engine: channel_engine,
         id: CHANNEL_ID,
     };
     let mut params = [0u8; channel::BYTES];
@@ -7452,6 +7749,87 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
         }
     }
 
+    // ---- the graphics context, promoted, and the 3D object ------------
+    //
+    // Order is the contract: the buffers go over first, then the
+    // object whose construction makes the firmware build the golden
+    // context image - its own FECS dance, no methods from this side.
+    // The alloc's status is the primary debug signal for everything
+    // graphics.
+    const GR_OBJECT: u32 = alloc::OUR_PREFIX | 0x0032;
+    let mut gr_alive = false;
+    if good {
+        if let Some(entries) = memory.context.as_ref() {
+            use crate::gsp::control::gr;
+            crate::println!("    promoting the context: nine buffers to the \
+                firmware, for this channel, engine GR0");
+            let mut p = ::alloc::vec![0u8; gr::PROMOTE_BYTES];
+            if gr::begin(&mut p, alloc::OUR_CLIENT, CHANNEL, 9).is_some() {
+                for (n, (id, phys, virt, size, init)) in
+                    entries.iter().enumerate()
+                {
+                    gr::entry(&mut p, n, *id, *phys, *virt, *size, *init);
+                }
+                let mut call = ::alloc::vec![0u8; control::BYTES
+                    + gr::PROMOTE_BYTES];
+                if let Some(len) = control::build(&mut call,
+                                                  alloc::OUR_CLIENT,
+                                                  alloc::OUR_SUBDEVICE,
+                                                  gr::PROMOTE_CTX, &p) {
+                    match ask_the_firmware(card, block_at, plan, link,
+                                           regions_at, app_version,
+                                           send::GSP_RM_CONTROL,
+                                           &call[..len], 8000)
+                        .and_then(|(_, r)| control::answer(&r)
+                            .map(|(st, _)| st))
+                    {
+                        Some(0) => {
+                            crate::println!("      **taken.** The firmware \
+                                knows where this channel's graphics context \
+                                lives.");
+                            gr_alive = true;
+                        }
+                        Some(status) => crate::println!("      refused: \
+                            {:#010x} ({})", status,
+                            send::result_name(status)),
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    if gr_alive {
+        // The allocation that makes the firmware build the golden
+        // image. Zero parameters, like the reference drivers pass.
+        crate::println!("    asking for the 3D engine itself: handle \
+            {:#010x}, class {:#06x}, under the channel", GR_OBJECT,
+            alloc::AMPERE_B);
+        let mut body = [0u8; alloc::BYTES];
+        match alloc::build(&mut body, alloc::OUR_CLIENT, CHANNEL, GR_OBJECT,
+                           alloc::AMPERE_B, &[]) {
+            Some(len) => {
+                match ask_the_firmware(card, block_at, plan, link,
+                                       regions_at, app_version,
+                                       send::GSP_RM_ALLOC, &body[..len],
+                                       12000)
+                    .and_then(|(_, r)| alloc::answer(&r).map(|(st, _)| st))
+                {
+                    Some(0) => crate::println!("      **made.** The \
+                        firmware built the golden context image for this \
+                        part - the first graphics object this driver has \
+                        ever held."),
+                    Some(status) => {
+                        crate::println!("      refused: {:#010x} ({})",
+                            status, send::result_name(status));
+                        gr_alive = false;
+                    }
+                    None => gr_alive = false,
+                }
+            }
+            None => gr_alive = false,
+        }
+    }
+
     // ---- bind and schedule -------------------------------------------
     //
     // Both are controls on the channel itself, and both are small
@@ -7488,7 +7866,7 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
 
     if good {
         let mut bp = [0u8; channel::BIND_BYTES];
-        if let Some(bn) = channel::bind_params(&mut bp, engine) {
+        if let Some(bn) = channel::bind_params(&mut bp, channel_engine) {
             good &= say("bind to the copy engine", channel::BIND, &bp[..bn],
                         link);
         }
@@ -7557,8 +7935,36 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                 }
             }
 
+            // And the 3D object's name, the same way, when it exists.
+            let mut gr_class_engine = None;
+            if gr_alive {
+                let mut p = [0u8; 16];
+                p[..4].copy_from_slice(&GR_OBJECT.to_le_bytes());
+                let mut call = [0u8; control::BYTES + 16];
+                if let Some(len) = control::build(&mut call,
+                                                  alloc::OUR_CLIENT, CHANNEL,
+                                                  GET_CLASS_ENGINEID, &p) {
+                    if let Some((_, r)) = ask_the_firmware(
+                        card, block_at, plan, link, regions_at, app_version,
+                        send::GSP_RM_CONTROL, &call[..len], 8000)
+                    {
+                        if let Some((0, a)) = control::answer(&r) {
+                            let id = a.get(4..8)
+                                .and_then(|b| b.try_into().ok())
+                                .map(u32::from_le_bytes);
+                            if let Some(id) = id {
+                                crate::println!("      the 3D object's \
+                                    classEngineID is {:#010x}", id);
+                                gr_class_engine = Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+
             let released = release_a_semaphore(card, memory, usermode, token,
-                                               class_engine);
+                                               class_engine,
+                                               gr_class_engine);
             good &= released;
             if !released {
                 // Listen before touching anything. The fault events the
@@ -7666,6 +8072,9 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
     let mut sp = [0u8; channel::SCHEDULE_BYTES];
     if let Some(sn) = channel::schedule_params(&mut sp, false) {
         say("take it off the runlist", channel::SCHEDULE, &sp[..sn], link);
+    }
+    if gr_alive {
+        undo("3D object", GR_OBJECT, link);
     }
     undo("copy engine", ENGINE_OBJECT, link);
     undo("channel", CHANNEL, link);

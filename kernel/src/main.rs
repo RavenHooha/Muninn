@@ -3070,7 +3070,7 @@ fn a_page_table_resolves_what_was_put_in_it() {
         ];
         for (i, va) in spots.iter().enumerate() {
             let phys = 0x8000_0000 + (i as u64) * page;
-            if !b.map(*va, phys, Aperture::SystemCoherent, true, &mut place) {
+            if !b.map(*va, phys, Aperture::SystemCoherent, true, false, &mut place) {
                 trouble.push(alloc::format!("{} pages: mapping {:#x} was refused",
                     if big { "big" } else { "small" }, va));
                 continue;
@@ -3098,7 +3098,7 @@ fn a_page_table_resolves_what_was_put_in_it() {
         }
 
         // Misalignment is refused, not rounded.
-        if b.map(0x1_0000_0001, 0x8000_0000, Aperture::SystemCoherent, true, &mut place) {
+        if b.map(0x1_0000_0001, 0x8000_0000, Aperture::SystemCoherent, true, false, &mut place) {
             trouble.push(alloc::format!("{} pages: a misaligned address was accepted",
                 if big { "big" } else { "small" }));
         }
