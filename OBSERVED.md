@@ -1134,3 +1134,31 @@ channel and address space, all NV_OK.
 
 Every block of the GA106 has now executed this kernel's work.
 What remains for step 12 is choreography, not capability.
+
+## The triangle (2026-12-20, ~10:40, build b9efc25)
+
+Step 12 of 12. First boot with the shaders aboard, first try, both
+legs:
+
+1. **Offscreen**: the 220-word draw stream retired with its report
+   semaphore 0 us after the doorbell, and all five probe points
+   agreed - centre red where the triangle is, all four corners still
+   the clear's green. Vertices this kernel wrote into its shared
+   page, fetched by the vertex stream it configured, through shaders
+   it carried as bytes and uploaded through the window.
+2. **The panel**: the same triangle across the full 2560x1440
+   scanout, centre pixel read back 0xffff0000 at 744 us - and held
+   three seconds on screen, witnessed.
+
+The shaders came from the same GA106 that morning, through NVK on a
+Fedora live stick - a triangle that provably drew, its blobs parsed
+out of the driver's serialized form by structural anchors and
+cross-checked against its own method stream. The capture's viewport,
+clip and topology words matched the stream this kernel had already
+built from clc797.h two days earlier, bit for bit.
+
+Zero FAILs in the verdict table. The ladder that began at "the
+channel's first submission faults" closed in about thirty hours:
+host semaphore, copy engine, carveout, golden context, graphics
+engine, clear, screen, compute, triangle. Every block of the GPU
+runs this kernel's work, and the last one draws.
