@@ -584,6 +584,42 @@ pub mod regs {
             let window = aim(card, base)?;
             Some(card.read(window + (at - base)))
         }
+
+        /// Write bytes into the card's memory, then read every word
+        /// back. For the shaders: a one-time upload whose silent
+        /// corruption would cost a boot each time, against a readback
+        /// that costs microseconds once.
+        pub fn write(card: &crate::nvidia::Card, at: u64, bytes: &[u8])
+            -> bool
+        {
+            if at % 4 != 0 {
+                return false;
+            }
+            let mut n = 0;
+            while n < bytes.len() {
+                let mut word = [0u8; 4];
+                let take = (bytes.len() - n).min(4);
+                word[..take].copy_from_slice(&bytes[n..n + take]);
+                let here = at + n as u64;
+                let base = here & !(STRIDE - 1);
+                let Some(window) = aim(card, base) else { return false };
+                card.write(window + (here - base),
+                           u32::from_le_bytes(word));
+                n += 4;
+            }
+            let mut n = 0;
+            while n < bytes.len() {
+                let mut word = [0u8; 4];
+                let take = (bytes.len() - n).min(4);
+                word[..take].copy_from_slice(&bytes[n..n + take]);
+                match read(card, at + n as u64) {
+                    Some(got) if got == u32::from_le_bytes(word) => {}
+                    _ => return false,
+                }
+                n += 4;
+            }
+            true
+        }
     }
 
     /// BAR0's mirror of the card's PCI configuration space.
@@ -5002,6 +5038,243 @@ pub mod gpfifo {
             CE_LAUNCH_RELEASE,
         ]
     }
+
+    // ---- the draw --------------------------------------------------------
+    //
+    // One triangle: the state a bare golden context cannot be assumed
+    // to carry, a render target, a viewport, two shaders, one vertex
+    // stream, and the draw methods themselves. Every address and field
+    // below was read out of `clc797.h`; the packed words are computed
+    // by hand from the fields and pinned in the suite. The *choice* of
+    // which state to send - and which of the reference driver's ~300
+    // canned methods to leave to the golden image - follows NVK's
+    // one-time init, pruned to what a single non-indexed,
+    // non-instanced, depthless triangle can observe.
+    pub mod draw {
+        use super::{header, ClearTarget, GR_SUBCHANNEL, SET_OBJECT,
+                    GR_REPORT_SEMAPHORE_A, GR_REPORT_D_RELEASE_ONE_WORD,
+                    GR_SET_CT_SELECT, GR_SET_COLOR_TARGET, GR_SET_ZT_SELECT,
+                    GR_SET_ANTI_ALIAS, GR_SET_SURFACE_CLIP,
+                    GR_SET_RENDER_ENABLE_OVERRIDE, GR_OVERRIDE_ALWAYS,
+                    GR_FORMAT_A8R8G8B8, GR_LAYOUT_PITCH};
+
+        /// `CHECK_SPH_VERSION` - current 15:0, oldest 31:16; the
+        /// reference driver sends 3 and 3 on every generation.
+        pub const CHECK_SPH_VERSION: u32 = 0x16a8;
+        pub const SPH_VERSION: u32 = 0x0003_0003;
+        /// `SET_RENDER_ENABLE_C` - MODE in 2:0, TRUE = 1.
+        pub const SET_RENDER_ENABLE_C: u32 = 0x1558;
+        /// `SET_WINDOW_ORIGIN` - UPPER_LEFT with FLIP_Y false is zero.
+        pub const SET_WINDOW_ORIGIN: u32 = 0x13ac;
+        /// `SET_WINDOW_OFFSET_X`, `_Y` right behind it.
+        pub const SET_WINDOW_OFFSET_X: u32 = 0x0df8;
+        /// `SET_VIEWPORT_PIXEL` - CENTER_AT_HALF_INTEGERS is zero.
+        pub const SET_VIEWPORT_PIXEL: u32 = 0x1924;
+        /// `SET_VIEWPORT_SCALE_OFFSET` - ENABLE_TRUE.
+        pub const SET_VIEWPORT_SCALE_OFFSET: u32 = 0x192c;
+        /// `SET_VIEWPORT_CLIP_CONTROL` - the reference word: pixel
+        /// min-z and max-z CLAMP (bits 3 and 4), every other field at
+        /// its zero encoding (wzero clip, scale-256 guardbands).
+        pub const SET_VIEWPORT_CLIP_CONTROL: u32 = 0x193c;
+        pub const VIEWPORT_CLIP_CONTROL: u32 = 0x18;
+        /// `SET_PRIMITIVE_TOPOLOGY_CONTROL` - topology comes from the
+        /// separate state method, not the draw word.
+        pub const SET_PRIMITIVE_TOPOLOGY_CONTROL: u32 = 0x1948;
+        /// `SET_CT_MRT_ENABLE`.
+        pub const SET_CT_MRT_ENABLE: u32 = 0x0fac;
+        /// `SET_ANTI_ALIAS_ENABLE` - true even at one sample; the
+        /// reference driver calls that out as deliberate.
+        pub const SET_ANTI_ALIAS_ENABLE: u32 = 0x1534;
+        /// `SET_SHADER_LOCAL_MEMORY_WINDOW`, the 0xff<<24 the
+        /// reference driver has carried since Fermi.
+        pub const SET_SHADER_LOCAL_MEMORY_WINDOW: u32 = 0x077c;
+        pub const LOCAL_MEMORY_WINDOW: u32 = 0xff << 24;
+        /// `SET_ATTRIBUTE_DEFAULT` - specular, generic and fixed-fnc
+        /// texture default to (0,0,0,1): bits 1, 2 and 3.
+        pub const SET_ATTRIBUTE_DEFAULT: u32 = 0x1610;
+        pub const ATTRIBUTE_DEFAULT: u32 = 0x0e;
+        /// `SET_VERTEX_STREAM_SUBSTITUTE_A`/`_B` - where a disabled
+        /// stream reads from. Pointed at a zeroed, mapped page.
+        pub const SET_VERTEX_STREAM_SUBSTITUTE_A: u32 = 0x0f84;
+        /// `SET_SCISSOR_ENABLE(i)`, sixteen of them, stride 16.
+        pub const SET_SCISSOR_ENABLE: u32 = 0x0e00;
+        pub const SCISSOR_STRIDE: u32 = 16;
+        /// `SET_VIEWPORT_SCALE_X(0)` - X, Y, Z then OFFSET_X, Y, Z,
+        /// six consecutive f32 methods.
+        pub const SET_VIEWPORT_SCALE_X: u32 = 0x0a00;
+        /// `SET_VIEWPORT_CLIP_HORIZONTAL(0)` - then VERTICAL, MIN_Z,
+        /// MAX_Z, four consecutive.
+        pub const SET_VIEWPORT_CLIP_HORIZONTAL: u32 = 0x0c00;
+        /// `SET_VERTEX_ATTRIBUTE_A(i)`, stride 4 - one INC burst
+        /// covers all sixteen.
+        pub const SET_VERTEX_ATTRIBUTE_A: u32 = 0x1160;
+        pub const ATTRIBUTES: usize = 16;
+        /// stream 0, source ACTIVE, offset 0, R32_G32_B32 (2 in
+        /// 26:21), NUM_FLOAT (7 in 29:27).
+        pub const ATTRIBUTE_VEC3_FLOAT: u32 = (2 << 21) | (7 << 27);
+        /// source INACTIVE (bit 6), R32_G32_B32_A32 (1), NUM_FLOAT -
+        /// the shape the reference driver gives every unused slot, and
+        /// the default-vector word above gives it (0,0,0,1) to read.
+        pub const ATTRIBUTE_INACTIVE: u32 = (1 << 6) | (1 << 21) | (7 << 27);
+        /// `SET_VERTEX_STREAM_A_FORMAT(j)`, stride 16; LOCATION_A and
+        /// LOCATION_B right behind each. stride in 11:0, ENABLE bit 12.
+        pub const SET_VERTEX_STREAM_A_FORMAT: u32 = 0x1c00;
+        pub const STREAM_STRIDE: u32 = 16;
+        pub const STREAMS: usize = 32;
+        pub const STREAM_VEC3: u32 = 12 | (1 << 12);
+        /// `SET_VERTEX_STREAM_SIZE_A(j)`, stride 8 - hi then lo.
+        pub const SET_VERTEX_STREAM_SIZE_A: u32 = 0x0600;
+        /// `SET_VERTEX_STREAM_INSTANCE_A(i)`, stride 4 - zero is
+        /// per-vertex.
+        pub const SET_VERTEX_STREAM_INSTANCE_A: u32 = 0x1880;
+        /// `SET_PIPELINE_SHADER(j)`, stride 64. ENABLE bit 0, TYPE in
+        /// 7:4: VERTEX is 1 and PIXEL is 5, and the reference driver
+        /// uses the type as the slot index too.
+        pub const SET_PIPELINE_SHADER: u32 = 0x2000;
+        pub const PIPELINE_STRIDE: u32 = 64;
+        pub const VERTEX_SLOT: u32 = 1;
+        pub const PIXEL_SLOT: u32 = 5;
+        /// `SET_PIPELINE_REGISTER_COUNT(j)` at +0xc, then BINDING,
+        /// PROGRAM_ADDRESS_A, PROGRAM_ADDRESS_B, PREFETCH - five
+        /// consecutive methods from +0xc to +0x1c.
+        pub const PIPELINE_REGISTER_COUNT_AT: u32 = 0x200c;
+        /// The bind groups the reference driver assigns.
+        pub const VERTEX_BINDING: u32 = 0;
+        pub const PIXEL_BINDING: u32 = 4;
+        /// `SET_PRIMITIVE_TOPOLOGY` - V_TRIANGLELIST is 4.
+        pub const SET_PRIMITIVE_TOPOLOGY: u32 = 0x1970;
+        pub const TRIANGLELIST: u32 = 4;
+        /// `SET_DRAW_CONTROL_A` - topology TRIANGLES (4 in 3:0),
+        /// everything FIRST/NORMAL, INSTANCE_ITERATE_ENABLE bit 9.
+        /// `_B` behind it is the instance count.
+        pub const SET_DRAW_CONTROL_A: u32 = 0x0260;
+        pub const DRAW_CONTROL_TRIANGLES: u32 = 4 | (1 << 9);
+        /// `DRAW_VERTEX_ARRAY_BEGIN_END_A` - first vertex; `_B` is the
+        /// count, and writing it is what starts the draw.
+        pub const DRAW_VERTEX_ARRAY_BEGIN_END_A: u32 = 0x0270;
+
+        /// Everything one triangle needs named.
+        pub struct Triangle {
+            pub class_engine: u32,
+            pub target: ClearTarget,
+            /// Viewport and clip, in pixels. The target's own size for
+            /// an offscreen draw; the panel's for the visible one.
+            pub width: u32,
+            pub height: u32,
+            /// A zeroed, mapped page for the stream substitute.
+            pub zero_va: u64,
+            pub vertex_buffer_va: u64,
+            pub vertex_bytes: u32,
+            /// Where each shader's 128-byte header sits; the code
+            /// follows it. Register counts and prefetch sizes come
+            /// from the compiled shaders.
+            pub vs_va: u64,
+            pub vs_registers: u32,
+            pub vs_prefetch: u32,
+            pub fs_va: u64,
+            pub fs_registers: u32,
+            pub fs_prefetch: u32,
+            pub semaphore_va: u64,
+            pub payload: u32,
+        }
+
+        /// The whole stream, in five movements: ground state, target,
+        /// viewport, shaders and vertices, then the draw and the
+        /// semaphore ordered behind it.
+        pub fn stream(t: &Triangle) -> ::alloc::vec::Vec<u32> {
+            let mut w: ::alloc::vec::Vec<u32> =
+                ::alloc::vec::Vec::with_capacity(192);
+            let mut m = |method: u32, data: &[u32]| {
+                w.push(header(method, data.len() as u32, GR_SUBCHANNEL));
+                w.extend_from_slice(data);
+            };
+
+            // ---- the ground ------------------------------------------
+            m(SET_OBJECT, &[t.class_engine]);
+            m(CHECK_SPH_VERSION, &[SPH_VERSION]);
+            m(SET_RENDER_ENABLE_C, &[1]);
+            m(GR_SET_RENDER_ENABLE_OVERRIDE, &[GR_OVERRIDE_ALWAYS]);
+            m(SET_WINDOW_ORIGIN, &[0]);
+            m(SET_WINDOW_OFFSET_X, &[0, 0]);
+            m(SET_VIEWPORT_PIXEL, &[0]);
+            m(SET_VIEWPORT_SCALE_OFFSET, &[1]);
+            m(SET_VIEWPORT_CLIP_CONTROL, &[VIEWPORT_CLIP_CONTROL]);
+            m(SET_PRIMITIVE_TOPOLOGY_CONTROL, &[1]);
+            m(SET_CT_MRT_ENABLE, &[1]);
+            m(SET_ANTI_ALIAS_ENABLE, &[1]);
+            m(GR_SET_ANTI_ALIAS, &[0]);
+            m(SET_SHADER_LOCAL_MEMORY_WINDOW, &[LOCAL_MEMORY_WINDOW]);
+            m(SET_ATTRIBUTE_DEFAULT, &[ATTRIBUTE_DEFAULT]);
+            m(SET_VERTEX_STREAM_SUBSTITUTE_A,
+              &[(t.zero_va >> 32) as u32, t.zero_va as u32]);
+            for i in 0..16u32 {
+                m(SET_SCISSOR_ENABLE + i * SCISSOR_STRIDE, &[0]);
+            }
+            for s in 1..STREAMS as u32 {
+                m(SET_VERTEX_STREAM_A_FORMAT + s * STREAM_STRIDE, &[0]);
+            }
+
+            // ---- the target ------------------------------------------
+            m(GR_SET_SURFACE_CLIP,
+              &[t.width << 16, t.height << 16]);
+            m(GR_SET_CT_SELECT, &[1]);
+            m(GR_SET_COLOR_TARGET,
+              &[(t.target.va >> 32) as u32 & 0xff,
+                t.target.va as u32,
+                t.target.pitch,
+                t.target.height,
+                GR_FORMAT_A8R8G8B8,
+                GR_LAYOUT_PITCH,
+                1, 0, 0]);
+            m(GR_SET_ZT_SELECT, &[0]);
+
+            // ---- the viewport ----------------------------------------
+            let half_w = (t.width as f32) / 2.0;
+            let half_h = (t.height as f32) / 2.0;
+            m(SET_VIEWPORT_SCALE_X,
+              &[half_w.to_bits(), half_h.to_bits(), 1.0f32.to_bits(),
+                half_w.to_bits(), half_h.to_bits(), 0.0f32.to_bits()]);
+            m(SET_VIEWPORT_CLIP_HORIZONTAL,
+              &[t.width << 16, t.height << 16,
+                0.0f32.to_bits(), 1.0f32.to_bits()]);
+
+            // ---- the shaders -----------------------------------------
+            for (slot, binding, va, registers, prefetch) in [
+                (VERTEX_SLOT, VERTEX_BINDING, t.vs_va, t.vs_registers,
+                 t.vs_prefetch),
+                (PIXEL_SLOT, PIXEL_BINDING, t.fs_va, t.fs_registers,
+                 t.fs_prefetch),
+            ] {
+                m(SET_PIPELINE_SHADER + slot * PIPELINE_STRIDE,
+                  &[1 | (slot << 4)]);
+                m(PIPELINE_REGISTER_COUNT_AT + slot * PIPELINE_STRIDE,
+                  &[registers, binding,
+                    (va >> 32) as u32 & 0xff, va as u32, prefetch]);
+            }
+
+            // ---- the vertices ----------------------------------------
+            let mut attributes = [ATTRIBUTE_INACTIVE; ATTRIBUTES];
+            attributes[0] = ATTRIBUTE_VEC3_FLOAT;
+            m(SET_VERTEX_ATTRIBUTE_A, &attributes);
+            m(SET_VERTEX_STREAM_A_FORMAT,
+              &[STREAM_VEC3,
+                (t.vertex_buffer_va >> 32) as u32,
+                t.vertex_buffer_va as u32]);
+            m(SET_VERTEX_STREAM_SIZE_A, &[0, t.vertex_bytes]);
+            m(SET_VERTEX_STREAM_INSTANCE_A, &[0]);
+
+            // ---- the draw, and the word that proves it retired -------
+            m(SET_PRIMITIVE_TOPOLOGY, &[TRIANGLELIST]);
+            m(SET_DRAW_CONTROL_A, &[DRAW_CONTROL_TRIANGLES, 1]);
+            m(DRAW_VERTEX_ARRAY_BEGIN_END_A, &[0, 3]);
+            m(GR_REPORT_SEMAPHORE_A,
+              &[(t.semaphore_va >> 32) as u32 & 0xff,
+                t.semaphore_va as u32,
+                t.payload,
+                GR_REPORT_D_RELEASE_ONE_WORD]);
+            w
+        }
+    }
 }
 
 /// Check the byte layouts that a boot cannot check for us.
@@ -5290,6 +5563,142 @@ pub fn check_the_layouts() {
             byte pitch, A8R8G8B8, LAYOUT_PITCH, one layer - no depth, no \
             anti-alias, render forced on, RGBA clear, then the report \
             semaphore ordered behind it all");
+
+    // ---- the draw stream ------------------------------------------------
+    //
+    // Two readings. The walk proves the stream *parses*: every header
+    // is an incrementing method on subchannel 0 with a count that
+    // lands exactly on the next header, to the final word. The spot
+    // values prove the words that took hand arithmetic - packed
+    // fields, f32 viewports, split addresses - are what the fields in
+    // clc797.h say they should be.
+    {
+        let t = gpfifo::draw::Triangle {
+            class_engine: 0x0001_c797,
+            target: gpfifo::ClearTarget {
+                va: 0x40_0000_0000,
+                pitch: 1024,
+                height: 256,
+            },
+            width: 256,
+            height: 256,
+            zero_va: 0x20_0000_0d00,
+            vertex_buffer_va: 0x20_0000_0c00,
+            vertex_bytes: 36,
+            vs_va: 0x60_0000_0000,
+            vs_registers: 6,
+            vs_prefetch: 2,
+            fs_va: 0x60_0000_0200,
+            fs_registers: 5,
+            fs_prefetch: 1,
+            semaphore_va: 0x20_0000_0850,
+            payload: 0xd4a3_0001,
+        };
+        let s = gpfifo::draw::stream(&t);
+
+        let mut at = 0usize;
+        let mut sound = true;
+        let find = |method: u32| -> Option<usize> {
+            let mut n = 0usize;
+            let mut found = None;
+            while n < s.len() {
+                let h = s[n];
+                if h >> 29 != 1 || (h >> 13) & 0x7 != 0 {
+                    return None;
+                }
+                if (h & 0xfff) << 2 == method && found.is_none() {
+                    found = Some(n + 1);
+                }
+                n += 1 + ((h >> 16) & 0x1fff) as usize;
+            }
+            found
+        };
+        // The walk itself: run find for a method that is not there,
+        // which forces it over every header to the end.
+        let ran_clean = find(0x0ffc).is_none();
+        while at < s.len() {
+            let h = s[at];
+            if h >> 29 != 1 || (h >> 13) & 0x7 != 0 {
+                sound = false;
+                break;
+            }
+            at += 1 + ((h >> 16) & 0x1fff) as usize;
+        }
+        record("the draw stream parses from end to end",
+               sound && at == s.len() && ran_clean && s.len() == 212,
+               "every header INC on subchannel 0, every count landing on \
+                the next header, 212 words in all");
+
+        let v = |method: u32, n: usize| -> u32 {
+            find(method).and_then(|i| s.get(i + n)).copied()
+                .unwrap_or(u32::MAX)
+        };
+        record("the packed state words match their fields",
+               v(gpfifo::draw::CHECK_SPH_VERSION, 0) == 0x0003_0003
+               && v(gpfifo::draw::SET_VIEWPORT_CLIP_CONTROL, 0) == 0x18
+               && v(gpfifo::draw::SET_ATTRIBUTE_DEFAULT, 0) == 0x0e
+               && v(gpfifo::draw::SET_SHADER_LOCAL_MEMORY_WINDOW, 0)
+                   == 0xff00_0000
+               && v(gpfifo::draw::SET_PRIMITIVE_TOPOLOGY_CONTROL, 0) == 1
+               && v(gpfifo::draw::SET_PRIMITIVE_TOPOLOGY, 0) == 4
+               && v(gpfifo::draw::SET_DRAW_CONTROL_A, 0) == 0x204
+               && v(gpfifo::draw::SET_DRAW_CONTROL_A, 1) == 1
+               && v(gpfifo::draw::DRAW_VERTEX_ARRAY_BEGIN_END_A, 0) == 0
+               && v(gpfifo::draw::DRAW_VERTEX_ARRAY_BEGIN_END_A, 1) == 3,
+               "sph 3/3, clip-control clamps only, attribute defaults \
+                0001, the local-memory window, separate topology, \
+                trianglelist, instance-iterate, and a 3-vertex draw \
+                from zero");
+        record("the vertex path names the buffer and the shape",
+               v(gpfifo::draw::SET_VERTEX_ATTRIBUTE_A, 0) == 0x3840_0000
+               && v(gpfifo::draw::SET_VERTEX_ATTRIBUTE_A, 1) == 0x3820_0040
+               && v(gpfifo::draw::SET_VERTEX_ATTRIBUTE_A, 15) == 0x3820_0040
+               && v(gpfifo::draw::SET_VERTEX_STREAM_A_FORMAT, 0) == 0x100c
+               && v(gpfifo::draw::SET_VERTEX_STREAM_A_FORMAT, 1) == 0x20
+               && v(gpfifo::draw::SET_VERTEX_STREAM_A_FORMAT, 2)
+                   == 0x0000_0c00
+               && v(gpfifo::draw::SET_VERTEX_STREAM_SIZE_A, 0) == 0
+               && v(gpfifo::draw::SET_VERTEX_STREAM_SIZE_A, 1) == 36,
+               "attribute 0 a vec3 of floats, the other fifteen inactive \
+                reading (0,0,0,1), stride 12 enabled, the stream at the \
+                shared page's vertex slot, 36 bytes");
+        record("the shaders are pointed at and sized",
+               v(gpfifo::draw::SET_PIPELINE_SHADER
+                 + gpfifo::draw::VERTEX_SLOT
+                 * gpfifo::draw::PIPELINE_STRIDE, 0) == 0x11
+               && v(gpfifo::draw::PIPELINE_REGISTER_COUNT_AT
+                    + gpfifo::draw::VERTEX_SLOT
+                    * gpfifo::draw::PIPELINE_STRIDE, 0) == 6
+               && v(gpfifo::draw::PIPELINE_REGISTER_COUNT_AT
+                    + gpfifo::draw::VERTEX_SLOT
+                    * gpfifo::draw::PIPELINE_STRIDE, 2) == 0x60
+               && v(gpfifo::draw::PIPELINE_REGISTER_COUNT_AT
+                    + gpfifo::draw::VERTEX_SLOT
+                    * gpfifo::draw::PIPELINE_STRIDE, 4) == 2
+               && v(gpfifo::draw::SET_PIPELINE_SHADER
+                    + gpfifo::draw::PIXEL_SLOT
+                    * gpfifo::draw::PIPELINE_STRIDE, 0) == 0x51
+               && v(gpfifo::draw::PIPELINE_REGISTER_COUNT_AT
+                    + gpfifo::draw::PIXEL_SLOT
+                    * gpfifo::draw::PIPELINE_STRIDE, 1) == 4
+               && v(gpfifo::draw::PIPELINE_REGISTER_COUNT_AT
+                    + gpfifo::draw::PIXEL_SLOT
+                    * gpfifo::draw::PIPELINE_STRIDE, 3) == 0x0000_0200,
+               "enable+type for slots 1 and 5, register counts, bind \
+                groups 0 and 4, the header addresses split hi/lo, and \
+                the prefetch word");
+        record("the viewport is the target's size in floats",
+               v(gpfifo::draw::SET_VIEWPORT_SCALE_X, 0) == 0x4300_0000
+               && v(gpfifo::draw::SET_VIEWPORT_SCALE_X, 2) == 0x3f80_0000
+               && v(gpfifo::draw::SET_VIEWPORT_SCALE_X, 3) == 0x4300_0000
+               && v(gpfifo::draw::SET_VIEWPORT_SCALE_X, 5) == 0
+               && v(gpfifo::draw::SET_VIEWPORT_CLIP_HORIZONTAL, 0)
+                   == 0x0100_0000
+               && v(gpfifo::draw::SET_VIEWPORT_CLIP_HORIZONTAL, 3)
+                   == 0x3f80_0000,
+               "scale 128, z scale 1, offset 128, z offset 0, clip 256 \
+                wide from 0, depth 0 to 1");
+    }
 
     // ---- what a directory entry must not contain ----------------------
     //

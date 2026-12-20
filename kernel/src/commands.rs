@@ -6891,6 +6891,12 @@ struct ChannelMemory {
     /// (virtual, pitch in bytes, width, height). Physical is zero -
     /// the GOP surface sits at the bottom of the card's memory.
     scanout: Option<(u64, u32, u32, u32)>,
+    /// The draw streams' own page, mapped right behind the shared one.
+    push2: crate::dma::Buffer,
+    /// Where the two shaders sit in the card's address space -
+    /// (vertex, fragment) - once the compiled bytes are in the build
+    /// and uploaded.
+    shaders: Option<(u64, u64)>,
 }
 
 /// Where in the card's address space the context buffers are seen.
@@ -6905,6 +6911,9 @@ const RT_VA: u64 = 0x40_0000_0000;
 /// Where the live scanout is seen - the console's own pixels, mapped
 /// so the 3D engine can paint where the panel is looking.
 const SCANOUT_VA: u64 = 0x50_0000_0000;
+
+/// Where the two shaders are seen, header-first, 128-aligned.
+const SHADER_VA: u64 = 0x60_0000_0000;
 
 /// What the render target is filled with before the clear, so a
 /// readback can tell a cleared pixel from an untouched one. Not a
@@ -7034,6 +7043,11 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                                           &mut mapper)?;
     let shared = crate::dma::alloc(4096, 4096, crate::dma::Caching::Uncached,
                                    &mut mapper)?;
+    // A second page, right behind the first in the card's view: the
+    // draw streams are too long to share the first page with the ring,
+    // the release, the two clears and the semaphores.
+    let push2 = crate::dma::alloc(4096, 4096, crate::dma::Caching::Uncached,
+                                  &mut mapper)?;
     crate::println!("    userd at {:#x}, a {} byte method buffer at {:#x}, \
         and one page at {:#x} for the ring, the pushbuffer and the semaphore",
         userd.phys, method_bytes, method_buffer.phys, shared.phys);
@@ -7045,6 +7059,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         core::ptr::write_bytes(method_buffer.at.as_mut_ptr::<u8>(), 0,
                                method_buffer.len);
         core::ptr::write_bytes(shared.at.as_mut_ptr::<u8>(), 0, shared.len);
+        core::ptr::write_bytes(push2.at.as_mut_ptr::<u8>(), 0, push2.len);
     }
 
     // ---- what the card has to be able to see ------------------------
@@ -7074,7 +7089,10 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     // whole exercise is built around impossible.
     let mapped = tables.map(SHARED_PAGE_VA, shared.phys,
                             crate::nvmmu::Aperture::SystemCoherent, true,
-                            false, &mut place);
+                            false, &mut place)
+        && tables.map(SHARED_PAGE_VA + 0x1000, push2.phys,
+                      crate::nvmmu::Aperture::SystemCoherent, true,
+                      false, &mut place);
     if !mapped || tables.refused != 0 {
         crate::println!("    the page tables would not build - {} entry(s) \
             refused for want of memory above them.", tables.refused);
@@ -7123,6 +7141,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     let mut gr_entries: Option<[(u16, u64, u64, u64, bool); 9]> = None;
     let mut rt: Option<(u64, u64, u32, u32, u32)> = None;
     let mut scanout: Option<(u64, u32, u32, u32)> = None;
+    let mut shader_slot: Option<(u64, u64)> = None;
     if let Some(sizes) = context {
         use crate::gsp::control::gr;
         crate::println!("    the graphics context's buffers:");
@@ -7256,6 +7275,57 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                     stays out of reach this boot.");
             }
         }
+
+        // ---- the shaders' ground ------------------------------------
+        //
+        // Carved and mapped whether or not the compiled bytes are in
+        // the build yet, so the layout is identical either way and the
+        // one difference between a clear boot and a draw boot is the
+        // draw. Read-only: the engine fetches instructions from it and
+        // writes nothing.
+        const SHADER_BYTES: u64 = 64 * 1024;
+        if let Some(slot_at) = carve.take(SHADER_BYTES, 0x1000,
+                                          "the shaders") {
+            let mut held = true;
+            for page in 0..(SHADER_BYTES / 0x1000) {
+                if !tables.map(SHADER_VA + page * 0x1000,
+                               slot_at + page * 0x1000,
+                               crate::nvmmu::Aperture::Video, false, false,
+                               &mut place) {
+                    held = false;
+                    break;
+                }
+            }
+            if held && crate::shaders::READY {
+                // Each blob is its 128-byte header then the code,
+                // 128-aligned as the hardware requires. Written through
+                // the window and read back word for word.
+                let vs_at = slot_at;
+                let fs_at = slot_at
+                    + ((crate::shaders::VERTEX.len() as u64 + 255) & !255);
+                if fs_at + crate::shaders::FRAGMENT.len() as u64
+                    <= slot_at + SHADER_BYTES
+                    && crate::gsp::regs::pramin::write(
+                        card, vs_at, crate::shaders::VERTEX)
+                    && crate::gsp::regs::pramin::write(
+                        card, fs_at, crate::shaders::FRAGMENT)
+                {
+                    shader_slot = Some((SHADER_VA,
+                                        SHADER_VA + (fs_at - slot_at)));
+                    crate::println!("    the shaders are aboard: vertex at \
+                        {:#x}, fragment at {:#x}, written through the \
+                        window and read back equal", SHADER_VA,
+                        SHADER_VA + (fs_at - slot_at));
+                } else {
+                    crate::println!("    the shaders would not upload; the \
+                        draw stays off this boot.");
+                }
+            } else if held {
+                crate::println!("    the shader slot is mapped at {:#x} and \
+                    empty - the draw waits for the capture from the Linux \
+                    side (tools/tridump).", SHADER_VA);
+            }
+        }
     }
 
     // And now the step four boots went without, which cost each of
@@ -7318,6 +7388,8 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         page_directory,
         rt,
         scanout,
+        push2,
+        shaders: shader_slot,
         context: gr_entries,
     })
 }
@@ -7353,6 +7425,18 @@ mod shared_page {
     /// The scanout clear's, separate again.
     pub const SCANOUT_PUSH_AT: u64 = 1536;
     pub const SCANOUT_SEMAPHORE_AT: u64 = 2112;
+    /// The two draws' semaphores. Their streams live past the first
+    /// page - offsets of 4096 and up land in the second pushbuffer
+    /// page, mapped right behind this one.
+    pub const DRAW_SEMAPHORE_AT: u64 = 2128;
+    pub const SCANOUT_DRAW_SEMAPHORE_AT: u64 = 2144;
+    pub const DRAW_PUSH_AT: u64 = 4096;
+    pub const SCANOUT_DRAW_PUSH_AT: u64 = 4096 + 2048;
+    /// The triangle's three vertices, written by the host where the
+    /// card already sees the page.
+    pub const VERTEX_AT: u64 = 3072;
+    /// A zeroed corner, for the vertex-stream substitute address.
+    pub const ZERO_AT: u64 = 3328;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -7688,6 +7772,102 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
     }
 }
 
+/// One more submission on a channel that is already scheduled.
+///
+/// Writes a method stream into its slice of the two pushbuffer pages,
+/// points the next free ring entry at it, advances GPPut by one, rings
+/// the doorbell, and watches one semaphore with the MMU-fault latch
+/// running. Returns how long retirement took, or `None` with the
+/// diagnosis printed. `quiet` defers the success-path prints: a
+/// println scrolls the console, and a scroll rewrites the very pixels
+/// some callers go on to verify.
+fn submit_on_the_channel(card: &crate::nvidia::Card, memory: &ChannelMemory,
+                         usermode: u32, token: u32, words: &[u32],
+                         push_at: u64, sem_at: u64, payload: u32,
+                         what: &str, quiet: bool) -> Option<u64> {
+    use crate::gsp::gpfifo;
+    use core::sync::atomic::{fence, Ordering};
+
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    let userd = memory.userd.at.as_mut_ptr::<u8>();
+    // The stream's virtual address runs continuously across the two
+    // pages; the host pointer does not.
+    let (page, offset) = if push_at < 4096 {
+        (base, push_at as usize)
+    } else {
+        (memory.push2.at.as_mut_ptr::<u8>(), push_at as usize - 4096)
+    };
+    if offset + words.len() * 4 > 4096 {
+        crate::println!("      {} is {} words, which does not fit its page \
+            slice.", what, words.len());
+        return None;
+    }
+    let push_va = memory.shared_va + push_at;
+    let slot = unsafe {
+        core::ptr::read_volatile(userd.add(gpfifo::GP_PUT) as *const u32)
+    };
+    if slot + 1 >= shared_page::RING_ENTRIES {
+        crate::println!("      the ring has no entry left for {}.", what);
+        return None;
+    }
+    unsafe {
+        let push = page.add(offset) as *mut u32;
+        for (n, word) in words.iter().enumerate() {
+            core::ptr::write_volatile(push.add(n), *word);
+        }
+        core::ptr::write_volatile(base.add(sem_at as usize) as *mut u32, 0);
+        let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
+        let ring = (base.add(shared_page::RING_AT as usize) as *mut u32)
+            .add(slot as usize * 2);
+        core::ptr::write_volatile(ring, lo);
+        core::ptr::write_volatile(ring.add(1), hi);
+        fence(Ordering::SeqCst);
+        let put = userd.add(gpfifo::GP_PUT) as *mut u32;
+        core::ptr::write_volatile(put, slot + 1);
+        fence(Ordering::SeqCst);
+    }
+    card.write(usermode as u64 + DOORBELL_IN_USERMODE as u64, token);
+    if !quiet {
+        crate::println!("      GPPut {} -> {}, doorbell rung: {} words for \
+            {}", slot, slot + 1, words.len(), what);
+    }
+    let began = crate::time::cycles();
+    let mut mmu_seen = false;
+    loop {
+        let got = unsafe {
+            core::ptr::read_volatile(base.add(sem_at as usize) as *const u32)
+        };
+        if got == payload {
+            return Some(crate::time::us_since(began));
+        }
+        if !mmu_seen {
+            let info = card.read(fault::INFO);
+            if crate::nvidia::answered(info) && info & (1 << 31) != 0 {
+                mmu_seen = true;
+                crate::println!("      an MMU fault appeared {} us after \
+                    the doorbell:", crate::time::us_since(began));
+                say_what_the_mmu_said(info, card.read(fault::ADDR_LO),
+                                      card.read(fault::ADDR_HI),
+                                      card.read(fault::INST_LO),
+                                      card.read(fault::INST_HI));
+            }
+        }
+        if crate::time::ms_since(began) > 3000 {
+            let get = unsafe {
+                core::ptr::read_volatile(
+                    userd.add(gpfifo::GP_GET) as *const u32)
+            };
+            crate::println!("      {} did not retire in 3000 ms: GPGet {}, \
+                its semaphore reads {:#010x}.", what, get, got);
+            if !mmu_seen {
+                what_the_mmu_faulted_on(card);
+            }
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Ask the 3D engine to fill memory with a colour, and look at the memory.
 ///
 /// Two legs. The first clears the 256x256 offscreen target that the
@@ -7703,7 +7883,6 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
 fn clear_a_surface(card: &crate::nvidia::Card, memory: &ChannelMemory,
                    usermode: u32, token: u32, gr_class_engine: u32) -> bool {
     use crate::gsp::gpfifo;
-    use core::sync::atomic::{fence, Ordering};
 
     let Some((rt_phys, rt_va, rt_pitch, rt_w, rt_h)) = memory.rt else {
         return false;
@@ -7721,77 +7900,6 @@ fn clear_a_surface(card: &crate::nvidia::Card, memory: &ChannelMemory,
     const CLEAR_PAYLOAD: u32 = 0xc1ea_0001;
     const SCANOUT_PAYLOAD: u32 = 0xc1ea_0002;
 
-    let base = memory.shared.at.as_mut_ptr::<u8>();
-    let userd = memory.userd.at.as_mut_ptr::<u8>();
-
-    // One submission: its own pushbuffer segment, its own semaphore,
-    // the next ring slot. `quiet` defers every print until after the
-    // caller has read what it needs - a println scrolls the console,
-    // and a scroll rewrites the very pixels the scanout leg verifies.
-    let submit = |words: &[u32], push_at: u64, sem_at: u64, payload: u32,
-                  slot: u32, what: &str, quiet: bool| -> Option<u64> {
-        let push_va = memory.shared_va + push_at;
-        unsafe {
-            let push = base.add(push_at as usize) as *mut u32;
-            for (n, word) in words.iter().enumerate() {
-                core::ptr::write_volatile(push.add(n), *word);
-            }
-            let sem = base.add(sem_at as usize) as *mut u32;
-            core::ptr::write_volatile(sem, 0);
-            let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
-            let ring = (base.add(shared_page::RING_AT as usize) as *mut u32)
-                .add(slot as usize * 2);
-            core::ptr::write_volatile(ring, lo);
-            core::ptr::write_volatile(ring.add(1), hi);
-            fence(Ordering::SeqCst);
-            let put = userd.add(gpfifo::GP_PUT) as *mut u32;
-            core::ptr::write_volatile(put, slot + 1);
-            fence(Ordering::SeqCst);
-        }
-        card.write(usermode as u64 + DOORBELL_IN_USERMODE as u64, token);
-        if !quiet {
-            crate::println!("      GPPut {} -> {}, doorbell rung: {} words \
-                for {}", slot, slot + 1, words.len(), what);
-        }
-        let began = crate::time::cycles();
-        let mut mmu_seen = false;
-        loop {
-            let got = unsafe {
-                core::ptr::read_volatile(
-                    base.add(sem_at as usize) as *const u32)
-            };
-            if got == payload {
-                return Some(crate::time::us_since(began));
-            }
-            if !mmu_seen {
-                let info = card.read(fault::INFO);
-                if crate::nvidia::answered(info) && info & (1 << 31) != 0 {
-                    mmu_seen = true;
-                    crate::println!("      an MMU fault appeared {} us \
-                        after the doorbell:",
-                        crate::time::us_since(began));
-                    say_what_the_mmu_said(info, card.read(fault::ADDR_LO),
-                                          card.read(fault::ADDR_HI),
-                                          card.read(fault::INST_LO),
-                                          card.read(fault::INST_HI));
-                }
-            }
-            if crate::time::ms_since(began) > 3000 {
-                let get = unsafe {
-                    core::ptr::read_volatile(
-                        userd.add(gpfifo::GP_GET) as *const u32)
-                };
-                crate::println!("      {} did not retire in 3000 ms: GPGet \
-                    {}, its semaphore reads {:#010x}.", what, get, got);
-                if !mmu_seen {
-                    what_the_mmu_faulted_on(card);
-                }
-                return None;
-            }
-            core::hint::spin_loop();
-        }
-    };
-
     // ---- the offscreen leg ---------------------------------------------
     crate::println!("    the clear: {}x{} of the offscreen target to green, \
         bounded by the surface clip alone", rt_w, rt_h);
@@ -7803,9 +7911,11 @@ fn clear_a_surface(card: &crate::nvidia::Card, memory: &ChannelMemory,
     let words = gpfifo::gr_clear(
         gr_class_engine, &target, (0, 0, rt_w, rt_h), GREEN,
         memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, CLEAR_PAYLOAD);
-    let Some(took) = submit(&words, shared_page::CLEAR_PUSH_AT,
-                            shared_page::CLEAR_SEMAPHORE_AT, CLEAR_PAYLOAD,
-                            1, "the offscreen clear", false) else {
+    let Some(took) = submit_on_the_channel(
+        card, memory, usermode, token, &words, shared_page::CLEAR_PUSH_AT,
+        shared_page::CLEAR_SEMAPHORE_AT, CLEAR_PAYLOAD,
+        "the offscreen clear", false)
+    else {
         return false;
     };
     crate::println!("      the report semaphore landed {} us after the \
@@ -7869,9 +7979,10 @@ fn clear_a_surface(card: &crate::nvidia::Card, memory: &ChannelMemory,
     // Quiet: between the doorbell and the readback nothing may print,
     // because a print scrolls the console and a scroll rewrites the
     // pixel being verified.
-    let Some(took) = submit(&words, shared_page::SCANOUT_PUSH_AT,
-                            shared_page::SCANOUT_SEMAPHORE_AT,
-                            SCANOUT_PAYLOAD, 2, "the scanout clear", true)
+    let Some(took) = submit_on_the_channel(
+        card, memory, usermode, token, &words, shared_page::SCANOUT_PUSH_AT,
+        shared_page::SCANOUT_SEMAPHORE_AT, SCANOUT_PAYLOAD,
+        "the scanout clear", true)
     else {
         return false;
     };
@@ -7898,6 +8009,184 @@ fn clear_a_surface(card: &crate::nvidia::Card, memory: &ChannelMemory,
             crate::println!("      pixel (0,0) would not read back through \
                 the window.");
             false
+        }
+    }
+}
+
+/// Ask the 3D engine to draw one triangle, and look at the pixels.
+///
+/// `None` means it never submitted: the compiled shaders are not in
+/// the build yet. Two legs otherwise, like the clear: a triangle into
+/// the offscreen target the clear just verified - red on green, centre
+/// covered, all four corners untouched - then, only on a verified
+/// first, the same triangle across the screen, held three seconds.
+fn draw_a_triangle(card: &crate::nvidia::Card, memory: &ChannelMemory,
+                   usermode: u32, token: u32, gr_class_engine: u32)
+    -> Option<bool>
+{
+    use crate::gsp::gpfifo::{self, draw};
+
+    if !crate::shaders::READY {
+        crate::println!("    the draw waits for its shaders - the capture \
+            from the Linux side (tools/tridump) fills kernel/src/shaders.rs \
+            and flips READY.");
+        return None;
+    }
+    let Some((vs_va, fs_va)) = memory.shaders else {
+        crate::println!("    the shaders are in the build but never made it \
+            aboard, so the draw stays off.");
+        return Some(false);
+    };
+    let Some((rt_phys, rt_va, rt_pitch, rt_w, rt_h)) = memory.rt else {
+        return Some(false);
+    };
+
+    const GREEN_PIXEL: u32 = 0xff00_ff00;
+    const RED_PIXEL: u32 = 0xffff_0000;
+    const DRAW_PAYLOAD: u32 = 0xd4a3_0001;
+    const SCANOUT_DRAW_PAYLOAD: u32 = 0xd4a3_0002;
+
+    // The three vertices - clip space, y down, a triangle pointing at
+    // the top of the screen - and a zeroed corner for the vertex-stream
+    // substitute, both written where the card already looks.
+    const VERTICES: [f32; 9] = [
+        -0.8,  0.8, 0.0,
+         0.8,  0.8, 0.0,
+         0.0, -0.8, 0.0,
+    ];
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    unsafe {
+        let vb = base.add(shared_page::VERTEX_AT as usize) as *mut u32;
+        for (n, v) in VERTICES.iter().enumerate() {
+            core::ptr::write_volatile(vb.add(n), v.to_bits());
+        }
+        let zero = base.add(shared_page::ZERO_AT as usize) as *mut u32;
+        for n in 0..16 {
+            core::ptr::write_volatile(zero.add(n), 0u32);
+        }
+    }
+
+    let mut triangle = draw::Triangle {
+        class_engine: gr_class_engine,
+        target: gpfifo::ClearTarget {
+            va: rt_va,
+            pitch: rt_pitch,
+            height: rt_h,
+        },
+        width: rt_w,
+        height: rt_h,
+        zero_va: memory.shared_va + shared_page::ZERO_AT,
+        vertex_buffer_va: memory.shared_va + shared_page::VERTEX_AT,
+        vertex_bytes: (VERTICES.len() * 4) as u32,
+        vs_va,
+        vs_registers: crate::shaders::VERTEX_REGISTERS,
+        vs_prefetch: crate::shaders::prefetch(crate::shaders::VERTEX.len()),
+        fs_va,
+        fs_registers: crate::shaders::FRAGMENT_REGISTERS,
+        fs_prefetch: crate::shaders::prefetch(
+            crate::shaders::FRAGMENT.len()),
+        semaphore_va: memory.shared_va + shared_page::DRAW_SEMAPHORE_AT,
+        payload: DRAW_PAYLOAD,
+    };
+
+    // ---- the offscreen leg ---------------------------------------------
+    crate::println!("    the draw: one triangle into the just-cleared \
+        target, red on green");
+    let words = draw::stream(&triangle);
+    let Some(took) = submit_on_the_channel(
+        card, memory, usermode, token, &words, shared_page::DRAW_PUSH_AT,
+        shared_page::DRAW_SEMAPHORE_AT, DRAW_PAYLOAD, "the draw", false)
+    else {
+        return Some(false);
+    };
+    crate::println!("      the report semaphore landed {} us after the \
+        doorbell - the draw retired. Now the pixels:", took);
+
+    // The centre sits inside the triangle; all four corners sit
+    // outside it, 8 pixels in from each edge, and must still hold the
+    // clear's green.
+    let expect = [
+        ((rt_h as u64 / 2) * rt_pitch as u64 + (rt_w as u64 / 2) * 4,
+         RED_PIXEL, "the centre"),
+        (8 * rt_pitch as u64 + 8 * 4, GREEN_PIXEL, "top left"),
+        (8 * rt_pitch as u64 + (rt_w as u64 - 9) * 4, GREEN_PIXEL,
+         "top right"),
+        ((rt_h as u64 - 9) * rt_pitch as u64 + 8 * 4, GREEN_PIXEL,
+         "bottom left"),
+        ((rt_h as u64 - 9) * rt_pitch as u64 + (rt_w as u64 - 9) * 4,
+         GREEN_PIXEL, "bottom right"),
+    ];
+    let mut agreed = 0;
+    for (offset, want, name) in expect {
+        match crate::gsp::regs::pramin::read(card, rt_phys + offset) {
+            Some(got) if got == want => agreed += 1,
+            Some(got) => crate::println!("      {} reads {:#010x}, wanted \
+                {:#010x}", name, got, want),
+            None => crate::println!("      {} would not read through the \
+                window", name),
+        }
+    }
+    if agreed != 5 {
+        crate::println!("      {} of 5 points as asked - the draw retired \
+            but did not land where the arithmetic says. Clip, viewport or \
+            vertex fetch.", agreed);
+        return Some(false);
+    }
+    crate::println!("      **all five points agree.** A triangle, drawn \
+        from vertices this kernel wrote, through shaders it carried, into \
+        memory it owns - the whole pipeline, end to end.");
+
+    // ---- the visible leg ------------------------------------------------
+    let Some((sc_va, sc_pitch, sc_w, sc_h)) = memory.scanout else {
+        return Some(true);
+    };
+    crate::println!("    and now the screen: the same triangle, across \
+        everything the panel shows");
+    triangle.target = gpfifo::ClearTarget {
+        va: sc_va,
+        pitch: sc_pitch,
+        height: sc_h,
+    };
+    triangle.width = sc_w;
+    triangle.height = sc_h;
+    triangle.semaphore_va =
+        memory.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT;
+    triangle.payload = SCANOUT_DRAW_PAYLOAD;
+    let words = draw::stream(&triangle);
+    // Quiet: nothing may print between the doorbell and the readback,
+    // because a print scrolls the console over the evidence.
+    let Some(took) = submit_on_the_channel(
+        card, memory, usermode, token, &words,
+        shared_page::SCANOUT_DRAW_PUSH_AT,
+        shared_page::SCANOUT_DRAW_SEMAPHORE_AT, SCANOUT_DRAW_PAYLOAD,
+        "the scanout draw", true)
+    else {
+        return Some(false);
+    };
+    let centre = (sc_h as u64 / 2) * sc_pitch as u64 + (sc_w as u64 / 2) * 4;
+    let pixel = crate::gsp::regs::pramin::read(card, centre);
+    // Hold the triangle on screen before the verdict scrolls over it.
+    let shown = crate::time::cycles();
+    while crate::time::ms_since(shown) < 3000 {
+        core::hint::spin_loop();
+    }
+    match pixel {
+        Some(RED_PIXEL) => {
+            crate::println!("      the centre of the screen read {:#010x} \
+                {} us after the doorbell: **a triangle, on the panel, from \
+                this kernel's own pipeline.**", RED_PIXEL, took);
+            Some(true)
+        }
+        Some(other) => {
+            crate::println!("      the semaphore landed {} us after the \
+                doorbell but the screen's centre reads {:#010x}, not the \
+                triangle's red.", took, other);
+            Some(false)
+        }
+        None => {
+            crate::println!("      the screen's centre would not read back \
+                through the window.");
+            Some(false)
         }
     }
 }
@@ -8372,6 +8661,18 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                             let _ = drain_until(card, link, plan,
                                                 regions_at, app_version,
                                                 u32::MAX, 1500);
+                        } else if let Some(drawn) = draw_a_triangle(
+                            card, memory, usermode, token, id)
+                        {
+                            good &= drawn;
+                            if !drawn {
+                                crate::println!("    listening for what \
+                                    the firmware has to say about the \
+                                    draw:");
+                                let _ = drain_until(card, link, plan,
+                                                    regions_at, app_version,
+                                                    u32::MAX, 1500);
+                            }
                         }
                     }
                 }

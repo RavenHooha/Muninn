@@ -95,6 +95,7 @@ pub mod runqueue;
 pub mod screen;
 pub mod seh;
 pub mod sha512;
+pub mod shaders;
 pub mod shell;
 pub mod shm;
 pub mod sound;

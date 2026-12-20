@@ -466,13 +466,13 @@ int main(void) {
     unsigned char *px;
     CHECK(vkMapMemory(dev, rb_mem, 0, VK_WHOLE_SIZE, 0, (void **)&px));
 
-    /* centre must be orange (255, ~128, 0); the corner above the
-     * triangle's top vertex must still be the black clear. */
+    /* centre must be pure red; the corner above the triangle's top
+     * vertex must still be the black clear. */
     unsigned char *c = px + ((H / 2) * W + W / 2) * 4;
     unsigned char *k = px + (8 * W + 8) * 4;
-    int centre_ok = c[0] == 255 && c[1] >= 120 && c[1] <= 136 && c[2] == 0;
+    int centre_ok = c[0] == 255 && c[1] == 0 && c[2] == 0;
     int corner_ok = k[0] == 0 && k[1] == 0 && k[2] == 0;
-    printf("centre pixel: %u %u %u %u (want 255 ~128 0 255)\n",
+    printf("centre pixel: %u %u %u %u (want 255 0 0 255)\n",
            c[0], c[1], c[2], c[3]);
     printf("corner pixel: %u %u %u %u (want 0 0 0 255)\n",
            k[0], k[1], k[2], k[3]);
