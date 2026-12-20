@@ -4356,6 +4356,25 @@ fn threads() {
     serial_println!("  {} switches in {} cycles", did, took);
     serial_println!("  context switch                  {} cycles", took / did.max(1));
     check::record("threads", did >= N, "switch and resume");
+
+    // The scheduler's ledger and the weights behind `focus`. The
+    // switches above charged somebody for their cycles, the roster
+    // sees every core without locks, and a weight set from here lands
+    // on the thread and comes back off again.
+    {
+        let roster = thread::roster();
+        let charged = roster.iter().any(|&(_, _, _, _, cycles, _)| cycles > 0);
+        let main_seen = roster.iter().any(|&(_, _, name, _, _, _)| name == "main");
+        let touched = thread::set_weight("main", 8);
+        let weighted = thread::roster().iter()
+            .any(|&(_, _, name, w, _, _)| name == "main" && w == 8);
+        let evened = thread::set_weight("", 1);
+        check::record("the scheduler keeps a ledger and takes a weight",
+                      charged && main_seen && touched >= 1 && weighted
+                      && evened >= touched,
+                      "cycles charged at every switch, the roster walked \
+                       without locks, and a focus weight set and lifted");
+    }
     // Against the sweep this machine actually produced, not a number
     // carried over from a hypervisor. The first version of this line
     // printed "a DRAM miss is 266", which came from WHPX and was wrong.

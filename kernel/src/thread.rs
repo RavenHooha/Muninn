@@ -203,6 +203,19 @@ pub struct Thread {
     /// Likewise: an exit status is written by the thread and read by
     /// whoever joined it, and those are not on the same core.
     pub status: core::sync::atomic::AtomicU64,
+    /// How many consecutive timer slices this thread may keep beyond
+    /// the first. One is everyone's default - plain round-robin.
+    /// `focus` raises it, and the timer grants the extra slices only
+    /// while the thread stays runnable, so nothing starves: the core
+    /// still comes round to everyone, just less often. Atomic because
+    /// the shell sets it from whatever core the prompt is on.
+    pub weight: core::sync::atomic::AtomicU32,
+    /// The extra slices left in the current turn. The owning core's
+    /// business alone.
+    pub slice_left: u32,
+    /// Cycles this thread has held a core, accrued at every switch
+    /// away from it. Read across cores by `ps`, so atomic.
+    pub ran_cycles: core::sync::atomic::AtomicU64,
     /// The process this thread is running in ring 3, if any. Null for
     /// a thread that is only ever the kernel's.
     pub process: *mut crate::process::Process,
@@ -258,6 +271,9 @@ impl Thread {
             waiting: core::sync::atomic::AtomicU64::new(0),
             waiting_until: 0,
             status: core::sync::atomic::AtomicU64::new(0),
+            weight: core::sync::atomic::AtomicU32::new(1),
+            slice_left: 0,
+            ran_cycles: core::sync::atomic::AtomicU64::new(0),
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
             start_arg: 0,
@@ -301,6 +317,9 @@ impl Thread {
             waiting: core::sync::atomic::AtomicU64::new(0),
             waiting_until: 0,
             status: core::sync::atomic::AtomicU64::new(0),
+            weight: core::sync::atomic::AtomicU32::new(1),
+            slice_left: 0,
+            ran_cycles: core::sync::atomic::AtomicU64::new(0),
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
             start_arg: 0,
@@ -331,6 +350,9 @@ pub struct Threads {
     pub used: core::sync::atomic::AtomicUsize,
     pub current: usize,
     pub switches: u64,
+    /// When the ledger last changed hands: the cycle count at the
+    /// most recent switch, so the next one knows what to charge.
+    pub last_switch: u64,
 }
 
 /// One list per core, which is the arrangement the plan has called for
@@ -403,6 +425,7 @@ pub fn init() {
         used: core::sync::atomic::AtomicUsize::new(1),
         current: 0,
         switches: 0,
+        last_switch: crate::time::cycles(),
     }));
     unsafe {
         (*(&raw mut THREADS))[cpu] = held as *mut Threads;
@@ -946,6 +969,21 @@ pub fn yield_now() {
         t.switches += 1;
         crate::trace!(Switch, from, to, t.switches);
 
+        // The ledger: the cycles since the last switch belong to the
+        // thread that just spent them, and the incoming thread's turn
+        // opens with its weight's worth of extra slices.
+        let now = crate::time::cycles();
+        if let Some(th) = t.list[from].as_ref() {
+            th.ran_cycles.fetch_add(
+                now.saturating_sub(t.last_switch),
+                core::sync::atomic::Ordering::Relaxed);
+        }
+        t.last_switch = now;
+        if let Some(th) = t.list[to].as_mut() {
+            let w = th.weight.load(core::sync::atomic::Ordering::Relaxed);
+            th.slice_left = w.saturating_sub(1).min(63);
+        }
+
         // Everything the processor holds that belongs to a thread
         // rather than to the core, moved over before the stacks are.
         //
@@ -1213,6 +1251,18 @@ pub fn preempt() -> bool {
     if runnable() < 2 {
         return false;
     }
+    // A weighted thread keeps its core for the extra slices its turn
+    // came with, as long as it still has work. The timer still comes
+    // round; it just concedes this tick.
+    unsafe {
+        let t = threads();
+        if let Some(th) = t.list[t.current].as_mut() {
+            if th.slice_left > 0 && th.runnable() {
+                th.slice_left -= 1;
+                return false;
+            }
+        }
+    }
     // Ring 3 is no longer exempt.
     //
     // It used to be, because a switch saved the callee-saved registers
@@ -1268,6 +1318,65 @@ pub fn runnable() -> usize {
         let used = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
         t.list[..used].iter().filter(|th| th.as_ref().is_some_and(|th| !th.done.load(core::sync::atomic::Ordering::Acquire))).count()
     }
+}
+
+/// Every thread on every core: (core, slot, name, weight, cycles
+/// held, done). Read without locks, which the slots are built for -
+/// they never move, never get reused, and `used` is release-published
+/// - so this is the same walk the wakers already do. The numbers are
+/// a snapshot and claim nothing more.
+pub fn roster() -> alloc::vec::Vec<(usize, usize, &'static str, u32, u64, bool)> {
+    use core::sync::atomic::Ordering;
+    let mut out = alloc::vec::Vec::new();
+    for cpu in 0..crate::percpu::MAX_CPUS {
+        let at = unsafe { (*(&raw const THREADS))[cpu] };
+        if at.is_null() {
+            continue;
+        }
+        let t = unsafe { &*at };
+        let used = t.used.load(Ordering::Acquire).min(PER_CORE);
+        for slot in 0..used {
+            if let Some(th) = t.list[slot].as_ref() {
+                out.push((cpu, slot, th.name,
+                          th.weight.load(Ordering::Relaxed),
+                          th.ran_cycles.load(Ordering::Relaxed),
+                          th.done.load(Ordering::Acquire)));
+            }
+        }
+    }
+    out
+}
+
+/// Weights every live thread whose name contains `word`, any case.
+/// An empty word matches everything, which is how `focus` with no
+/// name makes the system even-handed again. Returns how many threads
+/// it touched. Clamped to a range where the arithmetic above cannot
+/// misbehave and a typo cannot park the machine.
+pub fn set_weight(word: &str, weight: u32) -> usize {
+    use core::sync::atomic::Ordering;
+    let want = word.to_ascii_lowercase();
+    let w = weight.clamp(1, 64);
+    let mut touched = 0;
+    for cpu in 0..crate::percpu::MAX_CPUS {
+        let at = unsafe { (*(&raw const THREADS))[cpu] };
+        if at.is_null() {
+            continue;
+        }
+        let t = unsafe { &*at };
+        let used = t.used.load(Ordering::Acquire).min(PER_CORE);
+        for slot in 0..used {
+            if let Some(th) = t.list[slot].as_ref() {
+                if th.done.load(Ordering::Acquire) {
+                    continue;
+                }
+                if th.name.to_ascii_lowercase().contains(&want) {
+                    th.weight.store(w, Ordering::Relaxed);
+                    touched += 1;
+                }
+            }
+        }
+    }
+    touched
 }
 
 pub fn finish() -> ! {

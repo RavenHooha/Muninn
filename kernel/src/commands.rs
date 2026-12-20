@@ -55,6 +55,8 @@ pub const TABLE: &[Command] = &[
     Command { name: "amd", help: "amd [sweep [step] | read <offset> | mem <address> | discover] - the integrated graphics, read-only", run: amd_cmd },
     Command { name: "audio", help: "audio [play [hz] [ms] [pin] | sweep | gpio <pin> [bits] | hdmi] - the codec's graph, and a tone out of it", run: audio_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
+    Command { name: "ps", help: "every thread on every core, and the time it has held one", run: ps_cmd },
+    Command { name: "focus", help: "focus [name] - weight a program's threads for the core; alone, even-handed again", run: focus_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
@@ -103,6 +105,55 @@ fn log_cmd(words: &[&str], _: &mut Ctx) {
 /// read at leisure.
 fn tlbcost_cmd(_: &[&str], _: &mut Ctx) {
     crate::bench::flush_cost();
+}
+
+/// The threads on every core, and the time each has held one.
+///
+/// Measured, not sampled: the scheduler charges every switch to the
+/// thread that spent the cycles, so these numbers are the ledger
+/// itself. A `*` marks a weight above the default - the threads
+/// `focus` is currently favouring.
+fn ps_cmd(_: &[&str], _: &mut Ctx) {
+    let hz = crate::time::hz().max(1);
+    crate::println!("  core slot  weight     held(ms)  thread");
+    for (core, slot, name, weight, cycles, done) in crate::thread::roster() {
+        if done {
+            continue;
+        }
+        let ms = cycles / (hz / 1000).max(1);
+        crate::println!("  {:4} {:4}  {:4}{}  {:11}  {}",
+            core, slot, weight,
+            if weight > 1 { "*" } else { " " }, ms, name);
+    }
+}
+
+/// Declares what matters now.
+///
+/// `focus <name>` finds every live thread whose name contains the
+/// word and weights it for the core - extra consecutive timer slices
+/// while it has work, granted by the scheduler this kernel owns
+/// rather than requested from someone else's. Everything else keeps
+/// running, just less often. `focus` alone is even-handed again.
+fn focus_cmd(words: &[&str], _: &mut Ctx) {
+    match words.first() {
+        None => {
+            let n = crate::thread::set_weight("", 1);
+            crate::println!("  even-handed again, across {} thread(s).", n);
+        }
+        Some(&word) => {
+            // Everyone back to the default first, so two focuses in a
+            // row do not leave the first one secretly favoured.
+            crate::thread::set_weight("", 1);
+            let n = crate::thread::set_weight(word, 8);
+            if n == 0 {
+                crate::println!("  nothing running has \"{}\" in its \
+                    name. `ps` lists what there is.", word);
+            } else {
+                crate::println!("  focused on \"{}\": {} thread(s) \
+                    weighted 8.", word, n);
+            }
+        }
+    }
 }
 
 /// The firmware's own tables, listed and optionally written out.
