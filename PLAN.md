@@ -2166,3 +2166,49 @@ UPDATE_BAR_PDE RPC for BAR1 (function 70 would replace the
 firmware's root and orphan the console's mapping - the reference
 only does that for BAR2). Follow-up someday: adopt BAR2 the same
 way (instmem/r535.c) to write page tables without PRAMIN.
+
+## Page flipping, specified as far as source allows (2026-12-20)
+
+The display chapter's opening move. All reference code involved
+(disp_r535.c, wndwc67e.c and kin) is MIT.
+
+**Takeover, once**: 64 KiB VRAM 64K-aligned as display instance
+memory -> INTERNAL_DISPLAY_WRITE_INST_MEM on the internal subdevice
+{phys, 0x10000, ADDR_FBMEM, WRITECOMBINED}; NV04_DISPLAY_COMMON
+(0x0073, zero params); INTERNAL_DISPLAY_GET_STATIC_INFO for
+windowPresentMask; a client-formatted RAMHT inside the instance
+memory; NVC670_DISPLAY root (zero params). GA10x: windows 2h/2h+1
+serve head h - the console is window 0, head 0.
+
+**Window channel 0xC67E**: INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER
+{addrSpace, phys, limit, hclass 0xC67E, instance, valid} then the
+class alloc under the root with NV50VAIO_CHANNELDMA params
+(channelInstance). Push model is NOT GPFIFO: flat ring the hardware
+polls, header = count<<18 | method>>2, GET/PUT byte offsets in BAR0
+at 0x690000 + window*0x1000. Surfaces are named by ctxdma
+(NV_DMA_IN_MEMORY, kind 0 = pitch-linear) hashed into the RAMHT
+(entry byte format = the one open read: nvkm/core/ramht.c).
+
+**The flip** (clc67e.h): PRESENT_CONTROL 0x308 (interval 1,
+NON_TEARING), SIZE 0x224, STORAGE 0x228=0, PARAMS 0x22c (format
+0xCF), PLANAR_STORAGE(0) 0x230 = pitch>>6 (= 256 for us),
+CONTEXT_DMA_ISO(0) 0x240, **OFFSET(0) 0x260 = phys>>8 - the flip is
+this word**, POINT_IN 0, SIZE_IN/OUT w|h<<16, interlocks 0, UPDATE
+0x200 (RELEASE_ELV) - latches at the head's next vblank. Steady
+state = rewrite OFFSET + UPDATE. Completion = the channel's own
+semaphore release. Supervisor interrupts: firmware's problem
+entirely; the client never sees SV1/2/3 under GSP.
+
+**The one unknowable-from-source**: whether WRITE_INST_MEM blanks
+the lit GOP raster (its surface resolves through the OLD context
+arena). The four-boot ladder answers it safely, console as canary,
+boot log reaching the stick as the recovery channel either way:
+- Boot A: takeover only. Pass = console still scrolling.
+- Boot B: + window channel alloc'd, no methods.
+- Boot C: + image_set naming the console's own surface + UPDATE,
+  semaphore polled - proves the machinery with zero visual change.
+- Boot D: alternate OFFSET between console and back buffer per
+  vblank: zero-copy presents, the dance drops its 23 MB copy.
+If A fails, flip-only is dead and the chapter grows into core
+channel 0xC67D + full head state (a different month); the current
+copy-engine present remains the working fallback throughout.
