@@ -90,6 +90,73 @@ fn scroll_lines() -> usize {
 }
 const MARGIN: usize = 8;
 
+/// A byte buffer that starts on its own page.
+///
+/// The console's shadow is sampled by the GPU as a texture, and a GPU
+/// mapping is page-for-page: a buffer that begins mid-page cannot be
+/// handed to it, and a plain `Vec<u8>` promises no alignment at all.
+/// Deref makes it a slice everywhere else.
+pub struct Pages {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// One owner inside the Screen, behind the SCREEN mutex like the rest.
+unsafe impl Send for Pages {}
+
+impl Pages {
+    const fn empty() -> Self {
+        Pages { ptr: core::ptr::null_mut(), len: 0 }
+    }
+
+    fn zeroed(len: usize) -> Self {
+        let layout =
+            core::alloc::Layout::from_size_align(len.max(1), 4096).unwrap();
+        let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        assert!(!ptr.is_null(), "no memory for the console shadow");
+        Pages { ptr, len }
+    }
+
+    /// Where the buffer starts - a page boundary by construction.
+    pub fn addr(&self) -> usize {
+        self.ptr as usize
+    }
+}
+
+impl core::ops::Deref for Pages {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+impl core::ops::DerefMut for Pages {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                alloc::alloc::dealloc(
+                    self.ptr,
+                    core::alloc::Layout::from_size_align(self.len.max(1),
+                                                         4096).unwrap());
+            }
+        }
+    }
+}
+
 pub struct Screen {
     /// The real framebuffer. Written to, never read from.
     fb: &'static mut [u8],
@@ -102,7 +169,11 @@ pub struct Screen {
     /// what made the console tick rather than flow.
     ///
     /// So: draw here, scroll here, and push out only what changed.
-    shadow: alloc::vec::Vec<u8>,
+    ///
+    /// On its own pages rather than in a Vec, because the GPU samples
+    /// this buffer as the desktop's console window - the live image
+    /// already exists here, and mapping it costs nothing per glyph.
+    shadow: Pages,
     /// The console's own layer: text, and nothing a program drew.
     ///
     /// The shadow is what the screen shows, which is the console with
@@ -132,7 +203,7 @@ impl Screen {
     pub fn new(fb: &'static mut [u8], info: FrameBufferInfo) -> Self {
         let mut s = Self {
             fb,
-            shadow: alloc::vec::Vec::new(),
+            shadow: Pages::empty(),
             base: alloc::vec::Vec::new(),
             info,
             x: MARGIN,
@@ -153,12 +224,26 @@ impl Screen {
         if self.shadowed() {
             return;
         }
-        let mut v = alloc::vec![0u8; self.fb.len()];
+        let mut v = Pages::zeroed(self.fb.len());
         // Read the framebuffer exactly once, ever, so the shadow starts
         // out matching what is already displayed.
         v.copy_from_slice(self.fb);
-        self.base = v.clone();
+        let mut b = alloc::vec![0u8; self.fb.len()];
+        b.copy_from_slice(&v);
+        self.base = b;
         self.shadow = v;
+    }
+
+    /// The live console image for the GPU to sample: start address,
+    /// width and height in pixels, pitch in bytes. The address is
+    /// page-aligned by the shadow's own construction.
+    pub fn surface(&self) -> Option<(usize, u32, u32, u32)> {
+        if !self.shadowed() {
+            return None;
+        }
+        Some((self.shadow.addr(), self.info.width as u32,
+              self.info.height as u32,
+              (self.info.stride * self.info.bytes_per_pixel) as u32))
     }
 
     pub fn clear(&mut self) {
@@ -668,6 +753,12 @@ impl Write for Screen {
 }
 
 pub static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
+
+/// The console's live pixels, for whoever maps them into a GPU address
+/// space. Takes the screen lock briefly; never call it while printing.
+pub fn console_surface() -> Option<(usize, u32, u32, u32)> {
+    SCREEN.lock().as_ref()?.surface()
+}
 
 /// Where the firmware put the screen, and how big it is. Kept so that
 /// something can later ask which adapter owns that memory.

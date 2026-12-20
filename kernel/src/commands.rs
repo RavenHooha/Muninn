@@ -6992,6 +6992,11 @@ struct ChannelMemory {
     quad_shaders: Option<(u64, u64)>,
     /// The colour pair's, likewise.
     col_shaders: Option<(u64, u64)>,
+    /// The console's shadow, mapped page by page out of host memory:
+    /// (virtual, width, height, pitch in bytes). The CPU keeps writing
+    /// text into it at RAM speed; the sampler reads the same pages, so
+    /// a window drawn from this is the live console and not a capture.
+    console: Option<(u64, u32, u32, u32)>,
 }
 
 /// Where in the card's address space the context buffers are seen.
@@ -7021,6 +7026,8 @@ const BACK_VA: u64 = 0x80_0000_0000;
 /// Where the texture page is seen: 256 KiB of checkerboard, then the
 /// TIC pool, the TSC pool and the descriptor buffer in one page.
 const TEXTURE_VA: u64 = 0x90_0000_0000;
+/// The console shadow's pages, read-only to the card.
+const CONSOLE_VA: u64 = 0xa0_0000_0000;
 
 /// What the render target is filled with before the clear, so a
 /// readback can tell a cleared pixel from an untouched one. Not a
@@ -7200,6 +7207,48 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         && tables.map(SHARED_PAGE_VA + 0x1000, push2.phys,
                       crate::nvmmu::Aperture::SystemCoherent, true,
                       false, &mut place);
+
+    // The console's shadow, page by page and read-only: the desktop
+    // samples the live console as a texture while the CPU goes on
+    // writing text into the same pages at RAM speed. The shadow sits
+    // in ordinary heap memory, so each page's physical address is its
+    // own question - walked here through the kernel's own tables.
+    let mut console: Option<(u64, u32, u32, u32)> = None;
+    if mapped {
+        if let Some((addr, w, h, pitch)) = crate::screen::console_surface() {
+            use x86_64::structures::paging::Translate;
+            let bytes = pitch as u64 * h as u64;
+            let mut ok = true;
+            let mut page = 0u64;
+            while page * 4096 < bytes {
+                let virt = x86_64::VirtAddr::new(addr as u64 + page * 4096);
+                match mapper.translate_addr(virt) {
+                    Some(phys) => {
+                        ok &= tables.map(
+                            CONSOLE_VA + page * 4096, phys.as_u64(),
+                            crate::nvmmu::Aperture::SystemCoherent,
+                            false, false, &mut place);
+                    }
+                    None => {
+                        ok = false;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                page += 1;
+            }
+            if ok {
+                console = Some((CONSOLE_VA, w, h, pitch));
+                crate::println!("    the console's shadow - {} pages of \
+                    host memory - is mapped at {:#x}, read-only: the \
+                    live console, as a texture", page, CONSOLE_VA);
+            } else {
+                crate::println!("    the console's shadow would not map; \
+                    the desktop will run without its window.");
+            }
+        }
+    }
     if !mapped || tables.refused != 0 {
         crate::println!("    the page tables would not build - {} entry(s) \
             refused for want of memory above them.", tables.refused);
@@ -7605,6 +7654,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         texture: texture_slot,
         quad_shaders,
         col_shaders,
+        console,
         context: gr_entries,
     })
 }
@@ -7668,6 +7718,13 @@ mod shared_page {
     pub const DESKTOP_SEMAPHORE_AT: u64 = 2240;
     /// The second quad's six vertices, past the first's slot.
     pub const VERTEX2_AT: u64 = 3200;
+    /// The living desktop's standing geometry: the console window's
+    /// six (x,y,u,v) vertices, then the wallpaper's and the border's
+    /// six (x,y,r,g,b) each. Written once per run; only the cursor's
+    /// (in VERTEX2) moves per frame.
+    pub const VERTEX3_AT: u64 = 2304;
+    pub const VERTEX4_AT: u64 = 2432;
+    pub const VERTEX5_AT: u64 = 2560;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -9355,6 +9412,374 @@ pub(crate) fn arrow_pixels() -> [u8; 16 * 24 * 4] {
     out
 }
 
+/// Ten seconds of a desktop that is really there.
+///
+/// The first desktop frame sampled the scanout - a photograph of the
+/// console. This samples the console's shadow in host memory: the
+/// same pages the console is writing while the loop runs, so every
+/// line printed lands inside the window live, including the lines
+/// narrating the loop itself. Wallpaper, border, window and pointer,
+/// composed at the panel's own pace, presented behind the beam. This
+/// is what the machine will look like when the loop never stops.
+fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
+                      usermode: u32, token: u32, gr_class_engine: u32,
+                      ce_class_engine: Option<u32>) -> bool {
+    use crate::gsp::gpfifo::{self, draw, tex};
+    use crate::gsp::regs::vblank;
+    use core::sync::atomic::{fence, Ordering};
+
+    let (Some(back_va), Some(ce), Some((cv_va, cf_va)),
+         Some((qv_va, qf_va)), Some((tex_phys, tex_va)),
+         Some((sc_va, sc_pitch, sc_w, sc_h)),
+         Some((con_va, con_w, con_h, con_pitch))) =
+        (memory.back, ce_class_engine, memory.col_shaders,
+         memory.quad_shaders, memory.texture, memory.scanout,
+         memory.console)
+    else {
+        return true;
+    };
+
+    crate::println!("    the living desktop: ten seconds of wallpaper, \
+        border and pointer - and the console in a window, sampled live \
+        from the very pages these words are being written into");
+
+    // The console's TIC, pool entry 4, and its one-word handle. The
+    // shadow's bytes run B,G,R,A like the scanout's, so the swapped
+    // sources.
+    let tic = tex::tic_2d_linear_bgra(con_va, con_w, con_h, con_pitch);
+    let mut entry = [0u8; 32];
+    for (n, w) in tic.iter().enumerate() {
+        entry[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40080, &entry)
+        || !crate::gsp::regs::pramin::write(card, tex_phys + 0x40b00,
+                                            &4u32.to_le_bytes())
+    {
+        return false;
+    }
+
+    // The pointer rides only if a mouse is up. Its image, TIC and
+    // handle are written again here rather than assumed from the
+    // dance, so this phase stands alone.
+    let mouse = crate::usb::poll_mouse().is_some();
+    if mouse {
+        let arrow = arrow_pixels();
+        let atic = tex::tic_2d_linear(tex_va + 0x40400, 16, 24, 64);
+        let mut e2 = [0u8; 32];
+        for (n, w) in atic.iter().enumerate() {
+            e2[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40400,
+                                            &arrow)
+            || !crate::gsp::regs::pramin::write(card, tex_phys + 0x40060,
+                                                &e2)
+            || !crate::gsp::regs::pramin::write(card, tex_phys + 0x40a00,
+                                                &3u32.to_le_bytes())
+        {
+            return false;
+        }
+    }
+
+    // The standing geometry: wallpaper, border, window. Only the
+    // cursor's vertices move after this.
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    let write_floats = |at: u64, floats: &[f32]| unsafe {
+        let p = base.add(at as usize) as *mut u32;
+        for (n, v) in floats.iter().enumerate() {
+            core::ptr::write_volatile(p.add(n), v.to_bits());
+        }
+    };
+    const TOP: [f32; 3] = [0.04, 0.06, 0.12];
+    const BOT: [f32; 3] = [0.08, 0.06, 0.04];
+    write_floats(shared_page::VERTEX4_AT, &[
+        -1.0, -1.0, TOP[0], TOP[1], TOP[2],
+         1.0, -1.0, TOP[0], TOP[1], TOP[2],
+        -1.0,  1.0, BOT[0], BOT[1], BOT[2],
+         1.0, -1.0, TOP[0], TOP[1], TOP[2],
+         1.0,  1.0, BOT[0], BOT[1], BOT[2],
+        -1.0,  1.0, BOT[0], BOT[1], BOT[2],
+    ]);
+    const SLATE: [f32; 3] = [0.33, 0.36, 0.42];
+    write_floats(shared_page::VERTEX5_AT, &[
+        -0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
+         0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
+        -0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
+         0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
+         0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
+        -0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
+    ]);
+    write_floats(shared_page::VERTEX3_AT, &[
+        -0.84, -0.83, 0.0, 0.0,   0.84, -0.83, 1.0, 0.0,
+        -0.84,  0.83, 0.0, 1.0,   0.84, -0.83, 1.0, 0.0,
+         0.84,  0.83, 1.0, 1.0,  -0.84,  0.83, 0.0, 1.0,
+    ]);
+
+    // The draws, built once. The wallpaper and border fill push A, the
+    // window and pointer push B; the last stream of each reports, the
+    // earlier one writes a harmless zero to the same word first.
+    let col = |vb_at: u64| draw::ColouredQuad {
+        class_engine: gr_class_engine,
+        target: gpfifo::ClearTarget {
+            va: back_va,
+            pitch: sc_pitch,
+            height: sc_h,
+        },
+        width: sc_w,
+        height: sc_h,
+        zero_va: memory.shared_va + shared_page::ZERO_AT,
+        vertex_buffer_va: memory.shared_va + vb_at,
+        vs_va: cv_va,
+        vs_registers: crate::shaders::COL_VERTEX_REGISTERS,
+        vs_prefetch: crate::shaders::prefetch(
+            crate::shaders::COL_VERTEX.len()),
+        fs_va: cf_va,
+        fs_registers: crate::shaders::COL_FRAGMENT_REGISTERS,
+        fs_prefetch: crate::shaders::prefetch(
+            crate::shaders::COL_FRAGMENT.len()),
+        blend: false,
+        semaphore_va: memory.shared_va + shared_page::DRAW_SEMAPHORE_AT,
+        payload: 0,
+    };
+    let texq = |vb_at: u64, desc_off: u64, blend: bool| {
+        draw::TexturedQuad {
+            class_engine: gr_class_engine,
+            target: gpfifo::ClearTarget {
+                va: back_va,
+                pitch: sc_pitch,
+                height: sc_h,
+            },
+            width: sc_w,
+            height: sc_h,
+            zero_va: memory.shared_va + shared_page::ZERO_AT,
+            vertex_buffer_va: memory.shared_va + vb_at,
+            vs_va: qv_va,
+            vs_registers: crate::shaders::QUAD_VERTEX_REGISTERS,
+            vs_prefetch: crate::shaders::prefetch(
+                crate::shaders::QUAD_VERTEX.len()),
+            fs_va: qf_va,
+            fs_registers: crate::shaders::QUAD_FRAGMENT_REGISTERS,
+            fs_prefetch: crate::shaders::prefetch(
+                crate::shaders::QUAD_FRAGMENT.len()),
+            tic_pool_va: tex_va + 0x40000,
+            tsc_pool_va: tex_va + 0x40100,
+            descriptor_va: tex_va + desc_off,
+            descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
+            tic_limit: 4,
+            blend,
+            semaphore_va: memory.shared_va
+                + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
+            payload: 0,
+        }
+    };
+    let mut push_a = draw::coloured(&col(shared_page::VERTEX4_AT))
+        .to_vec();
+    push_a.extend_from_slice(&draw::coloured(
+        &col(shared_page::VERTEX5_AT)));
+    let a_payload_at = push_a.len() - 2;
+    let mut push_b = draw::textured(&texq(shared_page::VERTEX3_AT,
+                                          0x40b00, false)).to_vec();
+    if mouse {
+        push_b.extend_from_slice(&draw::textured(
+            &texq(shared_page::VERTEX2_AT, 0x40a00, true)));
+    }
+    let b_payload_at = push_b.len() - 2;
+    let mut present = gpfifo::acquire(
+        memory.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT, 0)
+        .to_vec();
+    present.extend_from_slice(&gpfifo::ce_blit(
+        ce, back_va, sc_va, sc_pitch, sc_h,
+        memory.shared_va + shared_page::DANCE_SEMAPHORE_AT, 0));
+    let present_payloads = [3usize, 6 + 14];
+    if push_a.len() * 4 > 2048 || push_b.len() * 4 > 2048
+        || present.len() * 4 > 256
+    {
+        crate::println!("      a push outgrew its slice; the desktop \
+            stays a sketch.");
+        return false;
+    }
+
+    // One more submission, wrapping the ring - the loop makes nearly
+    // five thousand of them through thirty-two slots, safe because
+    // each retires before the next.
+    let push2 = memory.push2.at.as_mut_ptr::<u8>();
+    let userd = memory.userd.at.as_mut_ptr::<u8>();
+    let fire = |words: &[u32], push_at: u64, sem_at: u64,
+                payload: u32| -> bool {
+        let (page, offset) = if push_at < 4096 {
+            (base, push_at as usize)
+        } else {
+            (push2, push_at as usize - 4096)
+        };
+        let push_va = memory.shared_va + push_at;
+        unsafe {
+            let push = page.add(offset) as *mut u32;
+            for (n, word) in words.iter().enumerate() {
+                core::ptr::write_volatile(push.add(n), *word);
+            }
+            core::ptr::write_volatile(
+                base.add(sem_at as usize) as *mut u32, 0);
+            let put = core::ptr::read_volatile(
+                userd.add(gpfifo::GP_PUT) as *const u32);
+            let slot = put % shared_page::RING_ENTRIES;
+            let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
+            let ring = (base.add(shared_page::RING_AT as usize)
+                as *mut u32).add(slot as usize * 2);
+            core::ptr::write_volatile(ring, lo);
+            core::ptr::write_volatile(ring.add(1), hi);
+            fence(Ordering::SeqCst);
+            core::ptr::write_volatile(
+                userd.add(gpfifo::GP_PUT) as *mut u32,
+                (put + 1) % shared_page::RING_ENTRIES);
+            fence(Ordering::SeqCst);
+        }
+        card.write(usermode as u64 + DOORBELL_IN_USERMODE as u64, token);
+        let submitted = crate::time::cycles();
+        loop {
+            let got = unsafe {
+                core::ptr::read_volatile(
+                    base.add(sem_at as usize) as *const u32)
+            };
+            if got == payload {
+                return true;
+            }
+            if crate::time::ms_since(submitted) > 500 {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    };
+
+    // The panel's own pace, found the way the dance finds it.
+    let mut head = None;
+    'heads: for h in 0..4u64 {
+        vblank::arm(card, h);
+        let waited = crate::time::cycles();
+        while crate::time::ms_since(waited) < 40 {
+            if vblank::pulse(card, h) {
+                head = Some(h);
+                break 'heads;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    const FRAMES: u32 = 1650;
+    let mut cx = sc_w as i32 / 2;
+    let mut cy = sc_h as i32 / 2;
+    let mut witness: Option<u32> = None;
+    let began = crate::time::cycles();
+    for frame in 0..FRAMES {
+        if mouse {
+            if let Some((dx, dy, _, _, _)) = crate::usb::poll_mouse() {
+                cx = (cx + dx).clamp(0, sc_w as i32 - 1);
+                cy = (cy + dy).clamp(0, sc_h as i32 - 1);
+            }
+            let x0 = cx as f32 / sc_w as f32 * 2.0 - 1.0;
+            let y0 = cy as f32 / sc_h as f32 * 2.0 - 1.0;
+            let x1 = (cx + 32).min(sc_w as i32) as f32
+                / sc_w as f32 * 2.0 - 1.0;
+            let y1 = (cy + 48).min(sc_h as i32) as f32
+                / sc_h as f32 * 2.0 - 1.0;
+            write_floats(shared_page::VERTEX2_AT, &[
+                x0, y0, 0.0, 0.0,  x1, y0, 1.0, 0.0,  x0, y1, 0.0, 1.0,
+                x1, y0, 1.0, 0.0,  x1, y1, 1.0, 1.0,  x0, y1, 0.0, 1.0,
+            ]);
+        }
+
+        let payload = 0xde50_0000 | frame;
+        push_a[a_payload_at] = payload;
+        push_b[b_payload_at] = payload;
+        for &at in &present_payloads {
+            present[at] = payload;
+        }
+        if !fire(&push_a, shared_page::DRAW_PUSH_AT,
+                 shared_page::DRAW_SEMAPHORE_AT, payload)
+            || !fire(&push_b, shared_page::SCANOUT_DRAW_PUSH_AT,
+                     shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload)
+        {
+            crate::println!("      frame {} never composed; the desktop \
+                stops here.", frame);
+            return false;
+        }
+        if let Some(h) = head {
+            let waited = crate::time::cycles();
+            while !vblank::pulse(card, h) {
+                if crate::time::ms_since(waited) > 50 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        if !fire(&present, shared_page::PUSH_AT,
+                 shared_page::DANCE_SEMAPHORE_AT, payload) {
+            crate::println!("      frame {} never presented; the \
+                desktop stops here.", frame);
+            return false;
+        }
+
+        // The narration is the demonstration: each of these lines is
+        // written into the console's shadow by the CPU and sampled
+        // back out of it by the card, onto the glass, inside the
+        // window it describes.
+        match frame {
+            330 => crate::println!("      frame 330: these words went \
+                into host memory and the card is reading them back \
+                through the window you are watching."),
+            660 => {
+                let mut px = ::alloc::vec![0u8; 64 * 64 * 4];
+                for c in px.chunks_exact_mut(4) {
+                    c.copy_from_slice(&[0, 0, 255, 255]);
+                }
+                if let Some(s) = crate::screen::SCREEN.lock().as_mut() {
+                    s.blit_bgra(100, 100, 64, 64, &px);
+                }
+                crate::println!("      frame 660: a red square went \
+                    into the shadow - it should be in the window's \
+                    upper left now.");
+            }
+            990 => {
+                // The square's center (132,132) through the window's
+                // mapping, read off the presented glass.
+                let wx = (8 * sc_w as u64 + 84 * 132) / 100;
+                let wy = (85 * sc_h as u64 + 830 * 132) / 1000;
+                witness = crate::gsp::regs::pramin::read(
+                    card, wy * sc_pitch as u64 + wx * 4);
+            }
+            _ => {}
+        }
+    }
+    let elapsed_ms = crate::time::ms_since(began).max(1);
+    let fps = (FRAMES as u64 * 1000) / elapsed_ms;
+
+    let corner = crate::gsp::regs::pramin::read(
+        card, 16 * sc_pitch as u64 + 16 * 4);
+    let close = |got: Option<u32>, want: u32| -> bool {
+        let Some(got) = got else { return false };
+        let d = |sh: u32| {
+            ((got >> sh) & 0xff) as i32 - ((want >> sh) & 0xff) as i32
+        };
+        d(0).abs() <= 3 && d(8).abs() <= 3 && d(16).abs() <= 3
+    };
+    let witness_ok = close(witness, 0xffff_0000);
+    let corner_ok = close(corner, 0xff0a_0f1f);
+    crate::println!("      {} frames in {} ms - {} a second. The red \
+        square read back {:#010x} through the window; the wallpaper \
+        corner {:#010x}.", FRAMES, elapsed_ms, fps,
+        witness.unwrap_or(0), corner.unwrap_or(0));
+    if witness_ok && corner_ok {
+        crate::println!("      **the desktop is alive.** The console in \
+            the window is not a capture - it is the console, read out \
+            of the pages it writes, while it writes them. What remains \
+            is to never stop.");
+        true
+    } else {
+        crate::println!("      the loop ran but the probes disagree - \
+            the window is not showing the live shadow, or the \
+            wallpaper arithmetic moved.");
+        false
+    }
+}
+
 /// Ten seconds of the compositor's heartbeat.
 ///
 /// Each frame: compose - a full-screen clear and the triangle, drawn
@@ -10288,6 +10713,9 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                                     class_engine);
                                 good &= dance(card, memory, usermode,
                                               token, id, class_engine);
+                                good &= the_living_desktop(
+                                    card, memory, usermode, token, id,
+                                    class_engine);
                             }
                             if !drawn {
                                 crate::println!("    listening for what \

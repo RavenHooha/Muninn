@@ -273,6 +273,15 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // The heap exists now, so the console can stop writing one pixel at
     // a time across the video bus.
     screen::enable_shadow();
+    // The shadow doubles as the desktop's console window: the GPU maps
+    // it page-for-page and samples it with a 32-byte-aligned base, so
+    // the contract is checked where the buffer is born.
+    if let Some((addr, _, _, pitch)) = screen::console_surface() {
+        check::record("the console shadow sits on its own pages",
+                      addr % 4096 == 0 && pitch % 32 == 0,
+                      "page-aligned base, 32-byte-aligned pitch - what \
+                       a GPU mapping and a TIC each require");
+    }
     // Keep a transcript now that there is a heap to keep it in.
     serial::start_log();
 
