@@ -1285,3 +1285,35 @@ drop; at most one completion can be outstanding per endpoint while
 reads queue one at a time, so a small stash cannot overflow; a
 still mouse at idle zero is silent, so polling between movements
 costs nothing.
+
+## The card can wake this kernel (2026-12-21, builds 4e4bd72, a6c62c0)
+
+Until today every GPU wait was a spinning read. Now a release can
+interrupt: a clear whose REPORT_SEMAPHORE_D carries AWAKEN, a vector
+through the 0xB81000 tree, a handler that raises a flag, a wrapper
+that turns it into wake(Wait::Gpu), and a thread that slept twice and
+was woken 408 microseconds after the doorbell with its word already
+written.
+
+It took two boots because the vector is written down nowhere. The
+firmware's interrupt table - the one authority this driver can ask -
+has no graphics row at all, and boot one armed its eight non-stall
+vectors to watch none of them fire. Boot two let the tree answer
+instead: a pulse latches in a leaf's status whether or not anything
+enabled it, so the phase diffed all eight leaves around an awakened
+clear and found vector 192 - leaf 6 bit 0, the esched subtree the
+table's own category map points at for runlist engines - latched and
+unlisted. Armed, re-run, slept, woken. Vector 0, the notification
+twin the table lists under engine 82, fired alongside it.
+
+The copy engine's finding is the honest negative: its NON_BLOCKING
+launch pulse reaches no leaf at all - gated upstream at the runlist's
+own registers. Opening that gate is a known next step, not a mystery;
+until then CE completions ride GR's semaphores or the spin.
+
+Facts pinned: GR AWAKEN works end to end on GA106 under GSP-RM with
+no event RPC; the channel's non-stall vector lives in the esched
+subtree (192 here), not the notification column; discovery by
+latch-diff works and costs one extra submission; memory stays the
+authority - the interrupt is only the alarm clock, and the 1 ms
+backstop absorbs whatever never arrives.
