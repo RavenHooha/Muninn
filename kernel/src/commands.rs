@@ -8355,6 +8355,186 @@ fn dispatch_a_kernel(card: &crate::nvidia::Card, memory: &ChannelMemory,
     }
 }
 
+/// Ten seconds of the compositor's heartbeat.
+///
+/// Rewrite three vertices, submit, wait for the report semaphore,
+/// again - sixty times a second, six hundred times. The per-frame
+/// stream is built once: a full-screen clear to black, then the
+/// triangle whose vertices live in the shared page; each frame
+/// rewrites the vertices, patches the semaphore payload so no frame
+/// can be mistaken for the one before, points the next ring entry at
+/// the stream and rings. The ring wraps for the first time here -
+/// six hundred entries through a ring of thirty-two, safe because
+/// every frame is retired before the next is submitted.
+///
+/// The measurement rides along: how long each frame took the
+/// hardware, which is the number every compositor budget starts from.
+fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
+         usermode: u32, token: u32, gr_class_engine: u32) -> bool {
+    use crate::gsp::gpfifo::{self, draw};
+    use core::sync::atomic::{fence, Ordering};
+
+    let Some((sc_va, sc_pitch, sc_w, sc_h)) = memory.scanout else {
+        return true;
+    };
+    let Some((vs_va, fs_va)) = memory.shaders else {
+        return true;
+    };
+
+    const FRAMES: u32 = 600;
+    /// Degrees per frame, times two - 1.5 orbits over the ten seconds.
+    const HALF_DEGREES: u32 = 3;
+
+    crate::println!("    and now it dances: {} frames at sixty a second, \
+        a fresh clear and a fresh triangle each, the ring wrapping as it \
+        goes", FRAMES);
+
+    // The stream, once: clear to black, then the draw. The clear's own
+    // semaphore is constant and ignored; the draw's is patched per
+    // frame and polled.
+    let target = gpfifo::ClearTarget {
+        va: sc_va,
+        pitch: sc_pitch,
+        height: sc_h,
+    };
+    let black = [0u32, 0, 0, 0x3f80_0000];
+    let clear = gpfifo::gr_clear(
+        gr_class_engine, &target, (0, 0, sc_w, sc_h), black,
+        memory.shared_va + shared_page::SCANOUT_SEMAPHORE_AT, 0xdac0_0000);
+    let triangle = draw::Triangle {
+        class_engine: gr_class_engine,
+        target: gpfifo::ClearTarget {
+            va: sc_va,
+            pitch: sc_pitch,
+            height: sc_h,
+        },
+        width: sc_w,
+        height: sc_h,
+        zero_va: memory.shared_va + shared_page::ZERO_AT,
+        vertex_buffer_va: memory.shared_va + shared_page::VERTEX_AT,
+        vertex_bytes: 36,
+        vs_va,
+        vs_registers: crate::shaders::VERTEX_REGISTERS,
+        vs_prefetch: crate::shaders::prefetch(crate::shaders::VERTEX.len()),
+        fs_va,
+        fs_registers: crate::shaders::FRAGMENT_REGISTERS,
+        fs_prefetch: crate::shaders::prefetch(
+            crate::shaders::FRAGMENT.len()),
+        semaphore_va: memory.shared_va
+            + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
+        payload: 0,
+    };
+    let mut words = clear.to_vec();
+    words.extend_from_slice(&draw::stream(&triangle));
+    // The payload is the second-to-last word of the report semaphore
+    // tail; everything else in the stream never changes.
+    let payload_at = words.len() - 2;
+    let offset = (shared_page::SCANOUT_DRAW_PUSH_AT - 4096) as usize;
+    if offset + words.len() * 4 > 4096 {
+        crate::println!("      the frame stream does not fit its page.");
+        return false;
+    }
+    let push_va = memory.shared_va + shared_page::SCANOUT_DRAW_PUSH_AT;
+
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    let push2 = memory.push2.at.as_mut_ptr::<u8>();
+    let userd = memory.userd.at.as_mut_ptr::<u8>();
+
+    // The triangle's reach: 0.7 of the screen's height, the x extent
+    // scaled by the aspect so the orbit looks like a circle rather
+    // than the NDC square stretched to the panel.
+    let aspect = sc_h as f32 / sc_w as f32;
+    let began = crate::time::cycles();
+    let mut slowest = 0u64;
+    let mut fastest = u64::MAX;
+    let mut total_us = 0u64;
+    for frame in 0..FRAMES {
+        let frame_began = crate::time::cycles();
+
+        // Three vertices, 120 degrees apart, turning.
+        let deg = (frame * HALF_DEGREES / 2) % 360;
+        unsafe {
+            let vb = base.add(shared_page::VERTEX_AT as usize) as *mut u32;
+            for corner in 0..3u32 {
+                let a = (deg + corner * 120) % 360;
+                let sin = crate::audio::sine(a, 360, 32000) as f32 / 32000.0;
+                let cos = crate::audio::sine((a + 90) % 360, 360, 32000)
+                    as f32 / 32000.0;
+                let x = cos * 0.7 * aspect;
+                let y = sin * 0.7;
+                core::ptr::write_volatile(
+                    vb.add(corner as usize * 3), x.to_bits());
+                core::ptr::write_volatile(
+                    vb.add(corner as usize * 3 + 1), y.to_bits());
+                core::ptr::write_volatile(
+                    vb.add(corner as usize * 3 + 2), 0);
+            }
+        }
+
+        let payload = 0xdac0_0000 | frame;
+        words[payload_at] = payload;
+        unsafe {
+            let push = push2.add(offset) as *mut u32;
+            for (n, word) in words.iter().enumerate() {
+                core::ptr::write_volatile(push.add(n), *word);
+            }
+            core::ptr::write_volatile(
+                base.add(shared_page::SCANOUT_DRAW_SEMAPHORE_AT as usize)
+                    as *mut u32, 0);
+            let put = core::ptr::read_volatile(
+                userd.add(crate::gsp::gpfifo::GP_PUT) as *const u32);
+            let slot = put % shared_page::RING_ENTRIES;
+            let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
+            let ring = (base.add(shared_page::RING_AT as usize)
+                as *mut u32).add(slot as usize * 2);
+            core::ptr::write_volatile(ring, lo);
+            core::ptr::write_volatile(ring.add(1), hi);
+            fence(Ordering::SeqCst);
+            core::ptr::write_volatile(
+                userd.add(crate::gsp::gpfifo::GP_PUT) as *mut u32,
+                (put + 1) % shared_page::RING_ENTRIES);
+            fence(Ordering::SeqCst);
+        }
+        card.write(usermode as u64 + DOORBELL_IN_USERMODE as u64, token);
+
+        let submitted = crate::time::cycles();
+        loop {
+            let got = unsafe {
+                core::ptr::read_volatile(base.add(
+                    shared_page::SCANOUT_DRAW_SEMAPHORE_AT as usize)
+                    as *const u32)
+            };
+            if got == payload {
+                break;
+            }
+            if crate::time::ms_since(submitted) > 500 {
+                crate::println!("      frame {} never retired; the dance \
+                    stops here.", frame);
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        let took = crate::time::us_since(submitted);
+        slowest = slowest.max(took);
+        fastest = fastest.min(took);
+        total_us += took;
+
+        // Hold the beat: sixty a second, not as-fast-as-possible.
+        while crate::time::ms_since(frame_began) < 16 {
+            core::hint::spin_loop();
+        }
+    }
+    let elapsed_ms = crate::time::ms_since(began).max(1);
+    crate::println!("      {} frames in {} ms - {} a second on screen, \
+        and the hardware took {} us a frame on average ({} fastest, {} \
+        slowest): room for {} a second unpaced. The pipeline has a \
+        heartbeat.", FRAMES, elapsed_ms,
+        (FRAMES as u64 * 1000) / elapsed_ms,
+        total_us / FRAMES as u64, fastest, slowest,
+        1_000_000 / (total_us / FRAMES as u64).max(1));
+    true
+}
+
 /// Build a channel, bind an engine to it, and put it on a runlist.
 ///
 /// Everything here is route-agnostic on purpose: it is handed an
@@ -8888,6 +9068,10 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                             card, memory, usermode, token, id)
                         {
                             good &= drawn;
+                            if drawn {
+                                good &= dance(card, memory, usermode,
+                                              token, id);
+                            }
                             if !drawn {
                                 crate::println!("    listening for what \
                                     the firmware has to say about the \
