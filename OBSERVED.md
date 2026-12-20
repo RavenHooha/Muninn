@@ -1258,3 +1258,30 @@ with X and Z sources exchanged; a zero-FAIL boot only vouches for
 what a probe actually reads, so every new path through the GPU gets
 a witness a probe can check - eyes are the last check, not the only
 one.
+
+## A mouse, and an arrow on the glass (2026-12-21, builds eea5f81, 2bbb213)
+
+The G502 on the desk, claimed like the keyboard's sibling: boot
+protocol, idle zero, one read in flight, motion folded into
+accumulators the rest of the kernel takes and resets. First boot
+moved a white square through the dance - 17,009 counts of motion
+read off the wire and composed onto frames at 165 Hz. Second boot
+retired the square for a classic arrow: a 16 by 24 bitmap drawn in
+the kernel, black outline and white fill, alpha-blended over the
+spinning triangle with its tip on the hotspot, doubled to 32 by 48
+by the nearest-neighbour sampler. 6,294 counts under the arrow.
+
+Arming a second interrupt endpoint exposed what the event ring had
+been doing to the first: every waiter took the next transfer event
+and threw it away if it was not its own, and control and bulk
+accepted the first one as theirs whoever it belonged to. A report
+consumed by the wrong waiter is an endpoint that never re-arms and
+goes quiet forever. The controller now stashes completions for
+whoever they belong to and everything waits by endpoint - a fix the
+keyboard and disk had silently needed all along.
+
+Facts pinned: one event ring serves every endpoint, so route, never
+drop; at most one completion can be outstanding per endpoint while
+reads queue one at a time, so a small stash cannot overflow; a
+still mouse at idle zero is silent, so polling between movements
+costs nothing.
