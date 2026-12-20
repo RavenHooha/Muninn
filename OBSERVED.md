@@ -1004,3 +1004,34 @@ semaphore release - GPPut 0 to 1, doorbell 0xbb0090, token 0.
 Open, pending the next boot's latched snapshot: the faulting VA and
 fault type. Open with it: what the two channel-alloc assertions are,
 and whether token 0 is the real work-submit token on this part.
+
+## The day the GPU started working for us (2026-12-19, evening)
+
+Four results, in order, each on its own boot:
+
+1. **The first submission executed** (~19:10, build 0aa48c4): a host
+   semaphore release - `0x600df00d` written into host memory by the
+   GPU, 0 us after the doorbell, through page tables this kernel
+   built. The blocker had been that the tables were never copied out
+   of the builder's heap; `Builder::write_out` plus a full readback
+   fixed it, and the firmware's own fault record (`GET_MMU_FAULT_INFO`:
+   VA 0x2000000000, FAULT_PDE) is what named it.
+2. **An engine executed our methods** (~19:30, 92476dc): the copy
+   engine took `SET_OBJECT` (classEngineID 0xc7b5 from
+   `GET_CLASS_ENGINEID`), three semaphore methods and a LAUNCH_DMA of
+   nothing, and wrote `0xce00f00d` 22 ms after the doorbell - the
+   spin-up of a real engine's first touch. Zero firmware asserts.
+3. **The carveout moved to the top of memory** (~19:45, f1cc569):
+   anchor from the VGA workspace rule (this card's register reads
+   invalid, so the top-megabyte fallback case ran - hardware-proving
+   the fallback), FRTS at 0x17fe00000, accepted "exactly where it was
+   asked for". The firmware's carveout: 0x175800000..0x17fee0000.
+4. **The region table healed**: 25 MiB reserved at the bottom (now
+   actually covering the console), **5885 MiB usable**, 232 MiB of
+   firmware at the top, zero bytes unaccounted. Both semaphore
+   releases landed again in the same boot, instance block at
+   0x1716d0000, 5888 MiB clear of the screen.
+
+Steps 1-10 of the ladder are done. The clear (step 11) needs
+`AMPERE_B`, GR context buffers - affordable now - and render-target
+state. Then the triangle.
