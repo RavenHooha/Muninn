@@ -2285,3 +2285,37 @@ probe silently failed" when the truth was "the probe was never there".
   code; claims get checked against something that did not come from
   the same head that wrote them - the same rule the page tables
   taught, wearing different clothes.
+
+## The tables that were never built (2026-12-19, night)
+
+Four hardware boots submitted work to a channel whose page tables were
+empty. Not wrong - empty. The builder wrote every entry into heap Vecs
+and recorded where the DMA pages were; nothing copied the one into the
+other, and the comment on the Table struct promised a copy "later"
+that no code performed. The GPU walked zeroed pages, found aperture
+INVALID at the root, and faulted PDE on the first fetch, identically,
+every boot. Meanwhile two genuine encoding bugs were found and fixed
+in those Vecs - an invented valid bit, missing VOL bits - and neither
+fix changed the hardware's behaviour, which should have been the loudest
+clue: fixes that change nothing mean the thing being fixed is not the
+thing being run.
+
+The resolver deserves its own line. It was built to walk the tables
+"the way the card would" and it walked the heap, because the heap was
+where the tables were - to every piece of code on this side. The card
+dissented, in the only language it has, and it took the firmware's own
+per-channel fault record (address 0x2000000000, FAULT_PDE) to make the
+dissent legible.
+
+### The rules it produces
+
+- **Verify the artifact the consumer consumes, not the artifact the
+  producer produced.** The readback now reads every qword from the
+  real pages - the only reading the hardware shares.
+- **A fix that changes nothing observable is evidence about the test,
+  not just the fix.** Two no-effect fixes in a row meant the encodings
+  were never load-bearing; that inference was available two boots
+  before it was drawn.
+- A comment that promises future machinery ("copied to the card
+  later") is a claim like any other and gets checked against the code
+  the day it is written.

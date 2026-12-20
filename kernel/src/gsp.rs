@@ -4928,6 +4928,42 @@ pub fn check_the_layouts() {
         record("and the walk still resolves to the page",
                tables.resolve(0x20_0000_0000) == Some(0xf00_e000),
                "the strict resolver, over the audited tables");
+
+        // The copy, exercised against heap pages standing in for the
+        // DMA ones. Four hardware boots ran without any copy at all -
+        // the builder and the resolver both read the heap, the card
+        // read the memory, and the memory was zero - so the emulator
+        // now performs the copy the same way the hardware path does
+        // and checks every qword landed.
+        let mut pages: ::alloc::vec::Vec<(u64, ::alloc::vec::Vec<u64>)> =
+            tables.tables.iter()
+                .map(|t| (t.at, ::alloc::vec![0u64; t.entries.len()]))
+                .collect();
+        let copied = {
+            let mut find = |phys: u64| -> Option<*mut u64> {
+                pages.iter_mut()
+                    .find(|(at, _)| *at == phys)
+                    .map(|(_, page)| page.as_mut_ptr())
+            };
+            tables.write_out(&mut find)
+        };
+        record("write_out lands every qword in the right page",
+               copied.is_ok()
+               && tables.tables.iter().all(|t| {
+                   pages.iter().any(|(at, page)| {
+                       *at == t.at && page[..] == t.entries[..]
+                   })
+               }),
+               "the copy the first four hardware boots never performed, \
+                checked entry for entry against heap stand-ins");
+        record("the dual level's copy is the whole table",
+               tables.tables.iter()
+                   .find(|t| t.level == 3)
+                   .map(|t| t.entries.len() == 512)
+                   .unwrap_or(false),
+               "256 sixteen-byte entries are 512 qwords; sized by entry \
+                count alone this Vec was half the table, and the guard \
+                silently dropped writes past the middle");
     }
 
     // ---- the flag that makes that call legal at all ------------------

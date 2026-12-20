@@ -340,12 +340,12 @@ use alloc::vec::Vec;
 
 /// A page table being built, in ordinary memory.
 ///
-/// Built here and copied to the card later, rather than written
-/// through an aperture entry by entry. A table is a few thousand
-/// eight-byte writes and doing them across a bus one at a time is
-/// slow for no reason; more importantly, a half-written table that the
-/// card walks is worse than no table at all, so it is finished before
-/// the card is told it exists.
+/// Built here and written out by `write_out` once the whole structure
+/// exists, rather than through an aperture entry by entry - a
+/// half-written table that the card walks is worse than no table at
+/// all, so it is finished before the card is told it exists. This
+/// comment once promised that copy while nothing performed it, which
+/// is its own lesson: a comment is a claim, and claims get checked.
 pub struct Table {
     /// Which level this is, as an index into the walk.
     pub level: usize,
@@ -412,7 +412,14 @@ impl Builder {
         self.tables.push(Table {
             level,
             at,
-            entries: alloc::vec![INVALID; walk[level].entries()],
+            // Sized to the whole physical table in qwords, not the
+            // entry count: a dual level's entries are sixteen bytes,
+            // two qwords each, and sizing by count alone made this Vec
+            // half the table - the guard below then silently dropped
+            // any dual write past the halfway index while map()
+            // reported success.
+            entries: alloc::vec![INVALID;
+                walk[level].entries() * (walk[level].entry / 8)],
             covers,
         });
         Some(self.tables.len() - 1)
@@ -481,10 +488,16 @@ impl Builder {
                 // PDE, and bit zero set would make this level's entry
                 // a 2 MiB leaf.
                 let slot = index * 2;
-                if slot + 1 < self.tables[here].entries.len() {
-                    self.tables[here].entries[slot] = low;
-                    self.tables[here].entries[slot + 1] = high;
+                if slot + 1 >= self.tables[here].entries.len() {
+                    // Out of range is a bug in the sizing above, and
+                    // it must refuse rather than succeed with a hole -
+                    // the silent form of this guard shipped a map()
+                    // that said yes and built a table that said no.
+                    self.refused += 1;
+                    return false;
                 }
+                self.tables[here].entries[slot] = low;
+                self.tables[here].entries[slot + 1] = high;
             } else {
                 self.tables[here].entries[index] = directory(target, Aperture::SystemCoherent);
             }
@@ -500,6 +513,38 @@ impl Builder {
     /// Where the root is, which is what an instance block is told.
     pub fn root(&self) -> Option<u64> {
         self.tables.iter().find(|t| t.level == 0).map(|t| t.at)
+    }
+
+    /// Write every built table into the memory the card will walk.
+    ///
+    /// The builder works entirely in its own heap: `place` hands out
+    /// the physical pages, but the entries live in `Vec`s until this
+    /// runs. For four hardware boots nothing ran it - it did not
+    /// exist - and the card walked the zeroed pages, faulting PDE on
+    /// the first fetch while every check in the emulator passed,
+    /// because the checks read the same heap the builder wrote. The
+    /// blueprint was verified; the building was never built.
+    ///
+    /// `find` turns a table's physical address back into a pointer the
+    /// kernel can write through; a table whose page cannot be found is
+    /// returned as the error, because writing nowhere is how this
+    /// started. Ordering - the fence, and doing this before anything
+    /// tells the card the tables exist - is the caller's business.
+    pub fn write_out(
+        &self,
+        mut find: impl FnMut(u64) -> Option<*mut u64>,
+    ) -> Result<usize, u64> {
+        let mut written = 0;
+        for table in &self.tables {
+            let Some(page) = find(table.at) else {
+                return Err(table.at);
+            };
+            for (i, entry) in table.entries.iter().enumerate() {
+                unsafe { core::ptr::write_volatile(page.add(i), *entry) };
+            }
+            written += table.entries.len();
+        }
+        Ok(written)
     }
 
     /// Resolve an address the way the card would, for checking.

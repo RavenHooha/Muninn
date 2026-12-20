@@ -6800,6 +6800,50 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32)
         }
     }
 
+    // And now the step four boots went without, which cost each of
+    // them: the entries exist only in this kernel's heap until they
+    // are written into the pages the card will walk. The builder
+    // verified, the resolver verified, and the hardware faulted PDE at
+    // the first fetch - because both verifications read the heap and
+    // the card read the memory, and the memory was zero.
+    let find = |phys: u64| -> Option<*mut u64> {
+        table_memory.iter()
+            .find(|b| b.phys == phys)
+            .map(|b| b.at.as_mut_ptr::<u64>())
+    };
+    let written = match tables.write_out(find) {
+        Ok(n) => n,
+        Err(orphan) => {
+            crate::println!("    a table claims to live at {:#x} and no \
+                buffer was allocated there - nothing was written, and the \
+                layout is refused.", orphan);
+            return None;
+        }
+    };
+    core::sync::atomic::fence(Ordering::SeqCst);
+    // Read every qword back from the real pages. Not sentinels: a full
+    // compare also catches a wrong-buffer match, and ~1800 uncached
+    // reads cost microseconds. This is the third reading of these
+    // tables - and the only one the hardware shares.
+    for table in &tables.tables {
+        let Some(buffer) = table_memory.iter().find(|b| b.phys == table.at)
+        else {
+            return None;
+        };
+        let page = buffer.at.as_ptr::<u64>();
+        for (i, entry) in table.entries.iter().enumerate() {
+            let got = unsafe { core::ptr::read_volatile(page.add(i)) };
+            if got != *entry {
+                crate::println!("    the readback disagrees at {:#x} qword \
+                    {}: wrote {:#018x}, read {:#018x}. The layout is \
+                    refused.", table.at, i, entry, got);
+                return None;
+            }
+        }
+    }
+    crate::println!("    {} qword(s) written into the real tables and read \
+        back equal - the reading the hardware shares.", written);
+
     // Deliberately leaked. The card will be reading these for as long
     // as the channel exists, and dropping the buffers would unmap
     // memory the GPU still has pointers into.
@@ -6854,12 +6898,12 @@ mod shared_page {
 /// memory. No engine is involved - the PBDMA executes semaphore
 /// methods itself - so there is nothing on the far end to be
 /// misconfigured. If a word arrives, the whole road is real. If it
-/// does not, the two ring pointers say how far it got: a `GPGet` still
-/// at zero means the doorbell or the schedule, a `GPGet` at one with
-/// no payload means the methods were fetched and the write never
-/// landed - a translation problem, and the firmware will say so with
-/// an `RC_TRIGGERED` on the message queue, which the teardown's next
-/// queue walk will surface.
+/// does not, the pointers narrow it without settling it: a `GPGet` at
+/// one with no payload means the methods were fetched and the write
+/// never landed, but a `GPGet` still at zero says nothing by itself -
+/// a first fetch that faults also leaves it at zero, since the
+/// hardware's writeback timing is unpublished. The fault record and
+/// the events decide, not the pointer.
 /// Read what the MMU has to say about the last fault, if anything.
 ///
 /// `NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_*` - the same register block the
@@ -7041,8 +7085,12 @@ fn release_a_semaphore(card: &crate::nvidia::Card, memory: &ChannelMemory,
             crate::println!("      nothing after 2000 ms: GPGet {}, the \
                 semaphore reads {:#010x}.", get, sem);
             crate::println!("      {}", match (get, fetched_at) {
-                (0, _) => "GPGet never moved, so the PBDMA never fetched \
-                    the entry - the doorbell, the token, or the schedule.",
+                (0, _) => "GPGet never moved - which does not say where it \
+                    stopped: a first fetch that faults also leaves GPGet at \
+                    0. With no fault anywhere it is the doorbell, the token \
+                    or the schedule; with one - the snapshot above, or the \
+                    events the listen below catches - the fetch happened \
+                    and a translation failed.",
                 _ => "GPGet moved and the write never landed - the methods \
                     were fetched and the semaphore address did not \
                     translate. If the firmware noticed, an RC_TRIGGERED \
