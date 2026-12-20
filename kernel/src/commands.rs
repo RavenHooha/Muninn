@@ -6994,9 +6994,13 @@ struct ChannelMemory {
     col_shaders: Option<(u64, u64)>,
     /// The console's shadow, mapped page by page out of host memory:
     /// (virtual, width, height, pitch in bytes). The CPU keeps writing
-    /// text into it at RAM speed; the sampler reads the same pages, so
-    /// a window drawn from this is the live console and not a capture.
+    /// text into it at RAM speed; the copy engine reads the same pages,
+    /// so a frame staged from this is the live console and not a
+    /// capture.
     console: Option<(u64, u32, u32, u32)>,
+    /// The staging surface the copy engine fills from the shadow, in
+    /// the card's memory where the sampler is at home.
+    staging: Option<u64>,
 }
 
 /// Where in the card's address space the context buffers are seen.
@@ -7028,6 +7032,10 @@ const BACK_VA: u64 = 0x80_0000_0000;
 const TEXTURE_VA: u64 = 0x90_0000_0000;
 /// The console shadow's pages, read-only to the card.
 const CONSOLE_VA: u64 = 0xa0_0000_0000;
+/// A screen-sized staging surface in the card's own memory: the copy
+/// engine fills it from the console's shadow each frame, and the
+/// sampler reads it at video-memory speed.
+const STAGING_VA: u64 = 0xb0_0000_0000;
 
 /// What the render target is filled with before the clear, so a
 /// readback can tell a cleared pixel from an untouched one. Not a
@@ -7300,6 +7308,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     let mut shader_slot: Option<(u64, u64)> = None;
     let mut compute_slot: Option<(u64, u64)> = None;
     let mut back = None;
+    let mut staging = None;
     let mut texture_slot: Option<(u64, u64)> = None;
     let mut quad_shaders: Option<(u64, u64)> = None;
     let mut col_shaders: Option<(u64, u64)> = None;
@@ -7559,6 +7568,29 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                         BACK_VA, pages);
                 }
             }
+            // And a second screen's worth for the console: the copy
+            // engine stages the shadow here each frame, and the
+            // sampler reads video memory instead of reaching across
+            // the bus per texel.
+            if let Some(at) = carve.take(bytes, 0x1000,
+                                         "the console staging surface") {
+                let pages = (bytes + 0xfff) / 0x1000;
+                let mut held = true;
+                for page in 0..pages {
+                    if !tables.map(STAGING_VA + page * 0x1000,
+                                   at + page * 0x1000,
+                                   crate::nvmmu::Aperture::Video, true,
+                                   false, &mut place) {
+                        held = false;
+                        break;
+                    }
+                }
+                if held {
+                    staging = Some(STAGING_VA);
+                    crate::println!("    a console staging surface at \
+                        {:#x}, seen at {:#x}", at, STAGING_VA);
+                }
+            }
         }
 
         // ---- the texture page -----------------------------------------
@@ -7651,6 +7683,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         shaders: shader_slot,
         compute: compute_slot,
         back,
+        staging,
         texture: texture_slot,
         quad_shaders,
         col_shaders,
@@ -9431,22 +9464,24 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
     let (Some(back_va), Some(ce), Some((cv_va, cf_va)),
          Some((qv_va, qf_va)), Some((tex_phys, tex_va)),
          Some((sc_va, sc_pitch, sc_w, sc_h)),
-         Some((con_va, con_w, con_h, con_pitch))) =
+         Some((con_va, con_w, con_h, con_pitch)), Some(staging_va)) =
         (memory.back, ce_class_engine, memory.col_shaders,
          memory.quad_shaders, memory.texture, memory.scanout,
-         memory.console)
+         memory.console, memory.staging)
     else {
         return true;
     };
 
     crate::println!("    the living desktop: ten seconds of wallpaper, \
-        border and pointer - and the console in a window, sampled live \
-        from the very pages these words are being written into");
+        border and pointer - and the console in a window, staged out \
+        of the very pages these words are being written into");
 
-    // The console's TIC, pool entry 4, and its one-word handle. The
-    // shadow's bytes run B,G,R,A like the scanout's, so the swapped
-    // sources.
-    let tic = tex::tic_2d_linear_bgra(con_va, con_w, con_h, con_pitch);
+    // The window's TIC, pool entry 4, and its one-word handle. It
+    // names the staging surface the copy engine fills from the shadow
+    // each frame - video memory, where the sampler is at home. The
+    // bytes run B,G,R,A like the scanout's, so the swapped sources.
+    let tic = tex::tic_2d_linear_bgra(staging_va, con_w, con_h,
+                                      con_pitch);
     let mut entry = [0u8; 32];
     for (n, w) in tic.iter().enumerate() {
         entry[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
@@ -9571,8 +9606,19 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
             payload: 0,
         }
     };
-    let mut push_a = draw::coloured(&col(shared_page::VERTEX4_AT))
-        .to_vec();
+    // Push A opens with the staging copy - shadow to video memory -
+    // and a host acquire that holds the channel until the copy's
+    // release lands, so the draws behind it sample a finished frame
+    // of console. Then the wallpaper and the border.
+    let mut push_a = gpfifo::ce_blit(
+        ce, con_va, staging_va, con_pitch, con_h,
+        memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0).to_vec();
+    let a_stage_payload_at = 14;
+    push_a.extend_from_slice(&gpfifo::acquire(
+        memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0));
+    let a_acquire_payload_at = 17 + 3;
+    push_a.extend_from_slice(&draw::coloured(
+        &col(shared_page::VERTEX4_AT)));
     push_a.extend_from_slice(&draw::coloured(
         &col(shared_page::VERTEX5_AT)));
     let a_payload_at = push_a.len() - 2;
@@ -9663,6 +9709,71 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
         }
     }
 
+    // Before the loop, the mapping itself is interrogated: the copy
+    // engine reads 64 bytes with ink in them out of CONSOLE_VA into a
+    // spare corner of the texture page, and the CPU compares them with
+    // the shadow's own. The first run of this desktop drew a black
+    // window - the sampler read zeros where the console should be -
+    // and this one copy says whether the heap mapping lies to every
+    // engine or only to the sampler.
+    {
+        let mut ink = 0u64;
+        if let Some((addr, _, _, _)) = crate::screen::console_surface() {
+            let s = unsafe {
+                core::slice::from_raw_parts(
+                    addr as *const u8, (con_pitch * con_h) as usize)
+            };
+            let mut i = 0usize;
+            while i + 64 <= s.len() {
+                if s[i..i + 64].iter().any(|&b| b != 0) {
+                    ink = i as u64;
+                    break;
+                }
+                i += 64;
+            }
+        }
+        let probe = gpfifo::ce_blit(
+            ce, con_va + ink, tex_va + 0x40c00, 64, 1,
+            memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT,
+            0xd1a6_0001);
+        if fire(&probe, shared_page::PUSH_AT,
+                shared_page::CLEAR_SEMAPHORE_AT, 0xd1a6_0001) {
+            let mut gpu = [0u32; 4];
+            for (n, slot) in gpu.iter_mut().enumerate() {
+                *slot = crate::gsp::regs::pramin::read(
+                    card, tex_phys + 0x40c00 + n as u64 * 4)
+                    .unwrap_or(0);
+            }
+            let cpu: [u32; 4] = {
+                let mut c = [0u32; 4];
+                if let Some((addr, _, _, _)) =
+                    crate::screen::console_surface()
+                {
+                    for (n, slot) in c.iter_mut().enumerate() {
+                        *slot = unsafe {
+                            core::ptr::read_volatile(
+                                (addr + ink as usize + n * 4)
+                                    as *const u32)
+                        };
+                    }
+                }
+                c
+            };
+            crate::println!("      the copy engine read {:#010x} \
+                {:#010x} {:#010x} {:#010x} out of the shadow's pages; \
+                the CPU reads {:#010x} {:#010x} {:#010x} {:#010x} - \
+                the mapping {}", gpu[0], gpu[1], gpu[2], gpu[3],
+                cpu[0], cpu[1], cpu[2], cpu[3],
+                if gpu == cpu && cpu.iter().any(|&w| w != 0) {
+                    "tells both the same story"
+                } else {
+                    "shows the engines something else"
+                });
+        } else {
+            crate::println!("      the mapping probe never completed.");
+        }
+    }
+
     const FRAMES: u32 = 1650;
     let mut cx = sc_w as i32 / 2;
     let mut cy = sc_h as i32 / 2;
@@ -9687,6 +9798,8 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
         }
 
         let payload = 0xde50_0000 | frame;
+        push_a[a_stage_payload_at] = payload;
+        push_a[a_acquire_payload_at] = payload;
         push_a[a_payload_at] = payload;
         push_b[b_payload_at] = payload;
         for &at in &present_payloads {
