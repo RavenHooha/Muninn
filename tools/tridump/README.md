@@ -19,11 +19,11 @@ trip: boot Linux on the laptop, run one script, bring the stick back.
 1. Boot the Linux. If it is a live stick, pick "Try", not "Install".
    Connect to Wi-Fi.
 2. Plug in the Muninn stick. It mounts under
-   `/run/media/<user>/ESD-USB` (or shows up in Files - open it and
+   `/run/media/<user>/MUNINN` (or shows up in Files - open it and
    note the path).
 3. Open a terminal:
    ```
-   cd /run/media/*/ESD-USB/TRIDUMP
+   cd /run/media/*/MUNINN/TRIDUMP
    sh run.sh
    ```
    It installs a few packages (sudo), compiles the two GLSL shaders to
