@@ -276,11 +276,22 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // The shadow doubles as the desktop's console window: the GPU maps
     // it page-for-page and samples it with a 32-byte-aligned base, so
     // the contract is checked where the buffer is born.
-    if let Some((addr, _, _, pitch)) = screen::console_surface() {
+    if let Some((addr, _, h, pitch)) = screen::console_surface() {
         check::record("the console shadow sits on its own pages",
                       addr % 4096 == 0 && pitch % 32 == 0,
                       "page-aligned base, 32-byte-aligned pitch - what \
                        a GPU mapping and a TIC each require");
+        // The shadow begins life as a copy of the framebuffer, which
+        // already holds the lines printed above - so ink must be
+        // findable in it immediately, or the desktop's window has
+        // nothing to show and the fault is here, not in any mapping.
+        let s = unsafe {
+            core::slice::from_raw_parts(addr as *const u8,
+                                        pitch as usize * h as usize)
+        };
+        check::record("the console shadow holds ink",
+                      s.iter().any(|&b| b != 0),
+                      "nonzero bytes where the boot log's pixels are");
     }
     // Keep a transcript now that there is a heap to keep it in.
     serial::start_log();

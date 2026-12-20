@@ -7228,10 +7228,32 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
             let bytes = pitch as u64 * h as u64;
             let mut ok = true;
             let mut page = 0u64;
+            let mut translation_lies = 0u32;
             while page * 4096 < bytes {
                 let virt = x86_64::VirtAddr::new(addr as u64 + page * 4096);
                 match mapper.translate_addr(virt) {
                     Some(phys) => {
+                        // The translation, cross-examined: the same
+                        // physical page through the offset map must
+                        // show the same bytes the heap pointer shows.
+                        // A translation that lies here is a mapping
+                        // that points the card at someone else's
+                        // memory - which reads as zeros, not a fault.
+                        if page < 8 {
+                            let via = crate::memory::phys_offset()
+                                + phys.as_u64();
+                            let a = unsafe {
+                                core::ptr::read_volatile(
+                                    virt.as_u64() as *const u64)
+                            };
+                            let b = unsafe {
+                                core::ptr::read_volatile(
+                                    via.as_u64() as *const u64)
+                            };
+                            if a != b {
+                                translation_lies += 1;
+                            }
+                        }
                         ok &= tables.map(
                             CONSOLE_VA + page * 4096, phys.as_u64(),
                             crate::nvmmu::Aperture::SystemCoherent,
@@ -7245,6 +7267,13 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                     break;
                 }
                 page += 1;
+            }
+            if translation_lies != 0 {
+                crate::println!("    {} of the first 8 shadow pages read \
+                    differently through the offset map than through the \
+                    heap pointer - the translation is wrong and the \
+                    card will sample someone else's memory.",
+                    translation_lies);
             }
             if ok {
                 console = Some((CONSOLE_VA, w, h, pitch));
@@ -9723,8 +9752,10 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
     // out of the whole phase on failure instead of composing on a
     // dead channel, with the MMU's own account printed.
     {
+        let surface = crate::screen::console_surface();
         let mut ink = 0u64;
-        if let Some((addr, _, _, _)) = crate::screen::console_surface() {
+        let mut found = false;
+        if let Some((addr, _, _, _)) = surface {
             let s = unsafe {
                 core::slice::from_raw_parts(
                     addr as *const u8, (con_pitch * con_h) as usize)
@@ -9733,11 +9764,29 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
             while i + 64 <= s.len() {
                 if s[i..i + 64].iter().any(|&b| b != 0) {
                     ink = i as u64;
+                    found = true;
                     break;
                 }
                 i += 64;
             }
         }
+        // Who is lying is decided by where the ink is. No surface now
+        // when the mapping found one at channel setup, or a shadow
+        // with no ink at all while the screen visibly shows text,
+        // each name their own suspect before the copy engine speaks.
+        crate::println!("      at probe time the surface is {}, and \
+            the CPU {} ink {}",
+            match surface {
+                Some((a, _, _, _)) =>
+                    ::alloc::format!("at {:#x}", a),
+                None => ::alloc::format!("GONE"),
+            },
+            if found { "found" } else { "found NO" },
+            if found {
+                ::alloc::format!("at offset {:#x}", ink)
+            } else {
+                ::alloc::format!("in the whole shadow")
+            });
         let probe = gpfifo::ce_blit(
             ce, con_va + ink,
             memory.shared_va + shared_page::PROBE_AT, 64, 1,
