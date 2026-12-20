@@ -1189,7 +1189,7 @@ Muninn now has compose, sync and tearless present at the panel's
 native rate. The compositor's heartbeat exists; what remains is
 giving it windows.
 
-## The sampler's first texture (2026-12-20, afternoon, build 4d109cc)
+## The sampler's first texture (2026-12-21, build 4d109cc)
 
 The textured quad, first boot, all four quarter points exact:
 white, blue, blue, white from a 2x2 checkerboard written through
@@ -1211,7 +1211,7 @@ Drawing, sampling, composing, syncing, presenting, computing:
 the compositor's whole toolkit now exists and is boot-proven.
 What follows is arrangement, not capability.
 
-## A window over a window (2026-12-20, evening, build 5b8a0fe)
+## A window over a window (2026-12-21, build 5b8a0fe)
 
 The blended pane, first boot: a half-transparent red quad
 source-over the checkerboard. Under the pane, red at half weight

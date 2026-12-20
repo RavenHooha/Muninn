@@ -1,4 +1,4 @@
-# The tally - extensive, nearly-free logging (design, 2026-12-20)
+# The tally - extensive, nearly-free logging (design, 2026-12-21)
 
 Sean's charter: the OS keeps extensive logs so long as they hardly
 cost anything, so that Claude can mine them and adapt the system to

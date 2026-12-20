@@ -2213,7 +2213,7 @@ If A fails, flip-only is dead and the chapter grows into core
 channel 0xC67D + full head state (a different month); the current
 copy-engine present remains the working fallback throughout.
 
-## Non-stall completion, specified (2026-12-20, research)
+## Non-stall completion, specified (2026-12-21, research)
 
 Pure hardware, client-owned; the firmware's only role was handing us
 the vector table we already parse ("non-stall" column = leaf-0
@@ -2242,7 +2242,7 @@ wakes are both absorbed by design.
 Policy: spin for sub-millisecond waits (the 165 Hz dance), interrupt
 -wait past ~1 ms (GR spin-up, compute, one-shot legs).
 
-## The road to the game, scoped (2026-12-20, research)
+## The road to the game, scoped (2026-12-21, research)
 
 DXVK's floor: Vulkan 1.3 + ~50 required features (its own device
 checks). NVK on THIS GA106 reports Vulkan 1.4 (our capture's

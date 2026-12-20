@@ -1,4 +1,4 @@
-# Containers and guests (design, 2026-12-20)
+# Containers and guests (design, 2026-12-21)
 
 Sean's idea: containers for other OSes, switchable on the fly. Two
 tiers, very different costs.
@@ -20,7 +20,7 @@ Nix-flavoured isolation note in PLAN.md.)
 Actual Windows 11 or actual Arch, kernel and all, under Muninn:
 AMD-V/SVM on this Ryzen, nested page tables, virtio disk/net.
 
-**No reboots, ever - that is the charter (Sean, 2026-12-20).**
+**No reboots, ever - that is the charter (Sean, 2026-12-21).**
 Guests are permanent residents: always running, scheduled like big
 processes, idle vCPUs halted and costing nothing. Switching is the
 page-flip machinery pointed at a guest's framebuffer plus input

@@ -1,4 +1,4 @@
-# Huginn - the browser (design notes, 2026-12-20)
+# Huginn - the browser (design notes, 2026-12-21)
 
 Odin's other raven: Muninn remembers, Huginn flies out and brings
 back what it sees. Sean's charter, verbatim in spirit: the most
