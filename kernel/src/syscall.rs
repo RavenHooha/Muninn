@@ -1210,6 +1210,9 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
     // The sound device takes what it can and says how much, which is
     // the pipe contract and not the console one: a caller loops.
     if is_audio(handle) {
+        // A program writing samples means to be heard: the quiet
+        // route the device came up with opens here, once.
+        crate::sound::loudspeaker();
         return crate::sound::write(bytes) as u64;
     }
 

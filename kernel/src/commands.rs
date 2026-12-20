@@ -2484,7 +2484,7 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
     crate::println!("  {} Hz as {} frames a cycle, {} bytes round the buffer ({} cycles)",
         RATE / period, period, bytes, bytes as u32 / (period * 4));
 
-    if !crate::audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt) {
+    if !crate::audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt, true) {
         crate::println!("  the converter would not take the format or the tag.");
         return;
     }
@@ -2561,7 +2561,7 @@ fn audio_eapd_sweep(
         return;
     };
     crate::audio::tone(&mut s, RATE, HZ, 8000, 2);
-    if !crate::audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt) {
+    if !crate::audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt, true) {
         crate::println!("  the converter would not take the format or the tag.");
         return;
     }
@@ -2658,7 +2658,7 @@ fn audio_gpio_sweep(
     };
     crate::audio::tone(&mut s, RATE, HZ, 8000, 2);
 
-    if !crate::audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt) {
+    if !crate::audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt, true) {
         crate::println!("  the converter would not take the format or the tag.");
         return;
     }
@@ -2762,7 +2762,7 @@ fn audio_sweep(
             if what.map(|p| p.amplified()).unwrap_or(false) { ", amplified" } else { "" },
             route.dac, score, beeps);
 
-        if !crate::audio::route(&mut rig.controller, &rig.graph, &route, tag, fmt) {
+        if !crate::audio::route(&mut rig.controller, &rig.graph, &route, tag, fmt, true) {
             crate::println!("            the converter would not take the format or the tag");
             continue;
         }

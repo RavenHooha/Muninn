@@ -95,6 +95,10 @@ pub struct Device {
     /// The last raw link position, for spotting the wrap.
     last: u32,
     running: bool,
+    /// Whether the speaker path has been opened. The route comes up
+    /// quiet so boot checks make no sound; the first caller who means
+    /// to be heard flips this.
+    audible: bool,
     /// How many times the engine has got ahead of the writer.
     pub underruns: u64,
 }
@@ -142,7 +146,12 @@ pub fn acquire(
     // Silence to begin with. An engine started on uninitialised memory
     // plays uninitialised memory, loudly.
     audio::mute(&mut stream);
-    if !audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt) {
+    // Quiet: the boot check that exercises this device feeds it a
+    // pattern, and a pattern through open amplifiers is a beep at
+    // every boot. The speaker path opens on the first write a program
+    // makes - see `loudspeaker` below.
+    if !audio::route(&mut rig.controller, &rig.graph, &rig.route, tag, fmt,
+                     false) {
         return false;
     }
     rig.controller.clear_status(index);
@@ -170,6 +179,7 @@ pub fn acquire(
         played: 0,
         last,
         running: false,
+        audible: false,
         underruns: 0,
     });
     true
@@ -230,6 +240,21 @@ impl Device {
         let played = self.advance();
         let ahead = self.written.saturating_sub(played);
         (RING as u64).saturating_sub(ahead + GUARD) as usize
+    }
+}
+
+/// Open the speaker path, once.
+///
+/// Called by whoever means the sound to be heard - the write system
+/// call, not the boot checks. Idempotent and cheap after the first
+/// time.
+pub fn loudspeaker() {
+    let mut held = DEVICE.lock();
+    let Some(d) = held.as_mut() else { return };
+    if !d.audible {
+        audio::loudspeaker(&mut d.rig.controller, &d.rig.graph,
+                           &d.rig.route);
+        d.audible = true;
     }
 }
 

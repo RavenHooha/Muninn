@@ -2541,13 +2541,15 @@ fn a_stream_runs(
     serial_println!("       stream {} tag {} format {:#06x}: list at {:#x}, {} bytes at {:#x}",
         index, tag, fmt, bdl, CYCLE, samples);
 
-    if !audio::route(hda, graph, route, tag, fmt) {
+    if !audio::route(hda, graph, route, tag, fmt, false) {
         check::record("a stream runs", false,
             "the converter would not take the format or the stream tag");
         return;
     }
 
-    // What the amplifiers actually say, now that they have been told.
+    // What the amplifiers actually say. Deliberately not unmuted for
+    // this check - the route ran quiet, so MUTED here is the setting
+    // working, not a fault. `audio play` opens them.
     //
     // Written and never confirmed is how five of the seven settings
     // in this path have always been, and this is the one of those five

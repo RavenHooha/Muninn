@@ -998,7 +998,8 @@ pub fn outputs(g: &Graph) -> Vec<(i32, u8)> {
 /// off reads back perfectly and is silent - so the two that *are*
 /// checkable, the format and the stream tag, are read back from the
 /// codec rather than assumed.
-pub fn route(c: &mut Controller, g: &Graph, r: &Route, tag: u8, fmt: u16) -> bool {
+pub fn route(c: &mut Controller, g: &Graph, r: &Route, tag: u8, fmt: u16,
+             audible: bool) -> bool {
     // The function group first: nothing under it can power up while it
     // is asleep.
     if !wake(c, g.codec, g.group) {
@@ -1026,6 +1027,45 @@ pub fn route(c: &mut Controller, g: &Graph, r: &Route, tag: u8, fmt: u16) -> boo
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    // The amplifiers, the pin drivers and the speaker chip, only when
+    // somebody actually wants to be heard. A boot check verifying
+    // that the engine walks and the codec takes the stream needs none
+    // of them - and with them, the amplifier chip waking up was the
+    // beep at the start of every boot.
+    if audible {
+        loudspeaker(c, g, r);
+    }
+
+    // And the two that join this to the DMA engine. Format first: a
+    // converter told a stream tag before it knows the format will
+    // start fetching in the wrong shape.
+    c.verb16(g.codec, r.dac, SET_FORMAT, fmt as u32);
+    c.verb(g.codec, r.dac, SET_CONVERTER_STREAM, ((tag as u32) & 0xF) << 4);
+
+    // Read both back. These are the only two settings here whose being
+    // wrong is guaranteed to mean silence, and the only two the codec
+    // will confirm.
+    let said_format = c.verb16(g.codec, r.dac, GET_FORMAT, 0).unwrap_or(!0) & 0xFFFF;
+    let said_tag = (c.verb(g.codec, r.dac, GET_CONVERTER_STREAM, 0).unwrap_or(!0) >> 4) & 0xF;
+    said_format == fmt as u32 && said_tag == tag as u32 & 0xF
+}
+
+/// Open the mouth: unmute every amplifier on the route, drive the
+/// pins, and switch the external speaker amplifier on.
+///
+/// Split out of `route` so the silent boot checks never touch it: a
+/// stream can be verified end to end with the speaker path dead, and
+/// sound becomes audible only when a command or a program asks for
+/// it. Idempotent - telling an open amplifier to open costs a verb
+/// and changes nothing.
+pub fn loudspeaker(c: &mut Controller, g: &Graph, r: &Route) {
+    for path in &r.paths {
+        for (node, input) in &path.hops {
+            if let Some(w) = g.widget(*node) {
                 // A mixer's gain is per input; everything else's is on
                 // the way out.
                 if w.kind == Kind::Mixer {
@@ -1034,7 +1074,6 @@ pub fn route(c: &mut Controller, g: &Graph, r: &Route, tag: u8, fmt: u16) -> boo
                 amplify(c, g, *node, None);
             }
         }
-
         // The pin's own driver, and the amplifier beyond it.
         if let Some(p) = g.widget(path.pin).and_then(|w| w.pin) {
             let mut control = 1 << 6;
@@ -1051,19 +1090,6 @@ pub fn route(c: &mut Controller, g: &Graph, r: &Route, tag: u8, fmt: u16) -> boo
         }
     }
     amplify(c, g, r.dac, None);
-
-    // And the two that join this to the DMA engine. Format first: a
-    // converter told a stream tag before it knows the format will
-    // start fetching in the wrong shape.
-    c.verb16(g.codec, r.dac, SET_FORMAT, fmt as u32);
-    c.verb(g.codec, r.dac, SET_CONVERTER_STREAM, ((tag as u32) & 0xF) << 4);
-
-    // Read both back. These are the only two settings here whose being
-    // wrong is guaranteed to mean silence, and the only two the codec
-    // will confirm.
-    let said_format = c.verb16(g.codec, r.dac, GET_FORMAT, 0).unwrap_or(!0) & 0xFFFF;
-    let said_tag = (c.verb(g.codec, r.dac, GET_CONVERTER_STREAM, 0).unwrap_or(!0) >> 4) & 0xF;
-    said_format == fmt as u32 && said_tag == tag as u32 & 0xF
 }
 
 /// Stop the converter fetching, and stop driving the pin.
