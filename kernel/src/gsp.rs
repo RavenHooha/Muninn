@@ -5127,6 +5127,9 @@ pub mod gpfifo {
         /// `SET_VERTEX_STREAM_INSTANCE_A(i)`, stride 4 - zero is
         /// per-vertex.
         pub const SET_VERTEX_STREAM_INSTANCE_A: u32 = 0x1880;
+        /// `SET_VERTEX_STREAM_A_FREQUENCY(j)`, stride 16 - the
+        /// reference stream sets 1 explicitly for the live stream.
+        pub const SET_VERTEX_STREAM_A_FREQUENCY: u32 = 0x1c0c;
         /// `SET_PIPELINE_SHADER(j)`, stride 64. ENABLE bit 0, TYPE in
         /// 7:4: VERTEX is 1 and PIXEL is 5, and the reference driver
         /// uses the type as the slot index too.
@@ -5239,6 +5242,15 @@ pub mod gpfifo {
                 0.0f32.to_bits(), 1.0f32.to_bits()]);
 
             // ---- the shaders -----------------------------------------
+            //
+            // The three stages between vertex and pixel, explicitly
+            // off - the reference stream disables them rather than
+            // trusting any context's defaults, and so does this one.
+            // The word is the type in bits 7:4 with enable clear.
+            for slot in [2u32, 3, 4] {
+                m(SET_PIPELINE_SHADER + slot * PIPELINE_STRIDE,
+                  &[slot << 4]);
+            }
             for (slot, binding, va, registers, prefetch) in [
                 (VERTEX_SLOT, VERTEX_BINDING, t.vs_va, t.vs_registers,
                  t.vs_prefetch),
@@ -5262,6 +5274,7 @@ pub mod gpfifo {
                 t.vertex_buffer_va as u32]);
             m(SET_VERTEX_STREAM_SIZE_A, &[0, t.vertex_bytes]);
             m(SET_VERTEX_STREAM_INSTANCE_A, &[0]);
+            m(SET_VERTEX_STREAM_A_FREQUENCY, &[1]);
 
             // ---- the draw, and the word that proves it retired -------
             m(SET_PRIMITIVE_TOPOLOGY, &[TRIANGLELIST]);
@@ -5753,9 +5766,9 @@ pub fn check_the_layouts() {
             at += 1 + ((h >> 16) & 0x1fff) as usize;
         }
         record("the draw stream parses from end to end",
-               sound && at == s.len() && ran_clean && s.len() == 212,
+               sound && at == s.len() && ran_clean && s.len() == 220,
                "every header INC on subchannel 0, every count landing on \
-                the next header, 212 words in all");
+                the next header, 220 words in all");
 
         let v = |method: u32, n: usize| -> u32 {
             find(method).and_then(|i| s.get(i + n)).copied()
