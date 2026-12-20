@@ -2212,3 +2212,32 @@ boot log reaching the stick as the recovery channel either way:
 If A fails, flip-only is dead and the chapter grows into core
 channel 0xC67D + full head state (a different month); the current
 copy-engine present remains the working fallback throughout.
+
+## Non-stall completion, specified (2026-12-20, research)
+
+Pure hardware, client-owned; the firmware's only role was handing us
+the vector table we already parse ("non-stall" column = leaf-0
+vectors 2, 7, 8, 10). No event RPC.
+
+Method changes that make a release also interrupt:
+- Host: after SEM_EXECUTE, method 0x0020 NON_STALL_INTERRUPT data 0
+  (release grows 6 -> 8 words).
+- CE: LAUNCH_DMA INTERRUPT_TYPE bits 6:5 = NON_BLOCKING(2) - release
+  word 0xC -> 0x4C, blit 0x38E -> 0x3CE.
+- GR: REPORT_SEMAPHORE_D AWAKEN bit 20 - 0x1000F000 -> 0x1010F000.
+- Compute QMD: no verified awaken field; keep polling it.
+
+Routing: GA100+ = one vector per runlist through the same 0xB81000
+leaf/top tree nvintr already services; the firmware wired our
+channel's vector into RAMFC at alloc. Which table value it picked is
+unverifiable until a boot: arm every listed vectorNonStall and log
+which fires. Register semantics identical to nvintr's existing
+leaf/enable/rearm model.
+
+Handler: W1C the leaf bit, wake a single Wait::Gpu kind, existing
+top+MSI rearm tail; waiters re-check their semaphore word in a
+bounded wait - memory stays the authority, so spurious and lost
+wakes are both absorbed by design.
+
+Policy: spin for sub-millisecond waits (the 165 Hz dance), interrupt
+-wait past ~1 ms (GR spin-up, compute, one-shot legs).
