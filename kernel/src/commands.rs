@@ -9106,16 +9106,12 @@ fn a_wake_instead_of_a_wait(card: &crate::nvidia::Card,
     }
     let vectors = &listed[..n];
 
-    crate::println!("    a wake instead of a wait: {} non-stalling \
-        vector(s) armed, and this thread will sleep on the card's word",
-        n);
+    crate::println!("    a wake instead of a wait: {} vector(s) from the \
+        table armed; the channel's own are not in the table, so the \
+        leaves will be watched for where the pulses really land", n);
     for &v in vectors {
         crate::nvintr::wake_on(v);
         crate::nvintr::arm(v);
-    }
-    let mut before = [0u64; 16];
-    for (i, &v) in vectors.iter().enumerate() {
-        before[i] = crate::nvintr::events(v);
     }
 
     let base = memory.shared.at.as_mut_ptr::<u8>();
@@ -9143,74 +9139,180 @@ fn a_wake_instead_of_a_wait(card: &crate::nvidia::Card,
             sleeps += 1;
         }
     };
-
-    // The copy engine, asked to interrupt: a real copy, scanout to
-    // back buffer, nothing the eye can see.
+    // All eight leaves, raw. A pulse latches in a leaf's status whether
+    // or not anything enabled it - delivery is gated, the latch is not -
+    // so the tree itself says where an unlisted vector landed.
+    let leaves = || -> [u32; 8] {
+        let mut s = [0u32; 8];
+        for (i, slot) in s.iter_mut().enumerate() {
+            *slot = crate::nvintr::peek(crate::nvintr::leaf(i));
+        }
+        s
+    };
+    // What newly latched outside anything already owned.
+    let fresh = |before: &[u32; 8], after: &[u32; 8]| {
+        let mut found: [usize; 8] = [0; 8];
+        let mut count = 0;
+        for i in 0..8 {
+            let mut new = after[i] & !before[i]
+                & !crate::nvintr::owned(i);
+            while new != 0 && count < found.len() {
+                let bit = new.trailing_zeros() as usize;
+                new &= new - 1;
+                found[count] = i * 32 + bit;
+                count += 1;
+            }
+        }
+        (found, count)
+    };
     let sem = shared_page::SCANOUT_SEMAPHORE_AT;
-    let words = gpfifo::ce_blit_awaken(
+    // Everything this phase has armed, so a pulse landing on a vector
+    // a previous lesson armed - one vector per runlist would put the
+    // clear's on the copy's - is seen in its counter, not missed
+    // because the handler consumed the latch.
+    let mut watched: [usize; 24] = [0; 24];
+    let mut wcount = 0usize;
+    for &v in vectors {
+        watched[wcount] = v;
+        wcount += 1;
+    }
+    // One engine's lesson, twice: submit awakened work, see where the
+    // pulse landed - a fresh latch in an unowned leaf bit, or a count
+    // on something already armed - then submit again and sleep for
+    // the wake.
+    let mut teach = |what: &str, words: &[u32], payload2: u32,
+                     words2: &[u32], watched: &mut [usize; 24],
+                     wcount: &mut usize| -> Option<bool> {
+        let before = leaves();
+        let mut counts: [u64; 24] = [0; 24];
+        for (i, &v) in watched[..*wcount].iter().enumerate() {
+            counts[i] = crate::nvintr::events(v);
+        }
+        if push_on_the_channel(card, memory, usermode, token, words,
+                               shared_page::SCANOUT_DRAW_PUSH_AT, sem,
+                               what, true).is_none() {
+            return None;
+        }
+        // The pulse needs the work done; a plain poll serves this
+        // discovery pass. Memory, not the tree, decides "done".
+        let mut settled = false;
+        let began = crate::time::cycles();
+        while crate::time::ms_since(began) < 3000 {
+            let got = unsafe {
+                core::ptr::read_volatile(
+                    base.add(sem as usize) as *const u32)
+            };
+            if got == payload2.wrapping_sub(1) {
+                settled = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !settled {
+            crate::println!("      {} never signalled its discovery \
+                pass.", what);
+            return None;
+        }
+        let (found, count) = fresh(&before, &leaves());
+        for &v in &found[..count] {
+            crate::println!("      {}: vector {} (leaf {} bit {}) \
+                latched - not in the firmware's table. Arming it.",
+                what, v, crate::nvintr::leaf_of(v), v % 32);
+            crate::nvintr::wake_on(v);
+            crate::nvintr::arm(v);
+            if *wcount < watched.len() {
+                watched[*wcount] = v;
+                *wcount += 1;
+            }
+        }
+        for (i, &v) in watched[..*wcount].iter().enumerate() {
+            if count > 0 && found[..count].contains(&v) {
+                continue;
+            }
+            let d = crate::nvintr::events(v).saturating_sub(counts[i]);
+            if d != 0 {
+                crate::println!("      {}: already-armed vector {} \
+                    fired {} time(s) during discovery - the pulse is \
+                    live and the handler took it.", what, v, d);
+            }
+        }
+        if count == 0
+            && watched[..*wcount].iter().enumerate()
+                .all(|(i, &v)| crate::nvintr::events(v) == counts[i])
+        {
+            crate::println!("      {}: nothing latched anywhere and \
+                nothing armed fired - the pulse is gated upstream of \
+                the tree, at the runlist.", what);
+            return Some(false);
+        }
+        // The proof pass: the same work, slept on.
+        for (i, &v) in watched[..*wcount].iter().enumerate() {
+            counts[i] = crate::nvintr::events(v);
+        }
+        let began = push_on_the_channel(
+            card, memory, usermode, token, words2,
+            shared_page::SCANOUT_DRAW_PUSH_AT, sem, what, true)?;
+        let (us, sleeps) = wait_asleep(sem, payload2, began, what)?;
+        let mut fired = 0u64;
+        for (i, &v) in watched[..*wcount].iter().enumerate() {
+            let d = crate::nvintr::events(v).saturating_sub(counts[i]);
+            if d != 0 {
+                crate::println!("      {}: vector {} fired {} time(s); \
+                    {} us from doorbell to the word, {} sleep(s)",
+                    what, v, d, us, sleeps);
+                fired += d;
+            }
+        }
+        if fired == 0 {
+            crate::println!("      {}: nothing fired on the slept pass \
+                - served by the backstop in {} us.", what, us);
+        }
+        Some(fired != 0)
+    };
+
+    // The copy engine: a real copy, scanout to back buffer, nothing
+    // the eye can see. Then graphics: a corner clear, report flagged.
+    let copy1 = gpfifo::ce_blit_awaken(
+        ce, sc_va, back_va, sc_pitch, sc_h,
+        memory.shared_va + sem, 0xa3a3_0000);
+    let copy2 = gpfifo::ce_blit_awaken(
         ce, sc_va, back_va, sc_pitch, sc_h,
         memory.shared_va + sem, 0xa3a3_0001);
-    let Some(began) = push_on_the_channel(
-        card, memory, usermode, token, &words,
-        shared_page::SCANOUT_DRAW_PUSH_AT, sem, "the awakened copy",
-        false)
+    let Some(ce_woke) = teach("the copy", &copy1, 0xa3a3_0001, &copy2,
+                              &mut watched, &mut wcount)
     else {
         return false;
     };
-    let Some((copy_us, copy_sleeps)) =
-        wait_asleep(sem, 0xa3a3_0001, began, "the awakened copy")
-    else {
-        return false;
+    let target = gpfifo::ClearTarget {
+        va: back_va,
+        pitch: sc_pitch,
+        height: sc_h,
     };
-
-    // Graphics, asked to awaken: a small clear in the back buffer's
-    // corner, its report flagged.
-    let words = gpfifo::gr_clear_awaken(
-        gr_class_engine,
-        &gpfifo::ClearTarget { va: back_va, pitch: sc_pitch,
-                               height: sc_h },
-        (0, 0, 64, 64), [0, 0, 0, 0x3f80_0000],
+    let clear1 = gpfifo::gr_clear_awaken(
+        gr_class_engine, &target, (0, 0, 64, 64), [0, 0, 0, 0x3f80_0000],
         memory.shared_va + sem, 0xa3a3_0002);
-    let Some(began) = push_on_the_channel(
-        card, memory, usermode, token, &words,
-        shared_page::SCANOUT_DRAW_PUSH_AT, sem, "the awakened clear",
-        false)
-    else {
-        return false;
-    };
-    let Some((clear_us, clear_sleeps)) =
-        wait_asleep(sem, 0xa3a3_0002, began, "the awakened clear")
+    let clear2 = gpfifo::gr_clear_awaken(
+        gr_class_engine, &target, (0, 0, 64, 64), [0, 0, 0, 0x3f80_0000],
+        memory.shared_va + sem, 0xa3a3_0003);
+    let Some(gr_woke) = teach("the clear", &clear1, 0xa3a3_0003, &clear2,
+                              &mut watched, &mut wcount)
     else {
         return false;
     };
 
-    // The verdict is in the counters: a semaphore that signalled while
-    // every armed vector stayed quiet was the backstop poll working,
-    // not the interrupt.
-    let mut fired = 0u64;
-    for (i, &v) in vectors.iter().enumerate() {
-        let d = crate::nvintr::events(v).saturating_sub(before[i]);
-        if d != 0 {
-            crate::println!("      vector {} (leaf {} bit {}) fired {} \
-                time(s)", v, crate::nvintr::leaf_of(v),
-                crate::nvintr::bit_of(v).trailing_zeros(), d);
-            fired += d;
-        }
+    if ce_woke || gr_woke {
+        crate::println!("      **the card can wake this kernel.** A \
+            release that interrupts, a handler that wakes, a thread \
+            that slept instead of spinning - a compositor no longer \
+            has to hold a core to hold a frame.");
+        true
+    } else {
+        crate::println!("      the waits all completed and no interrupt \
+            came: the non-stall pulses never reach the tree, and the \
+            gate to open is at the runlist's own registers. That is \
+            the next thing to learn.");
+        false
     }
-    crate::println!("      the copy: {} us from doorbell to its word, \
-        {} sleep(s); the clear: {} us, {} sleep(s)",
-        copy_us, copy_sleeps, clear_us, clear_sleeps);
-    if fired == 0 {
-        crate::println!("      no armed vector fired - both waits were \
-            served by the sleep's 1 ms backstop. The fallback works; \
-            the interrupt does not, and that is the finding.");
-        return false;
-    }
-    crate::println!("      **the card can wake this kernel.** A release \
-        that interrupts, a handler that wakes, a thread that slept \
-        instead of spinning - a compositor no longer has to hold a \
-        core to hold a frame.");
-    true
 }
 
 /// The pointer, drawn: a classic arrow, 12 by 18 cells in a 16 by 24
