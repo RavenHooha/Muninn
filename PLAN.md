@@ -2241,3 +2241,36 @@ wakes are both absorbed by design.
 
 Policy: spin for sub-millisecond waits (the 165 Hz dance), interrupt
 -wait past ~1 ms (GR spin-up, compute, one-shot legs).
+
+## The road to the game, scoped (2026-12-20, research)
+
+DXVK's floor: Vulkan 1.3 + ~50 required features (its own device
+checks). NVK on THIS GA106 reports Vulkan 1.4 (our capture's
+system.log) with every load-bearing bit present - DXVK-on-NVK is a
+routinely tested upstream pair. Feasibility therefore reduces to:
+give NVK a kernel to stand on and an OS to compile against.
+
+The chosen shape:
+- Kernel GPU surface = the nvkmd five verbs (memory incl. BAR1 CPU
+  mappings, VA alloc/bind, queue = channel + userspace USERD/
+  doorbell, exec-by-VA, timeline sync objects - the one new kernel
+  object). BAR1 and the rest are already specced above.
+- Userspace Vulkan = Mesa/NVK/NAK cross-built with MinGW as a PE
+  vulkan-1.dll: Mesa's own Windows abstractions do the portability
+  work against Muninn's growing win32 floor; NAK targets
+  x86_64-pc-windows-gnu. Plus a small Muninn nvkmd backend
+  (nouveau's is six files) and one WSI surface type over our
+  compositor.
+- DXVK and FAudio ride as unmodified PE DLLs.
+
+From-scratch minimal Vulkan: rejected with the reason stated -
+Unity ships DXBC translated to SPIR-V at runtime, thousands of
+variants, so a real SPIR-V -> SM86 compiler is mandatory either
+way, and the only one is NAK. From-scratch = NAK port plus
+rewriting what NVK already is.
+
+Milestones: GPU syscalls -> NVK compiles and clears a screen ->
+DXVK's d3d11-triangle -> Unity player. Honest sizing: months, with
+the win32+Mono breadth (Unity ships its own Mono; we owe VirtualAlloc
+W^X, threading depth, file/registry edges) comparable to the
+remaining graphics work.
