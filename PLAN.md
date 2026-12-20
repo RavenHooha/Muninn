@@ -2134,3 +2134,35 @@ SET_VERTEX_ATTRIBUTE_A in tridump v2's push_dump.
 
 Open risks: TSC max-LOD must mirror the capture app's sampler
 (ours is 0); min cbuf alignment unverified - 256 is safe.
+
+## BAR1 windows, specified (2026-12-20, research)
+
+The firmware owns BAR1's root page directory and expects the client
+to edit it in place - the GSP-era reference (bar/r535.c, MIT)
+adopts the page named by the static info's bar1PdeBase and writes
+entries directly; no RPC, no RM objects. Our static-info decoder
+already carries BAR1_PDE_BASE at reply offset 2088.
+
+Sequence per mapping:
+1. Once: BAR1 CPU base/size from PCI BAR 1 (64-bit; laptop GA106 is
+   typically 256 MiB). The BAR1 VAS spans exactly the aperture.
+2. Pick a BAR1 offset top-down from the aperture's end, and walk
+   the firmware's tables from the root (PRAMIN reads) to prove the
+   path unpopulated before claiming it - the console's scanout is
+   mapped through the low offsets of this very table, and every
+   glyph the kernel draws traverses it.
+3. Build the missing subtree with the existing nvmmu Builder - same
+   ver2 format, full 5-level chain - vidmem-backed via FbCarve,
+   PRAMIN-written with readback, then splice into the live root by
+   read-modify-write of only the entries on the path.
+4. Invalidate: 0xb830a0 = pde_base >> 8, 0xb830a4 = 0, 0xb830b0 =
+   0x80000000 | 0x7, poll bit 31 clear (vmmtu102.c ordering; these
+   MMU registers stay client-writable under GSP).
+5. CPU access at BAR1_base + offset, write-combining; a readback
+   through the window flushes posted writes.
+
+Hard rules: never touch a populated entry; never use the
+UPDATE_BAR_PDE RPC for BAR1 (function 70 would replace the
+firmware's root and orphan the console's mapping - the reference
+only does that for BAR2). Follow-up someday: adopt BAR2 the same
+way (instmem/r535.c) to write page tables without PRAMIN.
