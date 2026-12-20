@@ -292,6 +292,41 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         check::record("the console shadow holds ink",
                       s.iter().any(|&b| b != 0),
                       "nonzero bytes where the boot log's pixels are");
+        // And the translation the GPU mapping will be built from: the
+        // physical page translate_addr names, read through the offset
+        // map, must show the heap pointer's own bytes. A translation
+        // that lies here points the card at someone else's memory.
+        {
+            use x86_64::structures::paging::Translate;
+            let mapper = unsafe {
+                memory::page_table(memory::phys_offset())
+            };
+            let mut agree = true;
+            for page in 0..8u64 {
+                let virt = x86_64::VirtAddr::new(
+                    addr as u64 + page * 4096);
+                match mapper.translate_addr(virt) {
+                    Some(phys) => {
+                        let via = memory::phys_offset() + phys.as_u64();
+                        let a = unsafe {
+                            core::ptr::read_volatile(
+                                virt.as_u64() as *const u64)
+                        };
+                        let b = unsafe {
+                            core::ptr::read_volatile(
+                                via.as_u64() as *const u64)
+                        };
+                        agree &= a == b;
+                    }
+                    None => agree = false,
+                }
+            }
+            check::record("the shadow's pages translate truthfully",
+                          agree,
+                          "eight pages read the same through the heap \
+                           pointer and through the offset map at the \
+                           physical address translate_addr names");
+        }
     }
     // Keep a transcript now that there is a heap to keep it in.
     serial::start_log();
