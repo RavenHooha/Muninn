@@ -6959,6 +6959,8 @@ struct ChannelMemory {
     texture: Option<(u64, u64)>,
     /// The quad shaders' addresses, when aboard: (vertex, fragment).
     quad_shaders: Option<(u64, u64)>,
+    /// The colour pair's, likewise.
+    col_shaders: Option<(u64, u64)>,
 }
 
 /// Where in the card's address space the context buffers are seen.
@@ -7220,6 +7222,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     let mut back = None;
     let mut texture_slot: Option<(u64, u64)> = None;
     let mut quad_shaders: Option<(u64, u64)> = None;
+    let mut col_shaders: Option<(u64, u64)> = None;
     if let Some(sizes) = context {
         use crate::gsp::control::gr;
         crate::println!("    the graphics context's buffers:");
@@ -7386,7 +7389,11 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                 let qf_at = slot_at + 0x1000
                     + ((crate::shaders::QUAD_VERTEX.len() as u64 + 255)
                        & !255);
-                if qf_at + crate::shaders::QUAD_FRAGMENT.len() as u64
+                let cv_at = slot_at + 0x2000;
+                let cf_at = slot_at + 0x2000
+                    + ((crate::shaders::COL_VERTEX.len() as u64 + 255)
+                       & !255);
+                if cf_at + crate::shaders::COL_FRAGMENT.len() as u64
                     <= slot_at + SHADER_BYTES
                     && crate::gsp::regs::pramin::write(
                         card, vs_at, crate::shaders::VERTEX)
@@ -7396,15 +7403,23 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                         card, qv_at, crate::shaders::QUAD_VERTEX)
                     && crate::gsp::regs::pramin::write(
                         card, qf_at, crate::shaders::QUAD_FRAGMENT)
+                    && crate::gsp::regs::pramin::write(
+                        card, cv_at, crate::shaders::COL_VERTEX)
+                    && crate::gsp::regs::pramin::write(
+                        card, cf_at, crate::shaders::COL_FRAGMENT)
                 {
                     shader_slot = Some((SHADER_VA,
                                         SHADER_VA + (fs_at - slot_at)));
                     quad_shaders = Some((SHADER_VA + (qv_at - slot_at),
                                          SHADER_VA + (qf_at - slot_at)));
+                    col_shaders = Some((SHADER_VA + (cv_at - slot_at),
+                                        SHADER_VA + (cf_at - slot_at)));
                     crate::println!("    the shaders are aboard: triangle \
-                        pair at {:#x}, quad pair at {:#x}, written \
-                        through the window and read back equal",
-                        SHADER_VA, SHADER_VA + (qv_at - slot_at));
+                        pair at {:#x}, quad pair at {:#x}, colour pair \
+                        at {:#x}, written through the window and read \
+                        back equal", SHADER_VA,
+                        SHADER_VA + (qv_at - slot_at),
+                        SHADER_VA + (cv_at - slot_at));
                 } else {
                     crate::println!("    the shaders would not upload; the \
                         draw stays off this boot.");
@@ -7558,6 +7573,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         back,
         texture: texture_slot,
         quad_shaders,
+        col_shaders,
         context: gr_entries,
     })
 }
@@ -7617,6 +7633,8 @@ mod shared_page {
     pub const QUAD_SEMAPHORE_AT: u64 = 2208;
     /// The blended quad's.
     pub const BLEND_SEMAPHORE_AT: u64 = 2224;
+    /// The desktop frame's.
+    pub const DESKTOP_SEMAPHORE_AT: u64 = 2240;
     /// The second quad's six vertices, past the first's slot.
     pub const VERTEX2_AT: u64 = 3200;
 }
@@ -8745,6 +8763,220 @@ fn draw_a_textured_quad(card: &crate::nvidia::Card,
     true
 }
 
+/// The first desktop frame.
+///
+/// A wallpaper, a window border, and the console itself - sampled
+/// as a texture straight off its own scanout - composed on the back
+/// buffer and moved to the glass whole. Nothing here is new
+/// machinery; it is the toolkit arranged: two coloured quads, one
+/// textured quad whose texture happens to be the screen's own
+/// recent past, one copy. Held five seconds, probes taken before
+/// anything can print over the evidence.
+fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
+                       usermode: u32, token: u32, gr_class_engine: u32,
+                       ce_class_engine: Option<u32>) -> bool {
+    use crate::gsp::gpfifo::{self, draw, tex};
+
+    let (Some(back_va), Some(ce), Some((cv_va, cf_va)),
+         Some((qv_va, qf_va)), Some((tex_phys, tex_va)),
+         Some((sc_va, sc_pitch, sc_w, sc_h))) =
+        (memory.back, ce_class_engine, memory.col_shaders,
+         memory.quad_shaders, memory.texture, memory.scanout)
+    else {
+        return true;
+    };
+
+    crate::println!("    the first desktop frame: wallpaper, a window \
+        border, and the console itself as a texture");
+
+    // The console's TIC - the scanout described as an image - into
+    // pool entry 2, and a third handle word naming it.
+    let console_tic = tex::tic_2d_linear(sc_va, sc_w, sc_h, sc_pitch);
+    let mut extra = [0u8; 32];
+    for (n, w) in console_tic.iter().enumerate() {
+        extra[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40040, &extra) {
+        return false;
+    }
+    if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40380,
+                                        &2u32.to_le_bytes()) {
+        return false;
+    }
+
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    let write_verts = |floats: &[f32]| unsafe {
+        let vb = base.add(shared_page::VERTEX2_AT as usize) as *mut u32;
+        for (n, v) in floats.iter().enumerate() {
+            core::ptr::write_volatile(vb.add(n), v.to_bits());
+        }
+    };
+    let vb_va = memory.shared_va + shared_page::VERTEX2_AT;
+    let zero_va = memory.shared_va + shared_page::ZERO_AT;
+    let sem = shared_page::DESKTOP_SEMAPHORE_AT;
+    let sem_va = memory.shared_va + sem;
+
+    let coloured_quad = |vs: u64, fs: u64, payload: u32| {
+        draw::ColouredQuad {
+            class_engine: gr_class_engine,
+            target: gpfifo::ClearTarget {
+                va: back_va,
+                pitch: sc_pitch,
+                height: sc_h,
+            },
+            width: sc_w,
+            height: sc_h,
+            zero_va,
+            vertex_buffer_va: vb_va,
+            vs_va: vs,
+            vs_registers: crate::shaders::COL_VERTEX_REGISTERS,
+            vs_prefetch: crate::shaders::prefetch(
+                crate::shaders::COL_VERTEX.len()),
+            fs_va: fs,
+            fs_registers: crate::shaders::COL_FRAGMENT_REGISTERS,
+            fs_prefetch: crate::shaders::prefetch(
+                crate::shaders::COL_FRAGMENT.len()),
+            blend: false,
+            semaphore_va: sem_va,
+            payload,
+        }
+    };
+
+    // The wallpaper: a vertical gradient, charcoal-indigo at the top
+    // into warm near-black. (x, y, r, g, b) x6.
+    const TOP: [f32; 3] = [0.04, 0.06, 0.12];
+    const BOT: [f32; 3] = [0.08, 0.06, 0.04];
+    write_verts(&[
+        -1.0, -1.0, TOP[0], TOP[1], TOP[2],
+         1.0, -1.0, TOP[0], TOP[1], TOP[2],
+        -1.0,  1.0, BOT[0], BOT[1], BOT[2],
+         1.0, -1.0, TOP[0], TOP[1], TOP[2],
+         1.0,  1.0, BOT[0], BOT[1], BOT[2],
+        -1.0,  1.0, BOT[0], BOT[1], BOT[2],
+    ]);
+    let words = draw::coloured(&coloured_quad(cv_va, cf_va, 0xde57_0001));
+    if submit_on_the_channel(card, memory, usermode, token, &words,
+                             shared_page::DRAW_PUSH_AT, sem, 0xde57_0001,
+                             "the wallpaper", false).is_none() {
+        return false;
+    }
+
+    // The border: a slate frame two hundredths wider than the window.
+    const SLATE: [f32; 3] = [0.33, 0.36, 0.42];
+    write_verts(&[
+        -0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
+         0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
+        -0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
+         0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
+         0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
+        -0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
+    ]);
+    let words = draw::coloured(&coloured_quad(cv_va, cf_va, 0xde57_0002));
+    if submit_on_the_channel(card, memory, usermode, token, &words,
+                             shared_page::DRAW_PUSH_AT, sem, 0xde57_0002,
+                             "the border", false).is_none() {
+        return false;
+    }
+
+    // The window: the console's own pixels, sampled. The TIC points
+    // at the scanout as it stands this instant, so the frame shows
+    // the log that built it.
+    unsafe {
+        let vb = base.add(shared_page::VERTEX2_AT as usize) as *mut u32;
+        let quad: [f32; 24] = [
+            -0.84, -0.83, 0.0, 0.0,   0.84, -0.83, 1.0, 0.0,
+            -0.84,  0.83, 0.0, 1.0,   0.84, -0.83, 1.0, 0.0,
+             0.84,  0.83, 1.0, 1.0,  -0.84,  0.83, 0.0, 1.0,
+        ];
+        for (n, v) in quad.iter().enumerate() {
+            core::ptr::write_volatile(vb.add(n), v.to_bits());
+        }
+    }
+    let console = draw::TexturedQuad {
+        class_engine: gr_class_engine,
+        target: gpfifo::ClearTarget {
+            va: back_va,
+            pitch: sc_pitch,
+            height: sc_h,
+        },
+        width: sc_w,
+        height: sc_h,
+        zero_va,
+        vertex_buffer_va: vb_va,
+        vs_va: qv_va,
+        vs_registers: crate::shaders::QUAD_VERTEX_REGISTERS,
+        vs_prefetch: crate::shaders::prefetch(
+            crate::shaders::QUAD_VERTEX.len()),
+        fs_va: qf_va,
+        fs_registers: crate::shaders::QUAD_FRAGMENT_REGISTERS,
+        fs_prefetch: crate::shaders::prefetch(
+            crate::shaders::QUAD_FRAGMENT.len()),
+        tic_pool_va: tex_va + 0x40000,
+        tsc_pool_va: tex_va + 0x40100,
+        descriptor_va: tex_va + 0x40380,
+        descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
+        tic_limit: 2,
+        blend: false,
+        semaphore_va: sem_va,
+        payload: 0xde57_0003,
+    };
+    let words = draw::textured(&console);
+    if submit_on_the_channel(card, memory, usermode, token, &words,
+                             shared_page::DRAW_PUSH_AT, sem, 0xde57_0003,
+                             "the console window", false).is_none() {
+        return false;
+    }
+
+    // Present, quietly - a print now would scroll the very console
+    // the frame just captured.
+    let present = gpfifo::ce_blit(ce, back_va, sc_va, sc_pitch, sc_h,
+                                  sem_va, 0xde57_0004);
+    if submit_on_the_channel(card, memory, usermode, token, &present,
+                             shared_page::SCANOUT_DRAW_PUSH_AT, sem,
+                             0xde57_0004, "the desktop present", true)
+        .is_none()
+    {
+        return false;
+    }
+
+    // Evidence before narration: probe the glass, then let it hang
+    // on screen before the verdicts scroll in.
+    let corner = crate::gsp::regs::pramin::read(card, 16 * sc_pitch as u64
+                                                + 16 * 4);
+    let border = crate::gsp::regs::pramin::read(
+        card, 115 * sc_pitch as u64 + (sc_w as u64 / 2) * 4);
+    let shown = crate::time::cycles();
+    while crate::time::ms_since(shown) < 5000 {
+        core::hint::spin_loop();
+    }
+
+    let close = |got: Option<u32>, want: u32| -> bool {
+        let Some(got) = got else { return false };
+        let d = |a: u32, b: u32, sh: u32| {
+            ((a >> sh) & 0xff) as i32 - ((b >> sh) & 0xff) as i32
+        };
+        d(got, want, 0).abs() <= 3 && d(got, want, 8).abs() <= 3
+            && d(got, want, 16).abs() <= 3
+    };
+    // 0.04/0.06/0.12 and 0.33/0.36/0.42 in UNORM8.
+    let wallpaper_ok = close(corner, 0xff0a_0f1f);
+    let border_ok = close(border, 0xff54_5c6b);
+    crate::println!("      wallpaper corner reads {:#010x}, border \
+        {:#010x}", corner.unwrap_or(0), border.unwrap_or(0));
+    if wallpaper_ok && border_ok {
+        crate::println!("      **that was a desktop.** A wallpaper this \
+            kernel shaded, a border it placed, and its own console \
+            looking back at it from inside a window - composed, synced \
+            and presented by the machinery of the last two days.");
+        true
+    } else {
+        crate::println!("      the frame presented but the probes \
+            disagree - gradient or border arithmetic, or the present \
+            missed.");
+        false
+    }
+}
+
 /// Ten seconds of the compositor's heartbeat.
 ///
 /// Each frame: compose - a full-screen clear and the triangle, drawn
@@ -9551,6 +9783,9 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                             if drawn {
                                 good &= draw_a_textured_quad(
                                     card, memory, usermode, token, id);
+                                good &= first_desktop_frame(
+                                    card, memory, usermode, token, id,
+                                    class_engine);
                                 good &= dance(card, memory, usermode,
                                               token, id, class_engine);
                             }

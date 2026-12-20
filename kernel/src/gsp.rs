@@ -5436,6 +5436,135 @@ pub mod gpfifo {
             w
         }
 
+        /// A flat-coloured quad: position and colour per vertex,
+        /// interpolated across the face. The wallpaper and every
+        /// piece of window chrome is one of these.
+        pub struct ColouredQuad {
+            pub class_engine: u32,
+            pub target: ClearTarget,
+            pub width: u32,
+            pub height: u32,
+            pub zero_va: u64,
+            /// Six vertices of (x, y, r, g, b), stride 20.
+            pub vertex_buffer_va: u64,
+            pub vs_va: u64,
+            pub vs_registers: u32,
+            pub vs_prefetch: u32,
+            pub fs_va: u64,
+            pub fs_registers: u32,
+            pub fs_prefetch: u32,
+            pub blend: bool,
+            pub semaphore_va: u64,
+            pub payload: u32,
+        }
+
+        /// The coloured quad's stream: the textured quad's shape
+        /// with no texture to name - a vec3 of colour where the
+        /// coordinate was, stride 20.
+        pub fn coloured(t: &ColouredQuad) -> ::alloc::vec::Vec<u32> {
+            let mut w: ::alloc::vec::Vec<u32> =
+                ::alloc::vec::Vec::with_capacity(256);
+            let mut m = |method: u32, data: &[u32]| {
+                w.push(header(method, data.len() as u32, GR_SUBCHANNEL));
+                w.extend_from_slice(data);
+            };
+
+            m(SET_OBJECT, &[t.class_engine]);
+            m(CHECK_SPH_VERSION, &[SPH_VERSION]);
+            m(SET_RENDER_ENABLE_C, &[1]);
+            m(GR_SET_RENDER_ENABLE_OVERRIDE, &[GR_OVERRIDE_ALWAYS]);
+            m(SET_WINDOW_ORIGIN, &[0]);
+            m(SET_WINDOW_OFFSET_X, &[0, 0]);
+            m(SET_VIEWPORT_PIXEL, &[0]);
+            m(SET_VIEWPORT_SCALE_OFFSET, &[1]);
+            m(SET_VIEWPORT_CLIP_CONTROL, &[VIEWPORT_CLIP_CONTROL]);
+            m(SET_PRIMITIVE_TOPOLOGY_CONTROL, &[1]);
+            m(SET_CT_MRT_ENABLE, &[1]);
+            m(SET_ANTI_ALIAS_ENABLE, &[1]);
+            m(GR_SET_ANTI_ALIAS, &[0]);
+            m(SET_SHADER_LOCAL_MEMORY_WINDOW, &[LOCAL_MEMORY_WINDOW]);
+            m(SET_ATTRIBUTE_DEFAULT, &[ATTRIBUTE_DEFAULT]);
+            m(SET_VERTEX_STREAM_SUBSTITUTE_A,
+              &[(t.zero_va >> 32) as u32, t.zero_va as u32]);
+            for i in 0..16u32 {
+                m(SET_SCISSOR_ENABLE + i * SCISSOR_STRIDE, &[0]);
+            }
+            for s in 1..STREAMS as u32 {
+                m(SET_VERTEX_STREAM_A_FORMAT + s * STREAM_STRIDE, &[0]);
+            }
+
+            m(SET_BLEND, &[t.blend as u32]);
+            if t.blend {
+                m(SET_BLEND_COLOR_OP,
+                  &[BLEND_ADD, BLEND_SRC_ALPHA,
+                    BLEND_ONE_MINUS_SRC_ALPHA, BLEND_ADD, BLEND_ONE]);
+                m(SET_BLEND_ALPHA_DEST_COEFF,
+                  &[BLEND_ONE_MINUS_SRC_ALPHA]);
+            }
+            m(GR_SET_SURFACE_CLIP,
+              &[t.width << 16, t.height << 16]);
+            m(GR_SET_CT_SELECT, &[1]);
+            m(GR_SET_COLOR_TARGET,
+              &[(t.target.va >> 32) as u32 & 0xff,
+                t.target.va as u32,
+                t.target.pitch,
+                t.target.height,
+                GR_FORMAT_A8R8G8B8,
+                GR_LAYOUT_PITCH,
+                1, 0, 0]);
+            m(GR_SET_ZT_SELECT, &[0]);
+
+            let half_w = (t.width as f32) / 2.0;
+            let half_h = (t.height as f32) / 2.0;
+            m(SET_VIEWPORT_SCALE_X,
+              &[half_w.to_bits(), half_h.to_bits(), 1.0f32.to_bits(),
+                half_w.to_bits(), half_h.to_bits(), 0.0f32.to_bits()]);
+            m(SET_VIEWPORT_CLIP_HORIZONTAL,
+              &[t.width << 16, t.height << 16,
+                0.0f32.to_bits(), 1.0f32.to_bits()]);
+
+            for slot in [2u32, 3, 4] {
+                m(SET_PIPELINE_SHADER + slot * PIPELINE_STRIDE,
+                  &[slot << 4]);
+            }
+            for (slot, binding, va, registers, prefetch) in [
+                (VERTEX_SLOT, VERTEX_BINDING, t.vs_va, t.vs_registers,
+                 t.vs_prefetch),
+                (PIXEL_SLOT, PIXEL_BINDING, t.fs_va, t.fs_registers,
+                 t.fs_prefetch),
+            ] {
+                m(SET_PIPELINE_SHADER + slot * PIPELINE_STRIDE,
+                  &[1 | (slot << 4)]);
+                m(PIPELINE_REGISTER_COUNT_AT + slot * PIPELINE_STRIDE,
+                  &[registers, binding,
+                    (va >> 32) as u32 & 0xff, va as u32, prefetch]);
+            }
+
+            // Position vec2 at 0, colour vec3 at 8 - R32_G32_B32's
+            // width code is 2.
+            let mut attributes = [ATTRIBUTE_INACTIVE; ATTRIBUTES];
+            attributes[0] = ATTRIBUTE_VEC2_FLOAT;
+            attributes[1] = (8 << 7) | (2 << 21) | (7 << 27);
+            m(SET_VERTEX_ATTRIBUTE_A, &attributes);
+            m(SET_VERTEX_STREAM_A_FORMAT,
+              &[20 | (1 << 12),
+                (t.vertex_buffer_va >> 32) as u32,
+                t.vertex_buffer_va as u32]);
+            m(SET_VERTEX_STREAM_SIZE_A, &[0, 120]);
+            m(SET_VERTEX_STREAM_INSTANCE_A, &[0]);
+            m(SET_VERTEX_STREAM_A_FREQUENCY, &[1]);
+
+            m(SET_PRIMITIVE_TOPOLOGY, &[TRIANGLELIST]);
+            m(SET_DRAW_CONTROL_A, &[DRAW_CONTROL_TRIANGLES, 1]);
+            m(DRAW_VERTEX_ARRAY_BEGIN_END_A, &[0, 6]);
+            m(GR_REPORT_SEMAPHORE_A,
+              &[(t.semaphore_va >> 32) as u32 & 0xff,
+                t.semaphore_va as u32,
+                t.payload,
+                GR_REPORT_D_RELEASE_ONE_WORD]);
+            w
+        }
+
         /// Everything one triangle needs named.
         pub struct Triangle {
             pub class_engine: u32,
@@ -6316,6 +6445,64 @@ pub fn check_the_layouts() {
                },
                "enable, add, source-alpha over one-minus, alpha one \
                 over one-minus - eight words more than opaque");
+    }
+
+    // ---- the coloured quad ------------------------------------------------
+    {
+        let q = gpfifo::draw::ColouredQuad {
+            class_engine: 0x0001_c797,
+            target: gpfifo::ClearTarget {
+                va: 0x80_0000_0000,
+                pitch: 16384,
+                height: 1440,
+            },
+            width: 2560,
+            height: 1440,
+            zero_va: 0x20_0000_0d00,
+            vertex_buffer_va: 0x20_0000_0c80,
+            vs_va: 0x60_0000_2000,
+            vs_registers: 24,
+            vs_prefetch: 1,
+            fs_va: 0x60_0000_2100,
+            fs_registers: 24,
+            fs_prefetch: 2,
+            blend: false,
+            semaphore_va: 0x20_0000_08c0,
+            payload: 0xde57_0001,
+        };
+        let w = gpfifo::draw::coloured(&q);
+        let mut at = 0usize;
+        let mut sound = true;
+        while at < w.len() {
+            let h = w[at];
+            if h >> 29 != 1 || (h >> 13) & 0x7 != 0 {
+                sound = false;
+                break;
+            }
+            at += 1 + ((h >> 16) & 0x1fff) as usize;
+        }
+        let v = |method: u32, k: usize| -> u32 {
+            let mut n = 0usize;
+            while n < w.len() {
+                let h = w[n];
+                if (h & 0xfff) << 2 == method {
+                    return w.get(n + 1 + k).copied().unwrap_or(u32::MAX);
+                }
+                n += 1 + ((h >> 16) & 0x1fff) as usize;
+            }
+            u32::MAX
+        };
+        record("the coloured stream carries position and colour",
+               sound && at == w.len() && w.len() == 222
+               && v(gpfifo::draw::SET_VERTEX_ATTRIBUTE_A, 0)
+                   == 0x3880_0000
+               && v(gpfifo::draw::SET_VERTEX_ATTRIBUTE_A, 1)
+                   == 0x3840_0400
+               && v(gpfifo::draw::SET_VERTEX_STREAM_A_FORMAT, 0) == 0x1014
+               && v(gpfifo::draw::SET_VERTEX_STREAM_SIZE_A, 1) == 120
+               && v(gpfifo::draw::SET_BLEND, 0) == 0,
+               "222 words; a vec2 and a vec3 at offsets 0 and 8, stride \
+                20, six vertices of 120 bytes, blending off");
     }
 
     // ---- the compute dispatch ---------------------------------------------
