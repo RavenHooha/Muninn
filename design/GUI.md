@@ -34,6 +34,15 @@ desktops conceal the machine; Muninn's shows it, by glance, in prose.
   not as a daily border colour.
 - **No icon grid, no mimicry.** One glyph in the whole shell.
 
+## The face at rest (revised 2026-12-20)
+
+The record is the memory, not the face. The default screen is a
+wallpaper and terminal windows - calm, mostly empty, chrome thin and
+grayscale, the wallpaper providing all the colour. The record is
+summoned by a key when wanted and dismissed when not; events surface
+as one quiet line on the now-line and then retreat into history.
+Like the raven: it remembers everything and says nothing until asked.
+
 ## The road there
 
 triangle -> textured quad -> two quads blended -> the console drawn
@@ -48,3 +57,38 @@ is missing.
   one reachable thread back to the system?
 - Is the boot log's narrated voice the UI's voice too, or does the
   desktop speak more plainly than the kernel?
+
+## Taught words (settled 2026-12-20)
+
+The shell learns vocabulary: `teach <word> <command...>` makes any
+word a shortcut - `teach mnm run games/mnm.exe`, then `mnm` does it.
+`words` lists everything taught and when; `forget <word>` takes one
+back. Teaching and forgetting are events in the record, which is the
+thematic lock: taught words are Muninn remembering how its user
+speaks. Later, with the compositor, a word can summon an arrangement
+of windows, not just a program - words as scenes.
+
+Implementation notes: the in-session version fits the shell as it
+stands. Persistence across boots waits on the known FAT write bug
+(the two "files can be changed" FAILs every hardware verdict table
+carries) - this feature is the reason to finally fix it.
+
+## Focus (settled 2026-12-20)
+
+A verb first, a window second. `focus <name>` declares what matters
+now: that process's CPU priority rises, its GPU channel gets the
+heavy timeslice on the runlist, and everything else yields -
+background windows can drop to a crawl of frames without apology.
+`focus` alone returns the system to even-handed.
+
+The pane behind it manages processes and the GPU in one place:
+every process with its dialect (pe/elf), measured CPU share, memory,
+GPU channel state and frame time - measured numbers only, in the
+house style; a performance claim without a measurement is not made.
+Muninn owns both schedulers, so focus is real mechanism, not a
+priority checkbox over someone else's kernel: runlist timeslices and
+channel priority on the GPU side, scheduler weight on the CPU side,
+and later the clock/power controls the firmware exposes.
+
+Both land in the record: "focused on mnm. 14:02." is exactly the
+kind of sentence the scrollback exists for.
