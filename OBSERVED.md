@@ -1162,3 +1162,29 @@ channel's first submission faults" closed in about thirty hours:
 host semaphore, copy engine, carveout, golden context, graphics
 engine, clear, screen, compute, triangle. Every block of the GPU
 runs this kernel's work, and the last one draws.
+
+## The dance, synced (2026-12-20, afternoon, build 1e40d9d)
+
+The full present loop, first try on hardware, witnessed smooth:
+
+- Head 0's vertical blank answered the three-register arm (enable
+  bit 1 at 0x611d80, latching stat at 0x611c00, W1C ack at 0x611800
+  - the GSP-era reference display driver's own path; no firmware
+  object, console untouched).
+- 600 frames in 3628 ms: **165 a second, paced by the panel's own
+  blank - the panel's refresh rate, measured by this kernel for the
+  first time.**
+- Composing (full-screen clear + triangle into the back buffer):
+  392 us a frame. Presenting (copy engine, 23 MB to the glass
+  behind a semaphore fence): 1157 us. About 1.5 ms of GPU work in a
+  6 ms budget - a quarter utilization with a compositor's worth of
+  headroom.
+- The first boot tore - bars and jagged ghosts, the clear and the
+  triangle caught mid-sweep drawing straight into the scanout - and
+  the fix was the same shape every stack uses: a back buffer the
+  panel never scans, and a present that waits for the beam to
+  leave.
+
+Muninn now has compose, sync and tearless present at the panel's
+native rate. The compositor's heartbeat exists; what remains is
+giving it windows.
