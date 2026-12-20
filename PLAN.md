@@ -2079,3 +2079,58 @@ EXIT               : 0x0000794D 0x00000000 0x03800000 0x000FDE00
 
 Scheduling word 0x000FDE00 = stall 15, no barriers - the conservative
 hand-assembler's values. Pad with zeros to 0x80 after EXIT.
+
+## The textured quad, specified (2026-12-20, research)
+
+Everything the kernel builds; the shaders come from tridump v2's
+capture. Pitch-linear sampling is legal on Maxwell+ (TEXHEAD_PITCH,
+TWO_D_NO_MIPMAP only, base and pitch 32-byte aligned, pitch under
+2 MiB) - no blocklinear needed.
+
+**TIC** (8 dwords, 256x256 R8G8B8A8_UNORM pitch 1024, identity
+swizzle): dw0 0x58d24908 (A8B8G8R8 sizes, UNORM x4, sources RGBA);
+dw1 = address bits 31:5 in dword bits 31:5 (addr & 0xffffffe0);
+dw2 = addr>>32 (15:0) | HEADER_VERSION SELECT_PITCH(2) at 23:21
+(0x00400000); dw3 0x00070020 (pitch>>5 in 15:0 = 0x20, the three
+LOD-quality bits 16..18); dw4 0xe38000ff (width-1, TWO_D_NO_MIPMAP
+at 26:23, border 31:29); dw5 0x800000ff (height-1, depth-1 zero,
+NORMALIZED_COORDS bit 31); dw6 0x03000000 (aniso spread funcs);
+dw7 0.
+
+**TSC** (8 dwords, nearest/clamp): dw0 0x00026092 (clamp-to-edge
+x3, sRGB-conversion bit 13, font filters); dw1 0x00000291 (point
+mag/min/mip, cubemap auto-span); dw2..7 zero. Linear filtering:
+dw1 filters become 2/2.
+
+**State sequence** (clc797.h): TEX_HEADER_POOL_A/B/C 0x1574/8/c
+(va hi, lo, MAXIMUM_INDEX 21:0 = count-1); TEX_SAMPLER_POOL_A/B/C
+0x155c/60/64 (…, max 19:0); INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI
+0x1428 = 0; INVALIDATE_SAMPLER_CACHE_NO_WFI 0x1424 = 0;
+SET_SAMPLER_BINDING 0x1234 = 0 (independently). Pools are 32 B per
+entry. Then the descriptor-set buffer (256 B, 256-aligned) bound as
+the FS cbuf: SET_CONSTANT_BUFFER_SELECTOR_A/B/C 0x2380/4/8 (size,
+va hi, va lo) + BIND_GROUP_CONSTANT_BUFFER(4) 0x2410+4*32 =
+VALID(bit0) | shader_slot<<4.
+
+**The handshake**: a combined-image-sampler descriptor is one u32,
+tic_index | tsc_index<<20 - for us 0. It goes at offset 0 of the
+set buffer. The FS finds it by ldc from the cbuf whose slot the
+blob's own cbuf_map names: the 132 bytes after nak_shader_info
+(26.2.3 blob bytes 944..1076) = cbuf_count u32 + 16 x {type u8
+(3 = DESC_SET), desc_set u8, dynamic_idx u8, pad, desc_offset u32};
+find the DESC_SET entry's map index i, bind at SHADER_SLOT = i.
+Read the map before wiring - if the capture's FS carries type
+UBO_DESC(5) instead, the bind path differs (NVK's MME cbuf-desc
+route) and the app's set layout should be simplified until it maps
+as DESC_SET.
+
+**Quad vertex path**: stride 16, attribute 0 = R32_G32 FLOAT at 0,
+attribute 1 = R32_G32 FLOAT at 8 (verify R32_G32's
+COMPONENT_BIT_WIDTHS code in clc797.h - likely 4 - before boot).
+
+**Capture diff list**: expect the pools, both invalidates, the
+selector+bind-group (plain, not the MME), and the second
+SET_VERTEX_ATTRIBUTE_A in tridump v2's push_dump.
+
+Open risks: TSC max-LOD must mirror the capture app's sampler
+(ours is 0); min cbuf alignment unverified - 256 is safe.
