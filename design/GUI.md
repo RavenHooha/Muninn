@@ -92,3 +92,20 @@ and later the clock/power controls the firmware exposes.
 
 Both land in the record: "focused on mnm. 14:02." is exactly the
 kind of sentence the scrollback exists for.
+
+## The prompt with a map (settled 2026-12-21)
+
+Sean's diagnosis: the command line is right, but you work it blind -
+where you are, what is around you, what a command will touch, all
+invisible until after you act. The cure is a hybrid: the shell stays
+primary, and beside it lives a map pane that always shows the
+current context - parent chain, contents of here, processes when
+you are in process-land, the record when you are in history. It
+follows the shell; nobody manages it.
+
+The Muninn-only part, possible because the shell is ours: the
+command line is parsed live, and the map lights up what the command
+would touch before Enter - a delete glows red on its target, a
+glob brightens its matches, a taught word shows what it expands to.
+Consequences shown one second before the act instead of one second
+after: the verdict culture moved upstream of the verdict.
