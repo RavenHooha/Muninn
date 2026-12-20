@@ -1210,3 +1210,23 @@ and the handle.
 Drawing, sampling, composing, syncing, presenting, computing:
 the compositor's whole toolkit now exists and is boot-proven.
 What follows is arrangement, not capability.
+
+## A window over a window (2026-12-20, evening, build 5b8a0fe)
+
+The blended pane, first boot: a half-transparent red quad
+source-over the checkerboard. Under the pane, red at half weight
+over white read (255,127,127) and over blue (128,0,127) - exact
+UNORM arithmetic, probes allowing two counts that the hardware did
+not need - and outside the pane the checker was untouched. The
+blend state rode the stream: enable, add, source-alpha against
+one-minus for colour, one against one-minus for alpha; the opaque
+paths now disable the unit explicitly so no draw inherits another's
+blending. TIC pool carried two images; the pane found its own
+through a second one-word handle.
+
+That completes the drawing toolkit. Geometry, texture, and
+transparency - everything a compositor composes with - all proven
+on this hardware, all first-boot. Today began with the triangle
+still unproven; it ends with the toolkit whole, vsync at the
+panel's measured 165 Hz, and the specs for BAR1, page flipping,
+non-stall interrupts and the road to the game banked behind it.
