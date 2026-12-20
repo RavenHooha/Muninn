@@ -9043,6 +9043,46 @@ fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
     }
 }
 
+/// The pointer, drawn: a classic arrow, 12 by 18 cells in a 16 by 24
+/// R,G,B,A image, black outline around a white fill, transparent
+/// elsewhere. The sampler scales it on the way to the glass, so the
+/// image stays one size and the pointer can be any.
+pub(crate) fn arrow_pixels() -> [u8; 16 * 24 * 4] {
+    const ROWS: [&[u8; 12]; 18] = [
+        b"#           ",
+        b"##          ",
+        b"#.#         ",
+        b"#..#        ",
+        b"#...#       ",
+        b"#....#      ",
+        b"#.....#     ",
+        b"#......#    ",
+        b"#.......#   ",
+        b"#........#  ",
+        b"#.....##### ",
+        b"#..#..#     ",
+        b"#.# #..#    ",
+        b"##  #..#    ",
+        b"#    #..#   ",
+        b"     #..#   ",
+        b"      ##    ",
+        b"            ",
+    ];
+    let mut out = [0u8; 16 * 24 * 4];
+    for (y, row) in ROWS.iter().enumerate() {
+        for (x, cell) in row.iter().enumerate() {
+            let at = y * 64 + x * 4;
+            match cell {
+                b'#' => out[at..at + 4].copy_from_slice(&[0, 0, 0, 255]),
+                b'.' => out[at..at + 4]
+                    .copy_from_slice(&[255, 255, 255, 255]),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// Ten seconds of the compositor's heartbeat.
 ///
 /// Each frame: compose - a full-screen clear and the triangle, drawn
@@ -9157,45 +9197,75 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
     let mut compose = clear.to_vec();
     compose.extend_from_slice(&draw::stream(&triangle));
 
-    // The pointer, if a mouse came up: one more coloured quad on the
-    // same stream, its vertices rewritten each frame from the mouse's
+    // The pointer, if a mouse came up: an arrow, alpha-blended over
+    // the frame, its vertices rewritten each frame from the mouse's
     // accumulated motion. The poll here also discards whatever the
-    // mouse gathered while nobody was asking. Both quads report to the
-    // same semaphore; the pointer draws last, so the payload the fence
-    // waits on is patched into its report and the triangle's writes a
-    // harmless zero first.
-    let pointer = match (memory.col_shaders, crate::usb::poll_mouse()) {
-        (Some(shaders), Some(_)) => Some(shaders),
+    // mouse gathered while nobody was asking. The arrow image lives in
+    // the spare half of the texture carve's descriptor page as TIC 3,
+    // with its one-word handle past the console's. Both draws report
+    // to the same semaphore; the pointer draws last, so the payload
+    // the fence waits on is patched into its report and the triangle's
+    // writes a harmless zero first.
+    let mut pointer = match (memory.quad_shaders, memory.texture,
+                             crate::usb::poll_mouse()) {
+        (Some(q), Some(t), Some(_)) => Some((q, t)),
         _ => None,
     };
-    if let Some((cv_va, cf_va)) = pointer {
-        let cursor = draw::ColouredQuad {
-            class_engine: gr_class_engine,
-            target: gpfifo::ClearTarget {
-                va: draw_at,
-                pitch: sc_pitch,
+    if let Some(((qv_va, qf_va), (tex_phys, tex_va))) = pointer {
+        let arrow = arrow_pixels();
+        let tic = gpfifo::tex::tic_2d_linear(tex_va + 0x40400, 16, 24,
+                                             64);
+        let mut entry = [0u8; 32];
+        for (n, w) in tic.iter().enumerate() {
+            entry[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40400,
+                                            &arrow)
+            || !crate::gsp::regs::pramin::write(card,
+                                                tex_phys + 0x40060,
+                                                &entry)
+            || !crate::gsp::regs::pramin::write(card,
+                                                tex_phys + 0x40a00,
+                                                &3u32.to_le_bytes())
+        {
+            crate::println!("      the arrow would not write; the dance \
+                runs without a pointer.");
+            pointer = None;
+        } else {
+            let cursor = draw::TexturedQuad {
+                class_engine: gr_class_engine,
+                target: gpfifo::ClearTarget {
+                    va: draw_at,
+                    pitch: sc_pitch,
+                    height: sc_h,
+                },
+                width: sc_w,
                 height: sc_h,
-            },
-            width: sc_w,
-            height: sc_h,
-            zero_va: memory.shared_va + shared_page::ZERO_AT,
-            vertex_buffer_va: memory.shared_va + shared_page::VERTEX2_AT,
-            vs_va: cv_va,
-            vs_registers: crate::shaders::COL_VERTEX_REGISTERS,
-            vs_prefetch: crate::shaders::prefetch(
-                crate::shaders::COL_VERTEX.len()),
-            fs_va: cf_va,
-            fs_registers: crate::shaders::COL_FRAGMENT_REGISTERS,
-            fs_prefetch: crate::shaders::prefetch(
-                crate::shaders::COL_FRAGMENT.len()),
-            blend: false,
-            semaphore_va: memory.shared_va
-                + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
-            payload: 0,
-        };
-        compose.extend_from_slice(&draw::coloured(&cursor));
-        crate::println!("    and a pointer rides the frames - the mouse \
-            is live, move it");
+                zero_va: memory.shared_va + shared_page::ZERO_AT,
+                vertex_buffer_va: memory.shared_va
+                    + shared_page::VERTEX2_AT,
+                vs_va: qv_va,
+                vs_registers: crate::shaders::QUAD_VERTEX_REGISTERS,
+                vs_prefetch: crate::shaders::prefetch(
+                    crate::shaders::QUAD_VERTEX.len()),
+                fs_va: qf_va,
+                fs_registers: crate::shaders::QUAD_FRAGMENT_REGISTERS,
+                fs_prefetch: crate::shaders::prefetch(
+                    crate::shaders::QUAD_FRAGMENT.len()),
+                tic_pool_va: tex_va + 0x40000,
+                tsc_pool_va: tex_va + 0x40100,
+                descriptor_va: tex_va + 0x40a00,
+                descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
+                tic_limit: 3,
+                blend: true,
+                semaphore_va: memory.shared_va
+                    + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
+                payload: 0,
+            };
+            compose.extend_from_slice(&draw::textured(&cursor));
+            crate::println!("    and an arrow rides the frames - the \
+                mouse is live, move it");
+        }
     }
     let compose_payload_at = compose.len() - 2;
     let compose_offset = (shared_page::SCANOUT_DRAW_PUSH_AT - 4096) as usize;
@@ -9278,7 +9348,6 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
     let mut cy = sc_h as i32 / 2;
     let mut moved = 0u64;
     let mut clicks = 0u32;
-    let mut held = 0u8;
     for frame in 0..FRAMES {
         let frame_began = crate::time::cycles();
 
@@ -9303,7 +9372,7 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
         }
 
         if pointer.is_some() {
-            if let Some((dx, dy, _, buttons, presses)) =
+            if let Some((dx, dy, _, _, presses)) =
                 crate::usb::poll_mouse()
             {
                 cx = (cx + dx).clamp(0, sc_w as i32 - 1);
@@ -9311,24 +9380,19 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
                 moved += dx.unsigned_abs() as u64
                     + dy.unsigned_abs() as u64;
                 clicks += presses;
-                held = buttons;
             }
-            // A 12 by 18 block at the pointer, red while the left
-            // button is down, white otherwise.
+            // The arrow's tip at the pointer, the 16 by 24 image
+            // doubled to 32 by 48 on the glass - the nearest-neighbour
+            // sampler is the scaler.
             let x0 = cx as f32 / sc_w as f32 * 2.0 - 1.0;
             let y0 = cy as f32 / sc_h as f32 * 2.0 - 1.0;
-            let x1 = (cx + 12).min(sc_w as i32) as f32
+            let x1 = (cx + 32).min(sc_w as i32) as f32
                 / sc_w as f32 * 2.0 - 1.0;
-            let y1 = (cy + 18).min(sc_h as i32) as f32
+            let y1 = (cy + 48).min(sc_h as i32) as f32
                 / sc_h as f32 * 2.0 - 1.0;
-            let (r, g, b) = if held & 1 != 0 {
-                (1.0f32, 0.2f32, 0.2f32)
-            } else {
-                (1.0, 1.0, 1.0)
-            };
-            let v: [f32; 30] = [
-                x0, y0, r, g, b,  x1, y0, r, g, b,  x0, y1, r, g, b,
-                x1, y0, r, g, b,  x1, y1, r, g, b,  x0, y1, r, g, b,
+            let v: [f32; 24] = [
+                x0, y0, 0.0, 0.0,  x1, y0, 1.0, 0.0,  x0, y1, 0.0, 1.0,
+                x1, y0, 1.0, 0.0,  x1, y1, 1.0, 1.0,  x0, y1, 0.0, 1.0,
             ];
             unsafe {
                 let vb = base.add(shared_page::VERTEX2_AT as usize)

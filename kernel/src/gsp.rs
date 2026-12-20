@@ -6356,6 +6356,16 @@ pub fn check_the_layouts() {
                "X reads IN_B(4) and Z reads IN_R(2) - bits 21:19 and \
                 27:25 of the first dword exchange values, nothing else \
                 moves");
+        let a = crate::commands::arrow_pixels();
+        record("the arrow cursor is drawn before it is shipped",
+               a.len() == 16 * 24 * 4
+                   && a[0..4] == [0, 0, 0, 255]
+                   && a[3 * 64 + 4..3 * 64 + 8] == [255, 255, 255, 255]
+                   && a[5 * 4 + 3] == 0
+                   && a[20 * 64 + 3] == 0,
+               "opaque black at the tip, white one cell inside the \
+                outline, transparent beside the tip and in the padding \
+                rows");
         let tsc = gpfifo::tex::tsc_nearest_clamp();
         record("the TSC is nearest and clamped",
                tsc == [0x0002_6092, 0x0000_0291, 0, 0, 0, 0, 0, 0],
