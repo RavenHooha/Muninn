@@ -6954,6 +6954,11 @@ struct ChannelMemory {
     /// mapped but never scanned out. Frames are drawn here and
     /// copied to the glass whole.
     back: Option<u64>,
+    /// The texture page - (physical, virtual) - checkerboard, TIC
+    /// pool, TSC pool, descriptor buffer.
+    texture: Option<(u64, u64)>,
+    /// The quad shaders' addresses, when aboard: (vertex, fragment).
+    quad_shaders: Option<(u64, u64)>,
 }
 
 /// Where in the card's address space the context buffers are seen.
@@ -6979,6 +6984,10 @@ const COMPUTE_VA: u64 = 0x70_0000_0000;
 /// Where the back buffer is seen - a full screen the panel never
 /// scans, so a frame is only ever copied to the glass finished.
 const BACK_VA: u64 = 0x80_0000_0000;
+
+/// Where the texture page is seen: 256 KiB of checkerboard, then the
+/// TIC pool, the TSC pool and the descriptor buffer in one page.
+const TEXTURE_VA: u64 = 0x90_0000_0000;
 
 /// What the render target is filled with before the clear, so a
 /// readback can tell a cleared pixel from an untouched one. Not a
@@ -7209,6 +7218,8 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     let mut shader_slot: Option<(u64, u64)> = None;
     let mut compute_slot: Option<(u64, u64)> = None;
     let mut back = None;
+    let mut texture_slot: Option<(u64, u64)> = None;
+    let mut quad_shaders: Option<(u64, u64)> = None;
     if let Some(sizes) = context {
         use crate::gsp::control::gr;
         crate::println!("    the graphics context's buffers:");
@@ -7366,23 +7377,34 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
             if held && crate::shaders::READY {
                 // Each blob is its 128-byte header then the code,
                 // 128-aligned as the hardware requires. Written through
-                // the window and read back word for word.
+                // the window and read back word for word. The quad
+                // pair rides at fixed offsets past the triangle's.
                 let vs_at = slot_at;
                 let fs_at = slot_at
                     + ((crate::shaders::VERTEX.len() as u64 + 255) & !255);
-                if fs_at + crate::shaders::FRAGMENT.len() as u64
+                let qv_at = slot_at + 0x1000;
+                let qf_at = slot_at + 0x1000
+                    + ((crate::shaders::QUAD_VERTEX.len() as u64 + 255)
+                       & !255);
+                if qf_at + crate::shaders::QUAD_FRAGMENT.len() as u64
                     <= slot_at + SHADER_BYTES
                     && crate::gsp::regs::pramin::write(
                         card, vs_at, crate::shaders::VERTEX)
                     && crate::gsp::regs::pramin::write(
                         card, fs_at, crate::shaders::FRAGMENT)
+                    && crate::gsp::regs::pramin::write(
+                        card, qv_at, crate::shaders::QUAD_VERTEX)
+                    && crate::gsp::regs::pramin::write(
+                        card, qf_at, crate::shaders::QUAD_FRAGMENT)
                 {
                     shader_slot = Some((SHADER_VA,
                                         SHADER_VA + (fs_at - slot_at)));
-                    crate::println!("    the shaders are aboard: vertex at \
-                        {:#x}, fragment at {:#x}, written through the \
-                        window and read back equal", SHADER_VA,
-                        SHADER_VA + (fs_at - slot_at));
+                    quad_shaders = Some((SHADER_VA + (qv_at - slot_at),
+                                         SHADER_VA + (qf_at - slot_at)));
+                    crate::println!("    the shaders are aboard: triangle \
+                        pair at {:#x}, quad pair at {:#x}, written \
+                        through the window and read back equal",
+                        SHADER_VA, SHADER_VA + (qv_at - slot_at));
                 } else {
                     crate::println!("    the shaders would not upload; the \
                         draw stays off this boot.");
@@ -7441,6 +7463,31 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                         {:#x}: {} pages the panel never scans", at,
                         BACK_VA, pages);
                 }
+            }
+        }
+
+        // ---- the texture page -----------------------------------------
+        //
+        // 256 KiB of image and one page of descriptors: the TIC pool
+        // at +0x40000, the TSC pool at +0x40100, the handle buffer at
+        // +0x40200. Mapped read-only - the sampler reads, the window
+        // writes.
+        if let Some(at) = carve.take(0x41000, 0x1000, "the texture page") {
+            let mut held = true;
+            for page in 0..(0x41000u64 / 0x1000) {
+                if !tables.map(TEXTURE_VA + page * 0x1000,
+                               at + page * 0x1000,
+                               crate::nvmmu::Aperture::Video, false, false,
+                               &mut place) {
+                    held = false;
+                    break;
+                }
+            }
+            if held {
+                texture_slot = Some((at, TEXTURE_VA));
+                crate::println!("    a texture page at {:#x}, seen at \
+                    {:#x}: image, pools, and the handle word", at,
+                    TEXTURE_VA);
             }
         }
     }
@@ -7509,6 +7556,8 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         shaders: shader_slot,
         compute: compute_slot,
         back,
+        texture: texture_slot,
+        quad_shaders,
         context: gr_entries,
     })
 }
@@ -7564,6 +7613,8 @@ mod shared_page {
     /// The dance's per-frame completion - released by the copy
     /// engine once the finished frame has moved to the glass.
     pub const DANCE_SEMAPHORE_AT: u64 = 2192;
+    /// The textured quad's.
+    pub const QUAD_SEMAPHORE_AT: u64 = 2208;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -8398,6 +8449,173 @@ fn dispatch_a_kernel(card: &crate::nvidia::Card, memory: &ChannelMemory,
     }
 }
 
+/// Ask the 3D engine to sample a texture across a quad.
+///
+/// The compositor's primitive, end to end: a checkerboard written
+/// through the window, described by a TIC the kernel packed, sampled
+/// through a TSC it packed, found by the shader through one 32-bit
+/// handle in a buffer bound at the slot the shader's own binary
+/// named. Verified at the four quarter points, where the 2x2 checker
+/// puts white, blue, blue, white.
+fn draw_a_textured_quad(card: &crate::nvidia::Card,
+                        memory: &ChannelMemory, usermode: u32, token: u32,
+                        gr_class_engine: u32) -> bool {
+    use crate::gsp::gpfifo::{self, draw, tex};
+
+    let Some((tex_phys, tex_va)) = memory.texture else {
+        return true;
+    };
+    let Some((qv_va, qf_va)) = memory.quad_shaders else {
+        return true;
+    };
+    let Some((rt_phys, rt_va, rt_pitch, rt_w, rt_h)) = memory.rt else {
+        return true;
+    };
+
+    const SIDE: u32 = 256;
+    const PITCH: u32 = 1024;
+    const BLOCK: u32 = 128;
+    const WHITE: u32 = 0xffff_ffff;
+    const BLUE: u32 = 0xff00_00ff;
+    const PAYLOAD: u32 = 0x7e87_0001;
+
+    crate::println!("    the textured quad: a 2x2 checkerboard, described \
+        by a TIC this kernel packed, sampled through its own TSC");
+
+    // The image: 256 KiB of checker, two blocks a side. R8G8B8A8 in
+    // memory means bytes R,G,B,A - the u32 below is A<<24|B<<16|G<<8|R
+    // little-endian... written as the bytes the format names.
+    let mut row = [0u8; (SIDE * 4) as usize];
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let white = ((x / BLOCK) + (y / BLOCK)) % 2 == 0;
+            let p = (x * 4) as usize;
+            row[p] = if white { 255 } else { 0 };
+            row[p + 1] = if white { 255 } else { 0 };
+            row[p + 2] = 255;
+            row[p + 3] = 255;
+        }
+        if !crate::gsp::regs::pramin::write(
+            card, tex_phys + (y * PITCH) as u64, &row) {
+            crate::println!("      the checkerboard would not write.");
+            return false;
+        }
+    }
+
+    // The descriptors: TIC 0, TSC 0, and the one-word handle.
+    let tic = tex::tic_2d_linear(tex_va, SIDE, SIDE, PITCH);
+    let tsc = tex::tsc_nearest_clamp();
+    let mut page = [0u8; 0x240];
+    for (n, w) in tic.iter().enumerate() {
+        page[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    for (n, w) in tsc.iter().enumerate() {
+        page[0x100 + n * 4..0x100 + n * 4 + 4]
+            .copy_from_slice(&w.to_le_bytes());
+    }
+    // The handle: tic index 0, tsc index 0 - zero, written anyway.
+    page[0x200..0x204].copy_from_slice(&0u32.to_le_bytes());
+    if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40000, &page) {
+        crate::println!("      the descriptors would not write.");
+        return false;
+    }
+
+    // Six vertices of (x, y, u, v) in the shared page, past the
+    // triangle's slot.
+    let verts: [f32; 24] = [
+        -0.9, -0.9, 0.0, 0.0,   0.9, -0.9, 1.0, 0.0,
+        -0.9,  0.9, 0.0, 1.0,   0.9, -0.9, 1.0, 0.0,
+         0.9,  0.9, 1.0, 1.0,  -0.9,  0.9, 0.0, 1.0,
+    ];
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    unsafe {
+        let vb = base.add(shared_page::VERTEX_AT as usize) as *mut u32;
+        for (n, v) in verts.iter().enumerate() {
+            core::ptr::write_volatile(vb.add(n), v.to_bits());
+        }
+    }
+
+    // The sentinel again, so untouched and sampled are different
+    // colours.
+    if !crate::gsp::regs::pramin::fill(card, rt_phys,
+                                       (rt_pitch * rt_h) as u64,
+                                       RT_SENTINEL) {
+        return false;
+    }
+
+    let quad = draw::TexturedQuad {
+        class_engine: gr_class_engine,
+        target: gpfifo::ClearTarget {
+            va: rt_va,
+            pitch: rt_pitch,
+            height: rt_h,
+        },
+        width: rt_w,
+        height: rt_h,
+        zero_va: memory.shared_va + shared_page::ZERO_AT,
+        vertex_buffer_va: memory.shared_va + shared_page::VERTEX_AT,
+        vs_va: qv_va,
+        vs_registers: crate::shaders::QUAD_VERTEX_REGISTERS,
+        vs_prefetch: crate::shaders::prefetch(
+            crate::shaders::QUAD_VERTEX.len()),
+        fs_va: qf_va,
+        fs_registers: crate::shaders::QUAD_FRAGMENT_REGISTERS,
+        fs_prefetch: crate::shaders::prefetch(
+            crate::shaders::QUAD_FRAGMENT.len()),
+        tic_pool_va: tex_va + 0x40000,
+        tsc_pool_va: tex_va + 0x40100,
+        descriptor_va: tex_va + 0x40200,
+        descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
+        semaphore_va: memory.shared_va + shared_page::QUAD_SEMAPHORE_AT,
+        payload: PAYLOAD,
+    };
+    let words = draw::textured(&quad);
+    let Some(took) = submit_on_the_channel(
+        card, memory, usermode, token, &words, shared_page::DRAW_PUSH_AT,
+        shared_page::QUAD_SEMAPHORE_AT, PAYLOAD, "the textured quad",
+        false)
+    else {
+        return false;
+    };
+    crate::println!("      the report semaphore landed {} us after the \
+        doorbell - the quad retired. Now the pixels:", took);
+
+    // Quarter points. The quad spans 12.8..243.2 of a 256-wide
+    // target, so the quarters land well inside distinct checker
+    // blocks: white, blue / blue, white.
+    let expect = [
+        ((rt_h as u64 / 4) * rt_pitch as u64 + (rt_w as u64 / 4) * 4,
+         WHITE, "upper left"),
+        ((rt_h as u64 / 4) * rt_pitch as u64 + (3 * rt_w as u64 / 4) * 4,
+         BLUE, "upper right"),
+        ((3 * rt_h as u64 / 4) * rt_pitch as u64 + (rt_w as u64 / 4) * 4,
+         BLUE, "lower left"),
+        ((3 * rt_h as u64 / 4) * rt_pitch as u64
+         + (3 * rt_w as u64 / 4) * 4,
+         WHITE, "lower right"),
+    ];
+    let mut agreed = 0;
+    for (offset, want, name) in expect {
+        match crate::gsp::regs::pramin::read(card, rt_phys + offset) {
+            Some(got) if got == want => agreed += 1,
+            Some(got) => crate::println!("      {} reads {:#010x}, wanted \
+                {:#010x}", name, got, want),
+            None => crate::println!("      {} would not read through the \
+                window", name),
+        }
+    }
+    if agreed != 4 {
+        crate::println!("      {} of 4 quarters as asked - the quad \
+            retired but the sampling went wrong. TIC, TSC, pools or the \
+            handle.", agreed);
+        return false;
+    }
+    crate::println!("      **all four quarters agree.** The sampler read \
+        a texture this kernel described, through descriptors it packed, \
+        found by a handle it placed - the compositor's primitive, whole.");
+    true
+}
+
 /// Ten seconds of the compositor's heartbeat.
 ///
 /// Each frame: compose - a full-screen clear and the triangle, drawn
@@ -9202,6 +9420,8 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                         {
                             good &= drawn;
                             if drawn {
+                                good &= draw_a_textured_quad(
+                                    card, memory, usermode, token, id);
                                 good &= dance(card, memory, usermode,
                                               token, id, class_engine);
                             }

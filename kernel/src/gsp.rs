@@ -5245,6 +5245,168 @@ pub mod gpfifo {
         /// count, and writing it is what starts the draw.
         pub const DRAW_VERTEX_ARRAY_BEGIN_END_A: u32 = 0x0270;
 
+        /// The texture plumbing, from clc797.h.
+        pub const SET_TEX_SAMPLER_POOL_A: u32 = 0x155c;
+        pub const SET_TEX_HEADER_POOL_A: u32 = 0x1574;
+        pub const INVALIDATE_SAMPLER_CACHE_NO_WFI: u32 = 0x1424;
+        pub const INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: u32 = 0x1428;
+        pub const SET_SAMPLER_BINDING: u32 = 0x1234;
+        pub const SET_CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380;
+        /// `BIND_GROUP_CONSTANT_BUFFER(g)`, stride 32: VALID bit 0,
+        /// SHADER_SLOT in 8:4. Group 4 is the pixel stage.
+        pub const BIND_GROUP_CONSTANT_BUFFER: u32 = 0x2410;
+        pub const BIND_GROUP_STRIDE: u32 = 32;
+        /// A vec2 of floats: R32_G32 is 4 in 26:21, NUM_FLOAT 7.
+        pub const ATTRIBUTE_VEC2_FLOAT: u32 = (4 << 21) | (7 << 27);
+
+        /// Everything one textured quad needs named, over and above
+        /// what the triangle taught us.
+        pub struct TexturedQuad {
+            pub class_engine: u32,
+            pub target: ClearTarget,
+            pub width: u32,
+            pub height: u32,
+            pub zero_va: u64,
+            /// Six vertices of (x, y, u, v), stride 16.
+            pub vertex_buffer_va: u64,
+            pub vs_va: u64,
+            pub vs_registers: u32,
+            pub vs_prefetch: u32,
+            pub fs_va: u64,
+            pub fs_registers: u32,
+            pub fs_prefetch: u32,
+            /// The pools, 32 bytes per entry, and how many entries.
+            pub tic_pool_va: u64,
+            pub tsc_pool_va: u64,
+            /// The 256-byte buffer whose first word is the texture
+            /// handle - tic index | tsc index << 20 - bound at the
+            /// slot the shader's own cbuf map names.
+            pub descriptor_va: u64,
+            pub descriptor_slot: u32,
+            pub semaphore_va: u64,
+            pub payload: u32,
+        }
+
+        /// The textured quad's stream. The same movements as the
+        /// triangle's, plus the texture: pools named and their caches
+        /// invalidated, the descriptor buffer bound to the pixel
+        /// stage, a second vertex attribute, six vertices.
+        pub fn textured(t: &TexturedQuad) -> ::alloc::vec::Vec<u32> {
+            let mut w: ::alloc::vec::Vec<u32> =
+                ::alloc::vec::Vec::with_capacity(256);
+            let mut m = |method: u32, data: &[u32]| {
+                w.push(header(method, data.len() as u32, GR_SUBCHANNEL));
+                w.extend_from_slice(data);
+            };
+
+            // ---- the ground, as the triangle laid it -----------------
+            m(SET_OBJECT, &[t.class_engine]);
+            m(CHECK_SPH_VERSION, &[SPH_VERSION]);
+            m(SET_RENDER_ENABLE_C, &[1]);
+            m(GR_SET_RENDER_ENABLE_OVERRIDE, &[GR_OVERRIDE_ALWAYS]);
+            m(SET_WINDOW_ORIGIN, &[0]);
+            m(SET_WINDOW_OFFSET_X, &[0, 0]);
+            m(SET_VIEWPORT_PIXEL, &[0]);
+            m(SET_VIEWPORT_SCALE_OFFSET, &[1]);
+            m(SET_VIEWPORT_CLIP_CONTROL, &[VIEWPORT_CLIP_CONTROL]);
+            m(SET_PRIMITIVE_TOPOLOGY_CONTROL, &[1]);
+            m(SET_CT_MRT_ENABLE, &[1]);
+            m(SET_ANTI_ALIAS_ENABLE, &[1]);
+            m(GR_SET_ANTI_ALIAS, &[0]);
+            m(SET_SHADER_LOCAL_MEMORY_WINDOW, &[LOCAL_MEMORY_WINDOW]);
+            m(SET_ATTRIBUTE_DEFAULT, &[ATTRIBUTE_DEFAULT]);
+            m(SET_VERTEX_STREAM_SUBSTITUTE_A,
+              &[(t.zero_va >> 32) as u32, t.zero_va as u32]);
+            for i in 0..16u32 {
+                m(SET_SCISSOR_ENABLE + i * SCISSOR_STRIDE, &[0]);
+            }
+            for s in 1..STREAMS as u32 {
+                m(SET_VERTEX_STREAM_A_FORMAT + s * STREAM_STRIDE, &[0]);
+            }
+
+            // ---- the texture -----------------------------------------
+            m(SET_TEX_HEADER_POOL_A,
+              &[(t.tic_pool_va >> 32) as u32, t.tic_pool_va as u32, 0]);
+            m(SET_TEX_SAMPLER_POOL_A,
+              &[(t.tsc_pool_va >> 32) as u32, t.tsc_pool_va as u32, 0]);
+            m(INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, &[0]);
+            m(INVALIDATE_SAMPLER_CACHE_NO_WFI, &[0]);
+            m(SET_SAMPLER_BINDING, &[0]);
+            m(SET_CONSTANT_BUFFER_SELECTOR_A,
+              &[256,
+                (t.descriptor_va >> 32) as u32,
+                t.descriptor_va as u32]);
+            m(BIND_GROUP_CONSTANT_BUFFER
+              + PIXEL_BINDING * BIND_GROUP_STRIDE,
+              &[1 | (t.descriptor_slot << 4)]);
+
+            // ---- the target ------------------------------------------
+            m(GR_SET_SURFACE_CLIP,
+              &[t.width << 16, t.height << 16]);
+            m(GR_SET_CT_SELECT, &[1]);
+            m(GR_SET_COLOR_TARGET,
+              &[(t.target.va >> 32) as u32 & 0xff,
+                t.target.va as u32,
+                t.target.pitch,
+                t.target.height,
+                GR_FORMAT_A8R8G8B8,
+                GR_LAYOUT_PITCH,
+                1, 0, 0]);
+            m(GR_SET_ZT_SELECT, &[0]);
+
+            // ---- the viewport ----------------------------------------
+            let half_w = (t.width as f32) / 2.0;
+            let half_h = (t.height as f32) / 2.0;
+            m(SET_VIEWPORT_SCALE_X,
+              &[half_w.to_bits(), half_h.to_bits(), 1.0f32.to_bits(),
+                half_w.to_bits(), half_h.to_bits(), 0.0f32.to_bits()]);
+            m(SET_VIEWPORT_CLIP_HORIZONTAL,
+              &[t.width << 16, t.height << 16,
+                0.0f32.to_bits(), 1.0f32.to_bits()]);
+
+            // ---- the shaders -----------------------------------------
+            for slot in [2u32, 3, 4] {
+                m(SET_PIPELINE_SHADER + slot * PIPELINE_STRIDE,
+                  &[slot << 4]);
+            }
+            for (slot, binding, va, registers, prefetch) in [
+                (VERTEX_SLOT, VERTEX_BINDING, t.vs_va, t.vs_registers,
+                 t.vs_prefetch),
+                (PIXEL_SLOT, PIXEL_BINDING, t.fs_va, t.fs_registers,
+                 t.fs_prefetch),
+            ] {
+                m(SET_PIPELINE_SHADER + slot * PIPELINE_STRIDE,
+                  &[1 | (slot << 4)]);
+                m(PIPELINE_REGISTER_COUNT_AT + slot * PIPELINE_STRIDE,
+                  &[registers, binding,
+                    (va >> 32) as u32 & 0xff, va as u32, prefetch]);
+            }
+
+            // ---- the vertices: position and coordinate ---------------
+            let mut attributes = [ATTRIBUTE_INACTIVE; ATTRIBUTES];
+            attributes[0] = ATTRIBUTE_VEC2_FLOAT;
+            attributes[1] = (8 << 7) | ATTRIBUTE_VEC2_FLOAT;
+            m(SET_VERTEX_ATTRIBUTE_A, &attributes);
+            m(SET_VERTEX_STREAM_A_FORMAT,
+              &[16 | (1 << 12),
+                (t.vertex_buffer_va >> 32) as u32,
+                t.vertex_buffer_va as u32]);
+            m(SET_VERTEX_STREAM_SIZE_A, &[0, 96]);
+            m(SET_VERTEX_STREAM_INSTANCE_A, &[0]);
+            m(SET_VERTEX_STREAM_A_FREQUENCY, &[1]);
+
+            // ---- six vertices, and the signature ----------------------
+            m(SET_PRIMITIVE_TOPOLOGY, &[TRIANGLELIST]);
+            m(SET_DRAW_CONTROL_A, &[DRAW_CONTROL_TRIANGLES, 1]);
+            m(DRAW_VERTEX_ARRAY_BEGIN_END_A, &[0, 6]);
+            m(GR_REPORT_SEMAPHORE_A,
+              &[(t.semaphore_va >> 32) as u32 & 0xff,
+                t.semaphore_va as u32,
+                t.payload,
+                GR_REPORT_D_RELEASE_ONE_WORD]);
+            w
+        }
+
         /// Everything one triangle needs named.
         pub struct Triangle {
             pub class_engine: u32,
@@ -5502,6 +5664,56 @@ pub mod gpfifo {
                 (qmd_va >> 8) as u32,
                 header(SEND_SIGNALING_PCAS2_B, 1, SUBCHANNEL),
                 INVALIDATE_COPY_SCHEDULE,
+            ]
+        }
+    }
+
+    /// The texture descriptors the sampler hardware reads.
+    ///
+    /// Two 32-byte blocks: the TIC describes an image, the TSC a way of
+    /// sampling it. Both live in pools the 3D class is pointed at, and a
+    /// shader names them by index - for the quad, index zero in each.
+    /// Every field from the Maxwell+ texture header layout as Mesa's nil
+    /// packs it (MIT); pitch-linear sampling is legal for 2D-no-mipmap
+    /// with base and pitch 32-byte aligned.
+    pub mod tex {
+        /// A 2D pitch-linear A8B8G8R8-components (R8G8B8A8 memory) image,
+        /// identity swizzle, one level, normalized coordinates.
+        pub fn tic_2d_linear(va: u64, width: u32, height: u32,
+                             pitch: u32) -> [u32; 8] {
+            debug_assert!(va % 32 == 0 && pitch % 32 == 0);
+            [
+                // component sizes A8B8G8R8(8), four UNORM(2) types, the
+                // four sources reading R,G,B,A in order.
+                0x58d2_4908,
+                // address bits 31:5, in dword bits 31:5.
+                va as u32 & 0xffff_ffe0,
+                // address bits 47:32, and HEADER_VERSION SELECT_PITCH(2)
+                // in bits 23:21.
+                ((va >> 32) as u32 & 0xffff) | (2 << 21),
+                // pitch in 32-byte units, and the three LOD-quality bits
+                // the reference driver always sets.
+                (pitch >> 5) | (0b111 << 16),
+                // width-1, TWO_D_NO_MIPMAP(7) in 26:23, border source
+                // from the sampler (7) in 31:29.
+                (width - 1) | (7 << 23) | (7u32 << 29),
+                // height-1, depth-1 zero, NORMALIZED_COORDS at bit 31.
+                (height - 1) | (1 << 31),
+                // anisotropy spread functions, the reference constants.
+                0x0300_0000,
+                0,
+            ]
+        }
+
+        /// Nearest-neighbour, clamp-to-edge, no mips.
+        pub fn tsc_nearest_clamp() -> [u32; 8] {
+            [
+                // clamp-to-edge(2) for U,V,P; the sRGB-conversion bit the
+                // reference always sets; font filter sizes.
+                0x0002_6092,
+                // point mag(1)/min(1)/mip(2), cubemap auto-span(2).
+                0x0000_0291,
+                0, 0, 0, 0, 0, 0,
             ]
         }
     }
@@ -5950,6 +6162,96 @@ pub fn check_the_layouts() {
                    == 0x3f80_0000,
                "scale 128, z scale 1, offset 128, z offset 0, clip 256 \
                 wide from 0, depth 0 to 1");
+    }
+
+    // ---- the texture descriptors and the textured stream ------------------
+    {
+        let tic = gpfifo::tex::tic_2d_linear(0x90_0000_0000, 256, 256,
+                                             1024);
+        record("the TIC is eight dwords of the Maxwell pitch layout",
+               tic == [0x58d2_4908, 0, 0x0040_0090, 0x0007_0020,
+                       0xe380_00ff, 0x8000_00ff, 0x0300_0000, 0],
+               "A8B8G8R8 components, four UNORMs, identity sources, the \
+                address split 31:5 and 47:32, SELECT_PITCH version, pitch \
+                in 32-byte units, TWO_D_NO_MIPMAP, normalized coords");
+        let tsc = gpfifo::tex::tsc_nearest_clamp();
+        record("the TSC is nearest and clamped",
+               tsc == [0x0002_6092, 0x0000_0291, 0, 0, 0, 0, 0, 0],
+               "clamp-to-edge three ways, the sRGB bit, point filters");
+
+        let q = gpfifo::draw::TexturedQuad {
+            class_engine: 0x0001_c797,
+            target: gpfifo::ClearTarget {
+                va: 0x40_0000_0000,
+                pitch: 1024,
+                height: 256,
+            },
+            width: 256,
+            height: 256,
+            zero_va: 0x20_0000_0d00,
+            vertex_buffer_va: 0x20_0000_0c00,
+            vs_va: 0x60_0000_1000,
+            vs_registers: 24,
+            vs_prefetch: 1,
+            fs_va: 0x60_0000_1200,
+            fs_registers: 24,
+            fs_prefetch: 2,
+            tic_pool_va: 0x90_0004_0000,
+            tsc_pool_va: 0x90_0004_0100,
+            descriptor_va: 0x90_0004_0200,
+            descriptor_slot: 1,
+            semaphore_va: 0x20_0000_08a0,
+            payload: 0x7e87_0001,
+        };
+        let w = gpfifo::draw::textured(&q);
+        let mut at = 0usize;
+        let mut sound = true;
+        while at < w.len() {
+            let h = w[at];
+            if h >> 29 != 1 || (h >> 13) & 0x7 != 0 {
+                sound = false;
+                break;
+            }
+            at += 1 + ((h >> 16) & 0x1fff) as usize;
+        }
+        let find = |method: u32| -> Option<usize> {
+            let mut n = 0usize;
+            while n < w.len() {
+                let h = w[n];
+                if (h & 0xfff) << 2 == method {
+                    return Some(n + 1);
+                }
+                n += 1 + ((h >> 16) & 0x1fff) as usize;
+            }
+            None
+        };
+        let v = |method: u32, k: usize| -> u32 {
+            find(method).and_then(|i| w.get(i + k)).copied()
+                .unwrap_or(u32::MAX)
+        };
+        record("the textured stream parses and names the texture",
+               sound && at == w.len() && w.len() == 240
+               && v(gpfifo::draw::SET_TEX_HEADER_POOL_A, 0) == 0x90
+               && v(gpfifo::draw::SET_TEX_HEADER_POOL_A, 1) == 0x0004_0000
+               && v(gpfifo::draw::SET_TEX_HEADER_POOL_A, 2) == 0
+               && v(gpfifo::draw::SET_TEX_SAMPLER_POOL_A, 1)
+                   == 0x0004_0100
+               && v(gpfifo::draw::SET_CONSTANT_BUFFER_SELECTOR_A, 0)
+                   == 256
+               && v(gpfifo::draw::SET_CONSTANT_BUFFER_SELECTOR_A, 2)
+                   == 0x0004_0200
+               && v(gpfifo::draw::BIND_GROUP_CONSTANT_BUFFER
+                    + gpfifo::draw::PIXEL_BINDING
+                    * gpfifo::draw::BIND_GROUP_STRIDE, 0) == 0x11
+               && v(gpfifo::draw::SET_VERTEX_ATTRIBUTE_A, 0)
+                   == 0x3880_0000
+               && v(gpfifo::draw::SET_VERTEX_ATTRIBUTE_A, 1)
+                   == 0x3880_0400
+               && v(gpfifo::draw::SET_VERTEX_STREAM_A_FORMAT, 0) == 0x1010
+               && v(gpfifo::draw::DRAW_VERTEX_ARRAY_BEGIN_END_A, 1) == 6,
+               "240 words; both pools with their caches invalidated, the \
+                handle buffer bound valid at slot 1 of group 4, two vec2 \
+                attributes at offsets 0 and 8, stride 16, six vertices");
     }
 
     // ---- the compute dispatch ---------------------------------------------
