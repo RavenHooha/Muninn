@@ -7758,6 +7758,10 @@ mod shared_page {
     pub const VERTEX3_AT: u64 = 2304;
     pub const VERTEX4_AT: u64 = 2432;
     pub const VERTEX5_AT: u64 = 2560;
+    /// Sixty-four bytes the copy engine writes during the console
+    /// mapping probe - in this page because this page is proven
+    /// writable, which the first probe's destination was not.
+    pub const PROBE_AT: u64 = 2688;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -9711,11 +9715,13 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
 
     // Before the loop, the mapping itself is interrogated: the copy
     // engine reads 64 bytes with ink in them out of CONSOLE_VA into a
-    // spare corner of the texture page, and the CPU compares them with
-    // the shadow's own. The first run of this desktop drew a black
-    // window - the sampler read zeros where the console should be -
-    // and this one copy says whether the heap mapping lies to every
-    // engine or only to the sampler.
+    // scratch corner of the shared page - a destination this channel
+    // writes semaphores to every frame, so a fault here can only be
+    // the read. The first attempt wrote its answer into the texture
+    // page, which is mapped read-only, and the fault it earned wedged
+    // the channel and took frame zero with it; the probe now bails
+    // out of the whole phase on failure instead of composing on a
+    // dead channel, with the MMU's own account printed.
     {
         let mut ink = 0u64;
         if let Some((addr, _, _, _)) = crate::screen::console_surface() {
@@ -9733,16 +9739,19 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
             }
         }
         let probe = gpfifo::ce_blit(
-            ce, con_va + ink, tex_va + 0x40c00, 64, 1,
+            ce, con_va + ink,
+            memory.shared_va + shared_page::PROBE_AT, 64, 1,
             memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT,
             0xd1a6_0001);
         if fire(&probe, shared_page::PUSH_AT,
                 shared_page::CLEAR_SEMAPHORE_AT, 0xd1a6_0001) {
             let mut gpu = [0u32; 4];
             for (n, slot) in gpu.iter_mut().enumerate() {
-                *slot = crate::gsp::regs::pramin::read(
-                    card, tex_phys + 0x40c00 + n as u64 * 4)
-                    .unwrap_or(0);
+                *slot = unsafe {
+                    core::ptr::read_volatile(
+                        base.add(shared_page::PROBE_AT as usize + n * 4)
+                            as *const u32)
+                };
             }
             let cpu: [u32; 4] = {
                 let mut c = [0u32; 4];
@@ -9770,7 +9779,11 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
                     "shows the engines something else"
                 });
         } else {
-            crate::println!("      the mapping probe never completed.");
+            crate::println!("      the mapping probe never completed - \
+                reading CONSOLE_VA is itself the fault, and the \
+                channel is wedged. Asking the MMU:");
+            what_the_mmu_faulted_on(card);
+            return false;
         }
     }
 
@@ -9811,7 +9824,8 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
                      shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload)
         {
             crate::println!("      frame {} never composed; the desktop \
-                stops here.", frame);
+                stops here. Asking the MMU:", frame);
+            what_the_mmu_faulted_on(card);
             return false;
         }
         if let Some(h) = head {
@@ -9826,7 +9840,8 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
         if !fire(&present, shared_page::PUSH_AT,
                  shared_page::DANCE_SEMAPHORE_AT, payload) {
             crate::println!("      frame {} never presented; the \
-                desktop stops here.", frame);
+                desktop stops here. Asking the MMU:", frame);
+            what_the_mmu_faulted_on(card);
             return false;
         }
 
