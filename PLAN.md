@@ -2024,3 +2024,19 @@ The method definitions themselves *are* in the kernel tree, MIT
 licensed, at `src/common/sdk/nvidia/inc/class/clc797.h` - 4,481 lines of
 generated method and field definitions. No reverse engineering required
 for any address in the stream.
+
+## Parked direction: compartments and a content-addressed system (2026-12-19)
+
+Two ideas Sean raised, held for after the GPU ladder:
+
+- **Containers**: per-process views of the one VFS namespace (private
+  mounts, private process table). The layering that makes it cheap
+  already exists; keep the VFS layerable. A natural fit for an OS that
+  runs Windows and Linux programs side by side - each app in its own
+  world with exactly its own libraries.
+- **Nix-style identity**: components addressed by the hash of what
+  built them, the running system a set of pointers into an immutable
+  store, upgrades atomic, rollback free. The embryo exists: the stick
+  stages a build stamped with its commit and the boot log must say the
+  same "or it booted something else." Scale the philosophy, not the
+  implementation.
