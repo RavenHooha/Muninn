@@ -1109,3 +1109,28 @@ channel submit cleanly (ring slots 1 and 2, GPPut 2 and 3).
 Teardown clean. Eleven of twelve. What remains is the triangle:
 vertex buffer, ~150 state methods, and two shaders - obtained
 offline via Mesa tooling or hand-assembled.
+
+## The SMs ran hand-made bits (2026-12-20, ~01:30, build 7b8a819)
+
+The compute dispatch, first try. AMPERE_COMPUTE_B allocated beside
+the 3D object on the same golden context (classEngineID 0x0000c7c0),
+then: 128 bytes of SM86 hand-assembled from NAK's encoder tables -
+MOV R0/R1 building an address pair, MOV R2 the value, a 64-bit
+ST.E.STRONG.SYS, EXIT, scheduling words stall-15-wait-nothing - and
+a version 3.0 QMD built field by field from clc7c0qmd.h's MW()
+arithmetic, launched as fourteen words on subchannel 1.
+
+Both verdicts, in order: the QMD's release semaphore landed 0 us
+after the doorbell, and the store slot read **0xcafef00d** - the
+word a streaming multiprocessor was asked to write by instructions
+no compiler produced. The encodings were right the first time the
+silicon saw them.
+
+Also in the same boot: every prior rung repeated (three engine
+semaphores, the 5/5 offscreen clear, the scanout band with pixel
+(0,0) verified), the draw's gate held ("waits for its shaders"),
+and the teardown freed compute object, 3D object, copy engine,
+channel and address space, all NV_OK.
+
+Every block of the GA106 has now executed this kernel's work.
+What remains for step 12 is choreography, not capability.
