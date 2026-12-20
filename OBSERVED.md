@@ -1035,3 +1035,48 @@ Four results, in order, each on its own boot:
 Steps 1-10 of the ladder are done. The clear (step 11) needs
 `AMPERE_B`, GR context buffers - affordable now - and render-target
 state. Then the triangle.
+
+## The day the 3D engine signed its name (2026-12-19, night)
+
+Two boots, one bug apart:
+
+1. **Build 5e94fbc (~21:51): the whole graphics stack held except the
+   promote.** The firmware answered `CONTEXT_BUFFERS_INFO` on its
+   internal subdevice - 17 rows of sizes for this GA106 nobody outside
+   NVIDIA has published (main 689 KiB, attribute 8516 KiB; our nine
+   total 11,220 KiB with the 64 subcontext headers). All nine carved
+   at the top of VRAM, zeroed, mapped at 0x30_0000_0000; VAS made,
+   page directory taken, channel and CE made. `PROMOTE_CTX`:
+   **INVALID_ARGUMENT**. The submission fell back to host + CE and
+   both still wrote back.
+2. **The bug**: every entry went over with `bInitialize` set, on the
+   invented reasoning that "the golden pass initialises everything."
+   The reference GSP client initialises **only the buffers that start
+   zeroed** - MAIN, PATCH, FECS_EVENT and the two priv access maps.
+   The four global circular buffers (bundle, pagepool, attribute,
+   RTV) travel as a **virtual address alone**: phys, size and attr
+   stay zero even in the golden pass. The `zero` flag already named
+   exactly that set, so the fix was passing `*zero` as the initialise
+   flag (0e66271). Struct layout had been verified byte-exact against
+   the 535 header first - `bufferId` is NvU16, entry is 32 bytes -
+   so the layout was never the suspect once re-checked.
+3. **Build 0e66271 (~22:10): everything.** Promote **taken**.
+   `AMPERE_B` (0xC797) **made** - the firmware built the golden
+   context image from buffers this kernel placed: the first graphics
+   object this driver has ever held. Then one 21-word submission,
+   three engines in a row on the same channel: host semaphore 0 us,
+   copy engine `0xce00f00d` at 22,185 us, and **the graphics engine
+   `0x3d00f00d` at 46,379 us** - the 3D engine switched in our
+   context, ran four report-semaphore methods and signed its name.
+   Teardown clean: unschedule, free 3D object, free CE, free channel,
+   all NV_OK, zero firmware asserts.
+
+Facts the boot fixed in place: the golden-context recipe works
+end-to-end as specified (client buffers + promote + zero-param
+AMPERE_B alloc, no FECS methods from the host); the 3D class on this
+part is 0xC797 with classEngineID 0x0000c797; GR spin-up to first
+method retirement is ~46 ms from cold; the report-semaphore path is
+`SET_REPORT_SEMAPHORE_A..D` with D=0x1000F000 on subchannel 0.
+
+Step 10's engine rung is done for GR too. Next: the clear (step 11) -
+render-target state plus CLEAR_SURFACE - then the triangle.
