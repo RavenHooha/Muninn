@@ -5840,11 +5840,27 @@ pub mod gpfifo {
         /// identity swizzle, one level, normalized coordinates.
         pub fn tic_2d_linear(va: u64, width: u32, height: u32,
                              pitch: u32) -> [u32; 8] {
+            // sources X,Y,Z,W = IN_R(2), IN_G(3), IN_B(4), IN_A(5).
+            tic_2d(va, width, height, pitch, 0x58d2_4908)
+        }
+
+        /// The same image with the red and blue sources exchanged, for
+        /// surfaces whose bytes run B,G,R,A - which is what an A8R8G8B8
+        /// render target or scanout is in memory. Sampling one with the
+        /// identity TIC shows red things blue.
+        pub fn tic_2d_linear_bgra(va: u64, width: u32, height: u32,
+                                  pitch: u32) -> [u32; 8] {
+            // sources X,Y,Z,W = IN_B(4), IN_G(3), IN_R(2), IN_A(5).
+            tic_2d(va, width, height, pitch, 0x54e2_4908)
+        }
+
+        fn tic_2d(va: u64, width: u32, height: u32, pitch: u32,
+                  dw0: u32) -> [u32; 8] {
             debug_assert!(va % 32 == 0 && pitch % 32 == 0);
             [
                 // component sizes A8B8G8R8(8), four UNORM(2) types, the
-                // four sources reading R,G,B,A in order.
-                0x58d2_4908,
+                // four sources in bits 21:19, 24:22, 27:25, 30:28.
+                dw0,
                 // address bits 31:5, in dword bits 31:5.
                 va as u32 & 0xffff_ffe0,
                 // address bits 47:32, and HEADER_VERSION SELECT_PITCH(2)
@@ -6333,6 +6349,13 @@ pub fn check_the_layouts() {
                "A8B8G8R8 components, four UNORMs, identity sources, the \
                 address split 31:5 and 47:32, SELECT_PITCH version, pitch \
                 in 32-byte units, TWO_D_NO_MIPMAP, normalized coords");
+        let bgra = gpfifo::tex::tic_2d_linear_bgra(0x90_0000_0000, 256,
+                                                   256, 1024);
+        record("the BGRA TIC differs only in the swapped sources",
+               bgra[0] == 0x54e2_4908 && bgra[1..] == tic[1..],
+               "X reads IN_B(4) and Z reads IN_R(2) - bits 21:19 and \
+                27:25 of the first dword exchange values, nothing else \
+                moves");
         let tsc = gpfifo::tex::tsc_nearest_clamp();
         record("the TSC is nearest and clamped",
                tsc == [0x0002_6092, 0x0000_0291, 0, 0, 0, 0, 0, 0],

@@ -8790,8 +8790,12 @@ fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
         border, and the console itself as a texture");
 
     // The console's TIC - the scanout described as an image - into
-    // pool entry 2, and a third handle word naming it.
-    let console_tic = tex::tic_2d_linear(sc_va, sc_w, sc_h, sc_pitch);
+    // pool entry 2, and a third handle word naming it. The scanout is
+    // A8R8G8B8, bytes B,G,R,A, so this TIC swaps the red and blue
+    // sources; the checker and the pane above are R,G,B,A bytes and
+    // keep the identity one.
+    let console_tic = tex::tic_2d_linear_bgra(sc_va, sc_w, sc_h,
+                                              sc_pitch);
     let mut extra = [0u8; 32];
     for (n, w) in console_tic.iter().enumerate() {
         extra[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
