@@ -2040,3 +2040,42 @@ Two ideas Sean raised, held for after the GPU ladder:
   stages a build stamped with its commit and the boot log must say the
   same "or it booted something else." Scale the philosophy, not the
   implementation.
+
+## Compute dispatch, specified (2026-12-19, research)
+
+Compute on GA10x runs on the GR engine - there is no cheaper path
+around the context machinery; the graphics bring-up IS the compute
+bring-up. Once the context is promoted and a class object exists:
+
+- `AMPERE_COMPUTE_B` (0xC7C0) under the channel, zero params,
+  subchannel 1, SET_OBJECT {class, engine 0}.
+- One-time: shared/local memory windows (0x02a0/0x02a4 = 0/0xfe000000,
+  0x07b0/0x07b4 = 0/0xff000000); SLM setup skippable at slm_size 0.
+- The QMD: version 3.0, 256 bytes, 256-aligned, in the channel's VAS.
+  Minimal fields: major 3 at MW583:580; raster 1/1/1; thread dims
+  1/1/1; PROGRAM_ADDRESS = absolute VA (no shift) at MW1567:1536 +
+  MW1584:1568; REGISTER_COUNT 16; sm-config shared-mem min/target 1,
+  max 26; API_VISIBLE_CALL_LIMIT = NO_CHECK(1); GLOBAL_CACHING 1.
+  Completion: RELEASE0 address/payload fields + ENABLE + MEMBAR
+  FE_SYSMEMBAR + ONE_WORD - the grid signs its own completion and
+  orders its stores first.
+- Launch: SEND_PCAS_A (0x02b4) = qmd_va >> 8, then
+  SEND_SIGNALING_PCAS2_B (0x02c0) = 3 (INVALIDATE_COPY_SCHEDULE).
+  INVALIDATE_SKED_CACHES (0x0298) first as hygiene.
+- No SPH for compute - the QMD is the header. Code 0x80-aligned,
+  absolute addressing, EXIT at the end, nothing else required.
+
+The first shader, hand-assembled (research agent, from NAK's encoder
+as the format reference; verify with nvdisasm -b SM86 if available):
+
+```
+MOV R0, lo(TARGET) : 0x00007802 <lo32>     0x00000F00 0x000FDE00
+MOV R1, hi(TARGET) : 0x00017802 <hi32>     0x00000F00 0x000FDE00
+MOV R2, 0xCAFEF00D : 0x00027802 0xCAFEF00D 0x00000F00 0x000FDE00
+ST.E.STRONG.SYS [R0.64], R2
+                   : 0x00007986 0x00000002 0x0C11493F 0x000FDE00
+EXIT               : 0x0000794D 0x00000000 0x03800000 0x000FDE00
+```
+
+Scheduling word 0x000FDE00 = stall 15, no barriers - the conservative
+hand-assembler's values. Pad with zeros to 0x80 after EXIT.
