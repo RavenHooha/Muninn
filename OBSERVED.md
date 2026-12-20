@@ -1188,3 +1188,25 @@ The full present loop, first try on hardware, witnessed smooth:
 Muninn now has compose, sync and tearless present at the panel's
 native rate. The compositor's heartbeat exists; what remains is
 giving it windows.
+
+## The sampler's first texture (2026-12-20, afternoon, build 4d109cc)
+
+The textured quad, first boot, all four quarter points exact:
+white, blue, blue, white from a 2x2 checkerboard written through
+the window, described by a TIC this kernel packed by the Maxwell
+pitch layout, sampled through its own nearest-and-clamped TSC,
+found by a one-word handle in a buffer bound at slot 1 of group 4 -
+the slot the shader's own serialized cbuf map named, with the
+capture's assembly as the witness (its TEX reads c[0x1][0x0]
+inline). 240 words, report semaphore at 0 us, and the vsync dance
+ran unchanged right after.
+
+Facts pinned: pitch-linear TICs sample correctly on GA106
+(2D-no-mipmap, 32-byte alignment); the declared-but-unbound
+root-descriptor cbuf at slot 0 is harmless, as the triangle had
+already proven; the pools live happily in one page beside the image
+and the handle.
+
+Drawing, sampling, composing, syncing, presenting, computing:
+the compositor's whole toolkit now exists and is boot-proven.
+What follows is arrangement, not capability.
