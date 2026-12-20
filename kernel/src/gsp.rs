@@ -5275,6 +5275,134 @@ pub mod gpfifo {
             w
         }
     }
+
+    // ---- the compute dispatch --------------------------------------------
+    //
+    // The one engine block that has never run this kernel's work: the
+    // streaming multiprocessors. Compute rides the same channel and the
+    // same promoted context as graphics - there is no cheaper road in -
+    // but has no shader header and no pipeline state. One 256-byte
+    // descriptor, the QMD, names everything: the grid, the code, the
+    // registers, and a completion semaphore the grid releases itself.
+    // Methods from `clc7c0.h`, QMD fields from `clc7c0qmd.h` (both the
+    // 535 tree, MIT), the choice of fields from NAK's own V03_00 fill.
+    pub mod compute {
+        use super::{header, SET_OBJECT};
+
+        /// Compute's fixed subchannel since Kepler.
+        pub const SUBCHANNEL: u32 = 1;
+        /// `NVC7C0_INVALIDATE_SKED_CACHES` - hygiene before a launch.
+        pub const INVALIDATE_SKED_CACHES: u32 = 0x0298;
+        /// `SET_SHADER_SHARED_MEMORY_WINDOW_A/_B` - upper then lower.
+        /// The windows are fixed virtual addresses the reference
+        /// driver parks at the top of the 32-bit space.
+        pub const SET_SHARED_MEMORY_WINDOW_A: u32 = 0x02a0;
+        pub const SHARED_WINDOW: u32 = 0xfe00_0000;
+        /// `SET_SHADER_LOCAL_MEMORY_WINDOW_A/_B`, likewise.
+        pub const SET_LOCAL_MEMORY_WINDOW_A: u32 = 0x07b0;
+        pub const LOCAL_WINDOW: u32 = 0xff00_0000;
+        /// `SEND_PCAS_A` - the QMD's virtual address, shifted right 8.
+        pub const SEND_PCAS_A: u32 = 0x02b4;
+        /// `SEND_SIGNALING_PCAS2_B` - INVALIDATE_COPY_SCHEDULE is 3:
+        /// take the QMD, own a copy, run it.
+        pub const SEND_SIGNALING_PCAS2_B: u32 = 0x02c0;
+        pub const INVALIDATE_COPY_SCHEDULE: u32 = 3;
+
+        /// The 256-byte QMD, version 3.0, as sixty-four little-endian
+        /// words. Every position below is `MW(hi:lo)` from
+        /// `clc7c0qmd.h` turned into (word = lo/32, bit = lo%32), and
+        /// the values are NAK's for a 1x1x1 grid of one thread with no
+        /// shared memory, no barriers, no constant buffers:
+        ///
+        /// - word 4 bit 6: SM_GLOBAL_CACHING_ENABLE (MW 134)
+        /// - word 11 bit 26: API_VISIBLE_CALL_LIMIT = NO_CHECK (MW 378)
+        /// - words 12/13/14: CTA_RASTER_WIDTH/HEIGHT/DEPTH = 1
+        /// - word 17: SHARED_MEMORY_SIZE 0 (17:0), MIN_SM_CONFIG 1 at
+        ///   bit 18 (MW 567:562), MAX_SM_CONFIG 26 at bit 25
+        ///   (MW 574:569) - 0 KiB floor and the GA10x 100 KiB ceiling,
+        ///   both in the hardware's (KiB/4)+1 encoding
+        /// - word 18: QMD_MAJOR_VERSION 3 at bit 4, minor 0 at bit 0,
+        ///   CTA_THREAD_DIMENSION0 = 1 at bit 16 (MW 607:592)
+        /// - word 19: DIMENSION1 = 1 (15:0), DIMENSION2 = 1 (31:16)
+        /// - word 20: REGISTER_COUNT_V at bit 8 (MW 656:648),
+        ///   TARGET_SM_CONFIG 1 at bit 17 (MW 662:657)
+        /// - words 24-26: RELEASE0 - address lower, upper(7:0) with
+        ///   MEMBAR_TYPE FE_SYSMEMBAR at bit 19, ENABLE at bit 23 and
+        ///   STRUCTURE_SIZE ONE_WORD at bit 30, then the payload -
+        ///   the grid orders its stores and signs out
+        /// - words 48/49: PROGRAM_ADDRESS lower/upper - absolute
+        ///   virtual, no shift
+        pub fn qmd(code_va: u64, registers: u32, semaphore_va: u64,
+                   payload: u32) -> [u32; 64] {
+            let mut q = [0u32; 64];
+            q[4] = 1 << 6;
+            q[11] = 1 << 26;
+            q[12] = 1;
+            q[13] = 1;
+            q[14] = 1;
+            q[17] = (1 << 18) | (26 << 25);
+            q[18] = (3 << 4) | (1 << 16);
+            q[19] = 1 | (1 << 16);
+            q[20] = (registers << 8) | (1 << 17);
+            q[24] = semaphore_va as u32;
+            q[25] = ((semaphore_va >> 32) as u32 & 0xff)
+                | (1 << 19) | (1 << 23) | (1 << 30);
+            q[26] = payload;
+            q[48] = code_va as u32;
+            q[49] = (code_va >> 32) as u32 & 0x1ffff;
+            q
+        }
+
+        /// The first shader: five SM86 instructions, hand-assembled
+        /// with NAK's encoder as the format reference. Store one word
+        /// at an absolute address and exit. The fourth word of each is
+        /// the scheduling control - stall 15, wait on nothing - the
+        /// conservative hand-assembler's values. Padded with zeros to
+        /// the 128-byte alignment the hardware wants around code.
+        pub fn kernel(target_va: u64, value: u32) -> [u32; 32] {
+            let mut k = [0u32; 32];
+            let instructions: [[u32; 4]; 5] = [
+                // MOV R0, lo(target)
+                [0x0000_7802, target_va as u32, 0x0000_0f00, 0x000f_de00],
+                // MOV R1, hi(target)
+                [0x0001_7802, (target_va >> 32) as u32, 0x0000_0f00,
+                 0x000f_de00],
+                // MOV R2, value
+                [0x0002_7802, value, 0x0000_0f00, 0x000f_de00],
+                // ST.E.STRONG.SYS [R0.64], R2
+                [0x0000_7986, 0x0000_0002, 0x0c11_493f, 0x000f_de00],
+                // EXIT
+                [0x0000_794d, 0x0000_0000, 0x0380_0000, 0x000f_de00],
+            ];
+            for (n, i) in instructions.iter().enumerate() {
+                k[n * 4..n * 4 + 4].copy_from_slice(i);
+            }
+            k
+        }
+
+        /// The fourteen words that launch it: name the class on
+        /// subchannel 1, park the memory windows where the reference
+        /// driver parks them, invalidate the scheduler's caches, and
+        /// hand over the QMD.
+        pub fn dispatch(class_engine: u32, qmd_va: u64) -> [u32; 14] {
+            [
+                header(SET_OBJECT, 1, SUBCHANNEL),
+                class_engine,
+                header(SET_SHARED_MEMORY_WINDOW_A, 2, SUBCHANNEL),
+                0,
+                SHARED_WINDOW,
+                header(SET_LOCAL_MEMORY_WINDOW_A, 2, SUBCHANNEL),
+                0,
+                LOCAL_WINDOW,
+                header(INVALIDATE_SKED_CACHES, 1, SUBCHANNEL),
+                0,
+                header(SEND_PCAS_A, 1, SUBCHANNEL),
+                (qmd_va >> 8) as u32,
+                header(SEND_SIGNALING_PCAS2_B, 1, SUBCHANNEL),
+                INVALIDATE_COPY_SCHEDULE,
+            ]
+        }
+    }
 }
 
 /// Check the byte layouts that a boot cannot check for us.
@@ -5698,6 +5826,61 @@ pub fn check_the_layouts() {
                    == 0x3f80_0000,
                "scale 128, z scale 1, offset 128, z offset 0, clip 256 \
                 wide from 0, depth 0 to 1");
+    }
+
+    // ---- the compute dispatch ---------------------------------------------
+    //
+    // The QMD against its MW() arithmetic, the kernel against the
+    // hand-assembly in PLAN.md, the launch against clc7c0.h.
+    {
+        let q = gpfifo::compute::qmd(0x70_0000_0000, 16, 0x20_0000_0870,
+                                     0xc0de_0001);
+        let quiet = q.iter().enumerate().all(|(n, &w)| w == 0
+            || [4usize, 11, 12, 13, 14, 17, 18, 19, 20, 24, 25, 26, 48, 49]
+                .contains(&n));
+        record("the QMD is version 3.0 with only the named fields set",
+               q[4] == 0x40 && q[11] == 0x0400_0000
+               && q[12] == 1 && q[13] == 1 && q[14] == 1
+               && q[17] == 0x3404_0000
+               && q[18] == 0x0001_0030
+               && q[19] == 0x0001_0001
+               && q[20] == 0x0002_1000
+               && q[24] == 0x0000_0870 && q[25] == 0x4088_0020
+               && q[26] == 0xc0de_0001
+               && q[48] == 0 && q[49] == 0x70
+               && quiet,
+               "global caching, call limit no-check, a 1x1x1 grid of one \
+                thread, shared-memory bounds 1 and 26, major 3, sixteen \
+                registers, a one-word release behind a sysmembar, the \
+                program address split, and silence everywhere else");
+
+        let k = gpfifo::compute::kernel(0x20_0000_0880, 0xcafe_f00d);
+        record("the kernel is five instructions and silence",
+               k[0..4] == [0x0000_7802, 0x0000_0880, 0x0000_0f00,
+                           0x000f_de00]
+               && k[4..8] == [0x0001_7802, 0x0000_0020, 0x0000_0f00,
+                              0x000f_de00]
+               && k[8..12] == [0x0002_7802, 0xcafe_f00d, 0x0000_0f00,
+                               0x000f_de00]
+               && k[12..16] == [0x0000_7986, 0x0000_0002, 0x0c11_493f,
+                                0x000f_de00]
+               && k[16..20] == [0x0000_794d, 0, 0x0380_0000, 0x000f_de00]
+               && k[20..].iter().all(|&w| w == 0),
+               "three MOVs building the address pair and the value, a \
+                64-bit strong-system store, EXIT, and zero padding to the \
+                128-byte line");
+
+        let d = gpfifo::compute::dispatch(0x0001_c7c0, 0x70_0000_0100);
+        record("the launch is fourteen words on subchannel one",
+               d == [0x2001_2000, 0x0001_c7c0,
+                     0x2002_20a8, 0, 0xfe00_0000,
+                     0x2002_21ec, 0, 0xff00_0000,
+                     0x2001_20a6, 0,
+                     0x2001_20ad, 0x7000_0001,
+                     0x2001_20b0, 3],
+               "SET_OBJECT, both memory windows parked high, the \
+                scheduler's caches invalidated, the QMD's address \
+                shifted eight, and invalidate-copy-schedule");
     }
 
     // ---- what a directory entry must not contain ----------------------

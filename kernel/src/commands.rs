@@ -6897,6 +6897,8 @@ struct ChannelMemory {
     /// (vertex, fragment) - once the compiled bytes are in the build
     /// and uploaded.
     shaders: Option<(u64, u64)>,
+    /// The compute page - (physical, virtual) - code then QMD.
+    compute: Option<(u64, u64)>,
 }
 
 /// Where in the card's address space the context buffers are seen.
@@ -6914,6 +6916,10 @@ const SCANOUT_VA: u64 = 0x50_0000_0000;
 
 /// Where the two shaders are seen, header-first, 128-aligned.
 const SHADER_VA: u64 = 0x60_0000_0000;
+
+/// Where the compute page is seen: the kernel's code at the bottom,
+/// the QMD at +0x100.
+const COMPUTE_VA: u64 = 0x70_0000_0000;
 
 /// What the render target is filled with before the clear, so a
 /// readback can tell a cleared pixel from an untouched one. Not a
@@ -7142,6 +7148,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     let mut rt: Option<(u64, u64, u32, u32, u32)> = None;
     let mut scanout: Option<(u64, u32, u32, u32)> = None;
     let mut shader_slot: Option<(u64, u64)> = None;
+    let mut compute_slot: Option<(u64, u64)> = None;
     if let Some(sizes) = context {
         use crate::gsp::control::gr;
         crate::println!("    the graphics context's buffers:");
@@ -7326,6 +7333,26 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                     side (tools/tridump).", SHADER_VA);
             }
         }
+
+        // ---- the compute page -----------------------------------------
+        //
+        // One page of the card's memory: the five-instruction kernel
+        // at the bottom, the QMD at +0x100. Writable mapping - the
+        // scheduler owns the descriptor once handed over, and whether
+        // it writes back is its business, not an assumption.
+        if let Some(at) = carve.take(0x1000, 0x1000, "the compute page") {
+            let mut held = true;
+            if !tables.map(COMPUTE_VA, at, crate::nvmmu::Aperture::Video,
+                           true, false, &mut place) {
+                held = false;
+            }
+            if held {
+                compute_slot = Some((at, COMPUTE_VA));
+                crate::println!("    a compute page at {:#x}, seen at \
+                    {:#x}: code at the bottom, the QMD at +0x100", at,
+                    COMPUTE_VA);
+            }
+        }
     }
 
     // And now the step four boots went without, which cost each of
@@ -7390,6 +7417,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         scanout,
         push2,
         shaders: shader_slot,
+        compute: compute_slot,
         context: gr_entries,
     })
 }
@@ -7437,6 +7465,11 @@ mod shared_page {
     pub const VERTEX_AT: u64 = 3072;
     /// A zeroed corner, for the vertex-stream substitute address.
     pub const ZERO_AT: u64 = 3328;
+    /// The compute dispatch: its stream, the semaphore its QMD
+    /// releases, and the word its kernel stores.
+    pub const COMPUTE_PUSH_AT: u64 = 1792;
+    pub const COMPUTE_SEMAPHORE_AT: u64 = 2160;
+    pub const COMPUTE_STORE_AT: u64 = 2176;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -8191,6 +8224,86 @@ fn draw_a_triangle(card: &crate::nvidia::Card, memory: &ChannelMemory,
     }
 }
 
+/// Ask a streaming multiprocessor to run five instructions.
+///
+/// The kernel stores one word at an absolute address and exits; its
+/// QMD releases a semaphore once the grid retires, behind a membar
+/// that orders the store first. Two independent signals, read in
+/// order: the scheduler's semaphore, then the word the SM itself
+/// wrote. The code was assembled by hand from NAK's encoder as the
+/// format reference - nothing compiled it, and nothing has checked it
+/// but this moment.
+fn dispatch_a_kernel(card: &crate::nvidia::Card, memory: &ChannelMemory,
+                     usermode: u32, token: u32, class_engine: u32) -> bool {
+    use crate::gsp::gpfifo::compute;
+
+    let Some((page_phys, page_va)) = memory.compute else {
+        return false;
+    };
+
+    const VALUE: u32 = 0xcafe_f00d;
+    const PAYLOAD: u32 = 0xc0de_0001;
+    const REGISTERS: u32 = 16;
+
+    let store_va = memory.shared_va + shared_page::COMPUTE_STORE_AT;
+    let sem_va = memory.shared_va + shared_page::COMPUTE_SEMAPHORE_AT;
+
+    // The page's image: code at the bottom, zero padding to 0x100,
+    // then the QMD. Written through the window and read back whole.
+    let kernel = compute::kernel(store_va, VALUE);
+    let qmd = compute::qmd(page_va, REGISTERS, sem_va, PAYLOAD);
+    let mut image = [0u8; 512];
+    for (n, word) in kernel.iter().enumerate() {
+        image[n * 4..n * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    for (n, word) in qmd.iter().enumerate() {
+        image[256 + n * 4..256 + n * 4 + 4]
+            .copy_from_slice(&word.to_le_bytes());
+    }
+    if !crate::gsp::regs::pramin::write(card, page_phys, &image) {
+        crate::println!("    the compute page would not take the code and \
+            the QMD through the window.");
+        return false;
+    }
+    crate::println!("    the dispatch: five hand-assembled instructions at \
+        {:#x}, a version 3.0 QMD at {:#x}, one thread in one block, asked \
+        to write {:#010x} to {:#x}", page_va, page_va + 0x100, VALUE,
+        store_va);
+
+    let base = memory.shared.at.as_mut_ptr::<u8>();
+    unsafe {
+        core::ptr::write_volatile(
+            base.add(shared_page::COMPUTE_STORE_AT as usize) as *mut u32, 0);
+    }
+
+    let words = compute::dispatch(class_engine, page_va + 0x100);
+    let Some(took) = submit_on_the_channel(
+        card, memory, usermode, token, &words,
+        shared_page::COMPUTE_PUSH_AT, shared_page::COMPUTE_SEMAPHORE_AT,
+        PAYLOAD, "the compute dispatch", false)
+    else {
+        return false;
+    };
+    let stored = unsafe {
+        core::ptr::read_volatile(
+            base.add(shared_page::COMPUTE_STORE_AT as usize) as *const u32)
+    };
+    if stored == VALUE {
+        crate::println!("      the QMD's semaphore landed {} us after the \
+            doorbell, and the store slot reads {:#010x}: **a streaming \
+            multiprocessor executed instructions this kernel encoded by \
+            hand.** No compiler stood between the bits and the silicon.",
+            took, stored);
+        true
+    } else {
+        crate::println!("      the QMD's semaphore landed {} us after the \
+            doorbell but the store slot reads {:#010x}, not {:#010x} - the \
+            grid retired and the store missed. Suspect the ST.E encoding \
+            or the membar ordering.", took, stored, VALUE);
+        false
+    }
+}
+
 /// Build a channel, bind an engine to it, and put it on a runlist.
 ///
 /// Everything here is route-agnostic on purpose: it is handed an
@@ -8438,6 +8551,38 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
         }
     }
 
+    // The compute class, on the same context. Zero parameters, like
+    // its sibling; its own handle, so the teardown can name it.
+    const COMPUTE_OBJECT: u32 = alloc::OUR_PREFIX | 0x0033;
+    let mut compute_alive = false;
+    if gr_alive {
+        crate::println!("    asking for the compute class: handle {:#010x}, \
+            class {:#06x}, under the channel", COMPUTE_OBJECT,
+            alloc::AMPERE_COMPUTE_B);
+        let mut body = [0u8; alloc::BYTES];
+        match alloc::build(&mut body, alloc::OUR_CLIENT, CHANNEL,
+                           COMPUTE_OBJECT, alloc::AMPERE_COMPUTE_B, &[]) {
+            Some(len) => {
+                match ask_the_firmware(card, block_at, plan, link,
+                                       regions_at, app_version,
+                                       send::GSP_RM_ALLOC, &body[..len],
+                                       12000)
+                    .and_then(|(_, r)| alloc::answer(&r).map(|(st, _)| st))
+                {
+                    Some(0) => {
+                        crate::println!("      **made.** The streaming \
+                            multiprocessors have a name on this channel.");
+                        compute_alive = true;
+                    }
+                    Some(status) => crate::println!("      refused: \
+                        {:#010x} ({})", status, send::result_name(status)),
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
     // ---- bind and schedule -------------------------------------------
     //
     // Both are controls on the channel itself, and both are small
@@ -8570,6 +8715,33 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                 }
             }
 
+            // And the compute object's.
+            let mut compute_class_engine = None;
+            if compute_alive {
+                let mut p = [0u8; 16];
+                p[..4].copy_from_slice(&COMPUTE_OBJECT.to_le_bytes());
+                let mut call = [0u8; control::BYTES + 16];
+                if let Some(len) = control::build(&mut call,
+                                                  alloc::OUR_CLIENT, CHANNEL,
+                                                  GET_CLASS_ENGINEID, &p) {
+                    if let Some((_, r)) = ask_the_firmware(
+                        card, block_at, plan, link, regions_at, app_version,
+                        send::GSP_RM_CONTROL, &call[..len], 8000)
+                    {
+                        if let Some((0, a)) = control::answer(&r) {
+                            let id = a.get(4..8)
+                                .and_then(|b| b.try_into().ok())
+                                .map(u32::from_le_bytes);
+                            if let Some(id) = id {
+                                crate::println!("      the compute object's \
+                                    classEngineID is {:#010x}", id);
+                                compute_class_engine = Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+
             let released = release_a_semaphore(card, memory, usermode, token,
                                                class_engine,
                                                gr_class_engine);
@@ -8676,6 +8848,24 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                         }
                     }
                 }
+
+                // The compute dispatch: independent of the draw and
+                // its shaders, on the same channel and context.
+                if let Some(cid) = compute_class_engine {
+                    if memory.compute.is_some() {
+                        let computed = dispatch_a_kernel(card, memory,
+                                                         usermode, token,
+                                                         cid);
+                        good &= computed;
+                        if !computed {
+                            crate::println!("    listening for what the \
+                                firmware has to say about the dispatch:");
+                            let _ = drain_until(card, link, plan,
+                                                regions_at, app_version,
+                                                u32::MAX, 1500);
+                        }
+                    }
+                }
             }
         } else {
             crate::println!("    nothing will be submitted to it: its ring \
@@ -8714,6 +8904,9 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
     let mut sp = [0u8; channel::SCHEDULE_BYTES];
     if let Some(sn) = channel::schedule_params(&mut sp, false) {
         say("take it off the runlist", channel::SCHEDULE, &sp[..sn], link);
+    }
+    if compute_alive {
+        undo("compute object", COMPUTE_OBJECT, link);
     }
     if gr_alive {
         undo("3D object", GR_OBJECT, link);
