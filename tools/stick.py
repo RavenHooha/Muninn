@@ -159,7 +159,11 @@ def digest(path):
 
 
 def find_stick():
-    """A drive that already has a kernel on it, or one named on the line."""
+    """A drive that already has a kernel on it, or one named on the line.
+
+    A new stick has no kernel to be found by, so it is named:
+    `tools/stick.py E:/`. Everything it needs to boot is then written.
+    """
     if len(sys.argv) > 1:
         return sys.argv[1]
     for letter in "DEFGH":
@@ -195,6 +199,68 @@ def keep_the_last_boot(stick):
             print(f"  kept the last boot: {line}")
             return
     print("  the last boot's log could not be filed - staging anyway")
+
+
+def the_loader():
+    """The UEFI loader the build produced, newest first.
+
+    The bootloader crate builds it as part of xtask's build and leaves it
+    under target/*/build/bootloader/*/out/bin - nothing copies it out, so
+    a fresh stick used to get it by hand.
+    """
+    import glob
+    found = glob.glob(os.path.join(ROOT, "target", "*", "build", "bootloader",
+                                   "*", "out", "bin", "bootloader-x86_64-uefi.efi"))
+    return max(found, key=os.path.getmtime) if found else None
+
+
+def make_bootable(stick):
+    """EFI/BOOT/BOOTX64.EFI, which is what makes a stick start at all.
+
+    Copied whenever it differs, so a stick that was only ever refreshed
+    and one that came out of the packet end up the same. A new stick in
+    December had every file of Muninn on it and nothing to boot them.
+    """
+    src = the_loader()
+    if src is None:
+        sys.exit("no UEFI loader in target/ - run `cargo run -p xtask` first")
+    folder = os.path.join(stick, "EFI", "BOOT")
+    dst = os.path.join(folder, "BOOTX64.EFI")
+    want = digest(src)
+    if os.path.exists(dst) and digest(dst) == want:
+        print(f"  {'EFI/BOOT/BOOTX64.EFI':<16} already current")
+        return
+    os.makedirs(folder, exist_ok=True)
+    shutil.copyfile(src, dst)
+    if digest(dst) != want:
+        sys.exit("BOOTX64.EFI copied but does not match - bad write")
+    print(f"  {'EFI/BOOT/BOOTX64.EFI':<16} copied, {os.path.getsize(dst)} bytes - the stick boots")
+
+
+# The last wallpaper made, kept beside the build by tools/wallpaper.py.
+WALLPAPER = os.path.join(ROOT, "target", "WALLPAPR.RAW")
+
+
+def keep_wallpaper(stick):
+    """The desktop's picture, if the stick has none.
+
+    A stick that already has one keeps it - choosing a picture is the
+    user's, and this only fills a gap. The picture comes from the copy
+    tools/wallpaper.py leaves in target/ each time it is run.
+    """
+    dst = os.path.join(stick, "WALLPAPR.RAW")
+    if os.path.exists(dst):
+        print(f"  {'WALLPAPR.RAW':<16} already there - kept")
+        return
+    if not os.path.exists(WALLPAPER):
+        print(f"  {'WALLPAPR.RAW':<16} none made yet - the desktop will be plain; "
+              "tools/wallpaper.py <picture> makes one")
+        return
+    want = digest(WALLPAPER)
+    shutil.copyfile(WALLPAPER, dst)
+    if digest(dst) != want:
+        sys.exit("WALLPAPR.RAW copied but does not match - bad write")
+    print(f"  {'WALLPAPR.RAW':<16} copied, {os.path.getsize(dst)} bytes")
 
 
 def main():
@@ -276,6 +342,10 @@ def main():
     if not firmware.stage(stick, quiet=True):
         sys.exit("the firmware did not stage - the stick is not bootable for "
                  "the GPU work")
+
+    # What makes a stick a boot stick rather than a folder of files.
+    make_bootable(stick)
+    keep_wallpaper(stick)
 
     print(f"{changed} file(s) updated, all verified")
     print(f"staged build:   {stamp}")

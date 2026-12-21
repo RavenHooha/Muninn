@@ -14,6 +14,7 @@ Header, sixteen bytes: b"MNWP", width u32 LE, height u32 LE, four
 bytes of zero. Then height rows of width BGRA pixels, no padding.
 """
 
+import os
 import struct
 import sys
 
@@ -50,6 +51,17 @@ def main() -> int:
     at = (16 * w + 16) * 4
     corner = struct.unpack_from("<I", body, at)[0]
     print(f"wrote {out}: {w}x{h}, {16 + len(body)} bytes")
+
+    # And a copy beside the build, so tools/stick.py can give the same
+    # picture to a stick that has none.
+    keep = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "target", "WALLPAPR.RAW")
+    if os.path.abspath(out) != os.path.abspath(keep):
+        os.makedirs(os.path.dirname(keep), exist_ok=True)
+        with open(keep, "wb") as f:
+            f.write(b"MNWP" + struct.pack("<IIi", w, h, 0))
+            f.write(body)
+        print(f"kept a copy at {os.path.relpath(keep)} for tools/stick.py")
     print(f"corner (16,16) = {corner:#010x} - the witnesses' expectation")
     return 0
 
