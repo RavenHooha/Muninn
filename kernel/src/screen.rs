@@ -803,6 +803,14 @@ pub fn abandon_window() {
     WINDOWED.store(false, core::sync::atomic::Ordering::Release);
 }
 
+/// The console's framebuffer description, for a session canvas that
+/// wants the same pixel format without constructing the bootloader's
+/// non-exhaustive struct from scratch.
+pub fn console_info() -> Option<FrameBufferInfo> {
+    let _np = crate::thread::NoPreempt::new();
+    SCREEN.lock().as_ref().map(|s| s.info)
+}
+
 /// The console's live pixels, for whoever maps them into a GPU address
 /// space. Takes the screen lock briefly; never call it while printing.
 pub fn console_surface() -> Option<(usize, u32, u32, u32)> {

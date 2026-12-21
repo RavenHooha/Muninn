@@ -48,18 +48,27 @@ impl Shell {
         if self.autorun(table, ctx) {
             return;
         }
+        self.run_at(table, ctx, 0);
+    }
+
+    /// The same prompt, bound to a terminal: input from that
+    /// session's queue, echo through the calling thread's binding.
+    /// The console is session 0; its input falls back to the
+    /// hardware until the desktop routes keys.
+    pub fn run_at(&mut self, table: &[Command], ctx: &mut Ctx,
+                  session: usize) {
         crate::serial_print!("\n{}", PROMPT);
-        crate::screen::_print(format_args!("{}", PROMPT));
+        crate::terminal::print(format_args!("{}", PROMPT));
 
         loop {
-            // Three sources. Serial is nothing on a machine with no
-            // port; the PS/2 controller is nothing on a laptop whose
-            // firmware does not emulate one; USB is nothing until the
-            // controller comes up. Taking all three means one shell
-            // works everywhere, and on the laptop this is really for,
-            // USB is the only one of them that answers.
-            let Some(ch) = crate::input::key() else {
-                core::hint::spin_loop();
+            // Three sources behind terminal::key for the console -
+            // serial, PS/2, USB - and the session queue for everyone
+            // else. Asleep between polls rather than spinning: a
+            // terminal that waits ought to cost nothing.
+            let Some(ch) = crate::terminal::key(session) else {
+                crate::thread::arm(crate::thread::Wait::Until(
+                    crate::time::cycles() + crate::time::ms(4)));
+                crate::thread::sleep();
                 continue;
             };
 
@@ -75,7 +84,7 @@ impl Shell {
                         }
                     }
                     crate::serial_print!("{}", PROMPT);
-                    crate::screen::_print(format_args!("{}", PROMPT));
+                    crate::terminal::print(format_args!("{}", PROMPT));
                 }
                 '\x1b' => {
                     crate::serial_println!("");
@@ -86,7 +95,7 @@ impl Shell {
                     if self.line.pop().is_some() {
                         // Both outputs. The screen is the only one that
                         // exists on the machine this is for.
-                        crate::screen::backspace();
+                        crate::terminal::backspace();
                     }
                 }
                 c if self.line.len() < MAX => {
@@ -94,7 +103,7 @@ impl Shell {
                     // Echo, because nothing else will. There is no line
                     // discipline underneath this.
                     crate::serial_print!("{}", c);
-                    crate::screen::_print(format_args!("{}", c));
+                    crate::terminal::print(format_args!("{}", c));
                 }
                 _ => {}
             }

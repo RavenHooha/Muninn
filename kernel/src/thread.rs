@@ -238,6 +238,10 @@ pub struct Thread {
     pub kernel_stack: u64,
     /// What this thread was handed when it was spawned.
     pub start_arg: u64,
+    /// Which terminal this thread's prints land on: 0 is the kernel
+    /// console, 1.. are session canvases. Inherited by nobody -
+    /// every thread starts at 0 and a session shell binds itself.
+    pub terminal: u8,
     /// Its own thread block, or zero to use the process's.
     pub teb: u64,
     /// Where the kernel was when this thread went into ring 3.
@@ -277,6 +281,7 @@ impl Thread {
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
             start_arg: 0,
+            terminal: 0,
             teb: 0,
             return_rsp: 0,
             vectors: VectorState::new(),
@@ -323,6 +328,7 @@ impl Thread {
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
             start_arg: 0,
+            terminal: 0,
             teb: 0,
             return_rsp: 0,
             vectors: VectorState::new(),
@@ -582,6 +588,33 @@ pub fn start_arg() -> u64 {
     unsafe {
         let t = threads();
         t.list[t.current].as_ref().map(|th| th.start_arg).unwrap_or(0)
+    }
+}
+
+/// Binds the current thread's prints to a terminal.
+pub fn set_terminal(t: u8) {
+    unsafe {
+        let th = threads();
+        let current = th.current;
+        if let Some(me) = th.list[current].as_mut() {
+            me.terminal = t;
+        }
+    }
+}
+
+/// Where the current thread's prints land. Zero - the kernel console -
+/// unless the thread bound itself to a session. Zero, too, before
+/// there is a scheduler to ask: the earliest prints of a boot happen
+/// long before threads exist, and the console is the only place they
+/// could mean.
+pub fn terminal() -> u8 {
+    if !ready() {
+        return 0;
+    }
+    unsafe {
+        let th = threads();
+        let current = th.current;
+        th.list[current].as_ref().map_or(0, |me| me.terminal)
     }
 }
 

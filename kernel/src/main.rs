@@ -105,6 +105,7 @@ pub mod syscall;
 pub mod tls;
 pub mod trace;
 pub mod trial;
+mod terminal;
 mod thread;
 pub mod serial;
 pub mod time;

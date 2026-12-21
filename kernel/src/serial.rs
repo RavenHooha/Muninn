@@ -68,7 +68,9 @@ pub fn _both(args: fmt::Arguments) {
     // sequence in one place rather than three steps a caller has to get
     // right. It was spelled out here before, and the step that mattered
     // was happening inside `_print` in the wrong order anyway.
-    crate::screen::_print(args);
+    // Routed by the calling thread's terminal binding: the console
+    // for almost everything, a session's canvas for a session shell.
+    crate::terminal::print(args);
     _print(args);
     log(args);
 }

@@ -85,18 +85,47 @@ fn pane_cmd(words: &[&str], _: &mut Ctx) {
                     slots hold.", PANES_MOST);
                 return;
             }
+            // The next session that has a canvas and no pane on it.
+            // A session once opened persists; a new pane on it is a
+            // reattachment, text and all.
+            let mut chosen = None;
+            for sid in 1..=crate::terminal::EXTRA {
+                if !crate::terminal::ready(sid - 1) {
+                    continue;
+                }
+                if held.iter().any(|p| p.session as usize == sid) {
+                    continue;
+                }
+                chosen = Some(sid);
+                break;
+            }
+            let Some(sid) = chosen else {
+                crate::println!("  no session is free - every canvas \
+                    is either on the glass already or was never \
+                    carved this boot.");
+                return;
+            };
             let top = *held.last().unwrap();
             let p = Pane {
                 x: top.x + 64,
                 y: (top.y + 64).max(PANE_TITLE),
                 w: (top.w * 3 / 4).max(PANE_MIN_W),
                 h: (top.h * 3 / 4).max(PANE_MIN_H),
+                session: sid as u8,
             };
             held.push(p);
             drop(held);
             panes_bump();
-            crate::println!("  a new pane, {}x{} at ({}, {}), on \
-                top and focused.", p.w, p.h, p.x, p.y);
+            if !crate::terminal::live(sid - 1) {
+                crate::terminal::set_live(sid - 1);
+                crate::thread::spawn_with("session", session_shell,
+                                          sid as u64);
+                crate::println!("  session {}: its own shell, its own \
+                    text, on top and focused.", sid);
+            } else {
+                crate::println!("  session {} reattached, on top and \
+                    focused.", sid);
+            }
         }
         Some("close") => {
             let mut held = PANES.lock();
@@ -118,6 +147,32 @@ fn pane_cmd(words: &[&str], _: &mut Ctx) {
                     if i + 1 == held.len() { " - focused" } else { "" });
             }
         }
+    }
+}
+
+/// A session's shell: the same prompt and the same table, bound to
+/// its own canvas and its own key queue. It never exits - a session
+/// outlives its panes, like the text it holds.
+extern "C" fn session_shell() -> ! {
+    let id = crate::thread::start_arg() as usize;
+    crate::thread::set_terminal(id as u8);
+    crate::println!("Muninn session {}. One machine, another \
+        prompt.", id);
+    let mut mapper = unsafe {
+        crate::memory::page_table(crate::memory::phys_offset())
+    };
+    let mut frames = crate::memory::GlobalFrames;
+    let mut ctx = crate::shell::Ctx {
+        mapper: &mut mapper,
+        frames: &mut frames,
+        cores: crate::thread::cores_ready() as u32,
+        scratch: None,
+    };
+    loop {
+        let mut shell = crate::shell::Shell::new();
+        shell.run_at(TABLE, &mut ctx, id);
+        crate::println!("  a session has nowhere to exit to; its \
+            prompt returns.");
     }
 }
 
@@ -179,8 +234,13 @@ fn desktop_cmd(_: &[&str], _: &mut Ctx) {
     // The top pane, because it is the one nothing covers.
     let (wx, wy, deep_enough) = {
         let held = PANES.lock();
-        let Some(p) = held.last().copied() else {
-            crate::println!("  no panes; nothing to witness through.");
+        // The topmost pane that shows the console, since that is
+        // where the square was blitted. A session pane on top of it
+        // can still cover the spot; the autorun's single pane cannot.
+        let Some(p) = held.iter().rev().find(|p| p.session == 0)
+            .copied() else {
+            crate::println!("  no pane shows the console; nothing to \
+                witness through.");
             return;
         };
         ((p.x + 132) as u64,
@@ -7258,6 +7318,10 @@ struct ChannelMemory {
     /// The file's bytes, held for as long as the card's mapping of
     /// them exists.
     wallpaper_pages: Option<crate::screen::Pages>,
+    /// The extra sessions: (canvas va, staging va) per session whose
+    /// surface was carved and mapped. The canvas pages themselves are
+    /// leaked into 'static and adopted by the terminal module.
+    sessions: [Option<(u64, u64)>; crate::terminal::EXTRA],
 }
 
 /// Where in the card's address space the context buffers are seen.
@@ -7299,6 +7363,15 @@ const WALLPAPER_VA: u64 = 0xc0_0000_0000;
 /// A screen's worth of the card's memory holding the wallpaper, where
 /// the sampler reads it every composed frame.
 const WALLPAPER_VRAM_VA: u64 = 0xd0_0000_0000;
+/// The extra sessions' canvases, read-only host pages like the
+/// console's shadow, one slot of address space per session.
+const fn session_va(i: usize) -> u64 {
+    0xe0_0000_0000 + i as u64 * 0x1_0000_0000
+}
+/// And their staging surfaces in the card's own memory.
+const fn session_staging_va(i: usize) -> u64 {
+    0xe8_0000_0000 + i as u64 * 0x1_0000_0000
+}
 
 /// What the render target is filled with before the clear, so a
 /// readback can tell a cleared pixel from an untouched one. Not a
@@ -7615,6 +7688,8 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     let mut staging = None;
     let mut wallpaper: Option<(u64, u64, u32)> = None;
     let mut wallpaper_pages: Option<crate::screen::Pages> = None;
+    let mut sessions: [Option<(u64, u64)>; crate::terminal::EXTRA] =
+        [None; crate::terminal::EXTRA];
     let mut texture_slot: Option<(u64, u64)> = None;
     let mut quad_shaders: Option<(u64, u64)> = None;
     let mut col_shaders: Option<(u64, u64)> = None;
@@ -8014,6 +8089,76 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                 }
             }
         }
+
+        // ---- the extra sessions' canvases ---------------------------
+        //
+        // Carved now because mappings are made now: each session is a
+        // screen-sized heap surface the GPU reads like the console's
+        // shadow, plus a staging surface in video memory. The pages
+        // are leaked into 'static and handed to the terminal module,
+        // which draws a whole Screen over them - same glyphs, same
+        // pixel format, its own prompt.
+        if let Some((_, pitch, _, sh)) = scanout {
+            use x86_64::structures::paging::Translate;
+            for i in 0..crate::terminal::EXTRA {
+                let bytes = pitch as usize * sh as usize;
+                let mut held = crate::screen::Pages::zeroed(bytes);
+                let addr = held.addr();
+                let mut ok = true;
+                let mut page = 0u64;
+                while (page * 4096) < bytes as u64 {
+                    let virt = x86_64::VirtAddr::new(
+                        addr as u64 + page * 4096);
+                    match mapper.translate_addr(virt) {
+                        Some(phys) => ok &= tables.map(
+                            session_va(i) + page * 4096, phys.as_u64(),
+                            crate::nvmmu::Aperture::SystemCoherent,
+                            false, false, &mut place),
+                        None => ok = false,
+                    }
+                    if !ok {
+                        break;
+                    }
+                    page += 1;
+                }
+                let vram = if ok {
+                    carve.take(bytes as u64, 0x1000, "a session staging \
+                        surface")
+                } else {
+                    None
+                };
+                let Some(at) = vram else {
+                    crate::println!("    session {} has no surface; \
+                        its pane will refuse.", i + 1);
+                    continue;
+                };
+                let mut held_map = true;
+                for p in 0..((bytes as u64 + 0xfff) / 0x1000) {
+                    if !tables.map(session_staging_va(i) + p * 0x1000,
+                                   at + p * 0x1000,
+                                   crate::nvmmu::Aperture::Video,
+                                   true, false, &mut place) {
+                        held_map = false;
+                        break;
+                    }
+                }
+                if !held_map {
+                    continue;
+                }
+                sessions[i] = Some((session_va(i), session_staging_va(i)));
+                // The buffer becomes the session's framebuffer, for
+                // as long as the machine runs.
+                let fb: &'static mut [u8] = unsafe {
+                    core::slice::from_raw_parts_mut(addr as *mut u8,
+                                                    bytes)
+                };
+                core::mem::forget(held);
+                crate::terminal::adopt(i, fb);
+                crate::println!("    session {}: a canvas at {:#x}, \
+                    staging at {:#x}", i + 1, session_va(i),
+                    session_staging_va(i));
+            }
+        }
     }
 
     // And now the step four boots went without, which cost each of
@@ -8088,6 +8233,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         console,
         wallpaper,
         wallpaper_pages,
+        sessions,
         context: gr_entries,
     })
 }
@@ -9909,12 +10055,6 @@ struct Rig {
     a_payload_at: usize,
     b_payload_at: usize,
     present_payloads: [usize; 2],
-    /// Push A without the border - the resident desktop draws frames
-    /// around panes instead, so its background pass is just the
-    /// staging copy and the wallpaper. Same stage and acquire
-    /// offsets; its own report offset.
-    push_a_lean: Vec<u32>,
-    al_payload_at: usize,
     /// What the per-frame pane streams need that only build knew:
     /// the shaders' addresses and the texture page.
     cv_va: u64,
@@ -9924,6 +10064,14 @@ struct Rig {
     tex_va: u64,
     tic_limit: u32,
     gr: u32,
+    /// Whether an image rode in - the background stream draws it or
+    /// the gradient accordingly.
+    wallpapered: bool,
+    /// Per extra session: the descriptor handle's offset in the
+    /// texture page, and the (canvas, staging) pair the copy engine
+    /// moves each composed frame the session is visible.
+    session_desc: [Option<u64>; crate::terminal::EXTRA],
+    session_blit: [Option<(u64, u64)>; crate::terminal::EXTRA],
     head: Option<u64>,
     cx: i32,
     cy: i32,
@@ -10009,6 +10157,34 @@ impl Rig {
             {
                 return RigBuild::Broken;
             }
+        }
+
+        // The sessions' TICs, pool entries 6 and 7, and their handle
+        // words: each names a session's staging surface, same shape
+        // as the console's.
+        let mut session_desc: [Option<u64>; crate::terminal::EXTRA] =
+            [None; crate::terminal::EXTRA];
+        let mut session_blit: [Option<(u64, u64)>;
+                               crate::terminal::EXTRA] =
+            [None; crate::terminal::EXTRA];
+        for (i, slot) in memory.sessions.iter().enumerate() {
+            let Some((canvas_va, stage_va)) = *slot else { continue };
+            let stic = tex::tic_2d_linear_bgra(stage_va, sc_w, sc_h,
+                                               con_pitch);
+            let mut e = [0u8; 32];
+            for (n, w) in stic.iter().enumerate() {
+                e[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let entry_at = tex_phys + 0x40000 + (6 + i as u64) * 32;
+            let handle_at = tex_phys + 0x40c00 + i as u64 * 0x80;
+            if !crate::gsp::regs::pramin::write(card, entry_at, &e)
+                || !crate::gsp::regs::pramin::write(
+                    card, handle_at, &(6 + i as u32).to_le_bytes())
+            {
+                return RigBuild::Broken;
+            }
+            session_desc[i] = Some(0x40c00 + i as u64 * 0x80);
+            session_blit[i] = Some((canvas_va, stage_va));
         }
 
         // The wallpaper's TIC, pool entry 5, naming the video-memory
@@ -10098,7 +10274,13 @@ impl Rig {
                 + shared_page::DRAW_SEMAPHORE_AT,
             payload: 0,
         };
-        let tic_limit = if memory.wallpaper.is_some() { 5 } else { 4 };
+        let tic_limit = if memory.sessions.iter().any(Option::is_some) {
+            7
+        } else if memory.wallpaper.is_some() {
+            5
+        } else {
+            4
+        };
         let texq = |vb_at: u64, desc_off: u64, blend: bool,
                     sem_at: u64| {
             draw::TexturedQuad {
@@ -10162,21 +10344,6 @@ impl Rig {
                       shared_page::SCANOUT_DRAW_SEMAPHORE_AT)));
         }
         let b_payload_at = push_b.len() - 2;
-        let mut push_a_lean = gpfifo::ce_blit(
-            ce, con_va, staging_va, con_pitch, con_h,
-            memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0)
-            .to_vec();
-        push_a_lean.extend_from_slice(&gpfifo::acquire(
-            memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0));
-        if memory.wallpaper.is_some() {
-            push_a_lean.extend_from_slice(&draw::textured(
-                &texq(shared_page::VERTEX6_AT, 0x40b80, false,
-                      shared_page::DRAW_SEMAPHORE_AT)));
-        } else {
-            push_a_lean.extend_from_slice(&draw::coloured(
-                &col(shared_page::VERTEX4_AT)));
-        }
-        let al_payload_at = push_a_lean.len() - 2;
         let mut present = gpfifo::acquire(
             memory.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT, 0)
             .to_vec();
@@ -10185,7 +10352,7 @@ impl Rig {
             memory.shared_va + shared_page::DANCE_SEMAPHORE_AT, 0));
         let present_payloads = [3usize, 6 + 14];
         if push_a.len() * 4 > 2048 || push_b.len() * 4 > 2048
-            || push_a_lean.len() * 4 > 2048 || present.len() * 4 > 256
+            || present.len() * 4 > 256
         {
             crate::println!("      a push outgrew its slice; the desktop \
                 stays a sketch.");
@@ -10225,9 +10392,11 @@ impl Rig {
             push_a, push_b, present,
             a_stage_payload_at, a_acquire_payload_at, a_payload_at,
             b_payload_at, present_payloads,
-            push_a_lean, al_payload_at,
             cv_va, cf_va, qv_va, qf_va, tex_va, tic_limit,
             gr: gr_class_engine,
+            wallpapered: memory.wallpaper.is_some(),
+            session_desc,
+            session_blit,
             head,
             cx: sc_w as i32 / 2,
             cy: sc_h as i32 / 2,
@@ -10302,6 +10471,27 @@ impl Rig {
             x0, y0, 0.0, v0,  x1, y0, u1, v0,  x0, y1, 0.0, 1.0,
             x1, y0, u1, v0,  x1, y1, u1, 1.0,  x0, y1, 0.0, 1.0,
         ]);
+    }
+
+    /// One staging copy's stream: a session's canvas - or the
+    /// console's shadow - into its video-memory surface.
+    fn blit_stream(&self, src: u64, dst: u64, payload: u32) -> Vec<u32> {
+        crate::gsp::gpfifo::ce_blit(
+            self.ce, src, dst, self.con_pitch, self.con_h,
+            self.shared_va + shared_page::CLEAR_SEMAPHORE_AT, payload)
+            .to_vec()
+    }
+
+    /// The background: the wallpaper image, or the gradient.
+    fn background_stream(&self) -> Vec<u32> {
+        if self.wallpapered {
+            self.textured_stream(shared_page::VERTEX6_AT, 0x40b80,
+                                 false,
+                                 shared_page::DRAW_SEMAPHORE_AT)
+        } else {
+            self.coloured_stream(shared_page::VERTEX4_AT,
+                                 shared_page::DRAW_SEMAPHORE_AT)
+        }
     }
 
     /// One coloured quad's stream, for a pane's frame. The same
@@ -10589,6 +10779,9 @@ struct Pane {
     y: i32,
     w: i32,
     h: i32,
+    /// Which terminal the pane shows: 0 the console, 1.. a session
+    /// with its own canvas and its own shell.
+    session: u8,
 }
 
 /// How many panes fit: the vertex slots and the push budget both say
@@ -10651,6 +10844,7 @@ fn the_resident_desktop(rig: &mut Rig) {
                 y: rig.sc_h as i32 * 85 / 1000,
                 w: rig.sc_w as i32 * 84 / 100,
                 h: rig.sc_h as i32 * 83 / 100,
+                session: 0,
             });
         }
     }
@@ -10686,9 +10880,27 @@ fn the_resident_desktop(rig: &mut Rig) {
     let mut drag: Option<Drag> = None;
     let mut was_left = false;
 
+    let mut last_sgen = u64::MAX;
     while DESKTOP_RUN.load(Ordering::Acquire) {
+        // Keys go to the focused pane's session - the compositor
+        // owns stacking, so it owns focus, so it routes input. The
+        // console shell stopped reading the hardware the moment
+        // DESKTOP_RUN went up, and reads its queue like everyone
+        // else.
+        {
+            let mut sid = usize::MAX;
+            while let Some(ch) = crate::input::key() {
+                if sid == usize::MAX {
+                    sid = PANES.lock().last()
+                        .map_or(0, |p| p.session as usize);
+                }
+                crate::terminal::push(sid, ch);
+            }
+        }
         let gen = crate::screen::GENERATION.load(Ordering::Acquire);
         let pgen = PANES_GEN.load(Ordering::Acquire);
+        let sgen = crate::terminal::GEN.iter()
+            .fold(0u64, |a, g| a.wrapping_add(g.load(Ordering::Acquire)));
         let report = rig.cursor();
         if rig.mouse {
             match (report.is_some(), starved_since) {
@@ -10770,7 +10982,9 @@ fn the_resident_desktop(rig: &mut Rig) {
         }
         was_left = left;
 
-        if gen == last_gen && pgen == last_pgen && !moved && !dragged {
+        if gen == last_gen && pgen == last_pgen && sgen == last_sgen
+            && !moved && !dragged
+        {
             crate::thread::arm(crate::thread::Wait::Until(
                 crate::time::cycles() + crate::time::ms(4)));
             crate::thread::sleep();
@@ -10778,6 +10992,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         }
         last_gen = gen;
         last_pgen = pgen;
+        last_sgen = sgen;
         frame = frame.wrapping_add(1);
         let payload = match 0xde51_0000u32.wrapping_add(frame) {
             0 => 1,
@@ -10802,10 +11017,16 @@ fn the_resident_desktop(rig: &mut Rig) {
             let at = shared_page::PANE_VERTS_AT
                 + i as u64 * shared_page::PANE_VERT_STRIDE;
             rig.pane_verts(at, p, i + 1 == shown);
+            // The console's descriptor, or the pane's session's.
+            let desc = match p.session as usize {
+                0 => 0x40b00,
+                n => rig.session_desc.get(n - 1).copied().flatten()
+                    .unwrap_or(0x40b00),
+            };
             push.extend_from_slice(&rig.coloured_stream(
                 at, shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
             push.extend_from_slice(&rig.textured_stream(
-                at + 120, 0x40b00, false,
+                at + 120, desc, false,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
         }
         if rig.mouse {
@@ -10824,19 +11045,43 @@ fn the_resident_desktop(rig: &mut Rig) {
             return;
         }
 
-        // Background: the staging copy and the wallpaper. Same stage
-        // and acquire offsets as the full push A, by construction.
-        let (sa, aa, ra) = (rig.a_stage_payload_at,
-                            rig.a_acquire_payload_at,
-                            rig.al_payload_at);
-        rig.push_a_lean[sa] = payload;
-        rig.push_a_lean[aa] = payload;
-        rig.push_a_lean[ra] = payload;
-        let a = core::mem::take(&mut rig.push_a_lean);
-        let ok_a = rig.fire(&a, shared_page::DRAW_PUSH_AT,
-                            shared_page::DRAW_SEMAPHORE_AT, payload);
-        rig.push_a_lean = a;
-        if !ok_a {
+        // Background: one staging copy per session on the glass -
+        // the copy engine runs them in order, so only the last
+        // carries the payload the acquire waits on - then the
+        // wallpaper.
+        let mut sources: Vec<(u64, u64)> = Vec::new();
+        for p in panes.iter().take(shown) {
+            let pair = match p.session as usize {
+                0 => Some((rig.con_va, rig.staging_va)),
+                n => rig.session_blit.get(n - 1).copied().flatten(),
+            };
+            if let Some(pair) = pair {
+                if !sources.contains(&pair) {
+                    sources.push(pair);
+                }
+            }
+        }
+        let mut pa: Vec<u32> = Vec::with_capacity(512);
+        let n_src = sources.len();
+        for (k, (src, dst)) in sources.into_iter().enumerate() {
+            let pay = if k + 1 == n_src { payload } else { 0 };
+            pa.extend_from_slice(&rig.blit_stream(src, dst, pay));
+        }
+        pa.extend_from_slice(&crate::gsp::gpfifo::acquire(
+            rig.shared_va + shared_page::CLEAR_SEMAPHORE_AT, payload));
+        pa.extend_from_slice(&rig.background_stream());
+        let pa_report = pa.len() - 2;
+        pa[pa_report] = payload;
+        if pa.len() * 4 > 2048 {
+            crate::screen::windowed(false);
+            crate::println!("  the background pass outgrew its slice \
+                - {} words. The desktop stops rather than submit a \
+                truncated frame.", pa.len());
+            DESKTOP_RUN.store(false, Ordering::Release);
+            return;
+        }
+        if !rig.fire(&pa, shared_page::DRAW_PUSH_AT,
+                     shared_page::DRAW_SEMAPHORE_AT, payload) {
             desktop_frame_failed(rig, frame, "composed");
             return;
         }
@@ -10866,6 +11111,12 @@ fn desktop_frame_failed(rig: &Rig, frame: u32, what: &str) {
     what_the_mmu_faulted_on(&rig.card);
 }
 
+/// Whether the desktop is pumping keys into session queues - the
+/// terminal module asks before falling back to the raw hardware.
+pub fn desktop_routes_input() -> bool {
+    DESKTOP_RUN.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// The panic handler's hook: stop the compositor without waiting on
 /// it. The screen's own `abandon_window` runs beside this.
 pub fn desktop_halt() {
@@ -10886,6 +11137,10 @@ pub fn desktop_shutdown() {
     if DESKTOP.lock().is_none() {
         return;
     }
+    // Whoever typed poweroff - a session shell included - reports to
+    // the console from here on: the canvases are about to stop being
+    // presented, and the teardown's account belongs on the glass.
+    crate::thread::set_terminal(0);
     DESKTOP_RUN.store(false, Ordering::Release);
     let began = crate::time::cycles();
     while !DESKTOP_STOPPED.load(Ordering::Acquire)
