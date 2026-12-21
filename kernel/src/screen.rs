@@ -109,11 +109,11 @@ impl Pages {
         Pages { ptr: core::ptr::null_mut(), len: 0 }
     }
 
-    fn zeroed(len: usize) -> Self {
+    pub fn zeroed(len: usize) -> Self {
         let layout =
             core::alloc::Layout::from_size_align(len.max(1), 4096).unwrap();
         let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
-        assert!(!ptr.is_null(), "no memory for the console shadow");
+        assert!(!ptr.is_null(), "no memory for a page buffer");
         Pages { ptr, len }
     }
 

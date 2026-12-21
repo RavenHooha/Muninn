@@ -127,7 +127,8 @@ fn desktop_cmd(_: &[&str], _: &mut Ctx) {
     };
     let composed = after > before;
     let red_ok = close(witness, 0xffff_0000);
-    let corner_ok = close(corner, 0xff0a_0f1f);
+    let corner_ok = close(corner,
+                          DESKTOP_CORNER.load(Ordering::Acquire));
     crate::println!("  {} frame(s) composed, {} of them since a red \
         square went into the shadow just now; the square reads \
         {:#010x} off the glass, the wallpaper corner {:#010x}.",
@@ -7164,6 +7165,14 @@ struct ChannelMemory {
     /// The staging surface the copy engine fills from the shadow, in
     /// the card's memory where the sampler is at home.
     staging: Option<u64>,
+    /// The wallpaper, when WALLPAPR.RAW was on the boot volume at
+    /// panel size: the file's pages mapped for the card, the video
+    /// memory carved for the sampler's copy, and the corner pixel the
+    /// witnesses will expect - (file va, video va, corner).
+    wallpaper: Option<(u64, u64, u32)>,
+    /// The file's bytes, held for as long as the card's mapping of
+    /// them exists.
+    wallpaper_pages: Option<crate::screen::Pages>,
 }
 
 /// Where in the card's address space the context buffers are seen.
@@ -7199,6 +7208,12 @@ const CONSOLE_VA: u64 = 0xa0_0000_0000;
 /// engine fills it from the console's shadow each frame, and the
 /// sampler reads it at video-memory speed.
 const STAGING_VA: u64 = 0xb0_0000_0000;
+/// The wallpaper file's pages, read-only to the card: the source of
+/// one staging copy at rig build, never read again after it.
+const WALLPAPER_VA: u64 = 0xc0_0000_0000;
+/// A screen's worth of the card's memory holding the wallpaper, where
+/// the sampler reads it every composed frame.
+const WALLPAPER_VRAM_VA: u64 = 0xd0_0000_0000;
 
 /// What the render target is filled with before the clear, so a
 /// readback can tell a cleared pixel from an untouched one. Not a
@@ -7501,6 +7516,8 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     let mut compute_slot: Option<(u64, u64)> = None;
     let mut back = None;
     let mut staging = None;
+    let mut wallpaper: Option<(u64, u64, u32)> = None;
+    let mut wallpaper_pages: Option<crate::screen::Pages> = None;
     let mut texture_slot: Option<(u64, u64)> = None;
     let mut quad_shaders: Option<(u64, u64)> = None;
     let mut col_shaders: Option<(u64, u64)> = None;
@@ -7809,6 +7826,97 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                     TEXTURE_VA);
             }
         }
+
+        // ---- the wallpaper ------------------------------------------
+        //
+        // Read off the boot volume, if anyone put one there. The file
+        // is raw BGRA at panel size under a sixteen-byte header,
+        // written by tools/wallpaper.py on the other machine - this
+        // kernel decodes nothing. Its pages are mapped read-only the
+        // way the console's shadow is, a screen's worth of video
+        // memory is carved beside the staging surface, and the rig
+        // copies it across once when it builds. Absent, malformed or
+        // the wrong size, the gradient stands and nothing else cares.
+        if let Some((_, _, sw, sh)) = scanout {
+            if let Some(raw) = crate::vfs::read("WALLPAPR.RAW") {
+                let ok_head = raw.len() >= 16 && raw[..4] == *b"MNWP";
+                let (fw, fh) = if ok_head {
+                    (u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                     u32::from_le_bytes(raw[8..12].try_into().unwrap()))
+                } else {
+                    (0, 0)
+                };
+                let body = fw as usize * fh as usize * 4;
+                if ok_head && fw == sw && fh == sh
+                    && raw.len() >= 16 + body
+                {
+                    use x86_64::structures::paging::Translate;
+                    let mut held =
+                        crate::screen::Pages::zeroed(body);
+                    held[..body]
+                        .copy_from_slice(&raw[16..16 + body]);
+                    let corner = u32::from_le_bytes(
+                        held[(16 * fw as usize + 16) * 4..][..4]
+                            .try_into().unwrap());
+                    let mut ok = true;
+                    let mut page = 0u64;
+                    while (page * 4096) < body as u64 {
+                        let virt = x86_64::VirtAddr::new(
+                            held.addr() as u64 + page * 4096);
+                        match mapper.translate_addr(virt) {
+                            Some(phys) => ok &= tables.map(
+                                WALLPAPER_VA + page * 4096,
+                                phys.as_u64(),
+                                crate::nvmmu::Aperture::SystemCoherent,
+                                false, false, &mut place),
+                            None => ok = false,
+                        }
+                        if !ok {
+                            break;
+                        }
+                        page += 1;
+                    }
+                    let vram = if ok {
+                        carve.take(body as u64, 0x1000, "the wallpaper")
+                    } else {
+                        None
+                    };
+                    if let Some(at) = vram {
+                        let mut held_map = true;
+                        for p in 0..((body as u64 + 0xfff) / 0x1000) {
+                            if !tables.map(
+                                WALLPAPER_VRAM_VA + p * 0x1000,
+                                at + p * 0x1000,
+                                crate::nvmmu::Aperture::Video,
+                                true, false, &mut place)
+                            {
+                                held_map = false;
+                                break;
+                            }
+                        }
+                        if held_map {
+                            wallpaper = Some((WALLPAPER_VA,
+                                              WALLPAPER_VRAM_VA,
+                                              corner));
+                            wallpaper_pages = Some(held);
+                            crate::println!("    a wallpaper - {}x{}, \
+                                {} pages off the boot volume - mapped \
+                                at {:#x}, with video memory for it at \
+                                {:#x}", fw, fh, page, WALLPAPER_VA,
+                                WALLPAPER_VRAM_VA);
+                        }
+                    }
+                    if wallpaper.is_none() {
+                        crate::println!("    the wallpaper would not \
+                            map; the gradient stands.");
+                    }
+                } else {
+                    crate::println!("    WALLPAPR.RAW is on the volume \
+                        but it is not {}x{} raw BGRA under a MNWP \
+                        header; the gradient stands.", sw, sh);
+                }
+            }
+        }
     }
 
     // And now the step four boots went without, which cost each of
@@ -7880,6 +7988,8 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         quad_shaders,
         col_shaders,
         console,
+        wallpaper,
+        wallpaper_pages,
         context: gr_entries,
     })
 }
@@ -7954,6 +8064,9 @@ mod shared_page {
     /// mapping probe - in this page because this page is proven
     /// writable, which the first probe's destination was not.
     pub const PROBE_AT: u64 = 2688;
+    /// The wallpaper image's six (x,y,u,v) vertices - the full
+    /// screen, so the sampler reads the picture texel for pixel.
+    pub const VERTEX6_AT: u64 = 2816;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -9759,6 +9872,26 @@ impl Rig {
             }
         }
 
+        // The wallpaper's TIC, pool entry 5, naming the video-memory
+        // copy the build makes below. Panel-sized, so the sampler
+        // reads it texel for pixel; BGRA like everything scanned out.
+        if let Some((_, vram_va, _)) = memory.wallpaper {
+            let wtic = tex::tic_2d_linear_bgra(vram_va, sc_w, sc_h,
+                                               sc_w * 4);
+            let mut e3 = [0u8; 32];
+            for (n, w) in wtic.iter().enumerate() {
+                e3[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            if !crate::gsp::regs::pramin::write(card,
+                                                tex_phys + 0x400a0, &e3)
+                || !crate::gsp::regs::pramin::write(card,
+                                                    tex_phys + 0x40b80,
+                                                    &5u32.to_le_bytes())
+            {
+                return RigBuild::Broken;
+            }
+        }
+
         // The standing geometry: wallpaper, border, window. Only the
         // cursor's vertices move after this.
         let base = memory.shared.at.as_mut_ptr::<u8>();
@@ -9792,6 +9925,11 @@ impl Rig {
             -0.84,  0.83, 0.0, 1.0,   0.84, -0.83, 1.0, 0.0,
              0.84,  0.83, 1.0, 1.0,  -0.84,  0.83, 0.0, 1.0,
         ]);
+        write_floats(shared_page::VERTEX6_AT, &[
+            -1.0, -1.0, 0.0, 0.0,   1.0, -1.0, 1.0, 0.0,
+            -1.0,  1.0, 0.0, 1.0,   1.0, -1.0, 1.0, 0.0,
+             1.0,  1.0, 1.0, 1.0,  -1.0,  1.0, 0.0, 1.0,
+        ]);
 
         // The draws, built once. The wallpaper and border fill push A,
         // the window and pointer push B; the last stream of each
@@ -9821,7 +9959,9 @@ impl Rig {
                 + shared_page::DRAW_SEMAPHORE_AT,
             payload: 0,
         };
-        let texq = |vb_at: u64, desc_off: u64, blend: bool| {
+        let tic_limit = if memory.wallpaper.is_some() { 5 } else { 4 };
+        let texq = |vb_at: u64, desc_off: u64, blend: bool,
+                    sem_at: u64| {
             draw::TexturedQuad {
                 class_engine: gr_class_engine,
                 target: gpfifo::ClearTarget {
@@ -9845,10 +9985,9 @@ impl Rig {
                 tsc_pool_va: tex_va + 0x40100,
                 descriptor_va: tex_va + desc_off,
                 descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
-                tic_limit: 4,
+                tic_limit,
                 blend,
-                semaphore_va: memory.shared_va
-                    + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
+                semaphore_va: memory.shared_va + sem_at,
                 payload: 0,
             }
         };
@@ -9864,16 +10003,24 @@ impl Rig {
         push_a.extend_from_slice(&gpfifo::acquire(
             memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0));
         let a_acquire_payload_at = 17 + 3;
-        push_a.extend_from_slice(&draw::coloured(
-            &col(shared_page::VERTEX4_AT)));
+        if memory.wallpaper.is_some() {
+            push_a.extend_from_slice(&draw::textured(
+                &texq(shared_page::VERTEX6_AT, 0x40b80, false,
+                      shared_page::DRAW_SEMAPHORE_AT)));
+        } else {
+            push_a.extend_from_slice(&draw::coloured(
+                &col(shared_page::VERTEX4_AT)));
+        }
         push_a.extend_from_slice(&draw::coloured(
             &col(shared_page::VERTEX5_AT)));
         let a_payload_at = push_a.len() - 2;
-        let mut push_b = draw::textured(&texq(shared_page::VERTEX3_AT,
-                                              0x40b00, false)).to_vec();
+        let mut push_b = draw::textured(&texq(
+            shared_page::VERTEX3_AT, 0x40b00, false,
+            shared_page::SCANOUT_DRAW_SEMAPHORE_AT)).to_vec();
         if mouse {
             push_b.extend_from_slice(&draw::textured(
-                &texq(shared_page::VERTEX2_AT, 0x40a00, true)));
+                &texq(shared_page::VERTEX2_AT, 0x40a00, true,
+                      shared_page::SCANOUT_DRAW_SEMAPHORE_AT)));
         }
         let b_payload_at = push_b.len() - 2;
         let mut present = gpfifo::acquire(
@@ -9905,7 +10052,7 @@ impl Rig {
             }
         }
 
-        RigBuild::Ready(Rig {
+        let rig = Rig {
             card: crate::nvidia::Card { regs: card.regs,
                                         boot0: card.boot0 },
             shared_va: memory.shared_va,
@@ -9926,7 +10073,31 @@ impl Rig {
             head,
             cx: sc_w as i32 / 2,
             cy: sc_h as i32 / 2,
-        })
+        };
+
+        // The wallpaper's one staging copy: fifteen megabytes of
+        // picture across the bus, once, and the sampler never reaches
+        // into host memory for it again. The witnesses learn which
+        // corner colour to expect from the same breath.
+        use core::sync::atomic::Ordering;
+        if let Some((file_va, vram_va, corner)) = memory.wallpaper {
+            let up = gpfifo::ce_blit(
+                ce, file_va, vram_va, sc_w * 4, sc_h,
+                memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT,
+                0xd1a6_0003);
+            if !rig.fire(&up, shared_page::PUSH_AT,
+                         shared_page::CLEAR_SEMAPHORE_AT, 0xd1a6_0003) {
+                crate::println!("      the wallpaper would not copy \
+                    into the card. Asking the MMU:");
+                what_the_mmu_faulted_on(card);
+                return RigBuild::Broken;
+            }
+            DESKTOP_CORNER.store(corner, Ordering::Release);
+        } else {
+            DESKTOP_CORNER.store(0xff0a_0f1f, Ordering::Release);
+        }
+
+        RigBuild::Ready(rig)
     }
 
     /// Writes a push stream into its slice, points a fresh ring entry
@@ -10131,6 +10302,11 @@ static DESKTOP_STOPPED: core::sync::atomic::AtomicBool =
 /// liveness witness.
 static DESKTOP_FRAMES: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+/// What the wallpaper corner should read off the glass: the gradient's
+/// top colour, or pixel (16,16) of the loaded image. Set at rig build,
+/// read by the phase's verdict and the `desktop` command.
+static DESKTOP_CORNER: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0xff0a_0f1f);
 
 /// The compositor thread: picks up the rig built for it, puts the
 /// console in its window, and composes until told to stop.
@@ -10546,7 +10722,8 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
         d(0).abs() <= 3 && d(8).abs() <= 3 && d(16).abs() <= 3
     };
     let witness_ok = close(witness, 0xffff_0000);
-    let corner_ok = close(corner, 0xff0a_0f1f);
+    let corner_ok = close(corner, DESKTOP_CORNER.load(
+        core::sync::atomic::Ordering::Acquire));
     crate::println!("      {} frames in {} ms - {} a second. The red \
         square read back {:#010x} through the window; the wallpaper \
         corner {:#010x}.", FRAMES, elapsed_ms, fps,
