@@ -135,6 +135,7 @@ fn pane_cmd(words: &[&str], _: &mut Ctx) {
             held.push(p);
             drop(held);
             panes_bump();
+            fit_panes();
             if !crate::terminal::live(sid - 1) {
                 crate::terminal::set_live(sid - 1);
                 crate::thread::spawn_with("session", session_shell,
@@ -156,6 +157,7 @@ fn pane_cmd(words: &[&str], _: &mut Ctx) {
             held.pop();
             drop(held);
             panes_bump();
+            fit_panes();
             crate::println!("  the top pane is closed.");
         }
         _ => {
@@ -11237,6 +11239,30 @@ fn panes_bump() {
     PANES_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
 
+/// Gives every pane's surface the pane's own shape.
+///
+/// Called where geometry settles - when the desktop opens, when a
+/// pane is split or closed, and when a drag ends - and never
+/// per-frame, because reshaping mid-drag would rewrap the text under
+/// the hand holding the corner. A program's window keeps the size
+/// the program chose; the kernel does not reshape someone else's
+/// window out from under it.
+fn fit_panes() {
+    let panes: Vec<Pane> = PANES.lock().clone();
+    for p in panes {
+        let (w, h) = (p.w.max(0) as usize, p.h.max(0) as usize);
+        match p.session as usize {
+            0 => {
+                crate::screen::resize_console(w, h);
+            }
+            n if n >= 10 => {}
+            n => {
+                crate::terminal::resize(n - 1, w, h);
+            }
+        }
+    }
+}
+
 /// The compositor thread: picks up the rig built for it, puts the
 /// console in its window, and composes until told to stop.
 extern "C" fn desktop_thread() -> ! {
@@ -11281,6 +11307,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         }
     }
     panes_bump();
+    fit_panes();
 
     // The announcement lands in the shadow, which makes it damage,
     // which makes it the first frame - the desktop's first words are
@@ -11332,7 +11359,13 @@ fn the_resident_desktop(rig: &mut Rig) {
                     sid = PANES.lock().last()
                         .map_or(0, |p| p.session as usize);
                 }
-                crate::terminal::push(sid, ch);
+                if sid >= 10 {
+                    // A program's window has the focus: its own
+                    // queue, which the key syscall reads back.
+                    crate::window::push_key(sid - 10, ch);
+                } else {
+                    crate::terminal::push(sid, ch);
+                }
             }
         }
         let gen = crate::screen::GENERATION.load(Ordering::Acquire);
@@ -11417,6 +11450,12 @@ fn the_resident_desktop(rig: &mut Rig) {
                 }
             }
         } else {
+            // The button came up: if that was a resize, the surface
+            // underneath takes its new shape now rather than on
+            // every delta of the drag.
+            if matches!(drag, Some(Drag::Resize)) {
+                fit_panes();
+            }
             drag = None;
         }
         was_left = left;

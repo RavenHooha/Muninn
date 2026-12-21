@@ -102,6 +102,23 @@ pub fn backspace() {
     }
 }
 
+/// Reshapes a session's canvas to its pane. The shell writing into
+/// it finds out by wrapping sooner, which is all a terminal needs to
+/// know about its window.
+pub fn resize(i: usize, w: usize, h: usize) -> bool {
+    if i >= EXTRA {
+        return false;
+    }
+    let moved = match CANVAS[i].lock().as_mut() {
+        Some(s) => s.resize(w, h),
+        None => false,
+    };
+    if moved {
+        GEN[i].fetch_add(1, Ordering::Release);
+    }
+    moved
+}
+
 /// Where a session's text currently ends - see
 /// `screen::view_bottom`.
 pub fn view_bottom(i: usize) -> Option<usize> {

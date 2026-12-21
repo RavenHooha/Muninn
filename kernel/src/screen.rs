@@ -193,7 +193,44 @@ pub struct Screen {
     /// Rows of the shadow that differ from the screen, as a half-open
     /// range. Nothing is sent until something asks.
     dirty: Option<(usize, usize)>,
+    /// The colour the next glyph is drawn in, and the one its cell is
+    /// filled with first, as 0xRRGGBB. Set by the escape sequences
+    /// every program on earth already emits.
+    fg: u32,
+    bg: Option<u32>,
+    bright: bool,
+    /// Where we are in an escape sequence, if we are in one. A
+    /// sequence can arrive split across writes - a program may send
+    /// the escape and the bracket in separate calls - so the state
+    /// lives here rather than inside one call's loop.
+    esc: Esc,
+    params: [u16; 8],
+    nparams: usize,
 }
+
+/// How much of an escape sequence has arrived.
+#[derive(Clone, Copy, PartialEq)]
+enum Esc {
+    /// Not in one. The common case, and the fast path.
+    No,
+    /// An escape has arrived; a bracket makes it a CSI.
+    Open,
+    /// Inside a CSI: digits and semicolons until a final letter.
+    Csi,
+}
+
+/// The sixteen colours every terminal has agreed on since the
+/// seventies, as 0xRRGGBB: eight, then their bright halves.
+const PALETTE: [u32; 16] = [
+    0x1a1a1a, 0xcd3131, 0x2faf4d, 0xcdad28,
+    0x3b6fd4, 0xbc49bc, 0x2aa9a9, 0xd0d0d0,
+    0x6a6a6a, 0xff5555, 0x55e07a, 0xffd75f,
+    0x6fa8ff, 0xff79ff, 0x5fe0e0, 0xffffff,
+];
+
+/// What the console writes in when nobody has said otherwise: amber,
+/// which is what it has always been.
+const DEFAULT_FG: u32 = 0xffcc55;
 
 impl Screen {
     /// Starts without a shadow, because the screen has to work before
@@ -209,6 +246,12 @@ impl Screen {
             x: MARGIN,
             y: MARGIN,
             dirty: None,
+            fg: DEFAULT_FG,
+            bg: None,
+            bright: false,
+            esc: Esc::No,
+            params: [0; 8],
+            nparams: 0,
         };
         s.clear();
         s.flush();
@@ -355,14 +398,132 @@ impl Screen {
 
     /// One pixel. `v` is an intensity the glyph rasteriser produced; the
     /// pixel format decides where the bytes go.
-    /// One intensity, in this framebuffer's byte order.
-    fn encode(&self, v: u8) -> [u8; 4] {
+    /// One intensity in one colour, in this framebuffer's byte order.
+    ///
+    /// The glyph rasteriser gives coverage, not colour; the colour
+    /// comes from whatever the last escape sequence said, and the two
+    /// multiply. At full coverage this is the colour exactly, which
+    /// is what makes a red prompt the red the program asked for.
+    fn encode_rgb(&self, v: u8, rgb: u32) -> [u8; 4] {
+        let ch = |shift: u32| {
+            (((rgb >> shift) & 0xff) as u16 * v as u16 / 255) as u8
+        };
+        let (r, g, b) = (ch(16), ch(8), ch(0));
         match self.info.pixel_format {
-            // Amber on black. Easier on the eye than white at 3am.
-            PixelFormat::Bgr => [v / 3, (v as u16 * 8 / 10) as u8, v, 0],
-            PixelFormat::Rgb => [v, (v as u16 * 8 / 10) as u8, v / 3, 0],
-            PixelFormat::U8 => [v, 0, 0, 0],
+            PixelFormat::Bgr => [b, g, r, 0],
+            PixelFormat::Rgb => [r, g, b, 0],
+            // The usual luminance weights, which is the only honest
+            // reduction of a colour to one byte.
+            PixelFormat::U8 => [((r as u32 * 54 + g as u32 * 183
+                                  + b as u32 * 19) >> 8) as u8, 0, 0, 0],
             _ => [v, v, v, 0],
+        }
+    }
+
+    fn encode(&self, v: u8) -> [u8; 4] {
+        self.encode_rgb(v, self.fg)
+    }
+
+    /// What an escape sequence asked for, once its final 'm' arrives.
+    fn apply_sgr(&mut self) {
+        // A bare `ESC[m` is a reset, like `ESC[0m`.
+        let n = self.nparams.max(1);
+        for i in 0..n {
+            match self.params[i] {
+                0 => {
+                    self.fg = DEFAULT_FG;
+                    self.bg = None;
+                    self.bright = false;
+                }
+                1 => self.bright = true,
+                22 => self.bright = false,
+                // The eight, which brighten when bold is on - which is
+                // how terminals have always drawn bold colour.
+                p @ 30..=37 => {
+                    self.fg = PALETTE[(p as usize - 30)
+                        + if self.bright { 8 } else { 0 }];
+                }
+                39 => self.fg = DEFAULT_FG,
+                p @ 40..=47 => {
+                    self.bg = Some(PALETTE[p as usize - 40]);
+                }
+                49 => self.bg = None,
+                p @ 90..=97 => self.fg = PALETTE[p as usize - 90 + 8],
+                p @ 100..=107 => {
+                    self.bg = Some(PALETTE[p as usize - 100 + 8]);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Feeds one character to the escape parser. True when the
+    /// character was part of a sequence and must not be drawn.
+    fn escaped(&mut self, c: char) -> bool {
+        match self.esc {
+            Esc::No => {
+                if c == '\x1b' {
+                    self.esc = Esc::Open;
+                    return true;
+                }
+                false
+            }
+            Esc::Open => {
+                if c == '[' {
+                    self.esc = Esc::Csi;
+                    self.params = [0; 8];
+                    self.nparams = 0;
+                } else {
+                    // Anything else is a sequence this console does
+                    // not keep: swallowed rather than drawn, because
+                    // a stray letter in the middle of output is worse
+                    // than a missing effect.
+                    self.esc = Esc::No;
+                }
+                true
+            }
+            Esc::Csi => {
+                if let Some(d) = c.to_digit(10) {
+                    let at = self.nparams.min(7);
+                    self.nparams = at + 1;
+                    self.params[at] =
+                        self.params[at].saturating_mul(10)
+                            + d as u16;
+                } else if c == ';' {
+                    self.nparams = (self.nparams + 1).min(8);
+                } else {
+                    if c == 'm' {
+                        self.apply_sgr();
+                    }
+                    self.esc = Esc::No;
+                }
+                true
+            }
+        }
+    }
+
+    /// One pixel in a named colour, for a background cell - which is
+    /// the only thing drawn at full strength in a colour that is not
+    /// the pen's.
+    fn pixel_rgb(&mut self, x: usize, y: usize, v: u8, rgb: u32) {
+        if x >= self.info.width || y >= self.info.height {
+            return;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        let off = (y * self.info.stride + x) * bpp;
+        let limit = if self.shadowed() {
+            self.base.len()
+        } else {
+            self.fb.len()
+        };
+        if off + bpp > limit {
+            return;
+        }
+        let px = self.encode_rgb(v, rgb);
+        if self.shadowed() {
+            self.base[off..off + bpp].copy_from_slice(&px[..bpp]);
+        } else {
+            self.fb[off..off + bpp].copy_from_slice(&px[..bpp]);
         }
     }
 
@@ -706,6 +867,75 @@ impl Screen {
     /// serial port alone, which on a laptop with no serial port erased
     /// nothing: the line buffer shrank and the screen did not, so the
     /// text on screen stopped being the text being edited.
+    /// The widest and tallest this surface can be made: the shape of
+    /// the allocation behind it, which a resize may not exceed.
+    fn capacity(&self) -> (usize, usize) {
+        let bpp = self.info.bytes_per_pixel;
+        let len = if self.shadowed() {
+            self.base.len()
+        } else {
+            self.fb.len()
+        };
+        let row = self.info.stride * bpp;
+        (self.info.stride, if row == 0 { 0 } else { len / row })
+    }
+
+    /// Gives this surface a new shape, for a window that changed size.
+    ///
+    /// Not a clear. The pixels stay where they are and only the
+    /// logical area moves, so a resize costs no text: lines already
+    /// drawn wider than the new width are clipped until they scroll
+    /// off, and everything written afterwards wraps and scrolls to
+    /// the new shape. Ground newly exposed by a growing window is
+    /// blanked, because a smaller shape left whatever it liked there.
+    ///
+    /// This is what makes a pane a terminal rather than a porthole:
+    /// a split window is a small console, not a view onto a big one.
+    pub fn resize(&mut self, w: usize, h: usize) -> bool {
+        let (max_w, max_h) = self.capacity();
+        if max_w == 0 || max_h == 0 {
+            return false;
+        }
+        let line = HEIGHT.val() + LINE_GAP;
+        let w = w.clamp(MARGIN * 2 + 16, max_w);
+        let h = h.clamp(MARGIN * 2 + line, max_h);
+        let (old_w, old_h) = (self.info.width, self.info.height);
+        if w == old_w && h == old_h {
+            return false;
+        }
+        self.info.width = w;
+        self.info.height = h;
+        if w > old_w {
+            for y in 0..h {
+                for x in old_w..w {
+                    self.pixel(x, y, 0);
+                }
+            }
+        }
+        if h > old_h {
+            for y in old_h..h {
+                for x in 0..w {
+                    self.pixel(x, y, 0);
+                }
+            }
+        }
+        // The cursor has to end up somewhere the next line can live.
+        let last = h.saturating_sub(line + MARGIN);
+        if self.y > last {
+            self.y = last - last % line.max(1);
+        }
+        if self.x + MARGIN >= w {
+            self.x = MARGIN;
+        }
+        self.touch(0, h);
+        true
+    }
+
+    /// Where the next glyph will land, in pixels.
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.x, self.y)
+    }
+
     /// The pixel row just below the line being written: what a
     /// cropped view wants at its bottom edge.
     pub fn cursor_bottom(&self) -> usize {
@@ -727,6 +957,9 @@ impl Screen {
     }
 
     fn glyph(&mut self, c: char) {
+        if self.escaped(c) {
+            return;
+        }
         match c {
             '\n' => return self.newline(),
             '\r' => {
@@ -739,6 +972,15 @@ impl Screen {
         if self.x + w >= self.info.width {
             self.newline();
         }
+        // The cell's background first, if a program asked for one:
+        // the glyph is drawn over it, so the two do not fight.
+        if let Some(bg) = self.bg {
+            for dy in 0..HEIGHT.val() {
+                for dx in 0..w {
+                    self.pixel_rgb(self.x + dx, self.y + dy, 255, bg);
+                }
+            }
+        }
         // Anything the font does not cover becomes a block, so a missing
         // glyph is obvious rather than invisible.
         let r = match get_raster(c, WEIGHT, HEIGHT) {
@@ -747,8 +989,15 @@ impl Screen {
                 .or_else(|| get_raster('?', WEIGHT, HEIGHT))
                 .expect("font has no fallback glyph"),
         };
+        let over = self.bg.is_some();
         for (dy, row) in r.raster().iter().enumerate() {
             for (dx, &v) in row.iter().enumerate() {
+                // Over a filled cell, only what the glyph covers is
+                // painted - writing its zeros would punch black holes
+                // in the background that was just laid down.
+                if over && v == 0 {
+                    continue;
+                }
                 self.pixel(self.x + dx, self.y + dy, v);
             }
         }
@@ -795,7 +1044,10 @@ pub fn windowed(on: bool) {
     WINDOWED.store(on, Ordering::Release);
     if !on {
         console(|s| {
-            let h = s.height();
+            // The console had been reshaped to fit a pane; off the
+            // desktop it owns the glass again.
+            let (w, h) = s.capacity();
+            s.resize(w, h);
             s.touch_all(h);
         });
     }
@@ -898,6 +1150,26 @@ pub fn label_pixels(text: &str) -> alloc::vec::Vec<u8> {
         x += cw;
     }
     out
+}
+
+/// Where the console's next glyph will land.
+pub fn cursor_at() -> Option<(usize, usize)> {
+    let _np = crate::thread::NoPreempt::new();
+    SCREEN.lock().as_ref().map(|s| s.cursor())
+}
+
+/// Reshapes the console to a pane's size. False when it already had
+/// that shape, so a caller can tell a real change from a repeat.
+pub fn resize_console(w: usize, h: usize) -> bool {
+    let _np = crate::thread::NoPreempt::new();
+    let moved = match SCREEN.lock().as_mut() {
+        Some(s) => s.resize(w, h),
+        None => false,
+    };
+    if moved {
+        GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
+    moved
 }
 
 /// Where the text currently ends, in pixels from the surface's top -
