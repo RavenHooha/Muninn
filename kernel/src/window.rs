@@ -26,7 +26,30 @@
 //! the conversion is the kernel's.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::structures::paging::{FrameAllocator, FrameDeallocator, PhysFrame, Size4KiB};
+
+/// GPU-visible window surfaces, carved at channel setup. A window
+/// that claims one is copied there instead of into the console's
+/// shadow, and the compositor shows it as a pane of its own - the
+/// desktop and the win32 layer meeting.
+pub const SURFACES: usize = 2;
+
+/// (buffer address, length, stride in pixels) per adopted surface.
+static SURFACE: spin::Mutex<[Option<(usize, usize, usize)>; SURFACES]> =
+    spin::Mutex::new([None; SURFACES]);
+
+/// Damage per surface, read by the compositor's pacing.
+pub static WIN_GEN: [AtomicU64; SURFACES] =
+    [const { AtomicU64::new(0) }; SURFACES];
+
+/// Takes a carved surface in, after the channel's memory is laid out.
+pub fn adopt_surface(i: usize, fb: &'static mut [u8], stride_px: usize) {
+    if i < SURFACES {
+        SURFACE.lock()[i] = Some((fb.as_mut_ptr() as usize, fb.len(),
+                                  stride_px));
+    }
+}
 
 /// As much screen as one window may ask for. Four bytes a pixel, so a
 /// 1920×1080 window is eight megabytes; this allows a little more than
@@ -48,6 +71,9 @@ pub struct Window {
     /// Where the owner sees them.
     pub mapped_at: u64,
     pub visible: bool,
+    /// The GPU surface this window is copied to, when the desktop is
+    /// up and a slot was free - which is what makes it a pane.
+    pub surface: Option<usize>,
 }
 
 static WINDOWS: spin::Mutex<Vec<Option<Window>>> = spin::Mutex::new(Vec::new());
@@ -100,6 +126,7 @@ pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Op
         frames,
         mapped_at: 0,
         visible: false,
+        surface: None,
     });
     Some(slot)
 }
@@ -146,6 +173,58 @@ pub fn by_buffer(at: u64) -> Option<(usize, usize, usize)> {
 }
 
 pub fn show(handle: usize, visible: bool) {
+    // On the desktop, a first show claims a GPU surface and opens a
+    // pane; a hide closes the pane and keeps the surface, so showing
+    // again is cheap. Without a desktop - or with every slot taken -
+    // the legacy path paints into the console's shadow as always.
+    if crate::commands::desktop_routes_input() {
+        let claim = {
+            let mut windows = WINDOWS.lock();
+            match windows.get_mut(handle) {
+                Some(Some(w)) => {
+                    w.visible = visible;
+                    if visible && w.surface.is_none() {
+                        let taken: Vec<usize> = windows.iter()
+                            .filter_map(|o| o.as_ref()
+                                .and_then(|w| w.surface))
+                            .collect();
+                        let free = {
+                            let held = SURFACE.lock();
+                            (0..SURFACES).find(|&k| {
+                                held[k].is_some() && !taken.contains(&k)
+                            })
+                        };
+                        let Some(Some(w)) = windows.get_mut(handle)
+                        else {
+                            return;
+                        };
+                        if let Some(k) = free {
+                            w.surface = Some(k);
+                            Some((k, true, w.x, w.y, w.width,
+                                  w.height))
+                        } else {
+                            None
+                        }
+                    } else {
+                        w.surface.map(|k| (k, visible, w.x, w.y,
+                                           w.width, w.height))
+                    }
+                }
+                _ => None,
+            }
+        };
+        match claim {
+            Some((k, true, x, y, wd, ht)) => {
+                paint(handle);
+                crate::commands::win_pane_open(k, x, y, wd, ht);
+            }
+            Some((k, false, ..)) => {
+                crate::commands::win_pane_close(k);
+            }
+            None => {}
+        }
+        return;
+    }
     let restore = {
         let mut windows = WINDOWS.lock();
         match windows.get_mut(handle) {
@@ -217,7 +296,8 @@ pub fn redraw_all() -> bool {
         windows
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.as_ref().is_some_and(|w| w.visible))
+            .filter(|(_, w)| w.as_ref()
+                .is_some_and(|w| w.visible && w.surface.is_none()))
             .map(|(i, _)| i)
             .collect()
     };
@@ -231,15 +311,61 @@ pub fn redraw_all() -> bool {
 /// it. Shared by `present` and `redraw_all`, which differ only in
 /// whether they flush afterwards.
 fn paint(handle: usize) -> bool {
-    let (x, y, width, height, frames, visible) = {
+    let (x, y, width, height, frames, visible, surface) = {
         let windows = WINDOWS.lock();
         let Some(Some(w)) = windows.get(handle) else {
             return false;
         };
-        (w.x, w.y, w.width, w.height, w.frames.clone(), w.visible)
+        (w.x, w.y, w.width, w.height, w.frames.clone(), w.visible,
+         w.surface)
     };
     if !visible {
         return false;
+    }
+
+    // The pane path: rows into the GPU surface at the screen's
+    // stride, top-left anchored, and a damage bump. The compositor
+    // does everything else; the console's shadow is never touched.
+    if let Some(k) = surface {
+        let Some((addr, len, stride_px)) = SURFACE.lock()[k] else {
+            return false;
+        };
+        let stride = width * 4;
+        let dst_stride = stride_px * 4;
+        let mut row = alloc::vec![0u8; stride];
+        for line in 0..height {
+            let mut filled = 0usize;
+            while filled < stride {
+                let at = line * stride + filled;
+                let frame = at / 0x1000;
+                let within = at % 0x1000;
+                let Some(f) = frames.get(frame) else { break };
+                let take = (0x1000 - within).min(stride - filled);
+                unsafe {
+                    let from = crate::memory::phys_offset()
+                        + f.start_address().as_u64();
+                    core::ptr::copy_nonoverlapping(
+                        from.as_ptr::<u8>().add(within),
+                        row.as_mut_ptr().add(filled),
+                        take,
+                    );
+                }
+                filled += take;
+            }
+            let to = line * dst_stride;
+            if to + stride > len {
+                break;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    row.as_ptr(),
+                    (addr + to) as *mut u8,
+                    stride,
+                );
+            }
+        }
+        WIN_GEN[k].fetch_add(1, Ordering::Release);
+        return true;
     }
 
     // Row by row, because a row may straddle two frames and the frames
@@ -293,6 +419,12 @@ pub fn destroy(handle: usize) {
         }
     };
     let Some(w) = taken else { return };
+
+    // A pane window folds its pane; the surface slot frees with the
+    // window and the console was never involved.
+    if let Some(k) = w.surface {
+        crate::commands::win_pane_close(k);
+    }
 
     // Put the console back where it was, before anything else draws.
     //
