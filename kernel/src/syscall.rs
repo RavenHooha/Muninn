@@ -1366,7 +1366,7 @@ fn log_line(at: u64, len: u64) -> u64 {
     }
     let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) };
     let text = core::str::from_utf8(bytes).unwrap_or("(not text)");
-    crate::serial_println!("  {}", text.trim_end_matches(['\r', '\n']));
+    crate::log_println!("  {}", text.trim_end_matches(['\r', '\n']));
     1
 }
 
@@ -1379,7 +1379,7 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             };
             let width = (c & 0xFFFF) as usize;
             let height = (c >> 16) as usize;
-            crate::serial_println!("  window asked: {}x{} at {},{}", width, height, a, b);
+            crate::log_println!("  window asked: {}x{} at {},{}", width, height, a, b);
             let Some(handle) =
                 crate::window::create(process.id, a as usize, b as usize, width, height)
             else {
@@ -1423,7 +1423,7 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             // no console output is otherwise silent from the outside, and
             // "did it get as far as showing something" is the first
             // question about one.
-            crate::serial_println!("  window {} {}", a, if b != 0 { "shown" } else { "hidden" });
+            crate::log_println!("  window {} {}", a, if b != 0 { "shown" } else { "hidden" });
             crate::window::show(a as usize, b != 0);
             0
         }

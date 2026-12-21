@@ -75,6 +75,26 @@ pub fn _both(args: fmt::Arguments) {
     log(args);
 }
 
+/// The wire and the transcript, not the screen.
+///
+/// For what a program running in the background says about itself -
+/// the libraries it loads, the windows it makes, its own diagnostics.
+/// Printed to the screen, those landed in the terminal it was started
+/// from after the shell had already given its prompt, and buried it:
+/// Sean started PuTTY and found a terminal with no `muninn>` to type at.
+pub fn _quiet(args: fmt::Arguments) {
+    _print(args);
+    log(args);
+}
+
+#[macro_export]
+macro_rules! log_println {
+    () => ($crate::serial::_quiet(format_args!("\n")));
+    ($($arg:tt)*) => (
+        $crate::serial::_quiet(format_args!("{}\n", format_args!($($arg)*)))
+    );
+}
+
 /// Into the transcript only, neither to the screen nor the wire.
 ///
 /// For the one thing a log of this machine was missing: what was

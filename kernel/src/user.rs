@@ -2075,20 +2075,20 @@ pub fn gather_libraries_with(
         let image = match crate::pe::parse(&bytes) {
             Ok(i) => i,
             Err(why) => {
-                crate::serial_println!("  {} refused: {}", imp.library, why.why());
+                crate::log_println!("  {} refused: {}", imp.library, why.why());
                 continue;
             }
         };
         if !image.is_dll {
-            crate::serial_println!("  {} is not a library", imp.library);
+            crate::log_println!("  {} is not a library", imp.library);
             continue;
         }
         let span = (image.size_in_memory as u64).next_multiple_of(0x1000);
         let Some(base) = place(span) else {
-            crate::serial_println!("  no room left for {}", imp.library);
+            crate::log_println!("  no room left for {}", imp.library);
             continue;
         };
-        crate::serial_println!("  {} at {:#x}, {} export(s), {} byte(s)",
+        crate::log_println!("  {} at {:#x}, {} export(s), {} byte(s)",
                                imp.library, base, image.exports.len(), span);
         // Whatever this library imports from, added to the list - minus
         // anything already there, which the loop's own check handles.
@@ -2103,7 +2103,7 @@ pub fn gather_libraries_with(
         });
     }
     if !missing_libraries.is_empty() {
-        crate::serial_println!("  it wants {} librar{} that are not here:",
+        crate::log_println!("  it wants {} librar{} that are not here:",
                                missing_libraries.len(),
                                if missing_libraries.len() == 1 { "y" } else { "ies" });
         for name in missing_libraries.iter() {
@@ -2111,7 +2111,7 @@ pub fn gather_libraries_with(
                 .iter()
                 .filter(|i| i.library.eq_ignore_ascii_case(name))
                 .count();
-            crate::serial_println!("      {:<16} {} function(s)", name, wanted);
+            crate::log_println!("      {:<16} {} function(s)", name, wanted);
         }
     }
     out
@@ -2222,12 +2222,12 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                         // calling it jumps to a small number - and a
                         // fault at a small number says nothing about
                         // which function was wanted.
-                        crate::serial_println!("    {} wants {} and nothing provides it",
+                        crate::log_println!("    {} wants {} and nothing provides it",
                                                lib.name, imp.name);
                     }
                 }
             }
-            crate::serial_println!(
+            crate::log_println!(
                 "  {} placed: {} relocation(s), {} import(s) resolved{}",
                 lib.name, fixed, resolved,
                 if missing > 0 {
