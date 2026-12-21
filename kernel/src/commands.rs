@@ -11064,6 +11064,12 @@ fn the_resident_desktop(rig: &mut Rig) {
     let mut was_left = false;
 
     let mut last_sgen = u64::MAX;
+    // The heartbeat: one forced frame a second, dot flipping in the
+    // corner, damage or none. Its whole job is the next freeze - a
+    // dot still blinking says the compositor lives and something
+    // else holds a lock; a dot frozen says this thread is gone too.
+    let mut beat = crate::time::cycles();
+    let mut beat_phase = false;
     while DESKTOP_RUN.load(Ordering::Acquire) {
         // Keys go to the focused pane's session - the compositor
         // owns stacking, so it owns focus, so it routes input. The
@@ -11166,13 +11172,18 @@ fn the_resident_desktop(rig: &mut Rig) {
         }
         was_left = left;
 
+        let pulse = crate::time::ms_since(beat) > 900;
         if gen == last_gen && pgen == last_pgen && sgen == last_sgen
-            && !moved && !dragged
+            && !moved && !dragged && !pulse
         {
             crate::thread::arm(crate::thread::Wait::Until(
                 crate::time::cycles() + crate::time::ms(4)));
             crate::thread::sleep();
             continue;
+        }
+        if pulse {
+            beat = crate::time::cycles();
+            beat_phase = !beat_phase;
         }
         last_gen = gen;
         last_pgen = pgen;
@@ -11228,6 +11239,32 @@ fn the_resident_desktop(rig: &mut Rig) {
             push.extend_from_slice(&rig.textured_stream(
                 shared_page::VERTEX2_AT, 0x40a00, true,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+        }
+        // The heartbeat dot, bottom-left, over everything: 8 pixels
+        // square, ember one second and teal the next.
+        {
+            let hb_at = shared_page::PANE_VERTS_AT
+                + PANES_MOST as u64 * shared_page::PANE_VERT_STRIDE;
+            let c = if beat_phase {
+                [0.55f32, 0.16, 0.30]
+            } else {
+                [0.14f32, 0.42, 0.40]
+            };
+            let (x0, y0, x1, y1) = (4, rig.sc_h as i32 - 12, 12,
+                                    rig.sc_h as i32 - 4);
+            let nx = |px: i32| px as f32 / rig.sc_w as f32 * 2.0 - 1.0;
+            let ny = |py: i32| py as f32 / rig.sc_h as f32 * 2.0 - 1.0;
+            let (x0, y0, x1, y1) = (nx(x0), ny(y0), nx(x1), ny(y1));
+            rig.write_floats(hb_at, &[
+                x0, y0, c[0], c[1], c[2],
+                x1, y0, c[0], c[1], c[2],
+                x0, y1, c[0], c[1], c[2],
+                x1, y0, c[0], c[1], c[2],
+                x1, y1, c[0], c[1], c[2],
+                x0, y1, c[0], c[1], c[2],
+            ]);
+            push.extend_from_slice(&rig.coloured_stream(
+                hb_at, shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
         }
         let report_at = push.len() - 2;
         push[report_at] = payload;
