@@ -2319,3 +2319,45 @@ dissent legible.
 - A comment that promises future machinery ("copied to the card
   later") is a claim like any other and gets checked against the code
   the day it is written.
+
+## Two layers that look identical until one of them is the one being read (2026-12-21)
+
+Giving terminals a memory - characters instead of pixels, so a window
+can rewrap and scroll back - broke twice in the same afternoon, and
+both breaks were about *where* a thing lives rather than what it does.
+
+The first killed every boot on its first word. The model allocated on
+the first character printed, and this console prints before the memory
+manager runs: its own bring-up narrates through here. So `muninn:
+serial up` asked for ninety-six bytes from a 256 MiB heap that did not
+exist yet, panicked, and the panic handler printed, and that print
+asked again. A recursive panic, before any of the new machinery had
+been exercised at all. The code had been read several times by then,
+and the comment explaining the hazard sat four lines above the
+constructor, in the file being edited: *"Starts without a shadow,
+because the screen has to work before there is a heap to allocate one
+from."*
+
+The second was quieter and would have reached the hardware. The
+console keeps two layers - its own, and the shadow that the screen
+shows and the GPU samples - and the new redraw wrote the first without
+composing to the second. Everything about the rewrap and the scroll
+was correct, and none of it would have been visible to anyone. It was
+caught by the check written in the same hour, which read pixels back
+off the surface rather than trusting the code that wrote them.
+
+### The rules it produces
+
+- **An invariant is worth more than an example.** The check that
+  caught the compose bug does not assert that the text looks right; it
+  asserts that narrowing takes more rows, that widening takes exactly
+  as many as before, and that a view which goes away and comes back
+  lands on the same pixels. Invariants survive retuning; examples do
+  not.
+- **"Before the heap" is a real place in a kernel, and it has
+  residents.** Any structure that allocates needs to know whether it
+  is being used by one of them. The gate is cheap; finding out the
+  hard way costs a boot.
+- A second layer that exists for a reason will be forgotten by the
+  next person to write into the first one, including when the next
+  person is the same one an hour later.
