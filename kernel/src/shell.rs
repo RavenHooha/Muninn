@@ -58,7 +58,10 @@ impl Shell {
     pub fn run_at(&mut self, table: &[Command], ctx: &mut Ctx,
                   session: usize) {
         crate::serial_print!("\n{}", PROMPT);
-        crate::terminal::print(format_args!("{}", PROMPT));
+        // Green on the glass, plain down the wire: BOOT.LOG is
+            // read by people and tools that do not want escapes in it.
+            crate::terminal::print(
+                format_args!("\x1b[92m{}\x1b[0m", PROMPT));
 
         loop {
             // Three sources behind terminal::key for the console -
@@ -84,7 +87,10 @@ impl Shell {
                         }
                     }
                     crate::serial_print!("{}", PROMPT);
-                    crate::terminal::print(format_args!("{}", PROMPT));
+                    // Green on the glass, plain down the wire: BOOT.LOG is
+            // read by people and tools that do not want escapes in it.
+            crate::terminal::print(
+                format_args!("\x1b[92m{}\x1b[0m", PROMPT));
                 }
                 '\x1b' => {
                     crate::serial_println!("");

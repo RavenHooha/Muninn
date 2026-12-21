@@ -60,9 +60,36 @@ pub const TABLE: &[Command] = &[
     Command { name: "focus", help: "focus [name] - weight a program's threads for the core; alone, even-handed again", run: focus_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "desktop", help: "how the resident desktop is doing - frames composed, and a live witness read off the glass", run: desktop_cmd },
+    Command { name: "colours", help: "the sixteen colours a program can ask for, and what they look like here", run: colours_cmd },
     Command { name: "pane", help: "pane [new | close | list] - another view of this one console (sessions come later); drag the strip to move, the corner to resize", run: pane_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
+
+/// The palette, as a program would get it.
+///
+/// Here because a feature nobody can see is a feature nobody can
+/// check: the console learned the escape sequences, and this is the
+/// one place in the boot that uses them, so a glance says whether
+/// they work.
+fn colours_cmd(_: &[&str], _: &mut Ctx) {
+    crate::println!("  the eight, then the eight bright:");
+    for row in 0..2 {
+        let mut line = ::alloc::string::String::from("  ");
+        for i in 0..8 {
+            let code = if row == 0 { 30 + i } else { 90 + i };
+            line.push_str(&::alloc::format!(
+                "\x1b[{}m  {:>3}  \x1b[0m", code, code));
+        }
+        crate::println!("{}", line);
+    }
+    crate::println!("  and on a background:");
+    let mut line = ::alloc::string::String::from("  ");
+    for i in 0..8 {
+        line.push_str(&::alloc::format!(
+            "\x1b[{};{}m {} \x1b[0m", 40 + i, 97, 40 + i));
+    }
+    crate::println!("{}", line);
+}
 
 /// Another view of the console, or one fewer.
 ///
