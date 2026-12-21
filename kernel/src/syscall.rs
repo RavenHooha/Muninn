@@ -640,7 +640,23 @@ extern "C" fn dispatch(r: &mut Regs) {
         },
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
         SYS_WINDOW => window_call(r.rdi, r.rsi, r.rdx, r.r10),
-        SYS_KEY => crate::input::key().map_or(0, |c| c as u64),
+        // Off the desktop a program reads the hardware, as it
+        // always did. On it, the compositor has already taken that
+        // key and put it where focus says it belongs - so a program
+        // reads the queue of the window it owns, and a program whose
+        // window is not focused reads nothing rather than stealing
+        // what was typed at the shell.
+        SYS_KEY => {
+            if crate::commands::desktop_routes_input() {
+                match crate::process::current() {
+                    Some(p) => crate::window::key_for_owner(p.id)
+                        .map_or(0, |c| c as u64),
+                    None => 0,
+                }
+            } else {
+                crate::input::key().map_or(0, |c| c as u64)
+            }
+        }
         SYS_HANDLER => match crate::process::current() {
             Some(p) => match r.rdi {
                 0 => {

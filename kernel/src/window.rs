@@ -43,6 +43,43 @@ static SURFACE: spin::Mutex<[Option<(usize, usize, usize)>; SURFACES]> =
 pub static WIN_GEN: [AtomicU64; SURFACES] =
     [const { AtomicU64::new(0) }; SURFACES];
 
+/// Keys typed at a window that is on the glass and focused.
+///
+/// The compositor owns stacking, so it owns focus, so it decides
+/// where a keystroke goes: a session's queue, or one of these. A
+/// program reads its own through the key syscall, which finds the
+/// queue by the window's owner - so two programs with windows do not
+/// read each other's typing, which the old shared path could not
+/// promise.
+static KEYS: spin::Mutex<[alloc::collections::VecDeque<char>; SURFACES]> =
+    spin::Mutex::new(
+        [const { alloc::collections::VecDeque::new() }; SURFACES]);
+
+/// A key for whoever owns this surface.
+pub fn push_key(surface: usize, c: char) {
+    if surface >= SURFACES {
+        return;
+    }
+    let mut held = KEYS.lock();
+    // Bounded: a program that never pumps its messages must not
+    // become the heap's problem.
+    if held[surface].len() < 128 {
+        held[surface].push_back(c);
+    }
+}
+
+/// The next key for a process, by the window it owns. None when it
+/// owns no window on the glass, or nobody has typed at it.
+pub fn key_for_owner(owner: u64) -> Option<char> {
+    let surface = {
+        let windows = WINDOWS.lock();
+        windows.iter().flatten()
+            .find(|w| w.owner == owner && w.surface.is_some())
+            .and_then(|w| w.surface)?
+    };
+    KEYS.lock()[surface].pop_front()
+}
+
 /// Takes a carved surface in, after the channel's memory is laid out.
 pub fn adopt_surface(i: usize, fb: &'static mut [u8], stride_px: usize) {
     if i < SURFACES {
