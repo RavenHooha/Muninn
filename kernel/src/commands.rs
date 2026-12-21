@@ -10440,7 +10440,8 @@ impl Rig {
     /// A pane's geometry into its vertex slot: the frame quad - six
     /// pixels around the content, a full title strip above it - then
     /// the content quad, console texels stretched over the pane.
-    fn pane_verts(&self, at: u64, p: &Pane, focused: bool) {
+    fn pane_verts(&self, at: u64, p: &Pane, focused: bool,
+                  bottom_px: i32) {
         let nx = |px: i32| px as f32 / self.sc_w as f32 * 2.0 - 1.0;
         let ny = |py: i32| py as f32 / self.sc_h as f32 * 2.0 - 1.0;
         let (fx0, fy0) = (nx(p.x - 6), ny(p.y - PANE_TITLE));
@@ -10460,16 +10461,21 @@ impl Rig {
         ]);
         let (x0, y0) = (nx(p.x), ny(p.y));
         let (x1, y1) = (nx(p.x + p.w), ny(p.y + p.h));
-        // Texel for pixel, not stretched: the pane is a crop of the
-        // console, anchored bottom-left where the prompt lives, so a
-        // smaller pane shows less console rather than smaller text.
+        // Texel for pixel, not stretched: the pane is a crop of its
+        // surface, anchored to the cursor - a fresh canvas shows its
+        // top, where the prompt is; a scrolled one tracks the text.
+        // The first version anchored every crop to the bottom, and a
+        // new session's two lines sat at the top of a screen-sized
+        // canvas: a black window with a prompt just out of frame.
         let con_w = (self.con_pitch / 4) as f32;
         let con_h = self.con_h as f32;
+        let bottom = bottom_px.clamp(p.h, self.con_h as i32) as f32;
         let u1 = (p.w as f32 / con_w).min(1.0);
-        let v0 = (1.0 - p.h as f32 / con_h).max(0.0);
+        let v1 = bottom / con_h;
+        let v0 = (bottom - p.h as f32) / con_h;
         self.write_floats(at + 120, &[
-            x0, y0, 0.0, v0,  x1, y0, u1, v0,  x0, y1, 0.0, 1.0,
-            x1, y0, u1, v0,  x1, y1, u1, 1.0,  x0, y1, 0.0, 1.0,
+            x0, y0, 0.0, v0,  x1, y0, u1, v0,  x0, y1, 0.0, v1,
+            x1, y0, u1, v0,  x1, y1, u1, v1,  x0, y1, 0.0, v1,
         ]);
     }
 
@@ -11016,7 +11022,11 @@ fn the_resident_desktop(rig: &mut Rig) {
         for (i, p) in panes.iter().take(shown).enumerate() {
             let at = shared_page::PANE_VERTS_AT
                 + i as u64 * shared_page::PANE_VERT_STRIDE;
-            rig.pane_verts(at, p, i + 1 == shown);
+            let bottom = match p.session as usize {
+                0 => crate::screen::view_bottom(),
+                n => crate::terminal::view_bottom(n - 1),
+            }.map_or(rig.con_h as i32, |b| b as i32);
+            rig.pane_verts(at, p, i + 1 == shown, bottom);
             // The console's descriptor, or the pane's session's.
             let desc = match p.session as usize {
                 0 => 0x40b00,

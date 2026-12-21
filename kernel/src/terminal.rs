@@ -102,6 +102,16 @@ pub fn backspace() {
     }
 }
 
+/// Where a session's text currently ends - see
+/// `screen::view_bottom`.
+pub fn view_bottom(i: usize) -> Option<usize> {
+    if i >= EXTRA {
+        return None;
+    }
+    let held = CANVAS[i].try_lock()?;
+    held.as_ref().map(|s| s.cursor_bottom())
+}
+
 /// A key for a session, pushed by whoever owns focus.
 pub fn push(session: usize, c: char) {
     if let Some(q) = KEYS.get(session) {

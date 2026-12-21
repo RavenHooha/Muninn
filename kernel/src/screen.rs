@@ -706,6 +706,12 @@ impl Screen {
     /// serial port alone, which on a laptop with no serial port erased
     /// nothing: the line buffer shrank and the screen did not, so the
     /// text on screen stopped being the text being edited.
+    /// The pixel row just below the line being written: what a
+    /// cropped view wants at its bottom edge.
+    pub fn cursor_bottom(&self) -> usize {
+        (self.y + HEIGHT.val() + MARGIN).min(self.info.height)
+    }
+
     pub fn backspace(&mut self) {
         let w = get_raster_width(WEIGHT, HEIGHT);
         if self.x < MARGIN + w {
@@ -801,6 +807,14 @@ pub fn windowed(on: bool) {
 /// the panic's own print will flush the rows it writes.
 pub fn abandon_window() {
     WINDOWED.store(false, core::sync::atomic::Ordering::Release);
+}
+
+/// Where the text currently ends, in pixels from the surface's top -
+/// the row a view should keep in frame. For the compositor's crop:
+/// None when the lock is busy, and the caller uses its last answer.
+pub fn view_bottom() -> Option<usize> {
+    let held = SCREEN.try_lock()?;
+    held.as_ref().map(|s| s.cursor_bottom())
 }
 
 /// The console's framebuffer description, for a session canvas that

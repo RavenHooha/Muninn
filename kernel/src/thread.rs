@@ -593,6 +593,7 @@ pub fn start_arg() -> u64 {
 
 /// Binds the current thread's prints to a terminal.
 pub fn set_terminal(t: u8) {
+    let _np = NoPreempt::new();
     unsafe {
         let th = threads();
         let current = th.current;
@@ -611,6 +612,7 @@ pub fn terminal() -> u8 {
     if !ready() {
         return 0;
     }
+    let _np = NoPreempt::new();
     unsafe {
         let th = threads();
         let current = th.current;
