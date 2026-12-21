@@ -54,7 +54,11 @@ pub fn adopt(i: usize, fb: &'static mut [u8]) {
     let Some(mut info) = crate::screen::console_info() else { return };
     info.byte_len = fb.len();
     if i < EXTRA {
-        *CANVAS[i].lock() = Some(crate::screen::Screen::new(fb, info));
+        let mut canvas = crate::screen::Screen::new(fb, info);
+        // Carved out of the heap, so there is one from its first
+        // character - no waiting, unlike the console.
+        canvas.start_remembering();
+        *CANVAS[i].lock() = Some(canvas);
     }
 }
 
@@ -111,6 +115,21 @@ pub fn resize(i: usize, w: usize, h: usize) -> bool {
     }
     let moved = match CANVAS[i].lock().as_mut() {
         Some(s) => s.resize(w, h),
+        None => false,
+    };
+    if moved {
+        GEN[i].fetch_add(1, Ordering::Release);
+    }
+    moved
+}
+
+/// Moves a session's view through its scrollback.
+pub fn scroll(i: usize, delta: i32) -> bool {
+    if i >= EXTRA {
+        return false;
+    }
+    let moved = match CANVAS[i].lock().as_mut() {
+        Some(s) => s.scroll_view(delta),
         None => false,
     };
     if moved {

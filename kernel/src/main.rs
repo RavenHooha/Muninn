@@ -4583,6 +4583,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     the_disk_frees_a_core();
     the_registry();
     colour_in_the_console();
+    text_that_remembers();
     a_window();
 
     match exec::pending() {
@@ -6017,6 +6018,62 @@ fn modern_imports() {
 /// buffer reached it, at the right place, with the right stride and the
 /// right channel order. Every one of those has a way of being wrong that
 /// still looks like a picture.
+/// A terminal that remembers, rather than a surface that forgets.
+///
+/// Two properties, both invisible from outside and both the whole
+/// point of keeping characters instead of pixels. First that the
+/// text rewraps: narrowing the window must take more rows and
+/// widening it must take exactly as many as before, because the
+/// lines themselves never changed - only the question of where they
+/// break. Second that the scrollback is really there: the view moves
+/// off the tail, the glass shows something else, and coming back
+/// shows what it showed before, pixel for pixel.
+fn text_that_remembers() {
+    let (w, h, _, line) = screen::geometry();
+    let Some(before) = screen::wrapped_rows() else {
+        check::absent("a terminal rewraps and remembers",
+                      "there is no screen on this machine");
+        return;
+    };
+    if w < 640 || h < 240 {
+        check::absent("a terminal rewraps and remembers",
+                      "this screen is too small to reshape");
+        return;
+    }
+
+    // Narrower: every line long enough to reach the old edge has to
+    // break somewhere new, so the count can only go up.
+    screen::resize_console(w / 2, h);
+    let narrow = screen::wrapped_rows().unwrap_or(0);
+    // And back: the same width must give the same answer, because
+    // nothing about the text has changed.
+    screen::resize_console(w, h);
+    let again = screen::wrapped_rows().unwrap_or(0);
+    let rewraps = narrow > before && again == before;
+
+    // The scrollback: read a row off the glass, move the view, read
+    // it again, come back and read once more.
+    const SPAN: usize = 320;
+    let mut first = alloc::vec![0u8; SPAN * line * 4];
+    let mut lifted = alloc::vec![0u8; SPAN * line * 4];
+    let mut returned = alloc::vec![0u8; SPAN * line * 4];
+    let read_top = |into: &mut [u8]| screen::read(8, 8, SPAN, line, into);
+    let got_first = read_top(&mut first);
+    let moved = screen::scroll_console(6);
+    let got_lifted = read_top(&mut lifted);
+    let back = screen::scroll_console(-6);
+    let got_returned = read_top(&mut returned);
+    let remembers = got_first && got_lifted && got_returned
+        && moved && back
+        && lifted != first
+        && returned == first;
+
+    check::record("a terminal rewraps and remembers", rewraps && remembers,
+        "narrowing the window took more rows and widening it took the \
+         same as before, and the view moved off the tail and came back \
+         to the same pixels");
+}
+
 /// Colour, as a program would ask for it.
 ///
 /// Two things worth proving and neither visible from inside the

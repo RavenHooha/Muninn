@@ -206,6 +206,18 @@ pub struct Screen {
     esc: Esc,
     params: [u16; 8],
     nparams: usize,
+    /// Everything written here, as characters - see `Text`.
+    text: Text,
+    /// Whether there is a heap to remember into.
+    ///
+    /// The console draws before the memory manager runs - its own
+    /// bring-up prints through here - so the first characters of a
+    /// boot arrive when an allocation is a panic. Remembering waits
+    /// for somebody who knows the heap is up to say so, which is
+    /// `enable_shadow` for the console and `adopt` for a session.
+    /// The handful of lines printed before that are pixels only, and
+    /// the serial transcript has them anyway.
+    remembering: bool,
 }
 
 /// How much of an escape sequence has arrived.
@@ -218,6 +230,39 @@ enum Esc {
     /// Inside a CSI: digits and semicolons until a final letter.
     Csi,
 }
+
+/// One character as a terminal remembers it - what it is, and the
+/// colours it was written in.
+#[derive(Clone, Copy)]
+struct Cell {
+    ch: char,
+    fg: u32,
+    bg: Option<u32>,
+}
+
+/// What a terminal has said, as characters rather than pixels.
+///
+/// The console drew straight into a framebuffer and kept nothing, and
+/// that is a surface, not a terminal: it cannot rewrap when its window
+/// changes shape, and it cannot show a line that has scrolled off
+/// because the line is gone. Keeping the characters costs a few
+/// megabytes and buys both - a resize re-lays the text to the new
+/// width, and a wheel goes back through it.
+struct Text {
+    /// Logical lines, oldest first. A line is as long as it is; where
+    /// it breaks on screen is a question of how wide the window is
+    /// now, which is the whole point of keeping them unbroken.
+    lines: alloc::collections::VecDeque<alloc::vec::Vec<Cell>>,
+    /// How many visual rows the view sits above the bottom. Zero is
+    /// the live tail.
+    lift: usize,
+}
+
+/// How far back a terminal remembers. Four thousand lines of a wide
+/// window is a few megabytes, and the machine has gigabytes.
+const SCROLLBACK: usize = 4000;
+/// A line nothing ever ends is not a reason to run out of memory.
+const LINE_CAP: usize = 4096;
 
 /// The sixteen colours every terminal has agreed on since the
 /// seventies, as 0xRRGGBB: eight, then their bright halves.
@@ -252,6 +297,11 @@ impl Screen {
             esc: Esc::No,
             params: [0; 8],
             nparams: 0,
+            text: Text {
+                lines: alloc::collections::VecDeque::new(),
+                lift: 0,
+            },
+            remembering: false,
         };
         s.clear();
         s.flush();
@@ -267,6 +317,9 @@ impl Screen {
         if self.shadowed() {
             return;
         }
+        // A shadow means a heap, and a heap means the text can be
+        // kept rather than only drawn.
+        self.remembering = true;
         let mut v = Pages::zeroed(self.fb.len());
         // Read the framebuffer exactly once, ever, so the shadow starts
         // out matching what is already displayed.
@@ -296,6 +349,8 @@ impl Screen {
         } else {
             self.fb.fill(0);
         }
+        self.text.lines.clear();
+        self.text.lift = 0;
         self.x = MARGIN;
         self.y = MARGIN;
         self.touch(0, self.info.height);
@@ -550,6 +605,7 @@ impl Screen {
     /// terminal underneath — we own the pixels, so a countdown that sits
     /// still is a rectangle fill and a reset of x.
     pub fn restart_line(&mut self) {
+        self.remember_return();
         let h = HEIGHT.val();
         let row = self.info.stride * self.info.bytes_per_pixel;
         let from = self.y * row;
@@ -903,31 +959,203 @@ impl Screen {
         if w == old_w && h == old_h {
             return false;
         }
+        let _ = (old_w, old_h, line);
         self.info.width = w;
         self.info.height = h;
-        if w > old_w {
-            for y in 0..h {
-                for x in old_w..w {
-                    self.pixel(x, y, 0);
+        // And lay the text out again at the new width. This is what a
+        // terminal does and a framebuffer cannot: the lines are kept
+        // unbroken, so where they break on screen is answered afresh
+        // every time the window changes shape.
+        self.redraw();
+        true
+    }
+
+    /// How many characters fit across, and how many rows down.
+    ///
+    /// Both mirror exactly what the drawing path does - a glyph is
+    /// drawn while `x + width < info.width`, a line while
+    /// `y + height + margin < info.height` - so the wrap the model
+    /// computes and the wrap the pixels take are the same wrap.
+    fn cols(&self) -> usize {
+        let cw = get_raster_width(WEIGHT, HEIGHT).max(1);
+        if self.info.width > MARGIN + cw {
+            (self.info.width - MARGIN - cw - 1) / cw + 1
+        } else {
+            1
+        }
+    }
+
+    fn rows(&self) -> usize {
+        let line = (HEIGHT.val() + LINE_GAP).max(1);
+        let need = HEIGHT.val() + MARGIN;
+        if self.info.height > MARGIN + need {
+            (self.info.height - MARGIN - need - 1) / line + 1
+        } else {
+            1
+        }
+    }
+
+    /// Says there is a heap now, so what is written can be kept.
+    pub fn start_remembering(&mut self) {
+        self.remembering = true;
+    }
+
+    /// Keeps one character, in the colours it was written in.
+    fn remember(&mut self, ch: char) {
+        if !self.remembering {
+            return;
+        }
+        if self.text.lines.is_empty() {
+            self.text.lines.push_back(alloc::vec::Vec::new());
+        }
+        let (fg, bg) = (self.fg, self.bg);
+        if let Some(line) = self.text.lines.back_mut() {
+            if line.len() < LINE_CAP {
+                line.push(Cell { ch, fg, bg });
+            }
+        }
+    }
+
+    fn remember_newline(&mut self) {
+        if !self.remembering {
+            return;
+        }
+        self.text.lines.push_back(alloc::vec::Vec::new());
+        while self.text.lines.len() > SCROLLBACK {
+            self.text.lines.pop_front();
+        }
+    }
+
+    /// A carriage return rewrites the line, so the model forgets it.
+    fn remember_return(&mut self) {
+        if let Some(line) = self.text.lines.back_mut() {
+            line.clear();
+        }
+    }
+
+    fn remember_backspace(&mut self) {
+        if let Some(line) = self.text.lines.back_mut() {
+            line.pop();
+        }
+    }
+
+    /// One remembered character onto the glass, in its own colours.
+    /// Returns how far to move along.
+    fn draw_cell(&mut self, x: usize, y: usize, cell: Cell) -> usize {
+        let w = get_raster_width(WEIGHT, HEIGHT);
+        if let Some(bg) = cell.bg {
+            for dy in 0..HEIGHT.val() {
+                for dx in 0..w {
+                    self.pixel_rgb(x + dx, y + dy, 255, bg);
                 }
             }
         }
-        if h > old_h {
-            for y in old_h..h {
-                for x in 0..w {
-                    self.pixel(x, y, 0);
+        // Anything the font does not cover becomes a block, so a
+        // missing glyph is obvious rather than invisible.
+        let r = match get_raster(cell.ch, WEIGHT, HEIGHT) {
+            Some(r) => r,
+            None => get_raster('\u{fffd}', WEIGHT, HEIGHT)
+                .or_else(|| get_raster('?', WEIGHT, HEIGHT))
+                .expect("font has no fallback glyph"),
+        };
+        let over = cell.bg.is_some();
+        for (dy, row) in r.raster().iter().enumerate() {
+            for (dx, &v) in row.iter().enumerate() {
+                // Over a filled cell, only what the glyph covers is
+                // painted - writing its zeros would punch black holes
+                // in the background that was just laid down.
+                if over && v == 0 {
+                    continue;
                 }
+                self.pixel_rgb(x + dx, y + dy, v, cell.fg);
             }
         }
-        // The cursor has to end up somewhere the next line can live.
-        let last = h.saturating_sub(line + MARGIN);
-        if self.y > last {
-            self.y = last - last % line.max(1);
+        w
+    }
+
+    /// Every visual row the text currently occupies, as
+    /// (line, start, length) - the model wrapped to this width.
+    fn visual_rows(&self) -> alloc::vec::Vec<(usize, usize, usize)> {
+        let cols = self.cols();
+        let mut out = alloc::vec::Vec::new();
+        for (li, line) in self.text.lines.iter().enumerate() {
+            if line.is_empty() {
+                out.push((li, 0, 0));
+                continue;
+            }
+            let mut at = 0usize;
+            while at < line.len() {
+                let n = cols.min(line.len() - at);
+                out.push((li, at, n));
+                at += n;
+            }
         }
-        if self.x + MARGIN >= w {
-            self.x = MARGIN;
+        out
+    }
+
+    /// Lays the remembered text out again for the shape and the
+    /// scroll position the terminal has now.
+    ///
+    /// Everything is blanked first, the whole allocation rather than
+    /// the logical area: a window that shrinks and grows again would
+    /// otherwise show what the larger shape left outside the smaller
+    /// one.
+    pub fn redraw(&mut self) {
+        if self.shadowed() {
+            self.base.fill(0);
+        } else {
+            self.fb.fill(0);
         }
-        self.touch(0, h);
+        let rows = self.rows();
+        let line_h = HEIGHT.val() + LINE_GAP;
+        let visual = self.visual_rows();
+        let total = visual.len();
+        let lift = self.text.lift.min(total.saturating_sub(1));
+        let end = total - lift;
+        let start = end.saturating_sub(rows);
+
+        let mut y = MARGIN;
+        let mut last_end_x = MARGIN;
+        for &(li, at, n) in &visual[start..end] {
+            let mut x = MARGIN;
+            for k in 0..n {
+                let Some(cell) = self.text.lines.get(li)
+                    .and_then(|l| l.get(at + k)).copied() else { break };
+                x += self.draw_cell(x, y, cell);
+            }
+            last_end_x = x;
+            y += line_h;
+        }
+        // The cursor goes after the last row drawn, so what is typed
+        // next continues the line rather than landing on top of it.
+        self.y = if end > start {
+            MARGIN + (end - start - 1) * line_h
+        } else {
+            MARGIN
+        };
+        self.x = if lift == 0 { last_end_x } else { MARGIN };
+        self.touch(0, self.info.height);
+    }
+
+    /// How many rows the remembered text takes at this width.
+    pub fn wrapped_rows(&self) -> usize {
+        self.visual_rows().len()
+    }
+
+    /// Moves the view through the scrollback. Positive goes back into
+    /// history, which is the direction a wheel turns away from the
+    /// hand. False when it was already as far as it goes.
+    pub fn scroll_view(&mut self, delta: i32) -> bool {
+        let rows = self.rows();
+        let total = self.visual_rows().len();
+        let most = total.saturating_sub(rows);
+        let want = (self.text.lift as i64 + delta as i64)
+            .clamp(0, most as i64) as usize;
+        if want == self.text.lift {
+            return false;
+        }
+        self.text.lift = want;
+        self.redraw();
         true
     }
 
@@ -944,6 +1172,7 @@ impl Screen {
 
     pub fn backspace(&mut self) {
         let w = get_raster_width(WEIGHT, HEIGHT);
+        self.remember_backspace();
         if self.x < MARGIN + w {
             return;
         }
@@ -960,49 +1189,40 @@ impl Screen {
         if self.escaped(c) {
             return;
         }
+        // The model first, always: it is the terminal's memory, and
+        // it has to be right whether or not these pixels are drawn.
         match c {
-            '\n' => return self.newline(),
+            '\n' => {
+                self.remember_newline();
+                if self.text.lift == 0 {
+                    self.newline();
+                }
+                return;
+            }
             '\r' => {
+                self.remember_return();
                 self.x = MARGIN;
                 return;
             }
             _ => {}
         }
+        self.remember(c);
+        // While the view is lifted into history, output is recorded
+        // and not drawn: painting it would scribble over the page
+        // being read. Coming back to the bottom redraws from the
+        // model, so nothing is lost by waiting.
+        if self.text.lift != 0 {
+            return;
+        }
         let w = get_raster_width(WEIGHT, HEIGHT);
         if self.x + w >= self.info.width {
             self.newline();
         }
-        // The cell's background first, if a program asked for one:
-        // the glyph is drawn over it, so the two do not fight.
-        if let Some(bg) = self.bg {
-            for dy in 0..HEIGHT.val() {
-                for dx in 0..w {
-                    self.pixel_rgb(self.x + dx, self.y + dy, 255, bg);
-                }
-            }
-        }
-        // Anything the font does not cover becomes a block, so a missing
-        // glyph is obvious rather than invisible.
-        let r = match get_raster(c, WEIGHT, HEIGHT) {
-            Some(r) => r,
-            None => get_raster('\u{fffd}', WEIGHT, HEIGHT)
-                .or_else(|| get_raster('?', WEIGHT, HEIGHT))
-                .expect("font has no fallback glyph"),
-        };
-        let over = self.bg.is_some();
-        for (dy, row) in r.raster().iter().enumerate() {
-            for (dx, &v) in row.iter().enumerate() {
-                // Over a filled cell, only what the glyph covers is
-                // painted - writing its zeros would punch black holes
-                // in the background that was just laid down.
-                if over && v == 0 {
-                    continue;
-                }
-                self.pixel(self.x + dx, self.y + dy, v);
-            }
-        }
+        let cell = Cell { ch: c, fg: self.fg, bg: self.bg };
+        let (x, y) = (self.x, self.y);
+        let moved = self.draw_cell(x, y, cell);
         self.touch(self.y, self.y + HEIGHT.val());
-        self.x += w;
+        self.x += moved;
     }
 }
 
@@ -1152,6 +1372,23 @@ pub fn label_pixels(text: &str) -> alloc::vec::Vec<u8> {
     out
 }
 
+/// How many visual rows the console's text occupies at its current
+/// width - the number that changes when a window is reshaped, and
+/// the one a check can hold the rewrap to.
+pub fn wrapped_rows() -> Option<usize> {
+    let _np = crate::thread::NoPreempt::new();
+    SCREEN.lock().as_ref().map(|s| s.wrapped_rows())
+}
+
+/// Moves the console's view through its scrollback.
+pub fn scroll_console(delta: i32) -> bool {
+    let mut moved = false;
+    console(|s| {
+        moved = s.scroll_view(delta);
+    });
+    moved
+}
+
 /// Where the console's next glyph will land.
 pub fn cursor_at() -> Option<(usize, usize)> {
     let _np = crate::thread::NoPreempt::new();
@@ -1161,14 +1398,15 @@ pub fn cursor_at() -> Option<(usize, usize)> {
 /// Reshapes the console to a pane's size. False when it already had
 /// that shape, so a caller can tell a real change from a repeat.
 pub fn resize_console(w: usize, h: usize) -> bool {
-    let _np = crate::thread::NoPreempt::new();
-    let moved = match SCREEN.lock().as_mut() {
-        Some(s) => s.resize(w, h),
-        None => false,
-    };
-    if moved {
-        GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
-    }
+    // Through `console`, not the lock alone: a redraw lands in the
+    // console's own layer, and only a compose carries it to the
+    // shadow - which is what the screen shows and what the GPU
+    // samples. Reshaping without that changed nothing anybody could
+    // see, which is exactly what the check caught.
+    let mut moved = false;
+    console(|s| {
+        moved = s.resize(w, h);
+    });
     moved
 }
 

@@ -11342,6 +11342,11 @@ fn the_resident_desktop(rig: &mut Rig) {
     crate::println!("  the desktop is resident: this console is a \
         window now, composed by its own thread, {} the pointer.",
         if rig.mouse { "with" } else { "without" });
+    crate::println!("  \x1b[96mpane new\x1b[0m splits this window, \
+        \x1b[96mpane close\x1b[0m folds it, \x1b[96mcolours\x1b[0m \
+        shows the palette, \x1b[96mhelp\x1b[0m lists everything. \
+        Drag a title bar to move a pane, its bottom-right corner to \
+        resize, and the wheel scrolls back through what it has said.");
 
     let mut frame: u32 = 0;
     let mut last_gen = u64::MAX;
@@ -11418,12 +11423,29 @@ fn the_resident_desktop(rig: &mut Rig) {
                 _ => {}
             }
         }
-        let (moved, dx, dy, left) = match report {
+        let (moved, dx, dy, left, wheel) = match report {
             Some((dx, dy, wheel, buttons, presses)) => (
                 dx != 0 || dy != 0 || wheel != 0 || presses != 0,
-                dx, dy, buttons & 1 != 0),
-            None => (false, 0, 0, was_left),
+                dx, dy, buttons & 1 != 0, wheel),
+            None => (false, 0, 0, was_left, 0),
         };
+        // The wheel goes back through the focused pane's scrollback:
+        // away from the hand is into history, three rows a notch,
+        // which is what every other terminal does.
+        if wheel != 0 {
+            let focus = PANES.lock().last()
+                .map_or(0, |p| p.session as usize);
+            let step = wheel * 3;
+            match focus {
+                0 => {
+                    crate::screen::scroll_console(step);
+                }
+                n if n >= 10 => {}
+                n => {
+                    crate::terminal::scroll(n - 1, step);
+                }
+            }
+        }
 
         let mut dragged = false;
         if left && !was_left {
