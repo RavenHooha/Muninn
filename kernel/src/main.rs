@@ -7045,6 +7045,7 @@ fn the_network_card(
     // only arrangement that works on a network somebody else runs.
     let got = net::dhcp(5_000);
     if got {
+        net::keep_serviced();
         println!("  address   {}", net::dotted(net::ours()));
         println!("  netmask   {}", net::dotted(*net::NETMASK.lock()));
         println!("  gateway   {}", net::dotted(*net::GATEWAY.lock()));

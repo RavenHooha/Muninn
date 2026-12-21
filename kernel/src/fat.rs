@@ -393,6 +393,35 @@ impl Fat {
         None
     }
 
+    /// Only the sectors of a cluster that hold bytes `from..to` of it.
+    ///
+    /// The driver wrote whole clusters for every change: a 32-byte
+    /// directory record or a one-byte file meant every sector of the
+    /// cluster written, one USB transfer each. On a stick formatted with
+    /// 4 KiB clusters that was eight; the 64 GB stick came with 32 KiB
+    /// clusters, so sixty-four, and the boot's check that makes and
+    /// removes 140 small files took four minutes on cheap flash.
+    fn write_span(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32, buf: &[u8],
+                  from: usize, to: usize) -> bool {
+        let per = self.bytes_per_sector as usize;
+        let lba = self.cluster_lba(cluster);
+        let end = to.min(buf.len()).min(self.sectors_per_cluster as usize * per);
+        if from >= end {
+            return true;
+        }
+        let mut sec = alloc::vec![0u8; per];
+        for i in from / per..end.div_ceil(per) {
+            let at = i * per;
+            sec.fill(0);
+            let n = (buf.len().saturating_sub(at)).min(per);
+            sec[..n].copy_from_slice(&buf[at..at + n]);
+            if !dev.write(lba + i as u64, &sec) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn write_cluster(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32, from: &[u8]) -> bool {
         let lba = self.cluster_lba(cluster);
         let per = self.bytes_per_sector as usize;
@@ -442,7 +471,9 @@ impl Fat {
             let at = i * per_cluster;
             let end = (at + per_cluster).min(data.len());
             let slice = if at < data.len() { &data[at..end] } else { &[][..] };
-            if !self.write_cluster(dev, *c, slice) {
+            // The sectors the data fills and no more: past a file's size
+            // the bytes are never read, so they need not be written.
+            if !self.write_span(dev, *c, slice, 0, slice.len()) {
                 return None;
             }
             let next = if i + 1 < chain.len() { chain[i + 1] } else { END };
@@ -543,10 +574,13 @@ impl Fat {
                 // marker back makes whatever stale bytes sit behind it
                 // into the next directory entry, on a stick that has
                 // had files deleted from it.
+                let mut to = i * 32 + 32;
                 if was_end && (i + 1) * 32 + 32 <= buf.len() {
                     buf[(i + 1) * 32..(i + 1) * 32 + 32].fill(0);
+                    to = (i + 1) * 32 + 32;
                 }
-                return self.write_cluster(dev, c, &buf).then(|| displaced);
+                // Only the sector or two this record touches.
+                return self.write_span(dev, c, &buf, i * 32, to).then(|| displaced);
             }
             match self.next(dev, c) {
                 Some(n) => c = n,
@@ -776,7 +810,8 @@ impl Fat {
                     continue;
                 }
                 let out = f(&mut buf[i * 32..i * 32 + 32])?;
-                return self.write_cluster(dev, c, &buf).then_some(out);
+                // The record's own sector, not the cluster around it.
+                return self.write_span(dev, c, &buf, i * 32, i * 32 + 32).then_some(out);
             }
             match self.next(dev, c) {
                 Some(n) => c = n,

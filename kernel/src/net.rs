@@ -203,6 +203,51 @@ fn handle_arp(body: &[u8]) {
 /// Called from anything that is waiting: there is no interrupt, so the
 /// stack only moves when somebody asks it to. Returns how many frames it
 /// dealt with.
+/// About a millisecond, given away rather than spun. Every wait in this
+/// file used to spin: a name lookup held its core for up to five
+/// seconds and a connect for up to ten, and on the laptop the mouse
+/// stuttered for as long as PuTTY was looking GitHub up. Before the
+/// scheduler runs there is nothing to give the core to, so the boot's
+/// own early waits still spin.
+fn wait_a_moment() {
+    if crate::thread::ready() {
+        let until = crate::time::cycles() + crate::time::ms(1).max(1);
+        crate::thread::arm(crate::thread::Wait::Until(until));
+        crate::thread::sleep();
+        crate::thread::disarm();
+    } else {
+        crate::time::spin_ms(1);
+    }
+}
+
+/// The card, kept serviced while nobody is waiting on it. Every frame
+/// used to be taken only by a program in the middle of a network call,
+/// so between programs the receive ring filled with whatever the
+/// network was broadcasting and nobody answered the router asking who
+/// had this machine's address. Minutes after the boot's checks, PuTTY's
+/// lookup of github.com came back with nothing. Five milliseconds
+/// between turns is long enough to cost nothing and short enough that
+/// the ring never fills.
+pub extern "C" fn keeper() -> ! {
+    loop {
+        pump();
+        tcp_tick();
+        let until = crate::time::cycles() + crate::time::ms(5).max(1);
+        crate::thread::arm(crate::thread::Wait::Until(until));
+        crate::thread::sleep();
+        crate::thread::disarm();
+    }
+}
+
+/// Starts the keeper once, after the network has an address.
+pub fn keep_serviced() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::AcqRel) {
+        crate::thread::spawn("net keeper", keeper);
+    }
+}
+
 pub fn pump() -> usize {
     let mut buffer = [0u8; FRAME];
     let mut seen = 0;
@@ -247,7 +292,7 @@ pub fn resolve(ip: [u8; 4], ms: u64) -> Option<[u8; 6]> {
         if let Some(known) = arp_known(ip) {
             return Some(known);
         }
-        crate::time::spin_ms(1);
+        wait_a_moment();
     }
     None
 }
@@ -427,7 +472,7 @@ pub fn ping(to: [u8; 4], ms: u64) -> Option<u64> {
                 return Some(crate::time::ms_since(began));
             }
         }
-        crate::time::spin_ms(1);
+        wait_a_moment();
     }
     None
 }
@@ -702,7 +747,7 @@ pub fn dhcp(ms: u64) -> bool {
                 }
             }
         }
-        crate::time::spin_ms(1);
+        wait_a_moment();
     }
 }
 
@@ -785,11 +830,17 @@ pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
                 break Some(address);
             }
         }
-        crate::time::spin_ms(1);
+        wait_a_moment();
     };
     unbind_udp(port);
     if let Some(address) = found {
         remember(name, address);
+    } else {
+        // The card's registers, for the next time this happens on the
+        // laptop and the question is whether the card stopped or the
+        // network did.
+        crate::log_println!("  no answer for {} from {}", name, dotted(server));
+        diagnose();
     }
     found
 }
@@ -1280,7 +1331,7 @@ pub fn tcp_connect(to: [u8; 4], port: u16, ms: u64) -> Option<usize> {
                 _ => {}
             }
         }
-        crate::time::spin_ms(1);
+        wait_a_moment();
     }
     tcp_close(which);
     None

@@ -1535,3 +1535,29 @@ Not yet: PuTTY's terminal window is made with a nonsense size (its font
 measurement is wrong somewhere) and has not been seen drawing a session,
 since GitHub ends the conversation at authentication. A server that asks
 for a password would show it.
+
+## The new stick, and the network going quiet (2026-12-21)
+
+Booted 7d5b001 from the new 64 GB PNY stick. Three findings:
+
+- The boot paused about four minutes at "changing files", on the check
+  that makes and removes 140 small files. The stick came formatted with
+  32 KiB clusters (the old one had 4 KiB), and the FAT driver wrote a
+  whole cluster for every change - a 32-byte directory record or a
+  one-byte file meant 64 one-sector USB writes, on flash that is slow
+  per write. Records now write only the sector they sit in, and file
+  data only the sectors it fills. New directory clusters are still
+  zeroed whole, because a zero record ends a directory.
+- PuTTY's lookup of github.com failed ("Host does not exist") minutes
+  after the boot's own network checks had resolved a name and fetched a
+  page. Nothing serviced the card between programs: frames were taken
+  only by a program in a network call, so the receive ring filled with
+  the home network's broadcasts and nobody answered the router asking
+  who had this address. A kernel thread now services the card every
+  5 ms once DHCP has an address. A lookup that fails logs the card's
+  registers, so the next failure on the laptop says whether the card
+  stopped or the network did.
+- The mouse lagged while PuTTY looked the name up. Every wait in the
+  network stack spun its core: a lookup for up to five seconds, a
+  connect for up to ten. They sleep for a millisecond at a time now,
+  once the scheduler runs.
