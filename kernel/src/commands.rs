@@ -10252,6 +10252,13 @@ struct Rig {
     sc_w: u32,
     sc_h: u32,
     con_va: u64,
+    /// The surfaces' width in pixels, which is NOT the pitch divided
+    /// by four: this panel's stride is 4096 pixels for a 2560-pixel
+    /// picture, and texture coordinates are normalised against the
+    /// width the TIC names. Inferring one from the other showed each
+    /// pane the leftmost 1344 pixels of its own text, magnified, and
+    /// looked for all the world like a wrap that did not happen.
+    con_w: u32,
     con_h: u32,
     con_pitch: u32,
     staging_va: u64,
@@ -10704,7 +10711,7 @@ impl Rig {
             usermode,
             token,
             sc_va, sc_pitch, sc_w, sc_h,
-            con_va, con_h, con_pitch,
+            con_va, con_w, con_h, con_pitch,
             staging_va,
             back_va,
             ce,
@@ -10862,7 +10869,7 @@ impl Rig {
         // top, where the prompt is; a scrolled one tracks the text.
         let (x0, y0) = (nx(p.x), ny(p.y));
         let (x1, y1) = (nx(p.x + p.w), ny(p.y + p.h));
-        let con_w = (self.con_pitch / 4) as f32;
+        let con_w = self.con_w as f32;
         let con_h = self.con_h as f32;
         let bottom = bottom_px.clamp(p.h, self.con_h as i32) as f32;
         let u1 = (p.w as f32 / con_w).min(1.0);
@@ -11342,6 +11349,10 @@ fn the_resident_desktop(rig: &mut Rig) {
     crate::println!("  the desktop is resident: this console is a \
         window now, composed by its own thread, {} the pointer.",
         if rig.mouse { "with" } else { "without" });
+    crate::println!("  each pane shows its surface texel for pixel: \
+        {} by {} pixels of a {} by {} surface, which is {} columns \
+        wide.", rig.sc_w * 84 / 100, rig.sc_h * 83 / 100, rig.con_w,
+        rig.con_h, (rig.sc_w * 84 / 100) / 14);
     crate::println!("  \x1b[96mpane new\x1b[0m splits this window, \
         \x1b[96mpane close\x1b[0m folds it, \x1b[96mcolours\x1b[0m \
         shows the palette, \x1b[96mhelp\x1b[0m lists everything. \
