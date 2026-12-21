@@ -4585,6 +4585,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     colour_in_the_console();
     text_that_remembers();
     gdi_measures_and_draws(frames);
+    a_dialog(frames);
     a_window();
 
     match exec::pending() {
@@ -6159,6 +6160,52 @@ fn gdi_measures_and_draws(
         Some(40) => check::record(NAME, false,
             "a measurement or a drawing did not read back - the line \
              above says which"),
+        other => {
+            serial_println!("  it did not finish the way it said it \
+                would: {:?}", other);
+            check::record(NAME, false, "the program did not finish");
+        }
+    }
+}
+
+/// A dialog, built from a template and interrogated from inside.
+///
+/// The dialog manager is the biggest thing in `user32` and almost
+/// none of it shows from outside: a template goes in and a window
+/// comes out, and whether the controls are where the template said
+/// and answer to the names it gave them is invisible to anyone
+/// looking at the screen. The program asks instead, from inside its
+/// own dialog procedure, and reports which question failed as a bit
+/// per question.
+fn a_dialog(
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB>
+              + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
+) {
+    const NAME: &str = "a dialog template becomes controls";
+    let Some(bytes) = vfs::read("DLGTEST.EXE") else {
+        check::absent(NAME, "DLGTEST.EXE is not on this disk");
+        return;
+    };
+    if !win32::load() {
+        check::absent(NAME, "no shim to start it through");
+        return;
+    }
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record(NAME, false, "the image was refused");
+            return;
+        }
+    };
+    match user::run_pe(memory::phys_offset(), frames, &image, &bytes) {
+        Some(7) => check::record(NAME, true,
+            "six controls arrived with their ids, their text and state \
+             read back, a list kept what it was given, dialog units \
+             became pixels, and the dialog ended with its own answer"),
+        Some(40) => check::record(NAME, false,
+            "a control was missing or answered wrongly - the line above \
+             says which"),
         other => {
             serial_println!("  it did not finish the way it said it \
                 would: {:?}", other);

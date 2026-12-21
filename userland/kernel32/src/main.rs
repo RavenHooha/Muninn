@@ -2857,6 +2857,7 @@ const SYS_DESCRIPTOR: u64 = 27;
 const SYS_MAP: u64 = 28;
 const SYS_WINDOW: u64 = 29;
 const SYS_KEY: u64 = 30;
+const SYS_MOUSE: u64 = 50;
 const SYS_TRUNCATE: u64 = 31;
 const SYS_GLYPH: u64 = 32;
 const SYS_REST: u64 = 33;
@@ -3840,6 +3841,14 @@ pub extern "win64" fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "win64" fn muninn_key() -> u64 {
     unsafe { call(SYS_KEY, 0, 0, 0) }
+}
+
+/// Where the pointer is over this program's window: x and y in the
+/// window's own coordinates, the buttons, and a bit saying whether it
+/// is there at all. A state, not an event - see the kernel's side.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_mouse() -> u64 {
+    unsafe { call(SYS_MOUSE, 0, 0, 0) }
 }
 
 /// One character's shape, for `gdi32`.

@@ -95,7 +95,7 @@ WANTED = [
     "muninn_descriptor",
     "VirtualFree",
     "muninn_window",
-    "muninn_key",
+    "muninn_key", "muninn_mouse",
     "SwitchToThread",
     "muninn_glyph",
     "muninn_dispatch",
@@ -110,6 +110,57 @@ HEADER = struct.Struct("<4sI")
 ENTRY = struct.Struct("<64sQ")
 
 
+def agree_on_the_names():
+    """Every export is named in three places, and all three must agree.
+
+    The function is defined in the crate's source; the linker is told
+    to keep it with `--undefined=` in `.cargo/config.toml`, because a
+    bare-metal ELF keeps only what is reachable and nothing in the shim
+    reaches its own exports; and `WANTED` above puts it in the table
+    the kernel resolves against. A name in one place and not another
+    is an import that resolves to nothing, discovered at run time by a
+    jump to a small number. So the build refuses first, and says which
+    list is short.
+    """
+    import re
+    import glob
+
+    defined = set()
+    for path in glob.glob(os.path.join(CRATE, "src", "**", "*.rs"),
+                          recursive=True):
+        text = io.open(path, encoding="utf-8").read()
+        defined.update(re.findall(
+            r'pub\s+(?:unsafe\s+)?extern\s+"(?:win64|C|system|cdecl|sysv64)"\s+fn\s+'
+            r'([A-Za-z_][A-Za-z0-9_]*)', text))
+        # Data the kernel reads directly, and labels defined in
+        # assembly, are exports too.
+        defined.update(re.findall(
+            r'pub\s+static\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)', text))
+        defined.update(re.findall(
+            r'\.glob(?:a)?l\s+([A-Za-z_][A-Za-z0-9_]*)', text))
+        defined.update(re.findall(
+            r'^\s*([A-Za-z_][A-Za-z0-9_]*):\s*$', text, re.M))
+    # And what the linker script itself places.
+    script = io.open(os.path.join(CRATE, "link.ld"), encoding="utf-8").read()
+    defined.update(re.findall(
+        r'(?:PROVIDE\s*\(\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*=', script))
+
+    config = io.open(os.path.join(CRATE, ".cargo", "config.toml"),
+                     encoding="utf-8").read()
+    kept = set(re.findall(r'--undefined=([A-Za-z_][A-Za-z0-9_]*)', config))
+
+    wanted = [(w, w) if isinstance(w, str) else w for w in WANTED]
+    trouble = []
+    for name, symbol in wanted:
+        if symbol not in defined:
+            trouble.append(f"{symbol}: in WANTED, not defined in the source")
+        if symbol not in kept:
+            trouble.append(f"{symbol}: in WANTED, not kept by "
+                           f"--undefined= in .cargo/config.toml")
+    if trouble:
+        sys.exit("the shim's names disagree:\n  " + "\n  ".join(trouble))
+
+
 def main():
     # cargo does not know link.ld exists, so a change to the space it
     # reserves for the table does not trigger a relink - and the table
@@ -118,6 +169,8 @@ def main():
     # source every time costs a rebuild of one small crate.
     src = os.path.join(CRATE, "src", "main.rs")
     os.utime(src, None)
+
+    agree_on_the_names()
 
     r = subprocess.run(["cargo", "+nightly", "build", "--release"], cwd=CRATE)
     if r.returncode != 0:

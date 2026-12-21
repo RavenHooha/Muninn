@@ -68,6 +68,87 @@ pub fn push_key(surface: usize, c: char) {
     }
 }
 
+/// Where the pointer is over each window, and which buttons are down.
+///
+/// A state rather than a queue, because that is what a pointer is: a
+/// program asking twice in a row should get the same answer, and a
+/// program that stops asking for a second should not come back to a
+/// thousand stale movements. The compositor writes the position in
+/// the window's own coordinates - it is the one that knows where the
+/// pane was dragged to - and a program reads the latest.
+///
+/// Packed into one word so reading it is one atomic load and can
+/// never catch half of a move: x and y are sixteen bits each, the
+/// buttons three, and the top bit says the pointer is over this
+/// window at all.
+pub static POINTER: [AtomicU64; SURFACES] =
+    [const { AtomicU64::new(0) }; SURFACES];
+
+pub const POINTER_HERE: u64 = 1 << 63;
+
+/// The compositor's end of it.
+pub fn point_at(surface: usize, x: i32, y: i32, buttons: u8) {
+    if surface >= SURFACES {
+        return;
+    }
+    let packed = POINTER_HERE
+        | ((buttons as u64 & 7) << 32)
+        | (((y.clamp(0, 0xFFFF)) as u64) << 16)
+        | (x.clamp(0, 0xFFFF)) as u64;
+    POINTER[surface].store(packed, Ordering::Release);
+}
+
+/// And the pointer leaving, when the pane loses focus or goes away.
+pub fn point_away(surface: usize) {
+    if surface < SURFACES {
+        POINTER[surface].store(0, Ordering::Release);
+    }
+}
+
+/// Where the pointer is for a process, by the windows it owns: the one
+/// the pointer is over, if it is over any of them. A program with a
+/// main window and a dialog up asks once and must hear about the
+/// dialog, not about whichever window it made first.
+pub fn pointer_for_owner(owner: u64) -> u64 {
+    const HERE: u64 = 1 << 63;
+    let surfaces: Vec<usize> = {
+        let windows = WINDOWS.lock();
+        windows.iter().flatten()
+            .filter(|w| w.owner == owner)
+            .filter_map(|w| w.surface)
+            .collect()
+    };
+    let mut first = 0;
+    for (n, &k) in surfaces.iter().enumerate() {
+        let v = POINTER[k].load(Ordering::Acquire);
+        if v & HERE != 0 {
+            return v;
+        }
+        if n == 0 {
+            first = v;
+        }
+    }
+    first
+}
+
+/// The pointer has left every surface but one - the one it is over.
+/// Called before the one it is over is told where, so that a window
+/// the pointer used to be over does not go on believing it.
+pub fn point_away_except(surface: usize) {
+    for k in 0..SURFACES {
+        if k != surface {
+            POINTER[k].store(0, Ordering::Release);
+        }
+    }
+}
+
+/// The pointer is over no window at all.
+pub fn point_away_all() {
+    for k in 0..SURFACES {
+        POINTER[k].store(0, Ordering::Release);
+    }
+}
+
 /// The next key for a process, by the window it owns. None when it
 /// owns no window on the glass, or nobody has typed at it.
 pub fn key_for_owner(owner: u64) -> Option<char> {
@@ -447,6 +528,27 @@ fn paint(handle: usize) -> bool {
 /// running with a mapping to frames that are no longer its own. The
 /// second is a real hazard and is why `destroy` is only reached from
 /// `release`, never from a program.
+/// Takes a window off the screen for good: hidden, its pane closed and
+/// its surface slot given back, so that the next window to show can
+/// have it. A hide keeps the surface so that showing again is cheap;
+/// a dialog that has ended is never shown again, and with two surfaces
+/// the third dialog would otherwise never appear. The buffer stays
+/// mapped until the process goes, because the program may still hold
+/// a pointer into it.
+pub fn release(handle: usize) {
+    show(handle, false);
+    let freed = {
+        let mut windows = WINDOWS.lock();
+        match windows.get_mut(handle) {
+            Some(Some(w)) => w.surface.take(),
+            _ => None,
+        }
+    };
+    if let Some(k) = freed {
+        point_away(k);
+    }
+}
+
 pub fn destroy(handle: usize) {
     let taken = {
         let mut windows = WINDOWS.lock();

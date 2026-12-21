@@ -263,6 +263,7 @@ fn build_programs(root: &Path) {
         ("modern.exe", "userland/modern"),
         ("windowtest.exe", "userland/windowtest"),
         ("gditest.exe", "userland/gditest"),
+        ("dlgtest.exe", "userland/dlgtest"),
         ("nettest.exe", "userland/nettest"),
         ("regtest.exe", "userland/regtest"),
         ("faulter.exe", "userland/faulter"),
@@ -336,7 +337,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 40] = [
+    let items: [(&str, PathBuf); 41] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -369,6 +370,7 @@ fn report_artifacts(root: &Path) {
         ("MODERN.EXE", root.join("userland/modern/target/x86_64-pc-windows-msvc/release/modern.exe")),
         ("WINDOWT.EXE", root.join("userland/windowtest/target/x86_64-pc-windows-msvc/release/windowtest.exe")),
         ("GDITEST.EXE", root.join("userland/gditest/target/x86_64-pc-windows-msvc/release/gditest.exe")),
+        ("DLGTEST.EXE", root.join("userland/dlgtest/target/x86_64-pc-windows-msvc/release/dlgtest.exe")),
         ("NETTEST.EXE", root.join("userland/nettest/target/x86_64-pc-windows-msvc/release/nettest.exe")),
         ("REGTEST.EXE", root.join("userland/regtest/target/x86_64-pc-windows-msvc/release/regtest.exe")),
         ("FAULTER.EXE", root.join("userland/faulter/target/x86_64-pc-windows-msvc/release/faulter.exe")),

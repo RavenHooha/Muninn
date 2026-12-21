@@ -2361,3 +2361,64 @@ off the surface rather than trusting the code that wrote them.
 - A second layer that exists for a reason will be forgotten by the
   next person to write into the first one, including when the next
   person is the same one an hour later.
+
+## A table that was kept by hand, and one half of a pair (2026-12-21)
+
+The kernel32 shim's exports are named twice: once as Rust functions
+in `userland/kernel32/src/main.rs`, and once in the `WANTED` list in
+`tools/mkshim.py`, which is what the kernel actually resolves against.
+I added `muninn_mouse` to the first and not the second, so every
+program that loaded `user32` got "wants muninn_mouse and nothing
+provides it" - and because a missing import becomes a jump to a small
+number, the first program to touch the pointer would have faulted with
+nothing to say which function was wanted. It was caught by reading the
+suite log, not by a build failure, which is what the list was meant to
+make it.
+
+The pattern: when a name has to exist in two places, the first thing
+to check after adding it to one is the other. `mkshim.py` fails the
+build for a typo in `WANTED`, but not for an omission, because it
+cannot know what was meant to be there. A check that the Rust file's
+`extern "win64"` exports and the `WANTED` list agree would close this,
+and belongs in `mkshim.py`.
+
+Found at the same time, from the same run: a hand-built dialog test
+was first run against the real `user32` on the host, and real Windows
+disagreed with my expectation for `EnableWindow` (it answers "was it
+disabled before", not "is it enabled now"). The template, the parsing
+order and the proc were all confirmed that way in twenty seconds,
+against the real thing, before any ten-minute suite run. When a shim
+mimics a library that is installed on the dev machine, the dev machine
+is a free referee for the program side of a test.
+
+Correction, an hour later: it is three places, not two. The shim is a
+bare-metal ELF and its linker keeps only what is reachable, so
+`userland/kernel32/.cargo/config.toml` names every export again with
+`--undefined=`. I found the second place by reading the log and the
+third by the next build failing. The check that belongs in
+`mkshim.py` has to compare all three.
+
+## A helper that called itself, and two wrong diagnoses before I read it (2026-12-21)
+
+Building the dialog manager I changed `muninn_fill` to take a width
+and height, and rewrote every call in `dialog.rs` by regular
+expression into a `box_()` helper that takes corners. The rewrite also
+hit the one call inside `box_` itself, so the helper called itself
+with the same arguments forever. In a release build that is a loop,
+not a stack overflow, and it showed as a program that never returned
+from its dialog, with an unpainted black window over the console.
+
+I then explained the hang twice without having read the eight lines
+that caused it. First as a shim import that resolved to nothing (real,
+and fixed, but a fault would have ended the program, not hung it);
+then as hundreds of full-screen flushes from a present-per-primitive
+design (also real, also worth fixing, and also not the hang - the run
+after that fix stalled at the same line). Both times I told Sean I had
+found it. A reviewing agent found the recursion in one read of the
+function, because it read the function.
+
+The pattern: when a mechanical rewrite touches a file, read the thing
+the rewrite was built around - here, the helper every rewritten call
+now goes through - before trusting any of it. And when a theory does
+not explain every symptom (a fault is not a hang; slowness ends), say
+"a candidate" rather than "found it".

@@ -247,6 +247,11 @@ pub const SYS_NETINFO: u64 = 48;
 /// much it needed.
 pub const SYS_REGISTRY: u64 = 49;
 
+/// `mouse()` - where the pointer is over this program's window, and
+/// which buttons are down, as one packed word. Zero when the program
+/// has no window on the glass or the pointer is elsewhere.
+pub const SYS_MOUSE: u64 = 50;
+
 /// What a registry call is given. Laid out so that `advapi32` can build
 /// one without the kernel knowing anything about `HKEY`.
 #[repr(C)]
@@ -646,6 +651,12 @@ extern "C" fn dispatch(r: &mut Regs) {
         // reads the queue of the window it owns, and a program whose
         // window is not focused reads nothing rather than stealing
         // what was typed at the shell.
+        // Where the pointer is. Only meaningful on the desktop, and
+        // only for the window that has it.
+        SYS_MOUSE => match crate::process::current() {
+            Some(p) => crate::window::pointer_for_owner(p.id),
+            None => 0,
+        },
         SYS_KEY => {
             if crate::commands::desktop_routes_input() {
                 match crate::process::current() {
@@ -1347,6 +1358,11 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
         },
         3 => {
             if crate::window::present(a as usize) { 0 } else { REFUSED }
+        }
+        // Gone for good: hidden, and its surface given back.
+        5 => {
+            crate::window::release(a as usize);
+            0
         }
         _ => REFUSED,
     }

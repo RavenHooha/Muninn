@@ -11458,6 +11458,35 @@ fn the_resident_desktop(rig: &mut Rig) {
             }
         }
 
+        // Where the pointer sits over the focused pane, told to the
+        // program if that pane is a window's. The pane shows its
+        // surface top-left and texel for pixel, so the window's own
+        // coordinates are the pointer's minus the pane's corner - no
+        // scaling, which is the whole reason the crop is 1:1.
+        {
+            let focus = PANES.lock().last().copied();
+            match focus {
+                Some(p) if (p.session as usize) >= 10 => {
+                    let k = p.session as usize - 10;
+                    let (lx, ly) = (rig.cx - p.x, rig.cy - p.y);
+                    if lx >= 0 && ly >= 0 && lx < p.w && ly < p.h {
+                        // Over this one, so over no other: a window
+                        // the pointer left must stop saying it is here,
+                        // or a program with two asks and hears the
+                        // stale one.
+                        crate::window::point_away_except(k);
+                        crate::window::point_at(k, lx, ly,
+                                                if left { 1 } else { 0 });
+                    } else {
+                        crate::window::point_away(k);
+                    }
+                }
+                // The focus is a console's, or nothing's: over no
+                // window, and every window should know it.
+                _ => crate::window::point_away_all(),
+            }
+        }
+
         let mut dragged = false;
         if left && !was_left {
             let (cx, cy) = (rig.cx, rig.cy);
@@ -11764,6 +11793,7 @@ pub fn win_pane_open(k: usize, x: usize, y: usize, w: usize,
 /// The window hid or died; its pane goes, its surface stays claimed
 /// by whoever owns it.
 pub fn win_pane_close(k: usize) {
+    crate::window::point_away(k);
     let mut held = PANES.lock();
     held.retain(|p| p.session as usize != 10 + k);
     drop(held);

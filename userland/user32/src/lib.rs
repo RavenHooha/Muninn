@@ -27,17 +27,78 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-type Handle = *mut c_void;
+mod dialog;
+mod extras;
+mod resource;
+
+/// The compiler emits calls to these when a structure is copied or
+/// cleared, and there is no C runtime here to provide them. Dialogs
+/// brought the first ones: a control carries its text as an array, so
+/// moving one is a `memcpy` whether or not anybody wrote the word.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize)
+    -> *mut u8
+{
+    unsafe {
+        let mut i = 0;
+        while i < n {
+            dst.add(i).write_volatile(src.add(i).read_volatile());
+            i += 1;
+        }
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, n: usize)
+    -> *mut u8
+{
+    unsafe {
+        let mut i = 0;
+        while i < n {
+            dst.add(i).write_volatile(value as u8);
+            i += 1;
+        }
+    }
+    dst
+}
+
+/// And one the compiler uses when the two runs may overlap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize)
+    -> *mut u8
+{
+    unsafe {
+        if (dst as usize) < src as usize {
+            return memcpy(dst, src, n);
+        }
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            dst.add(i).write_volatile(src.add(i).read_volatile());
+        }
+    }
+    dst
+}
+
+pub(crate) type Handle = *mut c_void;
 
 // How `user32` reaches the kernel. Not Windows functions - see the
 // shim, which is the only path from a library here to a system call.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64;
-    fn muninn_key() -> u64;
+    pub(crate) fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64;
+    pub(crate) fn muninn_key() -> u64;
+    fn muninn_mouse() -> u64;
     fn SwitchToThread() -> i32;
+    fn GetStdHandle(which: u32) -> Handle;
+    fn WriteFile(
+        file: Handle, buf: *const u8, len: u32, wrote: *mut u32,
+        overlapped: *mut core::ffi::c_void,
+    ) -> i32;
+    fn ExitProcess(code: u32) -> !;
 }
 
 // `FillRect` is a `user32` call that does `gdi32` work, which is where
@@ -49,16 +110,19 @@ unsafe extern "system" {
     fn muninn_fill(dc: Handle, x: i32, y: i32, w: i32, h: i32, colour: u32) -> i32;
 }
 
-const MAKE: u64 = 0;
-const LOCATE: u64 = 1;
-const SHOW: u64 = 2;
-const PRESENT: u64 = 3;
-const REFUSED: u64 = u64::MAX;
+pub(crate) const MAKE: u64 = 0;
+pub(crate) const LOCATE: u64 = 1;
+pub(crate) const SHOW: u64 = 2;
+pub(crate) const PRESENT: u64 = 3;
+/// Hidden for good and its surface given back, for a window that will
+/// not be shown again.
+pub(crate) const RELEASE: u64 = 5;
+pub(crate) const REFUSED: u64 = u64::MAX;
 
 /// A window handle is the kernel's small number with a mark, so that
 /// passing one to something expecting another kind of handle fails
 /// rather than finding the wrong object.
-const WINDOW_MARK: usize = 0x1300_0000;
+pub(crate) const WINDOW_MARK: usize = 0x1300_0000;
 
 // ---- window classes --------------------------------------------------
 //
@@ -109,7 +173,7 @@ unsafe fn remember_class(name: *const u8, proc_: usize) -> u16 {
     }
 }
 
-unsafe fn find_class(name: *const u8) -> usize {
+pub(crate) unsafe fn find_class(name: *const u8) -> usize {
     unsafe {
         // A class may be named by its atom rather than its string: the
         // value `RegisterClass` returned, passed as a pointer with
@@ -171,12 +235,12 @@ pub extern "win64" fn UnregisterClassA(_name: *const u8, _instance: Handle) -> i
 
 // ---- windows ---------------------------------------------------------
 
-const MAX_WINDOWS: usize = 8;
-static mut WINDOW_PROCS: [usize; MAX_WINDOWS] = [0; MAX_WINDOWS];
+pub(crate) const MAX_WINDOWS: usize = 8;
+pub(crate) static mut WINDOW_PROCS: [usize; MAX_WINDOWS] = [0; MAX_WINDOWS];
 
 /// Whether each window has been asked to paint and has not yet. Set when
 /// the window appears and by `InvalidateRect`; cleared by `EndPaint`.
-static mut WINDOW_DIRTY: [bool; MAX_WINDOWS] = [false; MAX_WINDOWS];
+pub(crate) static mut WINDOW_DIRTY: [bool; MAX_WINDOWS] = [false; MAX_WINDOWS];
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CreateWindowExA(
@@ -236,6 +300,38 @@ pub unsafe extern "win64" fn CreateWindowExA(
     }
 }
 
+/// The wide class registration, over the narrow one: a class name
+/// outside the first hundred and twenty-eight characters is not one
+/// this system can match anyway.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegisterClassW(class: *const WndClassA) -> u16 {
+    unsafe {
+        if class.is_null() {
+            return 0;
+        }
+        // The same structure, with the name in UTF-16. Narrowed here,
+        // because the class table is narrow and CreateWindowExW
+        // narrows the name it looks up the same way. An atom - a small
+        // number where the pointer would be - passes through as it is.
+        let mut copy = class.read();
+        let mut narrow = [0u8; 32];
+        if (copy.class_name as usize) > 0xFFFF {
+            let wide = copy.class_name as *const u16;
+            let mut n = 0;
+            while n < 31 {
+                let c = wide.add(n).read_unaligned();
+                if c == 0 {
+                    break;
+                }
+                narrow[n] = if c < 0x80 { c as u8 } else { b'?' };
+                n += 1;
+            }
+            copy.class_name = narrow.as_ptr();
+        }
+        RegisterClassA(&copy)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CreateWindowExW(
     extended: u32, class_name: *const u16, _window_name: *const u16, style: u32,
@@ -263,7 +359,25 @@ pub unsafe extern "win64" fn CreateWindowExW(
     }
 }
 
-fn window_index(window: Handle) -> Option<usize> {
+/// The first window a program made, for the calls that ask which one
+/// is in front when there is no such idea here.
+pub(crate) fn first_window() -> Handle {
+    unsafe {
+        for i in 0..MAX_WINDOWS {
+            if (&raw const WINDOW_PROCS as *const usize).add(i).read() != 0 {
+                return (WINDOW_MARK | i) as Handle;
+            }
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// Where the pointer is right now, as the kernel packs it.
+pub(crate) fn pointer_now() -> u64 {
+    unsafe { muninn_mouse() }
+}
+
+pub(crate) fn window_index(window: Handle) -> Option<usize> {
     let h = window as usize;
     if h & 0xFF00_0000 != WINDOW_MARK {
         return None;
@@ -275,6 +389,9 @@ fn window_index(window: Handle) -> Option<usize> {
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn ShowWindow(window: Handle, how: i32) -> i32 {
     unsafe {
+        if dialog::show_control(window, how != 0) {
+            return 1;
+        }
         let Some(i) = window_index(window) else { return 0 };
         // SW_HIDE is zero; everything else is a kind of showing, and the
         // kinds - minimised, maximised, restored - are distinctions this
@@ -295,11 +412,17 @@ pub unsafe extern "win64" fn UpdateWindow(window: Handle) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn DestroyWindow(_window: Handle) -> i32 {
-    // The window goes when the process does. Destroying one while the
-    // program still has its buffer mapped would leave it writing to
-    // frames that had been handed to something else, which is worse than
-    // a window that stays until the program exits.
+pub unsafe extern "win64" fn DestroyWindow(window: Handle) -> i32 {
+    // A dialog's window is the dialog manager's to take down, and it
+    // does: the controls go, their items go back, and the kernel lets
+    // the surface go.
+    if unsafe { dialog::destroy_window(window) } {
+        return 1;
+    }
+    // Any other window goes when the process does. Destroying one while
+    // the program still has its buffer mapped would leave it writing to
+    // frames that had been handed to something else, which is worse
+    // than a window that stays until the program exits.
     1
 }
 
@@ -378,7 +501,16 @@ pub unsafe extern "win64" fn GetDC(window: Handle) -> Handle {
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn ReleaseDC(_window: Handle, _dc: Handle) -> i32 { 1 }
+pub unsafe extern "win64" fn ReleaseDC(window: Handle, _dc: Handle) -> i32 {
+    // Drawing done outside WM_PAINT becomes visible here, which is
+    // where a program that draws that way expects it to.
+    unsafe {
+        if let Some(i) = window_index(window) {
+            muninn_window(PRESENT, i as u64, 0, 0);
+        }
+    }
+    1
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn BeginPaint(window: Handle, paint: *mut PaintStruct) -> Handle {
@@ -462,8 +594,8 @@ pub extern "win64" fn GetStockObject(which: i32) -> Handle {
 
 // ---- messages --------------------------------------------------------
 
-const WM_PAINT: u32 = 0x000F;
-const WM_CHAR: u32 = 0x0102;
+pub(crate) const WM_PAINT: u32 = 0x000F;
+pub(crate) const WM_CHAR: u32 = 0x0102;
 const WM_QUIT: u32 = 0x0012;
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
@@ -480,6 +612,60 @@ pub struct Msg {
     pub x: i32,
     pub y: i32,
     pub private: u32,
+}
+
+const WM_MOUSEMOVE: u32 = 0x0200;
+pub(crate) const WM_LBUTTONDOWN: u32 = 0x0201;
+pub(crate) const WM_LBUTTONUP: u32 = 0x0202;
+pub(crate) const WM_TIMER: u32 = 0x0113;
+
+/// What the pointer was doing last time anybody asked.
+static POINTER_WAS: AtomicU64 = AtomicU64::new(0);
+
+/// Turns the pointer's state into the events a program expects.
+///
+/// The kernel keeps a state because that is what a pointer is; a
+/// program wants to be told when it changed. The difference between
+/// the two readings is the message: moved, pressed, released - and
+/// nothing at all when nothing happened, which is the common case
+/// and costs one atomic load.
+pub(crate) unsafe fn mouse_message(msg: *mut Msg) -> bool {
+    unsafe {
+        const HERE: u64 = 1 << 63;
+        let now = muninn_mouse();
+        let was = POINTER_WAS.swap(now, Ordering::Relaxed);
+        if now & HERE == 0 {
+            return false;
+        }
+        let (x, y) = ((now & 0xFFFF) as i32, ((now >> 16) & 0xFFFF) as i32);
+        let down = now >> 32 & 1 != 0;
+        let was_down = was & HERE != 0 && was >> 32 & 1 != 0;
+        let moved = was & HERE == 0 || (was & 0xFFFF_FFFF) != (now & 0xFFFF_FFFF);
+
+        let message = if down && !was_down {
+            WM_LBUTTONDOWN
+        } else if !down && was_down {
+            WM_LBUTTONUP
+        } else if moved {
+            WM_MOUSEMOVE
+        } else {
+            return false;
+        };
+        (*msg).message = message;
+        (*msg).wparam = if down { 1 } else { 0 };
+        // The position goes where Windows puts it: y in the high half
+        // of lparam, x in the low.
+        (*msg).lparam = ((y << 16) | (x & 0xFFFF)) as isize;
+        (*msg).x = x;
+        (*msg).y = y;
+        for i in 0..MAX_WINDOWS {
+            if (&raw const WINDOW_PROCS as *const usize).add(i).read() != 0 {
+                (*msg).window = (WINDOW_MARK | i) as Handle;
+                break;
+            }
+        }
+        true
+    }
 }
 
 /// The next thing that has happened, or nothing.
@@ -516,8 +702,39 @@ unsafe fn next_message(msg: *mut Msg) -> bool {
             return true;
         }
 
+        // The pointer before the repaint, for the same reason the key
+        // comes before both: a paint is always available once a
+        // window is dirty, and putting it first would starve
+        // everything else.
+        if mouse_message(msg) {
+            return true;
+        }
+
+        // A timer that has come due, before the repaint for the same
+        // reason: a paint is always available, and a program that
+        // paints on a timer would otherwise never hear it.
+        if let Some((window, id, proc_)) = extras::due_timer() {
+            (*msg).message = WM_TIMER;
+            (*msg).window = if window == usize::MAX {
+                core::ptr::null_mut()
+            } else {
+                (WINDOW_MARK | window) as Handle
+            };
+            (*msg).wparam = id;
+            (*msg).lparam = proc_ as isize;
+            return true;
+        }
+
+        // Dialogs paint themselves; their windows have no procedure to
+        // offer WM_PAINT to.
+        dialog::repaint_dirty();
         for i in 0..MAX_WINDOWS {
             if (&raw const WINDOW_DIRTY as *const bool).add(i).read() {
+                if (&raw const WINDOW_PROCS as *const usize).add(i).read() == 0 {
+                    // Nobody to paint it, so nobody to keep asking.
+                    (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(false);
+                    continue;
+                }
                 (*msg).message = WM_PAINT;
                 (*msg).window = (WINDOW_MARK | i) as Handle;
                 return true;
@@ -607,6 +824,14 @@ pub unsafe extern "win64" fn DispatchMessageA(msg: *const Msg) -> isize {
         if msg.is_null() {
             return 0;
         }
+        // A timer with a procedure of its own is called from here, as
+        // Windows calls it, rather than offered to the window.
+        if (*msg).message == WM_TIMER && (*msg).lparam != 0 {
+            let f: extern "win64" fn(Handle, u32, usize, u32) =
+                core::mem::transmute((*msg).lparam);
+            f((*msg).window, WM_TIMER, (*msg).wparam, extras::ticks());
+            return 0;
+        }
         let Some(i) = window_index((*msg).window) else { return 0 };
         let proc_ = (&raw const WINDOW_PROCS as *const usize).add(i).read();
         if proc_ == 0 {
@@ -664,7 +889,14 @@ pub unsafe extern "win64" fn SendMessageA(
 ) -> isize {
     unsafe {
         // Sending is calling the procedure now rather than queueing,
-        // which is exactly what the real one does.
+        // which is exactly what the real one does. A control, or a
+        // dialog's own window, has no procedure in the program's
+        // sense; the dialog manager answers for them.
+        if dialog::control_index(window).is_some()
+            || dialog::dialog_of_window(window).is_some()
+        {
+            return dialog::send(window, message, wparam, lparam);
+        }
         let msg = Msg {
             window, message, wparam, lparam, time: 0, x: 0, y: 0, private: 0,
         };
@@ -694,6 +926,37 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjects(
 pub extern "system" fn DllMain(_module: *mut c_void, _reason: u32, _reserved: *mut c_void) -> i32 { 1 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop { core::hint::spin_loop(); }
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    // A library that panics has no caller to tell. Spinning here would
+    // hang the program that loaded it with nothing to say why - the
+    // dialog manager did exactly that once, and it took a run with
+    // narration on both sides to find. So it says where, on the
+    // program's own console, and ends the program with a number no
+    // program uses for itself.
+    unsafe {
+        let out = GetStdHandle(0xFFFF_FFF5);
+        let mut wrote = 0u32;
+        let mut put = |bytes: &[u8]| {
+            WriteFile(out, bytes.as_ptr(), bytes.len() as u32, &mut wrote,
+                      core::ptr::null_mut());
+        };
+        put(b"  user32 panicked");
+        if let Some(at) = info.location() {
+            put(b" at ");
+            put(at.file().as_bytes());
+            put(b":");
+            let mut digits = [0u8; 10];
+            let mut n = at.line();
+            let mut k = digits.len();
+            loop {
+                k -= 1;
+                digits[k] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 { break; }
+            }
+            put(&digits[k..]);
+        }
+        put(b"\n");
+        ExitProcess(101)
+    }
 }

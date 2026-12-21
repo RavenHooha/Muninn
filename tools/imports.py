@@ -112,8 +112,14 @@ def provided():
     base = os.path.join(ROOT, "userland")
     if not os.path.isdir(base):
         return out
+    # A shim exports under whichever ABI its function needs - the C
+    # runtime is mostly plain C, the window libraries are win64 - so
+    # the search takes any of them rather than the one that happened
+    # to be looked for first. Reading msvcrt as providing nothing is
+    # how that was noticed.
     pattern = re.compile(
-        r'extern\s+"win64"\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)')
+        r'extern\s+"(?:win64|C|system|cdecl)"\s+fn\s+'
+        r'([A-Za-z_][A-Za-z0-9_]*)')
     for lib in sorted(os.listdir(base)):
         src = os.path.join(base, lib, "src")
         if not os.path.isdir(src):

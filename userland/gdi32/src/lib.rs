@@ -55,10 +55,15 @@ unsafe extern "system" {
     fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64;
     fn VirtualAlloc(at: *mut c_void, bytes: usize, kind: u32, protect: u32) -> *mut c_void;
     fn muninn_glyph(ch: u32, into: *mut u8, max: u64) -> u64;
+    fn GetStdHandle(which: u32) -> Handle;
+    fn WriteFile(
+        file: Handle, buf: *const u8, len: u32, wrote: *mut u32,
+        overlapped: *mut core::ffi::c_void,
+    ) -> i32;
+    fn ExitProcess(code: u32) -> !;
 }
 
 const BY_BUFFER: u64 = 4;
-const PRESENT: u64 = 3;
 const REFUSED: u64 = u64::MAX;
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
@@ -306,22 +311,14 @@ unsafe fn copy_rect(
     }
 }
 
-/// Shows a surface if it is a window's, which is what makes a copy
-/// appear rather than merely happen.
-unsafe fn present_if_window(dc: Handle) {
-    unsafe {
-        let mut size = [0u32; 2];
-        if muninn_window(BY_BUFFER, dc as u64, size.as_mut_ptr() as u64, 0) == REFUSED {
-            return;
-        }
-        // The window's handle is not known from its buffer, so every
-        // window is drawn again. There are rarely more than one and this
-        // is what the compositor does anyway.
-        for i in 0..8u64 {
-            muninn_window(PRESENT, i, 0, 0);
-        }
-    }
-}
+// Nothing here presents. A primitive draws into the window's surface
+// and the pixels stay there; they reach the screen when the window is
+// presented, which `user32` does where Win32 makes drawing visible -
+// `EndPaint`, `ReleaseDC`, `UpdateWindow`, `ShowWindow`. It used to
+// be otherwise: every fill and every string presented every window,
+// and a present is a repaint and a flush of the whole screen. A
+// dialog with six controls took hundreds of them, which in an
+// emulator looked exactly like a hang.
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn BitBlt(
@@ -337,7 +334,6 @@ pub unsafe extern "win64" fn BitBlt(
             return 0;
         };
         copy_rect(d, dst_x, dst_y, s, src_x, src_y, w, h, false);
-        present_if_window(dst);
         1
     }
 }
@@ -372,7 +368,6 @@ pub unsafe extern "win64" fn StretchDIBits(
         let take_w = dst_w.min(src_w).max(0);
         let take_h = dst_h.min(src_h).max(0);
         copy_rect(d, dst_x, dst_y, s, src_x, src_y, take_w, take_h, flip);
-        present_if_window(dc);
         take_h
     }
 }
@@ -410,24 +405,24 @@ pub unsafe extern "win64" fn muninn_fill(
         let b = (colour & 0xFF) as u8;
         let g = ((colour >> 8) & 0xFF) as u8;
         let r = ((colour >> 16) & 0xFF) as u8;
-        for row in 0..h.max(0) {
-            let into_y = y + row;
-            if into_y < 0 || into_y as usize >= surface_h {
-                continue;
-            }
-            for col in 0..w.max(0) {
-                let into_x = x + col;
-                if into_x < 0 || into_x as usize >= surface_w {
-                    continue;
+        // Clipped first, so that a rectangle far larger than the
+        // surface - the usual way to say "all of it" - costs the
+        // surface and not the request.
+        let x0 = x.max(0) as usize;
+        let y0 = y.max(0) as usize;
+        let x1 = (x as i64 + w.max(0) as i64).clamp(0, surface_w as i64) as usize;
+        let y1 = (y as i64 + h.max(0) as i64).clamp(0, surface_h as i64) as usize;
+        if x0 < x1 {
+            for into_y in y0..y1 {
+                for into_x in x0..x1 {
+                    let into = (into_y * surface_w + into_x) * 4;
+                    at.add(into).write_volatile(r);
+                    at.add(into + 1).write_volatile(g);
+                    at.add(into + 2).write_volatile(b);
+                    at.add(into + 3).write_volatile(0);
                 }
-                let into = ((into_y as usize) * surface_w + into_x as usize) * 4;
-                at.add(into).write_volatile(r);
-                at.add(into + 1).write_volatile(g);
-                at.add(into + 2).write_volatile(b);
-                at.add(into + 3).write_volatile(0);
             }
         }
-        present_if_window(dc);
         1
     }
 }
@@ -457,8 +452,39 @@ pub unsafe extern "win64" fn GetDeviceCaps(dc: Handle, index: i32) -> i32 {
 pub extern "system" fn DllMain(_module: *mut c_void, _reason: u32, _reserved: *mut c_void) -> i32 { 1 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop { core::hint::spin_loop(); }
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    // A library that panics has no caller to tell. Spinning here would
+    // hang the program that loaded it with nothing to say why - the
+    // dialog manager did exactly that once, and it took a run with
+    // narration on both sides to find. So it says where, on the
+    // program's own console, and ends the program with a number no
+    // program uses for itself.
+    unsafe {
+        let out = GetStdHandle(0xFFFF_FFF5);
+        let mut wrote = 0u32;
+        let mut put = |bytes: &[u8]| {
+            WriteFile(out, bytes.as_ptr(), bytes.len() as u32, &mut wrote,
+                      core::ptr::null_mut());
+        };
+        put(b"  gdi32 panicked");
+        if let Some(at) = info.location() {
+            put(b" at ");
+            put(at.file().as_bytes());
+            put(b":");
+            let mut digits = [0u8; 10];
+            let mut n = at.line();
+            let mut k = digits.len();
+            loop {
+                k -= 1;
+                digits[k] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 { break; }
+            }
+            put(&digits[k..]);
+        }
+        put(b"\n");
+        ExitProcess(101)
+    }
 }
 
 // ---- text ------------------------------------------------------------
@@ -571,7 +597,6 @@ pub unsafe extern "win64" fn TextOutA(
             }
             pen += gw as i32;
         }
-        present_if_window(dc);
         1
     }
 }

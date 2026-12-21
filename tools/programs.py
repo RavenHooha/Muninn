@@ -75,6 +75,10 @@ PROGRAMS = [
     # back to see whether it did - the half of the window story that is
     # arithmetic rather than a bitmap.
     ("gditest", "x86_64-pc-windows-msvc", "gditest.exe", "GDITEST.EXE"),
+    # And one that builds a dialog template by hand, hands it to the
+    # dialog manager, and asks the controls that come back whether
+    # they are who the template said they were.
+    ("dlgtest", "x86_64-pc-windows-msvc", "dlgtest.exe", "DLGTEST.EXE"),
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),
