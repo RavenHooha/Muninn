@@ -10346,9 +10346,36 @@ fn the_resident_desktop(rig: &mut Rig) {
 
     let mut frame: u32 = 0;
     let mut last_gen = u64::MAX;
+    // The liveness instrument. cursor() comes back None for a rig
+    // with a mouse only when the USB stack's lock was busy, and the
+    // compositor does not need that lock to compose - so when the
+    // lock stays busy for ten straight seconds, the desktop can say
+    // so on the glass while whatever holds it grinds on. A freeze
+    // that prints this is a lock held too long; a freeze that cannot
+    // even print this is both cores gone, and the difference is the
+    // diagnosis.
+    let mut starved_since: Option<u64> = None;
     while DESKTOP_RUN.load(Ordering::Acquire) {
         let gen = crate::screen::GENERATION.load(Ordering::Acquire);
-        let moved = match rig.cursor() {
+        let report = rig.cursor();
+        if rig.mouse {
+            match (report.is_some(), starved_since) {
+                (true, _) => starved_since = None,
+                (false, None) =>
+                    starved_since = Some(crate::time::cycles()),
+                (false, Some(since))
+                    if crate::time::ms_since(since) > 10_000 =>
+                {
+                    crate::println!("  the compositor has not reached \
+                        the USB stack for ten seconds - something is \
+                        holding its lock and grinding. The desktop \
+                        itself is fine; this text is the proof.");
+                    starved_since = Some(crate::time::cycles());
+                }
+                _ => {}
+            }
+        }
+        let moved = match report {
             Some((dx, dy, wheel, _, presses)) =>
                 dx != 0 || dy != 0 || wheel != 0 || presses != 0,
             None => false,

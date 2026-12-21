@@ -205,19 +205,47 @@ impl Fat {
         let mut out = Vec::new();
         let mut buf = alloc::vec![0u8; self.cluster_bytes()];
         let mut c = cluster;
-        // Bounded, like the free-cluster walk below: a chain that
-        // cycles - a corrupt table entry, or one misread in flight -
-        // would otherwise walk forever, and this walk runs while the
+        // A chain that cycles - a corrupt table entry, or one misread
+        // in flight - walks forever, and this walk runs while the
         // caller holds the USB stack's lock, so forever here is a
-        // machine that looks dead: no cursor, no keys, no frames. No
-        // real directory has sixty-five thousand clusters.
+        // machine that looks dead: no cursor, no keys, no frames, no
+        // message. The first guard against it was a step bound of
+        // 65536, which was arithmetic done wrong: with every read
+        // succeeding, that is eight minutes under the lock before
+        // giving up, indistinguishable from forever to anyone at the
+        // keyboard. The tortoise below is exact and immediate instead:
+        // it follows the chain at half speed through the table alone,
+        // and the walk abandoning the moment the hare laps it costs
+        // one extra table read per two clusters listed. The step cap
+        // stays as the backstop for a chain that is absurdly long
+        // without cycling - no real directory spans 4096 clusters.
+        let mut tortoise = cluster;
         let mut steps = 0u32;
         loop {
             steps += 1;
-            if steps > 65536 {
-                crate::serial_println!("  fat: a directory chain walked \
-                    65536 clusters without ending - cyclic, abandoned");
+            if steps > 4096 {
+                crate::serial_println!("  fat: a directory chain ran \
+                    past 4096 clusters without ending - abandoned at \
+                    cluster {}", c);
                 break;
+            }
+            // Not at step two: there the tortoise's first move lands
+            // exactly where a linear chain's hare stands - one move
+            // each - and every two-cluster directory reads as a cycle.
+            // From step four on the hare is strictly ahead on any
+            // chain that does not really loop.
+            if steps % 2 == 0 && steps > 2 {
+                tortoise = match self.next(dev, tortoise) {
+                    Some(n) => n,
+                    None => tortoise,
+                };
+                if tortoise == c {
+                    crate::serial_println!("  fat: a directory chain \
+                        cycles - the hare lapped the tortoise at \
+                        cluster {} after {} steps; abandoned", c,
+                        steps);
+                    break;
+                }
             }
             if !self.read_cluster(dev, c, &mut buf) {
                 break;
