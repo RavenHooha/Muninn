@@ -202,14 +202,18 @@ def keep_the_last_boot(stick):
 
 
 def the_loader():
-    """The UEFI loader the build produced, newest first.
+    """The UEFI loader xtask's own build produced.
 
     The bootloader crate builds it as part of xtask's build and leaves it
-    under target/*/build/bootloader/*/out/bin - nothing copies it out, so
-    a fresh stick used to get it by hand.
+    under target/debug/build/bootloader/*/out/bin - nothing copies it out,
+    so a fresh stick used to get it by hand. Debug, not "the newest": xtask
+    is built in debug and that is the loader its images carry and the
+    laptop has booted. The first version of this took the newest of any
+    profile and put a stale release-profile loader on a new stick, one
+    that had never booted anything.
     """
     import glob
-    found = glob.glob(os.path.join(ROOT, "target", "*", "build", "bootloader",
+    found = glob.glob(os.path.join(ROOT, "target", "debug", "build", "bootloader",
                                    "*", "out", "bin", "bootloader-x86_64-uefi.efi"))
     return max(found, key=os.path.getmtime) if found else None
 
