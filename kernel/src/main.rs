@@ -4584,6 +4584,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     the_registry();
     colour_in_the_console();
     text_that_remembers();
+    gdi_measures_and_draws(frames);
     a_window();
 
     match exec::pending() {
@@ -6120,6 +6121,50 @@ fn colour_in_the_console() {
     check::record("a program's colours reach the console", silent && red,
         "an escape sequence drew no glyph, and the character after it \
          came back red off the surface");
+}
+
+/// What GDI was asked for, checked against what it drew.
+///
+/// The program draws into a bitmap of its own with the calls a real
+/// Windows program uses - metrics, char widths, text extents, a
+/// brush, a pen, a pixel and opaque text - and then reads every one
+/// of them back out of the surface. It reports which test failed as
+/// a bit per test, so a failure names itself here rather than
+/// needing a debugger over there.
+fn gdi_measures_and_draws(
+    frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB>
+              + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
+) {
+    const NAME: &str = "gdi measures what it draws";
+    let Some(bytes) = vfs::read("GDITEST.EXE") else {
+        check::absent(NAME, "GDITEST.EXE is not on this disk");
+        return;
+    };
+    if !win32::load() {
+        check::absent(NAME, "no shim to start it through");
+        return;
+    }
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record(NAME, false, "the image was refused");
+            return;
+        }
+    };
+    match user::run_pe(memory::phys_offset(), frames, &image, &bytes) {
+        Some(7) => check::record(NAME, true,
+            "metrics, char widths, extents, a brush, a pen, a pixel \
+             and opaque text all read back as asked"),
+        Some(40) => check::record(NAME, false,
+            "a measurement or a drawing did not read back - the line \
+             above says which"),
+        other => {
+            serial_println!("  it did not finish the way it said it \
+                would: {:?}", other);
+            check::record(NAME, false, "the program did not finish");
+        }
+    }
 }
 
 fn a_window() {

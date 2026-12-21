@@ -71,6 +71,10 @@ PROGRAMS = [
     # And one that puts a window on the screen with a pattern in it a
     # check can read back - the first program here to draw anything.
     ("windowtest", "x86_64-pc-windows-msvc", "windowtest.exe", "WINDOWT.EXE"),
+    # And one that asks GDI to measure and draw, then reads the pixels
+    # back to see whether it did - the half of the window story that is
+    # arithmetic rather than a bitmap.
+    ("gditest", "x86_64-pc-windows-msvc", "gditest.exe", "GDITEST.EXE"),
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),
@@ -104,6 +108,15 @@ LIBRARIES = [
     ("user32", "x86_64-pc-windows-msvc", "user32.dll", "USER32.DLL"),
     ("gdi32", "x86_64-pc-windows-msvc", "gdi32.dll", "GDI32.DLL"),
     ("ws2_32", "x86_64-pc-windows-msvc", "ws2_32.dll", "WS2_32.DLL"),
+    # Four libraries a real Windows program names and this machine has
+    # nothing behind: input methods, COM, the shell and the common
+    # dialogs. Each answers with a state that is true here rather than
+    # with a failure - see the files themselves.
+    ("imm32", "x86_64-pc-windows-msvc", "imm32.dll", "IMM32.DLL"),
+    ("ole32", "x86_64-pc-windows-msvc", "ole32.dll", "OLE32.DLL"),
+    ("shell32", "x86_64-pc-windows-msvc", "shell32.dll", "SHELL32.DLL"),
+    ("comdlg32", "x86_64-pc-windows-msvc", "comdlg32.dll",
+     "COMDLG32.DLL"),
 ]
 
 

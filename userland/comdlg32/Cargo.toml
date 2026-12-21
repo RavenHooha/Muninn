@@ -1,0 +1,15 @@
+[package]
+name = "comdlg32lib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "comdlg32"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

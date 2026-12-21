@@ -246,6 +246,10 @@ fn build_programs(root: &Path) {
         ("user32.dll", "userland/user32"),
         ("gdi32.dll", "userland/gdi32"),
         ("ws2_32.dll", "userland/ws2_32"),
+        ("imm32.dll", "userland/imm32"),
+        ("ole32.dll", "userland/ole32"),
+        ("shell32.dll", "userland/shell32"),
+        ("comdlg32.dll", "userland/comdlg32"),
 
         ("dlluser.exe", "userland/dlluser"),
         ("threads.exe", "userland/threads"),
@@ -258,6 +262,7 @@ fn build_programs(root: &Path) {
         ("pipetest.exe", "userland/pipetest"),
         ("modern.exe", "userland/modern"),
         ("windowtest.exe", "userland/windowtest"),
+        ("gditest.exe", "userland/gditest"),
         ("nettest.exe", "userland/nettest"),
         ("regtest.exe", "userland/regtest"),
         ("faulter.exe", "userland/faulter"),
@@ -331,7 +336,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 35] = [
+    let items: [(&str, PathBuf); 40] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -346,6 +351,10 @@ fn report_artifacts(root: &Path) {
         ("USER32.DLL", root.join("userland/user32/target/x86_64-pc-windows-msvc/release/user32.dll")),
         ("GDI32.DLL", root.join("userland/gdi32/target/x86_64-pc-windows-msvc/release/gdi32.dll")),
         ("WS2_32.DLL", root.join("userland/ws2_32/target/x86_64-pc-windows-msvc/release/ws2_32.dll")),
+        ("IMM32.DLL", root.join("userland/imm32/target/x86_64-pc-windows-msvc/release/imm32.dll")),
+        ("OLE32.DLL", root.join("userland/ole32/target/x86_64-pc-windows-msvc/release/ole32.dll")),
+        ("SHELL32.DLL", root.join("userland/shell32/target/x86_64-pc-windows-msvc/release/shell32.dll")),
+        ("COMDLG32.DLL", root.join("userland/comdlg32/target/x86_64-pc-windows-msvc/release/comdlg32.dll")),
 
         ("CRTTEST.EXE", root.join("userland/crttest/target/x86_64-pc-windows-msvc/release/crttest.exe")),
         ("DLLUSER.EXE", root.join("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe")),
@@ -359,6 +368,7 @@ fn report_artifacts(root: &Path) {
         ("PIPETEST.EXE", root.join("userland/pipetest/target/x86_64-pc-windows-msvc/release/pipetest.exe")),
         ("MODERN.EXE", root.join("userland/modern/target/x86_64-pc-windows-msvc/release/modern.exe")),
         ("WINDOWT.EXE", root.join("userland/windowtest/target/x86_64-pc-windows-msvc/release/windowtest.exe")),
+        ("GDITEST.EXE", root.join("userland/gditest/target/x86_64-pc-windows-msvc/release/gditest.exe")),
         ("NETTEST.EXE", root.join("userland/nettest/target/x86_64-pc-windows-msvc/release/nettest.exe")),
         ("REGTEST.EXE", root.join("userland/regtest/target/x86_64-pc-windows-msvc/release/regtest.exe")),
         ("FAULTER.EXE", root.join("userland/faulter/target/x86_64-pc-windows-msvc/release/faulter.exe")),
