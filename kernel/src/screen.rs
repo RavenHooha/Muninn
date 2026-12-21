@@ -295,6 +295,7 @@ impl Screen {
             return;
         }
         self.shadow[a..b].copy_from_slice(&self.base[a..b]);
+        GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
     }
 
     /// Copies one rectangle of the console layer into what will be
@@ -330,6 +331,12 @@ impl Screen {
         let Some((from, to)) = self.dirty.take() else { return };
         if !self.shadowed() {
             return; // already written straight through
+        }
+        // In a window, the shadow is the live surface and the glass is
+        // the compositor's. The dirty range is still taken above, so it
+        // does not grow without bound while nobody flushes.
+        if WINDOWED.load(core::sync::atomic::Ordering::Acquire) {
+            return;
         }
         let row = self.info.stride * self.info.bytes_per_pixel;
         let a = from * row;
@@ -550,6 +557,7 @@ impl Screen {
             }
         }
         self.touch(y, bottom);
+        GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
     }
 
     /// Reads a rectangle back as 32-bit colour, for a check that wants
@@ -753,6 +761,47 @@ impl Write for Screen {
 }
 
 pub static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
+
+/// Whether the console lives in a window now.
+///
+/// While the resident compositor presents the desktop, the console must
+/// not write the framebuffer itself: the glass belongs to the GPU, and
+/// a direct flush would race the presents - one frame of stray text,
+/// 165 times a second. The shadow stays the console's live surface and
+/// the compositor samples it from there. Cleared on panic and at
+/// shutdown so text is never lost with the compositor.
+static WINDOWED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Counts upward every time the console's picture changes - a compose,
+/// a window blit - so the compositor can tell a quiet console from one
+/// it owes a frame, and sleep instead of redrawing what nobody touched.
+pub static GENERATION: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Puts the console into, or takes it out of, its window.
+///
+/// Turning it off repaints the whole shadow onto the glass, because
+/// whatever the compositor last presented is still there and none of it
+/// is the console's doing.
+pub fn windowed(on: bool) {
+    use core::sync::atomic::Ordering;
+    WINDOWED.store(on, Ordering::Release);
+    if !on {
+        console(|s| {
+            let h = s.height();
+            s.touch_all(h);
+        });
+    }
+}
+
+/// The panic path's half of `windowed(false)`: clear the flag and
+/// nothing else. The panic handler has just broken the screen lock, so
+/// taking it again here is safe but repainting is not worth the risk -
+/// the panic's own print will flush the rows it writes.
+pub fn abandon_window() {
+    WINDOWED.store(false, core::sync::atomic::Ordering::Release);
+}
 
 /// The console's live pixels, for whoever maps them into a GPU address
 /// space. Takes the screen lock briefly; never call it while printing.

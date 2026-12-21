@@ -4966,6 +4966,11 @@ fn panic(info: &PanicInfo) -> ! {
         screen::break_lock();
         serial::break_lock();
     }
+    // If the console was living in the compositor's window, give it the
+    // glass back and stop the compositor, so the message below lands
+    // somewhere a person can read it rather than under the desktop.
+    screen::abandon_window();
+    commands::desktop_halt();
     serial_raw!("muninn: PANIC");
     serial_raw!("{}", info);
     screen::_print(format_args!("\n  PANIC: {}\n", info));

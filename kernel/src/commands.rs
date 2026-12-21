@@ -59,8 +59,90 @@ pub const TABLE: &[Command] = &[
     Command { name: "ps", help: "every thread on every core, and the time it has held one", run: ps_cmd },
     Command { name: "focus", help: "focus [name] - weight a program's threads for the core; alone, even-handed again", run: focus_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
+    Command { name: "desktop", help: "how the resident desktop is doing - frames composed, and a live witness read off the glass", run: desktop_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
+
+/// Asks the resident desktop to prove itself, from the outside.
+///
+/// Three facts, none taken on faith: the frame counter moved (the
+/// thread is alive and composing), a red square blitted into the
+/// console's shadow came back red off the presented glass at the
+/// window arithmetic's coordinates (the whole pipeline is live), and
+/// the wallpaper corner reads the gradient (the compositor is drawing
+/// what it should). The square is erased by the next print's compose,
+/// which is this command's own output - tidy by construction.
+fn desktop_cmd(_: &[&str], _: &mut Ctx) {
+    use core::sync::atomic::Ordering;
+
+    if !DESKTOP_RUN.load(Ordering::Acquire) {
+        crate::println!("  no desktop is resident.");
+        return;
+    }
+    let Some((card, sc_pitch, sc_w, sc_h)) = ({
+        let held = DESKTOP.lock();
+        held.as_ref().and_then(|d| {
+            d.memory.scanout.map(|(_, p, w, h)| {
+                (crate::nvidia::Card { regs: d.card.regs,
+                                       boot0: d.card.boot0 }, p, w, h)
+            })
+        })
+    }) else {
+        crate::println!("  no desktop is resident.");
+        return;
+    };
+    let nap = |ms: u64| {
+        let until = crate::time::cycles() + crate::time::ms(ms);
+        while crate::time::cycles() < until {
+            crate::thread::arm(crate::thread::Wait::Until(until));
+            crate::thread::sleep();
+        }
+    };
+
+    let before = DESKTOP_FRAMES.load(Ordering::Acquire);
+    // The square goes into the shadow with nothing printed after it,
+    // so nothing composes it away before the glass is read.
+    let mut px = ::alloc::vec![0u8; 64 * 64 * 4];
+    for c in px.chunks_exact_mut(4) {
+        c.copy_from_slice(&[0, 0, 255, 255]);
+    }
+    if let Some(s) = crate::screen::SCREEN.lock().as_mut() {
+        s.blit_bgra(100, 100, 64, 64, &px);
+    }
+    nap(80);
+    let after = DESKTOP_FRAMES.load(Ordering::Acquire);
+
+    let wx = (8 * sc_w as u64 + 84 * 132) / 100;
+    let wy = (85 * sc_h as u64 + 830 * 132) / 1000;
+    let witness = crate::gsp::regs::pramin::read(
+        &card, wy * sc_pitch as u64 + wx * 4);
+    let corner = crate::gsp::regs::pramin::read(
+        &card, 16 * sc_pitch as u64 + 16 * 4);
+    let close = |got: Option<u32>, want: u32| -> bool {
+        let Some(got) = got else { return false };
+        let d = |sh: u32| {
+            ((got >> sh) & 0xff) as i32 - ((want >> sh) & 0xff) as i32
+        };
+        d(0).abs() <= 3 && d(8).abs() <= 3 && d(16).abs() <= 3
+    };
+    let composed = after > before;
+    let red_ok = close(witness, 0xffff_0000);
+    let corner_ok = close(corner, 0xff0a_0f1f);
+    crate::println!("  {} frame(s) composed, {} of them since a red \
+        square went into the shadow just now; the square reads \
+        {:#010x} off the glass, the wallpaper corner {:#010x}.",
+        after, after - before, witness.unwrap_or(0),
+        corner.unwrap_or(0));
+    if composed && red_ok && corner_ok {
+        crate::println!("  the desktop is resident and live.");
+    } else {
+        crate::println!("  something above is not what it should be.");
+    }
+    crate::check::record("the desktop stays resident",
+        composed && red_ok && corner_ok,
+        "a square blitted into the shadow mid-session reached the \
+         glass through the window while the thread composed it");
+}
 
 /// Pages back through the boot transcript.
 ///
@@ -514,6 +596,11 @@ fn poweroff(_: &[&str], ctx: &mut Ctx) {
         crate::serial_println!("  no acpi power-off method on this machine.");
         return;
     };
+    // The desktop first, while everything it needs still runs: the
+    // compositor stops, the console takes the glass back, and the
+    // account with the firmware is settled - all of it printed, so it
+    // lands in the boot log written below.
+    desktop_shutdown();
     // The registry, if anything changed it. Written here rather than on
     // every change: a program's startup can set a dozen values, and
     // writing the whole file a dozen times to a FAT volume costs more
@@ -5321,11 +5408,26 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
 
     // And the first thing this driver has ever asked the firmware to
     // make, rather than to describe.
-    make_our_own_objects(card, block_at, &plan, &mut link, regions_at,
-                         app_version);
+    let resident = make_our_own_objects(card, block_at, &plan, &mut link,
+                                        regions_at, app_version);
 
-    // And then say goodbye, which this driver has never done.
-    say_goodbye(card, block_at, &plan, &mut link, regions_at, app_version);
+    if resident {
+        // No goodbye: the desktop holds the card, and the conversation's
+        // cursor is parked so poweroff can finish it - the unschedule,
+        // the frees, and the goodbye itself, in that order.
+        *DESKTOP_RPC.lock() = Some(DesktopRpc {
+            block_at,
+            link,
+            regions_at,
+            app_version,
+        });
+        crate::println!("  no goodbye yet: the desktop holds the card, \
+            and poweroff says it.");
+    } else {
+        // And then say goodbye, which this driver has never done.
+        say_goodbye(card, block_at, &plan, &mut link, regions_at,
+                    app_version);
+    }
 }
 
 /// Every question left that only this card can answer, asked in one
@@ -5852,7 +5954,11 @@ fn ask_for_the_public_map(card: &crate::nvidia::Card, block_at: u64,
 
 fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                         plan: &crate::gsp::shared::Plan, link: &mut Link,
-                        regions_at: u64, app_version: u32) {
+                        regions_at: u64, app_version: u32) -> bool {
+    // Whether the desktop took the channel resident, in which case the
+    // client stays alive and the caller skips its goodbye: poweroff
+    // settles the whole account.
+    let mut made_resident = false;
     use crate::gsp::{alloc, send};
 
     crate::println!("  making objects of our own, through GSP_RM_ALLOC ({}):",
@@ -5913,31 +6019,31 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
     let Some(n) = alloc::root::build(&mut params, alloc::OUR_CLIENT, "muninn")
     else {
         crate::println!("    the client's parameters would not build.");
-        return;
+        return false;
     };
     if !make("a client", alloc::OUR_CLIENT, alloc::OUR_CLIENT,
              alloc::NV01_ROOT, &params[..n], link) {
         crate::println!("    so there is no namespace to hang anything in, \
             and nothing below would mean anything.");
-        return;
+        return false;
     }
 
     // The card, under our client.
     let mut params = [0u8; alloc::device::BYTES];
-    let Some(n) = alloc::device::build(&mut params, 0) else { return };
+    let Some(n) = alloc::device::build(&mut params, 0) else { return false };
     if !make("a device", alloc::OUR_CLIENT, alloc::OUR_DEVICE,
              alloc::NV01_DEVICE_0, &params[..n], link) {
-        return;
+        return false;
     }
 
     // And the GPU within it, which is where control calls are
     // addressed - so the next thing is to ask our own subdevice a
     // question we have already had answered through the firmware's.
     let mut params = [0u8; alloc::subdevice::BYTES];
-    let Some(n) = alloc::subdevice::build(&mut params, 0) else { return };
+    let Some(n) = alloc::subdevice::build(&mut params, 0) else { return false };
     if !make("a subdevice", alloc::OUR_DEVICE, alloc::OUR_SUBDEVICE,
              alloc::NV20_SUBDEVICE_0, &params[..n], link) {
-        return;
+        return false;
     }
 
     // The check that makes the three worth making.
@@ -5973,7 +6079,7 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
     let Some(n) = alloc::free::build(&mut body, alloc::OUR_CLIENT, 0,
                                      alloc::OUR_CLIENT)
     else {
-        return;
+        return false;
     };
     // Before taking the namespace down, use it for something.
     //
@@ -6090,32 +6196,88 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                 None => None,
             };
 
+            let mut park: Option<(u32, bool)> = None;
             if let Some(vaspace) = vaspace {
-                build_a_channel(card, block_at, plan, link, regions_at,
-                                app_version, &memory, vaspace,
-                                memory.shared_va + shared_page::RING_AT,
-                                alloc::ENGINE_COPY0, runlist, usermode,
-                                handed);
+                let (_, resident) = build_a_channel(
+                    card, block_at, plan, link, regions_at,
+                    app_version, &memory, vaspace,
+                    memory.shared_va + shared_page::RING_AT,
+                    alloc::ENGINE_COPY0, runlist, usermode,
+                    handed);
 
-                if handed {
-                    // Before the space goes, take the root back - the
-                    // firmware should not keep an address into host
-                    // memory that this kernel is about to stop
-                    // meaning.
-                    take_back_the_page_directory(card, block_at, plan, link,
-                                                 regions_at, app_version,
-                                                 vaspace);
+                // The channel proved the desktop; build it a rig of
+                // its own - fresh TICs, fresh geometry, its own head -
+                // here, before any second thread exists, so nothing
+                // ever races the PRAMIN window.
+                if let Some((token, gr, ce)) = resident {
+                    let mouse = crate::usb::poll_mouse().is_some();
+                    match Rig::build(card, &memory, usermode, token, gr,
+                                     Some(ce), mouse) {
+                        RigBuild::Ready(rig) => {
+                            *DESKTOP_RIG.lock() = Some(rig);
+                            park = Some((vaspace, handed));
+                        }
+                        _ => crate::println!("    the rig would not \
+                            build again for residency; the channel \
+                            comes down with the boot after all."),
+                    }
                 }
-                free_the_space(vaspace, link);
+                if park.is_none() {
+                    if handed {
+                        // Before the space goes, take the root back -
+                        // the firmware should not keep an address into
+                        // host memory that this kernel is about to
+                        // stop meaning.
+                        take_back_the_page_directory(card, block_at,
+                                                     plan, link,
+                                                     regions_at,
+                                                     app_version,
+                                                     vaspace);
+                    }
+                    free_the_space(vaspace, link);
+                }
             }
 
-            // Leaked for the same reason the page tables are: the card
-            // may hold physical pointers to all of it, and this kernel
-            // has no way to know the firmware has finished with them.
-            core::mem::forget(memory);
+            match park {
+                Some((vaspace, handed)) => {
+                    use core::sync::atomic::Ordering;
+                    // The memory moves in whole; it would have been
+                    // leaked two lines down anyway, and parked it can
+                    // still be found.
+                    *DESKTOP.lock() = Some(Desktop {
+                        card: crate::nvidia::Card { regs: card.regs,
+                                                    boot0: card.boot0 },
+                        memory,
+                        vaspace,
+                        handed,
+                    });
+                    DESKTOP_STOPPED.store(false, Ordering::Release);
+                    DESKTOP_RUN.store(true, Ordering::Release);
+                    if crate::thread::cores_ready() > 1 {
+                        let _ = crate::thread::spawn_on(
+                            1, "desktop", desktop_thread);
+                    } else {
+                        crate::thread::spawn("desktop", desktop_thread);
+                    }
+                    crate::println!("    the desktop thread is away; \
+                        the channel, its memory and the address space \
+                        stay up with it.");
+                    made_resident = true;
+                }
+                // Leaked for the same reason the page tables are: the
+                // card may hold physical pointers to all of it, and
+                // this kernel has no way to know the firmware has
+                // finished with them.
+                None => core::mem::forget(memory),
+            }
         }
     }
 
+    if made_resident {
+        crate::println!("    the client stays alive with the desktop; \
+            poweroff settles the account.");
+        return true;
+    }
     crate::println!("    freeing client {:#010x}, which takes the device and \
         the subdevice with it:", alloc::OUR_CLIENT);
     let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link, regions_at,
@@ -6123,7 +6285,7 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                                        8000) else {
         crate::println!("      no answer to the free. The objects outlive this \
             boot, and the unload below will have to account for them.");
-        return;
+        return false;
     };
     match alloc::free::answer(&reply) {
         Some(0) => crate::println!("      freed. The firmware knew what we were \
@@ -6135,6 +6297,7 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
         None => crate::println!("      the reply is {} bytes, too short to hold \
             a status.", reply.len()),
     }
+    false
 }
 
 /// Ask the card for a piece of its own memory.
@@ -9478,6 +9641,697 @@ pub(crate) fn arrow_pixels() -> [u8; 16 * 24 * 4] {
     out
 }
 
+/// How a desktop rig build came out.
+enum RigBuild {
+    /// A piece of equipment is missing - no scanout, no console, no
+    /// staging surface. Not a failure: the machine simply is not one
+    /// that can hold a desktop, and the caller moves on politely.
+    Missing,
+    /// The equipment is there but setting it up failed - a PRAMIN
+    /// write refused, a push outgrew its slice. A real failure.
+    Broken,
+    Ready(Rig),
+}
+
+/// The desktop's standing equipment.
+///
+/// One copy of the truth about how a desktop frame is made, shared by
+/// the ten-second phase and the resident compositor: the window's TIC,
+/// the pointer's image, the standing geometry, the three built push
+/// streams, and the fire that submits them with the ring wrapped by
+/// hand. Everything in here is plain numbers and built words - the
+/// buffers they point into are owned by `ChannelMemory`, which outlives
+/// the rig wherever the rig goes.
+struct Rig {
+    card: crate::nvidia::Card,
+    shared_va: u64,
+    base: *mut u8,
+    push2: *mut u8,
+    userd: *mut u8,
+    usermode: u32,
+    token: u32,
+    sc_va: u64,
+    sc_pitch: u32,
+    sc_w: u32,
+    sc_h: u32,
+    con_va: u64,
+    con_h: u32,
+    con_pitch: u32,
+    staging_va: u64,
+    back_va: u64,
+    ce: u32,
+    mouse: bool,
+    push_a: Vec<u32>,
+    push_b: Vec<u32>,
+    present: Vec<u32>,
+    a_stage_payload_at: usize,
+    a_acquire_payload_at: usize,
+    a_payload_at: usize,
+    b_payload_at: usize,
+    present_payloads: [usize; 2],
+    head: Option<u64>,
+    cx: i32,
+    cy: i32,
+}
+
+// The raw pointers are into DMA buffers that `ChannelMemory` owns and
+// that live for as long as the channel does; a rig crosses to the
+// compositor's thread only together with the memory it points into,
+// and exactly one thread drives a rig at a time.
+unsafe impl Send for Rig {}
+
+impl Rig {
+    fn build(card: &crate::nvidia::Card, memory: &ChannelMemory,
+             usermode: u32, token: u32, gr_class_engine: u32,
+             ce_class_engine: Option<u32>, mouse: bool) -> RigBuild {
+        use crate::gsp::gpfifo::{self, draw, tex};
+        use crate::gsp::regs::vblank;
+
+        let (Some(back_va), Some(ce), Some((cv_va, cf_va)),
+             Some((qv_va, qf_va)), Some((tex_phys, tex_va)),
+             Some((sc_va, sc_pitch, sc_w, sc_h)),
+             Some((con_va, con_w, con_h, con_pitch)), Some(staging_va)) =
+            (memory.back, ce_class_engine, memory.col_shaders,
+             memory.quad_shaders, memory.texture, memory.scanout,
+             memory.console, memory.staging)
+        else {
+            return RigBuild::Missing;
+        };
+
+        // The window's TIC, pool entry 4, and its one-word handle. It
+        // names the staging surface the copy engine fills from the
+        // shadow each frame - video memory, where the sampler is at
+        // home. The bytes run B,G,R,A like the scanout's, so the
+        // swapped sources.
+        let tic = tex::tic_2d_linear_bgra(staging_va, con_w, con_h,
+                                          con_pitch);
+        let mut entry = [0u8; 32];
+        for (n, w) in tic.iter().enumerate() {
+            entry[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40080,
+                                            &entry)
+            || !crate::gsp::regs::pramin::write(card, tex_phys + 0x40b00,
+                                                &4u32.to_le_bytes())
+        {
+            return RigBuild::Broken;
+        }
+
+        // The pointer rides only if a mouse is up. Its image, TIC and
+        // handle are written here rather than assumed from an earlier
+        // phase, so every rig stands alone.
+        if mouse {
+            let arrow = arrow_pixels();
+            let atic = tex::tic_2d_linear(tex_va + 0x40400, 16, 24, 64);
+            let mut e2 = [0u8; 32];
+            for (n, w) in atic.iter().enumerate() {
+                e2[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40400,
+                                                &arrow)
+                || !crate::gsp::regs::pramin::write(card,
+                                                    tex_phys + 0x40060, &e2)
+                || !crate::gsp::regs::pramin::write(card,
+                                                    tex_phys + 0x40a00,
+                                                    &3u32.to_le_bytes())
+            {
+                return RigBuild::Broken;
+            }
+        }
+
+        // The standing geometry: wallpaper, border, window. Only the
+        // cursor's vertices move after this.
+        let base = memory.shared.at.as_mut_ptr::<u8>();
+        let write_floats = |at: u64, floats: &[f32]| unsafe {
+            let p = base.add(at as usize) as *mut u32;
+            for (n, v) in floats.iter().enumerate() {
+                core::ptr::write_volatile(p.add(n), v.to_bits());
+            }
+        };
+        const TOP: [f32; 3] = [0.04, 0.06, 0.12];
+        const BOT: [f32; 3] = [0.08, 0.06, 0.04];
+        write_floats(shared_page::VERTEX4_AT, &[
+            -1.0, -1.0, TOP[0], TOP[1], TOP[2],
+             1.0, -1.0, TOP[0], TOP[1], TOP[2],
+            -1.0,  1.0, BOT[0], BOT[1], BOT[2],
+             1.0, -1.0, TOP[0], TOP[1], TOP[2],
+             1.0,  1.0, BOT[0], BOT[1], BOT[2],
+            -1.0,  1.0, BOT[0], BOT[1], BOT[2],
+        ]);
+        const SLATE: [f32; 3] = [0.33, 0.36, 0.42];
+        write_floats(shared_page::VERTEX5_AT, &[
+            -0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
+             0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
+            -0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
+             0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
+             0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
+            -0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
+        ]);
+        write_floats(shared_page::VERTEX3_AT, &[
+            -0.84, -0.83, 0.0, 0.0,   0.84, -0.83, 1.0, 0.0,
+            -0.84,  0.83, 0.0, 1.0,   0.84, -0.83, 1.0, 0.0,
+             0.84,  0.83, 1.0, 1.0,  -0.84,  0.83, 0.0, 1.0,
+        ]);
+
+        // The draws, built once. The wallpaper and border fill push A,
+        // the window and pointer push B; the last stream of each
+        // reports, the earlier one writes a harmless zero to the same
+        // word first.
+        let col = |vb_at: u64| draw::ColouredQuad {
+            class_engine: gr_class_engine,
+            target: gpfifo::ClearTarget {
+                va: back_va,
+                pitch: sc_pitch,
+                height: sc_h,
+            },
+            width: sc_w,
+            height: sc_h,
+            zero_va: memory.shared_va + shared_page::ZERO_AT,
+            vertex_buffer_va: memory.shared_va + vb_at,
+            vs_va: cv_va,
+            vs_registers: crate::shaders::COL_VERTEX_REGISTERS,
+            vs_prefetch: crate::shaders::prefetch(
+                crate::shaders::COL_VERTEX.len()),
+            fs_va: cf_va,
+            fs_registers: crate::shaders::COL_FRAGMENT_REGISTERS,
+            fs_prefetch: crate::shaders::prefetch(
+                crate::shaders::COL_FRAGMENT.len()),
+            blend: false,
+            semaphore_va: memory.shared_va
+                + shared_page::DRAW_SEMAPHORE_AT,
+            payload: 0,
+        };
+        let texq = |vb_at: u64, desc_off: u64, blend: bool| {
+            draw::TexturedQuad {
+                class_engine: gr_class_engine,
+                target: gpfifo::ClearTarget {
+                    va: back_va,
+                    pitch: sc_pitch,
+                    height: sc_h,
+                },
+                width: sc_w,
+                height: sc_h,
+                zero_va: memory.shared_va + shared_page::ZERO_AT,
+                vertex_buffer_va: memory.shared_va + vb_at,
+                vs_va: qv_va,
+                vs_registers: crate::shaders::QUAD_VERTEX_REGISTERS,
+                vs_prefetch: crate::shaders::prefetch(
+                    crate::shaders::QUAD_VERTEX.len()),
+                fs_va: qf_va,
+                fs_registers: crate::shaders::QUAD_FRAGMENT_REGISTERS,
+                fs_prefetch: crate::shaders::prefetch(
+                    crate::shaders::QUAD_FRAGMENT.len()),
+                tic_pool_va: tex_va + 0x40000,
+                tsc_pool_va: tex_va + 0x40100,
+                descriptor_va: tex_va + desc_off,
+                descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
+                tic_limit: 4,
+                blend,
+                semaphore_va: memory.shared_va
+                    + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
+                payload: 0,
+            }
+        };
+        // Push A opens with the staging copy - shadow to video memory -
+        // and a host acquire that holds the channel until the copy's
+        // release lands, so the draws behind it sample a finished frame
+        // of console. Then the wallpaper and the border.
+        let mut push_a = gpfifo::ce_blit(
+            ce, con_va, staging_va, con_pitch, con_h,
+            memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0)
+            .to_vec();
+        let a_stage_payload_at = 14;
+        push_a.extend_from_slice(&gpfifo::acquire(
+            memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0));
+        let a_acquire_payload_at = 17 + 3;
+        push_a.extend_from_slice(&draw::coloured(
+            &col(shared_page::VERTEX4_AT)));
+        push_a.extend_from_slice(&draw::coloured(
+            &col(shared_page::VERTEX5_AT)));
+        let a_payload_at = push_a.len() - 2;
+        let mut push_b = draw::textured(&texq(shared_page::VERTEX3_AT,
+                                              0x40b00, false)).to_vec();
+        if mouse {
+            push_b.extend_from_slice(&draw::textured(
+                &texq(shared_page::VERTEX2_AT, 0x40a00, true)));
+        }
+        let b_payload_at = push_b.len() - 2;
+        let mut present = gpfifo::acquire(
+            memory.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT, 0)
+            .to_vec();
+        present.extend_from_slice(&gpfifo::ce_blit(
+            ce, back_va, sc_va, sc_pitch, sc_h,
+            memory.shared_va + shared_page::DANCE_SEMAPHORE_AT, 0));
+        let present_payloads = [3usize, 6 + 14];
+        if push_a.len() * 4 > 2048 || push_b.len() * 4 > 2048
+            || present.len() * 4 > 256
+        {
+            crate::println!("      a push outgrew its slice; the desktop \
+                stays a sketch.");
+            return RigBuild::Broken;
+        }
+
+        // The panel's own pace, found the way the dance finds it.
+        let mut head = None;
+        'heads: for h in 0..4u64 {
+            vblank::arm(card, h);
+            let waited = crate::time::cycles();
+            while crate::time::ms_since(waited) < 40 {
+                if vblank::pulse(card, h) {
+                    head = Some(h);
+                    break 'heads;
+                }
+                core::hint::spin_loop();
+            }
+        }
+
+        RigBuild::Ready(Rig {
+            card: crate::nvidia::Card { regs: card.regs,
+                                        boot0: card.boot0 },
+            shared_va: memory.shared_va,
+            base,
+            push2: memory.push2.at.as_mut_ptr::<u8>(),
+            userd: memory.userd.at.as_mut_ptr::<u8>(),
+            usermode,
+            token,
+            sc_va, sc_pitch, sc_w, sc_h,
+            con_va, con_h, con_pitch,
+            staging_va,
+            back_va,
+            ce,
+            mouse,
+            push_a, push_b, present,
+            a_stage_payload_at, a_acquire_payload_at, a_payload_at,
+            b_payload_at, present_payloads,
+            head,
+            cx: sc_w as i32 / 2,
+            cy: sc_h as i32 / 2,
+        })
+    }
+
+    /// Writes a push stream into its slice, points a fresh ring entry
+    /// at it, rings the doorbell, and waits for the payload. The ring
+    /// wraps by hand - thousands of submissions through thirty-two
+    /// slots, safe because each retires before the next.
+    fn fire(&self, words: &[u32], push_at: u64, sem_at: u64,
+            payload: u32) -> bool {
+        use crate::gsp::gpfifo;
+        use core::sync::atomic::{fence, Ordering};
+
+        let (page, offset) = if push_at < 4096 {
+            (self.base, push_at as usize)
+        } else {
+            (self.push2, push_at as usize - 4096)
+        };
+        let push_va = self.shared_va + push_at;
+        unsafe {
+            let push = page.add(offset) as *mut u32;
+            for (n, word) in words.iter().enumerate() {
+                core::ptr::write_volatile(push.add(n), *word);
+            }
+            core::ptr::write_volatile(
+                self.base.add(sem_at as usize) as *mut u32, 0);
+            let put = core::ptr::read_volatile(
+                self.userd.add(gpfifo::GP_PUT) as *const u32);
+            let slot = put % shared_page::RING_ENTRIES;
+            let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
+            let ring = (self.base.add(shared_page::RING_AT as usize)
+                as *mut u32).add(slot as usize * 2);
+            core::ptr::write_volatile(ring, lo);
+            core::ptr::write_volatile(ring.add(1), hi);
+            fence(Ordering::SeqCst);
+            core::ptr::write_volatile(
+                self.userd.add(gpfifo::GP_PUT) as *mut u32,
+                (put + 1) % shared_page::RING_ENTRIES);
+            fence(Ordering::SeqCst);
+        }
+        self.card.write(self.usermode as u64 + DOORBELL_IN_USERMODE as u64,
+                        self.token);
+        let submitted = crate::time::cycles();
+        loop {
+            let got = unsafe {
+                core::ptr::read_volatile(
+                    self.base.add(sem_at as usize) as *const u32)
+            };
+            if got == payload {
+                return true;
+            }
+            if crate::time::ms_since(submitted) > 500 {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Folds the mouse into the cursor and writes its six vertices.
+    /// Returns what the mouse reported, so a caller pacing itself can
+    /// tell a moved pointer from a still one.
+    fn cursor(&mut self) -> Option<(i32, i32, i32, u8, u32)> {
+        if !self.mouse {
+            return None;
+        }
+        let report = crate::usb::poll_mouse()?;
+        let (dx, dy, _, _, _) = report;
+        self.cx = (self.cx + dx).clamp(0, self.sc_w as i32 - 1);
+        self.cy = (self.cy + dy).clamp(0, self.sc_h as i32 - 1);
+        let x0 = self.cx as f32 / self.sc_w as f32 * 2.0 - 1.0;
+        let y0 = self.cy as f32 / self.sc_h as f32 * 2.0 - 1.0;
+        let x1 = (self.cx + 32).min(self.sc_w as i32) as f32
+            / self.sc_w as f32 * 2.0 - 1.0;
+        let y1 = (self.cy + 48).min(self.sc_h as i32) as f32
+            / self.sc_h as f32 * 2.0 - 1.0;
+        let verts = [
+            x0, y0, 0.0, 0.0,  x1, y0, 1.0, 0.0,  x0, y1, 0.0, 1.0,
+            x1, y0, 1.0, 0.0,  x1, y1, 1.0, 1.0,  x0, y1, 0.0, 1.0,
+        ];
+        unsafe {
+            let p = self.base.add(shared_page::VERTEX2_AT as usize)
+                as *mut u32;
+            for (n, v) in verts.iter().enumerate() {
+                core::ptr::write_volatile(p.add(n), v.to_bits());
+            }
+        }
+        Some(report)
+    }
+
+    /// Stage the console, draw wallpaper and border, then window and
+    /// pointer, into the back buffer.
+    fn compose(&mut self, payload: u32) -> bool {
+        let (a_stage, a_acquire, a_report, b_report) =
+            (self.a_stage_payload_at, self.a_acquire_payload_at,
+             self.a_payload_at, self.b_payload_at);
+        self.push_a[a_stage] = payload;
+        self.push_a[a_acquire] = payload;
+        self.push_a[a_report] = payload;
+        self.push_b[b_report] = payload;
+        // Two submissions rather than one borrow fight: A ends in the
+        // draw semaphore, B in the scanout-draw one.
+        let a = core::mem::take(&mut self.push_a);
+        let ok_a = self.fire(&a, shared_page::DRAW_PUSH_AT,
+                             shared_page::DRAW_SEMAPHORE_AT, payload);
+        self.push_a = a;
+        if !ok_a {
+            return false;
+        }
+        let b = core::mem::take(&mut self.push_b);
+        let ok_b = self.fire(&b, shared_page::SCANOUT_DRAW_PUSH_AT,
+                             shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
+                             payload);
+        self.push_b = b;
+        ok_b
+    }
+
+    /// Waits for the panel's blank, spinning. The phase's version:
+    /// latency over everything.
+    fn wait_vblank_spin(&self) {
+        use crate::gsp::regs::vblank;
+        if let Some(h) = self.head {
+            let waited = crate::time::cycles();
+            while !vblank::pulse(&self.card, h) {
+                if crate::time::ms_since(waited) > 50 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Waits for the panel's blank in one-millisecond naps, so a
+    /// resident thread spends the wait asleep rather than spinning.
+    /// Up to a millisecond late to the blank, which is a tenth of the
+    /// frame at this panel's pace, spent inside the blank's own slack.
+    fn wait_vblank_sleeping(&self) {
+        use crate::gsp::regs::vblank;
+        if let Some(h) = self.head {
+            let waited = crate::time::cycles();
+            while !vblank::pulse(&self.card, h) {
+                if crate::time::ms_since(waited) > 20 {
+                    break;
+                }
+                crate::thread::arm(crate::thread::Wait::Until(
+                    crate::time::cycles() + crate::time::ms(1)));
+                crate::thread::sleep();
+            }
+        }
+    }
+
+    /// Copies the finished back buffer to the glass.
+    fn present_frame(&mut self, payload: u32) -> bool {
+        for &at in &self.present_payloads {
+            self.present[at] = payload;
+        }
+        let p = core::mem::take(&mut self.present);
+        let ok = self.fire(&p, shared_page::PUSH_AT,
+                           shared_page::DANCE_SEMAPHORE_AT, payload);
+        self.present = p;
+        ok
+    }
+}
+
+/// What the resident desktop keeps alive between bringup and poweroff.
+///
+/// The memory would have been leaked anyway - the card holds physical
+/// pointers into it - so parking it here loses nothing and keeps it
+/// reachable for the teardown that now happens at poweroff instead of
+/// at the end of the bringup.
+struct Desktop {
+    card: crate::nvidia::Card,
+    memory: ChannelMemory,
+    vaspace: u32,
+    handed: bool,
+}
+
+// The DMA buffers inside hold raw pointers; one logical owner behind
+// the lock, same as the rig.
+unsafe impl Send for Desktop {}
+
+/// The RPC machinery the teardown needs: the firmware conversation's
+/// cursor and addresses, parked by `wait_for_the_firmware` in place of
+/// the goodbye it no longer says.
+struct DesktopRpc {
+    block_at: u64,
+    link: Link,
+    regions_at: u64,
+    app_version: u32,
+}
+
+static DESKTOP: spin::Mutex<Option<Desktop>> = spin::Mutex::new(None);
+static DESKTOP_RIG: spin::Mutex<Option<Rig>> = spin::Mutex::new(None);
+static DESKTOP_RPC: spin::Mutex<Option<DesktopRpc>> =
+    spin::Mutex::new(None);
+/// The compositor runs while this holds. Cleared by poweroff and by
+/// the panic handler; the thread parks once it notices.
+static DESKTOP_RUN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// The thread's acknowledgement, so a teardown never pulls the channel
+/// out from under a frame in flight.
+static DESKTOP_STOPPED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Frames composed since residency began, for the `desktop` command's
+/// liveness witness.
+static DESKTOP_FRAMES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// The compositor thread: picks up the rig built for it, puts the
+/// console in its window, and composes until told to stop.
+extern "C" fn desktop_thread() -> ! {
+    use core::sync::atomic::Ordering;
+    let rig = DESKTOP_RIG.lock().take();
+    if let Some(mut rig) = rig {
+        crate::screen::windowed(true);
+        the_resident_desktop(&mut rig);
+    }
+    DESKTOP_STOPPED.store(true, Ordering::Release);
+    loop {
+        crate::thread::arm(crate::thread::Wait::Until(
+            crate::time::cycles() + crate::time::ms(1000)));
+        crate::thread::sleep();
+    }
+}
+
+/// The loop that never stops - the thing the ten-second phase was a
+/// rehearsal for.
+///
+/// Paced by damage, not by the panel: the console's generation counter
+/// says when text changed and the mouse says when the pointer moved,
+/// and a frame is composed only then, timed to the blank as always.
+/// A quiet desktop costs a four-millisecond nap and two atomic reads,
+/// over and over, and nothing else; the back buffer holds the last
+/// frame and the glass keeps showing it.
+fn the_resident_desktop(rig: &mut Rig) {
+    use core::sync::atomic::Ordering;
+
+    // The announcement lands in the shadow, which makes it damage,
+    // which makes it the first frame - the desktop's first words are
+    // sampled out of its own window.
+    crate::println!("  the desktop is resident: this console is a \
+        window now, composed by its own thread, {} the pointer.",
+        if rig.mouse { "with" } else { "without" });
+
+    let mut frame: u32 = 0;
+    let mut last_gen = u64::MAX;
+    while DESKTOP_RUN.load(Ordering::Acquire) {
+        let gen = crate::screen::GENERATION.load(Ordering::Acquire);
+        let moved = match rig.cursor() {
+            Some((dx, dy, wheel, _, presses)) =>
+                dx != 0 || dy != 0 || wheel != 0 || presses != 0,
+            None => false,
+        };
+        if gen == last_gen && !moved {
+            crate::thread::arm(crate::thread::Wait::Until(
+                crate::time::cycles() + crate::time::ms(4)));
+            crate::thread::sleep();
+            continue;
+        }
+        last_gen = gen;
+        frame = frame.wrapping_add(1);
+        let payload = match 0xde51_0000u32.wrapping_add(frame) {
+            0 => 1,
+            p => p,
+        };
+        if !rig.compose(payload) {
+            desktop_frame_failed(rig, frame, "composed");
+            return;
+        }
+        rig.wait_vblank_sleeping();
+        if !rig.present_frame(payload) {
+            desktop_frame_failed(rig, frame, "presented");
+            return;
+        }
+        DESKTOP_FRAMES.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// A resident frame died. Give the console the glass back first, so
+/// the report lands somewhere a person can read it.
+fn desktop_frame_failed(rig: &Rig, frame: u32, what: &str) {
+    use core::sync::atomic::Ordering;
+    DESKTOP_RUN.store(false, Ordering::Release);
+    crate::screen::windowed(false);
+    crate::println!("  resident frame {} never {}; the desktop stops \
+        and the console has the glass back. Asking the MMU:",
+        frame, what);
+    what_the_mmu_faulted_on(&rig.card);
+}
+
+/// The panic handler's hook: stop the compositor without waiting on
+/// it. The screen's own `abandon_window` runs beside this.
+pub fn desktop_halt() {
+    DESKTOP_RUN.store(false, core::sync::atomic::Ordering::Release);
+}
+
+/// Takes the resident desktop down properly, for poweroff: stop the
+/// thread, give the console the glass back, then settle the account
+/// with the firmware - off the runlist, objects freed youngest first,
+/// the page directory taken back, the address space and client freed,
+/// and the goodbye the bringup skipped.
+pub fn desktop_shutdown() {
+    use crate::gsp::{alloc, send};
+    use crate::gsp::alloc::channel;
+    use crate::gsp::control;
+    use core::sync::atomic::Ordering;
+
+    if DESKTOP.lock().is_none() {
+        return;
+    }
+    DESKTOP_RUN.store(false, Ordering::Release);
+    let began = crate::time::cycles();
+    while !DESKTOP_STOPPED.load(Ordering::Acquire)
+        && crate::time::ms_since(began) < 300
+    {
+        crate::thread::arm(crate::thread::Wait::Until(
+            crate::time::cycles() + crate::time::ms(2)));
+        crate::thread::sleep();
+    }
+    crate::screen::windowed(false);
+    crate::println!("  the desktop is down after {} frame(s); the \
+        console has the glass back.",
+        DESKTOP_FRAMES.load(Ordering::Acquire));
+
+    let desk = DESKTOP.lock().take();
+    let rpc = DESKTOP_RPC.lock().take();
+    let (Some(desk), Some(rpc)) = (desk, rpc) else {
+        crate::println!("  but the teardown's machinery is not all \
+            here, so the channel outlives this boot.");
+        return;
+    };
+    let DesktopRpc { block_at, mut link, regions_at, app_version } = rpc;
+    let card = desk.card;
+    let plan = crate::gsp::shared::plan();
+    crate::println!("  settling the account with the firmware:");
+
+    // The handles, as build_a_channel named them.
+    const CHANNEL: u32 = alloc::OUR_PREFIX | 0x0030;
+    const ENGINE_OBJECT: u32 = alloc::OUR_PREFIX | 0x0031;
+    const GR_OBJECT: u32 = alloc::OUR_PREFIX | 0x0032;
+    const COMPUTE_OBJECT: u32 = alloc::OUR_PREFIX | 0x0033;
+
+    // Off the runlist first: freeing a channel the hardware may be
+    // looking at is not a courtesy anyone extends twice.
+    let mut sp = [0u8; channel::SCHEDULE_BYTES];
+    if let Some(sn) = channel::schedule_params(&mut sp, false) {
+        let mut call = [0u8; control::BYTES + 8];
+        if let Some(len) = control::build(&mut call, alloc::OUR_CLIENT,
+                                          CHANNEL, channel::SCHEDULE,
+                                          &sp[..sn]) {
+            let answered = ask_the_firmware(&card, block_at, &plan,
+                                            &mut link, regions_at,
+                                            app_version,
+                                            send::GSP_RM_CONTROL,
+                                            &call[..len], 8000);
+            match answered.as_ref()
+                .and_then(|(_, r)| control::answer(r))
+            {
+                Some((0, _)) => crate::println!("    off the runlist: \
+                    NV_OK"),
+                Some((e, _)) => crate::println!("    the unschedule was \
+                    refused: {:#010x} ({})", e, send::result_name(e)),
+                None => crate::println!("    no answer to the \
+                    unschedule."),
+            }
+        }
+    }
+    let mut undo = |what: &str, handle: u32, link: &mut Link| {
+        let mut fb = [0u8; alloc::free::BYTES];
+        if let Some(fl) = alloc::free::build(&mut fb, alloc::OUR_CLIENT,
+                                             0, handle) {
+            if let Some((_, r)) = ask_the_firmware(&card, block_at,
+                                                   &plan, link,
+                                                   regions_at,
+                                                   app_version,
+                                                   send::FREE,
+                                                   &fb[..fl], 8000) {
+                match alloc::free::answer(&r) {
+                    Some(0) => crate::println!("    the {} is freed.",
+                                               what),
+                    Some(e) => crate::println!("    the {} would not \
+                        free: {:#010x} ({})", what, e,
+                        send::result_name(e)),
+                    None => {}
+                }
+            }
+        }
+    };
+    undo("compute object", COMPUTE_OBJECT, &mut link);
+    undo("3D object", GR_OBJECT, &mut link);
+    undo("copy engine", ENGINE_OBJECT, &mut link);
+    undo("channel", CHANNEL, &mut link);
+    if desk.handed {
+        take_back_the_page_directory(&card, block_at, &plan, &mut link,
+                                     regions_at, app_version,
+                                     desk.vaspace);
+    }
+    undo("address space", desk.vaspace, &mut link);
+    undo("client", alloc::OUR_CLIENT, &mut link);
+    say_goodbye(&card, block_at, &plan, &mut link, regions_at,
+                app_version);
+
+    // Leaked for the same reason the bringup leaked it: the card may
+    // hold physical pointers into all of it, and this kernel has no
+    // way to know the firmware has finished with them.
+    core::mem::forget(desk.memory);
+}
+
 /// Ten seconds of a desktop that is really there.
 ///
 /// The first desktop frame sampled the scanout - a photograph of the
@@ -9490,257 +10344,30 @@ pub(crate) fn arrow_pixels() -> [u8; 16 * 24 * 4] {
 fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
                       usermode: u32, token: u32, gr_class_engine: u32,
                       ce_class_engine: Option<u32>) -> bool {
-    use crate::gsp::gpfifo::{self, draw, tex};
-    use crate::gsp::regs::vblank;
-    use core::sync::atomic::{fence, Ordering};
+    use crate::gsp::gpfifo;
 
-    let (Some(back_va), Some(ce), Some((cv_va, cf_va)),
-         Some((qv_va, qf_va)), Some((tex_phys, tex_va)),
-         Some((sc_va, sc_pitch, sc_w, sc_h)),
-         Some((con_va, con_w, con_h, con_pitch)), Some(staging_va)) =
-        (memory.back, ce_class_engine, memory.col_shaders,
-         memory.quad_shaders, memory.texture, memory.scanout,
-         memory.console, memory.staging)
-    else {
-        return true;
+    // A mouse that answers the poll is attached, moved or not; the
+    // rig writes the pointer's image, TIC and handle itself, so this
+    // phase stands alone.
+    let mouse = crate::usb::poll_mouse().is_some();
+    let mut rig = match Rig::build(card, memory, usermode, token,
+                                   gr_class_engine, ce_class_engine,
+                                   mouse) {
+        RigBuild::Missing => return true,
+        RigBuild::Broken => return false,
+        RigBuild::Ready(r) => r,
     };
 
     crate::println!("    the living desktop: ten seconds of wallpaper, \
         border and pointer - and the console in a window, staged out \
         of the very pages these words are being written into");
 
-    // The window's TIC, pool entry 4, and its one-word handle. It
-    // names the staging surface the copy engine fills from the shadow
-    // each frame - video memory, where the sampler is at home. The
-    // bytes run B,G,R,A like the scanout's, so the swapped sources.
-    let tic = tex::tic_2d_linear_bgra(staging_va, con_w, con_h,
-                                      con_pitch);
-    let mut entry = [0u8; 32];
-    for (n, w) in tic.iter().enumerate() {
-        entry[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
-    }
-    if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40080, &entry)
-        || !crate::gsp::regs::pramin::write(card, tex_phys + 0x40b00,
-                                            &4u32.to_le_bytes())
-    {
-        return false;
-    }
-
-    // The pointer rides only if a mouse is up. Its image, TIC and
-    // handle are written again here rather than assumed from the
-    // dance, so this phase stands alone.
-    let mouse = crate::usb::poll_mouse().is_some();
-    if mouse {
-        let arrow = arrow_pixels();
-        let atic = tex::tic_2d_linear(tex_va + 0x40400, 16, 24, 64);
-        let mut e2 = [0u8; 32];
-        for (n, w) in atic.iter().enumerate() {
-            e2[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40400,
-                                            &arrow)
-            || !crate::gsp::regs::pramin::write(card, tex_phys + 0x40060,
-                                                &e2)
-            || !crate::gsp::regs::pramin::write(card, tex_phys + 0x40a00,
-                                                &3u32.to_le_bytes())
-        {
-            return false;
-        }
-    }
-
-    // The standing geometry: wallpaper, border, window. Only the
-    // cursor's vertices move after this.
-    let base = memory.shared.at.as_mut_ptr::<u8>();
-    let write_floats = |at: u64, floats: &[f32]| unsafe {
-        let p = base.add(at as usize) as *mut u32;
-        for (n, v) in floats.iter().enumerate() {
-            core::ptr::write_volatile(p.add(n), v.to_bits());
-        }
-    };
-    const TOP: [f32; 3] = [0.04, 0.06, 0.12];
-    const BOT: [f32; 3] = [0.08, 0.06, 0.04];
-    write_floats(shared_page::VERTEX4_AT, &[
-        -1.0, -1.0, TOP[0], TOP[1], TOP[2],
-         1.0, -1.0, TOP[0], TOP[1], TOP[2],
-        -1.0,  1.0, BOT[0], BOT[1], BOT[2],
-         1.0, -1.0, TOP[0], TOP[1], TOP[2],
-         1.0,  1.0, BOT[0], BOT[1], BOT[2],
-        -1.0,  1.0, BOT[0], BOT[1], BOT[2],
-    ]);
-    const SLATE: [f32; 3] = [0.33, 0.36, 0.42];
-    write_floats(shared_page::VERTEX5_AT, &[
-        -0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
-         0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
-        -0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
-         0.86, -0.85, SLATE[0], SLATE[1], SLATE[2],
-         0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
-        -0.86,  0.85, SLATE[0], SLATE[1], SLATE[2],
-    ]);
-    write_floats(shared_page::VERTEX3_AT, &[
-        -0.84, -0.83, 0.0, 0.0,   0.84, -0.83, 1.0, 0.0,
-        -0.84,  0.83, 0.0, 1.0,   0.84, -0.83, 1.0, 0.0,
-         0.84,  0.83, 1.0, 1.0,  -0.84,  0.83, 0.0, 1.0,
-    ]);
-
-    // The draws, built once. The wallpaper and border fill push A, the
-    // window and pointer push B; the last stream of each reports, the
-    // earlier one writes a harmless zero to the same word first.
-    let col = |vb_at: u64| draw::ColouredQuad {
-        class_engine: gr_class_engine,
-        target: gpfifo::ClearTarget {
-            va: back_va,
-            pitch: sc_pitch,
-            height: sc_h,
-        },
-        width: sc_w,
-        height: sc_h,
-        zero_va: memory.shared_va + shared_page::ZERO_AT,
-        vertex_buffer_va: memory.shared_va + vb_at,
-        vs_va: cv_va,
-        vs_registers: crate::shaders::COL_VERTEX_REGISTERS,
-        vs_prefetch: crate::shaders::prefetch(
-            crate::shaders::COL_VERTEX.len()),
-        fs_va: cf_va,
-        fs_registers: crate::shaders::COL_FRAGMENT_REGISTERS,
-        fs_prefetch: crate::shaders::prefetch(
-            crate::shaders::COL_FRAGMENT.len()),
-        blend: false,
-        semaphore_va: memory.shared_va + shared_page::DRAW_SEMAPHORE_AT,
-        payload: 0,
-    };
-    let texq = |vb_at: u64, desc_off: u64, blend: bool| {
-        draw::TexturedQuad {
-            class_engine: gr_class_engine,
-            target: gpfifo::ClearTarget {
-                va: back_va,
-                pitch: sc_pitch,
-                height: sc_h,
-            },
-            width: sc_w,
-            height: sc_h,
-            zero_va: memory.shared_va + shared_page::ZERO_AT,
-            vertex_buffer_va: memory.shared_va + vb_at,
-            vs_va: qv_va,
-            vs_registers: crate::shaders::QUAD_VERTEX_REGISTERS,
-            vs_prefetch: crate::shaders::prefetch(
-                crate::shaders::QUAD_VERTEX.len()),
-            fs_va: qf_va,
-            fs_registers: crate::shaders::QUAD_FRAGMENT_REGISTERS,
-            fs_prefetch: crate::shaders::prefetch(
-                crate::shaders::QUAD_FRAGMENT.len()),
-            tic_pool_va: tex_va + 0x40000,
-            tsc_pool_va: tex_va + 0x40100,
-            descriptor_va: tex_va + desc_off,
-            descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
-            tic_limit: 4,
-            blend,
-            semaphore_va: memory.shared_va
-                + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
-            payload: 0,
-        }
-    };
-    // Push A opens with the staging copy - shadow to video memory -
-    // and a host acquire that holds the channel until the copy's
-    // release lands, so the draws behind it sample a finished frame
-    // of console. Then the wallpaper and the border.
-    let mut push_a = gpfifo::ce_blit(
-        ce, con_va, staging_va, con_pitch, con_h,
-        memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0).to_vec();
-    let a_stage_payload_at = 14;
-    push_a.extend_from_slice(&gpfifo::acquire(
-        memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0));
-    let a_acquire_payload_at = 17 + 3;
-    push_a.extend_from_slice(&draw::coloured(
-        &col(shared_page::VERTEX4_AT)));
-    push_a.extend_from_slice(&draw::coloured(
-        &col(shared_page::VERTEX5_AT)));
-    let a_payload_at = push_a.len() - 2;
-    let mut push_b = draw::textured(&texq(shared_page::VERTEX3_AT,
-                                          0x40b00, false)).to_vec();
-    if mouse {
-        push_b.extend_from_slice(&draw::textured(
-            &texq(shared_page::VERTEX2_AT, 0x40a00, true)));
-    }
-    let b_payload_at = push_b.len() - 2;
-    let mut present = gpfifo::acquire(
-        memory.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT, 0)
-        .to_vec();
-    present.extend_from_slice(&gpfifo::ce_blit(
-        ce, back_va, sc_va, sc_pitch, sc_h,
-        memory.shared_va + shared_page::DANCE_SEMAPHORE_AT, 0));
-    let present_payloads = [3usize, 6 + 14];
-    if push_a.len() * 4 > 2048 || push_b.len() * 4 > 2048
-        || present.len() * 4 > 256
-    {
-        crate::println!("      a push outgrew its slice; the desktop \
-            stays a sketch.");
-        return false;
-    }
-
-    // One more submission, wrapping the ring - the loop makes nearly
-    // five thousand of them through thirty-two slots, safe because
-    // each retires before the next.
-    let push2 = memory.push2.at.as_mut_ptr::<u8>();
-    let userd = memory.userd.at.as_mut_ptr::<u8>();
-    let fire = |words: &[u32], push_at: u64, sem_at: u64,
-                payload: u32| -> bool {
-        let (page, offset) = if push_at < 4096 {
-            (base, push_at as usize)
-        } else {
-            (push2, push_at as usize - 4096)
-        };
-        let push_va = memory.shared_va + push_at;
-        unsafe {
-            let push = page.add(offset) as *mut u32;
-            for (n, word) in words.iter().enumerate() {
-                core::ptr::write_volatile(push.add(n), *word);
-            }
-            core::ptr::write_volatile(
-                base.add(sem_at as usize) as *mut u32, 0);
-            let put = core::ptr::read_volatile(
-                userd.add(gpfifo::GP_PUT) as *const u32);
-            let slot = put % shared_page::RING_ENTRIES;
-            let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
-            let ring = (base.add(shared_page::RING_AT as usize)
-                as *mut u32).add(slot as usize * 2);
-            core::ptr::write_volatile(ring, lo);
-            core::ptr::write_volatile(ring.add(1), hi);
-            fence(Ordering::SeqCst);
-            core::ptr::write_volatile(
-                userd.add(gpfifo::GP_PUT) as *mut u32,
-                (put + 1) % shared_page::RING_ENTRIES);
-            fence(Ordering::SeqCst);
-        }
-        card.write(usermode as u64 + DOORBELL_IN_USERMODE as u64, token);
-        let submitted = crate::time::cycles();
-        loop {
-            let got = unsafe {
-                core::ptr::read_volatile(
-                    base.add(sem_at as usize) as *const u32)
-            };
-            if got == payload {
-                return true;
-            }
-            if crate::time::ms_since(submitted) > 500 {
-                return false;
-            }
-            core::hint::spin_loop();
-        }
-    };
-
-    // The panel's own pace, found the way the dance finds it.
-    let mut head = None;
-    'heads: for h in 0..4u64 {
-        vblank::arm(card, h);
-        let waited = crate::time::cycles();
-        while crate::time::ms_since(waited) < 40 {
-            if vblank::pulse(card, h) {
-                head = Some(h);
-                break 'heads;
-            }
-            core::hint::spin_loop();
-        }
-    }
+    // The probe and the witnesses below read through the rig's own
+    // numbers, so the two tell one story.
+    let (ce, con_va, con_h, con_pitch) =
+        (rig.ce, rig.con_va, rig.con_h, rig.con_pitch);
+    let (sc_pitch, sc_w, sc_h) = (rig.sc_pitch, rig.sc_w, rig.sc_h);
+    let base = rig.base;
 
     // Before the loop, the mapping itself is interrogated: the copy
     // engine reads 64 bytes with ink in them out of CONSOLE_VA into a
@@ -9792,8 +10419,8 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
             memory.shared_va + shared_page::PROBE_AT, 64, 1,
             memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT,
             0xd1a6_0001);
-        let fired = fire(&probe, shared_page::PUSH_AT,
-                         shared_page::CLEAR_SEMAPHORE_AT, 0xd1a6_0001);
+        let fired = rig.fire(&probe, shared_page::PUSH_AT,
+                             shared_page::CLEAR_SEMAPHORE_AT, 0xd1a6_0001);
         // Who is lying is decided by where the ink is. No surface now
         // when the mapping found one at channel setup, or a shadow
         // with no ink at all while the screen visibly shows text,
@@ -9847,57 +10474,19 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
     }
 
     const FRAMES: u32 = 1650;
-    let mut cx = sc_w as i32 / 2;
-    let mut cy = sc_h as i32 / 2;
     let mut witness: Option<u32> = None;
     let began = crate::time::cycles();
     for frame in 0..FRAMES {
-        if mouse {
-            if let Some((dx, dy, _, _, _)) = crate::usb::poll_mouse() {
-                cx = (cx + dx).clamp(0, sc_w as i32 - 1);
-                cy = (cy + dy).clamp(0, sc_h as i32 - 1);
-            }
-            let x0 = cx as f32 / sc_w as f32 * 2.0 - 1.0;
-            let y0 = cy as f32 / sc_h as f32 * 2.0 - 1.0;
-            let x1 = (cx + 32).min(sc_w as i32) as f32
-                / sc_w as f32 * 2.0 - 1.0;
-            let y1 = (cy + 48).min(sc_h as i32) as f32
-                / sc_h as f32 * 2.0 - 1.0;
-            write_floats(shared_page::VERTEX2_AT, &[
-                x0, y0, 0.0, 0.0,  x1, y0, 1.0, 0.0,  x0, y1, 0.0, 1.0,
-                x1, y0, 1.0, 0.0,  x1, y1, 1.0, 1.0,  x0, y1, 0.0, 1.0,
-            ]);
-        }
-
+        let _ = rig.cursor();
         let payload = 0xde50_0000 | frame;
-        push_a[a_stage_payload_at] = payload;
-        push_a[a_acquire_payload_at] = payload;
-        push_a[a_payload_at] = payload;
-        push_b[b_payload_at] = payload;
-        for &at in &present_payloads {
-            present[at] = payload;
-        }
-        if !fire(&push_a, shared_page::DRAW_PUSH_AT,
-                 shared_page::DRAW_SEMAPHORE_AT, payload)
-            || !fire(&push_b, shared_page::SCANOUT_DRAW_PUSH_AT,
-                     shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload)
-        {
+        if !rig.compose(payload) {
             crate::println!("      frame {} never composed; the desktop \
                 stops here. Asking the MMU:", frame);
             what_the_mmu_faulted_on(card);
             return false;
         }
-        if let Some(h) = head {
-            let waited = crate::time::cycles();
-            while !vblank::pulse(card, h) {
-                if crate::time::ms_since(waited) > 50 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-        }
-        if !fire(&present, shared_page::PUSH_AT,
-                 shared_page::DANCE_SEMAPHORE_AT, payload) {
+        rig.wait_vblank_spin();
+        if !rig.present_frame(payload) {
             crate::println!("      frame {} never presented; the \
                 desktop stops here. Asking the MMU:", frame);
             what_the_mmu_faulted_on(card);
@@ -10399,12 +10988,19 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                    regions_at: u64, app_version: u32,
                    memory: &ChannelMemory, vaspace: u32, ring_va: u64,
                    engine: u32, runlist: u32, usermode: u32,
-                   ring_is_mapped: bool) -> bool
+                   ring_is_mapped: bool) -> (bool, Option<(u32, u32, u32)>)
 {
     use crate::gsp::alloc::{self, channel, copy_engine};
     use crate::gsp::{control, send};
 
     crate::println!("  building a channel:");
+
+    // Filled in when every phase holds and the living desktop proved
+    // itself: (token, graphics, copy engine) - what the resident
+    // compositor needs that only this function knows. Some means the
+    // teardown below is skipped and the channel stays up.
+    let mut resident: Option<(u32, u32, u32)> = None;
+    let mut desktop_ok = false;
 
     const CHANNEL: u32 = alloc::OUR_PREFIX | 0x0030;
     const ENGINE_OBJECT: u32 = alloc::OUR_PREFIX | 0x0031;
@@ -10432,7 +11028,7 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
     let mut params = [0u8; channel::BYTES];
     let Some(n) = channel::build(&mut params, &setup) else {
         crate::println!("    the channel's parameters would not build.");
-        return false;
+        return (false, None);
     };
     crate::println!("    handle {:#010x}, class {:#06x}, under the device \
         {:#010x} - not the subdevice, which is what the class table allows",
@@ -10450,13 +11046,13 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                                  CHANNEL, alloc::AMPERE_CHANNEL_GPFIFO_A,
                                  &params[..n]) else {
         crate::println!("    the channel allocation would not build.");
-        return false;
+        return (false, None);
     };
     let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link,
                                             regions_at, app_version,
                                             send::GSP_RM_ALLOC, &body[..len],
                                             8000) else {
-        return false;
+        return (false, None);
     };
     match alloc::answer(&reply) {
         Some((0, _)) => {
@@ -10489,12 +11085,12 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
         Some((status, _)) => {
             crate::println!("      refused: {:#010x} ({}){}", status,
                 send::result_name(status), why_a_memory_request_fails(status));
-            return false;
+            return (false, None);
         }
         None => {
             crate::println!("      the reply is {} bytes, too short to be an \
                 allocation answer.", reply.len());
-            return false;
+            return (false, None);
         }
     }
 
@@ -10909,9 +11505,10 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                                     class_engine);
                                 good &= dance(card, memory, usermode,
                                               token, id, class_engine);
-                                good &= the_living_desktop(
+                                desktop_ok = the_living_desktop(
                                     card, memory, usermode, token, id,
                                     class_engine);
+                                good &= desktop_ok;
                             }
                             if !drawn {
                                 crate::println!("    listening for what \
@@ -10942,6 +11539,17 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                         }
                     }
                 }
+            
+                // The desktop's claim on the channel. Only when every
+                // phase held - a resident compositor on a channel with
+                // a known fault would narrate its own wedging forever.
+                if good && desktop_ok {
+                    if let (Some(gr), Some(ce)) =
+                        (gr_class_engine, class_engine)
+                    {
+                        resident = Some((token, gr, ce));
+                    }
+                }
             }
         } else {
             crate::println!("    nothing will be submitted to it: its ring \
@@ -10949,6 +11557,13 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                 was refused. The channel structure itself is still the \
                 test.");
         }
+    }
+
+    // ---- or keep it up -----------------------------------------------
+    if resident.is_some() {
+        crate::println!("    the channel stays up: the desktop is taking \
+            it resident, and poweroff settles the account.");
+        return (good, resident);
     }
 
     // ---- and take it down --------------------------------------------
@@ -10990,7 +11605,7 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
     undo("copy engine", ENGINE_OBJECT, link);
     undo("channel", CHANNEL, link);
 
-    good
+    (good, None)
 }
 
 /// Tell the firmware the host is leaving.
