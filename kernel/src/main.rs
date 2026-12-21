@@ -4582,6 +4582,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_page_over_tls();
     the_disk_frees_a_core();
     the_registry();
+    colour_in_the_console();
     a_window();
 
     match exec::pending() {
@@ -6016,6 +6017,54 @@ fn modern_imports() {
 /// buffer reached it, at the right place, with the right stride and the
 /// right channel order. Every one of those has a way of being wrong that
 /// still looks like a picture.
+/// Colour, as a program would ask for it.
+///
+/// Two things worth proving and neither visible from inside the
+/// parser: that an escape sequence leaves no glyph behind - a
+/// console that prints `[31m` in the middle of a line is worse than
+/// one with no colour at all - and that the glyph after it is drawn
+/// in the colour that was asked for, read back off the surface a
+/// pixel at a time. The corner that sampled the wrong texture for a
+/// whole evening is the argument for reading pixels rather than
+/// trusting the code that wrote them.
+fn colour_in_the_console() {
+    let Some((before_x, _)) = screen::cursor_at() else {
+        check::absent("a program's colours reach the console",
+                      "there is no screen on this machine");
+        return;
+    };
+    // An escape and nothing else: the cursor must not move.
+    screen::_print(format_args!("\x1b[31m"));
+    let Some((after_x, y)) = screen::cursor_at() else { return };
+    let silent = after_x == before_x;
+
+    // A full block, which covers its cell, then back to normal.
+    screen::_print(format_args!("\u{2588}"));
+    let (cw, ch) = screen::glyph_size();
+    let mut back = alloc::vec![0u8; cw * ch * 4];
+    let mut reddest = [0u8; 3];
+    if screen::read(after_x, y, cw, ch, &mut back) {
+        for px in back.chunks_exact(4) {
+            // The brightest pixel of the cell, which for a solid
+            // block is the colour itself.
+            if px[2] > reddest[2] {
+                reddest = [px[0], px[1], px[2]];
+            }
+        }
+    }
+    screen::_print(format_args!("\x1b[0m\n"));
+
+    // Red: the red channel well ahead of the other two. The exact
+    // values belong to the palette, so this asks about dominance
+    // rather than about a number that may be retuned.
+    let red = reddest[2] > 0x80
+        && reddest[2] > reddest[1] + 0x30
+        && reddest[2] > reddest[0] + 0x30;
+    check::record("a program's colours reach the console", silent && red,
+        "an escape sequence drew no glyph, and the character after it \
+         came back red off the surface");
+}
+
 fn a_window() {
     const PROGRAM: &str = "WINDOWT.EXE";
     // The same coordinates the program is built around. Written down in
