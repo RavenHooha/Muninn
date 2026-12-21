@@ -60,8 +60,66 @@ pub const TABLE: &[Command] = &[
     Command { name: "focus", help: "focus [name] - weight a program's threads for the core; alone, even-handed again", run: focus_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "desktop", help: "how the resident desktop is doing - frames composed, and a live witness read off the glass", run: desktop_cmd },
+    Command { name: "pane", help: "pane [new | close | list] - another live view of this console; drag the strip to move, the corner to resize", run: pane_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
+
+/// Another view of the console, or one fewer.
+///
+/// Views, not sessions: every pane samples the same shadow and the
+/// keyboard still feeds the one shell. Real second sessions are a
+/// later rung; what this one buys is the window habit - move, size,
+/// raise, close - on the compositor that already never stops.
+fn pane_cmd(words: &[&str], _: &mut Ctx) {
+    use core::sync::atomic::Ordering;
+    if !DESKTOP_RUN.load(Ordering::Acquire) {
+        crate::println!("  no desktop is resident, so there is \
+            nothing to open a pane on.");
+        return;
+    }
+    match words.first().copied() {
+        Some("new") => {
+            let mut held = PANES.lock();
+            if held.len() >= PANES_MOST {
+                crate::println!("  {} panes is the most the vertex \
+                    slots hold.", PANES_MOST);
+                return;
+            }
+            let top = *held.last().unwrap();
+            let p = Pane {
+                x: top.x + 64,
+                y: (top.y + 64).max(PANE_TITLE),
+                w: (top.w * 3 / 4).max(PANE_MIN_W),
+                h: (top.h * 3 / 4).max(PANE_MIN_H),
+            };
+            held.push(p);
+            drop(held);
+            panes_bump();
+            crate::println!("  a new pane, {}x{} at ({}, {}), on \
+                top and focused.", p.w, p.h, p.x, p.y);
+        }
+        Some("close") => {
+            let mut held = PANES.lock();
+            if held.len() <= 1 {
+                crate::println!("  the last pane stays - closing it \
+                    would leave the console nowhere to be seen.");
+                return;
+            }
+            held.pop();
+            drop(held);
+            panes_bump();
+            crate::println!("  the top pane is closed.");
+        }
+        _ => {
+            let held = PANES.lock();
+            for (i, p) in held.iter().enumerate() {
+                crate::println!("  pane {}: {}x{} at ({}, {}){}", i,
+                    p.w, p.h, p.x, p.y,
+                    if i + 1 == held.len() { " - focused" } else { "" });
+            }
+        }
+    }
+}
 
 /// Asks the resident desktop to prove itself, from the outside.
 ///
@@ -112,8 +170,18 @@ fn desktop_cmd(_: &[&str], _: &mut Ctx) {
     nap(80);
     let after = DESKTOP_FRAMES.load(Ordering::Acquire);
 
-    let wx = (8 * sc_w as u64 + 84 * 132) / 100;
-    let wy = (85 * sc_h as u64 + 830 * 132) / 1000;
+    // Console texel (132, 132) - the red square's heart - through
+    // whichever rectangle pane 0 occupies right now, so the witness
+    // follows the window wherever it has been dragged.
+    let (wx, wy) = {
+        let held = PANES.lock();
+        let Some(p) = held.first().copied() else {
+            crate::println!("  no panes; nothing to witness through.");
+            return;
+        };
+        ((p.x as i64 + 132 * p.w as i64 / sc_w as i64) as u64,
+         (p.y as i64 + 132 * p.h as i64 / sc_h as i64) as u64)
+    };
     let witness = crate::gsp::regs::pramin::read(
         &card, wy * sc_pitch as u64 + wx * 4);
     let corner = crate::gsp::regs::pramin::read(
@@ -3097,7 +3165,8 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         Some("reset") => gsp_reset(&card),
         Some("layout") => fb_layout(&card, d),
         Some("fwsec") => fwsec_run(&card, d, words.get(1).and_then(|w| parse_u32(w))),
-        Some("booter") => booter_run(&card, d, words.get(1).and_then(|w| parse_u32(w))),
+        Some("booter") => booter_run(&card, d, words.get(1).and_then(|w| parse_u32(w)),
+                                     words.contains(&"full")),
         Some("sweep") => {
             crate::println!("  sampling one dword per 4 KiB across {} MiB...",
                 card.regs.len / (1024 * 1024));
@@ -4603,7 +4672,7 @@ fn dma_into_falcon(card: &crate::nvidia::Card, e: crate::gsp::Engine,
 /// executes on this card, which is the part that has never been tried,
 /// and its complaint will come back in a mailbox.
 fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
-              which_signature: Option<u32>) {
+              which_signature: Option<u32>, full: bool) {
     // Built below, out of the firmware on the stick.
     let layout_address: Option<u64>;
     use crate::gsp::{booter_load, regs};
@@ -4997,7 +5066,7 @@ fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
     if mailbox0 == 0 {
         what_the_lock_reads(card, "before the firmware is waited on");
         arm_before_the_firmware_speaks(card);
-        wait_for_the_firmware(card, queues_at, app_version);
+        wait_for_the_firmware(card, queues_at, app_version, full);
         what_the_lock_reads(card, "after the goodbye");
     }
 }
@@ -5229,7 +5298,7 @@ fn build_the_message_queues() -> Option<(u64, u64)> {
 /// write pointer that moves off zero is the firmware saying it has
 /// something, and is the first thing it will ever have said to us.
 fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
-                         app_version: u32) {
+                         app_version: u32, full: bool) {
     use crate::gsp::{init_args, shared, tx};
 
     // Back out of the arguments to find the status queue, rather than
@@ -5410,7 +5479,7 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
     // And the first thing this driver has ever asked the firmware to
     // make, rather than to describe.
     let resident = make_our_own_objects(card, block_at, &plan, &mut link,
-                                        regions_at, app_version);
+                                        regions_at, app_version, full);
 
     if resident {
         // No goodbye: the desktop holds the card, and the conversation's
@@ -5955,7 +6024,8 @@ fn ask_for_the_public_map(card: &crate::nvidia::Card, block_at: u64,
 
 fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                         plan: &crate::gsp::shared::Plan, link: &mut Link,
-                        regions_at: u64, app_version: u32) -> bool {
+                        regions_at: u64, app_version: u32,
+                        full: bool) -> bool {
     // Whether the desktop took the channel resident, in which case the
     // client stays alive and the caller skips its goodbye: poweroff
     // settles the whole account.
@@ -6204,7 +6274,7 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                     app_version, &memory, vaspace,
                     memory.shared_va + shared_page::RING_AT,
                     alloc::ENGINE_COPY0, runlist, usermode,
-                    handed);
+                    handed, full);
 
                 // The channel proved the desktop; build it a rig of
                 // its own - fresh TICs, fresh geometry, its own head -
@@ -7139,6 +7209,10 @@ struct ChannelMemory {
     scanout: Option<(u64, u32, u32, u32)>,
     /// The draw streams' own page, mapped right behind the shared one.
     push2: crate::dma::Buffer,
+    /// Two more pages behind that, for the panes' streams - one
+    /// border and one content quad per pane, rebuilt every composed
+    /// frame.
+    push3: crate::dma::Buffer,
     /// Where the two shaders sit in the card's address space -
     /// (vertex, fragment) - once the compiled bytes are in the build
     /// and uploaded.
@@ -7348,6 +7422,11 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     // the release, the two clears and the semaphores.
     let push2 = crate::dma::alloc(4096, 4096, crate::dma::Caching::Uncached,
                                   &mut mapper)?;
+    // A third and fourth page for the panes: a border and a content
+    // stream per pane plus the pointer outgrow the 2 KiB slices of
+    // the second page the moment there is more than one window.
+    let push3 = crate::dma::alloc(8192, 4096, crate::dma::Caching::Uncached,
+                                  &mut mapper)?;
     crate::println!("    userd at {:#x}, a {} byte method buffer at {:#x}, \
         and one page at {:#x} for the ring, the pushbuffer and the semaphore",
         userd.phys, method_bytes, method_buffer.phys, shared.phys);
@@ -7360,6 +7439,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                                method_buffer.len);
         core::ptr::write_bytes(shared.at.as_mut_ptr::<u8>(), 0, shared.len);
         core::ptr::write_bytes(push2.at.as_mut_ptr::<u8>(), 0, push2.len);
+        core::ptr::write_bytes(push3.at.as_mut_ptr::<u8>(), 0, push3.len);
     }
 
     // ---- what the card has to be able to see ------------------------
@@ -7391,6 +7471,12 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                             crate::nvmmu::Aperture::SystemCoherent, true,
                             false, &mut place)
         && tables.map(SHARED_PAGE_VA + 0x1000, push2.phys,
+                      crate::nvmmu::Aperture::SystemCoherent, true,
+                      false, &mut place)
+        && tables.map(SHARED_PAGE_VA + 0x2000, push3.phys,
+                      crate::nvmmu::Aperture::SystemCoherent, true,
+                      false, &mut place)
+        && tables.map(SHARED_PAGE_VA + 0x3000, push3.phys + 0x1000,
                       crate::nvmmu::Aperture::SystemCoherent, true,
                       false, &mut place);
 
@@ -7980,6 +8066,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         rt,
         scanout,
         push2,
+        push3,
         shaders: shader_slot,
         compute: compute_slot,
         back,
@@ -8067,6 +8154,14 @@ mod shared_page {
     /// The wallpaper image's six (x,y,u,v) vertices - the full
     /// screen, so the sampler reads the picture texel for pixel.
     pub const VERTEX6_AT: u64 = 2816;
+    /// The panes' vertices: per pane a border quad of six (x,y,r,g,b)
+    /// then a content quad of six (x,y,u,v) - 216 bytes, padded to a
+    /// 224-byte slot, three slots ending at 4016.
+    pub const PANE_VERTS_AT: u64 = 3344;
+    pub const PANE_VERT_STRIDE: u64 = 224;
+    /// The panes' push streams, in the third and fourth pages: eight
+    /// kibibytes, rebuilt whole every composed frame.
+    pub const PANE_PUSH_AT: u64 = 8192;
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -9780,6 +9875,7 @@ struct Rig {
     shared_va: u64,
     base: *mut u8,
     push2: *mut u8,
+    push3: *mut u8,
     userd: *mut u8,
     usermode: u32,
     token: u32,
@@ -9802,6 +9898,21 @@ struct Rig {
     a_payload_at: usize,
     b_payload_at: usize,
     present_payloads: [usize; 2],
+    /// Push A without the border - the resident desktop draws frames
+    /// around panes instead, so its background pass is just the
+    /// staging copy and the wallpaper. Same stage and acquire
+    /// offsets; its own report offset.
+    push_a_lean: Vec<u32>,
+    al_payload_at: usize,
+    /// What the per-frame pane streams need that only build knew:
+    /// the shaders' addresses and the texture page.
+    cv_va: u64,
+    cf_va: u64,
+    qv_va: u64,
+    qf_va: u64,
+    tex_va: u64,
+    tic_limit: u32,
+    gr: u32,
     head: Option<u64>,
     cx: i32,
     cy: i32,
@@ -10023,6 +10134,21 @@ impl Rig {
                       shared_page::SCANOUT_DRAW_SEMAPHORE_AT)));
         }
         let b_payload_at = push_b.len() - 2;
+        let mut push_a_lean = gpfifo::ce_blit(
+            ce, con_va, staging_va, con_pitch, con_h,
+            memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0)
+            .to_vec();
+        push_a_lean.extend_from_slice(&gpfifo::acquire(
+            memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT, 0));
+        if memory.wallpaper.is_some() {
+            push_a_lean.extend_from_slice(&draw::textured(
+                &texq(shared_page::VERTEX6_AT, 0x40b80, false,
+                      shared_page::DRAW_SEMAPHORE_AT)));
+        } else {
+            push_a_lean.extend_from_slice(&draw::coloured(
+                &col(shared_page::VERTEX4_AT)));
+        }
+        let al_payload_at = push_a_lean.len() - 2;
         let mut present = gpfifo::acquire(
             memory.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT, 0)
             .to_vec();
@@ -10031,7 +10157,7 @@ impl Rig {
             memory.shared_va + shared_page::DANCE_SEMAPHORE_AT, 0));
         let present_payloads = [3usize, 6 + 14];
         if push_a.len() * 4 > 2048 || push_b.len() * 4 > 2048
-            || present.len() * 4 > 256
+            || push_a_lean.len() * 4 > 2048 || present.len() * 4 > 256
         {
             crate::println!("      a push outgrew its slice; the desktop \
                 stays a sketch.");
@@ -10058,6 +10184,7 @@ impl Rig {
             shared_va: memory.shared_va,
             base,
             push2: memory.push2.at.as_mut_ptr::<u8>(),
+            push3: memory.push3.at.as_mut_ptr::<u8>(),
             userd: memory.userd.at.as_mut_ptr::<u8>(),
             usermode,
             token,
@@ -10070,6 +10197,9 @@ impl Rig {
             push_a, push_b, present,
             a_stage_payload_at, a_acquire_payload_at, a_payload_at,
             b_payload_at, present_payloads,
+            push_a_lean, al_payload_at,
+            cv_va, cf_va, qv_va, qf_va, tex_va, tic_limit,
+            gr: gr_class_engine,
             head,
             cx: sc_w as i32 / 2,
             cy: sc_h as i32 / 2,
@@ -10100,6 +10230,110 @@ impl Rig {
         RigBuild::Ready(rig)
     }
 
+    /// Floats into the shared page, for geometry that moves.
+    fn write_floats(&self, at: u64, floats: &[f32]) {
+        unsafe {
+            let p = self.base.add(at as usize) as *mut u32;
+            for (n, v) in floats.iter().enumerate() {
+                core::ptr::write_volatile(p.add(n), v.to_bits());
+            }
+        }
+    }
+
+    /// A pane's geometry into its vertex slot: the frame quad - six
+    /// pixels around the content, a full title strip above it - then
+    /// the content quad, console texels stretched over the pane.
+    fn pane_verts(&self, at: u64, p: &Pane, focused: bool) {
+        let nx = |px: i32| px as f32 / self.sc_w as f32 * 2.0 - 1.0;
+        let ny = |py: i32| py as f32 / self.sc_h as f32 * 2.0 - 1.0;
+        let (fx0, fy0) = (nx(p.x - 6), ny(p.y - PANE_TITLE));
+        let (fx1, fy1) = (nx(p.x + p.w + 6), ny(p.y + p.h + 6));
+        let c = if focused {
+            [0.42f32, 0.46, 0.58]
+        } else {
+            [0.20f32, 0.22, 0.28]
+        };
+        self.write_floats(at, &[
+            fx0, fy0, c[0], c[1], c[2],
+            fx1, fy0, c[0], c[1], c[2],
+            fx0, fy1, c[0], c[1], c[2],
+            fx1, fy0, c[0], c[1], c[2],
+            fx1, fy1, c[0], c[1], c[2],
+            fx0, fy1, c[0], c[1], c[2],
+        ]);
+        let (x0, y0) = (nx(p.x), ny(p.y));
+        let (x1, y1) = (nx(p.x + p.w), ny(p.y + p.h));
+        self.write_floats(at + 120, &[
+            x0, y0, 0.0, 0.0,  x1, y0, 1.0, 0.0,  x0, y1, 0.0, 1.0,
+            x1, y0, 1.0, 0.0,  x1, y1, 1.0, 1.0,  x0, y1, 0.0, 1.0,
+        ]);
+    }
+
+    /// One coloured quad's stream, for a pane's frame. The same
+    /// recipe build() cooks, reconstructed per frame because panes
+    /// move and come and go.
+    fn coloured_stream(&self, vb_at: u64, sem_at: u64) -> Vec<u32> {
+        use crate::gsp::gpfifo::{self, draw};
+        draw::coloured(&draw::ColouredQuad {
+            class_engine: self.gr,
+            target: gpfifo::ClearTarget {
+                va: self.back_va,
+                pitch: self.sc_pitch,
+                height: self.sc_h,
+            },
+            width: self.sc_w,
+            height: self.sc_h,
+            zero_va: self.shared_va + shared_page::ZERO_AT,
+            vertex_buffer_va: self.shared_va + vb_at,
+            vs_va: self.cv_va,
+            vs_registers: crate::shaders::COL_VERTEX_REGISTERS,
+            vs_prefetch: crate::shaders::prefetch(
+                crate::shaders::COL_VERTEX.len()),
+            fs_va: self.cf_va,
+            fs_registers: crate::shaders::COL_FRAGMENT_REGISTERS,
+            fs_prefetch: crate::shaders::prefetch(
+                crate::shaders::COL_FRAGMENT.len()),
+            blend: false,
+            semaphore_va: self.shared_va + sem_at,
+            payload: 0,
+        }).to_vec()
+    }
+
+    /// One textured quad's stream, for a pane's content or the
+    /// pointer.
+    fn textured_stream(&self, vb_at: u64, desc_off: u64, blend: bool,
+                       sem_at: u64) -> Vec<u32> {
+        use crate::gsp::gpfifo::{self, draw};
+        draw::textured(&draw::TexturedQuad {
+            class_engine: self.gr,
+            target: gpfifo::ClearTarget {
+                va: self.back_va,
+                pitch: self.sc_pitch,
+                height: self.sc_h,
+            },
+            width: self.sc_w,
+            height: self.sc_h,
+            zero_va: self.shared_va + shared_page::ZERO_AT,
+            vertex_buffer_va: self.shared_va + vb_at,
+            vs_va: self.qv_va,
+            vs_registers: crate::shaders::QUAD_VERTEX_REGISTERS,
+            vs_prefetch: crate::shaders::prefetch(
+                crate::shaders::QUAD_VERTEX.len()),
+            fs_va: self.qf_va,
+            fs_registers: crate::shaders::QUAD_FRAGMENT_REGISTERS,
+            fs_prefetch: crate::shaders::prefetch(
+                crate::shaders::QUAD_FRAGMENT.len()),
+            tic_pool_va: self.tex_va + 0x40000,
+            tsc_pool_va: self.tex_va + 0x40100,
+            descriptor_va: self.tex_va + desc_off,
+            descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
+            tic_limit: self.tic_limit,
+            blend,
+            semaphore_va: self.shared_va + sem_at,
+            payload: 0,
+        }).to_vec()
+    }
+
     /// Writes a push stream into its slice, points a fresh ring entry
     /// at it, rings the doorbell, and waits for the payload. The ring
     /// wraps by hand - thousands of submissions through thirty-two
@@ -10111,8 +10345,10 @@ impl Rig {
 
         let (page, offset) = if push_at < 4096 {
             (self.base, push_at as usize)
-        } else {
+        } else if push_at < 8192 {
             (self.push2, push_at as usize - 4096)
+        } else {
+            (self.push3, push_at as usize - 8192)
         };
         let push_va = self.shared_va + push_at;
         unsafe {
@@ -10308,6 +10544,39 @@ static DESKTOP_FRAMES: core::sync::atomic::AtomicU64 =
 static DESKTOP_CORNER: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0xff0a_0f1f);
 
+/// One window on the desktop, in pixels. Every pane shows the same
+/// console - they are views, not sessions; the shell underneath is
+/// still one shell. The last pane in the list is on top and focused,
+/// and wears the brighter frame.
+#[derive(Clone, Copy)]
+struct Pane {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// How many panes fit: the vertex slots and the push budget both say
+/// three, which is also about how many copies of one console anyone
+/// needs before wanting real sessions instead.
+const PANES_MOST: usize = 3;
+/// The frame's reach above the content - the strip that drags.
+const PANE_TITLE: i32 = 36;
+/// The square at the bottom-right that resizes.
+const PANE_GRIP: i32 = 28;
+const PANE_MIN_W: i32 = 320;
+const PANE_MIN_H: i32 = 200;
+
+static PANES: spin::Mutex<Vec<Pane>> = spin::Mutex::new(Vec::new());
+/// Bumped on any pane change the shell makes, so the compositor
+/// knows it owes a frame without comparing rectangles.
+static PANES_GEN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+fn panes_bump() {
+    PANES_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
+}
+
 /// The compositor thread: picks up the rig built for it, puts the
 /// console in its window, and composes until told to stop.
 extern "C" fn desktop_thread() -> ! {
@@ -10337,6 +10606,21 @@ extern "C" fn desktop_thread() -> ! {
 fn the_resident_desktop(rig: &mut Rig) {
     use core::sync::atomic::Ordering;
 
+    // The first pane stands where the ten-second phase put its
+    // window, so a lean boot and a full boot look the same at rest.
+    {
+        let mut held = PANES.lock();
+        if held.is_empty() {
+            held.push(Pane {
+                x: rig.sc_w as i32 * 8 / 100,
+                y: rig.sc_h as i32 * 85 / 1000,
+                w: rig.sc_w as i32 * 84 / 100,
+                h: rig.sc_h as i32 * 83 / 100,
+            });
+        }
+    }
+    panes_bump();
+
     // The announcement lands in the shadow, which makes it damage,
     // which makes it the first frame - the desktop's first words are
     // sampled out of its own window.
@@ -10346,6 +10630,7 @@ fn the_resident_desktop(rig: &mut Rig) {
 
     let mut frame: u32 = 0;
     let mut last_gen = u64::MAX;
+    let mut last_pgen = u64::MAX;
     // The liveness instrument. cursor() comes back None for a rig
     // with a mouse only when the USB stack's lock was busy, and the
     // compositor does not need that lock to compose - so when the
@@ -10355,8 +10640,20 @@ fn the_resident_desktop(rig: &mut Rig) {
     // even print this is both cores gone, and the difference is the
     // diagnosis.
     let mut starved_since: Option<u64> = None;
+    // The drag machine. A press in a pane raises it; a press in its
+    // title strip starts moving it, in its bottom-right grip starts
+    // resizing it, and the deltas that move the pointer then move
+    // the pane until the button lifts.
+    enum Drag {
+        Move,
+        Resize,
+    }
+    let mut drag: Option<Drag> = None;
+    let mut was_left = false;
+
     while DESKTOP_RUN.load(Ordering::Acquire) {
         let gen = crate::screen::GENERATION.load(Ordering::Acquire);
+        let pgen = PANES_GEN.load(Ordering::Acquire);
         let report = rig.cursor();
         if rig.mouse {
             match (report.is_some(), starved_since) {
@@ -10375,25 +10672,138 @@ fn the_resident_desktop(rig: &mut Rig) {
                 _ => {}
             }
         }
-        let moved = match report {
-            Some((dx, dy, wheel, _, presses)) =>
+        let (moved, dx, dy, left) = match report {
+            Some((dx, dy, wheel, buttons, presses)) => (
                 dx != 0 || dy != 0 || wheel != 0 || presses != 0,
-            None => false,
+                dx, dy, buttons & 1 != 0),
+            None => (false, 0, 0, was_left),
         };
-        if gen == last_gen && !moved {
+
+        let mut dragged = false;
+        if left && !was_left {
+            let (cx, cy) = (rig.cx, rig.cy);
+            let mut held = PANES.lock();
+            if let Some(i) = (0..held.len()).rev().find(|&i| {
+                let p = held[i];
+                cx >= p.x - 6 && cx <= p.x + p.w + 6
+                    && cy >= p.y - PANE_TITLE && cy <= p.y + p.h + 6
+            }) {
+                // Raised by moving to the end of the list, which is
+                // the top of the stack and the focused frame.
+                let p = held.remove(i);
+                held.push(p);
+                let top = *held.last().unwrap();
+                drag = if cx >= top.x + top.w - PANE_GRIP
+                    && cy >= top.y + top.h - PANE_GRIP
+                {
+                    Some(Drag::Resize)
+                } else if cy < top.y {
+                    Some(Drag::Move)
+                } else {
+                    None
+                };
+                dragged = true;
+            }
+        } else if left {
+            if (dx != 0 || dy != 0) && drag.is_some() {
+                let mut held = PANES.lock();
+                if let Some(p) = held.last_mut() {
+                    match drag {
+                        Some(Drag::Move) => {
+                            // Clamped so a pane can always be caught
+                            // again: a strip stays reachable.
+                            p.x = (p.x + dx).clamp(
+                                120 - p.w, rig.sc_w as i32 - 120);
+                            p.y = (p.y + dy).clamp(
+                                PANE_TITLE, rig.sc_h as i32 - 24);
+                        }
+                        Some(Drag::Resize) => {
+                            p.w = (p.w + dx).max(PANE_MIN_W);
+                            p.h = (p.h + dy).max(PANE_MIN_H);
+                        }
+                        None => {}
+                    }
+                    dragged = true;
+                }
+            }
+        } else {
+            drag = None;
+        }
+        was_left = left;
+
+        if gen == last_gen && pgen == last_pgen && !moved && !dragged {
             crate::thread::arm(crate::thread::Wait::Until(
                 crate::time::cycles() + crate::time::ms(4)));
             crate::thread::sleep();
             continue;
         }
         last_gen = gen;
+        last_pgen = pgen;
         frame = frame.wrapping_add(1);
         let payload = match 0xde51_0000u32.wrapping_add(frame) {
             0 => 1,
             p => p,
         };
-        if !rig.compose(payload) {
+
+        // The pane pass, rebuilt whole: geometry into the first
+        // page's slots, streams into the third page's slice. The
+        // last stream reports the payload; the ones before write a
+        // harmless zero to the same word first, as push B always
+        // did.
+        let panes: Vec<Pane> = PANES.lock().clone();
+        let shown = panes.len().min(PANES_MOST);
+        if shown == 0 {
+            crate::thread::arm(crate::thread::Wait::Until(
+                crate::time::cycles() + crate::time::ms(4)));
+            crate::thread::sleep();
+            continue;
+        }
+        let mut push: Vec<u32> = Vec::with_capacity(2048);
+        for (i, p) in panes.iter().take(shown).enumerate() {
+            let at = shared_page::PANE_VERTS_AT
+                + i as u64 * shared_page::PANE_VERT_STRIDE;
+            rig.pane_verts(at, p, i + 1 == shown);
+            push.extend_from_slice(&rig.coloured_stream(
+                at, shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+            push.extend_from_slice(&rig.textured_stream(
+                at + 120, 0x40b00, false,
+                shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+        }
+        if rig.mouse {
+            push.extend_from_slice(&rig.textured_stream(
+                shared_page::VERTEX2_AT, 0x40a00, true,
+                shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+        }
+        let report_at = push.len() - 2;
+        push[report_at] = payload;
+        if push.len() * 4 > 8192 {
+            crate::screen::windowed(false);
+            crate::println!("  the pane streams outgrew their pages - \
+                {} words for {} pane(s). The desktop stops rather \
+                than submit a truncated frame.", push.len(), shown);
+            DESKTOP_RUN.store(false, Ordering::Release);
+            return;
+        }
+
+        // Background: the staging copy and the wallpaper. Same stage
+        // and acquire offsets as the full push A, by construction.
+        let (sa, aa, ra) = (rig.a_stage_payload_at,
+                            rig.a_acquire_payload_at,
+                            rig.al_payload_at);
+        rig.push_a_lean[sa] = payload;
+        rig.push_a_lean[aa] = payload;
+        rig.push_a_lean[ra] = payload;
+        let a = core::mem::take(&mut rig.push_a_lean);
+        let ok_a = rig.fire(&a, shared_page::DRAW_PUSH_AT,
+                            shared_page::DRAW_SEMAPHORE_AT, payload);
+        rig.push_a_lean = a;
+        if !ok_a {
             desktop_frame_failed(rig, frame, "composed");
+            return;
+        }
+        if !rig.fire(&push, shared_page::PANE_PUSH_AT,
+                     shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload) {
+            desktop_frame_failed(rig, frame, "drawn");
             return;
         }
         rig.wait_vblank_sleeping();
@@ -11192,7 +11602,8 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                    regions_at: u64, app_version: u32,
                    memory: &ChannelMemory, vaspace: u32, ring_va: u64,
                    engine: u32, runlist: u32, usermode: u32,
-                   ring_is_mapped: bool) -> (bool, Option<(u32, u32, u32)>)
+                   ring_is_mapped: bool, full: bool)
+    -> (bool, Option<(u32, u32, u32)>)
 {
     use crate::gsp::alloc::{self, channel, copy_engine};
     use crate::gsp::{control, send};
@@ -11704,15 +12115,32 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                                 good &= first_desktop_frame(
                                     card, memory, usermode, token, id,
                                     class_engine);
-                                good &= a_wake_instead_of_a_wait(
-                                    card, memory, usermode, token, id,
-                                    class_engine);
-                                good &= dance(card, memory, usermode,
-                                              token, id, class_engine);
-                                desktop_ok = the_living_desktop(
-                                    card, memory, usermode, token, id,
-                                    class_engine);
-                                good &= desktop_ok;
+                                // The demonstrations - the interrupt
+                                // proof, the ten-second dance and the
+                                // ten-second living desktop - earned
+                                // their keep and cost fifteen seconds
+                                // a boot. They run under `gpu booter
+                                // 0 full` for regression; a plain
+                                // boot goes straight to residency,
+                                // whose own witnesses still gate it.
+                                if full {
+                                    good &= a_wake_instead_of_a_wait(
+                                        card, memory, usermode, token,
+                                        id, class_engine);
+                                    good &= dance(card, memory,
+                                                  usermode, token, id,
+                                                  class_engine);
+                                    desktop_ok = the_living_desktop(
+                                        card, memory, usermode, token,
+                                        id, class_engine);
+                                    good &= desktop_ok;
+                                } else {
+                                    crate::println!("    the \
+                                        demonstrations are skipped - \
+                                        `gpu booter 0 full` runs \
+                                        them. Straight to resident.");
+                                    desktop_ok = true;
+                                }
                             }
                             if !drawn {
                                 crate::println!("    listening for what \

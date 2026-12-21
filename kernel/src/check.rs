@@ -49,7 +49,7 @@ pub struct Check {
 /// two - and the warning it printed is the only reason that was noticed
 /// rather than shipped as a verdict two checks short. Ninety-five of
 /// these run today.
-const ROOM: usize = 160;
+const ROOM: usize = 256;
 
 static LOG: Mutex<[Option<Check>; ROOM]> = Mutex::new([const { None }; ROOM]);
 
