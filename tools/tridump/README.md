@@ -62,3 +62,15 @@ locally built Mesa by `mesa-build.sh`.
 `tri.frag` writes constant orange. Exactly the pair Muninn will run,
 with nothing extra: no uniforms, no descriptors, no varyings - so the
 captured stream contains no state Muninn does not need.
+
+## Queued for the next trip: the pane chrome
+
+`pane.vert` / `pane.frag` draw a whole skinned window frame - rounded
+corners, soft shadow, title tint, focus accent - in one blended quad,
+with every parameter riding as a vertex attribute because Muninn's
+pipeline passes no uniforms. `run.sh` compiles them to SPIR-V already;
+**capturing their SM86 bytes still needs a pane pipeline added to
+`tridump.c`** (vertex layout: vec2, vec2, vec2, float, float, vec3,
+float - stride 48 - plus a blended draw), the same shape as the quad
+pipeline but with the extra attributes. Add that before the trip, or
+the trip brings back SPIR-V and no `.nvkbin`.

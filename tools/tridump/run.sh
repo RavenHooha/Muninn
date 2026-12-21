@@ -27,7 +27,7 @@ fi
 WORK=$(mktemp -d)
 cp "$HERE/tridump.c" "$HERE"/*.vert "$HERE"/*.frag "$WORK/"
 cd "$WORK"
-for sh in tri quad col; do
+for sh in tri quad col pane; do
     glslangValidator -V $sh.vert -o $sh.vert.spv
     glslangValidator -V $sh.frag -o $sh.frag.spv
 done

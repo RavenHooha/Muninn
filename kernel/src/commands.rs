@@ -7280,10 +7280,12 @@ struct ChannelMemory {
     scanout: Option<(u64, u32, u32, u32)>,
     /// The draw streams' own page, mapped right behind the shared one.
     push2: crate::dma::Buffer,
-    /// Two more pages behind that, for the panes' streams - one
-    /// border and one content quad per pane, rebuilt every composed
+    /// Four more pages behind that, for the panes' streams - frame,
+    /// title, accent and content per pane, rebuilt every composed
     /// frame.
     push3: crate::dma::Buffer,
+    /// And one page of pane vertices, four quads a pane.
+    push4: crate::dma::Buffer,
     /// Where the two shaders sit in the card's address space -
     /// (vertex, fragment) - once the compiled bytes are in the build
     /// and uploaded.
@@ -7506,10 +7508,16 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     // the release, the two clears and the semaphores.
     let push2 = crate::dma::alloc(4096, 4096, crate::dma::Caching::Uncached,
                                   &mut mapper)?;
-    // A third and fourth page for the panes: a border and a content
-    // stream per pane plus the pointer outgrow the 2 KiB slices of
-    // the second page the moment there is more than one window.
-    let push3 = crate::dma::alloc(8192, 4096, crate::dma::Caching::Uncached,
+    // Four pages for the panes' streams: a skinned pane is four
+    // draws - frame, title, accent, content - and three of them plus
+    // the pointer run close to twelve kibibytes of methods. And one
+    // page for their vertices, which outgrew the first page's spare
+    // corners when the skin arrived.
+    let push3 = crate::dma::alloc(16384, 4096,
+                                  crate::dma::Caching::Uncached,
+                                  &mut mapper)?;
+    let push4 = crate::dma::alloc(4096, 4096,
+                                  crate::dma::Caching::Uncached,
                                   &mut mapper)?;
     crate::println!("    userd at {:#x}, a {} byte method buffer at {:#x}, \
         and one page at {:#x} for the ring, the pushbuffer and the semaphore",
@@ -7524,6 +7532,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         core::ptr::write_bytes(shared.at.as_mut_ptr::<u8>(), 0, shared.len);
         core::ptr::write_bytes(push2.at.as_mut_ptr::<u8>(), 0, push2.len);
         core::ptr::write_bytes(push3.at.as_mut_ptr::<u8>(), 0, push3.len);
+        core::ptr::write_bytes(push4.at.as_mut_ptr::<u8>(), 0, push4.len);
     }
 
     // ---- what the card has to be able to see ------------------------
@@ -7561,6 +7570,15 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                       crate::nvmmu::Aperture::SystemCoherent, true,
                       false, &mut place)
         && tables.map(SHARED_PAGE_VA + 0x3000, push3.phys + 0x1000,
+                      crate::nvmmu::Aperture::SystemCoherent, true,
+                      false, &mut place)
+        && tables.map(SHARED_PAGE_VA + 0x4000, push3.phys + 0x2000,
+                      crate::nvmmu::Aperture::SystemCoherent, true,
+                      false, &mut place)
+        && tables.map(SHARED_PAGE_VA + 0x5000, push3.phys + 0x3000,
+                      crate::nvmmu::Aperture::SystemCoherent, true,
+                      false, &mut place)
+        && tables.map(SHARED_PAGE_VA + 0x6000, push4.phys,
                       crate::nvmmu::Aperture::SystemCoherent, true,
                       false, &mut place);
 
@@ -8223,6 +8241,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         scanout,
         push2,
         push3,
+        push4,
         shaders: shader_slot,
         compute: compute_slot,
         back,
@@ -8311,13 +8330,13 @@ mod shared_page {
     /// The wallpaper image's six (x,y,u,v) vertices - the full
     /// screen, so the sampler reads the picture texel for pixel.
     pub const VERTEX6_AT: u64 = 2816;
-    /// The panes' vertices: per pane a border quad of six (x,y,r,g,b)
-    /// then a content quad of six (x,y,u,v) - 216 bytes, padded to a
-    /// 224-byte slot, three slots ending at 4016.
-    pub const PANE_VERTS_AT: u64 = 3344;
-    pub const PANE_VERT_STRIDE: u64 = 224;
-    /// The panes' push streams, in the third and fourth pages: eight
-    /// kibibytes, rebuilt whole every composed frame.
+    /// The panes' vertices, in their own page: per pane a frame, a
+    /// title and an accent quad of six (x,y,r,g,b) each, then a
+    /// content quad of six (x,y,u,v) - 456 bytes in a 480-byte slot.
+    pub const PANE_VERTS_AT: u64 = 24576;
+    pub const PANE_VERT_STRIDE: u64 = 480;
+    /// The panes' push streams: sixteen kibibytes from the third
+    /// page on, rebuilt whole every composed frame.
     pub const PANE_PUSH_AT: u64 = 8192;
 }
 
@@ -10033,6 +10052,7 @@ struct Rig {
     base: *mut u8,
     push2: *mut u8,
     push3: *mut u8,
+    push4: *mut u8,
     userd: *mut u8,
     usermode: u32,
     token: u32,
@@ -10380,6 +10400,7 @@ impl Rig {
             base,
             push2: memory.push2.at.as_mut_ptr::<u8>(),
             push3: memory.push3.at.as_mut_ptr::<u8>(),
+            push4: memory.push4.at.as_mut_ptr::<u8>(),
             userd: memory.userd.at.as_mut_ptr::<u8>(),
             usermode,
             token,
@@ -10427,53 +10448,81 @@ impl Rig {
         RigBuild::Ready(rig)
     }
 
-    /// Floats into the shared page, for geometry that moves.
+    /// Which page an offset in the channel's shared span lives in.
+    /// One map in the card's view, four allocations in ours.
+    fn page_at(&self, at: u64) -> (*mut u8, usize) {
+        if at < 4096 {
+            (self.base, at as usize)
+        } else if at < 8192 {
+            (self.push2, at as usize - 4096)
+        } else if at < 24576 {
+            (self.push3, at as usize - 8192)
+        } else {
+            (self.push4, at as usize - 24576)
+        }
+    }
+
+    /// Floats into the shared span, for geometry that moves.
     fn write_floats(&self, at: u64, floats: &[f32]) {
+        let (page, off) = self.page_at(at);
         unsafe {
-            let p = self.base.add(at as usize) as *mut u32;
+            let p = page.add(off) as *mut u32;
             for (n, v) in floats.iter().enumerate() {
                 core::ptr::write_volatile(p.add(n), v.to_bits());
             }
         }
     }
 
-    /// A pane's geometry into its vertex slot: the frame quad - six
-    /// pixels around the content, a full title strip above it - then
-    /// the content quad, console texels stretched over the pane.
+    /// A pane's geometry into its vertex slot: frame, title strip,
+    /// accent line, content - four quads, drawn in that order so
+    /// each sits over the last. The accent is the focus light: hot
+    /// pink on the pane that owns the keyboard, embers on the rest.
     fn pane_verts(&self, at: u64, p: &Pane, focused: bool,
                   bottom_px: i32) {
         let nx = |px: i32| px as f32 / self.sc_w as f32 * 2.0 - 1.0;
         let ny = |py: i32| py as f32 / self.sc_h as f32 * 2.0 - 1.0;
-        let (fx0, fy0) = (nx(p.x - 6), ny(p.y - PANE_TITLE));
-        let (fx1, fy1) = (nx(p.x + p.w + 6), ny(p.y + p.h + 6));
-        let c = if focused {
-            [0.42f32, 0.46, 0.58]
-        } else {
-            [0.20f32, 0.22, 0.28]
+        let quad = |at: u64, x0: i32, y0: i32, x1: i32, y1: i32,
+                    c: [f32; 3]| {
+            let (x0, y0) = (nx(x0), ny(y0));
+            let (x1, y1) = (nx(x1), ny(y1));
+            self.write_floats(at, &[
+                x0, y0, c[0], c[1], c[2],
+                x1, y0, c[0], c[1], c[2],
+                x0, y1, c[0], c[1], c[2],
+                x1, y0, c[0], c[1], c[2],
+                x1, y1, c[0], c[1], c[2],
+                x0, y1, c[0], c[1], c[2],
+            ]);
         };
-        self.write_floats(at, &[
-            fx0, fy0, c[0], c[1], c[2],
-            fx1, fy0, c[0], c[1], c[2],
-            fx0, fy1, c[0], c[1], c[2],
-            fx1, fy0, c[0], c[1], c[2],
-            fx1, fy1, c[0], c[1], c[2],
-            fx0, fy1, c[0], c[1], c[2],
-        ]);
+        let (frame, title, accent) = if focused {
+            ([0.16f32, 0.17, 0.24],
+             [0.24f32, 0.26, 0.37],
+             [0.92f32, 0.20, 0.55])
+        } else {
+            ([0.11f32, 0.12, 0.16],
+             [0.15f32, 0.16, 0.21],
+             [0.33f32, 0.18, 0.30])
+        };
+        // The frame: sides and bottom, under everything.
+        quad(at, p.x - 6, p.y - PANE_TITLE, p.x + p.w + 6,
+             p.y + p.h + 6, frame);
+        // The title strip, full width, up top.
+        quad(at + 120, p.x - 6, p.y - PANE_TITLE, p.x + p.w + 6,
+             p.y - 4, title);
+        // The accent line at the seam.
+        quad(at + 240, p.x - 6, p.y - 4, p.x + p.w + 6, p.y, accent);
         let (x0, y0) = (nx(p.x), ny(p.y));
         let (x1, y1) = (nx(p.x + p.w), ny(p.y + p.h));
         // Texel for pixel, not stretched: the pane is a crop of its
         // surface, anchored to the cursor - a fresh canvas shows its
         // top, where the prompt is; a scrolled one tracks the text.
-        // The first version anchored every crop to the bottom, and a
-        // new session's two lines sat at the top of a screen-sized
-        // canvas: a black window with a prompt just out of frame.
         let con_w = (self.con_pitch / 4) as f32;
         let con_h = self.con_h as f32;
         let bottom = bottom_px.clamp(p.h, self.con_h as i32) as f32;
         let u1 = (p.w as f32 / con_w).min(1.0);
         let v1 = bottom / con_h;
         let v0 = (bottom - p.h as f32) / con_h;
-        self.write_floats(at + 120, &[
+        self.write_floats(at + 360, &[
             x0, y0, 0.0, v0,  x1, y0, u1, v0,  x0, y1, 0.0, v1,
             x1, y0, u1, v0,  x1, y1, u1, v1,  x0, y1, 0.0, v1,
         ]);
@@ -10574,13 +10623,7 @@ impl Rig {
         use crate::gsp::gpfifo;
         use core::sync::atomic::{fence, Ordering};
 
-        let (page, offset) = if push_at < 4096 {
-            (self.base, push_at as usize)
-        } else if push_at < 8192 {
-            (self.push2, push_at as usize - 4096)
-        } else {
-            (self.push3, push_at as usize - 8192)
-        };
+        let (page, offset) = self.page_at(push_at);
         let push_va = self.shared_va + push_at;
         unsafe {
             let push = page.add(offset) as *mut u32;
@@ -11033,10 +11076,12 @@ fn the_resident_desktop(rig: &mut Rig) {
                 n => rig.session_desc.get(n - 1).copied().flatten()
                     .unwrap_or(0x40b00),
             };
-            push.extend_from_slice(&rig.coloured_stream(
-                at, shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+            for part in [at, at + 120, at + 240] {
+                push.extend_from_slice(&rig.coloured_stream(
+                    part, shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+            }
             push.extend_from_slice(&rig.textured_stream(
-                at + 120, desc, false,
+                at + 360, desc, false,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
         }
         if rig.mouse {
@@ -11046,7 +11091,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         }
         let report_at = push.len() - 2;
         push[report_at] = payload;
-        if push.len() * 4 > 8192 {
+        if push.len() * 4 > 16384 {
             crate::screen::windowed(false);
             crate::println!("  the pane streams outgrew their pages - \
                 {} words for {} pane(s). The desktop stops rather \
