@@ -291,6 +291,22 @@ fn run_program(line: &str, name: &str, ctx: &mut Ctx) -> bool {
             crate::serial_println!("  {} is a library, not a program", candidate);
             return true;
         }
+        // A program that puts up windows gets them as panes on the
+        // desktop and runs on its own; the prompt comes straight back,
+        // as it does when a Windows shell starts a GUI program. On the
+        // bare console there is nowhere else for it to be, so it has
+        // the screen until it ends, as before.
+        if image.subsystem == crate::pe::SUBSYSTEM_WINDOWS
+            && crate::commands::desktop_routes_input()
+        {
+            match unsafe { crate::user::spawn_process(candidate, line) } {
+                Some(_) => crate::serial_println!(
+                    "  {} is running in its own window - the prompt is yours. \
+                     `close` asks the top window to close.", candidate),
+                None => crate::serial_println!("  {} could not be started", candidate),
+            }
+            return true;
+        }
         let phys = crate::memory::phys_offset();
         let status = crate::user::run_pe_with(phys, ctx.frames, &image, &bytes, line);
         report(candidate, status);

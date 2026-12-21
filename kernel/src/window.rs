@@ -109,23 +109,48 @@ pub fn point_away(surface: usize) {
 /// the pointer is over, if it is over any of them. A program with a
 /// main window and a dialog up asks once and must hear about the
 /// dialog, not about whichever window it made first.
+/// A key code meaning "the user asked this window to close" - past the
+/// end of Unicode, so no character can be mistaken for it.
+pub const CLOSE_CODE: u32 = 0x11_0000;
+
+/// Per surface: the user asked the window on it to close, and the
+/// program has not yet been told.
+static CLOSE_ASKED: [core::sync::atomic::AtomicBool; SURFACES] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; SURFACES];
+
+/// Asks the program whose window is on a surface to close it. The
+/// program hears WM_CLOSE the next time it reads its input, and does
+/// what it does with that - which is what closing means on Windows.
+pub fn ask_close(surface: usize) {
+    if surface < SURFACES {
+        CLOSE_ASKED[surface].store(true, Ordering::Release);
+    }
+}
+
+/// Each window a process owns that has a surface, with that surface.
+fn owned_surfaces(owner: u64) -> Vec<(usize, usize)> {
+    let windows = WINDOWS.lock();
+    windows.iter().enumerate()
+        .filter_map(|(h, o)| o.as_ref()
+            .filter(|w| w.owner == owner)
+            .and_then(|w| w.surface.map(|k| (h, k))))
+        .collect()
+}
+
 pub fn pointer_for_owner(owner: u64) -> u64 {
     const HERE: u64 = 1 << 63;
-    let surfaces: Vec<usize> = {
-        let windows = WINDOWS.lock();
-        windows.iter().flatten()
-            .filter(|w| w.owner == owner)
-            .filter_map(|w| w.surface)
-            .collect()
-    };
+    // Which window, as its handle plus one in bits 48..55, so that the
+    // program can address the click to the window it landed in rather
+    // than to whichever it made first.
+    let named = |v: u64, h: usize| v | ((h as u64 + 1) & 0xFF) << 48;
     let mut first = 0;
-    for (n, &k) in surfaces.iter().enumerate() {
+    for (n, &(h, k)) in owned_surfaces(owner).iter().enumerate() {
         let v = POINTER[k].load(Ordering::Acquire);
         if v & HERE != 0 {
-            return v;
+            return named(v, h);
         }
         if n == 0 {
-            first = v;
+            first = named(v, h);
         }
     }
     first
@@ -151,14 +176,29 @@ pub fn point_away_all() {
 
 /// The next key for a process, by the window it owns. None when it
 /// owns no window on the glass, or nobody has typed at it.
-pub fn key_for_owner(owner: u64) -> Option<char> {
-    let surface = {
-        let windows = WINDOWS.lock();
-        windows.iter().flatten()
-            .find(|w| w.owner == owner && w.surface.is_some())
-            .and_then(|w| w.surface)?
-    };
-    KEYS.lock()[surface].pop_front()
+/// The next key for a process, from whichever of its windows has one -
+/// keys are queued only for the window whose pane has the focus, so
+/// that is the window they come from - and that window's handle. A
+/// request to close comes first, as CLOSE_CODE.
+///
+/// This took the first window with a surface, once: PuTTY makes a
+/// hidden window before its configuration box, and every key typed
+/// into the box sat in the box's queue while PuTTY was handed the
+/// hidden window's, which was empty.
+pub fn key_for_owner(owner: u64) -> Option<(u32, usize)> {
+    let owned = owned_surfaces(owner);
+    for &(h, k) in owned.iter() {
+        if CLOSE_ASKED[k].swap(false, Ordering::AcqRel) {
+            return Some((CLOSE_CODE, h));
+        }
+    }
+    let mut keys = KEYS.lock();
+    for &(h, k) in owned.iter() {
+        if let Some(c) = keys[k].pop_front() {
+            return Some((c as u32, h));
+        }
+    }
+    None
 }
 
 /// Takes a carved surface in, after the channel's memory is laid out.
@@ -323,9 +363,19 @@ pub fn show(handle: usize, visible: bool) {
                         } else {
                             None
                         }
-                    } else {
+                    } else if visible {
                         w.surface.map(|k| (k, visible, w.x, w.y,
                                            w.width, w.height))
+                    } else {
+                        // Hidden, so the surface goes back: there are
+                        // two, and a program that hides a window it may
+                        // never show again - PuTTY does, before its
+                        // configuration box - would otherwise hold one
+                        // forever. Its pixels are in its own frames, so
+                        // showing it again only claims a surface and
+                        // paints.
+                        w.surface.take().map(|k| (k, false, w.x, w.y,
+                                                  w.width, w.height))
                     }
                 }
                 _ => None,
@@ -338,6 +388,9 @@ pub fn show(handle: usize, visible: bool) {
             }
             Some((k, false, ..)) => {
                 crate::commands::win_pane_close(k);
+                point_away(k);
+                KEYS.lock()[k].clear();
+                CLOSE_ASKED[k].store(false, Ordering::Release);
             }
             None => {}
         }

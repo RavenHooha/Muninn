@@ -667,8 +667,10 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_KEY => {
             if crate::commands::desktop_routes_input() {
                 match crate::process::current() {
+                    // The key in the low half, the window it is for as
+                    // its handle plus one in the high half.
                     Some(p) => crate::window::key_for_owner(p.id)
-                        .map_or(0, |c| c as u64),
+                        .map_or(0, |(c, h)| c as u64 | (h as u64 + 1) << 32),
                     None => 0,
                 }
             } else {

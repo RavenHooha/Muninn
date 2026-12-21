@@ -459,6 +459,7 @@ pub unsafe extern "win64" fn ShowWindow(window: Handle, how: i32) -> i32 {
             return 1;
         }
         let Some(i) = window_index(window) else { return 0 };
+        if how != 0 { set_active(i) } else { clear_active(i) }
         // SW_HIDE is zero; everything else is a kind of showing, and the
         // kinds - minimised, maximised, restored - are distinctions this
         // system does not have.
@@ -488,10 +489,24 @@ pub unsafe extern "win64" fn DestroyWindow(window: Handle) -> i32 {
     if unsafe { dialog::destroy_control(window) } {
         return 1;
     }
-    // Any other window goes when the process does. Destroying one while
-    // the program still has its buffer mapped would leave it writing to
-    // frames that had been handed to something else, which is worse
-    // than a window that stays until the program exits.
+    // Any other window hears WM_DESTROY - where a main window posts its
+    // quit message - and then leaves the screen and gives its surface
+    // back. Its buffer stays mapped until the process goes, because the
+    // program may still hold a pointer into it.
+    unsafe {
+        let Some(i) = window_index(window) else { return 0 };
+        let proc_ = (&raw const WINDOW_PROCS as *const usize).add(i).read();
+        say(&[b"window ", b" destroyed"], &[i as i64]);
+        (&raw mut WINDOW_PROCS as *mut usize).add(i).write(0);
+        (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(false);
+        clear_active(i);
+        if proc_ != 0 {
+            let f: extern "win64" fn(Handle, u32, usize, isize) -> isize =
+                core::mem::transmute(proc_);
+            f(window, WM_DESTROY, 0, 0);
+        }
+        muninn_window(RELEASE, i as u64, 0, 0);
+    }
     1
 }
 
@@ -704,10 +719,47 @@ pub struct Msg {
     pub private: u32,
 }
 
-const WM_MOUSEMOVE: u32 = 0x0200;
+pub(crate) const WM_MOUSEMOVE: u32 = 0x0200;
 pub(crate) const WM_LBUTTONDOWN: u32 = 0x0201;
 pub(crate) const WM_LBUTTONUP: u32 = 0x0202;
 pub(crate) const WM_TIMER: u32 = 0x0113;
+pub(crate) const WM_CLOSE: u32 = 0x0010;
+const WM_DESTROY: u32 = 0x0002;
+/// The kernel's code for "the user asked this window to close", past
+/// the end of Unicode. Must match CLOSE_CODE in kernel/src/window.rs.
+pub(crate) const CLOSE_CODE: u32 = 0x11_0000;
+
+/// The window input goes to when the kernel does not say - on the bare
+/// console, where there are no panes and no focus to follow: the one
+/// most recently shown. Its index plus one; zero for none.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn set_active(i: usize) {
+    ACTIVE.store(i + 1, Ordering::Relaxed);
+}
+
+pub(crate) fn clear_active(i: usize) {
+    let _ = ACTIVE.compare_exchange(i + 1, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// Which window a key or click is for: the one the kernel named (its
+/// handle plus one), or the active one, or the first with a procedure.
+fn input_window(named: u64) -> Handle {
+    let named = named as usize;
+    if named != 0 && named - 1 < MAX_WINDOWS {
+        return (WINDOW_MARK | (named - 1)) as Handle;
+    }
+    let active = ACTIVE.load(Ordering::Relaxed);
+    if active != 0 && active - 1 < MAX_WINDOWS {
+        return (WINDOW_MARK | (active - 1)) as Handle;
+    }
+    for i in 0..MAX_WINDOWS {
+        if unsafe { (&raw const WINDOW_PROCS as *const usize).add(i).read() } != 0 {
+            return (WINDOW_MARK | i) as Handle;
+        }
+    }
+    core::ptr::null_mut()
+}
 
 /// What the pointer was doing last time anybody asked.
 static POINTER_WAS: AtomicU64 = AtomicU64::new(0);
@@ -748,12 +800,7 @@ pub(crate) unsafe fn mouse_message(msg: *mut Msg) -> bool {
         (*msg).lparam = ((y << 16) | (x & 0xFFFF)) as isize;
         (*msg).x = x;
         (*msg).y = y;
-        for i in 0..MAX_WINDOWS {
-            if (&raw const WINDOW_PROCS as *const usize).add(i).read() != 0 {
-                (*msg).window = (WINDOW_MARK | i) as Handle;
-                break;
-            }
-        }
+        (*msg).window = input_window((now >> 48) & 0xFF);
         true
     }
 }
@@ -788,19 +835,15 @@ unsafe fn next_message(msg: *mut Msg) -> bool {
 
         let key = muninn_key();
         if key != 0 {
-            (*msg).message = WM_CHAR;
-            (*msg).wparam = key as usize;
-            (*msg).lparam = 1;
-            // Addressed to the first window there is. There is no focus
-            // here and no way to change it, so a program with two
-            // windows gets every key in the first - said plainly because
-            // a program that moves focus will be surprised.
-            for i in 0..MAX_WINDOWS {
-                if (&raw const WINDOW_PROCS as *const usize).add(i).read() != 0 {
-                    (*msg).window = (WINDOW_MARK | i) as Handle;
-                    break;
-                }
+            let code = (key & 0xFFFF_FFFF) as u32;
+            (*msg).window = input_window(key >> 32);
+            if code == CLOSE_CODE {
+                (*msg).message = WM_CLOSE;
+                return true;
             }
+            (*msg).message = WM_CHAR;
+            (*msg).wparam = code as usize;
+            (*msg).lparam = 1;
             return true;
         }
 
@@ -958,8 +1001,15 @@ pub unsafe extern "win64" fn DispatchMessageW(msg: *const Msg) -> isize {
 /// messages this system can produce.
 #[unsafe(no_mangle)]
 pub extern "win64" fn DefWindowProcA(
-    _window: Handle, _message: u32, _wparam: usize, _lparam: isize,
-) -> isize { 0 }
+    window: Handle, message: u32, _wparam: usize, _lparam: isize,
+) -> isize {
+    // Closing a window that does not handle WM_CLOSE itself destroys
+    // it, which is what the default does on Windows.
+    if message == WM_CLOSE {
+        unsafe { DestroyWindow(window) };
+    }
+    0
+}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn DefWindowProcW(
@@ -970,6 +1020,7 @@ pub extern "win64" fn DefWindowProcW(
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn PostQuitMessage(code: i32) {
+    say(&[b"quit posted with code "], &[code as i64]);
     QUIT_CODE.store(code as u32, Ordering::Relaxed);
     QUITTING.store(true, Ordering::Relaxed);
 }

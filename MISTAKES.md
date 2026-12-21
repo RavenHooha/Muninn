@@ -2454,3 +2454,17 @@ dirty - and the result was a timer answered forever ahead of a dialog
 that had never been drawn. Windows' own order (input, paint, timer)
 exists for this reason; I should have taken it rather than reasoned
 my way to the other one.
+
+## Read the test tool's trigger before reading its timing (2026-12-21)
+
+A QEMU run said PuTTY had died around second 31, and I concluded my new
+code had broken it on its own, before the Escape I meant to send. It had
+not: `tools/console.py` waits for the text `muninn>` before sending
+anything, and the shell echoes an AUTORUN command as `muninn> PUTTY.EXE`
+- so the wait ended at once and Escape went in seconds after the box
+appeared. The crash was PuTTY's real Cancel path, and it was a real bug
+(no process parameters in the PEB). The wrong theory cost one detour,
+not a wrong fix, because I added narration before changing anything.
+
+The pattern: when timing looks impossible, check what the harness keys
+on before building a theory on the clock.

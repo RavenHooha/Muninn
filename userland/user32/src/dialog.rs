@@ -922,6 +922,48 @@ fn notify(d: usize, code: u32, id: u16, control: usize) {
 /// created, which is the order a template lists them.
 /// A click in a list chooses the row under it, which is most of what a
 /// list is for. Rows are a line high, starting one pixel in.
+/// A press or release at a point in a dialog: a press marks the control
+/// under it and gives it the focus, a release over the same control
+/// clicks it. True when the dialog needs painting again.
+fn mouse_event(d: usize, message: u32, x: i32, y: i32) -> bool {
+    let mut dirty = false;
+    match message {
+        crate::WM_LBUTTONDOWN => {
+            if let Some(i) = hit(d, x, y) {
+                with_control(i, |c| c.pressed = true);
+                with_dialog(d, |g| g.focus = i);
+                pick_row(i, y);
+                dirty = true;
+            }
+        }
+        crate::WM_LBUTTONUP => {
+            let mut released = None;
+            for i in 0..MAX_CONTROLS {
+                let was = with_control(i, |c| {
+                    let p = c.pressed && c.dialog == d;
+                    c.pressed = false;
+                    p
+                })
+                .unwrap_or(false);
+                if was {
+                    released = Some(i);
+                    dirty = true;
+                }
+            }
+            // A press and a release on the same control is a
+            // click; a release somewhere else is a change of
+            // mind, which is why the two are separate events.
+            if let Some(i) = released {
+                if hit(d, x, y) == Some(i) {
+                    clicked(d, i);
+                }
+            }
+        }
+        _ => {}
+    }
+    dirty
+}
+
 fn pick_row(i: usize, y: i32) {
     let (_, line) = cell(core::ptr::null_mut());
     with_control(i, |c| {
@@ -1482,48 +1524,19 @@ pub fn pump(d: usize) -> bool {
             y: 0,
             private: 0,
         };
-        if crate::mouse_message(&mut msg) {
-            let (x, y) = (msg.x, msg.y);
-            match msg.message {
-                crate::WM_LBUTTONDOWN => {
-                    if let Some(i) = hit(d, x, y) {
-                        with_control(i, |c| c.pressed = true);
-                        with_dialog(d, |g| g.focus = i);
-                        pick_row(i, y);
-                        dirty = true;
-                    }
-                }
-                crate::WM_LBUTTONUP => {
-                    let mut released = None;
-                    for i in 0..MAX_CONTROLS {
-                        let was = with_control(i, |c| {
-                            let p = c.pressed && c.dialog == d;
-                            c.pressed = false;
-                            p
-                        })
-                        .unwrap_or(false);
-                        if was {
-                            released = Some(i);
-                            dirty = true;
-                        }
-                    }
-                    // A press and a release on the same control is a
-                    // click; a release somewhere else is a change of
-                    // mind, which is why the two are separate events.
-                    if let Some(i) = released {
-                        if hit(d, x, y) == Some(i) {
-                            clicked(d, i);
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if crate::mouse_message(&mut msg) && mouse_event(d, msg.message, msg.x, msg.y) {
+            dirty = true;
         }
 
         // And the keyboard.
         let ch = crate::muninn_key();
-        if ch != 0 && key(d, (ch & 0xFF) as u32) {
-            dirty = true;
+        if ch != 0 {
+            let code = (ch & 0xFFFF_FFFF) as u32;
+            // Asked to close: what a dialog does with that is Cancel.
+            let code = if code == crate::CLOSE_CODE { 0x1B } else { code };
+            if key(d, code) {
+                dirty = true;
+            }
         }
 
         let ended = with_dialog(d, |x| x.ended).unwrap_or(true);
@@ -1596,6 +1609,7 @@ fn destroy(d: usize) {
             }
         }
         if let Some(window) = with_dialog(d, |x| x.window) {
+            crate::clear_active(window);
             // Gone for good, so the kernel can give its surface to the
             // next window - a hide would keep it.
             muninn_window(RELEASE, window as u64, 0, 0);
@@ -1637,6 +1651,7 @@ pub unsafe extern "win64" fn DialogBoxIndirectParamA(
         let handle = (WINDOW_MARK | window) as Handle;
         crate::say(&[b"modal dialog ", b" opens in window "], &[d as i64, window as i64]);
         muninn_window(SHOW, window as u64, 1, 0);
+        crate::set_active(window);
 
         // The focus starts on the first thing that can take it, which
         // is what a dialog does before it tells the program anything.
@@ -1697,6 +1712,7 @@ pub unsafe extern "win64" fn CreateDialogParamA(
         let window = with_dialog(d, |x| x.window).unwrap_or(0);
         let handle = (WINDOW_MARK | window) as Handle;
         muninn_window(SHOW, window as u64, 1, 0);
+        crate::set_active(window);
         let first = next_focus(d, usize::MAX, true);
         with_dialog(d, |x| x.focus = first);
         let f: extern "win64" fn(Handle, u32, usize, isize) -> isize =
@@ -1745,6 +1761,21 @@ pub unsafe extern "win64" fn IsDialogMessageA(
     match m.message {
         crate::WM_CHAR => {
             if key(d, m.wparam as u32) {
+                paint(d);
+            }
+        }
+        crate::WM_LBUTTONDOWN | crate::WM_LBUTTONUP | crate::WM_MOUSEMOVE => {
+            // The point from lParam, which is the window's own
+            // coordinates; MSG.pt is the screen's.
+            let x = (m.lparam & 0xFFFF) as i16 as i32;
+            let y = ((m.lparam >> 16) & 0xFFFF) as i16 as i32;
+            if mouse_event(d, m.message, x, y) {
+                paint(d);
+            }
+        }
+        // A dialog's default for being closed is Cancel.
+        crate::WM_CLOSE => {
+            if key(d, 0x1B) {
                 paint(d);
             }
         }

@@ -62,6 +62,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "desktop", help: "how the resident desktop is doing - frames composed, and a live witness read off the glass", run: desktop_cmd },
     Command { name: "colours", help: "the sixteen colours a program can ask for, and what they look like here", run: colours_cmd },
     Command { name: "pane", help: "pane [new | close | list] - another view of this one console (sessions come later); drag the strip to move, the corner to resize", run: pane_cmd },
+    Command { name: "close", help: "close - ask the program in the top window pane to close its window", run: close_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
 
@@ -97,6 +98,23 @@ fn colours_cmd(_: &[&str], _: &mut Ctx) {
 /// keyboard still feeds the one shell. Real second sessions are a
 /// later rung; what this one buys is the window habit - move, size,
 /// raise, close - on the compositor that already never stops.
+/// The topmost pane that is a program's window, asked to close. The
+/// program is told; whether it closes is up to it, as on Windows -
+/// PuTTY's configuration box hears Cancel. There is no forcing yet: the
+/// kernel cannot end another process.
+fn close_cmd(_: &[&str], _: &mut Ctx) {
+    let top = PANES.lock().iter().rev()
+        .find(|p| p.session >= 10)
+        .map(|p| p.session as usize - 10);
+    match top {
+        Some(k) => {
+            crate::window::ask_close(k);
+            crate::println!("  asked the window on surface {} to close.", k);
+        }
+        None => crate::println!("  no program has a window on the desktop."),
+    }
+}
+
 fn pane_cmd(words: &[&str], _: &mut Ctx) {
     use core::sync::atomic::Ordering;
     if !DESKTOP_RUN.load(Ordering::Acquire) {

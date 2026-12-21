@@ -89,6 +89,9 @@ pub struct Image {
     /// entry point is `DllMain`, which is called with a reason code
     /// after it is loaded and is not where execution begins.
     pub is_dll: bool,
+    /// SUBSYSTEM_CONSOLE or SUBSYSTEM_WINDOWS: whether the program
+    /// expects to own a console or to put up windows of its own.
+    pub subsystem: u16,
     /// What this image offers to others, if it is a library.
     pub exports: Vec<Export>,
     /// The name it calls itself in its own export directory, which is
@@ -292,6 +295,7 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
         sections,
         imports,
         is_dll,
+        subsystem,
         exports,
         export_name,
         forwarders,

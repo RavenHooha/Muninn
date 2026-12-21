@@ -1451,3 +1451,46 @@ refused allocations on the program's console, which is the serial log.
 Not yet: typing into the box (keys still go to a program's first
 window), the Open button leading to a connection (`WSAAsyncSelect`),
 PuTTY's terminal window itself, and the desktop path on hardware.
+
+## PuTTY on the real desktop, and why it could not be used (2026-12-21)
+
+Sean booted d49656c and ran PuTTY from the shell. The configuration box
+opened as a pane and could be dragged, but nothing could be typed into
+it, it could not be closed, and the terminal it was started from stopped
+taking input. Three separate faults, all visible in the code once the
+symptom said where to look:
+
+- The shell ran every program on its own thread and returned when the
+  program ended. A GUI program does not end, so the shell never came
+  back. On the desktop a GUI-subsystem program is now started on its own
+  and the prompt returns at once, as a Windows shell does it. On the bare
+  console it still has the screen until it ends, since there is nowhere
+  else for it to be.
+- The kernel handed a program its keys from its first window that had a
+  surface. PuTTY makes a hidden window before its configuration box, so
+  every key typed into the box sat in the box's queue unread. Keys now
+  come from whichever of the program's windows has them, with that
+  window's handle; the pointer likewise names the window it is over.
+- user32 addressed every key and click to the program's first window
+  with a procedure - PuTTY's hidden one - and the dialog's own loop then
+  correctly declined messages not addressed to it. Input now goes to the
+  window the kernel names, or on the bare console to the most recently
+  shown window. IsDialogMessage takes clicks and close requests as well
+  as characters.
+
+Closing: a hidden window now gives its surface back (there are two, and
+PuTTY's hidden window held one forever); DestroyWindow sends WM_DESTROY
+and releases the window; DefWindowProc closes on WM_CLOSE; a dialog
+treats being closed as Cancel; and the shell's `close` asks the program
+in the top window pane to close. There is no forcing yet - the kernel
+cannot end another process.
+
+The first test of Cancel in QEMU crashed PuTTY on its way out: its C
+runtime read the process parameters through the PEB, and the PEB had
+none. It has a real RTL_USER_PROCESS_PARAMETERS now, with the command
+line, image path and current directory, and PuTTY exits with 0.
+
+Not testable in QEMU, which has no compositor: everything about panes,
+focus and surfaces. In QEMU, keys reach PuTTY's dialog through the
+fallback path - Escape cancels it, and typing `host` put it in the Host
+Name field.

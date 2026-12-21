@@ -795,6 +795,12 @@ pub const PE_DLL_WINDOW: u64 = 0x0040_0000;
 pub const PE_TEB: u64 = crate::process::USER_BASE + 0x0080_0000;
 pub const PE_PEB: u64 = PE_TEB + 0x1000;
 pub const PE_TLS: u64 = PE_TEB + 0x2000;
+/// RTL_USER_PROCESS_PARAMETERS, which the PEB points at from 0x20: the
+/// command line and image path as UNICODE_STRINGs, the standard
+/// handles, the current directory. A C runtime reads it on the way out
+/// - PuTTY's faulted reading its Flags through a null pointer when this
+/// page did not exist.
+pub const PE_PARAMS: u64 = PE_TEB + 0x3000;
 /// Room for the thread block, the process block, the thread-local
 /// storage array and the storage itself.
 pub const PE_BLOCKS: u64 = 0x8000;
@@ -1120,6 +1126,20 @@ pub fn prepare_pe(
 
         let peb = PE_PEB as *mut u64;
         peb.add(2).write(PE_BASE);               // 0x10 image base
+        peb.add(4).write(PE_PARAMS);             // 0x20 process parameters
+
+        // The parameters block, sized and normalised; its strings are
+        // filled in when the command line is written.
+        let params = PE_PARAMS as *mut u8;
+        (params as *mut u32).write(0x400);               // MaximumLength
+        (params.add(4) as *mut u32).write(0x400);        // Length
+        (params.add(8) as *mut u32).write(1);            // Flags: normalised
+        // The current directory is the root, as GetCurrentDirectory says.
+        let cwd = PE_PARAMS + 0x200;
+        for (i, c) in "C:\\".encode_utf16().enumerate() {
+            ((cwd as *mut u16).add(i)).write(c);
+        }
+        unicode_string(PE_PARAMS + 0x38, cwd, 3);        // CurrentDirectory
 
         // And the process records where it is, because the scheduler
         // puts GS back on every switch and a process whose thread
@@ -2598,6 +2618,23 @@ unsafe fn write_command_line(line: &str) {
             wide.add(i).write(bytes[i] as u16);
         }
         wide.add(n).write(0);
+
+        // The same line in the parameters block, and the image path as
+        // its first word - the program's own name, as it was typed.
+        let first = bytes[..n].iter().position(|&b| b == b' ').unwrap_or(n);
+        unicode_string(PE_PARAMS + 0x70, PE_CMDLINE_W, n);       // CommandLine
+        unicode_string(PE_PARAMS + 0x60, PE_CMDLINE_W, first);   // ImagePathName
+    }
+}
+
+/// A UNICODE_STRING at `at`: its length and room in bytes, then where
+/// the characters are.
+unsafe fn unicode_string(at: u64, buffer: u64, chars: usize) {
+    unsafe {
+        let p = at as *mut u8;
+        (p as *mut u16).write((chars * 2) as u16);
+        (p.add(2) as *mut u16).write((chars * 2 + 2) as u16);
+        (p.add(8) as *mut u64).write(buffer);
     }
 }
 
