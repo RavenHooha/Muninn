@@ -10370,14 +10370,14 @@ impl Rig {
                 e[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             let entry_at = tex_phys + 0x40000 + (6 + i as u64) * 32;
-            let handle_at = tex_phys + 0x40c00 + i as u64 * 0x80;
+            let handle_at = tex_phys + desc::session(i);
             if !crate::gsp::regs::pramin::write(card, entry_at, &e)
                 || !crate::gsp::regs::pramin::write(
                     card, handle_at, &(6 + i as u32).to_le_bytes())
             {
                 return RigBuild::Broken;
             }
-            session_desc[i] = Some(0x40c00 + i as u64 * 0x80);
+            session_desc[i] = Some(desc::session(i));
             session_blit[i] = Some((canvas_va, stage_va));
         }
 
@@ -10396,14 +10396,14 @@ impl Rig {
                 e[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             let entry_at = tex_phys + 0x40000 + (8 + i as u64) * 32;
-            let handle_at = tex_phys + 0x40d00 + i as u64 * 0x80;
+            let handle_at = tex_phys + desc::window(i);
             if !crate::gsp::regs::pramin::write(card, entry_at, &e)
                 || !crate::gsp::regs::pramin::write(
                     card, handle_at, &(8 + i as u32).to_le_bytes())
             {
                 return RigBuild::Broken;
             }
-            win_desc[i] = Some(0x40d00 + i as u64 * 0x80);
+            win_desc[i] = Some(desc::window(i));
             win_blit[i] = Some((pages_va, stage_va));
         }
 
@@ -10427,11 +10427,12 @@ impl Rig {
                 || !crate::gsp::regs::pramin::write(
                     card, tex_phys + 0x40000 + 15 * 32, &e)
                 || !crate::gsp::regs::pramin::write(
-                    card, tex_phys + 0x40f00, &15u32.to_le_bytes())
+                    card, tex_phys + desc::CORNER,
+                    &15u32.to_le_bytes())
             {
                 return RigBuild::Broken;
             }
-            corner_desc = Some(0x40f00);
+            corner_desc = Some(desc::CORNER);
         }
 
         // The title labels: five strips rendered by the console's own
@@ -10456,7 +10457,7 @@ impl Rig {
                         .copy_from_slice(&w.to_le_bytes());
                 }
                 let entry_at = tex_phys + 0x40000 + (10 + i as u64) * 32;
-                let handle_at = tex_phys + 0x40e00 + i as u64 * 0x80;
+                let handle_at = tex_phys + desc::label(i);
                 if !crate::gsp::regs::pramin::write(card, entry_at, &e)
                     || !crate::gsp::regs::pramin::write(
                         card, handle_at,
@@ -10464,7 +10465,7 @@ impl Rig {
                 {
                     return RigBuild::Broken;
                 }
-                label_desc[i] = Some(0x40e00 + i as u64 * 0x80);
+                label_desc[i] = Some(desc::label(i));
             }
         }
 
@@ -11163,6 +11164,61 @@ const PANES_MOST: usize = 5;
 const PANE_TITLE: i32 = 24;
 /// The square at the bottom-right that resizes.
 const PANE_GRIP: i32 = 28;
+/// Where each texture's one-word descriptor buffer sits in the
+/// texture page, all of them in one place.
+///
+/// They were scattered literals until the corner atlas took 0x40f00,
+/// which is also the third label's - the labels are written after the
+/// corners, so every pane's rounded corner sampled a title strip
+/// instead of an arc and the corners came out as missing squares. The
+/// hardware could not have minded less; nothing faulted, nothing was
+/// slow, and the only witness was a person looking at a corner. Hence
+/// the const assertion below, which is the kind of check this mistake
+/// deserved from the start.
+mod desc {
+    pub const CURSOR: u64 = 0x40a00;
+    pub const CONSOLE: u64 = 0x40b00;
+    pub const WALLPAPER: u64 = 0x40b80;
+    /// Spaced 128 bytes, which is half the 256-byte constant buffer
+    /// each is bound as - harmless, because only the first word is
+    /// ever read, and proven on hardware at this spacing.
+    pub const fn session(i: usize) -> u64 { 0x40c00 + i as u64 * 0x80 }
+    pub const fn window(i: usize) -> u64 { 0x40d00 + i as u64 * 0x80 }
+    pub const fn label(i: usize) -> u64 { 0x40e00 + i as u64 * 0x80 }
+    /// Past the labels' last, which ends at 0x41000.
+    pub const CORNER: u64 = 0x41100;
+
+    /// Every address above, so the compiler can check them.
+    const ALL: [u64; 12] = [
+        CURSOR, CONSOLE, WALLPAPER,
+        session(0), session(1),
+        window(0), window(1),
+        label(0), label(1), label(2), label(3), label(4),
+    ];
+
+    const fn distinct() -> bool {
+        let mut i = 0;
+        while i < ALL.len() {
+            if ALL[i] == CORNER {
+                return false;
+            }
+            let mut j = i + 1;
+            while j < ALL.len() {
+                if ALL[i] == ALL[j] {
+                    return false;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    // The kernel does not build if two textures share a descriptor.
+    const _: () = assert!(distinct(),
+        "two texture descriptors share an address");
+}
+
 /// How solid the chrome is, and the text behind it: a constant the
 /// blend unit carries, rather than anything the pixels know. Slight,
 /// because a terminal that is hard to read is a worse terminal.
