@@ -9755,6 +9755,7 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
         let surface = crate::screen::console_surface();
         let mut ink = 0u64;
         let mut found = false;
+        let mut cpu = [0u32; 16];
         if let Some((addr, _, _, _)) = surface {
             let s = unsafe {
                 core::slice::from_raw_parts(
@@ -9765,11 +9766,34 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
                 if s[i..i + 64].iter().any(|&b| b != 0) {
                     ink = i as u64;
                     found = true;
+                    // Captured here, before anything prints. Printing
+                    // scrolls the console and compose rewrites the
+                    // shadow, so the bytes under comparison move the
+                    // moment the probe narrates itself - the last
+                    // boot's probe printed between the scan and the
+                    // copy, and both engines dutifully read the same
+                    // zeros out of a line that had already scrolled
+                    // away.
+                    for (n, slot) in cpu.iter_mut().enumerate() {
+                        *slot = unsafe {
+                            core::ptr::read_volatile(
+                                (addr + i + n * 4) as *const u32)
+                        };
+                    }
                     break;
                 }
                 i += 64;
             }
         }
+        // The copy also goes out before any print, for the same
+        // reason; the talking happens once the evidence is in hand.
+        let probe = gpfifo::ce_blit(
+            ce, con_va + ink,
+            memory.shared_va + shared_page::PROBE_AT, 64, 1,
+            memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT,
+            0xd1a6_0001);
+        let fired = fire(&probe, shared_page::PUSH_AT,
+                         shared_page::CLEAR_SEMAPHORE_AT, 0xd1a6_0001);
         // Who is lying is decided by where the ink is. No surface now
         // when the mapping found one at channel setup, or a shadow
         // with no ink at all while the screen visibly shows text,
@@ -9787,14 +9811,8 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
             } else {
                 ::alloc::format!("in the whole shadow")
             });
-        let probe = gpfifo::ce_blit(
-            ce, con_va + ink,
-            memory.shared_va + shared_page::PROBE_AT, 64, 1,
-            memory.shared_va + shared_page::CLEAR_SEMAPHORE_AT,
-            0xd1a6_0001);
-        if fire(&probe, shared_page::PUSH_AT,
-                shared_page::CLEAR_SEMAPHORE_AT, 0xd1a6_0001) {
-            let mut gpu = [0u32; 4];
+        if fired {
+            let mut gpu = [0u32; 16];
             for (n, slot) in gpu.iter_mut().enumerate() {
                 *slot = unsafe {
                     core::ptr::read_volatile(
@@ -9802,28 +9820,20 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
                             as *const u32)
                 };
             }
-            let cpu: [u32; 4] = {
-                let mut c = [0u32; 4];
-                if let Some((addr, _, _, _)) =
-                    crate::screen::console_surface()
-                {
-                    for (n, slot) in c.iter_mut().enumerate() {
-                        *slot = unsafe {
-                            core::ptr::read_volatile(
-                                (addr + ink as usize + n * 4)
-                                    as *const u32)
-                        };
-                    }
-                }
-                c
-            };
+            // Print from the first word that holds ink, so a
+            // disagreement shows itself in the numbers printed.
+            let w = cpu.iter().position(|&v| v != 0)
+                .unwrap_or(0).min(12);
             crate::println!("      the copy engine read {:#010x} \
                 {:#010x} {:#010x} {:#010x} out of the shadow's pages; \
-                the CPU reads {:#010x} {:#010x} {:#010x} {:#010x} - \
-                the mapping {}", gpu[0], gpu[1], gpu[2], gpu[3],
-                cpu[0], cpu[1], cpu[2], cpu[3],
-                if gpu == cpu && cpu.iter().any(|&w| w != 0) {
+                the CPU captured {:#010x} {:#010x} {:#010x} {:#010x} \
+                at scan time, before printing could move them - the \
+                mapping {}", gpu[w], gpu[w + 1], gpu[w + 2], gpu[w + 3],
+                cpu[w], cpu[w + 1], cpu[w + 2], cpu[w + 3],
+                if gpu == cpu && found {
                     "tells both the same story"
+                } else if gpu == cpu {
+                    "agrees, though only on empty bytes"
                 } else {
                     "shows the engines something else"
                 });
@@ -9903,6 +9913,18 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
                 into host memory and the card is reading them back \
                 through the window you are watching."),
             660 => {
+                // The narration prints first. Printing scrolls the
+                // console and compose rewrites the shadow from the
+                // console layer, so a square blitted before the print
+                // is erased within the same frame - which is exactly
+                // what the last boot's witness then read off the
+                // glass: live console background, black. Nothing else
+                // prints until the glass is read at frame 990, so the
+                // square holds.
+                crate::println!("      frame 660: a red square goes \
+                    into the shadow right after this line - it should \
+                    hold in the window's upper left through frame \
+                    990.");
                 let mut px = ::alloc::vec![0u8; 64 * 64 * 4];
                 for c in px.chunks_exact_mut(4) {
                     c.copy_from_slice(&[0, 0, 255, 255]);
@@ -9910,9 +9932,6 @@ fn the_living_desktop(card: &crate::nvidia::Card, memory: &ChannelMemory,
                 if let Some(s) = crate::screen::SCREEN.lock().as_mut() {
                     s.blit_bgra(100, 100, 64, 64, &px);
                 }
-                crate::println!("      frame 660: a red square went \
-                    into the shadow - it should be in the window's \
-                    upper left now.");
             }
             990 => {
                 // The square's center (132,132) through the window's
