@@ -105,13 +105,32 @@ fn pane_cmd(words: &[&str], _: &mut Ctx) {
                     carved this boot.");
                 return;
             };
-            let top = *held.last().unwrap();
-            let p = Pane {
-                x: top.x + 64,
-                y: (top.y + 64).max(PANE_TITLE),
-                w: (top.w * 3 / 4).max(PANE_MIN_W),
-                h: (top.h * 3 / 4).max(PANE_MIN_H),
-                session: sid as u8,
+            // A split, not a cascade: the focused pane gives up half
+            // its ground - side by side when it is wide, stacked
+            // when it is tall - which is how a desktop of terminals
+            // tiles itself.
+            let last = held.len() - 1;
+            let top = held[last];
+            let wide = top.w >= top.h * 13 / 10;
+            if (wide && top.w / 2 - 20 < PANE_MIN_W)
+                || (!wide && top.h / 2 - 24 < PANE_MIN_H)
+            {
+                crate::println!("  the focused pane is too small to \
+                    split; grow it first.");
+                return;
+            }
+            let p = if wide {
+                let lw = top.w / 2 - 20;
+                held[last].w = lw;
+                Pane { x: top.x + lw + 40, y: top.y,
+                       w: top.w - lw - 40, h: top.h,
+                       session: sid as u8 }
+            } else {
+                let th = top.h / 2 - 24;
+                held[last].h = th;
+                Pane { x: top.x, y: top.y + th + 48,
+                       w: top.w, h: top.h - th - 48,
+                       session: sid as u8 }
             };
             held.push(p);
             drop(held);
@@ -7334,6 +7353,8 @@ struct ChannelMemory {
     /// module: a program's window pixels are copied in, the sampler
     /// reads them out, and the window becomes a pane.
     win_surfaces: [Option<(u64, u64)>; crate::window::SURFACES],
+    /// The title labels' home: (physical, virtual) of five strips.
+    labels: Option<(u64, u64)>,
 }
 
 /// Where in the card's address space the context buffers are seen.
@@ -7392,6 +7413,10 @@ const fn win_va(i: usize) -> u64 {
 const fn win_staging_va(i: usize) -> u64 {
     0xf8_0000_0000 + i as u64 * 0x1_0000_0000
 }
+/// The pane title labels: five 512x20 RGBA strips in video memory,
+/// rendered once and sampled forever.
+const LABEL_VA: u64 = 0xfc_0000_0000;
+const LABEL_BYTES: u64 = 512 * 20 * 4;
 
 /// What the render target is filled with before the clear, so a
 /// readback can tell a cleared pixel from an untouched one. Not a
@@ -7531,7 +7556,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     // the pointer run close to twelve kibibytes of methods. And one
     // page for their vertices, which outgrew the first page's spare
     // corners when the skin arrived.
-    let push3 = crate::dma::alloc(24576, 4096,
+    let push3 = crate::dma::alloc(32768, 4096,
                                   crate::dma::Caching::Uncached,
                                   &mut mapper)?;
     let push4 = crate::dma::alloc(4096, 4096,
@@ -7602,7 +7627,13 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         && tables.map(SHARED_PAGE_VA + 0x7000, push3.phys + 0x5000,
                       crate::nvmmu::Aperture::SystemCoherent, true,
                       false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0x8000, push4.phys,
+        && tables.map(SHARED_PAGE_VA + 0x8000, push3.phys + 0x6000,
+                      crate::nvmmu::Aperture::SystemCoherent, true,
+                      false, &mut place)
+        && tables.map(SHARED_PAGE_VA + 0x9000, push3.phys + 0x7000,
+                      crate::nvmmu::Aperture::SystemCoherent, true,
+                      false, &mut place)
+        && tables.map(SHARED_PAGE_VA + 0xA000, push4.phys,
                       crate::nvmmu::Aperture::SystemCoherent, true,
                       false, &mut place);
 
@@ -7734,6 +7765,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         [None; crate::terminal::EXTRA];
     let mut win_surfaces: [Option<(u64, u64)>; crate::window::SURFACES] =
         [None; crate::window::SURFACES];
+    let mut labels: Option<(u64, u64)> = None;
     let mut texture_slot: Option<(u64, u64)> = None;
     let mut quad_shaders: Option<(u64, u64)> = None;
     let mut col_shaders: Option<(u64, u64)> = None;
@@ -8271,6 +8303,24 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                     win_staging_va(i));
             }
         }
+
+        // ---- the pane title labels ----------------------------------
+        if let Some(at) = carve.take(5 * LABEL_BYTES, 0x1000,
+                                     "the pane labels") {
+            let mut held = true;
+            for pg in 0..((5 * LABEL_BYTES + 0xfff) / 0x1000) {
+                if !tables.map(LABEL_VA + pg * 0x1000,
+                               at + pg * 0x1000,
+                               crate::nvmmu::Aperture::Video,
+                               false, false, &mut place) {
+                    held = false;
+                    break;
+                }
+            }
+            if held {
+                labels = Some((at, LABEL_VA));
+            }
+        }
     }
 
     // And now the step four boots went without, which cost each of
@@ -8348,6 +8398,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         wallpaper_pages,
         sessions,
         win_surfaces,
+        labels,
         context: gr_entries,
     })
 }
@@ -8428,9 +8479,9 @@ mod shared_page {
     /// The panes' vertices, in their own page: per pane a frame, a
     /// title and an accent quad of six (x,y,r,g,b) each, then a
     /// content quad of six (x,y,u,v) - 456 bytes in a 480-byte slot.
-    pub const PANE_VERTS_AT: u64 = 32768;
-    pub const PANE_VERT_STRIDE: u64 = 480;
-    /// The panes' push streams: twenty-four kibibytes from the third
+    pub const PANE_VERTS_AT: u64 = 40960;
+    pub const PANE_VERT_STRIDE: u64 = 576;
+    /// The panes' push streams: thirty-two kibibytes from the third
     /// page on, rebuilt whole every composed frame.
     pub const PANE_PUSH_AT: u64 = 8192;
 }
@@ -10190,6 +10241,8 @@ struct Rig {
     /// And the same pair for win32 window surfaces.
     win_desc: [Option<u64>; crate::window::SURFACES],
     win_blit: [Option<(u64, u64)>; crate::window::SURFACES],
+    /// The five title strips' descriptor handles.
+    label_desc: [Option<u64>; 5],
     head: Option<u64>,
     cx: i32,
     cy: i32,
@@ -10336,6 +10389,40 @@ impl Rig {
             win_blit[i] = Some((pages_va, stage_va));
         }
 
+        // The title labels: five strips rendered by the console's own
+        // font, uploaded once, TIC pool entries 10 through 14. The
+        // text never changes, so neither do these.
+        let mut label_desc: [Option<u64>; 5] = [None; 5];
+        if let Some((label_phys, label_va)) = memory.labels {
+            const NAMES: [&str; 5] = ["muninn", "session 1",
+                                      "session 2", "window 0",
+                                      "window 1"];
+            for (i, name) in NAMES.iter().enumerate() {
+                let px = crate::screen::label_pixels(name);
+                let at = label_phys + i as u64 * LABEL_BYTES;
+                if !crate::gsp::regs::pramin::write(card, at, &px) {
+                    return RigBuild::Broken;
+                }
+                let ltic = tex::tic_2d_linear(
+                    label_va + i as u64 * LABEL_BYTES, 512, 20, 2048);
+                let mut e = [0u8; 32];
+                for (n, w) in ltic.iter().enumerate() {
+                    e[n * 4..n * 4 + 4]
+                        .copy_from_slice(&w.to_le_bytes());
+                }
+                let entry_at = tex_phys + 0x40000 + (10 + i as u64) * 32;
+                let handle_at = tex_phys + 0x40e00 + i as u64 * 0x80;
+                if !crate::gsp::regs::pramin::write(card, entry_at, &e)
+                    || !crate::gsp::regs::pramin::write(
+                        card, handle_at,
+                        &(10 + i as u32).to_le_bytes())
+                {
+                    return RigBuild::Broken;
+                }
+                label_desc[i] = Some(0x40e00 + i as u64 * 0x80);
+            }
+        }
+
         // The wallpaper's TIC, pool entry 5, naming the video-memory
         // copy the build makes below. Panel-sized, so the sampler
         // reads it texel for pixel; BGRA like everything scanned out.
@@ -10423,9 +10510,9 @@ impl Rig {
                 + shared_page::DRAW_SEMAPHORE_AT,
             payload: 0,
         };
-        let tic_limit = if memory.win_surfaces.iter()
-            .any(Option::is_some)
-        {
+        let tic_limit = if memory.labels.is_some() {
+            14
+        } else if memory.win_surfaces.iter().any(Option::is_some) {
             9
         } else if memory.sessions.iter().any(Option::is_some) {
             7
@@ -10553,6 +10640,7 @@ impl Rig {
             session_blit,
             win_desc,
             win_blit,
+            label_desc,
             head,
             cx: sc_w as i32 / 2,
             cy: sc_h as i32 / 2,
@@ -10590,10 +10678,10 @@ impl Rig {
             (self.base, at as usize)
         } else if at < 8192 {
             (self.push2, at as usize - 4096)
-        } else if at < 32768 {
+        } else if at < 40960 {
             (self.push3, at as usize - 8192)
         } else {
-            (self.push4, at as usize - 32768)
+            (self.push4, at as usize - 40960)
         }
     }
 
@@ -10629,14 +10717,16 @@ impl Rig {
                 x0, y1, c[0], c[1], c[2],
             ]);
         };
+        // The warm set: amber bar on the focused pane, ash on the
+        // rest, ember seam for the focus light.
         let (frame, title, accent) = if focused {
-            ([0.16f32, 0.17, 0.24],
-             [0.24f32, 0.26, 0.37],
-             [0.92f32, 0.20, 0.55])
+            ([0.14f32, 0.11, 0.08],
+             [0.78f32, 0.34, 0.04],
+             [0.98f32, 0.52, 0.10])
         } else {
-            ([0.11f32, 0.12, 0.16],
-             [0.15f32, 0.16, 0.21],
-             [0.33f32, 0.18, 0.30])
+            ([0.09f32, 0.08, 0.07],
+             [0.21f32, 0.18, 0.15],
+             [0.30f32, 0.17, 0.10])
         };
         // The frame: sides and bottom, under everything.
         quad(at, p.x - 6, p.y - PANE_TITLE, p.x + p.w + 6,
@@ -10646,6 +10736,17 @@ impl Rig {
              p.y - 4, title);
         // The accent line at the seam.
         quad(at + 240, p.x - 6, p.y - 4, p.x + p.w + 6, p.y, accent);
+        // The label's quad: left-aligned in the strip, clipped to
+        // the pane, sampling only as much of the 512-wide strip as
+        // it shows.
+        let lw = (p.w - 20).clamp(0, 512);
+        let (lx0, ly0) = (nx(p.x + 10), ny(p.y - PANE_TITLE));
+        let (lx1, ly1) = (nx(p.x + 10 + lw), ny(p.y - 4));
+        let lu = lw as f32 / 512.0;
+        self.write_floats(at + 456, &[
+            lx0, ly0, 0.0, 0.0,  lx1, ly0, lu, 0.0,  lx0, ly1, 0.0, 1.0,
+            lx1, ly0, lu, 0.0,  lx1, ly1, lu, 1.0,  lx0, ly1, 0.0, 1.0,
+        ]);
         let (x0, y0) = (nx(p.x), ny(p.y));
         let (x1, y1) = (nx(p.x + p.w), ny(p.y + p.h));
         // Texel for pixel, not stretched: the pane is a crop of its
@@ -10972,7 +11073,7 @@ struct Pane {
 /// windows - the vertex page and the push budget both hold five.
 const PANES_MOST: usize = 5;
 /// The frame's reach above the content - the strip that drags.
-const PANE_TITLE: i32 = 36;
+const PANE_TITLE: i32 = 24;
 /// The square at the bottom-right that resizes.
 const PANE_GRIP: i32 = 28;
 const PANE_MIN_W: i32 = 320;
@@ -11234,6 +11335,17 @@ fn the_resident_desktop(rig: &mut Rig) {
             push.extend_from_slice(&rig.textured_stream(
                 at + 360, desc, false,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+            // The title text, blended over the strip.
+            let label = match p.session as usize {
+                0 => 0,
+                n if n >= 10 => 3 + (n - 10).min(1),
+                n => n.min(2),
+            };
+            if let Some(ldesc) = rig.label_desc[label] {
+                push.extend_from_slice(&rig.textured_stream(
+                    at + 456, ldesc, true,
+                    shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+            }
         }
         if rig.mouse {
             push.extend_from_slice(&rig.textured_stream(
@@ -11268,7 +11380,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         }
         let report_at = push.len() - 2;
         push[report_at] = payload;
-        if push.len() * 4 > 24576 {
+        if push.len() * 4 > 32768 {
             crate::screen::windowed(false);
             crate::println!("  the pane streams outgrew their pages - \
                 {} words for {} pane(s). The desktop stops rather \

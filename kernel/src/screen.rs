@@ -809,6 +809,49 @@ pub fn abandon_window() {
     WINDOWED.store(false, core::sync::atomic::Ordering::Release);
 }
 
+/// A title label, rendered: 512x20 RGBA, white glyphs on
+/// transparency, for the compositor to blend into a pane's title
+/// bar. Smaller type than the console's so a 24-pixel bar wears it
+/// comfortably.
+pub fn label_pixels(text: &str) -> alloc::vec::Vec<u8> {
+    use noto_sans_mono_bitmap::{get_raster as raster,
+                                get_raster_width as raster_width,
+                                FontWeight, RasterHeight};
+    const W: usize = 512;
+    const H: usize = 20;
+    let mut out = alloc::vec![0u8; W * H * 4];
+    let cw = raster_width(FontWeight::Regular, RasterHeight::Size16);
+    let mut x = 0usize;
+    for c in text.chars() {
+        if x + cw > W {
+            break;
+        }
+        let Some(r) = raster(c, FontWeight::Regular,
+                             RasterHeight::Size16)
+            .or_else(|| raster('?', FontWeight::Regular,
+                               RasterHeight::Size16))
+        else {
+            x += cw;
+            continue;
+        };
+        for (dy, row) in r.raster().iter().enumerate() {
+            let y = dy + 2;
+            if y >= H {
+                break;
+            }
+            for (dx, &v) in row.iter().enumerate() {
+                let at = (y * W + x + dx) * 4;
+                out[at] = 255;
+                out[at + 1] = 255;
+                out[at + 2] = 255;
+                out[at + 3] = v;
+            }
+        }
+        x += cw;
+    }
+    out
+}
+
 /// Where the text currently ends, in pixels from the surface's top -
 /// the row a view should keep in frame. For the compositor's crop:
 /// None when the lock is busy, and the caller uses its last answer.
