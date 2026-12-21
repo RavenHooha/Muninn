@@ -1317,3 +1317,46 @@ subtree (192 here), not the notification column; discovery by
 latch-diff works and costs one extra submission; memory stays the
 authority - the interrupt is only the alarm clock, and the 1 ms
 backstop absorbs whatever never arrives.
+
+## The desktop is alive (2026-12-20, builds 39f3d70 through 6ba6b0c)
+
+The console now runs inside a window on a composed desktop: wallpaper,
+border, pointer, and the console's own pixels, sampled live out of the
+host pages the kernel prints into, staged through VRAM by the copy
+engine, drawn as a textured quad, presented at 165 to the panel's own
+blank. The words narrating the phase appear in the window they
+describe while it describes them. A red square blitted into the shadow
+mid-loop read back red off the presented glass: 0x00ff0000 at the
+window coordinates the arithmetic predicted.
+
+The rung cost four boots, and three of them were spent prosecuting an
+innocent mapping. Boot one's window was black and its probes read
+zeros, so the architecture grew a staging surface and a copy-engine
+probe. Boot two's probe faulted - the probe itself wrote its answer
+into the read-only texture page, wedged the channel, and took frame
+zero with it. Boot three's probe completed and read zeros through
+both engines at once, which looked like two liars and was actually
+agreement. Boot four, with the witnesses fixed, printed the verdict
+on the first try.
+
+The witnesses were the bug, all along, and the lesson is worth the
+three boots: **on a live surface, narrating the evidence destroys
+it.** The console shadow is mutated by the very print statements that
+report on it - a println scrolls, compose rewrites the shadow from
+the console layer, and the bytes under test move. The probe printed
+between finding ink and copying it; the red square was blitted and
+then narrated, erased by its own announcement within the frame. Every
+read agreed with every other read at the moment it was taken; the
+takes were just at different moments. The fix is discipline, not
+code: capture first, fire the copy before anything prints, and let
+the talking happen once the evidence is in hand.
+
+Facts pinned: the page tables this kernel builds translate sysmem
+truthfully for the sampler's whole path (CE read bit-for-bit what the
+CPU captured); a one-shot blit_bgra into the shadow survives exactly
+until the next println's compose; the glass can be read back through
+PRAMIN mid-loop without disturbing a 165 Hz cadence; and a window
+sampling a staging surface the copy engine refills every frame is
+indistinguishable from a window sampling the console itself, which is
+the point. What remains is to never stop: the loop still ends at
+frame 1650, and the next rung is the compositor as a resident thread.
