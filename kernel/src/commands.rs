@@ -60,7 +60,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "focus", help: "focus [name] - weight a program's threads for the core; alone, even-handed again", run: focus_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "desktop", help: "how the resident desktop is doing - frames composed, and a live witness read off the glass", run: desktop_cmd },
-    Command { name: "pane", help: "pane [new | close | list] - another live view of this console; drag the strip to move, the corner to resize", run: pane_cmd },
+    Command { name: "pane", help: "pane [new | close | list] - another view of this one console (sessions come later); drag the strip to move, the corner to resize", run: pane_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
 
@@ -137,13 +137,14 @@ fn desktop_cmd(_: &[&str], _: &mut Ctx) {
         crate::println!("  no desktop is resident.");
         return;
     }
-    let Some((card, sc_pitch, sc_w, sc_h)) = ({
+    let Some((card, sc_pitch, con_h)) = ({
         let held = DESKTOP.lock();
         held.as_ref().and_then(|d| {
-            d.memory.scanout.map(|(_, p, w, h)| {
-                (crate::nvidia::Card { regs: d.card.regs,
-                                       boot0: d.card.boot0 }, p, w, h)
-            })
+            let (_, pitch, _, _) = d.memory.scanout?;
+            let (_, _, ch, _) = d.memory.console?;
+            Some((crate::nvidia::Card { regs: d.card.regs,
+                                        boot0: d.card.boot0 },
+                  pitch, ch as i32))
         })
     }) else {
         crate::println!("  no desktop is resident.");
@@ -159,29 +160,39 @@ fn desktop_cmd(_: &[&str], _: &mut Ctx) {
 
     let before = DESKTOP_FRAMES.load(Ordering::Acquire);
     // The square goes into the shadow with nothing printed after it,
-    // so nothing composes it away before the glass is read.
+    // so nothing composes it away before the glass is read. Near the
+    // console's bottom, because panes crop bottom-anchored now and
+    // the top of the console is exactly what a part-height pane does
+    // not show.
     let mut px = ::alloc::vec![0u8; 64 * 64 * 4];
     for c in px.chunks_exact_mut(4) {
         c.copy_from_slice(&[0, 0, 255, 255]);
     }
     if let Some(s) = crate::screen::SCREEN.lock().as_mut() {
-        s.blit_bgra(100, 100, 64, 64, &px);
+        s.blit_bgra(100, (con_h - 292) as usize, 64, 64, &px);
     }
     nap(80);
     let after = DESKTOP_FRAMES.load(Ordering::Acquire);
 
-    // Console texel (132, 132) - the red square's heart - through
-    // whichever rectangle pane 0 occupies right now, so the witness
-    // follows the window wherever it has been dragged.
-    let (wx, wy) = {
+    // The square's heart, console texel (132, con_h - 260), mapped
+    // through the top pane's crop: texel for pixel, bottom-anchored.
+    // The top pane, because it is the one nothing covers.
+    let (wx, wy, deep_enough) = {
         let held = PANES.lock();
-        let Some(p) = held.first().copied() else {
+        let Some(p) = held.last().copied() else {
             crate::println!("  no panes; nothing to witness through.");
             return;
         };
-        ((p.x as i64 + 132 * p.w as i64 / sc_w as i64) as u64,
-         (p.y as i64 + 132 * p.h as i64 / sc_h as i64) as u64)
+        ((p.x + 132) as u64,
+         (p.y + p.h - 260).max(0) as u64,
+         p.h >= 300)
     };
+    if !deep_enough {
+        crate::println!("  the top pane is under 300 pixels tall - \
+            too short to show the witness square. Make it taller and \
+            run `desktop` again.");
+        return;
+    }
     let witness = crate::gsp::regs::pramin::read(
         &card, wy * sc_pitch as u64 + wx * 4);
     let corner = crate::gsp::regs::pramin::read(
@@ -9983,6 +9994,23 @@ impl Rig {
             }
         }
 
+        // The sampler's TSC, slot 0, which every textured draw in
+        // the desktop names. The textured-quad phase used to write
+        // it; a lean boot skips that phase, so the rig carries its
+        // own - idempotent when both run.
+        {
+            let tsc = tex::tsc_nearest_clamp();
+            let mut e = [0u8; 32];
+            for (n, w) in tsc.iter().enumerate() {
+                e[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            if !crate::gsp::regs::pramin::write(card,
+                                                tex_phys + 0x40100, &e)
+            {
+                return RigBuild::Broken;
+            }
+        }
+
         // The wallpaper's TIC, pool entry 5, naming the video-memory
         // copy the build makes below. Panel-sized, so the sampler
         // reads it texel for pixel; BGRA like everything scanned out.
@@ -10263,9 +10291,16 @@ impl Rig {
         ]);
         let (x0, y0) = (nx(p.x), ny(p.y));
         let (x1, y1) = (nx(p.x + p.w), ny(p.y + p.h));
+        // Texel for pixel, not stretched: the pane is a crop of the
+        // console, anchored bottom-left where the prompt lives, so a
+        // smaller pane shows less console rather than smaller text.
+        let con_w = (self.con_pitch / 4) as f32;
+        let con_h = self.con_h as f32;
+        let u1 = (p.w as f32 / con_w).min(1.0);
+        let v0 = (1.0 - p.h as f32 / con_h).max(0.0);
         self.write_floats(at + 120, &[
-            x0, y0, 0.0, 0.0,  x1, y0, 1.0, 0.0,  x0, y1, 0.0, 1.0,
-            x1, y0, 1.0, 0.0,  x1, y1, 1.0, 1.0,  x0, y1, 0.0, 1.0,
+            x0, y0, 0.0, v0,  x1, y0, u1, v0,  x0, y1, 0.0, 1.0,
+            x1, y0, u1, v0,  x1, y1, u1, 1.0,  x0, y1, 0.0, 1.0,
         ]);
     }
 
@@ -10718,8 +10753,12 @@ fn the_resident_desktop(rig: &mut Rig) {
                                 PANE_TITLE, rig.sc_h as i32 - 24);
                         }
                         Some(Drag::Resize) => {
-                            p.w = (p.w + dx).max(PANE_MIN_W);
-                            p.h = (p.h + dy).max(PANE_MIN_H);
+                            // No larger than the console being
+                            // cropped, no smaller than usable.
+                            p.w = (p.w + dx).clamp(
+                                PANE_MIN_W, rig.sc_w as i32);
+                            p.h = (p.h + dy).clamp(
+                                PANE_MIN_H, rig.sc_h as i32);
                         }
                         None => {}
                     }
@@ -12096,6 +12135,21 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
             if released && gr_alive {
                 if let Some(id) = gr_class_engine {
                     if memory.rt.is_some() {
+                        // The whole proving ladder paints the
+                        // glass - the red clear, the triangle, the
+                        // checkerboard, the first frame, then the
+                        // demonstrations - and it earned its keep.
+                        // It runs under `gpu booter 0 full` for
+                        // regression; a plain boot draws nothing
+                        // until the desktop itself, whose rig and
+                        // witnesses still gate residency.
+                        if !full {
+                            crate::println!("    the proving draws \
+                                and demonstrations are skipped - \
+                                `gpu booter 0 full` runs the whole \
+                                ladder. Straight to resident.");
+                            desktop_ok = true;
+                        } else {
                         let cleared = clear_a_surface(card, memory,
                                                       usermode, token, id);
                         good &= cleared;
@@ -12115,32 +12169,16 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                                 good &= first_desktop_frame(
                                     card, memory, usermode, token, id,
                                     class_engine);
-                                // The demonstrations - the interrupt
-                                // proof, the ten-second dance and the
-                                // ten-second living desktop - earned
-                                // their keep and cost fifteen seconds
-                                // a boot. They run under `gpu booter
-                                // 0 full` for regression; a plain
-                                // boot goes straight to residency,
-                                // whose own witnesses still gate it.
-                                if full {
-                                    good &= a_wake_instead_of_a_wait(
-                                        card, memory, usermode, token,
-                                        id, class_engine);
-                                    good &= dance(card, memory,
-                                                  usermode, token, id,
-                                                  class_engine);
-                                    desktop_ok = the_living_desktop(
-                                        card, memory, usermode, token,
-                                        id, class_engine);
-                                    good &= desktop_ok;
-                                } else {
-                                    crate::println!("    the \
-                                        demonstrations are skipped - \
-                                        `gpu booter 0 full` runs \
-                                        them. Straight to resident.");
-                                    desktop_ok = true;
-                                }
+                                good &= a_wake_instead_of_a_wait(
+                                    card, memory, usermode, token,
+                                    id, class_engine);
+                                good &= dance(card, memory,
+                                              usermode, token, id,
+                                              class_engine);
+                                desktop_ok = the_living_desktop(
+                                    card, memory, usermode, token,
+                                    id, class_engine);
+                                good &= desktop_ok;
                             }
                             if !drawn {
                                 crate::println!("    listening for what \
@@ -12150,6 +12188,7 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                                                     regions_at, app_version,
                                                     u32::MAX, 1500);
                             }
+                        }
                         }
                     }
                 }
