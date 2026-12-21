@@ -809,6 +809,54 @@ pub fn abandon_window() {
     WINDOWED.store(false, core::sync::atomic::Ordering::Release);
 }
 
+/// The rounded-corner atlas: two 12x12 cells side by side in a
+/// 24x12 BGRA image, each an antialiased quarter disc whose arc
+/// faces up-left and whose centre sits at the cell's bottom-right.
+/// Cell 0 wears the focused title colour, cell 1 the unfocused.
+///
+/// Geometry, not a shader: the compositor draws one of these over
+/// each top corner of a pane, mirroring in u to get the right-hand
+/// side, and the pixels the arc does not cover stay transparent - so
+/// the wallpaper shows through where the square corner used to be.
+/// The alpha is premultiplied by the chrome's own translucency, so a
+/// corner is exactly as see-through as the bar it finishes.
+pub fn corner_pixels(cells: [[f32; 3]; 2], alpha: f32)
+    -> alloc::vec::Vec<u8>
+{
+    const R: usize = 12;
+    let mut out = alloc::vec![0u8; R * 2 * R * 4];
+    for (c, colour) in cells.iter().enumerate() {
+        for py in 0..R {
+            for px in 0..R {
+                // Distance from the cell's bottom-right corner, which
+                // is where the disc's centre lives.
+                let dx = R as f32 - (px as f32 + 0.5);
+                let dy = R as f32 - (py as f32 + 0.5);
+                let sq = dx * dx + dy * dy;
+                // No floating-point library in this kernel; three
+                // rounds of Newton from a sane seed settle a
+                // twelve-pixel arc well past the eye's interest.
+                let mut d = (sq / 2.0).max(1.0);
+                d = 0.5 * (d + sq / d);
+                d = 0.5 * (d + sq / d);
+                d = 0.5 * (d + sq / d);
+                d = 0.5 * (d + sq / d);
+                // One pixel of feathering at the arc: coverage, not a
+                // hard edge, because a jagged corner is worse than a
+                // square one.
+                let cover = (R as f32 - d + 0.5).clamp(0.0, 1.0);
+                let a = cover * alpha;
+                let at = (py * R * 2 + c * R + px) * 4;
+                out[at] = (colour[2] * 255.0) as u8;
+                out[at + 1] = (colour[1] * 255.0) as u8;
+                out[at + 2] = (colour[0] * 255.0) as u8;
+                out[at + 3] = (a * 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// A title label, rendered: 512x20 RGBA, white glyphs on
 /// transparency, for the compositor to blend into a pane's title
 /// bar. Smaller type than the console's so a 24-pixel bar wears it

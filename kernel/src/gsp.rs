@@ -4965,6 +4965,7 @@ pub mod gpfifo {
     /// A pitch-linear render target. `pitch` is bytes per row, and
     /// both it and `va` must be 128-byte aligned - the reference
     /// drivers use 256 and so does this one.
+    #[derive(Clone, Copy)]
     pub struct ClearTarget {
         pub va: u64,
         pub pitch: u32,
@@ -5304,9 +5305,58 @@ pub mod gpfifo {
         pub const BLEND_ONE: u32 = 0x4001;
         pub const BLEND_SRC_ALPHA: u32 = 0x4302;
         pub const BLEND_ONE_MINUS_SRC_ALPHA: u32 = 0x4303;
+        /// The blend constant: four consecutive methods, red first,
+        /// each a float. A weight the draw carries rather than one
+        /// the pixels carry, which is how a whole opaque surface is
+        /// made to show what is behind it.
+        pub const SET_BLEND_CONST_RED: u32 = 0x131c;
+        pub const BLEND_CONSTANT_ALPHA: u32 = 0xC003;
+        pub const BLEND_ONE_MINUS_CONSTANT_ALPHA: u32 = 0xC004;
+
+        /// How a draw meets what the target already holds.
+        #[derive(Clone, Copy, PartialEq)]
+        pub enum Blend {
+            /// Opaque. The blend unit is explicitly disabled.
+            Off,
+            /// Source-over by the drawn pixel's own alpha - for a
+            /// texture that carries a mask, like a glyph or a cursor.
+            Alpha,
+            /// Source-over by a constant weight, so an opaque surface
+            /// shows what is behind it. The float is the weight.
+            Constant(f32),
+        }
+
+        impl Blend {
+            fn emit(self, m: &mut impl FnMut(u32, &[u32])) {
+                m(SET_BLEND, &[(self != Blend::Off) as u32]);
+                match self {
+                    Blend::Off => {}
+                    Blend::Alpha => {
+                        m(SET_BLEND_COLOR_OP,
+                          &[BLEND_ADD, BLEND_SRC_ALPHA,
+                            BLEND_ONE_MINUS_SRC_ALPHA, BLEND_ADD,
+                            BLEND_ONE]);
+                        m(SET_BLEND_ALPHA_DEST_COEFF,
+                          &[BLEND_ONE_MINUS_SRC_ALPHA]);
+                    }
+                    Blend::Constant(a) => {
+                        m(SET_BLEND_CONST_RED,
+                          &[a.to_bits(), a.to_bits(), a.to_bits(),
+                            a.to_bits()]);
+                        m(SET_BLEND_COLOR_OP,
+                          &[BLEND_ADD, BLEND_CONSTANT_ALPHA,
+                            BLEND_ONE_MINUS_CONSTANT_ALPHA, BLEND_ADD,
+                            BLEND_ONE]);
+                        m(SET_BLEND_ALPHA_DEST_COEFF,
+                          &[BLEND_ONE_MINUS_CONSTANT_ALPHA]);
+                    }
+                }
+            }
+        }
 
         /// Everything one textured quad needs named, over and above
         /// what the triangle taught us.
+        #[derive(Clone, Copy)]
         pub struct TexturedQuad {
             pub class_engine: u32,
             pub target: ClearTarget,
@@ -5331,10 +5381,13 @@ pub mod gpfifo {
             pub descriptor_slot: u32,
             /// The pools' MAXIMUM_INDEX: highest valid entry.
             pub tic_limit: u32,
-            /// Source-over: the drawn colour weighted by its alpha
-            /// against what the target already holds. Off, the quad
-            /// is opaque and the blend unit is explicitly disabled.
-            pub blend: bool,
+            /// How the drawn pixels meet what the target holds.
+            pub blend: Blend,
+            /// How many vertices to draw - six for one quad, more
+            /// for a batch of them sharing this texture and state.
+            /// Batching is why the chrome of five panes costs one
+            /// draw rather than fifteen.
+            pub vertices: u32,
             pub semaphore_va: u64,
             pub payload: u32,
         }
@@ -5394,14 +5447,7 @@ pub mod gpfifo {
               &[1 | (t.descriptor_slot << 4)]);
 
             // ---- the blend -------------------------------------------
-            m(SET_BLEND, &[t.blend as u32]);
-            if t.blend {
-                m(SET_BLEND_COLOR_OP,
-                  &[BLEND_ADD, BLEND_SRC_ALPHA,
-                    BLEND_ONE_MINUS_SRC_ALPHA, BLEND_ADD, BLEND_ONE]);
-                m(SET_BLEND_ALPHA_DEST_COEFF,
-                  &[BLEND_ONE_MINUS_SRC_ALPHA]);
-            }
+            t.blend.emit(&mut m);
 
             // ---- the target ------------------------------------------
             m(GR_SET_SURFACE_CLIP,
@@ -5454,14 +5500,14 @@ pub mod gpfifo {
               &[16 | (1 << 12),
                 (t.vertex_buffer_va >> 32) as u32,
                 t.vertex_buffer_va as u32]);
-            m(SET_VERTEX_STREAM_SIZE_A, &[0, 96]);
+            m(SET_VERTEX_STREAM_SIZE_A, &[0, t.vertices * 16]);
             m(SET_VERTEX_STREAM_INSTANCE_A, &[0]);
             m(SET_VERTEX_STREAM_A_FREQUENCY, &[1]);
 
-            // ---- six vertices, and the signature ----------------------
+            // ---- the vertices, and the signature ---------------------
             m(SET_PRIMITIVE_TOPOLOGY, &[TRIANGLELIST]);
             m(SET_DRAW_CONTROL_A, &[DRAW_CONTROL_TRIANGLES, 1]);
-            m(DRAW_VERTEX_ARRAY_BEGIN_END_A, &[0, 6]);
+            m(DRAW_VERTEX_ARRAY_BEGIN_END_A, &[0, t.vertices]);
             m(GR_REPORT_SEMAPHORE_A,
               &[(t.semaphore_va >> 32) as u32 & 0xff,
                 t.semaphore_va as u32,
@@ -5487,7 +5533,10 @@ pub mod gpfifo {
             pub fs_va: u64,
             pub fs_registers: u32,
             pub fs_prefetch: u32,
-            pub blend: bool,
+            pub blend: Blend,
+            /// How many vertices to draw - six for one quad, more for
+            /// a batch sharing this state.
+            pub vertices: u32,
             pub semaphore_va: u64,
             pub payload: u32,
         }
@@ -5527,14 +5576,7 @@ pub mod gpfifo {
                 m(SET_VERTEX_STREAM_A_FORMAT + s * STREAM_STRIDE, &[0]);
             }
 
-            m(SET_BLEND, &[t.blend as u32]);
-            if t.blend {
-                m(SET_BLEND_COLOR_OP,
-                  &[BLEND_ADD, BLEND_SRC_ALPHA,
-                    BLEND_ONE_MINUS_SRC_ALPHA, BLEND_ADD, BLEND_ONE]);
-                m(SET_BLEND_ALPHA_DEST_COEFF,
-                  &[BLEND_ONE_MINUS_SRC_ALPHA]);
-            }
+t.blend.emit(&mut m);
             m(GR_SET_SURFACE_CLIP,
               &[t.width << 16, t.height << 16]);
             m(GR_SET_CT_SELECT, &[1]);
@@ -5584,13 +5626,13 @@ pub mod gpfifo {
               &[20 | (1 << 12),
                 (t.vertex_buffer_va >> 32) as u32,
                 t.vertex_buffer_va as u32]);
-            m(SET_VERTEX_STREAM_SIZE_A, &[0, 120]);
+            m(SET_VERTEX_STREAM_SIZE_A, &[0, t.vertices * 20]);
             m(SET_VERTEX_STREAM_INSTANCE_A, &[0]);
             m(SET_VERTEX_STREAM_A_FREQUENCY, &[1]);
 
             m(SET_PRIMITIVE_TOPOLOGY, &[TRIANGLELIST]);
             m(SET_DRAW_CONTROL_A, &[DRAW_CONTROL_TRIANGLES, 1]);
-            m(DRAW_VERTEX_ARRAY_BEGIN_END_A, &[0, 6]);
+            m(DRAW_VERTEX_ARRAY_BEGIN_END_A, &[0, t.vertices]);
             m(GR_REPORT_SEMAPHORE_A,
               &[(t.semaphore_va >> 32) as u32 & 0xff,
                 t.semaphore_va as u32,
@@ -6446,7 +6488,8 @@ pub fn check_the_layouts() {
             descriptor_va: 0x90_0004_0200,
             descriptor_slot: 1,
             tic_limit: 1,
-            blend: false,
+            blend: gpfifo::draw::Blend::Off,
+            vertices: 6,
             semaphore_va: 0x20_0000_08a0,
             payload: 0x7e87_0001,
         };
@@ -6502,9 +6545,70 @@ pub fn check_the_layouts() {
                 explicitly off, two vec2 attributes at offsets 0 and 8, \
                 stride 16, six vertices");
 
+        // And translucent: a constant weight, which is how a whole
+        // opaque surface is made to show what is behind it. The
+        // coefficients are the constant-alpha pair from the class
+        // header, and the four constant words carry the weight.
+        let mut q3 = q;
+        q3.blend = gpfifo::draw::Blend::Constant(0.75);
+        let w3 = gpfifo::draw::textured(&q3);
+        record("a constant-weight blend carries its own alpha",
+               {
+                   let f = |method: u32, k: usize| -> u32 {
+                       let mut n = 0usize;
+                       while n < w3.len() {
+                           let h = w3[n];
+                           if (h & 0xfff) << 2 == method {
+                               return w3.get(n + 1 + k).copied()
+                                   .unwrap_or(u32::MAX);
+                           }
+                           n += 1 + ((h >> 16) & 0x1fff) as usize;
+                       }
+                       u32::MAX
+                   };
+                   f(gpfifo::draw::SET_BLEND, 0) == 1
+                       && f(gpfifo::draw::SET_BLEND_CONST_RED, 0)
+                           == 0.75f32.to_bits()
+                       && f(gpfifo::draw::SET_BLEND_CONST_RED, 3)
+                           == 0.75f32.to_bits()
+                       && f(gpfifo::draw::SET_BLEND_COLOR_OP, 1)
+                           == gpfifo::draw::BLEND_CONSTANT_ALPHA
+                       && f(gpfifo::draw::SET_BLEND_COLOR_OP, 2)
+                           == gpfifo::draw::BLEND_ONE_MINUS_CONSTANT_ALPHA
+               },
+               "SET_BLEND on, the weight in all four constant words, \
+                and the constant-alpha pair as the coefficients");
+
+        // A batch: the same state, more vertices. One draw carries a
+        // pane's whole frame rather than six.
+        let mut q4 = q;
+        q4.vertices = 36;
+        let w4 = gpfifo::draw::textured(&q4);
+        record("a batched draw names its own vertex count",
+               {
+                   let f = |method: u32, k: usize| -> u32 {
+                       let mut n = 0usize;
+                       while n < w4.len() {
+                           let h = w4[n];
+                           if (h & 0xfff) << 2 == method {
+                               return w4.get(n + 1 + k).copied()
+                                   .unwrap_or(u32::MAX);
+                           }
+                           n += 1 + ((h >> 16) & 0x1fff) as usize;
+                       }
+                       u32::MAX
+                   };
+                   f(gpfifo::draw::DRAW_VERTEX_ARRAY_BEGIN_END_A, 1) == 36
+                       && f(gpfifo::draw::SET_VERTEX_STREAM_SIZE_A, 1)
+                           == 36 * 16
+                       && w4.len() == w.len()
+               },
+               "thirty-six vertices and the stream sized to match, in \
+                the same number of words as six");
+
         // And blended: source-over, the compositor's equation.
         let mut q2 = q;
-        q2.blend = true;
+        q2.blend = gpfifo::draw::Blend::Alpha;
         let w2 = gpfifo::draw::textured(&q2);
         record("the blended stream adds source-over and nothing else",
                w2.len() == 250
@@ -6552,7 +6656,8 @@ pub fn check_the_layouts() {
             fs_va: 0x60_0000_2100,
             fs_registers: 24,
             fs_prefetch: 2,
-            blend: false,
+            blend: gpfifo::draw::Blend::Off,
+            vertices: 6,
             semaphore_va: 0x20_0000_08c0,
             payload: 0xde57_0001,
         };

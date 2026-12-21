@@ -7559,7 +7559,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     let push3 = crate::dma::alloc(32768, 4096,
                                   crate::dma::Caching::Uncached,
                                   &mut mapper)?;
-    let push4 = crate::dma::alloc(4096, 4096,
+    let push4 = crate::dma::alloc(8192, 4096,
                                   crate::dma::Caching::Uncached,
                                   &mut mapper)?;
     crate::println!("    userd at {:#x}, a {} byte method buffer at {:#x}, \
@@ -7634,6 +7634,9 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                       crate::nvmmu::Aperture::SystemCoherent, true,
                       false, &mut place)
         && tables.map(SHARED_PAGE_VA + 0xA000, push4.phys,
+                      crate::nvmmu::Aperture::SystemCoherent, true,
+                      false, &mut place)
+        && tables.map(SHARED_PAGE_VA + 0xB000, push4.phys + 0x1000,
                       crate::nvmmu::Aperture::SystemCoherent, true,
                       false, &mut place);
 
@@ -8305,10 +8308,10 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         }
 
         // ---- the pane title labels ----------------------------------
-        if let Some(at) = carve.take(5 * LABEL_BYTES, 0x1000,
+        if let Some(at) = carve.take(6 * LABEL_BYTES, 0x1000,
                                      "the pane labels") {
             let mut held = true;
-            for pg in 0..((5 * LABEL_BYTES + 0xfff) / 0x1000) {
+            for pg in 0..((6 * LABEL_BYTES + 0xfff) / 0x1000) {
                 if !tables.map(LABEL_VA + pg * 0x1000,
                                at + pg * 0x1000,
                                crate::nvmmu::Aperture::Video,
@@ -8479,8 +8482,17 @@ mod shared_page {
     /// The panes' vertices, in their own page: per pane a frame, a
     /// title and an accent quad of six (x,y,r,g,b) each, then a
     /// content quad of six (x,y,u,v) - 456 bytes in a 480-byte slot.
+    /// Per pane: six chrome quads of six (x,y,r,g,b) vertices, then
+    /// two corner quads and the content and label quads of six
+    /// (x,y,u,v) each - 1104 bytes in an 1152-byte slot, five slots
+    /// and a heartbeat in two pages.
     pub const PANE_VERTS_AT: u64 = 40960;
-    pub const PANE_VERT_STRIDE: u64 = 576;
+    pub const PANE_VERT_STRIDE: u64 = 1152;
+    /// Offsets inside a slot.
+    pub const PANE_CHROME: u64 = 0;
+    pub const PANE_CORNERS: u64 = 720;
+    pub const PANE_CONTENT: u64 = 912;
+    pub const PANE_LABEL: u64 = 1008;
     /// The panes' push streams: thirty-two kibibytes from the third
     /// page on, rebuilt whole every composed frame.
     pub const PANE_PUSH_AT: u64 = 8192;
@@ -9475,7 +9487,8 @@ fn draw_a_textured_quad(card: &crate::nvidia::Card,
         descriptor_va: tex_va + 0x40200,
         descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
         tic_limit: 1,
-        blend: false,
+        blend: draw::Blend::Off,
+        vertices: 6,
         semaphore_va: memory.shared_va + shared_page::QUAD_SEMAPHORE_AT,
         payload: PAYLOAD,
     };
@@ -9565,7 +9578,8 @@ fn draw_a_textured_quad(card: &crate::nvidia::Card,
         descriptor_va: tex_va + 0x40300,
         descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
         tic_limit: 1,
-        blend: true,
+        blend: draw::Blend::Alpha,
+        vertices: 6,
         semaphore_va: memory.shared_va + shared_page::BLEND_SEMAPHORE_AT,
         payload: BLEND_PAYLOAD,
     };
@@ -9703,7 +9717,8 @@ fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
             fs_registers: crate::shaders::COL_FRAGMENT_REGISTERS,
             fs_prefetch: crate::shaders::prefetch(
                 crate::shaders::COL_FRAGMENT.len()),
-            blend: false,
+            blend: draw::Blend::Off,
+        vertices: 6,
             semaphore_va: sem_va,
             payload,
         }
@@ -9802,7 +9817,8 @@ fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
         descriptor_va: tex_va + 0x40380,
         descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
         tic_limit: 2,
-        blend: false,
+        blend: draw::Blend::Off,
+        vertices: 6,
         semaphore_va: sem_va,
         payload: 0xde57_0003,
     };
@@ -10243,6 +10259,8 @@ struct Rig {
     win_blit: [Option<(u64, u64)>; crate::window::SURFACES],
     /// The five title strips' descriptor handles.
     label_desc: [Option<u64>; 5],
+    /// The rounded corners' atlas handle.
+    corner_desc: Option<u64>,
     head: Option<u64>,
     cx: i32,
     cy: i32,
@@ -10389,6 +10407,33 @@ impl Rig {
             win_blit[i] = Some((pages_va, stage_va));
         }
 
+        // The corner atlas, TIC pool entry 15: two antialiased
+        // quarter discs, focused and not, with the chrome's own
+        // translucency already in their alpha. BGRA like everything
+        // else this compositor samples.
+        let mut corner_desc: Option<u64> = None;
+        if let Some((label_phys, label_va)) = memory.labels {
+            let at = label_phys + 5 * LABEL_BYTES;
+            let va = label_va + 5 * LABEL_BYTES;
+            let px = crate::screen::corner_pixels(
+                [[0.78, 0.34, 0.04], [0.21, 0.18, 0.15]],
+                CHROME_ALPHA);
+            let ctic = tex::tic_2d_linear_bgra(va, 24, 12, 96);
+            let mut e = [0u8; 32];
+            for (n, w) in ctic.iter().enumerate() {
+                e[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            if !crate::gsp::regs::pramin::write(card, at, &px)
+                || !crate::gsp::regs::pramin::write(
+                    card, tex_phys + 0x40000 + 15 * 32, &e)
+                || !crate::gsp::regs::pramin::write(
+                    card, tex_phys + 0x40f00, &15u32.to_le_bytes())
+            {
+                return RigBuild::Broken;
+            }
+            corner_desc = Some(0x40f00);
+        }
+
         // The title labels: five strips rendered by the console's own
         // font, uploaded once, TIC pool entries 10 through 14. The
         // text never changes, so neither do these.
@@ -10505,13 +10550,14 @@ impl Rig {
             fs_registers: crate::shaders::COL_FRAGMENT_REGISTERS,
             fs_prefetch: crate::shaders::prefetch(
                 crate::shaders::COL_FRAGMENT.len()),
-            blend: false,
+            blend: draw::Blend::Off,
+        vertices: 6,
             semaphore_va: memory.shared_va
                 + shared_page::DRAW_SEMAPHORE_AT,
             payload: 0,
         };
         let tic_limit = if memory.labels.is_some() {
-            14
+            15
         } else if memory.win_surfaces.iter().any(Option::is_some) {
             9
         } else if memory.sessions.iter().any(Option::is_some) {
@@ -10521,8 +10567,8 @@ impl Rig {
         } else {
             4
         };
-        let texq = |vb_at: u64, desc_off: u64, blend: bool,
-                    sem_at: u64| {
+        let texq = |vb_at: u64, desc_off: u64,
+                    blend: draw::Blend, sem_at: u64| {
             draw::TexturedQuad {
                 class_engine: gr_class_engine,
                 target: gpfifo::ClearTarget {
@@ -10548,6 +10594,7 @@ impl Rig {
                 descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
                 tic_limit,
                 blend,
+                vertices: 6,
                 semaphore_va: memory.shared_va + sem_at,
                 payload: 0,
             }
@@ -10566,7 +10613,8 @@ impl Rig {
         let a_acquire_payload_at = 17 + 3;
         if memory.wallpaper.is_some() {
             push_a.extend_from_slice(&draw::textured(
-                &texq(shared_page::VERTEX6_AT, 0x40b80, false,
+                &texq(shared_page::VERTEX6_AT, 0x40b80,
+                      draw::Blend::Off,
                       shared_page::DRAW_SEMAPHORE_AT)));
         } else {
             push_a.extend_from_slice(&draw::coloured(
@@ -10576,11 +10624,12 @@ impl Rig {
             &col(shared_page::VERTEX5_AT)));
         let a_payload_at = push_a.len() - 2;
         let mut push_b = draw::textured(&texq(
-            shared_page::VERTEX3_AT, 0x40b00, false,
+            shared_page::VERTEX3_AT, 0x40b00, draw::Blend::Off,
             shared_page::SCANOUT_DRAW_SEMAPHORE_AT)).to_vec();
         if mouse {
             push_b.extend_from_slice(&draw::textured(
-                &texq(shared_page::VERTEX2_AT, 0x40a00, true,
+                &texq(shared_page::VERTEX2_AT, 0x40a00,
+                      draw::Blend::Alpha,
                       shared_page::SCANOUT_DRAW_SEMAPHORE_AT)));
         }
         let b_payload_at = push_b.len() - 2;
@@ -10641,6 +10690,7 @@ impl Rig {
             win_desc,
             win_blit,
             label_desc,
+            corner_desc,
             head,
             cx: sc_w as i32 / 2,
             cy: sc_h as i32 / 2,
@@ -10696,29 +10746,20 @@ impl Rig {
         }
     }
 
-    /// A pane's geometry into its vertex slot: frame, title strip,
-    /// accent line, content - four quads, drawn in that order so
-    /// each sits over the last. The accent is the focus light: hot
-    /// pink on the pane that owns the keyboard, embers on the rest.
+    /// A pane's geometry into its vertex slot.
+    ///
+    /// Six chrome quads - the title's rounded top strip and body, the
+    /// accent seam, and three border bands that leave the content's
+    /// rectangle empty - then two corner quads, the content, and the
+    /// label. The borders are bands rather than one quad behind
+    /// everything because the content is translucent now: a frame
+    /// under it would be a second veil, and the wallpaper would stop
+    /// showing through.
     fn pane_verts(&self, at: u64, p: &Pane, focused: bool,
                   bottom_px: i32) {
+        const R: i32 = 12;
         let nx = |px: i32| px as f32 / self.sc_w as f32 * 2.0 - 1.0;
         let ny = |py: i32| py as f32 / self.sc_h as f32 * 2.0 - 1.0;
-        let quad = |at: u64, x0: i32, y0: i32, x1: i32, y1: i32,
-                    c: [f32; 3]| {
-            let (x0, y0) = (nx(x0), ny(y0));
-            let (x1, y1) = (nx(x1), ny(y1));
-            self.write_floats(at, &[
-                x0, y0, c[0], c[1], c[2],
-                x1, y0, c[0], c[1], c[2],
-                x0, y1, c[0], c[1], c[2],
-                x1, y0, c[0], c[1], c[2],
-                x1, y1, c[0], c[1], c[2],
-                x0, y1, c[0], c[1], c[2],
-            ]);
-        };
-        // The warm set: amber bar on the focused pane, ash on the
-        // rest, ember seam for the focus light.
         let (frame, title, accent) = if focused {
             ([0.14f32, 0.11, 0.08],
              [0.78f32, 0.34, 0.04],
@@ -10728,37 +10769,76 @@ impl Rig {
              [0.21f32, 0.18, 0.15],
              [0.30f32, 0.17, 0.10])
         };
-        // The frame: sides and bottom, under everything.
-        quad(at, p.x - 6, p.y - PANE_TITLE, p.x + p.w + 6,
-             p.y + p.h + 6, frame);
-        // The title strip, full width, up top.
-        quad(at + 120, p.x - 6, p.y - PANE_TITLE, p.x + p.w + 6,
-             p.y - 4, title);
-        // The accent line at the seam.
-        quad(at + 240, p.x - 6, p.y - 4, p.x + p.w + 6, p.y, accent);
-        // The label's quad: left-aligned in the strip, clipped to
-        // the pane, sampling only as much of the 512-wide strip as
-        // it shows.
+        // The six chrome quads, back to back, so one draw carries
+        // the whole frame.
+        let bands: [(i32, i32, i32, i32, [f32; 3]); 6] = [
+            // the title's top strip, short by a radius at each end
+            (p.x - 6 + R, p.y - PANE_TITLE, p.x + p.w + 6 - R,
+             p.y - PANE_TITLE + R, title),
+            // the title's body
+            (p.x - 6, p.y - PANE_TITLE + R, p.x + p.w + 6, p.y - 4,
+             title),
+            // the accent seam
+            (p.x - 6, p.y - 4, p.x + p.w + 6, p.y, accent),
+            // and three border bands around the content
+            (p.x - 6, p.y, p.x, p.y + p.h + 6, frame),
+            (p.x + p.w, p.y, p.x + p.w + 6, p.y + p.h + 6, frame),
+            (p.x, p.y + p.h, p.x + p.w, p.y + p.h + 6, frame),
+        ];
+        for (n, (x0, y0, x1, y1, c)) in bands.iter().enumerate() {
+            let (x0, y0) = (nx(*x0), ny(*y0));
+            let (x1, y1) = (nx(*x1), ny(*y1));
+            self.write_floats(
+                at + shared_page::PANE_CHROME + n as u64 * 120, &[
+                x0, y0, c[0], c[1], c[2],
+                x1, y0, c[0], c[1], c[2],
+                x0, y1, c[0], c[1], c[2],
+                x1, y0, c[0], c[1], c[2],
+                x1, y1, c[0], c[1], c[2],
+                x0, y1, c[0], c[1], c[2],
+            ]);
+        }
+        // The two top corners, from the atlas: cell 0 focused, cell 1
+        // not, and the right-hand corner mirrors u to turn the arc
+        // around. Only the top two - the bottom border is six pixels
+        // thick and a twelve-pixel radius has nowhere to live there.
+        let cell = if focused { 0.0f32 } else { 0.5 };
+        let corners: [(i32, i32, f32, f32); 2] = [
+            (p.x - 6, p.y - PANE_TITLE, cell, cell + 0.5),
+            (p.x + p.w + 6 - R, p.y - PANE_TITLE, cell + 0.5, cell),
+        ];
+        for (n, (x, y, u0, u1)) in corners.iter().enumerate() {
+            let (x0, y0) = (nx(*x), ny(*y));
+            let (x1, y1) = (nx(*x + R), ny(*y + R));
+            self.write_floats(
+                at + shared_page::PANE_CORNERS + n as u64 * 96, &[
+                x0, y0, *u0, 0.0,  x1, y0, *u1, 0.0,
+                x0, y1, *u0, 1.0,
+                x1, y0, *u1, 0.0,  x1, y1, *u1, 1.0,
+                x0, y1, *u0, 1.0,
+            ]);
+        }
+        // The label, left-aligned in the strip and clipped to it.
         let lw = (p.w - 20).clamp(0, 512);
-        let (lx0, ly0) = (nx(p.x + 10), ny(p.y - PANE_TITLE));
-        let (lx1, ly1) = (nx(p.x + 10 + lw), ny(p.y - 4));
+        let (lx0, ly0) = (nx(p.x + 10), ny(p.y - PANE_TITLE + 2));
+        let (lx1, ly1) = (nx(p.x + 10 + lw), ny(p.y - 2));
         let lu = lw as f32 / 512.0;
-        self.write_floats(at + 456, &[
+        self.write_floats(at + shared_page::PANE_LABEL, &[
             lx0, ly0, 0.0, 0.0,  lx1, ly0, lu, 0.0,  lx0, ly1, 0.0, 1.0,
             lx1, ly0, lu, 0.0,  lx1, ly1, lu, 1.0,  lx0, ly1, 0.0, 1.0,
         ]);
-        let (x0, y0) = (nx(p.x), ny(p.y));
-        let (x1, y1) = (nx(p.x + p.w), ny(p.y + p.h));
         // Texel for pixel, not stretched: the pane is a crop of its
         // surface, anchored to the cursor - a fresh canvas shows its
         // top, where the prompt is; a scrolled one tracks the text.
+        let (x0, y0) = (nx(p.x), ny(p.y));
+        let (x1, y1) = (nx(p.x + p.w), ny(p.y + p.h));
         let con_w = (self.con_pitch / 4) as f32;
         let con_h = self.con_h as f32;
         let bottom = bottom_px.clamp(p.h, self.con_h as i32) as f32;
         let u1 = (p.w as f32 / con_w).min(1.0);
         let v1 = bottom / con_h;
         let v0 = (bottom - p.h as f32) / con_h;
-        self.write_floats(at + 360, &[
+        self.write_floats(at + shared_page::PANE_CONTENT, &[
             x0, y0, 0.0, v0,  x1, y0, u1, v0,  x0, y1, 0.0, v1,
             x1, y0, u1, v0,  x1, y1, u1, v1,  x0, y1, 0.0, v1,
         ]);
@@ -10777,18 +10857,22 @@ impl Rig {
     fn background_stream(&self) -> Vec<u32> {
         if self.wallpapered {
             self.textured_stream(shared_page::VERTEX6_AT, 0x40b80,
-                                 false,
-                                 shared_page::DRAW_SEMAPHORE_AT)
+                                 crate::gsp::gpfifo::draw::Blend::Off,
+                                 6, shared_page::DRAW_SEMAPHORE_AT)
         } else {
-            self.coloured_stream(shared_page::VERTEX4_AT,
-                                 shared_page::DRAW_SEMAPHORE_AT)
+            self.coloured_stream(
+                shared_page::VERTEX4_AT, 6,
+                crate::gsp::gpfifo::draw::Blend::Off,
+                shared_page::DRAW_SEMAPHORE_AT)
         }
     }
 
     /// One coloured quad's stream, for a pane's frame. The same
     /// recipe build() cooks, reconstructed per frame because panes
     /// move and come and go.
-    fn coloured_stream(&self, vb_at: u64, sem_at: u64) -> Vec<u32> {
+    fn coloured_stream(&self, vb_at: u64, verts: u32,
+                       blend: crate::gsp::gpfifo::draw::Blend,
+                       sem_at: u64) -> Vec<u32> {
         use crate::gsp::gpfifo::{self, draw};
         draw::coloured(&draw::ColouredQuad {
             class_engine: self.gr,
@@ -10809,7 +10893,8 @@ impl Rig {
             fs_registers: crate::shaders::COL_FRAGMENT_REGISTERS,
             fs_prefetch: crate::shaders::prefetch(
                 crate::shaders::COL_FRAGMENT.len()),
-            blend: false,
+            blend,
+            vertices: verts,
             semaphore_va: self.shared_va + sem_at,
             payload: 0,
         }).to_vec()
@@ -10817,8 +10902,9 @@ impl Rig {
 
     /// One textured quad's stream, for a pane's content or the
     /// pointer.
-    fn textured_stream(&self, vb_at: u64, desc_off: u64, blend: bool,
-                       sem_at: u64) -> Vec<u32> {
+    fn textured_stream(&self, vb_at: u64, desc_off: u64,
+                       blend: crate::gsp::gpfifo::draw::Blend,
+                       verts: u32, sem_at: u64) -> Vec<u32> {
         use crate::gsp::gpfifo::{self, draw};
         draw::textured(&draw::TexturedQuad {
             class_engine: self.gr,
@@ -10845,6 +10931,7 @@ impl Rig {
             descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
             tic_limit: self.tic_limit,
             blend,
+            vertices: verts,
             semaphore_va: self.shared_va + sem_at,
             payload: 0,
         }).to_vec()
@@ -11076,6 +11163,11 @@ const PANES_MOST: usize = 5;
 const PANE_TITLE: i32 = 24;
 /// The square at the bottom-right that resizes.
 const PANE_GRIP: i32 = 28;
+/// How solid the chrome is, and the text behind it: a constant the
+/// blend unit carries, rather than anything the pixels know. Slight,
+/// because a terminal that is hard to read is a worse terminal.
+const CHROME_ALPHA: f32 = 0.92;
+const CONTENT_ALPHA: f32 = 0.88;
 const PANE_MIN_W: i32 = 320;
 const PANE_MIN_H: i32 = 200;
 
@@ -11300,6 +11392,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         // last stream reports the payload; the ones before write a
         // harmless zero to the same word first, as push B always
         // did.
+        use crate::gsp::gpfifo::draw::Blend;
         let panes: Vec<Pane> = PANES.lock().clone();
         let shown = panes.len().min(PANES_MOST);
         if shown == 0 {
@@ -11328,12 +11421,23 @@ fn the_resident_desktop(rig: &mut Rig) {
                 n => rig.session_desc.get(n - 1).copied().flatten()
                     .unwrap_or(0x40b00),
             };
-            for part in [at, at + 120, at + 240] {
-                push.extend_from_slice(&rig.coloured_stream(
-                    part, shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+            // The whole frame in one draw - six quads, thirty-six
+            // vertices - then the corners, the content and the
+            // label. Four draws a pane, in the pane's own order, so
+            // one window laid over another still covers it.
+            push.extend_from_slice(&rig.coloured_stream(
+                at + shared_page::PANE_CHROME, 36,
+                Blend::Constant(CHROME_ALPHA),
+                shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+            if let Some(cdesc) = rig.corner_desc {
+                push.extend_from_slice(&rig.textured_stream(
+                    at + shared_page::PANE_CORNERS, cdesc,
+                    Blend::Alpha, 12,
+                    shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
             }
             push.extend_from_slice(&rig.textured_stream(
-                at + 360, desc, false,
+                at + shared_page::PANE_CONTENT, desc,
+                Blend::Constant(CONTENT_ALPHA), 6,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
             // The title text, blended over the strip.
             let label = match p.session as usize {
@@ -11343,13 +11447,14 @@ fn the_resident_desktop(rig: &mut Rig) {
             };
             if let Some(ldesc) = rig.label_desc[label] {
                 push.extend_from_slice(&rig.textured_stream(
-                    at + 456, ldesc, true,
+                    at + shared_page::PANE_LABEL, ldesc,
+                    Blend::Alpha, 6,
                     shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
             }
         }
         if rig.mouse {
             push.extend_from_slice(&rig.textured_stream(
-                shared_page::VERTEX2_AT, 0x40a00, true,
+                shared_page::VERTEX2_AT, 0x40a00, Blend::Alpha, 6,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
         }
         // The heartbeat dot, bottom-left, over everything: 8 pixels
@@ -11376,7 +11481,8 @@ fn the_resident_desktop(rig: &mut Rig) {
                 x0, y1, c[0], c[1], c[2],
             ]);
             push.extend_from_slice(&rig.coloured_stream(
-                hb_at, shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+                hb_at, 6, Blend::Off,
+                shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
         }
         let report_at = push.len() - 2;
         push[report_at] = payload;
@@ -12029,7 +12135,8 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
                 descriptor_va: tex_va + 0x40a00,
                 descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
                 tic_limit: 3,
-                blend: true,
+                blend: draw::Blend::Alpha,
+        vertices: 6,
                 semaphore_va: memory.shared_va
                     + shared_page::SCANOUT_DRAW_SEMAPHORE_AT,
                 payload: 0,
