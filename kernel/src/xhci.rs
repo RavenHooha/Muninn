@@ -1346,8 +1346,19 @@ impl Xhci {
             });
         }
         self.doorbell(dev.slot, dci);
-        let e = self.await_transfer(dev.slot, dci, 2000)?;
+        let Some(e) = self.await_transfer(dev.slot, dci, 2000) else {
+            // Said aloud rather than swallowed: a bulk endpoint that
+            // stops answering is the difference between "ls printed
+            // nothing" and knowing why. One line per timeout, and the
+            // timeout is two seconds, so this cannot flood anything.
+            crate::serial_println!("  xhci: bulk on slot {} endpoint {} \
+                gave no completion in 2000 ms ({} bytes asked)",
+                dev.slot, dci, len);
+            return None;
+        };
         if e.code() != 1 && e.code() != 13 {
+            crate::serial_println!("  xhci: bulk on slot {} endpoint {} \
+                completed with code {}", dev.slot, dci, e.code());
             return None;
         }
         Some(len - e.residue().min(len))

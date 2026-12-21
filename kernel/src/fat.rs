@@ -205,7 +205,20 @@ impl Fat {
         let mut out = Vec::new();
         let mut buf = alloc::vec![0u8; self.cluster_bytes()];
         let mut c = cluster;
+        // Bounded, like the free-cluster walk below: a chain that
+        // cycles - a corrupt table entry, or one misread in flight -
+        // would otherwise walk forever, and this walk runs while the
+        // caller holds the USB stack's lock, so forever here is a
+        // machine that looks dead: no cursor, no keys, no frames. No
+        // real directory has sixty-five thousand clusters.
+        let mut steps = 0u32;
         loop {
+            steps += 1;
+            if steps > 65536 {
+                crate::serial_println!("  fat: a directory chain walked \
+                    65536 clusters without ending - cyclic, abandoned");
+                break;
+            }
             if !self.read_cluster(dev, c, &mut buf) {
                 break;
             }
