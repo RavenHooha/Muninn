@@ -11601,18 +11601,28 @@ fn the_resident_desktop(rig: &mut Rig) {
                 shared_page::VERTEX2_AT, 0x40a00, Blend::Alpha, 6,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
         }
-        // The heartbeat dot, bottom-left, over everything: 8 pixels
-        // square, ember one second and teal the next.
+        // The heartbeat, bottom-left, over everything: a second of
+        // ember, a second of teal, forever.
+        //
+        // It was eight dark pixels at first, which is no use to
+        // anybody: a diagnostic that has to be hunted for cannot be
+        // read at a glance across a room, and reading it at a glance
+        // is its entire job. Twenty-eight pixels of a bright colour
+        // instead - still nothing on a screen this size, and
+        // impossible to miss.
         {
             let hb_at = shared_page::PANE_VERTS_AT
                 + PANES_MOST as u64 * shared_page::PANE_VERT_STRIDE;
             let c = if beat_phase {
-                [0.55f32, 0.16, 0.30]
+                // Neon pink, then neon green - the wallpaper's own
+                // two colours, and nothing else on this desktop is
+                // either of them.
+                [1.0f32, 0.11, 0.66]
             } else {
-                [0.14f32, 0.42, 0.40]
+                [0.22f32, 1.0, 0.27]
             };
-            let (x0, y0, x1, y1) = (4, rig.sc_h as i32 - 12, 12,
-                                    rig.sc_h as i32 - 4);
+            let (x0, y0, x1, y1) = (14, rig.sc_h as i32 - 42, 42,
+                                    rig.sc_h as i32 - 14);
             let nx = |px: i32| px as f32 / rig.sc_w as f32 * 2.0 - 1.0;
             let ny = |py: i32| py as f32 / rig.sc_h as f32 * 2.0 - 1.0;
             let (x0, y0, x1, y1) = (nx(x0), ny(y0), nx(x1), ny(y1));
