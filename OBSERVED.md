@@ -1360,3 +1360,41 @@ sampling a staging surface the copy engine refills every frame is
 indistinguishable from a window sampling the console itself, which is
 the point. What remains is to never stop: the loop still ends at
 frame 1650, and the next rung is the compositor as a resident thread.
+
+## The desktop grows windows, then terminals (2026-12-21, builds b5964cd through ac66524)
+
+In one night the resident desktop went from a fixed rectangle to a
+small windowing system: panes that move by their title strip, resize
+by their corner grip, raise on click, and crop their surface texel
+for pixel instead of stretching it - and then sessions, where a new
+pane stops being a mirror and becomes its own terminal: a Screen
+drawn over heap pages the GPU samples, a shell thread bound to it,
+prints routed by the calling thread's terminal number, and keys
+pumped by the compositor to whichever pane is on top. Closing a pane
+detaches; reopening reattaches, text and all. The boot slimmed to
+match: every glass-painting proof now rides behind `gpu booter 0
+full`, and a plain boot's first GPU pixel is the wallpaper.
+
+Two lessons worth the price of their boots:
+
+**A crop must follow the cursor.** The first session panes were
+black, and the transcript showed their shells alive and prompting
+the whole time - the viewport was bottom-anchored and a fresh
+canvas's two lines of text sat at the top, just out of frame. The
+witness that settled it was not a probe but the transcript: output
+routing and display are separate questions, and the log answers one
+while the glass answers the other.
+
+**Resizing by scaling is not resizing.** Stretching the whole
+console into a smaller quad shrank the text with it; the fix was to
+stop pretending a pane is a picture of a terminal and let it be a
+viewport onto one. The difference between the two is the difference
+between a demo and a tool.
+
+Also pinned: a step bound is not a cycle detector (65536 successful
+reads is eight minutes of apparent freeze - the tortoise and hare
+cost one table read per two clusters and answer immediately); a
+check table that silently drops records undercounts exactly when the
+system grows (ROOM 160 to 256 took the verdict from 152 to 176 with
+no code made better); and the compositor can indict a held lock from
+the glass, because composing does not need the lock being held.
