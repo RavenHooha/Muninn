@@ -96,6 +96,7 @@ WANTED = [
     "VirtualFree",
     "muninn_window",
     "muninn_key", "muninn_mouse", "muninn_log",
+    "muninn_net_watch", "muninn_net_rearm", "muninn_net_event",
     "SwitchToThread",
     "muninn_glyph",
     "muninn_dispatch",

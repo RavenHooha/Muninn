@@ -264,6 +264,11 @@ for c in cmds:
         monitor(c[4:])
         pump(1)
         continue
+    # wait:N - let N seconds pass, reading what comes back; for a program
+    # that has to talk to the network before there is anything to see.
+    if c.startswith("wait:"):
+        pump(float(c[5:]))
+        continue
     s.sendall(c.encode() + b"\r")
     pump(6 if c.startswith(("contend", "chase")) else 2)
 

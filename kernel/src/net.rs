@@ -1325,6 +1325,40 @@ pub fn tcp_recv(which: usize, into: &mut [u8]) -> usize {
     take
 }
 
+/// How much a connection has waiting, and whether it is established and
+/// whether the other end has finished - without taking anything. Pumps
+/// the card first, because nothing else does: a program that only ever
+/// asks "is there anything" must be what moves the bytes in.
+pub fn tcp_ready(which: usize) -> (usize, bool, bool) {
+    pump();
+    tcp_tick();
+    let table = TCP.lock();
+    match table.get(which) {
+        Some(c) if c.used => (
+            c.inbox.len(),
+            c.state == State::Established,
+            c.their_fin || c.reset || c.state == State::Closed,
+        ),
+        _ => (0, false, true),
+    }
+}
+
+/// What a connection has waiting, copied out and left in place.
+pub fn tcp_peek(which: usize, into: &mut [u8]) -> usize {
+    pump();
+    tcp_tick();
+    let table = TCP.lock();
+    let Some(c) = table.get(which) else { return 0 };
+    if !c.used {
+        return 0;
+    }
+    let take = c.inbox.len().min(into.len());
+    for (k, b) in c.inbox.iter().take(take).enumerate() {
+        into[k] = *b;
+    }
+    take
+}
+
 /// Whether the other end has finished sending and we have read it all.
 pub fn tcp_finished(which: usize) -> bool {
     let table = TCP.lock();

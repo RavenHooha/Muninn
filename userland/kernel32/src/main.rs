@@ -2904,6 +2904,7 @@ const SYS_KEY: u64 = 30;
 const SYS_MOUSE: u64 = 50;
 const SYS_LIBRARY: u64 = 51;
 const SYS_LOG: u64 = 52;
+const SYS_SOCKREADY: u64 = 53;
 const SYS_TRUNCATE: u64 = 31;
 const SYS_GLYPH: u64 = 32;
 const SYS_REST: u64 = 33;

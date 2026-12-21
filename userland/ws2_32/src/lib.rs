@@ -22,6 +22,82 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
 }
 
+// The shim's own functions, which no Windows import library knows -
+// named straight into the DLL the loader resolves against.
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn muninn_net_watch(socket: u64, window: u64, message: u32, events: u32);
+    fn muninn_net_rearm(socket: u64);
+    fn muninn_log(text: *const u8, len: u64);
+}
+
+/// A line on the log: parts, with a number after each part that has one.
+fn say(parts: &[&[u8]], numbers: &[u64]) {
+    let mut line = [0u8; 256];
+    let mut n = 0;
+    let mut put = |b: &[u8]| {
+        for &c in b {
+            if n < line.len() {
+                line[n] = c;
+                n += 1;
+            }
+        }
+    };
+    put(b"ws2_32: ");
+    for (i, part) in parts.iter().enumerate() {
+        put(part);
+        if let Some(&v) = numbers.get(i) {
+            let mut d = [0u8; 20];
+            let mut k = d.len();
+            let mut v = v;
+            loop {
+                k -= 1;
+                d[k] = b'0' + (v % 10) as u8;
+                v /= 10;
+                if v == 0 { break; }
+            }
+            put(&d[k..]);
+        }
+    }
+    unsafe { muninn_log(line.as_ptr(), n as u64) };
+}
+
+const SYS_SOCKREADY: u64 = 53;
+
+/// A system call with a fourth argument, in r10.
+unsafe fn call_four(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let out: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => out,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    out
+}
+const WOULD_BLOCK: u64 = u64::MAX - 1;
+const WSAEWOULDBLOCK: u32 = 10035;
+
+/// Sockets a program has made non-blocking - by FIONBIO, or by asking
+/// for events, which on Windows makes a socket non-blocking as a side
+/// effect. By the socket's slot, which is its low byte.
+static mut NONBLOCKING: [bool; 256] = [false; 256];
+
+fn nonblocking(s: usize) -> bool {
+    unsafe { (&raw const NONBLOCKING as *const bool).add(s & 0xFF).read() }
+}
+
+fn set_nonblocking(s: usize, on: bool) {
+    unsafe { (&raw mut NONBLOCKING as *mut bool).add(s & 0xFF).write(on) }
+}
+
 // The calls this library is made of.
 const SYS_SOCKET: u64 = 39;
 const SYS_CONNECT: u64 = 40;
@@ -177,9 +253,17 @@ pub unsafe extern "win64" fn connect(s: usize, name: *const c_void, length: i32)
         return failed(WSAEINVAL);
     };
     let address = u32::from_be_bytes(ip) as u64;
+    say(&[b"connect to ", b".", b".", b".", b" port "],
+        &[ip[0] as u64, ip[1] as u64, ip[2] as u64, ip[3] as u64, port as u64]);
     match unsafe { call(SYS_CONNECT, s as u64, address, port as u64) } {
-        REFUSED => failed(WSAECONNREFUSED),
-        _ => 0,
+        REFUSED => {
+            say(&[b"connect refused"], &[]);
+            failed(WSAECONNREFUSED)
+        }
+        _ => {
+            say(&[b"connected"], &[]);
+            0
+        }
     }
 }
 
@@ -233,21 +317,26 @@ pub extern "win64" fn send(s: usize, buffer: *const u8, length: i32, _flags: i32
     if buffer.is_null() || length < 0 {
         return failed(WSAEINVAL);
     }
-    match unsafe { call(SYS_SEND, s as u64, buffer as u64, length as u64) } {
+    let sent = unsafe { call(SYS_SEND, s as u64, buffer as u64, length as u64) };
+    match sent {
         REFUSED => failed(WSAENETDOWN),
         n => n as i32,
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn recv(s: usize, buffer: *mut u8, length: i32, _flags: i32) -> i32 {
+pub extern "win64" fn recv(s: usize, buffer: *mut u8, length: i32, flags: i32) -> i32 {
     if buffer.is_null() || length < 0 {
         return failed(WSAEINVAL);
     }
-    match unsafe { call(SYS_RECV, s as u64, buffer as u64, length as u64) } {
+    // Having received, the program may be told about the next data.
+    unsafe { muninn_net_rearm(s as u64) };
+    const MSG_PEEK: i32 = 2;
+    let wait = (if nonblocking(s) { 1 } else { 0 }) | (if flags & MSG_PEEK != 0 { 2 } else { 0 });
+    let got = unsafe { call_four(SYS_RECV, s as u64, buffer as u64, length as u64, wait) };
+    match got {
+        WOULD_BLOCK => failed(WSAEWOULDBLOCK),
         REFUSED => failed(WSAENETDOWN),
-        // Zero is the other end having finished, which is what a
-        // program reads as the end of the stream.
         n => n as i32,
     }
 }
@@ -575,7 +664,22 @@ pub extern "win64" fn __WSAFDIsSet(_s: usize, _set: *const c_void) -> i32 {
 /// Non-blocking mode is accepted and not honoured, which is said here
 /// rather than discovered: every socket blocks.
 #[unsafe(no_mangle)]
-pub extern "win64" fn ioctlsocket(_s: usize, _command: i32, _argument: *mut u32) -> i32 {
+pub unsafe extern "win64" fn ioctlsocket(s: usize, command: i32, argument: *mut u32) -> i32 {
+    const FIONBIO: i32 = 0x8004_667Eu32 as i32;
+    const FIONREAD: i32 = 0x4004_667F;
+    if argument.is_null() {
+        return failed(WSAEINVAL);
+    }
+    unsafe {
+        match command {
+            FIONBIO => set_nonblocking(s, argument.read_unaligned() != 0),
+            FIONREAD => {
+                let state = call(SYS_SOCKREADY, s as u64, 0, 0);
+                argument.write_unaligned((state & 0xFFFF_FFFF) as u32);
+            }
+            _ => {}
+        }
+    }
     0
 }
 
@@ -805,9 +909,15 @@ pub unsafe extern "win64" fn getnameinfo(
 /// so that PuTTY reports a connection failure rather than calling
 /// through a pointer that was never set.
 #[unsafe(no_mangle)]
-pub extern "win64" fn WSAAsyncSelect(_socket: usize, _window: *mut c_void, _message: u32, _events: i32) -> i32 {
-    WSASetLastError(WSAEOPNOTSUPP);
-    -1
+pub extern "win64" fn WSAAsyncSelect(socket: usize, window: *mut c_void, message: u32, events: i32) -> i32 {
+    // Asking for events makes the socket non-blocking, as on Windows;
+    // the events themselves are delivered by user32's message loop
+    // from the table the shim keeps.
+    set_nonblocking(socket, true);
+    say(&[b"socket ", b" tells window ", b" message ", b" events "],
+        &[socket as u64 & 0xFF, window as u64 & 0xFF, message as u64, events as u64]);
+    unsafe { muninn_net_watch(socket as u64, window as u64, message, events as u32) };
+    0
 }
 
 /// The compiler lowers a copy to `memcpy`, and there is no C runtime
@@ -818,6 +928,20 @@ pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut 
         let mut i = 0;
         while i < n {
             dst.add(i).write_volatile(src.add(i).read_volatile());
+            i += 1;
+        }
+    }
+    dst
+}
+
+/// Zeroing a buffer is a `memset`, and there is no C runtime under this
+/// library to provide one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, n: usize) -> *mut u8 {
+    unsafe {
+        let mut i = 0;
+        while i < n {
+            dst.add(i).write_volatile(value as u8);
             i += 1;
         }
     }

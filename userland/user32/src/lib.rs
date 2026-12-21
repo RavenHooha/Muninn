@@ -94,6 +94,7 @@ unsafe extern "system" {
     fn muninn_mouse() -> u64;
     fn SwitchToThread() -> i32;
     fn muninn_log(text: *const u8, len: u64);
+    fn muninn_net_event(out: *mut u64) -> u64;
     fn GetStdHandle(which: u32) -> Handle;
     fn WriteFile(
         file: Handle, buf: *const u8, len: u32, wrote: *mut u32,
@@ -835,7 +836,10 @@ unsafe fn next_message(msg: *mut Msg) -> bool {
 
         let key = muninn_key();
         if key != 0 {
-            let code = (key & 0xFFFF_FFFF) as u32;
+            // Return is a carriage return to a Windows program; the
+            // kernel's keyboard says line feed, which is what a console
+            // wants. A dialog waiting for Enter waited forever on 10.
+            let code = match (key & 0xFFFF_FFFF) as u32 { 10 => 13, c => c };
             (*msg).window = input_window(key >> 32);
             if code == CLOSE_CODE {
                 (*msg).message = WM_CLOSE;
@@ -852,6 +856,17 @@ unsafe fn next_message(msg: *mut Msg) -> bool {
         // window is dirty, and putting it first would starve
         // everything else.
         if mouse_message(msg) {
+            return true;
+        }
+
+        // A socket the program asked to hear about, through
+        // WSAAsyncSelect: the window and message it named.
+        let mut event = [0u64; 4];
+        if muninn_net_event(event.as_mut_ptr()) != 0 {
+            (*msg).window = event[0] as Handle;
+            (*msg).message = event[1] as u32;
+            (*msg).wparam = event[2] as usize;
+            (*msg).lparam = event[3] as isize;
             return true;
         }
 
@@ -915,8 +930,17 @@ pub unsafe extern "win64" fn PeekMessageA(
         // work here either way - nothing is queued, the state is asked
         // afresh each time - so the flag changes nothing and is not
         // pretended to.
-        let _ = remove;
-        next_message(msg) as i32
+        // PM_REMOVE is bit 0. Without it the message is looked at and
+        // left where it was - PuTTY's main loop asks "is there anything?"
+        // this way before it waits, and a look that took the message
+        // lost whichever one was next, at random: sometimes a paint,
+        // sometimes the network telling it GitHub had answered.
+        let got = next_message(msg);
+        if got && remove & 1 == 0 {
+            PENDING = msg.read();
+            PENDING_IS = true;
+        }
+        got as i32
     }
 }
 
@@ -978,6 +1002,15 @@ pub unsafe extern "win64" fn DispatchMessageA(msg: *const Msg) -> isize {
             let f: extern "win64" fn(Handle, u32, usize, u32) =
                 core::mem::transmute((*msg).lparam);
             f((*msg).window, WM_TIMER, (*msg).wparam, extras::ticks());
+            return 0;
+        }
+        // A dialog's window has no procedure of the program's: on
+        // Windows its own class procedure and its controls take what
+        // is sent to it. A program that dispatches to a modeless dialog
+        // without asking IsDialogMessage first - PuTTY does, for its
+        // host-key prompt - still gets its clicks and keys handled.
+        if dialog::dialog_of_window((*msg).window).is_some() {
+            dialog::IsDialogMessageA((*msg).window, msg);
             return 0;
         }
         let Some(i) = window_index((*msg).window) else { return 0 };

@@ -305,6 +305,43 @@ pub fn recv(which: usize, into: &mut [u8], ms: u64) -> Option<usize> {
     }
 }
 
+/// What a socket has for its owner right now: bytes waiting, whether it
+/// is connected, whether the other end has finished. None for a handle
+/// that is not a live socket of this process.
+pub fn ready(which: usize) -> Option<(usize, bool, bool)> {
+    let (stream, link, owner) = {
+        let table = TABLE.lock();
+        let s = table.get(which)?;
+        if !s.used {
+            return None;
+        }
+        (s.stream, s.link, s.owner)
+    };
+    if owner != whose() {
+        return None;
+    }
+    if !stream || link == usize::MAX {
+        return Some((0, false, false));
+    }
+    Some(crate::net::tcp_ready(link))
+}
+
+/// The bytes a stream socket has waiting, copied and left there.
+pub fn peek(which: usize, into: &mut [u8]) -> Option<usize> {
+    let (stream, link) = {
+        let table = TABLE.lock();
+        let s = table.get(which)?;
+        if !s.used || s.owner != whose() {
+            return None;
+        }
+        (s.stream, s.link)
+    };
+    if !stream || link == usize::MAX {
+        return Some(0);
+    }
+    Some(crate::net::tcp_peek(link, into))
+}
+
 /// Who the other end is, for a program that asks.
 pub fn peer(which: usize) -> Option<([u8; 4], u16)> {
     let table = TABLE.lock();

@@ -258,6 +258,12 @@ pub const SYS_LIBRARY: u64 = 51;
 /// that must never land in its output, which may be a pipe someone is
 /// hashing.
 pub const SYS_LOG: u64 = 52;
+/// A socket's readiness, taking nothing: bit 63 set when the handle is
+/// a live socket, bit 62 when connected, bit 61 when the other end has
+/// finished, and the bytes waiting in the low 32.
+pub const SYS_SOCKREADY: u64 = 53;
+/// What a non-blocking receive returns when there is nothing yet.
+pub const WOULD_BLOCK: u64 = u64::MAX - 1;
 
 /// What a registry call is given. Laid out so that `advapi32` can build
 /// one without the kernel knowing anything about `HKEY`.
@@ -707,6 +713,13 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_MODULE => crate::process::module_at(r.rdi).map_or(0, |m| m.base),
         SYS_LIBRARY => library_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_LOG => log_line(r.rdi, r.rsi),
+        SYS_SOCKREADY => match crate::socket::slot(r.rdi).and_then(crate::socket::ready) {
+            Some((waiting, connected, finished)) => {
+                1 << 63 | (connected as u64) << 62 | (finished as u64) << 61
+                    | (waiting as u64 & 0xFFFF_FFFF)
+            }
+            None => 0,
+        },
 
         SYS_SOCKET => match crate::socket::open(r.rdi != 0) {
             Some(which) => crate::socket::handle_of(which),
@@ -734,10 +747,26 @@ extern "C" fn dispatch(r: &mut Regs) {
         },
         SYS_RECV => match crate::socket::slot(r.rdi) {
             Some(which) if crate::user::writable(r.rsi, r.rdx) => {
-                let into = unsafe {
-                    core::slice::from_raw_parts_mut(r.rsi as *mut u8, r.rdx as usize)
-                };
-                crate::socket::recv(which, into, 30_000).map_or(REFUSED, |n| n as u64)
+                // r10 = 1 asks not to wait: nothing there yet is
+                // WOULD_BLOCK, not a half-minute pause in a program's
+                // message loop.
+                // r10 bit 0: do not wait. Bit 1: peek - copy what is
+                // there and leave it, which is MSG_PEEK.
+                let no_wait = r.r10 & 1 != 0;
+                let peek = r.r10 & 2 != 0;
+                if no_wait && matches!(crate::socket::ready(which), Some((0, _, false))) {
+                    WOULD_BLOCK
+                } else {
+                    let into = unsafe {
+                        core::slice::from_raw_parts_mut(r.rsi as *mut u8, r.rdx as usize)
+                    };
+                    if peek {
+                        crate::socket::peek(which, into).map_or(REFUSED, |n| n as u64)
+                    } else {
+                        let wait = if no_wait { 0 } else { 30_000 };
+                        crate::socket::recv(which, into, wait).map_or(REFUSED, |n| n as u64)
+                    }
+                }
             }
             _ => REFUSED,
         },

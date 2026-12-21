@@ -1698,3 +1698,126 @@ pub extern "win64" fn LocaleNameToLCID(_name: *const u16, _flags: u32) -> u32 { 
 /// the program is narrowing the search, never widening it.
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetDefaultDllDirectories(_flags: u32) -> i32 { 1 }
+
+// ---- sockets that tell a window when they are ready --------------------
+//
+// WSAAsyncSelect, the GUI way of waiting on a network: a program names a
+// socket, a window, a message and the events it cares about, and Winsock
+// posts that message when one happens. Here the table lives in this
+// shim, because both ws2_32 (which fills it) and user32 (which delivers
+// from it) sit on this shim and on nothing of each other. user32's
+// message loop asks for the next event; this asks the kernel how each
+// watched socket stands and turns changes into events with Windows'
+// rules: connect and write once, read again only after the program has
+// received, close once.
+
+const FD_READ: u32 = 1;
+const FD_WRITE: u32 = 2;
+const FD_CONNECT: u32 = 16;
+const FD_CLOSE: u32 = 32;
+
+#[derive(Clone, Copy)]
+struct Watch {
+    socket: u64,
+    window: u64,
+    message: u32,
+    events: u32,
+    told_connect: bool,
+    told_write: bool,
+    read_armed: bool,
+    told_close: bool,
+}
+
+const MAX_WATCHES: usize = 16;
+static mut WATCHES: [Option<Watch>; MAX_WATCHES] = [None; MAX_WATCHES];
+
+/// Watches a socket for a window, or stops watching it when events and
+/// message are both zero. The flags start over, as Windows does on a
+/// new WSAAsyncSelect.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn muninn_net_watch(socket: u64, window: u64, message: u32, events: u32) {
+    unsafe {
+        let table = &raw mut WATCHES as *mut Option<Watch>;
+        let mut free = None;
+        // A connection is announced once in its life: asking again for
+        // events re-announces write and read readiness, as on Windows,
+        // but not the connect.
+        let mut told_connect = false;
+        for i in 0..MAX_WATCHES {
+            match *table.add(i) {
+                Some(w) if w.socket == socket => {
+                    told_connect = w.told_connect;
+                    *table.add(i) = None;
+                    free = Some(i);
+                    break;
+                }
+                None if free.is_none() => free = Some(i),
+                _ => {}
+            }
+        }
+        if events == 0 && message == 0 {
+            return;
+        }
+        if let Some(i) = free {
+            *table.add(i) = Some(Watch {
+                socket, window, message, events,
+                told_connect, told_write: false, read_armed: true, told_close: false,
+            });
+        }
+    }
+}
+
+/// The program received from a socket, so the next data may be told.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn muninn_net_rearm(socket: u64) {
+    unsafe {
+        let table = &raw mut WATCHES as *mut Option<Watch>;
+        for i in 0..MAX_WATCHES {
+            if let Some(w) = &mut *table.add(i) {
+                if w.socket == socket {
+                    w.read_armed = true;
+                }
+            }
+        }
+    }
+}
+
+/// The next socket event, as the window, message, wParam (the socket)
+/// and lParam (the event, no error) to post. Zero when there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn muninn_net_event(out: *mut u64) -> u64 {
+    unsafe {
+        let table = &raw mut WATCHES as *mut Option<Watch>;
+        for i in 0..MAX_WATCHES {
+            let Some(w) = &mut *table.add(i) else { continue };
+            let state = call(SYS_SOCKREADY, w.socket, 0, 0);
+            if state >> 63 == 0 {
+                continue;
+            }
+            let connected = state >> 62 & 1 != 0;
+            let finished = state >> 61 & 1 != 0;
+            let waiting = state & 0xFFFF_FFFF;
+            let event = if connected && w.events & FD_CONNECT != 0 && !w.told_connect {
+                w.told_connect = true;
+                FD_CONNECT
+            } else if connected && w.events & FD_WRITE != 0 && !w.told_write {
+                w.told_write = true;
+                FD_WRITE
+            } else if waiting > 0 && w.events & FD_READ != 0 && w.read_armed {
+                w.read_armed = false;
+                FD_READ
+            } else if finished && waiting == 0 && w.events & FD_CLOSE != 0 && !w.told_close {
+                w.told_close = true;
+                FD_CLOSE
+            } else {
+                continue;
+            };
+            out.write(w.window);
+            out.add(1).write(w.message as u64);
+            out.add(2).write(w.socket);
+            out.add(3).write(event as u64);
+            return 1;
+        }
+        0
+    }
+}

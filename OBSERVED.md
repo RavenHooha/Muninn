@@ -1494,3 +1494,44 @@ Not testable in QEMU, which has no compositor: everything about panes,
 focus and surfaces. In QEMU, keys reach PuTTY's dialog through the
 fallback path - Escape cancels it, and typing `host` put it in the Host
 Name field.
+
+## PuTTY talks SSH to GitHub (2026-12-21)
+
+`PUTTY.EXE -ssh -l git github.com` in QEMU: PuTTY resolves the name,
+connects to port 22, exchanges versions, runs the key exchange, verifies
+GitHub's host key and shows the prompt with GitHub's published ED25519
+fingerprint, `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`
+(`docs/putty-github-host-key-2026-12-21.png`). Tab and Enter accept it;
+PuTTY switches to the negotiated keys, asks for the user-auth service
+over the encrypted channel, and GitHub answers that it takes public
+keys only - which PuTTY reports exactly as it does on Windows
+(`docs/putty-github-auth-2026-12-21.png`). Every byte after the
+key exchange was encrypted and decrypted correctly here.
+
+What it took:
+
+- WSAAsyncSelect. A kernel call reports a socket's readiness without
+  taking anything (SYS_SOCKREADY); the shim keeps the table of watched
+  sockets, because ws2_32 fills it and user32 delivers from it and
+  neither imports the other; user32's message loop posts the program's
+  own message with Windows' rules - connect once, write once, read again
+  only after a recv, close once. recv grew a non-blocking mode and a
+  real MSG_PEEK.
+- PeekMessage with PM_NOREMOVE removed the message anyway. PuTTY's main
+  loop looks before it waits, so whichever message was next was lost at
+  random - in two runs of three, the one saying GitHub had answered.
+  The handshake stalled after one read and the cause looked like
+  timing until every send and receive was narrated and the read never
+  came.
+- A multi-line read-only EDIT holds the host-key text, and PuTTY sizes
+  it by EM_GETLINECOUNT; answering 0 made it two pixels tall. Edits and
+  statics now wrap, and a control holds 512 bytes of text, not 128.
+- PuTTY dispatches to its modeless host-key dialog without asking
+  IsDialogMessage; DispatchMessage to a dialog's window now goes to the
+  dialog manager, as a dialog's own class procedure would take it.
+- Return reached Windows programs as a line feed (10); it is 13.
+
+Not yet: PuTTY's terminal window is made with a nonsense size (its font
+measurement is wrong somewhere) and has not been seen drawing a session,
+since GitHub ends the conversation at authentication. A server that asks
+for a password would show it.

@@ -111,9 +111,14 @@ const BS_AUTORADIOBUTTON: u32 = 9;
 
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_DISABLED: u32 = 0x0800_0000;
+const ES_MULTILINE: u32 = 0x0004;
+const ES_READONLY: u32 = 0x0800;
+const EM_GETLINECOUNT: u32 = 0x00BA;
 const WS_TABSTOP: u32 = 0x0001_0000;
 
-const TEXT_MAX: usize = 128;
+/// Room for a control's text. 128 cut PuTTY's host-key warning off at
+/// its third line; a static control holding a paragraph is ordinary.
+const TEXT_MAX: usize = 512;
 const MAX_CONTROLS: usize = 192;
 const MAX_DIALOGS: usize = 4;
 const MAX_ITEMS: usize = 512;
@@ -620,6 +625,78 @@ fn box_(dc: Handle, l: i32, t: i32, r: i32, b: i32, colour: u32) {
     }
 }
 
+/// Text in a box: a new line at each line feed (carriage returns are
+/// dropped), and long lines broken at the last space that fits - or mid
+/// word, for a word longer than the box. Stops at the box's bottom edge,
+/// keeping at least the first line, so a paragraph never spills over
+/// the controls below it.
+#[allow(clippy::too_many_arguments)]
+fn write_wrapped(dc: Handle, x: i32, y: i32, w: i32, h: i32, text: &[u8], len: usize,
+                 colour: u32, char_w: i32, line_h: i32) {
+    wrap(Some(dc), x, y, w, h, text, len, colour, char_w, line_h);
+}
+
+/// How many lines text makes in a box of a given width - the number a
+/// multi-line edit reports for EM_GETLINECOUNT, from the same wrapping
+/// that draws it, so a program that sizes the box by the count gets a
+/// box the text fits.
+fn wrapped_lines(w: i32, text: &[u8], len: usize, char_w: i32) -> i32 {
+    wrap(None, 0, 0, w, i32::MAX / 4, text, len, 0, char_w, 1).max(1)
+}
+
+/// The wrapping itself: draws when given a device context, and returns
+/// the rows it used either way.
+#[allow(clippy::too_many_arguments)]
+fn wrap(dc: Option<Handle>, x: i32, y: i32, w: i32, h: i32, text: &[u8], len: usize,
+        colour: u32, char_w: i32, line_h: i32) -> i32 {
+    let cols = (w / char_w.max(1)).max(1) as usize;
+    let mut row = 0i32;
+    let mut put = |piece: &[u8], row: &mut i32| -> bool {
+        let at = y + *row * line_h;
+        if *row > 0 && at + line_h > y + h.max(line_h) {
+            return false;
+        }
+        if let Some(dc) = dc {
+            write(dc, x, at, piece, piece.len(), colour);
+        }
+        *row += 1;
+        true
+    };
+    let text = &text[..len.min(text.len())];
+    for raw_line in text.split(|&b| b == b'\n') {
+        let mut line = [0u8; TEXT_MAX];
+        let mut n = 0;
+        for &b in raw_line {
+            if b != b'\r' && n < TEXT_MAX {
+                line[n] = b;
+                n += 1;
+            }
+        }
+        let mut rest = &line[..n];
+        if rest.is_empty() {
+            row += 1;
+            continue;
+        }
+        while !rest.is_empty() {
+            if rest.len() <= cols {
+                if !put(rest, &mut row) {
+                    return row;
+                }
+                break;
+            }
+            let cut = rest[..=cols].iter().rposition(|&b| b == b' ').filter(|&k| k > 0).unwrap_or(cols);
+            if !put(&rest[..cut], &mut row) {
+                return row;
+            }
+            rest = &rest[cut..];
+            while rest.first() == Some(&b' ') {
+                rest = &rest[1..];
+            }
+        }
+    }
+    row
+}
+
 fn write(dc: Handle, x: i32, y: i32, text: &[u8], len: usize, colour: u32) {
     unsafe {
         SetTextColor(dc, colour);
@@ -743,6 +820,20 @@ fn paint(d: usize) {
                         }
                     }
                 }
+                CLASS_EDIT if c.style & ES_MULTILINE != 0 => {
+                    // A box of text, wrapped and top-aligned; a read-only
+                    // one is the dialog's colour and has no caret, as
+                    // Windows draws the box PuTTY puts a host key in.
+                    let read_only = c.style & ES_READONLY != 0;
+                    box_(dc, c.x, c.y, c.x + c.w, c.y + c.h,
+                         if read_only { FACE } else { FIELD });
+                    if !read_only {
+                        edge(dc, c.x, c.y, c.w, c.h,
+                             if focused { FOCUS_EDGE } else { SHADOW });
+                    }
+                    write_wrapped(dc, c.x + 2, c.y + 2, c.w - 4, c.h - 4,
+                                  &shown.0, shown.1, ink, base_x, line);
+                }
                 CLASS_EDIT => {
                     box_(dc, c.x, c.y, c.x + c.w, c.y + c.h, FIELD);
                     edge(dc, c.x, c.y, c.w, c.h,
@@ -820,9 +911,11 @@ fn paint(d: usize) {
                     edge(dc, c.x, c.y, c.w, c.h, SHADOW);
                 }
                 _ => {
-                    // Static text, which is most of a dialog.
+                    // Static text, which is most of a dialog: wrapped at
+                    // the control's width, broken where the text breaks.
                     let _ = HILIGHT;
-                    write(dc, c.x, c.y, &shown.0, shown.1, ink);
+                    write_wrapped(dc, c.x, c.y, c.w, c.h, &shown.0, shown.1,
+                                  ink, base_x, line);
                 }
             }
         }
@@ -1534,6 +1627,8 @@ pub fn pump(d: usize) -> bool {
             let code = (ch & 0xFFFF_FFFF) as u32;
             // Asked to close: what a dialog does with that is Cancel.
             let code = if code == crate::CLOSE_CODE { 0x1B } else { code };
+            // The same Return translation as the message loop's.
+            let code = if code == 10 { 13 } else { code };
             if key(d, code) {
                 dirty = true;
             }
@@ -1816,6 +1911,16 @@ pub fn control_message(i: usize, message: u32, wparam: usize,
             }
         }
         match message {
+            EM_GETLINECOUNT => {
+                let (style, w, text, len) = with_control(i, |c| (c.style, c.w, c.text, c.len))
+                    .unwrap_or((0, 0, [0; TEXT_MAX], 0));
+                if style & ES_MULTILINE == 0 {
+                    1
+                } else {
+                    let (char_w, _) = cell(core::ptr::null_mut());
+                    wrapped_lines(w - 4, &text, len, char_w) as isize
+                }
+            }
             BM_GETCHECK =>
                 with_control(i, |c| c.checked as isize).unwrap_or(0),
             BM_SETCHECK => {
@@ -2241,7 +2346,9 @@ pub fn message_box(text: &[u8]) -> i32 {
                 run += 1;
             }
         }
-        let lines = lines.max(1);
+        // One more than the hard count: the static control wraps at word
+        // boundaries, which can take a line more than cutting at WRAP.
+        let lines = lines.max(1) + 1;
         let width = (4 * longest as i32 + 24).clamp(120, 4 * WRAP as i32 + 24) as u16;
         let text_h = (8 * lines as i32 + 4) as u16;
         let button_y = text_h + 12;
@@ -2287,10 +2394,9 @@ pub fn message_box(text: &[u8]) -> i32 {
                 run = 0;
                 continue;
             }
-            if run == WRAP {
-                put16(b, &mut at, b'\n' as u16);
-                run = 0;
-            }
+            // No breaks of its own: the static control wraps at word
+            // boundaries. Breaking here at a fixed column cut words in
+            // half, "publ" / "ickey".
             put16(b, &mut at, c as u16);
             run += 1;
         }
