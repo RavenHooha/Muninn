@@ -64,7 +64,13 @@ pub fn parse(bytes: Vec<u8>) -> Option<Shim> {
         return None;
     }
     let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if count == 0 || count > 256 || bytes.len() < HEADER + count * ENTRY {
+    // As many as the table the shim's linker script reserves can hold:
+    // 0x8000 bytes, the same number as TABLE_SIZE in tools/mkshim.py
+    // and `. += 0x8000` in userland/kernel32/link.ld. It was a bare 256
+    // here, which the shim passed the day it learned what PuTTY asks
+    // for, and the only symptom was "no kernel32 shim".
+    const TABLE_SIZE: usize = 0x8000;
+    if count == 0 || HEADER + count * ENTRY > TABLE_SIZE || bytes.len() < HEADER + count * ENTRY {
         return None;
     }
     let mut exports = Vec::new();
@@ -90,12 +96,18 @@ pub fn load() -> bool {
     let Some(bytes) = crate::vfs::read("KERNEL32.SHM") else {
         return false;
     };
+    let size = bytes.len();
     match parse(bytes) {
         Some(shim) => {
             *LOADED.lock() = Some(shim);
             true
         }
-        None => false,
+        None => {
+            crate::serial_println!(
+                "  KERNEL32.SHM is there ({} bytes) but its table was refused - \
+                 bad magic, no exports, or more than the table can hold", size);
+            false
+        }
     }
 }
 

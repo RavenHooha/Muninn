@@ -18,7 +18,8 @@ SECTIONS {
        113 and was reached - the tool said so rather than writing past
        the end, which is the only reason that was a one-line fix instead
        of a morning. The number must match TABLE_SIZE in mkshim.py;
-       there is no third place that knows it. */
+       the kernel's win32.rs checks a count against the same
+       0x8000 when it reads the table, so that is the third place. */
     __shim_table = .;
     . += 0x8000;
 

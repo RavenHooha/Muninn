@@ -20,6 +20,8 @@ unsafe extern "system" {
     fn SetLastError(code: u32);
     fn QueryPerformanceCounter(out: *mut u64) -> i32;
     fn GetSystemTimeAsFileTime(out: *mut u64);
+    fn GetProcessHeap() -> *mut c_void;
+    fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
 }
 
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -733,4 +735,169 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
         }
     }
     0
+}
+
+// ---- security identifiers and descriptors ----------------------------
+//
+// There is one user here and nothing checks who owns what, so a SID is
+// a record with the shape Windows gives it and a descriptor is a struct
+// whose fields are filled in as asked. Programs build these to hand to
+// CreateNamedPipe or SetSecurityInfo, which here accept anything; the
+// building has to work so that the program reaches the call.
+
+/// A SID: revision, sub-authority count, a six-byte authority, then
+/// the sub-authorities. Eight bytes plus four per sub-authority.
+fn sid_length(sub_count: u8) -> u32 {
+    8 + 4 * sub_count as u32
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn AllocateAndInitializeSid(
+    authority: *const [u8; 6], count: u8,
+    s0: u32, s1: u32, s2: u32, s3: u32, s4: u32, s5: u32, s6: u32, s7: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        if authority.is_null() || out.is_null() || count > 8 {
+            SetLastError(87);
+            return 0;
+        }
+        let bytes = sid_length(count) as usize;
+        let sid = HeapAlloc(GetProcessHeap(), 0x08, bytes) as *mut u8;
+        if sid.is_null() {
+            SetLastError(8);
+            return 0;
+        }
+        sid.write(1);
+        sid.add(1).write(count);
+        core::ptr::copy_nonoverlapping(authority as *const u8, sid.add(2), 6);
+        let subs = [s0, s1, s2, s3, s4, s5, s6, s7];
+        for (n, v) in subs.iter().take(count as usize).enumerate() {
+            (sid.add(8 + 4 * n) as *mut u32).write_unaligned(*v);
+        }
+        out.write(sid as *mut c_void);
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetLengthSid(sid: *const u8) -> u32 {
+    unsafe {
+        if sid.is_null() {
+            return 0;
+        }
+        sid_length(sid.add(1).read())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CopySid(room: u32, into: *mut u8, sid: *const u8) -> i32 {
+    unsafe {
+        if sid.is_null() || into.is_null() {
+            SetLastError(87);
+            return 0;
+        }
+        let n = GetLengthSid(sid);
+        if n > room {
+            SetLastError(122);
+            return 0;
+        }
+        core::ptr::copy_nonoverlapping(sid, into, n as usize);
+        1
+    }
+}
+
+/// SECURITY_DESCRIPTOR in its absolute form: revision, a spare byte,
+/// control flags, then owner, group, SACL and DACL pointers.
+#[repr(C)]
+struct SecurityDescriptor {
+    revision: u8,
+    sbz1: u8,
+    control: u16,
+    owner: *mut c_void,
+    group: *mut c_void,
+    sacl: *mut c_void,
+    dacl: *mut c_void,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn InitializeSecurityDescriptor(
+    sd: *mut SecurityDescriptor, revision: u32,
+) -> i32 {
+    unsafe {
+        if sd.is_null() || revision != 1 {
+            SetLastError(87);
+            return 0;
+        }
+        sd.write(SecurityDescriptor {
+            revision: 1,
+            sbz1: 0,
+            control: 0,
+            owner: core::ptr::null_mut(),
+            group: core::ptr::null_mut(),
+            sacl: core::ptr::null_mut(),
+            dacl: core::ptr::null_mut(),
+        });
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetSecurityDescriptorDacl(
+    sd: *mut SecurityDescriptor, present: i32, dacl: *mut c_void, defaulted: i32,
+) -> i32 {
+    unsafe {
+        if sd.is_null() {
+            SetLastError(87);
+            return 0;
+        }
+        const SE_DACL_PRESENT: u16 = 0x0004;
+        const SE_DACL_DEFAULTED: u16 = 0x0008;
+        (*sd).control &= !(SE_DACL_PRESENT | SE_DACL_DEFAULTED);
+        if present != 0 {
+            (*sd).control |= SE_DACL_PRESENT;
+            (*sd).dacl = dacl;
+            if defaulted != 0 {
+                (*sd).control |= SE_DACL_DEFAULTED;
+            }
+        } else {
+            (*sd).dacl = core::ptr::null_mut();
+        }
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetSecurityDescriptorOwner(
+    sd: *mut SecurityDescriptor, owner: *mut c_void, defaulted: i32,
+) -> i32 {
+    unsafe {
+        if sd.is_null() {
+            SetLastError(87);
+            return 0;
+        }
+        const SE_OWNER_DEFAULTED: u16 = 0x0001;
+        (*sd).owner = owner;
+        if defaulted != 0 {
+            (*sd).control |= SE_OWNER_DEFAULTED;
+        } else {
+            (*sd).control &= !SE_OWNER_DEFAULTED;
+        }
+        1
+    }
+}
+
+/// The older form of key enumeration: the name and its room, nothing
+/// else. The same walk as RegEnumKeyExA with the rest left out.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegEnumKeyA(
+    key: usize, index: u32, name: *mut u8, room: u32,
+) -> i32 {
+    unsafe {
+        let mut length = room;
+        RegEnumKeyExA(key, index, name, &mut length, core::ptr::null_mut(),
+                      core::ptr::null_mut(), core::ptr::null_mut(),
+                      core::ptr::null_mut())
+    }
 }

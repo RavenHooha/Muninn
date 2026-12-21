@@ -1982,9 +1982,31 @@ fn stand_in_for(lower: &str) -> Option<alloc::string::String> {
 }
 
 pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Library> {
+    // At start, libraries go one after another in the window set aside
+    // for them, which is mapped as a whole once their total is known.
+    let mut next = PE_DLLS;
+    let mut in_the_window = |span: u64| -> Option<u64> {
+        if next + span > PE_DLLS + PE_DLL_WINDOW {
+            return None;
+        }
+        let base = next;
+        next += span;
+        Some(base)
+    };
+    gather_libraries_with(imports, &[], &mut in_the_window)
+}
+
+/// The libraries a set of imports needs - and the libraries those need,
+/// and so on - read from the disk and given bases by `place`, skipping
+/// any whose names are in `already`. Nothing is copied into memory yet;
+/// that is `place_libraries`.
+pub fn gather_libraries_with(
+    imports: &[crate::pe::Import],
+    already: &[alloc::string::String],
+    place: &mut dyn FnMut(u64) -> Option<u64>,
+) -> alloc::vec::Vec<Library> {
     let mut out: alloc::vec::Vec<Library> = alloc::vec::Vec::new();
     let mut missing_libraries: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
-    let mut next = PE_DLLS;
 
     // A worklist rather than one pass over the program's imports, because
     // a library has imports of its own and they are not the program's.
@@ -2015,6 +2037,7 @@ pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Librar
         // program asked for.
         let wanted = stand_in_for(&lower).unwrap_or(imp.library.clone());
         if out.iter().any(|l| l.name.eq_ignore_ascii_case(&wanted))
+            || already.iter().any(|n| n.eq_ignore_ascii_case(&wanted))
             || missing_libraries.iter().any(|n| n.eq_ignore_ascii_case(&wanted))
         {
             continue;
@@ -2041,12 +2064,12 @@ pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Librar
             continue;
         }
         let span = (image.size_in_memory as u64).next_multiple_of(0x1000);
-        if next + span > PE_DLLS + PE_DLL_WINDOW {
+        let Some(base) = place(span) else {
             crate::serial_println!("  no room left for {}", imp.library);
             continue;
-        }
+        };
         crate::serial_println!("  {} at {:#x}, {} export(s), {} byte(s)",
-                               imp.library, next, image.exports.len(), span);
+                               imp.library, base, image.exports.len(), span);
         // Whatever this library imports from, added to the list - minus
         // anything already there, which the loop's own check handles.
         for of_its_own in image.imports.iter() {
@@ -2056,9 +2079,8 @@ pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Librar
             name: imp.library.clone(),
             bytes,
             image,
-            base: next,
+            base,
         });
-        next += span;
     }
     if !missing_libraries.is_empty() {
         crate::serial_println!("  it wants {} librar{} that are not here:",
@@ -2093,14 +2115,32 @@ pub unsafe fn place_libraries(libs: &[Library]) {
     // Written down before anything is copied, so that a fault while
     // placing one is still walkable.
     if let Some(process) = crate::process::current() {
+        // Into the first free slots, not the first slots: a library
+        // loaded at run time joins the ones from the start.
         let mut modules = process.modules.lock();
-        for (slot, lib) in modules.iter_mut().zip(libs.iter()) {
-            *slot = crate::process::Module {
+        let mut free = modules.iter_mut().filter(|m| m.base == 0);
+        for lib in libs.iter() {
+            if let Some(slot) = free.next() {
+                *slot = crate::process::Module {
+                    base: lib.base,
+                    size: lib.image.size_in_memory,
+                    functions_rva: lib.image.functions_rva,
+                    functions_size: lib.image.functions_size,
+                };
+            }
+        }
+        drop(modules);
+        let mut libraries = process.libraries.lock();
+        for lib in libs.iter() {
+            libraries.push(crate::process::Loaded {
+                name: lib.name.clone(),
                 base: lib.base,
-                size: lib.image.size_in_memory,
-                functions_rva: lib.image.functions_rva,
-                functions_size: lib.image.functions_size,
-            };
+                exports: lib.image.exports.iter().map(|e| crate::pe::Export {
+                    name: e.name.clone(),
+                    ordinal: e.ordinal,
+                    rva: e.rva,
+                }).collect(),
+            });
         }
     }
     for lib in libs {
@@ -2147,6 +2187,7 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                     .find(|l| l.name.eq_ignore_ascii_case(&from))
                     .and_then(|l| l.lookup(&imp.name, None));
                 match from_library
+                    .or_else(|| export_in_library(&from, &imp.name))
                     .or_else(|| crate::win32::with(|s| s.find(&imp.name)).flatten())
                 {
                     Some(address) => {
@@ -2186,6 +2227,74 @@ pub unsafe fn place_libraries(libs: &[Library]) {
 /// which has not started when it is written - so there is nobody to own
 /// it and no moment at which freeing it would be safe without a handshake
 /// that would cost more than the sixteen bytes.
+/// A function by name in a library this process already has, by the
+/// library's name - how a library placed later finds one placed before.
+fn export_in_library(library: &str, name: &str) -> Option<u64> {
+    let process = crate::process::current()?;
+    let held = process.libraries.lock();
+    let lib = held.iter().find(|l| l.name.eq_ignore_ascii_case(library))?;
+    lib.exports.iter().find(|e| e.name == name).map(|e| lib.base + e.rva as u64)
+}
+
+/// The bare file name a program asked for: no directory, and the
+/// stand-in this system uses for it, if it has one.
+fn library_file_name(asked: &str) -> alloc::string::String {
+    let bare = asked.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(asked);
+    let lower = bare.to_ascii_lowercase();
+    let mut name = stand_in_for(&lower).unwrap_or_else(|| alloc::string::String::from(bare));
+    if !name.contains('.') {
+        name.push_str(".dll");
+    }
+    name
+}
+
+/// Where a library this process already has is based, by name.
+pub fn library_named(asked: &str) -> Option<u64> {
+    let process = crate::process::current()?;
+    let name = library_file_name(asked);
+    let held = process.libraries.lock();
+    held.iter().find(|l| l.name.eq_ignore_ascii_case(&name)).map(|l| l.base)
+}
+
+/// A library a running program asks for by name: the one it already
+/// has, or one read from the disk now, placed in memory the process
+/// grows into, with its own imports resolved. The program's shim runs
+/// the library's DllMain afterwards; the kernel only puts it there.
+pub fn load_library_now(asked: &str) -> Option<u64> {
+    if let Some(base) = library_named(asked) {
+        return Some(base);
+    }
+    let process = crate::process::current()?;
+    let name = library_file_name(asked);
+    let already: alloc::vec::Vec<alloc::string::String> = {
+        let held = process.libraries.lock();
+        held.iter().map(|l| l.name.clone()).collect()
+    };
+    let want = crate::pe::Import {
+        library: name.clone(),
+        name: alloc::string::String::new(),
+        slot_rva: 0,
+    };
+    // Each library goes wherever the process can grow, since a library
+    // is relocated to wherever it lands anyway.
+    let mut grown = |span: u64| -> Option<u64> {
+        let at = alloc(span);
+        if at == 0 { None } else { Some(at) }
+    };
+    let libs = gather_libraries_with(core::slice::from_ref(&want), &already, &mut grown);
+    let base = libs.iter().find(|l| l.name.eq_ignore_ascii_case(&name))?.base;
+    unsafe { place_libraries(&libs) };
+    Some(base)
+}
+
+/// A function by name in a library this process has, by its base.
+pub fn export_address(base: u64, name: &str) -> Option<u64> {
+    let process = crate::process::current()?;
+    let held = process.libraries.lock();
+    let lib = held.iter().find(|l| l.base == base)?;
+    lib.exports.iter().find(|e| e.name == name).map(|e| lib.base + e.rva as u64)
+}
+
 struct ThreadStart {
     process: *mut crate::process::Process,
     entry: u64,

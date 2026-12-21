@@ -251,6 +251,13 @@ pub const SYS_REGISTRY: u64 = 49;
 /// which buttons are down, as one packed word. Zero when the program
 /// has no window on the glass or the pointer is elsewhere.
 pub const SYS_MOUSE: u64 = 50;
+/// Libraries at run time: 0 loads one by name (or finds it), 1 finds
+/// one by name without loading, 2 finds a function by name in one.
+pub const SYS_LIBRARY: u64 = 51;
+/// A line for the serial log and nothing else: a program's diagnostic
+/// that must never land in its output, which may be a pipe someone is
+/// hashing.
+pub const SYS_LOG: u64 = 52;
 
 /// What a registry call is given. Laid out so that `advapi32` can build
 /// one without the kernel knowing anything about `HKEY`.
@@ -696,6 +703,8 @@ extern "C" fn dispatch(r: &mut Regs) {
         SYS_UNWIND => unwind_one(r.rdi, r.rsi, r.rdx),
         SYS_SELF => crate::thread::current_slot() as u64 + 1,
         SYS_MODULE => crate::process::module_at(r.rdi).map_or(0, |m| m.base),
+        SYS_LIBRARY => library_call(r.rdi, r.rsi, r.rdx, r.r10),
+        SYS_LOG => log_line(r.rdi, r.rsi),
 
         SYS_SOCKET => match crate::socket::open(r.rdi != 0) {
             Some(which) => crate::socket::handle_of(which),
@@ -1289,6 +1298,47 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
 }
 
 /// The window calls, which are one system call with an operation.
+/// A string a program handed over, if the memory is its to read.
+fn user_text(at: u64, len: u64) -> Option<alloc::string::String> {
+    if len == 0 || len > 260 || !crate::user::readable(at, len) {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) };
+    core::str::from_utf8(bytes).ok().map(alloc::string::String::from)
+}
+
+/// Libraries by name, at run time. Zero is "no" throughout: a library
+/// not on the disk, a name not exported, memory not the caller's.
+fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
+    match what {
+        0 => match user_text(a, b) {
+            Some(name) => crate::user::load_library_now(&name).unwrap_or(0),
+            None => 0,
+        },
+        1 => match user_text(a, b) {
+            Some(name) => crate::user::library_named(&name).unwrap_or(0),
+            None => 0,
+        },
+        2 => match user_text(b, c) {
+            Some(name) => crate::user::export_address(a, &name).unwrap_or(0),
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// A program's line for the log. Trailing line ends are dropped; the
+/// text is shown indented the way the kernel's own lines are.
+fn log_line(at: u64, len: u64) -> u64 {
+    if len == 0 || len > 1024 || !crate::user::readable(at, len) {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) };
+    let text = core::str::from_utf8(bytes).unwrap_or("(not text)");
+    crate::serial_println!("  {}", text.trim_end_matches(['\r', '\n']));
+    1
+}
+
 fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
     match what {
         // Make one. `a` and `b` are where, `c` packs the size.
@@ -1298,6 +1348,7 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             };
             let width = (c & 0xFFFF) as usize;
             let height = (c >> 16) as usize;
+            crate::serial_println!("  window asked: {}x{} at {},{}", width, height, a, b);
             let Some(handle) =
                 crate::window::create(process.id, a as usize, b as usize, width, height)
             else {
@@ -1337,6 +1388,11 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             None => REFUSED,
         },
         2 => {
+            // Said on the serial line because a program with a window and
+            // no console output is otherwise silent from the outside, and
+            // "did it get as far as showing something" is the first
+            // question about one.
+            crate::serial_println!("  window {} {}", a, if b != 0 { "shown" } else { "hidden" });
             crate::window::show(a as usize, b != 0);
             0
         }

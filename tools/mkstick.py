@@ -17,7 +17,7 @@ looking right on a fixture. So this builds all of them on purpose:
 Layout mirrors what Windows produces: 512-byte sectors, 4 KiB clusters,
 32 reserved sectors, two copies of the table.
 """
-import io, struct, sys
+import io, os, struct, sys
 
 PATH = sys.argv[1] if len(sys.argv) > 1 else "target/muninn-stick.img"
 SECTOR, SPC, RESERVED, FATS = 512, 8, 32, 2
@@ -173,6 +173,17 @@ autorun = (
     b"# that QEMU exits instead of waiting at a prompt nobody is at.\r\n"
     b"poweroff\r\n"
 )
+# An experiment can say what the emulator runs instead - commands
+# separated by semicolons in MUNINN_AUTORUN - which is how a downloaded
+# program gets started in QEMU without anyone at the prompt. Without
+# poweroff at the end, QEMU stays up until the tool that started it
+# ends it.
+if os.environ.get("MUNINN_AUTORUN"):
+    autorun = (
+        b"# The emulator's own, from MUNINN_AUTORUN, written by tools/mkstick.py.\r\n"
+        + b"".join(c.strip().encode("ascii") + b"\r\n"
+                   for c in os.environ["MUNINN_AUTORUN"].split(";") if c.strip())
+    )
 
 
 def add(entry):

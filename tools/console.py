@@ -215,7 +215,10 @@ def pump(seconds):
 # and the rest halted - a perfectly finished boot that the harness had
 # given up on. The measurements are worth the minutes; a timeout that
 # looks like a crash is not.
-end = time.time() + 300
+# A program started from AUTORUN.TXT that never returns - a GUI program
+# at its dialog, say - means no prompt; MUNINN_PROMPT_WAIT shortens the
+# wait for one so the run ends with whatever the program said.
+end = time.time() + float(os.environ.get("MUNINN_PROMPT_WAIT", "300"))
 while b"muninn>" not in out and time.time() < end:
     pump(0.5)
 
@@ -237,9 +240,28 @@ def sendkeys(spec):
         pump(0.15)
     m.close()
 
+def monitor(line):
+    """One command to QEMU's own monitor - `screendump <file>` is the
+    one that matters: what the guest has on the glass, which the serial
+    line cannot say, written as a PPM."""
+    try:
+        m = socket.create_connection(("127.0.0.1", MONITOR), timeout=2)
+    except OSError:
+        out.extend(b"\n[monitor unreachable]\n")
+        return
+    m.settimeout(1)
+    time.sleep(0.2)
+    m.sendall(line.encode() + b"\n")
+    time.sleep(1.0)
+    m.close()
+
 for c in cmds:
     if c.startswith("key:"):
         sendkeys(c[4:])
+        pump(1)
+        continue
+    if c.startswith("mon:"):
+        monitor(c[4:])
         pump(1)
         continue
     s.sendall(c.encode() + b"\r")

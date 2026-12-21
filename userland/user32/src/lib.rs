@@ -93,6 +93,7 @@ unsafe extern "system" {
     pub(crate) fn muninn_key() -> u64;
     fn muninn_mouse() -> u64;
     fn SwitchToThread() -> i32;
+    fn muninn_log(text: *const u8, len: u64);
     fn GetStdHandle(which: u32) -> Handle;
     fn WriteFile(
         file: Handle, buf: *const u8, len: u32, wrote: *mut u32,
@@ -258,6 +259,19 @@ pub unsafe extern "win64" fn CreateWindowExA(
     _param: *mut c_void,
 ) -> Handle {
     unsafe {
+        // A child of a dialog is one of its controls, not a window of
+        // its own. (WS_CHILD is 0x40000000; the menu argument is the
+        // control's id for a child.)
+        if _style & 0x4000_0000 != 0 && !_parent.is_null() {
+            let control = dialog::create_control(
+                _parent, class_name, _window_name, _style, x, y, width, height,
+                _menu as usize as u16);
+            if !control.is_null() {
+                return control;
+            }
+        }
+        say(&[b"window of class ", cstr(class_name), b" ", b"x"],
+            &[i64::MIN, i64::MIN, width as i64, height as i64]);
         // `CW_USEDEFAULT` is 0x80000000, which as a signed integer is
         // the most negative one there is - and it means "you decide".
         // Written as a cast rather than a negated literal, because the
@@ -373,6 +387,58 @@ pub(crate) fn first_window() -> Handle {
 }
 
 /// Where the pointer is right now, as the kernel packs it.
+/// A line on the program's console about something structural - a
+/// window made, a dialog begun or ended - so that a program with no
+/// console output of its own still leaves a trail. Each part is
+/// followed by the number at its index, if there is one.
+pub(crate) fn say(parts: &[&[u8]], numbers: &[i64]) {
+    let mut line = [0u8; 512];
+    let mut n = 0;
+    let mut put = |b: &[u8]| {
+        for &c in b {
+            if n < line.len() {
+                line[n] = c;
+                n += 1;
+            }
+        }
+    };
+    put(b"user32: ");
+    for (i, part) in parts.iter().enumerate() {
+        put(part);
+        if i < numbers.len() && numbers[i] != i64::MIN {
+            let mut digits = [0u8; 21];
+            let mut k = digits.len();
+            let mut v = numbers[i].unsigned_abs();
+            loop {
+                k -= 1;
+                digits[k] = b'0' + (v % 10) as u8;
+                v /= 10;
+                if v == 0 { break; }
+            }
+            if numbers[i] < 0 {
+                k -= 1;
+                digits[k] = b'-';
+            }
+            put(&digits[k..]);
+        }
+    }
+    unsafe { muninn_log(line.as_ptr(), n as u64) };
+}
+
+/// A NUL-terminated byte string, for `say`; an atom shows as one.
+pub(crate) unsafe fn cstr<'a>(p: *const u8) -> &'a [u8] {
+    unsafe {
+        if p.is_null() || (p as usize) <= 0xFFFF {
+            return b"(atom)";
+        }
+        let mut n = 0;
+        while n < 64 && p.add(n).read() != 0 {
+            n += 1;
+        }
+        core::slice::from_raw_parts(p, n)
+    }
+}
+
 pub(crate) fn pointer_now() -> u64 {
     unsafe { muninn_mouse() }
 }
@@ -419,6 +485,9 @@ pub unsafe extern "win64" fn DestroyWindow(window: Handle) -> i32 {
     if unsafe { dialog::destroy_window(window) } {
         return 1;
     }
+    if unsafe { dialog::destroy_control(window) } {
+        return 1;
+    }
     // Any other window goes when the process does. Destroying one while
     // the program still has its buffer mapped would leave it writing to
     // frames that had been handed to something else, which is worse
@@ -446,6 +515,16 @@ pub struct Rect {
 /// relative to its window and does not know where on the screen it is.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetClientRect(window: Handle, into: *mut Rect) -> i32 {
+    if let Some((_, _, w, h)) = dialog::control_rect(window) {
+        if into.is_null() { return 0; }
+        unsafe {
+            (*into).left = 0;
+            (*into).top = 0;
+            (*into).right = w;
+            (*into).bottom = h;
+        }
+        return 1;
+    }
     unsafe {
         let Some(i) = window_index(window) else { return 0 };
         if into.is_null() {
@@ -465,6 +544,16 @@ pub unsafe extern "win64" fn GetClientRect(window: Handle, into: *mut Rect) -> i
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetWindowRect(window: Handle, into: *mut Rect) -> i32 {
+    if let Some((x, y, w, h)) = dialog::control_rect(window) {
+        if into.is_null() { return 0; }
+        unsafe {
+            (*into).left = x;
+            (*into).top = y;
+            (*into).right = x + w;
+            (*into).bottom = y + h;
+        }
+        return 1;
+    }
     unsafe { GetClientRect(window, into) }
 }
 
@@ -603,6 +692,7 @@ static QUIT_CODE: AtomicU32 = AtomicU32::new(0);
 
 /// `MSG`, in the layout a program compiles against.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Msg {
     pub window: Handle,
     pub message: u32,
@@ -674,8 +764,20 @@ pub(crate) unsafe fn mouse_message(msg: *mut Msg) -> bool {
 /// a window that needs painting. A paint comes last because it is the
 /// one that is always available once a window is dirty - putting it
 /// first would starve the others.
+/// A message a wait found and set aside for the next call.
+static mut PENDING_IS: bool = false;
+static mut PENDING: Msg = Msg {
+    window: core::ptr::null_mut(), message: 0, wparam: 0, lparam: 0,
+    time: 0, x: 0, y: 0, private: 0,
+};
+
 unsafe fn next_message(msg: *mut Msg) -> bool {
     unsafe {
+        if PENDING_IS {
+            PENDING_IS = false;
+            msg.write(PENDING);
+            return true;
+        }
         core::ptr::write_bytes(msg as *mut u8, 0, core::mem::size_of::<Msg>());
 
         if QUITTING.load(Ordering::Relaxed) {
@@ -710,21 +812,6 @@ unsafe fn next_message(msg: *mut Msg) -> bool {
             return true;
         }
 
-        // A timer that has come due, before the repaint for the same
-        // reason: a paint is always available, and a program that
-        // paints on a timer would otherwise never hear it.
-        if let Some((window, id, proc_)) = extras::due_timer() {
-            (*msg).message = WM_TIMER;
-            (*msg).window = if window == usize::MAX {
-                core::ptr::null_mut()
-            } else {
-                (WINDOW_MARK | window) as Handle
-            };
-            (*msg).wparam = id;
-            (*msg).lparam = proc_ as isize;
-            return true;
-        }
-
         // Dialogs paint themselves; their windows have no procedure to
         // offer WM_PAINT to.
         dialog::repaint_dirty();
@@ -739,6 +826,24 @@ unsafe fn next_message(msg: *mut Msg) -> bool {
                 (*msg).window = (WINDOW_MARK | i) as Handle;
                 return true;
             }
+        }
+
+        // A timer that has come due - after the paint, as Windows
+        // orders them: a paint is owed only while a window is dirty,
+        // and a timer that fires every few milliseconds would otherwise
+        // be answered forever ahead of a dialog that has never been
+        // drawn. That is what PuTTY's timer window did to its own
+        // configuration box.
+        if let Some((window, id, proc_)) = extras::due_timer() {
+            (*msg).message = WM_TIMER;
+            (*msg).window = if window == usize::MAX {
+                core::ptr::null_mut()
+            } else {
+                (WINDOW_MARK | window) as Handle
+            };
+            (*msg).wparam = id;
+            (*msg).lparam = proc_ as isize;
+            return true;
         }
 
         // Nothing to report, so let something else run.
@@ -909,16 +1014,24 @@ pub unsafe extern "win64" fn SendMessageA(
 /// either way rather than blocking forever.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn MsgWaitForMultipleObjects(
-    _count: u32, _handles: *const Handle, _all: i32, _millis: u32, _mask: u32,
+    count: u32, _handles: *const Handle, _all: i32, _millis: u32, _mask: u32,
 ) -> u32 {
     unsafe {
         let mut msg = Msg {
             window: core::ptr::null_mut(), message: 0, wparam: 0, lparam: 0,
             time: 0, x: 0, y: 0, private: 0,
         };
-        // WAIT_OBJECT_0 + count would mean "a message"; with no handles
-        // to count that is zero, and WAIT_TIMEOUT otherwise.
-        if next_message(&mut msg) { 0 } else { 0x102 }
+        // WAIT_OBJECT_0 + count means "a message". The message found
+        // here is kept for the PeekMessage that follows, since a wait
+        // only looks: before this it was taken and dropped, and the
+        // program's own loop never saw it.
+        if next_message(&mut msg) {
+            PENDING_IS = true;
+            PENDING = msg;
+            count
+        } else {
+            0x102
+        }
     }
 }
 
@@ -930,33 +1043,36 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     // A library that panics has no caller to tell. Spinning here would
     // hang the program that loaded it with nothing to say why - the
     // dialog manager did exactly that once, and it took a run with
-    // narration on both sides to find. So it says where, on the
-    // program's own console, and ends the program with a number no
-    // program uses for itself.
-    unsafe {
-        let out = GetStdHandle(0xFFFF_FFF5);
-        let mut wrote = 0u32;
-        let mut put = |bytes: &[u8]| {
-            WriteFile(out, bytes.as_ptr(), bytes.len() as u32, &mut wrote,
-                      core::ptr::null_mut());
-        };
-        put(b"  user32 panicked");
-        if let Some(at) = info.location() {
-            put(b" at ");
-            put(at.file().as_bytes());
-            put(b":");
-            let mut digits = [0u8; 10];
-            let mut n = at.line();
-            let mut k = digits.len();
-            loop {
-                k -= 1;
-                digits[k] = b'0' + (n % 10) as u8;
-                n /= 10;
-                if n == 0 { break; }
+    // narration on both sides to find. So it says where, on the log,
+    // and ends the program with a number no program uses for itself.
+    let mut line = [0u8; 512];
+    let mut n = 0;
+    let mut put = |b: &[u8]| {
+        for &c in b {
+            if n < line.len() {
+                line[n] = c;
+                n += 1;
             }
-            put(&digits[k..]);
         }
-        put(b"\n");
+    };
+    put(b"user32 panicked");
+    if let Some(at) = info.location() {
+        put(b" at ");
+        put(at.file().as_bytes());
+        put(b":");
+        let mut digits = [0u8; 10];
+        let mut v = at.line();
+        let mut k = digits.len();
+        loop {
+            k -= 1;
+            digits[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 { break; }
+        }
+        put(&digits[k..]);
+    }
+    unsafe {
+        muninn_log(line.as_ptr(), n as u64);
         ExitProcess(101)
     }
 }

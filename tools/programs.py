@@ -117,6 +117,7 @@ LIBRARIES = [
     # dialogs. Each answers with a state that is true here rather than
     # with a failure - see the files themselves.
     ("imm32", "x86_64-pc-windows-msvc", "imm32.dll", "IMM32.DLL"),
+    ("comctl32", "x86_64-pc-windows-msvc", "comctl32.dll", "COMCTL32.DLL"),
     ("ole32", "x86_64-pc-windows-msvc", "ole32.dll", "OLE32.DLL"),
     ("shell32", "x86_64-pc-windows-msvc", "shell32.dll", "SHELL32.DLL"),
     ("comdlg32", "x86_64-pc-windows-msvc", "comdlg32.dll",

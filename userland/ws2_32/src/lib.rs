@@ -656,3 +656,170 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
         core::hint::spin_loop();
     }
 }
+
+// ---- addresses as text, and the one notification PuTTY lives by --------
+
+const WSAEFAULT: u32 = 10014;
+const WSAEAFNOSUPPORT: u32 = 10047;
+const WSAEOPNOTSUPP: u32 = 10045;
+
+/// Four decimal groups of an IPv4 address, dotted, into a buffer; the
+/// length written, no terminator.
+fn dotted(addr: [u8; 4], into: &mut [u8]) -> usize {
+    let mut n = 0;
+    for (k, octet) in addr.iter().enumerate() {
+        if k > 0 && n < into.len() {
+            into[n] = b'.';
+            n += 1;
+        }
+        let mut digits = [0u8; 3];
+        let mut d = 0;
+        let mut v = *octet;
+        loop {
+            digits[d] = b'0' + v % 10;
+            v /= 10;
+            d += 1;
+            if v == 0 { break; }
+        }
+        while d > 0 && n < into.len() {
+            d -= 1;
+            into[n] = digits[d];
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Eight hex groups of an IPv6 address, the full form every parser
+/// accepts rather than the shortened one.
+fn hex_groups(addr: *const u8, into: &mut [u8]) -> usize {
+    let mut n = 0;
+    for g in 0..8 {
+        if g > 0 {
+            into[n] = b':';
+            n += 1;
+        }
+        let v = unsafe { ((addr.add(2 * g).read() as u16) << 8) | addr.add(2 * g + 1).read() as u16 };
+        for shift in [12u16, 8, 4, 0] {
+            into[n] = b"0123456789abcdef"[((v >> shift) & 0xF) as usize];
+            n += 1;
+        }
+    }
+    n
+}
+
+static mut NTOA: [u8; 16] = [0; 16];
+
+/// `in_addr` arrives by value, which in this calling convention is the
+/// four bytes in a register. The answer is a static buffer, as it has
+/// always been, and as a program that keeps the pointer deserves.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn inet_ntoa(addr: u32) -> *const u8 {
+    unsafe {
+        let mut text = [0u8; 16];
+        let n = dotted(addr.to_ne_bytes(), &mut text);
+        text[n] = 0;
+        core::ptr::copy_nonoverlapping(text.as_ptr(), &raw mut NTOA as *mut u8, 16);
+        &raw const NTOA as *const u8
+    }
+}
+
+/// Numeric form of an address, v4 or v6.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn inet_ntop(family: i32, src: *const u8, dst: *mut u8, size: usize) -> *const u8 {
+    unsafe {
+        if src.is_null() || dst.is_null() {
+            WSASetLastError(WSAEFAULT);
+            return core::ptr::null();
+        }
+        let mut text = [0u8; 48];
+        let n = match family {
+            2 => dotted([src.read(), src.add(1).read(), src.add(2).read(), src.add(3).read()], &mut text),
+            23 => hex_groups(src, &mut text),
+            _ => {
+                WSASetLastError(WSAEAFNOSUPPORT);
+                return core::ptr::null();
+            }
+        };
+        if size <= n {
+            WSASetLastError(WSAEFAULT);
+            return core::ptr::null();
+        }
+        core::ptr::copy_nonoverlapping(text.as_ptr(), dst, n);
+        dst.add(n).write(0);
+        dst
+    }
+}
+
+/// Numeric host and service for a sockaddr: there is no reverse lookup
+/// here, so the numeric answer is the answer whatever the flags say.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn getnameinfo(
+    addr: *const u8, _len: i32, host: *mut u8, host_len: u32,
+    service: *mut u8, service_len: u32, _flags: i32,
+) -> i32 {
+    unsafe {
+        if addr.is_null() {
+            return WSAEFAULT as i32;
+        }
+        let family = (addr as *const u16).read_unaligned();
+        let port = u16::from_be_bytes([addr.add(2).read(), addr.add(3).read()]);
+        if !host.is_null() && host_len > 0 {
+            let mut text = [0u8; 48];
+            let n = if family == 2 {
+                dotted([addr.add(4).read(), addr.add(5).read(), addr.add(6).read(), addr.add(7).read()], &mut text)
+            } else {
+                hex_groups(addr.add(8), &mut text)
+            };
+            if host_len as usize <= n {
+                return WSAEFAULT as i32;
+            }
+            core::ptr::copy_nonoverlapping(text.as_ptr(), host, n);
+            host.add(n).write(0);
+        }
+        if !service.is_null() && service_len > 0 {
+            let mut digits = [0u8; 6];
+            let mut d = 0;
+            let mut v = port;
+            loop {
+                digits[d] = b'0' + (v % 10) as u8;
+                v /= 10;
+                d += 1;
+                if v == 0 { break; }
+            }
+            if service_len as usize <= d {
+                return WSAEFAULT as i32;
+            }
+            for k in 0..d {
+                service.add(k).write(digits[d - 1 - k]);
+            }
+            service.add(d).write(0);
+        }
+        0
+    }
+}
+
+/// Socket events as window messages, which is how PuTTY's GUI learns a
+/// socket is readable. The kernel's sockets do not yet post to a
+/// window, so this refuses - with the error that means "not this way",
+/// so that PuTTY reports a connection failure rather than calling
+/// through a pointer that was never set.
+#[unsafe(no_mangle)]
+pub extern "win64" fn WSAAsyncSelect(_socket: usize, _window: *mut c_void, _message: u32, _events: i32) -> i32 {
+    WSASetLastError(WSAEOPNOTSUPP);
+    -1
+}
+
+/// The compiler lowers a copy to `memcpy`, and there is no C runtime
+/// under this library to provide one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    unsafe {
+        let mut i = 0;
+        while i < n {
+            dst.add(i).write_volatile(src.add(i).read_volatile());
+            i += 1;
+        }
+    }
+    dst
+}

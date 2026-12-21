@@ -247,6 +247,7 @@ fn build_programs(root: &Path) {
         ("gdi32.dll", "userland/gdi32"),
         ("ws2_32.dll", "userland/ws2_32"),
         ("imm32.dll", "userland/imm32"),
+        ("comctl32.dll", "userland/comctl32"),
         ("ole32.dll", "userland/ole32"),
         ("shell32.dll", "userland/shell32"),
         ("comdlg32.dll", "userland/comdlg32"),
@@ -337,7 +338,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 41] = [
+    let items: [(&str, PathBuf); 42] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -353,6 +354,7 @@ fn report_artifacts(root: &Path) {
         ("GDI32.DLL", root.join("userland/gdi32/target/x86_64-pc-windows-msvc/release/gdi32.dll")),
         ("WS2_32.DLL", root.join("userland/ws2_32/target/x86_64-pc-windows-msvc/release/ws2_32.dll")),
         ("IMM32.DLL", root.join("userland/imm32/target/x86_64-pc-windows-msvc/release/imm32.dll")),
+        ("COMCTL32.DLL", root.join("userland/comctl32/target/x86_64-pc-windows-msvc/release/comctl32.dll")),
         ("OLE32.DLL", root.join("userland/ole32/target/x86_64-pc-windows-msvc/release/ole32.dll")),
         ("SHELL32.DLL", root.join("userland/shell32/target/x86_64-pc-windows-msvc/release/shell32.dll")),
         ("COMDLG32.DLL", root.join("userland/comdlg32/target/x86_64-pc-windows-msvc/release/comdlg32.dll")),

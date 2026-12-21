@@ -55,6 +55,7 @@ unsafe extern "system" {
     fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64;
     fn VirtualAlloc(at: *mut c_void, bytes: usize, kind: u32, protect: u32) -> *mut c_void;
     fn muninn_glyph(ch: u32, into: *mut u8, max: u64) -> u64;
+    fn muninn_log(text: *const u8, len: u64);
     fn GetStdHandle(which: u32) -> Handle;
     fn WriteFile(
         file: Handle, buf: *const u8, len: u32, wrote: *mut u32,
@@ -456,33 +457,36 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     // A library that panics has no caller to tell. Spinning here would
     // hang the program that loaded it with nothing to say why - the
     // dialog manager did exactly that once, and it took a run with
-    // narration on both sides to find. So it says where, on the
-    // program's own console, and ends the program with a number no
-    // program uses for itself.
-    unsafe {
-        let out = GetStdHandle(0xFFFF_FFF5);
-        let mut wrote = 0u32;
-        let mut put = |bytes: &[u8]| {
-            WriteFile(out, bytes.as_ptr(), bytes.len() as u32, &mut wrote,
-                      core::ptr::null_mut());
-        };
-        put(b"  gdi32 panicked");
-        if let Some(at) = info.location() {
-            put(b" at ");
-            put(at.file().as_bytes());
-            put(b":");
-            let mut digits = [0u8; 10];
-            let mut n = at.line();
-            let mut k = digits.len();
-            loop {
-                k -= 1;
-                digits[k] = b'0' + (n % 10) as u8;
-                n /= 10;
-                if n == 0 { break; }
+    // narration on both sides to find. So it says where, on the log,
+    // and ends the program with a number no program uses for itself.
+    let mut line = [0u8; 512];
+    let mut n = 0;
+    let mut put = |b: &[u8]| {
+        for &c in b {
+            if n < line.len() {
+                line[n] = c;
+                n += 1;
             }
-            put(&digits[k..]);
         }
-        put(b"\n");
+    };
+    put(b"gdi32 panicked");
+    if let Some(at) = info.location() {
+        put(b" at ");
+        put(at.file().as_bytes());
+        put(b":");
+        let mut digits = [0u8; 10];
+        let mut v = at.line();
+        let mut k = digits.len();
+        loop {
+            k -= 1;
+            digits[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 { break; }
+        }
+        put(&digits[k..]);
+    }
+    unsafe {
+        muninn_log(line.as_ptr(), n as u64);
         ExitProcess(101)
     }
 }

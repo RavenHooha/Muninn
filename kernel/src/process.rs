@@ -283,6 +283,16 @@ pub struct Module {
     pub functions_size: u32,
 }
 
+/// A library this process has, by name, with what it exports - kept so
+/// that a program can ask for a library again by name and for a
+/// function in it by name, which is what `LoadLibrary` and
+/// `GetProcAddress` are.
+pub struct Loaded {
+    pub name: alloc::string::String,
+    pub base: u64,
+    pub exports: alloc::vec::Vec<crate::pe::Export>,
+}
+
 impl Module {
     pub const NONE: Module = Module {
         base: 0,
@@ -394,6 +404,10 @@ pub struct Process {
     /// the walk. That workaround is still right, because a throw really
     /// does come from the program, but it was standing in for this.
     pub modules: spin::Mutex<[Module; MAX_MODULES]>,
+    /// The same libraries by name, with their exports, for lookups at
+    /// run time. `modules` is what the unwinder walks; this is what
+    /// `GetProcAddress` reads.
+    pub libraries: spin::Mutex<alloc::vec::Vec<Loaded>>,
     /// Which shared regions this process holds a handle on.
     ///
     /// Needed because a handle has to be inherited. On Windows a child
@@ -488,6 +502,7 @@ impl Process {
             mappings: spin::Mutex::new(alloc::vec::Vec::new()),
             descriptors: spin::Mutex::new([0; MAX_DESCRIPTORS]),
             modules: spin::Mutex::new([Module::NONE; MAX_MODULES]),
+            libraries: spin::Mutex::new(alloc::vec::Vec::new()),
             dispatcher: AtomicU64::new(0),
             dispatching: AtomicU64::new(0),
             functions_rva: 0,

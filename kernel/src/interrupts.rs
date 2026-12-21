@@ -721,7 +721,19 @@ fn unwound(f: &Frame) -> usize {
     reg[14] = f.r14;
     reg[15] = f.r15;
 
-    let start = crate::unwind::Frame { rip: f.rip, rsp: f.rsp, reg };
+    // A fault at address zero is a call through a pointer nobody set,
+    // and the unwind tables have nothing to say about address zero. The
+    // return address the call pushed is still on the stack, and it
+    // names the caller - which is the whole question.
+    let (rip, rsp) = if f.rip == 0 && crate::user::readable(f.rsp, 8) {
+        let back = unsafe { (f.rsp as *const u64).read_unaligned() };
+        serial_println!("  a call to address zero: a function pointer that was never \
+                         set; the frames below start at the caller");
+        (back, f.rsp + 8)
+    } else {
+        (f.rip, f.rsp)
+    };
+    let start = crate::unwind::Frame { rip, rsp, reg };
     serial_println!("  call stack");
     let depth = crate::unwind::walk(
         image,

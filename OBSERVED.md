@@ -1398,3 +1398,56 @@ check table that silently drops records undercounts exactly when the
 system grows (ROOM 160 to 256 took the verdict from 152 to 176 with
 no code made better); and the compositor can indict a held lock from
 the glass, because composing does not need the lock being held.
+
+## PuTTY's configuration box, drawn by Muninn (2026-12-21)
+
+A downloaded `putty.exe`, never run on Windows, started on Muninn and
+put its configuration dialog on the screen: the category tree, the host
+and port fields, the connection types, the saved-sessions list and its
+buttons, every one of them created by PuTTY's own code through this
+system's user32. The picture is `docs/putty-configuration-box-2026-12-21.png`.
+
+What it took, in the order it was found, each by running the program
+and reading what stopped it:
+
+- The loader accepted only console-subsystem programs. GUI is subsystem 2.
+- 58 kernel32 functions PuTTY imports (locale, resources, the environment
+  as a block, the older memory names, times and dates as text, the
+  questions a C runtime asks at startup) and 7 in advapi32 (SIDs and
+  security descriptors it builds and never uses here).
+- The kernel's reader of the shim's export table refused more than 256
+  exports; the table holds 455. The only symptom was "no kernel32 shim".
+- `LoadLibrary` and `GetProcAddress` were refusals. Now the kernel loads
+  a library into a running process on request (`SYS_LIBRARY`), keeps
+  each process's libraries by name with their exports, and answers
+  lookups; the shim runs the library's `DllMain` once and answers
+  kernel32 names from its own table. The first lookup passed the name
+  without its length, so every one failed.
+- `comctl32.dll` did not exist and PuTTY calls `InitCommonControls`
+  unconditionally; a stub library. `ws2_32` lacked `inet_ntoa`,
+  `inet_ntop`, `getnameinfo` and `WSAAsyncSelect` (the last refuses
+  with WSAEOPNOTSUPP until sockets can post to a window).
+- "Out of memory": the shim's heap assumed every chunk the kernel gave it
+  was contiguous with the last. Libraries loaded at run time come from
+  the same allocator, so the next chunk landed past a gap and the walk
+  never reached it. The heap keeps a list of chunks now.
+- Every control of the box is a child window PuTTY creates by hand. A
+  child of a dialog is now a control of that dialog, by class name, in
+  pixels, with the menu argument as its id; `SysTreeView32` is a list
+  with an indent per level that answers the TVM_ messages PuTTY sends
+  and notifies TVN_SELCHANGED.
+- WM_TIMER was offered ahead of WM_PAINT, so PuTTY's timer window was
+  answered forever and the dialog never painted. Paint first, as
+  Windows orders it. And `MsgWaitForMultipleObjects` consumed the
+  message it found, so PuTTY's own `PeekMessage` never saw it.
+
+Tooling that made the loop short: `MUNINN_AUTORUN="PUTTY.EXE"` makes
+the emulator's image run a program at boot; `MUNINN_PROMPT_WAIT` bounds
+`tools/console.py`'s wait for a prompt that a GUI program never gives;
+`mon:screendump <file>` asks QEMU's monitor for the glass as a PPM;
+user32 and the shim now narrate windows, dialogs, failed lookups and
+refused allocations on the program's console, which is the serial log.
+
+Not yet: typing into the box (keys still go to a program's first
+window), the Open button leading to a connection (`WSAAsyncSelect`),
+PuTTY's terminal window itself, and the desktop path on hardware.

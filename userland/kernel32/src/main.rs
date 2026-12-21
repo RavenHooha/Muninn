@@ -36,6 +36,8 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 // ---- the system calls underneath ------------------------------------
 
+mod wanted_by_putty;
+
 const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_ALLOC: u64 = 3;
@@ -1120,23 +1122,13 @@ pub extern "win64" fn SetThreadStackGuarantee(bytes: *mut u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetModuleHandleA(name: *const u8) -> Handle {
-    // Null means "the running image", which is the only module there
-    // is. Any other name is a library this kernel does not have.
-    if name.is_null() {
-        IMAGE_BASE.load(Ordering::Relaxed) as Handle
-    } else {
-        core::ptr::null_mut()
-    }
+pub unsafe extern "win64" fn GetModuleHandleA(name: *const u8) -> Handle {
+    unsafe { wanted_by_putty::module_handle(name) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetModuleHandleW(name: *const u16) -> Handle {
-    if name.is_null() {
-        IMAGE_BASE.load(Ordering::Relaxed) as Handle
-    } else {
-        core::ptr::null_mut()
-    }
+pub unsafe extern "win64" fn GetModuleHandleW(name: *const u16) -> Handle {
+    unsafe { wanted_by_putty::module_handle_wide(name) }
 }
 
 #[unsafe(no_mangle)]
@@ -1145,28 +1137,21 @@ pub extern "win64" fn GetModuleHandleExW(
     name: *const u16,
     out: *mut Handle,
 ) -> i32 {
-    let h = GetModuleHandleW(name);
+    let h = unsafe { GetModuleHandleW(name) };
     if !out.is_null() {
         unsafe { *out = h };
     }
     if h.is_null() { 0 } else { 1 }
 }
 
-/// Nothing is loaded at runtime, so nothing can be found at runtime.
-///
-/// Reporting failure matters here: a program that looks a function up
-/// and gets a plausible wrong address calls it, and the fault is a
-/// long way from the cause. Null is checked by every caller.
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetProcAddress(_module: Handle, _name: *const u8) -> *mut c_void {
-    set_error(ERROR_NOT_SUPPORTED);
-    core::ptr::null_mut()
+pub unsafe extern "win64" fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void {
+    unsafe { wanted_by_putty::proc_address(module, name) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn LoadLibraryA(_name: *const u8) -> Handle {
-    set_error(ERROR_NOT_SUPPORTED);
-    core::ptr::null_mut()
+pub unsafe extern "win64" fn LoadLibraryA(name: *const u8) -> Handle {
+    unsafe { wanted_by_putty::load_library(name) }
 }
 
 // ---- environment and the command line --------------------------------
@@ -1219,21 +1204,26 @@ pub extern "win64" fn GetCommandLineW() -> *const u16 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetEnvironmentVariableW(
-    _name: *const u16,
-    _buffer: *mut u16,
-    _size: u32,
+pub unsafe extern "win64" fn GetEnvironmentVariableW(
+    name: *const u16,
+    buffer: *mut u16,
+    size: u32,
 ) -> u32 {
-    set_error(ERROR_ENVVAR_NOT_FOUND);
-    0
+    unsafe { wanted_by_putty::env_get(name, buffer, size) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetCurrentDirectoryW(_size: u32, _buffer: *mut u16) -> u32 {
-    // Zero with an error set is "I could not tell you", which is true:
-    // there are no directories.
-    set_error(ERROR_NOT_SUPPORTED);
-    0
+pub unsafe extern "win64" fn GetCurrentDirectoryW(size: u32, buffer: *mut u16) -> u32 {
+    // The root, which is the only current directory there is - see
+    // GetCurrentDirectoryA.
+    unsafe {
+        if buffer.is_null() || size < 2 {
+            return 2;
+        }
+        buffer.write_unaligned(b'\\' as u16);
+        buffer.add(1).write_unaligned(0);
+        1
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2039,20 +2029,41 @@ const IN_USE: usize = 0x5553_4544; // "USED"
 const FREE: usize = 0x4652_4545; // "FREE"
 
 /// The first block, and the end of what has been asked for so far.
-static HEAP_FIRST: AtomicUsize = AtomicUsize::new(0);
-static HEAP_END: AtomicUsize = AtomicUsize::new(0);
+// The heap is a list of chunks the kernel has given, each a run of
+// blocks. It was one contiguous run for as long as nothing else asked
+// the kernel for pages between two growths - and then a library loaded
+// at run time did, the next chunk landed past a gap, and the walk from
+// the first block never reached it: every allocation after that failed
+// while the heap's end kept advancing by 64 KiB a time. Each chunk is
+// walked on its own now. A chunk that happens to begin exactly where
+// the last one ends extends it, so the common case is still one run.
+const MAX_CHUNKS: usize = 64;
 
-/// How much to ask the kernel for at a time. Asking per allocation would
-/// mean a system call for every `malloc`, which is the cost this exists
-/// to avoid.
+#[derive(Clone, Copy)]
+struct Chunk {
+    base: usize,
+    size: usize,
+}
+
+static mut CHUNKS: [Chunk; MAX_CHUNKS] = [Chunk { base: 0, size: 0 }; MAX_CHUNKS];
+static CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 const GROW_BY: usize = 64 * 1024;
 
 fn align_up(n: usize) -> usize {
     (n + 15) & !15
 }
 
-/// Asks the kernel for more address space and turns it into one free
-/// block, joined to the previous one where they are adjacent.
+fn chunks() -> &'static [Chunk] {
+    let n = CHUNK_COUNT.load(Ordering::Relaxed).min(MAX_CHUNKS);
+    unsafe { core::slice::from_raw_parts(&raw const CHUNKS as *const Chunk, n) }
+}
+
+/// Whether an address is a block's payload inside some chunk.
+fn in_heap(at: usize) -> bool {
+    chunks().iter().any(|c| at >= c.base + BLOCK && at < c.base + c.size)
+}
+
 fn grow(at_least: usize) -> bool {
     let want = align_up(at_least + BLOCK).max(GROW_BY);
     let got = unsafe { call(SYS_ALLOC, want as u64, 0, 0) };
@@ -2065,78 +2076,83 @@ fn grow(at_least: usize) -> bool {
         (*b).size = want - BLOCK;
         (*b).state = FREE;
     }
-    // If the kernel handed back the very next bytes, the new block and
-    // the last one are one block. Not joining them here would leave a
-    // heap that can never satisfy a request larger than one grow, no
-    // matter how much had been freed.
-    let end = HEAP_END.load(Ordering::Relaxed);
-    if HEAP_FIRST.load(Ordering::Relaxed) == 0 {
-        HEAP_FIRST.store(base, Ordering::Relaxed);
-    } else if end == base {
-        // Adjacent: the walk below will find it and coalesce.
+    let n = CHUNK_COUNT.load(Ordering::Relaxed);
+    unsafe {
+        let table = &raw mut CHUNKS as *mut Chunk;
+        if n > 0 {
+            let last = table.add(n - 1);
+            if (*last).base + (*last).size == base {
+                // Contiguous: the previous chunk's last block ends
+                // where this one's first begins, so one walk covers
+                // both.
+                (*last).size += want;
+                return true;
+            }
+        }
+        if n >= MAX_CHUNKS {
+            // The pages stay mapped and unused; sixty-four separate
+            // growths means something else is wrong, and this says so
+            // by failing rather than by walking off the table.
+            return false;
+        }
+        table.add(n).write(Chunk { base, size: want });
     }
-    HEAP_END.store(base + want, Ordering::Relaxed);
+    CHUNK_COUNT.store(n + 1, Ordering::Relaxed);
     true
 }
 
-/// Joins each free block to the free block after it, as far as it goes.
 unsafe fn coalesce() {
-    let mut at = HEAP_FIRST.load(Ordering::Relaxed);
-    let end = HEAP_END.load(Ordering::Relaxed);
-    while at != 0 && at + BLOCK <= end {
-        unsafe {
-            let b = at as *mut Block;
-            if (*b).state != FREE {
-                at += BLOCK + (*b).size;
-                continue;
+    for c in chunks() {
+        let end = c.base + c.size;
+        let mut at = c.base;
+        while at + BLOCK <= end {
+            unsafe {
+                let b = at as *mut Block;
+                if (*b).state != FREE {
+                    at += BLOCK + (*b).size;
+                    continue;
+                }
+                let next = at + BLOCK + (*b).size;
+                if next + BLOCK > end {
+                    break;
+                }
+                let n = next as *mut Block;
+                if (*n).state == FREE {
+                    (*b).size += BLOCK + (*n).size;
+                    continue;
+                }
+                at = next;
             }
-            let next = at + BLOCK + (*b).size;
-            if next + BLOCK > end {
-                return;
-            }
-            let n = next as *mut Block;
-            if (*n).state == FREE {
-                // Swallow it, and look again at the same block rather
-                // than moving on - three free blocks in a row have to
-                // become one, not two.
-                (*b).size += BLOCK + (*n).size;
-                continue;
-            }
-            at = next;
         }
     }
 }
 
-/// First fit. Splits a block that is big enough to be worth splitting.
 unsafe fn take(bytes: usize) -> *mut u8 {
     let want = align_up(bytes.max(1));
-    let mut at = HEAP_FIRST.load(Ordering::Relaxed);
-    let end = HEAP_END.load(Ordering::Relaxed);
-    while at != 0 && at + BLOCK <= end {
-        unsafe {
-            let b = at as *mut Block;
-            let size = (*b).size;
-            if (*b).state == FREE && size >= want {
-                // Split only if the remainder can hold a header and
-                // something worth having. Otherwise hand over the whole
-                // block - a few wasted bytes beat a block too small to
-                // ever be used again.
-                if size >= want + BLOCK + 16 {
-                    let rest = (at + BLOCK + want) as *mut Block;
-                    (*rest).size = size - want - BLOCK;
-                    (*rest).state = FREE;
-                    (*b).size = want;
+    for c in chunks() {
+        let end = c.base + c.size;
+        let mut at = c.base;
+        while at + BLOCK <= end {
+            unsafe {
+                let b = at as *mut Block;
+                let size = (*b).size;
+                if (*b).state == FREE && size >= want {
+                    if size >= want + BLOCK + 16 {
+                        let rest = (at + BLOCK + want) as *mut Block;
+                        (*rest).size = size - want - BLOCK;
+                        (*rest).state = FREE;
+                        (*b).size = want;
+                    }
+                    (*b).state = IN_USE;
+                    return (at + BLOCK) as *mut u8;
                 }
-                (*b).state = IN_USE;
-                return (at + BLOCK) as *mut u8;
+                at += BLOCK + size;
             }
-            at += BLOCK + size;
         }
     }
     core::ptr::null_mut()
 }
 
-/// The allocator proper.
 fn heap_alloc(bytes: usize) -> *mut u8 {
     if bytes == 0 {
         return core::ptr::null_mut();
@@ -2146,33 +2162,61 @@ fn heap_alloc(bytes: usize) -> *mut u8 {
         if !p.is_null() {
             return p;
         }
-        // Nothing fit. Join what is free and look again before asking
-        // the kernel for more - a heap that grows whenever the first fit
-        // fails is a heap that never reuses anything.
         coalesce();
         let p = take(bytes);
         if !p.is_null() {
             return p;
         }
         if !grow(bytes) {
+            refused(bytes);
             return core::ptr::null_mut();
         }
         coalesce();
-        take(bytes)
+        let p = take(bytes);
+        if p.is_null() {
+            refused(bytes);
+        }
+        p
     }
 }
 
-/// Returns a block. A pointer that is not one is refused rather than
-/// written through - a program that frees something twice, or frees a
-/// stack address, should not take its own heap apart.
+/// An allocation the heap could not make, said on the log with the
+/// size and the heap's shape - because a program's answer to it is
+/// usually a fatal error whose own message needs memory, and the log
+/// line is then the only account of what happened.
+fn refused(bytes: usize) {
+    let (used, total) = heap_in_use();
+    let mut a = [0u8; 20];
+    let mut b = [0u8; 20];
+    let mut c = [0u8; 20];
+    let mut d = [0u8; 20];
+    wanted_by_putty::log_line(&[
+        b"heap: could not give ", digits(bytes, &mut a), b" bytes; ",
+        digits(used, &mut b), b" of ", digits(total, &mut c), b" in use across ",
+        digits(chunks().len(), &mut d), b" chunk(s)",
+    ]);
+}
+
+/// Decimal digits of a number, in a caller's buffer.
+fn digits(mut v: usize, into: &mut [u8; 20]) -> &[u8] {
+    let mut k = into.len();
+    loop {
+        k -= 1;
+        into[k] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    &into[k..]
+}
+
 fn heap_free(mem: *mut u8) -> bool {
     if mem.is_null() {
         return true;
     }
     let at = mem as usize;
-    let first = HEAP_FIRST.load(Ordering::Relaxed);
-    let end = HEAP_END.load(Ordering::Relaxed);
-    if at < first + BLOCK || at >= end {
+    if !in_heap(at) {
         return false;
     }
     unsafe {
@@ -2185,16 +2229,12 @@ fn heap_free(mem: *mut u8) -> bool {
     true
 }
 
-/// How big a block is, read from the header in front of it. `None` if
-/// the pointer is not one.
 fn heap_size(mem: *const u8) -> Option<usize> {
     if mem.is_null() {
         return None;
     }
     let at = mem as usize;
-    let first = HEAP_FIRST.load(Ordering::Relaxed);
-    let end = HEAP_END.load(Ordering::Relaxed);
-    if at < first + BLOCK || at >= end {
+    if !in_heap(at) {
         return None;
     }
     unsafe {
@@ -2209,18 +2249,22 @@ fn heap_size(mem: *const u8) -> Option<usize> {
 /// How much is in use and how much has been asked for, for reporting.
 pub fn heap_in_use() -> (usize, usize) {
     let mut used = 0usize;
-    let mut at = HEAP_FIRST.load(Ordering::Relaxed);
-    let end = HEAP_END.load(Ordering::Relaxed);
-    unsafe {
-        while at != 0 && at + BLOCK <= end {
-            let b = at as *const Block;
-            if (*b).state == IN_USE {
-                used += (*b).size;
+    let mut total = 0usize;
+    for c in chunks() {
+        total += c.size;
+        let end = c.base + c.size;
+        let mut at = c.base;
+        unsafe {
+            while at + BLOCK <= end {
+                let b = at as *const Block;
+                if (*b).state == IN_USE {
+                    used += (*b).size;
+                }
+                at += BLOCK + (*b).size;
             }
-            at += BLOCK + (*b).size;
         }
     }
-    (used, end.saturating_sub(HEAP_FIRST.load(Ordering::Relaxed)))
+    (used, total)
 }
 
 // ---- what a real program turns out to ask for ------------------------
@@ -2858,6 +2902,8 @@ const SYS_MAP: u64 = 28;
 const SYS_WINDOW: u64 = 29;
 const SYS_KEY: u64 = 30;
 const SYS_MOUSE: u64 = 50;
+const SYS_LIBRARY: u64 = 51;
+const SYS_LOG: u64 = 52;
 const SYS_TRUNCATE: u64 = 31;
 const SYS_GLYPH: u64 = 32;
 const SYS_REST: u64 = 33;
@@ -3527,11 +3573,14 @@ pub unsafe extern "win64" fn GetCompressedFileSizeA(name: *const u8, high: *mut 
 /// not have - the months and leap years are a real piece of work and
 /// nothing here has needed a date yet. Zeroed rather than guessed.
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn FileTimeToSystemTime(_ft: *const u64, into: *mut c_void) -> i32 {
+pub unsafe extern "win64" fn FileTimeToSystemTime(ft: *const u64, into: *mut c_void) -> i32 {
     unsafe {
-        if !into.is_null() {
-            core::ptr::write_bytes(into as *mut u8, 0, 16);
+        if ft.is_null() || into.is_null() {
+            set_error(ERROR_INVALID_PARAMETER);
+            return 0;
         }
+        (into as *mut wanted_by_putty::Civil)
+            .write_unaligned(wanted_by_putty::civil_of(ft.read_unaligned()));
     }
     1
 }
@@ -3659,9 +3708,8 @@ pub unsafe extern "win64" fn FormatMessageA(
 /// an import table, and not yet on request - that needs the frames and
 /// the relocation work done from a system call rather than during layout.
 #[unsafe(no_mangle)]
-pub extern "win64" fn LoadLibraryExA(_name: *const u8, _file: Handle, _flags: u32) -> Handle {
-    set_error(ERROR_NOT_SUPPORTED);
-    core::ptr::null_mut()
+pub unsafe extern "win64" fn LoadLibraryExA(name: *const u8, _file: Handle, _flags: u32) -> Handle {
+    unsafe { LoadLibraryA(name) }
 }
 
 /// Thread-local slots. One thread's worth, in a fixed table, because

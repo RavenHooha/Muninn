@@ -18,6 +18,9 @@ use alloc::vec::Vec;
 pub const MACHINE_X64: u16 = 0x8664;
 pub const PE32PLUS: u16 = 0x20B;
 pub const SUBSYSTEM_CONSOLE: u16 = 3;
+/// A program that expects a window system rather than a console. It
+/// starts the same way; what differs is what it does once started.
+pub const SUBSYSTEM_WINDOWS: u16 = 2;
 
 /// Section characteristics, the three that decide a page's permissions.
 const SCN_EXECUTE: u32 = 0x2000_0000;
@@ -145,7 +148,7 @@ impl Rejected {
             Rejected::NotPE => "the PE signature is not where the DOS header says",
             Rejected::NotX64 => "built for another processor",
             Rejected::Not64Bit => "a 32-bit image, and this kernel is not",
-            Rejected::NotConsole => "not a console program",
+            Rejected::NotConsole => "not a console or windows program",
             Rejected::NoSections => "nothing to load",
             Rejected::SectionOutsideFile => "a section points past the end of the file",
             Rejected::SectionOutsideImage => "a section lies outside the image it declares",
@@ -220,7 +223,7 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
     let is_dll = characteristics & IMAGE_FILE_DLL != 0;
 
     let subsystem = u16_at(b, opt + 68).ok_or(Rejected::TooSmall)?;
-    if !is_dll && subsystem != SUBSYSTEM_CONSOLE {
+    if !is_dll && subsystem != SUBSYSTEM_CONSOLE && subsystem != SUBSYSTEM_WINDOWS {
         return Err(Rejected::NotConsole);
     }
 

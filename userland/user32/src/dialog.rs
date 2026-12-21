@@ -52,6 +52,8 @@ unsafe extern "system" {
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn GetStdHandle(which: u32) -> Handle;
+    fn WriteFile(file: Handle, buf: *const u8, len: u32, wrote: *mut u32, overlapped: *mut core::ffi::c_void) -> i32;
     fn SwitchToThread() -> i32;
 }
 
@@ -94,6 +96,10 @@ const CLASS_STATIC: u8 = 3;
 const CLASS_LISTBOX: u8 = 4;
 const CLASS_SCROLLBAR: u8 = 5;
 const CLASS_COMBOBOX: u8 = 6;
+/// A tree of items, as the common controls draw one. Here a list with
+/// an indent per level: items are inserted under a parent, selected,
+/// and asked about, which is what a program's category tree needs.
+const CLASS_TREEVIEW: u8 = 7;
 
 /// Which kind of button, out of the low nibble of its style.
 const BS_PUSHBUTTON: u32 = 0;
@@ -108,9 +114,9 @@ const WS_DISABLED: u32 = 0x0800_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
 
 const TEXT_MAX: usize = 128;
-const MAX_CONTROLS: usize = 128;
+const MAX_CONTROLS: usize = 192;
 const MAX_DIALOGS: usize = 4;
-const MAX_ITEMS: usize = 192;
+const MAX_ITEMS: usize = 512;
 const ITEM_MAX: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -190,6 +196,10 @@ static mut DIALOGS: [Dialog; MAX_DIALOGS] = [Dialog::EMPTY; MAX_DIALOGS];
 static mut ITEM_POOL: [[u8; ITEM_MAX]; MAX_ITEMS] =
     [[0; ITEM_MAX]; MAX_ITEMS];
 static mut ITEM_NEXT: usize = 0;
+/// Beside each item's text: how deep it sits in a tree, and the value
+/// the program attached to it. Moved with the text when runs move.
+static mut ITEM_DEPTH: [u8; MAX_ITEMS] = [0; MAX_ITEMS];
+static mut ITEM_VALUE: [isize; MAX_ITEMS] = [0; MAX_ITEMS];
 
 /// Controls are handles too, with their own mark so a window and a
 /// control can never be mistaken for one another.
@@ -370,6 +380,8 @@ fn class_of(ordinal: u16, name: &[u8; TEXT_MAX], named: usize) -> u8 {
         CLASS_LISTBOX
     } else if same(b"combobox") {
         CLASS_COMBOBOX
+    } else if same(b"systreeview32") {
+        CLASS_TREEVIEW
     } else if same(b"scrollbar") {
         CLASS_SCROLLBAR
     } else {
@@ -616,6 +628,30 @@ fn write(dc: Handle, x: i32, y: i32, text: &[u8], len: usize, colour: u32) {
     }
 }
 
+/// A caption without its mnemonic marks: a single `&` is dropped and
+/// `&&` becomes one `&`, which is the rule every caption follows.
+fn caption(text: &[u8; TEXT_MAX], len: usize) -> ([u8; TEXT_MAX], usize) {
+    let mut out = [0u8; TEXT_MAX];
+    let mut n = 0;
+    let mut i = 0;
+    while i < len.min(TEXT_MAX) {
+        if text[i] == b'&' {
+            if i + 1 < len && text[i + 1] == b'&' {
+                out[n] = b'&';
+                n += 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        out[n] = text[i];
+        n += 1;
+        i += 1;
+    }
+    (out, n)
+}
+
 fn paint(d: usize) {
     unsafe {
         let Some(dlg) = with_dialog(d, |x| *x) else { return };
@@ -637,6 +673,10 @@ fn paint(d: usize) {
             }
             let focused = dlg.focus == i;
             let ink = if c.enabled { TEXT } else { GREY_TEXT };
+            // Captions carry an ampersand before the letter a program
+            // means as the keyboard shortcut; it is not drawn. A field
+            // holds what was typed, ampersands and all.
+            let shown = if c.class == CLASS_EDIT { (c.text, c.len) } else { caption(&c.text, c.len) };
             match c.class {
                 CLASS_BUTTON => {
                     let kind = c.style & 0xF;
@@ -651,7 +691,7 @@ fn paint(d: usize) {
                                         + (c.len as i32 + 1) * base_x,
                                         c.y + line, FACE);
                             write(dc, c.x + base_x + base_x / 2, c.y,
-                                  &c.text, c.len, ink);
+                                  &shown.0, shown.1, ink);
                         }
                         BS_CHECKBOX | BS_AUTOCHECKBOX
                         | BS_RADIOBUTTON | BS_AUTORADIOBUTTON => {
@@ -679,7 +719,7 @@ fn paint(d: usize) {
                             }
                             write(dc, c.x + side + base_x / 2,
                                   c.y + (c.h - line) / 2,
-                                  &c.text, c.len, ink);
+                                  &shown.0, shown.1, ink);
                         }
                         _ => {
                             let face = if c.pressed {
@@ -699,7 +739,7 @@ fn paint(d: usize) {
                             write(dc,
                                   c.x + (c.w - tw) / 2 + nudge,
                                   c.y + (c.h - line) / 2 + nudge,
-                                  &c.text, c.len, ink);
+                                  &shown.0, shown.1, ink);
                         }
                     }
                 }
@@ -708,7 +748,7 @@ fn paint(d: usize) {
                     edge(dc, c.x, c.y, c.w, c.h,
                          if focused { FOCUS_EDGE } else { SHADOW });
                     write(dc, c.x + 2, c.y + (c.h - line) / 2,
-                          &c.text, c.len, ink);
+                          &shown.0, shown.1, ink);
                     if focused {
                         // The caret, drawn rather than blinked: a
                         // blink needs a timer this loop does not run,
@@ -719,7 +759,7 @@ fn paint(d: usize) {
                                     c.y + c.h - 2, TEXT);
                     }
                 }
-                CLASS_LISTBOX | CLASS_COMBOBOX => {
+                CLASS_LISTBOX | CLASS_COMBOBOX | CLASS_TREEVIEW => {
                     let rows = if c.class == CLASS_COMBOBOX {
                         1
                     } else {
@@ -742,17 +782,23 @@ fn paint(d: usize) {
                                     as *const [u8; ITEM_MAX])
                             .add(c.items_at + n)
                             .read();
+                        let indent = if c.class == CLASS_TREEVIEW {
+                            2 * base_x * (&raw const ITEM_DEPTH as *const u8)
+                                .add(c.items_at + n).read() as i32
+                        } else {
+                            0
+                        };
                         let len = item.iter().position(|&b| b == 0)
                             .unwrap_or(ITEM_MAX);
                         let y = c.y + 1 + row * line;
                         let picked = c.chosen >= 0
                             && c.chosen as usize == n
-                            && c.class == CLASS_LISTBOX;
+                            && (c.class == CLASS_LISTBOX || c.class == CLASS_TREEVIEW);
                         if picked {
                             box_(dc, c.x + 1, y, c.x + c.w - 1,
                                         y + line, SELECTED);
                         }
-                        write(dc, c.x + 2, y, &item, len,
+                        write(dc, c.x + 2 + indent, y, &item, len,
                               if picked { SELECTED_TEXT } else { ink });
                     }
                     if c.class == CLASS_COMBOBOX {
@@ -776,7 +822,7 @@ fn paint(d: usize) {
                 _ => {
                     // Static text, which is most of a dialog.
                     let _ = HILIGHT;
-                    write(dc, c.x, c.y, &c.text, c.len, ink);
+                    write(dc, c.x, c.y, &shown.0, shown.1, ink);
                 }
             }
         }
@@ -879,7 +925,7 @@ fn notify(d: usize, code: u32, id: u16, control: usize) {
 fn pick_row(i: usize, y: i32) {
     let (_, line) = cell(core::ptr::null_mut());
     with_control(i, |c| {
-        if c.class == CLASS_LISTBOX && c.items > 0 {
+        if (c.class == CLASS_LISTBOX || c.class == CLASS_TREEVIEW) && c.items > 0 {
             let row = (y - c.y - 1) / line.max(1);
             if row >= 0 && (row as usize) < c.items {
                 c.chosen = row;
@@ -955,8 +1001,341 @@ fn clicked(d: usize, i: usize) {
         CLASS_LISTBOX | CLASS_COMBOBOX => {
             notify(d, LBN_SELCHANGE, id, i);
         }
+        CLASS_TREEVIEW => {
+            notify_tree(d, i, TVN_SELCHANGED);
+        }
         _ => {}
     }
+}
+
+// ---- trees -----------------------------------------------------------
+
+pub const WM_NOTIFY: u32 = 0x004E;
+const TVM_INSERTITEMA: u32 = 0x1100;
+const TVM_DELETEITEM: u32 = 0x1101;
+const TVM_EXPAND: u32 = 0x1102;
+const TVM_GETCOUNT: u32 = 0x1105;
+const TVM_SETIMAGELIST: u32 = 0x1109;
+const TVM_GETNEXTITEM: u32 = 0x110A;
+const TVM_SELECTITEM: u32 = 0x110B;
+const TVM_GETITEMA: u32 = 0x110C;
+const TVM_SETITEMA: u32 = 0x110D;
+const TVM_ENSUREVISIBLE: u32 = 0x1114;
+const TVM_INSERTITEMW: u32 = 0x1132;
+const TVM_GETITEMW: u32 = 0x113E;
+const TVM_SETITEMW: u32 = 0x113F;
+const TVGN_ROOT: usize = 0;
+const TVGN_NEXT: usize = 1;
+const TVGN_PARENT: usize = 3;
+const TVGN_CHILD: usize = 4;
+const TVGN_CARET: usize = 9;
+const TVIF_TEXT: u32 = 1;
+const TVIF_PARAM: u32 = 4;
+const TVIF_STATE: u32 = 8;
+const TVIS_SELECTED: u32 = 2;
+const TVIS_EXPANDED: u32 = 0x20;
+/// TVN_SELCHANGEDA: TVN_FIRST (-400) minus two, as the u32 the
+/// notification header carries.
+const TVN_SELCHANGED: u32 = (-402i32) as u32;
+/// TVI_ROOT, the "parent" that means the top level.
+const TVI_ROOT: usize = 0xFFFF_0000;
+
+/// An item's handle: which control, and which of its items, plus one
+/// so that no handle is zero. Items within a control never move, so a
+/// handle stays good until the tree is emptied.
+const TREE_MARK: usize = 0x3000_0000;
+
+fn tree_handle(ci: usize, n: usize) -> isize {
+    (TREE_MARK | (ci << 12) | (n + 1)) as isize
+}
+
+fn tree_item(h: usize) -> Option<(usize, usize)> {
+    if h & 0xF000_0000 != TREE_MARK || h & 0xFFF == 0 {
+        return None;
+    }
+    Some(((h >> 12) & 0xFFFF, (h & 0xFFF) - 1))
+}
+
+unsafe fn item_depth(ci: usize, n: usize) -> u8 {
+    unsafe {
+        let at = with_control(ci, |c| c.items_at).unwrap_or(usize::MAX);
+        if at == usize::MAX { 0 } else { (&raw const ITEM_DEPTH as *const u8).add(at + n).read() }
+    }
+}
+
+/// Text from a program, narrow or wide, into an item's slot.
+unsafe fn item_text_from(slot: *mut [u8; ITEM_MAX], text: *const u8, wide: bool) {
+    unsafe {
+        let mut n = 0;
+        if !text.is_null() && (text as usize) > 0xFFFF {
+            while n + 1 < ITEM_MAX {
+                let b = if wide {
+                    let c = (text as *const u16).add(n).read_unaligned();
+                    if c == 0 { 0 } else if c < 0x80 { c as u8 } else { b'?' }
+                } else {
+                    text.add(n).read()
+                };
+                if b == 0 {
+                    break;
+                }
+                (*slot)[n] = b;
+                n += 1;
+            }
+        }
+        (*slot)[n] = 0;
+    }
+}
+
+/// WM_NOTIFY to the dialog's procedure about a tree, with an
+/// NMTREEVIEW whose `itemNew` names the chosen item and carries its
+/// value - which is what a program reads to know what was picked.
+fn notify_tree(d: usize, ci: usize, code: u32) {
+    let Some(dlg) = with_dialog(d, |x| *x) else { return };
+    if dlg.proc_ == 0 {
+        return;
+    }
+    unsafe {
+        let (id, chosen, at) = with_control(ci, |c| (c.id, c.chosen, c.items_at)).unwrap_or((0, -1, usize::MAX));
+        #[repr(C, align(8))]
+        struct Aligned([u8; 152]);
+        let mut nm = Aligned([0u8; 152]);
+        let b = nm.0.as_mut_ptr();
+        (b as *mut usize).write(control_handle(ci) as usize);          // hwndFrom
+        (b.add(8) as *mut usize).write(id as usize);                   // idFrom
+        (b.add(16) as *mut u32).write(code);                           // code
+        if chosen >= 0 && at != usize::MAX {
+            let item = b.add(88);                                      // itemNew
+            (item as *mut u32).write(TVIF_PARAM | TVIF_STATE);
+            (item.add(8) as *mut isize).write(tree_handle(ci, chosen as usize));
+            (item.add(16) as *mut u32).write(TVIS_SELECTED | TVIS_EXPANDED);
+            (item.add(48) as *mut isize).write((&raw const ITEM_VALUE as *const isize).add(at + chosen as usize).read());
+        }
+        let f: extern "win64" fn(Handle, u32, usize, isize) -> isize =
+            core::mem::transmute(dlg.proc_);
+        f((WINDOW_MARK | dlg.window) as Handle, WM_NOTIFY, id as usize, b as isize);
+    }
+}
+
+/// The tree's own messages, for a control of that class.
+unsafe fn tree_message(i: usize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    unsafe {
+        let d = with_control(i, |c| c.dialog)?;
+        Some(match message {
+            TVM_INSERTITEMA | TVM_INSERTITEMW => {
+                let ins = lparam as *const u8;
+                if ins.is_null() {
+                    return Some(0);
+                }
+                let parent = (ins as *const usize).read_unaligned();
+                let item = ins.add(16);
+                let mask = (item as *const u32).read_unaligned();
+                let text = (item.add(24) as *const *const u8).read_unaligned();
+                let value = (item.add(48) as *const isize).read_unaligned();
+                let depth = match tree_item(parent) {
+                    Some((pc, pn)) if pc == i => item_depth(i, pn) + 1,
+                    _ => 0,
+                };
+                make_last(i);
+                let slot = ITEM_NEXT;
+                if slot >= MAX_ITEMS {
+                    return Some(0);
+                }
+                ITEM_NEXT += 1;
+                let into = (&raw mut ITEM_POOL as *mut [u8; ITEM_MAX]).add(slot);
+                if mask & TVIF_TEXT != 0 {
+                    item_text_from(into, text, message == TVM_INSERTITEMW);
+                } else {
+                    (*into)[0] = 0;
+                }
+                (&raw mut ITEM_DEPTH as *mut u8).add(slot).write(depth);
+                (&raw mut ITEM_VALUE as *mut isize).add(slot).write(if mask & TVIF_PARAM != 0 { value } else { 0 });
+                let n = with_control(i, |c| {
+                    if c.items == 0 {
+                        c.items_at = slot;
+                    }
+                    c.items += 1;
+                    c.items - 1
+                }).unwrap_or(0);
+                mark_dirty(d);
+                tree_handle(i, n)
+            }
+            TVM_DELETEITEM => {
+                // Only emptying the whole tree is supported, which is
+                // how a program rebuilds one. A single item stays.
+                if lparam as usize == TVI_ROOT || lparam == 0 {
+                    release_items(i);
+                    mark_dirty(d);
+                }
+                1
+            }
+            TVM_GETCOUNT => with_control(i, |c| c.items as isize).unwrap_or(0),
+            TVM_EXPAND | TVM_ENSUREVISIBLE | TVM_SETITEMA | TVM_SETITEMW => 1,
+            TVM_SETIMAGELIST => 0,
+            TVM_SELECTITEM => {
+                if wparam == TVGN_CARET {
+                    match tree_item(lparam as usize) {
+                        Some((c, n)) if c == i => {
+                            with_control(i, |x| x.chosen = n as i32);
+                            mark_dirty(d);
+                            notify_tree(d, i, TVN_SELCHANGED);
+                            1
+                        }
+                        None if lparam == 0 => {
+                            with_control(i, |x| x.chosen = -1);
+                            1
+                        }
+                        _ => 0,
+                    }
+                } else {
+                    1
+                }
+            }
+            TVM_GETNEXTITEM => {
+                let (items, chosen) = with_control(i, |c| (c.items, c.chosen)).unwrap_or((0, -1));
+                let from = tree_item(lparam as usize).filter(|(c, _)| *c == i).map(|(_, n)| n);
+                let found: Option<usize> = match wparam {
+                    TVGN_CARET => if chosen >= 0 { Some(chosen as usize) } else { None },
+                    TVGN_ROOT => (0..items).find(|&n| item_depth(i, n) == 0),
+                    TVGN_NEXT => from.and_then(|n| {
+                        let depth = item_depth(i, n);
+                        ((n + 1)..items).find(|&k| item_depth(i, k) <= depth)
+                            .filter(|&k| item_depth(i, k) == depth)
+                    }),
+                    TVGN_CHILD => from.filter(|&n| n + 1 < items && item_depth(i, n + 1) == item_depth(i, n) + 1).map(|n| n + 1),
+                    TVGN_PARENT => from.and_then(|n| {
+                        let depth = item_depth(i, n);
+                        if depth == 0 { None } else { (0..n).rev().find(|&k| item_depth(i, k) + 1 == depth) }
+                    }),
+                    _ => None,
+                };
+                found.map(|n| tree_handle(i, n)).unwrap_or(0)
+            }
+            TVM_GETITEMA | TVM_GETITEMW => {
+                let item = lparam as *mut u8;
+                if item.is_null() {
+                    return Some(0);
+                }
+                let mask = (item as *const u32).read_unaligned();
+                let Some((c, n)) = tree_item((item.add(8) as *const usize).read_unaligned()) else {
+                    return Some(0);
+                };
+                let (items, chosen, at) = with_control(i, |x| (x.items, x.chosen, x.items_at)).unwrap_or((0, -1, usize::MAX));
+                if c != i || n >= items || at == usize::MAX {
+                    return Some(0);
+                }
+                if mask & TVIF_PARAM != 0 {
+                    (item.add(48) as *mut isize).write_unaligned((&raw const ITEM_VALUE as *const isize).add(at + n).read());
+                }
+                if mask & TVIF_STATE != 0 {
+                    let mut state = TVIS_EXPANDED;
+                    if chosen == n as i32 { state |= TVIS_SELECTED; }
+                    (item.add(16) as *mut u32).write_unaligned(state);
+                }
+                if mask & TVIF_TEXT != 0 {
+                    let out = (item.add(24) as *const *mut u8).read_unaligned();
+                    let room = (item.add(32) as *const i32).read_unaligned().max(0) as usize;
+                    if !out.is_null() && room > 0 {
+                        let text = (&raw const ITEM_POOL as *const [u8; ITEM_MAX]).add(at + n).read();
+                        let len = text.iter().position(|&b| b == 0).unwrap_or(ITEM_MAX).min(room - 1);
+                        if message == TVM_GETITEMW {
+                            for k in 0..len { (out as *mut u16).add(k).write_unaligned(text[k] as u16); }
+                            (out as *mut u16).add(len).write_unaligned(0);
+                        } else {
+                            core::ptr::copy_nonoverlapping(text.as_ptr(), out, len);
+                            out.add(len).write(0);
+                        }
+                    }
+                }
+                1
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// The dialog a control sits in is owed a paint.
+fn mark_dirty(d: usize) {
+    if let Some(w) = with_dialog(d, |x| x.window) {
+        unsafe { (&raw mut WINDOW_DIRTY as *mut bool).add(w).write(true) };
+    }
+}
+
+/// A child window of a dialog is a control of that dialog: the way a
+/// program that lays its dialogs out by hand, as PuTTY does, makes
+/// every one of its buttons, fields and lists. The class is by name,
+/// the position is in the dialog's own pixels, and the menu handle a
+/// child window is given is its control id.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn create_control(
+    parent: Handle, class: *const u8, text: *const u8, style: u32,
+    x: i32, y: i32, w: i32, h: i32, id: u16,
+) -> Handle {
+    unsafe {
+        let Some(d) = dialog_of_window(parent) else {
+            return core::ptr::null_mut();
+        };
+        let Some(ci) = free_control() else {
+            crate::say(&[b"no room for another control"], &[]);
+            return core::ptr::null_mut();
+        };
+        let mut name = [0u8; TEXT_MAX];
+        let mut named = 0;
+        let ordinal = if (class as usize) <= 0xFFFF {
+            class as usize as u16
+        } else {
+            while named + 1 < TEXT_MAX {
+                let b = class.add(named).read();
+                if b == 0 { break; }
+                name[named] = b;
+                named += 1;
+            }
+            0
+        };
+        let mut made = Control::EMPTY;
+        made.used = true;
+        made.dialog = d;
+        made.id = id;
+        made.class = class_of(ordinal, &name, named);
+        made.style = style;
+        made.x = x;
+        made.y = y;
+        made.w = w.max(0);
+        made.h = h.max(0);
+        made.len = 0;
+        if !text.is_null() && (text as usize) > 0xFFFF {
+            while made.len + 1 < TEXT_MAX {
+                let b = text.add(made.len).read();
+                if b == 0 { break; }
+                made.text[made.len] = b;
+                made.len += 1;
+            }
+        }
+        made.text[made.len] = 0;
+        made.enabled = style & WS_DISABLED == 0;
+        (&raw mut CONTROLS as *mut Control).add(ci).write(made);
+        mark_dirty(d);
+        control_handle(ci)
+    }
+}
+
+/// A control taken down by its handle, for `DestroyWindow`.
+pub(crate) unsafe fn destroy_control(h: Handle) -> bool {
+    unsafe {
+        let Some(i) = control_index(h) else { return false };
+        let d = with_control(i, |c| c.dialog);
+        release_items(i);
+        (&raw mut CONTROLS as *mut Control).add(i).write(Control::EMPTY);
+        if let Some(d) = d {
+            mark_dirty(d);
+        }
+        true
+    }
+}
+
+/// A control's rectangle in its dialog's pixels, for the rect queries.
+pub(crate) fn control_rect(h: Handle) -> Option<(i32, i32, i32, i32)> {
+    let i = control_index(h)?;
+    with_control(i, |c| (c.x, c.y, c.w, c.h))
 }
 
 /// The next control that can take the focus, forwards or back.
@@ -1177,6 +1556,10 @@ unsafe fn make_last(i: usize) {
         let pool = core::slice::from_raw_parts_mut(
             &raw mut ITEM_POOL as *mut [u8; ITEM_MAX], MAX_ITEMS);
         pool[at..ITEM_NEXT].rotate_left(n);
+        let depths = core::slice::from_raw_parts_mut(&raw mut ITEM_DEPTH as *mut u8, MAX_ITEMS);
+        depths[at..ITEM_NEXT].rotate_left(n);
+        let values = core::slice::from_raw_parts_mut(&raw mut ITEM_VALUE as *mut isize, MAX_ITEMS);
+        values[at..ITEM_NEXT].rotate_left(n);
         for k in 0..MAX_CONTROLS {
             with_control(k, |c| {
                 if c.items > 0 && c.items_at > at && c.items_at < ITEM_NEXT {
@@ -1246,9 +1629,13 @@ pub unsafe extern "win64" fn DialogBoxIndirectParamA(
         if template.is_null() || proc_ == 0 {
             return -1;
         }
-        let Some(d) = build(template, proc_, true) else { return -1 };
+        let Some(d) = build(template, proc_, true) else {
+            crate::say(&[b"a modal dialog's template was refused"], &[]);
+            return -1;
+        };
         let window = with_dialog(d, |x| x.window).unwrap_or(0);
         let handle = (WINDOW_MARK | window) as Handle;
+        crate::say(&[b"modal dialog ", b" opens in window "], &[d as i64, window as i64]);
         muninn_window(SHOW, window as u64, 1, 0);
 
         // The focus starts on the first thing that can take it, which
@@ -1263,6 +1650,7 @@ pub unsafe extern "win64" fn DialogBoxIndirectParamA(
 
         while pump(d) {}
         let result = with_dialog(d, |x| x.result).unwrap_or(0);
+        crate::say(&[b"modal dialog ", b" ended with "], &[d as i64, result as i64]);
         destroy(d);
         result
     }
@@ -1391,6 +1779,11 @@ pub unsafe extern "win64" fn GetDlgCtrlID(control: Handle) -> i32 {
 pub fn control_message(i: usize, message: u32, wparam: usize,
                        lparam: isize) -> isize {
     unsafe {
+        if with_control(i, |c| c.class).unwrap_or(0) == CLASS_TREEVIEW {
+            if let Some(answer) = tree_message(i, message, wparam, lparam) {
+                return answer;
+            }
+        }
         match message {
             BM_GETCHECK =>
                 with_control(i, |c| c.checked as isize).unwrap_or(0),
@@ -1791,13 +2184,41 @@ fn align4(buf: &mut [u8], at: &mut usize) {
 /// that draws windows.
 pub fn message_box(text: &[u8]) -> i32 {
     unsafe {
-        let mut buf = [0u8; 512];
+        // Said on the console as well, because a message box is how a
+        // program explains itself when something is wrong, and on a
+        // machine with no one at the screen the console is what is read.
+        crate::say(&[b"message box: ", text], &[]);
+
+        // Sized to the message: lines at the program's newlines, long
+        // ones wrapped at a width that reads, the box as wide as the
+        // longest and as tall as there are lines. Four dialog units to a
+        // character across, eight to a line down.
+        const WRAP: usize = 64;
+        let mut lines = 0usize;
+        let mut longest = 0usize;
+        let mut run = 0usize;
+        for &c in text.iter().chain(core::iter::once(&b'\n')) {
+            if c == b'\n' || run == WRAP {
+                lines += 1;
+                longest = longest.max(run);
+                run = 0;
+                if c == b'\n' {
+                    continue;
+                }
+            }
+            if c != b'\r' {
+                run += 1;
+            }
+        }
+        let lines = lines.max(1);
+        let width = (4 * longest as i32 + 24).clamp(120, 4 * WRAP as i32 + 24) as u16;
+        let text_h = (8 * lines as i32 + 4) as u16;
+        let button_y = text_h + 12;
+        let height = button_y + 22;
+
+        let mut buf = [0u8; 2048];
         let b = &mut buf[..];
         let mut at = 0usize;
-
-        // Wide enough for the text and tall enough for a line and a
-        // button, in dialog units like any other template.
-        let width = (text.len() as i32 + 6).clamp(30, 120) as u16;
         const WS_VISIBLE_: u32 = 0x1000_0000;
         const WS_CHILD: u32 = 0x4000_0000;
         const WS_TABSTOP_: u32 = 0x0001_0000;
@@ -1808,31 +2229,48 @@ pub fn message_box(text: &[u8]) -> i32 {
         put16(b, &mut at, 0);            // x
         put16(b, &mut at, 0);            // y
         put16(b, &mut at, width);        // cx
-        put16(b, &mut at, 46);           // cy
+        put16(b, &mut at, height);       // cy
         put16(b, &mut at, 0);            // no menu
         put16(b, &mut at, 0);            // no class
         put16(b, &mut at, 0);            // no title
 
-        // The message, as a static.
         align4(b, &mut at);
         put32(b, &mut at, WS_VISIBLE_ | WS_CHILD);
         put32(b, &mut at, 0);
-        put16(b, &mut at, 6);
         put16(b, &mut at, 8);
-        put16(b, &mut at, width - 12);
-        put16(b, &mut at, 16);
+        put16(b, &mut at, 8);
+        put16(b, &mut at, width - 16);
+        put16(b, &mut at, text_h);
         put16(b, &mut at, 0xFFFF);  // an id nothing asks for
         put16(b, &mut at, 0xFFFF);  // the class is an ordinal
         put16(b, &mut at, 0x0082);  // static
-        put_text(b, &mut at, text);
+        // The text, wrapped where the measuring wrapped it, so that the
+        // static control's lines are the lines that were counted.
+        let mut run = 0usize;
+        for &c in text {
+            if c == b'\r' {
+                continue;
+            }
+            if c == b'\n' {
+                put16(b, &mut at, b'\n' as u16);
+                run = 0;
+                continue;
+            }
+            if run == WRAP {
+                put16(b, &mut at, b'\n' as u16);
+                run = 0;
+            }
+            put16(b, &mut at, c as u16);
+            run += 1;
+        }
+        put16(b, &mut at, 0);
         put16(b, &mut at, 0);       // no creation data
 
-        // And the button that ends it.
         align4(b, &mut at);
         put32(b, &mut at, WS_VISIBLE_ | WS_CHILD | WS_TABSTOP_);
         put32(b, &mut at, 0);
         put16(b, &mut at, (width / 2 - 16) as u16);
-        put16(b, &mut at, 26);
+        put16(b, &mut at, button_y);
         put16(b, &mut at, 32);
         put16(b, &mut at, 14);
         put16(b, &mut at, IDOK);

@@ -1,0 +1,1700 @@
+//! What PuTTY asked kernel32 for beyond what busybox and the test
+//! programs had needed: the locale, resources, the environment as a
+//! block, the clipboard's memory, times and dates, and the questions a
+//! C runtime asks about the machine as it starts. Each answers the way
+//! the real one does for the one locale, one drive and one user this
+//! system has. Where the thing asked about does not exist here - serial
+//! ports, named-pipe clients, a per-process directory - the answer is
+//! an error that says so, not a success that means nothing.
+
+use super::*;
+
+const EINVAL: u32 = 87;
+const ENOTSUP: u32 = 50;
+const EBUFFER: u32 = 122;
+const ENOENV: u32 = 203;
+const ENOMEM: u32 = 8;
+const ENOENT: u32 = 2;
+
+// ---- strings, both widths ------------------------------------------
+
+unsafe fn wide_len(s: *const u16) -> usize {
+    unsafe {
+        let mut n = 0;
+        while s.add(n).read_unaligned() != 0 {
+            n += 1;
+        }
+        n
+    }
+}
+
+/// UTF-16 to bytes, NUL-terminated, anything past Latin-1 as '?'.
+unsafe fn narrow(src: *const u16, into: &mut [u8]) -> usize {
+    unsafe {
+        let mut n = 0;
+        if !src.is_null() {
+            while n + 1 < into.len() {
+                let c = src.add(n).read_unaligned();
+                if c == 0 {
+                    break;
+                }
+                into[n] = if c < 0x100 { c as u8 } else { b'?' };
+                n += 1;
+            }
+        }
+        into[n] = 0;
+        n
+    }
+}
+
+/// The Win32 convention for a string answer into a caller's buffer:
+/// if it fits with its NUL, write it and return the length; if it
+/// does not, write nothing and return the room it would need, NUL
+/// included.
+unsafe fn answer_wide(text: &[u8], into: *mut u16, room: u32) -> u32 {
+    unsafe {
+        let n = text.len() as u32;
+        if into.is_null() || room <= n {
+            return n + 1;
+        }
+        for (i, &b) in text.iter().enumerate() {
+            into.add(i).write_unaligned(b as u16);
+        }
+        into.add(n as usize).write_unaligned(0);
+        n
+    }
+}
+
+unsafe fn answer_narrow(text: &[u8], into: *mut u8, room: u32) -> u32 {
+    unsafe {
+        let n = text.len() as u32;
+        if into.is_null() || room <= n {
+            return n + 1;
+        }
+        core::ptr::copy_nonoverlapping(text.as_ptr(), into, n as usize);
+        into.add(n as usize).write(0);
+        n
+    }
+}
+
+// ---- the machine, as a C runtime asks about it ---------------------
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsDebuggerPresent() -> i32 { 0 }
+
+/// SSE through SSE3 and the 16-byte compare-exchange, which every
+/// x86-64 has. Not the fast-fail instruction: a runtime that finds it
+/// uses `int 0x29` to die, and the kernel reports a fault with no
+/// exception record far less usefully than it reports the
+/// `RaiseException` path the runtime takes otherwise.
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
+    match feature {
+        6 | 10 | 13 | 14 => 1,
+        _ => 0,
+    }
+}
+
+/// Windows mixes a per-process secret into the pointer so that an
+/// overwritten one is useless. Nothing here decodes, so the pointer is
+/// its own encoding - a program that encodes and then calls through
+/// the result, as the CRT does for its handlers, gets the function it
+/// stored.
+#[unsafe(no_mangle)]
+pub extern "win64" fn EncodePointer(p: *mut c_void) -> *mut c_void { p }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetStartupInfoW(info: *mut u8) {
+    unsafe {
+        if info.is_null() {
+            return;
+        }
+        // STARTUPINFOW is 104 bytes: cb first, the standard handles at
+        // 80, 88 and 96, and nothing between them that applies to a
+        // program started from this shell.
+        core::ptr::write_bytes(info, 0, 104);
+        (info as *mut u32).write_unaligned(104);
+        (info.add(80) as *mut Handle).write_unaligned(GetStdHandle(0xFFFF_FFF6));
+        (info.add(88) as *mut Handle).write_unaligned(GetStdHandle(0xFFFF_FFF5));
+        (info.add(96) as *mut Handle).write_unaligned(GetStdHandle(0xFFFF_FFF4));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetThreadTimes(
+    _thread: Handle, creation: *mut u64, exit: *mut u64,
+    kernel: *mut u64, user: *mut u64,
+) -> i32 {
+    unsafe {
+        for p in [creation, exit, kernel, user] {
+            if !p.is_null() {
+                p.write_unaligned(0);
+            }
+        }
+    }
+    1
+}
+
+/// MEMORYSTATUS: a length, a load percentage, then six sizes. The
+/// kernel does not yet say how much memory it has to give, so this is
+/// a plausible machine rather than this one - a program that scales a
+/// cache by it gets a reasonable cache.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GlobalMemoryStatus(status: *mut u8) {
+    unsafe {
+        if status.is_null() {
+            return;
+        }
+        const GIB: u64 = 1 << 30;
+        (status as *mut u32).write_unaligned(64);
+        (status.add(4) as *mut u32).write_unaligned(50);
+        for (n, v) in [GIB, GIB / 2, 2 * GIB, GIB, 128 * 1024 * GIB, 127 * 1024 * GIB]
+            .iter().enumerate()
+        {
+            (status.add(8 + 8 * n) as *mut u64).write_unaligned(*v);
+        }
+    }
+}
+
+/// `(a * b) / c`, rounded to nearest, in 64 bits so the product cannot
+/// overflow. -1 for a zero divisor, as documented.
+#[unsafe(no_mangle)]
+pub extern "win64" fn MulDiv(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0 {
+        return -1;
+    }
+    let product = a as i64 * b as i64;
+    let half = (c as i64).abs() / 2;
+    let rounded = if (product < 0) != (c < 0) { product - half } else { product + half };
+    (rounded / c as i64) as i32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn OutputDebugStringW(text: *const u16) {
+    unsafe {
+        let mut line = [0u8; 512];
+        let n = narrow(text, &mut line);
+        log_line(&[b"debug: ", &line[..n]]);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ReadConsoleW(
+    handle: Handle, into: *mut u16, room: u32, read: *mut u32, _control: *mut c_void,
+) -> i32 {
+    unsafe {
+        let mut bytes = [0u8; 512];
+        let want = room.min(bytes.len() as u32);
+        let mut got = 0u32;
+        let ok = ReadConsoleA(handle, bytes.as_mut_ptr(), want, &mut got, core::ptr::null_mut());
+        if ok == 0 {
+            return 0;
+        }
+        for i in 0..got as usize {
+            into.add(i).write_unaligned(bytes[i] as u16);
+        }
+        if !read.is_null() {
+            read.write_unaligned(got);
+        }
+        1
+    }
+}
+
+/// The standard handles are the process's as the kernel handed them
+/// over, and cannot yet be re-pointed from inside it.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetStdHandle(_which: u32, _handle: Handle) -> i32 {
+    set_error(ENOTSUP);
+    0
+}
+
+// ---- exceptions, the parts the CRT's startup links against --------
+
+/// The module a code address belongs to. There is one program image
+/// and the libraries beside it; only the program's own is answered
+/// here, which is what the CRT asks when deciding whether a fault was
+/// its own.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RtlPcToFileHeader(pc: u64, base_out: *mut u64) -> u64 {
+    unsafe {
+        let base = IMAGE_BASE.load(Ordering::Relaxed) as u64;
+        let mut found = 0u64;
+        if base != 0 && pc >= base {
+            let b = base as *const u8;
+            let pe = (b.add(0x3C) as *const u32).read_unaligned() as usize;
+            let size = (b.add(pe + 24 + 56) as *const u32).read_unaligned() as u64;
+            if pc < base + size {
+                found = base;
+            }
+        }
+        if !base_out.is_null() {
+            base_out.write_unaligned(found);
+        }
+        found
+    }
+}
+
+/// The older unwind call: the same as `RtlUnwindEx` without a context
+/// or history of the caller's, so a context is made here for it to
+/// capture into.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RtlUnwind(
+    target_frame: u64, target_ip: u64, record: *mut u8, return_value: u64,
+) -> ! {
+    #[repr(C, align(16))]
+    struct Aligned([u8; CONTEXT_SIZE]);
+    let mut context = Aligned([0u8; CONTEXT_SIZE]);
+    unsafe {
+        RtlUnwindEx(target_frame, target_ip, record, return_value,
+                    context.0.as_mut_ptr(), 0)
+    }
+}
+
+/// The program's own filter, if it set one, decides; otherwise the
+/// handler runs, which is what a program with no filter sees.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn UnhandledExceptionFilter(info: *mut c_void) -> i32 {
+    let filter = UNHANDLED.load(Ordering::Relaxed);
+    if filter != 0 {
+        let f: extern "win64" fn(*mut c_void) -> i32 = unsafe { core::mem::transmute(filter) };
+        return f(info);
+    }
+    1
+}
+
+// ---- libraries ------------------------------------------------------
+
+/// Loaded libraries stay until the process ends - the kernel mapped
+/// them and nothing here unmaps - so freeing is agreeing.
+#[unsafe(no_mangle)]
+pub extern "win64" fn FreeLibrary(_module: Handle) -> i32 { 1 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: Handle, _flags: u32) -> Handle {
+    unsafe {
+        let mut narrow_name = [0u8; 260];
+        narrow(name, &mut narrow_name);
+        LoadLibraryA(narrow_name.as_ptr())
+    }
+}
+
+// ---- memory with the older names -----------------------------------
+//
+// Global and local memory were separate heaps once; for thirty years
+// they have been the process heap under other names, with "handles"
+// that are the pointers themselves. The clipboard still wants them.
+
+const MEM_ZEROINIT: u32 = 0x40;
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GlobalAlloc(flags: u32, bytes: usize) -> Handle {
+    let p = heap_alloc(bytes.max(1));
+    if p.is_null() {
+        set_error(ENOMEM);
+        return core::ptr::null_mut();
+    }
+    if flags & MEM_ZEROINIT != 0 {
+        unsafe { core::ptr::write_bytes(p, 0, bytes) };
+    }
+    p as Handle
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn LocalAlloc(flags: u32, bytes: usize) -> Handle {
+    GlobalAlloc(flags, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GlobalLock(mem: Handle) -> *mut c_void { mem }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GlobalUnlock(_mem: Handle) -> i32 { 1 }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn HeapSize(_heap: Handle, _flags: u32, mem: *const c_void) -> usize {
+    match heap_size(mem as *const u8) {
+        Some(n) => n,
+        None => {
+            set_error(EINVAL);
+            usize::MAX
+        }
+    }
+}
+
+// ---- places ----------------------------------------------------------
+//
+// One drive, rooted at `\`. There is no per-process current directory:
+// every path is resolved from the root, so the current directory is
+// the root and cannot be anything else yet.
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetCurrentDirectoryA(room: u32, into: *mut u8) -> u32 {
+    unsafe { answer_narrow(b"\\", into, room) }
+}
+
+unsafe fn is_root_narrow(path: *const u8) -> bool {
+    unsafe {
+        if path.is_null() {
+            return false;
+        }
+        let a = path.read();
+        let b = if a != 0 { path.add(1).read() } else { 0 };
+        let c = if b != 0 { path.add(2).read() } else { 0 };
+        let d = if c != 0 { path.add(3).read() } else { 0 };
+        matches!((a, b), (b'\\', 0) | (b'/', 0))
+            || (b == b':' && matches!(c, b'\\' | b'/') && d == 0)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetCurrentDirectoryA(path: *const u8) -> i32 {
+    unsafe {
+        if is_root_narrow(path) {
+            return 1;
+        }
+        set_error(ENOTSUP);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
+    unsafe {
+        let mut n = [0u8; 16];
+        narrow(path, &mut n);
+        SetCurrentDirectoryA(n.as_ptr())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetTempPathA(room: u32, into: *mut u8) -> u32 {
+    unsafe { answer_narrow(b"\\", into, room) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetWindowsDirectoryA(into: *mut u8, room: u32) -> u32 {
+    unsafe { answer_narrow(b"\\", into, room) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetModuleFileNameW(module: Handle, into: *mut u16, room: u32) -> u32 {
+    unsafe {
+        let mut name = [0u8; 260];
+        let n = GetModuleFileNameA(module, name.as_mut_ptr(), name.len() as u32) as usize;
+        let n = n.min(room.saturating_sub(1) as usize);
+        for i in 0..n {
+            into.add(i).write_unaligned(name[i] as u16);
+        }
+        if room > 0 {
+            into.add(n).write_unaligned(0);
+        }
+        n as u32
+    }
+}
+
+// ---- finding files, wide --------------------------------------------
+
+/// WIN32_FIND_DATAW: the same as the narrow one with the names in
+/// UTF-16.
+#[repr(C)]
+pub struct FindDataW {
+    pub attributes: u32,
+    pub created: [u32; 2],
+    pub accessed: [u32; 2],
+    pub written: [u32; 2],
+    pub size_high: u32,
+    pub size_low: u32,
+    pub name: [u16; 260],
+    pub alternate: [u16; 14],
+}
+
+unsafe fn widen_find(from: &FindData, into: *mut FindDataW) {
+    unsafe {
+        core::ptr::write_bytes(into as *mut u8, 0, core::mem::size_of::<FindDataW>());
+        (*into).attributes = from.attributes;
+        (*into).created = from.created;
+        (*into).accessed = from.accessed;
+        (*into).written = from.written;
+        (*into).size_high = from.size_high;
+        (*into).size_low = from.size_low;
+        for i in 0..260 {
+            (*into).name[i] = from.name[i] as u16;
+            if from.name[i] == 0 {
+                break;
+            }
+        }
+        for i in 0..14 {
+            (*into).alternate[i] = from.alternate[i] as u16;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FindFirstFileW(pattern: *const u16, into: *mut FindDataW) -> Handle {
+    unsafe {
+        if pattern.is_null() || into.is_null() {
+            set_error(EINVAL);
+            return HANDLE_INVALID as Handle;
+        }
+        let mut narrow_pattern = [0u8; 260];
+        narrow(pattern, &mut narrow_pattern);
+        let mut found: FindData = core::mem::zeroed();
+        let h = FindFirstFileA(narrow_pattern.as_ptr(), &mut found);
+        if h as u64 != HANDLE_INVALID {
+            widen_find(&found, into);
+        }
+        h
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FindFirstFileExW(
+    pattern: *const u16, _level: u32, into: *mut FindDataW,
+    _op: u32, _filter: *mut c_void, _flags: u32,
+) -> Handle {
+    unsafe { FindFirstFileW(pattern, into) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FindNextFileW(handle: Handle, into: *mut FindDataW) -> i32 {
+    unsafe {
+        if into.is_null() {
+            set_error(EINVAL);
+            return 0;
+        }
+        let mut found: FindData = core::mem::zeroed();
+        let ok = FindNextFileA(handle, &mut found);
+        if ok != 0 {
+            widen_find(&found, into);
+        }
+        ok
+    }
+}
+
+// ---- resources ------------------------------------------------------
+//
+// A program's resources are in its own image, which the loader maps
+// headers and all. Three levels: type, name, language - each a table
+// of named entries followed by numbered ones, each entry pointing at a
+// table below or at a leaf that says where the bytes are.
+
+unsafe fn u16_at(at: *const u8, off: usize) -> u16 {
+    unsafe { (at.add(off) as *const u16).read_unaligned() }
+}
+
+unsafe fn u32_at(at: *const u8, off: usize) -> u32 {
+    unsafe { (at.add(off) as *const u32).read_unaligned() }
+}
+
+unsafe fn resource_root(base: *const u8) -> Option<(*const u8, u32)> {
+    unsafe {
+        if base.is_null() || u16_at(base, 0) != 0x5A4D {
+            return None;
+        }
+        let pe = u32_at(base, 0x3C) as usize;
+        if u32_at(base, pe) != 0x0000_4550 {
+            return None;
+        }
+        let opt = pe + 24;
+        let dirs = match u16_at(base, opt) {
+            0x20B => opt + 112,
+            0x10B => opt + 96,
+            _ => return None,
+        };
+        let image = u32_at(base, opt + 56);
+        let rva = u32_at(base, dirs + 2 * 8);
+        if rva == 0 {
+            return None;
+        }
+        Some((base.add(rva as usize), image))
+    }
+}
+
+/// A MAKEINTRESOURCE value - a small number where a pointer would be -
+/// or a string. Both forms of name a directory can hold.
+enum Key {
+    Id(u16),
+    Text(*const u8),
+    Any,
+}
+
+unsafe fn key_of(p: *const u8) -> Key {
+    if p.is_null() {
+        Key::Any
+    } else if (p as usize) <= 0xFFFF {
+        Key::Id(p as usize as u16)
+    } else {
+        Key::Text(p)
+    }
+}
+
+/// Case-insensitive match of a narrow name against a directory's
+/// UTF-16 string, which is a length word and then the characters.
+unsafe fn same_name(root: *const u8, name_off: u32, text: *const u8) -> bool {
+    unsafe {
+        let s = root.add(name_off as usize);
+        let len = u16_at(s, 0) as usize;
+        for i in 0..len {
+            let a = u16_at(s, 2 + 2 * i);
+            let b = text.add(i).read() as u16;
+            if b == 0 || a > 0x7F || b > 0x7F
+                || (a as u8).to_ascii_lowercase() != (b as u8).to_ascii_lowercase()
+            {
+                return false;
+            }
+        }
+        text.add(len).read() == 0
+    }
+}
+
+unsafe fn entry(level: *const u8, root: *const u8, key: &Key) -> Option<(*const u8, bool)> {
+    unsafe {
+        let named = u16_at(level, 12) as usize;
+        let ids = u16_at(level, 14) as usize;
+        for n in 0..named + ids {
+            let at = level.add(16 + n * 8);
+            let name = u32_at(at, 0);
+            let offset = u32_at(at, 4);
+            let hit = match key {
+                Key::Any => true,
+                Key::Id(id) => name & 0x8000_0000 == 0 && name as u16 == *id,
+                Key::Text(t) => name & 0x8000_0000 != 0
+                    && same_name(root, name & 0x7FFF_FFFF, *t),
+            };
+            if hit {
+                let to = root.add((offset & 0x7FFF_FFFF) as usize);
+                return Some((to, offset & 0x8000_0000 != 0));
+            }
+        }
+        None
+    }
+}
+
+unsafe fn module_base(module: Handle) -> *const u8 {
+    if module.is_null() {
+        IMAGE_BASE.load(Ordering::Relaxed) as *const u8
+    } else {
+        module as *const u8
+    }
+}
+
+/// The leaf for a type and name: the first language there is. The leaf
+/// itself is the HRSRC, since it says where the bytes are and how many,
+/// which is all LoadResource and SizeofResource need.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FindResourceA(module: Handle, name: *const u8, kind: *const u8) -> Handle {
+    unsafe {
+        let base = module_base(module);
+        let Some((root, _)) = resource_root(base) else {
+            set_error(ENOENT);
+            return core::ptr::null_mut();
+        };
+        let want_type = key_of(kind);
+        let want_name = key_of(name);
+        let found = (|| {
+            let (by_name, dir) = entry(root, root, &want_type)?;
+            if !dir { return None; }
+            let (by_lang, dir) = entry(by_name, root, &want_name)?;
+            if !dir { return None; }
+            let (leaf, dir) = entry(by_lang, root, &Key::Any)?;
+            if dir { return None; }
+            Some(leaf)
+        })();
+        match found {
+            Some(leaf) => leaf as Handle,
+            None => {
+                set_error(ENOENT);
+                core::ptr::null_mut()
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LoadResource(module: Handle, resource: Handle) -> Handle {
+    unsafe {
+        if resource.is_null() {
+            set_error(EINVAL);
+            return core::ptr::null_mut();
+        }
+        let base = module_base(module);
+        let Some((_, image)) = resource_root(base) else {
+            set_error(EINVAL);
+            return core::ptr::null_mut();
+        };
+        let leaf = resource as *const u8;
+        let rva = u32_at(leaf, 0);
+        let size = u32_at(leaf, 4);
+        if rva == 0 || rva as u64 + size as u64 > image as u64 {
+            set_error(EINVAL);
+            return core::ptr::null_mut();
+        }
+        base.add(rva as usize) as Handle
+    }
+}
+
+/// Resources were movable memory once; now they are in the image and
+/// locking is pointing.
+#[unsafe(no_mangle)]
+pub extern "win64" fn LockResource(loaded: Handle) -> *mut c_void { loaded }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SizeofResource(_module: Handle, resource: Handle) -> u32 {
+    unsafe {
+        if resource.is_null() {
+            set_error(EINVAL);
+            return 0;
+        }
+        u32_at(resource as *const u8, 4)
+    }
+}
+
+// ---- the environment, as a block and by name ----------------------
+//
+// Wide, because that is how PuTTY asks. A handful of entries with a
+// few defaults a program expects to find, settable and removable.
+
+const ENV_ENTRIES: usize = 16;
+const ENV_ENTRY: usize = 256;
+static mut ENV: [[u16; ENV_ENTRY]; ENV_ENTRIES] = [[0; ENV_ENTRY]; ENV_ENTRIES];
+static mut ENV_BLOCK: [u16; ENV_ENTRIES * ENV_ENTRY + 2] = [0; ENV_ENTRIES * ENV_ENTRY + 2];
+static ENV_SEEDED: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn env_entry(i: usize) -> *mut u16 {
+    unsafe { (&raw mut ENV as *mut [u16; ENV_ENTRY]).add(i) as *mut u16 }
+}
+
+unsafe fn put_env_ascii(i: usize, text: &[u8]) {
+    unsafe {
+        let e = env_entry(i);
+        for (k, &b) in text.iter().enumerate().take(ENV_ENTRY - 1) {
+            e.add(k).write(b as u16);
+        }
+        e.add(text.len().min(ENV_ENTRY - 1)).write(0);
+    }
+}
+
+unsafe fn seed_env() {
+    unsafe {
+        if ENV_SEEDED.swap(1, Ordering::Relaxed) != 0 {
+            return;
+        }
+        let defaults: [&[u8]; 8] = [
+            b"SystemRoot=\\", b"windir=\\", b"TEMP=\\", b"TMP=\\",
+            b"USERPROFILE=\\", b"HOMEDRIVE=C:", b"HOMEPATH=\\", b"PATH=\\",
+        ];
+        for (i, text) in defaults.iter().enumerate() {
+            put_env_ascii(i, text);
+        }
+    }
+}
+
+/// Case-insensitive name match against an entry's `NAME=` head;
+/// returns where the value starts.
+unsafe fn env_matches(entry: *const u16, name: *const u16) -> Option<usize> {
+    unsafe {
+        let mut i = 0;
+        loop {
+            let a = entry.add(i).read();
+            let b = name.add(i).read_unaligned();
+            if b == 0 {
+                return if a == b'=' as u16 { Some(i + 1) } else { None };
+            }
+            if a == 0 || a == b'=' as u16 || a > 0xFF || b > 0xFF
+                || (a as u8).to_ascii_lowercase() != (b as u8).to_ascii_lowercase()
+            {
+                return None;
+            }
+            i += 1;
+        }
+    }
+}
+
+unsafe fn env_find(name: *const u16) -> Option<(usize, usize)> {
+    unsafe {
+        seed_env();
+        for i in 0..ENV_ENTRIES {
+            let e = env_entry(i);
+            if e.read() == 0 {
+                continue;
+            }
+            if let Some(at) = env_matches(e, name) {
+                return Some((i, at));
+            }
+        }
+        None
+    }
+}
+
+pub(super) unsafe fn env_get(name: *const u16, into: *mut u16, room: u32) -> u32 {
+    unsafe {
+        if name.is_null() {
+            set_error(EINVAL);
+            return 0;
+        }
+        let Some((i, at)) = env_find(name) else {
+            set_error(ENOENV);
+            return 0;
+        };
+        let value = env_entry(i).add(at);
+        let n = wide_len(value) as u32;
+        if into.is_null() || room <= n {
+            return n + 1;
+        }
+        core::ptr::copy_nonoverlapping(value, into, n as usize + 1);
+        n
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32 {
+    unsafe {
+        if name.is_null() || name.read_unaligned() == 0 {
+            set_error(EINVAL);
+            return 0;
+        }
+        let found = env_find(name);
+        if value.is_null() {
+            // Removing.
+            return match found {
+                Some((i, _)) => {
+                    env_entry(i).write(0);
+                    1
+                }
+                None => {
+                    set_error(ENOENV);
+                    0
+                }
+            };
+        }
+        let slot = match found {
+            Some((i, _)) => Some(i),
+            None => (0..ENV_ENTRIES).find(|&i| env_entry(i).read() == 0),
+        };
+        let Some(i) = slot else {
+            set_error(ENOMEM);
+            return 0;
+        };
+        let e = env_entry(i);
+        let nl = wide_len(name);
+        let vl = wide_len(value);
+        if nl + 1 + vl + 1 > ENV_ENTRY {
+            set_error(EBUFFER);
+            return 0;
+        }
+        core::ptr::copy_nonoverlapping(name, e, nl);
+        e.add(nl).write(b'=' as u16);
+        core::ptr::copy_nonoverlapping(value, e.add(nl + 1), vl + 1);
+        1
+    }
+}
+
+/// Every entry, one after another, each NUL-terminated, the whole
+/// ended by a second NUL - built fresh each time it is asked for, so
+/// it says what is set now.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetEnvironmentStringsW() -> *mut u16 {
+    unsafe {
+        seed_env();
+        let block = &raw mut ENV_BLOCK as *mut u16;
+        let mut at = 0;
+        for i in 0..ENV_ENTRIES {
+            let e = env_entry(i);
+            let n = wide_len(e);
+            if n == 0 {
+                continue;
+            }
+            core::ptr::copy_nonoverlapping(e, block.add(at), n + 1);
+            at += n + 1;
+        }
+        block.add(at).write(0);
+        block.add(at + 1).write(0);
+        block
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn FreeEnvironmentStringsW(_block: *mut u16) -> i32 { 1 }
+
+// ---- time ------------------------------------------------------------
+
+/// SYSTEMTIME: eight sixteen-bit fields.
+#[repr(C)]
+pub struct Civil {
+    pub year: u16,
+    pub month: u16,
+    pub weekday: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+    pub millis: u16,
+}
+
+/// A FILETIME - hundreds of nanoseconds since 1601 - as a calendar
+/// date. Days to a proleptic Gregorian date by the era arithmetic
+/// (400-year cycles of 146097 days), which is exact.
+pub(super) fn civil_of(filetime: u64) -> Civil {
+    const TICKS_PER_DAY: u64 = 864_000_000_000;
+    const DAYS_1601_TO_1970: i64 = 134_774;
+    let days_since_1601 = (filetime / TICKS_PER_DAY) as i64;
+    let in_day = filetime % TICKS_PER_DAY;
+    let z = days_since_1601 - DAYS_1601_TO_1970 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u16;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u16;
+    let year = (yoe as i64 + era * 400 + if month <= 2 { 1 } else { 0 }) as u16;
+    // 1601-01-01 was a Monday.
+    let weekday = ((days_since_1601 + 1).rem_euclid(7)) as u16;
+    let seconds = in_day / 10_000_000;
+    Civil {
+        year,
+        month,
+        weekday,
+        day,
+        hour: (seconds / 3600) as u16,
+        minute: ((seconds / 60) % 60) as u16,
+        second: (seconds % 60) as u16,
+        millis: ((in_day / 10_000) % 1000) as u16,
+    }
+}
+
+/// Local time is universal time: there is no zone set, and the clock
+/// the kernel keeps is the one it was given.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetLocalTime(into: *mut Civil) {
+    unsafe {
+        if into.is_null() {
+            return;
+        }
+        let mut now = 0u64;
+        GetSystemTimeAsFileTime(&mut now);
+        into.write_unaligned(civil_of(now));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LocalFileTimeToFileTime(local: *const u64, utc: *mut u64) -> i32 {
+    unsafe {
+        if local.is_null() || utc.is_null() {
+            set_error(EINVAL);
+            return 0;
+        }
+        utc.write_unaligned(local.read_unaligned());
+        1
+    }
+}
+
+/// TIME_ZONE_INFORMATION: a bias and two named transitions, 172 bytes.
+/// No zone, so no bias and no transitions, and the answer
+/// TIME_ZONE_ID_UNKNOWN (0) says so the documented way.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetTimeZoneInformation(into: *mut u8) -> u32 {
+    unsafe {
+        if into.is_null() {
+            set_error(EINVAL);
+            return u32::MAX;
+        }
+        core::ptr::write_bytes(into, 0, 172);
+        for (i, &b) in b"UTC".iter().enumerate() {
+            (into.add(4 + 2 * i) as *mut u16).write_unaligned(b as u16);
+        }
+    }
+    0
+}
+
+// ---- the locale, of which there is one ------------------------------
+
+const LCID_US: u32 = 0x0409;
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetUserDefaultLCID() -> u32 { LCID_US }
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsValidLocale(lcid: u32, _flags: u32) -> i32 {
+    matches!(lcid, 0x0400 | 0x0409 | 0x0800 | 0x0C00) as i32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn EnumSystemLocalesW(callback: usize, _flags: u32) -> i32 {
+    if callback == 0 {
+        set_error(EINVAL);
+        return 0;
+    }
+    let f: extern "win64" fn(*const u16) -> i32 = unsafe { core::mem::transmute(callback) };
+    let name: [u16; 9] = [b'0' as u16, b'0' as u16, b'0' as u16, b'0' as u16,
+                          b'0' as u16, b'4' as u16, b'0' as u16, b'9' as u16, 0];
+    f(name.as_ptr());
+    1
+}
+
+const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday",
+                              "Thursday", "Friday", "Saturday"];
+const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May",
+                                 "June", "July", "August", "September", "October",
+                                 "November", "December"];
+
+/// What the one locale says for a type, as text; the numeric ones are
+/// digits here and become numbers when asked for as numbers.
+fn locale_text(lctype: u32) -> Option<&'static str> {
+    let t = lctype & 0xFFFF;
+    Some(match t {
+        0x0001 => "0409",                 // LOCALE_ILANGUAGE
+        0x0002 => "English (United States)",
+        0x0003 => "ENU",
+        0x0004 => "English",
+        0x0005 => "US",
+        0x0006 => "United States",
+        0x0007 => "USA",
+        0x000B => "1252",                 // LOCALE_IDEFAULTCODEPAGE
+        0x000C => ",",                    // LOCALE_SLIST
+        0x000D => "1",                    // LOCALE_IMEASURE (US)
+        0x000E => ".",                    // LOCALE_SDECIMAL
+        0x000F => ",",                    // LOCALE_STHOUSAND
+        0x0010 => "3;0",                  // LOCALE_SGROUPING
+        0x0011 => "2",                    // LOCALE_IDIGITS
+        0x0012 => "1",                    // LOCALE_ILZERO
+        0x0013 => "0123456789",           // LOCALE_SNATIVEDIGITS
+        0x0014 => "$",                    // LOCALE_SCURRENCY
+        0x0015 => "USD",
+        0x0016 => ".",
+        0x0017 => ",",
+        0x0018 => "3;0",
+        0x0019 => "2",
+        0x001A => "0",
+        0x001B => "0",
+        0x001C => "0",
+        0x001D => "/",                    // LOCALE_SDATE
+        0x001E => ":",                    // LOCALE_STIME
+        0x001F => "M/d/yyyy",             // LOCALE_SSHORTDATE
+        0x0020 => "dddd, MMMM d, yyyy",   // LOCALE_SLONGDATE
+        0x0021 => "0",                    // LOCALE_IDATE
+        0x0022 => "0",
+        0x0023 => "0",                    // LOCALE_ITIME
+        0x0024 => "0",
+        0x0025 => "1",
+        0x0026 => "1",
+        0x0027 => "0",
+        0x0028 => "AM",                   // LOCALE_S1159
+        0x0029 => "PM",                   // LOCALE_S2359
+        0x002A..=0x0030 => DAY_NAMES[((t - 0x2A) as usize + 1) % 7],
+        0x0031..=0x0037 => &DAY_NAMES[((t - 0x31) as usize + 1) % 7][..3],
+        0x0038..=0x0043 => MONTH_NAMES[(t - 0x38) as usize],
+        0x0044..=0x004F => &MONTH_NAMES[(t - 0x44) as usize][..3],
+        0x0050 => "1",
+        0x0051 => "0",
+        0x0052 => "1",
+        0x0053 => "0",
+        0x0054 => "1",
+        0x0055 => "0",
+        0x0056 => "1",
+        0x0057 => "0",
+        0x0058 => "1",
+        0x0059 => "en",                   // LOCALE_SISO639LANGNAME
+        0x005A => "US",                   // LOCALE_SISO3166CTRYNAME
+        0x005B => "",
+        0x005C => "en-US",                // LOCALE_SNAME
+        0x005D => "",
+        0x005E => "1",
+        0x005F => "",                     // LOCALE_SPOSITIVESIGN
+        0x0060 => "-",                    // LOCALE_SNEGATIVESIGN
+        0x1001 => "English",              // LOCALE_SENGLANGUAGE
+        0x1002 => "United States",        // LOCALE_SENGCOUNTRY
+        0x1003 => "h:mm:ss tt",           // LOCALE_STIMEFORMAT
+        0x1004 => "1252",                 // LOCALE_IDEFAULTANSICODEPAGE
+        0x1005 => "0",
+        0x1006 => "0",
+        0x1007 => "0",
+        0x1008 => "0",
+        0x1009 => "1",
+        0x100A => "0",
+        0x100B => "437",                  // LOCALE_IDEFAULTOEMCODEPAGE
+        0x100C => "1",
+        0x100D => "0",
+        0x100E => "0",
+        0x100F => "0",
+        0x1010 => "1",                    // LOCALE_INEGNUMBER
+        0x1011 => "1252",
+        0x1012..=0x1018 => "1",
+        0x1019..=0x1030 => "0",
+        _ => return None,
+    })
+}
+
+/// LOCALE_RETURN_NUMBER wants the value as a 32-bit number in the
+/// buffer instead of as digits.
+const LOCALE_RETURN_NUMBER: u32 = 0x2000_0000;
+
+fn number_of(text: &str) -> u32 {
+    text.bytes().take_while(|b| b.is_ascii_digit())
+        .fold(0u32, |n, b| n.wrapping_mul(10).wrapping_add((b - b'0') as u32))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetLocaleInfoW(_lcid: u32, lctype: u32, into: *mut u16, room: i32) -> i32 {
+    unsafe {
+        let Some(text) = locale_text(lctype) else {
+            set_error(EINVAL);
+            return 0;
+        };
+        if lctype & LOCALE_RETURN_NUMBER != 0 {
+            if into.is_null() || room == 0 {
+                return 2;
+            }
+            if room < 2 {
+                set_error(EBUFFER);
+                return 0;
+            }
+            (into as *mut u32).write_unaligned(number_of(text));
+            return 2;
+        }
+        let n = text.len() as i32;
+        if into.is_null() || room == 0 {
+            return n + 1;
+        }
+        if room <= n {
+            set_error(EBUFFER);
+            return 0;
+        }
+        answer_wide(text.as_bytes(), into, room as u32);
+        n + 1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetLocaleInfoA(_lcid: u32, lctype: u32, into: *mut u8, room: i32) -> i32 {
+    unsafe {
+        let Some(text) = locale_text(lctype) else {
+            set_error(EINVAL);
+            return 0;
+        };
+        if lctype & LOCALE_RETURN_NUMBER != 0 {
+            if into.is_null() || room == 0 {
+                return 4;
+            }
+            if room < 4 {
+                set_error(EBUFFER);
+                return 0;
+            }
+            (into as *mut u32).write_unaligned(number_of(text));
+            return 4;
+        }
+        let n = text.len() as i32;
+        if into.is_null() || room == 0 {
+            return n + 1;
+        }
+        if room <= n {
+            set_error(EBUFFER);
+            return 0;
+        }
+        answer_narrow(text.as_bytes(), into, room as u32);
+        n + 1
+    }
+}
+
+/// Character classes, CT_CTYPE1, for the Latin range; everything else
+/// is "defined" and nothing more, which is honest for a system with
+/// one font and no tables.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetStringTypeW(kind: u32, src: *const u16, count: i32, into: *mut u16) -> i32 {
+    unsafe {
+        if src.is_null() || into.is_null() {
+            set_error(EINVAL);
+            return 0;
+        }
+        let n = if count < 0 { wide_len(src) } else { count as usize };
+        for i in 0..n {
+            let c = src.add(i).read_unaligned();
+            let class: u16 = if kind != 1 {
+                0
+            } else if c < 0x80 {
+                let b = c as u8;
+                let mut v = 0x200u16; // C1_DEFINED
+                if b.is_ascii_uppercase() { v |= 0x001 | 0x100; }
+                if b.is_ascii_lowercase() { v |= 0x002 | 0x100; }
+                if b.is_ascii_digit() { v |= 0x004; }
+                if b == b' ' || (9..=13).contains(&b) { v |= 0x008; }
+                if b.is_ascii_punctuation() { v |= 0x010; }
+                if b < 0x20 || b == 0x7F { v |= 0x020; }
+                if b == b' ' || b == b'\t' { v |= 0x040; }
+                if b.is_ascii_hexdigit() { v |= 0x080; }
+                v
+            } else {
+                0x200
+            };
+            into.add(i).write_unaligned(class);
+        }
+        1
+    }
+}
+
+const NORM_IGNORECASE: u32 = 1;
+const LCMAP_LOWERCASE: u32 = 0x100;
+const LCMAP_UPPERCASE: u32 = 0x200;
+const LCMAP_SORTKEY: u32 = 0x400;
+
+fn fold(c: u16, flags: u32) -> u16 {
+    if c < 0x80 {
+        let b = c as u8;
+        if flags & LCMAP_LOWERCASE != 0 || flags & NORM_IGNORECASE != 0 {
+            return b.to_ascii_lowercase() as u16;
+        }
+        if flags & LCMAP_UPPERCASE != 0 {
+            return b.to_ascii_uppercase() as u16;
+        }
+    }
+    c
+}
+
+/// Case mapping, and a sort key that is the string itself - the one
+/// locale sorts by code point, with case folded if asked.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LCMapStringW(
+    _lcid: u32, flags: u32, src: *const u16, src_len: i32, into: *mut u16, room: i32,
+) -> i32 {
+    unsafe {
+        if src.is_null() {
+            set_error(EINVAL);
+            return 0;
+        }
+        let n = if src_len < 0 { wide_len(src) + 1 } else { src_len as usize };
+        if flags & LCMAP_SORTKEY != 0 {
+            // Bytes, one per character plus a terminator.
+            let needed = n + 1;
+            if room == 0 {
+                return needed as i32;
+            }
+            if (room as usize) < needed {
+                set_error(EBUFFER);
+                return 0;
+            }
+            let out = into as *mut u8;
+            for i in 0..n {
+                let c = fold(src.add(i).read_unaligned(), flags | NORM_IGNORECASE);
+                out.add(i).write(if c == 0 { 1 } else if c < 0x100 { c as u8 } else { b'?' });
+            }
+            out.add(n).write(0);
+            return needed as i32;
+        }
+        if room == 0 {
+            return n as i32;
+        }
+        if (room as usize) < n {
+            set_error(EBUFFER);
+            return 0;
+        }
+        for i in 0..n {
+            into.add(i).write_unaligned(fold(src.add(i).read_unaligned(), flags));
+        }
+        n as i32
+    }
+}
+
+/// CSTR_LESS_THAN 1, CSTR_EQUAL 2, CSTR_GREATER_THAN 3 - by code
+/// point, case folded if asked.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CompareStringW(
+    _lcid: u32, flags: u32, a: *const u16, a_len: i32, b: *const u16, b_len: i32,
+) -> i32 {
+    unsafe {
+        if a.is_null() || b.is_null() {
+            set_error(EINVAL);
+            return 0;
+        }
+        let na = if a_len < 0 { wide_len(a) } else { a_len as usize };
+        let nb = if b_len < 0 { wide_len(b) } else { b_len as usize };
+        for i in 0..na.min(nb) {
+            let x = fold(a.add(i).read_unaligned(), flags);
+            let y = fold(b.add(i).read_unaligned(), flags);
+            if x != y {
+                return if x < y { 1 } else { 3 };
+            }
+        }
+        if na == nb { 2 } else if na < nb { 1 } else { 3 }
+    }
+}
+
+// ---- dates and times as text -----------------------------------------
+
+/// Decimal digits of a value, at least `width` wide, appended to a
+/// buffer of UTF-16.
+fn put_digits(out: &mut [u16; 128], n: &mut usize, v: u32, width: usize) {
+    let mut buf = [b'0'; 10];
+    let mut k = buf.len();
+    let mut v = v;
+    loop {
+        k -= 1;
+        buf[k] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while buf.len() - k < width && k > 0 {
+        k -= 1;
+    }
+    put_text(out, n, &buf[k..]);
+}
+
+fn put_text(out: &mut [u16; 128], n: &mut usize, s: &[u8]) {
+    for &b in s {
+        if *n < out.len() - 1 {
+            out[*n] = b as u16;
+            *n += 1;
+        }
+    }
+}
+
+/// A picture string - `d`, `MM`, `yyyy`, `h`, `mm`, `ss`, `tt` and the
+/// rest, with quoted text passed through - rendered for a time.
+/// Returns the characters written, NUL included, or the room needed
+/// when there is none.
+unsafe fn render(time: &Civil, picture: &[u16], into: *mut u16, room: i32) -> i32 {
+    unsafe {
+        let mut out = [0u16; 128];
+        let mut n = 0usize;
+        let weekday = time.weekday as usize % 7;
+        let month = (time.month as usize + 11) % 12;
+        let hour12 = if time.hour % 12 == 0 { 12 } else { time.hour % 12 } as u32;
+        let mut i = 0;
+        while i < picture.len() {
+            let c = picture[i];
+            if c == b'\'' as u16 {
+                i += 1;
+                while i < picture.len() && picture[i] != b'\'' as u16 {
+                    if n < out.len() - 1 {
+                        out[n] = picture[i];
+                        n += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            let mut run = 1;
+            while i + run < picture.len() && picture[i + run] == c {
+                run += 1;
+            }
+            match c {
+                0x64 => match run { // d
+                    1 | 2 => put_digits(&mut out, &mut n, time.day as u32, run),
+                    3 => put_text(&mut out, &mut n, &DAY_NAMES[weekday].as_bytes()[..3]),
+                    _ => put_text(&mut out, &mut n, DAY_NAMES[weekday].as_bytes()),
+                },
+                0x4D => match run { // M
+                    1 | 2 => put_digits(&mut out, &mut n, time.month as u32, run),
+                    3 => put_text(&mut out, &mut n, &MONTH_NAMES[month].as_bytes()[..3]),
+                    _ => put_text(&mut out, &mut n, MONTH_NAMES[month].as_bytes()),
+                },
+                0x79 => match run { // y
+                    1 | 2 => put_digits(&mut out, &mut n, (time.year % 100) as u32, 2),
+                    _ => put_digits(&mut out, &mut n, time.year as u32, 4),
+                },
+                0x67 => put_text(&mut out, &mut n, b"A.D."),                       // g
+                0x68 => put_digits(&mut out, &mut n, hour12, run.min(2)),            // h
+                0x48 => put_digits(&mut out, &mut n, time.hour as u32, run.min(2)),  // H
+                0x6D => put_digits(&mut out, &mut n, time.minute as u32, run.min(2)), // m
+                0x73 => put_digits(&mut out, &mut n, time.second as u32, run.min(2)), // s
+                0x74 => { // t
+                    let mark: &[u8] = if time.hour < 12 { b"AM" } else { b"PM" };
+                    put_text(&mut out, &mut n, if run == 1 { &mark[..1] } else { mark });
+                }
+                _ => {
+                    for _ in 0..run {
+                        if n < out.len() - 1 {
+                            out[n] = c;
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            i += run;
+        }
+        let needed = n as i32 + 1;
+        if room == 0 {
+            return needed;
+        }
+        if into.is_null() || room < needed {
+            set_error(EBUFFER);
+            return 0;
+        }
+        core::ptr::copy_nonoverlapping(out.as_ptr(), into, n);
+        into.add(n).write_unaligned(0);
+        needed
+    }
+}
+
+unsafe fn picture_of(format: *const u16, default: &str, into: &mut [u16; 128]) -> usize {
+    unsafe {
+        if format.is_null() {
+            for (i, b) in default.bytes().enumerate() {
+                into[i] = b as u16;
+            }
+            default.len()
+        } else {
+            let n = wide_len(format).min(127);
+            for i in 0..n {
+                into[i] = format.add(i).read_unaligned();
+            }
+            n
+        }
+    }
+}
+
+unsafe fn time_or_now(time: *const Civil) -> Civil {
+    unsafe {
+        if time.is_null() {
+            let mut now = 0u64;
+            GetSystemTimeAsFileTime(&mut now);
+            civil_of(now)
+        } else {
+            time.read_unaligned()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetDateFormatW(
+    _lcid: u32, flags: u32, time: *const Civil, format: *const u16, into: *mut u16, room: i32,
+) -> i32 {
+    unsafe {
+        const DATE_LONGDATE: u32 = 2;
+        let t = time_or_now(time);
+        let mut picture = [0u16; 128];
+        let default = if flags & DATE_LONGDATE != 0 { "dddd, MMMM d, yyyy" } else { "M/d/yyyy" };
+        let n = picture_of(format, default, &mut picture);
+        render(&t, &picture[..n], into, room)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetTimeFormatW(
+    _lcid: u32, flags: u32, time: *const Civil, format: *const u16, into: *mut u16, room: i32,
+) -> i32 {
+    unsafe {
+        const TIME_NOSECONDS: u32 = 2;
+        const TIME_FORCE24HOURFORMAT: u32 = 8;
+        let t = time_or_now(time);
+        let mut picture = [0u16; 128];
+        let default = match (flags & TIME_FORCE24HOURFORMAT != 0, flags & TIME_NOSECONDS != 0) {
+            (true, true) => "HH:mm",
+            (true, false) => "HH:mm:ss",
+            (false, true) => "h:mm tt",
+            (false, false) => "h:mm:ss tt",
+        };
+        let n = picture_of(format, default, &mut picture);
+        render(&t, &picture[..n], into, room)
+    }
+}
+
+// ---- what is not here --------------------------------------------------
+//
+// Serial ports: none. Named pipes have a server side in this shim for
+// programs that create them, but no client side yet, and no overlapped
+// I/O. Each refuses with the error that says so, which PuTTY reads as
+// "no agent" or "no such port" and carries on.
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn ClearCommBreak(_port: Handle) -> i32 { set_error(ENOTSUP); 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetCommBreak(_port: Handle) -> i32 { set_error(ENOTSUP); 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetCommState(_port: Handle, _dcb: *mut c_void) -> i32 { set_error(ENOTSUP); 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetCommState(_port: Handle, _dcb: *const c_void) -> i32 { set_error(ENOTSUP); 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetCommTimeouts(_port: Handle, _timeouts: *const c_void) -> i32 { set_error(ENOTSUP); 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetOverlappedResult(
+    _file: Handle, _overlapped: *mut c_void, _transferred: *mut u32, _wait: i32,
+) -> i32 { set_error(ENOTSUP); 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn ConnectNamedPipe(_pipe: Handle, _overlapped: *mut c_void) -> i32 { set_error(ENOTSUP); 0 }
+#[unsafe(no_mangle)]
+pub extern "win64" fn WaitNamedPipeA(_name: *const u8, _timeout: u32) -> i32 { set_error(ENOENT); 0 }
+
+/// No speaker path yet. The duration is kept, so a program that beeps
+/// for effect pauses for as long as it meant to.
+#[unsafe(no_mangle)]
+pub extern "win64" fn Beep(_frequency: u32, duration: u32) -> i32 {
+    Sleep(duration.min(2000));
+    1
+}
+
+// ---- libraries by name, at run time ------------------------------------
+//
+// A program that loads a library by hand - PuTTY does, for Winsock -
+// asks the kernel, which reads it off the disk, places it and resolves
+// its imports; then the library's DllMain runs here, once, the way the
+// ones from the start ran before the program's first instruction.
+// kernel32 itself is this shim, so its names are answered from the
+// shim's own table rather than from any file.
+
+/// The shim's export table, which the kernel resolves against: at the
+/// start of the shim's image, as link.ld and mkshim.py lay it out.
+const SHIM_TABLE: usize = 0x8_0000_400000;
+
+/// What stands for kernel32 when a program asks for it by name.
+pub(super) const SHIM_HANDLE: Handle = SHIM_TABLE as Handle;
+
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+
+unsafe fn narrow_len(s: *const u8) -> usize {
+    unsafe {
+        let mut n = 0;
+        while s.add(n).read() != 0 {
+            n += 1;
+        }
+        n
+    }
+}
+
+/// Whether a name means this shim: kernel32 and the names Windows
+/// forwards into it.
+unsafe fn means_the_shim(name: *const u8) -> bool {
+    unsafe {
+        let n = narrow_len(name);
+        let mut lower = [0u8; 32];
+        let bare_start = {
+            let mut k = n;
+            while k > 0 && name.add(k - 1).read() != b'\\' && name.add(k - 1).read() != b'/' {
+                k -= 1;
+            }
+            k
+        };
+        let m = (n - bare_start).min(31);
+        for i in 0..m {
+            lower[i] = name.add(bare_start + i).read().to_ascii_lowercase();
+        }
+        let bare = &lower[..m];
+        bare.starts_with(b"kernel32") || bare.starts_with(b"ntdll")
+            || bare.starts_with(b"api-ms-win-core") || bare.starts_with(b"kernelbase")
+    }
+}
+
+pub(super) unsafe fn module_handle(name: *const u8) -> Handle {
+    unsafe {
+        if name.is_null() {
+            return IMAGE_BASE.load(Ordering::Relaxed) as Handle;
+        }
+        if means_the_shim(name) {
+            return SHIM_HANDLE;
+        }
+        let base = call(SYS_LIBRARY, 1, name as u64, narrow_len(name) as u64);
+        if base == 0 {
+            set_error(ERROR_MOD_NOT_FOUND);
+            return core::ptr::null_mut();
+        }
+        base as Handle
+    }
+}
+
+pub(super) unsafe fn module_handle_wide(name: *const u16) -> Handle {
+    unsafe {
+        if name.is_null() {
+            return IMAGE_BASE.load(Ordering::Relaxed) as Handle;
+        }
+        let mut n = [0u8; 260];
+        narrow(name, &mut n);
+        module_handle(n.as_ptr())
+    }
+}
+
+/// Libraries whose DllMain this shim has run at run time, so that
+/// asking for the same one twice runs it once.
+const MAX_RUNTIME: usize = 16;
+static mut RUNTIME_STARTED: [u64; MAX_RUNTIME] = [0; MAX_RUNTIME];
+
+unsafe fn started_before(base: u64) -> bool {
+    unsafe {
+        for i in 0..DLL_COUNT.load(Ordering::Relaxed).min(MAX_LIBRARIES) {
+            if (&raw const DLL_TABLE[i]).read().base == base {
+                return true;
+            }
+        }
+        for i in 0..MAX_RUNTIME {
+            if (&raw const RUNTIME_STARTED as *const u64).add(i).read() == base {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The entry point of a placed image, from its own headers.
+unsafe fn entry_of(base: u64) -> u64 {
+    unsafe {
+        let b = base as *const u8;
+        if u16_at(b, 0) != 0x5A4D {
+            return 0;
+        }
+        let pe = u32_at(b, 0x3C) as usize;
+        if u32_at(b, pe) != 0x0000_4550 {
+            return 0;
+        }
+        let rva = u32_at(b, pe + 24 + 16);
+        if rva == 0 { 0 } else { base + rva as u64 }
+    }
+}
+
+pub(super) unsafe fn load_library(name: *const u8) -> Handle {
+    unsafe {
+        if name.is_null() {
+            set_error(EINVAL);
+            return core::ptr::null_mut();
+        }
+        if means_the_shim(name) {
+            return SHIM_HANDLE;
+        }
+        let base = call(SYS_LIBRARY, 0, name as u64, narrow_len(name) as u64);
+        if base == 0 {
+            say_missing(b"no library ", name);
+            set_error(ERROR_MOD_NOT_FOUND);
+            return core::ptr::null_mut();
+        }
+        if !started_before(base) {
+            for i in 0..MAX_RUNTIME {
+                let slot = (&raw mut RUNTIME_STARTED as *mut u64).add(i);
+                if slot.read() == 0 {
+                    slot.write(base);
+                    break;
+                }
+            }
+            let entry = entry_of(base);
+            if entry != 0 {
+                let f: DllMain = core::mem::transmute(entry);
+                if f(base, DLL_PROCESS_ATTACH, 1) == 0 {
+                    set_error(1114); // ERROR_DLL_INIT_FAILED
+                    return core::ptr::null_mut();
+                }
+            }
+        }
+        base as Handle
+    }
+}
+
+/// A name in the shim's own table.
+unsafe fn shim_export(name: *const u8) -> *mut c_void {
+    unsafe {
+        let table = SHIM_TABLE as *const u8;
+        if u32_at(table, 0) != u32::from_le_bytes(*b"SHIM") {
+            return core::ptr::null_mut();
+        }
+        let count = u32_at(table, 4) as usize;
+        let n = narrow_len(name);
+        for i in 0..count {
+            let entry = table.add(8 + i * 72);
+            let mut same = n < 64;
+            if same {
+                for k in 0..n {
+                    if entry.add(k).read() != name.add(k).read() {
+                        same = false;
+                        break;
+                    }
+                }
+                same = same && entry.add(n).read() == 0;
+            }
+            if same {
+                return (entry.add(64) as *const u64).read_unaligned() as *mut c_void;
+            }
+        }
+        core::ptr::null_mut()
+    }
+}
+
+pub(super) unsafe fn proc_address(module: Handle, name: *const u8) -> *mut c_void {
+    unsafe {
+        // An ordinal - a small number where the name would be - is not
+        // answered: nothing here exports by number alone.
+        if name.is_null() || (name as usize) <= 0xFFFF {
+            set_error(ERROR_PROC_NOT_FOUND);
+            return core::ptr::null_mut();
+        }
+        let found = if module.is_null() || module == SHIM_HANDLE {
+            shim_export(name)
+        } else if module as usize == IMAGE_BASE.load(Ordering::Relaxed) {
+            core::ptr::null_mut()
+        } else {
+            call_four(SYS_LIBRARY, 2, module as u64, name as u64, narrow_len(name) as u64) as *mut c_void
+        };
+        if found.is_null() {
+            // Said aloud, because a program treats a missing function as
+            // optional or calls it anyway, and which it did is only
+            // knowable with the name in the log.
+            say_missing(b"no function ", name);
+            set_error(ERROR_PROC_NOT_FOUND);
+        }
+        found
+    }
+}
+
+/// A line for the log, composed from parts: the kernel writes it to
+/// the serial port and nowhere else, so a program's output - which may
+/// be a pipe another program is reading - never carries it.
+pub(super) fn log_line(parts: &[&[u8]]) {
+    let mut line = [0u8; 512];
+    let mut n = 0;
+    for part in parts {
+        for &b in part.iter() {
+            if n < line.len() {
+                line[n] = b;
+                n += 1;
+            }
+        }
+    }
+    unsafe { call(SYS_LOG, line.as_ptr() as u64, n as u64, 0) };
+}
+
+/// The same, for the libraries that sit on this shim.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn muninn_log(text: *const u8, len: u64) {
+    unsafe {
+        if !text.is_null() {
+            call(SYS_LOG, text as u64, len, 0);
+        }
+    }
+}
+
+/// A line on the log about a name that was asked for and not there.
+unsafe fn say_missing(what: &[u8], name: *const u8) {
+    unsafe {
+        log_line(&[b"lookup: ", what, core::slice::from_raw_parts(name, narrow_len(name))]);
+    }
+}
+
+// ---- what PuTTY probes kernel32 for by name, and would use -----------
+
+/// The newer critical-section initialiser: a spin count and flags that
+/// change nothing here.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn InitializeCriticalSectionEx(
+    section: *mut CriticalSection, spin: u32, _flags: u32,
+) -> i32 {
+    unsafe { InitializeCriticalSectionAndSpinCount(section, spin) }
+}
+
+/// LCMapString by locale name rather than number - the one locale
+/// either way.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LCMapStringEx(
+    _locale: *const u16, flags: u32, src: *const u16, src_len: i32,
+    into: *mut u16, room: i32, _version: *mut c_void, _reserved: *mut c_void,
+    _sort_handle: usize,
+) -> i32 {
+    unsafe { LCMapStringW(0, flags, src, src_len, into, room) }
+}
+
+/// Any name is the one locale, which has one number.
+#[unsafe(no_mangle)]
+pub extern "win64" fn LocaleNameToLCID(_name: *const u16, _flags: u32) -> u32 { LCID_US }
+
+/// Where libraries are searched for is not a program's to say here:
+/// they come off the one volume by name. Agreeing is harmless, since
+/// the program is narrowing the search, never widening it.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetDefaultDllDirectories(_flags: u32) -> i32 { 1 }

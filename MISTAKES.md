@@ -2422,3 +2422,35 @@ the rewrite was built around - here, the helper every rewritten call
 now goes through - before trusting any of it. And when a theory does
 not explain every symptom (a fault is not a hang; slowness ends), say
 "a candidate" rather than "found it".
+
+## The allocator had one customer, and I added a second (2026-12-21)
+
+The shim's heap grew by asking the kernel for pages and assumed each
+new run began where the last ended - true for as long as it was the
+only thing asking. When I made `LoadLibrary` real, the kernel placed
+each library with the same allocator, between two of the heap's
+growths. The heap's next chunk landed past the library, its walk from
+the first block never reached it, and every allocation after that
+failed while the heap's end advanced 64 KiB a time. PuTTY said "Out of
+memory", its handler tried to build a message box, that allocation
+failed too, and the stack ran out. The heap keeps its chunks as a list
+now and the empty `else if end == base {}` that marked the known gap
+is gone.
+
+The pattern: when a new consumer is added to a shared resource, read
+the existing consumers for what they assume about being alone. The
+empty branch was the assumption, written down and left.
+
+Twice more today a mechanical replacement hit the line it was built
+around: a regex that turned `&c.text, c.len` into `&shown.0, shown.1`
+also rewrote the line that defined `shown` from `c.text`. The same
+shape as the `box_` recursion that cost the afternoon. The rule from
+then stands, and now has a corollary: insert the new line after the
+replacement, not before it.
+
+And I ordered WM_TIMER ahead of WM_PAINT on the reasoning that "a
+paint is always available" - it is available only while a window is
+dirty - and the result was a timer answered forever ahead of a dialog
+that had never been drawn. Windows' own order (input, paint, timer)
+exists for this reason; I should have taken it rather than reasoned
+my way to the other one.
