@@ -67,11 +67,15 @@ AUTORUN = (
     "# exercise the bytecode interpreter gets on real firmware. After\r\n"
     "# the GPU work, so it cannot interfere with it.\r\n"
     "acpi dump\r\n"
-    "# Nothing is typed at the prompt. Every open question that needs\r\n"
-    "# this card to answer it is asked by `gpu booter 0` above, in one\r\n"
-    "# pass, because a reboot costs a working display and ten minutes and\r\n"
-    "# a question that needs its own boot is a question nobody asks.\r\n"
-    "poweroff\r\n"
+    "# The resident desktop's witness: by now the compositor thread\r\n"
+    "# has carried everything above inside its window. This blits a\r\n"
+    "# red square into the console's shadow, waits a few frames, and\r\n"
+    "# reads the glass back - recorded as a check.\r\n"
+    "desktop\r\n"
+    "# No automatic poweroff while the desktop is being lived in:\r\n"
+    "# type `poweroff` at the prompt when done - that is what takes\r\n"
+    "# the desktop down cleanly, settles the firmware's account and\r\n"
+    "# writes BOOT.LOG to this volume.\r\n"
 )
 
 
