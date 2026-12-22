@@ -47,7 +47,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
-    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap", run: gpu_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
@@ -3247,6 +3247,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
     match words.first().copied() {
         Some("ask") => firmware_answers_after_boot(&card),
         Some("memory") => gpu_memory(&card),
+        Some("channel") => a_channel_after_boot(&card),
         Some("read") => {
             let Some(off) = words.get(1).and_then(|w| parse_u32(w)) else {
                 crate::println!("  gpu read <offset>, e.g. gpu read 0x200");
@@ -6375,6 +6376,12 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                                      app_version, alloc::OUR_CLIENT,
                                      alloc::OUR_SUBDEVICE)
     {
+        {
+            use core::sync::atomic::Ordering::Release;
+            CHANNEL_FACTS.0.store(usermode, Release);
+            CHANNEL_FACTS.1.store(method_bytes, Release);
+            CHANNEL_FACTS.2.store(runlist | 0x8000_0000, Release);
+        }
         // The graphics context's sizes, before the layout that carves
         // for them. Refusal is spoken and survivable: the boot then
         // proves everything except graphics, exactly as it did before
@@ -6958,6 +6965,359 @@ fn gpu_memory(card: &crate::nvidia::Card) {
         else { "WRONG: not where the first one was" });
     if let Some(a) = again {
         vram_give(a);
+    }
+}
+
+/// What the boot learned that every channel needs: the usermode region
+/// (where the doorbell is), the method buffer size the firmware wants,
+/// and the copy engine's runlist with bit 31 set so zero means unknown.
+static CHANNEL_FACTS: (core::sync::atomic::AtomicU32,
+                       core::sync::atomic::AtomicU32,
+                       core::sync::atomic::AtomicU32) =
+    (core::sync::atomic::AtomicU32::new(0),
+     core::sync::atomic::AtomicU32::new(0),
+     core::sync::atomic::AtomicU32::new(0));
+
+/// The firmware conversation borrowed for a run of calls: the parked
+/// cursor, the card, and three verbs. Every call made after boot goes
+/// through one of these, which holds the conversation for its whole
+/// life - a channel's calls are a sequence, and another caller's calls
+/// landing between them would be answered out of order.
+struct Firmware<'a> {
+    card: &'a crate::nvidia::Card,
+    rpc: &'a mut DesktopRpc,
+    plan: crate::gsp::shared::Plan,
+}
+
+impl Firmware<'_> {
+    fn call(&mut self, function: u32, body: &[u8]) -> Option<::alloc::vec::Vec<u8>> {
+        ask_the_firmware(self.card, self.rpc.block_at, &self.plan,
+                         &mut self.rpc.link, self.rpc.regions_at,
+                         self.rpc.app_version, function, body, 8000)
+            .map(|(_, reply)| reply)
+    }
+
+    /// Make an object. The status, or u32::MAX when nothing came back.
+    fn make(&mut self, parent: u32, handle: u32, class: u32, params: &[u8]) -> u32 {
+        use crate::gsp::{alloc, send};
+        let mut body = [0u8; alloc::BYTES + 512];
+        let Some(len) = alloc::build(&mut body, alloc::OUR_CLIENT, parent,
+                                     handle, class, params) else { return u32::MAX };
+        let Some(reply) = self.call(send::GSP_RM_ALLOC, &body[..len]) else {
+            return u32::MAX;
+        };
+        match alloc::answer(&reply) {
+            Some((0, made)) if made != handle => u32::MAX - 1,
+            Some((status, _)) => status,
+            None => u32::MAX,
+        }
+    }
+
+    /// A control call on an object. The status and the answer.
+    fn control(&mut self, handle: u32, cmd: u32, params: &[u8])
+        -> (u32, ::alloc::vec::Vec<u8>)
+    {
+        use crate::gsp::{alloc, control, send};
+        let mut body = [0u8; control::BYTES + 64];
+        let Some(len) = control::build(&mut body, alloc::OUR_CLIENT, handle,
+                                       cmd, params) else { return (u32::MAX, ::alloc::vec::Vec::new()) };
+        match self.call(send::GSP_RM_CONTROL, &body[..len])
+            .as_ref().and_then(|r| control::answer(r).map(|(s, a)| (s, a.to_vec())))
+        {
+            Some(answer) => answer,
+            None => (u32::MAX, ::alloc::vec::Vec::new()),
+        }
+    }
+
+    /// Free an object. The status.
+    fn free(&mut self, handle: u32) -> u32 {
+        use crate::gsp::{alloc, send};
+        let mut body = [0u8; alloc::free::BYTES];
+        let Some(len) = alloc::free::build(&mut body, alloc::OUR_CLIENT, 0,
+                                           handle) else { return u32::MAX };
+        self.call(send::FREE, &body[..len])
+            .and_then(|r| alloc::free::answer(&r))
+            .unwrap_or(u32::MAX)
+    }
+}
+
+fn status_name(s: u32) -> ::alloc::string::String {
+    match s {
+        0 => "NV_OK".into(),
+        u32::MAX => "no answer".into(),
+        x if x == u32::MAX - 1 => "made something other than what was asked".into(),
+        e => ::alloc::format!("{:#010x} ({})", e, crate::gsp::send::result_name(e)),
+    }
+}
+
+/// `gpu channel`: a second channel, built after boot while the desktop's
+/// keeps running, in an address space of its own - then proved with the
+/// first test the ladder ever passed (the host writes a number into host
+/// memory through the new channel's own page tables), then taken down,
+/// everything given back.
+///
+/// The boot's channel was built by code that runs once, at boot, with
+/// the card to itself. Everything a program will need from the card
+/// starts with this: a channel made and unmade on demand. Running it
+/// twice in a row is the test that unmaking is real - the second run
+/// reuses the same handles, the same channel id and the same memory.
+///
+/// Handles 0x0120.. and channel id 1, clear of the boot's 0x0020..0x0033
+/// and id 0. The same runlist and doorbell: those are the card's, not
+/// the channel's; the token says which channel rang.
+fn a_channel_after_boot(card: &crate::nvidia::Card) {
+    use crate::gsp::alloc::{self, channel, copy_engine, vaspace};
+    use crate::gsp::{gpfifo, regs::pramin};
+    use core::sync::atomic::{fence, Ordering};
+
+    const SPACE: u32 = alloc::OUR_PREFIX | 0x0120;
+    const CHANNEL: u32 = alloc::OUR_PREFIX | 0x0130;
+    const COPY: u32 = alloc::OUR_PREFIX | 0x0131;
+    const ID: u32 = 1;
+    const SHARED_VA: u64 = 0x20_0000_0000;
+    const PAYLOAD: u32 = 0x5ec0_f00d;
+
+    let usermode = CHANNEL_FACTS.0.load(Ordering::Acquire);
+    let method_bytes = CHANNEL_FACTS.1.load(Ordering::Acquire);
+    let runlist = CHANNEL_FACTS.2.load(Ordering::Acquire);
+    if runlist == 0 || usermode == 0 || method_bytes == 0 {
+        crate::println!("  the boot never learned what a channel needs (no \
+            desktop on the card this boot).");
+        return;
+    }
+    let runlist = runlist & 0x7fff_ffff;
+    // Saved first: if the card stops answering, the log still says what
+    // was being built.
+    crate::serial::save_now("before building a channel after boot");
+    let mut held = DESKTOP_RPC.lock();
+    let Some(rpc) = held.as_mut() else {
+        crate::println!("  nothing is talking to the firmware.");
+        return;
+    };
+    let mut fw = Firmware { card, rpc, plan: crate::gsp::shared::plan() };
+    let began_all = crate::time::cycles();
+
+    // ---- memory ------------------------------------------------------
+    let mut mapper = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
+    let host = |bytes: usize, align: u64, caching, mapper: &mut _| {
+        let b = crate::dma::alloc(bytes, align, caching, mapper)?;
+        unsafe { core::ptr::write_bytes(b.at.as_mut_ptr::<u8>(), 0, b.len) };
+        Some(b)
+    };
+    use crate::dma::Caching::{Uncached, WriteBack};
+    let (Some(userd), Some(method), Some(shared)) = (
+        host(512, 512, Uncached, &mut mapper),
+        host(method_bytes as usize, 4096, WriteBack, &mut mapper),
+        host(4096, 4096, Uncached, &mut mapper),
+    ) else {
+        crate::println!("  host memory for the channel could not be had.");
+        return;
+    };
+    let Some(instance_at) = vram_take(channel::INSTANCE_BYTES, 4096,
+                                      "a channel's instance block") else {
+        crate::println!("  no card memory for an instance block.");
+        return;
+    };
+    if !pramin::fill(card, instance_at, channel::INSTANCE_BYTES, 0) {
+        crate::println!("  the instance block could not be zeroed.");
+        vram_give(instance_at);
+        return;
+    }
+
+    // ---- its own page tables: one page, the ring, push and semaphore --
+    let mut tables = crate::nvmmu::Builder::new(false);
+    let mut table_memory: ::alloc::vec::Vec<crate::dma::Buffer> = ::alloc::vec::Vec::new();
+    let mut place = |_level: usize, bytes: u64| -> Option<u64> {
+        let mut own = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
+        let b = crate::dma::alloc(bytes as usize, bytes, Uncached, &mut own)?;
+        unsafe { core::ptr::write_bytes(b.at.as_mut_ptr::<u8>(), 0, b.len) };
+        let at = b.phys;
+        table_memory.push(b);
+        Some(at)
+    };
+    let mapped = tables.map(SHARED_VA, shared.phys,
+                            crate::nvmmu::Aperture::SystemCoherent,
+                            true, false, &mut place);
+    let root = tables.root();
+    let written = {
+        let find = |phys: u64| table_memory.iter().find(|b| b.phys == phys)
+            .map(|b| b.at.as_mut_ptr::<u64>());
+        tables.write_out(find)
+    };
+    fence(Ordering::SeqCst);
+    let resolves = tables.resolve(SHARED_VA) == Some(shared.phys);
+    crate::println!("  memory: instance block {:#x} (card), userd {:#x}, method \
+        buffer {} bytes, shared page {:#x} seen at {:#x}; {} table page(s), \
+        root {:x?}, {}", instance_at, userd.phys, method.len, shared.phys,
+        SHARED_VA, table_memory.len(), root,
+        if mapped && written.is_ok() && resolves { "written and resolving" }
+        else { "WRONG" });
+
+    // ---- the firmware's half, unwound in reverse whatever happens ---
+    let mut space_made = false;
+    let mut handed = false;
+    let mut channel_made = false;
+    let mut copy_made = false;
+    let mut scheduled = false;
+    let mut landed = None;
+    'build: {
+        let Some(root) = root.filter(|_| mapped && written.is_ok() && resolves) else {
+            break 'build;
+        };
+        let mut p = [0u8; vaspace::BYTES];
+        let Some(n) = vaspace::build(&mut p, vaspace::IS_EXTERNALLY_OWNED) else { break 'build };
+        let s = fw.make(alloc::OUR_DEVICE, SPACE, alloc::FERMI_VASPACE_A, &p[..n]);
+        crate::println!("  an address space of its own, {:#010x}: {}", SPACE, status_name(s));
+        if s != 0 { break 'build; }
+        space_made = true;
+
+        handed = hand_over_the_page_directory(card, fw.rpc.block_at, &fw.plan,
+                                              &mut fw.rpc.link, fw.rpc.regions_at,
+                                              fw.rpc.app_version, root, SPACE);
+        crate::println!("  its page directory handed over: {}", if handed { "yes" } else { "REFUSED" });
+        if !handed { break 'build; }
+
+        let setup = channel::Setup {
+            vaspace: SPACE,
+            ring_va: SHARED_VA + shared_page::RING_AT,
+            ring_entries: shared_page::RING_ENTRIES,
+            instance_at,
+            userd_at: userd.phys,
+            method_at: method.phys,
+            method_bytes: method.len as u64,
+            engine: alloc::ENGINE_COPY0,
+            id: ID,
+        };
+        let mut p = [0u8; channel::BYTES];
+        let Some(n) = channel::build(&mut p, &setup) else { break 'build };
+        let s = fw.make(alloc::OUR_DEVICE, CHANNEL, alloc::AMPERE_CHANNEL_GPFIFO_A, &p[..n]);
+        crate::println!("  channel {:#010x}, id {} on runlist {}: {}", CHANNEL, ID,
+            runlist, status_name(s));
+        if s != 0 { break 'build; }
+        channel_made = true;
+
+        let mut p = [0u8; copy_engine::BYTES];
+        let Some(n) = copy_engine::build(&mut p, alloc::ENGINE_COPY0) else { break 'build };
+        let s = fw.make(CHANNEL, COPY, alloc::AMPERE_DMA_COPY_B, &p[..n]);
+        crate::println!("  a copy engine on it, {:#010x}: {}", COPY, status_name(s));
+        if s != 0 { break 'build; }
+        copy_made = true;
+
+        let mut p = [0u8; channel::BIND_BYTES];
+        let Some(n) = channel::bind_params(&mut p, alloc::ENGINE_COPY0) else { break 'build };
+        let (s, _) = fw.control(CHANNEL, channel::BIND, &p[..n]);
+        crate::println!("  bound: {}", status_name(s));
+        if s != 0 { break 'build; }
+        let mut p = [0u8; channel::SCHEDULE_BYTES];
+        let Some(n) = channel::schedule_params(&mut p, true) else { break 'build };
+        let (s, _) = fw.control(CHANNEL, channel::SCHEDULE, &p[..n]);
+        crate::println!("  scheduled: {}", status_name(s));
+        if s != 0 { break 'build; }
+        scheduled = true;
+
+        // ---- the proof: the host writes a number back --------------
+        let base = shared.at.as_mut_ptr::<u8>();
+        let words = gpfifo::release(SHARED_VA + shared_page::SEMAPHORE_AT, PAYLOAD);
+        let token = (runlist << 16) | ID;
+        let (lo, hi) = gpfifo::entry(SHARED_VA + shared_page::PUSH_AT, words.len() as u32);
+        unsafe {
+            let push = base.add(shared_page::PUSH_AT as usize) as *mut u32;
+            for (i, w) in words.iter().enumerate() {
+                core::ptr::write_volatile(push.add(i), *w);
+            }
+            core::ptr::write_volatile(base.add(shared_page::SEMAPHORE_AT as usize) as *mut u32, 0);
+            let ring = base.add(shared_page::RING_AT as usize) as *mut u32;
+            core::ptr::write_volatile(ring, lo);
+            core::ptr::write_volatile(ring.add(1), hi);
+            fence(Ordering::SeqCst);
+            core::ptr::write_volatile(userd.at.as_mut_ptr::<u8>().add(gpfifo::GP_PUT) as *mut u32, 1);
+            fence(Ordering::SeqCst);
+        }
+        let began = crate::time::cycles();
+        card.write(usermode as u64 + DOORBELL_IN_USERMODE as u64, token);
+        let mut faulted = None;
+        loop {
+            let sem = unsafe {
+                core::ptr::read_volatile(base.add(shared_page::SEMAPHORE_AT as usize) as *const u32)
+            };
+            let us = crate::time::us_since(began);
+            if sem == PAYLOAD {
+                landed = Some(us);
+                break;
+            }
+            let info = card.read(fault::INFO);
+            if faulted.is_none() && crate::nvidia::answered(info) && info & (1 << 31) != 0 {
+                faulted = Some((info, card.read(fault::ADDR_LO), card.read(fault::ADDR_HI),
+                              card.read(fault::INST_LO), card.read(fault::INST_HI)));
+            }
+            if us > 2_000_000 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let get = unsafe {
+            core::ptr::read_volatile(userd.at.as_mut_ptr::<u8>().add(gpfifo::GP_GET) as *const u32)
+        };
+        match landed {
+            Some(us) => crate::println!("  **{:#010x} landed {} us after the doorbell** \
+                (token {:#010x}, GPGet {}) - a channel made after boot, in its own \
+                address space, runs", PAYLOAD, us, token, get),
+            None => {
+                crate::println!("  nothing landed in 2 s (token {:#010x}, GPGet {}) - WRONG",
+                    token, get);
+                if let Some((i, l, h, il, ih)) = faulted {
+                    say_what_the_mmu_said(i, l, h, il, ih);
+                }
+            }
+        }
+    }
+
+    // ---- down again, in reverse, then the memory back ---------------
+    let mut undone = ::alloc::vec::Vec::new();
+    if scheduled {
+        let mut p = [0u8; channel::SCHEDULE_BYTES];
+        if let Some(n) = channel::schedule_params(&mut p, false) {
+            undone.push(("unscheduled", fw.control(CHANNEL, channel::SCHEDULE, &p[..n]).0));
+        }
+    }
+    if copy_made { undone.push(("copy engine freed", fw.free(COPY))); }
+    if channel_made { undone.push(("channel freed", fw.free(CHANNEL))); }
+    if handed {
+        // Says its own result; the free that follows is the check.
+        take_back_the_page_directory(card, fw.rpc.block_at, &fw.plan,
+                                     &mut fw.rpc.link, fw.rpc.regions_at,
+                                     fw.rpc.app_version, SPACE);
+    }
+    if space_made { undone.push(("address space freed", fw.free(SPACE))); }
+    drop(held);
+    let mut line = ::alloc::string::String::from("  down:");
+    let mut clean = true;
+    for (what, s) in &undone {
+        clean &= *s == 0;
+        line.push_str(&::alloc::format!(" {} {};", what, status_name(*s)));
+    }
+    crate::println!("{}", line);
+
+    // The firmware has let go of everything that pointed here; only now
+    // can the memory go back. Freed even after a failure that left an
+    // object standing would be wrong - so it is kept in that case.
+    if clean {
+        unsafe {
+            crate::dma::free(userd, &mut mapper);
+            crate::dma::free(method, &mut mapper);
+            crate::dma::free(shared, &mut mapper);
+            for b in table_memory {
+                crate::dma::free(b, &mut mapper);
+            }
+        }
+        vram_give(instance_at);
+        crate::println!("  memory given back. {} in {} ms.",
+            if landed.is_some() { "proved and taken down" } else { "taken down, NOT proved" },
+            crate::time::us_since(began_all) / 1000);
+    } else {
+        core::mem::forget((userd, method, shared, table_memory));
+        crate::println!("  something the firmware holds may still point at this \
+            channel's memory, so it is kept rather than given back.");
     }
 }
 

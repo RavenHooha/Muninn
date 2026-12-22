@@ -153,6 +153,38 @@ pub fn alloc(
     })
 }
 
+/// Gives a buffer back.
+///
+/// Until channels could be made after boot, nothing here was ever given
+/// back - a handful of buffers lived as long as the machine. A channel a
+/// program opens and closes is not that, and neither is anything it
+/// allocates. Unmapped first, with every core's translations dropped,
+/// so no processor can still write through the old address; then the
+/// frames go back one at a time. The address range is not reused - the
+/// window is bumped, which is what keeps a stale pointer from landing in
+/// someone else's buffer.
+///
+/// # Safety
+/// The device must be done with it. Freeing memory a device still
+/// writes is the one mistake here nothing will report.
+pub unsafe fn free(buffer: Buffer, mapper: &mut impl Mapper<Size4KiB>) {
+    use x86_64::structures::paging::FrameDeallocator;
+    let pages = buffer.len as u64 / 4096;
+    for page in 0..pages {
+        let at: Page<Size4KiB> =
+            Page::containing_address(buffer.at + page * 4096);
+        if let Ok((_, flush)) = mapper.unmap(at) {
+            flush.flush();
+        }
+    }
+    crate::tlb::everything();
+    for page in 0..pages {
+        let frame: PhysFrame<Size4KiB> =
+            PhysFrame::containing_address(PhysAddr::new(buffer.phys + page * 4096));
+        unsafe { crate::memory::GlobalFrames.deallocate_frame(frame) };
+    }
+}
+
 /// Checks that the address handed to a device is the address the
 /// processor just wrote to.
 ///
