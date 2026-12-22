@@ -643,6 +643,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
     if full {
     contention(percpu::installed() as u32);
+    a_lock_held_on_another_core();
 
     diag::report();
 
@@ -6210,6 +6211,101 @@ fn locks_and_waits() {
             serial_println!("  it exited with {}", other);
             check::record(CHECK, false, "a lock, a wait or a DXVK import answered wrongly");
         }
+    }
+}
+
+/// A core waiting for a lock without being preemptible must not stop
+/// another core from scheduling the lock's holder back in.
+///
+/// The laptop froze whole - pointer, desktop, the desktop's watchdog and
+/// the shell's log saves all at once - with a program presenting frames
+/// in a tight loop. Every present takes the screen lock inside a
+/// `NoPreempt`, and the compositor on another core holds that same lock
+/// for a moment every frame without one. Preempt the compositor in that
+/// moment and the next thing on its core is that core's own loop, which
+/// never yields; the present on core 0 then spins for the lock with its
+/// `NoPreempt` raised - and while the count was one number for the whole
+/// machine, a `NoPreempt` on core 0 stopped the timer preempting
+/// anything on any core. The loop kept its core, the compositor never
+/// came back to let go, and every core that later gave its core away
+/// lost it the same way.
+///
+/// Reproduced here directly: a thread on another core takes a lock and
+/// gives up its core while holding it (a preemption, made certain), and
+/// this core spins for the lock inside a `NoPreempt`. The other core has
+/// to schedule the holder back in regardless. Bounded, so a regression
+/// fails this check rather than the boot.
+fn a_lock_held_on_another_core() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    const NAME: &str = "a core spinning without preemption does not stall the others";
+    static LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static LET_GO: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn holder() -> ! {
+        let held = LOCK.lock();
+        HELD.store(true, Ordering::Release);
+        // Off the core while holding it, the way a preemption would put
+        // it - and back only when that core's scheduler runs again,
+        // which is what is being tested. The core's own loop is what
+        // gets the core meanwhile, and it never yields.
+        thread::arm(thread::Wait::Until(time::cycles() + time::ms(20)));
+        thread::sleep();
+        thread::disarm();
+        drop(held);
+        LET_GO.store(true, Ordering::Release);
+        thread::finish()
+    }
+
+    serial_println!("");
+    serial_println!("  ---- a lock held on another core ----");
+    let Some(core) = thread::another_core() else {
+        check::absent(NAME, "one core - there is no other to hold it");
+        return;
+    };
+    HELD.store(false, Ordering::Release);
+    LET_GO.store(false, Ordering::Release);
+    if thread::spawn_on(core, "lock holder", holder).is_none() {
+        check::record(NAME, false, "the holder would not start");
+        return;
+    }
+    let began = time::cycles();
+    while !HELD.load(Ordering::Acquire) {
+        if time::ms_since(began) > 2000 {
+            check::record(NAME, false, "the holder never took the lock");
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    // This core waits as a present waits for the screen: not
+    // preemptible, spinning.
+    let waited = time::cycles();
+    let got = {
+        let _np = thread::NoPreempt::new();
+        loop {
+            if let Some(held) = LOCK.try_lock() {
+                drop(held);
+                break true;
+            }
+            if time::ms_since(waited) > 3000 {
+                break false;
+            }
+            core::hint::spin_loop();
+        }
+    };
+    let took = time::ms_since(waited);
+    // Whatever happened, the holder finishes before this returns.
+    let tidy = time::cycles();
+    while !LET_GO.load(Ordering::Acquire) && time::ms_since(tidy) < 5000 {
+        core::hint::spin_loop();
+    }
+    serial_println!("  the lock came free after {} ms (the holder slept 20)", took);
+    if got {
+        check::record(NAME, true,
+            "the holder's core scheduled it back in while this one spun unpreemptible");
+    } else {
+        check::record(NAME, false,
+            "three seconds and the holder never ran again: one core's NoPreempt stopped another's scheduler");
     }
 }
 

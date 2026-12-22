@@ -15,6 +15,11 @@
 //! before the process's memory is handed back, or the machine finds out
 //! a moment later when one of them is scheduled into freed page tables.
 //!
+//! `HANGTEST.EXE busy` makes system calls as fast as two threads can for
+//! ten seconds - a yield, the clock, an event set, tested and cleared -
+//! the load a program presenting frames in a tight loop puts on the
+//! kernel, for running under the autorun's watch.
+//!
 //! `HANGTEST.EXE life` checks the rest of what a thread's life touches,
 //! by the answers it gets, and exits 0 if every one was right:
 //!
@@ -52,6 +57,9 @@ unsafe extern "system" {
     fn CloseHandle(handle: Handle) -> i32;
     fn ExitProcess(code: u32) -> !;
     fn Sleep(ms: u32);
+    fn SwitchToThread() -> i32;
+    fn GetTickCount() -> u32;
+    fn ResetEvent(event: Handle) -> i32;
     fn GetLastError() -> u32;
     fn CreateEventA(security: *mut c_void, manual: i32, initial: i32, name: *const u8) -> Handle;
     fn SetEvent(event: Handle) -> i32;
@@ -393,9 +401,47 @@ fn argument() -> &'static [u8] {
     }
 }
 
+// ---- busy ---------------------------------------------------------------
+
+/// System calls as fast as they will go, the way a program presenting
+/// frames in a tight loop makes them: a yield, the clock, an event set,
+/// tested and cleared. Two threads of it, for `seconds`.
+fn busy_for(seconds: u32) -> u64 {
+    let began = unsafe { GetTickCount() };
+    let mut calls = 0u64;
+    while unsafe { GetTickCount() }.wrapping_sub(began) < seconds * 1000 {
+        unsafe {
+            SwitchToThread();
+            SetEvent(NEVER);
+            WaitForSingleObject(NEVER, 0);
+            ResetEvent(NEVER);
+        }
+        calls += 5;
+    }
+    calls
+}
+
+extern "win64" fn busy_thread(seconds: u64) -> u32 {
+    BUSY_CALLS.fetch_add(busy_for(seconds as u32), Ordering::Relaxed);
+    0
+}
+
+static BUSY_CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn busy() -> ! {
+    say(b"hangtest: system calls in a tight loop, two threads, ten seconds\n");
+    make_never();
+    let other = spawn(busy_thread, 10);
+    let mine = busy_for(10);
+    unsafe { WaitForSingleObject(other, INFINITE) };
+    say_number(b"  calls: ", mine + BUSY_CALLS.load(Ordering::Relaxed));
+    unsafe { ExitProcess(0) }
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn start() -> ! {
     match argument() {
+        b"busy" => busy(),
         b"exit" => exit_with_threads_alive(),
         b"life" => life(),
         _ => hang(),
