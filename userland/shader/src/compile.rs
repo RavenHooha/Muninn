@@ -268,7 +268,10 @@ impl Lower<'_> {
         let (ptr, storage) = self.m.variables[&var];
         let pointee = self.m.pointee(ptr).ok_or("a variable that is not a pointer")?;
         let d = self.m.decor.get(&var).copied().unwrap_or_default();
-        if storage == spirv::STORAGE_FUNCTION {
+        // Private: a module-level variable each invocation has its own
+        // copy of. With every function inlined into the entry point it
+        // is a local like any other.
+        if storage == spirv::STORAGE_FUNCTION || storage == 6 {
             return Ok(Place::Local(var));
         }
         if storage == spirv::STORAGE_PUSH_CONSTANT {
