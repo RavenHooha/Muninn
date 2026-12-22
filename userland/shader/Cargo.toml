@@ -1,0 +1,12 @@
+[package]
+name = "shader"
+version = "0.1.0"
+edition = "2021"
+
+# SPIR-V in, SM86 machine code and its program header out: the Vulkan
+# driver's compiler. no_std with alloc, so the driver links it; its tests
+# run on the build machine against what NVK produced for the same SPIR-V.
+[lib]
+path = "src/lib.rs"
+
+[workspace]

@@ -1,0 +1,21 @@
+//! Muninn's shader compiler: SPIR-V in, SM86 out.
+//!
+//! The Vulkan driver hands it a module's SPIR-V and gets back what the
+//! card runs: a 128-byte program header and the machine code after it.
+//! Built in layers, each checked against what NVK's compiler (NAK)
+//! produced for the same SPIR-V on this card - the capture in
+//! `tools/tridump/capture-2026-12-21/`:
+//!
+//! - `encode`: instructions to their 128 bits, and `sph`: the header.
+//!   Proven first, by encoding NAK's own final assembly and comparing
+//!   word for word.
+//! - then the front end (SPIR-V), our own IR, lowering, register
+//!   allocation and scheduling, proven end to end against the same
+//!   oracles.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod encode;
+pub mod sph;

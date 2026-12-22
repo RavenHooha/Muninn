@@ -1,0 +1,301 @@
+//! SM86 machine code: one 128-bit word per instruction.
+//!
+//! The bit positions here are NAK's, carried from Mesa's
+//! `src/nouveau/compiler/nak/sm70_encode.rs` (the encoder for Volta
+//! through Ampere and on), whose notice is:
+//!
+//! ```text
+//! Copyright © 2022 Collabora, Ltd.
+//! SPDX-License-Identifier: MIT
+//! ```
+//!
+//! This is the one place the project carries another compiler's work
+//! wholesale, and the reason is in the 2026-12-19 decision: the encoding
+//! is a table of facts about the silicon - which bits hold which field -
+//! and re-deriving it would cost years and teach nothing a passing test
+//! does not. The shape around it (one enum, one function) is ours.
+//!
+//! Every instruction is 128 bits. Opcode in 11:0 (ALU ops use 8:0 with a
+//! "form" in 11:9 saying what kind of second and third source follows),
+//! predicate in 15:12, destination in 23:16, first source in 31:24,
+//! second in 39:32 (or a 32-bit immediate in 63:32), third in 71:64, and
+//! in 127:105 the scheduling the hardware does not do for itself: a
+//! stall count, a yield hint, which scoreboard a long op signals when it
+//! writes and when it has read its sources, which scoreboards to wait
+//! for, and operand-reuse hints.
+
+/// A register or what stands in for one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Src {
+    /// A general register, 0..=254.
+    R(u8),
+    /// A uniform register, 0..=62.
+    UR(u8),
+    /// The zero register (R255 / UR63).
+    Zero,
+    /// A 32-bit immediate.
+    Imm(u32),
+}
+
+const RZ: u8 = 255;
+const URZ: u8 = 63;
+/// The always-true predicate, P7.
+const PT: u8 = 7;
+
+/// Rounding, for the float ops that take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Round {
+    NearestEven = 0,
+    NegInf = 1,
+    PosInf = 2,
+    Zero = 3,
+}
+
+/// What MUFU computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuFu {
+    Cos = 0,
+    Sin = 1,
+    Exp2 = 2,
+    Log2 = 3,
+    Rcp = 4,
+    Rsq = 5,
+    Sqrt = 8,
+}
+
+/// How IPA interpolates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freq {
+    Pass = 0,
+    Constant = 1,
+    State = 2,
+}
+
+/// One instruction's operation and operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// `dst = src`, a GPR destination.
+    Mov { dst: u8, src: Src },
+    /// `udst = src`, a uniform destination.
+    UMov { dst: u8, src: Src },
+    /// Load `comps` attribute words from `addr` into `dst..`.
+    ALd { dst: u8, addr: u16, comps: u8, output: bool },
+    /// Store `comps` words from `data..` to attribute `addr`.
+    ASt { data: u8, addr: u16, comps: u8 },
+    /// Interpolate attribute `addr` into `dst`.
+    Ipa { dst: u8, addr: u16, freq: Freq },
+    MuFu { dst: u8, op: MuFu, src: Src },
+    FMul { dst: u8, a: Src, b: Src, rnd: Round, ftz: bool },
+    FAdd { dst: u8, a: Src, b: Src, rnd: Round, ftz: bool },
+    FFma { dst: u8, a: Src, b: Src, c: Src, rnd: Round, ftz: bool },
+    Exit,
+    Nop,
+}
+
+/// The scheduling the hardware leaves to the compiler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Deps {
+    /// Cycles to stall before the next instruction issues (0..=15).
+    pub delay: u8,
+    pub yld: bool,
+    /// Scoreboard signalled when a long op's result is written.
+    pub wr: Option<u8>,
+    /// Scoreboard signalled when a long op has read its sources.
+    pub rd: Option<u8>,
+    /// Scoreboards to wait for before issuing, one bit each.
+    pub wait: u8,
+    pub reuse: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Instr {
+    pub op: Op,
+    pub deps: Deps,
+}
+
+/// The 128 bits being built, low word first.
+struct Bits([u32; 4]);
+
+impl Bits {
+    fn set(&mut self, lo: usize, width: usize, value: u64) {
+        debug_assert!(width == 64 || value < (1u64 << width), "{value:#x} too wide for {width} bits");
+        for i in 0..width {
+            let bit = lo + i;
+            let (w, b) = (bit / 32, bit % 32);
+            if (value >> i) & 1 == 1 {
+                self.0[w] |= 1 << b;
+            } else {
+                self.0[w] &= !(1 << b);
+            }
+        }
+    }
+
+    fn bit(&mut self, at: usize, on: bool) {
+        self.set(at, 1, on as u64);
+    }
+}
+
+fn gpr(src: Src) -> u8 {
+    match src {
+        Src::R(r) => r,
+        Src::Zero => RZ,
+        _ => panic!("not a general register: {src:?}"),
+    }
+}
+
+/// The ALU's three-source layout: `a` in 31:24 always a register, then
+/// the form - `b` a register (form 1), a uniform register (6), or an
+/// immediate (4); or `c` an immediate (2) with `b` moved to 71:64.
+fn alu(e: &mut Bits, opcode: u16, dst: Option<u8>, a: Option<Src>, b: Option<Src>, c: Option<Src>) {
+    if let Some(d) = dst {
+        e.set(16, 8, d as u64);
+    }
+    if let Some(a) = a {
+        e.set(24, 8, gpr(a) as u64);
+    }
+    let form = match c {
+        None | Some(Src::R(_)) | Some(Src::Zero) => {
+            if let Some(c) = c {
+                e.set(64, 8, gpr(c) as u64);
+            }
+            match b {
+                None => 1,
+                Some(Src::R(_)) | Some(Src::Zero) => {
+                    e.set(32, 8, gpr(b.unwrap()) as u64);
+                    1
+                }
+                Some(Src::UR(u)) => {
+                    e.set(32, 6, u as u64);
+                    e.bit(91, true);
+                    6
+                }
+                Some(Src::Imm(i)) => {
+                    e.set(32, 32, i as u64);
+                    4
+                }
+            }
+        }
+        Some(Src::Imm(i)) => {
+            e.set(32, 32, i as u64);
+            if let Some(b) = b {
+                e.set(64, 8, gpr(b) as u64);
+            }
+            2
+        }
+        Some(Src::UR(u)) => {
+            e.set(32, 6, u as u64);
+            e.bit(91, true);
+            if let Some(b) = b {
+                e.set(64, 8, gpr(b) as u64);
+            }
+            7
+        }
+    };
+    e.set(0, 9, opcode as u64);
+    e.set(9, 3, form);
+}
+
+/// One instruction, as the four words the hardware fetches.
+pub fn encode(i: &Instr) -> [u32; 4] {
+    let mut e = Bits([0; 4]);
+    match i.op {
+        Op::Mov { dst, src } => {
+            alu(&mut e, 0x002, Some(dst), None, Some(src), None);
+            e.set(72, 4, 0xf); // all four quad lanes
+        }
+        Op::UMov { dst, src } => {
+            e.set(0, 12, 0xc82);
+            e.set(16, 6, dst as u64);
+            let form = match src {
+                Src::UR(u) => {
+                    e.set(32, 6, u as u64);
+                    e.bit(91, true);
+                    6
+                }
+                Src::Zero => {
+                    e.set(32, 6, URZ as u64);
+                    e.bit(91, true);
+                    6
+                }
+                Src::Imm(v) => {
+                    e.set(32, 32, v as u64);
+                    4
+                }
+                Src::R(_) => panic!("umov from a general register"),
+            };
+            e.set(9, 3, form);
+        }
+        Op::ALd { dst, addr, comps, output } => {
+            e.set(0, 12, 0x321);
+            e.set(16, 8, dst as u64);
+            e.set(32, 8, RZ as u64); // vertex: none
+            e.set(24, 8, RZ as u64); // offset: none
+            e.set(40, 10, addr as u64);
+            e.set(74, 2, (comps - 1) as u64);
+            e.bit(79, output);
+        }
+        Op::ASt { data, addr, comps } => {
+            e.set(0, 12, 0x322);
+            e.set(32, 8, data as u64);
+            e.set(64, 8, RZ as u64);
+            e.set(24, 8, RZ as u64);
+            e.set(40, 10, addr as u64);
+            e.set(74, 2, (comps - 1) as u64);
+        }
+        Op::Ipa { dst, addr, freq } => {
+            e.set(0, 12, 0x326);
+            e.set(16, 8, dst as u64);
+            e.set(64, 8, (addr >> 2) as u64);
+            e.set(76, 2, 0); // default location
+            e.set(78, 2, freq as u64);
+            e.set(32, 8, RZ as u64);
+            e.set(81, 3, PT as u64);
+        }
+        Op::MuFu { dst, op, src } => {
+            alu(&mut e, 0x108, Some(dst), None, Some(src), None);
+            e.set(74, 6, op as u64);
+        }
+        Op::FMul { dst, a, b, rnd, ftz } => {
+            alu(&mut e, 0x020, Some(dst), Some(a), Some(b), Some(Src::Zero));
+            e.set(78, 2, rnd as u64);
+            e.bit(80, ftz);
+            e.set(84, 3, 0x4);
+        }
+        Op::FAdd { dst, a, b, rnd, ftz } => {
+            match b {
+                Src::R(_) | Src::Zero => alu(&mut e, 0x021, Some(dst), Some(a), Some(b), None),
+                _ => alu(&mut e, 0x021, Some(dst), Some(a), Some(Src::Zero), Some(b)),
+            }
+            e.set(78, 2, rnd as u64);
+            e.bit(80, ftz);
+        }
+        Op::FFma { dst, a, b, c, rnd, ftz } => {
+            alu(&mut e, 0x023, Some(dst), Some(a), Some(b), Some(c));
+            e.set(78, 2, rnd as u64);
+            e.bit(80, ftz);
+        }
+        Op::Exit => {
+            e.set(0, 12, 0x94d);
+            e.set(87, 3, PT as u64);
+        }
+        Op::Nop => {
+            e.set(0, 12, 0x918);
+        }
+    }
+    // Always-true predicate, then the scheduling.
+    e.set(12, 3, PT as u64);
+    e.bit(15, false);
+    let d = i.deps;
+    e.set(105, 4, d.delay as u64);
+    e.bit(109, d.yld);
+    e.set(110, 3, d.wr.unwrap_or(7) as u64);
+    e.set(113, 3, d.rd.unwrap_or(7) as u64);
+    e.set(116, 6, d.wait as u64);
+    e.set(122, 4, d.reuse as u64);
+    e.0
+}
+
+/// A whole program, as words.
+pub fn encode_all(instrs: &[Instr]) -> alloc::vec::Vec<u32> {
+    instrs.iter().flat_map(|i| encode(i)).collect()
+}
