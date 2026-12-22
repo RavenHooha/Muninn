@@ -4627,6 +4627,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     dll_exports();
     dll_loading(frames);
     program_threads(frames);
+    program_thread_storage(frames);
     launching(frames);
     directories();
     arguments_and_input(frames);
@@ -5317,6 +5318,73 @@ fn program_threads(frames: &mut (impl x86_64::structures::paging::FrameAllocator
                           "the program did not finish properly");
         }
     }
+}
+
+/// Runs a program whose threads each have state of their own.
+///
+/// What DXVK needs before its first call can work: a thread block per
+/// thread, `TlsAlloc` slots per thread, implicit thread-local storage in
+/// the program and in every library - including a library loaded after a
+/// thread started - TLS callbacks before `DllMain`, libraries started
+/// after the libraries they import from, thread attach and detach for
+/// every module, a thread with a megabyte of stack, and more threads at
+/// once than there used to be stacks for.
+///
+/// The program checks each of those itself, against values only the
+/// right arrangement produces, and exits with a number naming the first
+/// that failed.
+fn program_thread_storage(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>)) {
+    const CHECK: &str = "threads have storage of their own";
+    serial_println!("");
+    serial_println!("  ---- threads with storage of their own ----");
+    let Some(bytes) = vfs::read("TLSTEST.EXE") else {
+        serial_println!("  no TLSTEST.EXE on any volume");
+        check::absent(CHECK, "nothing to run");
+        return;
+    };
+    if !win32::load() {
+        check::absent(CHECK, "no shim to start it through");
+        return;
+    }
+    let image = match pe::parse(&bytes) {
+        Ok(i) => i,
+        Err(why) => {
+            serial_println!("  refused: {}", why.why());
+            check::record(CHECK, false, "the image was refused");
+            return;
+        }
+    };
+
+    let phys_offset = memory::phys_offset();
+    let status = user::run_pe(phys_offset, frames, &image, &bytes);
+    let why = match status {
+        Some(7) => {
+            serial_println!("  it ran, and exited with 7");
+            check::record(CHECK, true,
+                          "per-thread blocks, slots and module storage; libraries in order");
+            return;
+        }
+        Some(90) => "a library started before the library it imports from",
+        Some(91) => "a TLS callback did not run before its library's DllMain",
+        Some(92) => "a library had no thread-local storage in its DllMain",
+        Some(93) => "the program's TLS callback did not run before it started",
+        Some(94) => "a thread-local variable did not start as its template",
+        Some(95) => "TlsAlloc ran out of indices",
+        Some(96) => "a thread with a megabyte of stack was refused",
+        Some(97) => "a library could not be loaded at run time",
+        Some(98) => "a library loaded at run time was not started properly",
+        Some(99) => "a thread lacked its own block or the stack it asked for",
+        Some(100) => "a library loaded late gave a running thread no storage",
+        Some(101) => "a thread's storage was shared with another thread",
+        Some(102) => "a crowd of 24 threads was refused",
+        Some(103) => "threads at once saw one another's values",
+        Some(104) => "the main thread's values were changed by other threads",
+        Some(105) => "a module was not told about every thread",
+        Some(106) => "TlsFree left a value behind",
+        _ => "the program did not finish properly",
+    };
+    serial_println!("  it did not finish the way it said it would: {:?}", status);
+    check::record(CHECK, false, why);
 }
 
 /// Runs a program that starts another program.

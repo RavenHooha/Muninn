@@ -1,0 +1,14 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # No C runtime: the thread-local directory, the index and the
+    # callback list are written in the library itself, so that what the
+    # loader is tested against is exactly what is in the source.
+    "-C", "link-arg=/NODEFAULTLIB",
+    "-C", "link-arg=/ENTRY:DllMain",
+    # Kept, because nothing refers to it by name: the linker finds it and
+    # points the image's TLS data directory at it.
+    "-C", "link-arg=/INCLUDE:_tls_used",
+]

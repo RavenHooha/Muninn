@@ -1,0 +1,16 @@
+[package]
+name = "tlstest"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "tlstest"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+# No LTO, for the same reason as userland/tlsdll: `_tls_used` has to
+# survive to the linker under its own name.
+
+[workspace]

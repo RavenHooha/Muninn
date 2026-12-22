@@ -40,6 +40,15 @@ PROGRAMS = [
     ("dlluser", "x86_64-pc-windows-msvc", "dlluser.exe", "DLLUSER.EXE"),
     # And one with two threads in it.
     ("threads", "x86_64-pc-windows-msvc", "threads.exe", "THREADS.EXE"),
+    # And one whose threads each have state of their own - thread blocks,
+    # TlsAlloc slots, implicit thread-local storage in the program and in
+    # its libraries - and whose libraries must start in dependency order.
+    # The library is on the volume twice, under two names: once imported
+    # by the program, once loaded by it at run time, so that one source
+    # makes two modules with an index each.
+    ("tlsdll", "x86_64-pc-windows-msvc", "tlsdll.dll", "TLSDLL.DLL"),
+    ("tlsdll", "x86_64-pc-windows-msvc", "tlsdll.dll", "TLSLATE.DLL"),
+    ("tlstest", "x86_64-pc-windows-msvc", "tlstest.exe", "TLSTEST.EXE"),
     # And one that starts another program.
     ("launcher", "x86_64-pc-windows-msvc", "launcher.exe", "LAUNCHER.EXE"),
     # And one that opens the sound device and streams a tone into it,

@@ -255,6 +255,8 @@ fn build_programs(root: &Path) {
 
         ("dlluser.exe", "userland/dlluser"),
         ("threads.exe", "userland/threads"),
+        ("tlsdll.dll", "userland/tlsdll"),
+        ("tlstest.exe", "userland/tlstest"),
         ("launcher.exe", "userland/launcher"),
         ("args.exe", "userland/args"),
         ("beep.exe", "userland/beep"),
@@ -348,7 +350,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 52] = [
+    let items: [(&str, PathBuf); 55] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -373,6 +375,9 @@ fn report_artifacts(root: &Path) {
         ("CRTTEST.EXE", root.join("userland/crttest/target/x86_64-pc-windows-msvc/release/crttest.exe")),
         ("DLLUSER.EXE", root.join("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe")),
         ("THREADS.EXE", root.join("userland/threads/target/x86_64-pc-windows-msvc/release/threads.exe")),
+        ("TLSDLL.DLL", root.join("userland/tlsdll/target/x86_64-pc-windows-msvc/release/tlsdll.dll")),
+        ("TLSLATE.DLL", root.join("userland/tlsdll/target/x86_64-pc-windows-msvc/release/tlsdll.dll")),
+        ("TLSTEST.EXE", root.join("userland/tlstest/target/x86_64-pc-windows-msvc/release/tlstest.exe")),
         ("LAUNCHER.EXE", root.join("userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe")),
         ("ARGS.EXE", root.join("userland/args/target/x86_64-pc-windows-msvc/release/args.exe")),
         ("BEEP.EXE", root.join("userland/beep/target/x86_64-pc-windows-msvc/release/beep.exe")),

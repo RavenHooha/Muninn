@@ -1,0 +1,19 @@
+[package]
+name = "tlsdll"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "tlsdll"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+# No LTO, on purpose: the thread-local directory below is found by the
+# linker by name, and a link-time optimiser that decided `_tls_used` was
+# internal would leave a library with thread-local variables and no
+# directory describing them - which is the bug this test exists to catch
+# in the loader, not to manufacture in the test.
+
+[workspace]
