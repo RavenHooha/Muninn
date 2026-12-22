@@ -85,6 +85,9 @@ PROGRAMS = [
     # And the first to draw with it: a triangle into its own memory,
     # read back, then shown in a window.
     ("gputri", "x86_64-pc-windows-msvc", "gputri.exe", "GPUTRI.EXE"),
+    # And one the card draws a window for directly, every frame, at the
+    # panel's rate.
+    ("gpuspin", "x86_64-pc-windows-msvc", "gpuspin.exe", "GPUSPIN.EXE"),
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),

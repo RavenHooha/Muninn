@@ -12247,12 +12247,30 @@ fn the_resident_desktop(rig: &mut Rig) {
         // the copy engine runs them in order, so only the last
         // carries the payload the acquire waits on - then the
         // wallpaper.
+        //
+        // A window's surface is copied only when it changed since the
+        // last copy - its damage count past what was staged. The
+        // staging copy in the card's memory keeps the last frame, so an
+        // unchanged window costs nothing, and a window the card draws
+        // into is never copied while it is being drawn: its program
+        // waits for this copy before drawing again.
         let mut sources: Vec<(u64, u64)> = Vec::new();
+        let mut win_copied: [Option<u64>; crate::window::SURFACES] =
+            [None; crate::window::SURFACES];
         for p in panes.iter().take(shown) {
             let pair = match p.session as usize {
                 0 => Some((rig.con_va, rig.staging_va)),
-                n if n >= 10 => rig.win_blit.get(n - 10).copied()
-                    .flatten(),
+                n if n >= 10 && n - 10 < crate::window::SURFACES => {
+                    let k = n - 10;
+                    let g = crate::window::WIN_GEN[k].load(Ordering::Acquire);
+                    if crate::window::WIN_STAGED[k].load(Ordering::Acquire) == g {
+                        None
+                    } else {
+                        win_copied[k] = Some(g);
+                        rig.win_blit.get(k).copied().flatten()
+                    }
+                }
+                n if n >= 10 => None,
                 n => rig.session_blit.get(n - 1).copied().flatten(),
             };
             if let Some(pair) = pair {
@@ -12267,8 +12285,12 @@ fn the_resident_desktop(rig: &mut Rig) {
             let pay = if k + 1 == n_src { payload } else { 0 };
             pa.extend_from_slice(&rig.blit_stream(src, dst, pay));
         }
-        pa.extend_from_slice(&crate::gsp::gpfifo::acquire(
-            rig.shared_va + shared_page::CLEAR_SEMAPHORE_AT, payload));
+        // Nothing copied, nothing to wait for: an acquire on a payload
+        // no copy releases would hold the frame forever.
+        if n_src > 0 {
+            pa.extend_from_slice(&crate::gsp::gpfifo::acquire(
+                rig.shared_va + shared_page::CLEAR_SEMAPHORE_AT, payload));
+        }
         pa.extend_from_slice(&rig.background_stream());
         let pa_report = pa.len() - 2;
         pa[pa_report] = payload;
@@ -12285,6 +12307,12 @@ fn the_resident_desktop(rig: &mut Rig) {
                      shared_page::DRAW_SEMAPHORE_AT, payload) {
             desktop_frame_failed(rig, frame, "composed");
             return;
+        }
+        // The copies are done: what they carried is staged.
+        for (k, g) in win_copied.iter().enumerate() {
+            if let Some(g) = g {
+                crate::window::WIN_STAGED[k].store(*g, Ordering::Release);
+            }
         }
         step(7);
         if !rig.fire(&push, shared_page::PANE_PUSH_AT,

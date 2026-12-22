@@ -43,6 +43,15 @@ static SURFACE: spin::Mutex<[Option<(usize, usize, usize)>; SURFACES]> =
 pub static WIN_GEN: [AtomicU64; SURFACES] =
     [const { AtomicU64::new(0) }; SURFACES];
 
+/// Per surface, the damage count the compositor last copied to the card:
+/// it copies a window's surface only when WIN_GEN has moved past this,
+/// and stores it once the copy has finished. A program the card draws
+/// for waits on it - after a present, until the copy that carries the
+/// frame is done - and then has the surface to itself until it presents
+/// again: nothing reads it in between, so nothing half-drawn is shown.
+pub static WIN_STAGED: [AtomicU64; SURFACES] =
+    [const { AtomicU64::new(u64::MAX) }; SURFACES];
+
 /// Keys typed at a window that is on the glass and focused.
 ///
 /// The compositor owns stacking, so it owns focus, so it decides
@@ -264,6 +273,9 @@ pub struct Window {
     /// The GPU surface this window is copied to, when the desktop is
     /// up and a slot was free - which is what makes it a pane.
     pub surface: Option<usize>,
+    /// The card draws this window straight into its surface: a present
+    /// copies nothing, it only says the surface changed.
+    pub gpu_drawn: bool,
 }
 
 static WINDOWS: spin::Mutex<Vec<Option<Window>>> = spin::Mutex::new(Vec::new());
@@ -318,6 +330,7 @@ pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Op
         reserved: 0,
         visible: false,
         surface: None,
+        gpu_drawn: false,
     });
     Some(slot)
 }
@@ -515,6 +528,7 @@ pub fn show(handle: usize, visible: bool) {
                         // forever. Its pixels are in its own frames, so
                         // showing it again only claims a surface and
                         // paints.
+                        w.gpu_drawn = false;
                         w.surface.take().map(|k| (k, false, w.x, w.y,
                                                   w.width, w.height))
                     }
@@ -535,6 +549,9 @@ pub fn show(handle: usize, visible: bool) {
                 crate::commands::win_pane_open(k, x, y, wd, ht);
             }
             Some((k, false, ..)) => {
+                // The card may be mapped onto it; it stops being before
+                // the slot is anyone else's.
+                crate::gpu::forget_surface(k);
                 crate::commands::win_pane_close(k);
                 point_away(k);
                 KEYS.lock()[k].clear();
@@ -630,16 +647,22 @@ pub fn redraw_all() -> bool {
 /// it. Shared by `present` and `redraw_all`, which differ only in
 /// whether they flush afterwards.
 fn paint(handle: usize) -> bool {
-    let (x, y, width, height, frames, visible, surface) = {
+    let (x, y, width, height, frames, visible, surface, gpu_drawn) = {
         let windows = WINDOWS.lock();
         let Some(Some(w)) = windows.get(handle) else {
             return false;
         };
         (w.x, w.y, w.width, w.height, w.frames.clone(), w.visible,
-         w.surface)
+         w.surface, w.gpu_drawn)
     };
     if !visible {
         return false;
+    }
+    // The card drew it where the compositor reads it: nothing to copy,
+    // only the damage to say.
+    if let (Some(k), true) = (surface, gpu_drawn) {
+        WIN_GEN[k].fetch_add(1, Ordering::Release);
+        return true;
     }
 
     // The pane path: rows into the GPU surface at the screen's
@@ -741,11 +764,15 @@ pub fn release(handle: usize) {
     let freed = {
         let mut windows = WINDOWS.lock();
         match windows.get_mut(handle) {
-            Some(Some(w)) => w.surface.take(),
+            Some(Some(w)) => {
+                w.gpu_drawn = false;
+                w.surface.take()
+            }
             _ => None,
         }
     };
     if let Some(k) = freed {
+        crate::gpu::forget_surface(k);
         point_away(k);
     }
 }
@@ -763,6 +790,7 @@ pub fn destroy(handle: usize) {
     // A pane window folds its pane; the surface slot frees with the
     // window and the console was never involved.
     if let Some(k) = w.surface {
+        crate::gpu::forget_surface(k);
         crate::commands::win_pane_close(k);
     }
 
@@ -805,6 +833,32 @@ pub fn close_all(owner: u64) {
 }
 
 /// How many windows exist, for the prompt and for a check.
+/// A window's surface, for its owner to have the card draw into: (slot,
+/// address, bytes, stride in pixels, width, height). None when it has
+/// no surface - no desktop, or not shown.
+pub fn surface_for(handle: usize, owner: u64)
+    -> Option<(usize, usize, usize, usize, usize, usize)>
+{
+    let k = {
+        let windows = WINDOWS.lock();
+        let w = windows.get(handle)?.as_ref()?;
+        if w.owner != owner {
+            return None;
+        }
+        (w.surface?, w.width, w.height)
+    };
+    let (addr, len, stride) = SURFACE.lock()[k.0]?;
+    Some((k.0, addr, len, stride, k.1, k.2))
+}
+
+/// The card draws this window from now on (or not): presents stop (or
+/// start) copying its buffer.
+pub fn set_gpu_drawn(handle: usize, drawn: bool) {
+    if let Some(Some(w)) = WINDOWS.lock().get_mut(handle) {
+        w.gpu_drawn = drawn;
+    }
+}
+
 pub fn count() -> usize {
     WINDOWS.lock().iter().filter(|w| w.is_some()).count()
 }

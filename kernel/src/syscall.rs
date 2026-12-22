@@ -266,7 +266,9 @@ pub const SYS_SOCKREADY: u64 = 53;
 /// operation: 0 open, 1 memory (bytes, where to write the program and
 /// card addresses), 2 free (program address), 3 submit (card address,
 /// words) giving a fence, 4 wait (fence, milliseconds), 5 close, 6 the
-/// class-engine ids for SET_OBJECT (where to write the 3D and copy ids).
+/// class-engine ids for SET_OBJECT (where to write the 3D and copy ids),
+/// 7 a window's surface into the channel (window, where to write its card
+/// address, pitch, width, height), 8 present (window, milliseconds).
 pub const SYS_GPU: u64 = 54;
 /// What a non-blocking receive returns when there is nothing yet.
 pub const WOULD_BLOCK: u64 = u64::MAX - 1;
@@ -1377,6 +1379,26 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         5 => gpu::close(me).map(|_| 0),
         // The class-engine ids SET_OBJECT takes: 3D, then copy, as two
         // 32-bit words at `a`.
+        // A window's surface into the channel: card address, pitch,
+        // width, height (u64, then three u32s) written at `b`.
+        7 => {
+            if b == 0 || !crate::user::writable(b, 20) {
+                Err(Refusal::Range)
+            } else {
+                gpu::map_window(me, a as usize).map(|(va, pitch, w, h)| {
+                    unsafe {
+                        (b as *mut u64).write_unaligned(va);
+                        ((b + 8) as *mut u32).write_unaligned(pitch);
+                        ((b + 12) as *mut u32).write_unaligned(w);
+                        ((b + 16) as *mut u32).write_unaligned(h);
+                    }
+                    0
+                })
+            }
+        }
+        // A frame finished in that surface: returns once the compositor
+        // has copied it (`b` milliseconds at most).
+        8 => gpu::present(me, a as usize, b),
         6 => {
             if a == 0 || !crate::user::writable(a, 8) {
                 Err(Refusal::Range)

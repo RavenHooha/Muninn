@@ -53,6 +53,15 @@
 //! `gvaspaceInvalidateTlb`) - and it never reads its flags. And the
 //! in-band invalidates were ordered by entry, not by completion.
 //!
+//! `map_window` puts a window's surface - the pages the desktop's
+//! compositor copies a pane from - into the channel, so the card draws
+//! the window directly: no copy by the processor. `present` says the
+//! surface changed and returns once the compositor has copied it, which
+//! is both the frame's pacing (the compositor runs at the panel's
+//! vblank) and the guarantee that nothing reads the surface while the
+//! card draws the next one. A window that loses its surface - hidden,
+//! released, destroyed - is taken out of every channel first.
+//!
 //! `wait` watches the fence. `close` - or the process ending - waits for
 //! the card to finish, takes the channel down in reverse, and frees
 //! every page.
@@ -91,6 +100,11 @@ pub const GPU_USER_BASE: u64 = 0x10_0000_0000;
 /// The kernel's page in every channel's address space: the ring, the
 /// kernel's own pushes, and the fence. Not mapped into the program.
 const KERNEL_VA: u64 = 0x20_0000_0000;
+/// Where window surface `k` sits in a channel's address space: under a
+/// terabyte, like everything the card fetches or writes from a stream.
+const fn window_va(k: usize) -> u64 {
+    0x40_0000_0000 + k as u64 * 0x1_0000_0000
+}
 /// Where the graphics context's buffers sit in every channel's address
 /// space, privileged: the engine reaches them as the firmware's agent.
 const CONTEXT_VA: u64 = 0x30_0000_0000;
@@ -200,6 +214,8 @@ pub struct Channel {
     /// SET_OBJECT's values for the 3D engine and the copy engine.
     gr_class: u32,
     ce_class: u32,
+    /// Window surfaces mapped in: (window handle, surface slot, pages).
+    windows: Vec<(usize, usize, u64)>,
 }
 
 // Device buffers hold raw addresses; one owner at a time behind the lock.
@@ -542,6 +558,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         memory: Vec::new(), next: 0, usermode,
         token: (runlist << 16) | id,
         context: Vec::new(), owned_context: Vec::new(), gr_class: 0, ce_class: 0,
+        windows: Vec::new(),
     };
     let kernel_page: PhysFrame<Size4KiB> =
         PhysFrame::containing_address(x86_64::PhysAddr::new(ch.page.phys));
@@ -834,6 +851,84 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
     Ok(ring(ch, &card, (words != 0).then_some((gpu, words)), false))
 }
 
+/// A window's surface into `owner`'s channel: (card address, pitch in
+/// bytes, width, height). The window must be the caller's and shown on
+/// the desktop - a surface is what a pane is made of. From here on its
+/// presents copy nothing; the card's drawing is the picture.
+pub fn map_window(owner: u64, handle: usize) -> Result<(u64, u32, u32, u32), Refusal> {
+    use x86_64::structures::paging::mapper::Translate;
+    let (k, addr, len, stride, width, height) =
+        crate::window::surface_for(handle, owner).ok_or(Refusal::Range)?;
+    let mapper = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
+    let pages: Vec<u64> = (0..len.div_ceil(0x1000) as u64)
+        .map(|p| mapper.translate_addr(x86_64::VirtAddr::new(addr as u64 + p * 0x1000))
+            .map(|a| a.as_u64()))
+        .collect::<Option<Vec<u64>>>()
+        .ok_or(Refusal::Tables)?;
+    {
+        let mut all = CHANNELS.lock();
+        let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+        if !ch.windows.iter().any(|w| w.1 == k) {
+            if !ch.enter(window_va(k), &pages, crate::nvmmu::Aperture::SystemCoherent, true, false)
+                || !ch.write_tables()
+            {
+                return Err(Refusal::Tables);
+            }
+            invalidate(ch)?;
+            ch.windows.push((handle, k, pages.len() as u64));
+            crate::log_println!("  gpu: slot {} draws window {} directly: surface {}, {} pages \
+                at card {:#x}, {}x{} at pitch {}", ch.slot, handle, k, pages.len(),
+                window_va(k), width, height, stride * 4);
+        }
+    }
+    crate::window::set_gpu_drawn(handle, true);
+    Ok((window_va(k), (stride * 4) as u32, width as u32, height as u32))
+}
+
+/// The card has finished a frame in `handle`'s surface: the compositor
+/// is told, and this returns once it has copied that frame - the
+/// surface is the program's again until its next present. The value is
+/// the damage count the copy carried.
+pub fn present(owner: u64, handle: usize, timeout_ms: u64) -> Result<u64, Refusal> {
+    let k = {
+        let all = CHANNELS.lock();
+        let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+        ch.windows.iter().find(|w| w.0 == handle).map(|w| w.1).ok_or(Refusal::Range)?
+    };
+    crate::window::present(handle);
+    let wanted = crate::window::WIN_GEN[k].load(Ordering::Acquire);
+    let began = crate::time::cycles();
+    loop {
+        let staged = crate::window::WIN_STAGED[k].load(Ordering::Acquire);
+        if staged != u64::MAX && staged >= wanted {
+            return Ok(staged);
+        }
+        if crate::time::us_since(began) > timeout_ms * 1000 {
+            return Err(Refusal::Timeout);
+        }
+        crate::thread::yield_now();
+    }
+}
+
+/// Surface `k` is leaving whichever window had it: out of every channel
+/// it was mapped into, the TLB told, before the slot can be anyone
+/// else's. Called by the window code with none of its own locks held.
+pub fn forget_surface(k: usize) {
+    let mut all = CHANNELS.lock();
+    for ch in all.iter_mut().flatten() {
+        let Some(i) = ch.windows.iter().position(|w| w.1 == k) else { continue };
+        let (_, _, pages) = ch.windows.remove(i);
+        for p in 0..pages {
+            ch.tables.unmap(window_va(k) + p * 0x1000);
+        }
+        ch.write_tables();
+        if let Err(why) = invalidate(ch) {
+            crate::log_println!("  gpu: slot {} could not drop surface {} from its TLB: {}",
+                ch.slot, k, why);
+        }
+    }
+}
+
 /// The class-engine ids `owner`'s pushbuffers name in SET_OBJECT: the 3D
 /// engine's, then the copy engine's.
 pub fn info(owner: u64) -> Result<(u32, u32), Refusal> {
@@ -861,6 +956,9 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
             .ok_or(Refusal::NoChannel)?;
         all[s].take().ok_or(Refusal::NoChannel)?
     };
+    for (handle, _, _) in &ch.windows {
+        crate::window::set_gpu_drawn(*handle, false);
+    }
     let clean = crate::commands::with_firmware(|fw| firmware_down(fw, ch.slot, 6))
         .unwrap_or(false);
     if clean {
