@@ -4651,6 +4651,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     arguments_and_input(frames);
     heap_churn(frames);
     file_writes();
+    long_names();
     c_runtime(frames);
     downloaded_program();
     shared_memory();
@@ -5802,6 +5803,139 @@ fn file_writes() {
     check::record("files can be changed", true,
                   "appended, emptied, renamed and deleted, refused a full \
                    directory, and grew one past its first cluster");
+}
+
+/// Long file names: made, listed, found, read, renamed and deleted.
+///
+/// Monsters & Memories ships 288 files and 258 of them have names that
+/// are not 8.3 - `Monsters and Memories_Data`, `globalgamemanagers.assets`
+/// - and until the FAT driver learned VFAT's long names, none of those
+/// could be found, listed by their real names, or written. The host
+/// harness in `tools/fatcheck` covers the same ground in more depth and
+/// is checked against dosfstools and mtools; this is the same driver
+/// doing it in the kernel, on a real (emulated) block device.
+///
+/// On the internal volume only, which is mounted only when it is ours:
+/// the emulator's NVMe image. On the laptop this reports n/a rather than
+/// writing long names to the stick the machine boots from - a mistake
+/// in new directory-writing code is exactly the kind that damages the
+/// volume it runs on.
+fn long_names() {
+    serial_println!("");
+    serial_println!("  ---- long file names ----");
+    const NAME: &str = "long file names";
+    match vfs::on_internal(|fs, b| long_names_on(fs, b)) {
+        None => check::absent(NAME, "no volume of ours on the internal disk to write to"),
+        Some(Ok(())) => check::record(NAME, true,
+            "made in a long-named directory, listed, found in any case and by alias, \
+             read, renamed and deleted with every piece of the name"),
+        Some(Err(why)) => {
+            serial_println!("  long names: {}", why);
+            check::record(NAME, false, "a long-name operation went wrong - the line above says which");
+        }
+    }
+}
+
+fn long_names_on(fs: &fat::Fat, b: &mut dyn fat::Blocks) -> Result<(), alloc::string::String> {
+    use alloc::format;
+    macro_rules! ensure {
+        ($c:expr, $($why:tt)*) => { if !$c { return Err(format!($($why)*)); } };
+    }
+    const DIR: &str = "Monsters and Memories";
+    const LOGS: usize = 40;
+    let log = |i: usize| format!("{}/Monsters and Memories Log {:02}.txt", DIR, i);
+
+    // Whatever an interrupted run left, so it cannot make this one pass.
+    for i in 0..LOGS {
+        fs.remove(b, &log(i));
+    }
+    for n in ["Player Settings Backup.json", "Player Settings (old).json"] {
+        fs.remove(b, &format!("{}/{}", DIR, n));
+    }
+    fs.remove(b, DIR);
+    fs.remove(b, "readme for muninn.txt");
+    fs.remove(b, "README for Muninn.txt");
+
+    ensure!(fs.mkdir(b, DIR).is_some(), "mkdir {:?}", DIR);
+    let settings = b"{ \"volume\": 7 }\n";
+    ensure!(fs.create(b, &format!("{}/Player Settings Backup.json", DIR), settings).is_some(),
+            "create the settings file");
+    // Forty names with one basis, which is more records than one 4 KiB
+    // cluster holds: the directory grows, and some name's pieces straddle
+    // the boundary.
+    for i in 0..LOGS {
+        ensure!(fs.create(b, &log(i), format!("log {}\n", i).as_bytes()).is_some(), "create {}", log(i));
+    }
+    ensure!(fs.create(b, "readme for muninn.txt", b"hello\n").is_some(), "create in the root");
+
+    let dir = fs.walk(b, DIR).ok_or("walk the directory")?;
+    ensure!(dir.directory && dir.name == DIR, "the directory came back as {:?}", dir.name);
+    serial_println!("  {} is {} on the disk", dir.name, dir.short);
+    let inside = fs.list(b, dir.cluster);
+    let named = |n: &str| inside.iter().find(|e| e.name == n);
+    ensure!(inside.len() == LOGS + 3, "{} entries listed, wanted {}", inside.len(), LOGS + 3);
+    let short = |n: &str| named(n).map(|e| e.short.clone()).unwrap_or_default();
+    ensure!(short("Monsters and Memories Log 00.txt") == "MONSTE~1.TXT", "alias {}",
+            short("Monsters and Memories Log 00.txt"));
+    ensure!(short("Monsters and Memories Log 09.txt") == "MONST~10.TXT", "alias {}",
+            short("Monsters and Memories Log 09.txt"));
+    ensure!(short("Player Settings Backup.json") == "PLAYER~1.JSO", "alias {}",
+            short("Player Settings Backup.json"));
+    for e in inside.iter().take(5) {
+        serial_println!("      {:<34} {:<13} {}", e.name, e.short,
+                        if e.directory { "<dir>".into() } else { format!("{} bytes", e.size) });
+    }
+
+    for path in ["MONSTERS AND MEMORIES\\player settings backup.JSON",
+                 "MONSTE~1/PLAYER~1.JSO",
+                 "/monsters and memories/./Player Settings Backup.json"] {
+        let e = fs.walk(b, path).ok_or_else(|| format!("{:?} not found", path))?;
+        ensure!(fs.read_file(b, &e) == settings, "{:?} read back wrong", path);
+    }
+    let e = fs.walk(b, &log(39)).ok_or("the last log")?;
+    ensure!(fs.read_file(b, &e) == b"log 39\n", "the last log read back wrong");
+
+    let too_long: alloc::string::String = (0..256).map(|_| 'x').collect();
+    for bad in [too_long.as_str(), "bad|name.txt", "CON.txt", "trailing."] {
+        ensure!(fs.create(b, bad, b"x").is_none(), "{:?} was accepted", bad);
+    }
+
+    let from = format!("{}/Player Settings Backup.json", DIR);
+    ensure!(fs.rename(b, &from, "Player Settings (old).json"), "rename");
+    ensure!(fs.walk(b, &from).is_none(), "the old name still resolves after rename");
+    let e = fs.walk(b, &format!("{}/player settings (OLD).json", DIR)).ok_or("renamed file")?;
+    ensure!(fs.read_file(b, &e) == settings, "the renamed file lost its contents");
+    ensure!(fs.rename(b, "readme for muninn.txt", "README for Muninn.txt"), "case-only rename");
+    let root = fs.list(b, fs.root_cluster);
+    ensure!(root.iter().any(|e| e.name == "README for Muninn.txt"), "the case did not change");
+    serial_println!("  renamed, including a change of case only");
+
+    for i in 0..LOGS {
+        ensure!(fs.remove(b, &log(i)), "remove {}", log(i));
+    }
+    ensure!(fs.remove(b, &format!("{}/Player Settings (old).json", DIR)), "remove the settings");
+    // Every record of every name marked deleted, not only the short ones.
+    let mut c = dir.cluster;
+    let mut buf = alloc::vec![0u8; fs.cluster_bytes()];
+    let mut live = 0;
+    loop {
+        ensure!(fs.read_cluster(b, c, &mut buf), "read the directory back");
+        for r in buf.chunks_exact(32) {
+            if r[0] != 0 && r[0] != 0xE5 && r[11] & 0x3F == 0x0F {
+                live += 1;
+            }
+        }
+        match fs.next(b, c) {
+            Some(n) => c = n,
+            None => break,
+        }
+    }
+    ensure!(live == 0, "{} long-name records left behind after deleting", live);
+    ensure!(fs.remove(b, DIR), "remove the emptied directory");
+    ensure!(fs.remove(b, "README for Muninn.txt"), "remove the root file");
+    ensure!(fs.walk(b, DIR).is_none(), "the directory is still there");
+    serial_println!("  {} names made and deleted, no pieces left behind", LOGS + 2);
+    Ok(())
 }
 
 /// Checks the C runtime against what the standard says it produces.

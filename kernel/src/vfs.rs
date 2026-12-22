@@ -515,10 +515,34 @@ pub fn stat(path: &str) -> Option<bool> {
 /// not want them - every caller would filter them out, so filtering here
 /// means one place rather than every place.
 pub fn entry(path: &str, index: usize) -> Option<(String, u32, bool)> {
+    const ENTRY_NAME: usize = 55;
     let (_, entries) = list_dir(path)?;
     entries
         .into_iter()
         .filter(|e| e.name != "." && e.name != "..")
         .nth(index)
-        .map(|e| (e.name, e.size, e.directory))
+        .map(|e| {
+            // The record a program reads this into has room for 55 bytes
+            // of name. A long name that does not fit is handed over as
+            // its 8.3 alias, which opens the same file - what Windows
+            // itself falls back to for a program that cannot take the
+            // long one - rather than cut short into a name that opens
+            // nothing, or cut through the middle of a character.
+            let name = if e.name.len() > ENTRY_NAME && !e.short.is_empty() { e.short } else { e.name };
+            (name, e.size, e.directory)
+        })
+}
+
+/// Runs `f` on the internal disk's volume, holding the volume table for
+/// the whole of it and flushing the device after.
+///
+/// That volume is mounted only when it is one this project made - the
+/// `MUNINN` label `mount_all` insists on - which in QEMU is the emulated
+/// NVMe image and on the laptop is nothing at all. So this is the place
+/// for a check that has to write things a bug could get wrong: it can
+/// only ever reach a disk image, never the stick the machine boots from.
+pub fn on_internal<T>(f: impl FnOnce(&Fat, &mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    let mounts = crate::thread::hold(&MOUNTS);
+    let m = mounts.iter().find(|m| m.disk == Disk::Internal)?;
+    durable(m.disk, |b| f(&m.fs, b))
 }
