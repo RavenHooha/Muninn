@@ -1837,3 +1837,28 @@ Build 64fc64c loads at most 64 bits:
 First runs on the card of LDC, FFMA, FADD, constant buffer slot 5,
 dynamic offsets (0 and 256 into one buffer, one set, two draws) and
 the per-submit cache invalidation. Sean saw the squares turn.
+
+## DXVK's shaders through Muninn's driver (2026-12-22)
+
+Builds 2c796c8 and e94ad4e: VKHEAP draws with the SPIR-V DXVK 3.2.1 made
+of tools/dxvkdump/plain.hlsl, bound the way DXVK binds a draw - a
+sampler heap (set 0) indexed by a 16-bit push constant, constant
+buffers (set 1, one with a dynamic offset), the image alone (set 2).
+First runs on the card of bindless TEX (0x361), LDC.U16, LDC at a
+register offset, IMAD, push constants written in-stream with
+LOAD_CONSTANT_BUFFER, and constant buffer slot 0.
+
+```text
+  vulkan: compiled a Vertex shader: 42 instructions, 24 registers
+  vulkan: compiled a Fragment shader: 21 instructions, 24 registers
+  sampler 0 at the corner: rgb 0 0 0; sampler 1: 207 207 0
+  the sampler heap: draw 0 took the bordered sampler, draw 1 the repeating one
+  1653 frames in 10006 ms - 165 a second, DXVK's shaders
+  VKHEAP.EXE exited with 0
+```
+
+The readback is the proof that each draw's push constant picked its own
+sampler: black from sampler 0's border, yellow from sampler 1's repeat
+(207 is linear filtering between a full and a half-bright texel). Also
+the first render into an image of the program's own, read back by the
+processor. Sean watched it and said it looked like it worked.
