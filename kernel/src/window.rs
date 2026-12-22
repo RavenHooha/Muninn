@@ -66,6 +66,13 @@ pub fn push_key(surface: usize, c: char) {
     if held[surface].len() < 128 {
         held[surface].push_back(c);
     }
+    drop(held);
+    // The first few keys, for tracing a key that never reached PuTTY's
+    // terminal on the laptop: queued here, then taken by key_for_owner.
+    static TOLD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if TOLD.fetch_add(1, Ordering::Relaxed) < 12 {
+        crate::log_println!("  key {:?} queued for surface {}", c, surface);
+    }
 }
 
 /// Where the pointer is over each window, and which buttons are down.
@@ -195,7 +202,24 @@ pub fn key_for_owner(owner: u64) -> Option<(u32, usize)> {
     let mut keys = KEYS.lock();
     for &(h, k) in owned.iter() {
         if let Some(c) = keys[k].pop_front() {
+            drop(keys);
+            static TOLD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 12 {
+                crate::log_println!("  key {:?} taken by process {} for its window {} (surface {})",
+                                    c, owner, h, k);
+            }
             return Some((c as u32, h));
+        }
+    }
+    // Keys waiting on a surface this process does not own, said once:
+    // the other way a key can be lost.
+    static STRAY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    for k in 0..SURFACES {
+        if !keys[k].is_empty() && !owned.iter().any(|&(_, ok)| ok == k)
+            && STRAY.fetch_add(1, Ordering::Relaxed) < 3
+        {
+            crate::log_println!("  process {} asked for keys; {} wait on surface {}, which it does not own (it owns {:?})",
+                                owner, keys[k].len(), k, owned);
         }
     }
     None
@@ -383,6 +407,13 @@ pub fn show(handle: usize, visible: bool) {
         };
         match claim {
             Some((k, true, x, y, wd, ht)) => {
+                // Cleared before the window paints into it: the surface
+                // may have held a bigger window before, and a pane made
+                // larger than this window showed what was left of that
+                // one below it - PuTTY's settings box under its terminal.
+                if let Some((addr, len, _)) = SURFACE.lock()[k] {
+                    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
+                }
                 paint(handle);
                 crate::commands::win_pane_open(k, x, y, wd, ht);
             }
