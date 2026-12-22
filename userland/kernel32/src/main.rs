@@ -1488,21 +1488,16 @@ pub extern "win64" fn ReleaseMutex(_handle: Handle) -> i32 {
 /// preventing. A real implementation sleeps the waiter and wakes it when
 /// the thread exits, which needs a wait queue and somewhere to keep one.
 #[unsafe(no_mangle)]
-pub extern "win64" fn WaitForSingleObject(handle: Handle, _ms: u32) -> u32 {
-    const WAIT_OBJECT_0: u32 = 0;
+pub extern "win64" fn WaitForSingleObject(handle: Handle, ms: u32) -> u32 {
+    unsafe { WaitForMultipleObjects(1, &handle, 1, ms) }
+}
+
+/// Whether a handle a program can wait on has been signalled: a thread
+/// or process handle, finished. Null counts as signalled, as it always
+/// did here.
+fn signalled(handle: Handle) -> bool {
     let which = handle as usize;
-    if which == 0 {
-        return WAIT_OBJECT_0;
-    }
-    loop {
-        if unsafe { call(SYS_JOINED, (which - 1) as u64, 0, 0) } != 0 {
-            return WAIT_OBJECT_0;
-        }
-        // Gives the core up until that thread finishes, rather than
-        // asking again in a loop. Asked afresh afterwards because being
-        // woken means the answer may have changed, not that it has.
-        unsafe { call(SYS_REST, 0, (which - 1) as u64, 0) };
-    }
+    which == 0 || unsafe { call(SYS_JOINED, (which - 1) as u64, 0, 0) } != 0
 }
 
 #[unsafe(no_mangle)]
@@ -2679,9 +2674,20 @@ pub extern "win64" fn DeviceIoControl(
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn OpenProcess(_access: u32, _inherit: i32, _id: u32) -> Handle {
-    set_error(ERROR_NOT_SUPPORTED);
-    core::ptr::null_mut()
+pub extern "win64" fn OpenProcess(_access: u32, _inherit: i32, id: u32) -> Handle {
+    // A process's id and its handle are the same number here (see
+    // CreateProcessA), so opening one by id is handing the id back.
+    //
+    // It refused every id. busybox-w32's waitpid opens the child by id
+    // to wait on it, so every wait failed at once and the shell treated
+    // a running child as finished: `cat | wc` gave the prompt back before
+    // wc had printed, and a check reading the output caught "70" of
+    // "707072". On one core the child had usually finished anyway.
+    if id == 0 {
+        set_error(ERROR_INVALID_PARAMETER);
+        return core::ptr::null_mut();
+    }
+    id as usize as Handle
 }
 
 #[unsafe(no_mangle)]
@@ -2728,7 +2734,15 @@ pub extern "win64" fn IsWow64Process(_handle: Handle, into: *mut i32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetProcessId(_handle: Handle) -> u32 { 1 }
+pub extern "win64" fn GetProcessId(handle: Handle) -> u32 {
+    // The pseudo-handle for this process is -1; any other process handle
+    // is its own id. It answered 1 for every handle, which made every
+    // child of a busybox shell the same process.
+    if handle as isize == -1 {
+        return GetCurrentProcessId();
+    }
+    handle as usize as u32
+}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetProcessAffinityMask(
@@ -3800,17 +3814,52 @@ pub extern "win64" fn SetEvent(_handle: Handle) -> i32 { 1 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn WaitForMultipleObjects(
-    count: u32, handles: *const Handle, _all: i32, millis: u32,
+    count: u32, handles: *const Handle, all: i32, millis: u32,
 ) -> u32 {
+    // Waiting for any returns the index of one that is done; waiting for
+    // all returns once every one is; a timeout returns WAIT_TIMEOUT.
+    //
+    // It waited on the first handle only and said index 0, whichever was
+    // asked. busybox's shell waits on a pipeline's processes together, so
+    // with `cat | wc` it heard "done" when cat finished, believed the job
+    // over, and exited while wc was still counting - on one core the two
+    // happen to finish in an order that hid it; with every core running
+    // the shell's prompt came back before wc's answer did.
+    const WAIT_TIMEOUT: u32 = 0x102;
+    const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+    const INFINITE: u32 = 0xFFFF_FFFF;
     unsafe {
-        // Waits on the first handle only, which is right when there is
-        // one and wrong when there are several. A program waiting on two
-        // threads gets told about the first; it will wait on the second
-        // next time round its loop.
-        if count == 0 || handles.is_null() {
-            return 0xFFFF_FFFF;
+        if count == 0 || count > 64 || handles.is_null() {
+            set_error(ERROR_INVALID_PARAMETER);
+            return WAIT_FAILED;
         }
-        WaitForSingleObject(*handles, millis)
+        let began = GetTickCount();
+        loop {
+            let mut first_done = None;
+            let mut first_waiting = None;
+            for i in 0..count as usize {
+                let h = handles.add(i).read();
+                if signalled(h) {
+                    first_done.get_or_insert(i);
+                } else {
+                    first_waiting.get_or_insert(h);
+                }
+            }
+            match (all != 0, first_done, first_waiting) {
+                (true, _, None) => return 0,
+                (false, Some(i), _) => return i as u32,
+                _ => {}
+            }
+            if millis != INFINITE && GetTickCount().wrapping_sub(began) >= millis {
+                return WAIT_TIMEOUT;
+            }
+            // Asleep on one that is still running: the kernel wakes the
+            // waiter when it finishes, and gives the core back within a
+            // millisecond regardless, so the others are looked at again.
+            if let Some(h) = first_waiting {
+                call(SYS_REST, 0, (h as usize - 1) as u64, 0);
+            }
+        }
     }
 }
 

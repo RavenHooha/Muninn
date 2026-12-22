@@ -2501,7 +2501,16 @@ empty QUICK.TXT forces the quick path in the emulator. The pattern:
 when a change adds a path the test bench never takes, make the bench
 take it before the hardware does.
 
-Found on the way, and not fixed yet: with every core up, the two pipe
-checks lose output (`wc -c` reporting "70" for 707072). A full boot
-runs them before the other cores start, so they had never been run
-across cores.
+Found on the way: with every core up, the two pipe checks lose output
+(`wc -c` reporting "70" for 707072). A full boot runs them before the
+other cores start, so they had never been run across cores.
+
+Fixed the same evening, and the diagnosis was wrong twice before it
+was right. The pipe never lost a byte - run from the shell, `wc`
+printed 707072 every time, after the prompt. The shell had exited
+before its child: busybox-w32's waitpid opens the child by id and our
+OpenProcess refused every id (and GetProcessId said 1 for everyone),
+so every wait failed at once. I first rewrote WaitForMultipleObjects,
+which did wait on only the first handle - a real bug, and not this
+one; the run after it failed the same way. What found it was reading
+the order of the lines, not the count: "exited" before the answer.
