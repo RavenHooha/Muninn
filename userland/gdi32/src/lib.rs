@@ -1487,3 +1487,57 @@ pub extern "win64" fn SetMapMode(_dc: Handle, mode: i32) -> i32 {
     let _ = mode;
     1  // MM_TEXT
 }
+
+// ---- the kernel-mode display thunks ----------------------------------
+//
+// `D3DKMT*` are the user-mode doors into the Windows display driver's
+// kernel half: opening an adapter by LUID or GDI name, making a kernel
+// device, and sharing allocations, keyed mutexes and sync objects
+// between processes and APIs by NT handle. Each takes one pointer to a
+// structure of arguments and returns an NTSTATUS.
+//
+// There is no WDDM kernel here, and no adapter handle to give out, so
+// every one answers STATUS_NOT_SUPPORTED. That is a true answer and a
+// safe one: DXVK reaches for these only for interop - D3D9/D3D11
+// shared resources, keyed mutexes, the D3DKMT adapter handle a
+// shared-resource path needs - and treats failure as "this resource
+// cannot be shared", carrying on with the Vulkan device it already has.
+// Nothing it needs to draw goes through them.
+
+/// STATUS_NOT_SUPPORTED, 0xC00000BB, as the signed NTSTATUS it is.
+const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BB_u32 as i32;
+
+macro_rules! not_supported {
+    ($($name:ident)*) => {$(
+        #[unsafe(no_mangle)]
+        pub extern "win64" fn $name(_args: *mut c_void) -> i32 {
+            STATUS_NOT_SUPPORTED
+        }
+    )*};
+}
+
+not_supported! {
+    D3DKMTCloseAdapter
+    D3DKMTCreateDCFromMemory
+    D3DKMTCreateDevice
+    D3DKMTCreateKeyedMutex2
+    D3DKMTDestroyAllocation
+    D3DKMTDestroyDCFromMemory
+    D3DKMTDestroyDevice
+    D3DKMTDestroyKeyedMutex
+    D3DKMTDestroySynchronizationObject
+    D3DKMTEnumAdapters2
+    D3DKMTEscape
+    D3DKMTOpenAdapterFromGdiDisplayName
+    D3DKMTOpenAdapterFromHdc
+    D3DKMTOpenAdapterFromLuid
+    D3DKMTOpenKeyedMutex
+    D3DKMTOpenResource2
+    D3DKMTOpenResourceFromNtHandle
+    D3DKMTOpenSyncObjectFromNtHandle
+    D3DKMTOpenSynchronizationObject
+    D3DKMTQueryAdapterInfo
+    D3DKMTQueryResourceInfo
+    D3DKMTQueryResourceInfoFromNtHandle
+    D3DKMTShareObjects
+}

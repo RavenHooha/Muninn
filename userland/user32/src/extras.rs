@@ -824,6 +824,48 @@ pub extern "win64" fn SetWindowLongA(window: Handle, index: i32, value: i32) -> 
     SetWindowLongPtrA(window, index, value as isize) as i32
 }
 
+/// The wide forms. A window's words are numbers and pointers, not text,
+/// so there is nothing for the character width to change: these are the
+/// narrow ones under the other name. DXVK reads and rewrites a window's
+/// `GWL_STYLE` and `GWL_EXSTYLE` through `GetWindowLongW` and
+/// `SetWindowLongW` when it takes the window fullscreen and back.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetWindowLongPtrW(window: Handle, index: i32) -> isize {
+    GetWindowLongPtrA(window, index)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize {
+    SetWindowLongPtrA(window, index, value)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetWindowLongW(window: Handle, index: i32) -> i32 {
+    GetWindowLongPtrA(window, index) as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetWindowLongW(window: Handle, index: i32, value: i32) -> i32 {
+    SetWindowLongPtrA(window, index, value as isize) as i32
+}
+
+/// A top-level window's menu is the handle it was made with - the place
+/// `CreateWindowEx` keeps as the id, since for a child that argument is
+/// the id and for a top-level window it is the menu. A child has no
+/// menu. Nothing draws a menu bar here (see the menus above), which is
+/// why `AdjustWindowRectEx` below leaves room for none either way.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetMenu(window: Handle) -> Handle {
+    const WS_CHILD: isize = 0x4000_0000;
+    if window_index(window).is_none() {
+        return core::ptr::null_mut();
+    }
+    if GetWindowLongPtrA(window, GWL_STYLE) & WS_CHILD != 0 {
+        return core::ptr::null_mut();
+    }
+    GetWindowLongPtrA(window, GWLP_ID) as Handle
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetClassLongPtrA(
     _window: Handle, _index: i32, _value: isize,
@@ -863,6 +905,158 @@ pub unsafe extern "win64" fn InflateRect(
         }
         1
     }
+}
+
+unsafe fn rect_of(rect: *const i32) -> [i32; 4] {
+    unsafe {
+        [rect.read_unaligned(), rect.add(1).read_unaligned(),
+         rect.add(2).read_unaligned(), rect.add(3).read_unaligned()]
+    }
+}
+
+unsafe fn put_rect(rect: *mut i32, v: [i32; 4]) {
+    unsafe {
+        for (n, x) in v.iter().enumerate() {
+            rect.add(n).write_unaligned(*x);
+        }
+    }
+}
+
+fn rect_empty(r: [i32; 4]) -> bool {
+    r[2] <= r[0] || r[3] <= r[1]
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetRect(
+    rect: *mut i32, left: i32, top: i32, right: i32, bottom: i32,
+) -> i32 {
+    unsafe {
+        if rect.is_null() {
+            return 0;
+        }
+        put_rect(rect, [left, top, right, bottom]);
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetRectEmpty(rect: *mut i32) -> i32 {
+    unsafe { SetRect(rect, 0, 0, 0, 0) }
+}
+
+/// Empty means no area: a right edge not past the left, or a bottom not
+/// below the top. A null rectangle counts as empty, as on Windows.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn IsRectEmpty(rect: *const i32) -> i32 {
+    unsafe { (rect.is_null() || rect_empty(rect_of(rect))) as i32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CopyRect(into: *mut i32, from: *const i32) -> i32 {
+    unsafe {
+        if into.is_null() || from.is_null() {
+            return 0;
+        }
+        put_rect(into, rect_of(from));
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn EqualRect(a: *const i32, b: *const i32) -> i32 {
+    unsafe {
+        if a.is_null() || b.is_null() {
+            return 0;
+        }
+        (rect_of(a) == rect_of(b)) as i32
+    }
+}
+
+/// The overlap of two rectangles. None at all - including either one
+/// being empty - gives an empty rectangle and FALSE.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn IntersectRect(
+    into: *mut i32, a: *const i32, b: *const i32,
+) -> i32 {
+    unsafe {
+        if into.is_null() || a.is_null() || b.is_null() {
+            return 0;
+        }
+        let (a, b) = (rect_of(a), rect_of(b));
+        let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+        if rect_empty(a) || rect_empty(b) || rect_empty(r) {
+            put_rect(into, [0; 4]);
+            return 0;
+        }
+        put_rect(into, r);
+        1
+    }
+}
+
+/// The smallest rectangle holding both. An empty one contributes
+/// nothing; two empty ones give an empty rectangle and FALSE.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn UnionRect(
+    into: *mut i32, a: *const i32, b: *const i32,
+) -> i32 {
+    unsafe {
+        if into.is_null() || a.is_null() || b.is_null() {
+            return 0;
+        }
+        let (a, b) = (rect_of(a), rect_of(b));
+        let r = match (rect_empty(a), rect_empty(b)) {
+            (true, true) => {
+                put_rect(into, [0; 4]);
+                return 0;
+            }
+            (true, false) => b,
+            (false, true) => a,
+            (false, false) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])],
+        };
+        put_rect(into, r);
+        1
+    }
+}
+
+/// Whether a point is inside: the left and top edges are, the right and
+/// bottom are not. `POINT` comes by value, in one register - x in the
+/// low half, y in the high.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn PtInRect(rect: *const i32, point: u64) -> i32 {
+    unsafe {
+        if rect.is_null() {
+            return 0;
+        }
+        let x = point as u32 as i32;
+        let y = (point >> 32) as u32 as i32;
+        let r = rect_of(rect);
+        (x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) as i32
+    }
+}
+
+/// The window rectangle a client rectangle needs, given the styles.
+///
+/// A window here has no frame, no caption and no menu bar: the surface
+/// `CreateWindowEx` asks the kernel for is exactly the width and height
+/// it was given, and `GetClientRect` reports that same size. So the
+/// window a client area needs is the client area, whatever the styles
+/// say, and the rectangle comes back as it went in. (`GetSystemMetrics`
+/// still answers the classic frame and caption sizes for programs that
+/// lay out their own decorations; this is the call that must agree with
+/// `CreateWindowEx`, and it does.)
+///
+/// DXVK calls this to turn a swap chain's size into a window size when
+/// it resizes a window for a mode, and gets the size it asked for.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn AdjustWindowRectEx(
+    rect: *mut i32, _style: u32, _menu: i32, _extended: u32,
+) -> i32 {
+    (!rect.is_null()) as i32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn AdjustWindowRect(rect: *mut i32, style: u32, menu: i32) -> i32 {
+    unsafe { AdjustWindowRectEx(rect, style, menu, 0) }
 }
 
 /// A raised or sunken edge, as the one-pixel line this system draws

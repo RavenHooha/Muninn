@@ -30,6 +30,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 mod dialog;
+mod display;
 mod extras;
 mod resource;
 
@@ -255,17 +256,65 @@ pub unsafe extern "win64" fn RegisterClassA(class: *const WndClassA) -> u16 {
 }
 
 /// `RegisterClassExA`. The extended structure begins with its own size
-/// and then holds the same fields in the same order, so the two read
-/// the same way four bytes apart.
+/// and then holds the same fields in the same order. On x64 the size
+/// fills what was padding between `style` and the eight-byte-aligned
+/// procedure, so everything from the procedure on sits where it sits in
+/// `WNDCLASSA`:
+///
+///     cbSize 0, style 4, lpfnWndProc 8, cbClsExtra 16, cbWndExtra 20,
+///     hInstance 24, hIcon 32, hCursor 40, hbrBackground 48,
+///     lpszMenuName 56, lpszClassName 64, hIconSm 72 - 80 bytes.
+///
+/// The name was read from 56 once, which is the menu name: a class
+/// registered this way went in under its menu's name (usually none) and
+/// `CreateWindowEx` by class name then found no procedure for it.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn RegisterClassExA(class: *const c_void) -> u16 {
     unsafe {
         if class.is_null() {
             return 0;
         }
-        let proc_ = ((class as *const u8).add(8) as *const usize).read_unaligned();
-        let name = ((class as *const u8).add(56) as *const *const u8).read_unaligned();
+        let (proc_, name) = class_ex_fields(class);
         remember_class(name, proc_)
+    }
+}
+
+/// The two fields of a `WNDCLASSEX` this system keeps: the procedure and
+/// the class name, the latter as a pointer of whichever width (or an
+/// atom).
+unsafe fn class_ex_fields(class: *const c_void) -> (usize, *const u8) {
+    unsafe {
+        let base = class as *const u8;
+        let proc_ = (base.add(8) as *const usize).read_unaligned();
+        let name = (base.add(64) as *const *const u8).read_unaligned();
+        (proc_, name)
+    }
+}
+
+/// `RegisterClassExW`, the registration DXVK makes for its own hidden
+/// windows: the extended structure's two fields put into a `WNDCLASSA`
+/// shape and handed to `RegisterClassW`, which narrows the name the way
+/// `CreateWindowExW` narrows the one it looks up - so the two agree.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegisterClassExW(class: *const c_void) -> u16 {
+    unsafe {
+        if class.is_null() {
+            return 0;
+        }
+        let (proc_, name) = class_ex_fields(class);
+        let shaped = WndClassA {
+            style: 0,
+            proc_,
+            extra_class: 0,
+            extra_window: 0,
+            instance: core::ptr::null_mut(),
+            icon: core::ptr::null_mut(),
+            cursor: core::ptr::null_mut(),
+            background: core::ptr::null_mut(),
+            menu_name: core::ptr::null(),
+            class_name: name,
+        };
+        RegisterClassW(&shaped)
     }
 }
 
