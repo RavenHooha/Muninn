@@ -1799,3 +1799,22 @@ The vertex shader is NAK's code word for word (the oracle test says
 so); the fragment shader is our own choice of instructions (four MOVs
 of immediates into r0..r3 and EXIT, where NAK used UMOV), and the card
 ran it. Headers for all four captured shaders equal NAK's.
+
+## Textures through Vulkan (2026-12-22)
+
+Build e03d8e3, VKQUAD through VULKAN-1.DLL: an R8G8B8A8 image filled by
+the copy engine from a staging buffer on the program's own channel (its
+first copy-engine use outside the kernel's channels), two samplers, two
+descriptor sets, both shaders compiled by `userland/shader` - the pixel
+shader's TEX reading its handle from set 0 at constant buffer 1:
+
+```text
+  the upload: 256 of 256 texels where they belong, row pitch 256
+  vulkan: compiled a Vertex shader: 9 instructions, 24 registers
+  vulkan: compiled a Fragment shader: 12 instructions, 24 registers
+  1652 frames in 10004 ms - 165 a second, textured
+  VKQUAD.EXE exited with 0
+```
+
+Sean watched it and said everything worked. VKTRI in the same boot:
+1653 frames in 10001 ms, exit 0.
