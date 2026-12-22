@@ -548,6 +548,20 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // prompt. They run in a virtual machine (the emulator is where the
     // suite lives), when a volume carries CHECKS.TXT, and at any time
     // with `checks`; a plain boot on the laptop goes straight on.
+    // The scheduler on this core. It was started by the thread check,
+    // which a quick boot skips - and the first boot without the checks
+    // panicked bringing up the other cores, on "this core has no thread
+    // list". Bring-up, so it happens on every boot, before the choice.
+    thread::init();
+    // And preemption: the timer taking a core back from a thread that
+    // will not give it up. This was switched on by the preemption check
+    // and nowhere else, so the first quick boot handed threads to the
+    // other cores and none of them ever ran.
+    if apic::has_timer() {
+        thread::allow_preemption();
+        apic::rearm();
+        x86_64::instructions::interrupts::enable();
+    }
     let full = full_checks_wanted();
     FULL_CHECKS.store(full, core::sync::atomic::Ordering::Relaxed);
     if !full {
@@ -2080,6 +2094,11 @@ fn from_disk(bytes: &[u8], frames: &mut (impl x86_64::structures::paging::FrameA
 /// emulator, where the suite is run - or when any mounted volume has a
 /// CHECKS.TXT in its root.
 fn full_checks_wanted() -> bool {
+    // QUICK.TXT wins over everything: it is how the emulator is made to
+    // run the quick boot, which it would otherwise never see.
+    if vfs::read("QUICK.TXT").is_some() {
+        return false;
+    }
     let under_hypervisor = unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 31) != 0;
     under_hypervisor || vfs::read("CHECKS.TXT").is_some()
 }
@@ -2221,8 +2240,11 @@ fn bring_up(
 
     the_other_cores_can_be_told();
     threads_run_on_other_cores();
-    a_program_on_another_core();
-    leases();
+    // Checks rather than bring-up, so a quick boot leaves them out.
+    if FULL_CHECKS.load(core::sync::atomic::Ordering::Relaxed) {
+        a_program_on_another_core();
+        leases();
+    }
 }
 
 /// Gives the disk a message-signalled interrupt to raise.
@@ -4448,7 +4470,6 @@ fn threads() {
     use core::sync::atomic::Ordering;
 
     serial_println!("  ---- threads ----");
-    thread::init();
     thread::spawn("a", worker_a);
     thread::spawn("b", worker_b);
     serial_println!("  {} threads", thread::count());

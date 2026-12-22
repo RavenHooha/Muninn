@@ -198,6 +198,11 @@ for e in lfn_entries("a long file name.txt", "ALONGF~1TXT"):
     add(e)
 add(short_entry("ALONGF~1", "TXT", 4, 5000))
 add(short_entry("AUTORUN", "TXT", 6, len(autorun)))
+# MUNINN_QUICK puts an empty QUICK.TXT here, which makes the kernel take
+# the quick boot even in the emulator - the only way to run that path
+# anywhere but the laptop. Empty, so it needs no cluster.
+if os.environ.get("MUNINN_QUICK"):
+    add(short_entry("QUICK", "TXT", 0, 0))
 # A deleted slot is the easy place for a new file to land, which means
 # leaving one here hides the hard case. Pass --no-deleted to force the
 # writer to claim the end-of-directory marker instead.

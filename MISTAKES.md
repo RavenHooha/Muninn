@@ -2484,3 +2484,24 @@ instrument produced stopped exactly there.
 The pattern: before adding a probe to a live system, read what the
 probe itself locks and what it changes. A probe that writes to the
 thing it measures (a log that logs its own saves) is a loop.
+
+## Bring-up hidden inside tests (2026-12-21)
+
+To make the laptop boot quickly I skipped the check suite, treating
+every function in it as a test. Two of them were also the only place a
+piece of bring-up happened: the thread check called `thread::init()`,
+which creates the boot core's scheduler, and the preemption check
+called `allow_preemption()` and armed the timer. The first quick boot
+panicked on "this core has no thread list"; with that fixed, QEMU
+showed the second - threads handed to other cores never ran.
+
+What I did wrong was shipping the quick path to the laptop untested,
+because QEMU always took the full path. The fix for that was cheap: an
+empty QUICK.TXT forces the quick path in the emulator. The pattern:
+when a change adds a path the test bench never takes, make the bench
+take it before the hardware does.
+
+Found on the way, and not fixed yet: with every core up, the two pipe
+checks lose output (`wc -c` reporting "70" for 707072). A full boot
+runs them before the other cores start, so they had never been run
+across cores.
