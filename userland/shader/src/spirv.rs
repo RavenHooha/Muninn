@@ -75,6 +75,9 @@ pub struct Module {
     pub decor: BTreeMap<Id, Decor>,
     pub member_decor: BTreeMap<(Id, u32), Decor>,
     pub body: Vec<Inst>,
+    /// Every function's instructions (OpFunctionParameter, labels and
+    /// all), by function id; `body` is the entry point's.
+    pub functions: BTreeMap<Id, Vec<Inst>>,
     /// The shader asked for exact float semantics: no folding of
     /// multiplications by zero or additions of it.
     pub exact: bool,
@@ -112,6 +115,19 @@ pub mod op {
     pub const FUNCTION_END: u16 = 56;
     pub const VARIABLE: u16 = 59;
     pub const EXT_INST: u16 = 12;
+    pub const FUNCTION_PARAMETER: u16 = 55;
+    pub const FUNCTION_CALL: u16 = 57;
+    pub const COPY_OBJECT: u16 = 83;
+    pub const I_ADD: u16 = 128;
+    pub const I_SUB: u16 = 130;
+    pub const SELECT: u16 = 169;
+    pub const PHI: u16 = 245;
+    pub const LOOP_MERGE: u16 = 246;
+    pub const SELECTION_MERGE: u16 = 247;
+    pub const BRANCH: u16 = 249;
+    pub const BRANCH_CONDITIONAL: u16 = 250;
+    pub const RETURN_VALUE: u16 = 254;
+    pub const DEMOTE: u16 = 5380;
     pub const LOAD: u16 = 61;
     pub const STORE: u16 = 62;
     pub const ACCESS_CHAIN: u16 = 65;
@@ -202,11 +218,11 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
         decor: BTreeMap::new(),
         member_decor: BTreeMap::new(),
         body: Vec::new(),
+        functions: BTreeMap::new(),
         exact: false,
     };
     let mut at = 5;
-    let mut functions = 0;
-    let mut in_function = false;
+    let mut current: Option<Id> = None;
     while at < words.len() {
         let head = words[at];
         let (count, opcode) = ((head >> 16) as usize, (head & 0xffff) as u16);
@@ -215,11 +231,11 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
         }
         let w = &words[at..at + count];
         at += count;
-        if in_function {
+        if let Some(f) = current {
             match opcode {
-                op::FUNCTION_END => in_function = false,
+                op::FUNCTION_END => current = None,
                 op::LINE | op::NO_LINE => {}
-                _ => m.body.push(Inst { opcode, words: w.to_vec() }),
+                _ => m.functions.entry(f).or_default().push(Inst { opcode, words: w.to_vec() }),
             }
             continue;
         }
@@ -277,11 +293,8 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
                 apply(d, w[3], w.get(4).copied());
             }
             op::FUNCTION => {
-                functions += 1;
-                if functions > 1 {
-                    return Err("more than one function (calls are not compiled yet)".into());
-                }
-                in_function = true;
+                current = Some(w[2]);
+                m.functions.insert(w[2], Vec::new());
             }
             op::NAME | op::MEMBER_NAME | op::SOURCE | op::SOURCE_EXTENSION | op::STRING
             | op::LINE | op::NO_LINE | op::EXT_INST_IMPORT | op::MEMORY_MODEL
@@ -292,6 +305,7 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
     if m.entry == 0 {
         return Err("no entry point".into());
     }
+    m.body = m.functions.get(&m.entry).cloned().ok_or("no body for the entry point")?;
     Ok(m)
 }
 

@@ -80,3 +80,45 @@ fn dxvk_vertex_shader_shape() {
     println!("lit.vs: {counts:?}");
     assert_eq!(counts.get("other"), None);
 }
+
+/// One instruction, readably: enough to check structure by eye.
+fn listing(code: &[u32]) -> String {
+    let mut out = String::new();
+    for (k, i) in code.chunks(4).enumerate() {
+        let op = i[0] & 0xfff;
+        let name = match op {
+            0x947 => "BRA", 0x945 => "BSSY", 0x941 => "BSYNC", 0x355 => "BMOV.CLR", 0x95b => "KILL",
+            0x94d => "EXIT", 0x918 => "NOP", 0xb82 => "LDC", 0x326 => "IPA", 0x308 => "MUFU",
+            0x361 => "TEX.B", 0xb60 => "TEX", 0x80b | 0x20b | 0x00b => "FSETP", 0x80c | 0x20c | 0x00c => "ISETP",
+            _ => match op & 0x1ff {
+                0x002 => "MOV", 0x020 => "FMUL", 0x021 => "FADD", 0x023 => "FFMA", 0x024 => "IMAD",
+                0x009 => "FMNMX", 0x019 => "SHF", 0x00b => "FSETP", 0x00c => "ISETP",
+                _ => "?",
+            },
+        };
+        let guard = (i[0] >> 12) & 0xf;
+        let g = if guard == 7 { String::new() } else { format!("@{}P{} ", if guard & 8 != 0 { "!" } else { "" }, guard & 7) };
+        let extra = match op {
+            0x947 | 0x945 => {
+                let field = ((i[1] as u64 | (i[2] as u64) << 32) >> 2) & ((1 << 48) - 1);
+                let rel = ((field << 16) as i64) >> 16;
+                format!(" -> {}", k as i64 + 1 + rel / 4)
+            }
+            _ => String::new(),
+        };
+        let d = i[3];
+        out += &format!("{k:3}: {g}{name}{extra}  [stall {} wr {} rd {} wait {:02x}{}]\n",
+            (d >> 9) & 0xf, (d >> 14) & 7, (d >> 17) & 7, (d >> 20) & 0x3f,
+            if d & (1 << 13) != 0 { " yield" } else { "" });
+    }
+    out
+}
+
+#[test]
+fn dxvk_lit_pixel_shader_listing() {
+    let spirv = words(include_bytes!("../../../tools/dxvkdump/capture-2026-12-22/lit.fs.spv"));
+    let c = compile_with(&spirv, &any_binding).unwrap();
+    println!("{}", listing(&c.code));
+    // The alpha test is one predicated KILL; the header says it kills.
+    assert_eq!(c.header[0] & (1 << 15), 1 << 15, "KILLS_PIXELS");
+}

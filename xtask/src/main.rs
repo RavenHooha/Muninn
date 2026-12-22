@@ -274,6 +274,7 @@ fn build_programs(root: &Path) {
         ("vkquad.exe", "userland/vkquad"),
         ("vkspin.exe", "userland/vkspin"),
         ("vkheap.exe", "userland/vkheap"),
+        ("vklit.exe", "userland/vklit"),
         ("nettest.exe", "userland/nettest"),
         ("regtest.exe", "userland/regtest"),
         ("faulter.exe", "userland/faulter"),
@@ -347,7 +348,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 51] = [
+    let items: [(&str, PathBuf); 52] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -391,6 +392,7 @@ fn report_artifacts(root: &Path) {
         ("VKQUAD.EXE", root.join("userland/vkquad/target/x86_64-pc-windows-msvc/release/vkquad.exe")),
         ("VKSPIN.EXE", root.join("userland/vkspin/target/x86_64-pc-windows-msvc/release/vkspin.exe")),
         ("VKHEAP.EXE", root.join("userland/vkheap/target/x86_64-pc-windows-msvc/release/vkheap.exe")),
+        ("VKLIT.EXE", root.join("userland/vklit/target/x86_64-pc-windows-msvc/release/vklit.exe")),
         ("NETTEST.EXE", root.join("userland/nettest/target/x86_64-pc-windows-msvc/release/nettest.exe")),
         ("REGTEST.EXE", root.join("userland/regtest/target/x86_64-pc-windows-msvc/release/regtest.exe")),
         ("FAULTER.EXE", root.join("userland/faulter/target/x86_64-pc-windows-msvc/release/faulter.exe")),

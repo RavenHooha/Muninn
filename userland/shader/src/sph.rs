@@ -112,6 +112,13 @@ impl Header {
         self.set(192 + index * 2, 2, imap as u32);
     }
 
+    /// A pixel shader that kills (demotes) threads: SPH KILLS_PIXELS,
+    /// word 0 bit 15 (NAK's set_kills_pixels).
+    pub fn set_kills_pixels(&mut self) {
+        assert!(self.stage == Stage::Fragment);
+        self.set(15, 1, 1);
+    }
+
     /// Colour components a pixel shader writes, four bits a target
     /// (OMAP_TARGET, bits 607:576).
     pub fn set_pixel_outputs(&mut self, mask: u32) {

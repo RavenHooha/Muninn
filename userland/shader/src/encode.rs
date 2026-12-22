@@ -145,6 +145,55 @@ pub enum Op {
     Ldc { dst: u8, cb: u8, offset: u16, mem: Mem, index: u8 },
     Exit,
     Nop,
+    /// A place a branch can name; no instruction of its own.
+    Label(u32),
+    /// Branch to a label, under a predicate (register, negated) or always.
+    Bra { to: u32, cond: Option<(u8, bool)> },
+    /// Kill (demote) the thread, under a predicate or always.
+    Kill { cond: Option<(u8, bool)> },
+    /// Reconvergence: BSSY arms barrier `bar` with the label after the
+    /// matching BSYNC; BSYNC waits there for every thread that armed it;
+    /// BMOV.CLEAR empties the barrier first.
+    BSsy { bar: u8, to: u32 },
+    BSync { bar: u8 },
+    BClear { bar: u8 },
+    /// Compare into a predicate.
+    FSetP { dst: u8, a: Src, b: Src, cmp: FCmp },
+    ISetP { dst: u8, a: Src, b: Src, cmp: ICmp, signed: bool },
+}
+
+/// FSETP comparisons, NAK's set_float_cmp_op numbering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FCmp {
+    OrdLt = 1, OrdEq = 2, OrdLe = 3, OrdGt = 4, OrdNe = 5, OrdGe = 6,
+    UnordLt = 9, UnordEq = 10, UnordLe = 11, UnordGt = 12, UnordNe = 13, UnordGe = 14,
+}
+
+impl FCmp {
+    /// The comparison with its operands swapped.
+    pub fn flip(self) -> FCmp {
+        use FCmp::*;
+        match self {
+            OrdLt => OrdGt, OrdGt => OrdLt, OrdLe => OrdGe, OrdGe => OrdLe,
+            UnordLt => UnordGt, UnordGt => UnordLt, UnordLe => UnordGe, UnordGe => UnordLe,
+            x => x,
+        }
+    }
+}
+
+/// ISETP comparisons, NAK's set_int_cmp_op numbering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ICmp {
+    Lt = 1, Eq = 2, Le = 3, Gt = 4, Ne = 5, Ge = 6,
+}
+
+impl ICmp {
+    pub fn flip(self) -> ICmp {
+        use ICmp::*;
+        match self {
+            Lt => Gt, Gt => Lt, Le => Ge, Ge => Le, x => x,
+        }
+    }
 }
 
 /// The scheduling the hardware leaves to the compiler.
@@ -266,7 +315,14 @@ fn alu(e: &mut Bits, opcode: u16, dst: Option<u8>, a: Option<Src>, b: Option<Src
 
 /// One instruction, as the four words the hardware fetches.
 pub fn encode(i: &Instr) -> [u32; 4] {
+    encode_at(i, 0)
+}
+
+/// An instruction whose branch target is `rel` 32-bit words from the
+/// instruction after it (NAK's get_rel_offset).
+fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
     let mut e = Bits([0; 4]);
+    let mut guard: Option<(u8, bool)> = None;
     match i.op {
         Op::Mov { dst, src } => {
             alu(&mut e, 0x002, Some(dst), None, Some(src), None);
@@ -399,6 +455,54 @@ pub fn encode(i: &Instr) -> [u32; 4] {
             // bit 91 clear: a bound buffer, not a bindless handle.
             e.set(73, 3, mem as u64);
         }
+        Op::Label(_) => {}
+        Op::Bra { cond, .. } => {
+            e.set(0, 12, 0x947);
+            e.bit(32, false); // not .U
+            e.set(87, 3, PT as u64);
+            e.set(34, 48, rel as u64 & ((1u64 << 48) - 1));
+            guard = cond;
+        }
+        Op::Kill { cond } => {
+            e.set(0, 12, 0x95b);
+            e.set(87, 3, PT as u64);
+            guard = cond;
+        }
+        Op::BSsy { bar, .. } => {
+            e.set(0, 12, 0x945);
+            e.set(16, 4, bar as u64);
+            e.set(34, 30, rel as u64 & ((1u64 << 30) - 1));
+            e.set(87, 3, PT as u64);
+        }
+        Op::BSync { bar } => {
+            e.set(0, 12, 0x941);
+            e.set(16, 4, bar as u64);
+            e.set(87, 3, PT as u64);
+        }
+        Op::BClear { bar } => {
+            e.set(0, 12, 0x355);
+            e.set(16, 8, RZ as u64);
+            e.set(24, 4, bar as u64);
+            e.bit(84, true);
+        }
+        Op::FSetP { dst, a, b, cmp } => {
+            alu(&mut e, 0x00b, None, Some(a), Some(b), None);
+            e.set(81, 3, dst as u64);
+            e.set(84, 3, PT as u64); // no second destination
+            e.set(87, 3, PT as u64); // accumulate with true, AND
+            e.set(74, 2, 0);
+            e.set(76, 4, cmp as u64);
+        }
+        Op::ISetP { dst, a, b, cmp, signed } => {
+            alu(&mut e, 0x00c, None, Some(a), Some(b), None);
+            e.set(68, 3, PT as u64); // low_cmp: true
+            e.bit(73, signed);
+            e.set(74, 2, 0);
+            e.set(76, 3, cmp as u64);
+            e.set(81, 3, dst as u64);
+            e.set(84, 3, PT as u64);
+            e.set(87, 3, PT as u64);
+        }
         Op::Exit => {
             e.set(0, 12, 0x94d);
             e.set(87, 3, PT as u64);
@@ -407,9 +511,11 @@ pub fn encode(i: &Instr) -> [u32; 4] {
             e.set(0, 12, 0x918);
         }
     }
-    // Always-true predicate, then the scheduling.
-    e.set(12, 3, PT as u64);
-    e.bit(15, false);
+    // The guard predicate (always true unless the op carries one), then
+    // the scheduling.
+    let (p, not) = guard.unwrap_or((PT, false));
+    e.set(12, 3, p as u64);
+    e.bit(15, not);
     let d = i.deps;
     e.set(105, 4, d.delay as u64);
     e.bit(109, d.yld);
@@ -421,6 +527,30 @@ pub fn encode(i: &Instr) -> [u32; 4] {
 }
 
 /// A whole program, as words.
+/// The program: labels take no space; branch targets resolved to word
+/// offsets from the instruction after the branch.
 pub fn encode_all(instrs: &[Instr]) -> alloc::vec::Vec<u32> {
-    instrs.iter().flat_map(|i| encode(i)).collect()
+    let mut at = alloc::collections::BTreeMap::new();
+    let mut n = 0i64;
+    for i in instrs {
+        match i.op {
+            Op::Label(l) => {
+                at.insert(l, n);
+            }
+            _ => n += 1,
+        }
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut k = 0i64;
+    for i in instrs {
+        let target = match i.op {
+            Op::Label(_) => continue,
+            Op::Bra { to, .. } | Op::BSsy { to, .. } => Some(*at.get(&to).expect("a branch to no label")),
+            _ => None,
+        };
+        let rel = target.map(|t| (t - k - 1) * 4).unwrap_or(0);
+        out.extend_from_slice(&encode_at(i, rel));
+        k += 1;
+    }
+    out
 }
