@@ -369,17 +369,48 @@ pub fn apply_class() {
 /// currently holds. See `install` for why that matters.
 #[inline(always)]
 pub fn core_index() -> usize {
-    let aux: u32;
+    // RDPID reads the same register RDTSCP leaves in ECX (TSC_AUX, the
+    // core's index, written at install) without also reading the clock.
+    // Every NoPreempt asks this since preemption became per core, and the
+    // clock read made the heap and frame allocators about four times
+    // slower (design/SYSTEM-PERF.md). Taken only where CPUID says the
+    // instruction exists (leaf 7, ECX bit 22); RDTSCP otherwise.
+    let aux: u64;
+    if has_rdpid() {
+        unsafe {
+            core::arch::asm!("rdpid {}", out(reg) aux, options(nomem, nostack, preserves_flags));
+        }
+        return aux as u32 as usize;
+    }
+    let ecx: u32;
     unsafe {
         core::arch::asm!(
             "rdtscp",
-            out("ecx") aux,
+            out("ecx") ecx,
             out("eax") _,
             out("edx") _,
             options(nomem, nostack, preserves_flags),
         );
     }
-    aux as usize
+    ecx as usize
+}
+
+/// Whether RDPID exists, asked of CPUID once. 0 not yet asked, 1 yes, 2 no.
+static RDPID: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[inline(always)]
+fn has_rdpid() -> bool {
+    match RDPID.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let max = unsafe { core::arch::x86_64::__cpuid_count(0, 0) }.eax;
+            let yes = max >= 7
+                && unsafe { core::arch::x86_64::__cpuid_count(7, 0) }.ecx & (1 << 22) != 0;
+            RDPID.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+            yes
+        }
+    }
 }
 
 pub fn installed() -> u64 {
