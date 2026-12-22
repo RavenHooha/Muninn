@@ -325,12 +325,24 @@ which functions the program expects somebody else to provide. Resources,
 exception tables, debug directories, certificates, delay loading and COM
 are skipped, and the code says so rather than implying it handled them.
 
-A thread environment block is built at a known address and GS points at
-it, because `gs:[0x30]` is compiled into the first instructions of the C
-runtime, which reads it and dereferences what it finds. Thread-local
-storage is set up from the TLS directory: the program holds an index, the
-thread block holds an array, and a variable is `array[index]` — with the
-array empty that is a null pointer dereferenced one instruction later.
+Every thread gets a **thread slot** of its own (`user::PE_THREADS`): a
+thread environment block, which GS points at while the thread runs,
+because `gs:[0x30]` is compiled into the first instructions of the C
+runtime; its `TlsAlloc` slots and fibre-local values; a copy of every
+module's implicit thread-local storage; and a stack as large as it asked
+for. Implicit TLS is set up from each module's TLS directory — the
+program's and every library's: the module holds an index the loader
+writes, the thread block holds an array, and a variable is
+`array[index]` plus an offset. A library loaded at run time gets a block
+in every thread already running. Slot zero is the main thread; there are
+sixty-four.
+
+Libraries start in **dependency order** — each after the libraries it
+imports from — whether placed with the program or loaded later, with
+their TLS callbacks before their `DllMain`. The kernel works the order
+out and appends to the shim's `DLL_TABLE`; the shim calls the entry
+points, and tells every started library about each thread that starts
+and ends.
 
 Images are relocated if they need it. A 140 KiB Rust binary needs 295
 fixups.

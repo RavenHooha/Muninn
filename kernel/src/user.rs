@@ -751,14 +751,24 @@ pub fn run_image(
 /// on purpose: they have to be mutually non-overlapping and the only way
 /// to see that is to read them together.
 ///
-///   0x000000  program            4 MiB
-///   0x400000  kernel32 shim      1 MiB
-///   0x500000  heap               2 MiB
-///   0x700000  stack              256 KiB
-///   0x800000  thread blocks      32 KiB  (+ command line at 4000/5000)
-///   0x900000  thread stacks      256 KiB
-///   0xa00000  loaded libraries   4 MiB
-///   0x1000000 growable heap      64 MiB
+///   0x00000000  program            4 MiB
+///   0x00400000  kernel32 shim      1 MiB
+///   0x00500000  heap               2 MiB
+///   0x00700000  stack              256 KiB  (a Linux program's; see below)
+///   0x00800000  process blocks     32 KiB   (PEB, parameters, command line)
+///   0x01000000  growable heap      64 MiB
+///   0x06000000  views of shared    64 MiB
+///   0x20000000  VirtualAlloc       256 MiB
+///   0x40000000  card memory        1 GiB    (gpu::MEMORY_AT)
+///   0x80000000  loaded libraries   1 GiB
+///  0x100000000  thread slots       64 x 32 MiB
+///
+/// The last two moved out of the bottom sixteen megabytes, where they
+/// had four megabytes of libraries and sixteen 64 KiB stacks between
+/// them. DXVK's d3d11.dll alone is seven and a half megabytes and asks
+/// for megabyte stacks on threads it starts by the dozen; there was no
+/// rearranging of the old space that fitted that, and the slot a
+/// process has is half a terabyte.
 pub const PE_WINDOW: u64 = 0x0040_0000;
 /// Where a PE is mapped. Not where it was linked - these images want
 /// 0x140000000, which is in the slot the kernel occupies, and the
@@ -789,23 +799,29 @@ pub const PE_SHIM: u64 = PE_BASE + PE_WINDOW;
 /// is mapped as the libraries a program actually imports from need -
 /// unlike the heap and the stack, whose sizes are fixed in advance,
 /// this one is not known until the import table has been read.
-pub const PE_DLLS: u64 = crate::process::USER_BASE + 0x00a0_0000;
-pub const PE_DLL_WINDOW: u64 = 0x0040_0000;
+///
+/// Libraries loaded at run time come here too, after the ones placed at
+/// startup, mapped as they arrive. They used to come out of the
+/// program's growable heap, which meant a seven-megabyte library was
+/// seven megabytes the program's `malloc` could no longer have.
+pub const PE_DLLS: u64 = crate::process::USER_BASE + 0x8000_0000;
+pub const PE_DLL_WINDOW: u64 = 0x4000_0000;
 
+/// Where the process-wide blocks are: what used to be the main thread's
+/// thread block as well, before every thread had its own (see
+/// `PE_THREADS`). The first page is now only a Linux program's
+/// thread-local block, `TLS_BLOCK` below.
 pub const PE_TEB: u64 = crate::process::USER_BASE + 0x0080_0000;
 pub const PE_PEB: u64 = PE_TEB + 0x1000;
-pub const PE_TLS: u64 = PE_TEB + 0x2000;
 /// RTL_USER_PROCESS_PARAMETERS, which the PEB points at from 0x20: the
 /// command line and image path as UNICODE_STRINGs, the standard
 /// handles, the current directory. A C runtime reads it on the way out
 /// - PuTTY's faulted reading its Flags through a null pointer when this
 /// page did not exist.
 pub const PE_PARAMS: u64 = PE_TEB + 0x3000;
-/// Room for the thread block, the process block, the thread-local
-/// storage array and the storage itself.
+/// Room for the process block, the parameters and the command line -
+/// and, for a Linux program, its thread-local block in the first page.
 pub const PE_BLOCKS: u64 = 0x8000;
-/// Where in that the storage block starts, past the array of slots.
-pub const PE_TLS_BLOCK: u64 = PE_TLS + 0x200;
 
 /// The heap a program grows into, mapped a piece at a time.
 ///
@@ -873,42 +889,102 @@ pub const PE_CMDLINE_MAX: usize = 0x1000 - 2;
 // Mapping refused the overlap and the loader returned before printing
 // anything, which reads exactly like the image being rejected.
 
-/// A stack a C runtime can start on.
+/// A stack a C runtime can start on - a Linux program's.
 ///
 /// The first version gave a PE one page, which is what a program that
 /// does nothing needs. A runtime that sets up locales, argv, an
 /// environment, thread-local storage and a formatted print goes a long
 /// way deeper than four kilobytes before it reaches main, and runs off
 /// the bottom into whatever is below.
+///
+/// A Windows program's main thread no longer starts here. It has a
+/// thread slot like every other thread (see `PE_THREADS`), with a stack
+/// as large as its image asks for - which this quarter of a megabyte,
+/// boxed in by the heap below it, could never grow to be.
 pub const PE_STACK: u64 = crate::process::USER_BASE + 0x0070_0000;
 pub const PE_STACK_SIZE: u64 = 256 * 1024;
 pub const PE_STACK_TOP: u64 = PE_STACK + PE_STACK_SIZE;
 
-/// Stacks for threads the program creates after it starts.
+/// Thread slots: everything one thread of a Windows program has that no
+/// other thread may share.
 ///
-/// Mapped when the process is laid out rather than when a thread is
-/// created, which is a real limitation stated plainly: mapping needs the
-/// frame allocator, and the frame allocator is not reachable from a
-/// system call. So there is a fixed number of them, and a program asking
-/// for one too many is told no rather than being handed memory that is
-/// not there. Removing the limit means making the frame allocator
-/// reachable, which is its own piece of work.
+/// That is three things, and they used to be in three places with three
+/// limits. The thread block was one per process, so every thread read
+/// the main thread's stack bounds and wrote the main thread's TLS slots;
+/// implicit thread-local storage was one block, for the program only;
+/// and stacks were sixteen 64 KiB pieces mapped up front. DXVK breaks all
+/// three at once: its spinlocks and its `pthread_self` keep per-thread
+/// state in TLS slots, its libraries carry TLS directories of their own,
+/// and it compiles shaders on worker threads it asks a megabyte of stack
+/// for.
 ///
-/// Sixteen rather than four, and - which matters more - given back when
-/// a thread ends. The count was never the real limit: the slot was taken
-/// for ever, so a program could create four threads in its entire life
-/// no matter how carefully it joined them. `std::call_once` across two
-/// threads, after two threads under a mutex and one waiting on a
-/// condition variable, is five - and the fifth was refused with four
-/// stacks sitting idle.
+/// So each thread gets a slot, at a fixed stride, laid out as
 ///
-/// Sixteen is a megabyte of memory mapped into every process, thread or
-/// no thread, which is the cost of mapping them upfront. That is the
-/// reason not to make it sixty-four.
-pub const PE_THREAD_STACKS: u64 = crate::process::USER_BASE + 0x0090_0000;
-pub const PE_THREAD_STACK_SIZE: u64 = 64 * 1024;
-pub const PE_MAX_THREADS: u64 = 16;
-pub const PE_THREAD_SPAN: u64 = PE_THREAD_STACK_SIZE * PE_MAX_THREADS;
+///   +0x000000  thread block            two pages (the block is 0x1838 bytes)
+///   +0x002000  TLS expansion slots     1024 more TlsAlloc slots
+///   +0x004000  ThreadLocalStoragePointer, one entry per module with TLS
+///   +0x005000  fibre-local values      FlsAlloc's slots, behind 0x17C8
+///   +0x006000  each module's TLS block, placed as modules arrive
+///   +0x100000  unmapped                guard below the stack
+///   ...        the stack, mapped down from the top, as large as asked
+///   +top-64K   unmapped                gap before the next slot
+///
+/// and only what is used is mapped. Slot zero is the main thread. A slot
+/// is given back when its thread ends and keeps its mappings for the next
+/// thread to have it, which is what makes a program that starts and joins
+/// threads in a loop cost nothing after the first round.
+///
+/// Sixty-four slots, because the set of live ones is a bit mask in one
+/// word; thirty-two megabytes each, because that is a stack no toolchain's
+/// default comes near, with the rest of the slot unmapped and costing
+/// address space only.
+pub const PE_THREADS: u64 = crate::process::USER_BASE + 0x1_0000_0000;
+pub const PE_THREAD_SLOT: u64 = 32 * 1024 * 1024;
+pub const PE_MAX_THREADS: u64 = 64;
+
+/// Where each part is inside a slot.
+pub const SLOT_TEB: u64 = 0;
+pub const SLOT_TLS_EXPANSION: u64 = 0x2000;
+pub const SLOT_TLS_ARRAY: u64 = 0x4000;
+pub const SLOT_FLS: u64 = 0x5000;
+pub const SLOT_TLS_BLOCKS: u64 = 0x6000;
+/// Where thread-local blocks must end: a megabyte of them per thread,
+/// which is orders of magnitude more than any module asks for - DXVK's
+/// libraries ask for thirty-two bytes each.
+pub const SLOT_TLS_END: u64 = 0x10_0000;
+/// Where every stack in a slot starts, sixty-four kilobytes short of the
+/// next slot so that running off the top lands in nothing.
+pub const SLOT_STACK_TOP: u64 = PE_THREAD_SLOT - 0x1_0000;
+/// How many modules can have implicit thread-local storage: as many
+/// pointers as fit between the array and the blocks.
+pub const MAX_TLS_MODULES: usize = ((SLOT_FLS - SLOT_TLS_ARRAY) / 8) as usize;
+
+/// The smallest and largest stack a thread is given. The smallest is
+/// Windows' own allocation granularity; the largest leaves sixty-four
+/// kilobytes unmapped between the stack and the thread-local blocks, so
+/// that overflowing it faults rather than writing over them.
+pub const PE_STACK_LEAST: u64 = 64 * 1024;
+pub const PE_STACK_MOST: u64 = SLOT_STACK_TOP - SLOT_TLS_END - 0x1_0000;
+/// What a thread gets when neither its creator nor the image says - a
+/// megabyte, which is what Windows' linker writes when nobody asks.
+pub const PE_STACK_DEFAULT: u64 = 1024 * 1024;
+
+/// Fields of the thread block, by offset, that this kernel fills in.
+/// These are the x64 layout's and are what compiled code reads through
+/// GS: the C runtime, the compiler's stack probes, and every
+/// `__declspec(thread)` variable.
+mod teb {
+    pub const STACK_BASE: u64 = 0x08;
+    pub const STACK_LIMIT: u64 = 0x10;
+    pub const SELF: u64 = 0x30;
+    pub const CLIENT_PROCESS: u64 = 0x40;
+    pub const CLIENT_THREAD: u64 = 0x48;
+    pub const TLS_POINTER: u64 = 0x58;
+    pub const PEB: u64 = 0x60;
+    pub const DEALLOCATION_STACK: u64 = 0x1478;
+    pub const TLS_EXPANSION: u64 = 0x1780;
+    pub const FLS_DATA: u64 = 0x17C8;
+}
 
 /// Loads a Windows executable and runs it.
 ///
@@ -970,21 +1046,21 @@ pub fn prepare_pe(
     .unwrap_or(0)
     .next_multiple_of(0x1000)
     .max(0x1000);
-    // Four regions, not one run: the image, the shim above it, the
-    // heap `alloc` hands out of, and a stack worth the name. They are
-    // far enough apart that running off the end of one lands in
-    // nothing mapped, which is a fault that says where rather than
-    // quiet corruption of the next.
+    // Separate regions, not one run: the image, the shim above it, the
+    // heap `alloc` hands out of, the process's blocks and its libraries.
+    // They are far enough apart that running off the end of one lands
+    // in nothing mapped, which is a fault that says where rather than
+    // quiet corruption of the next. The main thread's stack and thread
+    // block are not here: they are thread slot zero, laid out below once
+    // the modules whose thread-local storage goes in it are known.
     {
         let mut m = unsafe { process.space.mapper() };
         let regions = [
             (PE_BASE, PE_WINDOW),
             (PE_SHIM, shim_pages),
             (HEAP, HEAP_SIZE),
-            (PE_STACK, PE_STACK_SIZE),
             (PE_TEB, PE_BLOCKS),
             (PE_DLLS, dll_span),
-            (PE_THREAD_STACKS, PE_THREAD_SPAN),
         ];
         for (start, len) in regions {
             let mut at = start;
@@ -1021,6 +1097,12 @@ pub fn prepare_pe(
     process.functions_rva = image.functions_rva;
     process.functions_size = image.functions_size;
     process.image_size = image.size_in_memory;
+    // What a thread created with a stack size of zero gets, which on
+    // Windows is whatever the program's own image says.
+    process.stack_reserve = image.stack_reserve;
+    // The startup libraries have the first run of the library region;
+    // anything loaded later goes after them.
+    process.dll_used.store(dll_span, core::sync::atomic::Ordering::Relaxed);
     let process = alloc::boxed::Box::into_raw(process);
     // Borrowed, not taken. The thread laying a program out may already
     // be running one - which is exactly what happens when a program asks
@@ -1058,11 +1140,9 @@ pub fn prepare_pe(
         for (start, len) in [
             (PE_BASE, PE_WINDOW),
             (HEAP, HEAP_SIZE),
-            (PE_STACK, PE_STACK_SIZE),
             (PE_TEB, PE_BLOCKS),
             (PE_SHIM, shim_pages),
             (PE_DLLS, dll_span),
-            (PE_THREAD_STACKS, PE_THREAD_SPAN),
         ] {
             core::ptr::write_bytes(start as *mut u8, 0, len as usize);
         }
@@ -1109,20 +1189,12 @@ pub fn prepare_pe(
             shim.bytes.len(),
         );
     });
-    // The thread block, laid out where the processor will be told to
-    // look for it. Only the fields something actually reads are
-    // filled; the rest stays zero, which is a valid value for every
-    // one of them and more honest than inventing numbers.
+    // The process block and the parameters it points at. Only the
+    // fields something actually reads are filled; the rest stays zero,
+    // which is a valid value for every one of them and more honest than
+    // inventing numbers.
     unsafe {
         core::ptr::write_bytes(PE_TEB as *mut u8, 0, PE_BLOCKS as usize);
-        let teb = PE_TEB as *mut u64;
-        teb.add(1).write(PE_STACK_TOP);          // 0x08 StackBase
-        teb.add(2).write(PE_STACK);              // 0x10 StackLimit
-        teb.add(6).write(PE_TEB);                // 0x30 Self
-        teb.add(8).write(1);                     // 0x40 process id
-        teb.add(9).write(1);                     // 0x48 thread id
-        teb.add(11).write(PE_TLS);               // 0x58 thread-local storage
-        teb.add(12).write(PE_PEB);               // 0x60 process block
 
         let peb = PE_PEB as *mut u64;
         peb.add(2).write(PE_BASE);               // 0x10 image base
@@ -1140,66 +1212,76 @@ pub fn prepare_pe(
             ((cwd as *mut u16).add(i)).write(c);
         }
         unicode_string(PE_PARAMS + 0x38, cwd, 3);        // CurrentDirectory
+    }
 
+    // The order the libraries have to be started in: each after the
+    // ones it imports from. Worked out once and used twice - for which
+    // thread-local index each library gets, and for the order the shim
+    // runs their entry points in.
+    let order = initialisation_order(&libraries);
+
+    // Implicit thread-local storage, which is not optional the moment a
+    // C runtime is involved.
+    //
+    // A module holds an index, each thread block holds an array, and a
+    // variable is `array[index]` plus its offset. With the array empty
+    // that is a null pointer dereferenced one instruction later - which
+    // is where this stopped before the directory was read at all.
+    //
+    // Every module with a directory gets an index, not only the program:
+    // DXVK's libraries each carry one, MinGW's runtime puts it there, and
+    // leaving theirs at zero made every library's variables the
+    // program's. The program first, so it has index zero as on Windows.
+    //
+    // The addresses in each directory are absolute and were in the
+    // relocation table, so by now they point where the image actually
+    // landed and can simply be followed.
+    let mut with_storage = 0usize;
+    unsafe {
+        if image.tls_rva != 0
+            && add_tls_module(process, PE_BASE, image.tls_rva, frames).is_some()
+        {
+            with_storage += 1;
+        }
+        for &i in order.iter() {
+            let lib = &libraries[i];
+            if lib.image.tls_rva != 0
+                && add_tls_module(process, lib.base, lib.image.tls_rva, frames).is_some()
+            {
+                with_storage += 1;
+            }
+        }
+    }
+    if with_storage > 0 {
+        crate::serial_println!("  {} module{} with thread-local storage",
+                               with_storage, if with_storage == 1 { "" } else { "s" });
+    }
+
+    // The main thread's slot: its thread block, a block of storage for
+    // every module above, and a stack as large as the image asks for.
+    // After the modules rather than before, so that laying it out places
+    // every block in one pass, exactly as it does for a thread created
+    // later.
+    let Some((main_teb, main_top)) = (unsafe {
+        lay_out_thread(process, 0, image.stack_reserve, frames)
+    }) else {
+        crate::serial_println!("  no room for the main thread's stack and blocks");
+        unsafe {
+            AddressSpace::restore(kernel_space);
+            crate::process::become_current(was_current);
+            crate::thread::swap_process(was_attached);
+            release(process as u64, frames);
+        }
+        return None;
+    };
+    unsafe {
+        (*process).threads_used.store(1, core::sync::atomic::Ordering::Release);
         // And the process records where it is, because the scheduler
         // puts GS back on every switch and a process whose thread
         // block is zero gets the kernel's own block instead. Ring 3
         // then reads kernel memory through GS, which faults - and
         // faults in the program rather than anywhere near the cause.
-        (*process).teb = PE_TEB;
-    }
-
-    // Thread-local storage, which is not optional the moment a C
-    // runtime is involved.
-    //
-    // The program holds an index, the thread block holds an array, and
-    // a variable is `array[index]`. With the array empty that is a
-    // null pointer dereferenced one instruction later - which is where
-    // this stopped before the directory was read.
-    //
-    // The addresses in the directory are absolute and were in the
-    // relocation table, so by now they point where the image actually
-    // landed and can simply be followed.
-    if image.tls_rva != 0 {
-        unsafe {
-            let dir = (PE_BASE + image.tls_rva as u64) as *const u64;
-            let start = dir.read_unaligned();
-            let end = dir.add(1).read_unaligned();
-            let index_at = dir.add(2).read_unaligned();
-            let callbacks = dir.add(3).read_unaligned();
-            let zero_fill = (dir as *const u32).add(8).read_unaligned() as u64;
-
-            let raw = end.saturating_sub(start);
-            let total = raw + zero_fill;
-            if total <= PE_BLOCKS - 0x200 && start >= PE_BASE {
-                core::ptr::write_bytes(PE_TLS_BLOCK as *mut u8, 0, total as usize);
-                core::ptr::copy_nonoverlapping(
-                    start as *const u8,
-                    PE_TLS_BLOCK as *mut u8,
-                    raw as usize,
-                );
-                // One index, because there is one thread and one module
-                // with storage in it.
-                if index_at >= PE_BASE {
-                    (index_at as *mut u32).write_unaligned(0);
-                }
-                (PE_TLS as *mut u64).write(PE_TLS_BLOCK);
-            }
-
-            // Callbacks run before the entry point on Windows, and
-            // anything registering one expects to be called.
-            if callbacks >= PE_BASE {
-                let mut at = callbacks as *const u64;
-                for _ in 0..16 {
-                    let f = at.read_unaligned();
-                    if f == 0 {
-                        break;
-                    }
-                    crate::serial_println!("  a tls callback at {:#x} - not called", f);
-                    at = at.add(1);
-                }
-            }
-        }
+        (*process).teb = main_teb;
     }
 
     // A program asking for its own module handle is asking for this,
@@ -1255,32 +1337,13 @@ pub fn prepare_pe(
     // all of their setup there. A program started without it runs with
     // an uninitialised runtime and fails somewhere bearing no
     // relationship to the cause.
-    let mut with_entry = 0usize;
-    if let (Some(table), Some(count)) = (
-        crate::win32::with(|s| s.find("DLL_TABLE")).flatten(),
-        crate::win32::with(|s| s.find("DLL_COUNT")).flatten(),
-    ) {
-        const MAX: usize = 16;
-        let n = libraries.len().min(MAX);
-        for (i, lib) in libraries.iter().take(n).enumerate() {
-            // A library need not have an entry point at all, and zero
-            // means "nothing to call" rather than "call address zero".
-            let entry = if lib.image.entry_rva == 0 {
-                0
-            } else {
-                lib.base + lib.image.entry_rva as u64
-            };
-            if entry != 0 {
-                with_entry += 1;
-            }
-            unsafe {
-                let slot = (table + (i * 16) as u64) as *mut u64;
-                slot.write_unaligned(lib.base);
-                slot.add(1).write_unaligned(entry);
-            }
-        }
-        unsafe { (count as *mut u64).write_unaligned(n as u64) };
-    }
+    //
+    // In dependency order, not in the order the import tables happened
+    // to name them. A library's `DllMain` may call into the libraries it
+    // imports from, and MinGW's runs every static constructor in the
+    // library from there - so d3d11.dll started before dxgi.dll would be
+    // calling into a dxgi whose constructors had not run.
+    let with_entry = unsafe { tell_the_shim(&libraries, &order) };
     if !libraries.is_empty() {
         crate::serial_println!("  {} librar{} to initialise, {} with a DllMain",
                                libraries.len(),
@@ -1347,12 +1410,13 @@ pub fn prepare_pe(
         // is one region that is both, and that is a weaker position
         // than the program's own sections get.
         //
-        // The heap and the stack are data and never executable.
+        // The heap is data and never executable. The thread slots were
+        // mapped that way to begin with.
         let data = PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | PageTableFlags::USER_ACCESSIBLE
             | PageTableFlags::NO_EXECUTE;
-        for (start, len) in [(HEAP, HEAP_SIZE), (PE_STACK, PE_STACK_SIZE)] {
+        for (start, len) in [(HEAP, HEAP_SIZE)] {
             let mut at = start;
             while at < start + len {
                 let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
@@ -1362,7 +1426,7 @@ pub fn prepare_pe(
         }
     }
 
-    let stack_top = PE_STACK_TOP;
+    let stack_top = main_top;
     // A process, for as long as the program runs. Leaked deliberately
     // while it is current: the system call path reaches it by raw
     // pointer from ring 3 and must not find it moved.
@@ -1448,6 +1512,11 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
         write_command_line(&(*process).command_line);
 
         if (*process).teb != 0 {
+            // Which thread this is, in the block, as the same number
+            // `GetCurrentThreadId` asks the kernel for. Only known now:
+            // the thread that runs a program is not the one that laid
+            // it out.
+            name_thread_in_block((*process).teb);
             // The one place that writes the active base. `enter` crosses
             // into ring 3 without a `swapgs`, so the pair is arranged
             // here the way ring 3 expects it: the program's block
@@ -2189,6 +2258,13 @@ pub unsafe fn place_libraries(libs: &[Library]) {
             // somewhere else and is now somewhere else again.
             let moved = lib.base.wrapping_sub(lib.image.preferred_base);
             let (fixed, _) = crate::pe::relocations(&lib.bytes, &lib.image, |rva| {
+                // Inside the library, or not at all. The table comes from
+                // the file, and an entry past the image's end would be the
+                // kernel writing into whatever is placed after it - the
+                // next library, now that they sit end to end.
+                if rva as u64 + 8 > lib.image.size_in_memory as u64 {
+                    return;
+                }
                 let at = (lib.base + rva as u64) as *mut u64;
                 let was = at.read_unaligned();
                 at.write_unaligned(was.wrapping_add(moved));
@@ -2242,14 +2318,8 @@ pub unsafe fn place_libraries(libs: &[Library]) {
     }
 }
 
-// ---- threads a program creates ---------------------------------------
+// ---- libraries a running program asks for ---------------------------
 
-/// What a newly spawned thread needs to know to reach ring 3.
-///
-/// Leaked on purpose. It is read once, by the thread it belongs to,
-/// which has not started when it is written - so there is nobody to own
-/// it and no moment at which freeing it would be safe without a handshake
-/// that would cost more than the sixteen bytes.
 /// A function by name in a library this process already has, by the
 /// library's name - how a library placed later finds one placed before.
 fn export_in_library(library: &str, name: &str) -> Option<u64> {
@@ -2280,9 +2350,12 @@ pub fn library_named(asked: &str) -> Option<u64> {
 }
 
 /// A library a running program asks for by name: the one it already
-/// has, or one read from the disk now, placed in memory the process
-/// grows into, with its own imports resolved. The program's shim runs
-/// the library's DllMain afterwards; the kernel only puts it there.
+/// has, or one read from the disk now - with whatever it imports from
+/// that the process does not have yet - placed in the library region,
+/// relocated, with its own imports resolved and its thread-local storage
+/// given to every thread. The program's shim runs the entry points
+/// afterwards, from the table this appends to; the kernel only puts the
+/// libraries there and says in which order they must start.
 pub fn load_library_now(asked: &str) -> Option<u64> {
     if let Some(base) = library_named(asked) {
         return Some(base);
@@ -2298,16 +2371,154 @@ pub fn load_library_now(asked: &str) -> Option<u64> {
         name: alloc::string::String::new(),
         slot_rva: 0,
     };
-    // Each library goes wherever the process can grow, since a library
-    // is relocated to wherever it lands anyway.
-    let mut grown = |span: u64| -> Option<u64> {
-        let at = alloc(span);
-        if at == 0 { None } else { Some(at) }
-    };
-    let libs = gather_libraries_with(core::slice::from_ref(&want), &already, &mut grown);
+    let mut room = |span: u64| -> Option<u64> { library_room(span) };
+    let libs = gather_libraries_with(core::slice::from_ref(&want), &already, &mut room);
     let base = libs.iter().find(|l| l.name.eq_ignore_ascii_case(&name))?.base;
     unsafe { place_libraries(&libs) };
+
+    // Every library this brought in, not only the one asked for. The
+    // shim used to run the requested library's entry point and nothing
+    // else, so a dependency loaded alongside it - dxgi.dll, for a program
+    // that loads d3d11.dll - never had its runtime started at all.
+    let order = initialisation_order(&libs);
+    let process = crate::process::current_ptr();
+    for &i in order.iter() {
+        let lib = &libs[i];
+        if lib.image.tls_rva != 0 {
+            unsafe {
+                add_tls_module(process, lib.base, lib.image.tls_rva, &mut crate::memory::GlobalFrames);
+            }
+        }
+    }
+    unsafe { tell_the_shim(&libs, &order) };
     Some(base)
+}
+
+/// A run of the library region for a library loaded at run time, mapped
+/// and zeroed. Claimed before it is mapped, so two threads loading at
+/// once get different runs.
+fn library_room(span: u64) -> Option<u64> {
+    let process = crate::process::current()?;
+    let mut used = process.dll_used.load(core::sync::atomic::Ordering::Relaxed);
+    let at = loop {
+        let end = used.checked_add(span)?;
+        if end > PE_DLL_WINDOW {
+            return None;
+        }
+        match process.dll_used.compare_exchange(
+            used,
+            end,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => break PE_DLLS + used,
+            Err(now) => used = now,
+        }
+    };
+    // Writable and executable, like the libraries placed at startup:
+    // the loader writes relocations and import slots into pages that are
+    // code, and nothing narrows them afterwards yet.
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE;
+    let mapped = unsafe {
+        map_fresh(crate::process::current_ptr(), at, at + span, flags, &mut crate::memory::GlobalFrames)
+    };
+    if mapped { Some(at) } else { None }
+}
+
+/// The order a set of libraries has to be started in: every library
+/// after the ones it imports from, as indices into `libs`.
+///
+/// Only imports among `libs` count. A library this one imports from that
+/// was placed earlier has started already, and one that is not here at
+/// all was never found, which was reported when it was looked for.
+///
+/// Two libraries that import from each other have no right order, and
+/// Windows does not pretend otherwise: the one reached first starts
+/// second. That is what stopping at a library already being visited
+/// does here.
+pub fn initialisation_order(libs: &[Library]) -> alloc::vec::Vec<usize> {
+    const UNSEEN: u8 = 0;
+    const VISITING: u8 = 1;
+    const DONE: u8 = 2;
+
+    fn visit(i: usize, libs: &[Library], state: &mut [u8], order: &mut alloc::vec::Vec<usize>) {
+        if state[i] != UNSEEN {
+            return;
+        }
+        state[i] = VISITING;
+        for imp in libs[i].image.imports.iter() {
+            let lower = imp.library.to_ascii_lowercase();
+            let wanted = stand_in_for(&lower).unwrap_or_else(|| imp.library.clone());
+            if let Some(j) = libs.iter().position(|l| l.name.eq_ignore_ascii_case(&wanted)) {
+                visit(j, libs, state, order);
+            }
+        }
+        state[i] = DONE;
+        order.push(i);
+    }
+
+    let mut state = alloc::vec![UNSEEN; libs.len()];
+    let mut order = alloc::vec::Vec::with_capacity(libs.len());
+    for i in 0..libs.len() {
+        visit(i, libs, &mut state, &mut order);
+    }
+    order
+}
+
+/// How many libraries the shim's table holds. Two places know this
+/// number - here and `MAX_LIBRARIES` in userland/kernel32 - and there is
+/// no third to check them against.
+const SHIM_LIBRARIES: usize = 64;
+
+/// Appends libraries to the shim's table of what to start, in `order`.
+/// Returns how many have an entry point.
+///
+/// Every library goes in, not only those with a `DllMain`: one without
+/// may still have thread-local callbacks, and the shim finds those from
+/// the library's base.
+///
+/// # Safety
+/// The process's tables must be active, with the shim in them.
+unsafe fn tell_the_shim(libs: &[Library], order: &[usize]) -> usize {
+    let (Some(table), Some(count)) = (
+        crate::win32::with(|s| s.find("DLL_TABLE")).flatten(),
+        crate::win32::with(|s| s.find("DLL_COUNT")).flatten(),
+    ) else {
+        return 0;
+    };
+    // Under the process's library lock, so that two threads loading at
+    // once append one after the other rather than into the same entry.
+    let process = crate::process::current();
+    let _held = process.map(|p| p.libraries.lock());
+    let mut n = unsafe { (count as *const u64).read_unaligned() } as usize;
+    let mut with_entry = 0usize;
+    for &i in order {
+        let lib = &libs[i];
+        if n >= SHIM_LIBRARIES {
+            crate::serial_println!("  the shim's table is full - {} will not be started", lib.name);
+            continue;
+        }
+        // A library need not have an entry point at all, and zero means
+        // "nothing to call" rather than "call address zero".
+        let entry = if lib.image.entry_rva == 0 {
+            0
+        } else {
+            lib.base + lib.image.entry_rva as u64
+        };
+        if entry != 0 {
+            with_entry += 1;
+        }
+        unsafe {
+            let slot = (table + (n * 16) as u64) as *mut u64;
+            slot.write_unaligned(lib.base);
+            slot.add(1).write_unaligned(entry);
+        }
+        n += 1;
+    }
+    unsafe { (count as *mut u64).write_unaligned(n as u64) };
+    with_entry
 }
 
 /// A function by name in a library this process has, by its base.
@@ -2318,13 +2529,23 @@ pub fn export_address(base: u64, name: &str) -> Option<u64> {
     lib.exports.iter().find(|e| e.name == name).map(|e| lib.base + e.rva as u64)
 }
 
+// ---- threads a program creates ---------------------------------------
+
+/// What a newly spawned thread needs to know to reach ring 3.
+///
+/// Leaked on purpose. It is read once, by the thread it belongs to,
+/// which has not started when it is written - so there is nobody to own
+/// it and no moment at which freeing it would be safe without a handshake
+/// that would cost more than the bytes.
 struct ThreadStart {
     process: *mut crate::process::Process,
     entry: u64,
     arg: u64,
     stack_top: u64,
-    /// Which stack this thread was given, so it can be given back.
-    stack_slot: u64,
+    /// Which slot this thread was given, so it can be given back.
+    slot: u64,
+    /// Its own thread block, in that slot.
+    teb: u64,
 }
 
 /// Where a thread created by a program begins, on the kernel side.
@@ -2336,9 +2557,9 @@ struct ThreadStart {
 /// this function's first job, exactly as it is for the main thread.
 extern "C" fn user_thread_start() -> ! {
     let start = crate::thread::start_arg() as *mut ThreadStart;
-    let (process, entry, arg, stack_top, stack_slot) = unsafe {
+    let (process, entry, arg, stack_top, slot, teb) = unsafe {
         ((*start).process, (*start).entry, (*start).arg, (*start).stack_top,
-         (*start).stack_slot)
+         (*start).slot, (*start).teb)
     };
     // Read, so the description is finished with. It was leaked, one per
     // thread for the life of the process.
@@ -2351,28 +2572,30 @@ extern "C" fn user_thread_start() -> ! {
         crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
         (*process).space.activate();
 
-        if (*process).teb != 0 {
-            x86_64::registers::model_specific::GsBase::write(
-                VirtAddr::new((*process).teb),
-            );
-            x86_64::registers::model_specific::KernelGsBase::write(
-                VirtAddr::new(crate::percpu::block_address()),
-            );
-        }
+        // Its own block, recorded on the kernel's thread so that every
+        // switch back here puts this block behind GS rather than the main
+        // thread's - which is what every thread got before, and why two
+        // threads' TLS slots were one set of slots.
+        crate::thread::set_teb(teb);
+        name_thread_in_block(teb);
+        x86_64::registers::model_specific::GsBase::write(VirtAddr::new(teb));
+        x86_64::registers::model_specific::KernelGsBase::write(
+            VirtAddr::new(crate::percpu::block_address()),
+        );
 
         crate::trace!(Enter, entry, stack_top, (*process).id);
         enter(entry, stack_top, arg, crate::syscall::return_slot());
     }
 
     // Back from ring 3, by this thread's own exit or by a fault. The
-    // stack is nobody's now, so the next thread can have it - which is
+    // slot is nobody's now, so the next thread can have it - which is
     // the whole difference between a limit on threads at once and a
     // limit on threads ever.
     unsafe {
         if !process.is_null() {
             (*process)
                 .threads_used
-                .fetch_and(!(1u64 << stack_slot), core::sync::atomic::Ordering::Release);
+                .fetch_and(!(1u64 << slot), core::sync::atomic::Ordering::Release);
         }
     }
 
@@ -2384,9 +2607,12 @@ extern "C" fn user_thread_start() -> ! {
 /// Creates a thread in the running process. Returns which kernel thread
 /// it became, which is what a program waits on.
 ///
+/// `stack` is how many bytes of stack it asked for, zero meaning what
+/// the program's image says - the same default Windows applies.
+///
 /// # Safety
 /// Called from a system call, with a process current.
-pub unsafe fn spawn_thread(entry: u64, arg: u64) -> Option<crate::thread::Handle> {
+pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64) -> Option<crate::thread::Handle> {
     let process = crate::process::current_ptr();
     if process.is_null() {
         return None;
@@ -2400,13 +2626,13 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64) -> Option<crate::thread::Handle
         return None;
     }
 
-    // One bit per stack, claimed and given back, rather than a count
-    // that only ever rose.
+    // One bit per slot, claimed and given back, rather than a count
+    // that only ever rose. Bit zero is the main thread's.
     let slot = loop {
         let held = p.threads_used.load(core::sync::atomic::Ordering::Relaxed);
         let free = (!held).trailing_zeros() as u64;
         if free >= PE_MAX_THREADS {
-            crate::serial_println!("  no thread stacks left - {} at once is the limit",
+            crate::serial_println!("  no thread slots left - {} at once is the limit",
                                    PE_MAX_THREADS);
             return None;
         }
@@ -2424,17 +2650,28 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64) -> Option<crate::thread::Handle
         }
     };
 
-    // Sixteen below the top, because the ABI wants rsp ≡ 8 mod 16 at a
-    // function's first instruction and `enter` does not push a return
-    // address for it to account for.
-    let stack_top = (PE_THREAD_STACKS + (slot + 1) * PE_THREAD_STACK_SIZE - 16) & !0xF;
+    let wanted = if stack == 0 { p.stack_reserve } else { stack };
+    let Some((teb, top)) = (unsafe {
+        lay_out_thread(process, slot, wanted, &mut crate::memory::GlobalFrames)
+    }) else {
+        crate::serial_println!("  no memory for a thread's stack and blocks");
+        p.threads_used
+            .fetch_and(!(1u64 << slot), core::sync::atomic::Ordering::Release);
+        return None;
+    };
+
+    // Entered as though called, like the main thread: rsp eight past a
+    // sixteen-byte boundary at the first instruction, with the shadow
+    // space a caller leaves above it.
+    let rsp = ((top - 64) & !0xF) - 8;
 
     let start = alloc::boxed::Box::leak(alloc::boxed::Box::new(ThreadStart {
         process,
         entry,
         arg,
-        stack_top: stack_top - 8,
-        stack_slot: slot,
+        stack_top: rsp,
+        slot,
+        teb,
     }));
 
     let which = crate::thread::spawn_with(
@@ -2442,9 +2679,364 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64) -> Option<crate::thread::Handle
         user_thread_start,
         start as *mut ThreadStart as u64,
     );
-    crate::serial_println!("  thread {} starts at {:#x} on a stack at {:#x}",
-                           which, entry, stack_top);
+    crate::serial_println!("  thread {} starts at {:#x} in slot {} ({} KiB of stack)",
+                           which, entry, slot,
+                           (top - (teb_read(teb, teb::STACK_LIMIT))) / 1024);
     Some(which)
+}
+
+// ---- thread slots and implicit thread-local storage --------------------
+
+/// One module's implicit thread-local storage: what every thread's copy
+/// of it starts as.
+#[derive(Clone, Copy)]
+pub struct TlsTemplate {
+    /// Where the initial bytes are, in the module, already relocated.
+    start: u64,
+    /// How many of them there are, and how many zeroes follow.
+    raw: u64,
+    zero_fill: u64,
+    /// What each copy has to be aligned to.
+    align: u64,
+}
+
+/// What every thread slot of a process has mapped, and the thread-local
+/// storage its modules ask for.
+///
+/// The extents are kept rather than looked up because a slot keeps its
+/// pages from one thread to the next: a thread that ends leaves its
+/// stack and blocks mapped, and the next thread in the slot reuses
+/// them, mapping more only if it needs more.
+pub struct ThreadSlots {
+    /// Modules with implicit thread-local storage, by their index.
+    templates: alloc::vec::Vec<TlsTemplate>,
+    /// How far from each slot's start is mapped: the thread block, the
+    /// TLS arrays and the blocks.
+    area_mapped: [u64; PE_MAX_THREADS as usize],
+    /// How much of each slot's block area the current thread uses.
+    blocks_used: [u64; PE_MAX_THREADS as usize],
+    /// How much stack is mapped below each slot's stack top.
+    stack_mapped: [u64; PE_MAX_THREADS as usize],
+}
+
+impl ThreadSlots {
+    pub const fn new() -> Self {
+        Self {
+            templates: alloc::vec::Vec::new(),
+            area_mapped: [0; PE_MAX_THREADS as usize],
+            blocks_used: [0; PE_MAX_THREADS as usize],
+            stack_mapped: [0; PE_MAX_THREADS as usize],
+        }
+    }
+
+    /// Makes sure a slot's area is mapped as far as `upto`, from its start.
+    unsafe fn reach<F>(
+        &mut self,
+        process: *mut crate::process::Process,
+        slot: usize,
+        upto: u64,
+        frames: &mut F,
+    ) -> bool
+    where
+        F: FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>,
+    {
+        let want = upto.next_multiple_of(0x1000);
+        let have = self.area_mapped[slot];
+        if want <= have {
+            return true;
+        }
+        let base = slot_base(slot as u64);
+        if !unsafe { map_fresh(process, base + have, base + want, data_flags(), frames) } {
+            return false;
+        }
+        self.area_mapped[slot] = want;
+        true
+    }
+
+    /// Gives the thread in `slot` its own copy of module `index`'s
+    /// storage, and points its array's entry at it.
+    unsafe fn place_block<F>(
+        &mut self,
+        process: *mut crate::process::Process,
+        slot: usize,
+        index: usize,
+        frames: &mut F,
+    ) -> bool
+    where
+        F: FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>,
+    {
+        let t = self.templates[index];
+        let base = slot_base(slot as u64);
+        let offset = (SLOT_TLS_BLOCKS + self.blocks_used[slot]).next_multiple_of(t.align);
+        // At least one byte, so that two modules never share an address:
+        // a module whose storage is empty still has a block to point at.
+        let size = (t.raw + t.zero_fill).max(1);
+        let end = offset + size;
+        if end > SLOT_TLS_END {
+            crate::serial_println!("  thread-local storage for slot {} would pass {:#x} bytes",
+                                   slot, SLOT_TLS_END);
+            return false;
+        }
+        if !unsafe { self.reach(process, slot, end, frames) } {
+            return false;
+        }
+        let at = base + offset;
+        unsafe {
+            core::ptr::write_bytes(at as *mut u8, 0, size as usize);
+            core::ptr::copy_nonoverlapping(t.start as *const u8, at as *mut u8, t.raw as usize);
+            ((base + SLOT_TLS_ARRAY + index as u64 * 8) as *mut u64).write(at);
+        }
+        self.blocks_used[slot] = end - SLOT_TLS_BLOCKS;
+        true
+    }
+}
+
+/// Where thread slot `slot` begins.
+pub const fn slot_base(slot: u64) -> u64 {
+    PE_THREADS + slot * PE_THREAD_SLOT
+}
+
+/// Data: readable, writable, never executed.
+fn data_flags() -> PageTableFlags {
+    PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE
+}
+
+/// One word of a thread block.
+fn teb_read(teb: u64, field: u64) -> u64 {
+    unsafe { ((teb + field) as *const u64).read() }
+}
+
+fn teb_write(teb: u64, field: u64, value: u64) {
+    unsafe { ((teb + field) as *mut u64).write(value) }
+}
+
+/// Writes the running thread's id into its block: ClientId's thread
+/// half, as the number `GetCurrentThreadId` gets from `SYS_SELF`, so the
+/// two never disagree.
+///
+/// # Safety
+/// The block must be mapped in the active tables.
+unsafe fn name_thread_in_block(teb: u64) {
+    teb_write(teb, teb::CLIENT_THREAD, crate::thread::current_slot() as u64 + 1);
+}
+
+/// Maps fresh, zeroed pages over `[start, end)` in a process, leaving any
+/// page already mapped as it is.
+///
+/// Zeroed through the physical map rather than through the new mapping,
+/// so it does not matter which tables are active - only that the frame
+/// never reaches the process holding what it held before.
+///
+/// # Safety
+/// `process` must be live, and the range inside its user slot.
+unsafe fn map_fresh<F>(
+    process: *mut crate::process::Process,
+    start: u64,
+    end: u64,
+    flags: PageTableFlags,
+    frames: &mut F,
+) -> bool
+where
+    F: FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>,
+{
+    use x86_64::structures::paging::mapper::MapToError;
+    let mut m = unsafe { (*process).space.mapper() };
+    let mut at = start & !0xFFF;
+    while at < end {
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+        let Some(frame) = frames.allocate_frame() else { return false };
+        unsafe {
+            core::ptr::write_bytes(
+                (crate::memory::phys_offset() + frame.start_address().as_u64()).as_mut_ptr::<u8>(),
+                0,
+                0x1000,
+            );
+        }
+        match unsafe {
+            m.map_to_with_table_flags(page, frame, flags, AddressSpace::parent_flags(), frames)
+        } {
+            Ok(f) => f.flush(),
+            // There already, which is fine: the frame goes back.
+            Err(MapToError::PageAlreadyMapped(_)) => unsafe { frames.deallocate_frame(frame) },
+            // Anything else is a hole the kernel would later write into
+            // and fault on in ring 0, so it is a failure now.
+            Err(_) => {
+                unsafe { frames.deallocate_frame(frame) };
+                return false;
+            }
+        }
+        at += 0x1000;
+    }
+    true
+}
+
+/// Gives a module's implicit thread-local storage an index, writes the
+/// index where the module reads it, and gives every thread that exists a
+/// block of it. Returns the index.
+///
+/// The directory is read from the module as it sits in memory, because
+/// its addresses are absolute and were relocated with everything else.
+/// What the module asks for is checked before it is followed: a
+/// template outside what the process has mapped is refused rather than
+/// copied, since copying it would be the kernel reading wherever the
+/// file said.
+///
+/// # Safety
+/// The process's tables must be active and the module placed.
+pub unsafe fn add_tls_module<F>(
+    process: *mut crate::process::Process,
+    base: u64,
+    tls_rva: u32,
+    frames: &mut F,
+) -> Option<usize>
+where
+    F: FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>,
+{
+    let dir = base + tls_rva as u64;
+    if !readable(dir, 40) {
+        return None;
+    }
+    let (start, end, index_at, zero_fill, characteristics) = unsafe {
+        let d = dir as *const u64;
+        (
+            d.read_unaligned(),
+            d.add(1).read_unaligned(),
+            d.add(2).read_unaligned(),
+            ((dir + 32) as *const u32).read_unaligned() as u64,
+            ((dir + 36) as *const u32).read_unaligned(),
+        )
+    };
+    let raw = end.checked_sub(start)?;
+    if raw + zero_fill > SLOT_TLS_END - SLOT_TLS_BLOCKS || (raw > 0 && !readable(start, raw)) {
+        crate::serial_println!("  a thread-local directory at {:#x} asks for what is not there", dir);
+        return None;
+    }
+    // The section-alignment field of the characteristics: a power of two
+    // in bits 20-23, as in a section header. Sixteen at least, which is
+    // what anything holding a vector wants and costs nothing here.
+    let align = match (characteristics >> 20) & 0xF {
+        0 => 16,
+        n => (1u64 << (n - 1)).max(16),
+    };
+
+    let p = unsafe { &*process };
+    let mut slots = p.thread_slots.lock();
+    if slots.templates.len() >= MAX_TLS_MODULES {
+        crate::serial_println!("  more than {} modules with thread-local storage", MAX_TLS_MODULES);
+        return None;
+    }
+    let index = slots.templates.len();
+    slots.templates.push(TlsTemplate { start, raw, zero_fill, align });
+
+    // Where the module looks for its index. Zero is a module that never
+    // asks, which is legal.
+    if index_at != 0 {
+        if !writable(index_at, 4) {
+            crate::serial_println!("  a module's TLS index at {:#x} cannot be written", index_at);
+        } else {
+            unsafe { (index_at as *mut u32).write_unaligned(index as u32) };
+        }
+    }
+
+    // Every thread that is running gets its block now - the thing Windows
+    // only started doing for libraries loaded late in Vista, and the
+    // thing a library loaded after its program started threads needs.
+    // A slot being laid out at this moment is laid out again in full
+    // under this lock, so it cannot come out without this block.
+    let live = p.threads_used.load(core::sync::atomic::Ordering::Acquire);
+    for slot in 0..PE_MAX_THREADS as usize {
+        if live & (1u64 << slot) != 0 && slots.area_mapped[slot] >= SLOT_TLS_BLOCKS {
+            unsafe { slots.place_block(process, slot, index, frames) };
+        }
+    }
+    Some(index)
+}
+
+/// Lays thread slot `slot` out for a thread about to start in it: a
+/// fresh thread block, a copy of every module's thread-local storage, and
+/// `stack` bytes of stack. Returns the thread block and the stack's top.
+///
+/// The stack is mapped in full rather than grown on demand, which costs
+/// memory for stacks a thread never deepens and is what makes a stack
+/// probe never fault. It is zeroed each time: a slot's last thread left
+/// its frames there.
+///
+/// # Safety
+/// The process's tables must be active; `slot` must be claimed by the
+/// caller and not running.
+pub unsafe fn lay_out_thread<F>(
+    process: *mut crate::process::Process,
+    slot: u64,
+    stack: u64,
+    frames: &mut F,
+) -> Option<(u64, u64)>
+where
+    F: FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>,
+{
+    let p = unsafe { &*process };
+    let k = slot as usize;
+    let base = slot_base(slot);
+    let mut slots = p.thread_slots.lock();
+
+    // The block, the expansion slots and the array, always.
+    if !unsafe { slots.reach(process, k, SLOT_TLS_BLOCKS, frames) } {
+        return None;
+    }
+    // Whatever the slot's last thread left in them is not this thread's.
+    let used = (SLOT_TLS_BLOCKS + slots.blocks_used[k]).min(slots.area_mapped[k]);
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, used as usize) };
+    slots.blocks_used[k] = 0;
+    for index in 0..slots.templates.len() {
+        if !unsafe { slots.place_block(process, k, index, frames) } {
+            return None;
+        }
+    }
+
+    // The stack, from the top of the slot down.
+    let stack = match stack {
+        0 => PE_STACK_DEFAULT,
+        n => n,
+    }
+    .clamp(PE_STACK_LEAST, PE_STACK_MOST)
+    .next_multiple_of(0x1_0000);
+    let top = base + SLOT_STACK_TOP;
+    let floor = top - stack;
+    let have = slots.stack_mapped[k];
+    if have < stack {
+        if !unsafe { map_fresh(process, floor, top - have, data_flags(), frames) } {
+            return None;
+        }
+        slots.stack_mapped[k] = stack;
+    }
+    unsafe { core::ptr::write_bytes(floor as *mut u8, 0, stack as usize) };
+    drop(slots);
+
+    // The block itself. Only fields something reads; zero is a valid
+    // value for every other one.
+    let teb = base + SLOT_TEB;
+    teb_write(teb, teb::STACK_BASE, top);
+    teb_write(teb, teb::STACK_LIMIT, floor);
+    teb_write(teb, teb::SELF, teb);
+    // The process half of ClientId is the number `GetCurrentProcessId`
+    // gives, which the shim answers itself.
+    teb_write(teb, teb::CLIENT_PROCESS, 1);
+    teb_write(teb, teb::TLS_POINTER, base + SLOT_TLS_ARRAY);
+    teb_write(teb, teb::PEB, PE_PEB);
+    teb_write(teb, teb::DEALLOCATION_STACK, floor);
+    // Windows allocates the expansion slots the first time a thread uses
+    // an index past sixty-four. Here they are part of the slot from the
+    // start, which a program cannot tell apart and which means setting a
+    // value never has to allocate - from a thread that may be holding
+    // the very lock an allocator would want.
+    teb_write(teb, teb::TLS_EXPANSION, base + SLOT_TLS_EXPANSION);
+    // Where the shim keeps this thread's fibre-local values. On Windows
+    // the field points at the system's own structure, which nothing
+    // outside the system reads; here it points at a page of values.
+    teb_write(teb, teb::FLS_DATA, base + SLOT_FLS);
+    Some((teb, top))
 }
 
 // ---- starting a program from ring 3 ----------------------------------

@@ -755,7 +755,7 @@ fn unwound(f: &Frame) -> usize {
             {
                 ("the program", frame.rip - base)
             } else if frame.rip >= crate::user::PE_SHIM
-                && frame.rip < crate::user::PE_DLLS
+                && frame.rip < crate::user::HEAP
             {
                 ("the shim", frame.rip - crate::user::PE_SHIM)
             } else if frame.rip >= crate::user::PE_DLLS

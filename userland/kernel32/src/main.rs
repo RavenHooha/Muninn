@@ -37,6 +37,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 // ---- the system calls underneath ------------------------------------
 
 mod wanted_by_putty;
+mod loader;
 
 const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
@@ -161,8 +162,6 @@ const HANDLE_STDOUT: u64 = 1;
 const HANDLE_STDERR: u64 = 2;
 const HANDLE_INVALID: u64 = u64::MAX;
 
-static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
-
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
@@ -172,8 +171,9 @@ const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 
+/// Per thread, in the thread's own block, where Windows keeps it.
 fn set_error(code: u32) {
-    LAST_ERROR.store(code, Ordering::Relaxed);
+    loader::set_last_error(code);
 }
 
 fn say(text: &[u8]) {
@@ -999,9 +999,15 @@ pub struct LoadedLibrary {
     pub entry: u64,
 }
 
-/// Sixteen is more libraries than anything here loads, and a fixed array
-/// means the kernel can write it without the shim having a heap.
-pub const MAX_LIBRARIES: usize = 16;
+/// Sixty-four, and it has to match `SHIM_LIBRARIES` in kernel/src/user.rs.
+/// Sixteen was more than anything here loaded until DXVK, which brings
+/// two libraries that between them import from a dozen more. A fixed
+/// array means the kernel can write it without the shim having a heap.
+///
+/// The kernel appends here for a library loaded at run time as well as
+/// for those placed with the program, always in the order they must be
+/// started in; `loader::start_pending` starts whatever has not been.
+pub const MAX_LIBRARIES: usize = 64;
 
 #[unsafe(no_mangle)]
 pub static mut DLL_TABLE: [LoadedLibrary; MAX_LIBRARIES] =
@@ -1009,13 +1015,6 @@ pub static mut DLL_TABLE: [LoadedLibrary; MAX_LIBRARIES] =
 
 #[unsafe(no_mangle)]
 pub static DLL_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Why `DllMain` is being called. Only attach is ever used here: there
-/// is no detach, because a program that exits takes its whole address
-/// space with it and nothing would observe the notification.
-const DLL_PROCESS_ATTACH: u32 = 1;
-
-type DllMain = unsafe extern "win64" fn(base: u64, reason: u32, reserved: u64) -> i32;
 
 /// Where ring 3 actually begins.
 ///
@@ -1045,21 +1044,12 @@ pub unsafe extern "sysv64" fn muninn_start(program_entry: u64) -> ! {
     // this itself would be too late.
     unsafe { call(SYS_HANDLER, 0, muninn_dispatch as usize as u64, 0) };
 
-    let count = DLL_COUNT.load(Ordering::Relaxed).min(MAX_LIBRARIES);
-    for i in 0..count {
-        let lib = unsafe { (&raw const DLL_TABLE[i]).read() };
-        if lib.entry == 0 {
-            continue;
-        }
-        let f: DllMain = unsafe { core::mem::transmute(lib.entry) };
-        let ok = unsafe { f(lib.base, DLL_PROCESS_ATTACH, 1) };
-        if ok == 0 {
-            // Windows refuses to start a program whose library said no,
-            // and so does this. Failing here names the library; failing
-            // later names nothing.
-            unsafe { ExitProcess(69) }
-        }
-    }
+    // Every library, in the order the kernel worked out - each after
+    // the ones it imports from - with its TLS callbacks before its
+    // `DllMain`, and then the program's own TLS callbacks. Windows
+    // refuses to start a program whose library said no, and so does
+    // this; that happens in there.
+    unsafe { loader::start_process() };
 
     let entry: unsafe extern "win64" fn() -> ! =
         unsafe { core::mem::transmute(program_entry) };
@@ -1098,7 +1088,7 @@ pub extern "win64" fn terminate() -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetLastError() -> u32 {
-    LAST_ERROR.load(Ordering::Relaxed)
+    loader::last_error()
 }
 
 #[unsafe(no_mangle)]
@@ -1400,16 +1390,6 @@ pub extern "win64" fn _seh_filter_dll(_code: u32, _info: *mut c_void) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "win64" fn __std_type_info_destroy_list(_list: *mut c_void) {}
 
-/// "Stop telling me about threads."
-///
-/// A library calls this in `DllMain` to say it does not want attach and
-/// detach notifications for every thread. Muninn sends none to begin
-/// with, so agreeing is both easy and accurate - and returning failure
-/// would make a runtime think something was wrong with it.
-#[unsafe(no_mangle)]
-pub extern "win64" fn DisableThreadLibraryCalls(_module: *mut c_void) -> i32 {
-    1
-}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn _crt_atexit(_f: *mut c_void) -> i32 {
@@ -1420,51 +1400,6 @@ pub extern "win64" fn _crt_atexit(_f: *mut c_void) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "win64" fn _register_thread_local_exe_atexit_callback(_f: *mut c_void) {}
 
-// ---- fibre-local storage ----------------------------------------------
-//
-// The runtime uses these for thread-local state. There is one thread,
-// so the slots are a small array and every lookup is that thread's.
-
-const FLS_SLOTS: usize = 128;
-static FLS: [AtomicUsize; FLS_SLOTS] = [const { AtomicUsize::new(0) }; FLS_SLOTS];
-static FLS_NEXT: AtomicUsize = AtomicUsize::new(1);
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn FlsAlloc(_callback: *mut c_void) -> u32 {
-    let slot = FLS_NEXT.fetch_add(1, Ordering::Relaxed);
-    if slot >= FLS_SLOTS {
-        // FLS_OUT_OF_INDEXES. Reporting it matters: a runtime that
-        // gets a bad slot writes through it.
-        return u32::MAX;
-    }
-    slot as u32
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn FlsSetValue(slot: u32, value: *mut c_void) -> i32 {
-    if (slot as usize) >= FLS_SLOTS {
-        return 0;
-    }
-    FLS[slot as usize].store(value as usize, Ordering::Relaxed);
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn FlsGetValue(slot: u32) -> *mut c_void {
-    if (slot as usize) >= FLS_SLOTS {
-        return core::ptr::null_mut();
-    }
-    FLS[slot as usize].load(Ordering::Relaxed) as *mut c_void
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn FlsFree(slot: u32) -> i32 {
-    if (slot as usize) >= FLS_SLOTS {
-        return 0;
-    }
-    FLS[slot as usize].store(0, Ordering::Relaxed);
-    1
-}
 
 // ---- synchronisation ---------------------------------------------------
 //
@@ -1799,10 +1734,16 @@ pub unsafe extern "sysv64" fn muninn_thread(which: u64) -> ! {
     // it for the life of the thread is what made four threads a lifetime
     // limit instead of a simultaneous-start one.
     release_start(i);
+    // Every library that has started is told about the thread before
+    // the thread runs anything of the program's, and told it is ending
+    // after - which is when DXVK's runtime and winpthreads set up and
+    // tear down what they keep per thread.
+    unsafe { loader::thread_attach() };
     if start.routine != 0 {
         let f: ThreadProc = unsafe { core::mem::transmute(start.routine) };
         let _ = unsafe { f(start.parameter) };
     }
+    unsafe { loader::thread_detach() };
     // The thread is finished; the program is not. `exit` would end the
     // whole process, which is the distinction this call exists for.
     unsafe { call(SYS_LEAVE, 0, 0, 0) };
@@ -1817,10 +1758,10 @@ pub unsafe extern "sysv64" fn muninn_thread(which: u64) -> ! {
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CreateThread(
     _security: *mut c_void,
-    _stack_size: u64,
+    stack_size: u64,
     routine: *mut c_void,
     parameter: *mut c_void,
-    _flags: u32,
+    flags: u32,
     thread_id: *mut u32,
 ) -> Handle {
     if routine.is_null() {
@@ -1835,11 +1776,24 @@ pub unsafe extern "win64" fn CreateThread(
         (*at).parameter = parameter as u64;
     }
 
+    // How much stack, as Windows reads the request. With
+    // STACK_SIZE_PARAM_IS_A_RESERVATION the number is the stack. Without
+    // it the number is how much to commit up front, and the stack is the
+    // image's default unless that is smaller - this kernel commits all of
+    // a stack, so either way it is the larger of the two that matters.
+    // Zero is the image's default, which the kernel looks up itself.
+    const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
+    let stack = if flags & STACK_SIZE_PARAM_IS_A_RESERVATION != 0 || stack_size == 0 {
+        stack_size
+    } else {
+        stack_size.max(loader::image_stack_reserve())
+    };
+
     // The kernel starts it at `muninn_thread` with the slot, not at the
     // program's routine with its parameter, because of the argument
     // register mismatch described above.
     let which = unsafe {
-        call(SYS_SPAWN, muninn_thread as usize as u64, slot as u64, 0)
+        call(SYS_SPAWN, muninn_thread as usize as u64, slot as u64, stack)
     };
     if which == REFUSED {
         // Nothing will ever read that slot, so nothing else would ever
@@ -1856,6 +1810,9 @@ pub unsafe extern "win64" fn CreateThread(
 /// `ExitThread`. Ends this thread and nothing else.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn ExitThread(_code: u32) -> ! {
+    // The libraries hear about it the same way as for a thread whose
+    // routine returned: ending early is still ending.
+    unsafe { loader::thread_detach() };
     unsafe { call(SYS_LEAVE, 0, 0, 0) };
     loop {
         core::hint::spin_loop();
@@ -3749,41 +3706,6 @@ pub unsafe extern "win64" fn LoadLibraryExA(name: *const u8, _file: Handle, _fla
     unsafe { LoadLibraryA(name) }
 }
 
-/// Thread-local slots. One thread's worth, in a fixed table, because
-/// the thread block that would hold them per thread is shared.
-const MAX_TLS: usize = 64;
-static mut TLS: [*mut c_void; MAX_TLS] = [core::ptr::null_mut(); MAX_TLS];
-static TLS_NEXT: AtomicUsize = AtomicUsize::new(0);
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn TlsAlloc() -> u32 {
-    let i = TLS_NEXT.fetch_add(1, Ordering::Relaxed);
-    if i >= MAX_TLS { u32::MAX } else { i as u32 }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn TlsGetValue(index: u32) -> *mut c_void {
-    unsafe {
-        if index as usize >= MAX_TLS {
-            return core::ptr::null_mut();
-        }
-        *(&raw const TLS as *const *mut c_void).add(index as usize)
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn TlsSetValue(index: u32, value: *mut c_void) -> i32 {
-    unsafe {
-        if index as usize >= MAX_TLS {
-            return 0;
-        }
-        *(&raw mut TLS as *mut *mut c_void).add(index as usize) = value;
-    }
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn TlsFree(_index: u32) -> i32 { 1 }
 
 /// Every page a program has is already readable and writable, and none
 /// of them are executable except the ones that started that way. There

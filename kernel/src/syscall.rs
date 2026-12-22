@@ -65,7 +65,9 @@ pub const SYS_READ: u64 = 6;
 pub const SYS_CLOSE: u64 = 7;
 pub const SYS_SIZE: u64 = 8;
 pub const SYS_SEEK: u64 = 9;
-/// `spawn(entry, arg)` - a thread in this process, or REFUSED.
+/// `spawn(entry, arg, stack)` - a thread in this process, or REFUSED.
+/// `stack` is how many bytes of stack it wants; zero means what the
+/// program's image asks for, as `CreateThread` means by zero.
 pub const SYS_SPAWN: u64 = 10;
 /// `joined(which)` - whether a thread has finished.
 pub const SYS_JOINED: u64 = 11;
@@ -623,7 +625,7 @@ extern "C" fn dispatch(r: &mut Regs) {
             None => REFUSED,
         },
         SYS_SPAWN => unsafe {
-            crate::user::spawn_thread(r.rdi, r.rsi).map_or(REFUSED, |h| h.as_u64())
+            crate::user::spawn_thread(r.rdi, r.rsi, r.rdx).map_or(REFUSED, |h| h.as_u64())
         },
         SYS_JOINED => {
             if crate::thread::finished(crate::thread::Handle::from_u64(r.rdi)) { 1 } else { 0 }
@@ -1115,17 +1117,28 @@ fn image_for(
 ///
 /// A pointer into the image rather than a copy, because that is what the
 /// field holds and a handler may read the entry itself.
+///
+/// By binary search, the way `unwind::function_for` does it: the format
+/// requires the table sorted by start address. This was a linear scan,
+/// which was nothing for a program of ours and is twelve and a half
+/// thousand entries for d3d11.dll - per frame, per exception, and a C++
+/// throw looks a frame up several times on the way through.
 fn entry_for(image: &[u8], table: core::ops::Range<usize>, base: u64, pc: u64) -> Option<u64> {
-    let rva = pc.checked_sub(base)? as u32;
-    let count = (table.end - table.start) / 12;
-    for i in 0..count {
-        let at = table.start + i * 12;
-        let word = |o: usize| -> Option<u32> {
-            let b = image.get(at + o..at + o + 4)?;
-            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        };
-        let (begin, end) = (word(0)?, word(4)?);
-        if rva >= begin && rva < end {
+    let rva = u32::try_from(pc.checked_sub(base)?).ok()?;
+    let word = |at: usize| -> Option<u32> {
+        let b = image.get(at..at + 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let (mut low, mut high) = (0usize, (table.end - table.start) / 12);
+    while low < high {
+        let middle = (low + high) / 2;
+        let at = table.start + middle * 12;
+        let (begin, end) = (word(at)?, word(at + 4)?);
+        if rva < begin {
+            high = middle;
+        } else if rva >= end {
+            low = middle + 1;
+        } else {
             return Some(base + at as u64);
         }
     }

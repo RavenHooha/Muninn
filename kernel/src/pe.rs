@@ -85,6 +85,16 @@ pub struct Image {
     pub functions_size: u32,
     /// Where the thread-local storage directory is, if there is one.
     pub tls_rva: u32,
+    /// How much stack the image asks its threads to have, from its
+    /// optional header.
+    ///
+    /// Windows gives the main thread this much, and gives it again to any
+    /// thread created with a stack size of zero - so a program that never
+    /// says how big its threads' stacks should be is still saying it,
+    /// here. Toolchains disagree about the default (a megabyte from
+    /// Microsoft's linker, two from MinGW's), which is exactly why it is
+    /// read rather than assumed.
+    pub stack_reserve: u64,
     /// Whether this is a library rather than a program. A library's
     /// entry point is `DllMain`, which is called with a reason code
     /// after it is loaded and is not where execution begins.
@@ -251,9 +261,16 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
     if section_count == 0 {
         return Err(Rejected::NoSections);
     }
-    if size_in_memory as u64 > crate::user::PE_WINDOW {
+    // Each kind against the room it will actually be given. A program
+    // goes in the window at the bottom of the process; a library goes in
+    // the library region, which is far larger - DXVK's d3d11.dll is seven
+    // and a half megabytes, and holding it to a program's four refused it
+    // here before anything had been asked of the loader at all.
+    let room = if is_dll { crate::user::PE_DLL_WINDOW } else { crate::user::PE_WINDOW };
+    if size_in_memory as u64 > room {
         return Err(Rejected::ImageTooBig);
     }
+    let stack_reserve = u64_at(b, opt + 72).unwrap_or(0);
 
     let table = coff + 20 + optional_size;
     let mut sections = Vec::new();
@@ -304,6 +321,7 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
         functions_rva,
         functions_size,
         tls_rva,
+        stack_reserve,
     })
 }
 

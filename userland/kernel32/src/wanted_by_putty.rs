@@ -1505,43 +1505,18 @@ pub(super) unsafe fn module_handle_wide(name: *const u16) -> Handle {
     }
 }
 
-/// Libraries whose DllMain this shim has run at run time, so that
-/// asking for the same one twice runs it once.
-const MAX_RUNTIME: usize = 16;
-static mut RUNTIME_STARTED: [u64; MAX_RUNTIME] = [0; MAX_RUNTIME];
-
-unsafe fn started_before(base: u64) -> bool {
-    unsafe {
-        for i in 0..DLL_COUNT.load(Ordering::Relaxed).min(MAX_LIBRARIES) {
-            if (&raw const DLL_TABLE[i]).read().base == base {
-                return true;
-            }
-        }
-        for i in 0..MAX_RUNTIME {
-            if (&raw const RUNTIME_STARTED as *const u64).add(i).read() == base {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// The entry point of a placed image, from its own headers.
-unsafe fn entry_of(base: u64) -> u64 {
-    unsafe {
-        let b = base as *const u8;
-        if u16_at(b, 0) != 0x5A4D {
-            return 0;
-        }
-        let pe = u32_at(b, 0x3C) as usize;
-        if u32_at(b, pe) != 0x0000_4550 {
-            return 0;
-        }
-        let rva = u32_at(b, pe + 24 + 16);
-        if rva == 0 { 0 } else { base + rva as u64 }
-    }
-}
-
+/// `LoadLibrary`, for every name that is not the shim's own.
+///
+/// The kernel places the library and whatever it imports from that the
+/// process does not have yet, and appends them to `DLL_TABLE` in the
+/// order they must start in; `start_pending` then starts every one of
+/// them, dependencies first. Asking for a library that is already here
+/// appends nothing, so it starts nothing - which is what makes asking
+/// twice run `DllMain` once, without a list of its own to keep.
+///
+/// Under the loader lock, so a second thread loading at the same moment
+/// waits for this one's libraries to have started rather than finding
+/// them placed and calling into them half-made.
 pub(super) unsafe fn load_library(name: *const u8) -> Handle {
     unsafe {
         if name.is_null() {
@@ -1551,28 +1526,16 @@ pub(super) unsafe fn load_library(name: *const u8) -> Handle {
         if means_the_shim(name) {
             return SHIM_HANDLE;
         }
+        let _held = loader::hold();
         let base = call(SYS_LIBRARY, 0, name as u64, narrow_len(name) as u64);
         if base == 0 {
             say_missing(b"no library ", name);
             set_error(ERROR_MOD_NOT_FOUND);
             return core::ptr::null_mut();
         }
-        if !started_before(base) {
-            for i in 0..MAX_RUNTIME {
-                let slot = (&raw mut RUNTIME_STARTED as *mut u64).add(i);
-                if slot.read() == 0 {
-                    slot.write(base);
-                    break;
-                }
-            }
-            let entry = entry_of(base);
-            if entry != 0 {
-                let f: DllMain = core::mem::transmute(entry);
-                if f(base, DLL_PROCESS_ATTACH, 1) == 0 {
-                    set_error(1114); // ERROR_DLL_INIT_FAILED
-                    return core::ptr::null_mut();
-                }
-            }
+        if loader::start_pending().is_some() {
+            set_error(1114); // ERROR_DLL_INIT_FAILED
+            return core::ptr::null_mut();
         }
         base as Handle
     }

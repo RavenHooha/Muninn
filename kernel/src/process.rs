@@ -307,8 +307,13 @@ impl Module {
     }
 }
 
-/// Sixteen, which is the same limit the loader's own table uses.
-pub const MAX_MODULES: usize = 16;
+/// Sixty-four, which is the same limit the shim's own table uses.
+///
+/// It was sixteen, which a program with a C runtime and a window already
+/// half-fills - and DXVK brings its own two libraries plus everything they
+/// import from. A table that silently stops recording is a library whose
+/// faults cannot be walked, which is worse than a larger table.
+pub const MAX_MODULES: usize = 64;
 
 /// Which image an address is in, for the process that is running.
 ///
@@ -343,8 +348,25 @@ pub struct Process {
     pub space: AddressSpace,
     /// How much of its heap it has been handed.
     pub heap_used: AtomicU64,
-    /// How many extra thread stacks have been handed out.
+    /// Which thread slots are in use, one bit each: bit zero is the main
+    /// thread and the rest are threads the program created. A slot is a
+    /// thread block, its thread-local storage and its stack - see
+    /// `user::PE_THREADS`.
     pub threads_used: AtomicU64,
+    /// What every thread slot has mapped and what implicit thread-local
+    /// storage the process's modules ask for. Behind one lock because a
+    /// library loaded at run time has to add a block to every live
+    /// thread, and a thread being created at the same moment has to come
+    /// out with that block too, not without it.
+    pub thread_slots: spin::Mutex<crate::user::ThreadSlots>,
+    /// How much stack the program's image asks for, which is what a
+    /// thread created with a stack size of zero gets.
+    pub stack_reserve: u64,
+    /// How much of the library region has been handed out. Libraries
+    /// placed at startup take the first run of it and libraries loaded
+    /// later take what follows, so every library is in the one region
+    /// and nothing a library needs comes out of the program's heap.
+    pub dll_used: AtomicU64,
     /// What each of this program's descriptors refers to.
     ///
     /// A descriptor is a small number and a handle is what it stands
@@ -494,6 +516,9 @@ impl Process {
             entry_arg: 0,
             heap_used: AtomicU64::new(0),
             threads_used: AtomicU64::new(0),
+            thread_slots: spin::Mutex::new(crate::user::ThreadSlots::new()),
+            stack_reserve: 0,
+            dll_used: AtomicU64::new(0),
             views_used: AtomicU64::new(0),
             alloc_used: AtomicU64::new(0),
             std_in: 0,
