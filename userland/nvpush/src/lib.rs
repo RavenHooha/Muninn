@@ -196,6 +196,37 @@ pub mod gpfifo {
         gr_clear_as(class_engine_id, target, GR_FORMAT_A8R8G8B8, clip, rgba, semaphore_va, payload)
     }
 
+    /// `NVC797_LINE_LENGTH_IN`, then LINE_COUNT, OFFSET_OUT_UPPER and
+    /// OFFSET_OUT: the 3D engine's inline-to-memory transfer, and its
+    /// `LAUNCH_DMA` with `LOAD_INLINE_DATA` right behind.
+    pub const GR_LINE_LENGTH_IN: u32 = 0x0180;
+    pub const GR_LAUNCH_DMA: u32 = 0x01b0;
+    /// LAUNCH_DMA: a pitch destination (bit 0), COMPLETION_TYPE
+    /// FLUSH_ONLY (1 in 5:4) - NVK's vkCmdUpdateBuffer.
+    pub const GR_LAUNCH_DMA_PITCH_FLUSH: u32 = 1 | (1 << 4);
+
+    /// Words written to memory by the 3D engine itself, in stream order
+    /// with its draws: the words follow the launch under one
+    /// increment-once header, the first to LAUNCH_DMA and the rest to
+    /// LOAD_INLINE_DATA (NVK's vkCmdUpdateBuffer). Cut into launches of
+    /// at most 1024 words, well inside a header's count.
+    pub fn gr_inline_write(class_engine_id: u32, dst_va: u64,
+                           data: &[u32]) -> ::alloc::vec::Vec<u32> {
+        let mut w = ::alloc::vec::Vec::with_capacity(data.len() + 16);
+        w.extend_from_slice(&[header(SET_OBJECT, 1, GR_SUBCHANNEL), class_engine_id,
+                              header(GR_SET_RENDER_ENABLE_OVERRIDE, 1, GR_SUBCHANNEL),
+                              GR_OVERRIDE_ALWAYS]);
+        for (k, chunk) in data.chunks(1024).enumerate() {
+            let va = dst_va + k as u64 * 4096;
+            w.extend_from_slice(&[header(GR_LINE_LENGTH_IN, 4, GR_SUBCHANNEL),
+                                  chunk.len() as u32 * 4, 1, (va >> 32) as u32, va as u32,
+                                  header_once(GR_LAUNCH_DMA, 1 + chunk.len() as u32, GR_SUBCHANNEL),
+                                  GR_LAUNCH_DMA_PITCH_FLUSH]);
+            w.extend_from_slice(chunk);
+        }
+        w
+    }
+
     /// The same clear of a target in another colour format
     /// (`GR_FORMAT_*`): the clear values are the components R, G, B, A,
     /// whatever order the format keeps them in memory.
@@ -1644,6 +1675,27 @@ t.blend.emit(&mut m);
                 std::assert!(!s.contains(&header(DRAW_VERTEX_ARRAY_BEGIN_END_A, 2, GR_SUBCHANNEL)));
                 let i = at(GR_SET_COLOR_TARGET, 9);
                 std::assert_eq!(s[i + 4], super::super::GR_FORMAT_A8B8G8R8);
+            }
+
+            /// The inline write: the launch and its data under one
+            /// increment-once header, 1024 words a launch.
+            #[test]
+            fn an_inline_write_is_cut_into_launches() {
+                use super::super::{gr_inline_write, header_once, GR_LAUNCH_DMA,
+                                   GR_LAUNCH_DMA_PITCH_FLUSH, GR_LINE_LENGTH_IN};
+                let data: std::vec::Vec<u32> = (0..1500).collect();
+                let w = gr_inline_write(0xc797, 0x10_0000_0000, &data);
+                std::assert_eq!(&w[4..11], &[header(GR_LINE_LENGTH_IN, 4, GR_SUBCHANNEL), 4096, 1,
+                                             0x10, 0, header_once(GR_LAUNCH_DMA, 1025, GR_SUBCHANNEL),
+                                             GR_LAUNCH_DMA_PITCH_FLUSH]);
+                std::assert_eq!(w[11], 0);
+                let second = 11 + 1024;
+                std::assert_eq!(&w[second..second + 7], &[header(GR_LINE_LENGTH_IN, 4, GR_SUBCHANNEL),
+                                                          476 * 4, 1, 0x10, 4096,
+                                                          header_once(GR_LAUNCH_DMA, 477, GR_SUBCHANNEL),
+                                                          GR_LAUNCH_DMA_PITCH_FLUSH]);
+                std::assert_eq!(w.len(), second + 7 + 476);
+                std::assert_eq!(*w.last().unwrap(), 1499);
             }
 
             #[test]

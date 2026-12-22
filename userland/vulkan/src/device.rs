@@ -3,18 +3,20 @@
 
 use crate::image::{Pool, POOL_ENTRIES};
 use crate::instance::Callbacks;
-use crate::{handle, log, muninn_gpu, object, op, release, REFUSED};
+use crate::{handle, log, muninn_gpu, object, op, release, Lock, REFUSED};
 use alloc::vec::Vec;
 use ash::vk;
 use core::ffi::c_void;
 
 /// Pushbuffer slots a submission's words are copied into: the card
 /// reads them from there. A slot is reused only once its fence has
-/// passed.
+/// passed; a submission larger than a slot takes several, cut between
+/// recorded commands.
 const SLOTS: usize = 8;
-const SLOT_BYTES: u64 = 64 * 1024;
-/// Card memory for shader code, bump-allocated by pipelines.
-const CODE_BYTES: u64 = 256 * 1024;
+const SLOT_BYTES: u64 = 256 * 1024;
+/// Card memory for shader code, a chunk at a time, bump-allocated by
+/// pipelines; a full chunk is followed by another.
+const CODE_BYTES: u64 = 1024 * 1024;
 
 pub struct Device {
     /// SET_OBJECT's values for the 3D engine and the copy engine; the
@@ -27,11 +29,15 @@ pub struct Device {
     ring: (u64, u64),
     ring_fences: [u32; SLOTS],
     next_slot: usize,
-    pub code: (u64, u64),
-    pub code_used: u64,
+    /// The chunk shader code is placed in now, and how much of it is used.
+    code: (u64, u64),
+    code_used: u64,
     /// The texture header and sampler pools every draw names.
     pub tic: Pool,
     pub tsc: Pool,
+    /// Held while the code chunk or the pools change: DXVK makes
+    /// pipelines, views and samplers on several threads at once.
+    pub lock: Lock,
     pub queue: Queue,
     /// The last fence any submission was given.
     pub last: u32,
@@ -83,9 +89,10 @@ pub unsafe extern "system" fn vkCreateDevice(
     };
     let device = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Device {
         gr: ids[0], ce: ids[1], scratch, ring, ring_fences: [0; SLOTS], next_slot: 0,
-        code, code_used: 0, tic: Pool::new(tic), tsc: Pool::new(tsc),
+        code, code_used: 0, tic: Pool::new(tic), tsc: Pool::new(tsc), lock: Lock::new(),
         queue: Queue { device: core::ptr::null_mut() }, last: 0,
     }));
+    unsafe { crate::image::put_null_descriptors(&mut *device) };
     unsafe {
         (*device).queue.device = device;
         *out = vk::Handle::from_raw(device as u64);
@@ -96,6 +103,28 @@ pub unsafe extern "system" fn vkCreateDevice(
 
 pub(crate) unsafe fn device<'a>(d: vk::Device) -> Option<&'a mut Device> {
     unsafe { object::<_, Device>(d) }
+}
+
+impl Device {
+    /// Shader code into card memory, 256-aligned: where it is.
+    pub fn place_code(&mut self, code: &[u8]) -> Option<u64> {
+        let _held = self.lock.hold();
+        let size = code.len() as u64;
+        if size > CODE_BYTES {
+            return None;
+        }
+        let mut at = self.code_used.next_multiple_of(256);
+        if at + size > CODE_BYTES {
+            // The old chunk stays: pipelines made from it still name it.
+            self.code = card_memory(CODE_BYTES)?;
+            at = 0;
+        }
+        for (i, b) in code.iter().enumerate() {
+            unsafe { core::ptr::write_volatile((self.code.0 + at + i as u64) as *mut u8, *b) };
+        }
+        self.code_used = at + size;
+        Some(self.code.1 + at)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -249,18 +278,86 @@ pub unsafe extern "system" fn vkDestroyBuffer(_d: vk::Device, b: vk::Buffer, _: 
     unsafe { release::<_, Buffer>(b) };
 }
 
+/// A buffer of `size` bytes: 256-aligned, the constant buffer binding
+/// step, in the one memory type.
+fn buffer_requirements(size: u64) -> vk::MemoryRequirements {
+    vk::MemoryRequirements { size: size.next_multiple_of(256), alignment: 256, memory_type_bits: 1 }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkGetBufferMemoryRequirements(
     _d: vk::Device, b: vk::Buffer, out: *mut vk::MemoryRequirements,
 ) {
     unsafe {
         let size = object::<_, Buffer>(b).map(|b| b.size).unwrap_or(0);
-        *out = vk::MemoryRequirements {
-            size: size.next_multiple_of(256),
-            alignment: 256,
-            memory_type_bits: 1,
-        };
+        *out = buffer_requirements(size);
     }
+}
+
+/// The requirements into a VkMemoryRequirements2, and a chained
+/// VkMemoryDedicatedRequirements answered: nothing here wants memory of
+/// its own.
+pub(crate) unsafe fn requirements2(r: vk::MemoryRequirements, out: *mut vk::MemoryRequirements2<'_>) {
+    unsafe {
+        (*out).memory_requirements = r;
+        let mut next = (*out).p_next as *mut vk::BaseOutStructure<'_>;
+        while !next.is_null() {
+            if (*next).s_type == vk::StructureType::MEMORY_DEDICATED_REQUIREMENTS {
+                let d = next as *mut vk::MemoryDedicatedRequirements<'_>;
+                (*d).prefers_dedicated_allocation = vk::FALSE;
+                (*d).requires_dedicated_allocation = vk::FALSE;
+            }
+            next = (*next).p_next;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetBufferMemoryRequirements2(
+    _d: vk::Device, info: *const vk::BufferMemoryRequirementsInfo2<'_>,
+    out: *mut vk::MemoryRequirements2<'_>,
+) {
+    unsafe {
+        let size = object::<_, Buffer>((*info).buffer).map(|b| b.size).unwrap_or(0);
+        requirements2(buffer_requirements(size), out);
+    }
+}
+
+/// A buffer's requirements before it is made: they depend on its size
+/// alone.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetDeviceBufferMemoryRequirements(
+    _d: vk::Device, info: *const vk::DeviceBufferMemoryRequirements<'_>,
+    out: *mut vk::MemoryRequirements2<'_>,
+) {
+    unsafe {
+        let size = (*info).p_create_info.as_ref().map(|c| c.size).unwrap_or(0);
+        requirements2(buffer_requirements(size), out);
+    }
+}
+
+/// A buffer's device address is its card address: the program and the
+/// card share one address space per channel, so it is what a shader
+/// would read through.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetBufferDeviceAddress(
+    _d: vk::Device, info: *const vk::BufferDeviceAddressInfo<'_>,
+) -> vk::DeviceAddress {
+    unsafe { object::<_, Buffer>((*info).buffer).map(|b| b.gpu).unwrap_or(0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkBindBufferMemory2(
+    d: vk::Device, count: u32, infos: *const vk::BindBufferMemoryInfo<'_>,
+) -> vk::Result {
+    for i in 0..count as usize {
+        let b = unsafe { &*infos.add(i) };
+        let r = unsafe { vkBindBufferMemory(d, b.buffer, b.memory, b.memory_offset) };
+        if r != vk::Result::SUCCESS {
+            return r;
+        }
+    }
+    vk::Result::SUCCESS
 }
 
 #[unsafe(no_mangle)]
@@ -342,17 +439,91 @@ pub unsafe extern "system" fn vkGetFenceStatus(_d: vk::Device, f: vk::Fence) -> 
     }
 }
 
-/// Semaphores order work between queues and the swapchain. There is one
-/// queue, which runs in order, and acquire and present wait in the
-/// kernel - so a semaphore here has nothing to carry yet.
-pub struct Semaphore;
+// ---- semaphores ---------------------------------------------------------
+
+/// A semaphore. A binary one orders work between queues and the
+/// swapchain; there is one queue, which runs in order, and acquire and
+/// present wait in the kernel, so a binary semaphore has nothing to
+/// carry yet.
+///
+/// A timeline semaphore is a counter, and on one in-order queue a
+/// submission's signal is the fence number the kernel gave it: the
+/// counter reaches a value when that fence passes. So the semaphore
+/// keeps the value it is known to have reached, and the (value, fence)
+/// pairs of submissions not yet seen to finish. A wait in a submission
+/// for a value a submission before it signals needs nothing - the queue
+/// runs in order; a wait for a value only the host will signal is
+/// waited for on the processor before the words go down.
+///
+/// DXVK reads and waits on counters from other threads while its
+/// submission thread adds to them, hence the lock.
+pub struct Semaphore {
+    timeline: bool,
+    lock: Lock,
+    reached: u64,
+    pending: Vec<(u64, u32)>,
+}
+
+impl Semaphore {
+    /// The counter now: what has been reached, with every pending
+    /// signal whose fence has passed taken in.
+    fn value(&mut self) -> u64 {
+        let _held = self.lock.hold();
+        let mut i = 0;
+        while i < self.pending.len() {
+            let (value, seq) = self.pending[i];
+            if wait_for(seq, 0) {
+                self.reached = self.reached.max(value);
+                self.pending.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.reached
+    }
+
+    /// The fence of the earliest pending submission that brings the
+    /// counter to `value`, if one has been submitted.
+    fn fence_for(&mut self, value: u64) -> Option<u32> {
+        let _held = self.lock.hold();
+        self.pending.iter().filter(|p| p.0 >= value).map(|p| p.1).min()
+    }
+
+    fn signal_at(&mut self, value: u64, seq: u32) {
+        let _held = self.lock.hold();
+        self.pending.push((value, seq));
+    }
+
+    fn signal_now(&mut self, value: u64) {
+        let _held = self.lock.hold();
+        self.reached = self.reached.max(value);
+    }
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn Sleep(ms: u32);
+    fn GetTickCount() -> u32;
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCreateSemaphore(
-    _d: vk::Device, _info: *const vk::SemaphoreCreateInfo<'_>, _: *const Callbacks,
+    _d: vk::Device, info: *const vk::SemaphoreCreateInfo<'_>, _: *const Callbacks,
     out: *mut vk::Semaphore,
 ) -> vk::Result {
-    unsafe { *out = handle(Semaphore) };
+    let (mut timeline, mut initial) = (false, 0);
+    unsafe {
+        let mut next = (*info).p_next as *const vk::BaseInStructure<'_>;
+        while !next.is_null() {
+            if (*next).s_type == vk::StructureType::SEMAPHORE_TYPE_CREATE_INFO {
+                let t = &*(next as *const vk::SemaphoreTypeCreateInfo<'_>);
+                timeline = t.semaphore_type == vk::SemaphoreType::TIMELINE;
+                initial = t.initial_value;
+            }
+            next = (*next).p_next;
+        }
+        *out = handle(Semaphore { timeline, lock: Lock::new(), reached: initial, pending: Vec::new() });
+    }
     vk::Result::SUCCESS
 }
 
@@ -361,15 +532,105 @@ pub unsafe extern "system" fn vkDestroySemaphore(_d: vk::Device, s: vk::Semaphor
     unsafe { release::<_, Semaphore>(s) };
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetSemaphoreCounterValue(
+    _d: vk::Device, s: vk::Semaphore, out: *mut u64,
+) -> vk::Result {
+    match unsafe { object::<_, Semaphore>(s) } {
+        Some(sem) => {
+            unsafe { *out = sem.value() };
+            vk::Result::SUCCESS
+        }
+        None => vk::Result::ERROR_DEVICE_LOST,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkSignalSemaphore(
+    _d: vk::Device, info: *const vk::SemaphoreSignalInfo<'_>,
+) -> vk::Result {
+    match unsafe { object::<_, Semaphore>((*info).semaphore) } {
+        Some(sem) => {
+            sem.signal_now(unsafe { (*info).value });
+            vk::Result::SUCCESS
+        }
+        None => vk::Result::ERROR_DEVICE_LOST,
+    }
+}
+
+/// Milliseconds left of a timeout given in nanoseconds, from a start
+/// tick; None when it has run out. `u64::MAX` never runs out.
+fn left(timeout_ns: u64, start: u32) -> Option<u64> {
+    if timeout_ns == u64::MAX {
+        return Some(u64::MAX);
+    }
+    let spent = unsafe { GetTickCount() }.wrapping_sub(start) as u64;
+    (timeout_ns / 1_000_000).checked_sub(spent).filter(|ms| *ms > 0)
+}
+
+/// Wait for a semaphore to reach a value: on the fence of the
+/// submission that brings it there, or - when none has been submitted
+/// yet, the value being another thread's to signal - a millisecond at
+/// a time. False if the timeout came first.
+fn wait_value(sem: &mut Semaphore, value: u64, timeout_ns: u64, start: u32) -> bool {
+    loop {
+        if sem.value() >= value {
+            return true;
+        }
+        let Some(ms) = left(timeout_ns, start) else { return false };
+        match sem.fence_for(value) {
+            Some(seq) => {
+                let ns = if ms == u64::MAX { u64::MAX } else { ms.saturating_mul(1_000_000) };
+                if !wait_for(seq, ns) {
+                    return false;
+                }
+            }
+            None => unsafe { Sleep(1) },
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkWaitSemaphores(
+    _d: vk::Device, info: *const vk::SemaphoreWaitInfo<'_>, timeout: u64,
+) -> vk::Result {
+    let info = unsafe { &*info };
+    let start = unsafe { GetTickCount() };
+    let any = info.flags.contains(vk::SemaphoreWaitFlags::ANY);
+    let n = info.semaphore_count as usize;
+    let get = |i: usize| unsafe {
+        (object::<_, Semaphore>(*info.p_semaphores.add(i)), *info.p_values.add(i))
+    };
+    if !any {
+        for i in 0..n {
+            if let (Some(sem), value) = get(i) {
+                if !wait_value(sem, value, timeout, start) {
+                    return vk::Result::TIMEOUT;
+                }
+            }
+        }
+        return vk::Result::SUCCESS;
+    }
+    loop {
+        for i in 0..n {
+            if let (Some(sem), value) = get(i) {
+                if sem.value() >= value {
+                    return vk::Result::SUCCESS;
+                }
+            }
+        }
+        if left(timeout, start).is_none() {
+            return vk::Result::TIMEOUT;
+        }
+        unsafe { Sleep(1) };
+    }
+}
+
 // ---- submission ---------------------------------------------------------
 
 /// Words onto the card: copied into a pushbuffer slot it can read, then
 /// submitted. The fence number comes back.
-pub(crate) fn submit_words(dev: &mut Device, words: &[u32]) -> Option<u32> {
-    if words.len() as u64 * 4 > SLOT_BYTES {
-        log!("vulkan: a submission of {} words is larger than a slot", words.len());
-        return None;
-    }
+fn submit_slot(dev: &mut Device, words: &[u32]) -> Option<u32> {
     let slot = dev.next_slot;
     dev.next_slot = (slot + 1) % SLOTS;
     if !wait_for(dev.ring_fences[slot], u64::MAX) {
@@ -389,27 +650,151 @@ pub(crate) fn submit_words(dev: &mut Device, words: &[u32]) -> Option<u32> {
     Some(seq as u32)
 }
 
+/// Pieces of words, each never cut, packed into as few slots as they
+/// fit in and submitted in order; the queue runs them in order, so the
+/// last fence is the fence of them all.
+pub(crate) fn submit_pieces(dev: &mut Device, pieces: &[&[u32]]) -> Option<u32> {
+    let room = (SLOT_BYTES / 4) as usize;
+    let mut words: Vec<u32> = Vec::new();
+    let mut seq = None;
+    for piece in pieces {
+        if piece.len() > room {
+            log!("vulkan: one command of {} words is larger than a pushbuffer slot", piece.len());
+            return None;
+        }
+        if words.len() + piece.len() > room {
+            seq = Some(submit_slot(dev, &words)?);
+            words.clear();
+        }
+        words.extend_from_slice(piece);
+    }
+    if !words.is_empty() || seq.is_none() {
+        seq = Some(submit_slot(dev, &words)?);
+    }
+    seq
+}
+
+pub(crate) fn submit_words(dev: &mut Device, words: &[u32]) -> Option<u32> {
+    submit_pieces(dev, &[words])
+}
+
+/// One submission's work, however the program described it.
+struct Work<'a> {
+    buffers: Vec<&'a crate::cmd::CommandBuffer>,
+    /// Timeline waits and signals: (semaphore, value).
+    waits: Vec<(&'a mut Semaphore, u64)>,
+    signals: Vec<(&'a mut Semaphore, u64)>,
+}
+
+/// Waits honoured, the command buffers' words down in order (behind
+/// the cache invalidation every submission begins with: what the
+/// program wrote into memory before submitting is what the card reads),
+/// signals recorded against the fence, the fence given it.
+fn submit(dev: &mut Device, work: Vec<Work<'_>>, fence: vk::Fence) -> vk::Result {
+    let start = unsafe { GetTickCount() };
+    let head = nvpush::gpfifo::draw::invalidate_caches_no_wfi(dev.gr);
+    let mut last = None;
+    for w in work {
+        for (sem, value) in w.waits {
+            if sem.fence_for(value).is_none() && !wait_value(sem, value, u64::MAX, start) {
+                return vk::Result::ERROR_DEVICE_LOST;
+            }
+        }
+        let mut pieces: Vec<&[u32]> = Vec::new();
+        pieces.push(&head);
+        for b in &w.buffers {
+            b.pieces(&mut pieces);
+        }
+        let Some(seq) = submit_pieces(dev, &pieces) else { return vk::Result::ERROR_DEVICE_LOST };
+        for (sem, value) in w.signals {
+            sem.signal_at(value, seq);
+        }
+        last = Some(seq);
+    }
+    let seq = match last {
+        Some(s) => s,
+        None => match submit_words(dev, &head) {
+            Some(s) => s,
+            None => return vk::Result::ERROR_DEVICE_LOST,
+        },
+    };
+    if let Some(f) = unsafe { object::<_, Fence>(fence) } {
+        f.seq = seq;
+    }
+    vk::Result::SUCCESS
+}
+
+/// A timeline semaphore of a list, with its value; binary ones carry
+/// nothing (see `Semaphore`).
+unsafe fn timeline<'a>(s: vk::Semaphore, value: u64) -> Option<(&'a mut Semaphore, u64)> {
+    let sem = unsafe { object::<_, Semaphore>(s) }?;
+    sem.timeline.then_some((sem, value))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkQueueSubmit(
     q: vk::Queue, count: u32, submits: *const vk::SubmitInfo<'_>, fence: vk::Fence,
 ) -> vk::Result {
     let Some(dev) = (unsafe { queue_device(q) }) else { return vk::Result::ERROR_DEVICE_LOST };
-    // What the program wrote into memory before submitting is what the
-    // card reads: a submission begins with the 3D engine's texture and
-    // constant caches dropped.
-    let mut words: Vec<u32> = nvpush::gpfifo::draw::invalidate_caches_no_wfi(dev.gr).to_vec();
+    let mut work = Vec::new();
     for i in 0..count as usize {
         let s = unsafe { &*submits.add(i) };
-        for j in 0..s.command_buffer_count as usize {
-            let cb = unsafe { *s.p_command_buffers.add(j) };
-            if let Some(b) = unsafe { object::<_, crate::cmd::CommandBuffer>(cb) } {
-                words.extend_from_slice(&b.words);
+        // Timeline values ride in a chained VkTimelineSemaphoreSubmitInfo.
+        let mut values: Option<&vk::TimelineSemaphoreSubmitInfo<'_>> = None;
+        let mut next = s.p_next as *const vk::BaseInStructure<'_>;
+        while !next.is_null() {
+            unsafe {
+                if (*next).s_type == vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO {
+                    values = Some(&*(next as *const vk::TimelineSemaphoreSubmitInfo<'_>));
+                }
+                next = (*next).p_next;
             }
         }
+        let value = |list: *const u64, n: u32, k: usize| -> u64 {
+            if list.is_null() || k >= n as usize { 0 } else { unsafe { *list.add(k) } }
+        };
+        let mut w = Work { buffers: Vec::new(), waits: Vec::new(), signals: Vec::new() };
+        for k in 0..s.wait_semaphore_count as usize {
+            let v = values.map(|t| value(t.p_wait_semaphore_values, t.wait_semaphore_value_count, k)).unwrap_or(0);
+            w.waits.extend(unsafe { timeline(*s.p_wait_semaphores.add(k), v) });
+        }
+        for k in 0..s.signal_semaphore_count as usize {
+            let v = values.map(|t| value(t.p_signal_semaphore_values, t.signal_semaphore_value_count, k)).unwrap_or(0);
+            w.signals.extend(unsafe { timeline(*s.p_signal_semaphores.add(k), v) });
+        }
+        for j in 0..s.command_buffer_count as usize {
+            let cb = unsafe { *s.p_command_buffers.add(j) };
+            w.buffers.extend(unsafe { object::<_, crate::cmd::CommandBuffer>(cb) }.map(|b| &*b));
+        }
+        work.push(w);
     }
-    let Some(seq) = submit_words(dev, &words) else { return vk::Result::ERROR_DEVICE_LOST };
-    if let Some(f) = unsafe { object::<_, Fence>(fence) } {
-        f.seq = seq;
+    submit(dev, work, fence)
+}
+
+/// Synchronization 2's submit - DXVK's only one. Stage masks mean
+/// nothing to an in-order queue; device indices nothing with one device.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkQueueSubmit2(
+    q: vk::Queue, count: u32, submits: *const vk::SubmitInfo2<'_>, fence: vk::Fence,
+) -> vk::Result {
+    let Some(dev) = (unsafe { queue_device(q) }) else { return vk::Result::ERROR_DEVICE_LOST };
+    let mut work = Vec::new();
+    for i in 0..count as usize {
+        let s = unsafe { &*submits.add(i) };
+        let mut w = Work { buffers: Vec::new(), waits: Vec::new(), signals: Vec::new() };
+        for k in 0..s.wait_semaphore_info_count as usize {
+            let x = unsafe { &*s.p_wait_semaphore_infos.add(k) };
+            w.waits.extend(unsafe { timeline(x.semaphore, x.value) });
+        }
+        for k in 0..s.signal_semaphore_info_count as usize {
+            let x = unsafe { &*s.p_signal_semaphore_infos.add(k) };
+            w.signals.extend(unsafe { timeline(x.semaphore, x.value) });
+        }
+        for j in 0..s.command_buffer_info_count as usize {
+            let cb = unsafe { (*s.p_command_buffer_infos.add(j)).command_buffer };
+            w.buffers.extend(unsafe { object::<_, crate::cmd::CommandBuffer>(cb) }.map(|b| &*b));
+        }
+        work.push(w);
     }
-    vk::Result::SUCCESS
+    submit(dev, work, fence)
 }

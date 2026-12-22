@@ -1,6 +1,8 @@
 //! The instance and the one physical device: what the card says it is.
 
-use crate::{enumerate, handle, log, name, release};
+use crate::image::POOL_ENTRIES;
+use crate::{enumerate, format, handle, log, name, release};
+use nvpush::gpfifo::draw;
 use ash::vk;
 use core::ffi::c_char;
 
@@ -74,33 +76,111 @@ pub unsafe extern "system" fn vkEnumeratePhysicalDevices(
     unsafe { enumerate(&[physical()], count, out) }
 }
 
+/// The limits, each what the driver can meet today - not the card's,
+/// where the driver does less. Descriptor counts follow from how sets
+/// are held (`descriptor`): a set is one constant buffer of at most 64
+/// KiB, four sets are bound (constant buffers 1 to 4), and uniform
+/// buffers take constant buffers 5 to 15 - eleven, one short of the
+/// twelve Vulkan's minimum asks, which DXVK reads and packs into.
+fn limits() -> vk::PhysicalDeviceLimits {
+    let mut l = vk::PhysicalDeviceLimits::default();
+    l.max_image_dimension1_d = 16384;
+    l.max_image_dimension2_d = 16384;
+    l.max_image_dimension3_d = 2048;
+    l.max_image_dimension_cube = 16384;
+    l.max_image_array_layers = 2048;
+    l.max_texel_buffer_elements = 1 << 27;
+    l.max_uniform_buffer_range = 65536;
+    l.max_storage_buffer_range = u32::MAX;
+    l.max_push_constants_size = 256;
+    l.max_memory_allocation_count = 4096;
+    l.max_sampler_allocation_count = POOL_ENTRIES - 1;
+    l.buffer_image_granularity = 4096;
+    l.max_bound_descriptor_sets = draw::SETS as u32;
+    // A sampler or an image is a word of a set, so 16384 fit in one;
+    // a buffer sixteen bytes, 4096.
+    l.max_per_stage_descriptor_samplers = 16384;
+    l.max_per_stage_descriptor_uniform_buffers = draw::BUFFERS as u32;
+    l.max_per_stage_descriptor_storage_buffers = 4096;
+    l.max_per_stage_descriptor_sampled_images = 16384;
+    l.max_per_stage_descriptor_storage_images = 4096;
+    l.max_per_stage_descriptor_input_attachments = 0;
+    l.max_per_stage_resources = 16384;
+    l.max_descriptor_set_samplers = 16384;
+    l.max_descriptor_set_uniform_buffers = draw::BUFFERS as u32;
+    l.max_descriptor_set_uniform_buffers_dynamic = draw::BUFFERS as u32;
+    l.max_descriptor_set_storage_buffers = 4096;
+    l.max_descriptor_set_storage_buffers_dynamic = 4096;
+    l.max_descriptor_set_sampled_images = 16384;
+    l.max_descriptor_set_storage_images = 4096;
+    l.max_descriptor_set_input_attachments = 0;
+    l.max_vertex_input_attributes = draw::ATTRIBUTES as u32;
+    l.max_vertex_input_bindings = draw::STREAMS as u32;
+    l.max_vertex_input_attribute_offset = 2047;
+    l.max_vertex_input_binding_stride = 2048;
+    l.max_vertex_output_components = 128;
+    l.max_fragment_input_components = 128;
+    l.max_fragment_output_attachments = 1;
+    l.max_fragment_combined_output_resources = 1;
+    l.max_compute_shared_memory_size = 49152;
+    l.max_compute_work_group_count = [65535; 3];
+    l.max_compute_work_group_invocations = 1024;
+    l.max_compute_work_group_size = [1024, 1024, 64];
+    l.sub_pixel_precision_bits = 8;
+    l.sub_texel_precision_bits = 8;
+    l.mipmap_precision_bits = 8;
+    l.max_draw_indexed_index_value = u32::MAX;
+    l.max_draw_indirect_count = 1;
+    l.max_sampler_lod_bias = 15.0;
+    l.max_sampler_anisotropy = 16.0;
+    l.max_viewports = 16;
+    l.max_viewport_dimensions = [16384, 16384];
+    l.viewport_bounds_range = [-32768.0, 32767.0];
+    l.viewport_sub_pixel_bits = 8;
+    l.min_memory_map_alignment = 4096;
+    l.min_texel_buffer_offset_alignment = 16;
+    l.min_uniform_buffer_offset_alignment = 256;
+    l.min_storage_buffer_offset_alignment = 16;
+    l.min_texel_offset = -8;
+    l.max_texel_offset = 7;
+    l.min_texel_gather_offset = -32;
+    l.max_texel_gather_offset = 31;
+    l.min_interpolation_offset = -0.5;
+    l.max_interpolation_offset = 0.4375;
+    l.sub_pixel_interpolation_offset_bits = 4;
+    l.max_framebuffer_width = 16384;
+    l.max_framebuffer_height = 16384;
+    l.max_framebuffer_layers = 1;
+    l.framebuffer_color_sample_counts = vk::SampleCountFlags::TYPE_1;
+    l.framebuffer_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
+    l.framebuffer_stencil_sample_counts = vk::SampleCountFlags::TYPE_1;
+    l.framebuffer_no_attachments_sample_counts = vk::SampleCountFlags::TYPE_1;
+    l.max_color_attachments = 1;
+    l.sampled_image_color_sample_counts = vk::SampleCountFlags::TYPE_1;
+    l.sampled_image_integer_sample_counts = vk::SampleCountFlags::TYPE_1;
+    l.sampled_image_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
+    l.sampled_image_stencil_sample_counts = vk::SampleCountFlags::TYPE_1;
+    l.storage_image_sample_counts = vk::SampleCountFlags::TYPE_1;
+    l.max_sample_mask_words = 1;
+    l.timestamp_compute_and_graphics = vk::FALSE;
+    l.timestamp_period = 1.0;
+    l.max_clip_distances = 8;
+    l.max_cull_distances = 8;
+    l.max_combined_clip_and_cull_distances = 8;
+    l.discrete_queue_priorities = 2;
+    l.point_size_range = [1.0, 1.0];
+    l.line_width_range = [1.0, 1.0];
+    l.point_size_granularity = 0.0;
+    l.line_width_granularity = 0.0;
+    l.strict_lines = vk::FALSE;
+    l.standard_sample_locations = vk::TRUE;
+    l.optimal_buffer_copy_offset_alignment = 256;
+    l.optimal_buffer_copy_row_pitch_alignment = 256;
+    l.non_coherent_atom_size = 64;
+    l
+}
+
 fn properties() -> vk::PhysicalDeviceProperties {
-    let mut limits = vk::PhysicalDeviceLimits::default();
-    limits.max_image_dimension2_d = 16384;
-    limits.max_viewports = 16;
-    limits.max_viewport_dimensions = [16384, 16384];
-    limits.viewport_bounds_range = [-32768.0, 32767.0];
-    limits.max_framebuffer_width = 16384;
-    limits.max_framebuffer_height = 16384;
-    limits.max_framebuffer_layers = 1;
-    limits.max_color_attachments = 1;
-    limits.max_vertex_input_attributes = 16;
-    limits.max_vertex_input_bindings = 1;
-    limits.max_vertex_input_attribute_offset = 2047;
-    limits.max_vertex_input_binding_stride = 2048;
-    limits.max_memory_allocation_count = 4096;
-    limits.max_bound_descriptor_sets = 4;
-    limits.max_push_constants_size = 256;
-    limits.min_memory_map_alignment = 4096;
-    limits.non_coherent_atom_size = 64;
-    limits.buffer_image_granularity = 4096;
-    limits.optimal_buffer_copy_offset_alignment = 256;
-    limits.optimal_buffer_copy_row_pitch_alignment = 256;
-    limits.min_uniform_buffer_offset_alignment = 256;
-    limits.min_storage_buffer_offset_alignment = 16;
-    limits.timestamp_period = 1.0;
-    limits.framebuffer_color_sample_counts = vk::SampleCountFlags::TYPE_1;
-    limits.sampled_image_color_sample_counts = vk::SampleCountFlags::TYPE_1;
     vk::PhysicalDeviceProperties {
         api_version: API,
         driver_version: vk::make_api_version(0, 0, 1, 0),
@@ -108,8 +188,138 @@ fn properties() -> vk::PhysicalDeviceProperties {
         device_id: 0x2520,
         device_type: vk::PhysicalDeviceType::DISCRETE_GPU,
         device_name: name(b"NVIDIA GA106 (Muninn)"),
-        limits,
+        pipeline_cache_uuid: *b"Muninn-vk-0.1.0\0",
+        limits: limits(),
         ..Default::default()
+    }
+}
+
+/// The driver's identity for Vulkan 1.2. DXVK keys its workarounds on
+/// the driver ID: NVIDIA's own and NVK's switch on paths this driver
+/// does not have (descriptor heaps and buffers among them), so the ID
+/// is one DXVK has no case for - CoreAVI's, a safety-critical embedded
+/// driver that will never be a DXVK target. The name says what it is.
+pub(crate) const DRIVER_ID: vk::DriverId = vk::DriverId::COREAVI_PROPRIETARY;
+
+/// Writes `value` over the structure at `at`, keeping its place in the
+/// chain.
+unsafe fn fill<T: Copy>(at: *mut vk::BaseOutStructure<'_>, value: T) {
+    unsafe {
+        let next = (*at).p_next;
+        *(at as *mut T) = value;
+        (*at).p_next = next;
+    }
+}
+
+/// Every structure of a properties chain the driver knows, filled; the
+/// rest left as they were.
+unsafe fn fill_properties(mut next: *mut vk::BaseOutStructure<'_>) {
+    use vk::StructureType as S;
+    unsafe {
+        while !next.is_null() {
+            match (*next).s_type {
+                S::PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES => fill(next, vk::PhysicalDeviceVulkan11Properties {
+                    device_uuid: *b"Muninn-GA106-gpu",
+                    driver_uuid: *b"Muninn-vulkan-01",
+                    device_luid_valid: vk::FALSE,
+                    subgroup_size: 32,
+                    // Subgroup operations are not compiled: a shader that
+                    // uses one is refused by the compiler, by name.
+                    subgroup_supported_stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC,
+                    point_clipping_behavior: vk::PointClippingBehavior::ALL_CLIP_PLANES,
+                    max_multiview_view_count: 1,
+                    max_multiview_instance_index: 0,
+                    max_per_set_descriptors: 16384,
+                    max_memory_allocation_size: 1 << 30,
+                    ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => fill(next, vk::PhysicalDeviceVulkan12Properties {
+                    driver_id: DRIVER_ID,
+                    driver_name: name(b"Muninn"),
+                    driver_info: name(b"Muninn's own Vulkan driver and shader compiler"),
+                    conformance_version: vk::ConformanceVersion { major: 0, minor: 0, subminor: 0, patch: 0 },
+                    // Float controls: rounding is to nearest even, the
+                    // hardware's default and the compiler's only mode;
+                    // signed zeros, infinities and NaNs are kept when a
+                    // shader asks (the compiler's `exact`). Denormals are
+                    // left to the hardware, so neither is promised.
+                    denorm_behavior_independence: vk::ShaderFloatControlsIndependence::ALL,
+                    rounding_mode_independence: vk::ShaderFloatControlsIndependence::ALL,
+                    shader_signed_zero_inf_nan_preserve_float32: vk::TRUE,
+                    shader_rounding_mode_rte_float32: vk::TRUE,
+                    max_update_after_bind_descriptors_in_all_pools: 1 << 20,
+                    robust_buffer_access_update_after_bind: vk::TRUE,
+                    max_per_stage_descriptor_update_after_bind_samplers: 16384,
+                    max_per_stage_descriptor_update_after_bind_uniform_buffers: draw::BUFFERS as u32,
+                    max_per_stage_descriptor_update_after_bind_storage_buffers: 4096,
+                    max_per_stage_descriptor_update_after_bind_sampled_images: 16384,
+                    max_per_stage_descriptor_update_after_bind_storage_images: 4096,
+                    max_per_stage_update_after_bind_resources: 16384,
+                    max_descriptor_set_update_after_bind_samplers: 16384,
+                    max_descriptor_set_update_after_bind_uniform_buffers: draw::BUFFERS as u32,
+                    max_descriptor_set_update_after_bind_uniform_buffers_dynamic: draw::BUFFERS as u32,
+                    max_descriptor_set_update_after_bind_storage_buffers: 4096,
+                    max_descriptor_set_update_after_bind_storage_buffers_dynamic: 4096,
+                    max_descriptor_set_update_after_bind_sampled_images: 16384,
+                    max_descriptor_set_update_after_bind_storage_images: 4096,
+                    supported_depth_resolve_modes: vk::ResolveModeFlags::NONE,
+                    supported_stencil_resolve_modes: vk::ResolveModeFlags::NONE,
+                    max_timeline_semaphore_value_difference: u64::MAX >> 1,
+                    framebuffer_integer_color_sample_counts: vk::SampleCountFlags::TYPE_1,
+                    ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES => fill(next, vk::PhysicalDeviceVulkan13Properties {
+                    min_subgroup_size: 32,
+                    max_subgroup_size: 32,
+                    max_compute_workgroup_subgroups: 32,
+                    required_subgroup_size_stages: vk::ShaderStageFlags::COMPUTE,
+                    max_inline_uniform_block_size: 256,
+                    max_per_stage_descriptor_inline_uniform_blocks: 4,
+                    max_per_stage_descriptor_update_after_bind_inline_uniform_blocks: 4,
+                    max_descriptor_set_inline_uniform_blocks: 4,
+                    max_descriptor_set_update_after_bind_inline_uniform_blocks: 4,
+                    max_inline_uniform_total_size: 1024,
+                    storage_texel_buffer_offset_alignment_bytes: 16,
+                    storage_texel_buffer_offset_single_texel_alignment: vk::FALSE,
+                    uniform_texel_buffer_offset_alignment_bytes: 16,
+                    uniform_texel_buffer_offset_single_texel_alignment: vk::FALSE,
+                    max_buffer_size: 1 << 30,
+                    ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_DRIVER_PROPERTIES => fill(next, vk::PhysicalDeviceDriverProperties {
+                    driver_id: DRIVER_ID,
+                    driver_name: name(b"Muninn"),
+                    driver_info: name(b"Muninn's own Vulkan driver and shader compiler"),
+                    ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT => fill(next, vk::PhysicalDeviceRobustness2PropertiesEXT {
+                    // Constant buffers are bound in 256-byte steps; the
+                    // bound size is what out-of-range reads are checked
+                    // against.
+                    robust_storage_buffer_access_size_alignment: 4,
+                    robust_uniform_buffer_access_size_alignment: 256,
+                    ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR => fill(next, vk::PhysicalDeviceMaintenance5PropertiesKHR {
+                    early_fragment_multisample_coverage_after_sample_counting: vk::TRUE,
+                    early_fragment_sample_mask_test_before_sample_counting: vk::TRUE,
+                    depth_stencil_swizzle_one_support: vk::TRUE,
+                    polygon_mode_point_size: vk::TRUE,
+                    non_strict_single_pixel_wide_lines_use_parallelogram: vk::FALSE,
+                    non_strict_wide_lines_use_parallelogram: vk::FALSE,
+                    ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR => fill(next, vk::PhysicalDeviceMaintenance6PropertiesKHR {
+                    block_texel_view_compatible_multiple_layers: vk::FALSE,
+                    max_combined_image_sampler_descriptor_count: 1,
+                    fragment_shading_rate_clamp_combiner_inputs: vk::FALSE,
+                    ..Default::default()
+                }),
+                _ => {}
+            }
+            next = (*next).p_next;
+        }
     }
 }
 
@@ -124,33 +334,180 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties(
 pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
     _p: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceProperties2<'_>,
 ) {
-    unsafe { (*out).properties = properties() };
+    unsafe {
+        (*out).properties = properties();
+        fill_properties((*out).p_next as *mut vk::BaseOutStructure<'_>);
+    }
+}
+
+/// The Vulkan 1.0 features: what DXVK requires, every one. Each is
+/// either done, or a shader or command that needs it is refused loudly -
+/// by the compiler, by pipeline or image creation, or by the stub that
+/// stops the program and names what it called (see `lib.rs`) - so a
+/// program never draws wrongly in silence. Reported but not done yet:
+///
+/// - depthBiasClamp, depthClamp: there is no depth buffer (no depth
+///   format can be made); a pipeline that enables depth says so.
+/// - dualSrcBlend, independentBlend: no blending; a pipeline that blends
+///   says so.
+/// - fillModeNonSolid, sampleRateShading: a pipeline asking says so.
+/// - geometryShader, tessellationShader: such a pipeline is refused.
+/// - imageCubeArray, textureCompressionBC: such an image is refused at
+///   creation (and the formats report no features).
+/// - multiDrawIndirect, drawIndirectFirstInstance, occlusionQueryPrecise:
+///   indirect draws and query pools are stubs that stop the program.
+/// - multiViewport: viewports and scissors past the first are refused
+///   with a line in the log.
+/// - fragmentStoresAndAtomics, shaderClipDistance, shaderCullDistance,
+///   shaderImageGatherExtended, shaderInt64: the compiler refuses a
+///   shader using them, by name.
+/// - samplerAnisotropy: an anisotropic sampler filters linearly, and its
+///   creation says so.
+///
+/// robustBufferAccess is the hardware's: constant buffers and vertex
+/// streams are bound with their sizes and read zeros past them.
+fn features() -> vk::PhysicalDeviceFeatures {
+    let t = vk::TRUE;
+    vk::PhysicalDeviceFeatures {
+        robust_buffer_access: t,
+        full_draw_index_uint32: t,
+        image_cube_array: t,
+        independent_blend: t,
+        geometry_shader: t,
+        tessellation_shader: t,
+        sample_rate_shading: t,
+        dual_src_blend: t,
+        multi_draw_indirect: t,
+        draw_indirect_first_instance: t,
+        depth_clamp: t,
+        depth_bias_clamp: t,
+        fill_mode_non_solid: t,
+        multi_viewport: t,
+        sampler_anisotropy: t,
+        texture_compression_bc: t,
+        occlusion_query_precise: t,
+        fragment_stores_and_atomics: t,
+        shader_image_gather_extended: t,
+        shader_sampled_image_array_dynamic_indexing: t,
+        shader_clip_distance: t,
+        shader_cull_distance: t,
+        shader_int64: t,
+        shader_int16: t,
+        ..Default::default()
+    }
+}
+
+/// The feature chain. Vulkan 1.1 to 1.3, as DXVK requires them; done
+/// unless noted:
+///
+/// - shaderDrawParameters, storageBuffer16BitAccess,
+///   storageBuffer8BitAccess, shaderInt8, inlineUniformBlock: a shader
+///   using them is refused by the compiler (or, for an inline uniform
+///   block, by the layout lacking the binding it reads).
+/// - computeFullSubgroups, subgroupSizeControl,
+///   shaderZeroInitializeWorkgroupMemory: compute pipelines are a stub
+///   that stops the program.
+/// - hostQueryReset: query pools are a stub that stops the program.
+/// - bufferDeviceAddress: the address is the buffer's card address;
+///   a shader reading through one is refused by the compiler.
+///
+/// Descriptor indexing is the way sets are held: a descriptor is words
+/// in memory the card reads when it draws, so a set partially bound reads
+/// the null descriptor (zeros, see `image::NULL`), and one updated after
+/// binding is read as updated - for every kind but uniform buffers,
+/// which are bound when the set is, so update-after-bind is refused for
+/// them (`descriptor`).
+unsafe fn fill_features(mut next: *mut vk::BaseOutStructure<'_>) {
+    use vk::StructureType as S;
+    let t = vk::TRUE;
+    unsafe {
+        while !next.is_null() {
+            match (*next).s_type {
+                S::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => fill(next, vk::PhysicalDeviceVulkan11Features {
+                    storage_buffer16_bit_access: t,
+                    shader_draw_parameters: t,
+                    ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => fill(next, vk::PhysicalDeviceVulkan12Features {
+                    sampler_mirror_clamp_to_edge: t,
+                    storage_buffer8_bit_access: t,
+                    shader_int8: t,
+                    descriptor_indexing: t,
+                    shader_sampled_image_array_non_uniform_indexing: vk::FALSE,
+                    descriptor_binding_sampled_image_update_after_bind: t,
+                    descriptor_binding_update_unused_while_pending: t,
+                    descriptor_binding_partially_bound: t,
+                    runtime_descriptor_array: t,
+                    scalar_block_layout: t,
+                    uniform_buffer_standard_layout: t,
+                    host_query_reset: t,
+                    timeline_semaphore: t,
+                    buffer_device_address: t,
+                    vulkan_memory_model: t,
+                    ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => fill(next, vk::PhysicalDeviceVulkan13Features {
+                    inline_uniform_block: t,
+                    subgroup_size_control: t,
+                    compute_full_subgroups: t,
+                    synchronization2: t,
+                    shader_zero_initialize_workgroup_memory: t,
+                    dynamic_rendering: t,
+                    shader_demote_to_helper_invocation: t,
+                    maintenance4: t,
+                    ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES => fill(next, vk::PhysicalDeviceDynamicRenderingFeatures {
+                    dynamic_rendering: t, ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => fill(next, vk::PhysicalDeviceTimelineSemaphoreFeatures {
+                    timeline_semaphore: t, ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES => fill(next, vk::PhysicalDeviceSynchronization2Features {
+                    synchronization2: t, ..Default::default()
+                }),
+                // Depth clip: there is no depth yet, and a pipeline that
+                // turns clipping off says so.
+                S::PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT => fill(next, vk::PhysicalDeviceDepthClipEnableFeaturesEXT {
+                    depth_clip_enable: t, ..Default::default()
+                }),
+                // Robustness 2: constant buffers and streams are bound
+                // with their exact sizes, and a null descriptor reads
+                // zeros (a null texture and sampler at index 0 of the
+                // pools, an invalid constant buffer).
+                S::PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT => fill(next, vk::PhysicalDeviceRobustness2FeaturesEXT {
+                    robust_buffer_access2: t,
+                    robust_image_access2: vk::FALSE,
+                    null_descriptor: t,
+                    ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR => fill(next, vk::PhysicalDeviceMaintenance5FeaturesKHR {
+                    maintenance5: t, ..Default::default()
+                }),
+                S::PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR => fill(next, vk::PhysicalDeviceMaintenance6FeaturesKHR {
+                    maintenance6: t, ..Default::default()
+                }),
+                _ => {}
+            }
+            next = (*next).p_next;
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkGetPhysicalDeviceFeatures(
     _p: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceFeatures,
 ) {
-    unsafe { *out = vk::PhysicalDeviceFeatures::default() };
+    unsafe { *out = features() };
 }
 
-/// The features chain: everything off except dynamic rendering, which
-/// is how drawing works here.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkGetPhysicalDeviceFeatures2(
     _p: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceFeatures2<'_>,
 ) {
     unsafe {
-        (*out).features = vk::PhysicalDeviceFeatures::default();
-        let mut next = (*out).p_next as *mut vk::BaseOutStructure<'_>;
-        while !next.is_null() {
-            if (*next).s_type == vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES {
-                (*(next as *mut vk::PhysicalDeviceVulkan13Features<'_>)).dynamic_rendering = vk::TRUE;
-            } else if (*next).s_type == vk::StructureType::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES {
-                (*(next as *mut vk::PhysicalDeviceDynamicRenderingFeatures<'_>)).dynamic_rendering = vk::TRUE;
-            }
-            next = (*next).p_next;
-        }
+        (*out).features = features();
+        fill_features((*out).p_next as *mut vk::BaseOutStructure<'_>);
     }
 }
 
@@ -224,28 +581,119 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceMemoryProperties2(
 pub unsafe extern "system" fn vkGetPhysicalDeviceFormatProperties(
     _p: vk::PhysicalDevice, format: vk::Format, out: *mut vk::FormatProperties,
 ) {
-    let colour = vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_DST
-        | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::SAMPLED_IMAGE
-        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
-    let sampled = vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::TRANSFER_SRC
-        | vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
-    let vertex = vk::FormatFeatureFlags::VERTEX_BUFFER;
-    let p = match format {
-        vk::Format::B8G8R8A8_UNORM => vk::FormatProperties {
-            linear_tiling_features: colour, optimal_tiling_features: colour,
-            buffer_features: vk::FormatFeatureFlags::empty(),
-        },
-        vk::Format::R8G8B8A8_UNORM => vk::FormatProperties {
-            linear_tiling_features: sampled, optimal_tiling_features: sampled,
-            buffer_features: vertex,
-        },
-        vk::Format::R32G32B32_SFLOAT | vk::Format::R32G32_SFLOAT
-        | vk::Format::R32G32B32A32_SFLOAT | vk::Format::R32_SFLOAT => vk::FormatProperties {
-            buffer_features: vertex, ..Default::default()
-        },
-        _ => vk::FormatProperties::default(),
-    };
-    unsafe { *out = p };
+    unsafe { *out = format::features1(format) };
+}
+
+/// The format's features, and in a chained VkFormatProperties3 (the
+/// structure DXVK reads) the same in 64-bit flags.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetPhysicalDeviceFormatProperties2(
+    _p: vk::PhysicalDevice, format: vk::Format, out: *mut vk::FormatProperties2<'_>,
+) {
+    unsafe {
+        (*out).format_properties = format::features1(format);
+        let mut next = (*out).p_next as *mut vk::BaseOutStructure<'_>;
+        while !next.is_null() {
+            if (*next).s_type == vk::StructureType::FORMAT_PROPERTIES_3 {
+                let (linear, optimal, buffer) = format::features(format);
+                fill(next, vk::FormatProperties3 {
+                    linear_tiling_features: linear,
+                    optimal_tiling_features: optimal,
+                    buffer_features: buffer,
+                    ..Default::default()
+                });
+            }
+            next = (*next).p_next;
+        }
+    }
+}
+
+/// What an image of a format can be: a 2D image of one level and one
+/// layer, one sample, for the uses its features allow - all an image
+/// is here (`image`).
+fn image_format(format: vk::Format, ty: vk::ImageType, usage: vk::ImageUsageFlags,
+                flags: vk::ImageCreateFlags) -> Option<vk::ImageFormatProperties> {
+    use vk::FormatFeatureFlags2 as F;
+    use vk::ImageUsageFlags as U;
+    let (features, _, _) = format::features(format);
+    if features.is_empty() || ty != vk::ImageType::TYPE_2D
+        || flags.intersects(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::CUBE_COMPATIBLE)
+    {
+        return None;
+    }
+    let needs = [(U::TRANSFER_SRC, F::TRANSFER_SRC), (U::TRANSFER_DST, F::TRANSFER_DST),
+                 (U::SAMPLED, F::SAMPLED_IMAGE), (U::COLOR_ATTACHMENT, F::COLOR_ATTACHMENT),
+                 (U::STORAGE, F::STORAGE_IMAGE), (U::DEPTH_STENCIL_ATTACHMENT, F::DEPTH_STENCIL_ATTACHMENT),
+                 (U::INPUT_ATTACHMENT, F::COLOR_ATTACHMENT)];
+    for (u, f) in needs {
+        if usage.contains(u) && !features.contains(f) {
+            return None;
+        }
+    }
+    Some(vk::ImageFormatProperties {
+        max_extent: vk::Extent3D { width: 16384, height: 16384, depth: 1 },
+        max_mip_levels: 1,
+        max_array_layers: 1,
+        sample_counts: vk::SampleCountFlags::TYPE_1,
+        max_resource_size: 1 << 30,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetPhysicalDeviceImageFormatProperties(
+    _p: vk::PhysicalDevice, format: vk::Format, ty: vk::ImageType, _tiling: vk::ImageTiling,
+    usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags, out: *mut vk::ImageFormatProperties,
+) -> vk::Result {
+    match image_format(format, ty, usage, flags) {
+        Some(p) => {
+            unsafe { *out = p };
+            vk::Result::SUCCESS
+        }
+        None => vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
+    }
+}
+
+/// The same, refusing what is asked through the chain: external memory
+/// (an image shared with another process or API) is not done.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetPhysicalDeviceImageFormatProperties2(
+    _p: vk::PhysicalDevice, info: *const vk::PhysicalDeviceImageFormatInfo2<'_>,
+    out: *mut vk::ImageFormatProperties2<'_>,
+) -> vk::Result {
+    unsafe {
+        let info = &*info;
+        let mut next = info.p_next as *const vk::BaseInStructure<'_>;
+        while !next.is_null() {
+            if (*next).s_type == vk::StructureType::PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO
+                && !(*(next as *const vk::PhysicalDeviceExternalImageFormatInfo<'_>)).handle_type.is_empty()
+            {
+                return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            next = (*next).p_next;
+        }
+        match image_format(info.format, info.ty, info.usage, info.flags) {
+            Some(p) => {
+                (*out).image_format_properties = p;
+                vk::Result::SUCCESS
+            }
+            None => vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
+        }
+    }
+}
+
+/// The device extensions: DXVK's required ones, each done as far as its
+/// features say (see `fill_features`). Nothing that DXVK would take a
+/// path this driver lacks for - surface capabilities 2, descriptor
+/// buffers and heaps - is named here.
+fn device_extensions() -> [vk::ExtensionProperties; 6] {
+    [
+        extension(b"VK_KHR_swapchain", 70),
+        extension(b"VK_EXT_depth_clip_enable", 1),
+        extension(b"VK_EXT_robustness2", 1),
+        extension(b"VK_KHR_load_store_op_none", 1),
+        extension(b"VK_KHR_maintenance5", 1),
+        extension(b"VK_KHR_maintenance6", 1),
+    ]
 }
 
 #[unsafe(no_mangle)]
@@ -253,7 +701,7 @@ pub unsafe extern "system" fn vkEnumerateDeviceExtensionProperties(
     _p: vk::PhysicalDevice, _layer: *const c_char, count: *mut u32,
     out: *mut vk::ExtensionProperties,
 ) -> vk::Result {
-    unsafe { enumerate(&[extension(b"VK_KHR_swapchain", 70)], count, out) }
+    unsafe { enumerate(&device_extensions(), count, out) }
 }
 
 #[unsafe(no_mangle)]
