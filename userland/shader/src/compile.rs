@@ -109,7 +109,9 @@ enum Ir {
     /// With `handle`, the texture is named by that value (TIC index |
     /// TSC index << 20) instead of by a constant buffer word.
     /// With `fetch`, a texel fetch (TLD) at integer coordinates, level 0.
-    Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool, handle: Option<V>, fetch: bool },
+    /// With `query`, TXQ: the image's size at a level, `coords` being
+    /// [handle, level] as one register pair.
+    Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool, handle: Option<V>, fetch: bool, query: bool },
 }
 
 /// What a SPIR-V boolean is at a branch: known when the compiler made
@@ -775,7 +777,7 @@ impl Lower<'_> {
                     let coords: Vec<Val> = coords.into_iter().map(|c| self.plain(c)).collect();
                     let dst = [self.value(), self.value(), self.value(), self.value()];
                     let tex = match src {
-                        TexSrc::Bound(cb, offset) => Ir::Tex { dst, coords, cb, offset, dim, nodep: true, handle: None, fetch: false },
+                        TexSrc::Bound(cb, offset) => Ir::Tex { dst, coords, cb, offset, dim, nodep: true, handle: None, fetch: false, query: false },
                         TexSrc::Pair(image, sampler) => {
                             // The handle: the sampler's index above bit
                             // 20, the image's below - one multiply-add.
@@ -783,7 +785,7 @@ impl Lower<'_> {
                             let s = self.word(sampler)?;
                             let h = self.value();
                             self.ir.push(Ir::IMad { dst: h, a: s, b: Val::Imm(1 << 20), c: t });
-                            Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: false }
+                            Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: false, query: false }
                         }
                     };
                     self.ir.push(tex);
@@ -811,8 +813,25 @@ impl Lower<'_> {
                     let t = self.word(image)?;
                     let h = self.int_reg(t);
                     let dst = [self.value(), self.value(), self.value(), self.value()];
-                    self.ir.push(Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: true });
+                    self.ir.push(Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: true, query: false });
                     self.values.insert(w[2], dst.iter().map(|v| Val::V(*v)).collect());
+                }
+                // textureSize: TXQ's dimension query at a level, the
+                // image's descriptor word (its TIC index) as the handle,
+                // handle and level together in one register pair (NAK's
+                // build_txq). Width, height, depth, levels come back.
+                103 => {
+                    let (image, _) = *self.parts.get(&w[3]).ok_or("a size query of an image that was not loaded")?;
+                    let t = self.word(image)?;
+                    let h = self.int_reg(t);
+                    let lod = self.get(w[4])?[0];
+                    let wanted = self.m.components(w[1]).unwrap_or(1) as usize;
+                    let dst = [self.value(), self.value(), self.value(), self.value()];
+                    self.ir.push(Ir::Tex {
+                        dst, coords: vec![Val::V(h), lod], cb: 0, offset: 0, dim: TexDim::D2,
+                        nodep: true, handle: None, fetch: false, query: true,
+                    });
+                    self.values.insert(w[2], dst[..wanted.min(4)].iter().map(|v| Val::V(*v)).collect());
                 }
                 op::STORE => {
                     let p = self.place(w[1])?;
@@ -2547,13 +2566,13 @@ impl Alloc {
                         }
                     }
                 }
-                Ir::Tex { dst, coords, cb, offset, dim, nodep, handle, fetch } => {
+                Ir::Tex { dst, coords, cb, offset, dim, nodep, handle, fetch, query } => {
                     // Coordinates in registers (a constant one moved into
                     // one); the scalar form takes them one register each,
                     // the bindless form as one aligned vector.
                     let mut src = Vec::new();
                     let mut temps = Vec::new();
-                    let together = handle.is_some() && coords.len() > 1;
+                    let together = (handle.is_some() || *query) && coords.len() > 1;
                     let in_place = together && match (coords[0], coords[1]) {
                         (Val::V(x), Val::V(y)) => self.reg[&x] % 2 == 0 && self.reg[&y] == self.reg[&x] + 1,
                         _ => false,
@@ -2599,8 +2618,8 @@ impl Alloc {
                     }
                     self.out.push(Op::Tex {
                         dst0: d0, dst1: d1, src0: src[0], src1: src.get(1).copied().unwrap_or(255),
-                        cb: *cb, offset: *offset, dim: *dim, mask: 0xf, scalar: handle.is_none(),
-                        nodep: *nodep, bindless: handle.is_some(), fetch: *fetch,
+                        cb: *cb, offset: *offset, dim: *dim, mask: 0xf, scalar: handle.is_none() && !*query,
+                        nodep: *nodep, bindless: handle.is_some() || *query, fetch: *fetch, query: *query,
                     });
                     // A result nothing reads is free again at once.
                     for v in dst {

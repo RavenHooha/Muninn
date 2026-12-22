@@ -134,6 +134,8 @@ pub enum Op {
         dim: TexDim, mask: u8, scalar: bool, nodep: bool, bindless: bool,
         /// TLD rather than TEX: a fetch at integer coordinates, level 0.
         fetch: bool,
+        /// TXQ: the size query, `src0` the pair [handle, level].
+        query: bool,
     },
     /// a * b + c on 32-bit integers.
     IMad { dst: u8, a: Src, b: Src, c: Src, signed: bool },
@@ -420,7 +422,20 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(78, 2, rnd as u64);
             e.bit(80, ftz);
         }
-        Op::Tex { dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep, bindless, fetch } => {
+        Op::Tex { dst0, dst1, src0, mask, nodep, query: true, .. } => {
+            // NAK OpTxq, bindless: 0x370 with .B, the pair in 31:24, the
+            // query (0, dimensions) in 63:62.
+            e.set(0, 12, 0x370);
+            e.bit(59, true);
+            e.set(16, 8, dst0 as u64);
+            e.set(64, 8, dst1 as u64);
+            e.set(24, 8, src0 as u64);
+            e.set(62, 2, 0);
+            e.set(72, 4, mask as u64);
+            e.set(81, 3, PT as u64);
+            e.bit(90, nodep);
+        }
+        Op::Tex { dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep, bindless, fetch, .. } => {
             e.set(16, 8, dst0 as u64);
             e.set(64, 8, dst1 as u64);
             e.set(24, 8, src0 as u64);

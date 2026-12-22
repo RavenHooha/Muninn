@@ -176,7 +176,7 @@ fn quad_frag_tex() {
     let i = Instr {
         op: Op::Tex {
             dst0: 4, dst1: 2, src0: 1, src1: 0, cb: 1, offset: 0,
-            dim: TexDim::D2, mask: 0xf, scalar: true, nodep: true, bindless: false, fetch: false,
+            dim: TexDim::D2, mask: 0xf, scalar: true, nodep: true, bindless: false, fetch: false, query: false,
         },
         deps: Deps { delay: 2, yld: false, wr: Some(0), rd: None, wait: 0, reuse: 0 },
     };
