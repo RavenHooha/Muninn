@@ -1740,3 +1740,24 @@ Two images, the next drawn while the last is copied, is the fix.
 
 Idle, the desktop now copies nothing ("0 MB copied" across whole
 five-second windows of cursor and clock frames).
+
+## The 150 was the clock (2026-12-22)
+
+GPUSPIN reported 150 frames a second three boots running - single
+image, two images, and again - while the compositor composed 165. The
+kernel's own count of presents, added to settle it, said 825 in five
+seconds under FIFO: 165 a second, two gaps over a vblank and a half in
+the whole run. Mailbox: 23,585 in five seconds (4,717 a second) where
+the program said 4,262. Both off by the same 1.10: the program's clock.
+kernel32's GetTickCount divided the time-stamp counter by an assumed
+3 GHz ("near enough on everything this runs on"); the laptop's counter
+runs about ten percent faster. QueryPerformanceFrequency and
+GetSystemTimeAsFileTime carried the same guess. System call 55 now
+gives programs the rate the kernel calibrated, and all three use it.
+
+So the program was presenting at the panel's rate already, and the
+swapchain built to fix the 150 fixed nothing that was broken in this
+test. It stays: FIFO presents averaged 5.7 ms of waiting, which a
+one-image program can only spend idle, and two images give a real
+renderer the whole frame. Mailbox shows the program and card can turn
+about 4,700 of these frames a second.

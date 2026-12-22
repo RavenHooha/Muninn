@@ -42,6 +42,27 @@ const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_ALLOC: u64 = 3;
 const SYS_UPTIME: u64 = 4;
+const SYS_CLOCK_HZ: u64 = 55;
+
+/// How fast `SYS_UPTIME` counts, asked of the kernel once. It used to be
+/// assumed: three gigahertz, "near enough" - and on the laptop it was ten
+/// percent out, so GetTickCount ran fast and a program timing itself at
+/// the panel's 165 frames a second measured 150.
+fn clock_hz() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static HZ: AtomicU64 = AtomicU64::new(0);
+    match HZ.load(Ordering::Relaxed) {
+        0 => {
+            let hz = match unsafe { call(SYS_CLOCK_HZ, 0, 0, 0) } {
+                0 | u64::MAX => 3_000_000_000,
+                hz => hz,
+            };
+            HZ.store(hz, Ordering::Relaxed);
+            hz
+        }
+        hz => hz,
+    }
+}
 const SYS_OPEN: u64 = 5;
 const SYS_READ: u64 = 6;
 const SYS_CLOSE: u64 = 7;
@@ -1613,7 +1634,7 @@ pub extern "win64" fn SwitchToThread() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetTickCount() -> u32 {
-    (unsafe { call(SYS_UPTIME, 0, 0, 0) } / 3_000_000) as u32
+    (unsafe { call(SYS_UPTIME, 0, 0, 0) } / (clock_hz() / 1000)) as u32
 }
 
 #[unsafe(no_mangle)]
@@ -1630,10 +1651,9 @@ pub extern "win64" fn QueryPerformanceFrequency(out: *mut u64) -> i32 {
     if out.is_null() {
         return 0;
     }
-    // The counter is TSC cycles, so the frequency is the TSC's. Three
-    // gigahertz is near enough on everything this runs on, and a clock
-    // that is slightly wrong beats one that claims to be exact.
-    unsafe { *out = 3_000_000_000 };
+    // The counter is TSC cycles, so the frequency is the TSC's, as the
+    // kernel measured it.
+    unsafe { *out = clock_hz() };
     1
 }
 
@@ -1648,7 +1668,8 @@ pub extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
     // rather than dishonestly right.
     const EPOCH_1601_TO_1970: u64 = 116_444_736_000_000_000;
     let cycles = unsafe { call(SYS_UPTIME, 0, 0, 0) };
-    unsafe { *out = EPOCH_1601_TO_1970 + cycles / 300 };
+    let hundreds_of_ns = (cycles as u128 * 10_000_000 / clock_hz() as u128) as u64;
+    unsafe { *out = EPOCH_1601_TO_1970 + hundreds_of_ns };
 }
 
 // ---- what is left of the old stubs --------------------------------------

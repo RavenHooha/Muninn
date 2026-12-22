@@ -2559,3 +2559,16 @@ engine-wide state in memory a program's exit frees. The consult caught
 both before a boot. The pattern: before copying a working path for a
 second instance, ask what is per-instance and what is global; and read
 my own earlier research before re-deriving it.
+
+## 2026-12-22 — a swapchain built on a wrong clock
+
+GPUSPIN said 150 frames a second against a 165 Hz compositor, and I
+diagnosed the protocol and built a swapchain - which then also said
+150. The previous boot's own log already disagreed: the compositor made
+one window copy per frame, 826 in five seconds, which can only happen
+if a new frame was presented every vblank. I had the evidence that the
+program was at 165 and read its self-report instead. The program timed
+itself with GetTickCount, which assumed a 3 GHz counter. The pattern:
+when a program's measurement and the kernel's disagree, check the
+measuring stick before building the fix - a number that does not move
+when the thing it measures changes is a broken ruler.

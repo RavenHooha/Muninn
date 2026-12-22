@@ -271,6 +271,11 @@ pub const SYS_SOCKREADY: u64 = 53;
 /// shape), 8 acquire (window, milliseconds), 9 present (window, fence,
 /// mode and image packed).
 pub const SYS_GPU: u64 = 54;
+/// How many `SYS_UPTIME` counts make a second: the processor's
+/// time-stamp counter, as the kernel calibrated it at boot. Before this,
+/// programs assumed three gigahertz - and on the laptop, whose counter
+/// runs about ten percent faster, every Windows timer ran fast with it.
+pub const SYS_CLOCK_HZ: u64 = 55;
 /// What a non-blocking receive returns when there is nothing yet.
 pub const WOULD_BLOCK: u64 = u64::MAX - 1;
 
@@ -473,6 +478,10 @@ extern "C" fn dispatch(r: &mut Regs) {
         }
         SYS_ALLOC => crate::user::alloc(r.rdi),
         SYS_UPTIME => crate::time::cycles(),
+        SYS_CLOCK_HZ => match crate::time::hz() {
+            0 => 3_000_000_000,
+            hz => hz,
+        },
         SYS_OPEN => open(r.rdi, r.rsi),
         // Descriptor zero is the console, not a file. A program that
         // opened nothing and reads from zero is asking for what was
