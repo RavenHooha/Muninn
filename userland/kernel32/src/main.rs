@@ -37,6 +37,9 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 // ---- the system calls underneath ------------------------------------
 
 mod wanted_by_putty;
+mod sync;
+mod wanted_by_dxvk;
+use sync::*;
 
 const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
@@ -784,6 +787,9 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     if (h as usize) & 0xFF00_0000 == SEARCH_MARK {
         return unsafe { FindClose(handle) };
     }
+    if sync::is_sync_handle(handle) {
+        return sync::close(handle);
+    }
     if unsafe { call(SYS_CLOSE, h, 0, 0) } == REFUSED { 0 } else { 1 }
 }
 
@@ -1468,11 +1474,8 @@ pub extern "win64" fn FlsFree(slot: u32) -> i32 {
 
 // ---- synchronisation ---------------------------------------------------
 //
-// One thread. A lock that nobody contends is a lock that is always
-// free, and a wait for something only this thread could change would
-// wait forever - so the waits return rather than spin, which is the
-// correct answer for a single thread and a lie the moment there are
-// two. When there are two, these are the first things to rewrite.
+// The locks, the waits and the objects waited on are in sync.rs. What
+// is left here is what does not wait: the list head and the sleeps.
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn InitializeSListHead(head: *mut u64) {
@@ -1483,116 +1486,6 @@ pub extern "win64" fn InitializeSListHead(head: *mut u64) {
         }
     }
 }
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn CreateMutexA(
-    _security: *mut c_void,
-    _owned: i32,
-    _name: *const u8,
-) -> Handle {
-    3 as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn ReleaseMutex(_handle: Handle) -> i32 {
-    1
-}
-
-/// Waits on a thread handle. Anything else is reported as available,
-/// which is what this used to say about everything - correct while
-/// nothing could be held by anybody, and no longer true now that a
-/// thread can be running.
-///
-/// Polls rather than blocks, and yields between looks so that the thread
-/// being waited for can actually run. On one processor a spin without a
-/// yield is a program waiting forever for something it is itself
-/// preventing. A real implementation sleeps the waiter and wakes it when
-/// the thread exits, which needs a wait queue and somewhere to keep one.
-#[unsafe(no_mangle)]
-pub extern "win64" fn WaitForSingleObject(handle: Handle, ms: u32) -> u32 {
-    unsafe { WaitForMultipleObjects(1, &handle, 1, ms) }
-}
-
-/// Whether a handle a program can wait on has been signalled: a thread
-/// or process handle, finished. Null counts as signalled, as it always
-/// did here.
-fn signalled(handle: Handle) -> bool {
-    let which = handle as usize;
-    which == 0 || unsafe { call(SYS_JOINED, (which - 1) as u64, 0, 0) } != 0
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn WaitForSingleObjectEx(
-    _handle: Handle,
-    _ms: u32,
-    _alertable: i32,
-) -> u32 {
-    0
-}
-
-/// Waits until the value at an address stops matching a given one.
-///
-/// This used to return success immediately, on the grounds that with one
-/// thread the value could not have changed and waiting would never end.
-/// That was true when it was written. Threads exist now, and returning
-/// at once turns every caller into a hot spin that never gives the core
-/// up - so the thread holding whatever is being waited for never runs,
-/// and a lock built on this deadlocks a machine that is busy doing
-/// nothing.
-///
-/// It yields rather than blocking. A blocking version would be better
-/// and needs the waiter registered against the address in the kernel;
-/// yielding costs a scheduler round per check and is correct, which is
-/// the right order to do those in. `WakeByAddress*` stay empty for the
-/// same reason: there is no queue to wake, and a yield loop re-reads the
-/// value by itself.
-#[unsafe(no_mangle)]
-pub extern "win64" fn WaitOnAddress(
-    address: *mut c_void,
-    compare: *mut c_void,
-    size: usize,
-    ms: u32,
-) -> i32 {
-    if address.is_null() || compare.is_null() {
-        return 0;
-    }
-    // Volatile, because the whole point is that another thread writes it
-    // - the compiler is entitled to assume otherwise and hoist the read
-    // straight out of the loop.
-    let read = |at: *const c_void| -> u64 {
-        unsafe {
-            match size {
-                1 => (at as *const u8).read_volatile() as u64,
-                2 => (at as *const u16).read_volatile() as u64,
-                4 => (at as *const u32).read_volatile() as u64,
-                _ => (at as *const u64).read_volatile(),
-            }
-        }
-    };
-    if !matches!(size, 1 | 2 | 4 | 8) {
-        return 0;
-    }
-    let want = read(compare);
-    let began = GetTickCount();
-    loop {
-        if read(address) != want {
-            return 1;
-        }
-        if ms != 0xFFFF_FFFF && GetTickCount().wrapping_sub(began) >= ms {
-            // ERROR_TIMEOUT, which is what a caller checks for to tell a
-            // timeout from a change.
-            SetLastError(1460);
-            return 0;
-        }
-        unsafe { call(SYS_YIELD, 0, 0, 0) };
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn WakeByAddressSingle(_address: *mut c_void) {}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn WakeByAddressAll(_address: *mut c_void) {}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn Sleep(ms: u32) {
@@ -2346,73 +2239,7 @@ pub unsafe extern "win64" fn GetCPInfo(_cp: u32, into: *mut CpInfo) -> i32 {
     1
 }
 
-// ---- critical sections ----------------------------------------------
-//
-// One processor runs ring 3, and a thread holding one of these cannot be
-// preempted into another thread that wants it, because the scheduler
-// declines to switch while a lock is held. So these are counters: they
-// record depth so that a program checking its own nesting gets the right
-// answer, and they do not spin.
-//
-// The day a second core runs user code this becomes wrong, and it will
-// become wrong quietly. Noted here rather than discovered then.
-
-#[repr(C)]
-pub struct CriticalSection {
-    pub debug: *mut c_void,
-    pub lock_count: i32,
-    pub recursion_count: i32,
-    pub owner: *mut c_void,
-    pub semaphore: *mut c_void,
-    pub spin_count: u64,
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn InitializeCriticalSection(cs: *mut CriticalSection) {
-    unsafe {
-        if !cs.is_null() {
-            (*cs).lock_count = -1;
-            (*cs).recursion_count = 0;
-            (*cs).owner = core::ptr::null_mut();
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn InitializeCriticalSectionAndSpinCount(
-    cs: *mut CriticalSection,
-    _spin: u32,
-) -> i32 {
-    unsafe { InitializeCriticalSection(cs) };
-    1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
-    unsafe {
-        if !cs.is_null() {
-            (*cs).recursion_count += 1;
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn LeaveCriticalSection(cs: *mut CriticalSection) {
-    unsafe {
-        if !cs.is_null() && (*cs).recursion_count > 0 {
-            (*cs).recursion_count -= 1;
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn TryEnterCriticalSection(cs: *mut CriticalSection) -> i32 {
-    unsafe { EnterCriticalSection(cs) };
-    1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn DeleteCriticalSection(_cs: *mut CriticalSection) {}
+// Critical sections are in sync.rs, with the other locks.
 
 // ---- files, the narrow spellings -------------------------------------
 
@@ -3816,72 +3643,6 @@ pub unsafe extern "win64" fn VirtualQuery(
         (into.add(24) as *mut u32).write_unaligned(0x1000); // MEM_COMMIT
         (into.add(32) as *mut u32).write_unaligned(0x04); // PAGE_READWRITE
         48
-    }
-}
-
-/// Events, which nothing can signal because nothing runs concurrently
-/// that would. An event that is never set is one a program waits on
-/// forever, so these refuse rather than hand back a handle.
-#[unsafe(no_mangle)]
-pub extern "win64" fn CreateEventA(
-    _security: *mut c_void, _manual: i32, _initial: i32, _name: *const u8,
-) -> Handle {
-    set_error(ERROR_NOT_SUPPORTED);
-    core::ptr::null_mut()
-}
-#[unsafe(no_mangle)]
-pub extern "win64" fn ResetEvent(_handle: Handle) -> i32 { 1 }
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetEvent(_handle: Handle) -> i32 { 1 }
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn WaitForMultipleObjects(
-    count: u32, handles: *const Handle, all: i32, millis: u32,
-) -> u32 {
-    // Waiting for any returns the index of one that is done; waiting for
-    // all returns once every one is; a timeout returns WAIT_TIMEOUT.
-    //
-    // It waited on the first handle only and said index 0, whichever was
-    // asked. busybox's shell waits on a pipeline's processes together, so
-    // with `cat | wc` it heard "done" when cat finished, believed the job
-    // over, and exited while wc was still counting - on one core the two
-    // happen to finish in an order that hid it; with every core running
-    // the shell's prompt came back before wc's answer did.
-    const WAIT_TIMEOUT: u32 = 0x102;
-    const WAIT_FAILED: u32 = 0xFFFF_FFFF;
-    const INFINITE: u32 = 0xFFFF_FFFF;
-    unsafe {
-        if count == 0 || count > 64 || handles.is_null() {
-            set_error(ERROR_INVALID_PARAMETER);
-            return WAIT_FAILED;
-        }
-        let began = GetTickCount();
-        loop {
-            let mut first_done = None;
-            let mut first_waiting = None;
-            for i in 0..count as usize {
-                let h = handles.add(i).read();
-                if signalled(h) {
-                    first_done.get_or_insert(i);
-                } else {
-                    first_waiting.get_or_insert(h);
-                }
-            }
-            match (all != 0, first_done, first_waiting) {
-                (true, _, None) => return 0,
-                (false, Some(i), _) => return i as u32,
-                _ => {}
-            }
-            if millis != INFINITE && GetTickCount().wrapping_sub(began) >= millis {
-                return WAIT_TIMEOUT;
-            }
-            // Asleep on one that is still running: the kernel wakes the
-            // waiter when it finishes, and gives the core back within a
-            // millisecond regardless, so the others are looked at again.
-            if let Some(h) = first_waiting {
-                call(SYS_REST, 0, (h as usize - 1) as u64, 0);
-            }
-        }
     }
 }
 

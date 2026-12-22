@@ -1,0 +1,1026 @@
+//! Locks, condition variables, and the objects a program waits on.
+//!
+//! These were counters. One thread ran, so a critical section that
+//! nobody contended was always free and a wait for something only this
+//! thread could change would have waited forever - so `Enter` counted,
+//! `Leave` uncounted, and every wait returned. That stopped being true
+//! the day a program could make a second thread, and it was hidden by
+//! the programs that did: none of them shared anything a lock had to
+//! protect. DXVK does. Its `dxvk::mutex` is an SRW lock, its
+//! `recursive_mutex` a critical section, its `condition_variable` the
+//! Windows one, and it runs a submission thread, a presenter and a
+//! command-stream thread that hand work to each other through all
+//! three. A lock that does not exclude is two threads in one queue's
+//! bookkeeping at once.
+//!
+//! Everything here is built on one primitive: sleep while a word of
+//! memory holds a value, and wake whoever sleeps on a word
+//! (`SYS_ADDRESS`, which is what `WaitOnAddress` is on Windows too). The
+//! word is always the authority. A waker changes it first and wakes
+//! second; a sleeper names the value it saw, and the kernel arms the
+//! sleep before it reads the word, so a change that lands in between
+//! cancels the sleep rather than being slept through. Being woken means
+//! only "look again", which is why every wait below is a loop.
+//!
+//! A program's threads all run on one core today, but they are
+//! preempted by the timer at any instruction, so every state change is
+//! still a single atomic operation - and nothing here assumes one core,
+//! because the day a process spans two is not the day to find out.
+//! Read-modify-writes are `AcqRel`/`SeqCst` on purpose: on x86 they are
+//! all one locked instruction anyway, and the orderings document which
+//! side of the lock each access belongs to.
+//!
+//! What is not here: named objects shared between processes (a name is
+//! accepted and ignored, so two processes opening "the same" event get
+//! two events), and alertable waits (there are no APCs to deliver).
+
+use super::*;
+use core::sync::atomic::{AtomicU64, AtomicI32};
+
+const SYS_ADDRESS: u64 = 60;
+
+const ERROR_TIMEOUT: u32 = 1460;
+const ERROR_NOT_OWNER: u32 = 288;
+const ERROR_TOO_MANY_POSTS: u32 = 298;
+const INFINITE: u32 = 0xFFFF_FFFF;
+const WAIT_TIMEOUT: u32 = 0x102;
+const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+// ---- the primitive ---------------------------------------------------
+
+/// Milliseconds since boot, in sixty-four bits so a deadline computed
+/// from it cannot wrap. `GetTickCount` wraps after 49 days and a wait
+/// that straddles the wrap would end at once.
+fn now_ms() -> u64 {
+    (unsafe { call(SYS_UPTIME, 0, 0, 0) }) / (clock_hz() / 1000).max(1)
+}
+
+/// When a wait of `ms` milliseconds begun now ends, or `None` for ever.
+fn deadline(ms: u32) -> Option<u64> {
+    if ms == INFINITE { None } else { Some(now_ms() + ms as u64) }
+}
+
+fn expired(deadline: Option<u64>) -> bool {
+    matches!(deadline, Some(d) if now_ms() >= d)
+}
+
+/// Sleeps while the 32-bit word at `at` holds `seen`, until it changes or
+/// the deadline passes. Returns false only for the deadline.
+///
+/// One kernel call can come back without anything having changed - the
+/// scheduler's backstop wakes every sleeper within a millisecond - so
+/// this loops, and the deadline is kept here rather than in the kernel.
+fn wait_while(at: *const u32, seen: u32, deadline: Option<u64>) -> bool {
+    loop {
+        if unsafe { (*(at as *const AtomicU32)).load(Ordering::Acquire) } != seen {
+            return true;
+        }
+        if expired(deadline) {
+            return false;
+        }
+        let r = unsafe { call(SYS_ADDRESS, 4, at as u64, seen as u64) };
+        if r == u64::MAX {
+            // Refused - unaligned or unmapped, either of which is the
+            // caller's bug. Yield rather than spin, so the loop still
+            // terminates when the word changes.
+            unsafe { call(SYS_YIELD, 0, 0, 0) };
+        }
+    }
+}
+
+/// Wakes everything sleeping on a word. Always everything: which waiter
+/// should win is decided by the word, not by the waker, and a waker that
+/// picked would sometimes pick one that then finds nothing to do while
+/// another that could have proceeded stays asleep.
+fn wake(at: *const c_void) {
+    unsafe { call(SYS_ADDRESS, 0, at as u64, 0) };
+}
+
+/// Sleeps until the value at an address stops matching a given one, or
+/// the time runs out.
+///
+/// This polled: it yielded and looked again, which was correct and kept
+/// the core busy for as long as anything waited. It now sleeps in the
+/// kernel until somebody calls `WakeByAddress*` on the address - or for
+/// at most a millisecond, after which it looks again, so a program that
+/// changes the value and never calls wake is still noticed.
+#[unsafe(no_mangle)]
+pub extern "win64" fn WaitOnAddress(
+    address: *mut c_void,
+    compare: *mut c_void,
+    size: usize,
+    ms: u32,
+) -> i32 {
+    if address.is_null() || compare.is_null() || !matches!(size, 1 | 2 | 4 | 8) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // Volatile, because the whole point is that another thread writes it.
+    let read = |at: *const c_void| -> u64 {
+        unsafe {
+            match size {
+                1 => (at as *const u8).read_volatile() as u64,
+                2 => (at as *const u16).read_volatile() as u64,
+                4 => (at as *const u32).read_volatile() as u64,
+                _ => (at as *const u64).read_volatile(),
+            }
+        }
+    };
+    let want = read(compare);
+    let until = deadline(ms);
+    loop {
+        if read(address) != want {
+            return 1;
+        }
+        if expired(until) {
+            set_error(ERROR_TIMEOUT);
+            return 0;
+        }
+        if unsafe { call(SYS_ADDRESS, size as u64, address as u64, want) } == u64::MAX {
+            // Unaligned: the kernel will not sleep on a word that
+            // straddles two, so fall back to looking again after a yield.
+            unsafe { call(SYS_YIELD, 0, 0, 0) };
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WakeByAddressSingle(address: *mut c_void) {
+    // Wakes all of them, which `WaitOnAddress`'s contract allows - a
+    // waiter may always return without the value having changed, and
+    // each one re-reads the value and goes back to sleep if it has not.
+    wake(address);
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WakeByAddressAll(address: *mut c_void) {
+    wake(address);
+}
+
+// ---- a plain mutex, the part every lock below shares -----------------
+//
+// One 32-bit word: 0 free, 1 held, 2 held and somebody may be asleep
+// waiting for it. The third state is what lets an uncontended release
+// skip the kernel entirely: only a release that finds a 2 has anybody
+// to wake. A waiter always writes 2 before it sleeps, so a release can
+// never miss one - at worst it wakes a thread that has since given up.
+
+fn mutex_try(word: &AtomicU32) -> bool {
+    word.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+}
+
+/// Takes the mutex, or gives up at the deadline. True if it was taken.
+fn mutex_lock(word: &AtomicU32, until: Option<u64>) -> bool {
+    if mutex_try(word) {
+        return true;
+    }
+    loop {
+        // Marking it contended and taking it are one exchange: if the
+        // previous value was 0 the lock was free and is now ours (held
+        // with the contended mark, which costs one unnecessary wake on
+        // release and is never wrong).
+        if word.swap(2, Ordering::Acquire) == 0 {
+            return true;
+        }
+        if !wait_while(word.as_ptr(), 2, until) {
+            return false;
+        }
+    }
+}
+
+fn mutex_unlock(word: &AtomicU32) {
+    if word.swap(0, Ordering::Release) == 2 {
+        wake(word.as_ptr() as *const c_void);
+    }
+}
+
+// ---- critical sections -----------------------------------------------
+//
+// The layout is Windows' own, because programs allocate these themselves
+// and some read the fields: forty bytes, the debug pointer, a lock
+// count, a recursion count, the owning thread, a semaphore handle and a
+// spin count. What the lock count *means* is this file's business - it
+// is the mutex word above, and zero is free, so a section that a
+// program zeroed rather than initialised still works. `OwningThread`
+// holds the owner's thread id, as on Windows.
+
+#[repr(C)]
+pub struct CriticalSection {
+    pub debug: *mut c_void,
+    pub lock_count: i32,
+    pub recursion_count: i32,
+    pub owner: *mut c_void,
+    pub semaphore: *mut c_void,
+    pub spin_count: u64,
+}
+
+unsafe fn cs_word<'a>(cs: *mut CriticalSection) -> &'a AtomicU32 {
+    unsafe { &*(&raw mut (*cs).lock_count as *const AtomicU32) }
+}
+
+unsafe fn cs_owner<'a>(cs: *mut CriticalSection) -> &'a AtomicU64 {
+    unsafe { &*(&raw mut (*cs).owner as *const AtomicU64) }
+}
+
+unsafe fn cs_depth<'a>(cs: *mut CriticalSection) -> &'a AtomicI32 {
+    unsafe { &*(&raw mut (*cs).recursion_count as *const AtomicI32) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn InitializeCriticalSection(cs: *mut CriticalSection) {
+    if cs.is_null() {
+        return;
+    }
+    unsafe {
+        (*cs).debug = core::ptr::null_mut();
+        cs_word(cs).store(0, Ordering::Relaxed);
+        cs_depth(cs).store(0, Ordering::Relaxed);
+        cs_owner(cs).store(0, Ordering::Relaxed);
+        (*cs).semaphore = core::ptr::null_mut();
+        (*cs).spin_count = 0;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn InitializeCriticalSectionAndSpinCount(
+    cs: *mut CriticalSection,
+    spin: u32,
+) -> i32 {
+    unsafe {
+        InitializeCriticalSection(cs);
+        // Remembered, not used. Spinning before sleeping pays off when
+        // the holder is running on another core; every thread of a
+        // process here shares one, so the holder cannot release while
+        // the waiter spins.
+        if !cs.is_null() {
+            (*cs).spin_count = spin as u64;
+        }
+    }
+    1
+}
+
+/// Recursive, as the Windows one is: the owner entering again only
+/// deepens the count. The owner check reads a field only the owner
+/// writes its own id into, so a thread can never mistake itself for the
+/// owner - another thread's id or zero is all it can see otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
+    if cs.is_null() {
+        return;
+    }
+    let me = GetCurrentThreadId() as u64;
+    unsafe {
+        if cs_owner(cs).load(Ordering::Relaxed) == me {
+            cs_depth(cs).fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        mutex_lock(cs_word(cs), None);
+        cs_owner(cs).store(me, Ordering::Relaxed);
+        cs_depth(cs).store(1, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn TryEnterCriticalSection(cs: *mut CriticalSection) -> i32 {
+    if cs.is_null() {
+        return 0;
+    }
+    let me = GetCurrentThreadId() as u64;
+    unsafe {
+        if cs_owner(cs).load(Ordering::Relaxed) == me {
+            cs_depth(cs).fetch_add(1, Ordering::Relaxed);
+            return 1;
+        }
+        if !mutex_try(cs_word(cs)) {
+            return 0;
+        }
+        cs_owner(cs).store(me, Ordering::Relaxed);
+        cs_depth(cs).store(1, Ordering::Relaxed);
+    }
+    1
+}
+
+/// Leaving a section this thread does not hold is a program bug, and
+/// Windows' answer to it is undefined. Here it is ignored, which is the
+/// one answer that cannot release a lock out from under its real owner.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LeaveCriticalSection(cs: *mut CriticalSection) {
+    if cs.is_null() {
+        return;
+    }
+    unsafe {
+        if cs_owner(cs).load(Ordering::Relaxed) != GetCurrentThreadId() as u64 {
+            return;
+        }
+        if cs_depth(cs).fetch_sub(1, Ordering::Relaxed) > 1 {
+            return;
+        }
+        // Owner cleared before the word is, so that the next owner's
+        // store of its own id cannot be overwritten by this one's zero.
+        cs_owner(cs).store(0, Ordering::Relaxed);
+        mutex_unlock(cs_word(cs));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DeleteCriticalSection(_cs: *mut CriticalSection) {
+    // Nothing was allocated for it: the whole lock lives in the forty
+    // bytes the program owns.
+}
+
+// ---- slim reader/writer locks ----------------------------------------
+//
+// Pointer-sized and zero when free, which is `SRWLOCK_INIT` - so a lock
+// in static memory needs no initialising call, and many programs make
+// none. The low 32 bits are the state: the top bit says a writer holds
+// it, the next says somebody may be asleep, and the rest count readers.
+//
+// Readers are admitted whenever no writer holds the lock, so a steady
+// stream of readers can keep a writer waiting. Windows does not promise
+// fairness either, and DXVK takes these only exclusively; when something
+// shared-heavy arrives this is the place to make writers block new
+// readers.
+
+const SRW_WRITER: u32 = 1 << 31;
+const SRW_SLEEPERS: u32 = 1 << 30;
+const SRW_READERS: u32 = SRW_SLEEPERS - 1;
+
+unsafe fn srw_word<'a>(lock: *mut u64) -> &'a AtomicU32 {
+    unsafe { &*(lock as *const AtomicU32) }
+}
+
+/// Marks the lock as having a sleeper and sleeps until its state moves.
+fn srw_sleep(word: &AtomicU32, seen: u32) {
+    let marked = seen | SRW_SLEEPERS;
+    if seen & SRW_SLEEPERS == 0
+        && word
+            .compare_exchange(seen, marked, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        // It moved while we looked; look again rather than sleep.
+        return;
+    }
+    wait_while(word.as_ptr(), marked, None);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn InitializeSRWLock(lock: *mut u64) {
+    if !lock.is_null() {
+        unsafe { lock.write_volatile(0) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn TryAcquireSRWLockExclusive(lock: *mut u64) -> u8 {
+    let word = unsafe { srw_word(lock) };
+    let s = word.load(Ordering::Relaxed);
+    if s & (SRW_WRITER | SRW_READERS) != 0 {
+        return 0;
+    }
+    word.compare_exchange(s, s | SRW_WRITER, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok() as u8
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn AcquireSRWLockExclusive(lock: *mut u64) {
+    let word = unsafe { srw_word(lock) };
+    loop {
+        let s = word.load(Ordering::Relaxed);
+        if s & (SRW_WRITER | SRW_READERS) == 0 {
+            if word
+                .compare_exchange(s, s | SRW_WRITER, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+            continue;
+        }
+        srw_sleep(word, s);
+    }
+}
+
+/// Clears the writer bit and the sleeper mark together, and wakes if
+/// the mark was set. Any sleeper that still cannot proceed puts the mark
+/// back before it sleeps again.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ReleaseSRWLockExclusive(lock: *mut u64) {
+    let word = unsafe { srw_word(lock) };
+    let was = word.fetch_and(!(SRW_WRITER | SRW_SLEEPERS), Ordering::Release);
+    if was & SRW_SLEEPERS != 0 {
+        wake(lock as *const c_void);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn TryAcquireSRWLockShared(lock: *mut u64) -> u8 {
+    let word = unsafe { srw_word(lock) };
+    loop {
+        let s = word.load(Ordering::Relaxed);
+        if s & SRW_WRITER != 0 || s & SRW_READERS == SRW_READERS {
+            return 0;
+        }
+        if word
+            .compare_exchange(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return 1;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn AcquireSRWLockShared(lock: *mut u64) {
+    let word = unsafe { srw_word(lock) };
+    loop {
+        let s = word.load(Ordering::Relaxed);
+        if s & SRW_WRITER == 0 && s & SRW_READERS != SRW_READERS {
+            if word
+                .compare_exchange(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+            continue;
+        }
+        srw_sleep(word, s);
+    }
+}
+
+/// The last reader out wakes the sleepers; earlier ones leave them be,
+/// because a writer cannot get in while any reader remains.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ReleaseSRWLockShared(lock: *mut u64) {
+    let word = unsafe { srw_word(lock) };
+    loop {
+        let s = word.load(Ordering::Relaxed);
+        let last = s & SRW_READERS == 1;
+        let next = if last { (s - 1) & !SRW_SLEEPERS } else { s - 1 };
+        if word
+            .compare_exchange(s, next, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            if last && s & SRW_SLEEPERS != 0 {
+                wake(lock as *const c_void);
+            }
+            return;
+        }
+    }
+}
+
+// ---- condition variables ---------------------------------------------
+//
+// Pointer-sized and zero when free, like the SRW lock. The low half is a
+// sequence number every wake advances; the high half counts sleepers.
+// A sleeper reads the sequence while it still holds the lock, releases
+// the lock, and sleeps until the number moves - so a wake that happens
+// after the release but before the sleep still moves the number and is
+// not lost, which is the whole difficulty with condition variables.
+//
+// The count is there so a wake with nobody asleep - DXVK signals after
+// every queued item whether or not its worker is waiting - costs one
+// atomic add and no call into the kernel. Both sides publish first and
+// look second (`SeqCst`), so at least one of them sees the other: either
+// the waker sees the sleeper's count and wakes, or the sleeper's read of
+// the sequence already includes the wake - in which case the wake came
+// before the sleeper began waiting and was never owed to it.
+//
+// `Wake` wakes every sleeper rather than one. Each re-takes the lock and
+// re-checks its predicate, which every caller of a condition variable
+// must do anyway: Windows documents spurious wakes.
+
+const CV_SLEEPER: u64 = 1 << 32;
+
+unsafe fn cv_word<'a>(cv: *mut u64) -> &'a AtomicU64 {
+    unsafe { &*(cv as *const AtomicU64) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn InitializeConditionVariable(cv: *mut u64) {
+    if !cv.is_null() {
+        unsafe { cv.write_volatile(0) };
+    }
+}
+
+/// Shared between the SRW and critical-section forms: the lock is given
+/// up and retaken by the two closures, and everything else is the same.
+unsafe fn cv_sleep(cv: *mut u64, ms: u32, release: impl FnOnce(), retake: impl FnOnce()) -> i32 {
+    let word = unsafe { cv_word(cv) };
+    let until = deadline(ms);
+    let seen = word.fetch_add(CV_SLEEPER, Ordering::SeqCst) as u32;
+    release();
+    let woken = wait_while(cv as *const u32, seen, until);
+    word.fetch_sub(CV_SLEEPER, Ordering::SeqCst);
+    retake();
+    if woken {
+        1
+    } else {
+        set_error(ERROR_TIMEOUT);
+        0
+    }
+}
+
+fn cv_wake(cv: *mut u64) {
+    let word = unsafe { cv_word(cv) };
+    // Only the low half is the sequence, and it is allowed to wrap; an
+    // add that carried into the sleeper count would invent a sleeper.
+    let mut s = word.load(Ordering::Relaxed);
+    loop {
+        let next = (s & !0xFFFF_FFFF) | ((s as u32).wrapping_add(1) as u64);
+        match word.compare_exchange_weak(s, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(now) => s = now,
+        }
+    }
+    if word.load(Ordering::SeqCst) >> 32 != 0 {
+        wake(cv as *const c_void);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SleepConditionVariableSRW(
+    cv: *mut u64,
+    lock: *mut u64,
+    ms: u32,
+    flags: u32,
+) -> i32 {
+    // CONDITION_VARIABLE_LOCKMODE_SHARED: the lock is held shared.
+    let shared = flags & 1 != 0;
+    unsafe {
+        cv_sleep(
+            cv,
+            ms,
+            || if shared { ReleaseSRWLockShared(lock) } else { ReleaseSRWLockExclusive(lock) },
+            || if shared { AcquireSRWLockShared(lock) } else { AcquireSRWLockExclusive(lock) },
+        )
+    }
+}
+
+/// The critical section form. A section entered recursively is released
+/// all the way and re-entered to the same depth, so the caller holds it
+/// exactly as it did before - Windows requires a single entry here, and
+/// this makes the deeper case work rather than deadlock.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SleepConditionVariableCS(
+    cv: *mut u64,
+    cs: *mut CriticalSection,
+    ms: u32,
+) -> i32 {
+    let depth = unsafe { cs_depth(cs).load(Ordering::Relaxed) }.max(1);
+    unsafe {
+        cv_sleep(
+            cv,
+            ms,
+            || {
+                for _ in 0..depth {
+                    LeaveCriticalSection(cs);
+                }
+            },
+            || {
+                for _ in 0..depth {
+                    EnterCriticalSection(cs);
+                }
+            },
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn WakeConditionVariable(cv: *mut u64) {
+    cv_wake(cv);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn WakeAllConditionVariable(cv: *mut u64) {
+    cv_wake(cv);
+}
+
+// ---- events, semaphores and mutexes ----------------------------------
+//
+// The three objects a program refers to by handle and waits on with
+// `WaitForSingleObject`. There is no handle table in the kernel for
+// them, and none is needed: they are words of this process's memory and
+// nothing outside the process can name them. So they live in a fixed
+// table here, and the handle is the slot with a mark in its high byte -
+// the same scheme the file mappings and directory searches use.
+//
+// Each slot's `state` is the word waiters sleep on:
+//   an event      - 1 set, 0 not;
+//   a semaphore   - the count;
+//   a mutex       - 0 free, otherwise held (`owner` says by whom).
+
+const SYNC_MARK: usize = 0x5900_0000;
+const SYNC_SLOTS: usize = 1024;
+
+const KIND_FREE: u32 = 0;
+const KIND_EVENT_MANUAL: u32 = 1;
+const KIND_EVENT_AUTO: u32 = 2;
+const KIND_SEMAPHORE: u32 = 3;
+const KIND_MUTEX: u32 = 4;
+/// Claimed and not yet filled in: no other creator can take it, and no
+/// waiter treats it as an object yet.
+const KIND_CLAIMED: u32 = 5;
+
+struct Object {
+    kind: AtomicU32,
+    state: AtomicU32,
+    /// A semaphore's ceiling, or a mutex's recursion depth.
+    extra: AtomicU32,
+    /// The thread holding a mutex.
+    owner: AtomicU32,
+}
+
+static OBJECTS: [Object; SYNC_SLOTS] = [const {
+    Object {
+        kind: AtomicU32::new(KIND_FREE),
+        state: AtomicU32::new(0),
+        extra: AtomicU32::new(0),
+        owner: AtomicU32::new(0),
+    }
+}; SYNC_SLOTS];
+
+/// Whether a handle names one of these, for `CloseHandle` and the waits.
+pub fn is_sync_handle(handle: Handle) -> bool {
+    (handle as usize) & 0xFF00_0000 == SYNC_MARK
+}
+
+fn object(handle: Handle) -> Option<&'static Object> {
+    if !is_sync_handle(handle) {
+        return None;
+    }
+    let o = OBJECTS.get((handle as usize) & 0x00FF_FFFF)?;
+    match o.kind.load(Ordering::Acquire) {
+        KIND_FREE | KIND_CLAIMED => None,
+        _ => Some(o),
+    }
+}
+
+fn make(kind: u32, state: u32, extra: u32, owner: u32) -> Handle {
+    for (i, o) in OBJECTS.iter().enumerate() {
+        if o.kind
+            .compare_exchange(KIND_FREE, KIND_CLAIMED, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            o.state.store(state, Ordering::Relaxed);
+            o.extra.store(extra, Ordering::Relaxed);
+            o.owner.store(owner, Ordering::Relaxed);
+            o.kind.store(kind, Ordering::Release);
+            return (SYNC_MARK | i) as Handle;
+        }
+    }
+    set_error(ERROR_NOT_ENOUGH_MEMORY);
+    core::ptr::null_mut()
+}
+
+/// `CloseHandle` for one of these. A thread still waiting on it keeps
+/// waiting on a slot that may be reused - which on Windows is equally
+/// the program's bug, since closing a handle another thread is waiting
+/// on is undefined there too.
+pub fn close(handle: Handle) -> i32 {
+    match object(handle) {
+        Some(o) => {
+            o.kind.store(KIND_FREE, Ordering::Release);
+            1
+        }
+        None => {
+            set_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+/// Tries to take one object without waiting: consumes an auto-reset
+/// event's signal or one unit of a semaphore, or takes a mutex. True if
+/// a wait on it would be satisfied now.
+fn try_take(o: &Object, me: u32) -> bool {
+    match o.kind.load(Ordering::Acquire) {
+        KIND_EVENT_MANUAL => o.state.load(Ordering::Acquire) != 0,
+        KIND_EVENT_AUTO => o
+            .state
+            .compare_exchange(1, 0, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok(),
+        KIND_SEMAPHORE => {
+            let mut n = o.state.load(Ordering::Relaxed);
+            while n > 0 {
+                match o.state.compare_exchange_weak(n, n - 1, Ordering::Acquire, Ordering::Relaxed) {
+                    Ok(_) => return true,
+                    Err(now) => n = now,
+                }
+            }
+            false
+        }
+        KIND_MUTEX => {
+            if o.owner.load(Ordering::Relaxed) == me {
+                o.extra.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            if o.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                o.owner.store(me, Ordering::Relaxed);
+                o.extra.store(1, Ordering::Relaxed);
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Gives back what `try_take` took, for a wait-for-all that got some of
+/// its objects and not the rest.
+fn give_back(o: &Object) {
+    match o.kind.load(Ordering::Acquire) {
+        KIND_EVENT_AUTO => {
+            o.state.store(1, Ordering::Release);
+            wake(o.state.as_ptr() as *const c_void);
+        }
+        KIND_SEMAPHORE => {
+            o.state.fetch_add(1, Ordering::Release);
+            wake(o.state.as_ptr() as *const c_void);
+        }
+        KIND_MUTEX => release_mutex(o),
+        _ => {}
+    }
+}
+
+fn release_mutex(o: &Object) {
+    if o.extra.fetch_sub(1, Ordering::Relaxed) > 1 {
+        return;
+    }
+    o.owner.store(0, Ordering::Relaxed);
+    o.state.store(0, Ordering::Release);
+    wake(o.state.as_ptr() as *const c_void);
+}
+
+/// Whether a thread or process handle has finished. Null counts as
+/// signalled, as it always did here.
+fn thread_finished(handle: Handle) -> bool {
+    let which = handle as usize;
+    which == 0 || unsafe { call(SYS_JOINED, (which - 1) as u64, 0, 0) } != 0
+}
+
+/// One wait for one handle, whatever kind: for a sync object, consume
+/// it if possible; for a thread, see whether it has finished.
+fn take(handle: Handle, me: u32) -> bool {
+    match object(handle) {
+        Some(o) => try_take(o, me),
+        None if is_sync_handle(handle) => false,
+        None => thread_finished(handle),
+    }
+}
+
+/// Sleeps briefly on whatever the first unsatisfied handle is: its word
+/// if it is a sync object, its end if it is a thread. Only that one can
+/// wake the sleeper early; the others are noticed within the kernel's
+/// one-millisecond backstop, which is the price of not registering a
+/// sleeper on several words at once.
+fn nap_on(handle: Handle) {
+    match object(handle) {
+        Some(o) => {
+            let seen = o.state.load(Ordering::Acquire);
+            // A mutex or semaphore that is now available, or an event
+            // that is set, is not worth sleeping on - look again.
+            let blocked = match o.kind.load(Ordering::Relaxed) {
+                KIND_SEMAPHORE => seen == 0,
+                KIND_MUTEX => seen != 0,
+                _ => seen == 0,
+            };
+            if blocked {
+                unsafe { call(SYS_ADDRESS, 4, o.state.as_ptr() as u64, seen as u64) };
+            }
+        }
+        None if is_sync_handle(handle) => unsafe {
+            call(SYS_YIELD, 0, 0, 0);
+        },
+        None => unsafe {
+            call(SYS_REST, 0, (handle as usize - 1) as u64, 0);
+        },
+    }
+}
+
+/// Waiting for any returns the index of the first that is satisfied;
+/// waiting for all returns once every one is, having taken all of them
+/// together; a timeout returns WAIT_TIMEOUT.
+///
+/// For "all", the objects are taken one by one and given back if a later
+/// one cannot be had, then tried again - so no thread ever holds part of
+/// a set while sleeping for the rest, which is the deadlock taking them
+/// in turn would otherwise build.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn WaitForMultipleObjects(
+    count: u32,
+    handles: *const Handle,
+    all: i32,
+    ms: u32,
+) -> u32 {
+    if count == 0 || count > 64 || handles.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return WAIT_FAILED;
+    }
+    let list = unsafe { core::slice::from_raw_parts(handles, count as usize) };
+    for &h in list {
+        if is_sync_handle(h) && object(h).is_none() {
+            set_error(ERROR_INVALID_HANDLE);
+            return WAIT_FAILED;
+        }
+    }
+    let me = GetCurrentThreadId();
+    let until = deadline(ms);
+    loop {
+        if all != 0 {
+            let mut got = 0;
+            while got < list.len() && take(list[got], me) {
+                got += 1;
+            }
+            if got == list.len() {
+                return 0;
+            }
+            for &h in &list[..got] {
+                if let Some(o) = object(h) {
+                    give_back(o);
+                }
+            }
+            if expired(until) {
+                return WAIT_TIMEOUT;
+            }
+            nap_on(list[got]);
+        } else {
+            for (i, &h) in list.iter().enumerate() {
+                if take(h, me) {
+                    return i as u32;
+                }
+            }
+            if expired(until) {
+                return WAIT_TIMEOUT;
+            }
+            nap_on(list[0]);
+        }
+    }
+}
+
+/// Waits on one handle: a thread, a process, an event, a semaphore or a
+/// mutex.
+#[unsafe(no_mangle)]
+pub extern "win64" fn WaitForSingleObject(handle: Handle, ms: u32) -> u32 {
+    unsafe { WaitForMultipleObjects(1, &handle, 0, ms) }
+}
+
+/// The same wait. It returned 0 without waiting, which DXVK's
+/// `thread::join` took for "the thread has finished" while it was still
+/// running. Alertable makes no difference: there are no APCs to deliver.
+#[unsafe(no_mangle)]
+pub extern "win64" fn WaitForSingleObjectEx(handle: Handle, ms: u32, _alertable: i32) -> u32 {
+    WaitForSingleObject(handle, ms)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
+    count: u32,
+    handles: *const Handle,
+    all: i32,
+    ms: u32,
+    _alertable: i32,
+) -> u32 {
+    unsafe { WaitForMultipleObjects(count, handles, all, ms) }
+}
+
+// Events.
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateEventA(
+    _security: *mut c_void, manual: i32, initial: i32, _name: *const u8,
+) -> Handle {
+    let kind = if manual != 0 { KIND_EVENT_MANUAL } else { KIND_EVENT_AUTO };
+    make(kind, (initial != 0) as u32, 0, 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateEventW(
+    security: *mut c_void, manual: i32, initial: i32, _name: *const u16,
+) -> Handle {
+    CreateEventA(security, manual, initial, core::ptr::null())
+}
+
+/// CREATE_EVENT_MANUAL_RESET is 1 and CREATE_EVENT_INITIAL_SET is 2.
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateEventExW(
+    security: *mut c_void, _name: *const u16, flags: u32, _access: u32,
+) -> Handle {
+    CreateEventA(security, (flags & 1) as i32, (flags & 2) as i32, core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetEvent(handle: Handle) -> i32 {
+    match object(handle) {
+        Some(o) if matches!(o.kind.load(Ordering::Relaxed), KIND_EVENT_MANUAL | KIND_EVENT_AUTO) => {
+            o.state.store(1, Ordering::Release);
+            wake(o.state.as_ptr() as *const c_void);
+            1
+        }
+        _ => {
+            set_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn ResetEvent(handle: Handle) -> i32 {
+    match object(handle) {
+        Some(o) if matches!(o.kind.load(Ordering::Relaxed), KIND_EVENT_MANUAL | KIND_EVENT_AUTO) => {
+            o.state.store(0, Ordering::Release);
+            1
+        }
+        _ => {
+            set_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+// Semaphores.
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateSemaphoreA(
+    _security: *mut c_void, initial: i32, maximum: i32, _name: *const u8,
+) -> Handle {
+    if maximum <= 0 || initial < 0 || initial > maximum {
+        set_error(ERROR_INVALID_PARAMETER);
+        return core::ptr::null_mut();
+    }
+    make(KIND_SEMAPHORE, initial as u32, maximum as u32, 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateSemaphoreW(
+    security: *mut c_void, initial: i32, maximum: i32, _name: *const u16,
+) -> Handle {
+    CreateSemaphoreA(security, initial, maximum, core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateSemaphoreExW(
+    security: *mut c_void, initial: i32, maximum: i32, _name: *const u16,
+    _flags: u32, _access: u32,
+) -> Handle {
+    CreateSemaphoreA(security, initial, maximum, core::ptr::null())
+}
+
+/// Adds to the count, all or nothing: a release that would pass the
+/// maximum changes nothing and fails, as Windows' does.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ReleaseSemaphore(handle: Handle, add: i32, previous: *mut i32) -> i32 {
+    let Some(o) = object(handle).filter(|o| o.kind.load(Ordering::Relaxed) == KIND_SEMAPHORE) else {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if add <= 0 {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let max = o.extra.load(Ordering::Relaxed);
+    let mut n = o.state.load(Ordering::Relaxed);
+    loop {
+        if n as u64 + add as u64 > max as u64 {
+            set_error(ERROR_TOO_MANY_POSTS);
+            return 0;
+        }
+        match o.state.compare_exchange_weak(n, n + add as u32, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(now) => n = now,
+        }
+    }
+    if !previous.is_null() {
+        unsafe { *previous = n as i32 };
+    }
+    wake(o.state.as_ptr() as *const c_void);
+    1
+}
+
+// Mutexes. They returned a constant handle and excluded nothing.
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateMutexA(_security: *mut c_void, owned: i32, _name: *const u8) -> Handle {
+    if owned != 0 {
+        make(KIND_MUTEX, 1, 1, GetCurrentThreadId())
+    } else {
+        make(KIND_MUTEX, 0, 0, 0)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateMutexW(security: *mut c_void, owned: i32, _name: *const u16) -> Handle {
+    CreateMutexA(security, owned, core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn ReleaseMutex(handle: Handle) -> i32 {
+    let Some(o) = object(handle).filter(|o| o.kind.load(Ordering::Relaxed) == KIND_MUTEX) else {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if o.owner.load(Ordering::Relaxed) != GetCurrentThreadId() {
+        set_error(ERROR_NOT_OWNER);
+        return 0;
+    }
+    release_mutex(o);
+    1
+}
