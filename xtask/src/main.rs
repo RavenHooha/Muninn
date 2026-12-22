@@ -302,6 +302,16 @@ fn build_programs(root: &Path) {
         "trytest.exe",
         Command::new("sh").arg(root.join("userland/trytest/build.sh")).current_dir(root),
     );
+    // DXVK's Direct3D 11 DLLs, fetched once and checked against a pinned
+    // hash (tools/dxvk/fetch.py), and the Direct3D program that uses them.
+    step(
+        "DXVK",
+        Command::new(python()).arg(root.join("tools/dxvk/fetch.py")).current_dir(root),
+    );
+    step(
+        "d3dtest.exe",
+        Command::new("sh").arg(root.join("userland/d3dtest/build.sh")).current_dir(root),
+    );
     step(
         "throwtest.exe",
         Command::new("sh").arg(root.join("userland/throwtest/build.sh")).current_dir(root),
@@ -351,7 +361,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 56] = [
+    let items: [(&str, PathBuf); 59] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -407,6 +417,9 @@ fn report_artifacts(root: &Path) {
         ("THROWTST.EXE", root.join("userland/throwtest/out/throwtest.exe")),
         ("THROW4.EXE", root.join("userland/throwtest/out/throw4test.exe")),
         ("STLTEST.EXE", root.join("userland/stltest/out/stltest.exe")),
+        ("D3DTEST.EXE", root.join("userland/d3dtest/out/d3dtest.exe")),
+        ("D3D11.DLL", root.join("target/downloaded/d3d11.dll")),
+        ("DXGI.DLL", root.join("target/downloaded/dxgi.dll")),
         ("muninn-disk.img", root.join("target/muninn-disk.img")),
         ("muninn-stick.img", root.join("target/muninn-stick.img")),
     ];

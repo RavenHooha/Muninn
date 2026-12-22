@@ -126,6 +126,9 @@ C_PROGRAMS = [
     ("throwtest", "throwtest.exe", "THROWTST.EXE"),
     ("throwtest", "throw4test.exe", "THROW4.EXE"),
     ("stltest", "stltest.exe", "STLTEST.EXE"),
+    # Direct3D 11 through DXVK (tools/dxvk/fetch.py puts DXVK's
+    # D3D11.DLL and DXGI.DLL beside it) onto VULKAN-1.DLL.
+    ("d3dtest", "d3dtest.exe", "D3DTEST.EXE"),
 ]
 
 
