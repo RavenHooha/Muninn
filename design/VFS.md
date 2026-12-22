@@ -85,6 +85,12 @@ Correctness and compatibility:
    `CreateFileW` refuses any UTF-16 unit ≥ 0x80 as "not found";
    `Fat::list` skips long-filename records and `create` only writes
    8.3. `C:\Program Files\Unity\...` cannot be expressed.
+   *(FAT half fixed on branch wt-fat, 2026-12-22: `fat.rs` reads and
+   writes VFAT long names - case-insensitive lookup on long and short
+   names, `NAME~n.EXT` aliases per fatgen103, every piece deleted with
+   the file - checked against dosfstools and mtools by
+   `tools/fatcheck`. The 64-byte `NAME_MAX`, kernel32's refusal of
+   non-ASCII and the 56-byte `SYS_ENTRY` name field remain.)*
 8. **Metadata is invented.** `GetFileInformationByHandle` returns zero
    times, `FILE_ATTRIBUTE_NORMAL`, volume serial 0, file index 0.
    `GetVolumeInformation` says `MUNINN`/`FAT32` for every path;
@@ -101,7 +107,8 @@ Correctness and compatibility:
 12. **`Fat::release` stops after 4096 clusters.** Freeing a file larger
     than 4096 clusters (128 MiB at 32 KiB clusters) leaks the rest.
     Comment says bounded-for-safety; the bound should be the volume's
-    cluster count.
+    cluster count. *(Fixed on wt-fat, 2026-12-22: bounded by the
+    volume's cluster count, and freed a table sector at a time.)*
 13. **GPT is not read.** `Fat::mount` tries sector 0, then MBR entries
     of type 0x0B/0x0C/0xEF. The laptop's NVMe is GPT (protective MBR
     type 0xEE), so on hardware the internal disk is never mounted —

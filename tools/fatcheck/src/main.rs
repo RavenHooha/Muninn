@@ -1,0 +1,546 @@
+//! Runs the kernel's FAT32 driver on this computer, against disk images
+//! in memory or in files.
+//!
+//! The driver is `kernel/src/fat.rs` and this builds *that file*, the
+//! same way `amlcheck` builds the AML walker: a copy would drift, and a
+//! bug that only exists in the copy is worse than no harness at all.
+//!
+//!     cargo test -p fatcheck                       the unit tests and the scenario, in memory
+//!     cargo run -p fatcheck -- format IMG [MiB] [sectors-per-cluster]
+//!     cargo run -p fatcheck -- scenario IMG        long names made, renamed and deleted on IMG
+//!     cargo run -p fatcheck -- poke IMG            changes inside an image mtools made (see below)
+//!     cargo run -p fatcheck -- list IMG            every file, recursively: long name, alias, size
+//!
+//! The point of the file modes is the second opinion. An image this
+//! writes is checked with `fsck.fat -n` and listed with `mdir -/` from
+//! dosfstools and mtools, which are independent implementations; an
+//! image those tools wrote is listed by this one. Agreement both ways is
+//! what says the long names are VFAT's and not merely self-consistent.
+//! Nothing here touches a real disk: every image is a file or a buffer.
+extern crate alloc;
+
+#[macro_export]
+macro_rules! serial_println {
+    ($($t:tt)*) => { eprintln!($($t)*) };
+}
+
+#[path = "../../../kernel/src/fat.rs"]
+#[allow(dead_code)]
+mod fat;
+
+use fat::{Blocks, Fat};
+
+/// A disk that is a vector of bytes.
+struct Image {
+    bytes: Vec<u8>,
+    writes: usize,
+}
+
+impl Blocks for Image {
+    fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        let at = lba as usize * 512;
+        if at + into.len() > self.bytes.len() {
+            return false;
+        }
+        into.copy_from_slice(&self.bytes[at..at + into.len()]);
+        true
+    }
+    fn write(&mut self, lba: u64, from: &[u8]) -> bool {
+        let at = lba as usize * 512;
+        if at + from.len() > self.bytes.len() {
+            return false;
+        }
+        self.bytes[at..at + from.len()].copy_from_slice(from);
+        self.writes += 1;
+        true
+    }
+    fn block_size(&self) -> u32 {
+        512
+    }
+}
+
+/// A blank FAT32 volume, laid out the way Windows lays one out: 32
+/// reserved sectors, FSInfo at 1, the backup boot sector at 6, two
+/// copies of the table, the root at cluster 2.
+fn format(mib: usize, spc: u8, label: &str) -> Vec<u8> {
+    let total = mib * 1024 * 1024 / 512;
+    let reserved = 32usize;
+    let spc_n = spc as usize;
+    let fat_sectors = ((total - reserved) / spc_n + 2).div_ceil(128);
+    let clusters = (total - reserved - 2 * fat_sectors) / spc_n;
+    let mut img = vec![0u8; total * 512];
+    let mut bs = [0u8; 512];
+    bs[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    bs[3..11].copy_from_slice(b"MSWIN4.1");
+    bs[11..13].copy_from_slice(&512u16.to_le_bytes());
+    bs[13] = spc;
+    bs[14..16].copy_from_slice(&(reserved as u16).to_le_bytes());
+    bs[16] = 2;
+    bs[21] = 0xF8;
+    bs[24..26].copy_from_slice(&63u16.to_le_bytes());
+    bs[26..28].copy_from_slice(&255u16.to_le_bytes());
+    bs[32..36].copy_from_slice(&(total as u32).to_le_bytes());
+    bs[36..40].copy_from_slice(&(fat_sectors as u32).to_le_bytes());
+    bs[44..48].copy_from_slice(&2u32.to_le_bytes());
+    bs[48..50].copy_from_slice(&1u16.to_le_bytes());
+    bs[50..52].copy_from_slice(&6u16.to_le_bytes());
+    bs[64] = 0x80;
+    bs[66] = 0x29;
+    bs[67..71].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    let mut l = [b' '; 11];
+    l[..label.len()].copy_from_slice(label.as_bytes());
+    bs[71..82].copy_from_slice(&l);
+    bs[82..90].copy_from_slice(b"FAT32   ");
+    bs[510] = 0x55;
+    bs[511] = 0xAA;
+    img[0..512].copy_from_slice(&bs);
+    img[6 * 512..7 * 512].copy_from_slice(&bs);
+    let mut fsi = [0u8; 512];
+    fsi[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
+    fsi[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
+    fsi[488..492].copy_from_slice(&(clusters as u32 - 1).to_le_bytes());
+    fsi[492..496].copy_from_slice(&3u32.to_le_bytes());
+    fsi[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
+    img[512..1024].copy_from_slice(&fsi);
+    img[7 * 512..8 * 512].copy_from_slice(&fsi);
+    for copy in 0..2 {
+        let at = (reserved + copy * fat_sectors) * 512;
+        img[at..at + 4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
+        img[at + 4..at + 8].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        img[at + 8..at + 12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    }
+    // The label again, as a record in the root, where Windows and
+    // fsck.fat both expect to find it as well.
+    let root = (reserved + 2 * fat_sectors) * 512;
+    img[root..root + 11].copy_from_slice(&l);
+    img[root + 11] = 0x08;
+    img
+}
+
+/// Free clusters, counted from the table itself.
+fn free_by_table(fs: &Fat, dev: &mut Image) -> u32 {
+    let mut n = 0;
+    for c in 2..fs.clusters + 2 {
+        let at = (fs.fat_start as usize + c as usize / 128) * 512 + (c as usize % 128) * 4;
+        let v = u32::from_le_bytes(dev.bytes[at..at + 4].try_into().unwrap()) & 0x0FFF_FFFF;
+        if v == 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Free clusters, as FSInfo says.
+fn free_by_fsinfo(fs: &Fat, dev: &mut Image) -> u32 {
+    let at = (fs.base as usize + 1) * 512;
+    u32::from_le_bytes(dev.bytes[at + 488..at + 492].try_into().unwrap())
+}
+
+/// A directory's raw records, read through a chain the test walks
+/// itself.
+fn raw_dir(fs: &Fat, dev: &mut Image, first: u32) -> Vec<[u8; 32]> {
+    let mut out = Vec::new();
+    let mut c = first;
+    let mut buf = vec![0u8; fs.cluster_bytes()];
+    loop {
+        assert!(fs.read_cluster(dev, c, &mut buf));
+        for r in buf.chunks_exact(32) {
+            out.push(r.try_into().unwrap());
+        }
+        match fs.next(dev, c) {
+            Some(n) => c = n,
+            None => break,
+        }
+    }
+    out
+}
+
+/// Long-name pieces that belong to nothing: not deleted, not followed
+/// (through a complete, descending run) by a short record whose
+/// checksum they carry. Windows' chkdsk reports each one.
+fn orphans(recs: &[[u8; 32]]) -> usize {
+    let mut bad = 0;
+    let mut i = 0;
+    while i < recs.len() {
+        let r = &recs[i];
+        if r[0] == 0 {
+            break;
+        }
+        if r[0] == 0xE5 || r[11] & 0x3F != 0x0F {
+            i += 1;
+            continue;
+        }
+        let n = (r[0] & 0x1F) as usize;
+        let ok = r[0] & 0x40 != 0
+            && i + n < recs.len()
+            && (0..n).all(|k| {
+                let p = &recs[i + k];
+                p[0] & 0x1F == (n - k) as u8 && p[11] == 0x0F && p[13] == r[13] && p[0] != 0xE5
+            })
+            && {
+                let s = &recs[i + n];
+                s[11] & 0x3F != 0x0F && s[0] != 0xE5 && s[0] != 0
+                    && fat::inspect::checksum(s[..11].try_into().unwrap()) == r[13]
+            };
+        if ok {
+            i += n + 1;
+        } else {
+            bad += 1;
+            i += 1;
+        }
+    }
+    bad
+}
+
+macro_rules! ensure {
+    ($cond:expr, $($why:tt)*) => {
+        if !$cond {
+            return Err(format!($($why)*));
+        }
+    };
+}
+
+/// Lists a directory as (name, alias, size, directory), dots left out.
+fn names(fs: &Fat, dev: &mut Image, path: &str) -> Vec<(String, String, u32, bool)> {
+    let e = fs.walk(dev, path).expect("directory to list");
+    fs.list(dev, e.cluster)
+        .into_iter()
+        .filter(|e| e.name != "." && e.name != "..")
+        .map(|e| (e.name, e.short, e.size, e.directory))
+        .collect()
+}
+
+const MM: &str = "Monsters and Memories";
+
+/// Long names made, found, read, renamed and deleted; the same sequence
+/// the kernel's boot check runs, and more of it.
+fn scenario(fs: &Fat, dev: &mut Image) -> Result<(), String> {
+    let free0 = free_by_table(fs, dev);
+
+    // A short, upper-case name stays a short record and nothing else.
+    ensure!(fs.create(dev, "HELLO.TXT", b"hi\n").is_some(), "HELLO.TXT");
+    ensure!(fs.create(dev, "EMPTY.TXT", b"").is_some(), "EMPTY.TXT");
+    ensure!(fs.walk(dev, "EMPTY.TXT").map(|e| (e.cluster, e.size)) == Some((0, 0)), "empty file, no chain");
+    // Lower case needs a long name; its alias is the plain basis.
+    ensure!(fs.create(dev, "readme.txt", b"read me\n").is_some(), "readme.txt");
+    ensure!(fs.create(dev, &format!("{MM}.txt"), b"file\n").is_some(), "file");
+    ensure!(fs.mkdir(dev, MM).is_some(), "mkdir");
+    // Again, in any case: it exists, it is a directory, that is success.
+    ensure!(fs.mkdir(dev, &MM.to_uppercase()).is_some(), "mkdir again");
+    ensure!(fs.mkdir(dev, &format!("{MM}/Data Files")).is_some(), "nested mkdir");
+
+    let root = names(fs, dev, "");
+    let want = [
+        ("HELLO.TXT", "HELLO.TXT"),
+        ("readme.txt", "README.TXT"),
+        ("Monsters and Memories.txt", "MONSTE~1.TXT"),
+        ("Monsters and Memories", "MONSTE~1"),
+    ];
+    for (n, a) in want {
+        ensure!(root.iter().any(|e| e.0 == n && e.1 == a),
+                "root should hold {n} as {a}: {root:?}");
+    }
+
+    // Forty names with one basis: ~1 to ~9, then the number eats into
+    // the name - MONST~10 - as the specification says it must.
+    for i in 1..=40 {
+        let name = format!("{MM}/Monsters and Memories Log {i:02}.txt");
+        ensure!(fs.create(dev, &name, format!("log {i}\n").as_bytes()).is_some(), "{name}");
+    }
+    let inside = names(fs, dev, MM);
+    ensure!(inside.len() == 41, "41 entries in the directory, saw {}", inside.len());
+    let alias_of = |n: &str| inside.iter().find(|e| e.0 == n).map(|e| e.1.clone());
+    ensure!(alias_of("Monsters and Memories Log 01.txt").as_deref() == Some("MONSTE~1.TXT"), "~1");
+    ensure!(alias_of("Monsters and Memories Log 09.txt").as_deref() == Some("MONSTE~9.TXT"), "~9");
+    ensure!(alias_of("Monsters and Memories Log 10.txt").as_deref() == Some("MONST~10.TXT"), "~10");
+    ensure!(alias_of("Data Files").as_deref() == Some("DATAFI~1"), "dir alias");
+
+    // Found by long name in any case, by alias, through a long-named
+    // directory.
+    let paths = [
+        "monsters and memories\\MONSTERS AND MEMORIES LOG 07.TXT",
+        "MONSTE~1/MONSTE~7.TXT",
+        "/Monsters and Memories/./Monsters and Memories Log 07.txt",
+    ];
+    for p in paths {
+        let e = fs.walk(dev, p).ok_or_else(|| format!("walk {p}"))?;
+        ensure!(fs.read_file(dev, &e) == b"log 7\n", "contents via {p}");
+    }
+    // `..` from a child of the root comes back to the root.
+    let up = fs.walk(dev, &format!("{MM}/Data Files/../..")).ok_or("walk ..")?;
+    ensure!(up.cluster == fs.root_cluster, ".. of a child of the root is the root, got {}", up.cluster);
+
+    // Latin-1 folds; the alias loses what the OEM set cannot hold.
+    ensure!(fs.create(dev, "Café Ünïcode.txt", b"u\n").is_some(), "unicode");
+    ensure!(fs.walk(dev, "CAFÉ ÜNÏCODE.TXT").is_some(), "Latin-1 folding");
+    let u = fs.walk(dev, "café ünïcode.txt").unwrap();
+    ensure!(u.short == "CAF__N~1.TXT", "unicode alias {}", u.short);
+
+    // The longest name there is, twenty pieces and a short record:
+    // twenty-one slots, across a cluster boundary at 512-byte clusters.
+    let longest: String = (0..255).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    ensure!(fs.create(dev, &format!("{MM}/{longest}"), b"long\n").is_some(), "255");
+    ensure!(fs.walk(dev, &format!("{MM}/{}", longest.to_uppercase())).is_some(), "255 found");
+    let too_long: String = (0..256).map(|_| 'x').collect();
+    ensure!(fs.create(dev, &too_long, b"").is_none(), "256 units refused");
+    // 255 units, but more than 255 bytes - units are what is counted.
+    let wide: String = (0..255).map(|_| 'é').collect();
+    ensure!(fs.create(dev, &wide, b"w").is_some(), "255 two-byte characters");
+    ensure!(fs.remove(dev, &wide), "remove 255 two-byte characters");
+
+    for bad in ["a<b.txt", "a|b", "what?", "star*", "colon:", "quote\"", "CON", "con.txt",
+                "Lpt1.log", "COM¹", "trailing.", "trailing ", ".", "..", "", "tab\tname"] {
+        ensure!(fs.create(dev, bad, b"x").is_none(), "{bad:?} should be refused");
+    }
+    // Allowed in a long name though not in a short one.
+    ensure!(fs.create(dev, "a+b,c;d=e[f]g.txt", b"ok").is_some(), "+,;=[] allowed");
+    let e = fs.walk(dev, "a+b,c;d=e[f]g.txt").unwrap();
+    ensure!(e.short == "A_B_C_~1.TXT", "alias with replaced characters: {}", e.short);
+    ensure!(fs.create(dev, ".gitignore", b"target\n").is_some(), ".gitignore");
+    ensure!(fs.walk(dev, ".GITIGNORE").map(|e| e.short) == Some("GITIGN~1".into()), "leading dot");
+
+    // Replacing keeps the name that is there.
+    ensure!(fs.create(dev, "README.TXT", b"again\n").is_some(), "replace by alias");
+    let r = names(fs, dev, "");
+    ensure!(r.iter().filter(|e| e.0.eq_ignore_ascii_case("readme.txt")).count() == 1, "one readme");
+    ensure!(r.iter().any(|e| e.0 == "readme.txt" && e.2 == 6), "name kept, contents replaced");
+    // A directory is not replaced by a file.
+    ensure!(fs.create(dev, MM, b"no").is_none(), "file over a directory refused");
+
+    // Renames: long to long, case only, long to short, onto another name.
+    let from = format!("{MM}/Monsters and Memories Log 01.txt");
+    ensure!(fs.rename(dev, &from, "Renamed, and longer than it was before.log"), "rename long");
+    ensure!(fs.walk(dev, &from).is_none(), "old name gone");
+    let e = fs.walk(dev, &format!("{MM}/renamed, AND longer than it was before.LOG")).ok_or("new name")?;
+    ensure!(fs.read_file(dev, &e) == b"log 1\n", "renamed contents");
+    ensure!(fs.rename(dev, "readme.txt", "ReadMe.txt"), "case-only rename");
+    ensure!(names(fs, dev, "").iter().any(|e| e.0 == "ReadMe.txt"), "case changed");
+    ensure!(fs.rename(dev, &format!("{MM}/Monsters and Memories Log 02.txt"), "LOG02.TXT"), "to short");
+    ensure!(fs.walk(dev, &format!("{MM}/LOG02.TXT")).map(|e| e.name) == Some("LOG02.TXT".into()), "short");
+    ensure!(!fs.rename(dev, &format!("{MM}/LOG02.TXT"), "Monsters and Memories Log 03.txt"),
+            "rename onto another file refused");
+    ensure!(!fs.rename(dev, &format!("{MM}/LOG02.TXT"), "bad|name"), "rename to a bad name refused");
+    ensure!(fs.rename(dev, MM, "Monsters & Memories"), "rename a directory");
+    let mm2 = "Monsters & Memories";
+    ensure!(fs.walk(dev, &format!("{mm2}/Data Files")).is_some(), "inside the renamed directory");
+    ensure!(fs.rename(dev, mm2, MM), "and back");
+
+    // Deleting takes every piece of the name with it.
+    for i in (3..=40).step_by(2) {
+        let name = format!("{MM}/Monsters and Memories Log {i:02}.txt");
+        ensure!(fs.remove(dev, &name), "remove {name}");
+        ensure!(fs.walk(dev, &name).is_none(), "{name} still there");
+    }
+    ensure!(!fs.remove(dev, MM), "a directory with things in it is refused");
+    ensure!(!fs.remove(dev, &format!("{MM}/.")), "removing . refused");
+    ensure!(!fs.remove(dev, &format!("{MM}/..")), "removing .. refused");
+    let dir = fs.walk(dev, MM).unwrap();
+    let raw = raw_dir(fs, dev, dir.cluster);
+    ensure!(orphans(&raw) == 0, "{} orphaned long-name records", orphans(&raw));
+    let rootraw = raw_dir(fs, dev, fs.root_cluster);
+    ensure!(orphans(&rootraw) == 0, "orphans in the root");
+
+    // New long names land in the holes the deleted ones left.
+    let slots_before = raw.len();
+    for i in 0..10 {
+        let name = format!("{MM}/Second wave of long names {i}.dat");
+        ensure!(fs.create(dev, &name, b"2").is_some(), "{name}");
+    }
+    let raw = raw_dir(fs, dev, dir.cluster);
+    ensure!(raw.len() == slots_before, "reused deleted slots instead of growing ({} -> {})",
+            slots_before, raw.len());
+    ensure!(orphans(&raw) == 0, "orphans after reuse");
+
+    // A file over 4096 clusters, freed whole. This was the release bug:
+    // it stopped at 4096 and leaked the rest.
+    let free1 = free_by_table(fs, dev);
+    let big = vec![0x5Au8; fs.cluster_bytes() * 5000 + 17];
+    ensure!(fs.create(dev, "Big file over four thousand clusters.bin", &big).is_some(), "big");
+    let e = fs.walk(dev, "big file over four thousand clusters.bin").unwrap();
+    ensure!(fs.read_file(dev, &e) == big, "big contents");
+    ensure!(fs.remove(dev, "Big file over four thousand clusters.bin"), "remove big");
+    let free2 = free_by_table(fs, dev);
+    ensure!(free1 == free2, "free clusters {} before the big file, {} after it was removed", free1, free2);
+    ensure!(free_by_fsinfo(fs, dev) == free2, "FSInfo says {} free, the table {}",
+            free_by_fsinfo(fs, dev), free2);
+    ensure!(free2 < free0, "something should still be in use");
+    Ok(())
+}
+
+/// Changes made inside a directory somebody else's tools made: the
+/// image `tools/fatcheck` is pointed at with `poke` is one mtools wrote.
+fn poke(fs: &Fat, dev: &mut Image) -> Result<(), String> {
+    ensure!(fs.create(dev, &format!("{MM}/Written by Muninn into their directory.txt"),
+                      b"from muninn\n").is_some(), "create");
+    ensure!(fs.rename(dev, &format!("{MM}/player settings backup.json"),
+                      "Player Settings (old).json"), "rename theirs");
+    ensure!(fs.remove(dev, &format!("{MM}/A fairly long file name number 3.asset")), "remove theirs");
+    for i in 0..25 {
+        ensure!(fs.create(dev, &format!("{MM}/Data Files/Muninn wrote this long name {i}.bin"),
+                          &vec![i as u8; 700 * i]).is_some(), "create {i}");
+    }
+    ensure!(fs.mkdir(dev, &format!("{MM}/Data Files/A directory Muninn made")).is_some(), "mkdir");
+    ensure!(fs.rename(dev, "lower.txt", "Lower Case, Renamed.txt"), "rename an NT-case name");
+    // Empty files have no chain at all.
+    ensure!(fs.create(dev, "An empty file.txt", b"").is_some(), "empty");
+    ensure!(fs.walk(dev, "an empty file.txt").map(|e| e.cluster) == Some(0), "empty has cluster 0");
+    ensure!(fs.create(dev, "UPPER.TXT", b"").is_some(), "emptied");
+    Ok(())
+}
+
+/// Everything under a directory, for comparing with `mdir -/`.
+fn list_all(fs: &Fat, dev: &mut Image, path: &str, out: &mut Vec<String>) {
+    let Some(e) = fs.walk(dev, path) else { return };
+    for c in fs.list(dev, e.cluster) {
+        if c.name == "." || c.name == ".." {
+            continue;
+        }
+        let full = if path.is_empty() { c.name.clone() } else { format!("{path}/{}", c.name) };
+        out.push(format!("{}\t{}\t{}", full, c.short,
+                         if c.directory { "<DIR>".to_string() } else { c.size.to_string() }));
+        if c.directory {
+            list_all(fs, dev, &full, out);
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let usage = "fatcheck format IMG [MiB] [spc] | scenario IMG | poke IMG | list IMG";
+    let mode = args.get(1).map(String::as_str).unwrap_or("");
+    let path = args.get(2).expect(usage);
+    match mode {
+        "format" => {
+            let mib = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(40);
+            let spc = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
+            std::fs::write(path, format(mib, spc, "MUNINN")).expect("write image");
+        }
+        "scenario" | "poke" | "list" => {
+            let mut dev = Image { bytes: std::fs::read(path).expect("read image"), writes: 0 };
+            let fs = Fat::mount(&mut dev).expect("not a FAT32 volume this driver mounts");
+            if mode != "list" {
+                let run = if mode == "scenario" { scenario(&fs, &mut dev) } else { poke(&fs, &mut dev) };
+                match run {
+                    Ok(()) => println!("{mode}: ok ({} sector writes)", dev.writes),
+                    Err(why) => {
+                        eprintln!("{mode}: FAILED - {why}");
+                        std::process::exit(1);
+                    }
+                }
+                std::fs::write(path, &dev.bytes).expect("write image");
+            } else {
+                let mut out = Vec::new();
+                list_all(&fs, &mut dev, "", &mut out);
+                for l in out {
+                    println!("{l}");
+                }
+            }
+        }
+        _ => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fat::inspect;
+
+    #[test]
+    fn checksum_matches_the_specification() {
+        // Worked by hand from fatgen103's ChkSum over "FOO     BAR".
+        let mut sum = 0u8;
+        for &b in b"FOO     BAR" {
+            sum = (if sum & 1 != 0 { 0x80u8 } else { 0 }).wrapping_add(sum >> 1).wrapping_add(b);
+        }
+        assert_eq!(inspect::checksum(b"FOO     BAR"), sum);
+    }
+
+    #[test]
+    fn aliases() {
+        let none: [&str; 0] = [];
+        let a = |n: &str| inspect::alias_among(n, &none).unwrap();
+        assert_eq!(a("HELLO.TXT"), ("HELLO.TXT".into(), false));
+        assert_eq!(a("hello.txt"), ("HELLO.TXT".into(), true));
+        assert_eq!(a("Hello.Txt"), ("HELLO.TXT".into(), true));
+        assert_eq!(a("long file name.txt"), ("LONGFI~1.TXT".into(), true));
+        assert_eq!(a("a.b.c.d"), ("A~1.D".into(), true));
+        assert_eq!(a("archive.tar.gz"), ("ARCHIV~1.GZ".into(), true));
+        assert_eq!(a("extension.html"), ("EXTENS~1.HTM".into(), true));
+        assert_eq!(a(".profile"), ("PROFIL~1".into(), true));
+        assert_eq!(a("x y"), ("XY~1".into(), true));
+        let taken = ["LONGFI~1.TXT", "LONGFI~2.TXT"];
+        assert_eq!(inspect::alias_among("long file name.txt", &taken).unwrap().0, "LONGFI~3.TXT");
+        let taken = ["HELLO.TXT"];
+        assert_eq!(inspect::alias_among("hello.txt", &taken).unwrap().0, "HELLO~1.TXT");
+    }
+
+    #[test]
+    fn names_windows_refuses() {
+        for bad in ["", ".", "..", "a/b", "a\\b", "a:b", "nul", "NUL.txt", "com9", "LPT0.x",
+                    "end.", "end ", "a\u{1}b"] {
+            assert!(!inspect::creatable(bad), "{bad:?}");
+        }
+        for good in ["console", "COM10", "a b", " lead", "a..b", "ok.txt", "Ünïcode"] {
+            assert!(inspect::creatable(good), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn code_page_437_is_whole() {
+        assert_eq!(inspect::cp437_len(), 128);
+    }
+
+    #[test]
+    fn upcase() {
+        assert!(fat::same_name("straße", "STRAßE"));
+        assert!(!fat::same_name("straße", "STRASSE"));
+        assert!(fat::same_name("ÿ", "Ÿ"));
+        assert!(fat::same_name("łódź", "ŁÓDŹ"));
+        assert!(!fat::same_name("÷", "×"));
+    }
+
+    fn fresh(spc: u8) -> (Fat, Image) {
+        let mut dev = Image { bytes: format(40, spc, "MUNINN"), writes: 0 };
+        let fs = Fat::mount(&mut dev).unwrap();
+        (fs, dev)
+    }
+
+    #[test]
+    fn scenario_small_clusters() {
+        let (fs, mut dev) = fresh(1);
+        scenario(&fs, &mut dev).unwrap();
+    }
+
+    #[test]
+    fn scenario_4k_clusters() {
+        let (fs, mut dev) = fresh(8);
+        scenario(&fs, &mut dev).unwrap();
+    }
+
+    #[test]
+    fn cluster_count_excludes_table_slack() {
+        let (fs, _) = fresh(8);
+        let total = 40 * 1024 * 1024 / 512;
+        let data = total - (fs.data_start as usize);
+        assert_eq!(fs.clusters as usize, data / 8);
+    }
+
+    #[test]
+    fn a_directory_grows_across_clusters_for_one_name() {
+        // Sixteen records to a 512-byte cluster. Fill the root to one
+        // short of a cluster boundary so a long name has to straddle it.
+        let (fs, mut dev) = fresh(1);
+        for i in 0..14 {
+            assert!(fs.create(&mut dev, &format!("F{i}.X"), b"").is_some());
+        }
+        let name = "a name long enough to need three records.txt";
+        assert!(fs.create(&mut dev, name, b"x").is_some());
+        let raw = raw_dir(&fs, &mut dev, fs.root_cluster);
+        assert!(raw.len() >= 32, "the root grew");
+        assert_eq!(orphans(&raw), 0);
+        assert!(fs.walk(&mut dev, name).is_some());
+    }
+}

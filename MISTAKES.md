@@ -2644,3 +2644,30 @@ physical address 0 - and that the 5 s timeout was per wait, so a full
 queue could kill a healthy disk. The pattern: a safety path is a
 sequence, and the step that releases others has to come after every
 step it is protecting, not before.
+
+## 2026-12-22 — a loop guard that was a file-size limit
+
+`Fat::release` stopped after 4096 clusters, so that a corrupt chain
+that loops could not run forever. At 4 KiB clusters that is 16 MiB:
+every larger file deleted or replaced leaked everything past its first
+16 MiB, permanently, and nothing said so. The guard was not even needed
+for its stated job - each entry is set free before the walk moves on,
+so a loop comes back round to a zero and stops by itself. It was found
+while adding long file names, with five more of the same family, each a
+number or a case the code assumed instead of reading: the allocator
+searched the whole table, which is bigger than the data region (sized
+before the region is known, rounded up), so a nearly full volume would
+have handed out clusters past the end of the partition; FSInfo was read
+from sector one rather than where the boot sector says, and its free
+count was never updated, so the free space Windows shows drifted with
+every write; an empty file was given a cluster, which `fsck.fat`
+reports and truncates; `remove("DIR\\.")` found the `.` record inside
+`DIR`, marked it deleted and freed `DIR`'s own chain; and `..` to the
+root, stored as cluster 0, was followed as cluster 0 - the table, read
+as a directory. None of these can show on the 64 MiB fixture the suite
+boots with, and `fsck.fat -n` found the empty-file one on its first
+run. The pattern: a bound written "for safety" is a limit like any
+other, and the question is what else it limits; and a filesystem
+checked only by the code that wrote it is checked against its own
+assumptions - an independent reader (dosfstools, mtools) is the cheap
+second opinion, so `tools/fatcheck/roundtrip.sh` now asks for one.

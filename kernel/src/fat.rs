@@ -11,11 +11,41 @@
 //! file, so a file is a linked list walked through a side table. Then
 //! the data region, where directories are just files whose contents are
 //! 32-byte records.
+//!
+//! Names are VFAT's: every file has an 8.3 short name in its record,
+//! and any name that is not already an upper-case 8.3 name is stored as
+//! well, in UTF-16, in a run of extra records placed immediately before
+//! the short one (see "names" below). Lookups are case-insensitive and
+//! case-preserving, as on Windows. Facts here come from Microsoft's FAT
+//! specification (fatgen103); where Windows does something the
+//! specification leaves open, that is said where it happens.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const END: u32 = 0x0FFF_FFF8;
+
+/// The attribute byte that marks a long-name record: read-only, hidden,
+/// system and volume label all at once, a combination no real file has,
+/// which is why old readers skipped these records rather than showing
+/// them.
+const LONG: u8 = 0x0F;
+
+/// A directory may hold 65 536 records and no more (fatgen103: the
+/// limit is what keeps a record's index within sixteen bits). It is the
+/// natural bound on how long a directory's chain can honestly be.
+const MOST_RECORDS: usize = 65_536;
+
+/// The longest name, in UTF-16 units. Twenty records of thirteen units
+/// each is 260, but the specification stops at 255.
+pub const NAME_UNITS: usize = 255;
+
+/// Where a long-name record keeps its thirteen UTF-16 units: five, six,
+/// then two, split around the fields that sit where a short record's
+/// attribute byte and first cluster are.
+const PIECES: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
 
 /// Whatever can hand us 512-byte sectors.
 ///
@@ -63,15 +93,51 @@ pub trait Blocks {
 
 pub struct Fat {
     /// The volume's first sector on the disk. Zero for a bare volume,
-    /// and whatever the partition table said otherwise.
+    /// and whatever the partition table said otherwise. (Everything
+    /// below is already offset by it; kept for anything that wants to
+    /// say where the volume is.)
+    #[allow(dead_code)]
     pub base: u64,
     pub bytes_per_sector: u32,
     pub sectors_per_cluster: u32,
+    /// Where the first copy of the table starts.
     pub fat_start: u64,
     pub fat_sectors: u32,
     pub data_start: u64,
     pub root_cluster: u32,
     pub label: String,
+    /// How many data clusters the volume has. Valid cluster numbers run
+    /// from 2 to `clusters + 1`, and nothing outside that range is ever
+    /// read, written, followed or handed out.
+    ///
+    /// Without it the driver trusted the size of the table instead, and
+    /// the table is routinely bigger than the data region - it is sized
+    /// before the region is known, and rounded up to whole sectors. The
+    /// entries past the last real cluster read as free, so a nearly full
+    /// volume would have allocated clusters that do not exist and
+    /// written file data past the end of the partition.
+    pub clusters: u32,
+    /// How many copies of the table there are. Two nearly always, but
+    /// the boot sector says, and one copy is legal.
+    copies: u32,
+    /// Whether every copy is kept up to date (the usual case), or only
+    /// `active` (bit 7 of the extended flags; fatgen103).
+    mirrored: bool,
+    active: u32,
+    /// The FSInfo sector, if the volume has a valid one: a free-cluster
+    /// count and a hint about where to look for the next free one.
+    fsinfo: Option<u64>,
+    /// The free count, kept up to date as clusters are claimed and let
+    /// go, or `u32::MAX` for "unknown", which is what the specification
+    /// says that value means. It used to be left alone, so every file
+    /// written here made the count wrong, and Windows - which shows free
+    /// space from this number without checking it - showed a free space
+    /// that drifted further from the truth with every boot.
+    free: AtomicU32,
+    /// Where the last cluster was claimed; the next search starts there.
+    hint: AtomicU32,
+    /// Whether `free` or `hint` changed since FSInfo was last written.
+    fsinfo_stale: AtomicBool,
 }
 
 fn le16(b: &[u8], at: usize) -> u16 {
@@ -117,11 +183,19 @@ impl Fat {
         }
         let bytes_per_sector = le16(&b, 11) as u32;
         let sectors_per_cluster = b[13] as u32;
-        let reserved = le16(&b, 14) as u32;
-        let fats = b[16] as u32;
+        let reserved = le16(&b, 14) as u64;
+        let copies = b[16] as u32;
         // A FAT32 volume has zero here and keeps the real count in the
         // 32-bit field; a non-zero value means this is FAT12 or FAT16.
         if le16(&b, 17) != 0 || bytes_per_sector == 0 || sectors_per_cluster == 0 {
+            return None;
+        }
+        // Every buffer below is one 512-byte sector, and the table is
+        // indexed as 128 entries a sector. A volume with 4 KiB sectors
+        // would have been mounted and then indexed past the end of those
+        // buffers - a panic on the first cluster number above 127 - so it
+        // is refused here instead, where refusing costs nothing.
+        if bytes_per_sector != 512 || !sectors_per_cluster.is_power_of_two() || copies == 0 {
             return None;
         }
         let fat_sectors = le32(&b, 36);
@@ -131,15 +205,78 @@ impl Fat {
             return None;
         }
 
+        // The size of the volume, and from it the number of clusters
+        // that really exist. The 16-bit field is used when it is not
+        // zero, which on FAT32 it always is - but the specification says
+        // to look, so this looks.
+        let total = match le16(&b, 19) {
+            0 => le32(&b, 32) as u64,
+            n => n as u64,
+        };
+        let meta = reserved + copies as u64 * fat_sectors as u64;
+        if total <= meta {
+            return None;
+        }
+        let by_size = (total - meta) / sectors_per_cluster as u64;
+        let by_table = (fat_sectors as u64 * (bytes_per_sector as u64 / 4)).saturating_sub(2);
+        // 0x0FFFFFF6 is the highest number a cluster can have; 0x0FFFFFF7
+        // means a bad cluster and everything above it, the end of a chain.
+        let clusters = by_size.min(by_table).min(0x0FFF_FFF5) as u32;
+        if root_cluster >= clusters + 2 {
+            return None;
+        }
+
+        // Bit 7 of the extended flags turns mirroring off, and then the
+        // low four bits say which copy is the live one.
+        let flags = le16(&b, 40);
+        let mirrored = flags & 0x80 == 0;
+        let active = if mirrored { 0 } else { (flags & 0x0F) as u32 };
+        if active >= copies {
+            return None;
+        }
+
+        // FSInfo is wherever the boot sector says, which is sector one
+        // on every volume Windows has made - so the old code read sector
+        // one and never noticed it was assuming.
+        let mut fsinfo = None;
+        let mut free = u32::MAX;
+        let mut hint = 2;
+        let at = le16(&b, 48) as u64;
+        if at != 0 && at != 0xFFFF && at < reserved {
+            let mut s = [0u8; 512];
+            if dev.read(base + at, &mut s)
+                && le32(&s, 0) == 0x4161_5252
+                && le32(&s, 484) == 0x6141_7272
+            {
+                fsinfo = Some(base + at);
+                free = le32(&s, 488);
+                if free != u32::MAX && free > clusters {
+                    free = u32::MAX;
+                }
+                let h = le32(&s, 492);
+                if h >= 2 && h < clusters + 2 {
+                    hint = h;
+                }
+            }
+        }
+
         Some(Fat {
             base,
             bytes_per_sector,
             sectors_per_cluster,
-            fat_start: base + reserved as u64,
+            fat_start: base + reserved,
             fat_sectors,
-            data_start: base + (reserved + fats * fat_sectors) as u64,
+            data_start: base + meta,
             root_cluster,
             label,
+            clusters,
+            copies,
+            mirrored,
+            active,
+            fsinfo,
+            free: AtomicU32::new(free),
+            hint: AtomicU32::new(hint),
+            fsinfo_stale: AtomicBool::new(false),
         })
     }
 
@@ -182,6 +319,16 @@ impl Fat {
         (self.bytes_per_sector * self.sectors_per_cluster) as usize
     }
 
+    /// Whether a number names a cluster this volume has.
+    fn valid(&self, cluster: u32) -> bool {
+        cluster >= 2 && cluster < self.clusters + 2
+    }
+
+    /// The copy of the table that is read.
+    fn table(&self) -> u64 {
+        self.fat_start + self.active as u64 * self.fat_sectors as u64
+    }
+
     fn cluster_lba(&self, cluster: u32) -> u64 {
         // Clusters are numbered from two; the first two entries of the
         // table are reserved and describe the media rather than data.
@@ -189,23 +336,29 @@ impl Fat {
     }
 
     /// The next cluster of a file, or None at the end of the chain.
+    ///
+    /// Also None for a link to a cluster the volume does not have. A
+    /// corrupt table can say anything, and following it off the end of
+    /// the data region reads somebody else's partition as a directory.
     pub fn next(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32) -> Option<u32> {
+        if !self.valid(cluster) {
+            return None;
+        }
         let per_sector = self.bytes_per_sector / 4;
-        let sector = self.fat_start + (cluster / per_sector) as u64;
+        let sector = self.table() + (cluster / per_sector) as u64;
         let mut b = [0u8; 512];
         if !dev.read(sector, &mut b) {
             return None;
         }
         // The top four bits belong to the filesystem, not the chain.
         let v = le32(&b, ((cluster % per_sector) * 4) as usize) & 0x0FFF_FFFF;
-        if v >= END || v < 2 {
-            None
-        } else {
-            Some(v)
-        }
+        self.valid(v).then_some(v)
     }
 
     pub fn read_cluster(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32, into: &mut [u8]) -> bool {
+        if !self.valid(cluster) {
+            return false;
+        }
         let lba = self.cluster_lba(cluster);
         let per = self.bytes_per_sector as usize;
         let whole = (self.sectors_per_cluster as usize * per).min(into.len() / per * per);
@@ -215,104 +368,719 @@ impl Fat {
 
 #[derive(Clone)]
 pub struct Entry {
+    /// The name to show and to match: the long name if the record has
+    /// one, otherwise the short one.
     pub name: String,
+    /// The 8.3 alias, as `NAME~1.TXT`. The same as `name` for a file
+    /// that has no long name, apart from case. Empty for the root.
+    pub short: String,
     pub cluster: u32,
     pub size: u32,
     pub directory: bool,
 }
 
-impl Fat {
-    /// Lists a directory. Short names only — long filenames are stored
-    /// as extra records before the real one, and skipping them loses
-    /// nothing for files we wrote ourselves.
-    pub fn list(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32) -> Vec<Entry> {
-        let mut out = Vec::new();
-        let mut buf = alloc::vec![0u8; self.cluster_bytes()];
-        let mut c = cluster;
-        // A chain that cycles - a corrupt table entry, or one misread
-        // in flight - walks forever, and this walk runs while the
-        // caller holds the USB stack's lock, so forever here is a
-        // machine that looks dead: no cursor, no keys, no frames, no
-        // message. The first guard against it was a step bound of
-        // 65536, which was arithmetic done wrong: with every read
-        // succeeding, that is eight minutes under the lock before
-        // giving up, indistinguishable from forever to anyone at the
-        // keyboard. The tortoise below is exact and immediate instead:
-        // it follows the chain at half speed through the table alone,
-        // and the walk abandoning the moment the hare laps it costs
-        // one extra table read per two clusters listed. The step cap
-        // stays as the backstop for a chain that is absurdly long
-        // without cycling - no real directory spans 4096 clusters.
-        let mut tortoise = cluster;
-        let mut steps = 0u32;
-        loop {
-            steps += 1;
-            if steps > 4096 {
-                crate::serial_println!("  fat: a directory chain ran \
-                    past 4096 clusters without ending - abandoned at \
-                    cluster {}", c);
-                break;
-            }
-            // Not at step two: there the tortoise's first move lands
-            // exactly where a linear chain's hare stands - one move
-            // each - and every two-cluster directory reads as a cycle.
-            // From step four on the hare is strictly ahead on any
-            // chain that does not really loop.
-            if steps % 2 == 0 && steps > 2 {
-                tortoise = match self.next(dev, tortoise) {
-                    Some(n) => n,
-                    None => tortoise,
+// ---- names -----------------------------------------------------------
+//
+// A long name is stored in pieces of thirteen UTF-16 units, one piece
+// to a 32-byte record, the records placed immediately before the short
+// record they belong to and in reverse: the piece holding the end of
+// the name comes first, and its sequence number carries 0x40 to say it
+// is the last. Each piece also carries a checksum of the short name, so
+// that a reader which does not know about long names - and renames or
+// deletes the short record without touching the others - leaves pieces
+// that no longer match anything, rather than pieces that quietly attach
+// themselves to whichever file lands in that slot next.
+//
+// A name shorter than a whole number of pieces ends with one 0x0000 and
+// is padded with 0xFFFF.
+
+/// The checksum a long name's pieces carry, over the eleven bytes of the
+/// short name exactly as they sit in the record (fatgen103).
+fn checksum(short: &[u8; 11]) -> u8 {
+    let mut sum = 0u8;
+    for &b in short {
+        sum = ((sum & 1) << 7).wrapping_add(sum >> 1).wrapping_add(b);
+    }
+    sum
+}
+
+/// One character, upper-cased the way Windows compares FAT names.
+///
+/// Windows folds with a fixed table; this has the parts of it that
+/// matter for names typed in Western European languages: ASCII, the
+/// Latin-1 supplement (with `ÿ` to `Ÿ`, and not `ß` or `µ`, which Windows
+/// leaves alone too), and Latin Extended-A, except the dotless `ı`,
+/// whose Windows mapping is not reproduced here. Anything else - Greek,
+/// Cyrillic, and the rest - is compared exactly, so two names that
+/// differ only in the case of such letters are two names here and one
+/// on Windows. That is the known limit, and the one place to widen it.
+pub fn upcase(c: char) -> char {
+    let u = c as u32;
+    let up = match u {
+        0x61..=0x7A => u - 0x20,
+        0xE0..=0xFE if u != 0xF7 => u - 0x20,
+        0xFF => 0x178,
+        0x100..=0x137 | 0x14A..=0x177 if u & 1 == 1 && u != 0x131 => u - 1,
+        0x139..=0x148 | 0x179..=0x17E if u & 1 == 0 => u - 1,
+        _ => u,
+    };
+    char::from_u32(up).unwrap_or(c)
+}
+
+/// Whether two names are the same name on FAT: case-insensitively, by
+/// `upcase`.
+pub fn same_name(a: &str, b: &str) -> bool {
+    let mut x = a.chars().map(upcase);
+    let mut y = b.chars().map(upcase);
+    loop {
+        match (x.next(), y.next()) {
+            (None, None) => return true,
+            (Some(p), Some(q)) if p == q => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Code page 437's upper half, which is what a short name's bytes above
+/// 0x7F mean on a volume written by an English-language Windows. Only
+/// ever read: names written here never put such bytes in a short name.
+const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»\
+░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀\
+αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{A0}";
+
+/// A short name as text: `NAME.EXT`, trailing spaces gone.
+///
+/// `nt` is the byte Windows NT keeps at offset 12, which records a name
+/// written in lower case without a long name: bit 3 for the base, bit 4
+/// for the extension. Zero means show it as stored.
+fn short_text(raw: &[u8; 11], nt: u8) -> String {
+    fn part(out: &mut String, bytes: &[u8], lower: bool, first: bool) {
+        let n = bytes.iter().rposition(|&b| b != b' ').map_or(0, |p| p + 1);
+        for (i, &b) in bytes[..n].iter().enumerate() {
+            // A name really beginning with 0xE5 is stored as 0x05, since
+            // 0xE5 there means the record is deleted.
+            let b = if first && i == 0 && b == 0x05 { 0xE5 } else { b };
+            let c = if b < 0x80 {
+                let c = b as char;
+                if lower { c.to_ascii_lowercase() } else { c }
+            } else {
+                CP437_HIGH.chars().nth(b as usize - 0x80).unwrap_or('?')
+            };
+            out.push(c);
+        }
+    }
+    let mut out = String::new();
+    part(&mut out, &raw[..8], nt & 0x08 != 0, true);
+    if raw[8..11].iter().any(|&b| b != b' ') {
+        out.push('.');
+        part(&mut out, &raw[8..11], nt & 0x10 != 0, false);
+    }
+    out
+}
+
+/// Whether a byte may appear in a stored short name. Upper case only:
+/// a lower-case letter in a short record is a corrupt record.
+fn short_char(b: u8) -> bool {
+    b > 0x20 && b < 0x7F && !b.is_ascii_lowercase()
+        && !b"\"*+,./:;<=>?[\\]|".contains(&b)
+}
+
+/// The record bytes for a name that already is an 8.3 name, ignoring
+/// case: one to eight characters, then optionally a dot and one to
+/// three more, every one of them allowed in a short name.
+fn as_short_any_case(name: &str) -> Option<[u8; 11]> {
+    if !name.is_ascii() {
+        return None;
+    }
+    let (b, e) = match name.split_once('.') {
+        Some((b, e)) => (b, Some(e)),
+        None => (name, None),
+    };
+    if b.is_empty() || b.len() > 8 {
+        return None;
+    }
+    if let Some(e) = e {
+        if e.is_empty() || e.len() > 3 {
+            return None;
+        }
+    }
+    // Checked on the name itself, not on the padded record: a space is
+    // padding there, and inside a name it is a reason for a long name.
+    let ok = |s: &str| s.bytes().all(|c| short_char(c.to_ascii_uppercase()));
+    if !ok(b) || !ok(e.unwrap_or("")) {
+        return None;
+    }
+    let mut out = [b' '; 11];
+    for (i, c) in b.bytes().enumerate() {
+        out[i] = c.to_ascii_uppercase();
+    }
+    for (i, c) in e.unwrap_or("").bytes().enumerate() {
+        out[8 + i] = c.to_ascii_uppercase();
+    }
+    Some(out)
+}
+
+/// The record bytes for a name that needs no long name at all: an 8.3
+/// name, already in upper case.
+///
+/// Windows NT would also store an all-lower-case 8.3 name this way,
+/// with the case recorded in byte 12. That byte means nothing to Windows
+/// 95, DOS or a camera, which show such a file in capitals; a long name
+/// costs one record and is read the same way by all of them, so a name
+/// with any lower case in it gets one. This reads byte 12 when someone
+/// else wrote it, and never sets it.
+fn as_short(name: &str) -> Option<[u8; 11]> {
+    if name.bytes().any(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    as_short_any_case(name)
+}
+
+/// Why a name cannot be created. Windows' rules, which are stricter
+/// than FAT's own in two places (reserved device names and trailing
+/// dots or spaces); both are refused because a file Windows cannot
+/// open, on a disk whose whole purpose is that Windows can read it, is
+/// a file nobody can delete on the other machine.
+fn creatable(name: &str) -> Option<Vec<u16>> {
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    if name.ends_with(['.', ' ']) {
+        return None;
+    }
+    if name.chars().any(|c| (c as u32) < 0x20 || "\"*/:<>?\\|".contains(c)) {
+        return None;
+    }
+    if reserved_device(name) {
+        return None;
+    }
+    let units: Vec<u16> = name.encode_utf16().collect();
+    if units.len() > NAME_UNITS {
+        return None;
+    }
+    Some(units)
+}
+
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9` and the
+/// superscript-digit forms, with or without an extension: Windows opens
+/// a device for any of these, wherever they are, so a file of that name
+/// is a file it can never open.
+fn reserved_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let up: String = stem.chars().map(upcase).collect();
+    if matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let mut cs = up.chars();
+    let head: String = cs.by_ref().take(3).collect();
+    let digit = cs.next();
+    if (head == "COM" || head == "LPT") && cs.next().is_none() {
+        if let Some(d) = digit {
+            return d.is_ascii_digit() || matches!(d, '\u{B9}' | '\u{B2}' | '\u{B3}');
+        }
+    }
+    false
+}
+
+/// The basis of a short name for a long one, by fatgen103's steps:
+/// upper case; anything outside this driver's OEM set (ASCII) becomes
+/// `_`; spaces go, leading dots go; up to eight characters before the
+/// first dot; up to three after the last. Characters a short name may
+/// not hold (`+ , ; = [ ]`) become `_` as well. The flag says whether
+/// anything was lost in the conversion, which forces a numeric tail.
+fn basis(name: &str) -> ([u8; 11], bool) {
+    let mut lossy = false;
+    let mut chars: Vec<u8> = Vec::new();
+    for c in name.chars() {
+        let u = upcase(c);
+        if (u as u32) < 0x80 {
+            chars.push(u as u8);
+        } else {
+            chars.push(b'_');
+            lossy = true;
+        }
+    }
+    chars.retain(|&b| b != b' ');
+    let lead = chars.iter().take_while(|&&b| b == b'.').count();
+    chars.drain(..lead);
+    for b in chars.iter_mut() {
+        if *b != b'.' && !short_char(*b) {
+            *b = b'_';
+            lossy = true;
+        }
+    }
+    let mut out = [b' '; 11];
+    let mut n = 0;
+    while n < chars.len() && chars[n] != b'.' && n < 8 {
+        out[n] = chars[n];
+        n += 1;
+    }
+    if n == 0 {
+        // Nothing usable before the first dot. Validation leaves a name
+        // something that is neither a space nor a dot, so this cannot
+        // happen through `creatable`; it is here so that the record can
+        // never begin with a space, which would read as no name at all.
+        out[0] = b'_';
+        lossy = true;
+    }
+    if let Some(p) = chars.iter().rposition(|&b| b == b'.') {
+        for (k, &b) in chars[p + 1..].iter().take(3).enumerate() {
+            out[8 + k] = b;
+        }
+    }
+    (out, lossy)
+}
+
+/// The short name a new long name gets in a directory, given a test for
+/// which short names are already taken there.
+///
+/// The basis on its own when the long name was an 8.3 name in all but
+/// case and nothing holds that short name yet; otherwise the basis with
+/// `~1`, `~2`... cut into the end of its first part, the lowest number
+/// that is free. The specification allows tails up to `~999999`. Windows
+/// NT switches to a hashed form after `~4`; that is an implementation
+/// choice of theirs, not part of the format, and plain numbering is what
+/// the specification describes.
+fn alias(name: &str, taken: impl Fn(&[u8; 11]) -> bool) -> Option<[u8; 11]> {
+    let (b, lossy) = basis(name);
+    if !lossy && as_short_any_case(name).is_some() && !taken(&b) {
+        return Some(b);
+    }
+    let len = b[..8].iter().position(|&c| c == b' ').unwrap_or(8);
+    for n in 1..=999_999u32 {
+        let tail = alloc::format!("~{}", n);
+        let keep = len.min(8 - tail.len());
+        let mut s = b;
+        s[keep..8].fill(b' ');
+        s[keep..keep + tail.len()].copy_from_slice(tail.as_bytes());
+        if !taken(&s) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// The records a name needs, in the order they go on the disk: the
+/// long-name pieces, last piece first, then the short record. `body` is
+/// bytes 11 to 31 of the short record - attribute, times, cluster, size
+/// - which this does not interpret.
+fn records_for(units: &[u16], short: &[u8; 11], long: bool, body: &[u8; 21]) -> Vec<[u8; 32]> {
+    let mut out = Vec::new();
+    if long {
+        let sum = checksum(short);
+        let n = units.len().div_ceil(13);
+        for k in (0..n).rev() {
+            let mut r = [0u8; 32];
+            r[0] = (k + 1) as u8 | if k + 1 == n { 0x40 } else { 0 };
+            r[11] = LONG;
+            r[13] = sum;
+            for (j, &off) in PIECES.iter().enumerate() {
+                let i = k * 13 + j;
+                let u = match i.cmp(&units.len()) {
+                    core::cmp::Ordering::Less => units[i],
+                    core::cmp::Ordering::Equal => 0x0000,
+                    core::cmp::Ordering::Greater => 0xFFFF,
                 };
-                if tortoise == c {
-                    crate::serial_println!("  fat: a directory chain \
-                        cycles - the hare lapped the tortoise at \
-                        cluster {} after {} steps; abandoned", c,
-                        steps);
-                    break;
+                r[off..off + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            out.push(r);
+        }
+    }
+    let mut r = [0u8; 32];
+    r[..11].copy_from_slice(short);
+    r[11..].copy_from_slice(body);
+    // The case byte describes a name stored without a long one; with
+    // one, it is meaningless and is left clear.
+    r[12] = 0;
+    out.push(r);
+    out
+}
+
+/// Bytes 11..32 of a short record: attribute, cluster split across its
+/// two halves, size; every time field zero.
+fn body(attr: u8, cluster: u32, size: u32) -> [u8; 21] {
+    let mut r = [0u8; 32];
+    r[11] = attr;
+    r[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+    r[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+    r[28..32].copy_from_slice(&size.to_le_bytes());
+    let mut out = [0u8; 21];
+    out.copy_from_slice(&r[11..]);
+    out
+}
+
+// ---- directories -----------------------------------------------------
+
+/// A directory read whole: its chain, and its clusters' bytes end to
+/// end, so that a run of records can be found and written without
+/// caring which cluster each one falls in. Long-name runs cross cluster
+/// boundaries as a matter of course - a 512-byte cluster holds sixteen
+/// records, and one long name can need twenty-one.
+struct Dir {
+    chain: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+impl Dir {
+    fn slots(&self) -> usize {
+        self.bytes.len() / 32
+    }
+    fn slot(&self, i: usize) -> &[u8] {
+        &self.bytes[i * 32..i * 32 + 32]
+    }
+    /// Where the directory ends: the first record whose first byte is
+    /// zero. Nothing at or past it is a record, whatever bytes it holds.
+    fn end(&self) -> usize {
+        (0..self.slots()).find(|&i| self.bytes[i * 32] == 0).unwrap_or(self.slots())
+    }
+}
+
+/// One file or directory as its directory describes it.
+struct Record {
+    name: String,
+    alias: String,
+    short: [u8; 11],
+    /// The slot of the first record that belongs to it - its first
+    /// long-name piece if it has a long name - and of its short record.
+    first: usize,
+    at: usize,
+    attr: u8,
+    cluster: u32,
+    size: u32,
+}
+
+impl Record {
+    fn directory(&self) -> bool {
+        self.attr & 0x10 != 0
+    }
+    fn slots(&self) -> core::ops::RangeInclusive<usize> {
+        self.first..=self.at
+    }
+}
+
+/// Every file and directory a directory's bytes describe, with its long
+/// name put together.
+///
+/// A long name is believed only whole: pieces numbered down from the
+/// one marked last, no gaps, every one carrying the checksum of the
+/// short record that follows them. Anything else - a run cut short by
+/// a deleted record, pieces left by a reader that renamed the short
+/// record without knowing about them - is ignored, and the file shows
+/// under its short name, which is what Windows does with the same
+/// records.
+fn records(d: &Dir) -> Vec<Record> {
+    let mut out = Vec::new();
+    let mut units = [0u16; 20 * 13];
+    // The run being put together: the number of the piece wanted next
+    // (zero once all are in), the checksum they carry, the slot of the
+    // first, how many pieces in all.
+    let mut run: Option<(u8, u8, usize, u8)> = None;
+    for i in 0..d.slots() {
+        let r = d.slot(i);
+        if r[0] == 0x00 {
+            break;
+        }
+        if r[0] == 0xE5 {
+            run = None;
+            continue;
+        }
+        let attr = r[11];
+        if attr & 0x3F == LONG {
+            let ord = r[0];
+            let piece = if ord & 0x40 != 0 {
+                let n = ord & 0x1F;
+                if n == 0 || n > 20 {
+                    run = None;
+                    continue;
+                }
+                run = Some((n, r[13], i, n));
+                n
+            } else {
+                match run {
+                    Some((want, sum, _, _)) if want != 0 && ord == want && r[13] == sum => ord,
+                    _ => {
+                        run = None;
+                        continue;
+                    }
+                }
+            };
+            let at = (piece as usize - 1) * 13;
+            for (j, &off) in PIECES.iter().enumerate() {
+                units[at + j] = le16(r, off);
+            }
+            if let Some(ref mut s) = run {
+                s.0 = piece - 1;
+            }
+            continue;
+        }
+        if attr & 0x08 != 0 {
+            // The volume's label, which lives in the root as a record but
+            // is not a file.
+            run = None;
+            continue;
+        }
+        let mut short = [0u8; 11];
+        short.copy_from_slice(&r[..11]);
+        let mut long = None;
+        let mut first = i;
+        if let Some((0, sum, start, total)) = run {
+            if sum == checksum(&short) {
+                let all = &units[..total as usize * 13];
+                let n = all.iter().position(|&u| u == 0).unwrap_or(all.len());
+                if n > 0 {
+                    let text: String = char::decode_utf16(all[..n].iter().copied())
+                        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                        .collect();
+                    long = Some(text);
+                    first = start;
                 }
             }
-            if !self.read_cluster(dev, c, &mut buf) {
+        }
+        run = None;
+        let alias = short_text(&short, 0);
+        out.push(Record {
+            name: long.unwrap_or_else(|| short_text(&short, r[12])),
+            alias,
+            short,
+            first,
+            at: i,
+            attr,
+            cluster: ((le16(r, 20) as u32) << 16) | le16(r, 26) as u32,
+            size: le32(r, 28),
+        });
+    }
+    out
+}
+
+/// The record a name refers to, by its long name or its short one.
+fn find<'r>(recs: &'r [Record], name: &str) -> Option<&'r Record> {
+    recs.iter().find(|r| same_name(&r.name, name) || same_name(&r.alias, name))
+}
+
+impl Fat {
+    fn entry(&self, r: &Record) -> Entry {
+        let directory = r.directory();
+        // `..` in a directory whose parent is the root holds zero: the
+        // root is cluster zero from inside a record. Followed as is, a
+        // walk through `..` read "cluster zero", which is two clusters
+        // before the data region begins - the table, read as records.
+        let cluster = if directory && r.cluster == 0 { self.root_cluster } else { r.cluster };
+        Entry {
+            name: r.name.clone(),
+            short: r.alias.clone(),
+            cluster,
+            size: if directory { 0 } else { r.size },
+            directory,
+        }
+    }
+
+    /// Reads a directory's clusters.
+    ///
+    /// `whole` reads every cluster of the chain, which writing needs - a
+    /// new record may have to go at the very end. Otherwise reading
+    /// stops after the cluster that holds the end-of-directory marker,
+    /// because nothing past it is a record.
+    ///
+    /// A chain that cycles - a corrupt table entry, or one misread in
+    /// flight - would walk forever, and this runs while the caller holds
+    /// the volume's lock and, on a stick, the USB stack's: a machine that
+    /// looks dead. It used to be caught by a tortoise and hare racing
+    /// down the table, with a step cap of 4096 clusters behind it. Now
+    /// every cluster visited is remembered, so a cycle is caught the
+    /// moment it closes with no extra table reads, and the cap is the
+    /// specification's: a directory holds at most 65 536 records, so a
+    /// chain longer than that many records' worth of clusters is not a
+    /// directory, whatever it is.
+    fn load(&self, dev: &mut (impl Blocks + ?Sized), first: u32, whole: bool) -> Option<Dir> {
+        let cb = self.cluster_bytes();
+        let most = (MOST_RECORDS * 32).div_ceil(cb);
+        let mut seen = BTreeSet::new();
+        let mut d = Dir { chain: Vec::new(), bytes: Vec::new() };
+        let mut c = first;
+        if !self.valid(c) {
+            return None;
+        }
+        loop {
+            if !seen.insert(c) {
+                crate::serial_println!("  fat: the directory at cluster {} cycles back \
+                    to cluster {} - read as far as the loop", first, c);
                 break;
             }
-            for r in buf.chunks_exact(32) {
-                match r[0] {
-                    0x00 => return out, // nothing beyond here, ever
-                    0xE5 => continue,   // deleted
-                    _ => {}
-                }
-                let attr = r[11];
-                if attr & 0x0F == 0x0F || attr & 0x08 != 0 {
-                    continue; // long-name fragment, or the volume label
-                }
-                let base = core::str::from_utf8(&r[0..8]).unwrap_or("").trim_end();
-                let ext = core::str::from_utf8(&r[8..11]).unwrap_or("").trim_end();
-                let mut name = String::from(base);
-                if !ext.is_empty() {
-                    name.push('.');
-                    name.push_str(ext);
-                }
-                out.push(Entry {
-                    name,
-                    cluster: ((le16(r, 20) as u32) << 16) | le16(r, 26) as u32,
-                    size: le32(r, 28),
-                    directory: attr & 0x10 != 0,
-                });
+            if d.chain.len() == most {
+                crate::serial_println!("  fat: the directory at cluster {} runs past \
+                    {} clusters, more than any directory may hold - abandoned there",
+                    first, most);
+                break;
+            }
+            let at = d.bytes.len();
+            d.bytes.resize(at + cb, 0);
+            if !self.read_cluster(dev, c, &mut d.bytes[at..]) {
+                return None;
+            }
+            d.chain.push(c);
+            if !whole && d.bytes[at..].chunks_exact(32).any(|r| r[0] == 0) {
+                break;
             }
             match self.next(dev, c) {
                 Some(n) => c = n,
                 None => break,
             }
         }
-        out
+        Some(d)
     }
 
-    /// Reads a whole file by walking its chain.
+    /// Writes the sectors that hold bytes `from..to` of a directory.
+    fn store(&self, dev: &mut (impl Blocks + ?Sized), d: &Dir, from: usize, to: usize) -> bool {
+        let cb = self.cluster_bytes();
+        let to = to.min(d.bytes.len());
+        let mut at = from;
+        while at < to {
+            let i = at / cb;
+            let lo = at - i * cb;
+            let hi = to.min((i + 1) * cb) - i * cb;
+            if !self.write_span(dev, d.chain[i], &d.bytes[i * cb..(i + 1) * cb], lo, hi) {
+                return false;
+            }
+            at = (i + 1) * cb;
+        }
+        true
+    }
+
+    /// Lists a directory, long names and all.
+    pub fn list(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32) -> Vec<Entry> {
+        match self.load(dev, cluster, false) {
+            Some(d) => records(&d).iter().map(|r| self.entry(r)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Puts `new` into a directory as one unbroken run of records and
+    /// writes it, returning the slot of the first.
+    ///
+    /// A long name's pieces must sit immediately before their short
+    /// record, so the run is found whole: deleted slots are reused when
+    /// enough of them are together, otherwise the run goes at the end,
+    /// and the directory grows by as many clusters as that takes. Slots
+    /// in `keep` are treated as taken - rename uses that to place the
+    /// new name before it lets go of the old one.
+    fn place(
+        &self,
+        dev: &mut (impl Blocks + ?Sized),
+        d: &mut Dir,
+        new: &[[u8; 32]],
+        keep: Option<core::ops::RangeInclusive<usize>>,
+    ) -> Option<usize> {
+        let n = new.len();
+        let end = d.end();
+        let free = |d: &Dir, i: usize| {
+            (i >= end || d.bytes[i * 32] == 0xE5) && !keep.as_ref().is_some_and(|k| k.contains(&i))
+        };
+        let mut start = None;
+        let mut run = 0;
+        for i in 0..d.slots() {
+            if free(d, i) {
+                run += 1;
+                if run == n {
+                    start = Some(i + 1 - n);
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        let start = match start {
+            Some(s) => s,
+            None => {
+                // The directory is out of room. It grows the way any file
+                // does: more clusters on its chain.
+                //
+                // This used to be refused as "another job", and the
+                // refusal stayed invisible until the stick's root crossed
+                // exactly one cluster of records - then every create
+                // failed while every replace worked, for days of verdict
+                // tables, and the first unrelated Windows copy that grew
+                // the directory "fixed" it. A full directory is not an
+                // error; it is Tuesday.
+                let s = d.slots() - run;
+                let more = ((n - run) * 32).div_ceil(self.cluster_bytes());
+                if (d.slots() + more * self.cluster_bytes() / 32) > MOST_RECORDS {
+                    return None;
+                }
+                for _ in 0..more {
+                    if !self.grow(dev, d) {
+                        return None;
+                    }
+                }
+                s
+            }
+        };
+        for (k, r) in new.iter().enumerate() {
+            let i = start + k;
+            d.bytes[i * 32..i * 32 + 32].copy_from_slice(r);
+        }
+        // A zero first byte is not a free slot - it is the end of the
+        // directory, and everything past it is ignored rather than
+        // empty. Filling it without putting the marker back makes
+        // whatever stale bytes sit behind it into the next directory
+        // entry, on a stick that has had files deleted from it.
+        let mut to = (start + n) * 32;
+        if start + n > end && start + n < d.slots() {
+            let i = start + n;
+            d.bytes[i * 32..i * 32 + 32].fill(0);
+            to += 32;
+        }
+        self.store(dev, d, start * 32, to).then_some(start)
+    }
+
+    /// One more cluster on the end of a directory, zeroed before it is
+    /// linked: a fresh directory cluster holding stale bytes is a
+    /// directory full of ghost records.
+    fn grow(&self, dev: &mut (impl Blocks + ?Sized), d: &mut Dir) -> bool {
+        let Some(c) = self.claim(dev) else { return false };
+        let last = *d.chain.last().unwrap_or(&0);
+        if !self.write_cluster(dev, c, &[]) || !self.set_entry(dev, last, c) {
+            self.set_entry(dev, c, 0);
+            return false;
+        }
+        d.chain.push(c);
+        let len = d.bytes.len();
+        d.bytes.resize(len + self.cluster_bytes(), 0);
+        true
+    }
+
+    /// The records for a new name in this directory, with a short name
+    /// that does not collide with any already there (other than `skip`,
+    /// the slot of a record about to give its name up).
+    fn name_records(&self, recs: &[Record], skip: Option<usize>, leaf: &str,
+                    body: &[u8; 21]) -> Option<Vec<[u8; 32]>> {
+        let units = creatable(leaf)?;
+        let (short, long) = match as_short(leaf) {
+            Some(s) => (s, false),
+            None => {
+                let text = |s: &[u8; 11]| short_text(s, 0);
+                let s = alias(leaf, |s| {
+                    recs.iter().filter(|r| Some(r.at) != skip).any(|r| {
+                        r.short == *s || same_name(&r.name, &text(s))
+                    })
+                })?;
+                (s, true)
+            }
+        };
+        Some(records_for(&units, &short, long, body))
+    }
+}
+
+/// Reads a whole file by walking its chain.
+impl Fat {
     /// The cluster after `c`, reading the table sector only when it is
     /// not the one already in `table`.
     fn next_cached(&self, dev: &mut (impl Blocks + ?Sized), c: u32,
                    table: &mut [u8; 512], table_at: &mut u64) -> Option<u32> {
+        if !self.valid(c) {
+            return None;
+        }
         let per_sector = (self.bytes_per_sector / 4).max(1);
-        let sector = self.fat_start + (c / per_sector) as u64;
+        let sector = self.table() + (c / per_sector) as u64;
         if sector != *table_at {
             if !dev.read(sector, table) {
                 return None;
@@ -320,7 +1088,7 @@ impl Fat {
             *table_at = sector;
         }
         let v = le32(table, ((c % per_sector) * 4) as usize) & 0x0FFF_FFFF;
-        if v >= END || v < 2 { None } else { Some(v) }
+        self.valid(v).then_some(v)
     }
 
     /// A file's bytes, read as runs of consecutive clusters - a file the
@@ -330,14 +1098,12 @@ impl Fat {
     pub fn read_file(&self, dev: &mut (impl Blocks + ?Sized), e: &Entry) -> Vec<u8> {
         let size = e.size as usize;
         let cluster = self.cluster_bytes();
-        let per_sector = (self.bytes_per_sector / 4).max(1);
         let mut out: Vec<u8> = Vec::with_capacity(size);
-        let _ = per_sector;
         let mut table = [0u8; 512];
         let mut table_at = u64::MAX;
         let mut c = e.cluster;
         let mut buf: Vec<u8> = Vec::new();
-        while out.len() < size && c >= 2 {
+        while out.len() < size && self.valid(c) {
             // The run: clusters that follow one another on the disk, up
             // to what the file still needs and a megabyte at a time.
             let start = c;
@@ -379,69 +1145,101 @@ impl Fat {
     /// There are two, and they are supposed to match. Updating only the
     /// first produces a volume that works until something consults the
     /// other one, which is the worst kind of broken — it passes every
-    /// test you thought to run.
+    /// test you thought to run. (Every copy the volume has, which the
+    /// boot sector says; this used to write exactly two whatever it
+    /// said. With mirroring turned off, only the live copy.)
     fn set_entry(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32, value: u32) -> bool {
+        if !self.valid(cluster) {
+            return false;
+        }
         let per_sector = self.bytes_per_sector / 4;
         let within = ((cluster % per_sector) * 4) as usize;
-        for copy in 0..2u64 {
-            let sector = self.fat_start + copy * self.fat_sectors as u64
+        let mut was = None;
+        for copy in 0..self.copies {
+            if !self.mirrored && copy != self.active {
+                continue;
+            }
+            let sector = self.fat_start + copy as u64 * self.fat_sectors as u64
                 + (cluster / per_sector) as u64;
             let mut b = [0u8; 512];
             if !dev.read(sector, &mut b) {
                 return false;
             }
             // The top four bits belong to the filesystem; preserve them.
-            let old = le32(&b, within) & 0xF000_0000;
-            b[within..within + 4].copy_from_slice(&(old | (value & 0x0FFF_FFFF)).to_le_bytes());
+            let raw = le32(&b, within);
+            if copy == self.active {
+                was = Some(raw & 0x0FFF_FFFF);
+            }
+            b[within..within + 4].copy_from_slice(&((raw & 0xF000_0000) | (value & 0x0FFF_FFFF)).to_le_bytes());
             if !dev.write(sector, &b) {
                 return false;
             }
         }
+        if let Some(was) = was {
+            self.count(was == 0, value & 0x0FFF_FFFF == 0);
+        }
         true
     }
 
-    /// Finds a cluster nobody is using.
-    ///
-    /// A linear scan from the start. A real filesystem keeps a hint of
-    /// where it last looked; this one has nothing to gain from that yet
-    /// and everything to gain from being obviously correct.
+    /// Keeps the free count in step with a table entry that went from
+    /// free or not to free or not.
+    fn count(&self, was_free: bool, now_free: bool) {
+        if was_free == now_free {
+            return;
+        }
+        let f = self.free.load(Ordering::Relaxed);
+        if f != u32::MAX {
+            let f = if now_free { f + 1 } else { f.saturating_sub(1) };
+            self.free.store(f, Ordering::Relaxed);
+        }
+        self.fsinfo_stale.store(true, Ordering::Relaxed);
+    }
+
+    /// Writes the free count and the hint back to FSInfo, if either
+    /// changed. Once per operation rather than once per cluster: it is a
+    /// hint and a count that the specification says not to trust, so a
+    /// power cut between the table and this costs a wrong number, not a
+    /// file.
+    fn sync_fsinfo(&self, dev: &mut (impl Blocks + ?Sized)) {
+        let Some(at) = self.fsinfo else { return };
+        if !self.fsinfo_stale.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let mut s = [0u8; 512];
+        if !dev.read(at, &mut s) || le32(&s, 0) != 0x4161_5252 || le32(&s, 484) != 0x6141_7272 {
+            return;
+        }
+        s[488..492].copy_from_slice(&self.free.load(Ordering::Relaxed).to_le_bytes());
+        s[492..496].copy_from_slice(&self.hint.load(Ordering::Relaxed).to_le_bytes());
+        dev.write(at, &s);
+    }
+
     /// The volume's own hint about where free space starts.
     ///
     /// Without it the search begins at cluster two and walks the table.
     /// On a 64 MiB fixture that is instant; on a 7 GB stick with 6 GB
     /// used it is one and a half million table entries read a sector at
     /// a time over USB, which is not a hang but is long enough to be
-    /// mistaken for one.
-    fn free_hint(&self, dev: &mut (impl Blocks + ?Sized)) -> u32 {
-        let mut b = [0u8; 512];
-        // FSInfo sits one sector into the volume on every FAT32 volume
-        // Windows has ever made.
-        let where_ = self.base + 1;
-        if !dev.read(where_, &mut b) {
-            return 2;
-        }
-        if le32(&b, 0) != 0x4161_5252 || le32(&b, 484) != 0x6141_7272 {
-            return 2;
-        }
-        let hint = le32(&b, 492);
-        if hint < 2 || hint == 0xFFFF_FFFF {
-            return 2;
-        }
-        hint
+    /// mistaken for one. Read from FSInfo at mount, and moved along by
+    /// every cluster claimed since.
+    fn free_hint(&self) -> u32 {
+        let h = self.hint.load(Ordering::Relaxed);
+        if self.valid(h) { h } else { 2 }
     }
 
+    /// Finds a cluster nobody is using, from `after` to the volume's last
+    /// cluster and then from the start.
     fn find_free(&self, dev: &mut (impl Blocks + ?Sized), after: u32) -> Option<u32> {
         let per_sector = self.bytes_per_sector / 4;
-        let total = self.fat_sectors * per_sector;
         let mut b = [0u8; 512];
-        let mut sector = u32::MAX;
-        for c in after.max(2)..total {
-            let want = self.fat_start + (c / per_sector) as u64;
-            if want as u32 != sector {
+        let mut sector = u64::MAX;
+        for c in after.max(2)..self.clusters + 2 {
+            let want = self.table() + (c / per_sector) as u64;
+            if want != sector {
                 if !dev.read(want, &mut b) {
                     return None;
                 }
-                sector = want as u32;
+                sector = want;
             }
             if le32(&b, ((c % per_sector) * 4) as usize) & 0x0FFF_FFFF == 0 {
                 return Some(c);
@@ -456,6 +1254,18 @@ impl Fat {
         None
     }
 
+    /// Finds a free cluster and marks it as the end of a chain, so that
+    /// the next search does not find it again.
+    fn claim(&self, dev: &mut (impl Blocks + ?Sized)) -> Option<u32> {
+        let c = self.find_free(dev, self.free_hint())?;
+        if !self.set_entry(dev, c, END) {
+            return None;
+        }
+        self.hint.store(c, Ordering::Relaxed);
+        self.fsinfo_stale.store(true, Ordering::Relaxed);
+        Some(c)
+    }
+
     /// Only the sectors of a cluster that hold bytes `from..to` of it.
     ///
     /// The driver wrote whole clusters for every change: a 32-byte
@@ -466,6 +1276,9 @@ impl Fat {
     /// removes 140 small files took four minutes on cheap flash.
     fn write_span(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32, buf: &[u8],
                   from: usize, to: usize) -> bool {
+        if !self.valid(cluster) {
+            return false;
+        }
         let per = self.bytes_per_sector as usize;
         let lba = self.cluster_lba(cluster);
         let end = to.min(buf.len()).min(self.sectors_per_cluster as usize * per);
@@ -486,6 +1299,9 @@ impl Fat {
     }
 
     fn write_cluster(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32, from: &[u8]) -> bool {
+        if !self.valid(cluster) {
+            return false;
+        }
         let lba = self.cluster_lba(cluster);
         let per = self.bytes_per_sector as usize;
         let mut sec = alloc::vec![0u8; per];
@@ -503,33 +1319,68 @@ impl Fat {
         true
     }
 
-    /// Writes a file into the root directory, replacing any file of the
-    /// same name. Returns the number of clusters it took.
+    /// Writes a file, replacing any file of the same name. Returns the
+    /// number of clusters it took.
     ///
-    /// Short names only, upper case, 8.3 — which is all the reader
-    /// understands and all anything here needs to write.
+    /// Any name Windows could create: a long one gets its pieces and a
+    /// generated short alias, an upper-case 8.3 one gets only the short
+    /// record, as it always did. Replacing keeps the name already on the
+    /// disk, case and all - creating `readme.txt` over `README.TXT`
+    /// rewrites `README.TXT`, which is what Windows does.
+    ///
+    /// A directory of that name is refused. It used to be replaced: the
+    /// record was overwritten to describe the new file and the
+    /// directory's chain released, orphaning everything in it.
     pub fn create(&self, dev: &mut (impl Blocks + ?Sized), name: &str, data: &[u8]) -> Option<u32> {
+        let made = self.create_inner(dev, name, data);
+        self.sync_fsinfo(dev);
+        made
+    }
+
+    fn create_inner(&self, dev: &mut (impl Blocks + ?Sized), name: &str, data: &[u8]) -> Option<u32> {
         // The directory it goes in, which used to be the root and only
         // the root. A name with no separator still resolves to the root,
         // so every existing caller is unaffected.
         let (dir, leaf) = self.split_parent(dev, name)?;
-        let (base, ext) = split83(leaf)?;
+        creatable(leaf)?;
+        let mut d = self.load(dev, dir, true)?;
+        let recs = records(&d);
+        let there = find(&recs, leaf);
+        if there.is_some_and(|r| r.directory()) {
+            return None;
+        }
 
         // The chain first, so that if anything fails the directory has
         // not yet been told about a file that does not exist.
         let per_cluster = self.cluster_bytes();
-        let needed = data.len().div_ceil(per_cluster).max(1);
-        let mut chain = Vec::with_capacity(needed);
-        let mut search = self.free_hint(dev);
+        // An empty file has no clusters at all: first cluster zero, no
+        // chain. It used to be given one, which fsck.fat reports as a
+        // chain longer than the file and truncates - every `truncate`
+        // and every empty file written here left that behind.
+        let needed = data.len().div_ceil(per_cluster);
+        let mut chain: Vec<u32> = Vec::with_capacity(needed);
         for _ in 0..needed {
-            let c = self.find_free(dev, search)?;
-            // Claim it immediately, or the next search finds it again.
-            if !self.set_entry(dev, c, END) {
-                return None;
+            // Claimed as it is found, or the next search finds it again.
+            match self.claim(dev) {
+                Some(c) => {
+                    if let Some(&prev) = chain.last() {
+                        if !self.set_entry(dev, prev, c) {
+                            self.release(dev, chain[0]);
+                            self.set_entry(dev, c, 0);
+                            return None;
+                        }
+                    }
+                    chain.push(c);
+                }
+                None => {
+                    if let Some(&first) = chain.first() {
+                        self.release(dev, first);
+                    }
+                    return None;
+                }
             }
-            chain.push(c);
-            search = c + 1;
         }
+        let first = chain.first().copied().unwrap_or(0);
         for (i, c) in chain.iter().enumerate() {
             let at = i * per_cluster;
             let end = (at + per_cluster).min(data.len());
@@ -537,166 +1388,136 @@ impl Fat {
             // The sectors the data fills and no more: past a file's size
             // the bytes are never read, so they need not be written.
             if !self.write_span(dev, *c, slice, 0, slice.len()) {
-                return None;
-            }
-            let next = if i + 1 < chain.len() { chain[i + 1] } else { END };
-            if !self.set_entry(dev, *c, next) {
+                self.release(dev, first);
                 return None;
             }
         }
 
         // And only now the record that makes it visible.
-        let Some(displaced) = self.put_entry(dev, dir, &base, &ext,
-                                             chain[0], data.len() as u32,
-                                             0x20)
-        else {
-            // The chain is nobody's if the directory never learned of
-            // it. Without this, every failed create leaked its
-            // clusters - the stick carries a little row of orphaned
-            // end-of-chain markers from the days when it happened
-            // twice a boot.
-            self.release(dev, chain[0]);
-            return None;
+        let displaced = match there {
+            Some(r) => {
+                // Same record, new chain and size; the name stays.
+                let at = r.at;
+                let old = r.cluster;
+                let rec = &mut d.bytes[at * 32..at * 32 + 32];
+                rec[11] |= 0x20; // changed since the last backup
+                rec[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+                rec[26..28].copy_from_slice(&(first as u16).to_le_bytes());
+                rec[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                if !self.store(dev, &d, at * 32, at * 32 + 32) {
+                    self.release(dev, first);
+                    return None;
+                }
+                old
+            }
+            None => {
+                let new = self.name_records(&recs, None, leaf,
+                                            &body(0x20, first, data.len() as u32));
+                let placed = new.and_then(|new| self.place(dev, &mut d, &new, None));
+                if placed.is_none() {
+                    // The chain is nobody's if the directory never learned
+                    // of it. Without this, every failed create leaked its
+                    // clusters - the stick carries a little row of
+                    // orphaned end-of-chain markers from the days when it
+                    // happened twice a boot.
+                    self.release(dev, first);
+                    return None;
+                }
+                0
+            }
         };
 
         // The clusters the old copy of this file used are nobody's now.
         // Without this, rewriting the same file every boot leaks a
         // cluster a boot - slowly, silently, on the one disk we write to.
-        if displaced >= 2 && displaced != chain[0] {
+        if displaced >= 2 && displaced != first {
             self.release(dev, displaced);
         }
         Some(chain.len() as u32)
     }
 
     /// Mark a cluster chain free.
+    ///
+    /// Bounded by the volume's own size: no honest chain is longer than
+    /// the volume has clusters. The bound used to be 4096, which was
+    /// meant as loop protection and was also a file-size limit - freeing
+    /// anything over 4096 clusters, 16 MiB at 4 KiB clusters, stopped
+    /// there and leaked the rest of it, permanently, every time.
+    ///
+    /// A chain that loops cannot run away either way: each entry is set
+    /// free before the walk moves on, so coming back round to one reads
+    /// zero, which is not a cluster, and the walk ends.
+    ///
+    /// The table is changed a sector at a time - every entry of the
+    /// chain that falls in the sector in hand is cleared before the
+    /// sector is written - rather than a read and a write per cluster
+    /// per copy, which for a large file is the difference between one
+    /// write per 128 clusters and four.
     fn release(&self, dev: &mut (impl Blocks + ?Sized), first: u32) {
+        let per_sector = self.bytes_per_sector / 4;
+        let mut sector = [0u8; 512];
+        let mut held: Option<u32> = None;
+        let mut cleared: Vec<u32> = Vec::new();
         let mut c = first;
-        // Bounded: a corrupt chain that loops would otherwise never end,
-        // and clearing the table forever is worse than leaking.
-        for _ in 0..4096 {
-            let next = self.next(dev, c);
-            if !self.set_entry(dev, c, 0) {
-                return;
+        let mut steps = 0u32;
+        while self.valid(c) && steps < self.clusters {
+            steps += 1;
+            let s = c / per_sector;
+            if held != Some(s) {
+                if let Some(h) = held {
+                    if !self.clear(dev, h, &cleared) {
+                        return;
+                    }
+                }
+                cleared.clear();
+                if !dev.read(self.table() + s as u64, &mut sector) {
+                    return;
+                }
+                held = Some(s);
             }
-            match next {
-                Some(n) => c = n,
-                None => return,
+            let at = ((c % per_sector) * 4) as usize;
+            let raw = le32(&sector, at);
+            let next = raw & 0x0FFF_FFFF;
+            if next == 0 {
+                break; // already free: a loop come round, or a bad link
             }
+            sector[at..at + 4].copy_from_slice(&(raw & 0xF000_0000).to_le_bytes());
+            cleared.push(c % per_sector);
+            c = next;
+        }
+        if let Some(h) = held {
+            self.clear(dev, h, &cleared);
         }
     }
 
-    /// Place a directory record, returning the first cluster of whatever
-    /// file it replaced, or zero if it replaced nothing.
-    /// Writes a directory record into `dir`, which used to be the root
-    /// and nothing else. A filesystem with subdirectories needs to put
-    /// records in them.
-    #[allow(clippy::too_many_arguments)]
-    fn put_entry(&self, dev: &mut (impl Blocks + ?Sized), dir: u32,
-                 base: &[u8; 8], ext: &[u8; 3],
-                 cluster: u32, size: u32, attr: u8) -> Option<u32> {
-        let mut buf = alloc::vec![0u8; self.cluster_bytes()];
-        let mut c = dir;
-        loop {
-            if !self.read_cluster(dev, c, &mut buf) {
-                return None;
+    /// Frees the given entries of one table sector, in every copy.
+    fn clear(&self, dev: &mut (impl Blocks + ?Sized), sector: u32, entries: &[u32]) -> bool {
+        if entries.is_empty() {
+            return true;
+        }
+        for copy in 0..self.copies {
+            if !self.mirrored && copy != self.active {
+                continue;
             }
-            for i in 0..buf.len() / 32 {
-                let r = &buf[i * 32..i * 32 + 32];
-                // Long-name entries hold UTF-16 fragments where a name
-                // would be. Comparing against them is comparing against
-                // noise.
-                if r[11] & 0x0F == 0x0F && r[0] != 0x00 && r[0] != 0xE5 {
-                    continue;
-                }
-                let free = r[0] == 0x00 || r[0] == 0xE5;
-                let same = r[0..8] == base[..] && r[8..11] == ext[..];
-                if !free && !same {
-                    continue;
-                }
-                // What this entry displaced, so the caller can release
-                // the clusters it used to point at.
-                let displaced = if same {
-                    ((le16(r, 20) as u32) << 16) | le16(r, 26) as u32
-                } else {
-                    0
-                };
-                let was_end = r[0] == 0x00;
-
-                let e = &mut buf[i * 32..i * 32 + 32];
-                e.fill(0);
-                e[0..8].copy_from_slice(base);
-                e[8..11].copy_from_slice(ext);
-                e[11] = attr; // 0x20 a file, 0x10 a directory
-                e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
-                e[26..28].copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
-                e[28..32].copy_from_slice(&size.to_le_bytes());
-
-                // A zero first byte is not a free slot - it is the end
-                // of the directory, and everything past it is ignored
-                // rather than empty. Filling it without putting the
-                // marker back makes whatever stale bytes sit behind it
-                // into the next directory entry, on a stick that has
-                // had files deleted from it.
-                let mut to = i * 32 + 32;
-                if was_end && (i + 1) * 32 + 32 <= buf.len() {
-                    buf[(i + 1) * 32..(i + 1) * 32 + 32].fill(0);
-                    to = (i + 1) * 32 + 32;
-                }
-                // Only the sector or two this record touches.
-                return self.write_span(dev, c, &buf, i * 32, to).then(|| displaced);
+            let lba = self.fat_start + copy as u64 * self.fat_sectors as u64 + sector as u64;
+            let mut b = [0u8; 512];
+            if !dev.read(lba, &mut b) {
+                return false;
             }
-            match self.next(dev, c) {
-                Some(n) => c = n,
-                None => {
-                    // The directory is out of slots. It grows the way
-                    // any file does: one more cluster on its chain.
-                    //
-                    // This used to be refused as "another job", and
-                    // the refusal stayed invisible until the stick's
-                    // root crossed exactly one cluster of records -
-                    // then every create failed while every replace
-                    // worked, for days of verdict tables, and the
-                    // first unrelated Windows copy that grew the
-                    // directory "fixed" it. A full directory is not
-                    // an error; it is Tuesday.
-                    let hint = self.free_hint(dev);
-                    let grown = self.find_free(dev, hint)?;
-                    if !self.set_entry(dev, grown, END) {
-                        return None;
-                    }
-                    // Zeroed before it is linked: a fresh directory
-                    // cluster holding stale bytes is a directory full
-                    // of ghost records.
-                    if !self.write_cluster(dev, grown, &[])
-                        || !self.set_entry(dev, c, grown)
-                    {
-                        self.set_entry(dev, grown, 0);
-                        return None;
-                    }
-                    c = grown;
+            for &e in entries {
+                let at = (e * 4) as usize;
+                let raw = le32(&b, at);
+                if copy == self.active {
+                    self.count(raw & 0x0FFF_FFFF == 0, true);
                 }
+                b[at..at + 4].copy_from_slice(&(raw & 0xF000_0000).to_le_bytes());
+            }
+            if !dev.write(lba, &b) {
+                return false;
             }
         }
+        true
     }
-}
-
-fn split83(name: &str) -> Option<([u8; 8], [u8; 3])> {
-    let (b, e) = match name.split_once('.') {
-        Some((b, e)) => (b, e),
-        None => (name, ""),
-    };
-    if b.is_empty() || b.len() > 8 || e.len() > 3 {
-        return None;
-    }
-    let mut base = [b' '; 8];
-    let mut ext = [b' '; 3];
-    for (i, c) in b.bytes().take(8).enumerate() {
-        base[i] = c.to_ascii_uppercase();
-    }
-    for (i, c) in e.bytes().take(3).enumerate() {
-        ext[i] = c.to_ascii_uppercase();
-    }
-    Some((base, ext))
 }
 
 // ---- paths -----------------------------------------------------------
@@ -713,9 +1534,14 @@ impl Fat {
     /// Empty components are skipped, so a leading separator means the
     /// root and a doubled one means nothing. A trailing separator is
     /// likewise ignored: `DIR\` and `DIR` name the same directory.
+    ///
+    /// Each component matches a long name or a short one, in any case:
+    /// `Monsters and Memories`, `MONSTERS AND MEMORIES` and `MONSTE~1`
+    /// are one directory.
     pub fn walk(&self, dev: &mut (impl Blocks + ?Sized), path: &str) -> Option<Entry> {
         let mut here = Entry {
             name: String::new(),
+            short: String::new(),
             cluster: self.root_cluster,
             size: 0,
             directory: true,
@@ -731,11 +1557,9 @@ impl Fat {
             if !here.directory {
                 return None;
             }
-            let entries = self.list(dev, here.cluster);
-            let found = entries
-                .into_iter()
-                .find(|e| e.name.eq_ignore_ascii_case(part))?;
-            here = found;
+            let d = self.load(dev, here.cluster, false)?;
+            let recs = records(&d);
+            here = self.entry(find(&recs, part)?);
         }
         Some(here)
     }
@@ -781,44 +1605,44 @@ impl Fat {
     /// the real number there is a corruption that every other
     /// implementation will notice and this one would not.
     pub fn mkdir(&self, dev: &mut (impl Blocks + ?Sized), path: &str) -> Option<u32> {
+        let made = self.mkdir_inner(dev, path);
+        self.sync_fsinfo(dev);
+        made
+    }
+
+    fn mkdir_inner(&self, dev: &mut (impl Blocks + ?Sized), path: &str) -> Option<u32> {
         let (parent, name) = self.split_parent(dev, path)?;
-        if name.is_empty() {
-            return None;
-        }
+        creatable(name)?;
+        let mut d = self.load(dev, parent, true)?;
+        let recs = records(&d);
         // Already there, and already a directory, is success. Already
         // there as a file is not.
-        if let Some(found) = self.walk(dev, path) {
-            return if found.directory { Some(found.cluster) } else { None };
+        if let Some(found) = find(&recs, name) {
+            return if found.directory() { Some(self.entry(found).cluster) } else { None };
         }
-        let (base, ext) = split83(name)?;
+        let new = self.name_records(&recs, None, name, &body(0x10, 0, 0))?;
 
-        let hint = self.free_hint(dev);
-        let c = self.find_free(dev, hint)?;
-        if !self.set_entry(dev, c, END) {
-            return None;
-        }
+        let c = self.claim(dev)?;
 
         // Its own contents: the two records, then nothing. Nothing
         // matters - a zero first byte is what tells a reader the
         // directory ends here, and a cluster left holding whatever the
         // last file put there would be read as entries.
         let mut buf = alloc::vec![0u8; self.cluster_bytes()];
-        let dot_cluster = c;
         let dotdot_cluster = if parent == self.root_cluster { 0 } else { parent };
-        for (i, (nm, cl)) in [(b".       ", dot_cluster), (b"..      ", dotdot_cluster)]
+        for (i, (nm, cl)) in [(b".          ", c), (b"..         ", dotdot_cluster)]
             .into_iter()
             .enumerate()
         {
-            let e = &mut buf[i * 32..i * 32 + 32];
-            e[0..8].copy_from_slice(nm);
-            e[8..11].copy_from_slice(b"   ");
-            e[11] = 0x10;
-            e[20..22].copy_from_slice(&((cl >> 16) as u16).to_le_bytes());
-            e[26..28].copy_from_slice(&(cl as u16).to_le_bytes());
             // Size is zero for a directory, always. A reader that trusts
             // a size here walks off the end of it.
+            let mut short = [0u8; 11];
+            short.copy_from_slice(nm);
+            let r = records_for(&[], &short, false, &body(0x10, cl, 0));
+            buf[i * 32..i * 32 + 32].copy_from_slice(&r[0]);
         }
         if !self.write_cluster(dev, c, &buf) {
+            self.set_entry(dev, c, 0);
             return None;
         }
 
@@ -826,7 +1650,14 @@ impl Fat {
         // same ordering `create` uses and for the same reason: a
         // directory entry pointing at a chain that does not exist is
         // worse than no entry at all.
-        self.put_entry(dev, parent, &base, &ext, c, 0, 0x10)?;
+        let mut new = new;
+        let last = new.len() - 1;
+        new[last][20..22].copy_from_slice(&((c >> 16) as u16).to_le_bytes());
+        new[last][26..28].copy_from_slice(&(c as u16).to_le_bytes());
+        if self.place(dev, &mut d, &new, None).is_none() {
+            self.set_entry(dev, c, 0);
+            return None;
+        }
         Some(c)
     }
 }
@@ -834,55 +1665,6 @@ impl Fat {
 // ---- changing what is already there ----------------------------------
 
 impl Fat {
-    /// Finds the directory record for a path and hands its position to a
-    /// closure, writing the cluster back if the closure changed it.
-    ///
-    /// Every operation below needs the same three things - which cluster
-    /// of which directory holds the record, and where in it - and
-    /// getting that wrong writes a 32-byte record over something else's.
-    /// Doing it once is the difference between three careful functions
-    /// and three chances to be careless.
-    fn with_record<T>(
-        &self,
-        dev: &mut (impl Blocks + ?Sized),
-        path: &str,
-        f: impl FnOnce(&mut [u8]) -> Option<T>,
-    ) -> Option<T> {
-        let (dir, leaf) = self.split_parent(dev, path)?;
-        let (base, ext) = split83(leaf)?;
-        let mut buf = alloc::vec![0u8; self.cluster_bytes()];
-        let mut c = dir;
-        loop {
-            if !self.read_cluster(dev, c, &mut buf) {
-                return None;
-            }
-            for i in 0..buf.len() / 32 {
-                let r = &buf[i * 32..i * 32 + 32];
-                // The end of the directory. Nothing beyond it is a
-                // record, and reading on would read whatever the cluster
-                // held before.
-                if r[0] == 0x00 {
-                    return None;
-                }
-                // Deleted, or a long-name fragment, which holds UTF-16
-                // where a name would be.
-                if r[0] == 0xE5 || r[11] & 0x0F == 0x0F {
-                    continue;
-                }
-                if r[0..8] != base[..] || r[8..11] != ext[..] {
-                    continue;
-                }
-                let out = f(&mut buf[i * 32..i * 32 + 32])?;
-                // The record's own sector, not the cluster around it.
-                return self.write_span(dev, c, &buf, i * 32, i * 32 + 32).then_some(out);
-            }
-            match self.next(dev, c) {
-                Some(n) => c = n,
-                None => return None,
-            }
-        }
-    }
-
     /// Deletes a file.
     ///
     /// Two halves, and the order is the whole of the correctness: the
@@ -892,30 +1674,49 @@ impl Fat {
     /// else - and a reader in that moment sees a file whose contents are
     /// another file's.
     ///
+    /// Every record of the name is marked: the long-name pieces as well
+    /// as the short record. Marking only the short one, which is all
+    /// this used to know about, leaves pieces behind that Windows'
+    /// chkdsk reports as orphans.
+    ///
     /// A directory is refused unless it is empty, because freeing its
     /// chain would orphan everything inside it with nothing left to say
-    /// where any of it went.
+    /// where any of it went. So is `.` or `..` as the last component:
+    /// `DIR\.` used to find the `.` record inside `DIR`, mark it deleted
+    /// and free its cluster - which is `DIR`'s own, still in use.
     pub fn remove(&self, dev: &mut (impl Blocks + ?Sized), path: &str) -> bool {
-        let Some(found) = self.walk(dev, path) else { return false };
-        if found.directory {
-            let inside = self.list(dev, found.cluster);
+        let done = self.remove_inner(dev, path);
+        self.sync_fsinfo(dev);
+        done
+    }
+
+    fn remove_inner(&self, dev: &mut (impl Blocks + ?Sized), path: &str) -> bool {
+        let Some((dir, leaf)) = self.split_parent(dev, path) else { return false };
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return false;
+        }
+        let Some(mut d) = self.load(dev, dir, true) else { return false };
+        let recs = records(&d);
+        let Some(r) = find(&recs, leaf) else { return false };
+        if r.directory() {
+            let inside = self.list(dev, r.cluster);
             if inside.iter().any(|e| e.name != "." && e.name != "..") {
                 return false;
             }
-        }
-        let chain = self.with_record(dev, path, |r| {
-            let first = ((le16(r, 20) as u32) << 16) | le16(r, 26) as u32;
-            r[0] = 0xE5;
-            Some(first)
-        });
-        match chain {
-            Some(first) if first >= 2 => {
-                self.release(dev, first);
-                true
+            if r.cluster == self.root_cluster || r.cluster == dir {
+                return false;
             }
-            Some(_) => true,
-            None => false,
         }
+        for i in r.slots() {
+            d.bytes[i * 32] = 0xE5;
+        }
+        if !self.store(dev, &d, r.first * 32, r.at * 32 + 32) {
+            return false;
+        }
+        if r.cluster >= 2 {
+            self.release(dev, r.cluster);
+        }
+        true
     }
 
     /// Renames a file within the directory it is already in.
@@ -924,33 +1725,51 @@ impl Fat {
     /// record written in one place and removed from another, with a
     /// window in between where the file is in both or neither - and
     /// refusing it is better than doing half of it.
+    ///
+    /// The new name's records are written before the old ones are marked
+    /// deleted, and never into the old ones' slots, so that a power cut
+    /// between the two leaves the file under both names - which chkdsk
+    /// reports and repairs - rather than under neither, which loses it.
+    /// A rename that changes only case does change it: `readme.txt` to
+    /// `ReadMe.txt` is a real rename on Windows, and used to be a no-op
+    /// here that reported success.
     pub fn rename(&self, dev: &mut (impl Blocks + ?Sized), from: &str, to: &str) -> bool {
+        let done = self.rename_inner(dev, from, to);
+        self.sync_fsinfo(dev);
+        done
+    }
+
+    fn rename_inner(&self, dev: &mut (impl Blocks + ?Sized), from: &str, to: &str) -> bool {
         if to.contains(['/', '\\']) {
             return false;
         }
-        let Some((_, leaf)) = self.split_parent(dev, from) else { return false };
-        if leaf.eq_ignore_ascii_case(to) {
-            return true;
-        }
-        let Some((base, ext)) = split83(to) else { return false };
-
-        // The destination must not already exist, or renaming would make
-        // two records with one name and a reader would find whichever it
-        // reached first.
-        let parent = match from.rfind(['/', '\\']) {
-            None => alloc::string::String::new(),
-            Some(at) => alloc::format!("{}/", &from[..at]),
-        };
-        if self.walk(dev, &alloc::format!("{}{}", parent, to)).is_some() {
+        let Some((dir, leaf)) = self.split_parent(dev, from) else { return false };
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
             return false;
         }
-
-        self.with_record(dev, from, |r| {
-            r[0..8].copy_from_slice(&base);
-            r[8..11].copy_from_slice(&ext);
-            Some(())
-        })
-        .is_some()
+        let Some(mut d) = self.load(dev, dir, true) else { return false };
+        let recs = records(&d);
+        let Some(src) = find(&recs, leaf) else { return false };
+        if src.name == to {
+            return true;
+        }
+        // The destination must not already exist, or renaming would make
+        // two records with one name and a reader would find whichever it
+        // reached first. Itself under another case is not another file.
+        if find(&recs, to).is_some_and(|r| r.at != src.at) {
+            return false;
+        }
+        let mut old = [0u8; 21];
+        old.copy_from_slice(&d.slot(src.at)[11..32]);
+        let Some(new) = self.name_records(&recs, Some(src.at), to, &old) else { return false };
+        let slots = src.slots();
+        if self.place(dev, &mut d, &new, Some(slots.clone())).is_none() {
+            return false;
+        }
+        for i in slots.clone() {
+            d.bytes[i * 32] = 0xE5;
+        }
+        self.store(dev, &d, slots.start() * 32, slots.end() * 32 + 32)
     }
 
     /// Adds to the end of a file.
@@ -974,5 +1793,34 @@ impl Fat {
         };
         all.extend_from_slice(data);
         self.create(dev, path, &all).is_some()
+    }
+}
+
+/// The pieces above that only make sense from inside this file, exposed
+/// for the host-side tests in `tools/fatcheck`, which build this file
+/// as it is rather than a copy of it.
+#[allow(dead_code)]
+pub mod inspect {
+    pub fn checksum(short: &[u8; 11]) -> u8 {
+        super::checksum(short)
+    }
+    pub fn creatable(name: &str) -> bool {
+        super::creatable(name).is_some()
+    }
+    /// The alias a name would get in a directory already holding the
+    /// given short names, as `NAME~1.TXT`; and whether it needs a long
+    /// name at all.
+    pub fn alias_among(name: &str, taken: &[&str]) -> Option<(alloc::string::String, bool)> {
+        if let Some(s) = super::as_short(name) {
+            return Some((super::short_text(&s, 0), false));
+        }
+        let s = super::alias(name, |s| {
+            let t = super::short_text(s, 0);
+            taken.iter().any(|x| super::same_name(x, &t))
+        })?;
+        Some((super::short_text(&s, 0), true))
+    }
+    pub fn cp437_len() -> usize {
+        super::CP437_HIGH.chars().count()
     }
 }
