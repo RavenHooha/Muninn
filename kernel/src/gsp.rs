@@ -523,6 +523,16 @@ pub mod regs {
         /// What the window can reach without being moved.
         pub const STRIDE: u64 = 0x0001_0000;
 
+        /// The window is one register's worth of state: aiming it and
+        /// using it have to happen together, or a second caller moves it
+        /// between the two and the first one writes somewhere else. At
+        /// boot there was only ever one caller; once the card is used
+        /// after boot - a shell command beside the desktop's witness,
+        /// later programs - there are several. `fill`, `read` and `write`
+        /// hold this; `aim` on its own is for boot code that owns the
+        /// card outright.
+        static HELD: spin::Mutex<()> = spin::Mutex::new(());
+
         /// `_TARGET_VID_MEM`, in bits 25:24.
         pub const TARGET_VIDEO: u32 = 0 << 24;
 
@@ -550,6 +560,7 @@ pub mod regs {
         pub fn fill(card: &crate::nvidia::Card, at: u64, bytes: u64, with: u32)
             -> bool
         {
+            let _held = HELD.lock();
             if at % 4 != 0 || bytes % 4 != 0 {
                 return false;
             }
@@ -577,6 +588,11 @@ pub mod regs {
         /// verifying what an engine wrote where no mapping exists -
         /// slow per word and honest for it.
         pub fn read(card: &crate::nvidia::Card, at: u64) -> Option<u32> {
+            let _held = HELD.lock();
+            read_held(card, at)
+        }
+
+        fn read_held(card: &crate::nvidia::Card, at: u64) -> Option<u32> {
             if at % 4 != 0 {
                 return None;
             }
@@ -592,6 +608,7 @@ pub mod regs {
         pub fn write(card: &crate::nvidia::Card, at: u64, bytes: &[u8])
             -> bool
         {
+            let _held = HELD.lock();
             if at % 4 != 0 {
                 return false;
             }
@@ -612,7 +629,7 @@ pub mod regs {
                 let mut word = [0u8; 4];
                 let take = (bytes.len() - n).min(4);
                 word[..take].copy_from_slice(&bytes[n..n + take]);
-                match read(card, at + n as u64) {
+                match read_held(card, at + n as u64) {
                     Some(got) if got == u32::from_le_bytes(word) => {}
                     _ => return false,
                 }

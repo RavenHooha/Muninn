@@ -92,6 +92,8 @@ AUTORUN = (
     "# The firmware conversation picked up after boot, while the\r\n"
     "# desktop runs: the first rung of programs using the card.\r\n"
     "gpu ask\r\n"
+    "# The card's memory left after boot, as a heap that gives back.\r\n"
+    "gpu memory\r\n"
     "# And the palette, which is the one place in the boot that uses\r\n"
     "# the escape sequences the console now parses - so a glance says\r\n"
     "# whether colour works.\r\n"

@@ -47,7 +47,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
-    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask] - what the graphics card says about itself; ask puts a question to the running firmware", run: gpu_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
@@ -3246,6 +3246,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
 
     match words.first().copied() {
         Some("ask") => firmware_answers_after_boot(&card),
+        Some("memory") => gpu_memory(&card),
         Some("read") => {
             let Some(off) = words.get(1).and_then(|w| parse_u32(w)) else {
                 crate::println!("  gpu read <offset>, e.g. gpu read 0x200");
@@ -6886,6 +6887,80 @@ impl FbCarve {
     }
 }
 
+/// The card's memory the boot's carve left, as a heap that frees.
+///
+/// `FbCarve` only moves down and never gives back, which is right for
+/// what the boot builds - those live as long as the firmware does - and
+/// wrong for anything made later: a program's channel, its buffers,
+/// anything that ends. This is the same first-fit range bookkeeping the
+/// card's address spaces use, over physical memory instead.
+///
+/// Nothing here zeroes. The firmware scrubbed the region at its init,
+/// but memory given back and taken again holds whatever its last owner
+/// left; a caller that needs zeros writes them.
+static VRAM: spin::Mutex<Option<crate::gpuvm::Space>> = spin::Mutex::new(None);
+
+/// Take `bytes` of the card's memory, aligned. None before the desktop's
+/// boot has run, or when nothing large enough is free.
+pub fn vram_take(bytes: u64, align: u64, what: &'static str) -> Option<u64> {
+    VRAM.lock().as_mut()?.reserve(bytes, align, what)
+}
+
+/// Give back what `vram_take` returned. The caller owes the card's
+/// silence first: no page table may still point here, no engine still be
+/// working in it.
+pub fn vram_give(at: u64) -> bool {
+    VRAM.lock().as_mut().and_then(|h| h.release(at)).is_some()
+}
+
+/// `gpu memory`: the heap's state, then a take, a write and readback at
+/// both ends through the window, a give, and a take again that must land
+/// where the first one did - which is the only proof that giving back
+/// does anything.
+fn gpu_memory(card: &crate::nvidia::Card) {
+    use crate::gsp::regs::pramin;
+    {
+        let held = VRAM.lock();
+        let Some(heap) = held.as_ref() else {
+            crate::println!("  no heap: the desktop's boot did not run on \
+                the card, so nothing was carved and nothing is left over.");
+            return;
+        };
+        crate::println!("  the card's memory after boot: {:#x}..{:#x}, {} \
+            MiB, {} KiB taken in {} piece(s), largest free run {} MiB",
+            heap.base, heap.limit, (heap.limit - heap.base) >> 20,
+            heap.used() >> 10, heap.areas().len(), heap.largest_gap() >> 20);
+        for a in heap.areas() {
+            crate::println!("    {:#x} {:>8} KiB  {}", a.gpu, a.bytes >> 10,
+                a.what);
+        }
+    }
+    const BYTES: u64 = 1 << 20;
+    let Some(at) = vram_take(BYTES, 0x10000, "the memory test") else {
+        crate::println!("  could not take a megabyte.");
+        return;
+    };
+    let head = 0x600d_0000u32 | (at >> 20) as u32 & 0xffff;
+    let tail = !head;
+    let ok_write = pramin::write(card, at, &head.to_le_bytes())
+        && pramin::write(card, at + BYTES - 4, &tail.to_le_bytes());
+    let got = (pramin::read(card, at), pramin::read(card, at + BYTES - 4));
+    let ok_read = got == (Some(head), Some(tail));
+    crate::println!("  took 1 MiB at {:#x}; wrote {:#010x} at its start and \
+        {:#010x} at its end, read back {:x?} - {}", at, head, tail, got,
+        if ok_write && ok_read { "the memory is ours" } else { "WRONG" });
+    let gave = vram_give(at);
+    let again = vram_take(BYTES, 0x10000, "the memory test, again");
+    let same = again == Some(at);
+    crate::println!("  gave it back ({}), took again: {:x?} - {}",
+        if gave { "accepted" } else { "REFUSED" }, again,
+        if gave && same { "the same place, so giving back works" }
+        else { "WRONG: not where the first one was" });
+    if let Some(a) = again {
+        vram_give(a);
+    }
+}
+
 /// A question for the firmware after boot, through the conversation the
 /// desktop parked.
 ///
@@ -8476,6 +8551,14 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                 labels = Some((at, LABEL_VA));
             }
         }
+
+        // What the boot did not carve becomes a heap that gives back,
+        // for everything made after boot.
+        let heap = crate::gpuvm::Space::new(carve.floor, carve.next);
+        crate::println!("    {} MiB of the card's memory left for after \
+            boot, {:#x}..{:#x}", (carve.next - carve.floor) >> 20,
+            carve.floor, carve.next);
+        *VRAM.lock() = Some(heap);
     }
 
     // And now the step four boots went without, which cost each of
