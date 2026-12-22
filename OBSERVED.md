@@ -1724,3 +1724,19 @@ the panel's rate. Sean watched it turn.
 The compositor now copies a window's surface only when its damage
 count moved past what it last staged; before, every shown surface was
 copied whole every frame.
+
+## The compositor at the panel's rate (2026-12-22)
+
+With copies only of what changed, and of a window only its own
+rectangle (c0aa7df), the desktop composed 807 and 826 frames in the
+five-second windows GPUSPIN ran through - 161 to 165 a second, the
+panel's 165 - composing in 1.8 ms on average, 4.2 ms waiting for vblank
+and presenting, about 1.2 MB a frame copied (the 640x480 window) where
+it had been the whole 23.6 MB console and surface every frame. GPUSPIN
+presented 150 a second (from 148): the compositor no longer limits it;
+the strict round trip does - a frame cannot be drawn until the last one
+has been copied, so a vblank in ten comes and goes with nothing new.
+Two images, the next drawn while the last is copied, is the fix.
+
+Idle, the desktop now copies nothing ("0 MB copied" across whole
+five-second windows of cursor and clock frames).
