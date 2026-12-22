@@ -166,6 +166,9 @@ pub mod gpfifo {
     /// scanout. Its R/B-swapped twin paints the wrong colour, which
     /// reads as a half-failure and wastes a boot.
     pub const GR_FORMAT_A8R8G8B8: u32 = 0xcf;
+    /// `_FORMAT_V_A8B8G8R8`: R, G, B, A bytes in memory - Vulkan's
+    /// R8G8B8A8_UNORM.
+    pub const GR_FORMAT_A8B8G8R8: u32 = 0xd5;
     /// `_MEMORY_LAYOUT_PITCH` at bit 12. Everything else in the
     /// MEMORY word stays zero for a linear target.
     pub const GR_LAYOUT_PITCH: u32 = 1 << 12;
@@ -190,6 +193,46 @@ pub mod gpfifo {
     pub fn gr_clear(class_engine_id: u32, target: &ClearTarget,
                     clip: (u32, u32, u32, u32), rgba: [u32; 4],
                     semaphore_va: u64, payload: u32) -> [u32; 37] {
+        gr_clear_as(class_engine_id, target, GR_FORMAT_A8R8G8B8, clip, rgba, semaphore_va, payload)
+    }
+
+    /// `NVC797_LINE_LENGTH_IN`, then LINE_COUNT, OFFSET_OUT_UPPER and
+    /// OFFSET_OUT: the 3D engine's inline-to-memory transfer, and its
+    /// `LAUNCH_DMA` with `LOAD_INLINE_DATA` right behind.
+    pub const GR_LINE_LENGTH_IN: u32 = 0x0180;
+    pub const GR_LAUNCH_DMA: u32 = 0x01b0;
+    /// LAUNCH_DMA: a pitch destination (bit 0), COMPLETION_TYPE
+    /// FLUSH_ONLY (1 in 5:4) - NVK's vkCmdUpdateBuffer.
+    pub const GR_LAUNCH_DMA_PITCH_FLUSH: u32 = 1 | (1 << 4);
+
+    /// Words written to memory by the 3D engine itself, in stream order
+    /// with its draws: the words follow the launch under one
+    /// increment-once header, the first to LAUNCH_DMA and the rest to
+    /// LOAD_INLINE_DATA (NVK's vkCmdUpdateBuffer). Cut into launches of
+    /// at most 1024 words, well inside a header's count.
+    pub fn gr_inline_write(class_engine_id: u32, dst_va: u64,
+                           data: &[u32]) -> ::alloc::vec::Vec<u32> {
+        let mut w = ::alloc::vec::Vec::with_capacity(data.len() + 16);
+        w.extend_from_slice(&[header(SET_OBJECT, 1, GR_SUBCHANNEL), class_engine_id,
+                              header(GR_SET_RENDER_ENABLE_OVERRIDE, 1, GR_SUBCHANNEL),
+                              GR_OVERRIDE_ALWAYS]);
+        for (k, chunk) in data.chunks(1024).enumerate() {
+            let va = dst_va + k as u64 * 4096;
+            w.extend_from_slice(&[header(GR_LINE_LENGTH_IN, 4, GR_SUBCHANNEL),
+                                  chunk.len() as u32 * 4, 1, (va >> 32) as u32, va as u32,
+                                  header_once(GR_LAUNCH_DMA, 1 + chunk.len() as u32, GR_SUBCHANNEL),
+                                  GR_LAUNCH_DMA_PITCH_FLUSH]);
+            w.extend_from_slice(chunk);
+        }
+        w
+    }
+
+    /// The same clear of a target in another colour format
+    /// (`GR_FORMAT_*`): the clear values are the components R, G, B, A,
+    /// whatever order the format keeps them in memory.
+    pub fn gr_clear_as(class_engine_id: u32, target: &ClearTarget, format: u32,
+                       clip: (u32, u32, u32, u32), rgba: [u32; 4],
+                       semaphore_va: u64, payload: u32) -> [u32; 37] {
         let (x, y, w, h) = clip;
         [
             header(SET_OBJECT, 1, GR_SUBCHANNEL),
@@ -211,7 +254,7 @@ pub mod gpfifo {
             (target.va & 0xffff_ffff) as u32,
             target.pitch,
             target.height,
-            GR_FORMAT_A8R8G8B8,
+            format,
             GR_LAYOUT_PITCH,
             1, // THIRD_DIMENSION: one layer. Zero layers is a no-op.
             0, // ARRAY_PITCH: irrelevant with one layer.
@@ -365,6 +408,50 @@ pub mod gpfifo {
         ]
     }
 
+    /// `NVC7B5_SET_REMAP_CONST_A`, then `_CONST_B` and
+    /// `SET_REMAP_COMPONENTS` behind it.
+    pub const CE_SET_REMAP_CONST_A: u32 = 0x700;
+    /// REMAP_COMPONENTS: DST_X from CONST_A (4 in 2:0), Y, Z and W not
+    /// written (6 each), four-byte components (3 in 17:16), one source
+    /// and one destination component (0 in 21:20 and 25:24).
+    pub const CE_REMAP_CONST_A_WORDS: u32 = 4 | (6 << 4) | (6 << 8) | (6 << 12) | (3 << 16);
+    /// LAUNCH_DMA's REMAP_ENABLE, bit 10: with it, line lengths count
+    /// components rather than bytes.
+    pub const CE_LAUNCH_REMAP: u32 = 1 << 10;
+
+    /// Fill: `words` 32-bit words of each of `lines` rows at `pitch`
+    /// set to `value`, by the copy engine writing its remap constant -
+    /// the source is never read. A semaphore release when done, as
+    /// for a copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ce_fill_rect(class_engine_id: u32, dst_va: u64, pitch: u32, words: u32,
+                        lines: u32, value: u32, semaphore_va: u64,
+                        payload: u32) -> [u32; 21] {
+        [
+            header(SET_OBJECT, 1, COPY_SUBCHANNEL),
+            class_engine_id,
+            header(CE_SET_REMAP_CONST_A, 3, COPY_SUBCHANNEL),
+            value,
+            0,
+            CE_REMAP_CONST_A_WORDS,
+            header(CE_OFFSET_IN_UPPER, 8, COPY_SUBCHANNEL),
+            (dst_va >> 32) as u32 & 0xff,
+            dst_va as u32,
+            (dst_va >> 32) as u32 & 0xff,
+            dst_va as u32,
+            pitch,
+            pitch,
+            words,
+            lines,
+            header(CE_SEMAPHORE_A, 3, COPY_SUBCHANNEL),
+            ((semaphore_va >> 32) & 0x1_ffff) as u32,
+            (semaphore_va & 0xffff_ffff) as u32,
+            payload,
+            header(CE_LAUNCH, 1, COPY_SUBCHANNEL),
+            CE_LAUNCH_BLIT | CE_LAUNCH_REMAP,
+        ]
+    }
+
     /// The same blit whose completion also interrupts: word 16 - the
     /// launch - gains NON_BLOCKING, nothing else moves.
     pub fn ce_blit_awaken(class_engine_id: u32, src_va: u64, dst_va: u64,
@@ -509,6 +596,40 @@ pub mod gpfifo {
         /// `DRAW_VERTEX_ARRAY_BEGIN_END_A` - first vertex; `_B` is the
         /// count, and writing it is what starts the draw.
         pub const DRAW_VERTEX_ARRAY_BEGIN_END_A: u32 = 0x0270;
+        /// `DRAW_INDEX_BUFFER_BEGIN_END_A` - first index; `_B` the
+        /// count. Right behind SET_DRAW_CONTROL_A/_B, so NVK writes
+        /// all four in one burst (nvk_mme_build_draw_indexed_loop).
+        pub const DRAW_INDEX_BUFFER_BEGIN_END_A: u32 = 0x0268;
+        /// `SET_INDEX_BUFFER_A`/`_B` - the index buffer's address, high
+        /// then low; `SET_INDEX_BUFFER_SIZE_A`/`_B` its size in bytes
+        /// (Turing on), and `SET_INDEX_BUFFER_E` the index size: one
+        /// byte 0, two 1, four 2.
+        pub const SET_INDEX_BUFFER_A: u32 = 0x17c8;
+        pub const SET_INDEX_BUFFER_SIZE_A: u32 = 0x0238;
+        pub const SET_INDEX_BUFFER_E: u32 = 0x17d8;
+        pub const INDEX_SIZE_ONE_BYTE: u32 = 0;
+        pub const INDEX_SIZE_TWO_BYTES: u32 = 1;
+        pub const INDEX_SIZE_FOUR_BYTES: u32 = 2;
+        /// `SET_GLOBAL_BASE_VERTEX_INDEX` - added to every index before
+        /// the fetch - and `SET_GLOBAL_BASE_INSTANCE_INDEX` behind it;
+        /// `SET_VERTEX_ID_BASE`, the base the vertex ID counts from.
+        /// NVK sets the first two to the draw's vertex offset
+        /// (nvk_mme_build_set_draw_params).
+        pub const SET_GLOBAL_BASE_VERTEX_INDEX: u32 = 0x1434;
+        pub const SET_VERTEX_ID_BASE: u32 = 0x1118;
+        /// `SET_DA_PRIMITIVE_RESTART` - enable - and `_INDEX` behind it.
+        pub const SET_DA_PRIMITIVE_RESTART: u32 = 0x1644;
+        /// `OGL_SET_CULL` - enable - then `OGL_SET_FRONT_FACE` (CW
+        /// 0x900, CCW 0x901) and `OGL_SET_CULL_FACE` (FRONT 0x404, BACK
+        /// 0x405, both 0x408). With the window origin upper left, as
+        /// here, NVK passes Vulkan's front face straight through
+        /// (vk_to_nv9097_front_face).
+        pub const OGL_SET_CULL: u32 = 0x1918;
+        pub const FRONT_FACE_CW: u32 = 0x900;
+        pub const FRONT_FACE_CCW: u32 = 0x901;
+        pub const CULL_FRONT: u32 = 0x404;
+        pub const CULL_BACK: u32 = 0x405;
+        pub const CULL_FRONT_AND_BACK: u32 = 0x408;
 
         /// The texture plumbing, from clc797.h.
         pub const SET_TEX_SAMPLER_POOL_A: u32 = 0x155c;
@@ -929,10 +1050,15 @@ t.blend.emit(&mut m);
             pub height: u32,
             /// x, y, width, height, minimum and maximum depth.
             pub viewport: [f32; 6],
+            /// SET_COLOR_TARGET_FORMAT for the target: GR_FORMAT_*.
+            pub target_format: u32,
+            /// The scissor rectangle (x, y, width, height); None, off.
+            pub scissor: Option<[u32; 4]>,
             pub zero_va: u64,
-            pub vertex_buffer_va: u64,
-            pub vertex_buffer_bytes: u32,
-            pub stride: u32,
+            /// The vertex streams, by binding number; stream 0 is always
+            /// set (as nothing when the list is empty), the rest only
+            /// when given.
+            pub streams: ::alloc::vec::Vec<Stream>,
             pub attributes: [u32; ATTRIBUTES],
             pub vs_va: u64,
             pub vs_registers: u32,
@@ -946,11 +1072,46 @@ t.blend.emit(&mut m);
             pub draw_topology: u32,
             pub first_vertex: u32,
             pub vertex_count: u32,
+            /// How many instances, and the first one's index.
+            pub instances: (u32, u32),
+            /// An indexed draw: the index buffer and which indices -
+            /// `first_vertex` and `vertex_count` are then unused.
+            pub index: Option<Index>,
+            /// Primitive restart: an all-ones index of the index size
+            /// starts a new strip.
+            pub restart: bool,
+            /// Culling: which faces (CULL_*, None for none) and which
+            /// winding is the front (FRONT_FACE_*).
+            pub cull: Option<u32>,
+            pub front_face: u32,
             pub semaphore_va: u64,
             pub payload: u32,
             /// The texture pools and the descriptor sets, when the
             /// shaders sample.
             pub textures: Option<Textures>,
+        }
+
+        /// One vertex stream: where, how many bytes may be read, the
+        /// stride, and the instance divisor (zero: per vertex).
+        #[derive(Clone, Copy, Default)]
+        pub struct Stream {
+            pub va: u64,
+            pub bytes: u32,
+            pub stride: u32,
+            pub divisor: u32,
+        }
+
+        /// An index buffer and the indices a draw takes from it.
+        #[derive(Clone, Copy)]
+        pub struct Index {
+            pub va: u64,
+            pub bytes: u32,
+            /// INDEX_SIZE_*.
+            pub size: u32,
+            pub first: u32,
+            pub count: u32,
+            /// Added to every index (Vulkan's vertexOffset).
+            pub base_vertex: i32,
         }
 
         /// Push constants: `data` written at byte `offset` of the 256
@@ -1028,6 +1189,10 @@ t.blend.emit(&mut m);
             pub buffers: [(u64, u32); BUFFERS],
             /// The push constants' 256 bytes, bound at slot 0; zero, none.
             pub push: u64,
+            /// Uniform buffers (bit k: buffer k) whose descriptor is null:
+            /// bound as invalid, so the shader reads zeros rather than
+            /// whatever an earlier draw left in the slot.
+            pub null_buffers: u16,
         }
 
         /// `NVC797_SET_VERTEX_ATTRIBUTE_A` for an active attribute on
@@ -1037,12 +1202,18 @@ t.blend.emit(&mut m);
         pub const fn attribute(offset: u32, widths: u32, numerical: u32) -> u32 {
             (offset << 7) | (widths << 21) | (numerical << 27)
         }
+        /// The same on stream `stream` (STREAM, bits 4:0).
+        pub const fn attribute_on(stream: u32, offset: u32, widths: u32, numerical: u32) -> u32 {
+            stream | attribute(offset, widths, numerical)
+        }
         pub const WIDTHS_R32_G32_B32_A32: u32 = 0x01;
         pub const WIDTHS_R32_G32_B32: u32 = 0x02;
         pub const WIDTHS_R32_G32: u32 = 0x04;
         pub const WIDTHS_R32: u32 = 0x12;
         pub const WIDTHS_A8B8G8R8: u32 = 0x2f;
         pub const NUM_UNORM: u32 = 0x02;
+        pub const NUM_SINT: u32 = 0x03;
+        pub const NUM_UINT: u32 = 0x04;
         pub const NUM_FLOAT: u32 = 0x07;
         /// SET_PRIMITIVE_TOPOLOGY and SET_DRAW_CONTROL_A's topology, by
         /// shape: points, lines, line strip, triangles, strip, fan.
@@ -1063,17 +1234,20 @@ t.blend.emit(&mut m);
         pub fn stream(t: &Triangle) -> ::alloc::vec::Vec<u32> {
             let mut attributes = [ATTRIBUTE_INACTIVE; ATTRIBUTES];
             attributes[0] = ATTRIBUTE_VEC3_FLOAT;
-            draw_stream(&Draw {
+            words(&Draw {
                 class_engine: t.class_engine,
                 target: ClearTarget { va: t.target.va, pitch: t.target.pitch,
                                       height: t.target.height },
                 width: t.width,
                 height: t.height,
                 viewport: [0.0, 0.0, t.width as f32, t.height as f32, 0.0, 1.0],
+                target_format: GR_FORMAT_A8R8G8B8,
+                scissor: None,
                 zero_va: t.zero_va,
-                vertex_buffer_va: t.vertex_buffer_va,
-                vertex_buffer_bytes: t.vertex_bytes,
-                stride: STREAM_VEC3 & 0xfff,
+                streams: ::alloc::vec![Stream {
+                    va: t.vertex_buffer_va, bytes: t.vertex_bytes,
+                    stride: STREAM_VEC3 & 0xfff, divisor: 0,
+                }],
                 attributes,
                 vs_va: t.vs_va,
                 vs_registers: t.vs_registers,
@@ -1085,18 +1259,66 @@ t.blend.emit(&mut m);
                 draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
                 first_vertex: 0,
                 vertex_count: 3,
+                instances: (1, 0),
+                index: None,
+                restart: false,
+                cull: None,
+                front_face: FRONT_FACE_CCW,
                 semaphore_va: t.semaphore_va,
                 payload: t.payload,
                 textures: None,
-            })
+            }, false)
+        }
+
+        /// The state a draw call sets beyond the pipeline's: the vertex
+        /// and instance bases, primitive restart, the scissor and the
+        /// index buffer. All in one block just before the draw, which is
+        /// also how the boot triangle's stream is proven unchanged apart
+        /// from it (see the test below).
+        pub fn draw_call_state(t: &Draw) -> ::alloc::vec::Vec<u32> {
+            let mut w = ::alloc::vec::Vec::with_capacity(24);
+            let mut m = |method: u32, data: &[u32]| {
+                w.push(header(method, data.len() as u32, GR_SUBCHANNEL));
+                w.extend_from_slice(data);
+            };
+            let base = t.index.map(|i| i.base_vertex as u32).unwrap_or(0);
+            m(SET_VERTEX_ID_BASE, &[base]);
+            m(SET_GLOBAL_BASE_VERTEX_INDEX, &[base, t.instances.1]);
+            let all_ones = match t.index.map(|i| i.size) {
+                Some(INDEX_SIZE_ONE_BYTE) => 0xff,
+                Some(INDEX_SIZE_TWO_BYTES) => 0xffff,
+                _ => u32::MAX,
+            };
+            m(SET_DA_PRIMITIVE_RESTART, &[t.restart as u32, all_ones]);
+            m(OGL_SET_CULL, &[t.cull.is_some() as u32, t.front_face, t.cull.unwrap_or(CULL_BACK)]);
+            if let Some([x, y, sw, sh]) = t.scissor {
+                m(SET_SCISSOR_ENABLE,
+                  &[1, x | (x + sw).min(0xffff) << 16, y | (y + sh).min(0xffff) << 16]);
+            }
+            if let Some(ix) = &t.index {
+                m(SET_INDEX_BUFFER_A, &[(ix.va >> 32) as u32, ix.va as u32]);
+                m(SET_INDEX_BUFFER_SIZE_A, &[0, ix.bytes]);
+                m(SET_INDEX_BUFFER_E, &[ix.size]);
+            }
+            w
         }
 
         /// The whole stream for one draw, in five movements: ground
         /// state, target, viewport, shaders and vertices, then the draw
         /// and the semaphore ordered behind it.
         pub fn draw_stream(t: &Draw) -> ::alloc::vec::Vec<u32> {
+            words(t, true)
+        }
+
+        /// The stream, with or without the draw call's state block. The
+        /// boot's triangle goes without it: drawn on a channel nothing
+        /// has drawn on, the registers hold their reset values - base
+        /// zero, one instance, no restart, no culling - which is what the
+        /// block would write, and the kernel's own check of that stream
+        /// counts its words.
+        fn words(t: &Draw, call_state: bool) -> ::alloc::vec::Vec<u32> {
             let mut w: ::alloc::vec::Vec<u32> =
-                ::alloc::vec::Vec::with_capacity(192);
+                ::alloc::vec::Vec::with_capacity(256);
             let mut m = |method: u32, data: &[u32]| {
                 w.push(header(method, data.len() as u32, GR_SUBCHANNEL));
                 w.extend_from_slice(data);
@@ -1145,6 +1367,14 @@ t.blend.emit(&mut m);
                     .chain(x.sets.iter().enumerate().map(|(s, b)| (1 + s as u32, b)))
                     .chain(x.buffers.iter().enumerate()
                         .map(|(k, b)| (BUFFER_SLOT + k as u32, b)));
+                for k in 0..BUFFERS as u32 {
+                    if x.null_buffers & (1 << k) != 0 {
+                        for group in [VERTEX_BINDING, PIXEL_BINDING] {
+                            m(BIND_GROUP_CONSTANT_BUFFER + group * BIND_GROUP_STRIDE,
+                              &[(BUFFER_SLOT + k) << 4]);
+                        }
+                    }
+                }
                 for (slot, (va, bytes)) in slots {
                     if *bytes == 0 {
                         continue;
@@ -1168,7 +1398,7 @@ t.blend.emit(&mut m);
                 t.target.va as u32,
                 t.target.pitch,
                 t.target.height,
-                GR_FORMAT_A8R8G8B8,
+                t.target_format,
                 GR_LAYOUT_PITCH,
                 1, 0, 0]);
             m(GR_SET_ZT_SELECT, &[0]);
@@ -1210,18 +1440,41 @@ t.blend.emit(&mut m);
 
             // ---- the vertices ----------------------------------------
             m(SET_VERTEX_ATTRIBUTE_A, &t.attributes);
-            m(SET_VERTEX_STREAM_A_FORMAT,
-              &[(t.stride & 0xfff) | STREAM_ENABLE,
-                (t.vertex_buffer_va >> 32) as u32,
-                t.vertex_buffer_va as u32]);
-            m(SET_VERTEX_STREAM_SIZE_A, &[0, t.vertex_buffer_bytes]);
-            m(SET_VERTEX_STREAM_INSTANCE_A, &[0]);
-            m(SET_VERTEX_STREAM_A_FREQUENCY, &[1]);
+            // Stream 0 always - as nothing at all when there are no
+            // streams, no attribute then reading it - the others only
+            // when given; the ground state above disabled them.
+            let none = [Stream::default()];
+            let streams = if t.streams.is_empty() { &none[..] } else { &t.streams[..] };
+            for (s, st) in streams.iter().enumerate().take(STREAMS) {
+                let s = s as u32;
+                m(SET_VERTEX_STREAM_A_FORMAT + s * STREAM_STRIDE,
+                  &[(st.stride & 0xfff) | STREAM_ENABLE,
+                    (st.va >> 32) as u32,
+                    st.va as u32]);
+                m(SET_VERTEX_STREAM_SIZE_A + s * 8, &[0, st.bytes]);
+                m(SET_VERTEX_STREAM_INSTANCE_A + s * 4, &[(st.divisor != 0) as u32]);
+                m(SET_VERTEX_STREAM_A_FREQUENCY + s * STREAM_STRIDE, &[st.divisor.max(1)]);
+            }
+
+            // ---- what a draw call adds -------------------------------
+            if call_state {
+                w.extend_from_slice(&draw_call_state(t));
+            }
 
             // ---- the draw, and the word that proves it retired -------
+            let mut m = |method: u32, data: &[u32]| {
+                w.push(header(method, data.len() as u32, GR_SUBCHANNEL));
+                w.extend_from_slice(data);
+            };
             m(SET_PRIMITIVE_TOPOLOGY, &[t.topology]);
-            m(SET_DRAW_CONTROL_A, &[t.draw_topology | INSTANCE_ITERATE, 1]);
-            m(DRAW_VERTEX_ARRAY_BEGIN_END_A, &[t.first_vertex, t.vertex_count]);
+            let control = t.draw_topology | INSTANCE_ITERATE;
+            match &t.index {
+                Some(ix) => m(SET_DRAW_CONTROL_A, &[control, t.instances.0, ix.first, ix.count]),
+                None => {
+                    m(SET_DRAW_CONTROL_A, &[control, t.instances.0]);
+                    m(DRAW_VERTEX_ARRAY_BEGIN_END_A, &[t.first_vertex, t.vertex_count]);
+                }
+            }
             m(GR_REPORT_SEMAPHORE_A,
               &[(t.semaphore_va >> 32) as u32 & 0xff,
                 t.semaphore_va as u32,
@@ -1342,6 +1595,108 @@ t.blend.emit(&mut m);
         mod same {
             extern crate std;
             use super::*;
+
+            /// A general draw is the boot triangle's stream with the
+            /// draw call's state in front of SET_PRIMITIVE_TOPOLOGY - its
+            /// words, here at their reset values - and nothing else.
+            #[test]
+            fn a_draw_is_the_triangle_with_its_call_state() {
+                let mut attributes = [ATTRIBUTE_INACTIVE; ATTRIBUTES];
+                attributes[0] = ATTRIBUTE_VEC3_FLOAT;
+                let d = Draw {
+                    class_engine: 0xc797,
+                    target: ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 },
+                    width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
+                    target_format: GR_FORMAT_A8R8G8B8, scissor: None, zero_va: 0x20_0000_0d00,
+                    streams: std::vec![Stream { va: 0x20_0000_0c00, bytes: 36, stride: 12, divisor: 0 }],
+                    attributes, vs_va: 0x60_0000_0000, vs_registers: 24, vs_prefetch: 1,
+                    fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1,
+                    topology: TRIANGLELIST, draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
+                    first_vertex: 0, vertex_count: 3, instances: (1, 0), index: None,
+                    restart: false, cull: None, front_face: FRONT_FACE_CCW,
+                    semaphore_va: 0x20_0000_0850, payload: 7, textures: None,
+                };
+                let block = draw_call_state(&d);
+                std::assert_eq!(block, std::vec![
+                    header(SET_VERTEX_ID_BASE, 1, GR_SUBCHANNEL), 0,
+                    header(SET_GLOBAL_BASE_VERTEX_INDEX, 2, GR_SUBCHANNEL), 0, 0,
+                    header(SET_DA_PRIMITIVE_RESTART, 2, GR_SUBCHANNEL), 0, u32::MAX,
+                    header(OGL_SET_CULL, 3, GR_SUBCHANNEL), 0, FRONT_FACE_CCW, CULL_BACK,
+                ]);
+                let mut without = words(&d, false);
+                let at = without.iter()
+                    .position(|x| *x == header(SET_PRIMITIVE_TOPOLOGY, 1, GR_SUBCHANNEL))
+                    .unwrap();
+                without.splice(at..at, block);
+                std::assert_eq!(draw_stream(&d), without);
+            }
+
+            /// An indexed, instanced, scissored, culled draw: the index
+            /// buffer named, then SET_DRAW_CONTROL_A, the instance count,
+            /// the first index and the count in one burst (NVK's Turing-on
+            /// sequence), and no vertex-array draw.
+            #[test]
+            fn an_indexed_draw_names_its_index_buffer() {
+                let d = Draw {
+                    class_engine: 0xc797,
+                    target: ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 },
+                    width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
+                    target_format: super::super::GR_FORMAT_A8B8G8R8, scissor: Some([8, 16, 100, 50]),
+                    zero_va: 0, streams: std::vec::Vec::new(), attributes: [ATTRIBUTE_INACTIVE; ATTRIBUTES],
+                    vs_va: 0, vs_registers: 24, vs_prefetch: 1, fs_va: 0, fs_registers: 24,
+                    fs_prefetch: 1, topology: TRIANGLELIST, draw_topology: 4, first_vertex: 0,
+                    vertex_count: 0, instances: (3, 2),
+                    index: Some(Index { va: 0x12_3456_7800, bytes: 600, size: INDEX_SIZE_TWO_BYTES,
+                                        first: 5, count: 30, base_vertex: -4 }),
+                    restart: true, cull: Some(CULL_BACK), front_face: FRONT_FACE_CW,
+                    semaphore_va: 0, payload: 0, textures: None,
+                };
+                let s = draw_stream(&d);
+                let at = |method: u32, n: u32| -> usize {
+                    s.iter().position(|x| *x == header(method, n, GR_SUBCHANNEL))
+                        .expect("method missing") + 1
+                };
+                let i = at(SET_INDEX_BUFFER_A, 2);
+                std::assert_eq!(&s[i..i + 2], &[0x12, 0x3456_7800]);
+                let i = at(SET_INDEX_BUFFER_SIZE_A, 2);
+                std::assert_eq!(&s[i..i + 2], &[0, 600]);
+                let i = at(SET_INDEX_BUFFER_E, 1);
+                std::assert_eq!(s[i], INDEX_SIZE_TWO_BYTES);
+                let i = at(SET_DA_PRIMITIVE_RESTART, 2);
+                std::assert_eq!(&s[i..i + 2], &[1, 0xffff]);
+                let i = at(SET_GLOBAL_BASE_VERTEX_INDEX, 2);
+                std::assert_eq!(&s[i..i + 2], &[(-4i32) as u32, 2]);
+                let i = at(SET_SCISSOR_ENABLE, 3);
+                std::assert_eq!(&s[i..i + 3], &[1, 8 | 108 << 16, 16 | 66 << 16]);
+                let i = at(OGL_SET_CULL, 3);
+                std::assert_eq!(&s[i..i + 3], &[1, FRONT_FACE_CW, CULL_BACK]);
+                let i = at(SET_DRAW_CONTROL_A, 4);
+                std::assert_eq!(&s[i..i + 4], &[4 | INSTANCE_ITERATE, 3, 5, 30]);
+                std::assert!(!s.contains(&header(DRAW_VERTEX_ARRAY_BEGIN_END_A, 2, GR_SUBCHANNEL)));
+                let i = at(GR_SET_COLOR_TARGET, 9);
+                std::assert_eq!(s[i + 4], super::super::GR_FORMAT_A8B8G8R8);
+            }
+
+            /// The inline write: the launch and its data under one
+            /// increment-once header, 1024 words a launch.
+            #[test]
+            fn an_inline_write_is_cut_into_launches() {
+                use super::super::{gr_inline_write, header_once, GR_LAUNCH_DMA,
+                                   GR_LAUNCH_DMA_PITCH_FLUSH, GR_LINE_LENGTH_IN};
+                let data: std::vec::Vec<u32> = (0..1500).collect();
+                let w = gr_inline_write(0xc797, 0x10_0000_0000, &data);
+                std::assert_eq!(&w[4..11], &[header(GR_LINE_LENGTH_IN, 4, GR_SUBCHANNEL), 4096, 1,
+                                             0x10, 0, header_once(GR_LAUNCH_DMA, 1025, GR_SUBCHANNEL),
+                                             GR_LAUNCH_DMA_PITCH_FLUSH]);
+                std::assert_eq!(w[11], 0);
+                let second = 11 + 1024;
+                std::assert_eq!(&w[second..second + 7], &[header(GR_LINE_LENGTH_IN, 4, GR_SUBCHANNEL),
+                                                          476 * 4, 1, 0x10, 4096,
+                                                          header_once(GR_LAUNCH_DMA, 477, GR_SUBCHANNEL),
+                                                          GR_LAUNCH_DMA_PITCH_FLUSH]);
+                std::assert_eq!(w.len(), second + 7 + 476);
+                std::assert_eq!(*w.last().unwrap(), 1499);
+            }
 
             #[test]
             fn the_triangle_is_word_for_word_what_it_was() {

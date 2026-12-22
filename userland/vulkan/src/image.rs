@@ -7,9 +7,9 @@
 //! device's texture header pool (TIC), a sampler one in the sampler
 //! pool (TSC); a descriptor names the pair by index.
 
-use crate::device::{device, Device, Memory};
+use crate::device::{device, requirements2, Device, Memory, ZERO_AT};
 use crate::instance::Callbacks;
-use crate::{handle, log, object, release};
+use crate::{format, handle, log, object, release};
 use ash::vk;
 use nvpush::gpfifo::tex;
 
@@ -27,44 +27,46 @@ pub struct Image {
 
 /// Bytes a texel of a format, for the formats images are made of here.
 pub fn texel_bytes(format: vk::Format) -> Option<u32> {
-    match format {
-        vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM => Some(4),
-        _ => None,
-    }
+    format::info(format).map(|i| i.texel)
 }
 
-/// Where each component of a format sits in memory, as the texture
-/// header's sources name them (clb097tex.h: IN_R 2, IN_G 3, IN_B 4,
-/// IN_A 5) for its A8B8G8R8 layout: R,G,B,A for RGBA bytes, B,G,R,A
-/// for BGRA ones.
-fn memory_order(format: vk::Format) -> Option<[u32; 4]> {
-    match format {
-        vk::Format::R8G8B8A8_UNORM => Some([2, 3, 4, 5]),
-        vk::Format::B8G8R8A8_UNORM => Some([4, 3, 2, 5]),
-        _ => None,
+/// The image a create info describes - its pitch, extent and format -
+/// or why not, said in the log: one 2D level and layer, one sample, of
+/// a format in the table (`format`).
+fn shape(info: &vk::ImageCreateInfo<'_>) -> Option<Image> {
+    let Some(bytes) = texel_bytes(info.format) else {
+        log!("vulkan: an image of format {} - not made here yet", info.format.as_raw());
+        return None;
+    };
+    if info.image_type != vk::ImageType::TYPE_2D || info.mip_levels != 1 || info.array_layers != 1
+        || info.samples != vk::SampleCountFlags::TYPE_1
+    {
+        log!("vulkan: an image of {} levels, {} layers, {} samples, type {} - one 2D level, \
+              layer and sample are made here yet", info.mip_levels, info.array_layers,
+             info.samples.as_raw(), info.image_type.as_raw());
+        return None;
     }
+    let (width, height) = (info.extent.width, info.extent.height);
+    let pitch = (width * bytes).next_multiple_of(PITCH_ALIGN);
+    Some(Image { gpu: 0, pitch, width, height, format: info.format })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCreateImage(
     _d: vk::Device, info: *const vk::ImageCreateInfo<'_>, _: *const Callbacks, out: *mut vk::Image,
 ) -> vk::Result {
-    let info = unsafe { &*info };
-    let Some(bytes) = texel_bytes(info.format) else {
-        log!("vulkan: an image of format {} - not made here yet", info.format.as_raw());
-        return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
-    };
-    if info.image_type != vk::ImageType::TYPE_2D || info.mip_levels != 1 || info.array_layers != 1
-        || info.samples != vk::SampleCountFlags::TYPE_1
-    {
-        log!("vulkan: an image with mip levels, layers, samples or a shape other than 2D - \
-              not made here yet");
-        return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+    match shape(unsafe { &*info }) {
+        Some(image) => {
+            unsafe { *out = handle(image) };
+            vk::Result::SUCCESS
+        }
+        None => vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
     }
-    let (width, height) = (info.extent.width, info.extent.height);
-    let pitch = (width * bytes).next_multiple_of(PITCH_ALIGN);
-    unsafe { *out = handle(Image { gpu: 0, pitch, width, height, format: info.format }) };
-    vk::Result::SUCCESS
+}
+
+fn image_requirements(image: &Image) -> vk::MemoryRequirements {
+    let size = image.pitch as u64 * image.height as u64;
+    vk::MemoryRequirements { size: size.next_multiple_of(256), alignment: 256, memory_type_bits: 1 }
 }
 
 #[unsafe(no_mangle)]
@@ -77,9 +79,53 @@ pub unsafe extern "system" fn vkGetImageMemoryRequirements(
     _d: vk::Device, i: vk::Image, out: *mut vk::MemoryRequirements,
 ) {
     unsafe {
-        let size = object::<_, Image>(i).map(|i| i.pitch as u64 * i.height as u64).unwrap_or(0);
-        *out = vk::MemoryRequirements { size: size.next_multiple_of(256), alignment: 256, memory_type_bits: 1 };
+        if let Some(image) = object::<_, Image>(i) {
+            *out = image_requirements(image);
+        }
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetImageMemoryRequirements2(
+    _d: vk::Device, info: *const vk::ImageMemoryRequirementsInfo2<'_>,
+    out: *mut vk::MemoryRequirements2<'_>,
+) {
+    unsafe {
+        if let Some(image) = object::<_, Image>((*info).image) {
+            requirements2(image_requirements(image), out);
+        }
+    }
+}
+
+/// An image's requirements before it is made, from its create info.
+/// One the driver would not make is answered with nothing to bind - the
+/// creation that follows is refused, and says why.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetDeviceImageMemoryRequirements(
+    _d: vk::Device, info: *const vk::DeviceImageMemoryRequirements<'_>,
+    out: *mut vk::MemoryRequirements2<'_>,
+) {
+    unsafe {
+        let r = match (*info).p_create_info.as_ref().and_then(shape) {
+            Some(image) => image_requirements(&image),
+            None => vk::MemoryRequirements::default(),
+        };
+        requirements2(r, out);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkBindImageMemory2(
+    d: vk::Device, count: u32, infos: *const vk::BindImageMemoryInfo<'_>,
+) -> vk::Result {
+    for i in 0..count as usize {
+        let b = unsafe { &*infos.add(i) };
+        let r = unsafe { vkBindImageMemory(d, b.image, b.memory, b.memory_offset) };
+        if r != vk::Result::SUCCESS {
+            return r;
+        }
+    }
+    vk::Result::SUCCESS
 }
 
 #[unsafe(no_mangle)]
@@ -97,6 +143,11 @@ pub unsafe extern "system" fn vkBindImageMemory(
     }
 }
 
+fn layout(image: &Image) -> vk::SubresourceLayout {
+    let size = image.pitch as u64 * image.height as u64;
+    vk::SubresourceLayout { offset: 0, size, row_pitch: image.pitch as u64, array_pitch: size, depth_pitch: size }
+}
+
 /// Every image here is linear, so its layout is known whatever tiling
 /// was asked for.
 #[unsafe(no_mangle)]
@@ -105,10 +156,31 @@ pub unsafe extern "system" fn vkGetImageSubresourceLayout(
 ) {
     unsafe {
         if let Some(image) = object::<_, Image>(i) {
-            let size = image.pitch as u64 * image.height as u64;
-            *out = vk::SubresourceLayout {
-                offset: 0, size, row_pitch: image.pitch as u64, array_pitch: size, depth_pitch: size,
-            };
+            *out = layout(image);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetImageSubresourceLayout2KHR(
+    _d: vk::Device, i: vk::Image, _sub: *const vk::ImageSubresource2KHR<'_>,
+    out: *mut vk::SubresourceLayout2KHR<'_>,
+) {
+    unsafe {
+        if let Some(image) = object::<_, Image>(i) {
+            (*out).subresource_layout = layout(image);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetDeviceImageSubresourceLayoutKHR(
+    _d: vk::Device, info: *const vk::DeviceImageSubresourceInfoKHR<'_>,
+    out: *mut vk::SubresourceLayout2KHR<'_>,
+) {
+    unsafe {
+        if let Some(image) = (*info).p_create_info.as_ref().and_then(shape) {
+            (*out).subresource_layout = layout(&image);
         }
     }
 }
@@ -129,7 +201,7 @@ impl Pool {
         Pool { mem, taken: alloc::vec![0; POOL_ENTRIES as usize / 64] }
     }
 
-    /// An entry, written: its index.
+    /// An entry, written: its index. The device's lock must be held.
     pub fn put(&mut self, words: &[u32; 8]) -> Option<u32> {
         let i = (0..POOL_ENTRIES).find(|i| self.taken[*i as usize / 64] & (1 << (i % 64)) == 0)?;
         self.taken[i as usize / 64] |= 1 << (i % 64);
@@ -147,6 +219,22 @@ impl Pool {
     }
 }
 
+/// Entry 0 of both pools is the null descriptor: a descriptor word of
+/// zero - a set's memory as allocated, or a binding written with no
+/// view - names a 1x1 texture whose every source is ZERO (0 in the
+/// header's source fields) over the driver's zero page, through a
+/// nearest sampler. So reading a null descriptor gives zeros, as
+/// robustness 2's nullDescriptor asks. Put first, at device creation.
+pub const NULL: u32 = 0;
+
+pub(crate) fn put_null_descriptors(dev: &mut Device) {
+    let _held = dev.lock.hold();
+    let zero = dev.scratch.1 + ZERO_AT;
+    let tic = dev.tic.put(&tex::tic_2d_sources(zero, 1, 1, 32, [0; 4]));
+    let tsc = dev.tsc.put(&tex::tsc_nearest_clamp());
+    debug_assert!(tic == Some(NULL) && tsc == Some(NULL));
+}
+
 // ---- views ----------------------------------------------------------------
 
 /// A view of an image: the image, and the texture header entry it is
@@ -159,7 +247,7 @@ pub struct ImageView {
 
 /// A view's component mapping applied over the format's memory order.
 fn sources(format: vk::Format, c: &vk::ComponentMapping) -> Option<[u32; 4]> {
-    let base = memory_order(format)?;
+    let base = format::info(format)?.sampled?;
     let pick = |s: vk::ComponentSwizzle, own: usize| match s {
         vk::ComponentSwizzle::IDENTITY => base[own],
         vk::ComponentSwizzle::ZERO => 0,
@@ -182,9 +270,32 @@ pub unsafe extern "system" fn vkCreateImageView(
     let image = vk::Handle::as_raw(info.image) as *mut Image;
     let Some(img) = (unsafe { image.as_ref() }) else { return vk::Result::ERROR_INITIALIZATION_FAILED };
     let mut tic = None;
-    if let Some(src) = sources(info.format, &info.components) {
+    // A view that may be sampled but whose format the sampler does not
+    // speak would read as the null descriptor - zeros - so it says so.
+    let mut usage = vk::ImageUsageFlags::SAMPLED;
+    let mut next = info.p_next as *const vk::BaseInStructure<'_>;
+    while !next.is_null() {
+        unsafe {
+            if (*next).s_type == vk::StructureType::IMAGE_VIEW_USAGE_CREATE_INFO {
+                usage = (*(next as *const vk::ImageViewUsageCreateInfo<'_>)).usage;
+            }
+            next = (*next).p_next;
+        }
+    }
+    if usage.contains(vk::ImageUsageFlags::SAMPLED) && sources(info.format, &info.components).is_none()
+        && info.view_type == vk::ImageViewType::TYPE_2D
+    {
+        log!("vulkan: a view of format {} cannot be sampled here yet - it reads as zeros",
+             info.format.as_raw());
+    }
+    if usage.contains(vk::ImageUsageFlags::SAMPLED) && info.view_type != vk::ImageViewType::TYPE_2D {
+        log!("vulkan: a view of type {} - 2D views are sampled here yet, this one reads as zeros",
+             info.view_type.as_raw());
+    }
+    if let Some(src) = sources(info.format, &info.components).filter(|_| info.view_type == vk::ImageViewType::TYPE_2D) {
         if img.gpu % 32 == 0 {
             let words = tex::tic_2d_sources(img.gpu, img.width, img.height, img.pitch, src);
+            let _held = dev.lock.hold();
             tic = dev.tic.put(&words);
             if tic.is_none() {
                 log!("vulkan: the texture header pool is full ({POOL_ENTRIES})");
@@ -201,6 +312,7 @@ pub unsafe extern "system" fn vkDestroyImageView(_d: vk::Device, v: vk::ImageVie
     unsafe {
         if let Some(view) = object::<_, ImageView>(v) {
             if let (Some(i), Some(dev)) = (view.tic, view.device.as_mut()) {
+                let _held = dev.lock.hold();
                 dev.tic.free(i);
             }
         }
@@ -243,6 +355,10 @@ pub unsafe extern "system" fn vkCreateSampler(
 ) -> vk::Result {
     let info = unsafe { &*info };
     let Some(dev) = (unsafe { device(d) }) else { return vk::Result::ERROR_DEVICE_LOST };
+    if info.anisotropy_enable == vk::TRUE {
+        crate::once(crate::Once::Anisotropy,
+                    "vulkan: anisotropic filtering is not done yet - such samplers filter linearly");
+    }
     let words = tex::tsc(&tex::Sampler {
         mag_linear: info.mag_filter == vk::Filter::LINEAR,
         min_linear: info.min_filter == vk::Filter::LINEAR,
@@ -253,7 +369,10 @@ pub unsafe extern "system" fn vkCreateSampler(
         max_lod: info.max_lod,
         border: border(info.border_color),
     });
-    let Some(tsc) = dev.tsc.put(&words) else {
+    let held = dev.lock.hold();
+    let tsc = dev.tsc.put(&words);
+    drop(held);
+    let Some(tsc) = tsc else {
         log!("vulkan: the sampler pool is full ({POOL_ENTRIES})");
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     };
@@ -266,6 +385,7 @@ pub unsafe extern "system" fn vkDestroySampler(_d: vk::Device, s: vk::Sampler, _
     unsafe {
         if let Some(sampler) = object::<_, Sampler>(s) {
             if let Some(dev) = sampler.device.as_mut() {
+                let _held = dev.lock.hold();
                 dev.tsc.free(sampler.tsc);
             }
         }

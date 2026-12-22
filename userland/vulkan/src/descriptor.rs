@@ -68,6 +68,29 @@ pub unsafe extern "system" fn vkCreateDescriptorSetLayout(
     out: *mut vk::DescriptorSetLayout,
 ) -> vk::Result {
     let info = unsafe { &*info };
+    // Binding flags (descriptor indexing): partially bound and update
+    // after bind are how sets are held anyway - words the card reads when
+    // it draws - except a uniform buffer's, read when its set is bound.
+    let mut next = info.p_next as *const vk::BaseInStructure<'_>;
+    while !next.is_null() {
+        unsafe {
+            if (*next).s_type == vk::StructureType::DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO {
+                let f = &*(next as *const vk::DescriptorSetLayoutBindingFlagsCreateInfo<'_>);
+                for i in 0..f.binding_count.min(info.binding_count) as usize {
+                    let flags = *f.p_binding_flags.add(i);
+                    let b = &*info.p_bindings.add(i);
+                    if flags.contains(vk::DescriptorBindingFlags::UPDATE_AFTER_BIND)
+                        && is_uniform_buffer(b.descriptor_type)
+                    {
+                        log!("vulkan: update-after-bind uniform buffers are not done - \
+                              they are read when their set is bound");
+                        return vk::Result::ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+            }
+            next = (*next).p_next;
+        }
+    }
     let mut given: Vec<vk::DescriptorSetLayoutBinding<'_>> = (0..info.binding_count as usize)
         .map(|i| unsafe { *info.p_bindings.add(i) })
         .collect();
@@ -218,15 +241,55 @@ pub fn uniform_buffer(set: &DescriptorSet, slot: &Slot, element: u32) -> (u64, u
 
 /// The word a texture element holds: for a combined image-sampler the
 /// handle TEX takes, for an image its header index, for a sampler its
-/// sampler index - the shader puts the last two together.
+/// sampler index - the shader puts the last two together. A missing
+/// view or sampler is the null descriptor's index.
 fn texture_word(kind: vk::DescriptorType, info: &vk::DescriptorImageInfo) -> Option<u32> {
-    let view = || unsafe { object::<_, ImageView>(info.image_view) }.and_then(|v| v.tic);
+    let null = crate::image::NULL;
+    let view = || unsafe { object::<_, ImageView>(info.image_view) }.map(|v| v.tic.unwrap_or(null));
     let sampler = || unsafe { object::<_, Sampler>(info.sampler) }.map(|s| s.tsc);
     match kind {
         vk::DescriptorType::SAMPLED_IMAGE => view(),
         vk::DescriptorType::SAMPLER => sampler(),
-        _ => Some(view()? | (sampler()? << 20)),
+        _ => Some(view().unwrap_or(null) | (sampler().unwrap_or(null) << 20)),
     }
+}
+
+/// One descriptor written: element `element` of `slot` in `set`, from
+/// an image info or a buffer info as its kind takes.
+unsafe fn write_one(set: &DescriptorSet, slot: &Slot, element: u32, kind: vk::DescriptorType,
+                    image: *const vk::DescriptorImageInfo, buffer: *const vk::DescriptorBufferInfo) {
+    if element >= slot.count {
+        return;
+    }
+    if is_uniform_buffer(kind) || kind == vk::DescriptorType::STORAGE_BUFFER
+        || kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+    {
+        // Address and range; a null buffer (robustness 2) is zeros,
+        // which binds nothing and reads zeros.
+        let Some(info) = (unsafe { buffer.as_ref() }) else { return };
+        let (va, range) = match unsafe { object::<_, Buffer>(info.buffer) } {
+            Some(buf) => {
+                let range = if info.range == vk::WHOLE_SIZE { buf.size - info.offset } else { info.range };
+                (buf.gpu + info.offset, range)
+            }
+            None => (0, 0),
+        };
+        let at = set.cpu + slot.offset as u64 + 16 * element as u64;
+        for (i, w) in [va as u32, (va >> 32) as u32, range.min(u32::MAX as u64) as u32, 0].iter().enumerate() {
+            unsafe { core::ptr::write_volatile((at as *mut u32).add(i), *w) };
+        }
+        return;
+    }
+    if !is_texture_word(kind) {
+        crate::once(crate::Once::TexelBuffers,
+                    "vulkan: storage images, texel buffers and input attachments are not written yet");
+        return;
+    }
+    let Some(info) = (unsafe { image.as_ref() }) else { return };
+    // A null view or sampler is the null descriptor, index 0.
+    let word = texture_word(kind, info).unwrap_or(crate::image::NULL);
+    let at = set.cpu + slot.offset as u64 + 4 * element as u64;
+    unsafe { core::ptr::write_volatile(at as *mut u32, word) };
 }
 
 #[unsafe(no_mangle)]
@@ -238,39 +301,10 @@ pub unsafe extern "system" fn vkUpdateDescriptorSets(
         let write = unsafe { &*w.add(i) };
         let Some(set) = (unsafe { object::<_, DescriptorSet>(write.dst_set) }) else { continue };
         let Some(slot) = set.shape.find(write.dst_binding).copied() else { continue };
-        if is_uniform_buffer(write.descriptor_type) {
-            for k in 0..write.descriptor_count {
-                let element = write.dst_array_element + k;
-                if element >= slot.count {
-                    break;
-                }
-                let info = unsafe { &*write.p_buffer_info.add(k as usize) };
-                let Some(buf) = (unsafe { object::<_, Buffer>(info.buffer) }) else { continue };
-                let range = if info.range == vk::WHOLE_SIZE { buf.size - info.offset } else { info.range };
-                let va = buf.gpu + info.offset;
-                let at = set.cpu + slot.offset as u64 + 16 * element as u64;
-                for (i, w) in [va as u32, (va >> 32) as u32, range.min(u32::MAX as u64) as u32, 0].iter().enumerate() {
-                    unsafe { core::ptr::write_volatile((at as *mut u32).add(i), *w) };
-                }
-            }
-            continue;
-        }
-        if !is_texture_word(write.descriptor_type) {
-            log!("vulkan: descriptors of type {} are not written yet", write.descriptor_type.as_raw());
-            continue;
-        }
-        for k in 0..write.descriptor_count {
-            let element = write.dst_array_element + k;
-            if element >= slot.count {
-                break;
-            }
-            let info = unsafe { &*write.p_image_info.add(k as usize) };
-            let Some(word) = texture_word(write.descriptor_type, info) else {
-                log!("vulkan: a texture descriptor whose view cannot be sampled, or no sampler");
-                continue;
-            };
-            let at = set.cpu + slot.offset as u64 + 4 * element as u64;
-            unsafe { core::ptr::write_volatile(at as *mut u32, word) };
+        for k in 0..write.descriptor_count as usize {
+            let image = if write.p_image_info.is_null() { core::ptr::null() } else { unsafe { write.p_image_info.add(k) } };
+            let buffer = if write.p_buffer_info.is_null() { core::ptr::null() } else { unsafe { write.p_buffer_info.add(k) } };
+            unsafe { write_one(set, &slot, write.dst_array_element + k as u32, write.descriptor_type, image, buffer) };
         }
     }
     for i in 0..copies as usize {
@@ -288,6 +322,61 @@ pub unsafe extern "system" fn vkUpdateDescriptorSets(
                     let v = core::ptr::read_volatile((from as *const u32).add(b as usize));
                     core::ptr::write_volatile((to as *mut u32).add(b as usize), v);
                 }
+            }
+        }
+    }
+}
+
+// ---- update templates -----------------------------------------------------
+
+/// A template: where in the program's data each written range's
+/// descriptors are, as the template's entries said.
+pub struct UpdateTemplate {
+    entries: Vec<vk::DescriptorUpdateTemplateEntry>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCreateDescriptorUpdateTemplate(
+    _d: vk::Device, info: *const vk::DescriptorUpdateTemplateCreateInfo<'_>, _: *const Callbacks,
+    out: *mut vk::DescriptorUpdateTemplate,
+) -> vk::Result {
+    let info = unsafe { &*info };
+    if info.template_type != vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET {
+        log!("vulkan: a push-descriptor update template - push descriptors are not done");
+        return vk::Result::ERROR_FEATURE_NOT_PRESENT;
+    }
+    let mut entries = Vec::new();
+    for i in 0..info.descriptor_update_entry_count as usize {
+        entries.push(unsafe { *info.p_descriptor_update_entries.add(i) });
+    }
+    unsafe { *out = handle(UpdateTemplate { entries }) };
+    vk::Result::SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkDestroyDescriptorUpdateTemplate(
+    _d: vk::Device, t: vk::DescriptorUpdateTemplate, _: *const Callbacks,
+) {
+    unsafe { release::<_, UpdateTemplate>(t) };
+}
+
+/// A set written from the program's data by a template: each entry's
+/// descriptors at its offset and stride, an image info or a buffer info
+/// each, as the kind takes - the same writes vkUpdateDescriptorSets
+/// makes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkUpdateDescriptorSetWithTemplate(
+    _d: vk::Device, s: vk::DescriptorSet, t: vk::DescriptorUpdateTemplate, data: *const core::ffi::c_void,
+) {
+    let (Some(set), Some(template)) = (unsafe { object::<_, DescriptorSet>(s) },
+                                       unsafe { object::<_, UpdateTemplate>(t) }) else { return };
+    for e in &template.entries {
+        let Some(slot) = set.shape.find(e.dst_binding).copied() else { continue };
+        for k in 0..e.descriptor_count as usize {
+            let at = unsafe { (data as *const u8).add(e.offset + k * e.stride) };
+            unsafe {
+                write_one(set, &slot, e.dst_array_element + k as u32, e.descriptor_type,
+                          at as *const vk::DescriptorImageInfo, at as *const vk::DescriptorBufferInfo);
             }
         }
     }

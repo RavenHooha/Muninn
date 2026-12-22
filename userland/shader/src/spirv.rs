@@ -10,6 +10,7 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 pub type Id = u32;
@@ -53,6 +54,9 @@ pub struct Decor {
     pub row_major: bool,
     pub array_stride: Option<u32>,
     pub block: bool,
+    /// A specialization constant's SpecId: the constantID a pipeline's
+    /// VkSpecializationInfo names it by.
+    pub spec_id: Option<u32>,
 }
 
 /// One instruction of the function body, kept as words.
@@ -109,8 +113,43 @@ pub mod op {
     pub const TYPE_STRUCT: u16 = 30;
     pub const TYPE_POINTER: u16 = 32;
     pub const TYPE_FUNCTION: u16 = 33;
+    pub const CONSTANT_TRUE: u16 = 41;
+    pub const CONSTANT_FALSE: u16 = 42;
     pub const CONSTANT: u16 = 43;
     pub const CONSTANT_COMPOSITE: u16 = 44;
+    pub const CONSTANT_NULL: u16 = 46;
+    pub const SPEC_CONSTANT_TRUE: u16 = 48;
+    pub const SPEC_CONSTANT_FALSE: u16 = 49;
+    pub const SPEC_CONSTANT: u16 = 50;
+    pub const SPEC_CONSTANT_COMPOSITE: u16 = 51;
+    pub const SPEC_CONSTANT_OP: u16 = 52;
+    pub const COMPOSITE_INSERT: u16 = 82;
+    pub const S_NEGATE: u16 = 126;
+    pub const I_MUL: u16 = 132;
+    pub const U_DIV: u16 = 134;
+    pub const S_DIV: u16 = 135;
+    pub const U_MOD: u16 = 137;
+    pub const S_REM: u16 = 138;
+    pub const S_MOD: u16 = 139;
+    pub const LOGICAL_EQUAL: u16 = 164;
+    pub const LOGICAL_NOT_EQUAL: u16 = 165;
+    pub const LOGICAL_OR: u16 = 166;
+    pub const LOGICAL_AND: u16 = 167;
+    pub const LOGICAL_NOT: u16 = 168;
+    /// The comparisons: IEqual (170) to SLessThanEqual (179), then
+    /// FOrdEqual (180) to FUnordGreaterThanEqual (191), ordered and
+    /// unordered alternating.
+    pub const I_EQUAL: u16 = 170;
+    pub const S_LESS_THAN_EQUAL: u16 = 179;
+    pub const F_ORD_EQUAL: u16 = 180;
+    pub const F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
+    pub const SHIFT_RIGHT_LOGICAL: u16 = 194;
+    pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+    pub const SHIFT_LEFT_LOGICAL: u16 = 196;
+    pub const BITWISE_OR: u16 = 197;
+    pub const BITWISE_XOR: u16 = 198;
+    pub const BITWISE_AND: u16 = 199;
+    pub const NOT: u16 = 200;
     pub const FUNCTION: u16 = 54;
     pub const FUNCTION_END: u16 = 56;
     pub const VARIABLE: u16 = 59;
@@ -169,6 +208,7 @@ pub const STORAGE_FUNCTION: u32 = 7;
 pub const BUILTIN_POSITION: u32 = 0;
 pub const BUILTIN_POINT_SIZE: u32 = 1;
 
+const DECORATION_SPEC_ID: u32 = 1;
 const DECORATION_BUILTIN: u32 = 11;
 const DECORATION_LOCATION: u32 = 30;
 const DECORATION_COMPONENT: u32 = 31;
@@ -198,12 +238,25 @@ fn apply(d: &mut Decor, kind: u32, value: Option<u32>) {
         DECORATION_ARRAY_STRIDE => d.array_stride = value,
         DECORATION_MATRIX_STRIDE => d.matrix_stride = value,
         DECORATION_OFFSET => d.offset = value,
+        DECORATION_SPEC_ID => d.spec_id = value,
         _ => {}
     }
 }
 
 /// The words of a module, read. An error names what was not understood.
+/// Specialization constants keep their defaults.
 pub fn parse(words: &[u32]) -> Result<Module, String> {
+    parse_specialized(words, &[])
+}
+
+/// The words of a module, read with a pipeline's specialization map
+/// applied: `spec` is (SpecId, value), the value the map entry's bytes
+/// read little-endian and zero-extended. Specialization says "these
+/// constants are now known", so every specialization constant becomes
+/// an ordinary constant - the map's value if it names the SpecId, the
+/// module's default if not - and OpSpecConstantOp is folded here, once,
+/// into the constant it computes.
+pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, String> {
     if words.len() < 5 || words[0] != 0x0723_0203 {
         return Err("not SPIR-V (no magic number)".into());
     }
@@ -221,6 +274,10 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
         functions: BTreeMap::new(),
         exact: false,
     };
+    // Constants the reader makes itself (the zero parts of a null
+    // composite, the parts of a folded vector) take ids past the
+    // module's bound, where no id of its own can be.
+    let mut fresh: Id = words[3];
     let mut at = 5;
     let mut current: Option<Id> = None;
     while at < words.len() {
@@ -277,9 +334,48 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
                 m.constants.insert(w[2], w[3]);
                 m.constant_type.insert(w[2], w[1]);
             }
-            op::CONSTANT_COMPOSITE => {
+            op::CONSTANT_COMPOSITE | op::SPEC_CONSTANT_COMPOSITE => {
                 m.composites.insert(w[2], w[3..].to_vec());
                 m.constant_type.insert(w[2], w[1]);
+            }
+            // Booleans are constants like any other, 1 or 0, their type
+            // the Bool type.
+            op::CONSTANT_TRUE | op::CONSTANT_FALSE | op::SPEC_CONSTANT_TRUE | op::SPEC_CONSTANT_FALSE => {
+                let default = matches!(opcode, op::CONSTANT_TRUE | op::SPEC_CONSTANT_TRUE);
+                let special = matches!(opcode, op::SPEC_CONSTANT_TRUE | op::SPEC_CONSTANT_FALSE);
+                let value = match spec_value(&m, spec, w[2]) {
+                    Some(v) if special => v != 0,
+                    _ => default,
+                };
+                m.constants.insert(w[2], value as u32);
+                m.constant_type.insert(w[2], w[1]);
+            }
+            op::SPEC_CONSTANT => {
+                if count != 4 {
+                    return Err("a specialization constant wider than 32 bits".into());
+                }
+                let bits = match (spec_value(&m, spec, w[2]), m.scalar(w[1])) {
+                    (Some(v), Some(s)) => v as u32 & mask(s.width()),
+                    (Some(_), None) => return Err("a specialization constant that is not a scalar".into()),
+                    (None, _) => w[3],
+                };
+                m.constants.insert(w[2], bits);
+                m.constant_type.insert(w[2], w[1]);
+            }
+            op::CONSTANT_NULL => {
+                let n = m.flat_size(w[1]).ok_or("an OpConstantNull of a type not carried yet")?;
+                define(&mut m, &mut fresh, w[2], w[1], &vec![0; n])?;
+            }
+            op::SPEC_CONSTANT_OP => {
+                let opcode = w[3] as u16;
+                let bits = match m.fold(opcode, w[1], &w[4..], &|id| m.flat(id)) {
+                    Fold::Done(bits) => bits,
+                    Fold::NotConstant => {
+                        return Err(format!("OpSpecConstantOp of opcode {opcode} on an operand that is not a constant"));
+                    }
+                    Fold::Unsupported => return Err(format!("OpSpecConstantOp of opcode {opcode} is not folded yet")),
+                };
+                define(&mut m, &mut fresh, w[2], w[1], &bits)?;
             }
             op::VARIABLE => {
                 m.variables.insert(w[2], (w[1], w[3]));
@@ -309,6 +405,199 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
     Ok(m)
 }
 
+/// The value the specialization map gives a constant, if it has a
+/// SpecId the map names (the first entry for it).
+fn spec_value(m: &Module, spec: &[(u32, u64)], id: Id) -> Option<u64> {
+    let s = m.decor.get(&id)?.spec_id?;
+    spec.iter().find(|e| e.0 == s).map(|e| e.1)
+}
+
+/// The low `width` bits.
+fn mask(width: u32) -> u32 {
+    if width >= 32 { u32::MAX } else { (1 << width) - 1 }
+}
+
+/// Constant `id` of type `ty` made from its flattened scalar bits: a
+/// scalar into `constants`, anything else a composite whose parts are
+/// made the same way under fresh ids.
+fn define(m: &mut Module, fresh: &mut Id, id: Id, ty: Id, bits: &[u32]) -> Result<(), String> {
+    m.constant_type.insert(id, ty);
+    if m.scalar_kind(ty).is_some() {
+        m.constants.insert(id, *bits.first().ok_or("a constant with no value")?);
+        return Ok(());
+    }
+    let elements = m.elements(ty).ok_or("a constant of a type not carried yet")?;
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for e in elements {
+        let n = m.flat_size(e).ok_or("a constant of a type not carried yet")?;
+        *fresh += 1;
+        let part = *fresh;
+        define(m, fresh, part, e, bits.get(at..at + n).ok_or("a constant with too few parts")?)?;
+        parts.push(part);
+        at += n;
+    }
+    m.composites.insert(id, parts);
+    Ok(())
+}
+
+/// A scalar type, for folding: booleans, integers of a width and
+/// signedness, floats of a width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scalar {
+    Bool,
+    Int { width: u32, signed: bool },
+    Float { width: u32 },
+}
+
+impl Scalar {
+    fn width(self) -> u32 {
+        match self {
+            Scalar::Bool => 1,
+            Scalar::Int { width, .. } | Scalar::Float { width } => width,
+        }
+    }
+}
+
+/// What folding an operation on constants came to: its result's
+/// flattened scalar bits, or that an operand is not a constant, or that
+/// the operation is not one folded.
+#[derive(Debug, PartialEq)]
+pub enum Fold {
+    Done(Vec<u32>),
+    NotConstant,
+    Unsupported,
+}
+
+/// A half's bits as the f32 it is, exactly: the exponent rebiased, the
+/// mantissa moved up; a subnormal scaled (exact in f32), infinities and
+/// NaNs kept.
+fn half(h: u32) -> f32 {
+    let (s, e, m) = ((h >> 15) & 1, (h >> 10) & 0x1f, h & 0x3ff);
+    let sign = s << 31;
+    match e {
+        0 => {
+            let v = m as f32 * (1.0 / 16_777_216.0);
+            if s != 0 { -v } else { v }
+        }
+        31 => f32::from_bits(sign | 0xff << 23 | m << 13),
+        _ => f32::from_bits(sign | (e + 112) << 23 | m << 13),
+    }
+}
+
+/// One component of an operation on constants: `a` (and `b`) as their
+/// scalar types and bits, into the result type's bits. Integers are
+/// computed at their width - inputs masked (and sign-extended where the
+/// operation is signed), the result masked to the result's width, so a
+/// 16-bit result is zero-extended like a 16-bit register. Where SPIR-V
+/// leaves the answer undefined (division by zero, a shift by the width
+/// or more) it is fixed: all ones for a quotient, the dividend for a
+/// remainder, the bits shifted out for a shift.
+fn scalar_op(opcode: u16, r: Scalar, a: (Scalar, u32), b: Option<(Scalar, u32)>) -> Option<u32> {
+    let zx = |(s, x): (Scalar, u32)| (x & mask(s.width())) as u64;
+    let sx = |(s, x): (Scalar, u32)| {
+        let w = s.width().min(32);
+        (((x as u64) << (64 - w)) as i64) >> (64 - w)
+    };
+    let fl = |(s, x): (Scalar, u32)| match s {
+        Scalar::Float { width: 32 } => Some(f32::from_bits(x)),
+        Scalar::Float { width: 16 } => Some(half(x & 0xffff)),
+        _ => None,
+    };
+    let int = |s: Scalar| matches!(s, Scalar::Int { width, .. } if width <= 32);
+    let truth = |(_, x): (Scalar, u32)| x != 0;
+    match opcode {
+        op::I_EQUAL..=op::S_LESS_THAN_EQUAL => {
+            let b = b?;
+            if r != Scalar::Bool || !int(a.0) || !int(b.0) {
+                return None;
+            }
+            let (p, q) = (zx(a), zx(b));
+            let (i, j) = (sx(a), sx(b));
+            Some(match opcode {
+                170 => p == q, 171 => p != q,
+                172 => p > q, 173 => i > j,
+                174 => p >= q, 175 => i >= j,
+                176 => p < q, 177 => i < j,
+                178 => p <= q, _ => i <= j,
+            } as u32)
+        }
+        op::F_ORD_EQUAL..=op::F_UNORD_GREATER_THAN_EQUAL => {
+            let (p, q) = (fl(a)?, fl(b?)?);
+            if r != Scalar::Bool {
+                return None;
+            }
+            let nan = p.is_nan() || q.is_nan();
+            let holds = match (opcode - op::F_ORD_EQUAL) / 2 {
+                0 => p == q, 1 => p != q, 2 => p < q, 3 => p > q, 4 => p <= q, _ => p >= q,
+            };
+            // Ordered (even): false on a NaN; unordered (odd): true.
+            Some(if (opcode - op::F_ORD_EQUAL) % 2 == 0 { !nan && holds } else { nan || holds } as u32)
+        }
+        op::LOGICAL_EQUAL..=op::LOGICAL_NOT => {
+            if r != Scalar::Bool {
+                return None;
+            }
+            let p = truth(a);
+            Some(match opcode {
+                op::LOGICAL_NOT => !p,
+                _ => {
+                    let q = truth(b?);
+                    match opcode {
+                        op::LOGICAL_EQUAL => p == q,
+                        op::LOGICAL_NOT_EQUAL => p != q,
+                        op::LOGICAL_OR => p || q,
+                        _ => p && q,
+                    }
+                }
+            } as u32)
+        }
+        _ => {
+            if !int(r) || !int(a.0) || b.is_some_and(|b| !int(b.0)) {
+                return None;
+            }
+            let w = r.width();
+            let m = mask(w) as u64;
+            let v: u64 = match opcode {
+                op::S_NEGATE => zx(a).wrapping_neg(),
+                op::NOT => !zx(a),
+                op::U_CONVERT => zx(a),
+                op::S_CONVERT => sx(a) as u64,
+                _ => {
+                    let b = b?;
+                    let (p, q) = (zx(a), zx(b));
+                    let (i, j) = (sx(a), sx(b));
+                    match opcode {
+                        op::I_ADD => p.wrapping_add(q),
+                        op::I_SUB => p.wrapping_sub(q),
+                        op::I_MUL => p.wrapping_mul(q),
+                        op::U_DIV => if q == 0 { m } else { p / q },
+                        op::S_DIV => if j == 0 { m } else { i.wrapping_div(j) as u64 },
+                        op::U_MOD => if q == 0 { p } else { p % q },
+                        op::S_REM => if j == 0 { i as u64 } else { (i % j) as u64 },
+                        op::S_MOD => {
+                            if j == 0 {
+                                i as u64
+                            } else {
+                                let r = i % j;
+                                (if r != 0 && (r < 0) != (j < 0) { r + j } else { r }) as u64
+                            }
+                        }
+                        op::SHIFT_RIGHT_LOGICAL => if q >= w as u64 { 0 } else { p >> q },
+                        op::SHIFT_RIGHT_ARITHMETIC => (i >> q.min(w as u64 - 1)) as u64,
+                        op::SHIFT_LEFT_LOGICAL => if q >= w as u64 { 0 } else { p << q },
+                        op::BITWISE_OR => p | q,
+                        op::BITWISE_XOR => p ^ q,
+                        op::BITWISE_AND => p & q,
+                        _ => return None,
+                    }
+                }
+            };
+            Some((v & m) as u32)
+        }
+    }
+}
+
 impl Module {
     /// How many 32-bit components a type holds, for the types an
     /// interface carries.
@@ -319,6 +608,187 @@ impl Module {
             Type::Matrix { column, count } => Some(self.components(*column)? * count),
             Type::Array { element, length } => Some(self.components(*element)? * *self.constants.get(length)?),
             _ => None,
+        }
+    }
+
+    /// A scalar type's kind and width; None for anything else.
+    pub fn scalar_kind(&self, ty: Id) -> Option<Scalar> {
+        match self.types.get(&ty)? {
+            Type::Bool => Some(Scalar::Bool),
+            Type::Int { width, signed } => Some(Scalar::Int { width: *width, signed: *signed }),
+            Type::Float { width } => Some(Scalar::Float { width: *width }),
+            _ => None,
+        }
+    }
+
+    /// A scalar's kind, or a vector's component's.
+    pub fn scalar(&self, ty: Id) -> Option<Scalar> {
+        match self.types.get(&ty)? {
+            Type::Vector { component, .. } => self.scalar_kind(*component),
+            _ => self.scalar_kind(ty),
+        }
+    }
+
+    /// The types of a composite type's elements, in order.
+    fn elements(&self, ty: Id) -> Option<Vec<Id>> {
+        Some(match self.types.get(&ty)? {
+            Type::Vector { component, count } => vec![*component; *count as usize],
+            Type::Matrix { column, count } => vec![*column; *count as usize],
+            Type::Array { element, length } => vec![*element; *self.constants.get(length)? as usize],
+            Type::Struct { members } => members.clone(),
+            _ => return None,
+        })
+    }
+
+    /// How many scalars a value of a type flattens to.
+    pub fn flat_size(&self, ty: Id) -> Option<usize> {
+        if self.scalar_kind(ty).is_some() {
+            return Some(1);
+        }
+        let mut n = 0;
+        for e in self.elements(ty)? {
+            n += self.flat_size(e)?;
+        }
+        Some(n)
+    }
+
+    /// The element `index` of a composite type, and where its scalars
+    /// start in the flattened value.
+    fn element(&self, ty: Id, index: u32) -> Option<(Id, usize)> {
+        let elements = self.elements(ty)?;
+        let mut at = 0;
+        for e in elements.iter().take(index as usize) {
+            at += self.flat_size(*e)?;
+        }
+        Some((*elements.get(index as usize)?, at))
+    }
+
+    /// A module constant's type and flattened scalar bits.
+    pub fn flat(&self, id: Id) -> Option<(Id, Vec<u32>)> {
+        let ty = *self.constant_type.get(&id)?;
+        if let Some(bits) = self.constants.get(&id) {
+            return Some((ty, vec![*bits]));
+        }
+        let mut out = Vec::new();
+        for p in self.composites.get(&id)? {
+            out.extend(self.flat(*p)?.1);
+        }
+        Some((ty, out))
+    }
+
+    /// Operation `opcode`, its result of type `ty`, on operand words
+    /// `args` (ids, and the literal indices of an extract, insert or
+    /// shuffle), each id's constant value found by `look` (its type and
+    /// flattened bits). The same folding serves OpSpecConstantOp, when
+    /// the module is read, and the compiler, on values that came out
+    /// constant: the integer operations, shifts and bitwise operations,
+    /// conversions between integer widths, the comparisons (integer and
+    /// float), the logical operations, select, and extract, insert and
+    /// shuffle. Vector operations fold component by component.
+    pub fn fold(&self, opcode: u16, ty: Id, args: &[u32], look: &dyn Fn(Id) -> Option<(Id, Vec<u32>)>) -> Fold {
+        let operand = |k: usize| args.get(k).and_then(|id| look(*id));
+        // Walk `indices` into a composite of type `t`: the element's
+        // type and the range of its scalars.
+        let walk = |mut t: Id, indices: &[u32]| -> Option<(Id, usize, usize)> {
+            let mut at = 0;
+            for i in indices {
+                let (e, off) = self.element(t, *i)?;
+                at += off;
+                t = e;
+            }
+            Some((t, at, self.flat_size(t)?))
+        };
+        match opcode {
+            op::COMPOSITE_EXTRACT => {
+                let Some((t, v)) = operand(0) else { return Fold::NotConstant };
+                let Some((_, at, n)) = walk(t, &args[1..]) else { return Fold::Unsupported };
+                match v.get(at..at + n) {
+                    Some(part) => Fold::Done(part.to_vec()),
+                    None => Fold::Unsupported,
+                }
+            }
+            op::COMPOSITE_INSERT => {
+                let (Some((_, object)), Some((t, mut v))) = (operand(0), operand(1)) else {
+                    return Fold::NotConstant;
+                };
+                let Some((_, at, n)) = walk(t, args.get(2..).unwrap_or(&[])) else { return Fold::Unsupported };
+                if n != object.len() || at + n > v.len() {
+                    return Fold::Unsupported;
+                }
+                v[at..at + n].copy_from_slice(&object);
+                Fold::Done(v)
+            }
+            op::VECTOR_SHUFFLE => {
+                let (Some((_, a)), Some((_, b))) = (operand(0), operand(1)) else { return Fold::NotConstant };
+                let mut out = Vec::new();
+                for sel in args.get(2..).unwrap_or(&[]) {
+                    // 0xFFFFFFFF: the component is undefined; zero.
+                    let s = *sel as usize;
+                    out.push(if *sel == u32::MAX {
+                        0
+                    } else if s < a.len() {
+                        a[s]
+                    } else {
+                        match b.get(s - a.len()) {
+                            Some(x) => *x,
+                            None => return Fold::Unsupported,
+                        }
+                    });
+                }
+                Fold::Done(out)
+            }
+            op::SELECT => {
+                let (Some((_, c)), Some((_, a)), Some((_, b))) = (operand(0), operand(1), operand(2)) else {
+                    return Fold::NotConstant;
+                };
+                if c.len() == 1 {
+                    return Fold::Done(if c[0] != 0 { a } else { b });
+                }
+                if c.len() != a.len() || a.len() != b.len() {
+                    return Fold::Unsupported;
+                }
+                Fold::Done((0..c.len()).map(|k| if c[k] != 0 { a[k] } else { b[k] }).collect())
+            }
+            _ => {
+                let unary = matches!(opcode, op::S_NEGATE | op::NOT | op::LOGICAL_NOT | op::U_CONVERT | op::S_CONVERT);
+                let binary = matches!(opcode,
+                    op::I_ADD | op::I_SUB | op::I_MUL | op::U_DIV | op::S_DIV | op::U_MOD | op::S_REM | op::S_MOD
+                    | op::SHIFT_RIGHT_LOGICAL..=op::BITWISE_AND
+                    | op::LOGICAL_EQUAL..=op::LOGICAL_AND
+                    | op::I_EQUAL..=op::F_UNORD_GREATER_THAN_EQUAL);
+                if !unary && !binary {
+                    return Fold::Unsupported;
+                }
+                let Some((ta, a)) = operand(0) else { return Fold::NotConstant };
+                let b = if binary {
+                    match operand(1) {
+                        Some(x) => Some(x),
+                        None => return Fold::NotConstant,
+                    }
+                } else {
+                    None
+                };
+                let (Some(r), Some(sa)) = (self.scalar(ty), self.scalar(ta)) else { return Fold::Unsupported };
+                let sb = match &b {
+                    Some((tb, v)) => match self.scalar(*tb) {
+                        Some(s) if v.len() == a.len() => Some(s),
+                        _ => return Fold::Unsupported,
+                    },
+                    None => None,
+                };
+                let mut out = Vec::new();
+                for k in 0..a.len() {
+                    let y = match (&b, sb) {
+                        (Some((_, v)), Some(s)) => Some((s, v[k])),
+                        _ => None,
+                    };
+                    match scalar_op(opcode, r, (sa, a[k]), y) {
+                        Some(x) => out.push(x),
+                        None => return Fold::Unsupported,
+                    }
+                }
+                Fold::Done(out)
+            }
         }
     }
 
