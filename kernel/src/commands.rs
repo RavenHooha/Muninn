@@ -6483,6 +6483,7 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                     } else {
                         crate::thread::spawn("desktop", desktop_thread);
                     }
+                    watch_the_desktop();
                     crate::println!("    the desktop thread is away; \
                         the channel, its memory and the address space \
                         stay up with it.");
@@ -11337,6 +11338,86 @@ fn panes_bump() {
 /// the hand holding the corner. A program's window keeps the size
 /// the program chose; the kernel does not reshape someone else's
 /// window out from under it.
+/// Which step of a frame the desktop thread is in, for the watchdog.
+static DESKTOP_STEP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn step(n: u32) {
+    DESKTOP_STEP.store(n, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn step_name(n: u32) -> &'static str {
+    match n {
+        1 => "taking keys",
+        2 => "reading the mouse",
+        3 => "handling the pointer and drags",
+        4 => "idle, waiting for something to change",
+        5 => "laying out the panes",
+        6 => "waiting for the GPU to draw the background",
+        7 => "waiting for the GPU to draw the panes",
+        8 => "waiting for the vertical blank",
+        9 => "presenting the frame",
+        _ => "not yet started",
+    }
+}
+
+/// Watches the desktop from another core. The heartbeat forces a frame
+/// about once a second, so five seconds without one is a desktop that
+/// has stopped. Three freezes on the laptop left nothing: the dot
+/// stopped, the mouse stopped, and the log ended before. This writes
+/// down which step the desktop stopped in and which of the kernel's
+/// locks are held, then saves the log - if this core still runs. A
+/// stall the watchdog cannot report is a machine with no core left.
+extern "C" fn desktop_watchdog() -> ! {
+    use core::sync::atomic::Ordering;
+    let mut last = DESKTOP_FRAMES.load(Ordering::Acquire);
+    let mut still = 0u32;
+    let mut told = false;
+    loop {
+        crate::thread::arm(crate::thread::Wait::Until(
+            crate::time::cycles() + crate::time::ms(1000)));
+        crate::thread::sleep();
+        crate::thread::disarm();
+        if !DESKTOP_RUN.load(Ordering::Acquire) {
+            still = 0;
+            continue;
+        }
+        let now = DESKTOP_FRAMES.load(Ordering::Acquire);
+        if now != last {
+            if told {
+                crate::log_println!("  watchdog: the desktop moved again, frame {}", now);
+            }
+            last = now;
+            still = 0;
+            told = false;
+            continue;
+        }
+        still += 1;
+        if still >= 5 && !told {
+            told = true;
+            let free = |b: bool| if b { "free" } else { "HELD" };
+            crate::log_println!("  watchdog: no frame for {} s, the desktop stopped {} (frame {})",
+                                still, step_name(DESKTOP_STEP.load(Ordering::Relaxed)), now);
+            crate::log_println!("  watchdog: panes {}, usb {}",
+                                free(PANES.try_lock().is_some()),
+                                free(crate::usb::STACK.try_lock().is_some()));
+            crate::serial::last_words_now("the desktop stopped");
+        }
+    }
+}
+
+/// Starts the watchdog once, on a core the desktop is not on.
+fn watch_the_desktop() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let core = if crate::thread::cores_ready() > 2 { 2 } else { 0 };
+    if crate::thread::spawn_on(core, "desktop watchdog", desktop_watchdog).is_none() {
+        crate::thread::spawn("desktop watchdog", desktop_watchdog);
+    }
+}
+
 fn fit_panes() {
     let panes: Vec<Pane> = PANES.lock().clone();
     for p in panes {
@@ -11446,6 +11527,7 @@ fn the_resident_desktop(rig: &mut Rig) {
     let mut beat = crate::time::cycles();
     let mut beat_phase = false;
     while DESKTOP_RUN.load(Ordering::Acquire) {
+        step(1);
         // Keys go to the focused pane's session - the compositor
         // owns stacking, so it owns focus, so it routes input. The
         // console shell stopped reading the hardware the moment
@@ -11472,7 +11554,9 @@ fn the_resident_desktop(rig: &mut Rig) {
         let sgen = crate::terminal::GEN.iter()
             .chain(crate::window::WIN_GEN.iter())
             .fold(0u64, |a, g| a.wrapping_add(g.load(Ordering::Acquire)));
+        step(2);
         let report = rig.cursor();
+        step(3);
         if rig.mouse {
             match (report.is_some(), starved_since) {
                 (true, _) => starved_since = None,
@@ -11630,6 +11714,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         if gen == last_gen && pgen == last_pgen && sgen == last_sgen
             && !moved && !dragged && !pulse
         {
+            step(4);
             crate::thread::arm(crate::thread::Wait::Until(
                 crate::time::cycles() + crate::time::ms(4)));
             crate::thread::sleep();
@@ -11654,6 +11739,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         // harmless zero to the same word first, as push B always
         // did.
         use crate::gsp::gpfifo::draw::Blend;
+        step(5);
         let panes: Vec<Pane> = PANES.lock().clone();
         let shown = panes.len().min(PANES_MOST);
         if shown == 0 {
@@ -11807,17 +11893,21 @@ fn the_resident_desktop(rig: &mut Rig) {
             DESKTOP_RUN.store(false, Ordering::Release);
             return;
         }
+        step(6);
         if !rig.fire(&pa, shared_page::DRAW_PUSH_AT,
                      shared_page::DRAW_SEMAPHORE_AT, payload) {
             desktop_frame_failed(rig, frame, "composed");
             return;
         }
+        step(7);
         if !rig.fire(&push, shared_page::PANE_PUSH_AT,
                      shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload) {
             desktop_frame_failed(rig, frame, "drawn");
             return;
         }
+        step(8);
         rig.wait_vblank_sleeping();
+        step(9);
         if !rig.present_frame(payload) {
             desktop_frame_failed(rig, frame, "presented");
             return;

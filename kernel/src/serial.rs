@@ -91,6 +91,19 @@ pub fn save_now(why: &str) {
 /// ended before the freeze each time: the message saying why went to a
 /// console nobody could see, and nothing wrote it down. Once, and only
 /// through locks that are free; a failure here costs nothing more.
+/// The log to BOOT.LOG now, through free locks only, said by a watchdog
+/// rather than a dying core - so it may be said again.
+pub fn last_words_now(why: &str) {
+    let text = match LOG.try_lock() {
+        Some(held) => held.clone().unwrap_or_default(),
+        None => return,
+    };
+    match crate::vfs::write_if_free("BOOT.LOG", text.as_bytes()) {
+        Some(_) => crate::log_println!("  boot log saved ({}): {} bytes", why, text.len()),
+        None => crate::log_println!("  boot log could not be saved ({}) - the disk was busy", why),
+    }
+}
+
 pub fn last_words() {
     use core::sync::atomic::{AtomicBool, Ordering};
     static SAID: AtomicBool = AtomicBool::new(false);
