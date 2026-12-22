@@ -1621,3 +1621,35 @@ The doorbell and runlist are the card's, not the channel's: two
 channels share both, and the token's low bits say which one rang.
 The kernel also frees device memory now (`dma::free`); until a channel
 could come and go, nothing ever did.
+
+## A program uses the card - and the in-band invalidate that did not (2026-12-21)
+
+GPUTEST.EXE, through system call 54: its own channel (slot 0, id 1),
+4 KiB at program 0x80040000000 / card 0x1040000000, a six-word release
+in that page - and the card wrote 0x9e700001 where the program read it
+back. The first program on this system to use the graphics card.
+
+Step 2 did not: a second page mapped while the channel was live, used
+at once, and the channel took an MMU fault (RC_TRIGGERED, channel 1,
+exception 31). The invalidate was MEM_OP_A..D on the channel itself
+ahead of the submission (PDB_ONE, our root, sysmem-coherent aperture,
+ACK_GLOBALLY, SYSMEMBAR, MMU_TLB_INVALIDATE) - and every first
+submission ran fine behind it (`gpu channel` twice, step 1), which
+proves only that it does not break anything when nothing is cached.
+The two pages' PTEs are neighbours in one leaf table, so the walk for
+the first one is the likeliest source of what went stale. The fault
+snapshot had already been consumed by the firmware, so the address was
+not recorded; the channel's own record (GET_MMU_FAULT_INFO) is now read
+on every fence timeout.
+
+Replaced by the firmware's NV0080_CTRL_CMD_DMA_INVALIDATE_TLB on the
+channel's address space after every table change, before `memory` or
+`free` returns - "intended to be used for RM clients that manage their
+own TLB consistency when updating page tables on their own", which is
+this exactly. Why the in-band one did nothing useful is open: a wrong
+PDB match, or a stale line the TLB invalidate does not reach (an L2
+copy of the table in system memory) are the two candidates.
+
+The teardown after a faulted channel also kept its memory forever: it
+required the fence, which a dead channel never writes. It now frees
+once the firmware has freed the channel, and names a refusing step.

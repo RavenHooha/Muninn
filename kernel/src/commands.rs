@@ -7088,6 +7088,7 @@ pub(crate) fn status_name(s: u32) -> ::alloc::string::String {
         0 => "NV_OK".into(),
         u32::MAX => "no answer".into(),
         x if x == u32::MAX - 1 => "made something other than what was asked".into(),
+        x if x == u32::MAX - 2 => "refused a step".into(),
         e => ::alloc::format!("{:#010x} ({})", e, crate::gsp::send::result_name(e)),
     }
 }
@@ -7096,8 +7097,7 @@ pub(crate) fn status_name(s: u32) -> ::alloc::string::String {
 /// running, through the same code a program's `open` uses - its own
 /// address space and page tables, an instance block from the heap, a
 /// copy engine, bound and scheduled. Then one submission, whose fence
-/// the kernel writes after a TLB invalidate (the first submission on a
-/// channel always carries one), waited for, and the channel closed with
+/// the kernel writes, waited for, and the channel closed with
 /// everything given back. Run twice in a row, the second run proves the
 /// first one's teardown was complete.
 fn a_channel_after_boot(_card: &crate::nvidia::Card) {
@@ -7122,7 +7122,7 @@ fn a_channel_after_boot(_card: &crate::nvidia::Card) {
         });
     match fenced {
         Ok((seq, us)) => crate::println!("  **fence {} landed {} us after the \
-            doorbell**, behind a TLB invalidate the channel ran itself", seq, us),
+            doorbell**", seq, us),
         Err(why) => crate::println!("  the submission did not finish: {} - WRONG", why),
     }
     match crate::gpu::close(crate::gpu::KERNEL) {

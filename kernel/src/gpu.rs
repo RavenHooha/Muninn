@@ -20,11 +20,22 @@
 //! from has to sit below a terabyte, and a program's addresses start at
 //! eight. The offset between the two is fixed and both are returned.
 //!
-//! `submit` puts a pushbuffer the program wrote on the ring, between two
-//! of the kernel's own: before it, a TLB invalidate when the program's
-//! mappings changed since the last submission; after it, a semaphore
-//! release with wait-for-idle that writes the submission's number into
-//! a page the program cannot touch. That number is the fence.
+//! `submit` puts a pushbuffer the program wrote on the ring, followed by
+//! one of the kernel's own: a semaphore release with wait-for-idle that
+//! writes the submission's number into a page the program cannot touch.
+//! That number is the fence.
+//!
+//! Every change to a channel's page tables - memory given or taken back -
+//! is followed by the firmware's own TLB invalidate for that address
+//! space (`NV0080_CTRL_CMD_DMA_INVALIDATE_TLB`, whose header says it is
+//! "intended to be used for RM clients that manage their own TLB
+//! consistency when updating page tables on their own"), before the call
+//! returns. The first version put MEM_OP_A..D on the channel itself
+//! ahead of the next submission instead: a channel's first submission
+//! ran behind it fine, and the first one after a second buffer was
+//! mapped on a live channel took an MMU fault - the invalidate went
+//! through the host and changed nothing that mattered. The firmware's
+//! call costs a round trip per change and knows this chip.
 //!
 //! `wait` watches the fence. `close` - or the process ending - waits for
 //! the card to finish, takes the channel down in reverse, and frees
@@ -32,11 +43,11 @@
 //!
 //! ## What a program is trusted with
 //!
-//! The channel is privileged, because the TLB invalidate the kernel puts
-//! on it needs that, so a program's pushbuffer could say anything a
-//! privileged channel may. That is a single-user system's bargain and it
-//! is written down here so it is not forgotten: a second user needs
-//! unprivileged channels and the invalidate moved to the kernel's side.
+//! The channel is still created privileged, as the boot's is, so a
+//! program's pushbuffer could say anything a privileged channel may.
+//! Nothing on it needs that any more - the invalidate is the firmware's
+//! now - and dropping the flag is the next step, once this path has been
+//! proved on the card with one variable changed at a time.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
@@ -68,20 +79,19 @@ const RING_AT: usize = 0;
 const RING_ENTRIES: u32 = 32;
 const FENCE_AT: usize = 256;
 const KPUSH_AT: usize = 1024;
-/// One slot per submission: the invalidate in its first half, the fence
-/// release in its second. Reused every 48 submissions; the ring holds
-/// at most ten in flight (three entries each), so a slot is never
-/// rewritten while the card might still read it.
+/// One slot per submission, for its fence release. Reused every 48
+/// submissions; the ring holds at most sixteen in flight (two entries
+/// each), so a slot is never rewritten while the card might still read
+/// it.
 const KPUSH_SLOT: usize = 64;
 const KPUSH_SLOTS: u32 = 48;
 
-/// Host methods, from NVIDIA's `clc56f.h` (MIT): MEM_OP_A..D at
-/// 0x28..0x34, D's operation in bits 31:27 with MMU_TLB_INVALIDATE 9.
-const MEM_OP_A: u32 = 0x28;
-const SYSMEMBAR: u32 = 1 << 11;
-const ACK_GLOBALLY: u32 = 1 << 5;
-const PDB_SYS_COHERENT: u32 = 2 << 10;
-const TLB_INVALIDATE: u32 = 9 << 27;
+/// `NV0080_CTRL_CMD_DMA_INVALIDATE_TLB`, on the device: the address
+/// space's handle and a flags word whose bit 0 asks for everything.
+const INVALIDATE_TLB: u32 = 0x0080_180c;
+/// `NV906F_CTRL_CMD_GET_MMU_FAULT_INFO`: the channel's own fault record,
+/// filled at RC time - address high/low, a type, a 32-byte name.
+const GET_MMU_FAULT_INFO: u32 = 0x906f_0106;
 /// SEM_EXECUTE's RELEASE_WFI, bit 20: the release waits for the engines
 /// to go idle, so the fence does not run ahead of the work before it.
 const RELEASE_WFI: u32 = 1 << 20;
@@ -143,8 +153,6 @@ pub struct Channel {
     put: u32,
     /// The last fence handed out.
     submitted: u32,
-    /// The mappings changed since the last submission.
-    dirty: bool,
     memory: Vec<Memory>,
     /// How far into the program's memory region the next request goes.
     /// Bumped, never reused, so a freed address is never a live one.
@@ -217,7 +225,6 @@ impl Channel {
             .map(|b| b.at.as_mut_ptr::<u64>());
         let ok = self.tables.write_out(find).is_ok();
         fence(Ordering::SeqCst);
-        self.dirty = true;
         ok
     }
 }
@@ -228,17 +235,65 @@ impl Channel {
 fn firmware_down(fw: &mut crate::commands::Firmware, slot: usize, reached: u8) -> bool {
     let (space, chan, copy) = handles(slot);
     let mut clean = true;
+    let mut check = |what: &str, s: u32| {
+        if s != 0 {
+            crate::log_println!("  gpu: slot {} teardown, {}: {}", slot, what,
+                crate::commands::status_name(s));
+            clean = false;
+        }
+    };
     if reached >= 5 {
         let mut p = [0u8; channel::SCHEDULE_BYTES];
         if let Some(n) = channel::schedule_params(&mut p, false) {
-            clean &= fw.control(chan, channel::SCHEDULE, &p[..n]).0 == 0;
+            check("the unschedule", fw.control(chan, channel::SCHEDULE, &p[..n]).0);
         }
     }
-    if reached >= 4 { clean &= fw.free(copy) == 0; }
-    if reached >= 3 { clean &= fw.free(chan) == 0; }
+    if reached >= 4 { check("the copy engine", fw.free(copy)); }
+    if reached >= 3 { check("the channel", fw.free(chan)); }
     if reached >= 2 { fw.take_back(space); }
-    if reached >= 1 { clean &= fw.free(space) == 0; }
+    if reached >= 1 { check("the address space", fw.free(space)); }
     clean
+}
+
+/// The firmware's TLB invalidate for one channel's address space. Called
+/// with the channel's tables already written: what the card cached from
+/// before is dropped, and its next walk reads what is there now.
+fn invalidate(slot: usize) -> Result<(), Refusal> {
+    let (space, _, _) = handles(slot);
+    let mut p = [0u8; 8];
+    p[..4].copy_from_slice(&space.to_le_bytes());
+    let s = crate::commands::with_firmware(|fw| fw.control(rm::OUR_DEVICE, INVALIDATE_TLB, &p).0)
+        .ok_or(Refusal::NoCard)?;
+    if s != 0 {
+        return Err(Refusal::Firmware("the TLB invalidate", s));
+    }
+    Ok(())
+}
+
+/// What the channel itself recorded about a fault, said in the log: the
+/// address the card could not reach, the type, and the firmware's name
+/// for it. The firmware clears it on read.
+fn say_the_fault_record(slot: usize) {
+    let (_, chan, _) = handles(slot);
+    let answer = crate::commands::with_firmware(|fw| fw.control(chan, GET_MMU_FAULT_INFO, &[0u8; 104]));
+    match answer {
+        Some((0, a)) if a.len() >= 44 => {
+            let w = |at: usize| u32::from_le_bytes([a[at], a[at + 1], a[at + 2], a[at + 3]]);
+            let va = ((w(0) as u64) << 32) | w(4) as u64;
+            let mut name = [0u8; 32];
+            let mut n = 0;
+            for &b in &a[12..44] {
+                if b == 0 { break; }
+                name[n] = if (0x20..0x7f).contains(&b) { b } else { b'.' };
+                n += 1;
+            }
+            crate::log_println!("  gpu: slot {}'s fault record: address {:#x}, type {} (\"{}\")",
+                slot, va, w(8), core::str::from_utf8(&name[..n]).unwrap_or("?"));
+        }
+        Some((s, _)) => crate::log_println!("  gpu: slot {}'s fault record: {}", slot,
+            crate::commands::status_name(s)),
+        None => {}
+    }
 }
 
 /// A channel for `owner`, or the one it has.
@@ -277,7 +332,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         owner, slot, instance_at, userd, method, page,
         tables: crate::nvmmu::Builder::new(false),
         table_memory: Vec::new(),
-        root: 0, put: 0, submitted: 0, dirty: true,
+        root: 0, put: 0, submitted: 0,
         memory: Vec::new(), next: 0, usermode,
         token: (runlist << 16) | id,
     };
@@ -418,7 +473,11 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
         return Err(Refusal::Tables);
     }
     ch.next += pages * 0x1000;
+    let slot = ch.slot;
     ch.memory.push(Memory { cpu, gpu, frames });
+    // Mapped, but the card may hold the old tables: told before the
+    // program can submit anything that uses this.
+    invalidate(slot)?;
     Ok((cpu, gpu))
 }
 
@@ -428,17 +487,17 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
 pub fn wait(owner: u64, seq: u32, timeout_ms: u64) -> Result<(), Refusal> {
     let began = crate::time::cycles();
     loop {
-        {
+        let slot = {
             let all = CHANNELS.lock();
             let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
             if (ch.fence_now().wrapping_sub(seq) as i32) >= 0 {
                 return Ok(());
             }
-        }
+            ch.slot
+        };
         if crate::time::us_since(began) > timeout_ms * 1000 {
-            if let Some(card) = crate::commands::desktop_card() {
-                crate::commands::what_the_mmu_faulted_on(&card);
-            }
+            crate::log_println!("  gpu: slot {} fence {} not reached in {} ms", slot, seq, timeout_ms);
+            say_the_fault_record(slot);
             return Err(Refusal::Timeout);
         }
         crate::thread::yield_now();
@@ -466,7 +525,15 @@ pub fn free(owner: u64, cpu: u64) -> Result<(), Refusal> {
         ch.tables.unmap(m.gpu + p * 0x1000);
     }
     ch.write_tables();
+    let slot = ch.slot;
     unsafe { crate::user::unmap_view(m.cpu, m.frames.len() as u64) };
+    // The card forgets the pages before anything else can be given them.
+    // If it cannot be told, they are kept: a leak, not a stranger's
+    // memory written by a translation the card still holds.
+    if let Err(why) = invalidate(slot) {
+        core::mem::forget(m);
+        return Err(why);
+    }
     for f in m.frames {
         unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
     }
@@ -474,9 +541,8 @@ pub fn free(owner: u64, cpu: u64) -> Result<(), Refusal> {
 }
 
 /// Put `words` of pushbuffer at card address `gpu` on `owner`'s ring,
-/// with the kernel's invalidate before it when mappings changed and its
-/// fence after. No pushbuffer (`words` 0) is just the fence. Returns the
-/// fence's number.
+/// with the kernel's fence after it. No pushbuffer (`words` 0) is just
+/// the fence. Returns the fence's number.
 pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
     let card = crate::commands::desktop_card().ok_or(Refusal::NoCard)?;
     let began = crate::time::cycles();
@@ -484,7 +550,7 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
         let all = CHANNELS.lock();
         let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         let in_flight = (ch.put + RING_ENTRIES - ch.gp_get()) % RING_ENTRIES;
-        if in_flight + 3 < RING_ENTRIES {
+        if in_flight + 2 < RING_ENTRIES {
             break all;
         }
         drop(all);
@@ -505,23 +571,9 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
     let seq = ch.submitted.wrapping_add(1);
     let slot_at = KPUSH_AT + (seq % KPUSH_SLOTS) as usize * KPUSH_SLOT;
     let slot_va = KERNEL_VA + slot_at as u64;
-    let mut entries: [(u64, u32); 3] = [(0, 0); 3];
+    let mut entries: [(u64, u32); 2] = [(0, 0); 2];
     let mut n = 0;
     unsafe {
-        if ch.dirty {
-            let invalidate = [
-                gpfifo::header(MEM_OP_A, 4, 0),
-                SYSMEMBAR,
-                0,
-                ACK_GLOBALLY | PDB_SYS_COHERENT | (ch.root as u32 & 0xffff_f000),
-                TLB_INVALIDATE | ((ch.root >> 32) as u32 & 0x07ff_ffff),
-            ];
-            for (i, w) in invalidate.iter().enumerate() {
-                core::ptr::write_volatile(ch.word(slot_at + i * 4), *w);
-            }
-            entries[n] = (slot_va, invalidate.len() as u32);
-            n += 1;
-        }
         if words != 0 {
             entries[n] = (gpu, words);
             n += 1;
@@ -529,9 +581,9 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
         let mut release = gpfifo::release(KERNEL_VA + FENCE_AT as u64, seq);
         release[5] |= RELEASE_WFI;
         for (i, w) in release.iter().enumerate() {
-            core::ptr::write_volatile(ch.word(slot_at + 32 + i * 4), *w);
+            core::ptr::write_volatile(ch.word(slot_at + i * 4), *w);
         }
-        entries[n] = (slot_va + 32, release.len() as u32);
+        entries[n] = (slot_va, release.len() as u32);
         n += 1;
         for &(va, count) in &entries[..n] {
             let (lo, hi) = gpfifo::entry(va, count);
@@ -546,7 +598,6 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
         fence(Ordering::SeqCst);
     }
     card.write(ch.usermode as u64 + crate::commands::DOORBELL_IN_USERMODE as u64, ch.token);
-    ch.dirty = false;
     ch.submitted = seq;
     Ok(seq)
 }
@@ -560,7 +611,10 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
         let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         ch.submitted
     };
-    let idle = wait(owner, seq, 2000).is_ok();
+    // Waited for, but not required: a channel that faulted never
+    // reaches its fence, and once the firmware has freed it the card
+    // cannot reach its memory either way.
+    let _ = wait(owner, seq, 2000);
     let ch = {
         let mut all = CHANNELS.lock();
         let s = all.iter().position(|c| c.as_ref().is_some_and(|c| c.owner == owner))
@@ -569,13 +623,14 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
     };
     let clean = crate::commands::with_firmware(|fw| firmware_down(fw, ch.slot, 5))
         .unwrap_or(false);
-    if clean && idle {
+    if clean {
         discard(ch);
         Ok(())
     } else {
-        // Something may still point at it: never freed.
+        // Something the firmware still holds may point at it: never
+        // freed. Which step refused is in the log.
         core::mem::forget(ch);
-        Err(Refusal::Firmware("the teardown", u32::MAX))
+        Err(Refusal::Firmware("the teardown (see the log)", u32::MAX - 2))
     }
 }
 
