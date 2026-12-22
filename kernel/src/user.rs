@@ -32,8 +32,8 @@ pub const STACK: u64 = CODE + 0x2000;
 pub const STACK_TOP: u64 = STACK + 0x1000;
 
 /// Selector values with the requested privilege level already in them.
-const USER_CS: u64 = 0x23;
-const USER_SS: u64 = 0x1b;
+pub const USER_CS: u64 = 0x23;
+pub const USER_SS: u64 = 0x1b;
 
 /// Whether an address range is inside the window ring 3 was given.
 ///
@@ -233,6 +233,18 @@ pub fn last_cr3() -> u64 {
 /// What `run` reports when the processor stopped the program.
 pub const FAULTED: u64 = u64::MAX - 1;
 
+/// What a program reports when it was stopped from outside - by the
+/// autorun giving up on it, or by `kill` - rather than ending itself.
+pub const KILLED: u64 = u64::MAX - 2;
+
+/// How long the end of a process waits for its threads to leave. Each
+/// one leaves at its next way back to ring 3, which for a thread in the
+/// program is the next timer tick and for one in a system call is that
+/// call's end; every wait a program can make from the kernel gives up
+/// early for a process that is ending. Two seconds is a great deal of
+/// either.
+const LEAVING_MS: u64 = 2000;
+
 /// Ends a user program that faulted, and returns to the kernel.
 ///
 /// This is what "cannot crash the kernel" actually means. Up to here a
@@ -245,7 +257,7 @@ pub const FAULTED: u64 = u64::MAX - 1;
 pub unsafe fn kill(what: &str) -> ! {
     crate::serial_println!("  ring 3 stopped: {}", what);
     if let Some(p) = crate::process::current() {
-        p.exited.store(FAULTED, core::sync::atomic::Ordering::Release);
+        p.end(FAULTED);
     }
     unsafe { crate::syscall::leave_user() }
 }
@@ -1479,6 +1491,9 @@ pub fn prepare_pe(
         crate::process::become_current(was_current);
         crate::thread::swap_process(was_attached);
     }
+    // Findable from now on - by the shell asking what it is doing, or
+    // stopping it - until `release` takes it off the list.
+    crate::process::register(process);
     Some(process as u64)
 }
 
@@ -1589,6 +1604,42 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
     }
 }
 
+/// Runs `f` inside another process's address space, from a kernel
+/// thread, and puts everything back afterwards.
+///
+/// For looking at a program from outside it - its stacks, its unwind
+/// tables - which live in its memory and nowhere else. The thread is
+/// attached as well as the tables loaded, the same borrow `prepare_pe`
+/// makes, so that a switch away and back in the middle puts the right
+/// tables back rather than the kernel's.
+///
+/// # Safety
+/// `process` must stay live throughout (`process::with_live` holds it
+/// so), and `f` must only read the program's memory, through
+/// `readable`.
+pub unsafe fn borrow_space<T>(process: *mut crate::process::Process, f: impl FnOnce() -> T) -> T {
+    let was_current = unsafe { crate::process::become_current(process) };
+    let was_attached = unsafe { crate::thread::swap_process(process) };
+    let before = unsafe { (*process).space.activate() };
+    let answer = f();
+    unsafe {
+        AddressSpace::restore(before);
+        crate::process::become_current(was_current);
+        crate::thread::swap_process(was_attached);
+        if was_attached.is_null() {
+            // A switch in the middle would have parked the program's
+            // thread block here, as `install` does for any thread with
+            // a process. Harmless while this thread stays in the
+            // kernel, and tidied anyway: a stale block in this register
+            // is how an earlier bug read.
+            x86_64::registers::model_specific::KernelGsBase::write(
+                VirtAddr::new(crate::percpu::block_address()),
+            );
+        }
+    }
+    answer
+}
+
 /// Hands a finished process's memory back.
 ///
 /// # Safety
@@ -1597,7 +1648,39 @@ pub unsafe fn release(
     process: u64,
     frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
 ) {
-    let process = unsafe { alloc::boxed::Box::from_raw(process as *mut crate::process::Process) };
+    let raw = process as *mut crate::process::Process;
+    // Its other threads, gone before anything they run on is.
+    //
+    // The thread that started a program is the one that frees it, and
+    // it gets here the moment its own part ends - which, before a
+    // process ended as a whole, could be with the program's other
+    // threads still running in the memory about to be handed back. Now
+    // the process is ended first (a no-op if it already was), every
+    // thread of it leaves at its next way back to ring 3, and each
+    // clears its slot's bit as the last thing it does in the process.
+    // Bit zero is the main thread's and is never cleared - the main
+    // thread is the one here.
+    let p = unsafe { &*raw };
+    p.end(KILLED);
+    let began = crate::time::cycles();
+    while p.threads_used.load(core::sync::atomic::Ordering::Acquire) & !1 != 0 {
+        if crate::time::ms_since(began) > LEAVING_MS {
+            // A thread that will not leave is one stuck inside the
+            // kernel, not in the program. Freeing the memory under it
+            // would turn a stuck thread into a corrupted machine, so the
+            // process is kept - all of it, for good - and said so.
+            crate::log_println!(
+                "  process {} ({}): threads {:#x} did not leave within {} ms of its end; \
+                 its memory is kept rather than freed under them",
+                p.id, p.name(), p.threads_used.load(core::sync::atomic::Ordering::Acquire) & !1,
+                LEAVING_MS);
+            crate::process::unregister(raw);
+            return;
+        }
+        crate::thread::yield_now();
+    }
+    crate::process::unregister(raw);
+    let process = unsafe { alloc::boxed::Box::from_raw(raw) };
     // Whatever it still holds on a shared region, dropped - before the
     // address space goes, because closing the last handle is what frees
     // the frames and the page tables are about to stop referring to
@@ -1906,7 +1989,9 @@ pub fn prepare_elf(
     process.entry = image.entry.wrapping_add(base);
     process.stack = stack_top;
     process.teb = 0;
-    Some(alloc::boxed::Box::into_raw(process) as u64)
+    let process = alloc::boxed::Box::into_raw(process);
+    crate::process::register(process);
+    Some(process as u64)
 }
 
 /// Writes argc, argv, envp and the auxiliary vector, and returns the
@@ -2578,18 +2663,50 @@ extern "C" fn user_thread_start() -> ! {
         // threads' TLS slots were one set of slots.
         crate::thread::set_teb(teb);
         name_thread_in_block(teb);
-        x86_64::registers::model_specific::GsBase::write(VirtAddr::new(teb));
+
+        // Created suspended: held here, before its first instruction,
+        // until it is resumed - which is what lets a creator fill in
+        // what the thread will read before it can read it. And not at
+        // all if its process ended meanwhile.
+        //
+        // Here, attached to its process so a report can find it, and
+        // *before* GS is arranged for ring 3 below. Parking sleeps, and
+        // sleeping lets other kernel threads run on this core - which
+        // read this core's block through the active GS base. With the
+        // program's block there instead, the next of them to ask for
+        // its system call stack got the program's stack, and the kernel
+        // went on running on it under its own page tables.
+        crate::thread::park_while_suspended();
+        if !crate::process::ending() {
+            x86_64::registers::model_specific::GsBase::write(VirtAddr::new(teb));
+            x86_64::registers::model_specific::KernelGsBase::write(
+                VirtAddr::new(crate::percpu::block_address()),
+            );
+            crate::trace!(Enter, entry, stack_top, (*process).id);
+            enter(entry, stack_top, arg, crate::syscall::return_slot());
+        }
+    }
+
+    // Back from ring 3, by this thread's own exit, by a fault, or
+    // because the process ended. Out of the process first, the way the
+    // main thread leaves in `run_prepared`: the kernel's tables loaded
+    // and the thread claiming no process. Until then this core is still
+    // running on the process's page tables - and the thread that frees
+    // them is waiting only for the bit below, so clearing it first
+    // would let them be freed out from under this core while it still
+    // had them loaded.
+    unsafe {
+        crate::process::become_current(core::ptr::null_mut());
+        crate::thread::detach_process();
         x86_64::registers::model_specific::KernelGsBase::write(
             VirtAddr::new(crate::percpu::block_address()),
         );
-
-        crate::trace!(Enter, entry, stack_top, (*process).id);
-        enter(entry, stack_top, arg, crate::syscall::return_slot());
+        if let Some(kernel) = crate::process::kernel_loaded() {
+            AddressSpace::restore(kernel);
+        }
     }
-
-    // Back from ring 3, by this thread's own exit or by a fault. The
-    // slot is nobody's now, so the next thread can have it - which is
-    // the whole difference between a limit on threads at once and a
+    // The slot is nobody's now, so the next thread can have it - which
+    // is the whole difference between a limit on threads at once and a
     // limit on threads ever.
     unsafe {
         if !process.is_null() {
@@ -2609,10 +2726,14 @@ extern "C" fn user_thread_start() -> ! {
 ///
 /// `stack` is how many bytes of stack it asked for, zero meaning what
 /// the program's image says - the same default Windows applies.
+/// `suspended` starts it with a suspend count of one, so it runs nothing
+/// of the program's until it is resumed.
 ///
 /// # Safety
 /// Called from a system call, with a process current.
-pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64) -> Option<crate::thread::Handle> {
+pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool)
+    -> Option<crate::thread::Handle>
+{
     let process = crate::process::current_ptr();
     if process.is_null() {
         return None;
@@ -2679,6 +2800,25 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64) -> Option<crate::th
         user_thread_start,
         start as *mut ThreadStart as u64,
     );
+    if which.is_none() {
+        // Every slot on this core holds a live thread. Nothing will ever
+        // run the description or give the slot back, so both go now,
+        // and the caller is told no - not handed a thread that never
+        // runs, which a waiter would take for one that had finished.
+        crate::serial_println!("  no room for another thread on this core - {} at once",
+                               crate::thread::PER_CORE);
+        drop(unsafe { alloc::boxed::Box::from_raw(start) });
+        p.threads_used
+            .fetch_and(!(1u64 << slot), core::sync::atomic::Ordering::Release);
+        return None;
+    }
+    if suspended {
+        // Before it can run: it was placed on this core, and this core is
+        // inside a system call with interrupts off, so it has not had a
+        // chance to - and a resume cannot arrive before the program has
+        // the handle this call returns.
+        crate::thread::suspend(which, true);
+    }
     crate::serial_println!("  thread {} starts at {:#x} in slot {} ({} KiB of stack)",
                            which, entry, slot,
                            (top - (teb_read(teb, teb::STACK_LIMIT))) / 1024);
@@ -3096,6 +3236,29 @@ pub unsafe fn spawn_process_with(
     command_line: &str,
     standard: [u64; 3],
 ) -> Option<crate::thread::Handle> {
+    unsafe { spawn_process_on(name, command_line, standard, crate::thread::another_core()) }
+}
+
+/// Starts a program on this core rather than another - for the shell's
+/// autorun, whose programs ran on this core on the shell's own thread
+/// before the shell learned to watch them from beside them, and whose
+/// timing (a frame rate, a pacing figure) was measured that way.
+///
+/// # Safety
+/// As `spawn_process`.
+pub unsafe fn spawn_process_here(name: &str, command_line: &str)
+    -> Option<crate::thread::Handle>
+{
+    unsafe { spawn_process_on(name, command_line, [0, 0, 0], None) }
+}
+
+/// The two above: on `core`, or on this one if none is named.
+unsafe fn spawn_process_on(
+    name: &str,
+    command_line: &str,
+    standard: [u64; 3],
+    core: Option<usize>,
+) -> Option<crate::thread::Handle> {
     let bytes = crate::vfs::read(name)?;
 
     // Which loader, decided by what the file actually is rather than by
@@ -3179,10 +3342,18 @@ pub unsafe fn spawn_process_with(
     //
     // A handle now carries the core with the slot, so there is no longer
     // a bare number to use in the wrong place.
-    let which = match crate::thread::another_core() {
+    let which = match core {
         Some(cpu) => crate::thread::spawn_with_on(cpu, "program", process_runner, process),
         None => crate::thread::spawn_with("program", process_runner, process),
     };
+    if which.is_none() {
+        // No thread to run it on. Released rather than leaked, and said
+        // no to - a handle that names nothing reads as a program that
+        // finished at once with nothing to say.
+        crate::serial_println!("  no room for a thread to run {} on", name);
+        unsafe { release(process, &mut crate::memory::GlobalFrames) };
+        return None;
+    }
     crate::serial_println!("  started {} as thread {}", name, which);
     Some(which)
 }
@@ -3260,6 +3431,11 @@ pub unsafe fn read_console(into: u64, len: u64) -> u64 {
     let mut written = 0u64;
     loop {
         let Some(c) = crate::input::key() else {
+            // A program that has been ended is not waiting for a line
+            // any more; what it had is all it gets.
+            if crate::process::ending() {
+                return written;
+            }
             // Nothing yet. Hand the core over; whatever delivers a key
             // may be the thing that needs it.
             crate::thread::yield_now();
@@ -3565,14 +3741,6 @@ pub unsafe fn report_unhandled(record: u64, context: u64) {
     crate::serial_println!("  nothing caught {:#010x}, raised at {:#x}", code, at);
 
     let Some(process) = crate::process::current() else { return };
-    if process.functions_size < 12 || process.image_size == 0 {
-        return;
-    }
-    if !readable(PE_BASE, process.image_size as u64) {
-        return;
-    }
-    let image =
-        unsafe { core::slice::from_raw_parts(PE_BASE as *const u8, process.image_size as usize) };
     let mut reg = [0u64; 16];
     unsafe {
         for (i, v) in reg.iter_mut().enumerate() {
@@ -3585,18 +3753,6 @@ pub unsafe fn report_unhandled(record: u64, context: u64) {
         reg,
     };
     crate::serial_println!("  call stack");
-    let depth = crate::unwind::walk(
-        image,
-        process.functions_rva,
-        process.functions_size,
-        PE_BASE,
-        start,
-        32,
-        |n, frame| {
-            crate::serial_println!("    {:>2}  {:#018x}  rsp {:#018x}  the program + {:#x}",
-                                   n, frame.rip, frame.rsp,
-                                   frame.rip.wrapping_sub(PE_BASE));
-        },
-    );
+    let depth = crate::interrupts::print_stack(process, start, 32);
     crate::interrupts::LAST_DEPTH.store(depth, core::sync::atomic::Ordering::Relaxed);
 }

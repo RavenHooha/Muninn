@@ -321,18 +321,138 @@ pub const MAX_MODULES: usize = 64;
 /// its function table, which together are everything a walk needs - and
 /// which differ per image, so asking this per frame is the whole point.
 pub fn module_at(at: u64) -> Option<Module> {
-    let process = current()?;
-    let program = Module {
+    current()?.module_at(at)
+}
+
+impl Process {
+    /// Which image an address is in, for this process - which need not
+    /// be the one running. A report on a stuck program is made from
+    /// another thread, and has to ask the program's own list.
+    pub fn module_at(&self, at: u64) -> Option<Module> {
+        let process = self;
+        let program = Module {
         base: crate::user::PE_BASE,
         size: process.image_size,
         functions_rva: process.functions_rva,
         functions_size: process.functions_size,
     };
-    if program.holds(at) {
-        return Some(program);
+        if program.holds(at) {
+            return Some(program);
+        }
+        let modules = process.modules.lock();
+        modules.iter().find(|m| m.holds(at)).copied()
     }
-    let modules = process.modules.lock();
-    modules.iter().find(|m| m.holds(at)).copied()
+
+    /// The image an address is in, as the three things a walk needs of
+    /// it: its bytes, where its function table is in them, and its base.
+    /// None for an address in no image, or in one without a table.
+    ///
+    /// Read through whichever tables are loaded, so the caller must have
+    /// this process's loaded - its own thread does; a report from
+    /// another borrows them first.
+    pub fn image_for(&self, at: u64) -> Option<crate::unwind::Image<'static>> {
+        let m = self.module_at(at)?;
+        if m.functions_size < 12 || m.size == 0 {
+            return None;
+        }
+        if !crate::user::readable(m.base, m.size as u64) {
+            return None;
+        }
+        let image = unsafe { core::slice::from_raw_parts(m.base as *const u8, m.size as usize) };
+        let table = m.functions_rva as usize..(m.functions_rva + m.functions_size) as usize;
+        Some((image, table, m.base))
+    }
+
+    /// Ends the process: records what it ended with, unless something
+    /// already did, and tells every thread of it to leave.
+    ///
+    /// The first status stands. A program that calls `exit` while a
+    /// stop from outside is landing, or that faults on one thread while
+    /// another is exiting, ended for the first reason; the second is
+    /// only the process finding out.
+    ///
+    /// Threads leave on their own way back to ring 3 - a system call
+    /// returning, a timer tick that interrupted the program - because
+    /// that is the one point where a thread holds nothing of the
+    /// kernel's. Ones asleep are woken so that they get there.
+    pub fn end(&self, status: u64) {
+        let _ = self.exited.compare_exchange(u64::MAX, status, Ordering::AcqRel,
+                                             Ordering::Acquire);
+        self.ending.store(true, Ordering::Release);
+        crate::thread::rouse(self);
+    }
+
+    /// What the program was started as: the first word of its command
+    /// line, which is the name it was typed as.
+    pub fn name(&self) -> &str {
+        let line = self.command_line.trim();
+        match line.split_whitespace().next() {
+            Some(first) => first,
+            None => "(no name)",
+        }
+    }
+
+    /// An address said as a place a person can look up: which image it
+    /// is in and how far into it, and the nearest exported name at or
+    /// before it when there is one close enough to mean something.
+    ///
+    /// The offset is the part that matters - it is what a disassembly
+    /// of that image is read at. The name is a convenience, and only
+    /// offered within a few kilobytes of the export: a library's
+    /// internal functions lie between its exports, and naming one of
+    /// them after whichever export happens to precede it by a megabyte
+    /// is a wrong answer that looks like a right one.
+    pub fn place(&self, at: u64) -> alloc::string::String {
+        self.place_as(at, at)
+    }
+
+    /// The same for a return address, which is named by the call before
+    /// it: a call that never returns is often the last instruction of
+    /// its function, so the address after it is the first of the next
+    /// function, and naming that would name the wrong one. The offset
+    /// printed is still the address's own.
+    pub fn place_returning(&self, at: u64) -> alloc::string::String {
+        self.place_as(at, at.wrapping_sub(1))
+    }
+
+    fn place_as(&self, at: u64, named: u64) -> alloc::string::String {
+        use alloc::format;
+        const NEAR: u64 = 0x2000;
+        // "Nearest name", said as such: the shim's own internal
+        // functions are not exported, so the export before an address
+        // is the function it is in only most of the time.
+        let near = |exports: &mut dyn Iterator<Item = (&str, u64)>| {
+            exports
+                .filter(|(_, address)| *address <= named && named - *address < NEAR)
+                .max_by_key(|(_, address)| *address)
+                .map(|(name, address)| format!(" (nearest name {} + {:#x})", name, at - address))
+                .unwrap_or_default()
+        };
+        if at >= crate::user::PE_BASE && at < crate::user::PE_BASE + self.image_size as u64 {
+            return format!("{} + {:#x}", self.name(), at - crate::user::PE_BASE);
+        }
+        if at >= crate::user::PE_SHIM && at < crate::user::HEAP {
+            let hint = crate::win32::with(|shim| {
+                near(&mut shim.exports.iter().map(|e| (e.name.as_str(), e.address)))
+            })
+            .unwrap_or_default();
+            return format!("kernel32 shim + {:#x}{}", at - crate::user::PE_SHIM, hint);
+        }
+        let module = self.modules.try_lock().and_then(|m| m.iter().find(|m| m.holds(at)).copied());
+        if let Some(m) = module {
+            // `try_lock`, because this can be asked from a report about a
+            // program that is stuck - possibly stuck holding this.
+            if let Some(libraries) = self.libraries.try_lock() {
+                if let Some(lib) = libraries.iter().find(|l| l.base == m.base) {
+                    let hint = near(&mut lib.exports.iter()
+                        .map(|e| (e.name.as_str(), m.base + e.rva as u64)));
+                    return format!("{} + {:#x}{}", lib.name, at - m.base, hint);
+                }
+            }
+            return format!("a library at {:#x} + {:#x}", m.base, at - m.base);
+        }
+        format!("{:#x}, in no image", at)
+    }
 }
 
 pub struct Process {
@@ -473,6 +593,12 @@ pub struct Process {
     pub views_used: AtomicU64,
     /// What it passed to exit, or `u64::MAX` while it still runs.
     pub exited: AtomicU64,
+    /// Set once the process is over: it called exit, or it was stopped
+    /// from outside. Every thread of it reads this on its way back to
+    /// ring 3 and leaves instead - see `syscall::dispatch` and the
+    /// timer - so a process ends as a whole rather than one thread at a
+    /// time, which is what `ExitProcess` means on Windows.
+    pub ending: core::sync::atomic::AtomicBool,
     /// The kernel stack pointer to go back to when it is finished. The
     /// word it points at is the address to resume at, so returning is
     /// a `ret`.
@@ -534,6 +660,7 @@ impl Process {
             functions_size: 0,
             image_size: 0,
             exited: AtomicU64::new(u64::MAX),
+            ending: core::sync::atomic::AtomicBool::new(false),
             return_rsp: AtomicU64::new(0),
             teb,
             entry: 0,
@@ -604,6 +731,86 @@ pub fn current() -> Option<&'static Process> {
 
 pub fn running() -> bool {
     !here().load(Ordering::Acquire).is_null()
+}
+
+/// Whether the process this core is running has been told to end.
+///
+/// Asked by the thread itself, at the points where it could leave: on
+/// the way back to ring 3, and inside the kernel's longer waits on a
+/// program's behalf, which give up early rather than finish a wait for
+/// a program that is no longer there to be told the answer.
+pub fn ending() -> bool {
+    current().is_some_and(|p| p.ending.load(Ordering::Acquire))
+}
+
+/// Every process that has been laid out and not yet released.
+///
+/// Kept so that something other than a process's own threads can find
+/// it - the shell asking what a program is stuck on, or stopping it -
+/// and, as much, so that it can be found *safely*. A process is freed by
+/// whichever thread ran it, the moment it ends; anything holding a bare
+/// pointer to one from a thread list could be reading freed memory a
+/// moment later. Releasing takes this lock to leave the list, so a
+/// reader holding it holds every process in it alive.
+static LIVE: spin::Mutex<alloc::vec::Vec<usize>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Puts a freshly laid out process on the list.
+pub fn register(p: *mut Process) {
+    crate::thread::hold(&LIVE).push(p as usize);
+}
+
+/// Takes a process off the list, before it is freed. Waits for anybody
+/// still looking at it.
+pub fn unregister(p: *mut Process) {
+    crate::thread::hold(&LIVE).retain(|&q| q != p as usize);
+}
+
+/// Runs `f` on a live process, found by id or by name (the first word
+/// of its command line, any case, `.EXE` optional), with the list held
+/// so it cannot be freed meanwhile. `f` must not wait on the process.
+pub fn with_live<T>(which: &str, f: impl FnOnce(&Process) -> T) -> Option<T> {
+    let held = crate::thread::hold(&LIVE);
+    let want = which.to_ascii_uppercase();
+    let id: Option<u64> = which.parse().ok();
+    let found = held.iter().map(|&p| unsafe { &*(p as *const Process) }).find(|p| {
+        if id == Some(p.id) {
+            return true;
+        }
+        let name = p.name().to_ascii_uppercase();
+        name == want || name.strip_suffix(".EXE") == Some(want.as_str())
+    });
+    let answer = found.map(f);
+    drop(held);
+    answer
+}
+
+/// Runs `f` on the process a thread is running, if it is still live -
+/// for the shell, which knows a program it started by the thread it
+/// started it on.
+pub fn with_running<T>(thread: crate::thread::Handle, f: impl FnOnce(&Process) -> T)
+    -> Option<T>
+{
+    let held = crate::thread::hold(&LIVE);
+    let p = crate::thread::process_of(thread) as usize;
+    let answer = if p != 0 && held.contains(&p) {
+        Some(f(unsafe { &*(p as *const Process) }))
+    } else {
+        None
+    };
+    drop(held);
+    answer
+}
+
+/// Every live process, as (id, name, threads in it).
+pub fn live() -> alloc::vec::Vec<(u64, alloc::string::String, usize)> {
+    let held = crate::thread::hold(&LIVE);
+    held.iter()
+        .map(|&p| {
+            let p = unsafe { &*(p as *const Process) };
+            (p.id, alloc::string::String::from(p.name()),
+             crate::thread::threads_of(p).len())
+        })
+        .collect()
 }
 
 /// The page tables the kernel runs under when no process does.

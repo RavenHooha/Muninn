@@ -97,22 +97,44 @@ pub extern "win64" fn SetThreadPriority(_thread: Handle, _priority: i32) -> i32 
     1
 }
 
-/// Nothing is ever suspended here - `CreateThread` starts every thread
-/// running - so a thread's previous suspend count is always zero, which
-/// is what this returns. True, rather than a stub's guess.
-#[unsafe(no_mangle)]
-pub extern "win64" fn ResumeThread(_thread: Handle) -> u32 {
-    0
+/// The kernel's name for a thread a program hands to the suspend
+/// calls: its own handle, or "me" for the pseudo-handle.
+fn suspendable(thread: Handle) -> Option<u64> {
+    if thread as isize == -2 {
+        return Some(u64::MAX);
+    }
+    crate::thread_of(thread)
 }
 
-/// Suspending another thread needs the scheduler to hold it off the
-/// core, which it cannot yet. DXVK's only use is its crash-dump path,
-/// which suspends threads to read their contexts; refusing makes that
-/// path skip the dump, not crash. (DWORD)-1 is the documented failure.
+/// Lowers a thread's suspend count and returns what it was; at zero the
+/// thread goes on - which for one created suspended is its first
+/// instruction. (DWORD)-1 is the documented failure.
 #[unsafe(no_mangle)]
-pub extern "win64" fn SuspendThread(_thread: Handle) -> u32 {
-    set_error(ERROR_NOT_SUPPORTED);
-    u32::MAX
+pub extern "win64" fn ResumeThread(thread: Handle) -> u32 {
+    suspend_call(thread, false)
+}
+
+/// Raises a thread's suspend count and returns what it was. The thread
+/// stops at its next way back into the program - at once if it is
+/// running the program, when its system call returns if it is in one -
+/// and stays stopped until the count is back to zero.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SuspendThread(thread: Handle) -> u32 {
+    suspend_call(thread, true)
+}
+
+fn suspend_call(thread: Handle, more: bool) -> u32 {
+    let Some(which) = suspendable(thread) else {
+        set_error(ERROR_INVALID_HANDLE);
+        return u32::MAX;
+    };
+    match unsafe { call(crate::SYS_SUSPEND, which, more as u64, 0) } {
+        REFUSED => {
+            set_error(ERROR_INVALID_HANDLE);
+            u32::MAX
+        }
+        was => was as u32,
+    }
 }
 
 /// Another thread's registers live on its kernel stack, and there is no

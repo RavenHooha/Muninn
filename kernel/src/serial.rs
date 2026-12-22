@@ -92,15 +92,23 @@ pub fn save_now(why: &str) {
 /// console nobody could see, and nothing wrote it down. Once, and only
 /// through locks that are free; a failure here costs nothing more.
 /// The log to BOOT.LOG now, through free locks only, said by a watchdog
-/// rather than a dying core - so it may be said again.
-pub fn last_words_now(why: &str) {
+/// rather than a dying core - so it may be said again. Returns whether
+/// it was written: a watchdog that cannot wait on a lock a stuck
+/// program may hold can at least try again in a moment.
+pub fn last_words_now(why: &str) -> bool {
     let text = match LOG.try_lock() {
         Some(held) => held.clone().unwrap_or_default(),
-        None => return,
+        None => return false,
     };
     match crate::vfs::write_if_free("BOOT.LOG", text.as_bytes()) {
-        Some(_) => crate::log_println!("  boot log saved ({}): {} bytes", why, text.len()),
-        None => crate::log_println!("  boot log could not be saved ({}) - the disk was busy", why),
+        Some(_) => {
+            crate::log_println!("  boot log saved ({}): {} bytes", why, text.len());
+            true
+        }
+        None => {
+            crate::log_println!("  boot log could not be saved ({}) - the disk was busy", why);
+            false
+        }
     }
 }
 

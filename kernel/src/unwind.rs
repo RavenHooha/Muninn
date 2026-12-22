@@ -316,6 +316,152 @@ pub fn walk(
     depth
 }
 
+/// How a frame of a walk across images was found, which is how much to
+/// believe it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Found {
+    /// Where the walk started: the registers themselves.
+    Start,
+    /// Undone from its function's own unwind codes. Exact.
+    Unwound,
+    /// The innermost function had no entry in a table that covers its
+    /// image, which the format says means a leaf: nothing pushed, the
+    /// return address on top of the stack. Exact, by the format's rule.
+    Leaf,
+    /// Found by reading up the stack from a frame that had no table at
+    /// all - the kernel32 shim's, which is compiled without one - for
+    /// the first word that returns into an image that has one, just
+    /// after a call instruction. Very likely right and not proven: the
+    /// registers the skipped frames saved are not restored, so frames
+    /// after this one that rely on a frame register may be off.
+    Scanned,
+}
+
+/// An image a walk can read: its bytes, where its function table is in
+/// them, and where it is mapped.
+pub type Image<'a> = (&'a [u8], core::ops::Range<usize>, u64);
+
+/// How far up the stack a scan reads for a return address before it
+/// gives up. The shim's frames are small, and the way down from a
+/// program to the system call at the bottom of a wait is a few of them.
+const SCAN_WORDS: u64 = 512;
+
+/// Walks a stack that crosses images, each frame read against the table
+/// of whichever image its address is in.
+///
+/// `image_of` answers which image an address is in, if it has a table.
+/// A frame in no image with a table - the shim's - is stepped over by
+/// scanning, once per stretch, and the frames that follow say so. A walk
+/// that stops is still a walk; this stops rather than invent a frame it
+/// cannot justify either way.
+pub fn walk_images<'a>(
+    image_of: impl Fn(u64) -> Option<Image<'a>>,
+    start: Frame,
+    limit: usize,
+    mut visit: impl FnMut(usize, &Frame, Found),
+) -> usize {
+    let mut frame = start;
+    let mut depth = 0usize;
+    visit(depth, &frame, Found::Start);
+    while depth < limit {
+        let next = match image_of(frame.rip) {
+            Some((image, table, base)) => {
+                let rva = frame.rip.wrapping_sub(base) as u32;
+                if function_for(image, table.clone(), rva).is_some() {
+                    step(image, table, base, &frame).map(|f| (f, Found::Unwound))
+                } else if depth == 0 {
+                    // A leaf: only the innermost frame can be one. Any
+                    // frame above it is a return address, which is in a
+                    // function that made a call and so has a prologue.
+                    let mut next = frame;
+                    next.rip = read_user(frame.rsp).unwrap_or(0);
+                    next.rsp = frame.rsp + 8;
+                    (next.rip != 0).then_some((next, Found::Leaf))
+                } else {
+                    None
+                }
+            }
+            None => scan(&image_of, &frame).map(|f| (f, Found::Scanned)),
+        };
+        match next {
+            Some((next, how)) => {
+                frame = next;
+                depth += 1;
+                visit(depth, &frame, how);
+            }
+            None => break,
+        }
+    }
+    depth
+}
+
+/// The first word up the stack from `frame` that is a return address
+/// into an image with a table: inside one of its functions, and just
+/// after something that decodes as a call.
+fn scan<'a>(image_of: &impl Fn(u64) -> Option<Image<'a>>, frame: &Frame) -> Option<Frame> {
+    for i in 0..SCAN_WORDS {
+        let at = frame.rsp.checked_add(i * 8)?;
+        let Some(word) = read_user(at) else { return None };
+        let Some((image, table, base)) = image_of(word) else { continue };
+        let rva = word.wrapping_sub(base) as u32;
+        if function_for(image, table, rva).is_none() {
+            continue;
+        }
+        if !follows_a_call(image, rva as usize) {
+            continue;
+        }
+        let mut next = *frame;
+        next.rip = word;
+        next.rsp = at + 8;
+        return Some(next);
+    }
+    None
+}
+
+/// Whether the bytes just before `rva` decode as a call that would
+/// return there.
+///
+/// Two shapes cover what compilers emit: `E8` and a 32-bit
+/// displacement, and `FF /2` - an indirect call, through a register or
+/// through memory. The second is decoded far enough to know its length,
+/// which is what makes the check worth anything: a word that merely
+/// points into code a few bytes after an `FF` is not a return address.
+fn follows_a_call(image: &[u8], rva: usize) -> bool {
+    let byte = |back: usize| rva.checked_sub(back).and_then(|i| image.get(i).copied());
+    if byte(5) == Some(0xE8) {
+        return true;
+    }
+    for back in 2..=8usize {
+        let Some(opcode_at) = rva.checked_sub(back) else { continue };
+        if image.get(opcode_at) != Some(&0xFF) {
+            continue;
+        }
+        let Some(&modrm) = image.get(opcode_at + 1) else { continue };
+        if (modrm >> 3) & 7 != 2 {
+            continue;
+        }
+        let (mode, rm) = (modrm >> 6, modrm & 7);
+        let sib = mode != 3 && rm == 4;
+        let mut length = 2 + sib as usize;
+        length += match mode {
+            0 if rm == 5 => 4,
+            0 if sib => match image.get(opcode_at + 2) {
+                Some(s) if s & 7 == 5 => 4,
+                _ => 0,
+            },
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
+        // A REX prefix, if there is one, sits before the opcode and
+        // changes nothing about where the call ends.
+        if length == back {
+            return true;
+        }
+    }
+    false
+}
+
 /// The language handler for the function covering an address, and where
 /// its own data starts.
 ///

@@ -378,6 +378,19 @@ extern "x86-interrupt" fn timer(f: InterruptStackFrame) {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
     }
     timer_body();
+    // A program told to end while it was running in ring 3 - spinning,
+    // say, which never makes a system call to find out - finds out
+    // here. The same way out as a system call's: nothing of the
+    // kernel's is held at this point, and the frame this handler was
+    // given is simply abandoned.
+    // And a thread suspended while it ran parks here, the same as one
+    // suspended in a system call parks on that call's way out.
+    if from_ring3 {
+        crate::thread::park_while_suspended();
+    }
+    if from_ring3 && crate::process::ending() {
+        unsafe { crate::syscall::end_here() }
+    }
     if from_ring3 {
         // And back, so the return to ring 3 carries the block of
         // whichever thread is now current - `install` left it in
@@ -691,22 +704,11 @@ fn unwound(f: &Frame) -> usize {
     let Some(process) = crate::process::current() else {
         return 0;
     };
-    if process.functions_size < 12 || process.image_size == 0 {
-        return 0;
-    }
-    // The tables are in the mapped image, which is this program's own
+    // The tables are in the mapped images, which are this program's own
     // memory - so the whole walk is reads of the faulting process's
     // pages and every one of them is checked first. A fault handler that
     // faults is a triple fault, and a stack that has been scribbled on
     // is exactly the case this is for.
-    let base = crate::user::PE_BASE;
-    if !crate::user::readable(base, process.image_size as u64) {
-        return 0;
-    }
-    let image = unsafe {
-        core::slice::from_raw_parts(base as *const u8, process.image_size as usize)
-    };
-
     let mut reg = [0u64; 16];
     reg[0] = f.rax;
     reg[1] = f.rcx;
@@ -739,36 +741,12 @@ fn unwound(f: &Frame) -> usize {
     };
     let start = crate::unwind::Frame { rip, rsp, reg };
     serial_println!("  call stack");
-    let depth = crate::unwind::walk(
-        image,
-        process.functions_rva,
-        process.functions_size,
-        base,
-        start,
-        32,
-        |n, frame| {
-            // Where it is, as an offset into whichever thing it is in.
-            // An absolute address says nothing without a map; an offset
-            // into the program can be looked up in a disassembly.
-            let (what, offset) = if frame.rip >= base
-                && frame.rip < base + process.image_size as u64
-            {
-                ("the program", frame.rip - base)
-            } else if frame.rip >= crate::user::PE_SHIM
-                && frame.rip < crate::user::HEAP
-            {
-                ("the shim", frame.rip - crate::user::PE_SHIM)
-            } else if frame.rip >= crate::user::PE_DLLS
-                && frame.rip < crate::user::PE_DLLS + crate::user::PE_DLL_WINDOW
-            {
-                ("a library", frame.rip - crate::user::PE_DLLS)
-            } else {
-                ("somewhere else", frame.rip)
-            };
-            serial_println!("    {:>2}  {:#018x}  rsp {:#018x}  {} + {:#x}",
-                            n, frame.rip, frame.rsp, what, offset);
-        },
-    );
+    // Each frame against the table of whichever image it is in, and
+    // named as an offset into that image - the program, the shim, or a
+    // library by its name. An absolute address says nothing without a
+    // map; an offset into a named image can be looked up in a
+    // disassembly of it.
+    let depth = print_stack(process, start, 32);
     if depth == 0 {
         serial_println!("    (one frame - no table entry for where it stopped)");
     }
@@ -776,6 +754,42 @@ fn unwound(f: &Frame) -> usize {
     // read off the output.
     crate::interrupts::LAST_DEPTH.store(depth, core::sync::atomic::Ordering::Relaxed);
     depth
+}
+
+/// Walks a program's stack from `start` and prints each frame as a
+/// place: `D3D11.DLL + 0x1234`, `kernel32 shim + 0x88`. Shared by every
+/// report that shows a call stack - a fault, an exception nothing
+/// caught, a program that has stopped answering - so they all read the
+/// same way and all cross from one image into the next.
+///
+/// The process's tables must be loaded. Returns how many frames it got
+/// past the first.
+pub fn print_stack(process: &crate::process::Process, start: crate::unwind::Frame,
+                   limit: usize) -> usize {
+    use crate::unwind::Found;
+    let mut scanned = false;
+    crate::unwind::walk_images(
+        |at| process.image_for(at),
+        start,
+        limit,
+        |n, frame, how| {
+            let note = match how {
+                Found::Leaf => "  (a leaf)",
+                Found::Scanned => "  (found by scanning past the shim)",
+                _ if scanned => "  (after a scan)",
+                _ => "",
+            };
+            scanned |= how == Found::Scanned;
+            // Past the first frame every address is a return address.
+            let place = if n == 0 {
+                process.place(frame.rip)
+            } else {
+                process.place_returning(frame.rip)
+            };
+            serial_println!("    {:>2}  {:#018x}  rsp {:#018x}  {}{}",
+                            n, frame.rip, frame.rsp, place, note);
+        },
+    )
 }
 
 fn stack_trace(f: &Frame) {

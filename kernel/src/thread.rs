@@ -205,6 +205,27 @@ pub struct Thread {
     /// bounded one, which is the property that matters: nothing here
     /// can hang on a wait.
     pub waiting_until: u64,
+    /// The last thing this thread said it would wait for, and when.
+    ///
+    /// `waiting` is cleared by every wake and every backstop, which is
+    /// what it is for - and it means a look at a thread that waits on
+    /// one word a thousand times a second usually catches it between
+    /// waits, holding nothing. These two are written by `arm` and
+    /// cleared by nobody, so a thread that is stuck re-asking the same
+    /// question can be seen to be asking it. Only ever read by someone
+    /// reporting on the thread; nothing schedules by them.
+    pub last_wait: core::sync::atomic::AtomicU64,
+    pub last_armed: core::sync::atomic::AtomicU64,
+    /// An `Until`'s deadline, kept beside `last_wait` because the packed
+    /// word has no room for it and `waiting_until` is the owning core's.
+    pub last_until: core::sync::atomic::AtomicU64,
+    /// How many times this thread has been suspended and not yet
+    /// resumed - `SuspendThread`'s count. A thread with a count above
+    /// zero does not go back to ring 3: it parks on its way there (see
+    /// `park_while_suspended`), which is the one point where it holds
+    /// nothing of the kernel's. Suspending it anywhere deeper would stop
+    /// it holding whatever lock it had.
+    pub suspended: core::sync::atomic::AtomicU32,
     /// What the program this thread was running exited with, once it
     /// has. A shell needs this: `$?` is the whole point of running a
     /// command, and "it finished" without "it finished with what" is
@@ -295,6 +316,10 @@ impl Thread {
             asleep: core::sync::atomic::AtomicBool::new(false),
             waiting: core::sync::atomic::AtomicU64::new(0),
             waiting_until: 0,
+            last_wait: core::sync::atomic::AtomicU64::new(0),
+            last_armed: core::sync::atomic::AtomicU64::new(0),
+            last_until: core::sync::atomic::AtomicU64::new(0),
+            suspended: core::sync::atomic::AtomicU32::new(0),
             status: core::sync::atomic::AtomicU64::new(0),
             weight: core::sync::atomic::AtomicU32::new(1),
             slice_left: 0,
@@ -327,6 +352,10 @@ impl Thread {
             asleep: core::sync::atomic::AtomicBool::new(false),
             waiting: core::sync::atomic::AtomicU64::new(0),
             waiting_until: 0,
+            last_wait: core::sync::atomic::AtomicU64::new(0),
+            last_armed: core::sync::atomic::AtomicU64::new(0),
+            last_until: core::sync::atomic::AtomicU64::new(0),
+            suspended: core::sync::atomic::AtomicU32::new(0),
             status: core::sync::atomic::AtomicU64::new(0),
             weight: core::sync::atomic::AtomicU32::new(1),
             slice_left: 0,
@@ -379,6 +408,10 @@ impl Thread {
         self.asleep.store(false, Ordering::Relaxed);
         self.waiting.store(0, Ordering::Relaxed);
         self.waiting_until = 0;
+        self.last_wait.store(0, Ordering::Relaxed);
+        self.last_armed.store(0, Ordering::Relaxed);
+        self.last_until.store(0, Ordering::Relaxed);
+        self.suspended.store(0, Ordering::Relaxed);
         self.status.store(0, Ordering::Relaxed);
         self.weight.store(1, Ordering::Relaxed);
         self.slice_left = 0;
@@ -784,6 +817,69 @@ pub fn finished(handle: Handle) -> bool {
     with_thread(handle, |th| th.done.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(true)
 }
 
+/// Which process a thread is running, as a bare pointer - null for a
+/// kernel thread, a finished one, or a handle that names nothing. Only
+/// a pointer: whether the process behind it is still there is
+/// `process::with_live`'s question, not this.
+pub fn process_of(handle: Handle) -> *mut crate::process::Process {
+    with_thread(handle, |th| {
+        if th.done.load(core::sync::atomic::Ordering::Acquire) {
+            core::ptr::null_mut()
+        } else {
+            unsafe { core::ptr::read_volatile(&raw const th.process) }
+        }
+    })
+    .unwrap_or(core::ptr::null_mut())
+}
+
+/// The most a thread can be suspended, which is Windows' own limit; a
+/// suspend past it is refused rather than wrapped.
+pub const MOST_SUSPENDED: u32 = 127;
+
+/// Raises or lowers a thread's suspend count and says what it was -
+/// `SuspendThread` and `ResumeThread`, which both answer with the count
+/// before. Lowering a count of zero leaves it zero, as resuming a
+/// thread that is not suspended does on Windows. None for a handle that
+/// names no thread, or a suspend past the limit.
+///
+/// Only the count changes here. The thread itself notices on its next
+/// way back to ring 3, parks there for as long as the count stays up,
+/// and goes on when it falls to zero.
+pub fn suspend(handle: Handle, more: bool) -> Option<u32> {
+    use core::sync::atomic::Ordering;
+    with_thread(handle, |th| {
+        th.suspended.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            if more {
+                (n < MOST_SUSPENDED).then_some(n + 1)
+            } else {
+                Some(n.saturating_sub(1))
+            }
+        })
+        .ok()
+    })
+    .flatten()
+}
+
+/// Holds the current thread here for as long as it is suspended, unless
+/// its process is ending - a process that ends takes its suspended
+/// threads with it, which is what Windows does too.
+///
+/// Called on the way back to ring 3 and nowhere else. A resume costs the
+/// thread up to a millisecond to notice, which is the same bargain every
+/// wait here makes with its backstop.
+pub fn park_while_suspended() {
+    use core::sync::atomic::Ordering;
+    let held = || unsafe {
+        let t = threads();
+        t.list[t.current].as_ref().is_some_and(|th| th.suspended.load(Ordering::Acquire) > 0)
+    };
+    while held() && !crate::process::ending() {
+        arm(Wait::Until(crate::time::cycles() + crate::time::ms(1).max(1)));
+        sleep();
+        disarm();
+    }
+}
+
 /// Gives this thread a thread block of its own.
 ///
 /// One per thread rather than one per process, because that is what a
@@ -949,6 +1045,25 @@ impl Wait {
         (tag << 56) | (subject & 0x00FF_FFFF_FFFF_FFFF)
     }
 
+    /// The reason back out of its packed word, for somebody reporting
+    /// on a thread rather than waking it. `until` supplies the deadline
+    /// an `Until` could not carry. The subject comes back as it was
+    /// packed - fifty-six bits, which holds every address a program
+    /// has.
+    pub fn unpack(packed: u64, until: u64) -> Option<Wait> {
+        let subject = packed & 0x00FF_FFFF_FFFF_FFFF;
+        Some(match packed >> 56 {
+            1 => Wait::PipeData(subject as usize),
+            2 => Wait::PipeRoom(subject as usize),
+            3 => Wait::Thread(Handle::from_u64(subject)),
+            4 => Wait::Disk(subject as u16),
+            5 => Wait::Until(until),
+            6 => Wait::Gpu,
+            7 => Wait::Address(subject),
+            _ => return None,
+        })
+    }
+
     /// Whether a packed word is an `Until`, which is the one wait the
     /// scheduler resolves itself.
     fn packed_is_until(packed: u64) -> bool {
@@ -997,10 +1112,13 @@ pub fn arm(reason: Wait) {
         let Some(th) = t.list[current].as_mut() else { return };
         th.waiting.store(reason.pack(), Ordering::Release);
         th.asleep.store(false, Ordering::Release);
+        th.last_wait.store(reason.pack(), Ordering::Relaxed);
+        th.last_armed.store(crate::time::cycles(), Ordering::Relaxed);
         if let Wait::Until(when) = reason {
             // The only wait whose subject does not fit beside its tag,
             // and the only one no waker names.
             th.waiting_until = when;
+            th.last_until.store(when, Ordering::Relaxed);
         }
     }
 }
@@ -1589,6 +1707,117 @@ pub fn roster() -> alloc::vec::Vec<(usize, usize, &'static str, u32, u64, bool)>
     out
 }
 
+/// One thread as somebody outside it can see it: what it is called,
+/// whether it has the core, what it is waiting for, and where its
+/// landing stack ends - which is where the way in from ring 3 left the
+/// program's registers.
+///
+/// A snapshot read without locks, like `roster`. The thread goes on
+/// running while it is being described, so any two fields may be from
+/// slightly different moments; for a thread that is stuck, which is
+/// what this is for, they are not.
+#[derive(Clone, Copy)]
+pub struct Glimpse {
+    pub handle: Handle,
+    pub name: &'static str,
+    /// Holding its core right now.
+    pub on_core: bool,
+    /// What it is waiting for, if anything, and whether it has actually
+    /// given up the core for it or has only said it is about to.
+    pub waiting: Option<Wait>,
+    pub asleep: bool,
+    /// The last wait it armed, and when - see `Thread::last_wait`.
+    pub last_wait: Option<Wait>,
+    pub last_armed: u64,
+    /// Cycles it has held a core, all told.
+    pub ran_cycles: u64,
+    /// Its suspend count: above zero, it is held off ring 3.
+    pub suspended: u32,
+    /// The top of its landing stack, zero if it has none.
+    pub landing_top: u64,
+}
+
+/// Every unfinished thread running `process`, on every core.
+///
+/// A thread belongs to a process by what it has attached, which is what
+/// the scheduler itself goes by when it decides which page tables to
+/// load - so this cannot disagree with what will actually run.
+pub fn threads_of(process: *const crate::process::Process) -> Vec<Glimpse> {
+    use core::sync::atomic::Ordering;
+    let mut out = Vec::new();
+    if process.is_null() {
+        return out;
+    }
+    for cpu in 0..crate::percpu::MAX_CPUS {
+        let at = unsafe { (*(&raw const THREADS))[cpu] };
+        if at.is_null() {
+            continue;
+        }
+        let t = unsafe { &*at };
+        let used = t.used.load(Ordering::Acquire).min(PER_CORE);
+        // Read once: the owning core changes it at every switch.
+        let current = unsafe { core::ptr::read_volatile(&raw const t.current) };
+        for slot in 0..used {
+            let Some(th) = t.list[slot].as_ref() else { continue };
+            if th.done.load(Ordering::Acquire) {
+                continue;
+            }
+            // Written by the owning core when a program is attached; a
+            // plain field, so read as one word that may be stale but is
+            // never torn.
+            let owner = unsafe { core::ptr::read_volatile(&raw const th.process) };
+            if owner as *const _ != process {
+                continue;
+            }
+            let packed = th.waiting.load(Ordering::Acquire);
+            let until = unsafe { core::ptr::read_volatile(&raw const th.waiting_until) };
+            out.push(Glimpse {
+                handle: Handle::new(cpu, slot, th.generation.load(Ordering::Acquire)),
+                name: th.name,
+                on_core: current == slot,
+                waiting: Wait::unpack(packed, until),
+                asleep: th.asleep.load(Ordering::Acquire),
+                last_wait: Wait::unpack(th.last_wait.load(Ordering::Relaxed),
+                                        th.last_until.load(Ordering::Relaxed)),
+                last_armed: th.last_armed.load(Ordering::Relaxed),
+                ran_cycles: th.ran_cycles.load(Ordering::Relaxed),
+                suspended: th.suspended.load(Ordering::Acquire),
+                landing_top: th.kernel_stack,
+            });
+        }
+    }
+    out
+}
+
+/// Cancels whatever every thread of `process` is waiting for, so each
+/// gets its core back and asks its own question again.
+///
+/// For ending a process. A thread asleep until a deadline a minute away,
+/// or on a word nobody will ever change, would otherwise go on sleeping
+/// after it has been told to stop - and the telling happens on its way
+/// back to ring 3, which it has to be running to reach. Clearing the
+/// same two atomics a waker clears is all a wake is, so this is safe
+/// from any core for the same reasons `wake` is.
+pub fn rouse(process: *const crate::process::Process) {
+    use core::sync::atomic::Ordering;
+    for cpu in 0..crate::percpu::MAX_CPUS {
+        let at = unsafe { (*(&raw const THREADS))[cpu] };
+        if at.is_null() {
+            continue;
+        }
+        let t = unsafe { &*at };
+        let used = t.used.load(Ordering::Acquire).min(PER_CORE);
+        for slot in 0..used {
+            let Some(th) = t.list[slot].as_ref() else { continue };
+            let owner = unsafe { core::ptr::read_volatile(&raw const th.process) };
+            if owner as *const _ == process {
+                th.waiting.store(0, Ordering::Release);
+                th.asleep.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// Weights every live thread whose name contains `word`, any case.
 /// An empty word matches everything, which is how `focus` with no
 /// name makes the system even-handed again. Returns how many threads
@@ -1635,9 +1864,17 @@ pub fn finish() -> ! {
     // different core, and a bare slot there names somebody else's
     // thread.
     wake(Wait::Thread(current_handle()));
+    // Interrupts on for the halt. A thread reaches here from wherever it
+    // ended - a program's last system call, a fault, the end of a
+    // process - and most of those run with interrupts off. If nothing
+    // else on this core can run, `yield_now` comes straight back, and a
+    // `hlt` with interrupts off waits for an interrupt that cannot be
+    // delivered: the core is gone, and every thread later given to it
+    // with it. With them on, the next timer tick wakes it and the
+    // scheduler gets another look.
     loop {
         yield_now();
-        x86_64::instructions::hlt();
+        x86_64::instructions::interrupts::enable_and_hlt();
     }
 }
 

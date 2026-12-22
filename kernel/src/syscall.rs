@@ -304,6 +304,11 @@ pub const SYS_CLOCK_HZ: u64 = 55;
 /// Numbered well clear of the last call so that a call added on another
 /// branch at 56 does not collide with this one.
 pub const SYS_ADDRESS: u64 = 60;
+/// `suspend(thread, more)`: raise (more = 1) or lower (0) a thread's
+/// suspend count, and return the count before - `SuspendThread` and
+/// `ResumeThread`. `u64::MAX` names the calling thread. Only a thread of
+/// the caller's own process; anything else is refused.
+pub const SYS_SUSPEND: u64 = 61;
 /// What a non-blocking receive returns when there is nothing yet.
 pub const WOULD_BLOCK: u64 = u64::MAX - 1;
 
@@ -398,9 +403,11 @@ const NAME_MAX: u64 = 64;
 /// read each other's. The whole class of bug that produced today -
 /// a heap cursor that did not reset, a GS base left behind - came from
 /// state with no owner.
+///
+/// And ends the process, every thread of it: see `Process::end`.
 fn record_exit(status: u64) {
     if let Some(p) = crate::process::current() {
-        p.exited.store(status, Ordering::Release);
+        p.end(status);
     }
 }
 
@@ -448,7 +455,134 @@ unsafe extern "C" fn entry() {
     )
 }
 
+/// A system call's name, for a report on a thread that is inside one.
+/// The numbers are this kernel's own; a Linux program's are not these.
+pub fn call_name(n: u64) -> &'static str {
+    match n {
+        SYS_EXIT => "exit", SYS_WRITE => "write", SYS_YIELD => "yield",
+        SYS_ALLOC => "alloc", SYS_UPTIME => "uptime", SYS_OPEN => "open",
+        SYS_READ => "read", SYS_CLOSE => "close", SYS_SIZE => "size",
+        SYS_SEEK => "seek", SYS_SPAWN => "spawn", SYS_JOINED => "joined",
+        SYS_LEAVE => "leave", SYS_RUN => "run", SYS_STAT => "stat",
+        SYS_REMOVE => "remove", SYS_MKDIR => "mkdir", SYS_RENAME => "rename",
+        SYS_APPEND => "append", SYS_ENTRY => "entry", SYS_STATUS => "status",
+        SYS_SHARE => "share", SYS_VIEW => "view", SYS_UNSHARE => "unshare",
+        SYS_PIPE => "pipe", SYS_WRITE_TO => "write_to", SYS_STD => "std",
+        SYS_DESCRIPTOR => "descriptor", SYS_MAP => "map", SYS_WINDOW => "window",
+        SYS_KEY => "key", SYS_TRUNCATE => "truncate", SYS_GLYPH => "glyph",
+        SYS_REST => "rest", SYS_CLONE => "clone", SYS_HANDLER => "handler",
+        SYS_UNWIND => "unwind", SYS_SELF => "self", SYS_MODULE => "module",
+        SYS_SOCKET => "socket", SYS_CONNECT => "connect", SYS_SEND => "send",
+        SYS_RECV => "recv", SYS_SHUT => "shut", SYS_RESOLVE => "resolve",
+        SYS_BIND => "bind", SYS_LISTEN => "listen", SYS_ACCEPT => "accept",
+        SYS_NETINFO => "netinfo", SYS_REGISTRY => "registry", SYS_MOUSE => "mouse",
+        SYS_LIBRARY => "library", SYS_LOG => "log", SYS_SOCKREADY => "sockready",
+        SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_ADDRESS => "address",
+        SYS_SUSPEND => "suspend",
+        _ => "an unknown call",
+    }
+}
+
+/// How a thread that is not running last came into the kernel from
+/// ring 3, read off the top of its landing stack.
+///
+/// Both ways in leave the program's registers there, and leave them at
+/// the very top: the system call stub switches to the landing stack and
+/// pushes, and an interrupt or fault from ring 3 has the processor
+/// switch to the same stack (the task state segment's, which `install`
+/// keeps pointed at it) and push its frame. Anything the kernel does
+/// after that is further down. So the top always holds the outermost
+/// entry - for a thread asleep in a system call, that call.
+///
+/// Which of the two it was is told by the words themselves. The
+/// processor's frame has the user code selector where the stub's has
+/// the saved `rcx`, which is the program's return address and never a
+/// number that small; and the stack selector where the stub has the
+/// program's stack pointer.
+pub enum Entered {
+    /// Inside a system call: which, its first three arguments, and every
+    /// register the program had, which is enough to walk its stack
+    /// exactly.
+    Call { number: u64, args: [u64; 3], frame: crate::unwind::Frame },
+    /// Interrupted while running in ring 3 - by the timer, almost always.
+    /// Only the instruction and stack pointers are known; the rest of
+    /// the registers went wherever the handler's compiler put them.
+    Interrupted { frame: crate::unwind::Frame },
+}
+
+pub fn entered(landing_top: u64) -> Option<Entered> {
+    if landing_top == 0 || landing_top % 8 != 0 {
+        return None;
+    }
+    // Kernel memory, the thread's own landing stack: always mapped.
+    let word = |back: u64| unsafe { ((landing_top - back * 8) as *const u64).read_volatile() };
+    let (ss, cs) = (word(1), word(4));
+    if cs == crate::user::USER_CS && ss == crate::user::USER_SS {
+        let (rip, rsp) = (word(5), word(2));
+        let mut reg = [0u64; 16];
+        reg[4] = rsp;
+        return Some(Entered::Interrupted { frame: crate::unwind::Frame { rip, rsp, reg } });
+    }
+    // The stub's sixteen words: the program's rsp on top, then `Regs`.
+    let regs = unsafe { &*((landing_top - 16 * 8) as *const Regs) };
+    let rsp = word(1);
+    if regs.rcx == 0 || rsp == 0 {
+        // Nothing has entered from ring 3 on this stack yet.
+        return None;
+    }
+    let reg = [
+        regs.rax, regs.rcx, regs.rdx, regs.rbx, rsp, regs.rbp, regs.rsi, regs.rdi,
+        regs.r8, regs.r9, regs.r10, regs.r11, regs.r12, regs.r13, regs.r14, regs.r15,
+    ];
+    Some(Entered::Call {
+        number: regs.rax,
+        args: [regs.rdi, regs.rsi, regs.rdx],
+        frame: crate::unwind::Frame { rip: regs.rcx, rsp, reg },
+    })
+}
+
+/// Every system call, and then the question every call has to ask on
+/// its way back out: is the program it is returning to still there?
+///
+/// A process ends as a whole - its own `exit` from any thread, or a stop
+/// from outside - and the threads that were in the kernel at that moment
+/// find out here, after finishing what they were doing rather than in
+/// the middle of it. Finishing first is the point: a call holds locks
+/// and half-written state, and leaving partway would leave those behind.
+/// Out here it holds nothing, so leaving is the same act `exit` is.
 extern "C" fn dispatch(r: &mut Regs) {
+    serve(r);
+    // And whether it is wanted back yet: a thread suspended - by another
+    // thread, or by itself in this very call - waits here, holding
+    // nothing, until it is resumed or its process ends.
+    crate::thread::park_while_suspended();
+    if crate::process::ending() {
+        unsafe { end_here() }
+    }
+}
+
+/// Leaves ring 3 for good from this thread, because its process is over.
+///
+/// What `exit` does after recording the status, for a thread that did
+/// not call it. Callable from a system call or from an interrupt that
+/// arrived from ring 3 - both run with interrupts off, on this thread's
+/// landing stack, with this core's block active in GS.
+///
+/// # Safety
+/// The current thread must be running a program, and be in the kernel
+/// on the way back to it.
+pub unsafe fn end_here() -> ! {
+    // As `exit` does: the kernel's block back in KERNEL_GS_BASE, since
+    // the way out below does not pass the stub's `swapgs`.
+    unsafe {
+        x86_64::registers::model_specific::KernelGsBase::write(
+            x86_64::VirtAddr::new(crate::percpu::block_address()),
+        );
+        leave_user()
+    }
+}
+
+fn serve(r: &mut Regs) {
     crate::trace!(CallIn, r.rax, r.rcx, crate::thread::current_slot());
     let called = r.rax;
     CALLS.fetch_add(1, Ordering::Relaxed);
@@ -488,16 +622,16 @@ extern "C" fn dispatch(r: &mut Regs) {
             // Interrupts are off for the whole of a system call, so
             // doing it here closes the window rather than narrowing
             // it.
-            unsafe {
-                x86_64::registers::model_specific::KernelGsBase::write(
-                    x86_64::VirtAddr::new(crate::percpu::block_address()),
-                );
-            }
+            //
+            // The whole process ends, not only this thread - which is
+            // what `ExitProcess` means. Its other threads leave at their
+            // next way back to ring 3; the thread that started the
+            // program waits for them before anything is freed.
             record_exit(r.rdi);
             crate::user::stopped();
             // Nothing to return to. The program is over, and the kernel
             // picks up where it dropped into ring 3.
-            unsafe { leave_user() }
+            unsafe { end_here() }
         }
         SYS_WRITE => write(r.rdi, r.rsi),
         SYS_YIELD => {
@@ -651,9 +785,13 @@ extern "C" fn dispatch(r: &mut Regs) {
             }
             None => REFUSED,
         },
+        // The fourth argument's lowest bit starts the thread suspended,
+        // which is `CREATE_SUSPENDED`.
         SYS_SPAWN => unsafe {
-            crate::user::spawn_thread(r.rdi, r.rsi, r.rdx).map_or(REFUSED, |h| h.as_u64())
+            crate::user::spawn_thread(r.rdi, r.rsi, r.rdx, r.r10 & 1 != 0)
+                .map_or(REFUSED, |h| h.as_u64())
         },
+        SYS_SUSPEND => suspend_call(r.rdi, r.rsi != 0),
         SYS_JOINED => {
             if crate::thread::finished(crate::thread::Handle::from_u64(r.rdi)) { 1 } else { 0 }
         }
@@ -1125,19 +1263,8 @@ struct Unwound {
 /// library's code into the program's crosses images, and each frame has
 /// to be read against the table and the base of its own - which is why a
 /// throw from inside a library used to stop at the first frame.
-fn image_for(
-    at: u64,
-) -> Option<(&'static [u8], core::ops::Range<usize>, u64)> {
-    let m = crate::process::module_at(at)?;
-    if m.functions_size < 12 || m.size == 0 {
-        return None;
-    }
-    if !crate::user::readable(m.base, m.size as u64) {
-        return None;
-    }
-    let image = unsafe { core::slice::from_raw_parts(m.base as *const u8, m.size as usize) };
-    let table = m.functions_rva as usize..(m.functions_rva + m.functions_size) as usize;
-    Some((image, table, m.base))
+fn image_for(at: u64) -> Option<crate::unwind::Image<'static>> {
+    crate::process::current()?.image_for(at)
 }
 
 /// The address of the `.pdata` entry covering an address.
@@ -1311,6 +1438,12 @@ fn read_pipe(index: usize, writing: bool, ptr: u64, len: u64) -> u64 {
             crate::pipe::Read::Empty => {
                 crate::thread::sleep();
                 rounds += 1;
+                // Nobody left to read for: the process is ending, and
+                // its end is the end of the stream as far as it knows.
+                if crate::process::ending() {
+                    crate::thread::disarm();
+                    return 0;
+                }
                 // A writer that never writes and never closes. The end
                 // of the stream is the least wrong answer: a reader gets
                 // to finish rather than hanging. Each round is a real
@@ -1382,6 +1515,10 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
             crate::pipe::Write::Full => {
                 crate::thread::sleep();
                 rounds += 1;
+                if crate::process::ending() {
+                    crate::thread::disarm();
+                    break;
+                }
                 // A reader that never reads would hold this forever.
                 // Giving up with a short write is what a real pipe does
                 // when a signal interrupts it, and the caller's loop
@@ -1504,6 +1641,29 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
     }
 }
 
+/// `SYS_SUSPEND`. The thread must be one of the caller's own: a program
+/// that could hold another program's threads off their cores could stop
+/// any program on the machine.
+fn suspend_call(which: u64, more: bool) -> u64 {
+    let thread = if which == u64::MAX {
+        crate::thread::current_handle()
+    } else {
+        crate::thread::Handle::from_u64(which)
+    };
+    // A thread that has finished has no count to change, and Windows
+    // answers zero for one rather than failing - the handle is still
+    // good. Asked first, because a finished thread belongs to no process
+    // any more and the question below would refuse it.
+    if crate::thread::finished(thread) {
+        return 0;
+    }
+    let mine = crate::process::current_ptr();
+    if mine.is_null() || crate::thread::process_of(thread) != mine {
+        return REFUSED;
+    }
+    crate::thread::suspend(thread, more).map_or(REFUSED, |was| was as u64)
+}
+
 /// `SYS_ADDRESS`: sleep while a word holds a value, or wake whoever is.
 ///
 /// The read happens after `arm`, not before. A thread releasing a lock
@@ -1529,6 +1689,13 @@ fn address_wait(size: u64, at: u64, value: u64) -> u64 {
     };
     let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
     crate::thread::arm(crate::thread::Wait::Address(at));
+    // The arm is a store and the read below is a load of a different
+    // address, and x86 lets a load pass an earlier store. Without a
+    // full fence the word can be read before the wait is visible: a
+    // waker on another core writes the word, finds nobody armed, and
+    // this thread then sleeps on a value that has already changed. A
+    // release ordering on the store does not prevent it; only this does.
+    core::sync::atomic::fence(Ordering::SeqCst);
     if read() != value & mask {
         crate::thread::disarm();
         return 1;

@@ -53,6 +53,10 @@ PIECES = {
 # wiped stick does not take the sequence with it.
 AUTORUN = (
     "# Run at the prompt by the shell, one command per line.\r\n"
+    "# A program gets two minutes; `limit <seconds> PROGRAM` changes that.\r\n"
+    "# One still running at its limit is reported thread by thread,\r\n"
+    "# BOOT.LOG is written, and it is stopped - and the next line runs.\r\n"
+    "# The log is also written every thirty seconds while one runs.\r\n"
     "# FWSEC carves the write-protected region, the booter brings the\r\n"
     "# processor up through it, and then GSP-RM itself. `booter` also\r\n"
     "# brings up the interrupt tree and tests it with the card's own\r\n"

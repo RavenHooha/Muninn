@@ -750,11 +750,13 @@ fn release_mutex(o: &Object) {
     wake(o.state.as_ptr() as *const c_void);
 }
 
-/// Whether a thread or process handle has finished. Null counts as
-/// signalled, as it always did here.
+/// Whether a thread or process handle has finished. Anything that is
+/// neither - null, a file - counts as signalled, as it always did here.
 fn thread_finished(handle: Handle) -> bool {
-    let which = handle as usize;
-    which == 0 || unsafe { call(SYS_JOINED, (which - 1) as u64, 0, 0) } != 0
+    match crate::thread_of(handle) {
+        Some(which) => (unsafe { call(SYS_JOINED, which, 0, 0) }) != 0,
+        None => true,
+    }
 }
 
 /// One wait for one handle, whatever kind: for a sync object, consume
@@ -790,8 +792,13 @@ fn nap_on(handle: Handle) {
         None if is_sync_handle(handle) => unsafe {
             call(SYS_YIELD, 0, 0, 0);
         },
-        None => unsafe {
-            call(SYS_REST, 0, (handle as usize - 1) as u64, 0);
+        None => match crate::thread_of(handle) {
+            Some(which) => unsafe {
+                call(SYS_REST, 0, which, 0);
+            },
+            None => unsafe {
+                call(SYS_YIELD, 0, 0, 0);
+            },
         },
     }
 }

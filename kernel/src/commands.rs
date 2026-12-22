@@ -56,7 +56,9 @@ pub const TABLE: &[Command] = &[
     Command { name: "amd", help: "amd [sweep [step] | read <offset> | mem <address> | discover] - the integrated graphics, read-only", run: amd_cmd },
     Command { name: "audio", help: "audio [play [hz] [ms] [pin] | sweep | gpio <pin> [bits] | hdmi] - the codec's graph, and a tone out of it", run: audio_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
-    Command { name: "ps", help: "every thread on every core, and the time it has held one", run: ps_cmd },
+    Command { name: "ps", help: "every program running and every thread on every core, and the time it has held one", run: ps_cmd },
+    Command { name: "hang", help: "hang <id | name> - where every thread of a running program is: its wait, its system call, its call stack", run: hang_cmd },
+    Command { name: "kill", help: "kill <id | name> - stop a running program, every thread of it", run: kill_cmd },
     Command { name: "focus", help: "focus [name] - weight a program's threads for the core; alone, even-handed again", run: focus_cmd },
     Command { name: "log", help: "log [word] - page back through the boot, or just the lines holding a word", run: log_cmd },
     Command { name: "desktop", help: "how the resident desktop is doing - frames composed, and a live witness read off the glass", run: desktop_cmd },
@@ -157,75 +159,13 @@ fn pane_cmd(words: &[&str], _: &mut Ctx) {
         return;
     }
     match words.first().copied() {
-        Some("new") => {
-            let mut held = PANES.lock();
-            if held.len() >= PANES_MOST {
-                crate::println!("  {} panes is the most the vertex \
-                    slots hold.", PANES_MOST);
-                return;
-            }
-            // The next session that has a canvas and no pane on it.
-            // A session once opened persists; a new pane on it is a
-            // reattachment, text and all.
-            let mut chosen = None;
-            for sid in 1..=crate::terminal::EXTRA {
-                if !crate::terminal::ready(sid - 1) {
-                    continue;
-                }
-                if held.iter().any(|p| p.session as usize == sid) {
-                    continue;
-                }
-                chosen = Some(sid);
-                break;
-            }
-            let Some(sid) = chosen else {
-                crate::println!("  no session is free - every canvas \
-                    is either on the glass already or was never \
-                    carved this boot.");
-                return;
-            };
-            // A split, not a cascade: the focused pane gives up half
-            // its ground - side by side when it is wide, stacked
-            // when it is tall - which is how a desktop of terminals
-            // tiles itself.
-            let last = held.len() - 1;
-            let top = held[last];
-            let wide = top.w >= top.h * 13 / 10;
-            if (wide && top.w / 2 - 20 < PANE_MIN_W)
-                || (!wide && top.h / 2 - 24 < PANE_MIN_H)
-            {
-                crate::println!("  the focused pane is too small to \
-                    split; grow it first.");
-                return;
-            }
-            let p = if wide {
-                let lw = top.w / 2 - 20;
-                held[last].w = lw;
-                Pane { x: top.x + lw + 40, y: top.y,
-                       w: top.w - lw - 40, h: top.h,
-                       session: sid as u8 }
-            } else {
-                let th = top.h / 2 - 24;
-                held[last].h = th;
-                Pane { x: top.x, y: top.y + th + 48,
-                       w: top.w, h: top.h - th - 48,
-                       session: sid as u8 }
-            };
-            held.push(p);
-            drop(held);
-            panes_bump();
-            fit_panes();
-            if !crate::terminal::live(sid - 1) {
-                crate::terminal::set_live(sid - 1);
-                crate::thread::spawn_with("session", session_shell,
-                                          sid as u64);
-                crate::println!("  session {}: its own shell, its own \
-                    text, on top and focused.", sid);
-            } else {
-                crate::println!("  session {} reattached, on top and \
-                    focused.", sid);
-            }
-        }
+        Some("new") => match open_session_pane() {
+            Ok((sid, true)) => crate::println!("  session {}: its own shell, its own \
+                text, on top and focused.", sid),
+            Ok((sid, false)) => crate::println!("  session {} reattached, on top and \
+                focused.", sid),
+            Err(why) => crate::println!("  {}", why),
+        },
         Some("close") => {
             let mut held = PANES.lock();
             if held.len() <= 1 {
@@ -254,6 +194,74 @@ fn pane_cmd(words: &[&str], _: &mut Ctx) {
             }
         }
     }
+}
+
+/// Splits the focused pane and puts the next free session in the new
+/// half, on top and focused, starting its shell if it has never had one.
+/// Returns the session and whether its shell is new.
+///
+/// What `pane new` does, and what the desktop does by itself when it
+/// comes up - see `the_resident_desktop`.
+fn open_session_pane() -> Result<(usize, bool), &'static str> {
+    let mut held = PANES.lock();
+    if held.len() >= PANES_MOST {
+        return Err("five panes is the most the vertex slots hold.");
+    }
+    // The next session that has a canvas and no pane on it.
+    // A session once opened persists; a new pane on it is a
+    // reattachment, text and all.
+    let mut chosen = None;
+    for sid in 1..=crate::terminal::EXTRA {
+        if !crate::terminal::ready(sid - 1) {
+            continue;
+        }
+        if held.iter().any(|p| p.session as usize == sid) {
+            continue;
+        }
+        chosen = Some(sid);
+        break;
+    }
+    let Some(sid) = chosen else {
+        return Err("no session is free - every canvas is either on the glass \
+                    already or was never carved this boot.");
+    };
+    // A split, not a cascade: the focused pane gives up half
+    // its ground - side by side when it is wide, stacked
+    // when it is tall - which is how a desktop of terminals
+    // tiles itself.
+    let Some(last) = held.len().checked_sub(1) else {
+        return Err("there is no pane to split.");
+    };
+    let top = held[last];
+    let wide = top.w >= top.h * 13 / 10;
+    if (wide && top.w / 2 - 20 < PANE_MIN_W)
+        || (!wide && top.h / 2 - 24 < PANE_MIN_H)
+    {
+        return Err("the focused pane is too small to split; grow it first.");
+    }
+    let p = if wide {
+        let lw = top.w / 2 - 20;
+        held[last].w = lw;
+        Pane { x: top.x + lw + 40, y: top.y,
+               w: top.w - lw - 40, h: top.h,
+               session: sid as u8 }
+    } else {
+        let th = top.h / 2 - 24;
+        held[last].h = th;
+        Pane { x: top.x, y: top.y + th + 48,
+               w: top.w, h: top.h - th - 48,
+               session: sid as u8 }
+    };
+    held.push(p);
+    drop(held);
+    panes_bump();
+    fit_panes();
+    if crate::terminal::live(sid - 1) {
+        return Ok((sid, false));
+    }
+    crate::terminal::set_live(sid - 1);
+    crate::thread::spawn_with("session", session_shell, sid as u64);
+    Ok((sid, true))
 }
 
 /// A session's shell: the same prompt and the same table, bound to
@@ -447,6 +455,14 @@ fn tlbcost_cmd(_: &[&str], _: &mut Ctx) {
 /// itself. A `*` marks a weight above the default - the threads
 /// `focus` is currently favouring.
 fn ps_cmd(_: &[&str], _: &mut Ctx) {
+    let programs = crate::process::live();
+    if !programs.is_empty() {
+        crate::println!("  id  threads  program");
+        for (id, name, threads) in programs {
+            crate::println!("  {:2}  {:7}  {}", id, threads, name);
+        }
+        crate::println!("");
+    }
     let hz = crate::time::hz().max(1);
     crate::println!("  core slot  weight     held(ms)  thread");
     for (core, slot, name, weight, cycles, done) in crate::thread::roster() {
@@ -457,6 +473,55 @@ fn ps_cmd(_: &[&str], _: &mut Ctx) {
         crate::println!("  {:4} {:4}  {:4}{}  {:11}  {}",
             core, slot, weight,
             if weight > 1 { "*" } else { " " }, ms, name);
+    }
+}
+
+/// Where a running program is: every thread's wait, system call and
+/// call stack. The report the autorun writes when a program runs past
+/// its limit, on demand - from a second terminal, say, while the first
+/// is held by the program in question.
+fn hang_cmd(words: &[&str], _: &mut Ctx) {
+    let Some(&which) = words.first() else {
+        crate::println!("  hang <id | name> - `ps` lists the programs running.");
+        return;
+    };
+    if crate::hang::report_named(which).is_none() {
+        crate::println!("  no program running is called or numbered {}. `ps` lists them.",
+                        which);
+    }
+}
+
+/// Stops a running program: every thread leaves at its next way back
+/// to ring 3, and whoever started it frees what it held, as its own
+/// exit would have.
+fn kill_cmd(words: &[&str], _: &mut Ctx) {
+    let Some(&which) = words.first() else {
+        crate::println!("  kill <id | name> - `ps` lists the programs running.");
+        return;
+    };
+    match crate::process::with_live(which, |p| {
+        p.end(crate::user::KILLED);
+        (p.id, alloc::string::String::from(p.name()))
+    }) {
+        Some((id, name)) => {
+            // Watched for a little while, so the answer is a fact rather
+            // than a request.
+            let began = crate::time::cycles();
+            while crate::time::ms_since(began) < 3000 {
+                if crate::process::with_live(&alloc::format!("{}", id), |_| ()).is_none() {
+                    crate::println!("  {} (process {}) is stopped.", name, id);
+                    return;
+                }
+                crate::thread::arm(crate::thread::Wait::Until(
+                    crate::time::cycles() + crate::time::ms(20)));
+                crate::thread::sleep();
+                crate::thread::disarm();
+            }
+            crate::println!("  {} (process {}) was told to stop and is still there after \
+                             three seconds - `hang {}` says where it is.", name, id, id);
+        }
+        None => crate::println!("  no program running is called or numbered {}. `ps` lists them.",
+                                which),
     }
 }
 
@@ -11821,7 +11886,7 @@ extern "C" fn desktop_watchdog() -> ! {
             crate::log_println!("  watchdog: panes {}, usb {}",
                                 free(PANES.try_lock().is_some()),
                                 free(crate::usb::STACK.try_lock().is_some()));
-            crate::serial::last_words_now("the desktop stopped");
+            let _ = crate::serial::last_words_now("the desktop stopped");
         }
     }
 }
@@ -11900,6 +11965,25 @@ fn the_resident_desktop(rig: &mut Rig) {
     }
     panes_bump();
     fit_panes();
+
+    // And a second terminal beside the first, from the start.
+    //
+    // The console is where the boot's autorun runs, and an autorun
+    // holds its terminal for as long as each program it starts. When
+    // Direct3D's test hung on the laptop it held the only prompt there
+    // was: the mouse moved and nothing could be typed anywhere - not
+    // `ps`, not `hang`, not `poweroff`. A second session is an ordinary
+    // idle prompt that nothing the autorun does can hold. It takes the
+    // focus, because it is the prompt that can answer: keys typed while
+    // the autorun runs would otherwise queue for the console and be
+    // read as commands when it finishes. A click on the console's pane
+    // gives the keyboard back to it.
+    match open_session_pane() {
+        Ok((sid, _)) => crate::log_println!("  session {} is up beside the console, \
+            with the keyboard - a prompt the autorun cannot hold. A click \
+            on a pane gives it the keys.", sid),
+        Err(why) => crate::log_println!("  no second terminal: {}", why),
+    }
 
     // The announcement lands in the shadow, which makes it damage,
     // which makes it the first frame - the desktop's first words are

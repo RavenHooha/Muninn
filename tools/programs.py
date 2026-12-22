@@ -81,6 +81,11 @@ PROGRAMS = [
     # condition variables, and count what got through - the locks DXVK
     # is built on, checked by arithmetic rather than by trust.
     ("synctest", "x86_64-pc-windows-msvc", "synctest.exe", "SYNCTEST.EXE"),
+    # And one that stops answering on purpose - four threads stuck four
+    # ways - so the hang report has a known answer to give and the end of
+    # a process has every kind of thread to end; and the rest of a
+    # thread's life: created suspended, suspended, closed, refused.
+    ("hangtest", "x86_64-pc-windows-msvc", "hangtest.exe", "HANGTEST.EXE"),
     # And one that puts a window on the screen with a pattern in it a
     # check can read back - the first program here to draw anything.
     ("windowtest", "x86_64-pc-windows-msvc", "windowtest.exe", "WINDOWT.EXE"),
