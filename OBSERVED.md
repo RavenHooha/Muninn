@@ -1761,3 +1761,9 @@ test. It stays: FIFO presents averaged 5.7 ms of waiting, which a
 one-image program can only spend idle, and two images give a real
 renderer the whole frame. Mailbox shows the program and card can turn
 about 4,700 of these frames a second.
+
+With the calibrated clock (02a927e) the program and the kernel agree:
+FIFO 162 a second by GPUSPIN's own count (the kernel's 803 presents in
+5004 ms), mailbox 4,718 a second (23,404 in 5000 ms). One FIFO run had
+19 gaps over 9.1 ms, the longest 24.6 ms, where the runs either side
+had 2 - a hiccup to watch, not yet a pattern.
