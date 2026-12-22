@@ -1,14 +1,15 @@
 //! The card draws a program's window directly, at the panel's rate.
 //!
 //! GPUTRI drew into the program's own memory and the processor copied
-//! the picture into the window. Here the window's surface - the pages
-//! the desktop's compositor copies a pane from - is mapped into the
-//! program's channel, and the card draws straight into it: a clear and
-//! a triangle turning, every frame, with no copy by anyone but the
-//! compositor's own. Each present returns once the compositor has taken
-//! the frame, and the compositor runs at the panel's vblank, so the
-//! loop runs at the panel's rate and never draws into a surface while
-//! it is being read.
+//! the picture into the window. Here the window's swapchain - two
+//! images the desktop's compositor copies a pane from - is mapped into
+//! the program's channel, and the card draws straight into them: a
+//! clear and a triangle turning, every frame, with no copy by anyone but
+//! the compositor's own. Each frame: acquire an image neither shown nor
+//! being copied, draw it, present it with its fence (FIFO: every frame
+//! shown, one a vblank). The present does not wait for its own copy, so
+//! the next frame is drawn while the last is taken - which is what the
+//! second image is for.
 //!
 //! Fifteen seconds, or `q`, or the close box; then the frame rate.
 //! Exit codes: 0 ran; 3 no card or no desktop; 10s the setup; 20s a
@@ -122,11 +123,11 @@ const REFUSED: u64 = u64::MAX;
 const OPEN: u64 = 0;
 const MEMORY: u64 = 1;
 const SUBMIT: u64 = 3;
-const WAIT: u64 = 4;
 const CLOSE: u64 = 5;
 const INFO: u64 = 6;
 const MAP_WINDOW: u64 = 7;
-const PRESENT: u64 = 8;
+const ACQUIRE: u64 = 8;
+const PRESENT: u64 = 9;
 
 /// user32's window handles are this mark or'd with the kernel's.
 const WINDOW_MARK: usize = 0x1300_0000;
@@ -202,6 +203,8 @@ const VERTICES_AT: u64 = 0xc00;
 const ZERO_AT: u64 = 0xd00;
 const SEMAPHORE_AT: u64 = 0xe00;
 const CLEAR_SEMAPHORE_AT: u64 = 0xe40;
+/// Each image's stream in the work page, before the vertices.
+const STREAM_BYTES: u64 = 0x600;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_CHAR: u32 = 0x0102;
@@ -271,16 +274,20 @@ pub extern "win64" fn start() -> ! {
     pump();
     let handle = window as usize & !WINDOW_MARK;
 
-    // The window's surface, into the channel.
-    let mut surface = [0u32; 5];
+    // The window's swapchain, into the channel: image 0's address,
+    // pitch, size, how many images and how far apart.
+    let mut surface = [0u32; 8];
     if unsafe { muninn_gpu(MAP_WINDOW, handle as u64, surface.as_mut_ptr() as u64) } == REFUSED {
         say(b"  the window has no surface to draw into - no desktop here.\n");
         unsafe { muninn_gpu(CLOSE, 0, 0) };
         unsafe { ExitProcess(3) }
     }
-    let target_va = surface[0] as u64 | (surface[1] as u64) << 32;
-    let (pitch, w, h) = (surface[2], surface[3], surface[4]);
-    say(b"  the window's surface is in the channel: ");
+    let image0 = surface[0] as u64 | (surface[1] as u64) << 32;
+    let (pitch, w, h, images) = (surface[2], surface[3], surface[4], surface[5]);
+    let image_stride = surface[6] as u64 | (surface[7] as u64) << 32;
+    say(b"  the window's swapchain is in the channel: ");
+    number(images as u64);
+    say(b" image(s) of ");
     number(w as u64);
     say(b"x");
     number(h as u64);
@@ -301,36 +308,40 @@ pub extern "win64" fn start() -> ! {
         put(work.0 + ZERO_AT + i * 4, &[0]);
     }
 
-    // The streams, built once: only the vertices change between frames.
-    // A dark slate, then the triangle, its semaphore last.
-    let target = ClearTarget { va: target_va, pitch, height: h };
+    // The streams, built once per image: only the vertices change
+    // between frames. A dark slate, then the triangle, its semaphore
+    // last; image j's stream at j * 0x600.
     let one = 1.0f32.to_bits();
     let slate = [0.08f32.to_bits(), 0.10f32.to_bits(), 0.14f32.to_bits(), one];
-    let clear = nvpush::gpfifo::gr_clear(ids[0], &target, (0, 0, w, h), slate,
-                                         work.1 + CLEAR_SEMAPHORE_AT, 0x5c1e_0001);
-    let triangle = draw::stream(&draw::Triangle {
-        class_engine: ids[0],
-        target,
-        width: w,
-        height: h,
-        zero_va: work.1 + ZERO_AT,
-        vertex_buffer_va: work.1 + VERTICES_AT,
-        vertex_bytes: 36,
-        vs_va: code.1,
-        vs_registers: shaders::VERTEX_REGISTERS,
-        vs_prefetch: shaders::prefetch(shaders::VERTEX.len()),
-        fs_va: code.1 + 0x100,
-        fs_registers: shaders::FRAGMENT_REGISTERS,
-        fs_prefetch: shaders::prefetch(shaders::FRAGMENT.len()),
-        semaphore_va: work.1 + SEMAPHORE_AT,
-        payload: 0x5917_0001,
-    });
-    let words = clear.len() + triangle.len();
-    if words * 4 > VERTICES_AT as usize {
-        fail(13, b"the frame's stream does not fit before the vertices");
+    let mut words = 0usize;
+    for j in 0..images.min(2) as u64 {
+        let target = ClearTarget { va: image0 + j * image_stride, pitch, height: h };
+        let clear = nvpush::gpfifo::gr_clear(ids[0], &target, (0, 0, w, h), slate,
+                                             work.1 + CLEAR_SEMAPHORE_AT, 0x5c1e_0001);
+        let triangle = draw::stream(&draw::Triangle {
+            class_engine: ids[0],
+            target,
+            width: w,
+            height: h,
+            zero_va: work.1 + ZERO_AT,
+            vertex_buffer_va: work.1 + VERTICES_AT,
+            vertex_bytes: 36,
+            vs_va: code.1,
+            vs_registers: shaders::VERTEX_REGISTERS,
+            vs_prefetch: shaders::prefetch(shaders::VERTEX.len()),
+            fs_va: code.1 + 0x100,
+            fs_registers: shaders::FRAGMENT_REGISTERS,
+            fs_prefetch: shaders::prefetch(shaders::FRAGMENT.len()),
+            semaphore_va: work.1 + SEMAPHORE_AT,
+            payload: 0x5917_0001,
+        });
+        words = clear.len() + triangle.len();
+        if words * 4 > STREAM_BYTES as usize {
+            fail(13, b"a frame's stream does not fit its slot");
+        }
+        put(work.0 + j * STREAM_BYTES, &clear);
+        put(work.0 + j * STREAM_BYTES + clear.len() as u64 * 4, &triangle);
     }
-    put(work.0, &clear);
-    put(work.0 + clear.len() as u64 * 4, &triangle);
 
     say(b"  drawing for fifteen seconds - q or the close box ends it sooner\n");
     let began = unsafe { GetTickCount() };
@@ -341,6 +352,11 @@ pub extern "win64" fn start() -> ! {
         let ms = unsafe { GetTickCount() }.wrapping_sub(began);
         if ms > 15_000 || !pump() {
             break;
+        }
+        // An image to draw: neither shown nor being copied.
+        let image = unsafe { muninn_gpu(ACQUIRE, handle as u64, 200) };
+        if image == REFUSED {
+            fail(23, b"no image came free");
         }
         // A triangle about the centre, turning once every four seconds.
         let angle = ms as f32 * (2.0 * core::f32::consts::PI / 4000.0);
@@ -353,11 +369,14 @@ pub extern "win64" fn start() -> ! {
         for (i, f) in v.iter().enumerate() {
             put(work.0 + VERTICES_AT + i as u64 * 4, &[f.to_bits()]);
         }
-        let fence = unsafe { muninn_gpu(SUBMIT, work.1, words as u64) };
-        if fence == REFUSED || unsafe { muninn_gpu(WAIT, fence, 1000) } == REFUSED {
-            fail(21, b"a frame did not finish");
+        let fence = unsafe { muninn_gpu(SUBMIT, work.1 + image * STREAM_BYTES, words as u64) };
+        if fence == REFUSED {
+            fail(21, b"a frame would not submit");
         }
-        if unsafe { muninn_gpu(PRESENT, handle as u64, 200) } == REFUSED {
+        // FIFO: shown in order, one a vblank; the kernel waits for the
+        // fence, then for the last frame's copy, then makes this the
+        // front - and returns without waiting for this one's copy.
+        if unsafe { muninn_gpu(PRESENT, handle as u64, (fence << 32) | image) } == REFUSED {
             late += 1;
             if late > 10 {
                 fail(22, b"the compositor stopped taking frames");

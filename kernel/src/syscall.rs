@@ -267,8 +267,9 @@ pub const SYS_SOCKREADY: u64 = 53;
 /// card addresses), 2 free (program address), 3 submit (card address,
 /// words) giving a fence, 4 wait (fence, milliseconds), 5 close, 6 the
 /// class-engine ids for SET_OBJECT (where to write the 3D and copy ids),
-/// 7 a window's surface into the channel (window, where to write its card
-/// address, pitch, width, height), 8 present (window, milliseconds).
+/// 7 a window's swapchain into the channel (window, where to write its
+/// shape), 8 acquire (window, milliseconds), 9 present (window, fence,
+/// mode and image packed).
 pub const SYS_GPU: u64 = 54;
 /// What a non-blocking receive returns when there is nothing yet.
 pub const WOULD_BLOCK: u64 = u64::MAX - 1;
@@ -1379,26 +1380,32 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         5 => gpu::close(me).map(|_| 0),
         // The class-engine ids SET_OBJECT takes: 3D, then copy, as two
         // 32-bit words at `a`.
-        // A window's surface into the channel: card address, pitch,
-        // width, height (u64, then three u32s) written at `b`.
+        // A window's swapchain into the channel, written at `b`: image
+        // 0's card address (u64), pitch, width, height, images (u32s),
+        // and the card bytes from one image to the next (u64).
         7 => {
-            if b == 0 || !crate::user::writable(b, 20) {
+            if b == 0 || !crate::user::writable(b, 32) {
                 Err(Refusal::Range)
             } else {
-                gpu::map_window(me, a as usize).map(|(va, pitch, w, h)| {
+                gpu::map_window(me, a as usize).map(|(va, pitch, w, h, n, stride)| {
                     unsafe {
                         (b as *mut u64).write_unaligned(va);
                         ((b + 8) as *mut u32).write_unaligned(pitch);
                         ((b + 12) as *mut u32).write_unaligned(w);
                         ((b + 16) as *mut u32).write_unaligned(h);
+                        ((b + 20) as *mut u32).write_unaligned(n);
+                        ((b + 24) as *mut u64).write_unaligned(stride);
                     }
                     0
                 })
             }
         }
-        // A frame finished in that surface: returns once the compositor
-        // has copied it (`b` milliseconds at most).
-        8 => gpu::present(me, a as usize, b),
+        // An image of that swapchain to draw into (`b` ms at most).
+        8 => gpu::acquire(me, a as usize, b).map(|j| j as u64),
+        // Present: `b` is the fence (bits 63:32), FIFO when bit 8 is
+        // clear and mailbox when set, and the image (bits 7:0).
+        9 => gpu::present(me, a as usize, (b & 0xff) as usize, (b >> 32) as u32,
+                          b & 0x100 == 0),
         6 => {
             if a == 0 || !crate::user::writable(a, 8) {
                 Err(Refusal::Range)

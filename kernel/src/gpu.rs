@@ -53,13 +53,14 @@
 //! `gvaspaceInvalidateTlb`) - and it never reads its flags. And the
 //! in-band invalidates were ordered by entry, not by completion.
 //!
-//! `map_window` puts a window's surface - the pages the desktop's
+//! `map_window` puts a window's swapchain - the images the desktop's
 //! compositor copies a pane from - into the channel, so the card draws
-//! the window directly: no copy by the processor. `present` says the
-//! surface changed and returns once the compositor has copied it, which
-//! is both the frame's pacing (the compositor runs at the panel's
-//! vblank) and the guarantee that nothing reads the surface while the
-//! card draws the next one. A window that loses its surface - hidden,
+//! the window directly: no copy by the processor. `acquire` names an
+//! image the program may draw into (neither the front nor the one being
+//! copied); `present` makes a finished image the front once its fence
+//! is reached - under FIFO after the last present was copied, which is
+//! the frame's pacing at the panel's vblank - and returns without
+//! waiting for its own copy, so the next frame is drawn meanwhile. A window that loses its surface - hidden,
 //! released, destroyed - is taken out of every channel first.
 //!
 //! `wait` watches the fence. `close` - or the process ending - waits for
@@ -214,8 +215,9 @@ pub struct Channel {
     /// SET_OBJECT's values for the 3D engine and the copy engine.
     gr_class: u32,
     ce_class: u32,
-    /// Window surfaces mapped in: (window handle, surface slot, pages).
-    windows: Vec<(usize, usize, u64)>,
+    /// Window swapchains mapped in: (window handle, surface slot, pages
+    /// an image, images).
+    windows: Vec<(usize, usize, u64, usize)>,
 }
 
 // Device buffers hold raw addresses; one owner at a time behind the lock.
@@ -851,58 +853,76 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
     Ok(ring(ch, &card, (words != 0).then_some((gpu, words)), false))
 }
 
-/// A window's surface into `owner`'s channel: (card address, pitch in
-/// bytes, width, height). The window must be the caller's and shown on
-/// the desktop - a surface is what a pane is made of. From here on its
-/// presents copy nothing; the card's drawing is the picture.
-pub fn map_window(owner: u64, handle: usize) -> Result<(u64, u32, u32, u32), Refusal> {
+/// A window's swapchain into `owner`'s channel: (card address of image
+/// 0, pitch in bytes, width, height, images, card bytes from one image to
+/// the next). The window must be the caller's and shown on the desktop -
+/// a surface is what a pane is made of. From here on its presents copy
+/// nothing; the card's drawing is the picture.
+pub fn map_window(owner: u64, handle: usize)
+    -> Result<(u64, u32, u32, u32, u32, u64), Refusal>
+{
     use x86_64::structures::paging::mapper::Translate;
-    let (k, addr, len, stride, width, height) =
+    let (k, images, len, stride, width, height) =
         crate::window::surface_for(handle, owner).ok_or(Refusal::Range)?;
     let mapper = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
-    let pages: Vec<u64> = (0..len.div_ceil(0x1000) as u64)
-        .map(|p| mapper.translate_addr(x86_64::VirtAddr::new(addr as u64 + p * 0x1000))
-            .map(|a| a.as_u64()))
-        .collect::<Option<Vec<u64>>>()
-        .ok_or(Refusal::Tables)?;
+    let mut all_pages: Vec<Vec<u64>> = Vec::new();
+    for addr in images.iter().take_while(|a| **a != 0) {
+        let pages: Vec<u64> = (0..len.div_ceil(0x1000) as u64)
+            .map(|p| mapper.translate_addr(x86_64::VirtAddr::new(*addr as u64 + p * 0x1000))
+                .map(|a| a.as_u64()))
+            .collect::<Option<Vec<u64>>>()
+            .ok_or(Refusal::Tables)?;
+        all_pages.push(pages);
+    }
+    let count = all_pages.len();
     {
         let mut all = CHANNELS.lock();
         let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         if !ch.windows.iter().any(|w| w.1 == k) {
-            if !ch.enter(window_va(k), &pages, crate::nvmmu::Aperture::SystemCoherent, true, false)
-                || !ch.write_tables()
-            {
+            for (j, pages) in all_pages.iter().enumerate() {
+                if !ch.enter(window_va(k) + j as u64 * crate::window::IMAGE_STRIDE, pages,
+                             crate::nvmmu::Aperture::SystemCoherent, true, false) {
+                    return Err(Refusal::Tables);
+                }
+            }
+            if !ch.write_tables() {
                 return Err(Refusal::Tables);
             }
             invalidate(ch)?;
-            ch.windows.push((handle, k, pages.len() as u64));
-            crate::log_println!("  gpu: slot {} draws window {} directly: surface {}, {} pages \
-                at card {:#x}, {}x{} at pitch {}", ch.slot, handle, k, pages.len(),
+            let pages = all_pages.first().map(|p| p.len()).unwrap_or(0) as u64;
+            ch.windows.push((handle, k, pages, count));
+            crate::log_println!("  gpu: slot {} draws window {} directly: surface {}, {} image(s) \
+                of {} pages at card {:#x}, {}x{} at pitch {}", ch.slot, handle, k, count, pages,
                 window_va(k), width, height, stride * 4);
         }
     }
     crate::window::set_gpu_drawn(handle, true);
-    Ok((window_va(k), (stride * 4) as u32, width as u32, height as u32))
+    Ok((window_va(k), (stride * 4) as u32, width as u32, height as u32, count as u32,
+        crate::window::IMAGE_STRIDE))
 }
 
-/// The card has finished a frame in `handle`'s surface: the compositor
-/// is told, and this returns once it has copied that frame - the
-/// surface is the program's again until its next present. The value is
-/// the damage count the copy carried.
-pub fn present(owner: u64, handle: usize, timeout_ms: u64) -> Result<u64, Refusal> {
-    let k = {
-        let all = CHANNELS.lock();
-        let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
-        ch.windows.iter().find(|w| w.0 == handle).map(|w| w.1).ok_or(Refusal::Range)?
-    };
-    crate::commands::hurry();
-    crate::window::present(handle);
-    let wanted = crate::window::WIN_GEN[k].load(Ordering::Acquire);
+/// The window's slot and its image count, for a channel that mapped it.
+fn swapchain_of(owner: u64, handle: usize) -> Result<(usize, usize), Refusal> {
+    let all = CHANNELS.lock();
+    let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    ch.windows.iter().find(|w| w.0 == handle).map(|w| (w.1, w.3)).ok_or(Refusal::Range)
+}
+
+/// An image of `handle`'s swapchain the program may draw into now: not
+/// the front, not the one the compositor is reading. With one image,
+/// that image once the compositor is not reading it.
+pub fn acquire(owner: u64, handle: usize, timeout_ms: u64) -> Result<usize, Refusal> {
+    let (k, count) = swapchain_of(owner, handle)?;
     let began = crate::time::cycles();
     loop {
-        let staged = crate::window::WIN_STAGED[k].load(Ordering::Acquire);
-        if staged != u64::MAX && staged >= wanted {
-            return Ok(staged);
+        let s = crate::window::SWAP[k].load(Ordering::Acquire);
+        let (f, r) = (crate::window::front(s), crate::window::reading(s));
+        if count == 1 {
+            if r != 0 {
+                return Ok(0);
+            }
+        } else if let Some(j) = (0..count).find(|&j| j != f && j != r) {
+            return Ok(j);
         }
         if crate::time::us_since(began) > timeout_ms * 1000 {
             return Err(Refusal::Timeout);
@@ -911,16 +931,59 @@ pub fn present(owner: u64, handle: usize, timeout_ms: u64) -> Result<u64, Refusa
     }
 }
 
-/// Surface `k` is leaving whichever window had it: out of every channel
-/// it was mapped into, the TLB told, before the slot can be anyone
-/// else's. Called by the window code with none of its own locks held.
+/// `image` of `handle`'s swapchain holds a finished frame once fence
+/// `fence` is reached: it becomes the front. FIFO first waits until the
+/// last present has been copied, so every frame is shown; mailbox does
+/// not, and the newest wins. Returns without waiting for this frame's
+/// own copy - the next is drawn while it happens. The value is the
+/// damage count this present made.
+pub fn present(owner: u64, handle: usize, image: usize, fence: u32, fifo: bool)
+    -> Result<u64, Refusal>
+{
+    let (k, count) = swapchain_of(owner, handle)?;
+    if image >= count {
+        return Err(Refusal::Range);
+    }
+    wait(owner, fence, 1000)?;
+    if fifo {
+        let last = crate::window::LAST_PRESENT[k].load(Ordering::Acquire);
+        let began = crate::time::cycles();
+        while last != 0 {
+            let staged = crate::window::WIN_STAGED[k].load(Ordering::Acquire);
+            if staged != u64::MAX && staged >= last {
+                break;
+            }
+            if crate::time::us_since(began) > 200_000 {
+                return Err(Refusal::Timeout);
+            }
+            crate::commands::hurry();
+            crate::thread::yield_now();
+        }
+    }
+    // The front first, the damage second: a copy chosen in between
+    // carries the new image under the old count, and is copied again -
+    // never the old image under the new count.
+    crate::window::flip(k, image);
+    crate::commands::hurry();
+    crate::window::present(handle);
+    let made = crate::window::WIN_GEN[k].load(Ordering::Acquire);
+    crate::window::LAST_PRESENT[k].store(made, Ordering::Release);
+    Ok(made)
+}
+
+/// Surface `k` is leaving whichever window had it: every image out of
+/// every channel it was mapped into, the TLB told, before the slot can
+/// be anyone else's. Called by the window code with none of its own
+/// locks held.
 pub fn forget_surface(k: usize) {
     let mut all = CHANNELS.lock();
     for ch in all.iter_mut().flatten() {
         let Some(i) = ch.windows.iter().position(|w| w.1 == k) else { continue };
-        let (_, _, pages) = ch.windows.remove(i);
-        for p in 0..pages {
-            ch.tables.unmap(window_va(k) + p * 0x1000);
+        let (_, _, pages, count) = ch.windows.remove(i);
+        for j in 0..count as u64 {
+            for p in 0..pages {
+                ch.tables.unmap(window_va(k) + j * crate::window::IMAGE_STRIDE + p * 0x1000);
+            }
         }
         ch.write_tables();
         if let Err(why) = invalidate(ch) {
@@ -957,7 +1020,7 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
             .ok_or(Refusal::NoChannel)?;
         all[s].take().ok_or(Refusal::NoChannel)?
     };
-    for (handle, _, _) in &ch.windows {
+    for (handle, _, _, _) in &ch.windows {
         crate::window::set_gpu_drawn(*handle, false);
     }
     let clean = crate::commands::with_firmware(|fw| firmware_down(fw, ch.slot, 6))

@@ -8729,6 +8729,40 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                 };
                 core::mem::forget(held);
                 crate::window::adopt_surface(i, fb, pitch as usize / 4);
+                // The swapchain's other images, mapped beside the first
+                // so the compositor can copy whichever is the front
+                // without this channel's tables ever changing again.
+                for j in 1..crate::window::IMAGES {
+                    let more = crate::screen::Pages::zeroed(bytes);
+                    let at = more.addr();
+                    let mut mapped = true;
+                    for page in 0..(bytes as u64).div_ceil(4096) {
+                        let virt = x86_64::VirtAddr::new(at as u64 + page * 4096);
+                        match mapper.translate_addr(virt) {
+                            Some(phys) => mapped &= tables.map(
+                                win_va(i) + j as u64 * crate::window::IMAGE_STRIDE
+                                    + page * 4096, phys.as_u64(),
+                                crate::nvmmu::Aperture::SystemCoherent,
+                                false, false, &mut place),
+                            None => mapped = false,
+                        }
+                        if !mapped {
+                            break;
+                        }
+                    }
+                    // Kept whatever happened: a table entry may already
+                    // point at it.
+                    core::mem::forget(more);
+                    if mapped {
+                        let image: &'static mut [u8] = unsafe {
+                            core::slice::from_raw_parts_mut(at as *mut u8, bytes)
+                        };
+                        crate::window::adopt_image(i, j, image);
+                    } else {
+                        crate::println!("    window surface {} has no image {}; its \
+                            programs present from one.", i, j);
+                    }
+                }
                 crate::println!("    window surface {}: pages at \
                     {:#x}, staging at {:#x}", i, win_va(i),
                     win_staging_va(i));
@@ -12284,6 +12318,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         let mut sources: Vec<(u64, u64, u32, u32)> = Vec::new();
         let mut win_copied: [Option<u64>; crate::window::SURFACES] =
             [None; crate::window::SURFACES];
+        let mut win_reading = [false; crate::window::SURFACES];
         let mut con_copied: Option<u64> = None;
         let mut sess_copied: [Option<u64>; crate::terminal::EXTRA] =
             [None; crate::terminal::EXTRA];
@@ -12313,8 +12348,17 @@ fn the_resident_desktop(rig: &mut Rig) {
                         } else {
                             ((w * 4).min(rig.con_pitch), h.min(rig.con_h))
                         };
-                        rig.win_blit.get(k).copied().flatten()
-                            .map(|(s, d)| (s, d, line, lines))
+                        match rig.win_blit.get(k).copied().flatten() {
+                            Some((s, d)) => {
+                                // The front image, marked as being
+                                // read in the same step.
+                                let f = crate::window::begin_read(k);
+                                win_reading[k] = true;
+                                Some((s + f as u64 * crate::window::IMAGE_STRIDE,
+                                      d, line, lines))
+                            }
+                            None => None,
+                        }
                     }
                 }
                 n if n >= 10 => None,
@@ -12367,10 +12411,14 @@ fn the_resident_desktop(rig: &mut Rig) {
             desktop_frame_failed(rig, frame, "composed");
             return;
         }
-        // The copies are done: what they carried is staged.
+        // The copies are done: what they carried is staged, and the
+        // images they read are free to be drawn into again.
         for (k, g) in win_copied.iter().enumerate() {
             if let Some(g) = g {
                 crate::window::WIN_STAGED[k].store(*g, Ordering::Release);
+            }
+            if win_reading[k] {
+                crate::window::end_read(k);
             }
         }
         if let Some(g) = con_copied {

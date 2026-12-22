@@ -52,6 +52,92 @@ pub static WIN_GEN: [AtomicU64; SURFACES] =
 pub static WIN_STAGED: [AtomicU64; SURFACES] =
     [const { AtomicU64::new(u64::MAX) }; SURFACES];
 
+/// Images per surface slot: the swapchain a program the card draws for
+/// presents from. Two, so the next frame is drawn while the last is
+/// copied. Image 0 is the surface a processor-drawn window uses; the
+/// others are carved beside it at boot and mapped into the desktop's
+/// channel `IMAGE_STRIDE` apart, so nothing on that channel changes at
+/// runtime.
+pub const IMAGES: usize = 2;
+pub const IMAGE_STRIDE: u64 = 0x4000_0000;
+
+/// Each slot's images, by address; zero where one could not be carved.
+static IMAGE_AT: spin::Mutex<[[usize; IMAGES]; SURFACES]> =
+    spin::Mutex::new([[0; IMAGES]; SURFACES]);
+
+/// Each slot's swapchain state in one word, so the compositor's choice
+/// and a program's flip cannot interleave: the front image (bits 1:0,
+/// what the compositor copies) and the image being read (bits 3:2, 3 for
+/// none). A program may draw into any image that is neither.
+pub static SWAP: [AtomicU64; SURFACES] =
+    [const { AtomicU64::new(NOT_READING << 2) }; SURFACES];
+pub const NOT_READING: u64 = 3;
+
+/// The damage count of each slot's last present, for FIFO: a present
+/// waits until that one was copied, so no frame is skipped.
+pub static LAST_PRESENT: [AtomicU64; SURFACES] =
+    [const { AtomicU64::new(0) }; SURFACES];
+
+pub fn front(state: u64) -> usize {
+    (state & 3) as usize
+}
+
+pub fn reading(state: u64) -> usize {
+    ((state >> 2) & 3) as usize
+}
+
+/// The compositor, choosing what to copy: the front image, marked as
+/// being read in the same step.
+pub fn begin_read(k: usize) -> usize {
+    loop {
+        let s = SWAP[k].load(Ordering::Acquire);
+        let f = s & 3;
+        if SWAP[k].compare_exchange(s, (s & !0xc) | f << 2, Ordering::AcqRel,
+                                    Ordering::Acquire).is_ok() {
+            return f as usize;
+        }
+    }
+}
+
+/// The compositor's copy has finished: nothing is being read.
+pub fn end_read(k: usize) {
+    SWAP[k].fetch_or(NOT_READING << 2, Ordering::AcqRel);
+}
+
+/// A program's present: `image` is the front now.
+pub fn flip(k: usize, image: usize) {
+    loop {
+        let s = SWAP[k].load(Ordering::Acquire);
+        if SWAP[k].compare_exchange(s, (s & !3) | image as u64, Ordering::AcqRel,
+                                    Ordering::Acquire).is_ok() {
+            return;
+        }
+    }
+}
+
+/// Every image of a slot black, and its swapchain back to image 0 with
+/// nothing presented: a new window on the slot starts clean.
+fn clear_images(k: usize, reset: bool) {
+    let len = SURFACE.lock()[k].map(|s| s.1).unwrap_or(0);
+    let images = IMAGE_AT.lock()[k];
+    for addr in images {
+        if addr != 0 && len != 0 {
+            unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
+        }
+    }
+    if reset {
+        SWAP[k].store(NOT_READING << 2, Ordering::Release);
+        LAST_PRESENT[k].store(0, Ordering::Release);
+    }
+}
+
+/// Another image for slot `i`, carved and mapped by the boot.
+pub fn adopt_image(i: usize, j: usize, fb: &'static mut [u8]) {
+    if i < SURFACES && j < IMAGES {
+        IMAGE_AT.lock()[i][j] = fb.as_mut_ptr() as usize;
+    }
+}
+
 /// Per surface, the window on it: width << 32 | height. The compositor
 /// copies that much of the surface, not the whole screen's worth.
 pub static WIN_EXTENT: [AtomicU64; SURFACES] =
@@ -247,6 +333,7 @@ pub fn key_for_owner(owner: u64) -> Option<(u32, usize)> {
 /// Takes a carved surface in, after the channel's memory is laid out.
 pub fn adopt_surface(i: usize, fb: &'static mut [u8], stride_px: usize) {
     if i < SURFACES {
+        IMAGE_AT.lock()[i][0] = fb.as_mut_ptr() as usize;
         SURFACE.lock()[i] = Some((fb.as_mut_ptr() as usize, fb.len(),
                                   stride_px));
     }
@@ -435,9 +522,7 @@ pub fn resize(handle: usize, width: usize, height: usize) -> bool {
         unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
     }
     if let Some(k) = surface {
-        if let Some((addr, len, _)) = SURFACE.lock()[k] {
-            unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
-        }
+        clear_images(k, false);
         WIN_EXTENT[k].store((width as u64) << 32 | height as u64, Ordering::Release);
         crate::commands::win_pane_fit(k, width, height);
         paint(handle);
@@ -549,9 +634,7 @@ pub fn show(handle: usize, visible: bool) {
                 // may have held a bigger window before, and a pane made
                 // larger than this window showed what was left of that
                 // one below it - PuTTY's settings box under its terminal.
-                if let Some((addr, len, _)) = SURFACE.lock()[k] {
-                    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
-                }
+                clear_images(k, true);
                 paint(handle);
                 crate::commands::win_pane_open(k, x, y, wd, ht);
             }
@@ -841,10 +924,10 @@ pub fn close_all(owner: u64) {
 
 /// How many windows exist, for the prompt and for a check.
 /// A window's surface, for its owner to have the card draw into: (slot,
-/// address, bytes, stride in pixels, width, height). None when it has
-/// no surface - no desktop, or not shown.
+/// each image's address or 0, bytes an image, stride in pixels, width,
+/// height). None when it has no surface - no desktop, or not shown.
 pub fn surface_for(handle: usize, owner: u64)
-    -> Option<(usize, usize, usize, usize, usize, usize)>
+    -> Option<(usize, [usize; IMAGES], usize, usize, usize, usize)>
 {
     let k = {
         let windows = WINDOWS.lock();
@@ -854,8 +937,9 @@ pub fn surface_for(handle: usize, owner: u64)
         }
         (w.surface?, w.width, w.height)
     };
-    let (addr, len, stride) = SURFACE.lock()[k.0]?;
-    Some((k.0, addr, len, stride, k.1, k.2))
+    let (_, len, stride) = SURFACE.lock()[k.0]?;
+    let images = IMAGE_AT.lock()[k.0];
+    Some((k.0, images, len, stride, k.1, k.2))
 }
 
 /// The card draws this window from now on (or not): presents stop (or
