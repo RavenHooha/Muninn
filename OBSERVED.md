@@ -1707,3 +1707,20 @@ engine-wide buffers shared from the boot channel by address,
 UNRESTRICTED left out - one 8-entry call, taken. All nine of a
 channel's own, initialised, is INVALID_ARGUMENT once a graphics channel
 exists. About 1 MB of card memory per program channel.
+
+## The card draws a window directly (2026-12-22)
+
+GPUSPIN.EXE on the laptop: its window's surface (640x480 at pitch
+16384, 5760 pages of the full-screen surface) mapped into its channel
+at 0x40_0000_0000, and every frame the card cleared it and drew a
+turning triangle there - no processor copy anywhere but the
+compositor's own staging. 2233 frames in 15004 ms: 148 a second
+against the panel's 165. Each frame is a strict round trip (submit,
+fence, present, wait for the compositor's copy of it), so a frame that
+misses a vblank waits for the next; drawing frame N+1 into a second
+surface while N is copied - a swapchain of two - is what takes it to
+the panel's rate. Sean watched it turn.
+
+The compositor now copies a window's surface only when its damage
+count moved past what it last staged; before, every shown surface was
+copied whole every frame.
