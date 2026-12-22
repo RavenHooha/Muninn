@@ -882,7 +882,213 @@ t.blend.emit(&mut m);
         /// The whole stream, in five movements: ground state, target,
         /// viewport, shaders and vertices, then the draw and the
         /// semaphore ordered behind it.
+        /// One draw, described the way a pipeline and a draw call
+        /// describe it: the target and viewport, the vertex stream's
+        /// stride and the attributes read from it (encoded with
+        /// `attribute`, `ATTRIBUTE_INACTIVE` for the rest), the two
+        /// shaders, the topology, which vertices, and the semaphore
+        /// released behind it. `Triangle` is the boot's fixed case of it.
+        pub struct Draw {
+            pub class_engine: u32,
+            pub target: ClearTarget,
+            /// The target's size: the surface clip.
+            pub width: u32,
+            pub height: u32,
+            /// x, y, width, height, minimum and maximum depth.
+            pub viewport: [f32; 6],
+            pub zero_va: u64,
+            pub vertex_buffer_va: u64,
+            pub vertex_buffer_bytes: u32,
+            pub stride: u32,
+            pub attributes: [u32; ATTRIBUTES],
+            pub vs_va: u64,
+            pub vs_registers: u32,
+            pub vs_prefetch: u32,
+            pub fs_va: u64,
+            pub fs_registers: u32,
+            pub fs_prefetch: u32,
+            /// SET_PRIMITIVE_TOPOLOGY's value and SET_DRAW_CONTROL_A's
+            /// topology field, which number the same shapes differently.
+            pub topology: u32,
+            pub draw_topology: u32,
+            pub first_vertex: u32,
+            pub vertex_count: u32,
+            pub semaphore_va: u64,
+            pub payload: u32,
+        }
+
+        /// `NVC797_SET_VERTEX_ATTRIBUTE_A` for an active attribute on
+        /// stream 0: its byte offset in the vertex (bits 20:7), its
+        /// component widths (26:21) and numerical type (29:27), values
+        /// from `clc797.h`.
+        pub const fn attribute(offset: u32, widths: u32, numerical: u32) -> u32 {
+            (offset << 7) | (widths << 21) | (numerical << 27)
+        }
+        pub const WIDTHS_R32_G32_B32_A32: u32 = 0x01;
+        pub const WIDTHS_R32_G32_B32: u32 = 0x02;
+        pub const WIDTHS_R32_G32: u32 = 0x04;
+        pub const WIDTHS_R32: u32 = 0x12;
+        pub const WIDTHS_A8B8G8R8: u32 = 0x2f;
+        pub const NUM_UNORM: u32 = 0x02;
+        pub const NUM_FLOAT: u32 = 0x07;
+        /// SET_PRIMITIVE_TOPOLOGY and SET_DRAW_CONTROL_A's topology, by
+        /// shape: points, lines, line strip, triangles, strip, fan.
+        pub const TOPOLOGY_POINTS: (u32, u32) = (1, 0);
+        pub const TOPOLOGY_LINES: (u32, u32) = (2, 1);
+        pub const TOPOLOGY_LINE_STRIP: (u32, u32) = (3, 3);
+        pub const TOPOLOGY_TRIANGLES: (u32, u32) = (4, 4);
+        pub const TOPOLOGY_TRIANGLE_STRIP: (u32, u32) = (5, 5);
+        pub const TOPOLOGY_TRIANGLE_FAN: (u32, u32) = (6, 6);
+        /// SET_DRAW_CONTROL_A's INSTANCE_ITERATE, bit 9.
+        const INSTANCE_ITERATE: u32 = 1 << 9;
+        /// SET_VERTEX_STREAM_A_FORMAT's ENABLE, bit 12, beside the
+        /// stride in 11:0.
+        const STREAM_ENABLE: u32 = 1 << 12;
+
+        /// The boot's triangle: the general draw with three vertices of
+        /// one vec3, the target's whole extent, depth zero to one.
         pub fn stream(t: &Triangle) -> ::alloc::vec::Vec<u32> {
+            let mut attributes = [ATTRIBUTE_INACTIVE; ATTRIBUTES];
+            attributes[0] = ATTRIBUTE_VEC3_FLOAT;
+            draw_stream(&Draw {
+                class_engine: t.class_engine,
+                target: ClearTarget { va: t.target.va, pitch: t.target.pitch,
+                                      height: t.target.height },
+                width: t.width,
+                height: t.height,
+                viewport: [0.0, 0.0, t.width as f32, t.height as f32, 0.0, 1.0],
+                zero_va: t.zero_va,
+                vertex_buffer_va: t.vertex_buffer_va,
+                vertex_buffer_bytes: t.vertex_bytes,
+                stride: STREAM_VEC3 & 0xfff,
+                attributes,
+                vs_va: t.vs_va,
+                vs_registers: t.vs_registers,
+                vs_prefetch: t.vs_prefetch,
+                fs_va: t.fs_va,
+                fs_registers: t.fs_registers,
+                fs_prefetch: t.fs_prefetch,
+                topology: TRIANGLELIST,
+                draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
+                first_vertex: 0,
+                vertex_count: 3,
+                semaphore_va: t.semaphore_va,
+                payload: t.payload,
+            })
+        }
+
+        /// The whole stream for one draw, in five movements: ground
+        /// state, target, viewport, shaders and vertices, then the draw
+        /// and the semaphore ordered behind it.
+        pub fn draw_stream(t: &Draw) -> ::alloc::vec::Vec<u32> {
+            let mut w: ::alloc::vec::Vec<u32> =
+                ::alloc::vec::Vec::with_capacity(192);
+            let mut m = |method: u32, data: &[u32]| {
+                w.push(header(method, data.len() as u32, GR_SUBCHANNEL));
+                w.extend_from_slice(data);
+            };
+
+            // ---- the ground ------------------------------------------
+            m(SET_OBJECT, &[t.class_engine]);
+            m(CHECK_SPH_VERSION, &[SPH_VERSION]);
+            m(SET_RENDER_ENABLE_C, &[1]);
+            m(GR_SET_RENDER_ENABLE_OVERRIDE, &[GR_OVERRIDE_ALWAYS]);
+            m(SET_WINDOW_ORIGIN, &[0]);
+            m(SET_WINDOW_OFFSET_X, &[0, 0]);
+            m(SET_VIEWPORT_PIXEL, &[0]);
+            m(SET_VIEWPORT_SCALE_OFFSET, &[1]);
+            m(SET_VIEWPORT_CLIP_CONTROL, &[VIEWPORT_CLIP_CONTROL]);
+            m(SET_PRIMITIVE_TOPOLOGY_CONTROL, &[1]);
+            m(SET_CT_MRT_ENABLE, &[1]);
+            m(SET_ANTI_ALIAS_ENABLE, &[1]);
+            m(GR_SET_ANTI_ALIAS, &[0]);
+            m(SET_SHADER_LOCAL_MEMORY_WINDOW, &[LOCAL_MEMORY_WINDOW]);
+            m(SET_ATTRIBUTE_DEFAULT, &[ATTRIBUTE_DEFAULT]);
+            m(SET_VERTEX_STREAM_SUBSTITUTE_A,
+              &[(t.zero_va >> 32) as u32, t.zero_va as u32]);
+            for i in 0..16u32 {
+                m(SET_SCISSOR_ENABLE + i * SCISSOR_STRIDE, &[0]);
+            }
+            for s in 1..STREAMS as u32 {
+                m(SET_VERTEX_STREAM_A_FORMAT + s * STREAM_STRIDE, &[0]);
+            }
+
+            // ---- the target ------------------------------------------
+            m(SET_BLEND, &[0]);
+            m(GR_SET_SURFACE_CLIP,
+              &[t.width << 16, t.height << 16]);
+            m(GR_SET_CT_SELECT, &[1]);
+            m(GR_SET_COLOR_TARGET,
+              &[(t.target.va >> 32) as u32 & 0xff,
+                t.target.va as u32,
+                t.target.pitch,
+                t.target.height,
+                GR_FORMAT_A8R8G8B8,
+                GR_LAYOUT_PITCH,
+                1, 0, 0]);
+            m(GR_SET_ZT_SELECT, &[0]);
+
+            // ---- the viewport ----------------------------------------
+            let [vx, vy, vw, vh, near, far] = t.viewport;
+            let (half_w, half_h) = (vw / 2.0, vh / 2.0);
+            m(SET_VIEWPORT_SCALE_X,
+              &[half_w.to_bits(), half_h.to_bits(), (far - near).to_bits(),
+                (vx + half_w).to_bits(), (vy + half_h).to_bits(),
+                near.to_bits()]);
+            m(SET_VIEWPORT_CLIP_HORIZONTAL,
+              &[(vx as u32) | ((vw as u32) << 16),
+                (vy as u32) | ((vh as u32) << 16),
+                near.to_bits(), far.to_bits()]);
+
+            // ---- the shaders -----------------------------------------
+            //
+            // The three stages between vertex and pixel, explicitly
+            // off - the reference stream disables them rather than
+            // trusting any context's defaults, and so does this one.
+            // The word is the type in bits 7:4 with enable clear.
+            for slot in [2u32, 3, 4] {
+                m(SET_PIPELINE_SHADER + slot * PIPELINE_STRIDE,
+                  &[slot << 4]);
+            }
+            for (slot, binding, va, registers, prefetch) in [
+                (VERTEX_SLOT, VERTEX_BINDING, t.vs_va, t.vs_registers,
+                 t.vs_prefetch),
+                (PIXEL_SLOT, PIXEL_BINDING, t.fs_va, t.fs_registers,
+                 t.fs_prefetch),
+            ] {
+                m(SET_PIPELINE_SHADER + slot * PIPELINE_STRIDE,
+                  &[1 | (slot << 4)]);
+                m(PIPELINE_REGISTER_COUNT_AT + slot * PIPELINE_STRIDE,
+                  &[registers, binding,
+                    (va >> 32) as u32 & 0xff, va as u32, prefetch]);
+            }
+
+            // ---- the vertices ----------------------------------------
+            m(SET_VERTEX_ATTRIBUTE_A, &t.attributes);
+            m(SET_VERTEX_STREAM_A_FORMAT,
+              &[(t.stride & 0xfff) | STREAM_ENABLE,
+                (t.vertex_buffer_va >> 32) as u32,
+                t.vertex_buffer_va as u32]);
+            m(SET_VERTEX_STREAM_SIZE_A, &[0, t.vertex_buffer_bytes]);
+            m(SET_VERTEX_STREAM_INSTANCE_A, &[0]);
+            m(SET_VERTEX_STREAM_A_FREQUENCY, &[1]);
+
+            // ---- the draw, and the word that proves it retired -------
+            m(SET_PRIMITIVE_TOPOLOGY, &[t.topology]);
+            m(SET_DRAW_CONTROL_A, &[t.draw_topology | INSTANCE_ITERATE, 1]);
+            m(DRAW_VERTEX_ARRAY_BEGIN_END_A, &[t.first_vertex, t.vertex_count]);
+            m(GR_REPORT_SEMAPHORE_A,
+              &[(t.semaphore_va >> 32) as u32 & 0xff,
+                t.semaphore_va as u32,
+                t.payload,
+                GR_REPORT_D_RELEASE_ONE_WORD]);
+            w
+        }
+
+        /// The stream as it was before `Draw` - kept only to prove the
+        /// refactor changed no word of the boot's triangle.
+        #[cfg(test)]
+        fn old_stream(t: &Triangle) -> ::alloc::vec::Vec<u32> {
             let mut w: ::alloc::vec::Vec<u32> =
                 ::alloc::vec::Vec::with_capacity(192);
             let mut m = |method: u32, data: &[u32]| {
@@ -985,6 +1191,30 @@ t.blend.emit(&mut m);
                 t.payload,
                 GR_REPORT_D_RELEASE_ONE_WORD]);
             w
+        }
+
+        #[cfg(test)]
+        mod same {
+            extern crate std;
+            use super::*;
+
+            #[test]
+            fn the_triangle_is_word_for_word_what_it_was() {
+                for (w, h) in [(256u32, 256u32), (2560, 1440), (640, 480)] {
+                    let t = Triangle {
+                        class_engine: 0xc797,
+                        target: ClearTarget { va: 0x40_0000_1000, pitch: w * 4, height: h },
+                        width: w, height: h,
+                        zero_va: 0x20_0000_0d00,
+                        vertex_buffer_va: 0x20_0000_0c00,
+                        vertex_bytes: 36,
+                        vs_va: 0x60_0000_0000, vs_registers: 24, vs_prefetch: 1,
+                        fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1,
+                        semaphore_va: 0x20_0000_0850, payload: 0xd4a3_0001,
+                    };
+                    std::assert_eq!(stream(&t), old_stream(&t), "{}x{}", w, h);
+                }
+            }
         }
     }
 

@@ -1,0 +1,577 @@
+//! A Vulkan program, written the way any is.
+//!
+//! It knows nothing of Muninn: it loads VULKAN-1.DLL, makes an instance,
+//! a Win32 surface on its window, a device, a swapchain, a pipeline from
+//! SPIR-V, a vertex buffer, and then draws a turning triangle every
+//! frame - acquire, record, submit, present - for ten seconds, and says
+//! how many frames it made. Every call goes through Muninn's Vulkan
+//! driver; nothing here touches the kernel's GPU call directly.
+//!
+//! The shaders are the triangle's own SPIR-V. The driver has no compiler
+//! yet and knows this SPIR-V by sight; any other would be refused.
+//!
+//! Exit codes: 0 ran; 3 no card or no desktop; 10 and up name the call
+//! that failed.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use ash::vk;
+use core::ffi::c_void;
+
+type Handle = *mut c_void;
+
+// ---- the system ---------------------------------------------------------
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetStdHandle(which: u32) -> Handle;
+    fn WriteConsoleA(handle: Handle, buffer: *const u8, to_write: u32,
+                     written: *mut u32, reserved: *mut c_void) -> i32;
+    fn GetTickCount() -> u32;
+    fn ExitProcess(code: u32) -> !;
+    fn GetProcessHeap() -> Handle;
+    fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void;
+    fn HeapFree(heap: Handle, flags: u32, at: *mut c_void) -> i32;
+}
+
+#[repr(C)]
+struct WndClassA {
+    style: u32, proc_: usize, extra_class: i32, extra_window: i32,
+    instance: Handle, icon: Handle, cursor: Handle, background: Handle,
+    menu_name: *const u8, class_name: *const u8,
+}
+
+#[repr(C)]
+struct Msg {
+    window: Handle, message: u32, wparam: usize, lparam: isize,
+    time: u32, x: i32, y: i32, private: u32,
+}
+
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RegisterClassA(class: *const WndClassA) -> u16;
+    fn CreateWindowExA(extended: u32, class_name: *const u8, window_name: *const u8,
+                       style: u32, x: i32, y: i32, width: i32, height: i32,
+                       parent: Handle, menu: Handle, instance: Handle,
+                       param: *mut c_void) -> Handle;
+    fn ShowWindow(window: Handle, how: i32) -> i32;
+    fn PeekMessageA(msg: *mut Msg, window: Handle, first: u32, last: u32, remove: u32) -> i32;
+    fn DispatchMessageA(msg: *const Msg) -> isize;
+    fn DefWindowProcA(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
+    fn PostQuitMessage(code: i32);
+}
+
+// ---- Vulkan, from VULKAN-1.DLL -------------------------------------------
+
+type Cb = *const c_void;
+
+#[link(name = "vulkan-1", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn vkCreateInstance(info: *const vk::InstanceCreateInfo<'_>, cb: Cb, out: *mut vk::Instance) -> vk::Result;
+    fn vkEnumeratePhysicalDevices(i: vk::Instance, n: *mut u32, out: *mut vk::PhysicalDevice) -> vk::Result;
+    fn vkGetPhysicalDeviceProperties(p: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceProperties);
+    fn vkCreateWin32SurfaceKHR(i: vk::Instance, info: *const vk::Win32SurfaceCreateInfoKHR<'_>, cb: Cb,
+                               out: *mut vk::SurfaceKHR) -> vk::Result;
+    fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(p: vk::PhysicalDevice, s: vk::SurfaceKHR,
+                                                 out: *mut vk::SurfaceCapabilitiesKHR) -> vk::Result;
+    fn vkCreateDevice(p: vk::PhysicalDevice, info: *const vk::DeviceCreateInfo<'_>, cb: Cb,
+                      out: *mut vk::Device) -> vk::Result;
+    fn vkGetDeviceQueue(d: vk::Device, family: u32, index: u32, out: *mut vk::Queue);
+    fn vkCreateSwapchainKHR(d: vk::Device, info: *const vk::SwapchainCreateInfoKHR<'_>, cb: Cb,
+                            out: *mut vk::SwapchainKHR) -> vk::Result;
+    fn vkGetSwapchainImagesKHR(d: vk::Device, s: vk::SwapchainKHR, n: *mut u32, out: *mut vk::Image) -> vk::Result;
+    fn vkCreateImageView(d: vk::Device, info: *const vk::ImageViewCreateInfo<'_>, cb: Cb,
+                         out: *mut vk::ImageView) -> vk::Result;
+    fn vkCreateShaderModule(d: vk::Device, info: *const vk::ShaderModuleCreateInfo<'_>, cb: Cb,
+                            out: *mut vk::ShaderModule) -> vk::Result;
+    fn vkCreatePipelineLayout(d: vk::Device, info: *const vk::PipelineLayoutCreateInfo<'_>, cb: Cb,
+                              out: *mut vk::PipelineLayout) -> vk::Result;
+    fn vkCreateGraphicsPipelines(d: vk::Device, cache: vk::PipelineCache, n: u32,
+                                 infos: *const vk::GraphicsPipelineCreateInfo<'_>, cb: Cb,
+                                 out: *mut vk::Pipeline) -> vk::Result;
+    fn vkCreateBuffer(d: vk::Device, info: *const vk::BufferCreateInfo<'_>, cb: Cb, out: *mut vk::Buffer) -> vk::Result;
+    fn vkGetBufferMemoryRequirements(d: vk::Device, b: vk::Buffer, out: *mut vk::MemoryRequirements);
+    fn vkAllocateMemory(d: vk::Device, info: *const vk::MemoryAllocateInfo<'_>, cb: Cb,
+                        out: *mut vk::DeviceMemory) -> vk::Result;
+    fn vkBindBufferMemory(d: vk::Device, b: vk::Buffer, m: vk::DeviceMemory, offset: u64) -> vk::Result;
+    fn vkMapMemory(d: vk::Device, m: vk::DeviceMemory, offset: u64, size: u64, flags: vk::MemoryMapFlags,
+                   out: *mut *mut c_void) -> vk::Result;
+    fn vkCreateCommandPool(d: vk::Device, info: *const vk::CommandPoolCreateInfo<'_>, cb: Cb,
+                           out: *mut vk::CommandPool) -> vk::Result;
+    fn vkAllocateCommandBuffers(d: vk::Device, info: *const vk::CommandBufferAllocateInfo<'_>,
+                                out: *mut vk::CommandBuffer) -> vk::Result;
+    fn vkBeginCommandBuffer(c: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result;
+    fn vkEndCommandBuffer(c: vk::CommandBuffer) -> vk::Result;
+    fn vkCmdBeginRendering(c: vk::CommandBuffer, info: *const vk::RenderingInfo<'_>);
+    fn vkCmdEndRendering(c: vk::CommandBuffer);
+    fn vkCmdBindPipeline(c: vk::CommandBuffer, point: vk::PipelineBindPoint, p: vk::Pipeline);
+    fn vkCmdSetViewport(c: vk::CommandBuffer, first: u32, n: u32, v: *const vk::Viewport);
+    fn vkCmdSetScissor(c: vk::CommandBuffer, first: u32, n: u32, r: *const vk::Rect2D);
+    fn vkCmdBindVertexBuffers(c: vk::CommandBuffer, first: u32, n: u32, b: *const vk::Buffer, o: *const u64);
+    fn vkCmdDraw(c: vk::CommandBuffer, vertices: u32, instances: u32, first: u32, first_instance: u32);
+    fn vkCreateFence(d: vk::Device, info: *const vk::FenceCreateInfo<'_>, cb: Cb, out: *mut vk::Fence) -> vk::Result;
+    fn vkWaitForFences(d: vk::Device, n: u32, f: *const vk::Fence, all: vk::Bool32, timeout: u64) -> vk::Result;
+    fn vkResetFences(d: vk::Device, n: u32, f: *const vk::Fence) -> vk::Result;
+    fn vkCreateSemaphore(d: vk::Device, info: *const vk::SemaphoreCreateInfo<'_>, cb: Cb,
+                         out: *mut vk::Semaphore) -> vk::Result;
+    fn vkAcquireNextImageKHR(d: vk::Device, s: vk::SwapchainKHR, timeout: u64, sem: vk::Semaphore,
+                             fence: vk::Fence, out: *mut u32) -> vk::Result;
+    fn vkQueueSubmit(q: vk::Queue, n: u32, s: *const vk::SubmitInfo<'_>, fence: vk::Fence) -> vk::Result;
+    fn vkQueuePresentKHR(q: vk::Queue, info: *const vk::PresentInfoKHR<'_>) -> vk::Result;
+    fn vkDeviceWaitIdle(d: vk::Device) -> vk::Result;
+    fn vkDestroyDevice(d: vk::Device, cb: Cb);
+}
+
+// ---- the runtime this program brings ---------------------------------------
+
+struct Heap;
+unsafe impl core::alloc::GlobalAlloc for Heap {
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        unsafe { HeapAlloc(GetProcessHeap(), 0, l.size().max(1)) as *mut u8 }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, _: core::alloc::Layout) {
+        unsafe { HeapFree(GetProcessHeap(), 0, at as *mut c_void) };
+    }
+}
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(dst: *mut c_void, value: i32, n: usize) -> *mut c_void {
+    let d = dst as *mut u8;
+    unsafe { for i in 0..n { d.add(i).write_volatile(value as u8); } }
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
+    let (d, s) = (dst as *mut u8, src as *const u8);
+    unsafe { for i in 0..n { d.add(i).write_volatile(s.add(i).read_volatile()); } }
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub static _fltused: i32 = 0;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strlen(s: *const core::ffi::c_char) -> usize {
+    let mut n = 0;
+    unsafe { while s.add(n).read_volatile() != 0 { n += 1; } }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __CxxFrameHandler3() -> ! {
+    unsafe { ExitProcess(103) }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { ExitProcess(101) }
+}
+
+fn say(text: &[u8]) {
+    let mut written = 0u32;
+    unsafe {
+        WriteConsoleA(GetStdHandle(-11i32 as u32), text.as_ptr(), text.len() as u32,
+                      &mut written, core::ptr::null_mut());
+    }
+}
+
+fn number(mut v: u64) {
+    let mut b = [0u8; 20];
+    let mut n = b.len();
+    loop {
+        n -= 1;
+        b[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    say(&b[n..]);
+}
+
+/// A call that must succeed, or the program says which and stops.
+fn check(r: vk::Result, code: u32, what: &[u8]) {
+    if r != vk::Result::SUCCESS {
+        say(b"  WRONG: ");
+        say(what);
+        say(b" returned ");
+        number(r.as_raw() as i64 as u64 & 0xffff_ffff);
+        say(b"\n");
+        unsafe { ExitProcess(code) }
+    }
+}
+
+fn sin(x: f32) -> f32 {
+    const PI: f32 = core::f32::consts::PI;
+    let turns = (x / (2.0 * PI)) as i64 as f32;
+    let mut x = x - turns * 2.0 * PI;
+    if x > PI {
+        x -= 2.0 * PI;
+    } else if x < -PI {
+        x += 2.0 * PI;
+    }
+    let x2 = x * x;
+    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0))))
+}
+
+fn cos(x: f32) -> f32 {
+    sin(x + core::f32::consts::FRAC_PI_2)
+}
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_CHAR: u32 = 0x0102;
+const WM_QUIT: u32 = 0x0012;
+
+extern "win64" fn window_proc(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize {
+    unsafe {
+        match message {
+            WM_CHAR if wparam == b'q' as usize => { PostQuitMessage(0); 0 }
+            WM_DESTROY => { PostQuitMessage(0); 0 }
+            _ => DefWindowProcA(window, message, wparam, lparam),
+        }
+    }
+}
+
+fn pump() -> bool {
+    loop {
+        let mut msg = Msg { window: core::ptr::null_mut(), message: 0, wparam: 0, lparam: 0,
+                            time: 0, x: 0, y: 0, private: 0 };
+        if unsafe { PeekMessageA(&mut msg, core::ptr::null_mut(), 0, 0, 1) } == 0 {
+            return true;
+        }
+        if msg.message == WM_QUIT {
+            return false;
+        }
+        unsafe { DispatchMessageA(&msg) };
+    }
+}
+
+/// SPIR-V is words; a file included as bytes is not aligned for them.
+fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+static VERT: &[u8] = include_bytes!("../../../tools/tridump/capture-2026-12-20/tri.vert.spv");
+static FRAG: &[u8] = include_bytes!("../../../tools/tridump/capture-2026-12-20/tri.frag.spv");
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn start() -> ! {
+    say(b"vktri: a Vulkan program, through Muninn's driver\n");
+    let null = core::ptr::null();
+    unsafe {
+        // The window.
+        let class = WndClassA {
+            style: 0, proc_: window_proc as *const () as usize, extra_class: 0, extra_window: 0,
+            instance: core::ptr::null_mut(), icon: core::ptr::null_mut(),
+            cursor: core::ptr::null_mut(), background: core::ptr::null_mut(),
+            menu_name: core::ptr::null(), class_name: b"MuninnVkTri\0".as_ptr(),
+        };
+        RegisterClassA(&class);
+        let window = CreateWindowExA(0, b"MuninnVkTri\0".as_ptr(), b"Vulkan\0".as_ptr(), 0,
+                                     200, 160, 640, 480, core::ptr::null_mut(),
+                                     core::ptr::null_mut(), core::ptr::null_mut(),
+                                     core::ptr::null_mut());
+        ShowWindow(window, 5);
+        pump();
+
+        // Instance, card, surface.
+        let app = vk::ApplicationInfo {
+            p_application_name: c"vktri".as_ptr(),
+            api_version: vk::make_api_version(0, 1, 3, 0),
+            ..Default::default()
+        };
+        let extensions = [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
+        let info = vk::InstanceCreateInfo {
+            p_application_info: &app,
+            enabled_extension_count: 2,
+            pp_enabled_extension_names: extensions.as_ptr(),
+            ..Default::default()
+        };
+        let mut instance = vk::Instance::null();
+        check(vkCreateInstance(&info, null, &mut instance), 10, b"vkCreateInstance");
+        let mut n = 1u32;
+        let mut physical = vk::PhysicalDevice::null();
+        check(vkEnumeratePhysicalDevices(instance, &mut n, &mut physical), 11,
+              b"vkEnumeratePhysicalDevices");
+        let mut props = vk::PhysicalDeviceProperties::default();
+        vkGetPhysicalDeviceProperties(physical, &mut props);
+        say(b"  the card: ");
+        let name = core::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_bytes();
+        say(name);
+        say(b"\n");
+        let sinfo = vk::Win32SurfaceCreateInfoKHR { hwnd: window as isize, ..Default::default() };
+        let mut surface = vk::SurfaceKHR::null();
+        check(vkCreateWin32SurfaceKHR(instance, &sinfo, null, &mut surface), 12,
+              b"vkCreateWin32SurfaceKHR");
+        let mut caps = vk::SurfaceCapabilitiesKHR::default();
+        check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &mut caps), 13,
+              b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        let extent = caps.current_extent;
+
+        // Device and queue.
+        let priority = [1.0f32];
+        let qinfo = vk::DeviceQueueCreateInfo {
+            queue_family_index: 0, queue_count: 1, p_queue_priorities: priority.as_ptr(),
+            ..Default::default()
+        };
+        let mut v13 = vk::PhysicalDeviceVulkan13Features { dynamic_rendering: vk::TRUE, ..Default::default() };
+        let dext = [c"VK_KHR_swapchain".as_ptr()];
+        let dinfo = vk::DeviceCreateInfo {
+            p_next: &mut v13 as *mut _ as *const c_void,
+            queue_create_info_count: 1, p_queue_create_infos: &qinfo,
+            enabled_extension_count: 1, pp_enabled_extension_names: dext.as_ptr(),
+            ..Default::default()
+        };
+        let mut device = vk::Device::null();
+        let r = vkCreateDevice(physical, &dinfo, null, &mut device);
+        if r == vk::Result::ERROR_INITIALIZATION_FAILED {
+            say(b"  no device - no card here, or no desktop on it.\n");
+            ExitProcess(3);
+        }
+        check(r, 14, b"vkCreateDevice");
+        let mut queue = vk::Queue::null();
+        vkGetDeviceQueue(device, 0, 0, &mut queue);
+
+        // The swapchain, and a view of each image.
+        let scinfo = vk::SwapchainCreateInfoKHR {
+            surface, min_image_count: 2, image_format: vk::Format::B8G8R8A8_UNORM,
+            image_color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR, image_extent: extent,
+            image_array_layers: 1, image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            image_sharing_mode: vk::SharingMode::EXCLUSIVE,
+            pre_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
+            composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
+            present_mode: vk::PresentModeKHR::FIFO, clipped: vk::TRUE,
+            ..Default::default()
+        };
+        let mut swapchain = vk::SwapchainKHR::null();
+        let r = vkCreateSwapchainKHR(device, &scinfo, null, &mut swapchain);
+        if r == vk::Result::ERROR_SURFACE_LOST_KHR {
+            say(b"  no swapchain - the window is not on a desktop here.\n");
+            ExitProcess(3);
+        }
+        check(r, 15, b"vkCreateSwapchainKHR");
+        let mut count = 0u32;
+        check(vkGetSwapchainImagesKHR(device, swapchain, &mut count, core::ptr::null_mut()), 16,
+              b"vkGetSwapchainImagesKHR");
+        let mut images = alloc::vec![vk::Image::null(); count as usize];
+        check(vkGetSwapchainImagesKHR(device, swapchain, &mut count, images.as_mut_ptr()), 16,
+              b"vkGetSwapchainImagesKHR");
+        let mut views = Vec::new();
+        for image in &images {
+            let vinfo = vk::ImageViewCreateInfo {
+                image: *image, view_type: vk::ImageViewType::TYPE_2D,
+                format: vk::Format::B8G8R8A8_UNORM,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1,
+                    base_array_layer: 0, layer_count: 1,
+                },
+                ..Default::default()
+            };
+            let mut view = vk::ImageView::null();
+            check(vkCreateImageView(device, &vinfo, null, &mut view), 17, b"vkCreateImageView");
+            views.push(view);
+        }
+        say(b"  a swapchain of ");
+        number(count as u64);
+        say(b" images, ");
+        number(extent.width as u64);
+        say(b"x");
+        number(extent.height as u64);
+        say(b"\n");
+
+        // The pipeline, from SPIR-V.
+        let (vcode, fcode) = (words(VERT), words(FRAG));
+        let mut vmod = vk::ShaderModule::null();
+        let mut fmod = vk::ShaderModule::null();
+        check(vkCreateShaderModule(device, &vk::ShaderModuleCreateInfo {
+            code_size: VERT.len(), p_code: vcode.as_ptr(), ..Default::default() }, null, &mut vmod),
+              18, b"vkCreateShaderModule (vertex)");
+        check(vkCreateShaderModule(device, &vk::ShaderModuleCreateInfo {
+            code_size: FRAG.len(), p_code: fcode.as_ptr(), ..Default::default() }, null, &mut fmod),
+              18, b"vkCreateShaderModule (fragment)");
+        let mut layout = vk::PipelineLayout::null();
+        check(vkCreatePipelineLayout(device, &vk::PipelineLayoutCreateInfo::default(), null,
+                                     &mut layout), 19, b"vkCreatePipelineLayout");
+        let stages = [
+            vk::PipelineShaderStageCreateInfo {
+                stage: vk::ShaderStageFlags::VERTEX, module: vmod, p_name: c"main".as_ptr(),
+                ..Default::default()
+            },
+            vk::PipelineShaderStageCreateInfo {
+                stage: vk::ShaderStageFlags::FRAGMENT, module: fmod, p_name: c"main".as_ptr(),
+                ..Default::default()
+            },
+        ];
+        let binding = vk::VertexInputBindingDescription {
+            binding: 0, stride: 12, input_rate: vk::VertexInputRate::VERTEX,
+        };
+        let attribute = vk::VertexInputAttributeDescription {
+            location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0,
+        };
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo {
+            vertex_binding_description_count: 1, p_vertex_binding_descriptions: &binding,
+            vertex_attribute_description_count: 1, p_vertex_attribute_descriptions: &attribute,
+            ..Default::default()
+        };
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo {
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST, ..Default::default()
+        };
+        let viewport_state = vk::PipelineViewportStateCreateInfo {
+            viewport_count: 1, scissor_count: 1, ..Default::default()
+        };
+        let raster = vk::PipelineRasterizationStateCreateInfo {
+            polygon_mode: vk::PolygonMode::FILL, cull_mode: vk::CullModeFlags::NONE,
+            line_width: 1.0, ..Default::default()
+        };
+        let multisample = vk::PipelineMultisampleStateCreateInfo {
+            rasterization_samples: vk::SampleCountFlags::TYPE_1, ..Default::default()
+        };
+        let blend_attachment = vk::PipelineColorBlendAttachmentState {
+            color_write_mask: vk::ColorComponentFlags::RGBA, ..Default::default()
+        };
+        let blend = vk::PipelineColorBlendStateCreateInfo {
+            attachment_count: 1, p_attachments: &blend_attachment, ..Default::default()
+        };
+        let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state = vk::PipelineDynamicStateCreateInfo {
+            dynamic_state_count: 2, p_dynamic_states: dynamic.as_ptr(), ..Default::default()
+        };
+        let format = vk::Format::B8G8R8A8_UNORM;
+        let mut rendering = vk::PipelineRenderingCreateInfo {
+            color_attachment_count: 1, p_color_attachment_formats: &format, ..Default::default()
+        };
+        let pinfo = vk::GraphicsPipelineCreateInfo {
+            p_next: &mut rendering as *mut _ as *const c_void,
+            stage_count: 2, p_stages: stages.as_ptr(),
+            p_vertex_input_state: &vertex_input, p_input_assembly_state: &assembly,
+            p_viewport_state: &viewport_state, p_rasterization_state: &raster,
+            p_multisample_state: &multisample, p_color_blend_state: &blend,
+            p_dynamic_state: &dynamic_state, layout,
+            ..Default::default()
+        };
+        let mut pipeline = vk::Pipeline::null();
+        check(vkCreateGraphicsPipelines(device, vk::PipelineCache::null(), 1, &pinfo, null,
+                                        &mut pipeline), 20, b"vkCreateGraphicsPipelines");
+
+        // The vertex buffer, in memory both sides see.
+        let mut vb = vk::Buffer::null();
+        check(vkCreateBuffer(device, &vk::BufferCreateInfo {
+            size: 36, usage: vk::BufferUsageFlags::VERTEX_BUFFER, ..Default::default() }, null, &mut vb),
+              21, b"vkCreateBuffer");
+        let mut req = vk::MemoryRequirements::default();
+        vkGetBufferMemoryRequirements(device, vb, &mut req);
+        let mut memory = vk::DeviceMemory::null();
+        check(vkAllocateMemory(device, &vk::MemoryAllocateInfo {
+            allocation_size: req.size, memory_type_index: 0, ..Default::default() }, null, &mut memory),
+              22, b"vkAllocateMemory");
+        check(vkBindBufferMemory(device, vb, memory, 0), 23, b"vkBindBufferMemory");
+        let mut mapped: *mut c_void = core::ptr::null_mut();
+        check(vkMapMemory(device, memory, 0, 36, vk::MemoryMapFlags::empty(), &mut mapped), 24,
+              b"vkMapMemory");
+        let verts = mapped as *mut f32;
+
+        // A command buffer, a fence, a semaphore.
+        let mut pool = vk::CommandPool::null();
+        check(vkCreateCommandPool(device, &vk::CommandPoolCreateInfo::default(), null, &mut pool),
+              25, b"vkCreateCommandPool");
+        let mut cmd = vk::CommandBuffer::null();
+        check(vkAllocateCommandBuffers(device, &vk::CommandBufferAllocateInfo {
+            command_pool: pool, level: vk::CommandBufferLevel::PRIMARY, command_buffer_count: 1,
+            ..Default::default() }, &mut cmd), 26, b"vkAllocateCommandBuffers");
+        let mut fence = vk::Fence::null();
+        check(vkCreateFence(device, &vk::FenceCreateInfo {
+            flags: vk::FenceCreateFlags::SIGNALED, ..Default::default() }, null, &mut fence),
+              27, b"vkCreateFence");
+        let mut ready = vk::Semaphore::null();
+        check(vkCreateSemaphore(device, &vk::SemaphoreCreateInfo::default(), null, &mut ready),
+              28, b"vkCreateSemaphore");
+
+        say(b"  drawing for ten seconds - q or the close box ends it sooner\n");
+        let began = GetTickCount();
+        let aspect = extent.height as f32 / extent.width as f32;
+        let mut frames = 0u64;
+        loop {
+            let ms = GetTickCount().wrapping_sub(began);
+            if ms > 10_000 || !pump() {
+                break;
+            }
+            check(vkWaitForFences(device, 1, &fence, vk::TRUE, u64::MAX), 30, b"vkWaitForFences");
+            check(vkResetFences(device, 1, &fence), 31, b"vkResetFences");
+            let mut index = 0u32;
+            check(vkAcquireNextImageKHR(device, swapchain, u64::MAX, ready, vk::Fence::null(),
+                                        &mut index), 32, b"vkAcquireNextImageKHR");
+
+            // The triangle turns once every three seconds.
+            let angle = ms as f32 * (2.0 * core::f32::consts::PI / 3000.0);
+            for corner in 0..3 {
+                let a = angle + corner as f32 * (2.0 * core::f32::consts::PI / 3.0);
+                *verts.add(corner * 3) = 0.7 * cos(a) * aspect;
+                *verts.add(corner * 3 + 1) = 0.7 * sin(a);
+                *verts.add(corner * 3 + 2) = 0.0;
+            }
+
+            check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 33,
+                  b"vkBeginCommandBuffer");
+            let attachment = vk::RenderingAttachmentInfo {
+                image_view: views[index as usize],
+                image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                load_op: vk::AttachmentLoadOp::CLEAR,
+                store_op: vk::AttachmentStoreOp::STORE,
+                clear_value: vk::ClearValue {
+                    color: vk::ClearColorValue { float32: [0.05, 0.07, 0.16, 1.0] },
+                },
+                ..Default::default()
+            };
+            let rinfo = vk::RenderingInfo {
+                render_area: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent },
+                layer_count: 1, color_attachment_count: 1, p_color_attachments: &attachment,
+                ..Default::default()
+            };
+            vkCmdBeginRendering(cmd, &rinfo);
+            vkCmdBindPipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            let viewport = vk::Viewport {
+                x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32,
+                min_depth: 0.0, max_depth: 1.0,
+            };
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &rinfo.render_area);
+            let offset = 0u64;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &offset);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+            check(vkEndCommandBuffer(cmd), 34, b"vkEndCommandBuffer");
+
+            let stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            let submit = vk::SubmitInfo {
+                wait_semaphore_count: 1, p_wait_semaphores: &ready, p_wait_dst_stage_mask: &stage,
+                command_buffer_count: 1, p_command_buffers: &cmd,
+                ..Default::default()
+            };
+            check(vkQueueSubmit(queue, 1, &submit, fence), 35, b"vkQueueSubmit");
+            let present = vk::PresentInfoKHR {
+                swapchain_count: 1, p_swapchains: &swapchain, p_image_indices: &index,
+                ..Default::default()
+            };
+            check(vkQueuePresentKHR(queue, &present), 36, b"vkQueuePresentKHR");
+            frames += 1;
+        }
+        let ms = GetTickCount().wrapping_sub(began).max(1) as u64;
+        let _ = vkDeviceWaitIdle(device);
+        say(b"  ");
+        number(frames);
+        say(b" frames in ");
+        number(ms);
+        say(b" ms - ");
+        number(frames * 1000 / ms);
+        say(b" a second, through Vulkan\n");
+        vkDestroyDevice(device, null);
+        ExitProcess(0)
+    }
+}

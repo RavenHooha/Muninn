@@ -1,0 +1,23 @@
+[package]
+name = "vulkan"
+version = "0.1.0"
+edition = "2021"
+
+# VULKAN-1.DLL on the volume: the name every Vulkan program loads, and
+# DXVK through it.
+[lib]
+name = "vulkan_1"
+crate-type = ["cdylib"]
+
+[dependencies]
+nvpush = { path = "../nvpush" }
+# The Vulkan headers in Rust form, generated from vk.xml (MIT/Apache):
+# the structure layouts the API is made of, not a driver.
+ash = { version = "0.38", default-features = false }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]
