@@ -62,6 +62,7 @@ pub mod gdt;
 pub mod gpuvm;
 pub mod gsp;
 pub mod hda;
+mod hang;
 pub mod heap;
 pub mod hpet;
 pub mod interrupts;
@@ -4640,6 +4641,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     shell_pipeline();
     modern_imports();
     locks_and_waits();
+    a_program_that_stops_answering();
     a_large_file();
     waiting_gives_up_the_core();
     a_stack_walk();
@@ -6191,6 +6193,151 @@ fn locks_and_waits() {
             // objects and joins, 70-80 the runtime and the display.
             serial_println!("  it exited with {}", other);
             check::record(CHECK, false, "a lock, a wait or a DXVK import answered wrongly");
+        }
+    }
+}
+
+/// A program that stops answering, reported and stopped; a process that
+/// ends with its threads still running; and the rest of a thread's life.
+///
+/// `HANGTEST.EXE` parks four threads four ways - an event nobody sets, a
+/// condition variable nobody wakes, a spin, a join - which is the shape
+/// Direct3D's test program had on the laptop the boot it hung inside its
+/// libraries and left nothing to say where. The report has to find every
+/// thread, name what each is waiting for, and walk their stacks up out
+/// of the shim; then the process has to end whole, every thread of it,
+/// with its memory handed back only after the last has gone.
+///
+/// The counts are floors rather than exact numbers, because a spinning
+/// thread can be caught between ticks and a waiting one between waits;
+/// what each floor rules out is the report having said nothing.
+fn a_program_that_stops_answering() {
+    serial_println!("");
+    serial_println!("  ---- a program that stops answering ----");
+    const PROGRAM: &str = "HANGTEST.EXE";
+    const REPORTED: &str = "a stuck program is reported, thread by thread";
+    const STOPPED: &str = "a stuck program is stopped, every thread of it";
+    const WHOLE: &str = "a process ends as a whole, its threads with it";
+    const LIFE: &str = "threads start suspended, suspend, close and run out properly";
+    if crate::vfs::read(PROGRAM).is_none() {
+        for name in [REPORTED, STOPPED, WHOLE, LIFE] {
+            check::absent(name, "HANGTEST.EXE is not on this disk");
+        }
+        return;
+    }
+    // The timer, which the boot keeps disarmed except where a check needs
+    // it - and this one does: a thread spinning in ring 3 makes no system
+    // call, so only a timer tick takes its core back, and on the one core
+    // the checks run on, the core it would keep is this check's.
+    apic::rearm();
+    x86_64::instructions::interrupts::enable();
+    stuck_programs(PROGRAM, REPORTED, STOPPED, WHOLE, LIFE);
+    x86_64::instructions::interrupts::disable();
+    apic::disarm();
+}
+
+fn stuck_programs(program: &str, reported: &'static str, stopped: &'static str,
+                  whole: &'static str, life: &'static str) {
+    let wait_for = |slot: thread::Handle, ms: u64| -> bool {
+        let began = time::cycles();
+        while !thread::finished(slot) {
+            if time::ms_since(began) > ms {
+                return false;
+            }
+            thread::arm(thread::Wait::Until(time::cycles() + time::ms(5)));
+            thread::sleep();
+            thread::disarm();
+        }
+        true
+    };
+
+    match unsafe { user::spawn_process(program, "HANGTEST.EXE hang") } {
+        None => {
+            check::record(reported, false, "it would not start");
+            check::record(stopped, false, "it would not start");
+        }
+        Some(slot) => {
+            // Settled: four threads, three of them seen waiting.
+            let began = time::cycles();
+            let settled = loop {
+                let seen = crate::process::with_running(slot, |p| {
+                    let threads = thread::threads_of(p);
+                    let waiting = threads.iter()
+                        .filter(|g| g.waiting.is_some() || g.last_wait.is_some())
+                        .count();
+                    (threads.len(), waiting)
+                });
+                if matches!(seen, Some((t, w)) if t >= 4 && w >= 3) {
+                    break true;
+                }
+                if time::ms_since(began) > 10_000 {
+                    break false;
+                }
+                thread::arm(thread::Wait::Until(time::cycles() + time::ms(20)));
+                thread::sleep();
+                thread::disarm();
+            };
+            let found = crate::process::with_running(slot, crate::hang::report);
+            serial_println!("  report: {:?}", found);
+            match found {
+                Some(f) if settled && f.threads >= 4 && f.waiting >= 3 && f.in_calls >= 3
+                    && f.walked >= 3 =>
+                    check::record(reported, true,
+                        "four threads, each wait named, each stack walked out of the shim"),
+                Some(_) if !settled =>
+                    check::record(reported, false, "its threads never all started and waited"),
+                Some(_) => check::record(reported, false,
+                    "a thread's wait or stack went unreported - the counts above say which"),
+                None => check::record(reported, false, "it had ended before it was asked"),
+            }
+
+            crate::process::with_running(slot, |p| p.end(user::KILLED));
+            if !wait_for(slot, 5000) {
+                check::record(stopped, false, "it was still running five seconds after its end");
+            } else if thread::status(slot) != user::KILLED {
+                serial_println!("  it ended with {:#x}", thread::status(slot));
+                check::record(stopped, false, "it ended, but not because it was stopped");
+            } else {
+                check::record(stopped, true,
+                    "the spinner, the sleepers and the joiner all left, then its memory went back");
+            }
+        }
+    }
+
+    match unsafe { user::spawn_process(program, "HANGTEST.EXE exit") } {
+        None => check::record(whole, false, "it would not start"),
+        Some(slot) => {
+            if !wait_for(slot, 10_000) {
+                check::record(whole, false, "it did not end within ten seconds of starting");
+            } else if thread::status(slot) != 7 {
+                serial_println!("  it ended with {:#x}", thread::status(slot));
+                check::record(whole, false, "it did not end with what it passed to ExitProcess");
+            } else {
+                check::record(whole, true,
+                    "ExitProcess with three threads still running ended all three first");
+            }
+        }
+    }
+
+    match unsafe { user::spawn_process(program, "HANGTEST.EXE life") } {
+        None => check::record(life, false, "it would not start"),
+        Some(slot) => {
+            if !wait_for(slot, 60_000) {
+                check::record(life, false, "it did not finish within a minute");
+            } else {
+                match thread::status(slot) {
+                    0 => check::record(life, true,
+                        "held until resumed, counts as documented, handles kept apart, \
+                         a refusal that was a refusal"),
+                    other => {
+                        // 50s suspension, 60s suspending a running one,
+                        // 70s handles, 80s running out - the program
+                        // prints which.
+                        serial_println!("  it exited with {}", other);
+                        check::record(life, false, "an answer about a thread's life was wrong");
+                    }
+                }
+            }
         }
     }
 }

@@ -282,6 +282,7 @@ fn build_programs(root: &Path) {
         ("faulter.exe", "userland/faulter"),
         ("crttest.exe", "userland/crttest"),
         ("synctest.exe", "userland/synctest"),
+        ("hangtest.exe", "userland/hangtest"),
     ] {
         // "cargo" off PATH rather than $CARGO: the latter is the real
         // binary, which rejects `+nightly` because toolchain selection is
@@ -361,7 +362,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 59] = [
+    let items: [(&str, PathBuf); 60] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -398,6 +399,7 @@ fn report_artifacts(root: &Path) {
         ("PIPETEST.EXE", root.join("userland/pipetest/target/x86_64-pc-windows-msvc/release/pipetest.exe")),
         ("MODERN.EXE", root.join("userland/modern/target/x86_64-pc-windows-msvc/release/modern.exe")),
         ("SYNCTEST.EXE", root.join("userland/synctest/target/x86_64-pc-windows-msvc/release/synctest.exe")),
+        ("HANGTEST.EXE", root.join("userland/hangtest/target/x86_64-pc-windows-msvc/release/hangtest.exe")),
         ("WINDOWT.EXE", root.join("userland/windowtest/target/x86_64-pc-windows-msvc/release/windowtest.exe")),
         ("GDITEST.EXE", root.join("userland/gditest/target/x86_64-pc-windows-msvc/release/gditest.exe")),
         ("DLGTEST.EXE", root.join("userland/dlgtest/target/x86_64-pc-windows-msvc/release/dlgtest.exe")),

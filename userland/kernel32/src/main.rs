@@ -74,6 +74,7 @@ const SYS_SIZE: u64 = 8;
 const SYS_SEEK: u64 = 9;
 const SYS_YIELD: u64 = 2;
 const SYS_SPAWN: u64 = 10;
+const SYS_SUSPEND: u64 = 61;
 const SYS_JOINED: u64 = 11;
 const SYS_LEAVE: u64 = 12;
 const SYS_RUN: u64 = 13;
@@ -770,10 +771,44 @@ pub extern "win64" fn GetFileSize(handle: Handle, high: *mut u32) -> u32 {
     if n == REFUSED { u32::MAX } else { n as u32 }
 }
 
+/// A thread, or a process - which here is its first thread: the
+/// kernel's handle for it, which fits in twenty-four bits, under a mark
+/// of its own.
+///
+/// They were the kernel's handle plus one, with no mark - the same small
+/// numbers the kernel uses for open files. So `CloseHandle` on a thread,
+/// which every program that starts one does, fell through to closing a
+/// file: whichever file had that number, in whichever program had opened
+/// it. Marked, a thread is never mistaken for anything else.
+///
+/// Ids are not handles and stay the kernel's handle plus one, so that no
+/// thread is id zero.
+const THREAD_MARK: usize = 0x5400_0000;
+
+/// The handle a program is given for a kernel thread.
+fn thread_handle(which: u64) -> Handle {
+    (THREAD_MARK | (which as usize & 0x00FF_FFFF)) as Handle
+}
+
+/// The kernel thread behind a thread or process handle, or `None` if it
+/// is not one. The pseudo-handles for this thread and this process are
+/// not: they mean "me", and the callers that accept them say so.
+pub fn thread_of(handle: Handle) -> Option<u64> {
+    let h = handle as usize;
+    (h & 0xFF00_0000 == THREAD_MARK).then_some((h & 0x00FF_FFFF) as u64)
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     let h = handle as u64;
     if h == HANDLE_STDOUT || h == HANDLE_STDERR {
+        return 1;
+    }
+    // A thread or a process holds nothing a handle could release - the
+    // kernel recycles a finished thread's slot itself - and the
+    // pseudo-handles for this thread and this process are not closed on
+    // Windows either.
+    if thread_of(handle).is_some() || h == u64::MAX || h == u64::MAX - 1 {
         return 1;
     }
     // A handle here is a small number with a mark in its high byte
@@ -1438,11 +1473,29 @@ pub extern "win64" fn Sleep(ms: u32) {
         unsafe { call(SYS_YIELD, 0, 0, 0) };
         return;
     }
-    // The kernel works out the deadline, because it knows what a
+    // The kernel works out each deadline, because it knows what a
     // millisecond is in cycles on this machine and this does not - the
     // three-million figure this used was a guess that is wrong on every
     // processor but one.
-    unsafe { call(SYS_REST, 1, ms as u64, 0) };
+    //
+    // Until the whole of it has passed, asked again for what is left.
+    // One rest is not always the whole sleep: a core with nothing else
+    // to run hands itself straight back to the sleeper rather than
+    // stopping, and this returned at once - a thread that slept to let
+    // another run had not slept at all. Looping here rather than in the
+    // kernel keeps each trip short, and between them the program is in
+    // ring 3 with interrupts on, so a long sleep never holds a core's
+    // interrupts off.
+    let per_ms = (clock_hz() / 1000).max(1);
+    let until = unsafe { call(SYS_UPTIME, 0, 0, 0) } + ms as u64 * per_ms;
+    loop {
+        let now = unsafe { call(SYS_UPTIME, 0, 0, 0) };
+        if now >= until {
+            return;
+        }
+        let left = ((until - now) / per_ms).max(1);
+        unsafe { call(SYS_REST, 1, left, 0) };
+    }
 }
 
 /// Lets another thread run, without claiming to have slept.
@@ -1661,6 +1714,7 @@ pub unsafe extern "win64" fn CreateThread(
         return core::ptr::null_mut();
     }
     let Some(slot) = claim_start() else {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
         return core::ptr::null_mut();
     };
     unsafe {
@@ -1682,22 +1736,31 @@ pub unsafe extern "win64" fn CreateThread(
         stack_size.max(loader::image_stack_reserve())
     };
 
+    // Created suspended, if asked: the kernel holds it before its
+    // first instruction until `ResumeThread`. winpthreads, which DXVK is
+    // built with, creates every thread this way and fills in what the
+    // thread will read in between - so a thread that started anyway
+    // read it half written.
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    let suspended = (flags & CREATE_SUSPENDED != 0) as u64;
+
     // The kernel starts it at `muninn_thread` with the slot, not at the
     // program's routine with its parameter, because of the argument
     // register mismatch described above.
     let which = unsafe {
-        call(SYS_SPAWN, muninn_thread as usize as u64, slot as u64, stack)
+        call_four(SYS_SPAWN, muninn_thread as usize as u64, slot as u64, stack, suspended)
     };
     if which == REFUSED {
         // Nothing will ever read that slot, so nothing else would ever
         // give it back.
         release_start(slot);
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
         return core::ptr::null_mut();
     }
     if !thread_id.is_null() {
         unsafe { *thread_id = which as u32 + 1 };
     }
-    (which as usize + 1) as Handle
+    thread_handle(which)
 }
 
 /// `ExitThread`. Ends this thread and nothing else.
@@ -1819,8 +1882,8 @@ pub unsafe extern "win64" fn CreateProcessA(
     }
     if !info.is_null() {
         unsafe {
-            (*info).process = (which as usize + 1) as Handle;
-            (*info).thread = (which as usize + 1) as Handle;
+            (*info).process = thread_handle(which);
+            (*info).thread = thread_handle(which);
             (*info).process_id = which as u32 + 1;
             (*info).thread_id = which as u32 + 1;
         }
@@ -2492,7 +2555,7 @@ pub extern "win64" fn OpenProcess(_access: u32, _inherit: i32, id: u32) -> Handl
         set_error(ERROR_INVALID_PARAMETER);
         return core::ptr::null_mut();
     }
-    id as usize as Handle
+    thread_handle(id as u64 - 1)
 }
 
 #[unsafe(no_mangle)]
@@ -2546,7 +2609,13 @@ pub extern "win64" fn GetProcessId(handle: Handle) -> u32 {
     if handle as isize == -1 {
         return GetCurrentProcessId();
     }
-    handle as usize as u32
+    match thread_of(handle) {
+        Some(which) => which as u32 + 1,
+        None => {
+            set_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -3430,13 +3499,14 @@ pub unsafe extern "win64" fn GetExitCodeThread(handle: Handle, code: *mut u32) -
         if code.is_null() {
             return 0;
         }
-        // Like a process handle, a thread handle is its slot plus one -
-        // so that a null handle is not thread zero.
-        let slot = (handle as usize).wrapping_sub(1);
-        if handle.is_null() {
-            *code = 259; // STILL_ACTIVE
-            return 1;
-        }
+        let Some(slot) = thread_of(handle) else {
+            if handle as isize == -2 {
+                *code = 259; // STILL_ACTIVE: the thread asking is running.
+                return 1;
+            }
+            set_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
         if call(SYS_JOINED, slot as u64, 0, 0) == 0 {
             *code = 259;
             return 1;
@@ -3452,12 +3522,14 @@ pub unsafe extern "win64" fn GetExitCodeProcess(handle: Handle, code: *mut u32) 
         if code.is_null() {
             return 0;
         }
-        // A handle from `CreateProcess` is the thread's slot plus one.
-        let slot = (handle as usize).wrapping_sub(1);
-        if handle.is_null() {
-            *code = 259; // STILL_ACTIVE
-            return 1;
-        }
+        let Some(slot) = thread_of(handle) else {
+            if handle as isize == -1 {
+                *code = 259; // STILL_ACTIVE: the process asking is running.
+                return 1;
+            }
+            set_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
         if call(SYS_JOINED, slot as u64, 0, 0) == 0 {
             *code = 259;
             return 1;
@@ -3471,8 +3543,13 @@ pub unsafe extern "win64" fn GetExitCodeProcess(handle: Handle, code: *mut u32) 
     1
 }
 
+/// Ending this process is `ExitProcess`, which now ends every thread of
+/// it. Ending another one is not offered to programs yet.
 #[unsafe(no_mangle)]
-pub extern "win64" fn TerminateProcess(_handle: Handle, _code: u32) -> i32 {
+pub extern "win64" fn TerminateProcess(handle: Handle, code: u32) -> i32 {
+    if handle as isize == -1 {
+        unsafe { call(SYS_EXIT, code as u64, 0, 0) };
+    }
     set_error(ERROR_NOT_SUPPORTED);
     0
 }

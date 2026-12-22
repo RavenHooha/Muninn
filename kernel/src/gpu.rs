@@ -779,6 +779,11 @@ pub fn wait(owner: u64, seq: u32, timeout_ms: u64) -> Result<(), Refusal> {
             }
             ch.slot
         };
+        // A program that has been ended does not need its answer, and
+        // the end of its process waits for this thread to come back.
+        if crate::process::ending() {
+            return Err(Refusal::Timeout);
+        }
         if crate::time::us_since(began) > timeout_ms * 1000 {
             crate::log_println!("  gpu: slot {} fence {} not reached in {} ms", slot, seq, timeout_ms);
             say_the_fault_record(slot);
@@ -926,7 +931,7 @@ pub fn acquire(owner: u64, handle: usize, timeout_ms: u64) -> Result<usize, Refu
             PACE.note_acquire(began);
             return Ok(j);
         }
-        if crate::time::us_since(began) > timeout_ms * 1000 {
+        if crate::time::us_since(began) > timeout_ms * 1000 || crate::process::ending() {
             return Err(Refusal::Timeout);
         }
         crate::thread::yield_now();
