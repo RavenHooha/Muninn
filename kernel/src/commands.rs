@@ -296,45 +296,43 @@ fn desktop_cmd(_: &[&str], _: &mut Ctx) {
     };
 
     let before = DESKTOP_FRAMES.load(Ordering::Acquire);
-    // The square goes into the shadow with nothing printed after it,
-    // so nothing composes it away before the glass is read. Near the
-    // console's bottom, because panes crop bottom-anchored now and
-    // the top of the console is exactly what a part-height pane does
-    // not show.
-    let mut px = ::alloc::vec![0u8; 64 * 64 * 4];
-    for c in px.chunks_exact_mut(4) {
-        c.copy_from_slice(&[0, 0, 255, 255]);
-    }
-    if let Some(s) = crate::screen::SCREEN.lock().as_mut() {
-        s.blit_bgra(100, (con_h - 292) as usize, 64, 64, &px);
-    }
-    nap(80);
-    let after = DESKTOP_FRAMES.load(Ordering::Acquire);
-
-    // The square's heart, console texel (132, con_h - 260), mapped
-    // through the top pane's crop: texel for pixel, bottom-anchored.
-    // The top pane, because it is the one nothing covers.
-    let (wx, wy, deep_enough) = {
-        let held = PANES.lock();
-        // The topmost pane that shows the console, since that is
-        // where the square was blitted. A session pane on top of it
-        // can still cover the spot; the autorun's single pane cannot.
-        let Some(p) = held.iter().rev().find(|p| p.session == 0)
-            .copied() else {
-            crate::println!("  no pane shows the console; nothing to \
-                witness through.");
-            return;
-        };
-        ((p.x + 132) as u64,
-         (p.y + p.h - 260).max(0) as u64,
-         p.h >= 300)
+    // The topmost pane that shows the console, first: the square has to
+    // go where that pane is looking. A pane shows the stretch of the
+    // console that ends at the cursor (texel for pixel, bottom-anchored
+    // to it), not the console's last row - the square used to go near
+    // the last row, which at boot is below anything a pane shows, and
+    // every boot this check read the dark pane behind it and said
+    // "something above is not what it should be" about a desktop that
+    // was drawing correctly.
+    let Some(p) = PANES.lock().iter().rev().find(|p| p.session == 0).copied() else {
+        crate::println!("  no pane shows the console; nothing to \
+            witness through.");
+        return;
     };
-    if !deep_enough {
+    if p.h < 300 {
         crate::println!("  the top pane is under 300 pixels tall - \
             too short to show the witness square. Make it taller and \
             run `desktop` again.");
         return;
     }
+    // The same bottom the compositor crops to.
+    let bottom = crate::screen::view_bottom()
+        .map_or(con_h, |b| b as i32)
+        .clamp(p.h, con_h.max(p.h));
+    // The square goes into the shadow with nothing printed after it,
+    // so nothing composes it away before the glass is read.
+    let mut px = ::alloc::vec![0u8; 64 * 64 * 4];
+    for c in px.chunks_exact_mut(4) {
+        c.copy_from_slice(&[0, 0, 255, 255]);
+    }
+    if let Some(s) = crate::screen::SCREEN.lock().as_mut() {
+        s.blit_bgra(100, (bottom - 292).max(0) as usize, 64, 64, &px);
+    }
+    nap(80);
+    let after = DESKTOP_FRAMES.load(Ordering::Acquire);
+    // The square's heart, 260 rows above the crop's bottom, which on the
+    // glass is 260 rows above the pane's bottom edge.
+    let (wx, wy) = ((p.x + 132) as u64, (p.y + p.h - 260).max(0) as u64);
     let witness = crate::gsp::regs::pramin::read(
         &card, wy * sc_pitch as u64 + wx * 4);
     let corner = crate::gsp::regs::pramin::read(
@@ -347,7 +345,13 @@ fn desktop_cmd(_: &[&str], _: &mut Ctx) {
         d(0).abs() <= 3 && d(8).abs() <= 3 && d(16).abs() <= 3
     };
     let composed = after > before;
-    let red_ok = close(witness, 0xffff_0000);
+    // Red, not an exact red: panes are drawn at 88% over the wallpaper
+    // since the translucency, so what reaches the glass is the square
+    // mixed with whatever is behind it. Plainly red is the question.
+    let red_ok = witness.is_some_and(|w| {
+        let (r, g, b) = ((w >> 16) & 0xff, (w >> 8) & 0xff, w & 0xff);
+        r >= 0xC0 && g <= 0x50 && b <= 0x50
+    });
     let corner_ok = close(corner,
                           DESKTOP_CORNER.load(Ordering::Acquire));
     crate::println!("  {} frame(s) composed, {} of them since a red \

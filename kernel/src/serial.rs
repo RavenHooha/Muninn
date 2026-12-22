@@ -120,7 +120,24 @@ pub fn last_words() {
     }
 }
 
+/// When the last line was printed, for marking long gaps.
+static LAST_LINE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub fn _both(args: fmt::Arguments) {
+    // A line printed more than half a second after the one before says
+    // so in the log: the boot was found to spend twenty-six seconds in
+    // one command, and a gap marked where it happens says which step of
+    // it without anybody guessing where to put a stopwatch.
+    {
+        use core::sync::atomic::Ordering;
+        let now = crate::time::cycles();
+        let was = LAST_LINE.swap(now, Ordering::Relaxed);
+        let half = crate::time::ms(500).max(1);
+        if was != 0 && now > was && now - was > half {
+            let tenths = (now - was) / crate::time::ms(100).max(1);
+            log(format_args!("  [{}.{} s gap]\n", tenths / 10, tenths % 10));
+        }
+    }
     // A section of the checks starting, timed: the boot was found to
     // take two and a half minutes and nothing in the log said where.
     if let Some(text) = args.as_str() {
