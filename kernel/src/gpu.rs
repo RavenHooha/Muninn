@@ -919,9 +919,11 @@ pub fn acquire(owner: u64, handle: usize, timeout_ms: u64) -> Result<usize, Refu
         let (f, r) = (crate::window::front(s), crate::window::reading(s));
         if count == 1 {
             if r != 0 {
+                PACE.note_acquire(began);
                 return Ok(0);
             }
         } else if let Some(j) = (0..count).find(|&j| j != f && j != r) {
+            PACE.note_acquire(began);
             return Ok(j);
         }
         if crate::time::us_since(began) > timeout_ms * 1000 {
@@ -944,7 +946,9 @@ pub fn present(owner: u64, handle: usize, image: usize, fence: u32, fifo: bool)
     if image >= count {
         return Err(Refusal::Range);
     }
+    let t0 = crate::time::cycles();
     wait(owner, fence, 1000)?;
+    let t1 = crate::time::cycles();
     if fifo {
         let last = crate::window::LAST_PRESENT[k].load(Ordering::Acquire);
         let began = crate::time::cycles();
@@ -963,12 +967,86 @@ pub fn present(owner: u64, handle: usize, image: usize, fence: u32, fifo: bool)
     // The front first, the damage second: a copy chosen in between
     // carries the new image under the old count, and is copied again -
     // never the old image under the new count.
+    let t2 = crate::time::cycles();
     crate::window::flip(k, image);
     crate::commands::hurry();
     crate::window::present(handle);
     let made = crate::window::WIN_GEN[k].load(Ordering::Acquire);
     crate::window::LAST_PRESENT[k].store(made, Ordering::Release);
+    PACE.note_present(t0, t1, t2);
     Ok(made)
+}
+
+/// Where a presenting program's time goes, said in the log every five
+/// seconds while it presents: how long the fence and the FIFO waits
+/// took, how long acquires waited, how far apart presents were and how
+/// many gaps were longer than a vblank and a half - and which core the
+/// program ran on. Measured because a guess about it was wrong once.
+struct Pace {
+    since: core::sync::atomic::AtomicU64,
+    presents: core::sync::atomic::AtomicU64,
+    fence_us: core::sync::atomic::AtomicU64,
+    fifo_us: core::sync::atomic::AtomicU64,
+    fifo_max: core::sync::atomic::AtomicU64,
+    acquire_us: core::sync::atomic::AtomicU64,
+    acquire_max: core::sync::atomic::AtomicU64,
+    last: core::sync::atomic::AtomicU64,
+    slow_gaps: core::sync::atomic::AtomicU64,
+    gap_max: core::sync::atomic::AtomicU64,
+}
+
+static PACE: Pace = Pace {
+    since: core::sync::atomic::AtomicU64::new(0),
+    presents: core::sync::atomic::AtomicU64::new(0),
+    fence_us: core::sync::atomic::AtomicU64::new(0),
+    fifo_us: core::sync::atomic::AtomicU64::new(0),
+    fifo_max: core::sync::atomic::AtomicU64::new(0),
+    acquire_us: core::sync::atomic::AtomicU64::new(0),
+    acquire_max: core::sync::atomic::AtomicU64::new(0),
+    last: core::sync::atomic::AtomicU64::new(0),
+    slow_gaps: core::sync::atomic::AtomicU64::new(0),
+    gap_max: core::sync::atomic::AtomicU64::new(0),
+};
+
+impl Pace {
+    fn note_acquire(&self, began: u64) {
+        let us = crate::time::us_since(began);
+        self.acquire_us.fetch_add(us, Ordering::Relaxed);
+        self.acquire_max.fetch_max(us, Ordering::Relaxed);
+    }
+
+    fn note_present(&self, t0: u64, t1: u64, t2: u64) {
+        let fence = crate::time::us_since(t0).saturating_sub(crate::time::us_since(t1));
+        let fifo = crate::time::us_since(t1).saturating_sub(crate::time::us_since(t2));
+        self.fence_us.fetch_add(fence, Ordering::Relaxed);
+        self.fifo_us.fetch_add(fifo, Ordering::Relaxed);
+        self.fifo_max.fetch_max(fifo, Ordering::Relaxed);
+        let now = crate::time::cycles();
+        let last = self.last.swap(now, Ordering::Relaxed);
+        if last != 0 {
+            let gap = crate::time::us_since(last);
+            self.gap_max.fetch_max(gap, Ordering::Relaxed);
+            if gap > 9_100 {
+                self.slow_gaps.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let n = self.presents.fetch_add(1, Ordering::Relaxed) + 1;
+        let since = self.since.load(Ordering::Relaxed);
+        if since == 0 {
+            self.since.store(now, Ordering::Relaxed);
+        } else if crate::time::ms_since(since) >= 5000 {
+            let take = |a: &core::sync::atomic::AtomicU64| a.swap(0, Ordering::Relaxed);
+            crate::log_println!("  gpu pacing: {} presents in {} ms on core {}; fence {} us \
+                average; FIFO wait {} us average, {} at most; acquire {} us average, {} at \
+                most; {} gaps over 9.1 ms, the longest {} us", n,
+                crate::time::ms_since(since), crate::percpu::core_index(),
+                take(&self.fence_us) / n, take(&self.fifo_us) / n, take(&self.fifo_max),
+                take(&self.acquire_us) / n, take(&self.acquire_max),
+                take(&self.slow_gaps), take(&self.gap_max));
+            self.presents.store(0, Ordering::Relaxed);
+            self.since.store(crate::time::cycles(), Ordering::Relaxed);
+        }
+    }
 }
 
 /// Surface `k` is leaving whichever window had it: every image out of

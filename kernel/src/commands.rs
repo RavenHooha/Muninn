@@ -11951,6 +11951,7 @@ fn the_resident_desktop(rig: &mut Rig) {
     let mut stat_at = crate::time::cycles();
     let (mut st_frames, mut st_compose, mut st_compose_max, mut st_vblank,
          mut st_naps, mut st_bytes) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut st_copies = 0u64;
     let mut beat_phase = false;
     while DESKTOP_RUN.load(Ordering::Acquire) {
         step(1);
@@ -12430,6 +12431,7 @@ fn the_resident_desktop(rig: &mut Rig) {
             }
         }
         st_bytes += copied_bytes;
+        st_copies += win_copied.iter().filter(|c| c.is_some()).count() as u64;
         step(7);
         if !rig.fire(&push, shared_page::PANE_PUSH_AT,
                      shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload) {
@@ -12452,13 +12454,15 @@ fn the_resident_desktop(rig: &mut Rig) {
         st_vblank += crate::time::us_since(t_vblank);
         if crate::time::ms_since(stat_at) >= 5000 {
             let secs = crate::time::ms_since(stat_at).max(1);
-            crate::log_println!("  desktop: {} frames in {} ms; composing {} us average, \
-                {} us at most; {} us waiting for vblank and presenting; {} MB copied; \
-                {} naps", st_frames, secs, st_compose / st_frames,
-                st_compose_max, st_vblank / st_frames, st_bytes >> 20, st_naps);
+            crate::log_println!("  desktop: {} frames in {} ms on core {}; composing {} us \
+                average, {} us at most; {} us waiting for vblank and presenting; {} MB \
+                copied in {} copies; {} naps", st_frames, secs, crate::percpu::core_index(),
+                st_compose / st_frames, st_compose_max, st_vblank / st_frames,
+                st_bytes >> 20, st_copies, st_naps);
             stat_at = crate::time::cycles();
             (st_frames, st_compose, st_compose_max, st_vblank, st_naps, st_bytes) =
                 (0, 0, 0, 0, 0, 0);
+            st_copies = 0;
         }
     }
 }

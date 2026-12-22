@@ -11,7 +11,10 @@
 //! the next frame is drawn while the last is taken - which is what the
 //! second image is for.
 //!
-//! Fifteen seconds, or `q`, or the close box; then the frame rate.
+//! Ten seconds, or `q`, or the close box; then the frame rate.
+//! `GPUSPIN.EXE mailbox` presents in mailbox mode - the newest frame
+//! wins and no present waits for the compositor - which says how fast
+//! the program's own loop can go.
 //! Exit codes: 0 ran; 3 no card or no desktop; 10s the setup; 20s a
 //! frame.
 
@@ -58,6 +61,7 @@ unsafe extern "system" {
     fn WriteConsoleA(handle: Handle, buffer: *const u8, to_write: u32,
                      written: *mut u32, reserved: *mut c_void) -> i32;
     fn GetTickCount() -> u32;
+    fn GetCommandLineA() -> *const u8;
     fn ExitProcess(code: u32) -> !;
 }
 
@@ -343,14 +347,26 @@ pub extern "win64" fn start() -> ! {
         put(work.0 + j * STREAM_BYTES + clear.len() as u64 * 4, &triangle);
     }
 
-    say(b"  drawing for fifteen seconds - q or the close box ends it sooner\n");
+    // `mailbox` anywhere on the command line.
+    let mailbox = unsafe {
+        let line = GetCommandLineA();
+        let mut n = 0;
+        while n < 512 && *line.add(n) != 0 {
+            n += 1;
+        }
+        core::slice::from_raw_parts(line, n).windows(7).any(|w| w == b"mailbox")
+    };
+    let mode: u64 = if mailbox { 0x100 } else { 0 };
+    say(if mailbox { b"  mailbox: the newest frame wins\n" as &[u8] }
+        else { b"  FIFO: every frame shown, one a vblank\n" });
+    say(b"  drawing for ten seconds - q or the close box ends it sooner\n");
     let began = unsafe { GetTickCount() };
     let aspect = h as f32 / w as f32;
     let mut frames = 0u64;
     let mut late = 0u64;
     loop {
         let ms = unsafe { GetTickCount() }.wrapping_sub(began);
-        if ms > 15_000 || !pump() {
+        if ms > 10_000 || !pump() {
             break;
         }
         // An image to draw: neither shown nor being copied.
@@ -376,7 +392,7 @@ pub extern "win64" fn start() -> ! {
         // FIFO: shown in order, one a vblank; the kernel waits for the
         // fence, then for the last frame's copy, then makes this the
         // front - and returns without waiting for this one's copy.
-        if unsafe { muninn_gpu(PRESENT, handle as u64, (fence << 32) | image) } == REFUSED {
+        if unsafe { muninn_gpu(PRESENT, handle as u64, (fence << 32) | mode | image) } == REFUSED {
             late += 1;
             if late > 10 {
                 fail(22, b"the compositor stopped taking frames");
