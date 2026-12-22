@@ -1678,3 +1678,15 @@ aliasing, which would have failed at random rather than at entry 1
 every time. Now: the invalidate is a submission of its own, its fence
 waited for before `memory` or `free` returns. `free` had been handing
 frames back behind the no-op - a page the card could still write.
+
+## A program uses the card, all of it (2026-12-22)
+
+With the invalidate as its own waited submission, GPUTEST.EXE passed
+every step on the laptop: one buffer (fence 2 - the mapping's
+invalidate was fence 1), the old buffer after a new one was mapped
+(fence 4), the new one (5), a third use after a free (7), a foreign
+and a freed pushbuffer both refused, the channel closed, exit 0. Both
+invalidate targets - this channel's page directory and all of them -
+made the new page visible; the narrow one stays the default. Every
+`memory` and `free` now costs one round trip through the card, which
+is microseconds.
