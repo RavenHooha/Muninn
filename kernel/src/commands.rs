@@ -4828,8 +4828,14 @@ fn dma_into_falcon(card: &crate::nvidia::Card, e: crate::gsp::Engine,
 /// working processor. It will say whether the booter authenticates and
 /// executes on this card, which is the part that has never been tried,
 /// and its complaint will come back in a mailbox.
+/// Whether this `gpu booter` asked for the demonstrations and
+/// experiments as well as the bring-up.
+static GPU_FULL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
               which_signature: Option<u32>, full: bool) {
+    // For the steps that cannot see `full` directly.
+    GPU_FULL.store(full, core::sync::atomic::Ordering::Relaxed);
     // Built below, out of the firmware on the stick.
     let layout_address: Option<u64>;
     use crate::gsp::{booter_load, regs};
@@ -5630,8 +5636,13 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
     // one: whether anything actually arrived.
     what_the_tree_did(card);
 
-    // Everything left that only this card can answer, in one pass.
-    run_the_experiments(card, &mut link);
+    // Everything left that only this card can answer, in one pass - on
+    // `gpu booter 0 full`. On a plain boot they were twelve seconds of
+    // listening to firmware that had nothing to say, ten of them in one
+    // window, out of the twenty-six the step took on the laptop.
+    if full {
+        run_the_experiments(card, &mut link);
+    }
 
     // And the first thing this driver has ever asked the firmware to
     // make, rather than to describe.
@@ -15862,9 +15873,12 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
     // not a test.
     nvintr::arm(stall as usize);
 
-    // And the experiment the proven delivery path makes attributable.
-    route_the_firmware_s_interrupt(card, block_at, plan, link, regions_at,
-                                   app_version, client, subdevice);
+    // And the experiment the proven delivery path makes attributable,
+    // which listens for two seconds - a demonstration, so on `full`.
+    if GPU_FULL.load(core::sync::atomic::Ordering::Relaxed) {
+        route_the_firmware_s_interrupt(card, block_at, plan, link, regions_at,
+                                       app_version, client, subdevice);
+    }
 }
 
 /// What the tree did, printed once at the end of a run.
