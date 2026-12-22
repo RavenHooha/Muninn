@@ -5,7 +5,7 @@
 //! into a slot the card can read when the queue submits it.
 
 use crate::descriptor::{uniform_buffer, DescriptorSet};
-use crate::device::{Buffer, Device, COPY_AT, REPORT_AT, ZERO_AT};
+use crate::device::{Buffer, Device, COPY_AT, PUSH_AT, REPORT_AT, ZERO_AT};
 use crate::image::{texel_bytes, Image, ImageView, POOL_ENTRIES};
 use crate::instance::Callbacks;
 use crate::pipeline::{Pipeline, PipelineLayout};
@@ -30,6 +30,8 @@ pub struct CommandBuffer {
     sets: [(u64, u32); draw::SETS],
     /// (card address, bytes) of each bound uniform buffer.
     buffers: [(u64, u32); draw::BUFFERS],
+    /// Whether anything was pushed: slot 0 is bound only then.
+    pushed: bool,
 }
 
 #[unsafe(no_mangle)]
@@ -66,7 +68,7 @@ pub unsafe extern "system" fn vkAllocateCommandBuffers(
             *out.add(i) = handle(CommandBuffer {
                 device: pool.device, words: Vec::new(), pipeline: core::ptr::null(),
                 target: None, vertices: (0, 0), viewport: None, sets: [(0, 0); draw::SETS],
-                buffers: [(0, 0); draw::BUFFERS],
+                buffers: [(0, 0); draw::BUFFERS], pushed: false,
             });
         }
     }
@@ -98,6 +100,7 @@ pub unsafe extern "system" fn vkBeginCommandBuffer(
             b.viewport = None;
             b.sets = [(0, 0); draw::SETS];
             b.buffers = [(0, 0); draw::BUFFERS];
+            b.pushed = false;
             vk::Result::SUCCESS
         }
         None => vk::Result::ERROR_INITIALIZATION_FAILED,
@@ -240,18 +243,38 @@ pub unsafe extern "system" fn vkCmdDraw(
         vertex_count,
         semaphore_va: dev.scratch.1 + REPORT_AT + 16,
         payload: 0,
-        textures: if b.sets.iter().chain(b.buffers.iter()).any(|s| s.1 != 0) {
+        textures: if b.pushed || b.sets.iter().chain(b.buffers.iter()).any(|s| s.1 != 0) {
             Some(draw::Textures {
                 tic_va: dev.tic.mem.1, tic_limit: POOL_ENTRIES - 1,
                 tsc_va: dev.tsc.mem.1, tsc_limit: POOL_ENTRIES - 1,
                 sets: b.sets,
                 buffers: b.buffers,
+                push: if b.pushed { dev.scratch.1 + PUSH_AT } else { 0 },
             })
         } else {
             None
         },
     });
     b.words.extend_from_slice(&words);
+}
+
+/// Push constants go into the stream where they are recorded, so each
+/// draw reads the values pushed before it (see nvpush's push_constants).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdPushConstants(
+    cb: vk::CommandBuffer, _layout: vk::PipelineLayout, _stages: vk::ShaderStageFlags,
+    offset: u32, size: u32, values: *const core::ffi::c_void,
+) {
+    let Some(b) = (unsafe { buffer(cb) }) else { return };
+    if offset % 4 != 0 || size % 4 != 0 || offset + size > 256 {
+        log!("vulkan: push constants at {offset}+{size} - 256 bytes in whole words are held");
+        return;
+    }
+    let data = unsafe { core::slice::from_raw_parts(values as *const u32, size as usize / 4) };
+    let dev = unsafe { &*b.device };
+    let words = draw::push_constants(dev.gr, dev.scratch.1 + PUSH_AT, offset, data);
+    b.words.extend_from_slice(&words);
+    b.pushed = true;
 }
 
 /// Sets bound: each set's memory as its constant buffer, and each of

@@ -153,6 +153,22 @@ fn quad_frag_interpolation() {
     check("quad.frag header", &h.words, &want);
 }
 
+/// An immediate in the second source keeps its sign: bit 63 is the
+/// immediate's own top bit there, not a negation flag.
+#[test]
+fn a_negative_immediate_stays_negative() {
+    let i = Instr {
+        op: Op::Mov { dst: 3, src: Src::Imm(0xbf80_0000) },
+        deps: Deps { delay: 1, yld: false, wr: None, rd: None, wait: 0, reuse: 0 },
+    };
+    assert_eq!(encode(&i)[1], 0xbf80_0000);
+    let i = Instr {
+        op: Op::FMul { dst: 0, a: Src::R(1), b: Src::Imm(0xc000_0000), rnd: Round::NearestEven, ftz: false },
+        deps: Deps { delay: 1, yld: false, wr: None, rd: None, wait: 0, reuse: 0 },
+    };
+    assert_eq!(encode(&i)[1], 0xc000_0000);
+}
+
 /// The TEX of the captured quad.frag (NAK, 2026-12-21; the bytes are in
 /// nvpush's QUAD_FRAGMENT): `tex.2d.scr.nodep r4..5 r2..3, c[1][0], r1 r0`.
 #[test]
@@ -160,7 +176,7 @@ fn quad_frag_tex() {
     let i = Instr {
         op: Op::Tex {
             dst0: 4, dst1: 2, src0: 1, src1: 0, cb: 1, offset: 0,
-            dim: TexDim::D2, mask: 0xf, scalar: true, nodep: true,
+            dim: TexDim::D2, mask: 0xf, scalar: true, nodep: true, bindless: false,
         },
         deps: Deps { delay: 2, yld: false, wr: Some(0), rd: None, wait: 0, reuse: 0 },
     };

@@ -74,6 +74,24 @@ pub enum Freq {
 }
 
 /// One instruction's operation and operands.
+/// What a load reads, in the encoding's numbering (NAK's set_mem_type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mem {
+    U8 = 0,
+    I8 = 1,
+    U16 = 2,
+    I16 = 3,
+    B32 = 4,
+    B64 = 5,
+}
+
+impl Mem {
+    /// Registers the loaded value fills.
+    pub fn words(self) -> u8 {
+        if self == Mem::B64 { 2 } else { 1 }
+    }
+}
+
 /// A texture's shape, in the encoding's numbering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TexDim {
@@ -109,13 +127,22 @@ pub enum Op {
     /// word of constant buffer `cb` at byte `offset`. Four results in
     /// two register pairs (`dst1` RZ when two or fewer); the coordinates
     /// in `src0`/`src1`, which `scalar` lets be single registers.
+    /// With `bindless`, the handle is a register instead - `src1` - and
+    /// the coordinates a vector from `src0`; `cb` and `offset` unused.
     Tex {
         dst0: u8, dst1: u8, src0: u8, src1: u8, cb: u8, offset: u16,
-        dim: TexDim, mask: u8, scalar: bool, nodep: bool,
+        dim: TexDim, mask: u8, scalar: bool, nodep: bool, bindless: bool,
     },
-    /// Load 1 or 2 words of bound constant buffer `cb` from byte
-    /// `offset` into registers from `dst`. There is no 128-bit LDC.
-    Ldc { dst: u8, cb: u8, offset: u16, words: u8 },
+    /// a * b + c on 32-bit integers.
+    IMad { dst: u8, a: Src, b: Src, c: Src, signed: bool },
+    /// A 32-bit shift by a constant: left, or right (arithmetic when
+    /// `signed`). NAK's SHF forms: left takes the value low, right
+    /// takes it high and keeps the high word.
+    Shf { dst: u8, x: u8, by: u8, right: bool, signed: bool },
+    /// Load from bound constant buffer `cb` at byte `offset`, plus the
+    /// register `index` (RZ for none), into registers from `dst`: one
+    /// word, two, or a 16- or 8-bit value widened. There is no 128-bit LDC.
+    Ldc { dst: u8, cb: u8, offset: u16, mem: Mem, index: u8 },
     Exit,
     Nop,
 }
@@ -223,10 +250,13 @@ fn alu(e: &mut Bits, opcode: u16, dst: Option<u8>, a: Option<Src>, b: Option<Src
     e.set(9, 3, form);
     // Negation modifiers, by the slot each source landed in: src0 72,
     // the 39:32 slot 63, the 71:64 slot 75 (NAK's set_alu_reg).
+    // Only where the slot holds a register: in form 4 bits 63:32 are
+    // b's immediate, and bit 63 its sign.
     let neg = |s: Option<Src>| matches!(s, Some(Src::Neg(_)));
     e.bit(72, neg(a));
     match form {
         2 | 7 => e.bit(75, neg(b)),
+        4 => e.bit(75, neg(c)),
         _ => {
             e.bit(63, neg(b));
             e.bit(75, neg(c));
@@ -321,14 +351,20 @@ pub fn encode(i: &Instr) -> [u32; 4] {
             e.set(78, 2, rnd as u64);
             e.bit(80, ftz);
         }
-        Op::Tex { dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep } => {
-            e.set(0, 12, 0xb60);
+        Op::Tex { dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep, bindless } => {
             e.set(16, 8, dst0 as u64);
             e.set(64, 8, dst1 as u64);
             e.set(24, 8, src0 as u64);
             e.set(32, 8, src1 as u64);
-            e.set(40, 14, (offset / 4) as u64);
-            e.set(54, 5, cb as u64);
+            if bindless {
+                // TEX.B: the handle in a register (NAK's TexRef::Bindless).
+                e.set(0, 12, 0x361);
+                e.bit(59, true);
+            } else {
+                e.set(0, 12, 0xb60);
+                e.set(40, 14, (offset / 4) as u64);
+                e.set(54, 5, cb as u64);
+            }
             e.bit(60, scalar);
             e.set(61, 3, dim as u64);
             e.set(72, 4, mask as u64);
@@ -338,16 +374,30 @@ pub fn encode(i: &Instr) -> [u32; 4] {
             // LOD mode: all zero, implicit LOD.
             e.bit(90, nodep);
         }
-        Op::Ldc { dst, cb, offset, words } => {
+        Op::Shf { dst, x, by, right, signed } => {
+            let (low, high) = if right { (Src::Zero, Src::R(x)) } else { (Src::R(x), Src::Zero) };
+            alu(&mut e, 0x019, Some(dst), Some(low), Some(Src::Imm(by as u32)), Some(high));
+            // Data type I32 2 / U32 3 (a left shift is I32 in NAK), wrap,
+            // direction, and for right shifts the high word.
+            e.set(73, 2, if right && !signed { 3 } else { 2 });
+            e.bit(75, true);
+            e.bit(76, right);
+            e.bit(80, right);
+        }
+        Op::IMad { dst, a, b, c, signed } => {
+            alu(&mut e, 0x024, Some(dst), Some(a), Some(b), Some(c));
+            e.set(81, 3, PT as u64); // no carry-out predicate
+            e.bit(73, signed);
+        }
+        Op::Ldc { dst, cb, offset, mem, index } => {
             e.set(0, 12, 0xb82);
             e.set(16, 8, dst as u64);
-            e.set(24, 8, RZ as u64); // no register offset
+            e.set(24, 8, index as u64);
             e.set(38, 16, offset as u64);
             e.set(54, 5, cb as u64);
             // Memory type: B32 4, B64 5. Mode 79:78 indexed (0);
             // bit 91 clear: a bound buffer, not a bindless handle.
-            assert!(words == 1 || words == 2, "LDC loads at most 64 bits");
-            e.set(73, 3, if words == 1 { 4 } else { 5 });
+            e.set(73, 3, mem as u64);
         }
         Op::Exit => {
             e.set(0, 12, 0x94d);

@@ -8,7 +8,7 @@
 //! card (captured 2026-12-20, the blobs in `nvpush`); the log says
 //! which path every shader took, so a fallback is never silent.
 
-use crate::descriptor::{is_uniform_buffer, DescriptorSetLayout, Shape};
+use crate::descriptor::{is_texture_word, is_uniform_buffer, DescriptorSetLayout, Shape};
 use crate::device::device;
 use crate::instance::Callbacks;
 use crate::{handle, log, object, release};
@@ -50,9 +50,9 @@ fn compile(module: &ShaderModule, layout: &PipelineLayout) -> Result<(Vec<u8>, u
         match kind {
             shader::Kind::Texture => {
                 let slot = layout.sets.get(set as usize)?.find(binding)?;
-                (slot.kind == vk::DescriptorType::COMBINED_IMAGE_SAMPLER && set < 4)
-                    .then_some(((1 + set) as u8, slot.offset as u16))
+                (is_texture_word(slot.kind) && set < 4).then_some(((1 + set) as u8, slot.offset as u16))
             }
+            shader::Kind::Push => Some((0, 0)),
             shader::Kind::Uniform => {
                 let b = layout.buffers.iter().find(|b| b.set == set && b.binding == binding)?;
                 Some(((draw::BUFFER_SLOT as usize + b.first) as u8, 0))

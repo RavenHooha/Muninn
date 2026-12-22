@@ -17,7 +17,35 @@ fn any_binding(set: u32, binding: u32, kind: Kind) -> Option<(u8, u16)> {
     match kind {
         Kind::Texture => Some(((1 + set) as u8, (4 * binding) as u16)),
         Kind::Uniform => Some(((5 + binding) as u8, 0)),
+        Kind::Push => Some((0, 0)),
     }
+}
+
+fn show(words: &[u32]) -> String {
+    words.chunks(4).map(|c| c.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>().join("\n    ")
+}
+
+/// plain.hlsl: a texture sample times a tint, no branches - a sampler
+/// from DXVK's heap by a 16-bit push-constant index, an image alone.
+#[test]
+fn dxvk_plain_shaders_compile() {
+    let vs = words(include_bytes!("../../../tools/dxvkdump/capture-2026-12-22/plain.vs.spv"));
+    let fs = words(include_bytes!("../../../tools/dxvkdump/capture-2026-12-22/plain.fs.spv"));
+    let v = compile_with(&vs, &any_binding).unwrap();
+    let f = compile_with(&fs, &any_binding).unwrap();
+    println!("plain.vs: {} instructions\nplain.fs:\n    {}", v.code.len() / 4, show(&f.code));
+    let ops: Vec<u32> = f.code.chunks(4).map(|i| i[0] & 0xfff).collect();
+    // The push constant's 16-bit index, the image word, the sampler
+    // word at a register offset, the handle, a bindless TEX.
+    assert!(f.code.chunks(4).any(|i| i[0] & 0xfff == 0xb82 && (i[2] >> 9) & 7 == 2), "LDC.U16");
+    assert!(ops.contains(&0x361), "bindless TEX");
+    assert!(ops.iter().any(|o| o & 0x1ff == 0x024), "IMAD");
+    // The coordinate pair's second register is read by the TEX too:
+    // the move into it is four cycles or more before (ALU to TEX).
+    let tex = ops.iter().position(|o| *o == 0x361).unwrap();
+    let delay = |i: usize| (f.code[4 * i + 3] >> 9) & 0xf;
+    assert!(delay(tex - 1) >= 4, "move into the pair's second register stalls {}", delay(tex - 1));
 }
 
 #[test]

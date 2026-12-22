@@ -94,6 +94,7 @@ PROGRAMS = [
     ("vktri", "x86_64-pc-windows-msvc", "vktri.exe", "VKTRI.EXE"),
     ("vkquad", "x86_64-pc-windows-msvc", "vkquad.exe", "VKQUAD.EXE"),
     ("vkspin", "x86_64-pc-windows-msvc", "vkspin.exe", "VKSPIN.EXE"),
+    ("vkheap", "x86_64-pc-windows-msvc", "vkheap.exe", "VKHEAP.EXE"),
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),

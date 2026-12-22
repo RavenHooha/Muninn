@@ -24,6 +24,7 @@ pub enum Type {
     /// Columns of a vector type.
     Matrix { column: Id, count: u32 },
     Array { element: Id, length: Id },
+    RuntimeArray { element: Id },
     Struct { members: Vec<Id> },
     Pointer { storage: u32, pointee: Id },
     Function,
@@ -101,6 +102,7 @@ pub mod op {
     pub const TYPE_SAMPLED_IMAGE: u16 = 27;
     pub const TYPE_MATRIX: u16 = 24;
     pub const TYPE_ARRAY: u16 = 28;
+    pub const TYPE_RUNTIME_ARRAY: u16 = 29;
     pub const TYPE_STRUCT: u16 = 30;
     pub const TYPE_POINTER: u16 = 32;
     pub const TYPE_FUNCTION: u16 = 33;
@@ -113,6 +115,10 @@ pub mod op {
     pub const LOAD: u16 = 61;
     pub const STORE: u16 = 62;
     pub const ACCESS_CHAIN: u16 = 65;
+    pub const IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
+    pub const U_CONVERT: u16 = 113;
+    pub const S_CONVERT: u16 = 114;
+    pub const BITCAST: u16 = 124;
     pub const DECORATE: u16 = 71;
     pub const MEMBER_DECORATE: u16 = 72;
     pub const VECTOR_SHUFFLE: u16 = 79;
@@ -141,6 +147,7 @@ pub const MODEL_FRAGMENT: u32 = 4;
 pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 pub const STORAGE_INPUT: u32 = 1;
 pub const STORAGE_UNIFORM: u32 = 2;
+pub const STORAGE_PUSH_CONSTANT: u32 = 9;
 pub const STORAGE_OUTPUT: u32 = 3;
 pub const STORAGE_FUNCTION: u32 = 7;
 pub const BUILTIN_POSITION: u32 = 0;
@@ -236,6 +243,7 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
                 }
             }
             op::TYPE_ARRAY => { m.types.insert(w[1], Type::Array { element: w[2], length: w[3] }); }
+            op::TYPE_RUNTIME_ARRAY => { m.types.insert(w[1], Type::RuntimeArray { element: w[2] }); }
             op::TYPE_STRUCT => { m.types.insert(w[1], Type::Struct { members: w[2..].to_vec() }); }
             op::TYPE_POINTER => { m.types.insert(w[1], Type::Pointer { storage: w[2], pointee: w[3] }); }
             op::TYPE_FUNCTION => { m.types.insert(w[1], Type::Function); }
@@ -292,7 +300,7 @@ impl Module {
     /// interface carries.
     pub fn components(&self, t: Id) -> Option<u32> {
         match self.types.get(&t)? {
-            Type::Float { width: 32 } | Type::Int { width: 32, .. } => Some(1),
+            Type::Float { width: 32 } | Type::Int { width: 32 | 16, .. } => Some(1),
             Type::Vector { component, count } => Some(self.components(*component)? * count),
             Type::Matrix { column, count } => Some(self.components(*column)? * count),
             Type::Array { element, length } => Some(self.components(*element)? * *self.constants.get(length)?),

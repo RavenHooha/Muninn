@@ -227,7 +227,7 @@ table! {
     vkCmdBindPipeline => cmd, vkCmdBindVertexBuffers => cmd,
     vkCmdSetViewport => cmd, vkCmdSetScissor => cmd, vkCmdDraw => cmd,
     vkCmdPipelineBarrier => cmd, vkCmdBindDescriptorSets => cmd,
-    vkCmdCopyBufferToImage => cmd, vkCmdCopyBuffer => cmd,
+    vkCmdCopyBufferToImage => cmd, vkCmdCopyBuffer => cmd, vkCmdPushConstants => cmd,
     vkGetInstanceProcAddr => self_, vkGetDeviceProcAddr => self_,
 }
 

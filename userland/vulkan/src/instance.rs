@@ -90,6 +90,7 @@ fn properties() -> vk::PhysicalDeviceProperties {
     limits.max_vertex_input_binding_stride = 2048;
     limits.max_memory_allocation_count = 4096;
     limits.max_bound_descriptor_sets = 4;
+    limits.max_push_constants_size = 256;
     limits.min_memory_map_alignment = 4096;
     limits.non_coherent_atom_size = 64;
     limits.buffer_image_granularity = 4096;

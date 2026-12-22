@@ -1,6 +1,6 @@
 // dxvkdump: a minimal Direct3D 11 program, run under DXVK on Windows so
 // DXVK's shader dump (DXVK_SHADER_DUMP_PATH) writes the SPIR-V it makes
-// of lit.hlsl. That SPIR-V is what Muninn's shader compiler has to take;
+// of lit.hlsl (or the HLSL file named on its command line). That SPIR-V is what Muninn's shader compiler has to take;
 // the tool that reads it is tools/dxvkdump/list.rs's test in
 // userland/shader. Draws a few frames of one triangle and exits.
 #include <windows.h>
@@ -26,7 +26,8 @@ static ID3DBlob* compile(const char* file, const char* entry, const char* target
     return code;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const char* hlsl = argc > 1 ? argv[1] : "lit.hlsl";
     WNDCLASSA wc = {};
     wc.lpfnWndProc = DefWindowProcA;
     wc.lpszClassName = "dxvkdump";
@@ -47,8 +48,8 @@ int main() {
     if (FAILED(D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, &fl, 1,
             D3D11_SDK_VERSION, &sd, &sc, &dev, NULL, &ctx))) { printf("no device\n"); return 4; }
 
-    ID3DBlob* vsb = compile("lit.hlsl", "vs_main", "vs_5_0");
-    ID3DBlob* psb = compile("lit.hlsl", "ps_main", "ps_5_0");
+    ID3DBlob* vsb = compile(hlsl, "vs_main", "vs_5_0");
+    ID3DBlob* psb = compile(hlsl, "ps_main", "ps_5_0");
     ID3D11VertexShader* vs; ID3D11PixelShader* ps;
     dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), NULL, &vs);
     dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), NULL, &ps);

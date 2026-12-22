@@ -41,6 +41,12 @@ pub mod gpfifo {
         (1 << 29) | (count << 16) | (subchannel << 13) | (method >> 2)
     }
 
+    /// The same with `SEC_OP_ONE_INC` (5): the first data word to
+    /// `method`, every later one to the method after it.
+    pub fn header_once(method: u32, count: u32, subchannel: u32) -> u32 {
+        (5 << 29) | (count << 16) | (subchannel << 13) | (method >> 2)
+    }
+
     /// The host semaphore methods. Host methods: the PBDMA itself
     /// executes them, no engine involved, which is what makes a
     /// semaphore release the first thing worth submitting - it tests
@@ -399,7 +405,7 @@ pub mod gpfifo {
     // one-time init, pruned to what a single non-indexed,
     // non-instanced, depthless triangle can observe.
     pub mod draw {
-        use super::{header, ClearTarget, GR_SUBCHANNEL, SET_OBJECT,
+        use super::{header, header_once, ClearTarget, GR_SUBCHANNEL, SET_OBJECT,
                     GR_REPORT_SEMAPHORE_A, GR_REPORT_D_RELEASE_ONE_WORD,
                     GR_SET_CT_SELECT, GR_SET_COLOR_TARGET, GR_SET_ZT_SELECT,
                     GR_SET_ANTI_ALIAS, GR_SET_SURFACE_CLIP,
@@ -522,6 +528,11 @@ pub mod gpfifo {
         pub const INVALIDATE_CONSTANT: u32 = 1 << 12;
         pub const SET_SAMPLER_BINDING: u32 = 0x1234;
         pub const SET_CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380;
+        /// Words written into the selected constant buffer from the
+        /// command stream itself, in order with the draws around them:
+        /// the offset, then data, each word advancing it (clc797.h).
+        pub const LOAD_CONSTANT_BUFFER_OFFSET: u32 = 0x238c;
+        pub const LOAD_CONSTANT_BUFFER: u32 = 0x2390;
         /// `BIND_GROUP_CONSTANT_BUFFER(g)`, stride 32: VALID bit 0,
         /// SHADER_SLOT in 8:4. Group 4 is the pixel stage.
         pub const BIND_GROUP_CONSTANT_BUFFER: u32 = 0x2410;
@@ -942,6 +953,29 @@ t.blend.emit(&mut m);
             pub textures: Option<Textures>,
         }
 
+        /// Push constants: `data` written at byte `offset` of the 256
+        /// bytes at `va`, by the 3D engine in stream order - so each draw
+        /// sees the values pushed before it, however many draws one
+        /// command buffer holds.
+        pub fn push_constants(class_engine: u32, va: u64, offset: u32,
+                              data: &[u32]) -> ::alloc::vec::Vec<u32> {
+            let mut w = ::alloc::vec::Vec::with_capacity(8 + data.len() + data.len() / 16);
+            w.extend_from_slice(&[
+                header(SET_OBJECT, 1, GR_SUBCHANNEL),
+                class_engine,
+                header(SET_CONSTANT_BUFFER_SELECTOR_A, 3, GR_SUBCHANNEL),
+                256,
+                (va >> 32) as u32,
+                va as u32,
+            ]);
+            // NVK's form: one header, the offset to LOAD_CONSTANT_BUFFER_
+            // OFFSET and every data word after it to LOAD_CONSTANT_BUFFER(0).
+            w.push(header_once(LOAD_CONSTANT_BUFFER_OFFSET, 1 + data.len() as u32, GR_SUBCHANNEL));
+            w.push(offset);
+            w.extend_from_slice(data);
+            w
+        }
+
         /// Words that make the 3D engine drop its cached texels once it
         /// is idle - for after something else wrote what it samples.
         /// The engine is named first: the subchannel may never have
@@ -992,6 +1026,8 @@ t.blend.emit(&mut m);
             pub sets: [(u64, u32); SETS],
             /// (card address, bytes) of each uniform buffer; zero, none.
             pub buffers: [(u64, u32); BUFFERS],
+            /// The push constants' 256 bytes, bound at slot 0; zero, none.
+            pub push: u64,
         }
 
         /// `NVC797_SET_VERTEX_ATTRIBUTE_A` for an active attribute on
@@ -1104,8 +1140,9 @@ t.blend.emit(&mut m);
                 m(INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, &[0]);
                 m(INVALIDATE_SAMPLER_CACHE_NO_WFI, &[0]);
                 m(SET_SAMPLER_BINDING, &[0]);
-                let slots = x.sets.iter().enumerate()
-                    .map(|(s, b)| (1 + s as u32, b))
+                let push = [(x.push, if x.push != 0 { 256 } else { 0 })];
+                let slots = push.iter().map(|b| (0u32, b))
+                    .chain(x.sets.iter().enumerate().map(|(s, b)| (1 + s as u32, b)))
                     .chain(x.buffers.iter().enumerate()
                         .map(|(k, b)| (BUFFER_SLOT + k as u32, b)));
                 for (slot, (va, bytes)) in slots {

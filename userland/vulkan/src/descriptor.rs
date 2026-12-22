@@ -42,10 +42,16 @@ impl Shape {
 
 /// Bytes one element of a kind takes in a set.
 fn element_bytes(kind: vk::DescriptorType) -> u32 {
-    match kind {
-        vk::DescriptorType::COMBINED_IMAGE_SAMPLER => 4,
-        _ => 16,
-    }
+    if is_texture_word(kind) { 4 } else { 16 }
+}
+
+/// The kinds held as one word a shader reads to name a texture: a
+/// combined image-sampler's handle, an image's header index, a
+/// sampler's index.
+pub fn is_texture_word(kind: vk::DescriptorType) -> bool {
+    kind == vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+        || kind == vk::DescriptorType::SAMPLED_IMAGE
+        || kind == vk::DescriptorType::SAMPLER
 }
 
 /// Constant buffers are bound in 256-byte steps, and a set's memory
@@ -210,11 +216,17 @@ pub fn uniform_buffer(set: &DescriptorSet, slot: &Slot, element: u32) -> (u64, u
     (w(0) as u64 | (w(1) as u64) << 32, w(2) as u64)
 }
 
-/// The word a combined image-sampler element holds.
-fn texture_word(info: &vk::DescriptorImageInfo) -> Option<u32> {
-    let view = unsafe { object::<_, ImageView>(info.image_view) }?;
-    let sampler = unsafe { object::<_, Sampler>(info.sampler) }?;
-    Some(view.tic? | (sampler.tsc << 20))
+/// The word a texture element holds: for a combined image-sampler the
+/// handle TEX takes, for an image its header index, for a sampler its
+/// sampler index - the shader puts the last two together.
+fn texture_word(kind: vk::DescriptorType, info: &vk::DescriptorImageInfo) -> Option<u32> {
+    let view = || unsafe { object::<_, ImageView>(info.image_view) }.and_then(|v| v.tic);
+    let sampler = || unsafe { object::<_, Sampler>(info.sampler) }.map(|s| s.tsc);
+    match kind {
+        vk::DescriptorType::SAMPLED_IMAGE => view(),
+        vk::DescriptorType::SAMPLER => sampler(),
+        _ => Some(view()? | (sampler()? << 20)),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -243,7 +255,7 @@ pub unsafe extern "system" fn vkUpdateDescriptorSets(
             }
             continue;
         }
-        if write.descriptor_type != vk::DescriptorType::COMBINED_IMAGE_SAMPLER {
+        if !is_texture_word(write.descriptor_type) {
             log!("vulkan: descriptors of type {} are not written yet", write.descriptor_type.as_raw());
             continue;
         }
@@ -253,8 +265,8 @@ pub unsafe extern "system" fn vkUpdateDescriptorSets(
                 break;
             }
             let info = unsafe { &*write.p_image_info.add(k as usize) };
-            let Some(word) = texture_word(info) else {
-                log!("vulkan: a combined image-sampler whose view cannot be sampled");
+            let Some(word) = texture_word(write.descriptor_type, info) else {
+                log!("vulkan: a texture descriptor whose view cannot be sampled, or no sampler");
                 continue;
             };
             let at = set.cpu + slot.offset as u64 + 4 * element as u64;

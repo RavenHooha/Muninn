@@ -18,7 +18,7 @@
 //!    sets a scoreboard the next one waits on stalls two.
 //! 4. **Header**: what the shader reads and writes, for the hardware.
 
-use crate::encode::{Deps, Freq, Instr, MuFu, Op, Round, Src, TexDim};
+use crate::encode::{Deps, Freq, Instr, Mem, MuFu, Op, Round, Src, TexDim};
 use crate::spirv::{self, op, Id, Module, Type};
 use crate::sph::{Header, PixelImap, Stage};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -72,7 +72,11 @@ enum Ir {
     FFma { dst: V, a: Val, b: Val, c: Val },
     /// Load `dst.len()` (1 or 2) words of constant buffer `cb` from
     /// byte `offset`.
-    Ldc { dst: Vec<V>, cb: u8, offset: u16 },
+    Ldc { dst: Vec<V>, cb: u8, offset: u16, mem: Mem, index: Option<Val> },
+    /// a * b + c on integers.
+    IMad { dst: V, a: Val, b: Val, c: Val },
+    /// A shift by a constant.
+    Shf { dst: V, x: V, by: u8, right: bool, signed: bool },
     /// Store words to consecutive attributes from `addr`.
     Ast { addr: u16, vals: Vec<Val> },
     /// The pixel shader's outputs, in the registers the header names.
@@ -80,7 +84,9 @@ enum Ir {
     /// Sample the texture whose handle is constant buffer `cb`'s word
     /// at `offset`, at `coords`, into four values. `nodep`: no helper
     /// invocation needs the result (nothing takes a derivative of it).
-    Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool },
+    /// With `handle`, the texture is named by that value (TIC index |
+    /// TSC index << 20) instead of by a constant buffer word.
+    Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool, handle: Option<V> },
 }
 
 /// What kind of resource a binding is, as the shader uses it.
@@ -91,6 +97,25 @@ pub enum Kind {
     Texture,
     /// A uniform buffer: bound as a constant buffer of its own.
     Uniform,
+    /// The push constants (set and binding mean nothing).
+    Push,
+}
+
+/// One word of a descriptor set: its constant buffer and byte offset,
+/// and a dynamic element index for an array of them.
+#[derive(Clone, Copy, Debug)]
+struct Word {
+    cb: u8,
+    offset: u16,
+    index: Option<Val>,
+}
+
+/// What a sample is taken through: a combined image-sampler's handle
+/// word, or an image's word and a sampler's word to put together.
+#[derive(Clone, Copy, Debug)]
+enum TexSrc {
+    Bound(u8, u16),
+    Pair(Word, Word),
 }
 
 /// Where a pipeline's layout puts a descriptor (set, binding, kind):
@@ -113,6 +138,11 @@ enum Place {
     Local(Id),
     /// A combined image and sampler, by descriptor set and binding.
     Texture { set: u32, binding: u32, dim: TexDim },
+    /// An image or a sampler alone (dim None), perhaps one element of
+    /// an array of them.
+    Part { set: u32, binding: u32, dim: Option<TexDim>, index: Option<Val> },
+    /// An array of images or samplers, before an element is chosen.
+    PartArray { set: u32, binding: u32, dim: Option<TexDim> },
     /// A place in a uniform buffer: its constant buffer, the byte
     /// offset, the type there, the stride and order of a matrix met on
     /// the way, and the stride between a vector's components (four,
@@ -123,8 +153,10 @@ enum Place {
 struct Lower<'a> {
     m: &'a Module,
     bind: Bindings<'a>,
-    /// Loaded combined image-samplers: (constant buffer, offset, shape).
-    textures: BTreeMap<Id, (u8, u16, TexDim)>,
+    /// What each loaded or combined texture value samples through.
+    textures: BTreeMap<Id, (TexSrc, TexDim)>,
+    /// Loaded images (with their shape) and samplers, not yet combined.
+    parts: BTreeMap<Id, (Word, Option<TexDim>)>,
     stage: Stage,
     ir: Vec<Ir>,
     next: V,
@@ -170,6 +202,10 @@ impl Lower<'_> {
         if storage == spirv::STORAGE_FUNCTION {
             return Ok(Place::Local(var));
         }
+        if storage == spirv::STORAGE_PUSH_CONSTANT {
+            let (cb, _) = (self.bind)(0, 0, Kind::Push).ok_or("push constants the pipeline layout has no room for")?;
+            return Ok(Place::Uniform { cb, offset: 0, ty: pointee, mstride: 0, row_major: false, vstride: 4 });
+        }
         if storage == spirv::STORAGE_UNIFORM {
             let block = self.m.decor.get(&pointee).map(|d| d.block).unwrap_or(false);
             if !block {
@@ -184,22 +220,28 @@ impl Lower<'_> {
             return Ok(Place::Uniform { cb, offset: 0, ty: pointee, mstride: 0, row_major: false, vstride: 4 });
         }
         if storage == spirv::STORAGE_UNIFORM_CONSTANT {
-            let image = match self.m.types.get(&pointee) {
-                Some(Type::SampledImage { image }) => *image,
-                Some(Type::Image { .. }) | Some(Type::Sampler) => {
-                    return Err("separate images and samplers are not compiled yet".into());
-                }
-                _ => return Err("a uniform-constant variable of a type not carried yet".into()),
-            };
-            let dim = match self.m.types.get(&image) {
-                Some(Type::Image { dim: 1, depth: false, arrayed: false, ms: false }) => TexDim::D2,
-                Some(Type::Image { dim: 0, depth: false, arrayed: false, ms: false }) => TexDim::D1,
-                _ => return Err("an image shape other than plain 1D or 2D is not compiled yet".into()),
-            };
             let (Some(set), Some(binding)) = (d.set, d.binding) else {
                 return Err("a texture without a descriptor set and binding".into());
             };
-            return Ok(Place::Texture { set, binding, dim });
+            // An image, a sampler, or an array of either: the element
+            // type says which.
+            let (element, array) = match self.m.types.get(&pointee) {
+                Some(Type::Array { element, .. }) | Some(Type::RuntimeArray { element }) => (*element, true),
+                _ => (pointee, false),
+            };
+            let piece = match self.m.types.get(&element) {
+                Some(Type::SampledImage { image }) if !array => {
+                    return Ok(Place::Texture { set, binding, dim: self.image_dim(*image)? });
+                }
+                Some(Type::Image { .. }) => Some(self.image_dim(element)?),
+                Some(Type::Sampler) => None,
+                _ => return Err("a uniform-constant variable of a type not carried yet".into()),
+            };
+            return Ok(if array {
+                Place::PartArray { set, binding, dim: piece }
+            } else {
+                Place::Part { set, binding, dim: piece, index: None }
+            });
         }
         if let Some(Type::Struct { .. }) = self.m.types.get(&pointee) {
             return Ok(Place::PerVertex);
@@ -459,12 +501,20 @@ impl Lower<'_> {
                 op::VARIABLE => {
                     self.places.insert(w[2], Place::Local(w[2]));
                 }
-                op::ACCESS_CHAIN => {
+                op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN => {
                     let base = self.place(w[3])?;
                     let index = |i: usize| self.m.constants.get(&w[i]).copied();
                     if let Place::Uniform { .. } = base {
                         let p = self.uniform_chain(base, &w[4..])?;
                         self.places.insert(w[2], p);
+                        continue;
+                    }
+                    if let Place::PartArray { set, binding, dim } = base {
+                        if w.len() != 5 {
+                            return Err("an access chain into an array of arrays of descriptors".into());
+                        }
+                        let index = self.get(w[4])?[0];
+                        self.places.insert(w[2], Place::Part { set, binding, dim, index: Some(index) });
                         continue;
                     }
                     let p = match base {
@@ -490,7 +540,14 @@ impl Lower<'_> {
                         let (cb, offset) = (self.bind)(set, binding, Kind::Texture).ok_or_else(|| {
                             format!("descriptor set {set} binding {binding} is not in the pipeline layout")
                         })?;
-                        self.textures.insert(w[2], (cb, offset, dim));
+                        self.textures.insert(w[2], (TexSrc::Bound(cb, offset), dim));
+                        continue;
+                    }
+                    if let Place::Part { set, binding, dim, index } = p {
+                        let (cb, offset) = (self.bind)(set, binding, Kind::Texture).ok_or_else(|| {
+                            format!("descriptor set {set} binding {binding} is not in the pipeline layout")
+                        })?;
+                        self.parts.insert(w[2], (Word { cb, offset, index }, dim));
                         continue;
                     }
                     let v = self.load(p)?;
@@ -504,7 +561,7 @@ impl Lower<'_> {
                     if self.stage != Stage::Fragment {
                         return Err("an implicit-LOD sample outside a pixel shader".into());
                     }
-                    let (cb, offset, dim) = *self.textures.get(&w[3])
+                    let (src, dim) = *self.textures.get(&w[3])
                         .ok_or("a sample of an image that is not a loaded texture")?;
                     let wanted = if dim == TexDim::D1 { 1 } else { 2 };
                     let mut coords = self.get(w[4])?;
@@ -514,7 +571,19 @@ impl Lower<'_> {
                     coords.truncate(wanted);
                     let coords: Vec<Val> = coords.into_iter().map(|c| self.plain(c)).collect();
                     let dst = [self.value(), self.value(), self.value(), self.value()];
-                    self.ir.push(Ir::Tex { dst, coords, cb, offset, dim, nodep: true });
+                    let tex = match src {
+                        TexSrc::Bound(cb, offset) => Ir::Tex { dst, coords, cb, offset, dim, nodep: true, handle: None },
+                        TexSrc::Pair(image, sampler) => {
+                            // The handle: the sampler's index above bit
+                            // 20, the image's below - one multiply-add.
+                            let t = self.word(image)?;
+                            let s = self.word(sampler)?;
+                            let h = self.value();
+                            self.ir.push(Ir::IMad { dst: h, a: s, b: Val::Imm(1 << 20), c: t });
+                            Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h) }
+                        }
+                    };
+                    self.ir.push(tex);
                     self.values.insert(w[2], dst.iter().map(|v| Val::V(*v)).collect());
                 }
                 op::STORE => {
@@ -554,6 +623,53 @@ impl Lower<'_> {
                         let s = *sel as usize;
                         out.push(if s < a.len() { a[s] } else { *b.get(s - a.len()).ok_or("a shuffle past the end")? });
                     }
+                    self.values.insert(w[2], out);
+                }
+                op::SAMPLED_IMAGE => {
+                    let (image, dim) = *self.parts.get(&w[3]).ok_or("an image that was not loaded")?;
+                    let (sampler, _) = *self.parts.get(&w[4]).ok_or("a sampler that was not loaded")?;
+                    let dim = dim.ok_or("a sampled image made from a sampler and a sampler")?;
+                    self.textures.insert(w[2], (TexSrc::Pair(image, sampler), dim));
+                }
+                // Integers live in 32-bit registers, a 16-bit one
+                // zero-extended: widening without sign changes nothing;
+                // sign-extending and narrowing are two shifts.
+                op::U_CONVERT | op::S_CONVERT | op::BITCAST => {
+                    let v = self.get(w[3])?;
+                    let width = |l: &Self, t: Id| -> Option<u32> {
+                        let t = match l.m.types.get(&t)? {
+                            Type::Vector { component, .. } => *component,
+                            _ => t,
+                        };
+                        match l.m.types.get(&t)? {
+                            Type::Int { width, .. } | Type::Float { width } => Some(*width),
+                            _ => None,
+                        }
+                    };
+                    let from = width(self, self.type_of(w[3])?).ok_or("a conversion from an unknown type")?;
+                    let to = width(self, w[1]).ok_or("a conversion to an unknown type")?;
+                    let out = if from == to {
+                        v
+                    } else if inst.opcode == op::BITCAST || from > 32 || to > 32 {
+                        return Err(format!("a conversion from {from} to {to} bits is not compiled yet"));
+                    } else if to > from && inst.opcode == op::U_CONVERT {
+                        v
+                    } else {
+                        // Sign-extend (SConvert widening) or zero-extend
+                        // the low `to` bits (narrowing).
+                        let keep = if to > from { from } else { to };
+                        let signed = to > from;
+                        let mut out = Vec::new();
+                        for x in v {
+                            let Val::V(x) = x else { return Err("a conversion of a constant".into()) };
+                            let up = self.value();
+                            self.ir.push(Ir::Shf { dst: up, x, by: (32 - keep) as u8, right: false, signed: false });
+                            let down = self.value();
+                            self.ir.push(Ir::Shf { dst: down, x: up, by: (32 - keep) as u8, right: true, signed });
+                            out.push(Val::V(down));
+                        }
+                        out
+                    };
                     self.values.insert(w[2], out);
                 }
                 op::F_NEGATE => {
@@ -638,6 +754,35 @@ impl Lower<'_> {
             }
         }
         Ok(())
+    }
+
+    fn image_dim(&self, image: Id) -> Result<TexDim, String> {
+        match self.m.types.get(&image) {
+            Some(Type::Image { dim: 1, depth: false, arrayed: false, ms: false }) => Ok(TexDim::D2),
+            Some(Type::Image { dim: 0, depth: false, arrayed: false, ms: false }) => Ok(TexDim::D1),
+            _ => Err("an image shape other than plain 1D or 2D is not compiled yet".into()),
+        }
+    }
+
+    /// A descriptor word into a value: a constant buffer load, at an
+    /// offset four bytes an element further for an array element - a
+    /// register offset when the element is chosen at run time.
+    fn word(&mut self, w: Word) -> Result<Val, String> {
+        let d = self.value();
+        let (offset, index) = match w.index {
+            None => (w.offset as u32, None),
+            Some(Val::Imm(k)) => (w.offset as u32 + 4 * k, None),
+            Some(i) => {
+                let x = self.value();
+                self.ir.push(Ir::IMad { dst: x, a: i, b: Val::Imm(4), c: Val::Imm(0) });
+                (w.offset as u32, Some(Val::V(x)))
+            }
+        };
+        if offset >= 65536 {
+            return Err("a descriptor past 64 KiB".into());
+        }
+        self.ir.push(Ir::Ldc { dst: vec![d], cb: w.cb, offset: offset as u16, mem: Mem::B32, index });
+        Ok(Val::V(d))
     }
 
     /// A value's SPIR-V type: recorded when it was made, or a constant's.
@@ -745,11 +890,30 @@ impl Lower<'_> {
                 return Err("a uniform past 64 KiB".into());
             }
             let dst: Vec<V> = (0..n).map(|_| l.value()).collect();
-            l.ir.push(Ir::Ldc { dst: dst.clone(), cb, offset: at as u16 });
+            let mem = if n == 2 { Mem::B64 } else { Mem::B32 };
+            l.ir.push(Ir::Ldc { dst: dst.clone(), cb, offset: at as u16, mem, index: None });
             Ok(dst.into_iter().map(Val::V).collect())
         };
         match self.m.types.get(&ty).cloned() {
             Some(Type::Float { width: 32 }) | Some(Type::Int { width: 32, .. }) => words(self, offset, 1),
+            Some(Type::Int { width: 16, .. }) => {
+                // Held zero-extended whatever the signedness (SConvert
+                // sign-extends). LDC.U16 only at 4-aligned offsets - NAK:
+                // "CBufs require 4B alignment unless ... ldc.u8" - so the
+                // upper half of a word is its word shifted right.
+                if offset % 2 != 0 || offset >= 65536 {
+                    return Err("a 16-bit uniform out of alignment or range".into());
+                }
+                let d = self.value();
+                if offset % 4 == 0 {
+                    self.ir.push(Ir::Ldc { dst: vec![d], cb, offset: offset as u16, mem: Mem::U16, index: None });
+                    return Ok(vec![Val::V(d)]);
+                }
+                self.ir.push(Ir::Ldc { dst: vec![d], cb, offset: (offset - 2) as u16, mem: Mem::B32, index: None });
+                let h = self.value();
+                self.ir.push(Ir::Shf { dst: h, x: d, by: 16, right: true, signed: false });
+                Ok(vec![Val::V(h)])
+            }
             Some(Type::Vector { count, .. }) => {
                 let n = count as usize;
                 if vstride != 4 {
@@ -870,10 +1034,16 @@ fn uses(ir: &Ir) -> Vec<V> {
         Ir::MuFu { src, .. } | Ir::Mov { src, .. } => vals(&[*src]),
         Ir::FMul { a, b, .. } | Ir::FAdd { a, b, .. } | Ir::FMnMx { a, b, .. } => vals(&[*a, *b]),
         Ir::FFma { a, b, c, .. } => vals(&[*a, *b, *c]),
-        Ir::Ldc { .. } => vec![],
+        Ir::Ldc { index, .. } => index.iter().flat_map(|i| vals(&[*i])).collect(),
+        Ir::IMad { a, b, c, .. } => vals(&[*a, *b, *c]),
+        Ir::Shf { x, .. } => vec![*x],
         Ir::Ast { vals: vs, .. } => vals(vs),
         Ir::Out { vals: vs } => vals(&vs.iter().map(|x| x.1).collect::<Vec<_>>()),
-        Ir::Tex { coords, .. } => vals(coords),
+        Ir::Tex { coords, handle, .. } => {
+            let mut v = vals(coords);
+            v.extend(handle.iter().copied());
+            v
+        }
     }
 }
 
@@ -881,7 +1051,8 @@ fn defs(ir: &Ir) -> Vec<V> {
     match ir {
         Ir::Ald { dst, .. } => dst.clone(),
         Ir::Ipa { dst, .. } | Ir::MuFu { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
-        | Ir::FFma { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } => vec![*dst],
+        | Ir::FFma { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::IMad { dst, .. }
+        | Ir::Shf { dst, .. } => vec![*dst],
         Ir::Ldc { dst, .. } => dst.clone(),
         Ir::Tex { dst, .. } => dst.to_vec(),
         Ir::Ast { .. } | Ir::Out { .. } => vec![],
@@ -1053,12 +1224,46 @@ impl Alloc {
                     self.reg.insert(*dst, r);
                     self.out.push(Op::FFma { dst: r, a: sa, b: sb, c: sc, rnd: Round::NearestEven, ftz: false });
                 }
-                Ir::Ldc { dst, cb, offset } => {
+                Ir::Shf { dst, x, by, right, signed } => {
+                    let sx = self.reg[x];
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::Shf { dst: r, x: sx, by: *by, right: *right, signed: *signed });
+                }
+                Ir::IMad { dst, a, b, c } => {
+                    let mut temp = None;
+                    let sc = match (b, c) {
+                        (Val::Imm(_), Val::Imm(bits)) if *bits != 0 => {
+                            let r = self.take(1)?;
+                            self.out.push(Op::Mov { dst: r, src: Src::Imm(*bits) });
+                            temp = Some(r);
+                            Src::R(r)
+                        }
+                        _ => self.src(*c),
+                    };
+                    let (sa, sb) = (self.src(*a), self.src(*b));
+                    if let Some(r) = temp {
+                        self.used[r as usize] = false;
+                    }
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::IMad { dst: r, a: sa, b: sb, c: sc, signed: false });
+                }
+                Ir::Ldc { dst, cb, offset, mem, index } => {
+                    let index = match index {
+                        Some(i) => match self.src(*i) {
+                            Src::R(r) => r,
+                            _ => return Err("a constant buffer index that is not a register".into()),
+                        },
+                        None => 255,
+                    };
                     let base = self.take(dst.len())?;
                     for (k, v) in dst.iter().enumerate() {
                         self.reg.insert(*v, base + k as u8);
                     }
-                    self.out.push(Op::Ldc { dst: base, cb: *cb, offset: *offset, words: dst.len() as u8 });
+                    self.out.push(Op::Ldc { dst: base, cb: *cb, offset: *offset, mem: *mem, index });
                     for v in dst {
                         if !self.last_use.contains_key(v) {
                             self.used[self.reg[v] as usize] = false;
@@ -1108,22 +1313,45 @@ impl Alloc {
                         }
                     }
                 }
-                Ir::Tex { dst, coords, cb, offset, dim, nodep } => {
+                Ir::Tex { dst, coords, cb, offset, dim, nodep, handle } => {
                     // Coordinates in registers (a constant one moved into
-                    // one); the scalar form takes them one register each.
+                    // one); the scalar form takes them one register each,
+                    // the bindless form as one aligned vector.
                     let mut src = Vec::new();
                     let mut temps = Vec::new();
-                    for c in coords {
-                        match c {
-                            Val::V(x) => src.push(self.reg[x]),
-                            imm => {
-                                let r = self.take(1)?;
-                                let s = self.src(*imm);
-                                self.out.push(Op::Mov { dst: r, src: s });
-                                src.push(r);
-                                temps.push(r);
+                    let together = handle.is_some() && coords.len() > 1;
+                    let in_place = together && match (coords[0], coords[1]) {
+                        (Val::V(x), Val::V(y)) => self.reg[&x] % 2 == 0 && self.reg[&y] == self.reg[&x] + 1,
+                        _ => false,
+                    };
+                    if together && !in_place {
+                        let base = self.take(coords.len())?;
+                        for (k, c) in coords.iter().enumerate() {
+                            let s = self.src(*c);
+                            self.out.push(Op::Mov { dst: base + k as u8, src: s });
+                            temps.push(base + k as u8);
+                        }
+                        src.push(base);
+                    } else {
+                        for c in coords {
+                            match c {
+                                Val::V(x) => src.push(self.reg[x]),
+                                imm => {
+                                    let r = self.take(1)?;
+                                    let s = self.src(*imm);
+                                    self.out.push(Op::Mov { dst: r, src: s });
+                                    src.push(r);
+                                    temps.push(r);
+                                }
                             }
                         }
+                        if together {
+                            src.truncate(1);
+                        }
+                    }
+                    if let Some(h) = handle {
+                        src.truncate(1);
+                        src.push(self.reg[h]);
                     }
                     // Results in two fresh pairs - not over the
                     // coordinates, which the sampler reads late.
@@ -1137,7 +1365,8 @@ impl Alloc {
                     }
                     self.out.push(Op::Tex {
                         dst0: d0, dst1: d1, src0: src[0], src1: src.get(1).copied().unwrap_or(255),
-                        cb: *cb, offset: *offset, dim: *dim, mask: 0xf, scalar: true, nodep: *nodep,
+                        cb: *cb, offset: *offset, dim: *dim, mask: 0xf, scalar: handle.is_none(),
+                        nodep: *nodep, bindless: handle.is_some(),
                     });
                     // A result nothing reads is free again at once.
                     for v in dst {
@@ -1186,7 +1415,7 @@ impl Alloc {
                     }
                 }
             }
-            if !matches!(i, Ir::MuFu { .. } | Ir::Mov { .. } | Ir::FMnMx { .. } | Ir::FMul { .. }
+            if !matches!(i, Ir::MuFu { .. } | Ir::Mov { .. } | Ir::FMnMx { .. } | Ir::FMul { .. } | Ir::Shf { .. }
                 | Ir::FAdd { .. } | Ir::FFma { .. }) {
                 self.release_dead(at, &read);
             }
@@ -1210,8 +1439,8 @@ enum Class {
 
 fn class(op: &Op) -> Class {
     match op {
-        Op::Mov { .. } | Op::UMov { .. } | Op::FMnMx { .. } | Op::Nop => Class::Alu,
-        Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } => Class::Fma,
+        Op::Mov { .. } | Op::UMov { .. } | Op::FMnMx { .. } | Op::Shf { .. } | Op::Nop => Class::Alu,
+        Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
         Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } => Class::Agu,
         Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit => Class::Decoupled,
     }
@@ -1250,13 +1479,26 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             s.extend(r(c));
             (vec![*dst], s)
         }
-        Op::Ldc { dst, words, .. } => ((*dst..*dst + *words).collect(), vec![]),
-        Op::Tex { dst0, dst1, src0, src1, .. } => {
+        Op::Ldc { dst, mem, index, .. } => {
+            ((*dst..*dst + mem.words()).collect(), if *index != 255 { vec![*index] } else { vec![] })
+        }
+        Op::Shf { dst, x, .. } => (vec![*dst], vec![*x]),
+        Op::IMad { dst, a, b, c, .. } => {
+            let mut s = r(a);
+            s.extend(r(b));
+            s.extend(r(c));
+            (vec![*dst], s)
+        }
+        Op::Tex { dst0, dst1, src0, src1, scalar, dim, .. } => {
             let mut d = vec![*dst0, *dst0 + 1];
             if *dst1 != 255 {
                 d.extend([*dst1, *dst1 + 1]);
             }
+            // The non-scalar form reads its coordinates as one vector.
             let mut s = vec![*src0];
+            if !*scalar && *dim != TexDim::D1 {
+                s.push(*src0 + 1);
+            }
             if *src1 != 255 {
                 s.push(*src1);
             }
@@ -1405,6 +1647,7 @@ pub fn compile(words: &[u32]) -> Result<Compiled, String> {
     compile_with(words, &|set, binding, kind| match kind {
         Kind::Texture => Some(((1 + set) as u8, (4 * binding) as u16)),
         Kind::Uniform => Some(((5 + binding) as u8, 0)),
+        Kind::Push => Some((0, 0)),
     })
 }
 
@@ -1417,7 +1660,7 @@ pub fn compile_with(words: &[u32], bind: Bindings<'_>) -> Result<Compiled, Strin
         other => return Err(format!("execution model {other} is not compiled yet")),
     };
     let mut l = Lower {
-        m: &m, bind, textures: BTreeMap::new(), stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
+        m: &m, bind, textures: BTreeMap::new(), parts: BTreeMap::new(), stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
         locals: BTreeMap::new(), outputs: BTreeMap::new(), inputs: BTreeMap::new(), rcp_w: None,
         types: BTreeMap::new(),
     };
