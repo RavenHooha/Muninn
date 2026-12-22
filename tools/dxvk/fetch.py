@@ -20,6 +20,7 @@ import urllib.request
 VERSION = "3.2.1"
 URL = f"https://github.com/doitsujin/dxvk/releases/download/v{VERSION}/dxvk-{VERSION}.tar.gz"
 SHA256 = "18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c"
+LICENSE_SHA256 = "a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64"
 WANTED = {f"dxvk-{VERSION}/x64/d3d11.dll": "d3d11.dll", f"dxvk-{VERSION}/x64/dxgi.dll": "dxgi.dll"}
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -47,12 +48,17 @@ def main():
                 with open(out, "wb") as f:
                     f.write(t.extractfile(m).read())
                 print(f"  {WANTED[m.name]}: {m.size} bytes")
-    # The licence travels with the binaries.
-    import urllib.request as u
+    # The licence travels with the binaries - fetched from the tagged
+    # source (the release tarball carries only the DLLs) and checked
+    # against its own pinned hash, like them.
     lic = os.path.join(cache, "LICENSE")
     if not os.path.exists(lic):
-        with u.urlopen(f"https://raw.githubusercontent.com/doitsujin/dxvk/v{VERSION}/LICENSE") as r:
+        with urllib.request.urlopen(f"https://raw.githubusercontent.com/doitsujin/dxvk/v{VERSION}/LICENSE") as r:
             open(lic, "wb").write(r.read())
+    got = hashlib.sha256(open(lic, "rb").read()).hexdigest()
+    if got != LICENSE_SHA256:
+        os.remove(lic)
+        sys.exit(f"the licence's SHA-256 is {got}, not {LICENSE_SHA256} - removed; not using it")
     downloaded = os.path.join(here, "..", "..", "target", "downloaded")
     os.makedirs(downloaded, exist_ok=True)
     for name in WANTED.values():
