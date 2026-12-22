@@ -200,8 +200,13 @@ pub const SYS_UNWIND: u64 = 36;
 /// re-throws is the one *this* thread is handling, and with one id for
 /// all of them two threads in catch blocks would rethrow each other's.
 ///
-/// One higher than the slot, so that zero can mean "could not tell"
-/// rather than naming the first thread.
+/// One higher than the thread's handle, so that zero can mean "could not
+/// tell" rather than naming the first thread. The handle rather than the
+/// slot, because a slot is reused once its thread finishes and names a
+/// different thread on every core: a thread that inherited a slot must
+/// not be mistaken for the one that held a lock before it, and the id
+/// `CreateThread` reports for a thread - its handle plus one - must be
+/// the id that thread then sees for itself.
 pub const SYS_SELF: u64 = 37;
 /// `module(at)` - the base of the image an address is in, or zero.
 ///
@@ -753,7 +758,7 @@ extern "C" fn dispatch(r: &mut Regs) {
             None => REFUSED,
         },
         SYS_UNWIND => unwind_one(r.rdi, r.rsi, r.rdx),
-        SYS_SELF => crate::thread::current_slot() as u64 + 1,
+        SYS_SELF => crate::thread::current_handle().as_u64() + 1,
         SYS_MODULE => crate::process::module_at(r.rdi).map_or(0, |m| m.base),
         SYS_LIBRARY => library_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_LOG => log_line(r.rdi, r.rsi),
