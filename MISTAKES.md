@@ -2528,3 +2528,17 @@ synchronous WM_SIZE; the disassembly showed r13 came straight from
 GetWindowLongPtr(-21). The pattern: a shortcut documented as a lie is
 still a lie, and the first program to step on it pays. Each index now
 has its own place, cleared when a window slot is reused.
+
+## 2026-12-22 — four boots of invalidates that could not work
+
+I took the firmware's NV_OK as "invalidated" without reading what the
+call does for an externally-owned space (nothing), and put an in-band
+invalidate in the GPFIFO entry ahead of the faulting fetch without
+checking the entry's SYNC bit (PROCEED: no ordering). Then I tested
+more variants of both instead of asking whether either could reach the
+fault at all, and wrote "the firmware's call knows this chip" into the
+log as a finding. When Sean said to consult another agent it found both
+in one read. The pattern: when every variant fails identically, the
+experiment is wrong, not the variants - check what each call actually
+does and when it runs before adding a fifth. And `free` shipped trusting
+the no-op, which is a cross-process write waiting to happen.

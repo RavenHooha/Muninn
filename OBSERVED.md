@@ -1653,3 +1653,28 @@ copy of the table in system memory) are the two candidates.
 The teardown after a faulted channel also kept its memory forever: it
 required the fence, which a dead channel never writes. It now frees
 once the firmware has freed the channel, and names a refusing step.
+
+## Correction: the four invalidates were never tests (2026-12-22)
+
+The entry above says the firmware's INVALIDATE_TLB replaced the in-band
+one and "knows this chip". It does nothing here. In NVIDIA's open RM,
+`deviceCtrlCmdDmaInvalidateTLB` calls `gvaspaceInvalidateTlb`, which
+invalidates only when its own page-table walker has a root
+(gpu_vaspace.c ~1897) - and an externally-owned space, whose tables are
+ours, never gives it one; it returns NV_OK having touched nothing. It
+also never reads its flags, so "this space" and "global" were one call.
+
+The in-band invalidates (PDB_ONE, PDB_ALL, L2_SYSMEM_INVALIDATE first)
+were real, and ran too late: every GPFIFO entry here is SYNC_PROCEED,
+which lets the host fetch an entry before the one ahead of it has
+finished, and the fault was the fetch of the program's pushbuffer at
+0x1040001000 - the new page itself. So all four boots tested the same
+thing and got the same answer: FAULT_PTE at the new page, from the
+neighbour's empty entry the card cached when it walked to the first
+page (NVIDIA's UVM: "the GPU TLBs may cache invalid entries").
+
+A second agent's read found this; mine had moved on to CPU cache
+aliasing, which would have failed at random rather than at entry 1
+every time. Now: the invalidate is a submission of its own, its fence
+waited for before `memory` or `free` returns. `free` had been handing
+frames back behind the no-op - a page the card could still write.

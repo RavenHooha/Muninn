@@ -165,7 +165,9 @@ pub extern "win64" fn start() -> ! {
     // Which TLB invalidate makes a page mapped beside a used one
     // visible: each mode on its own channel, a failure costing two
     // seconds and that channel.
-    for mode in 0..4u64 {
+    // The TLB invalidate is now a submission of its own, waited for,
+    // naming this channel's page directory (0) or every one (1).
+    for mode in 0..2u64 {
         say(b"  invalidate mode ");
         hex(mode);
         say(if trial(mode) { b": the new page worked\n" } else { b": the new page FAILED\n" });
