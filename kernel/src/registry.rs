@@ -358,6 +358,15 @@ pub fn seed() {
         set(ENVIRONMENT, "NUMBER_OF_PROCESSORS", REG_SZ, b"1\0");
         set(ENVIRONMENT, "PROCESSOR_ARCHITECTURE", REG_SZ, b"AMD64\0");
     }
+    // PuTTY asks "Are you sure you want to close this session?" every
+    // time its window is closed. Sean asked for it gone (12/21). Set as
+    // PuTTY's own default rather than by hiding dialogs, and only when
+    // nothing has set it, so a choice saved from PuTTY's settings wins.
+    const PUTTY: &str =
+        "HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Default%20Settings";
+    if get(PUTTY, "WarnOnClose").is_none() {
+        set(PUTTY, "WarnOnClose", REG_DWORD, &0u32.to_le_bytes());
+    }
     // The three a program expects to be able to write to without asking.
     create("HKEY_CURRENT_USER\\SOFTWARE");
     create("HKEY_LOCAL_MACHINE\\SOFTWARE");
