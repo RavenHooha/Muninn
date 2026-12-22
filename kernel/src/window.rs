@@ -52,6 +52,11 @@ pub static WIN_GEN: [AtomicU64; SURFACES] =
 pub static WIN_STAGED: [AtomicU64; SURFACES] =
     [const { AtomicU64::new(u64::MAX) }; SURFACES];
 
+/// Per surface, the window on it: width << 32 | height. The compositor
+/// copies that much of the surface, not the whole screen's worth.
+pub static WIN_EXTENT: [AtomicU64; SURFACES] =
+    [const { AtomicU64::new(0) }; SURFACES];
+
 /// Keys typed at a window that is on the glass and focused.
 ///
 /// The compositor owns stacking, so it owns focus, so it decides
@@ -433,6 +438,7 @@ pub fn resize(handle: usize, width: usize, height: usize) -> bool {
         if let Some((addr, len, _)) = SURFACE.lock()[k] {
             unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
         }
+        WIN_EXTENT[k].store((width as u64) << 32 | height as u64, Ordering::Release);
         crate::commands::win_pane_fit(k, width, height);
         paint(handle);
     }
@@ -538,6 +544,7 @@ pub fn show(handle: usize, visible: bool) {
         };
         match claim {
             Some((k, true, x, y, wd, ht)) => {
+                WIN_EXTENT[k].store((wd as u64) << 32 | ht as u64, Ordering::Release);
                 // Cleared before the window paints into it: the surface
                 // may have held a bigger window before, and a pane made
                 // larger than this window showed what was left of that

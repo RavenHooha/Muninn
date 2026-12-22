@@ -895,6 +895,7 @@ pub fn present(owner: u64, handle: usize, timeout_ms: u64) -> Result<u64, Refusa
         let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         ch.windows.iter().find(|w| w.0 == handle).map(|w| w.1).ok_or(Refusal::Range)?
     };
+    crate::commands::hurry();
     crate::window::present(handle);
     let wanted = crate::window::WIN_GEN[k].load(Ordering::Acquire);
     let began = crate::time::cycles();

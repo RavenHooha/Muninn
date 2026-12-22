@@ -316,6 +316,17 @@ pub mod gpfifo {
     pub fn ce_blit(class_engine_id: u32, src_va: u64, dst_va: u64,
                    pitch: u32, lines: u32, semaphore_va: u64,
                    payload: u32) -> [u32; 17] {
+        ce_blit_rect(class_engine_id, src_va, dst_va, pitch, pitch, lines,
+                     semaphore_va, payload)
+    }
+
+    /// The same copy, of a rectangle: `line_bytes` of each of `lines`
+    /// rows, both surfaces at `pitch`. A window a quarter of the screen
+    /// costs a quarter of the copy - the LINE_LENGTH_IN word was always
+    /// the pitch before, which copied the whole width every time.
+    pub fn ce_blit_rect(class_engine_id: u32, src_va: u64, dst_va: u64,
+                        pitch: u32, line_bytes: u32, lines: u32,
+                        semaphore_va: u64, payload: u32) -> [u32; 17] {
         [
             header(SET_OBJECT, 1, COPY_SUBCHANNEL),
             class_engine_id,
@@ -326,7 +337,7 @@ pub mod gpfifo {
             dst_va as u32,
             pitch,
             pitch,
-            pitch,
+            line_bytes,
             lines,
             header(CE_SEMAPHORE_A, 3, COPY_SUBCHANNEL),
             ((semaphore_va >> 32) & 0x1_ffff) as u32,

@@ -11309,9 +11309,13 @@ impl Rig {
 
     /// One staging copy's stream: a session's canvas - or the
     /// console's shadow - into its video-memory surface.
-    fn blit_stream(&self, src: u64, dst: u64, payload: u32) -> Vec<u32> {
-        crate::gsp::gpfifo::ce_blit(
-            self.ce, src, dst, self.con_pitch, self.con_h,
+    /// A rectangle of a surface into its staging: `line_bytes` of each
+    /// of `lines` rows, at the console's pitch, which every surface
+    /// shares.
+    fn blit_rect(&self, src: u64, dst: u64, line_bytes: u32, lines: u32,
+                 payload: u32) -> Vec<u32> {
+        crate::gsp::gpfifo::ce_blit_rect(
+            self.ce, src, dst, self.con_pitch, line_bytes, lines,
             self.shared_va + shared_page::CLEAR_SEMAPHORE_AT, payload)
             .to_vec()
     }
@@ -11903,6 +11907,16 @@ fn the_resident_desktop(rig: &mut Rig) {
     // dot still blinking says the compositor lives and something
     // else holds a lock; a dot frozen says this thread is gone too.
     let mut beat = crate::time::cycles();
+    // What each staging copy last carried, so an unchanged console or
+    // session is not copied again: its staging still holds it.
+    let mut con_staged = u64::MAX;
+    let mut sess_staged = [u64::MAX; crate::terminal::EXTRA];
+    // Where the frames' time goes, said in the log every five seconds
+    // while frames are being made - never on the glass, where saying it
+    // would be damage of its own.
+    let mut stat_at = crate::time::cycles();
+    let (mut st_frames, mut st_compose, mut st_compose_max, mut st_vblank,
+         mut st_naps, mut st_bytes) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut beat_phase = false;
     while DESKTOP_RUN.load(Ordering::Acquire) {
         step(1);
@@ -12102,8 +12116,17 @@ fn the_resident_desktop(rig: &mut Rig) {
             && !moved && !dragged && !pulse
         {
             step(4);
+            // Four milliseconds idle; one while a program the card
+            // draws for is presenting, so its frame is not left behind
+            // the vblank it could have made.
+            let nap = if crate::time::cycles() < HURRY_UNTIL.load(Ordering::Relaxed) {
+                crate::time::ms(1)
+            } else {
+                crate::time::ms(4)
+            };
+            st_naps += 1;
             crate::thread::arm(crate::thread::Wait::Until(
-                crate::time::cycles() + crate::time::ms(4)));
+                crate::time::cycles() + nap));
             crate::thread::sleep();
             continue;
         }
@@ -12127,6 +12150,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         // did.
         use crate::gsp::gpfifo::draw::Blend;
         step(5);
+        let t_compose = crate::time::cycles();
         let panes: Vec<Pane> = PANES.lock().clone();
         let shown = panes.len().min(PANES_MOST);
         if shown == 0 {
@@ -12254,12 +12278,27 @@ fn the_resident_desktop(rig: &mut Rig) {
         // unchanged window costs nothing, and a window the card draws
         // into is never copied while it is being drawn: its program
         // waits for this copy before drawing again.
-        let mut sources: Vec<(u64, u64)> = Vec::new();
+        //
+        // The console and the sessions likewise: copied when their own
+        // damage count moved, whole; a window, only its own rectangle.
+        let mut sources: Vec<(u64, u64, u32, u32)> = Vec::new();
         let mut win_copied: [Option<u64>; crate::window::SURFACES] =
             [None; crate::window::SURFACES];
+        let mut con_copied: Option<u64> = None;
+        let mut sess_copied: [Option<u64>; crate::terminal::EXTRA] =
+            [None; crate::terminal::EXTRA];
+        let whole = (rig.con_pitch, rig.con_h);
         for p in panes.iter().take(shown) {
             let pair = match p.session as usize {
-                0 => Some((rig.con_va, rig.staging_va)),
+                0 => {
+                    let g = crate::screen::GENERATION.load(Ordering::Acquire);
+                    if g == con_staged {
+                        None
+                    } else {
+                        con_copied = Some(g);
+                        Some((rig.con_va, rig.staging_va, whole.0, whole.1))
+                    }
+                }
                 n if n >= 10 && n - 10 < crate::window::SURFACES => {
                     let k = n - 10;
                     let g = crate::window::WIN_GEN[k].load(Ordering::Acquire);
@@ -12267,23 +12306,43 @@ fn the_resident_desktop(rig: &mut Rig) {
                         None
                     } else {
                         win_copied[k] = Some(g);
+                        let e = crate::window::WIN_EXTENT[k].load(Ordering::Acquire);
+                        let (w, h) = ((e >> 32) as u32, e as u32);
+                        let (line, lines) = if w == 0 || h == 0 {
+                            whole
+                        } else {
+                            ((w * 4).min(rig.con_pitch), h.min(rig.con_h))
+                        };
                         rig.win_blit.get(k).copied().flatten()
+                            .map(|(s, d)| (s, d, line, lines))
                     }
                 }
                 n if n >= 10 => None,
-                n => rig.session_blit.get(n - 1).copied().flatten(),
+                n if n - 1 < crate::terminal::EXTRA => {
+                    let g = crate::terminal::GEN[n - 1].load(Ordering::Acquire);
+                    if g == sess_staged[n - 1] {
+                        None
+                    } else {
+                        sess_copied[n - 1] = Some(g);
+                        rig.session_blit.get(n - 1).copied().flatten()
+                            .map(|(s, d)| (s, d, whole.0, whole.1))
+                    }
+                }
+                _ => None,
             };
             if let Some(pair) = pair {
-                if !sources.contains(&pair) {
+                if !sources.iter().any(|s| (s.0, s.1) == (pair.0, pair.1)) {
                     sources.push(pair);
                 }
             }
         }
         let mut pa: Vec<u32> = Vec::with_capacity(512);
         let n_src = sources.len();
-        for (k, (src, dst)) in sources.into_iter().enumerate() {
+        let mut copied_bytes = 0u64;
+        for (k, (src, dst, line, lines)) in sources.into_iter().enumerate() {
             let pay = if k + 1 == n_src { payload } else { 0 };
-            pa.extend_from_slice(&rig.blit_stream(src, dst, pay));
+            copied_bytes += line as u64 * lines as u64;
+            pa.extend_from_slice(&rig.blit_rect(src, dst, line, lines, pay));
         }
         // Nothing copied, nothing to wait for: an acquire on a payload
         // no copy releases would hold the frame forever.
@@ -12314,6 +12373,15 @@ fn the_resident_desktop(rig: &mut Rig) {
                 crate::window::WIN_STAGED[k].store(*g, Ordering::Release);
             }
         }
+        if let Some(g) = con_copied {
+            con_staged = g;
+        }
+        for (i, g) in sess_copied.iter().enumerate() {
+            if let Some(g) = g {
+                sess_staged[i] = *g;
+            }
+        }
+        st_bytes += copied_bytes;
         step(7);
         if !rig.fire(&push, shared_page::PANE_PUSH_AT,
                      shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload) {
@@ -12321,6 +12389,7 @@ fn the_resident_desktop(rig: &mut Rig) {
             return;
         }
         step(8);
+        let t_vblank = crate::time::cycles();
         rig.wait_vblank_sleeping();
         step(9);
         if !rig.present_frame(payload) {
@@ -12328,7 +12397,33 @@ fn the_resident_desktop(rig: &mut Rig) {
             return;
         }
         DESKTOP_FRAMES.fetch_add(1, Ordering::Release);
+        let compose = crate::time::us_since(t_compose).saturating_sub(crate::time::us_since(t_vblank));
+        st_frames += 1;
+        st_compose += compose;
+        st_compose_max = st_compose_max.max(compose);
+        st_vblank += crate::time::us_since(t_vblank);
+        if crate::time::ms_since(stat_at) >= 5000 {
+            let secs = crate::time::ms_since(stat_at).max(1);
+            crate::log_println!("  desktop: {} frames in {} ms; composing {} us average, \
+                {} us at most; {} us waiting for vblank and presenting; {} MB copied; \
+                {} naps", st_frames, secs, st_compose / st_frames,
+                st_compose_max, st_vblank / st_frames, st_bytes >> 20, st_naps);
+            stat_at = crate::time::cycles();
+            (st_frames, st_compose, st_compose_max, st_vblank, st_naps, st_bytes) =
+                (0, 0, 0, 0, 0, 0);
+        }
     }
+}
+
+/// Until when the compositor naps short: a program the card draws for
+/// presented recently. A cycle-counter reading.
+static HURRY_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A program presented a frame: the compositor checks for damage every
+/// millisecond for the next tenth of a second, instead of every four.
+pub(crate) fn hurry() {
+    HURRY_UNTIL.store(crate::time::cycles() + crate::time::ms(100),
+                      core::sync::atomic::Ordering::Relaxed);
 }
 
 /// A resident frame died. Give the console the glass back first, so
