@@ -1781,3 +1781,21 @@ triangle recorded, submitted and presented every frame: 1653 frames in
 5003 ms and the compositor composed 826 frames in the same window -
 every frame presented reached the glass. No compiler: the next large
 piece is the one that turns SPIR-V into SM86.
+
+## Shaders by Muninn's own compiler (2026-12-22)
+
+Build 86b2743, VKTRI through VULKAN-1.DLL with both shaders compiled at
+`vkCreateShaderModule` by `userland/shader` (SPIR-V to SM86), no
+fallback to the NVK captures:
+
+```text
+  vulkan: compiled a Vertex shader: 4 instructions, 24 registers
+  vulkan: compiled a Fragment shader: 5 instructions, 24 registers
+  1652 frames in 10002 ms - 165 a second, through Vulkan
+  VKTRI.EXE exited with 0
+```
+
+The vertex shader is NAK's code word for word (the oracle test says
+so); the fragment shader is our own choice of instructions (four MOVs
+of immediates into r0..r3 and EXIT, where NAK used UMOV), and the card
+ran it. Headers for all four captured shaders equal NAK's.

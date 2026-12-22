@@ -28,7 +28,7 @@ pub unsafe extern "system" fn vkCreateInstance(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
     unsafe { *out = handle(Instance) };
-    log!("vulkan: an instance - Muninn's driver, Vulkan 1.3, no shader compiler yet");
+    log!("vulkan: an instance - Muninn's driver, Vulkan 1.3, shaders by its own compiler");
     vk::Result::SUCCESS
 }
 
