@@ -78,6 +78,7 @@ pub mod noise;
 pub mod nvidia;
 pub mod nvintr;
 pub mod nvmmu;
+pub mod gpu;
 pub mod nvme;
 pub mod pager;
 pub mod pci;

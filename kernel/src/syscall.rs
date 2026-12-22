@@ -262,6 +262,11 @@ pub const SYS_LOG: u64 = 52;
 /// a live socket, bit 62 when connected, bit 61 when the other end has
 /// finished, and the bytes waiting in the low 32.
 pub const SYS_SOCKREADY: u64 = 53;
+/// The graphics card, for a program (kernel/src/gpu.rs). `rdi` is the
+/// operation: 0 open, 1 memory (bytes, where to write the program and
+/// card addresses), 2 free (program address), 3 submit (card address,
+/// words) giving a fence, 4 wait (fence, milliseconds), 5 close.
+pub const SYS_GPU: u64 = 54;
 /// What a non-blocking receive returns when there is nothing yet.
 pub const WOULD_BLOCK: u64 = u64::MAX - 1;
 
@@ -659,6 +664,7 @@ extern "C" fn dispatch(r: &mut Regs) {
         },
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
         SYS_WINDOW => window_call(r.rdi, r.rsi, r.rdx, r.r10),
+        SYS_GPU => gpu_call(r.rdi, r.rsi, r.rdx),
         // Off the desktop a program reads the hardware, as it
         // always did. On it, the compositor has already taken that
         // key and put it where focus says it belongs - so a program
@@ -1342,6 +1348,40 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
 
 /// The window calls, which are one system call with an operation.
 /// A string a program handed over, if the memory is its to read.
+/// `SYS_GPU`. A refusal is said in the log - only there, because a
+/// program's own output is its own - and returned as REFUSED.
+fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
+    use crate::gpu::{self, Refusal};
+    let Some(me) = crate::process::current().map(|p| p.id) else { return REFUSED };
+    let answer: Result<u64, Refusal> = match op {
+        0 => gpu::open(me).map(|s| s as u64),
+        1 => {
+            // Checked before anything is allocated, so a bad pointer
+            // costs nothing.
+            if b == 0 || !crate::user::writable(b, 16) {
+                Err(Refusal::Range)
+            } else {
+                gpu::memory(me, a).map(|(cpu, card)| {
+                    unsafe {
+                        (b as *mut u64).write_unaligned(cpu);
+                        ((b + 8) as *mut u64).write_unaligned(card);
+                    }
+                    cpu
+                })
+            }
+        }
+        2 => gpu::free(me, a).map(|_| 0),
+        3 => gpu::submit(me, a, b as u32).map(|seq| seq as u64),
+        4 => gpu::wait(me, a as u32, b).map(|_| 0),
+        5 => gpu::close(me).map(|_| 0),
+        _ => Err(Refusal::Range),
+    };
+    answer.unwrap_or_else(|why| {
+        crate::log_println!("  gpu: process {} op {}: {}", me, op, why);
+        REFUSED
+    })
+}
+
 fn user_text(at: u64, len: u64) -> Option<alloc::string::String> {
     if len == 0 || len > 260 || !crate::user::readable(at, len) {
         return None;

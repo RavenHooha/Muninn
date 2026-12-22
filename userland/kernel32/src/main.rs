@@ -2914,6 +2914,7 @@ const SYS_STD: u64 = 26;
 const SYS_DESCRIPTOR: u64 = 27;
 const SYS_MAP: u64 = 28;
 const SYS_WINDOW: u64 = 29;
+const SYS_GPU: u64 = 54;
 const SYS_KEY: u64 = 30;
 const SYS_MOUSE: u64 = 50;
 const SYS_LIBRARY: u64 = 51;
@@ -3933,6 +3934,15 @@ pub extern "win64" fn muninn_descriptor(what: u64, which: u64, handle: u64) -> u
 #[unsafe(no_mangle)]
 pub extern "win64" fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64 {
     unsafe { call_four(SYS_WINDOW, what, a, b, c) }
+}
+
+/// The graphics card: a channel, memory both sides see, submissions and
+/// their fences. Not a Windows function; the operations are the
+/// kernel's (kernel/src/gpu.rs), and a driver is what turns them into
+/// an API.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_gpu(what: u64, a: u64, b: u64) -> u64 {
+    unsafe { call(SYS_GPU, what, a, b) }
 }
 
 /// A character that has been typed, or zero. Does not wait.

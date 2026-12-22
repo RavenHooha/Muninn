@@ -261,6 +261,7 @@ rustflags = [
     "-C", "link-arg=--undefined=muninn_descriptor",
     "-C", "link-arg=--undefined=VirtualFree",
     "-C", "link-arg=--undefined=muninn_window",
+    "-C", "link-arg=--undefined=muninn_gpu",
     "-C", "link-arg=--undefined=muninn_key",
     "-C", "link-arg=--undefined=muninn_mouse",
     "-C", "link-arg=--undefined=muninn_log",

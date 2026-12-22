@@ -1592,3 +1592,32 @@ after power-on, desktop at 47.5 s (from 120). The GPU booter step is
 Panes have a close box now: a red square at the right end of the title
 bar. On a program's window it asks the program to close, as `close`
 does; on a terminal pane it folds the pane, unless it is the last.
+
+## The card after boot: questions, memory, channels (2026-12-21)
+
+Three rungs toward programs using the card, each proved on the laptop
+the first time it booted:
+
+- `gpu ask` borrows the firmware conversation the desktop parks for
+  poweroff and asks the cluster mask again mid-session: mask 0x7 in
+  8 ms, and poweroff picked up at the next sequence afterwards. The
+  conversation is a resource, not a boot phase.
+- `gpu memory`: what the boot's carve leaves (5724 MiB,
+  0x1900000..0x1675f8000) is a first-fit heap that frees. A megabyte
+  taken, both ends written and read through PRAMIN, given back, taken
+  again at the same address. PRAMIN got a lock: its window is one
+  register, and it has callers after boot now.
+- `gpu channel`: a second channel built while the desktop's runs - its
+  own FERMI_VASPACE_A with our page tables handed over, an instance
+  block from the heap, channel id 1 on runlist 0 with a copy engine,
+  bound and scheduled. The host semaphore (0x5ec0f00d) landed 5 us
+  after the doorbell with token 0x00000001; then unscheduled, freed in
+  reverse, NV_OK at every step, and the memory given back in 457 ms
+  all told. Run twice: the second got the same instance block
+  (0x1900000) and the same handles, so the teardown is complete. The
+  desktop drew 409 frames through all of it.
+
+The doorbell and runlist are the card's, not the channel's: two
+channels share both, and the token's low bits say which one rang.
+The kernel also frees device memory now (`dma::free`); until a channel
+could come and go, nothing ever did.

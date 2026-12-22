@@ -507,6 +507,23 @@ impl Builder {
     }
 
     /// How much memory the tables take.
+    /// Take one page's leaf entry away. The tables stay: they cost a
+    /// page each and are reused by whatever is mapped near here next.
+    /// False when nothing was ever mapped there.
+    pub fn unmap(&mut self, va: u64) -> bool {
+        let walk = self.walk();
+        let level = walk.len() - 1;
+        let above = walk[level].shift + walk[level].bits;
+        let covers = if above >= 64 { 0 } else { va >> above << above };
+        let Some(t) = self.tables.iter().position(|t| t.level == level && t.covers == covers)
+        else {
+            return false;
+        };
+        let index = walk[level].index(va);
+        self.tables[t].entries[index] = INVALID;
+        true
+    }
+
     pub fn bytes(&self) -> usize {
         self.tables.iter().map(|t| t.entries.len() * 8).sum()
     }

@@ -1544,6 +1544,9 @@ pub unsafe fn release(
     // process's mapping of them goes with its tables, which are about
     // to be released - and those pages are marked shared, so the walk
     // that frees the process leaves them for this.
+    // Its graphics channel first: the card is stopped and the firmware
+    // lets go before any page the card could still reach is freed.
+    crate::gpu::close_all(process.id);
     crate::window::close_all(process.id);
     crate::socket::close_all(process.id);
     for handle in crate::process::pipe_handles(&process.descriptors.lock()) {

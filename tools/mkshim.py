@@ -94,7 +94,7 @@ WANTED = [
     "OpenFileMappingA", "OpenFileMappingW",
     "muninn_descriptor",
     "VirtualFree",
-    "muninn_window",
+    "muninn_window", "muninn_gpu",
     "muninn_key", "muninn_mouse", "muninn_log",
     "muninn_net_watch", "muninn_net_rearm", "muninn_net_event",
     "SwitchToThread",

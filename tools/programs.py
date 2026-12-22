@@ -79,6 +79,9 @@ PROGRAMS = [
     # dialog manager, and asks the controls that come back whether
     # they are who the template said they were.
     ("dlgtest", "x86_64-pc-windows-msvc", "dlgtest.exe", "DLGTEST.EXE"),
+    # And the first program to use the graphics card: a channel of its
+    # own, memory both sides see, and numbers the card writes into it.
+    ("gputest", "x86_64-pc-windows-msvc", "gputest.exe", "GPUTEST.EXE"),
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),
