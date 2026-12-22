@@ -1414,6 +1414,11 @@ pub fn resize_console(w: usize, h: usize) -> bool {
 /// the row a view should keep in frame. For the compositor's crop:
 /// None when the lock is busy, and the caller uses its last answer.
 pub fn view_bottom() -> Option<usize> {
+    // Not preemptible while it is held, like every other holder of this
+    // lock: the compositor asks this every frame, and a compositor
+    // switched out mid-question kept the lock from every present on
+    // every other core until its own core came back to it.
+    let _np = crate::thread::NoPreempt::new();
     let held = SCREEN.try_lock()?;
     held.as_ref().map(|s| s.cursor_bottom())
 }
@@ -1429,6 +1434,7 @@ pub fn console_info() -> Option<FrameBufferInfo> {
 /// The console's live pixels, for whoever maps them into a GPU address
 /// space. Takes the screen lock briefly; never call it while printing.
 pub fn console_surface() -> Option<(usize, u32, u32, u32)> {
+    let _np = crate::thread::NoPreempt::new();
     SCREEN.lock().as_ref()?.surface()
 }
 
@@ -1595,6 +1601,7 @@ pub fn _print(args: fmt::Arguments) {
 /// that wants to know what actually landed rather than what was asked
 /// for. False if this screen cannot answer.
 pub fn read(x: usize, y: usize, w: usize, h: usize, into: &mut [u8]) -> bool {
+    let _np = crate::thread::NoPreempt::new();
     let mut guard = SCREEN.lock();
     match guard.as_mut() {
         Some(s) => s.read_bgra(x, y, w, h, into),
@@ -1648,6 +1655,7 @@ pub fn glyph_size() -> (usize, usize) {
 }
 
 pub fn cursor() -> (usize, usize) {
+    let _np = crate::thread::NoPreempt::new();
     let guard = SCREEN.lock();
     match guard.as_ref() {
         Some(s) => s.cell(),
@@ -1775,6 +1783,7 @@ unsafe fn blit(dst: *mut u8, src: *const u8, len: usize) {
 /// exactly the work a scroll does, minus the move.
 /// Puts the console layer into the shadow over the rows it has changed.
 pub fn compose() {
+    let _np = crate::thread::NoPreempt::new();
     let mut guard = SCREEN.lock();
     if let Some(s) = guard.as_mut() {
         s.compose();
@@ -1784,6 +1793,7 @@ pub fn compose() {
 /// Puts one rectangle of the console layer back, for a window that has
 /// gone.
 pub fn compose_rect(x: usize, y: usize, w: usize, h: usize) {
+    let _np = crate::thread::NoPreempt::new();
     let mut guard = SCREEN.lock();
     if let Some(s) = guard.as_mut() {
         s.compose_rect(x, y, w, h);

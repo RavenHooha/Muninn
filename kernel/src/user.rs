@@ -1544,6 +1544,15 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
             // means the stub's `swapgs` exchanges a thread block for
             // the same thread block, and the parked stack pointer is
             // read out of the program's own memory.
+            //
+            // And with interrupts off from here to the `iretq`, which
+            // turns them back on in ring 3. A thread started to run a
+            // program begins with them on, and a timer tick between this
+            // and the descent switched threads with the program's block
+            // as the active base: `install` only ever writes the parked
+            // one, so the next thread to come back through a `swapgs`
+            // got the program's block parked where this core's belonged.
+            x86_64::instructions::interrupts::disable();
             x86_64::registers::model_specific::GsBase::write(
                 VirtAddr::new((*process).teb),
             );
@@ -2678,6 +2687,9 @@ extern "C" fn user_thread_start() -> ! {
         // went on running on it under its own page tables.
         crate::thread::park_while_suspended();
         if !crate::process::ending() {
+            // Interrupts off until the descent, for the reason given in
+            // `run_prepared`: this thread starts with them on.
+            x86_64::instructions::interrupts::disable();
             x86_64::registers::model_specific::GsBase::write(VirtAddr::new(teb));
             x86_64::registers::model_specific::KernelGsBase::write(
                 VirtAddr::new(crate::percpu::block_address()),

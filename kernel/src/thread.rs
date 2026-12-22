@@ -1256,7 +1256,7 @@ pub fn hold<T>(lock: &spin::Mutex<T>) -> spin::MutexGuard<'_, T> {
         // Not while pinned, and not before there is a scheduler: both
         // mean there is nobody to hand the core to, and the holder will
         // have to release it without our help.
-        if ready() && PREEMPT_OFF.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        if ready() && preempt_off_here() == 0 {
             yield_now();
         } else {
             core::hint::spin_loop();
@@ -1530,7 +1530,7 @@ fn install(t: &Thread) {
 
 // ---- preemption -----------------------------------------------------
 
-/// How many reasons there are not to switch right now.
+/// How many reasons there are not to switch right now, on each core.
 ///
 /// A spinlock on one core and a preemptive scheduler are a deadlock
 /// looking for a place to happen: preempt a thread holding the screen
@@ -1538,22 +1538,53 @@ fn install(t: &Thread) {
 /// lock the first will never get back to release. So code that holds a
 /// lock raises this, and the timer declines.
 ///
-/// One core's worth of state. It becomes per-CPU with the run queues.
-static PREEMPT_OFF: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+/// Per core, because that hazard is per core: what must not happen is
+/// *this* core switching away from a thread holding a lock. It was one
+/// count for the whole machine - "one core's worth of state; it becomes
+/// per-CPU with the run queues", and the run queues became per-CPU
+/// without it - and so a `NoPreempt` on one core stopped the timer on
+/// every other. That froze the laptop whole. A program presenting
+/// frames in a tight loop took the screen lock inside a `NoPreempt`
+/// thousands of times a second on core 0; the compositor on core 1,
+/// preempted for a moment while it held that lock without one, was
+/// replaced by core 1's own loop, which never yields; and core 0, now
+/// spinning for the lock with its count raised, kept core 1's timer
+/// from ever preempting that loop. Neither core could move again, and
+/// every other core that gave its thread up lost it to its own loop the
+/// same way. `a_lock_held_on_another_core` in the boot checks does
+/// exactly this, and failed every time until the count was per core.
+static PREEMPT_OFF: [core::sync::atomic::AtomicUsize; crate::percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::percpu::MAX_CPUS];
+
+/// This core's count. Found without GS, which an interrupt handler
+/// cannot trust - see `which_core`. Clamped, because the earliest
+/// allocations of a boot take a `NoPreempt` before this core's number
+/// has been set, and whatever the register holds then must still name
+/// a slot; the guard remembers which, so it always gives back the one
+/// it took.
+fn preempt_off_slot() -> usize {
+    which_core().min(crate::percpu::MAX_CPUS - 1)
+}
+
+fn preempt_off_here() -> usize {
+    PREEMPT_OFF[preempt_off_slot()].load(core::sync::atomic::Ordering::Acquire)
+}
 
 /// Set once the scheduler is ready to be interrupted into. Until then
 /// the timer is just a clock.
 static PREEMPTIBLE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Raised while a lock is held. Drop it and preemption resumes.
-pub struct NoPreempt;
+/// Raised while a lock is held. Drop it and preemption on this core
+/// resumes. Remembers its core: a thread holding one cannot be moved,
+/// so it is the same core at the drop, and saying so costs nothing.
+pub struct NoPreempt(usize);
 
 impl NoPreempt {
     pub fn new() -> Self {
-        PREEMPT_OFF.fetch_add(1, core::sync::atomic::Ordering::Acquire);
-        Self
+        let slot = preempt_off_slot();
+        PREEMPT_OFF[slot].fetch_add(1, core::sync::atomic::Ordering::Acquire);
+        Self(slot)
     }
 }
 
@@ -1565,7 +1596,7 @@ impl Default for NoPreempt {
 
 impl Drop for NoPreempt {
     fn drop(&mut self) {
-        PREEMPT_OFF.fetch_sub(1, core::sync::atomic::Ordering::Release);
+        PREEMPT_OFF[self.0].fetch_sub(1, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1592,7 +1623,7 @@ pub fn preemption_allowed() -> bool {
 /// elsewhere mid-sentence.
 pub fn can_wait() -> bool {
     PREEMPTIBLE.load(core::sync::atomic::Ordering::Acquire)
-        && PREEMPT_OFF.load(core::sync::atomic::Ordering::Acquire) == 0
+        && preempt_off_here() == 0
 }
 
 /// The timer's way in. Switches only if it is safe to and there is
@@ -1604,7 +1635,7 @@ pub fn preempt() -> bool {
     if !PREEMPTIBLE.load(core::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    if PREEMPT_OFF.load(core::sync::atomic::Ordering::Acquire) != 0 {
+    if preempt_off_here() != 0 {
         PREEMPTED_LATE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return false;
     }
