@@ -84,41 +84,6 @@ pub fn save_now(why: &str) {
     }
 }
 
-/// Keeps BOOT.LOG current for a while: every 15 seconds, when the log
-/// has grown, for five minutes. Started when a windowed program starts,
-/// because that is when the laptop froze with nothing written - if any
-/// core is still running when the desktop stops, this writes down what
-/// came before.
-pub extern "C" fn log_keeper() -> ! {
-    let mut written = 0usize;
-    for _ in 0..20 {
-        let until = crate::time::cycles() + crate::time::ms(15_000).max(1);
-        crate::thread::arm(crate::thread::Wait::Until(until));
-        crate::thread::sleep();
-        crate::thread::disarm();
-        let now = LOG.lock().as_ref().map_or(0, |l| l.len());
-        if now != written {
-            save_now("kept while a windowed program runs");
-            written = now;
-        }
-    }
-    loop {
-        let until = crate::time::cycles() + crate::time::ms(60_000).max(1);
-        crate::thread::arm(crate::thread::Wait::Until(until));
-        crate::thread::sleep();
-        crate::thread::disarm();
-    }
-}
-
-/// Starts the log keeper, once.
-pub fn keep_log_saved() {
-    use core::sync::atomic::{AtomicBool, Ordering};
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if !STARTED.swap(true, Ordering::AcqRel) {
-        crate::thread::spawn("log keeper", log_keeper);
-    }
-}
-
 pub fn _both(args: fmt::Arguments) {
     // A section of the checks starting, timed: the boot was found to
     // take two and a half minutes and nothing in the log said where.

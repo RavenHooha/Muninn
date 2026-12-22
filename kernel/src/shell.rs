@@ -311,7 +311,6 @@ fn run_program(line: &str, name: &str, ctx: &mut Ctx) -> bool {
             // Saved before it starts: if what follows freezes the
             // machine, the log still says what was started and why.
             crate::serial::save_now("before starting a windowed program");
-            crate::serial::keep_log_saved();
             match unsafe { crate::user::spawn_process(candidate, line) } {
                 Some(_) => crate::serial_println!(
                     "  {} is running in its own window - the prompt is yours. \

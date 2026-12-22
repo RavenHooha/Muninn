@@ -64,12 +64,55 @@ fn with_disk<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) ->
     match disk {
         Disk::Internal => crate::nvme::with_blocks(f),
         Disk::Stick(i) => {
-            let mut stacks = crate::usb::STACK.lock();
-            let stack = stacks.get_mut(i)?;
-            let s = stack.disk.as_mut()?;
-            let mut shim = crate::msc::UsbDisk { c: &mut stack.c, s };
-            Some(f(&mut shim))
+            if crate::usb::STACK.lock().get(i).and_then(|s| s.disk.as_ref()).is_none() {
+                return None;
+            }
+            Some(f(&mut OneBlockAtATime { stick: i }))
         }
+    }
+}
+
+/// A USB stick reached one block at a time, with the USB stack's lock
+/// taken for each block and let go between them.
+///
+/// It was held for the whole operation, which is a whole file: the
+/// desktop reads the mouse through the same lock and only tries for it,
+/// so for as long as a file was being written the pointer stood still.
+/// On the 64 GB stick, slow per write, saving a 170 KB log was seconds
+/// of frozen mouse, and a boot that saved its log every fifteen seconds
+/// while PuTTY ran looked like a machine freezing over and over. Each
+/// block is a whole command to the stick on its own, so nothing is lost
+/// by letting go between them; file operations still do not interleave
+/// with each other, because the volume table's lock is held around
+/// each of them.
+struct OneBlockAtATime {
+    stick: usize,
+}
+
+impl OneBlockAtATime {
+    fn with<T>(&mut self, f: impl FnOnce(&mut crate::msc::UsbDisk) -> T) -> Option<T> {
+        let mut stacks = crate::usb::STACK.lock();
+        let stack = stacks.get_mut(self.stick)?;
+        let s = stack.disk.as_mut()?;
+        let mut shim = crate::msc::UsbDisk { c: &mut stack.c, s };
+        Some(f(&mut shim))
+    }
+}
+
+impl crate::fat::Blocks for OneBlockAtATime {
+    fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        use crate::fat::Blocks;
+        self.with(|d| d.read(lba, into)).unwrap_or(false)
+    }
+    fn write(&mut self, lba: u64, from: &[u8]) -> bool {
+        use crate::fat::Blocks;
+        self.with(|d| d.write(lba, from)).unwrap_or(false)
+    }
+    fn block_size(&self) -> u32 {
+        let stacks = crate::usb::STACK.lock();
+        stacks.get(self.stick)
+            .and_then(|s| s.disk.as_ref())
+            .map_or(512, |d| d.block_size)
     }
 }
 

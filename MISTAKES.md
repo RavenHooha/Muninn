@@ -2468,3 +2468,19 @@ not a wrong fix, because I added narration before changing anything.
 
 The pattern: when timing looks impossible, check what the harness keys
 on before building a theory on the clock.
+
+## The instrument that made the fault (2026-12-21)
+
+To catch a desktop freeze that left no log, I added a background job
+that saved BOOT.LOG every 15 seconds while a windowed program ran. Two
+things I did not check: a file write held the USB stack's lock for the
+whole file, and the desktop reads the mouse through that same lock -
+so on the slow 64 GB stick every save froze the pointer for seconds.
+And each save logged a line saying it had saved, so the log always
+grew, so it always saved again. The next boot "crashed" while Sean was
+dragging a window, fifteen seconds into the run, and the log the
+instrument produced stopped exactly there.
+
+The pattern: before adding a probe to a live system, read what the
+probe itself locks and what it changes. A probe that writes to the
+thing it measures (a log that logs its own saves) is a loop.
