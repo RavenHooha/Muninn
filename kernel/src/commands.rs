@@ -11961,6 +11961,25 @@ fn the_resident_desktop(rig: &mut Rig) {
     panes_bump();
     fit_panes();
 
+    // And a second terminal beside the first, from the start.
+    //
+    // The console is where the boot's autorun runs, and an autorun
+    // holds its terminal for as long as each program it starts. When
+    // Direct3D's test hung on the laptop it held the only prompt there
+    // was: the mouse moved and nothing could be typed anywhere - not
+    // `ps`, not `hang`, not `poweroff`. A second session is an ordinary
+    // idle prompt that nothing the autorun does can hold. It takes the
+    // focus, because it is the prompt that can answer: keys typed while
+    // the autorun runs would otherwise queue for the console and be
+    // read as commands when it finishes. A click on the console's pane
+    // gives the keyboard back to it.
+    match open_session_pane() {
+        Ok((sid, _)) => crate::log_println!("  session {} is up beside the console, \
+            with the keyboard - a prompt the autorun cannot hold. A click \
+            on a pane gives it the keys.", sid),
+        Err(why) => crate::log_println!("  no second terminal: {}", why),
+    }
+
     // The announcement lands in the shadow, which makes it damage,
     // which makes it the first frame - the desktop's first words are
     // sampled out of its own window.
