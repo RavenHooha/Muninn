@@ -46,6 +46,8 @@ WANTED = [
     "GetCommandLineW", "GetEnvironmentVariableW", "GetCurrentDirectoryW", "FormatMessageW",
     "_configure_narrow_argv", "_initialize_narrow_environment", "_get_initial_narrow_environment", "__p___argc",
     "__p___argv", "__p__commode", "_set_fmode", "_set_app_type",
+    # And three more MinGW's startup code asks for before `main`.
+    "__p__fmode", "__p__environ", "_set_invalid_parameter_handler",
     "_configthreadlocale", "__setusermatherr", "_initterm", "_initterm_e",
     "_initialize_onexit_table", "_register_onexit_function", "_crt_atexit", "_register_thread_local_exe_atexit_callback",
     "FlsAlloc", "FlsSetValue", "FlsGetValue", "FlsFree",

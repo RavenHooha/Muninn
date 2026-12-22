@@ -235,19 +235,22 @@ pub unsafe extern "win64" fn RtlPcToFileHeader(pc: u64, base_out: *mut u64) -> u
 }
 
 /// The older unwind call: the same as `RtlUnwindEx` without a context
-/// or history of the caller's, so a context is made here for it to
-/// capture into.
+/// or history of the caller's.
+///
+/// A jump rather than a call, so `RtlUnwindEx` sees this one's caller as
+/// its own - it unwinds from its caller, and a call from here would make
+/// that this library, where a walk can only start over from whatever
+/// exception is in flight. What it finds as the two arguments past the
+/// fourth is whatever the caller's frame holds there; it reads neither.
 #[unsafe(no_mangle)]
+#[unsafe(naked)]
 pub unsafe extern "win64" fn RtlUnwind(
-    target_frame: u64, target_ip: u64, record: *mut u8, return_value: u64,
+    _target_frame: u64, _target_ip: u64, _record: *mut u8, _return_value: u64,
 ) -> ! {
-    #[repr(C, align(16))]
-    struct Aligned([u8; CONTEXT_SIZE]);
-    let mut context = Aligned([0u8; CONTEXT_SIZE]);
-    unsafe {
-        RtlUnwindEx(target_frame, target_ip, record, return_value,
-                    context.0.as_mut_ptr(), 0)
-    }
+    core::arch::naked_asm!(
+        "jmp {unwind}",
+        unwind = sym RtlUnwindEx,
+    )
 }
 
 /// The program's own filter, if it set one, decides; otherwise the

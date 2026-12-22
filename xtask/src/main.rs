@@ -320,6 +320,12 @@ fn build_programs(root: &Path) {
         "stltest.exe",
         Command::new("sh").arg(root.join("userland/stltest/build.sh")).current_dir(root),
     );
+    // Rebuilt only where MinGW-w64 GCC is found; otherwise the committed
+    // binaries in userland/gcctest/out stand.
+    step(
+        "gcctest.exe",
+        Command::new("sh").arg(root.join("userland/gcctest/build.sh")).current_dir(root),
+    );
     step(
         "disk image",
         Command::new(python()).arg(root.join("tools/mkfat32.py")).current_dir(root),
@@ -361,7 +367,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 59] = [
+    let items: [(&str, PathBuf); 61] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -417,6 +423,8 @@ fn report_artifacts(root: &Path) {
         ("THROWTST.EXE", root.join("userland/throwtest/out/throwtest.exe")),
         ("THROW4.EXE", root.join("userland/throwtest/out/throw4test.exe")),
         ("STLTEST.EXE", root.join("userland/stltest/out/stltest.exe")),
+        ("GCCTEST.EXE", root.join("userland/gcctest/out/gcctest.exe")),
+        ("GCCTHROW.DLL", root.join("userland/gcctest/out/gccthrow.dll")),
         ("D3DTEST.EXE", root.join("userland/d3dtest/out/d3dtest.exe")),
         ("D3D11.DLL", root.join("target/downloaded/d3d11.dll")),
         ("DXGI.DLL", root.join("target/downloaded/dxgi.dll")),

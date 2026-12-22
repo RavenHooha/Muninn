@@ -270,7 +270,13 @@ pub fn step(
     // What is left on top of the stack is the return address.
     next.rip = read_user(next.rsp)?;
     next.rsp = next.rsp.checked_add(8)?;
-    if next.rip == 0 || next.rip == frame.rip {
+    // A walk that is not going anywhere is one whose stack pointer did
+    // not move outward - not one that came back to the same address.
+    // A recursive function's caller *is* the same address, one frame
+    // further out, and treating that as a loop ended every walk through
+    // recursion: a C++ throw four calls deep in a recursive function was
+    // reported as caught by nobody.
+    if next.rip == 0 || next.rsp <= frame.rsp {
         return None;
     }
     Some(next)

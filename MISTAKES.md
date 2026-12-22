@@ -2602,3 +2602,28 @@ bits at most, and the encoder asserts it. The pattern: a field's legal
 values belong to the instruction, not to the enum that names them - for
 an instruction never yet run, find where the reference compiler decides
 what it emits, not only how it encodes it.
+
+## 2026-12-22 — an unwinder written against the one caller it had
+
+DXVK's first `throw` ended the process with 0x21474343 - GCC's
+STATUS_GCC_UNWIND - where its own `catch` should have taken it.
+`RtlUnwindEx` and the dispatcher had been written and tested against
+the Microsoft compiler's handlers, which live in the shim and never
+call back into either. GCC's handler, in libgcc, uses both as
+documented: to stop at a destructor during the unwind it raises a
+second exception from inside the handler, and the landing pad that runs
+the destructor starts a new unwind from where it stands. Our
+`RtlUnwindEx` walked from its context argument (scratch space in the
+real call) instead of from its caller, never asked the target frame's
+handler (which is where GCC puts the catch's selector in rdx), and any
+walk that stepped into the shim's own frames - which have no function
+table - stopped there as the end of the stack. Three more turned up on
+the way: the kernel's stack walk treated a recursive call as a loop
+because the caller's address equalled the callee's, `__p___argv`
+returned the array instead of the variable holding it, and MinGW's
+startup code needed three CRT getters nobody had asked for. The
+pattern: an implementation of a documented call that is tested only by
+callers written in the same codebase is tested against its own
+assumptions - the first foreign caller is the real test, and it is
+worth building one deliberately (GCCTEST.EXE) before the program that
+needs it.

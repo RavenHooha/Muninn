@@ -126,6 +126,11 @@ C_PROGRAMS = [
     ("throwtest", "throwtest.exe", "THROWTST.EXE"),
     ("throwtest", "throw4test.exe", "THROW4.EXE"),
     ("stltest", "stltest.exe", "STLTEST.EXE"),
+    # C++ exceptions from GCC rather than the Microsoft compiler, across
+    # a DLL, built the way DXVK is. Committed prebuilt in out/, because
+    # not every machine has MinGW-w64 - see userland/gcctest/build.sh.
+    ("gcctest", "gcctest.exe", "GCCTEST.EXE"),
+    ("gcctest", "gccthrow.dll", "GCCTHROW.DLL"),
     # Direct3D 11 through DXVK (tools/dxvk/fetch.py puts DXVK's
     # D3D11.DLL and DXGI.DLL beside it) onto VULKAN-1.DLL.
     ("d3dtest", "d3dtest.exe", "D3DTEST.EXE"),
