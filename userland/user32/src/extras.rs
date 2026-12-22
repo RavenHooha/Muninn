@@ -718,34 +718,97 @@ pub extern "win64" fn ToAsciiEx(
 
 // ---- window words ----------------------------------------------------
 //
-// A program keeps its own pointer in a window and asks for it back.
-// There are no per-window words in this system, so there is one slot
-// per window and the index is ignored - which is enough for the use
-// every program makes of it, and a lie if two indices are used at
-// once. Said here rather than discovered there.
+// What a program keeps in a window and asks for back, by index: its own
+// pointer (GWLP_USERDATA), the style it was made with, its id, and the
+// extra bytes a class asks for (a positive index is an offset into
+// them). Each index has its own place. There was one slot for all of
+// them once, and PuTTY - which keeps its state in GWLP_USERDATA and
+// reads and rewrites GWL_STYLE when its window is resized - had its
+// state pointer replaced by a style.
 
-const MAX_WORDS: usize = 8;
-static WINDOW_WORD: [AtomicIsize; MAX_WORDS] =
-    [const { AtomicIsize::new(0) }; MAX_WORDS];
+const GWLP_WNDPROC: i32 = -4;
+const GWLP_HINSTANCE: i32 = -6;
+const GWLP_ID: i32 = -12;
+const GWL_STYLE: i32 = -16;
+const GWL_EXSTYLE: i32 = -20;
+const GWLP_USERDATA: i32 = -21;
+/// Extra bytes kept per window, as eight-byte words. Windows allows a
+/// class up to 40 bytes of them.
+const EXTRA_WORDS: usize = 5;
+const NAMED: usize = 5;
+const WORDS: usize = NAMED + EXTRA_WORDS;
+
+static WINDOW_WORDS: [[AtomicIsize; WORDS]; crate::MAX_WINDOWS] =
+    [const { [const { AtomicIsize::new(0) }; WORDS] }; crate::MAX_WINDOWS];
+
+/// Where an index lives, or None for one this system does not keep.
+/// GWLP_WNDPROC is not here: the procedure is the one dispatch calls.
+fn word_slot(index: i32) -> Option<usize> {
+    match index {
+        GWLP_USERDATA => Some(0),
+        GWL_STYLE => Some(1),
+        GWL_EXSTYLE => Some(2),
+        GWLP_ID => Some(3),
+        GWLP_HINSTANCE => Some(4),
+        // A positive index is a byte offset into the extra bytes. Every
+        // program seen keeps whole, aligned words there.
+        n if n >= 0 && (n as usize) % 8 == 0 && (n as usize) / 8 < EXTRA_WORDS =>
+            Some(NAMED + n as usize / 8),
+        _ => None,
+    }
+}
+
+/// A new window starts with what it was made with and nothing else:
+/// the place may have held a window that was destroyed.
+pub(crate) fn window_words_made(i: usize, style: u32, extended: u32, id: usize, instance: usize) {
+    if i >= crate::MAX_WINDOWS {
+        return;
+    }
+    for w in &WINDOW_WORDS[i] {
+        w.store(0, Ordering::Relaxed);
+    }
+    WINDOW_WORDS[i][1].store(style as i32 as isize, Ordering::Relaxed);
+    WINDOW_WORDS[i][2].store(extended as i32 as isize, Ordering::Relaxed);
+    WINDOW_WORDS[i][3].store(id as isize, Ordering::Relaxed);
+    WINDOW_WORDS[i][4].store(instance as isize, Ordering::Relaxed);
+}
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetWindowLongPtrA(
-    window: Handle, _index: i32,
-) -> isize {
-    match window_index(window) {
-        Some(i) if i < MAX_WORDS => WINDOW_WORD[i].load(Ordering::Relaxed),
-        _ => 0,
+pub extern "win64" fn GetWindowLongPtrA(window: Handle, index: i32) -> isize {
+    let Some(i) = window_index(window) else { return 0 };
+    if i >= crate::MAX_WINDOWS {
+        return 0;
+    }
+    if index == GWLP_WNDPROC {
+        return unsafe { (&raw const crate::WINDOW_PROCS as *const usize).add(i).read() as isize };
+    }
+    match word_slot(index) {
+        Some(s) => WINDOW_WORDS[i][s].load(Ordering::Relaxed),
+        None => 0,
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn SetWindowLongPtrA(
-    window: Handle, _index: i32, value: isize,
-) -> isize {
-    match window_index(window) {
-        Some(i) if i < MAX_WORDS =>
-            WINDOW_WORD[i].swap(value, Ordering::Relaxed),
-        _ => 0,
+pub extern "win64" fn SetWindowLongPtrA(window: Handle, index: i32, value: isize) -> isize {
+    let Some(i) = window_index(window) else { return 0 };
+    if i >= crate::MAX_WINDOWS {
+        return 0;
+    }
+    if index == GWLP_WNDPROC {
+        // Subclassing: the new procedure is the one dispatch calls, and
+        // the old one is given back for the new one to pass things on to.
+        unsafe {
+            let at = (&raw mut crate::WINDOW_PROCS as *mut usize).add(i);
+            let old = at.read();
+            if value != 0 {
+                at.write(value as usize);
+            }
+            return old as isize;
+        }
+    }
+    match word_slot(index) {
+        Some(s) => WINDOW_WORDS[i][s].swap(value, Ordering::Relaxed),
+        None => 0,
     }
 }
 
@@ -754,10 +817,10 @@ pub extern "win64" fn GetWindowLongA(window: Handle, index: i32) -> i32 {
     GetWindowLongPtrA(window, index) as i32
 }
 
+/// The 32-bit form; styles are sign-extended into the place, as Windows
+/// keeps them.
 #[unsafe(no_mangle)]
-pub extern "win64" fn SetWindowLongA(
-    window: Handle, index: i32, value: i32,
-) -> i32 {
+pub extern "win64" fn SetWindowLongA(window: Handle, index: i32, value: i32) -> i32 {
     SetWindowLongPtrA(window, index, value as isize) as i32
 }
 

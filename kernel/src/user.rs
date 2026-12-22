@@ -2775,6 +2775,62 @@ pub unsafe fn map_frames(
     Some(at)
 }
 
+/// A range of this process's view region, taken and not mapped.
+pub fn reserve_view(bytes: u64) -> Option<u64> {
+    let span = bytes.next_multiple_of(0x1000);
+    let process = crate::process::current()?;
+    let at = PE_VIEWS
+        + process
+            .views_used
+            .fetch_add(span, core::sync::atomic::Ordering::Relaxed);
+    if at + span > PE_VIEWS + PE_VIEW_SPAN {
+        return None;
+    }
+    Some(at)
+}
+
+/// Frames mapped at a chosen address in this process's views, with the
+/// flags `map_frames` uses.
+pub unsafe fn map_frames_at(
+    frames: &[x86_64::structures::paging::PhysFrame<x86_64::structures::paging::Size4KiB>],
+    at: u64,
+) -> bool {
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE
+        | crate::process::SHARED;
+    unsafe {
+        let mut m = crate::memory::page_table(crate::memory::phys_offset());
+        for (i, f) in frames.iter().enumerate() {
+            let page = Page::<Size4KiB>::containing_address(x86_64::VirtAddr::new(at + i as u64 * 0x1000));
+            match m.map_to_with_table_flags(page, *f, flags, AddressSpace::parent_flags(),
+                                            &mut crate::memory::GlobalFrames) {
+                Ok(flush) => flush.flush(),
+                Err(_) => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Pages of this process's views taken away, and every core told before
+/// anything else can be given their frames.
+pub unsafe fn unmap_view(at: u64, pages: u64) {
+    use x86_64::structures::paging::{Mapper, Page, Size4KiB};
+    unsafe {
+        let mut m = crate::memory::page_table(crate::memory::phys_offset());
+        for i in 0..pages {
+            let page = Page::<Size4KiB>::containing_address(x86_64::VirtAddr::new(at + i * 0x1000));
+            if let Ok((_, flush)) = m.unmap(page) {
+                flush.flush();
+            }
+        }
+    }
+    crate::tlb::everything();
+}
+
 /// `VirtualAlloc`, as the thing it actually is: address space, and then
 /// pages in it.
 ///

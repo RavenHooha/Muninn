@@ -116,6 +116,40 @@ pub(crate) const MAKE: u64 = 0;
 pub(crate) const LOCATE: u64 = 1;
 pub(crate) const SHOW: u64 = 2;
 pub(crate) const PRESENT: u64 = 3;
+/// A new size for a window, `b` packing width and height.
+pub(crate) const RESIZE: u64 = 6;
+pub(crate) const WM_SIZE: u32 = 0x0005;
+/// The kernel's code for "the user resized this window's pane". Must
+/// match RESIZE_FLAG in kernel/src/window.rs.
+pub(crate) const RESIZE_FLAG: u32 = 0x4000_0000;
+
+/// A top-level window made a new size, and its procedure told with
+/// WM_SIZE, as SetWindowPos tells it on Windows. Nothing happens for the
+/// size it already has - which is what ends the loop when a program
+/// answers WM_SIZE by asking for the size it was just given.
+pub(crate) unsafe fn resize_window(i: usize, w: i32, h: i32) -> bool {
+    unsafe {
+        if w <= 0 || h <= 0 || w > 4095 || h > 4095 {
+            return false;
+        }
+        let mut size = [0u32; 2];
+        if muninn_window(LOCATE, i as u64, size.as_mut_ptr() as u64, 0) != REFUSED
+            && size[0] as i32 == w && size[1] as i32 == h
+        {
+            return true;
+        }
+        if muninn_window(RESIZE, i as u64, (w as u64 & 0xFFFF) | ((h as u64 & 0xFFFF) << 16), 0) == REFUSED {
+            return false;
+        }
+        (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(true);
+        let proc_ = (&raw const WINDOW_PROCS as *const usize).add(i).read();
+        if proc_ != 0 {
+            let f: extern "win64" fn(Handle, u32, usize, isize) -> isize = core::mem::transmute(proc_);
+            f((WINDOW_MARK | i) as Handle, WM_SIZE, 0, ((h as isize) << 16) | (w as isize & 0xFFFF));
+        }
+        true
+    }
+}
 /// The desktop window: the value Windows has always given it, and a
 /// rectangle the size of the screen.
 pub(crate) const DESKTOP: Handle = 0x0001_0010 as Handle;
@@ -314,6 +348,8 @@ pub unsafe extern "win64" fn CreateWindowExA(
         (&raw mut WINDOW_DIRTY as *mut bool)
             .add(handle as usize)
             .write(true);
+        extras::window_words_made(handle as usize, _style, _extended,
+                                  _menu as usize, _instance as usize);
         (WINDOW_MARK | handle as usize) as Handle
     }
 }
@@ -864,6 +900,14 @@ unsafe fn next_message(msg: *mut Msg) -> bool {
             // wants. A dialog waiting for Enter waited forever on 10.
             let code = match (key & 0xFFFF_FFFF) as u32 { 10 => 13, c => c };
             (*msg).window = input_window(key >> 32);
+            if code & RESIZE_FLAG != 0 && code != CLOSE_CODE {
+                let (w, h) = (((code >> 12) & 0xFFF) as i32, (code & 0xFFF) as i32);
+                if let Some(i) = window_index((*msg).window) {
+                    resize_window(i, w, h);
+                }
+                (*msg).message = WM_PAINT;
+                return true;
+            }
             if code == CLOSE_CODE {
                 (*msg).message = WM_CLOSE;
                 return true;

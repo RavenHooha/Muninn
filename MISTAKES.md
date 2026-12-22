@@ -2514,3 +2514,17 @@ so every wait failed at once. I first rewrote WaitForMultipleObjects,
 which did wait on only the first handle - a real bug, and not this
 one; the run after it failed the same way. What found it was reading
 the order of the lines, not the count: "exited" before the answer.
+
+## 2026-12-21 — one window word for every index
+
+user32's GetWindowLongPtr/SetWindowLongPtr kept one slot per window and
+ignored the index. The comment above them said so ("a lie if two
+indices are used at once"), and it stood because the programs run so
+far only used GWLP_USERDATA. PuTTY keeps its state pointer there and,
+once its window could be resized, read and rewrote GWL_STYLE - which
+replaced the state pointer with a style. The next WM_PAINT dereferenced
+it and the program died at +0x1b72. I first suspected my new
+synchronous WM_SIZE; the disassembly showed r13 came straight from
+GetWindowLongPtr(-21). The pattern: a shortcut documented as a lie is
+still a lie, and the first program to step on it pays. Each index now
+has its own place, cleared when a window slot is reused.

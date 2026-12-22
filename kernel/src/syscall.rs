@@ -1463,6 +1463,15 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             crate::window::release(a as usize);
             0
         }
+        // A new size, `b` packing width and height. The window's buffer
+        // moves if it has to; the program asks where with op 1.
+        6 => {
+            if crate::window::resize(a as usize, (b & 0xFFFF) as usize, (b >> 16) as usize) {
+                0
+            } else {
+                REFUSED
+            }
+        }
         _ => REFUSED,
     }
 }

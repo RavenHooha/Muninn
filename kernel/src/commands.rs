@@ -63,6 +63,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "colours", help: "the sixteen colours a program can ask for, and what they look like here", run: colours_cmd },
     Command { name: "pane", help: "pane [new | close | list] - another view of this one console (sessions come later); drag the strip to move, the corner to resize", run: pane_cmd },
     Command { name: "close", help: "close - ask the program in the top window pane to close its window", run: close_cmd },
+    Command { name: "resize", help: "resize <w> <h> - ask the program in the top window to take this size, as dragging its pane's corner does", run: resize_cmd },
     Command { name: "checks", help: "checks - run the whole suite now, as a full boot does, and save the verdict", run: checks_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
@@ -122,6 +123,29 @@ fn close_cmd(_: &[&str], _: &mut Ctx) {
             crate::println!("  asked the window on surface {} to close.", k);
         }
         None => crate::println!("  no program has a window on the desktop."),
+    }
+}
+
+/// What dragging a window pane's corner does, typed: the program is asked
+/// to take the size and follows if it agrees.
+fn resize_cmd(words: &[&str], _: &mut Ctx) {
+    let size = match words {
+        [w, h] => w.parse::<usize>().ok().zip(h.parse::<usize>().ok()),
+        _ => None,
+    };
+    let Some((w, h)) = size.filter(|&(w, h)| (64..4096).contains(&w) && (32..4096).contains(&h)) else {
+        crate::println!("  resize <width> <height>, from 64x32 up to 4095x4095.");
+        return;
+    };
+    let top = PANES.lock().iter().rev()
+        .find(|p| p.session >= 10)
+        .map(|p| p.session as usize - 10);
+    match top {
+        Some(k) => {
+            crate::window::ask_resize(k, w, h);
+            crate::println!("  asked the window on surface {} to be {}x{}.", k, w, h);
+        }
+        None => crate::println!("  no program has a window to resize."),
     }
 }
 
@@ -11720,6 +11744,15 @@ fn the_resident_desktop(rig: &mut Rig) {
             // every delta of the drag.
             if matches!(drag, Some(Drag::Resize)) {
                 fit_panes();
+                // A program's window is asked to take the pane's new
+                // size; it follows by resizing itself.
+                if let Some(top) = PANES.lock().last().copied() {
+                    if top.session >= 10 {
+                        crate::window::ask_resize(top.session as usize - 10,
+                                                  top.w.max(1) as usize,
+                                                  top.h.max(1) as usize);
+                    }
+                }
             }
             drag = None;
         }
@@ -11972,6 +12005,17 @@ pub fn win_pane_open(k: usize, x: usize, y: usize, w: usize,
         h: h as i32,
         session: (10 + k) as u8,
     });
+    drop(held);
+    panes_bump();
+}
+
+/// A program's window changed size by its own doing: its pane follows.
+pub fn win_pane_fit(k: usize, w: usize, h: usize) {
+    let mut held = PANES.lock();
+    if let Some(p) = held.iter_mut().find(|p| p.session as usize == 10 + k) {
+        p.w = w as i32;
+        p.h = h as i32;
+    }
     drop(held);
     panes_bump();
 }

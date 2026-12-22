@@ -198,6 +198,11 @@ pub fn key_for_owner(owner: u64) -> Option<(u32, usize)> {
         if CLOSE_ASKED[k].swap(false, Ordering::AcqRel) {
             return Some((CLOSE_CODE, h));
         }
+        let size = RESIZE_ASKED[k].swap(0, Ordering::AcqRel);
+        if size != 0 {
+            let (w, ht) = (size >> 16, size & 0xFFFF);
+            return Some((RESIZE_FLAG | (w & 0xFFF) << 12 | (ht & 0xFFF), h));
+        }
     }
     let mut keys = KEYS.lock();
     for &(h, k) in owned.iter() {
@@ -252,6 +257,9 @@ pub struct Window {
     frames: Vec<PhysFrame<Size4KiB>>,
     /// Where the owner sees them.
     pub mapped_at: u64,
+    /// How much address space is held at `mapped_at`, which a resize
+    /// can grow into without moving.
+    pub reserved: u64,
     pub visible: bool,
     /// The GPU surface this window is copied to, when the desktop is
     /// up and a slot was free - which is what makes it a pane.
@@ -307,6 +315,7 @@ pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Op
         height,
         frames,
         mapped_at: 0,
+        reserved: 0,
         visible: false,
         surface: None,
     });
@@ -324,6 +333,114 @@ pub fn note_mapping(handle: usize, at: u64) {
     let mut windows = WINDOWS.lock();
     if let Some(Some(w)) = windows.get_mut(handle) {
         w.mapped_at = at;
+        w.reserved = (w.frames.len() as u64) * 0x1000;
+    }
+}
+
+/// A window made a new size by its own program: new frames, mapped where
+/// the old ones were when they fit the address space held there and at a
+/// new address otherwise, the old ones unmapped everywhere before they
+/// are freed. Contents are not kept - the program is told and repaints.
+///
+/// PuTTY sizes its window for a guessed font and then asks for the size
+/// its real font needs; this used to ignore the request, so the bottom of
+/// its terminal - where the answer to a typed command appears - drew
+/// past the end of the window and was never seen.
+pub fn resize(handle: usize, width: usize, height: usize) -> bool {
+    if width == 0 || height == 0 || width * height > MAX_PIXELS {
+        return false;
+    }
+    let Some(me) = crate::process::current().map(|p| p.id) else { return false };
+    let (old_at, old_pages, reserved, surface) = {
+        let windows = WINDOWS.lock();
+        let Some(Some(w)) = windows.get(handle) else { return false };
+        if w.owner != me || w.mapped_at == 0 {
+            return false;
+        }
+        if w.width == width && w.height == height {
+            return true;
+        }
+        (w.mapped_at, w.frames.len() as u64, w.reserved, w.surface)
+    };
+    let pages = (width * height * 4).div_ceil(0x1000);
+    let mut frames = Vec::new();
+    for _ in 0..pages {
+        match crate::memory::GlobalFrames.allocate_frame() {
+            Some(f) => {
+                unsafe {
+                    let at = crate::memory::phys_offset() + f.start_address().as_u64();
+                    core::ptr::write_bytes(at.as_mut_ptr::<u8>(), 0, 0x1000);
+                }
+                frames.push(f);
+            }
+            None => {
+                for f in frames {
+                    unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
+                }
+                return false;
+            }
+        }
+    }
+    let bytes = pages as u64 * 0x1000;
+    // In place if it fits; otherwise a fresh range, with room to grow
+    // again before it has to move.
+    let (at, held) = if bytes <= reserved {
+        (old_at, reserved)
+    } else {
+        let want = (bytes * 3 / 2).next_multiple_of(0x1000);
+        match crate::user::reserve_view(want) {
+            Some(at) => (at, want),
+            None => {
+                for f in frames {
+                    unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
+                }
+                return false;
+            }
+        }
+    };
+    unsafe {
+        crate::user::unmap_view(old_at, old_pages);
+        if !crate::user::map_frames_at(&frames, at) {
+            crate::log_println!("  window {} could not be mapped at its new size", handle);
+        }
+    }
+    let old_frames = {
+        let mut windows = WINDOWS.lock();
+        let Some(Some(w)) = windows.get_mut(handle) else { return false };
+        w.width = width;
+        w.height = height;
+        w.mapped_at = at;
+        w.reserved = held;
+        core::mem::replace(&mut w.frames, frames)
+    };
+    for f in old_frames {
+        unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
+    }
+    if let Some(k) = surface {
+        if let Some((addr, len, _)) = SURFACE.lock()[k] {
+            unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
+        }
+        crate::commands::win_pane_fit(k, width, height);
+        paint(handle);
+    }
+    true
+}
+
+/// A key code meaning "the user resized this window's pane": the flag,
+/// then the width in bits 12..23 and the height in bits 0..11. Past the
+/// end of Unicode, like CLOSE_CODE.
+pub const RESIZE_FLAG: u32 = 0x4000_0000;
+
+/// Per surface: a size the user gave the window's pane, packed width
+/// << 16 | height, not yet told to the program. Zero for none.
+static RESIZE_ASKED: [core::sync::atomic::AtomicU32; SURFACES] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; SURFACES];
+
+/// The user made a window's pane this size; the program is told, and
+/// the window follows when it agrees.
+pub fn ask_resize(surface: usize, width: usize, height: usize) {
+    if surface < SURFACES && width < 4096 && height < 4096 {
+        RESIZE_ASKED[surface].store(((width as u32) << 16) | height as u32, Ordering::Release);
     }
 }
 

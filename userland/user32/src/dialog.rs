@@ -2237,7 +2237,15 @@ pub unsafe extern "win64" fn GetControlRect(
 pub extern "win64" fn MoveWindow(
     control: Handle, x: i32, y: i32, w: i32, h: i32, repaint: i32,
 ) -> i32 {
-    let Some(i) = control_index(control) else { return 0 };
+    let Some(i) = control_index(control) else {
+        // Not a control: a window of its own, which takes the size.
+        // Where it is on the screen is the desktop's to say.
+        let _ = (x, y);
+        return match crate::window_index(control) {
+            Some(wi) => (unsafe { crate::resize_window(wi, w, h) }) as i32,
+            None => 0,
+        };
+    };
     let d = with_control(i, |c| {
         c.x = x;
         c.y = y;
@@ -2580,7 +2588,15 @@ pub extern "win64" fn SetWindowPos(
 ) -> i32 {
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOSIZE: u32 = 0x0001;
-    let Some(i) = control_index(h) else { return 1 };
+    let Some(i) = control_index(h) else {
+        // A window of its own: the size, when one is given.
+        if flags & SWP_NOSIZE == 0 {
+            if let Some(wi) = crate::window_index(h) {
+                unsafe { crate::resize_window(wi, w, h_) };
+            }
+        }
+        return 1;
+    };
     let d = with_control(i, |c| {
         if flags & SWP_NOMOVE == 0 {
             c.x = x;
