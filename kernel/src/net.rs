@@ -27,7 +27,7 @@ pub trait Nic: Send {
     /// took it and the wire did not, or frames arrive and the ring never
     /// hands them over - and those are three different pieces of work.
     /// Nothing above the driver can tell them apart.
-    fn diagnose(&self) {}
+    fn diagnose(&self, _quiet: bool) {}
 }
 
 /// The card this machine has, once it is up.
@@ -60,7 +60,15 @@ pub fn poll(into: &mut [u8]) -> Option<usize> {
 
 pub fn diagnose() {
     if let Some(c) = CARD.lock().as_ref() {
-        c.diagnose();
+        c.diagnose(false);
+    }
+}
+
+/// The same, to the log only - for a failure inside a program running
+/// in the background, whose terminal belongs to someone else by then.
+pub fn diagnose_quietly() {
+    if let Some(c) = CARD.lock().as_ref() {
+        c.diagnose(true);
     }
 }
 
@@ -840,7 +848,7 @@ pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
         // laptop and the question is whether the card stopped or the
         // network did.
         crate::log_println!("  no answer for {} from {}", name, dotted(server));
-        diagnose();
+        diagnose_quietly();
     }
     found
 }

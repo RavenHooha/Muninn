@@ -360,14 +360,19 @@ impl crate::net::Nic for Rtl8125 {
     /// transmits completing, nothing received, and a link up is a card
     /// talking into a network that is not answering - which is a
     /// different problem from a card that is not talking.
-    fn diagnose(&self) {
-        crate::serial_println!("  cr {:#04x}  phy {:#04x}  isr {:#010x}  imr {:#010x}",
+    fn diagnose(&self, quiet: bool) {
+        macro_rules! say {
+            ($($t:tt)*) => {
+                if quiet { crate::log_println!($($t)*) } else { crate::serial_println!($($t)*) }
+            };
+        }
+        say!("  cr {:#04x}  phy {:#04x}  isr {:#010x}  imr {:#010x}",
                                self.r8(CR), self.r8(PHY_STATUS),
                                self.r32(ISR), self.r32(IMR));
-        crate::serial_println!("  rcr {:#010x}  tcr {:#010x}  cpcr {:#06x}  rms {}",
+        say!("  rcr {:#010x}  tcr {:#010x}  cpcr {:#06x}  rms {}",
                                self.r32(RCR), self.r32(TCR),
                                self.r32(CPCR) as u16, self.r32(RMS) as u16);
-        crate::serial_println!("  rx ring at {:#x}, tx ring at {:#x}",
+        say!("  rx ring at {:#x}, tx ring at {:#x}",
                                self.r32(RDSAR) as u64 | ((self.r32(RDSAR + 4) as u64) << 32),
                                self.r32(TNPDS) as u64 | ((self.r32(TNPDS + 4) as u64) << 32));
 
@@ -380,16 +385,27 @@ impl crate::net::Nic for Rtl8125 {
             rx.push(if r.flags & OWN != 0 { 'C' } else { '.' });
             tx.push(if t.flags & OWN != 0 { 'C' } else { '.' });
         }
-        crate::serial_println!("  rx owners {}  (at {})", rx, self.rx_at);
-        crate::serial_println!("  tx owners {}  (at {})", tx, self.tx_at);
+        say!("  rx owners {}  (at {})", rx, self.rx_at);
+        say!("  tx owners {}  (at {})", tx, self.tx_at);
         let first = unsafe { self.rx.add(0).read_volatile() };
-        crate::serial_println!("  rx[0] flags {:#010x} length {}",
+        say!("  rx[0] flags {:#010x} length {}",
                                first.flags, first.flags & 0x3FFF);
         let sent = unsafe { self.tx.add(self.tx_at.wrapping_sub(1) % RING).read_volatile() };
-        crate::serial_println!("  last tx flags {:#010x}", sent.flags);
+        say!("  last tx flags {:#010x}", sent.flags);
     }
 
     fn poll(&mut self, into: &mut [u8]) -> Option<usize> {
+        // Receive descriptors unavailable (bit 4) and receive FIFO
+        // overflow (bit 6) say the ring filled while nobody was taking
+        // frames. They are cleared by writing them back, which Linux's
+        // driver does on every pass; left set, the laptop's card was
+        // found taking nothing at all, every slot waiting and none
+        // filled, minutes after the boot's own checks had used it.
+        const RX_STALLED: u32 = 0x10 | 0x40;
+        let status = self.r32(ISR);
+        if status & RX_STALLED != 0 {
+            self.w32(ISR, status & RX_STALLED);
+        }
         let slot = self.rx_at;
         let desc = unsafe { self.rx.add(slot).read_volatile() };
         if desc.flags & OWN != 0 {

@@ -118,6 +118,8 @@ LIBRARIES = [
     # with a failure - see the files themselves.
     ("imm32", "x86_64-pc-windows-msvc", "imm32.dll", "IMM32.DLL"),
     ("comctl32", "x86_64-pc-windows-msvc", "comctl32.dll", "COMCTL32.DLL"),
+    # A spooler with no printers, under the name Windows gives it.
+    ("winspool", "x86_64-pc-windows-msvc", "winspool.dll", "WINSPOOL.DRV"),
     ("ole32", "x86_64-pc-windows-msvc", "ole32.dll", "OLE32.DLL"),
     ("shell32", "x86_64-pc-windows-msvc", "shell32.dll", "SHELL32.DLL"),
     ("comdlg32", "x86_64-pc-windows-msvc", "comdlg32.dll",
