@@ -113,7 +113,38 @@ pub fn detect() -> Cat {
 
 /// Everything CPUID says, so a boot can answer what a guess cannot.
 pub fn dump() {
+    // The other readings, so the next log settles which leaf is the
+    // allocation leaf on this part. Linux reads AMD L3 allocation from
+    // leaf 0x10 and memory bandwidth from 0x8000_0020; this file has read
+    // allocation from 0x8000_0020 (design/LEASES-EVERYWHERE.md).
+    let root = unsafe { __cpuid_count(0, 0) }.eax;
+    if root >= 0x10 {
+        for sub in 0..4u32 {
+            let r = unsafe { __cpuid_count(0x10, sub) };
+            crate::serial_println!(
+                "    0000_0010.{}  eax {:08x}  ebx {:08x}  ecx {:08x}  edx {:08x}",
+                sub, r.eax, r.ebx, r.ecx, r.edx
+            );
+        }
+    } else {
+        crate::serial_println!("    no 0000_0010 leaf (highest {:#x})", root);
+    }
     let ext = unsafe { __cpuid_count(0x8000_0000, 0) }.eax;
+    if ext >= 0x8000_0008 {
+        let r = unsafe { __cpuid_count(0x8000_0008, 0) };
+        crate::serial_println!("    8000_0008    ebx {:08x}", r.ebx);
+    }
+    if ext >= 0x8000_001D {
+        // Cache topology: sub-leaf 3 is normally the L3; ways are
+        // EBX[31:22] + 1.
+        for sub in 0..4u32 {
+            let r = unsafe { __cpuid_count(0x8000_001D, sub) };
+            crate::serial_println!(
+                "    8000_001d.{}  eax {:08x}  ebx {:08x}  ecx {:08x}  (level {}, {} ways)",
+                sub, r.eax, r.ebx, r.ecx, (r.eax >> 5) & 7, (r.ebx >> 22) + 1
+            );
+        }
+    }
     if ext < 0x8000_0020 {
         crate::serial_println!("    no 8000_0020 leaf");
         return;
