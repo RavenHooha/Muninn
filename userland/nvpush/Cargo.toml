@@ -1,0 +1,11 @@
+[package]
+name = "nvpush"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+# Its own, so the hook can build it alone; as a dependency of the kernel
+# or a program this table is ignored.
+[workspace]

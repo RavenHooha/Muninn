@@ -82,6 +82,9 @@ PROGRAMS = [
     # And the first program to use the graphics card: a channel of its
     # own, memory both sides see, and numbers the card writes into it.
     ("gputest", "x86_64-pc-windows-msvc", "gputest.exe", "GPUTEST.EXE"),
+    # And the first to draw with it: a triangle into its own memory,
+    # read back, then shown in a window.
+    ("gputri", "x86_64-pc-windows-msvc", "gputri.exe", "GPUTRI.EXE"),
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),

@@ -265,7 +265,8 @@ pub const SYS_SOCKREADY: u64 = 53;
 /// The graphics card, for a program (kernel/src/gpu.rs). `rdi` is the
 /// operation: 0 open, 1 memory (bytes, where to write the program and
 /// card addresses), 2 free (program address), 3 submit (card address,
-/// words) giving a fence, 4 wait (fence, milliseconds), 5 close.
+/// words) giving a fence, 4 wait (fence, milliseconds), 5 close, 6 the
+/// class-engine ids for SET_OBJECT (where to write the 3D and copy ids).
 pub const SYS_GPU: u64 = 54;
 /// What a non-blocking receive returns when there is nothing yet.
 pub const WOULD_BLOCK: u64 = u64::MAX - 1;
@@ -1374,6 +1375,21 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         3 => gpu::submit(me, a, b as u32).map(|seq| seq as u64),
         4 => gpu::wait(me, a as u32, b).map(|_| 0),
         5 => gpu::close(me).map(|_| 0),
+        // The class-engine ids SET_OBJECT takes: 3D, then copy, as two
+        // 32-bit words at `a`.
+        6 => {
+            if a == 0 || !crate::user::writable(a, 8) {
+                Err(Refusal::Range)
+            } else {
+                gpu::info(me).map(|(gr, ce)| {
+                    unsafe {
+                        (a as *mut u32).write_unaligned(gr);
+                        ((a + 4) as *mut u32).write_unaligned(ce);
+                    }
+                    0
+                })
+            }
+        }
         _ => Err(Refusal::Range),
     };
     answer.unwrap_or_else(|why| {

@@ -6388,6 +6388,9 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
         // graphics existed.
         let context = ask_for_the_context_sizes(card, block_at, plan, link,
                                                 regions_at, app_version);
+        if let Some(c) = context.as_ref() {
+            *GR_CONTEXT.lock() = Some(c.buffers);
+        }
         if let Some(memory) = lay_out_the_channels_memory(card, method_bytes,
                                                           context.as_ref())
         {
@@ -7060,10 +7063,11 @@ impl Firmware<'_> {
         -> (u32, ::alloc::vec::Vec<u8>)
     {
         use crate::gsp::{alloc, control, send};
-        // Room for the largest parameters asked so far (the fault
-        // record's 104 bytes). It was 64, and a call that did not fit
-        // was never sent - reported as "no answer", which it was not.
-        let mut body = [0u8; control::BYTES + 256];
+        // Room for the largest parameters asked so far: the graphics
+        // context's promote, 560 bytes. A call that does not fit is
+        // never sent - which twice came back as "no answer", which it
+        // was not.
+        let mut body = [0u8; control::BYTES + 640];
         let Some(len) = control::build(&mut body, alloc::OUR_CLIENT, handle,
                                        cmd, params) else { return (u32::MAX, ::alloc::vec::Vec::new()) };
         match self.call(send::GSP_RM_CONTROL, &body[..len])
@@ -7430,6 +7434,18 @@ fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
 /// sizes and alignments the firmware wants for them. Asked through the
 /// internal subdevice - the firmware's own, named in the static info -
 /// because this control is one the firmware only answers to itself.
+/// The graphics context's nine buffers as the firmware sized them,
+/// kept for channels made after boot: the question can only be put to
+/// the firmware's internal client, which runtime calls do not speak as.
+static GR_CONTEXT: spin::Mutex<Option<[(u16, u64, u64, bool, bool); 9]>> =
+    spin::Mutex::new(None);
+
+/// (promote id, size, alignment, needs zeroing, mapped) for each of the
+/// nine, or None when the boot never asked.
+pub(crate) fn context_sizes() -> Option<[(u16, u64, u64, bool, bool); 9]> {
+    *GR_CONTEXT.lock()
+}
+
 struct ContextSizes {
     /// (promote id, table index, needs zeroing, mapped into the VAS)
     /// resolved to (id, size, alignment, zero, mapped).

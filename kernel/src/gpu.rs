@@ -11,7 +11,11 @@
 //!
 //! `open` builds it a channel: its own address space on the card, with
 //! page tables this kernel writes, an instance block from the
-//! after-boot heap, a copy engine, bound and scheduled. One per process.
+//! after-boot heap, and the graphics engine - the nine context buffers
+//! the firmware asks for, promoted, and an AMPERE_B object - with a copy
+//! engine beside it, bound and scheduled. One per process. `info` says
+//! the two objects' class-engine ids, which a pushbuffer's SET_OBJECT
+//! names.
 //!
 //! `memory` gives it pages both sides can see: mapped into the program
 //! at one address and into its channel's address space at another. They
@@ -87,6 +91,13 @@ pub const GPU_USER_BASE: u64 = 0x10_0000_0000;
 /// The kernel's page in every channel's address space: the ring, the
 /// kernel's own pushes, and the fence. Not mapped into the program.
 const KERNEL_VA: u64 = 0x20_0000_0000;
+/// Where the graphics context's buffers sit in every channel's address
+/// space, privileged: the engine reaches them as the firmware's agent.
+const CONTEXT_VA: u64 = 0x30_0000_0000;
+/// `NV2080_ENGINE_TYPE_GRAPHICS`: a channel bound here runs 3D work.
+const ENGINE_GR: u32 = 1;
+/// `NV906F_CTRL_CMD_GET_CLASS_ENGINEID`: an object's id for SET_OBJECT.
+const GET_CLASS_ENGINEID: u32 = 0x906f_0101;
 
 const RING_AT: usize = 0;
 const RING_ENTRIES: u32 = 32;
@@ -180,6 +191,12 @@ pub struct Channel {
     next: u64,
     usermode: u32,
     token: u32,
+    /// The graphics context: (promote id, card memory, address in this
+    /// space or 0, bytes, initialised by the promote).
+    context: Vec<(u16, u64, u64, u64, bool)>,
+    /// SET_OBJECT's values for the 3D engine and the copy engine.
+    gr_class: u32,
+    ce_class: u32,
 }
 
 // Device buffers hold raw addresses; one owner at a time behind the lock.
@@ -188,9 +205,11 @@ unsafe impl Send for Channel {}
 static CHANNELS: spin::Mutex<[Option<Channel>; SLOTS]> =
     spin::Mutex::new([const { None }; SLOTS]);
 
-fn handles(slot: usize) -> (u32, u32, u32) {
+/// A slot's handles: the address space, the channel, the copy engine and
+/// the 3D object.
+fn handles(slot: usize) -> (u32, u32, u32, u32) {
     let base = rm::OUR_PREFIX | (0x0200 + 0x10 * slot as u32);
-    (base, base + 1, base + 2)
+    (base, base + 1, base + 2, base + 3)
 }
 
 fn host(bytes: usize, align: u64, caching: Caching) -> Option<Buffer> {
@@ -224,6 +243,14 @@ impl Channel {
     /// back out. The tables are small; rewriting them whole is what keeps
     /// the heap's copy and the card's copy from ever disagreeing.
     fn map(&mut self, gpu: u64, frames: &[PhysFrame<Size4KiB>]) -> bool {
+        let pages: Vec<u64> = frames.iter().map(|f| f.start_address().as_u64()).collect();
+        self.enter(gpu, &pages, crate::nvmmu::Aperture::SystemCoherent, true, false)
+            && self.write_tables()
+    }
+
+    /// Page entries into the builder, not yet written out.
+    fn enter(&mut self, gpu: u64, pages: &[u64], aperture: crate::nvmmu::Aperture,
+             writable: bool, privileged: bool) -> bool {
         let Channel { tables, table_memory, .. } = self;
         let mut place = |_level: usize, bytes: u64| -> Option<u64> {
             let b = host(bytes as usize, bytes, Caching::Uncached)?;
@@ -231,10 +258,44 @@ impl Channel {
             table_memory.push(b);
             Some(at)
         };
-        for (i, f) in frames.iter().enumerate() {
-            if !tables.map(gpu + i as u64 * 0x1000, f.start_address().as_u64(),
-                           crate::nvmmu::Aperture::SystemCoherent, true, false, &mut place) {
+        for (i, p) in pages.iter().enumerate() {
+            if !tables.map(gpu + i as u64 * 0x1000, *p, aperture, writable, privileged, &mut place) {
                 return false;
+            }
+        }
+        true
+    }
+
+    /// The graphics context's nine buffers: card memory from the heap,
+    /// the ones the promote initialises zeroed first (the heap hands out
+    /// whatever its last owner left), and all but the priv-access map
+    /// entered privileged at CONTEXT_VA, as the boot lays its own out.
+    fn lay_out_the_context(&mut self, card: &crate::nvidia::Card) -> bool {
+        use crate::gsp::control::gr;
+        let Some(sizes) = crate::commands::context_sizes() else { return false };
+        let mut va = CONTEXT_VA;
+        for (id, size, align, zero, mapped) in sizes {
+            let Some(at) = crate::commands::vram_take(size, align.max(0x1000),
+                                                      "a program's graphics context") else {
+                return false;
+            };
+            self.context.push((id, at, 0, size, zero));
+            if zero && !crate::gsp::regs::pramin::fill(card, at, size.next_multiple_of(4), 0) {
+                return false;
+            }
+            if mapped {
+                let a = if id == gr::ID_ATTRIBUTE_CB { size.next_power_of_two() }
+                        else { align.max(0x1000) };
+                va = va.next_multiple_of(a);
+                let pages: Vec<u64> = (0..size.div_ceil(0x1000)).map(|p| at + p * 0x1000).collect();
+                if !self.enter(va, &pages, crate::nvmmu::Aperture::Video,
+                               id != gr::ID_UNRESTRICTED, true) {
+                    return false;
+                }
+                if let Some(last) = self.context.last_mut() {
+                    last.2 = va;
+                }
+                va += pages.len() as u64 * 0x1000;
             }
         }
         self.write_tables()
@@ -278,10 +339,11 @@ impl Channel {
 }
 
 /// The firmware's half of a channel, undone in reverse from however far
-/// it got: 5 scheduled, 4 copy engine, 3 channel, 2 handed, 1 space.
+/// it got: 6 scheduled, 5 3D object (the promoted context goes with the
+/// channel), 4 copy engine, 3 channel, 2 handed, 1 space.
 /// True when every step said NV_OK.
 fn firmware_down(fw: &mut crate::commands::Firmware, slot: usize, reached: u8) -> bool {
-    let (space, chan, copy) = handles(slot);
+    let (space, chan, copy, gr) = handles(slot);
     let mut clean = true;
     let mut check = |what: &str, s: u32| {
         if s != 0 {
@@ -290,12 +352,13 @@ fn firmware_down(fw: &mut crate::commands::Firmware, slot: usize, reached: u8) -
             clean = false;
         }
     };
-    if reached >= 5 {
+    if reached >= 6 {
         let mut p = [0u8; channel::SCHEDULE_BYTES];
         if let Some(n) = channel::schedule_params(&mut p, false) {
             check("the unschedule", fw.control(chan, channel::SCHEDULE, &p[..n]).0);
         }
     }
+    if reached >= 5 { check("the 3D object", fw.free(gr)); }
     if reached >= 4 { check("the copy engine", fw.free(copy)); }
     if reached >= 3 { check("the channel", fw.free(chan)); }
     if reached >= 2 { fw.take_back(space); }
@@ -389,7 +452,7 @@ fn invalidate(ch: &mut Channel) -> Result<(), Refusal> {
 /// address the card could not reach, the type, and the firmware's name
 /// for it. The firmware clears it on read.
 fn say_the_fault_record(slot: usize) {
-    let (_, chan, _) = handles(slot);
+    let (_, chan, _, _) = handles(slot);
     let answer = crate::commands::with_firmware(|fw| fw.control(chan, GET_MMU_FAULT_INFO, &[0u8; 104]));
     match answer {
         Some((0, a)) if a.len() >= 44 => {
@@ -450,6 +513,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         root: 0, put: 0, submitted: 0, 
         memory: Vec::new(), next: 0, usermode,
         token: (runlist << 16) | id,
+        context: Vec::new(), gr_class: 0, ce_class: 0,
     };
     let kernel_page: PhysFrame<Size4KiB> =
         PhysFrame::containing_address(x86_64::PhysAddr::new(ch.page.phys));
@@ -461,8 +525,12 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
             return Err(Refusal::Tables);
         }
     }
+    if !ch.lay_out_the_context(&card) {
+        discard(ch);
+        return Err(Refusal::NoMemory);
+    }
 
-    let (space, chan, copy) = handles(slot);
+    let (space, chan, copy, gr) = handles(slot);
     let built = crate::commands::with_firmware(|fw| -> Result<(), Refusal> {
         let mut reached = 0u8;
         let r = (|| {
@@ -483,7 +551,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
                 userd_at: ch.userd.phys,
                 method_at: ch.method.phys,
                 method_bytes: ch.method.len as u64,
-                engine: rm::ENGINE_COPY0,
+                engine: ENGINE_GR,
                 id,
             };
             let mut p = [0u8; channel::BYTES];
@@ -496,15 +564,45 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
             let s = fw.make(chan, copy, rm::AMPERE_DMA_COPY_B, &p[..n]);
             if s != 0 { return Err(Refusal::Firmware("the copy engine", s)); }
             reached = 4;
+            // The context, promoted: the nine buffers handed to the
+            // firmware for this channel, the ones it is to initialise
+            // by physical address, the rest by address alone.
+            {
+                use crate::gsp::control::gr as g;
+                let mut p = [0u8; g::PROMOTE_BYTES];
+                g::begin(&mut p, rm::OUR_CLIENT, chan, ch.context.len() as u32)
+                    .ok_or(Refusal::Tables)?;
+                for (n, (id, phys, va, size, init)) in ch.context.iter().enumerate() {
+                    g::entry(&mut p, n, *id, *phys, *va, *size, *init);
+                }
+                let (s, _) = fw.control(rm::OUR_SUBDEVICE, g::PROMOTE_CTX, &p);
+                if s != 0 { return Err(Refusal::Firmware("the context promote", s)); }
+            }
+            // The 3D object: no parameters; the firmware builds the
+            // golden context image as it makes it.
+            let s = fw.make(chan, gr, rm::AMPERE_B, &[]);
+            if s != 0 { return Err(Refusal::Firmware("the 3D object", s)); }
+            reached = 5;
             let mut p = [0u8; channel::BIND_BYTES];
-            let n = channel::bind_params(&mut p, rm::ENGINE_COPY0).ok_or(Refusal::Tables)?;
+            let n = channel::bind_params(&mut p, ENGINE_GR).ok_or(Refusal::Tables)?;
             let (s, _) = fw.control(chan, channel::BIND, &p[..n]);
             if s != 0 { return Err(Refusal::Firmware("the bind", s)); }
             let mut p = [0u8; channel::SCHEDULE_BYTES];
             let n = channel::schedule_params(&mut p, true).ok_or(Refusal::Tables)?;
             let (s, _) = fw.control(chan, channel::SCHEDULE, &p[..n]);
             if s != 0 { return Err(Refusal::Firmware("the schedule", s)); }
-            reached = 5;
+            reached = 6;
+            // What a pushbuffer's SET_OBJECT says for each engine.
+            let id_of = |fw: &mut crate::commands::Firmware, object: u32| {
+                let mut p = [0u8; 16];
+                p[..4].copy_from_slice(&object.to_le_bytes());
+                match fw.control(chan, GET_CLASS_ENGINEID, &p) {
+                    (0, a) if a.len() >= 8 => Ok(u32::from_le_bytes([a[4], a[5], a[6], a[7]])),
+                    (s, _) => Err(Refusal::Firmware("the class-engine id", s)),
+                }
+            };
+            ch.gr_class = id_of(fw, gr)?;
+            ch.ce_class = id_of(fw, copy)?;
             Ok(())
         })();
         if r.is_err() {
@@ -531,7 +629,10 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
 /// Everything a channel holds on the host and the card, given back. Only
 /// once the firmware has let go of it, or never had it.
 fn discard(ch: Channel) {
-    let Channel { instance_at, userd, method, page, table_memory, memory, owner, .. } = ch;
+    let Channel { instance_at, userd, method, page, table_memory, memory, owner, context, .. } = ch;
+    for (_, at, _, _, _) in context {
+        crate::commands::vram_give(at);
+    }
     let here = crate::process::current().map(|p| p.id) == Some(owner);
     for m in memory {
         if here {
@@ -688,6 +789,14 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
     Ok(ring(ch, &card, (words != 0).then_some((gpu, words)), false))
 }
 
+/// The class-engine ids `owner`'s pushbuffers name in SET_OBJECT: the 3D
+/// engine's, then the copy engine's.
+pub fn info(owner: u64) -> Result<(u32, u32), Refusal> {
+    let all = CHANNELS.lock();
+    let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    Ok((ch.gr_class, ch.ce_class))
+}
+
 /// Take `owner`'s channel down: the card finishes, the firmware lets
 /// go, and every page comes back. When the firmware will not let go of
 /// something, the memory is kept rather than freed under it.
@@ -707,7 +816,7 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
             .ok_or(Refusal::NoChannel)?;
         all[s].take().ok_or(Refusal::NoChannel)?
     };
-    let clean = crate::commands::with_firmware(|fw| firmware_down(fw, ch.slot, 5))
+    let clean = crate::commands::with_firmware(|fw| firmware_down(fw, ch.slot, 6))
         .unwrap_or(false);
     if clean {
         discard(ch);
