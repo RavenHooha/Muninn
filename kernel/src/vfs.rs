@@ -108,6 +108,22 @@ impl crate::fat::Blocks for OneBlockAtATime {
         use crate::fat::Blocks;
         self.with(|d| d.write(lba, from)).unwrap_or(false)
     }
+    /// Sixty-four kilobytes per hold of the lock: one command to the
+    /// stick, a few milliseconds, then the mouse gets its turn.
+    fn read_many(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        use crate::fat::Blocks;
+        let bs = self.block_size().max(512) as usize;
+        let piece = (64 * 1024 / bs).max(1) * bs;
+        let mut lba = lba;
+        for chunk in into.chunks_mut(piece) {
+            if !self.with(|d| d.read_many(lba, chunk)).unwrap_or(false) {
+                return false;
+            }
+            lba += (chunk.len().div_ceil(bs)) as u64;
+        }
+        true
+    }
+
     fn block_size(&self) -> u32 {
         let stacks = crate::usb::STACK.lock();
         stacks.get(self.stick)

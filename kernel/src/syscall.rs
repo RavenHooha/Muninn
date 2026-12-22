@@ -423,6 +423,7 @@ extern "C" fn dispatch(r: &mut Regs) {
         return;
     }
 
+    let began = crate::time::cycles();
     r.rax = match r.rax {
         SYS_EXIT => {
             // Put the kernel's own block back in KERNEL_GS_BASE before
@@ -948,6 +949,17 @@ extern "C" fn dispatch(r: &mut Regs) {
         }
         _ => REFUSED,
     };
+    // A call that held its thread for more than a quarter of a second,
+    // to the log. A test on the laptop took 28 seconds where QEMU takes
+    // one and the log could not say where; this says which call, and
+    // will say it for a real program too.
+    let took = crate::time::ms_since(began);
+    // Calls whose whole job is to wait are left out.
+    let waits = matches!(called, SYS_REST | SYS_READ | SYS_RECV | SYS_CONNECT
+                         | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED);
+    if took > 250 && !waits {
+        crate::log_println!("  slow call: {} took {} ms", called, took);
+    }
     crate::trace!(CallOut, called, r.rcx, r.rax);
 }
 

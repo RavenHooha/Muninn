@@ -575,6 +575,14 @@ pub fn bump_raw() -> Option<u64> {
 /// frames too.
 pub struct GlobalFrames;
 
+/// One physically contiguous 2 MiB frame, by its physical address, for a
+/// device that wants more than a page in a single transfer. From the
+/// reserve the heap was built from; None when it is spent.
+pub fn huge_frame() -> Option<u64> {
+    let _held = crate::thread::NoPreempt::new();
+    FRAMES.lock().as_mut()?.allocate_huge().map(|f| f.start_address().as_u64())
+}
+
 unsafe impl FrameAllocator<Size4KiB> for GlobalFrames {
     fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
         let _held = crate::thread::NoPreempt::new();

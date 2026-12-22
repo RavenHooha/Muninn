@@ -40,9 +40,13 @@ pub struct Storage {
     /// buffer so a failed transfer cannot be mistaken for a status.
     cmd: VirtAddr,
     cmd_phys: u64,
-    /// One page of data per transfer. Eight 512-byte sectors.
+    /// The data buffer for a transfer: 64 KiB from one contiguous frame,
+    /// or one page when no such frame is left. It was always one page -
+    /// eight sectors a command - and reading the 38 MB of GPU firmware
+    /// off the stick took most of forty seconds.
     data: VirtAddr,
     data_phys: u64,
+    data_len: u32,
     tag: u32,
     pub blocks: u64,
     pub block_size: u32,
@@ -67,7 +71,15 @@ impl Storage {
             c.configure_endpoint(&mut dev, iface.bulk_in, 2, packet, 0, mapper, frames)?;
 
         let (cmd, cmd_phys) = c.alloc_page(mapper, frames)?;
-        let (data, data_phys) = c.alloc_page(mapper, frames)?;
+        // A 2 MiB frame is aligned to 2 MiB, so its first 64 KiB never
+        // crosses the 64 KiB boundary one transfer descriptor may not.
+        let (data, data_phys, data_len) = match crate::memory::huge_frame() {
+            Some(phys) => (crate::memory::phys_offset() + phys, phys, 64 * 1024),
+            None => {
+                let (d, p) = c.alloc_page(mapper, frames)?;
+                (d, p, 4096)
+            }
+        };
 
         let mut s = Storage {
             dev,
@@ -77,6 +89,7 @@ impl Storage {
             cmd_phys,
             data,
             data_phys,
+            data_len,
             tag: 1,
             blocks: 0,
             block_size: 0,
@@ -258,7 +271,7 @@ impl Storage {
 
     /// How many blocks fit in the data page.
     pub fn per_transfer(&self) -> u16 {
-        (4096 / self.block_size.max(512)) as u16
+        (self.data_len / self.block_size.max(512)) as u16
     }
 
     pub fn read_blocks(&mut self, c: &mut Xhci, lba: u64, count: u16) -> Option<&[u8]> {
@@ -342,5 +355,24 @@ impl crate::fat::Blocks for UsbDisk<'_> {
 
     fn block_size(&self) -> u32 {
         self.s.block_size.max(512)
+    }
+
+    /// As many blocks as the transfer buffer holds, per command.
+    fn read_many(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        let bs = self.s.block_size.max(512) as usize;
+        let per = self.s.per_transfer().max(1) as usize;
+        let mut at = 0usize;
+        let mut lba = lba;
+        while at < into.len() {
+            let blocks = (into.len() - at).div_ceil(bs).min(per);
+            let Some(d) = self.s.read_blocks(self.c, lba, blocks as u16) else {
+                return false;
+            };
+            let n = (blocks * bs).min(into.len() - at);
+            into[at..at + n].copy_from_slice(&d[..n]);
+            at += blocks * bs;
+            lba += blocks as u64;
+        }
+        true
     }
 }

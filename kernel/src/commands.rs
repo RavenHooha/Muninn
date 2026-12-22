@@ -63,6 +63,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "colours", help: "the sixteen colours a program can ask for, and what they look like here", run: colours_cmd },
     Command { name: "pane", help: "pane [new | close | list] - another view of this one console (sessions come later); drag the strip to move, the corner to resize", run: pane_cmd },
     Command { name: "close", help: "close - ask the program in the top window pane to close its window", run: close_cmd },
+    Command { name: "checks", help: "checks - run the whole suite now, as a full boot does, and save the verdict", run: checks_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
 
@@ -102,6 +103,15 @@ fn colours_cmd(_: &[&str], _: &mut Ctx) {
 /// program is told; whether it closes is up to it, as on Windows -
 /// PuTTY's configuration box hears Cancel. There is no forcing yet: the
 /// kernel cannot end another process.
+fn checks_cmd(_: &[&str], _: &mut Ctx) {
+    use core::sync::atomic::Ordering;
+    if crate::FULL_CHECKS.load(Ordering::Relaxed) {
+        crate::println!("  this boot already ran them - the verdict is above \
+                         and in VERDICT.TXT. Running them again anyway.");
+    }
+    crate::run_checks();
+}
+
 fn close_cmd(_: &[&str], _: &mut Ctx) {
     let top = PANES.lock().iter().rev()
         .find(|p| p.session >= 10)

@@ -543,16 +543,30 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
                   else { "nothing mounted" });
 
     println!("");
+    // The checks, or not. Every boot used to run all of them, which on
+    // the laptop was eighty of the hundred and twenty seconds before a
+    // prompt. They run in a virtual machine (the emulator is where the
+    // suite lives), when a volume carries CHECKS.TXT, and at any time
+    // with `checks`; a plain boot on the laptop goes straight on.
+    let full = full_checks_wanted();
+    FULL_CHECKS.store(full, core::sync::atomic::Ordering::Relaxed);
+    if !full {
+        println!("  checks skipped - a quick boot. `checks` runs them; \
+                  CHECKS.TXT on the stick runs them every boot.");
+    }
+    if full {
     threads();
 
     ring_three(phys_offset, frames);
 
     stealing(ncpus);
+    }
 
     // Starting the other cores is the only thing in here that can reset
     // the machine, so it does not happen unless it is asked for. Left
     // alone this halts with everything still on the screen.
     println!("");
+    if full {
     let (good, total) = check::tally();
     println!("  ---- verdict: {} of {} ----", good, total);
     if check::lost() > 0 {
@@ -578,6 +592,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     if skipped > 0 {
         println!("  {} more this machine cannot do - the n/a lines.", skipped);
     }
+    }
 
     // No keyboard on this machine, so the escape is the power button
     // rather than a key. A countdown you can walk away from needs no
@@ -600,15 +615,20 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         } else {
             serial_println!("  no acpi power-off method - the button is the only way");
         }
+    if full {
         firmware_bytecode(phys_offset, rsdp, &mut mapper, frames);
+    }
         if let Some(t) = unsafe { acpi::topology(phys_offset, rsdp) } {
             bring_up(&t, phys_offset, &mut mapper, frames);
+    if full {
             parallel(percpu::installed() as u32);
+    }
         }
     } else {
         println!("  firmware gave no RSDP - cannot find the other cores");
     }
 
+    if full {
     contention(percpu::installed() as u32);
 
     diag::report();
@@ -651,6 +671,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // laptop this is really for, so a result that has to be asked for
     // is a result that dies with the power there.
     save_verdict();
+    }
 
     println!("");
     println!("  type help. escape or exit leaves.");
@@ -2055,6 +2076,36 @@ fn from_disk(bytes: &[u8], frames: &mut (impl x86_64::structures::paging::FrameA
 /// driver exists at all. The internal disk is a fallback and only when a
 /// FAT32 volume can actually be mounted on it - a disk we cannot mount
 /// is a disk we do not touch.
+/// Whether this boot runs the whole suite: under a hypervisor - the
+/// emulator, where the suite is run - or when any mounted volume has a
+/// CHECKS.TXT in its root.
+fn full_checks_wanted() -> bool {
+    let under_hypervisor = unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 31) != 0;
+    under_hypervisor || vfs::read("CHECKS.TXT").is_some()
+}
+
+/// Whether this boot ran the suite, for `checks` to know whether it is
+/// running it for the first time.
+pub(crate) static FULL_CHECKS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// The suite on demand, for a quick boot: the program tests, the
+/// thread tests and the measurements, then the verdict, saved.
+pub(crate) fn run_checks() {
+    let frames = &mut memory::GlobalFrames;
+    let cores = percpu::installed() as u32;
+    threads();
+    ring_three(memory::phys_offset(), frames);
+    stealing(cores);
+    parallel(cores);
+    contention(cores);
+    let (good, total) = check::tally();
+    println!("");
+    println!("  ---- verdict: {} of {} ----", good, total);
+    check::report();
+    save_verdict();
+}
+
 fn save_verdict() {
     // The checks, and underneath them the registers the hardware
     // reported. The dump was photographable and nothing more; this

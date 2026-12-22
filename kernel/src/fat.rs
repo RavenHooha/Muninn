@@ -27,6 +27,20 @@ pub trait Blocks {
     fn read(&mut self, lba: u64, into: &mut [u8]) -> bool;
     fn write(&mut self, lba: u64, from: &[u8]) -> bool;
     fn block_size(&self) -> u32;
+
+    /// Consecutive blocks into one buffer. A block at a time unless the
+    /// device can do better - a USB stick does sixty-four kilobytes a
+    /// command, which is the difference between seconds and a minute for
+    /// the GPU's firmware.
+    fn read_many(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        let bs = self.block_size().max(512) as usize;
+        for (i, chunk) in into.chunks_mut(bs).enumerate() {
+            if !self.read(lba + i as u64, chunk) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub struct Fat {
@@ -176,16 +190,8 @@ impl Fat {
     pub fn read_cluster(&self, dev: &mut (impl Blocks + ?Sized), cluster: u32, into: &mut [u8]) -> bool {
         let lba = self.cluster_lba(cluster);
         let per = self.bytes_per_sector as usize;
-        for i in 0..self.sectors_per_cluster as usize {
-            let at = i * per;
-            if at + per > into.len() {
-                break;
-            }
-            if !dev.read(lba + i as u64, &mut into[at..at + per]) {
-                return false;
-            }
-        }
-        true
+        let whole = (self.sectors_per_cluster as usize * per).min(into.len() / per * per);
+        dev.read_many(lba, &mut into[..whole])
     }
 }
 
@@ -283,17 +289,56 @@ impl Fat {
     }
 
     /// Reads a whole file by walking its chain.
+    /// The cluster after `c`, reading the table sector only when it is
+    /// not the one already in `table`.
+    fn next_cached(&self, dev: &mut (impl Blocks + ?Sized), c: u32,
+                   table: &mut [u8; 512], table_at: &mut u64) -> Option<u32> {
+        let per_sector = (self.bytes_per_sector / 4).max(1);
+        let sector = self.fat_start + (c / per_sector) as u64;
+        if sector != *table_at {
+            if !dev.read(sector, table) {
+                return None;
+            }
+            *table_at = sector;
+        }
+        let v = le32(table, ((c % per_sector) * 4) as usize) & 0x0FFF_FFFF;
+        if v >= END || v < 2 { None } else { Some(v) }
+    }
+
+    /// A file's bytes, read as runs of consecutive clusters - a file the
+    /// stick was given in one copy is usually one run - with the table
+    /// sector that says where the chain goes kept between steps rather
+    /// than read again for every cluster.
     pub fn read_file(&self, dev: &mut (impl Blocks + ?Sized), e: &Entry) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut buf = alloc::vec![0u8; self.cluster_bytes()];
+        let size = e.size as usize;
+        let cluster = self.cluster_bytes();
+        let per_sector = (self.bytes_per_sector / 4).max(1);
+        let mut out: Vec<u8> = Vec::with_capacity(size);
+        let _ = per_sector;
+        let mut table = [0u8; 512];
+        let mut table_at = u64::MAX;
         let mut c = e.cluster;
-        while out.len() < e.size as usize {
-            if c < 2 || !self.read_cluster(dev, c, &mut buf) {
+        let mut buf: Vec<u8> = Vec::new();
+        while out.len() < size && c >= 2 {
+            // The run: clusters that follow one another on the disk, up
+            // to what the file still needs and a megabyte at a time.
+            let start = c;
+            let mut run = 1usize;
+            let mut after = self.next_cached(dev, c, &mut table, &mut table_at);
+            let still = size - out.len();
+            while after == Some(c + 1) && run * cluster < still && run * cluster < (1 << 20) {
+                c += 1;
+                run += 1;
+                after = self.next_cached(dev, c, &mut table, &mut table_at);
+            }
+            let want = (run * cluster).min(still);
+            let sectors = want.div_ceil(self.bytes_per_sector as usize);
+            buf.resize(sectors * self.bytes_per_sector as usize, 0);
+            if !dev.read_many(self.cluster_lba(start), &mut buf) {
                 break;
             }
-            let want = (e.size as usize - out.len()).min(buf.len());
             out.extend_from_slice(&buf[..want]);
-            match self.next(dev, c) {
+            match after {
                 Some(n) => c = n,
                 None => break,
             }
