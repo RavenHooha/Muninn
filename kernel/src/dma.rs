@@ -69,10 +69,16 @@ impl Caching {
             Caching::Uncached => {
                 base | PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH
             }
-            // Index four of the page attribute table, which `memory.rs`
-            // reprogrammed to mean write-combining. The index is made of
-            // three scattered bits and this is the one that selects it.
-            Caching::WriteCombining => base | PageTableFlags::NO_CACHE,
+            // Mapped uncached, then made write-combining by `alloc` once
+            // the pages exist. Write-combining is index 4 of the page
+            // attribute table, which `memory.rs` programs; an index is
+            // PAT*4 + PCD*2 + PWT, so index 4 is the PAT bit alone - bit
+            // 7 of a 4 KiB entry, which the paging crate will not set
+            // because one level up the same bit means "huge page". This
+            // used to set PCD alone, which is index 2: UC-, uncached.
+            Caching::WriteCombining => {
+                base | PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH
+            }
             Caching::WriteBack => base,
         }
     }
@@ -142,6 +148,13 @@ pub fn alloc(
         match mapped {
             Ok(flush) => flush.flush(),
             Err(_) => return None,
+        }
+    }
+
+    if caching == Caching::WriteCombining {
+        unsafe {
+            crate::memory::mark_write_combining(crate::memory::phys_offset(),
+                                                VirtAddr::new(at), len);
         }
     }
 

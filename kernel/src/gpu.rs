@@ -109,15 +109,9 @@ const GET_MMU_FAULT_INFO: u32 = 0x906f_0106;
 /// MMU_TLB_INVALIDATE 9.
 const MEM_OP_A: u32 = 0x28;
 const SYSMEMBAR: u32 = 1 << 11;
-const PDB_ALL: u32 = 1;
 const ACK_GLOBALLY: u32 = 1 << 5;
 const PDB_SYS_COHERENT: u32 = 2 << 10;
 const TLB_INVALIDATE: u32 = 9 << 27;
-
-/// Which page directories an invalidate names: 0 this channel's alone,
-/// 1 every one. GPUTEST runs both on the card; the narrow one is the
-/// default because it is the one that does not disturb the desktop.
-pub const DEFAULT_MODE: u8 = 0;
 
 /// SEM_EXECUTE's RELEASE_WFI, bit 20: the release waits for the engines
 /// to go idle, so the fence does not run ahead of the work before it.
@@ -180,8 +174,6 @@ pub struct Channel {
     put: u32,
     /// The last fence handed out.
     submitted: u32,
-    /// Which page directories its invalidates name (see DEFAULT_MODE).
-    mode: u8,
     memory: Vec<Memory>,
     /// How far into the program's memory region the next request goes.
     /// Bumped, never reused, so a freed address is never a live one.
@@ -323,11 +315,10 @@ fn ring(ch: &mut Channel, card: &crate::nvidia::Card, user: Option<(u64, u32)>,
     let mut n = 0;
     unsafe {
         if invalidate {
-            let which = if ch.mode == 1 {
-                PDB_ALL
-            } else {
-                PDB_SYS_COHERENT | (ch.root as u32 & 0xffff_f000)
-            };
+            // This channel's page directory alone (PDB_ONE is 0). Every
+            // one (PDB_ALL) worked too on the card, and disturbs the
+            // desktop's translations for nothing.
+            let which = PDB_SYS_COHERENT | (ch.root as u32 & 0xffff_f000);
             let words = [gpfifo::header(MEM_OP_A, 4, 0), SYSMEMBAR, 0,
                          which | ACK_GLOBALLY,
                          TLB_INVALIDATE | ((ch.root >> 32) as u32 & 0x07ff_ffff)];
@@ -456,7 +447,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         owner, slot, instance_at, userd, method, page,
         tables: crate::nvmmu::Builder::new(false),
         table_memory: Vec::new(),
-        root: 0, put: 0, submitted: 0, mode: DEFAULT_MODE,
+        root: 0, put: 0, submitted: 0, 
         memory: Vec::new(), next: 0, usermode,
         token: (runlist << 16) | id,
     };
@@ -695,19 +686,6 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
         }
     }
     Ok(ring(ch, &card, (words != 0).then_some((gpu, words)), false))
-}
-
-/// Choose which page directories `owner`'s channel invalidates (see
-/// DEFAULT_MODE). For the test that compares them; nothing else calls it.
-pub fn set_mode(owner: u64, mode: u8) -> Result<(), Refusal> {
-    if mode > 1 {
-        return Err(Refusal::Range);
-    }
-    let mut all = CHANNELS.lock();
-    let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
-    ch.mode = mode;
-    crate::log_println!("  gpu: slot {} uses invalidate mode {}", ch.slot, mode);
-    Ok(())
 }
 
 /// Take `owner`'s channel down: the card finishes, the firmware lets

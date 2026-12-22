@@ -50,7 +50,6 @@ const FREE: u64 = 2;
 const SUBMIT: u64 = 3;
 const WAIT: u64 = 4;
 const CLOSE: u64 = 5;
-const MODE: u64 = 6;
 
 fn say(text: &[u8]) {
     let mut written = 0u32;
@@ -136,43 +135,9 @@ fn report(step: &[u8], payload: u32, fence: u64) {
     say(b"\n");
 }
 
-/// One invalidate mode on a channel of its own: a page used, a page
-/// mapped beside it, the new page used. Whether the new page worked.
-fn trial(mode: u64) -> bool {
-    if unsafe { muninn_gpu(OPEN, 0, 0) } == REFUSED || unsafe { muninn_gpu(MODE, mode, 0) } == REFUSED {
-        return false;
-    }
-    let ok = (|| {
-        let a = memory(4096)?;
-        round(a, (a.0 + 0x800, a.1 + 0x800), 0x7e57_0000 | mode as u32 * 2).ok()?;
-        let b = memory(4096)?;
-        round(b, (b.0 + 0x800, b.1 + 0x800), 0x7e57_0001 | mode as u32 * 2).ok()?;
-        Some(())
-    })().is_some();
-    unsafe { muninn_gpu(CLOSE, 0, 0) };
-    ok
-}
-
 #[unsafe(no_mangle)]
 pub extern "win64" fn start() -> ! {
     say(b"gputest: a program asks the card for a channel\n");
-    if unsafe { muninn_gpu(OPEN, 0, 0) } == REFUSED {
-        say(b"  no channel - there is no card to use here.\n");
-        unsafe { ExitProcess(3) }
-    }
-    unsafe { muninn_gpu(CLOSE, 0, 0) };
-
-    // Which TLB invalidate makes a page mapped beside a used one
-    // visible: each mode on its own channel, a failure costing two
-    // seconds and that channel.
-    // The TLB invalidate is now a submission of its own, waited for,
-    // naming this channel's page directory (0) or every one (1).
-    for mode in 0..2u64 {
-        say(b"  invalidate mode ");
-        hex(mode);
-        say(if trial(mode) { b": the new page worked\n" } else { b": the new page FAILED\n" });
-    }
-
     if unsafe { muninn_gpu(OPEN, 0, 0) } == REFUSED {
         say(b"  no channel - there is no card to use here.\n");
         unsafe { ExitProcess(3) }

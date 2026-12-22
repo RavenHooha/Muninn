@@ -1374,9 +1374,6 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         3 => gpu::submit(me, a, b as u32).map(|seq| seq as u64),
         4 => gpu::wait(me, a as u32, b).map(|_| 0),
         5 => gpu::close(me).map(|_| 0),
-        // Which TLB invalidate the channel uses - for the test that is
-        // deciding it.
-        6 => gpu::set_mode(me, a as u8).map(|_| 0),
         _ => Err(Refusal::Range),
     };
     answer.unwrap_or_else(|why| {

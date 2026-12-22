@@ -71,9 +71,14 @@ impl Caching {
         match self {
             // NO_CACHE with WRITE_THROUGH is strong uncached.
             Caching::Uncached => base | PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH,
-            // NO_CACHE alone selects write combining, given the PAT
-            // this kernel programs.
-            Caching::WriteCombining => base | PageTableFlags::NO_CACHE,
+            // Mapped uncached, then made write-combining by `map` once
+            // the entries exist: PAT index 4 is the PAT bit alone, which
+            // sits at bit 7 of a 4 KiB entry and bit 12 of a huge one,
+            // and `memory::mark_write_combining` knows which. This used
+            // to set PCD alone - index 2, UC-, uncached.
+            Caching::WriteCombining => {
+                base | PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH
+            }
         }
     }
 
@@ -226,6 +231,12 @@ where
             }
             small += 1;
             done += 4096;
+        }
+    }
+    if how == Caching::WriteCombining {
+        unsafe {
+            crate::memory::mark_write_combining(crate::memory::phys_offset(),
+                                                VirtAddr::new(base), len as usize);
         }
     }
 
