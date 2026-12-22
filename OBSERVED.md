@@ -1561,3 +1561,34 @@ Booted 7d5b001 from the new 64 GB PNY stick. Three findings:
   network stack spun its core: a lookup for up to five seconds, a
   connect for up to ten. They sleep for a millisecond at a time now,
   once the scheduler runs.
+
+## PuTTY's terminal draws (2026-12-21)
+
+PuTTY opened a black terminal window that never showed anything. Two
+causes, both in user32, both general:
+
+- GetDesktopWindow returned null. PuTTY, with no monitor functions to
+  ask, sizes its window by the desktop's client rectangle; the call
+  failed, the rectangle was whatever was on its stack, and the window
+  was asked for at -1266960 by -2048. The desktop is now handle
+  0x10010, as on Windows, with the screen's rectangle.
+- DefWindowProc did nothing with WM_PAINT. On Windows the default
+  paint validates the window. PuTTY's hidden timer window passes its
+  WM_PAINT straight to the default, so it stayed dirty, was offered
+  WM_PAINT forever ahead of every timer, and the terminal - which PuTTY
+  redraws from a timer - never redrew.
+
+With both fixed, `PUTTY.EXE -telnet telehack.com` in QEMU shows
+telehack's greeting, the date, the user count and its command menu in
+PuTTY's own terminal (`docs/putty-telnet-telehack-2026-12-21.png`).
+gdi32 logs the first forty non-blank text calls a program makes, which
+is what showed that the terminal was not being drawn at all rather than
+drawn somewhere wrong.
+
+Boot on the laptop with quick boot and 64 KiB reads: prompt at 20.6 s
+after power-on, desktop at 47.5 s (from 120). The GPU booter step is
+26 s of that.
+
+Panes have a close box now: a red square at the right end of the title
+bar. On a program's window it asks the program to close, as `close`
+does; on a terminal pane it folds the pane, unless it is the last.

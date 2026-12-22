@@ -538,11 +538,67 @@ pub extern "win64" fn GetTextColor(_dc: Handle) -> u32 {
 /// drawn over. Rounding that to on-or-off would make it look like a
 /// different and worse font, which is most of the reason the kernel
 /// hands over intensities rather than a bitmap.
+/// The first few text calls of a run, to the log: which call, where, how
+/// many characters and the first of them. For finding out whether a
+/// program that shows nothing is drawing nothing or drawing somewhere
+/// else - PuTTY's terminal window, black where a line of text belonged.
+static TRACED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn trace_text(what: &[u8], dc: Handle, x: i32, y: i32, options: u32,
+                     text: *const u8, count: u32, wide: bool) {
+    // Blank runs are a terminal clearing itself; only text is news.
+    let blank = unsafe {
+        (0..count as usize).all(|i| {
+            let c = if wide { (text as *const u16).add(i).read_unaligned() } else { text.add(i).read() as u16 };
+            c == b' ' as u16
+        })
+    };
+    if blank || TRACED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 40 {
+        return;
+    }
+    let mut line = [0u8; 200];
+    let mut n = 0;
+    let mut put = |b: &[u8]| {
+        for &c in b {
+            if n < line.len() { line[n] = c; n += 1; }
+        }
+    };
+    let mut num = |v: i64, put: &mut dyn FnMut(&[u8])| {
+        let mut d = [0u8; 21];
+        let mut k = d.len();
+        let mut u = v.unsigned_abs();
+        loop { k -= 1; d[k] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
+        if v < 0 { k -= 1; d[k] = b'-'; }
+        put(&d[k..]);
+    };
+    put(b"gdi32: ");
+    put(what);
+    put(b" at ");
+    num(x as i64, &mut put);
+    put(b",");
+    num(y as i64, &mut put);
+    put(b" options ");
+    num(options as i64, &mut put);
+    put(b" count ");
+    num(count as i64, &mut put);
+    put(if surface(dc).is_some() { b" onto a surface: \"" } else { b" onto NO SURFACE: \"" });
+    unsafe {
+        for i in 0..(count as usize).min(40) {
+            let c = if wide { (text as *const u16).add(i).read_unaligned() } else { text.add(i).read() as u16 };
+            put(&[if (32..127).contains(&c) { c as u8 } else { b'.' }]);
+        }
+        put(b"\"");
+        muninn_log(line.as_ptr(), n as u64);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn TextOutA(
     dc: Handle, x: i32, y: i32, text: *const u8, count: i32,
 ) -> i32 {
     unsafe {
+        trace_text(b"TextOutA", dc, x, y, 0, text, count.max(0) as u32, false);
         if text.is_null() || count <= 0 {
             return 0;
         }
@@ -974,6 +1030,7 @@ pub unsafe extern "win64" fn ExtTextOutA(
     text: *const u8, count: u32, dx: *const i32,
 ) -> i32 {
     unsafe {
+        trace_text(b"ExtTextOutA", dc, x, y, options, text, count, false);
         let Some((at, sw, sh)) = surface(dc) else { return 0 };
         let fg = TEXT_COLOUR.load(Ordering::Relaxed) as u32;
         let bg = BACK_COLOUR.load(Ordering::Relaxed) as u32;
@@ -1045,6 +1102,7 @@ pub unsafe extern "win64" fn ExtTextOutW(
     text: *const u16, count: u32, dx: *const i32,
 ) -> i32 {
     unsafe {
+        trace_text(b"ExtTextOutW", dc, x, y, options, text as *const u8, count, true);
         let Some((at, sw, sh)) = surface(dc) else { return 0 };
         let fg = TEXT_COLOUR.load(Ordering::Relaxed) as u32;
         let bg = BACK_COLOUR.load(Ordering::Relaxed) as u32;

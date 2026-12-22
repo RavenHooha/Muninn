@@ -606,7 +606,13 @@ pub extern "win64" fn GetSysColorBrush(index: i32) -> Handle {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetDesktopWindow() -> Handle {
-    core::ptr::null_mut()
+    // A handle that stands for the whole screen. It was null, and PuTTY
+    // sizes its terminal window by the desktop's client rectangle when
+    // it cannot ask a monitor: GetClientRect(null) failed, the rectangle
+    // stayed whatever was on PuTTY's stack, and the window came out
+    // -1266960 pixels wide - and black, with every layout after it
+    // built on that number.
+    crate::DESKTOP
 }
 
 #[unsafe(no_mangle)]

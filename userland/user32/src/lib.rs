@@ -116,6 +116,9 @@ pub(crate) const MAKE: u64 = 0;
 pub(crate) const LOCATE: u64 = 1;
 pub(crate) const SHOW: u64 = 2;
 pub(crate) const PRESENT: u64 = 3;
+/// The desktop window: the value Windows has always given it, and a
+/// rectangle the size of the screen.
+pub(crate) const DESKTOP: Handle = 0x0001_0010 as Handle;
 /// Hidden for good and its surface given back, for a window that will
 /// not be shown again.
 pub(crate) const RELEASE: u64 = 5;
@@ -531,6 +534,16 @@ pub struct Rect {
 /// relative to its window and does not know where on the screen it is.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetClientRect(window: Handle, into: *mut Rect) -> i32 {
+    if window == DESKTOP {
+        if into.is_null() { return 0; }
+        unsafe {
+            (*into).left = 0;
+            (*into).top = 0;
+            (*into).right = extras::GetSystemMetrics(0);
+            (*into).bottom = extras::GetSystemMetrics(1);
+        }
+        return 1;
+    }
     if let Some((_, _, w, h)) = dialog::control_rect(window) {
         if into.is_null() { return 0; }
         unsafe {
@@ -560,6 +573,16 @@ pub unsafe extern "win64" fn GetClientRect(window: Handle, into: *mut Rect) -> i
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetWindowRect(window: Handle, into: *mut Rect) -> i32 {
+    if window == DESKTOP {
+        if into.is_null() { return 0; }
+        unsafe {
+            (*into).left = 0;
+            (*into).top = 0;
+            (*into).right = extras::GetSystemMetrics(0);
+            (*into).bottom = extras::GetSystemMetrics(1);
+        }
+        return 1;
+    }
     if let Some((x, y, w, h)) = dialog::control_rect(window) {
         if into.is_null() { return 0; }
         unsafe {
@@ -1040,6 +1063,17 @@ pub extern "win64" fn DefWindowProcA(
     // it, which is what the default does on Windows.
     if message == WM_CLOSE {
         unsafe { DestroyWindow(window) };
+    }
+    // A window that does not paint itself is painted by the default,
+    // which on Windows means it is no longer owed a paint. Ours left it
+    // dirty, so PuTTY's hidden timer window - which hands WM_PAINT
+    // straight here - was offered WM_PAINT forever, ahead of every
+    // timer, and the terminal, which PuTTY redraws from a timer, stayed
+    // black.
+    if message == WM_PAINT {
+        if let Some(i) = window_index(window) {
+            unsafe { (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(false) };
+        }
     }
     0
 }

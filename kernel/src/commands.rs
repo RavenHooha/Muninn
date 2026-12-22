@@ -8541,15 +8541,19 @@ mod shared_page {
     /// content quad of six (x,y,u,v) - 456 bytes in a 480-byte slot.
     /// Per pane: six chrome quads of six (x,y,r,g,b) vertices, then
     /// two corner quads and the content and label quads of six
-    /// (x,y,u,v) each - 1104 bytes in an 1152-byte slot, five slots
+    /// (x,y,u,v) each, then the close box - 1224 bytes in a 1280-byte slot, five slots
     /// and a heartbeat in two pages.
     pub const PANE_VERTS_AT: u64 = 40960;
-    pub const PANE_VERT_STRIDE: u64 = 1152;
+    /// 1280 since the close box: 1224 used, and five slots and the
+    /// heartbeat still inside two pages (6400 + 120 of 8192).
+    pub const PANE_VERT_STRIDE: u64 = 1280;
     /// Offsets inside a slot.
     pub const PANE_CHROME: u64 = 0;
     pub const PANE_CORNERS: u64 = 720;
     pub const PANE_CONTENT: u64 = 912;
     pub const PANE_LABEL: u64 = 1008;
+    /// The close box: one coloured quad of six (x,y,r,g,b).
+    pub const PANE_CLOSE: u64 = 1104;
     /// The panes' push streams: thirty-two kibibytes from the third
     /// page on, rebuilt whole every composed frame.
     pub const PANE_PUSH_AT: u64 = 8192;
@@ -10884,7 +10888,7 @@ impl Rig {
             ]);
         }
         // The label, left-aligned in the strip and clipped to it.
-        let lw = (p.w - 20).clamp(0, 512);
+        let lw = (p.w - 44).clamp(0, 512);
         let (lx0, ly0) = (nx(p.x + 10), ny(p.y - PANE_TITLE + 2));
         let (lx1, ly1) = (nx(p.x + 10 + lw), ny(p.y - 2));
         let lu = lw as f32 / 512.0;
@@ -10892,6 +10896,21 @@ impl Rig {
             lx0, ly0, 0.0, 0.0,  lx1, ly0, lu, 0.0,  lx0, ly1, 0.0, 1.0,
             lx1, ly0, lu, 0.0,  lx1, ly1, lu, 1.0,  lx0, ly1, 0.0, 1.0,
         ]);
+        // The close box: a red square at the right end of the strip,
+        // brighter on the focused pane.
+        {
+            let (bx0, by0, bx1, by1) = close_box(p);
+            let c = if focused { [0.80f32, 0.20, 0.22] } else { [0.40f32, 0.16, 0.16] };
+            let (x0, y0, x1, y1) = (nx(bx0), ny(by0), nx(bx1), ny(by1));
+            self.write_floats(at + shared_page::PANE_CLOSE, &[
+                x0, y0, c[0], c[1], c[2],
+                x1, y0, c[0], c[1], c[2],
+                x0, y1, c[0], c[1], c[2],
+                x1, y0, c[0], c[1], c[2],
+                x1, y1, c[0], c[1], c[2],
+                x0, y1, c[0], c[1], c[2],
+            ]);
+        }
         // Texel for pixel, not stretched: the pane is a crop of its
         // surface, anchored to the cursor - a fresh canvas shows its
         // top, where the prompt is; a scrolled one tracks the text.
@@ -11228,6 +11247,15 @@ const PANES_MOST: usize = 5;
 const PANE_TITLE: i32 = 24;
 /// The square at the bottom-right that resizes.
 const PANE_GRIP: i32 = 28;
+
+/// The close box at the right end of a pane's title bar, in screen
+/// pixels: (x0, y0, x1, y1). Drawn and clicked from this one place, so
+/// what is seen is what answers.
+fn close_box(p: &Pane) -> (i32, i32, i32, i32) {
+    let x1 = p.x + p.w - 2;
+    let y0 = p.y - PANE_TITLE + 4;
+    (x1 - 16, y0, x1, y0 + 14)
+}
 /// Where each texture's one-word descriptor buffer sits in the
 /// texture page, all of them in one place.
 ///
@@ -11529,6 +11557,27 @@ fn the_resident_desktop(rig: &mut Rig) {
                 let p = held.remove(i);
                 held.push(p);
                 let top = *held.last().unwrap();
+                let (bx0, by0, bx1, by1) = close_box(&top);
+                if cx >= bx0 && cx <= bx1 && cy >= by0 && cy <= by1 {
+                    // The close box. A program's window is asked, as
+                    // `close` asks it - the program decides; a terminal
+                    // pane folds, as `pane close` folds it, unless it is
+                    // the last one, which would leave the console
+                    // nowhere to be seen.
+                    let session = top.session as usize;
+                    if session >= 10 {
+                        drop(held);
+                        crate::window::ask_close(session - 10);
+                    } else if held.len() > 1 {
+                        held.pop();
+                        drop(held);
+                        panes_bump();
+                        fit_panes();
+                    }
+                    drag = None;
+                    was_left = left;
+                    continue;
+                }
                 drag = if cx >= top.x + top.w - PANE_GRIP
                     && cy >= top.y + top.h - PANE_GRIP
                 {
@@ -11663,6 +11712,10 @@ fn the_resident_desktop(rig: &mut Rig) {
                     Blend::Alpha, 6,
                     shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
             }
+            push.extend_from_slice(&rig.coloured_stream(
+                at + shared_page::PANE_CLOSE, 6,
+                Blend::Off,
+                shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
         }
         if rig.mouse {
             push.extend_from_slice(&rig.textured_stream(
