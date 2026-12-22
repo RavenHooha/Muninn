@@ -7060,7 +7060,10 @@ impl Firmware<'_> {
         -> (u32, ::alloc::vec::Vec<u8>)
     {
         use crate::gsp::{alloc, control, send};
-        let mut body = [0u8; control::BYTES + 64];
+        // Room for the largest parameters asked so far (the fault
+        // record's 104 bytes). It was 64, and a call that did not fit
+        // was never sent - reported as "no answer", which it was not.
+        let mut body = [0u8; control::BYTES + 256];
         let Some(len) = control::build(&mut body, alloc::OUR_CLIENT, handle,
                                        cmd, params) else { return (u32::MAX, ::alloc::vec::Vec::new()) };
         match self.call(send::GSP_RM_CONTROL, &body[..len])

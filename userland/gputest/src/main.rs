@@ -9,10 +9,10 @@
 //! The steps are chosen to catch what a driver gets wrong quietly:
 //!
 //! 1. One buffer, one submission: the channel, the mapping, the fence.
-//! 2. A second buffer, mapped while the channel is live, used at once.
-//!    The card may hold the old page tables in its TLB; the kernel puts
-//!    an invalidate ahead of this submission, and if that invalidate is
-//!    wrong the card faults or writes nowhere.
+//! 2. A second buffer, mapped while the channel is live. First the old
+//!    buffer is used again (2a) - if that faults, mapping the new one
+//!    broke the tables in general - and then the new one (2b) - if only
+//!    that faults, it is the new page's translation.
 //! 3. The first buffer freed, and the second used again: freeing waits
 //!    for the card and changes the tables again.
 //! 4. A pushbuffer address that is not this program's: refused, not run.
@@ -155,11 +155,21 @@ pub extern "win64" fn start() -> ! {
         Err(e) => fail(10 + e, b"the first submission"),
     }
 
-    // 2. A second buffer, mapped while the channel runs, used at once.
+    // 2. A second buffer, mapped while the channel runs: the old one
+    // used again first, then the new one.
     let Some(b) = memory(4096) else { fail(20, b"no memory for the second buffer") };
-    match round(b, (b.0 + 0x800, b.1 + 0x800), 0x9e70_0002) {
-        Ok(f) => report(b"  2. a buffer mapped on a live channel", 0x9e70_0002, f),
-        Err(e) => fail(20 + e, b"the submission after a new mapping"),
+    say(b"  memory: program ");
+    hex(b.0);
+    say(b", card ");
+    hex(b.1);
+    say(b"\n");
+    match round(a, (a.0 + 0x804, a.1 + 0x804), 0x9e70_002a) {
+        Ok(f) => report(b"  2a. the old buffer, after a new mapping", 0x9e70_002a, f),
+        Err(e) => fail(24 + e, b"the OLD buffer after a new mapping"),
+    }
+    match round(b, (b.0 + 0x800, b.1 + 0x800), 0x9e70_002b) {
+        Ok(f) => report(b"  2b. the new buffer", 0x9e70_002b, f),
+        Err(e) => fail(20 + e, b"the NEW buffer on a live channel"),
     }
 
     // 3. The first one freed; the second used again.

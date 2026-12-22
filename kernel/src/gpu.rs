@@ -219,13 +219,40 @@ impl Channel {
         self.write_tables()
     }
 
+    /// Every table written out, then read back word by word against the
+    /// builder's copy: the boot learned that a table the builder and the
+    /// resolver both vouch for can still be zeros where the card reads.
     fn write_tables(&mut self) -> bool {
         let memory = &self.table_memory;
         let find = |phys: u64| memory.iter().find(|b| b.phys == phys)
             .map(|b| b.at.as_mut_ptr::<u64>());
         let ok = self.tables.write_out(find).is_ok();
         fence(Ordering::SeqCst);
-        ok
+        let mut wrong = 0;
+        for t in &self.tables.tables {
+            if let Some(b) = memory.iter().find(|b| b.phys == t.at) {
+                let at = b.at.as_mut_ptr::<u64>();
+                for (i, e) in t.entries.iter().enumerate() {
+                    if unsafe { core::ptr::read_volatile(at.add(i)) } != *e {
+                        wrong += 1;
+                    }
+                }
+            }
+        }
+        if wrong != 0 {
+            crate::log_println!("  gpu: slot {}: {} table word(s) read back wrong", self.slot, wrong);
+        }
+        ok && wrong == 0
+    }
+
+    /// The leaf entry the builder holds for a card address, for the log.
+    fn leaf(&self, gpu: u64) -> Option<u64> {
+        let walk = &crate::nvmmu::SMALL_WALK;
+        let level = walk.len() - 1;
+        let above = walk[level].shift + walk[level].bits;
+        let covers = gpu >> above << above;
+        let t = self.tables.tables.iter().find(|t| t.level == level && t.covers == covers)?;
+        t.entries.get(walk[level].index(gpu)).copied()
     }
 }
 
@@ -467,7 +494,12 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
         for f in frames { unsafe { crate::memory::GlobalFrames.deallocate_frame(f) }; }
         return Err(Refusal::NoMemory);
     }
-    if !ch.map(gpu, &frames) {
+    let mapped = ch.map(gpu, &frames);
+    crate::log_println!("  gpu: slot {} maps {} page(s): program {:#x}, card {:#x} -> {:#x}, \
+        leaf entry {:#018x}, resolves to {:x?}, {} table(s)", ch.slot, pages, cpu, gpu,
+        frames[0].start_address().as_u64(), ch.leaf(gpu).unwrap_or(0),
+        ch.tables.resolve(gpu), ch.tables.tables.len());
+    if !mapped {
         unsafe { crate::user::unmap_view(cpu, pages) };
         for f in frames { unsafe { crate::memory::GlobalFrames.deallocate_frame(f) }; }
         return Err(Refusal::Tables);
