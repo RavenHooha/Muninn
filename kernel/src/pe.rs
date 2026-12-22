@@ -58,9 +58,25 @@ impl Section {
 #[derive(Clone)]
 pub struct Import {
     pub library: String,
+    /// Empty when the import is by ordinal only.
     pub name: String,
+    /// The ordinal it asked for, when it asked by number rather than by
+    /// name. Winsock's classic calls are imported this way by anything
+    /// linked against Microsoft's `ws2_32.lib`, and every `oleaut32`
+    /// import is.
+    pub ordinal: Option<u16>,
     /// Where in the image to write the address, once there is one.
     pub slot_rva: u32,
+}
+
+impl Import {
+    /// The import as a person would look it up: its name, or `#115`.
+    pub fn label(&self) -> String {
+        match self.ordinal {
+            Some(n) if self.name.is_empty() => alloc::format!("#{}", n),
+            _ => self.name.clone(),
+        }
+    }
 }
 
 pub struct Image {
@@ -375,13 +391,22 @@ fn read_imports(b: &[u8], sections: &[Section], rva: u32) -> Option<Vec<Import>>
             if thunk == 0 {
                 break;
             }
-            // The top bit means imported by ordinal. We do not do
-            // ordinals: a name is what a shim can be looked up by, and
-            // a number is a promise about a DLL we do not have.
-            if thunk & (1 << 63) == 0 {
+            // The top bit means imported by ordinal: the low sixteen
+            // bits are the number, to be found in the target's export
+            // table. Dropping these used to leave the slot holding the
+            // file's own bytes, which is a wild jump the first time the
+            // program calls `WSAStartup` - which it imports as #115.
+            if thunk & (1 << 63) != 0 {
+                out.push(Import {
+                    library: library.clone(),
+                    name: String::new(),
+                    ordinal: Some(thunk as u16),
+                    slot_rva: slot,
+                });
+            } else {
                 let hint = file_offset(sections, thunk as u32)?;
                 let name = cstr_at(b, hint + 2, 128)?;
-                out.push(Import { library: library.clone(), name, slot_rva: slot });
+                out.push(Import { library: library.clone(), name, ordinal: None, slot_rva: slot });
             }
             names += 8;
             slot += 8;

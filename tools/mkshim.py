@@ -132,17 +132,19 @@ WANTED = [
     "WaitForMultipleObjectsEx", "CreateEventW", "CreateEventExW",
     "CreateSemaphoreA", "CreateSemaphoreW", "CreateSemaphoreExW",
     "ReleaseSemaphore", "CreateMutexW",
-    # And the rest of what DXVK imports, plus the setupapi, version and
-    # ntdll names that resolve here by name (wanted_by_dxvk.rs).
+    # And the rest of what DXVK imports, plus the ntdll name that
+    # resolves here by name (wanted_by_dxvk.rs). setupapi and version
+    # are their own libraries now.
     "GetModuleHandleExA", "GetTickCount64", "GetThreadPriority",
     "SetThreadPriority", "ResumeThread", "SuspendThread",
     "GetThreadContext", "SetThreadContext", "SetProcessAffinityMask",
     "ProcessIdToSessionId", "OutputDebugStringA", "CreateDirectoryW",
     "DeleteFileW", "GetTempPathW", "GetTempFileNameW",
-    "RtlDllShutdownInProgress", "SetupDiGetClassDevsW",
-    "SetupDiEnumDeviceInterfaces", "SetupDiGetDeviceInterfaceDetailW",
-    "SetupDiOpenDevRegKey", "SetupDiDestroyDeviceInfoList",
-    "GetFileVersionInfoSizeA", "GetFileVersionInfoA", "VerQueryValueA",
+    "RtlDllShutdownInProgress",
+    # What DXVK looks up with GetProcAddress at start and was not
+    # finding (the hardware boot of 2026-12-22).
+    "GetHandleInformation", "GetSystemTimePreciseAsFileTime",
+    "SetThreadDescription", "GetThreadDescription",
 ]
 
 TABLE_AT = 0

@@ -1575,11 +1575,41 @@ unsafe fn shim_export(name: *const u8) -> *mut c_void {
 
 pub(super) unsafe fn proc_address(module: Handle, name: *const u8) -> *mut c_void {
     unsafe {
-        // An ordinal - a small number where the name would be - is not
-        // answered: nothing here exports by number alone.
-        if name.is_null() || (name as usize) <= 0xFFFF {
+        if name.is_null() {
             set_error(ERROR_PROC_NOT_FOUND);
             return core::ptr::null_mut();
+        }
+        // An ordinal: a number where the name would be, which Windows
+        // tells apart by the high bits being zero. Found in the
+        // library's export table by number. The shim answers only to
+        // names, and so does the program's own image here.
+        if (name as usize) <= 0xFFFF {
+            let ordinal = name as u64;
+            let found = if module.is_null()
+                || module == SHIM_HANDLE
+                || module as usize == IMAGE_BASE.load(Ordering::Relaxed)
+            {
+                core::ptr::null_mut()
+            } else {
+                call_four(SYS_LIBRARY, 3, module as u64, ordinal, 0) as *mut c_void
+            };
+            if found.is_null() {
+                // The number, in decimal, written from the right.
+                let mut digits = *b"00000\0";
+                let mut first = 5;
+                let mut v = ordinal;
+                loop {
+                    first -= 1;
+                    digits[first] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 || first == 0 {
+                        break;
+                    }
+                }
+                say_missing(b"no function #", digits[first..].as_ptr());
+                set_error(ERROR_PROC_NOT_FOUND);
+            }
+            return found;
         }
         let found = if module.is_null() || module == SHIM_HANDLE {
             shim_export(name)

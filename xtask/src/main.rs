@@ -252,6 +252,8 @@ fn build_programs(root: &Path) {
         ("ole32.dll", "userland/ole32"),
         ("shell32.dll", "userland/shell32"),
         ("comdlg32.dll", "userland/comdlg32"),
+        ("setupapi.dll", "userland/setupapi"),
+        ("version.dll", "userland/version"),
 
         ("dlluser.exe", "userland/dlluser"),
         ("threads.exe", "userland/threads"),
@@ -280,6 +282,7 @@ fn build_programs(root: &Path) {
         ("nettest.exe", "userland/nettest"),
         ("regtest.exe", "userland/regtest"),
         ("faulter.exe", "userland/faulter"),
+        ("imptest.exe", "userland/imptest"),
         ("crttest.exe", "userland/crttest"),
         ("synctest.exe", "userland/synctest"),
         ("hangtest.exe", "userland/hangtest"),
@@ -368,7 +371,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 62] = [
+    let items: [(&str, PathBuf); 65] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -389,6 +392,8 @@ fn report_artifacts(root: &Path) {
         ("OLE32.DLL", root.join("userland/ole32/target/x86_64-pc-windows-msvc/release/ole32.dll")),
         ("SHELL32.DLL", root.join("userland/shell32/target/x86_64-pc-windows-msvc/release/shell32.dll")),
         ("COMDLG32.DLL", root.join("userland/comdlg32/target/x86_64-pc-windows-msvc/release/comdlg32.dll")),
+        ("SETUPAPI.DLL", root.join("userland/setupapi/target/x86_64-pc-windows-msvc/release/setupapi.dll")),
+        ("VERSION.DLL", root.join("userland/version/target/x86_64-pc-windows-msvc/release/version.dll")),
 
         ("CRTTEST.EXE", root.join("userland/crttest/target/x86_64-pc-windows-msvc/release/crttest.exe")),
         ("DLLUSER.EXE", root.join("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe")),
@@ -421,6 +426,7 @@ fn report_artifacts(root: &Path) {
         ("NETTEST.EXE", root.join("userland/nettest/target/x86_64-pc-windows-msvc/release/nettest.exe")),
         ("REGTEST.EXE", root.join("userland/regtest/target/x86_64-pc-windows-msvc/release/regtest.exe")),
         ("FAULTER.EXE", root.join("userland/faulter/target/x86_64-pc-windows-msvc/release/faulter.exe")),
+        ("IMPTEST.EXE", root.join("userland/imptest/target/x86_64-pc-windows-msvc/release/imptest.exe")),
         ("TRYTEST.EXE", root.join("userland/trytest/out/trytest.exe")),
         ("THROWTST.EXE", root.join("userland/throwtest/out/throwtest.exe")),
         ("THROW4.EXE", root.join("userland/throwtest/out/throw4test.exe")),

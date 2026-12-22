@@ -255,11 +255,97 @@ const LEAVING_MS: u64 = 2000;
 /// # Safety
 /// Only from a fault handler, and only when `running` is true.
 pub unsafe fn kill(what: &str) -> ! {
+    unsafe { kill_with(what, FAULTED) }
+}
+
+/// The same, ending the process with a status of the caller's choosing.
+///
+/// # Safety
+/// As `kill`.
+pub unsafe fn kill_with(what: &str, status: u64) -> ! {
     crate::serial_println!("  ring 3 stopped: {}", what);
     if let Some(p) = crate::process::current() {
-        p.end(FAULTED);
+        p.end(status);
     }
     unsafe { crate::syscall::leave_user() }
+}
+
+// ---- imports nothing provides ------------------------------------------
+
+/// What a process ends with when it calls an import nothing provides.
+///
+/// STATUS_ENTRYPOINT_NOT_FOUND, which is the status Windows itself
+/// reports when a program names a procedure its DLL does not export (the
+/// "The procedure entry point ... could not be located" dialog; NTSTATUS
+/// values, [MS-ERREF] 2.3.1). Windows refuses at load; this loads and
+/// stops at the first call, because programs routinely import functions
+/// they never call - but the status says the same thing.
+pub const UNRESOLVED_IMPORT: u64 = 0xC000_0139;
+
+/// Where unresolved imports point.
+///
+/// Every import the loader cannot bind gets an address of its own in
+/// this range, a page apart, and nothing is ever mapped here. A
+/// call through one faults fetching its first instruction, with the
+/// faulting address saying which import it was and the word at the
+/// stack pointer saying who called - which is everything the report
+/// needs, at the cost of no memory at all. Before this an unresolved
+/// slot kept the file's own bytes, an RVA of a name, and calling it
+/// jumped somewhere small and said nothing about what had been wanted.
+///
+/// A page apart rather than closer, because an imported *variable* is
+/// read through its slot too, often at an offset - a field of an
+/// imported structure - and an offset inside the page still names the
+/// right import.
+///
+/// Near the top of the process's slot, well away from every region the
+/// loader or `VirtualAlloc` hands out, so that growing any of them does
+/// not walk into it unnoticed: the slot is 512 GiB and this is the
+/// quarter-gigabyte at the start of its last gigabyte.
+pub const PE_TRAPS: u64 = crate::process::USER_BASE + 0x7F_0000_0000;
+pub const PE_TRAP_STRIDE: u64 = 0x1000;
+pub const PE_TRAP_COUNT: u64 = 65536;
+
+/// The last import a program was stopped for calling, as
+/// `library!function` - kept so a check can say which one it was.
+pub static LAST_TRAP: spin::Mutex<alloc::string::String> =
+    spin::Mutex::new(alloc::string::String::new());
+/// And where it was called from, as `image + offset`.
+pub static LAST_TRAP_FROM: spin::Mutex<alloc::string::String> =
+    spin::Mutex::new(alloc::string::String::new());
+
+/// An address for an import nothing provides, in the current process.
+/// The same import named twice - by two libraries, say - shares one.
+pub fn trap_for(library: &str, label: &str) -> Option<u64> {
+    let process = crate::process::current()?;
+    let mut held = process.unresolved.lock();
+    let wanted = alloc::format!("{}!{}", library, label);
+    let index = match held.iter().position(|n| n.eq_ignore_ascii_case(&wanted)) {
+        Some(i) => i,
+        None => {
+            if held.len() as u64 >= PE_TRAP_COUNT {
+                return None;
+            }
+            held.push(wanted);
+            held.len() - 1
+        }
+    };
+    Some(PE_TRAPS + index as u64 * PE_TRAP_STRIDE)
+}
+
+/// Which import an address in the trap range stands for, if it is one.
+pub fn trapped(at: u64) -> Option<alloc::string::String> {
+    if at < PE_TRAPS || at >= PE_TRAPS + PE_TRAP_COUNT * PE_TRAP_STRIDE {
+        return None;
+    }
+    let index = ((at - PE_TRAPS) / PE_TRAP_STRIDE) as usize;
+    let process = crate::process::current()?;
+    let held = process.unresolved.lock();
+    held.get(index).cloned()
+}
+
+fn is_trap(at: u64) -> bool {
+    at >= PE_TRAPS && at < PE_TRAPS + PE_TRAP_COUNT * PE_TRAP_STRIDE
 }
 
 /// How much of `program` to copy. It is a naked function, so this is
@@ -1316,21 +1402,25 @@ pub fn prepare_pe(
         let from_library = libraries
             .iter()
             .find(|l| l.name.eq_ignore_ascii_case(&wanted))
-            .and_then(|l| l.lookup(&imp.name, None));
+            .and_then(|l| l.lookup(&imp.name, imp.ordinal.map(u32::from)));
 
-        match from_library.or_else(|| crate::win32::with(|s| s.find(&imp.name)).flatten()) {
+        match from_library.or_else(|| shim_named(&imp.name)) {
             Some(address) => {
                 let slot = (PE_BASE + imp.slot_rva as u64) as *mut u64;
                 unsafe { slot.write_unaligned(address) };
                 resolved += 1;
             }
             None => {
-                // Left as whatever the file had, which is a file
-                // offset and will fault the moment it is called. That
-                // is the right outcome: a program calling something
-                // this kernel does not provide should stop, and the
-                // fault says where.
-                missing.push(alloc::format!("{}!{}", imp.library, imp.name));
+                // Bound to a trap rather than left as whatever the file
+                // had. The program still loads - most programs import
+                // things they never call - and the one that does call
+                // it is stopped with the import's name and its caller
+                // rather than jumping into the middle of nowhere.
+                if let Some(trap) = trap_for(&imp.library, &imp.label()) {
+                    let slot = (PE_BASE + imp.slot_rva as u64) as *mut u64;
+                    unsafe { slot.write_unaligned(trap) };
+                }
+                missing.push(alloc::format!("{}!{}", imp.library, imp.label()));
             }
         }
     }
@@ -1379,11 +1469,12 @@ pub fn prepare_pe(
         // A check that reports working code as broken is worse than no
         // check, because it is the thing that gets believed.
         let inside = (value >= PE_SHIM && value < PE_SHIM + shim_pages)
-            || (value >= PE_DLLS && value < PE_DLLS + dll_span);
+            || (value >= PE_DLLS && value < PE_DLLS + dll_span)
+            || is_trap(value);
         if !inside {
             if wrong < 6 {
                 crate::serial_println!("  slot for {} holds {:#x}, which is in neither the shim nor a library",
-                                       imp.name, value);
+                                       imp.label(), value);
             }
             wrong += 1;
         }
@@ -1393,7 +1484,7 @@ pub fn prepare_pe(
                                wrong, image.imports.len());
     }
     for m in missing.iter() {
-        crate::serial_println!("  no shim for {}", m);
+        crate::serial_println!("  no shim for {} - bound to a trap that stops the program if it is called", m);
     }
 
     // Now the permissions the image asked for.
@@ -2375,13 +2466,14 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                 // name - and asking the shim for that found nothing.
                 let asked = imp.library.to_ascii_lowercase();
                 let from = stand_in_for(&asked).unwrap_or(imp.library.clone());
+                let ordinal = imp.ordinal.map(u32::from);
                 let from_library = libs
                     .iter()
                     .find(|l| l.name.eq_ignore_ascii_case(&from))
-                    .and_then(|l| l.lookup(&imp.name, None));
+                    .and_then(|l| l.lookup(&imp.name, ordinal));
                 match from_library
-                    .or_else(|| export_in_library(&from, &imp.name))
-                    .or_else(|| crate::win32::with(|s| s.find(&imp.name)).flatten())
+                    .or_else(|| export_in_library(&from, &imp.name, ordinal))
+                    .or_else(|| shim_named(&imp.name))
                 {
                     Some(address) => {
                         let slot = (lib.base + imp.slot_rva as u64) as *mut u64;
@@ -2390,13 +2482,18 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                     }
                     None => {
                         missing += 1;
-                        // Named, not counted. An unresolved slot keeps
-                        // the file offset the library was built with, so
-                        // calling it jumps to a small number - and a
-                        // fault at a small number says nothing about
-                        // which function was wanted.
-                        crate::log_println!("    {} wants {} and nothing provides it",
-                                               lib.name, imp.name);
+                        // Named, not counted - and bound to a trap that
+                        // names it again if it is ever called, with the
+                        // caller. An unresolved slot used to keep the
+                        // file offset the library was built with, so
+                        // calling it jumped to a small number that said
+                        // nothing about which function was wanted.
+                        if let Some(trap) = trap_for(&imp.library, &imp.label()) {
+                            let slot = (lib.base + imp.slot_rva as u64) as *mut u64;
+                            slot.write_unaligned(trap);
+                        }
+                        crate::log_println!("    {} wants {}!{} and nothing provides it",
+                                               lib.name, imp.library, imp.label());
                     }
                 }
             }
@@ -2416,11 +2513,26 @@ pub unsafe fn place_libraries(libs: &[Library]) {
 
 /// A function by name in a library this process already has, by the
 /// library's name - how a library placed later finds one placed before.
-fn export_in_library(library: &str, name: &str) -> Option<u64> {
+fn export_in_library(library: &str, name: &str, ordinal: Option<u32>) -> Option<u64> {
     let process = crate::process::current()?;
     let held = process.libraries.lock();
     let lib = held.iter().find(|l| l.name.eq_ignore_ascii_case(library))?;
-    lib.exports.iter().find(|e| e.name == name).map(|e| lib.base + e.rva as u64)
+    let e = if !name.is_empty() {
+        lib.exports.iter().find(|e| e.name == name)
+    } else {
+        ordinal.and_then(|n| lib.exports.iter().find(|e| e.ordinal == n))
+    }?;
+    Some(lib.base + e.rva as u64)
+}
+
+/// A function the shim provides, by name. The shim is kernel32 and
+/// answers only to names, so an import by ordinal never finds anything
+/// here.
+fn shim_named(name: &str) -> Option<u64> {
+    if name.is_empty() {
+        return None;
+    }
+    crate::win32::with(|s| s.find(name)).flatten()
 }
 
 /// The bare file name a program asked for: no directory, and the
@@ -2463,6 +2575,7 @@ pub fn load_library_now(asked: &str) -> Option<u64> {
     let want = crate::pe::Import {
         library: name.clone(),
         name: alloc::string::String::new(),
+        ordinal: None,
         slot_rva: 0,
     };
     let mut room = |span: u64| -> Option<u64> { library_room(span) };
@@ -2621,6 +2734,15 @@ pub fn export_address(base: u64, name: &str) -> Option<u64> {
     let held = process.libraries.lock();
     let lib = held.iter().find(|l| l.base == base)?;
     lib.exports.iter().find(|e| e.name == name).map(|e| lib.base + e.rva as u64)
+}
+
+/// `GetProcAddress` with an ordinal where the name would be: the export
+/// with that number in the library based at `base`.
+pub fn export_by_ordinal(base: u64, ordinal: u32) -> Option<u64> {
+    let process = crate::process::current()?;
+    let held = process.libraries.lock();
+    let lib = held.iter().find(|l| l.base == base)?;
+    lib.exports.iter().find(|e| e.ordinal == ordinal).map(|e| lib.base + e.rva as u64)
 }
 
 // ---- threads a program creates ---------------------------------------

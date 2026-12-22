@@ -550,6 +550,10 @@ pub struct Process {
     /// run time. `modules` is what the unwinder walks; this is what
     /// `GetProcAddress` reads.
     pub libraries: spin::Mutex<alloc::vec::Vec<Loaded>>,
+    /// Imports nothing provided, as `library!function`, in the order
+    /// they were bound to trap addresses: the index is the trap's
+    /// (see `user::PE_TRAPS`).
+    pub unresolved: spin::Mutex<alloc::vec::Vec<alloc::string::String>>,
     /// Which shared regions this process holds a handle on.
     ///
     /// Needed because a handle has to be inherited. On Windows a child
@@ -654,6 +658,7 @@ impl Process {
             descriptors: spin::Mutex::new([0; MAX_DESCRIPTORS]),
             modules: spin::Mutex::new([Module::NONE; MAX_MODULES]),
             libraries: spin::Mutex::new(alloc::vec::Vec::new()),
+            unresolved: spin::Mutex::new(alloc::vec::Vec::new()),
             dispatcher: AtomicU64::new(0),
             dispatching: AtomicU64::new(0),
             functions_rva: 0,

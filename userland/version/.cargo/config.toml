@@ -1,0 +1,16 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # Nothing from a C runtime. This library imports only kernel32,
+    # which the shim provides, and has no use for one.
+    "-C", "link-arg=/NODEFAULTLIB",
+    "-C", "link-arg=/ENTRY:DllMain",
+    # Identical functions are not merged. The default folds them, which
+    # saves bytes and reports a crash in whichever name the linker kept -
+    # `strlen` and `strstr` both compiled to a single trap and were
+    # merged, so calling one landed in the other and the fault named a
+    # function nothing had called.
+    "-C", "link-arg=/OPT:NOICF",
+]

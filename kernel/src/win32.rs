@@ -37,6 +37,10 @@ pub struct Shim {
 
 impl Shim {
     pub fn find(&self, name: &str) -> Option<u64> {
+        // An import by ordinal has no name, and no entry is nameless.
+        if name.is_empty() {
+            return None;
+        }
         self.exports
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(name))
