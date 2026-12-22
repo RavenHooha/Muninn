@@ -1690,3 +1690,20 @@ invalidate targets - this channel's page directory and all of them -
 made the new page visible; the narrow one stays the default. Every
 `memory` and `free` now costs one round trip through the card, which
 is microseconds.
+
+## A program draws with the card (2026-12-22)
+
+GPUTRI.EXE, on the laptop, first boot of the reference promote: a
+channel of its own with the 3D engine (SET_OBJECT 0xc797), the boot's
+clear (pixel 0 read 0xff00ff00) and the boot's 222-word triangle
+(centre 0xffff0000, all four corners still green), drawn into a 256x256
+target in the program's own system memory from shaders in the same,
+read back by the program and shown in a window. Sean watched it. Two
+firsts for the card here: the colour unit writing system memory, and
+the shader units fetching code from it - both simply worked.
+
+The promote that made it possible: MAIN and PATCH per channel, the six
+engine-wide buffers shared from the boot channel by address,
+UNRESTRICTED left out - one 8-entry call, taken. All nine of a
+channel's own, initialised, is INVALID_ARGUMENT once a graphics channel
+exists. About 1 MB of card memory per program channel.
