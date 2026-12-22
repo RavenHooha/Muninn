@@ -1818,3 +1818,22 @@ shader's TEX reading its handle from set 0 at constant buffer 1:
 
 Sean watched it and said everything worked. VKTRI in the same boot:
 1653 frames in 10001 ms, exit 0.
+
+## Uniform buffers through Vulkan (2026-12-22)
+
+Build 3c2ff32 put VKSPIN's shaders on the card with 128-bit LDCs, and
+the SMs refused them - "Graphics SM Warp Exception: Illegal Instruction
+Encoding" on two GPCs, the frame's fence never arrived (MISTAKES.md).
+Build 64fc64c loads at most 64 bits:
+
+```text
+  the upload: 256 of 256 texels where they belong, row pitch 256
+  vulkan: compiled a Vertex shader: 23 instructions, 24 registers
+  vulkan: compiled a Fragment shader: 14 instructions, 24 registers
+  1652 frames in 10002 ms - 165 a second, from uniform buffers
+  VKSPIN.EXE exited with 0
+```
+
+First runs on the card of LDC, FFMA, FADD, constant buffer slot 5,
+dynamic offsets (0 and 256 into one buffer, one set, two draws) and
+the per-submit cache invalidation. Sean saw the squares turn.
