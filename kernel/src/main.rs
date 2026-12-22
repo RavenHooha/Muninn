@@ -4645,6 +4645,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_stack_walk();
     catching_an_exception();
     catching_a_throw();
+    catching_a_gcc_throw();
     the_screen_shows_what_was_printed();
     the_boot_volume_takes_a_file();
     the_standard_library();
@@ -6940,6 +6941,72 @@ fn a_throw_lands(program: &str, title: &'static str, which: &str) {
             serial_println!("  it exited with {:#x}", other);
             check::record(title, false,
                           "it ended in a way that says the throw went somewhere unexpected");
+        }
+    }
+}
+
+/// A C++ `throw` from GCC, which is not the same thing at all.
+///
+/// The Microsoft compiler's exceptions are tables this system's own
+/// handler reads. GCC brings its handler with it - in libgcc, linked
+/// into every MinGW binary - and drives the system through
+/// `RaiseException` and `RtlUnwindEx` alone, in a pattern the Microsoft
+/// compiler never produces: to stop at a destructor on the way out, its
+/// handler raises a second exception from inside the unwind, and the
+/// destructor's landing pad starts a new unwind from where it is. Both
+/// walk into the dispatcher's own frames, which have no function table,
+/// and both used to stop there - which is how DXVK, built this way,
+/// died with 0x21474343 at its first `throw` instead of returning an
+/// error from `D3D11CreateDevice`.
+///
+/// `GCCTEST.EXE` and `GCCTHROW.DLL` are built by MinGW-w64 GCC with
+/// libstdc++ and libgcc static, as DXVK is, and committed prebuilt. Ten
+/// things: by type through three frames with destructors in order and
+/// the catching frame's own left alone, `catch (...)`, a subclass
+/// caught by its base, `throw;`, a wrong-typed inner catch declining,
+/// both directions across the DLL boundary, DXVK's own shape of thrown
+/// and caught inside the library, a throw inside a catch block, and
+/// registers and an `alloca` frame intact after a catch.
+fn catching_a_gcc_throw() {
+    serial_println!("");
+    serial_println!("  ---- a C++ throw from GCC ----");
+
+    const PROGRAM: &str = "GCCTEST.EXE";
+    const TITLE: &str = "a GCC-built C++ throw lands in a catch";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(TITLE, "GCCTEST.EXE is not on this disk");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(TITLE, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record(TITLE, false, "it did not finish within ten seconds");
+            return;
+        }
+    }
+    match thread::status(slot) {
+        7 => check::record(TITLE, true,
+                           "by type past three destructors, catch (...), by base class, throw;, a declining inner catch, both ways across a DLL, DXVK's thrown-and-caught-inside, a throw in a catch, and registers kept"),
+        0x2047_4343 => check::record(TITLE, false,
+                                     "the throw went all the way out - nothing caught it"),
+        0x2147_4343 => check::record(TITLE, false,
+                                     "GCC's unwind to a destructor or a catch was itself left uncaught"),
+        0xC000_0029 => check::record(TITLE, false,
+                                     "an unwind was sent to a frame its walk never met"),
+        0xC000_0005 => check::record(TITLE, false,
+                                     "it faulted, which is what a wrong landing pad or register looks like"),
+        other if (50..=59).contains(&other) => {
+            serial_println!("  {} of the ten behaved", other - 50);
+            check::record(TITLE, false, "some of it was caught and some of it was not");
+        }
+        other => {
+            serial_println!("  it exited with {:#x}", other);
+            check::record(TITLE, false, "it ended in a way that says the throw went somewhere unexpected");
         }
     }
 }

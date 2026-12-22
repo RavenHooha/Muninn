@@ -1283,16 +1283,72 @@ pub extern "win64" fn __p___argc() -> *const i32 {
     &ARGC
 }
 
+/// `__argv`, the variable: what `__p___argv` hands out the address of.
+static mut ARGV: *mut *const u8 = core::ptr::null_mut();
+
+/// The address of `__argv` - a pointer to the variable holding the
+/// array, one level more than the array itself.
+///
+/// This handed out the array, so a caller doing what the call is for,
+/// `*__p___argv()`, took `"muninn"`'s first eight bytes as the array and
+/// `argv[0]` as a pointer made of letters. Nothing noticed while every
+/// program here ignored its arguments; MinGW's startup code copies them
+/// before `main`, and its `strlen` of `argv[0]` faulted.
 #[unsafe(no_mangle)]
-pub extern "win64" fn __p___argv() -> *mut *const u8 {
-    core::ptr::addr_of_mut!(ARGV_PTRS) as *mut *const u8
+pub extern "win64" fn __p___argv() -> *mut *mut *const u8 {
+    unsafe {
+        if ARGV.is_null() {
+            ARGV = core::ptr::addr_of_mut!(ARGV_PTRS) as *mut *const u8;
+        }
+        &raw mut ARGV
+    }
 }
 
-static COMMODE: i32 = 0;
+/// Mutable, because what a getter hands out is a place to write:
+/// MinGW's startup code stores the program's own `_commode` and `_fmode`
+/// through these, and a store into a read-only constant is a fault.
+static mut COMMODE: i32 = 0;
+static mut FMODE: i32 = 0;
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn __p__commode() -> *const i32 {
-    &COMMODE
+    &raw const COMMODE
+}
+
+/// Text or binary as the default mode for files a program opens. The
+/// two are the same here; the variable exists because MinGW's startup
+/// code asks where it is before `main`.
+#[unsafe(no_mangle)]
+pub extern "win64" fn __p__fmode() -> *mut i32 {
+    &raw mut FMODE
+}
+
+/// `environ` reached through a getter, which is how MinGW's startup
+/// code finds it: the address of a variable holding an array of
+/// `NAME=VALUE` pointers that ends in a null. There are no variables, so
+/// the array is the null alone. Filled in on the call rather than in the
+/// initialiser, so nothing depends on this library being relocated.
+static mut NO_VARIABLES: [*mut u8; 1] = [core::ptr::null_mut()];
+static mut ENVIRON: *mut *mut u8 = core::ptr::null_mut();
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn __p__environ() -> *mut *mut *mut u8 {
+    unsafe {
+        if ENVIRON.is_null() {
+            ENVIRON = (&raw mut NO_VARIABLES) as *mut *mut u8;
+        }
+        &raw mut ENVIRON
+    }
+}
+
+/// Where a C runtime function would report being handed something
+/// invalid. Kept and handed back, as the call promises; nothing here
+/// calls it.
+static INVALID_PARAMETER: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn _set_invalid_parameter_handler(handler: usize) -> usize {
+    INVALID_PARAMETER.swap(handler, Ordering::Relaxed)
 }
 
 #[unsafe(no_mangle)]
@@ -3698,10 +3754,12 @@ pub extern "win64" fn muninn_glyph(ch: u32, into: *mut u8, max: u64) -> u64 {
 // `RtlVirtualUnwind` does. The deciding is here.
 //
 // What works: `__try`/`__except` with a filter, `__try`/`__finally`,
-// `RaiseException`, and an unhandled-exception filter. What does not:
-// C++ `throw`, which needs `__CxxFrameHandler3` - a different and much
-// larger thing that reads the compiler's own type tables, and which
-// sits on top of exactly this.
+// `RaiseException`, an unhandled-exception filter, the Microsoft
+// compiler's C++ `throw` (`__CxxFrameHandler3` and `4`, further down),
+// and GCC's, whose runtime brings its own handler and drives this
+// library through `RaiseException` and `RtlUnwindEx` alone - which is
+// why those two have to behave exactly as documented, including when
+// they are called from inside a handler.
 
 /// How big a `CONTEXT` is, and where the registers are in it. Not this
 /// library's layout to choose: a program allocates one and passes a
@@ -3725,9 +3783,26 @@ const REC_ADDRESS: usize = 16;
 /// the search, and telling them apart is this bit.
 const EXCEPTION_UNWINDING: u32 = 0x2;
 const EXCEPTION_TARGET_UNWIND: u32 = 0x20;
+/// An unwind with no target frame: everything goes.
+const EXCEPTION_EXIT_UNWIND: u32 = 0x4;
+/// This frame's handler was already running for another unwind when
+/// this one reached it, and is being asked again - see `unwind_to`.
+const EXCEPTION_COLLIDED_UNWIND: u32 = 0x40;
+
+/// The code an unwind's record carries when its caller gave none.
+const STATUS_UNWIND: u32 = 0xC000_0027;
+/// An unwind that walked off the end of the stack without meeting the
+/// frame it was sent to.
+const STATUS_INVALID_UNWIND_TARGET: u32 = 0xC000_0029;
+
+/// How many frames one walk will look at, counting the jumps over this
+/// library's own frames. A real stack is tens of frames deep; the bound
+/// is for one that loops.
+const WALK_LIMIT: usize = 512;
 
 /// What the kernel writes back about the frame just left.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Unwound {
     establisher_frame: u64,
     handler: u64,
@@ -3742,6 +3817,7 @@ struct Unwound {
 /// `DISPATCHER_CONTEXT`, which a language handler reads to find out
 /// where it is and what data is its own.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct DispatcherContext {
     pub control_pc: u64,
     pub image_base: u64,
@@ -3810,12 +3886,22 @@ pub unsafe extern "win64" fn RtlCaptureContext(_context: *mut u8) {
 /// Loads a `CONTEXT` and goes there. Never returns.
 ///
 /// The last step of catching something: the registers of the frame that
-/// is going to handle it, and a jump to the handler's code. Written as a
-/// `ret` into a pushed address because that is the only way to set the
-/// stack pointer and the instruction pointer in the same breath.
+/// is going to handle it, and a jump to the handler's code. Everything
+/// this library had in flight below that frame is abandoned by the jump,
+/// so it is struck off first - see `InFlight`.
 #[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RtlRestoreContext(context: *mut u8, record: *mut u8) -> ! {
+    unsafe {
+        in_flight_leave((context.add(CTX_RSP) as *const u64).read_unaligned());
+        restore_registers(context, record)
+    }
+}
+
+/// The jump itself. Written as a `ret` into a pushed address because
+/// that is the only way to set the stack pointer and the instruction
+/// pointer in the same breath.
 #[unsafe(naked)]
-pub unsafe extern "win64" fn RtlRestoreContext(_context: *mut u8, _record: *mut u8) -> ! {
+unsafe extern "win64" fn restore_registers(_context: *mut u8, _record: *mut u8) -> ! {
     core::arch::naked_asm!(
         "mov r11, rcx",
         // The target stack, with the target instruction pointer pushed
@@ -3862,110 +3948,486 @@ pub extern "win64" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
     UNHANDLED.swap(filter, Ordering::Relaxed)
 }
 
+// ---- what is in flight ------------------------------------------------
+//
+// The dispatcher and the unwinder are this library's code, and this
+// library has no function table. On Windows they do: a walk that
+// arrives at `RtlDispatchException` or `RtlUnwindEx` steps through them
+// like any other frame, and the two little frames that call handlers
+// carry handlers of their own, which is how a walk that meets them knows
+// what to do next. Here a walk that steps into this library simply
+// stops - which was fine for as long as nothing ever walked into it.
+//
+// Things do. A handler can raise an exception, and it can start an
+// unwind, and both of those walk from where they were called - which is
+// inside a handler, which is inside the dispatcher. GCC's runtime does
+// both on every throw that passes a destructor: its handler, asked to
+// clean up a frame during the unwind, raises a second exception
+// (`STATUS_GCC_UNWIND`) to cancel the unwind in flight, and the frame
+// it wants to stop in catches that one by starting an unwind of its own
+// (libgcc's unwind-seh.c). The second exception's walk stepped out of
+// the handler, into the unwinder, and stopped; nothing had caught it,
+// and DXVK ended with 0x21474343 where its own `catch` was waiting.
+//
+// So each trip into the dispatcher or the unwinder leaves a note on the
+// stack saying where the program was when it came in, and - for an
+// unwind - which frame's handler it is calling right now. A walk that
+// stops inside this library looks up the note for the frames it has run
+// into and carries on the way Windows would:
+//
+// - Through a dispatch, from where the exception was raised. Those are
+//   the frames physically next, and an exception raised in a handler is
+//   offered to them like any other.
+// - Through an unwind, when it is a dispatch walking: from where the
+//   unwind was called, for the same reason.
+// - Through an unwind, when it is another unwind walking: the two have
+//   collided, and the newer one takes over where the older one is -
+//   the frame whose handler is running - and asks that handler again.
+//   The frames the older one already took down are not taken down
+//   twice, and a frame both are heading for is where both stop.
+//
+// The notes are chained per thread from the thread block's first word,
+// `NT_TIB.ExceptionList` - the head of the exception chain on 32-bit
+// Windows, and unused on 64-bit, which makes it the natural place.
+
+/// One frame of a walk: where the program is in the frame about to be
+/// left, and - once stepped - where it is in the frame that called it.
+#[repr(C)]
+struct Walk {
+    here: [u8; CONTEXT_SIZE],
+    next: [u8; CONTEXT_SIZE],
+    /// What the last step said about the frame it left.
+    found: Unwound,
+    /// Where the program was in that frame, read before the step.
+    control: u64,
+}
+
+/// A trip into the dispatcher or the unwinder that is still on the
+/// stack. Lives in the frame of the function that calls the handlers, so
+/// its address is above the stack pointer of every handler it calls -
+/// which is how a walk that has stopped in this library finds it.
+#[repr(C)]
+struct InFlight {
+    older: *mut InFlight,
+    /// Its own address, scrambled. A note whose frame was abandoned
+    /// without being struck off - a `longjmp` out of a handler - stops
+    /// matching as soon as anything overwrites it, and a walk that finds
+    /// one stops trusting the chain there.
+    seal: u64,
+    unwinding: bool,
+    /// Where the program was when it called in: for a dispatch, the
+    /// exception's own context; for an unwind, the caller's.
+    entry: *const u8,
+    walk: Walk,
+    /// For an unwind, the handler call it is making now, which is what a
+    /// collided unwind repeats.
+    dispatch: DispatcherContext,
+}
+
+const SEAL: u64 = 0x4D75_6E69_6E6E_5345;
+
+impl InFlight {
+    fn new(unwinding: bool, entry: *const u8) -> InFlight {
+        InFlight {
+            older: core::ptr::null_mut(),
+            seal: 0,
+            unwinding,
+            entry,
+            walk: Walk {
+                here: [0; CONTEXT_SIZE],
+                next: [0; CONTEXT_SIZE],
+                found: Unwound {
+                    establisher_frame: 0,
+                    handler: 0,
+                    handler_data: 0,
+                    image_base: 0,
+                    function_entry: 0,
+                },
+                control: 0,
+            },
+            dispatch: DispatcherContext {
+                control_pc: 0,
+                image_base: 0,
+                function_entry: 0,
+                establisher_frame: 0,
+                target_ip: 0,
+                context: core::ptr::null_mut(),
+                language_handler: 0,
+                handler_data: 0,
+                history_table: 0,
+                scope_index: 0,
+                fill: 0,
+            },
+        }
+    }
+}
+
+/// The head of this thread's chain: `NT_TIB.ExceptionList`.
+fn in_flight_head() -> *mut *mut InFlight {
+    loader::teb() as *mut *mut InFlight
+}
+
+unsafe fn sealed(at: *mut InFlight) -> bool {
+    unsafe { (*at).seal == SEAL ^ at as u64 }
+}
+
+/// Puts a note on the chain. Anything already on it at a lower address
+/// than this one is finished - its frames are below a live one, so
+/// control left them without coming back - and is dropped.
+unsafe fn in_flight_push(me: *mut InFlight) {
+    unsafe {
+        let head = in_flight_head();
+        let mut older = *head;
+        while !older.is_null() && (!sealed(older) || (older as u64) < me as u64) {
+            older = if sealed(older) { (*older).older } else { core::ptr::null_mut() };
+        }
+        (*me).older = older;
+        (*me).seal = SEAL ^ me as u64;
+        *head = me;
+    }
+}
+
+/// Takes a note off as its function returns. Anything newer is gone
+/// with it.
+unsafe fn in_flight_pop(me: *mut InFlight) {
+    unsafe {
+        *in_flight_head() = (*me).older;
+        (*me).seal = 0;
+    }
+}
+
+/// Control is about to move to a frame whose stack pointer is `rsp`:
+/// every note below that is abandoned by the move.
+unsafe fn in_flight_leave(rsp: u64) {
+    unsafe {
+        let head = in_flight_head();
+        let mut at = *head;
+        while !at.is_null() && (!sealed(at) || (at as u64) < rsp) {
+            if !sealed(at) {
+                at = core::ptr::null_mut();
+                break;
+            }
+            let older = (*at).older;
+            (*at).seal = 0;
+            at = older;
+        }
+        *head = at;
+    }
+}
+
+/// The note for the frames of this library a walk has stopped in: the
+/// innermost one at or above the walk's stack pointer.
+unsafe fn in_flight_at(rsp: u64) -> *mut InFlight {
+    unsafe {
+        let mut at = *in_flight_head();
+        while !at.is_null() && sealed(at) {
+            if at as u64 >= rsp {
+                return at;
+            }
+            at = (*at).older;
+        }
+        core::ptr::null_mut()
+    }
+}
+
+// Where this library starts and ends, from the linker script - it is
+// not a module the kernel keeps a record of, so it cannot be asked.
+unsafe extern "C" {
+    static __shim_table: u8;
+    static __shim_end: u8;
+}
+
+/// Whether an address is in this library, which is the one place a walk
+/// is expected to stop without having reached the end of the stack.
+fn in_this_library(pc: u64) -> bool {
+    let start = &raw const __shim_table as u64;
+    let end = &raw const __shim_end as u64;
+    (start..end).contains(&pc)
+}
+
+/// What one step of a walk found.
+enum Stepped {
+    /// An ordinary frame, described by the walk's `found`.
+    Frame,
+    /// This library's own frames, belonging to that trip in.
+    Crossing(*mut InFlight),
+    /// The end of the stack, or a frame nothing describes.
+    End,
+}
+
+/// Steps a walk one frame: `next` becomes the caller of `here`.
+unsafe fn walk_step(walk: *mut Walk) -> Stepped {
+    unsafe {
+        let here = (*walk).here.as_mut_ptr();
+        let next = (*walk).next.as_mut_ptr();
+        // Where the program was *in the frame about to be left*, read
+        // before the step because the step replaces it with the
+        // caller's. A handler matches its guarded regions against this,
+        // so the caller's address matches nothing and every `__try`
+        // declines - which is exactly what happened once.
+        (*walk).control = (here.add(CTX_RIP) as *const u64).read_unaligned();
+        core::ptr::copy_nonoverlapping(here as *const u8, next, CONTEXT_SIZE);
+        if unwind_step(next, &raw mut (*walk).found) {
+            return Stepped::Frame;
+        }
+        if in_this_library((*walk).control) {
+            let trip = in_flight_at((here.add(CTX_RSP) as *const u64).read_unaligned());
+            if !trip.is_null() {
+                return Stepped::Crossing(trip);
+            }
+        }
+        Stepped::End
+    }
+}
+
+/// Walks an unwind outward from `(*me).walk.here` to the frame
+/// `target`, calling every handler on the way with the record marked as
+/// an unwind, so `__finally` blocks and destructors run.
+///
+/// Stops with `here` describing the target frame itself - the frame's
+/// own registers at the point it is at, which is what control goes back
+/// to. With `call_target` the target frame's handler is asked too, with
+/// `EXCEPTION_TARGET_UNWIND`: that is how the real call works, and GCC's
+/// handler uses that call to put the catch's selector in `rdx`. The C++
+/// handler below does its own target frame's work and asks for it not
+/// to be.
+///
+/// False if the walk ran out without meeting the target.
+unsafe fn unwind_to(
+    me: *mut InFlight,
+    target: u64,
+    target_ip: u64,
+    record: *mut u8,
+    flags: u32,
+    call_target: bool,
+) -> bool {
+    unsafe {
+        let walk = &raw mut (*me).walk;
+        for _ in 0..WALK_LIMIT {
+            let mut collided = false;
+            match walk_step(walk) {
+                Stepped::End => return false,
+                Stepped::Frame => {
+                    let found = &(*walk).found;
+                    (*me).dispatch = DispatcherContext {
+                        control_pc: (*walk).control,
+                        image_base: found.image_base,
+                        function_entry: found.function_entry,
+                        establisher_frame: found.establisher_frame,
+                        target_ip,
+                        context: (*walk).here.as_mut_ptr(),
+                        language_handler: found.handler,
+                        handler_data: found.handler_data,
+                        history_table: 0,
+                        scope_index: 0,
+                        fill: 0,
+                    };
+                }
+                Stepped::Crossing(trip) if !(*trip).unwinding => {
+                    // Through a dispatch: on from where its exception
+                    // was raised, the frames physically next.
+                    core::ptr::copy_nonoverlapping((*trip).entry, (*walk).here.as_mut_ptr(), CONTEXT_SIZE);
+                    continue;
+                }
+                Stepped::Crossing(trip) => {
+                    // Into another unwind, which is partway through
+                    // calling a frame's handler. Take over from there:
+                    // that frame, that handler, and the frame after it.
+                    core::ptr::copy_nonoverlapping(&raw const (*trip).walk, walk, 1);
+                    (*me).dispatch = (*trip).dispatch;
+                    (*me).dispatch.context = (*walk).here.as_mut_ptr();
+                    (*me).dispatch.target_ip = target_ip;
+                    collided = true;
+                }
+            }
+
+            let frame = (*me).dispatch.establisher_frame;
+            let at_target = frame == target;
+            if at_target && !call_target {
+                return true;
+            }
+            let handler = (*me).dispatch.language_handler;
+            if handler != 0 {
+                let mut now = flags;
+                if at_target {
+                    now |= EXCEPTION_TARGET_UNWIND;
+                }
+                if collided {
+                    now |= EXCEPTION_COLLIDED_UNWIND;
+                }
+                (record.add(REC_FLAGS) as *mut u32).write_unaligned(now);
+                let handler: Handler = core::mem::transmute(handler);
+                // The frame's own context, as it stands before the step:
+                // the frame being unwound, which is what the real call
+                // hands an unwind handler and what it restores at the
+                // target - with whatever that handler changed in it.
+                handler(record, frame, (*walk).here.as_mut_ptr(), &raw mut (*me).dispatch);
+                (record.add(REC_FLAGS) as *mut u32).write_unaligned(flags);
+            }
+            if at_target {
+                return true;
+            }
+            core::ptr::copy_nonoverlapping((*walk).next.as_ptr(), (*walk).here.as_mut_ptr(), CONTEXT_SIZE);
+        }
+        false
+    }
+}
+
 /// Runs every frame's cleanup from where `here` is down to a target,
 /// leaving `here` describing the target frame.
 ///
-/// Shared by `RtlUnwindEx` and by the C++ handler, which both need the
-/// frames below a handler taken down - destructors and `__finally`
-/// blocks run - before anything of the handler's own happens. The
-/// difference is what they do next: one transfers, the other calls a
-/// catch block first.
-///
-/// Afterwards `here` holds the callee-saved registers as the target
-/// frame had them, which is the whole reason to walk rather than jump.
+/// What the C++ handler uses before it runs a catch block: the frames
+/// below have to be taken down - destructors and `__finally` blocks run
+/// - before anything of the handler's own happens. Afterwards `here`
+/// holds the callee-saved registers as the target frame had them, which
+/// is the whole reason to walk rather than jump.
 unsafe fn run_cleanups_to(here: *mut u8, target_frame: u64, target_ip: u64, record: *mut u8) {
     unsafe {
-        let mut out = Unwound {
-            establisher_frame: 0,
-            handler: 0,
-            handler_data: 0,
-            image_base: 0,
-            function_entry: 0,
-        };
-        for _ in 0..64 {
-            // Already in the target frame: stop before leaving it.
-            let frame_rsp = (here.add(CTX_RSP) as *const u64).read_unaligned();
-            if frame_rsp == target_frame {
-                if !record.is_null() {
-                    let flags = (record.add(REC_FLAGS) as *mut u32).read_unaligned();
-                    (record.add(REC_FLAGS) as *mut u32)
-                        .write_unaligned(flags | EXCEPTION_TARGET_UNWIND);
-                }
-                break;
-            }
-            let control = (here.add(CTX_RIP) as *const u64).read_unaligned();
-            if !unwind_step(here, &mut out) {
-                break;
-            }
-            if out.handler != 0 {
-                let mut dispatch = DispatcherContext {
-                    control_pc: control,
-                    image_base: out.image_base,
-                    function_entry: out.function_entry,
-                    establisher_frame: out.establisher_frame,
-                    target_ip,
-                    context: here,
-                    language_handler: out.handler,
-                    handler_data: out.handler_data,
-                    history_table: 0,
-                    scope_index: 0,
-                    fill: 0,
-                };
-                let handler: Handler = core::mem::transmute(out.handler);
-                handler(record, out.establisher_frame, here, &mut dispatch);
-            }
+        let mut me = InFlight::new(true, here);
+        core::ptr::copy_nonoverlapping(here as *const u8, me.walk.here.as_mut_ptr(), CONTEXT_SIZE);
+        in_flight_push(&mut me);
+        let flags = (record.add(REC_FLAGS) as *const u32).read_unaligned() | EXCEPTION_UNWINDING;
+        unwind_to(&mut me, target_frame, target_ip, record, flags, false);
+        core::ptr::copy_nonoverlapping(me.walk.here.as_ptr(), here, CONTEXT_SIZE);
+        in_flight_pop(&mut me);
+    }
+}
+
+/// A `CONTEXT` from what one of the naked entry points saved: the
+/// registers as its caller had them, at the point of the call.
+unsafe fn context_from(saved: *const Saved, at: *mut u8) {
+    unsafe {
+        for i in 0..16 {
+            (at.add(CTX_RAX + i * 8) as *mut u64).write_unaligned((*saved).reg[i]);
         }
+        (at.add(CTX_RIP) as *mut u64).write_unaligned((*saved).rip);
+        (at.add(CTX_RSP) as *mut u64).write_unaligned((*saved).reg[4]);
+        // CONTEXT_FULL, so a handler knows which half is meaningful.
+        (at.add(0x30) as *mut u32).write_unaligned(0x0010_0007);
     }
 }
 
 /// Unwinds to a frame and transfers control to it.
 ///
 /// Called by a language handler that has decided to catch something.
-/// Walks from here down to the target frame, giving every handler on the
-/// way a chance to run its cleanup - which is what `__finally` is - and
-/// then jumps.
+/// Walks from its caller out to the target frame, giving every handler
+/// on the way a chance to run its cleanup - which is what `__finally`
+/// and a destructor are - then gives the target frame's handler the last
+/// word and goes to `target_ip` in that frame, with `return_value` in
+/// `rax`.
 ///
-/// Never returns. A caller that treats it as though it might is wrong in
-/// a way that is hard to see, so it is typed that way.
+/// From its *caller*, which is what the real call does and what GCC's
+/// runtime depends on. `_Unwind_Resume` calls this from a landing pad
+/// that has just run a destructor, and the frames to unwind are the ones
+/// above that pad, not the ones above wherever the exception started.
+/// And a handler calls it from inside the dispatcher, where the walk
+/// meets this library's frames and goes on past them (`InFlight`).
+///
+/// It used to start from the context argument instead, which is only
+/// scratch space in the real call and which every caller fills with
+/// something different. The argument is not read now, and nor is the
+/// history table.
+///
+/// Naked for the same reason `RaiseException` is: what matters is the
+/// caller's position and registers, and a Rust function cannot name
+/// either.
 #[unsafe(no_mangle)]
+#[unsafe(naked)]
 pub unsafe extern "win64" fn RtlUnwindEx(
+    _target_frame: u64,
+    _target_ip: u64,
+    _record: *mut u8,
+    _return_value: u64,
+    _context: *mut u8,
+    _history: u64,
+) -> ! {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        // Shadow space, the three arguments past the fourth, and the
+        // saved registers above them.
+        "sub rsp, 0xd0",
+        "and rsp, -16",
+        "lea r10, [rsp + 0x40]",
+        "mov [r10 + 0x00], rax",
+        "mov [r10 + 0x08], rcx",
+        "mov [r10 + 0x10], rdx",
+        "mov [r10 + 0x18], rbx",
+        "lea rax, [rbp + 16]",
+        "mov [r10 + 0x20], rax",
+        "mov rax, [rbp]",
+        "mov [r10 + 0x28], rax",
+        "mov [r10 + 0x30], rsi",
+        "mov [r10 + 0x38], rdi",
+        "mov [r10 + 0x40], r8",
+        "mov [r10 + 0x48], r9",
+        "mov [r10 + 0x50], r10",
+        "mov [r10 + 0x58], r11",
+        "mov [r10 + 0x60], r12",
+        "mov [r10 + 0x68], r13",
+        "mov [r10 + 0x70], r14",
+        "mov [r10 + 0x78], r15",
+        "mov rax, [rbp + 8]",
+        "mov [r10 + 0x80], rax",
+        // The caller's fifth and sixth arguments, passed on, and the
+        // saved registers as a seventh.
+        "mov rax, [rbp + 0x30]",
+        "mov [rsp + 0x20], rax",
+        "mov rax, [rbp + 0x38]",
+        "mov [rsp + 0x28], rax",
+        "mov [rsp + 0x30], r10",
+        "call {body}",
+        "ud2",
+        body = sym unwind_body,
+    )
+}
+
+/// The part of `RtlUnwindEx` that can be written in Rust.
+unsafe extern "win64" fn unwind_body(
     target_frame: u64,
     target_ip: u64,
     record: *mut u8,
     return_value: u64,
-    context: *mut u8,
+    _context: *mut u8,
     _history: u64,
+    saved: *const Saved,
 ) -> ! {
     unsafe {
-        // From where the exception happened, not from here.
-        //
-        // The real call starts at its own frame because on Windows it is
-        // reached through frames that themselves need unwinding. Here
-        // the dispatcher and the handler live in the shim, which has no
-        // function table - so a walk that started here would find
-        // nothing and stop, and every `__finally` between the fault and
-        // the handler would be skipped. Which is what happened: the
-        // cleanup block never ran.
-        //
-        // Walking from the exception's own context visits exactly the
-        // frames between the fault and the target, which are the ones
-        // with cleanup to do.
-        let mut local = [0u8; CONTEXT_SIZE];
-        let here = local.as_mut_ptr();
-        if context.is_null() {
-            ExitProcess(0xC000_0027)
-        }
-        core::ptr::copy_nonoverlapping(context as *const u8, here, CONTEXT_SIZE);
+        let mut entry = [0u8; CONTEXT_SIZE];
+        context_from(saved, entry.as_mut_ptr());
+
+        // A record of its own when the caller gave none, as the real
+        // call makes one.
+        let mut own = [0u8; 152];
+        let record = if record.is_null() {
+            (own.as_mut_ptr() as *mut u32).write_unaligned(STATUS_UNWIND);
+            (own.as_mut_ptr().add(REC_ADDRESS) as *mut u64).write_unaligned((*saved).rip);
+            own.as_mut_ptr()
+        } else {
+            record
+        };
+
+        let mut me = InFlight::new(true, entry.as_ptr());
+        core::ptr::copy_nonoverlapping(entry.as_ptr(), me.walk.here.as_mut_ptr(), CONTEXT_SIZE);
+        in_flight_push(&mut me);
 
         // Marked as an unwind, so a handler runs its cleanup rather than
         // its filter. Without this every `__finally` on the way out is
         // skipped and a program leaks whatever it was holding.
-        if !record.is_null() {
-            let flags = (record.add(REC_FLAGS) as *mut u32).read_unaligned();
-            (record.add(REC_FLAGS) as *mut u32).write_unaligned(flags | EXCEPTION_UNWINDING);
+        let mut flags = (record.add(REC_FLAGS) as *const u32).read_unaligned() | EXCEPTION_UNWINDING;
+        if target_frame == 0 {
+            flags |= EXCEPTION_EXIT_UNWIND;
         }
+        (record.add(REC_FLAGS) as *mut u32).write_unaligned(flags);
 
-        run_cleanups_to(here, target_frame, target_ip, record);
+        if !unwind_to(&mut me, target_frame, target_ip, record, flags, true) {
+            // Sent to a frame that is not on this stack. Windows raises
+            // a status for it; nothing could sensibly catch that, and
+            // the honest end is the one that names it.
+            in_flight_pop(&mut me);
+            call(SYS_HANDLER, 1, 0, 0);
+            ExitProcess(STATUS_INVALID_UNWIND_TARGET)
+        }
 
         // Control goes back with the *walked* context, not the one the
         // exception arrived in.
@@ -3981,9 +4443,13 @@ pub unsafe extern "win64" fn RtlUnwindEx(
         // It cost a confusing run: all four tests reported success and
         // the total came out at two, because the counter they added to
         // lived in `rbx`.
+        //
+        // The target frame's own context, then, as its handler left it:
+        // GCC's puts the selector of the catch it chose in `rdx`.
+        let here = me.walk.here.as_mut_ptr();
         (here.add(CTX_RIP) as *mut u64).write_unaligned(target_ip);
-        (here.add(CTX_RSP) as *mut u64).write_unaligned(target_frame);
         (here.add(CTX_RAX) as *mut u64).write_unaligned(return_value);
+        in_flight_pop(&mut me);
         call(SYS_HANDLER, 1, 0, 0);
         RtlRestoreContext(here, record)
     }
@@ -4036,6 +4502,19 @@ pub unsafe extern "win64" fn __C_specific_handler(
             }
 
             if unwinding {
+                // The frame the unwind is going to, and the `__except`
+                // it is going to. The regions before this one in the
+                // table are nested inside it and have been left; the
+                // ones after enclose it and have not, so their
+                // `__finally` blocks must not run yet. The table lists
+                // the innermost first, which is what makes stopping
+                // here right.
+                if flags & EXCEPTION_TARGET_UNWIND != 0
+                    && target != 0
+                    && base + target as u64 == (*dispatch).target_ip
+                {
+                    return CONTINUE_SEARCH;
+                }
                 // A `__finally`: no target, and a body to run on the way
                 // out. A `__except` has a target and is not this pass's
                 // business.
@@ -4090,62 +4569,68 @@ pub unsafe extern "win64" fn __C_specific_handler(
 /// Called with the two structures the kernel built on the program's
 /// stack, in the registers this convention puts the first two arguments
 /// in. Never returns: either a handler takes it, or the program ends.
+///
+/// An exception raised inside a handler arrives here too, and its walk
+/// runs into this library's frames on the way out; it carries on past
+/// them from where the exception that handler was handling was raised
+/// (see `InFlight`).
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn muninn_dispatch(record: *mut u8, context: *mut u8) -> ! {
     unsafe {
         // A copy to walk with, so the original still describes where the
         // fault happened - a handler that decides to continue execution
         // needs that, and the walk destroys it.
-        let mut working = [0u8; CONTEXT_SIZE];
-        core::ptr::copy_nonoverlapping(context, working.as_mut_ptr(), CONTEXT_SIZE);
-        let here = working.as_mut_ptr();
+        let mut me = InFlight::new(false, context);
+        core::ptr::copy_nonoverlapping(context as *const u8, me.walk.here.as_mut_ptr(), CONTEXT_SIZE);
+        in_flight_push(&mut me);
+        let walk = &raw mut me.walk;
 
-        let mut out = Unwound {
-            establisher_frame: 0,
-            handler: 0,
-            handler_data: 0,
-            image_base: 0,
-            function_entry: 0,
-        };
-        for _ in 0..64 {
-            // Where the program was *in the frame about to be left*,
-            // read before the step because the step replaces it with the
-            // caller's. A handler matches the guarded region against
-            // this, so the caller's address matches nothing and every
-            // `__try` declines - which is exactly what happened.
-            let control = (here.add(CTX_RIP) as *const u64).read_unaligned();
-            if !unwind_step(here, &mut out) {
-                break;
+        for _ in 0..WALK_LIMIT {
+            match walk_step(walk) {
+                Stepped::End => break,
+                Stepped::Crossing(trip) => {
+                    // A handler raised this, or started an unwind that
+                    // did. Either way the frames physically next are
+                    // the ones its caller came in from.
+                    core::ptr::copy_nonoverlapping((*trip).entry, (*walk).here.as_mut_ptr(), CONTEXT_SIZE);
+                    continue;
+                }
+                Stepped::Frame => {}
             }
-            if out.handler == 0 {
-                continue;
-            }
-            let mut dispatch = DispatcherContext {
-                control_pc: control,
-                image_base: out.image_base,
-                function_entry: out.function_entry,
-                establisher_frame: out.establisher_frame,
-                target_ip: 0,
-                context,
-                language_handler: out.handler,
-                handler_data: out.handler_data,
-                history_table: 0,
-                scope_index: 0,
-                fill: 0,
-            };
-            let handler: Handler = core::mem::transmute(out.handler);
-            match handler(record, out.establisher_frame, context, &mut dispatch) {
-                CONTINUE_EXECUTION => {
+            let found = &(*walk).found;
+            if found.handler != 0 {
+                me.dispatch = DispatcherContext {
+                    control_pc: (*walk).control,
+                    image_base: found.image_base,
+                    function_entry: found.function_entry,
+                    establisher_frame: found.establisher_frame,
+                    target_ip: 0,
+                    // The caller's context, as the real dispatcher has
+                    // it: GCC's handler reads its stack pointer as the
+                    // frame's canonical frame address.
+                    context: (*walk).next.as_mut_ptr(),
+                    language_handler: found.handler,
+                    handler_data: found.handler_data,
+                    history_table: 0,
+                    scope_index: 0,
+                    fill: 0,
+                };
+                let handler: Handler = core::mem::transmute(found.handler);
+                if handler(record, found.establisher_frame, context, &mut me.dispatch)
+                    == CONTINUE_EXECUTION
+                {
                     // Back to exactly where it faulted. The instruction
                     // runs again, which is only sensible if the filter
                     // changed something - and it is the filter's
                     // business whether it did.
+                    in_flight_pop(&mut me);
                     call(SYS_HANDLER, 1, 0, 0);
                     RtlRestoreContext(context, record)
                 }
-                _ => continue,
             }
+            core::ptr::copy_nonoverlapping((*walk).next.as_ptr(), (*walk).here.as_mut_ptr(), CONTEXT_SIZE);
         }
+        in_flight_pop(&mut me);
 
         let filter = UNHANDLED.load(Ordering::Relaxed);
         if filter != 0 {
@@ -4248,13 +4733,7 @@ unsafe extern "win64" fn raise_body(
     unsafe {
         let mut context = [0u8; CONTEXT_SIZE];
         let at = context.as_mut_ptr();
-        for i in 0..16 {
-            (at.add(CTX_RAX + i * 8) as *mut u64)
-                .write_unaligned((*saved).reg[i]);
-        }
-        (at.add(CTX_RIP) as *mut u64).write_unaligned((*saved).rip);
-        (at.add(CTX_RSP) as *mut u64).write_unaligned((*saved).reg[4]);
-        (at.add(0x30) as *mut u32).write_unaligned(0x0010_0007);
+        context_from(saved, at);
 
         let mut record = [0u8; 152];
         (record.as_mut_ptr() as *mut u32).write_unaligned(code);
@@ -5449,12 +5928,7 @@ unsafe extern "win64" fn throw_body(object: u64, throw_info: u64, saved: *const 
         }
         let mut context = [0u8; CONTEXT_SIZE];
         let at = context.as_mut_ptr();
-        for i in 0..16 {
-            (at.add(CTX_RAX + i * 8) as *mut u64).write_unaligned((*saved).reg[i]);
-        }
-        (at.add(CTX_RIP) as *mut u64).write_unaligned((*saved).rip);
-        (at.add(CTX_RSP) as *mut u64).write_unaligned((*saved).reg[4]);
-        (at.add(0x30) as *mut u32).write_unaligned(0x0010_0007);
+        context_from(saved, at);
 
         let mut record = [0u8; 152];
         let r = record.as_mut_ptr();
