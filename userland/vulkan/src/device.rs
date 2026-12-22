@@ -7,6 +7,7 @@ use crate::{handle, log, muninn_gpu, object, op, release, Lock, REFUSED};
 use alloc::vec::Vec;
 use ash::vk;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Pushbuffer slots a submission's words are copied into: the card
 /// reads them from there. A slot is reused only once its fence has
@@ -24,7 +25,8 @@ pub struct Device {
     pub gr: u32,
     pub ce: u32,
     /// A page of the driver's own: zeros the vertex stream substitute
-    /// reads (0x000), and the words draws and clears release (0x100).
+    /// reads (0x000), and the words clears release (0x100) - draws too,
+    /// at 0x110, only with MUNINN_VK_STATE=full. Nothing reads either.
     pub scratch: (u64, u64),
     ring: (u64, u64),
     ring_fences: [u32; SLOTS],
@@ -41,6 +43,48 @@ pub struct Device {
     pub queue: Queue,
     /// The last fence any submission was given.
     pub last: u32,
+    /// How command buffers record the 3D engine's state.
+    pub state: State,
+    /// Draws recorded, the words their draw commands took, and words a
+    /// skipped state group would have sent (check mode: always zero
+    /// unless a rule is wrong). Said when the device goes.
+    pub draws: AtomicU64,
+    pub draw_words: AtomicU64,
+    pub violations: AtomicU64,
+}
+
+/// `MUNINN_VK_STATE`: how draws send the 3D engine's state.
+#[derive(Clone, Copy, PartialEq)]
+pub enum State {
+    /// Through nvpush's shadow: only what changed (the default).
+    Shadow,
+    /// Every draw sends everything, as before the shadow - the
+    /// reference to compare a frame against on the card.
+    Full,
+    /// The shadow, with every skipped group recomputed and any word it
+    /// would have sent counted: the self-check.
+    Check,
+}
+
+impl State {
+    fn from_environment() -> State {
+        let mut buf = [0u8; 16];
+        let n = unsafe { GetEnvironmentVariableA(c"MUNINN_VK_STATE".as_ptr() as *const u8, buf.as_mut_ptr(),
+                                                 buf.len() as u32) } as usize;
+        match buf.get(..n) {
+            Some(b"full") => State::Full,
+            Some(b"check") => State::Check,
+            _ => State::Shadow,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            State::Shadow => "shadow",
+            State::Full => "full",
+            State::Check => "check",
+        }
+    }
 }
 
 pub struct Queue {
@@ -90,14 +134,16 @@ pub unsafe extern "system" fn vkCreateDevice(
     let device = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Device {
         gr: ids[0], ce: ids[1], scratch, ring, ring_fences: [0; SLOTS], next_slot: 0,
         code, code_used: 0, tic: Pool::new(tic), tsc: Pool::new(tsc), lock: Lock::new(),
-        queue: Queue { device: core::ptr::null_mut() }, last: 0,
+        queue: Queue { device: core::ptr::null_mut() }, last: 0, state: State::from_environment(),
+        draws: AtomicU64::new(0), draw_words: AtomicU64::new(0), violations: AtomicU64::new(0),
     }));
     unsafe { crate::image::put_null_descriptors(&mut *device) };
     unsafe {
         (*device).queue.device = device;
         *out = vk::Handle::from_raw(device as u64);
     }
-    log!("vulkan: a device - a channel with the 3D engine (SET_OBJECT {:#x})", ids[0]);
+    log!("vulkan: a device - a channel with the 3D engine (SET_OBJECT {:#x}), state {}", ids[0],
+         unsafe { (*device).state.name() });
     vk::Result::SUCCESS
 }
 
@@ -130,7 +176,16 @@ impl Device {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkDestroyDevice(d: vk::Device, _: *const Callbacks) {
     unsafe {
-        if device(d).is_some() {
+        if let Some(dev) = device(d) {
+            let (draws, words) = (dev.draws.load(Relaxed), dev.draw_words.load(Relaxed));
+            if draws > 0 {
+                let tenths = words * 10 / draws;
+                log!("vulkan: {draws} draws in {words} words, {}.{} a draw, state {}{}", tenths / 10, tenths % 10,
+                     dev.state.name(), match dev.violations.load(Relaxed) {
+                         0 => alloc::string::String::new(),
+                         v => alloc::format!(" - {v} WORDS A SKIPPED GROUP WOULD HAVE SENT"),
+                     });
+            }
             muninn_gpu(op::CLOSE, 0, 0);
             release::<_, Device>(d);
         }
@@ -524,6 +579,7 @@ impl Semaphore {
 unsafe extern "system" {
     fn Sleep(ms: u32);
     fn GetTickCount() -> u32;
+    fn GetEnvironmentVariableA(name: *const u8, buf: *mut u8, size: u32) -> u32;
 }
 
 #[unsafe(no_mangle)]
