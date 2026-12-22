@@ -213,10 +213,19 @@ impl Shell {
             crate::serial_println!("{}", line);
             crate::screen::_print(format_args!("\n{}{}\n", PROMPT, line));
             self.history.push(String::from(line));
+            let began = crate::serial::uptime_tenths();
             if self.dispatch(line, table, ctx) {
                 return true;
             }
+            let took = crate::serial::uptime_tenths() - began;
+            crate::log_println!("  ({} took {}.{} s; {}.{} s since power on)",
+                                line, took / 10, took % 10,
+                                crate::serial::uptime_tenths() / 10,
+                                crate::serial::uptime_tenths() % 10);
         }
+        // Written now, so a session that ends in a freeze still leaves
+        // everything the boot did on the stick.
+        crate::serial::save_now("after AUTORUN");
         false
     }
 }
@@ -299,6 +308,10 @@ fn run_program(line: &str, name: &str, ctx: &mut Ctx) -> bool {
         if image.subsystem == crate::pe::SUBSYSTEM_WINDOWS
             && crate::commands::desktop_routes_input()
         {
+            // Saved before it starts: if what follows freezes the
+            // machine, the log still says what was started and why.
+            crate::serial::save_now("before starting a windowed program");
+            crate::serial::keep_log_saved();
             match unsafe { crate::user::spawn_process(candidate, line) } {
                 Some(_) => crate::serial_println!(
                     "  {} is running in its own window - the prompt is yours. \

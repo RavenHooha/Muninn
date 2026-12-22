@@ -62,7 +62,72 @@ macro_rules! serial_note {
 /// expansion re-evaluates its arguments, which moves anything that is not
 /// Copy and fails to compile at best.
 #[doc(hidden)]
+/// Seconds since the machine started, to a tenth, from the clock every
+/// core shares.
+pub fn uptime_tenths() -> u64 {
+    crate::time::cycles() / crate::time::ms(100).max(1)
+}
+
+/// The transcript written to BOOT.LOG now, rather than at the end. For
+/// the moments after which the machine may not get to the end: a boot
+/// that froze with a GUI program on screen left a log that stopped at
+/// the checks, with the very part worth reading - what was typed, and
+/// what happened - never written.
+pub fn save_now(why: &str) {
+    let text = log_text();
+    if text.is_empty() {
+        return;
+    }
+    match crate::vfs::write("BOOT.LOG", text.as_bytes()) {
+        Some(_) => crate::log_println!("  boot log saved ({}): {} bytes", why, text.len()),
+        None => crate::log_println!("  boot log could not be saved ({})", why),
+    }
+}
+
+/// Keeps BOOT.LOG current for a while: every 15 seconds, when the log
+/// has grown, for five minutes. Started when a windowed program starts,
+/// because that is when the laptop froze with nothing written - if any
+/// core is still running when the desktop stops, this writes down what
+/// came before.
+pub extern "C" fn log_keeper() -> ! {
+    let mut written = 0usize;
+    for _ in 0..20 {
+        let until = crate::time::cycles() + crate::time::ms(15_000).max(1);
+        crate::thread::arm(crate::thread::Wait::Until(until));
+        crate::thread::sleep();
+        crate::thread::disarm();
+        let now = LOG.lock().as_ref().map_or(0, |l| l.len());
+        if now != written {
+            save_now("kept while a windowed program runs");
+            written = now;
+        }
+    }
+    loop {
+        let until = crate::time::cycles() + crate::time::ms(60_000).max(1);
+        crate::thread::arm(crate::thread::Wait::Until(until));
+        crate::thread::sleep();
+        crate::thread::disarm();
+    }
+}
+
+/// Starts the log keeper, once.
+pub fn keep_log_saved() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::AcqRel) {
+        crate::thread::spawn("log keeper", log_keeper);
+    }
+}
+
 pub fn _both(args: fmt::Arguments) {
+    // A section of the checks starting, timed: the boot was found to
+    // take two and a half minutes and nothing in the log said where.
+    if let Some(text) = args.as_str() {
+        if text.starts_with("  ---- ") && !text.starts_with("  ---- verdict") {
+            let t = uptime_tenths();
+            log(format_args!("  [{}.{} s]\n", t / 10, t % 10));
+        }
+    }
     // The console layer, composited under every visible window and sent,
     // all of it inside `screen::console` - where the order is one
     // sequence in one place rather than three steps a caller has to get
