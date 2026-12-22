@@ -63,7 +63,7 @@ enum Ir {
     FAdd { dst: V, a: V, b: Val },
     /// a * b + c, rounded once.
     FFma { dst: V, a: V, b: Val, c: Val },
-    /// Load `dst.len()` (1, 2 or 4) words of constant buffer `cb` from
+    /// Load `dst.len()` (1 or 2) words of constant buffer `cb` from
     /// byte `offset`.
     Ldc { dst: Vec<V>, cb: u8, offset: u16 },
     /// Store words to consecutive attributes from `addr`.
@@ -602,8 +602,8 @@ impl Lower<'_> {
         Ok(Place::Uniform { cb, offset, ty, mstride, row_major, vstride })
     }
 
-    /// Words of a constant buffer into values: a vector in one load
-    /// when it is aligned to its size, a matrix column by column.
+    /// Words of a constant buffer into values: two words a load where
+    /// they are 8-aligned, a matrix column by column.
     fn load_uniform(&mut self, cb: u8, offset: u32, ty: Id, mstride: u32, row_major: bool,
                     vstride: u32) -> Result<Vec<Val>, String> {
         let words = |l: &mut Self, at: u32, n: usize| -> Result<Vec<Val>, String> {
@@ -630,7 +630,10 @@ impl Lower<'_> {
                 while (k as usize) < n {
                     let left = n - k as usize;
                     let at = offset + 4 * k;
-                    let take = if left >= 4 && at % 16 == 0 { 4 } else if left >= 2 && at % 8 == 0 { 2 } else { 1 };
+                    // LDC loads at most 64 bits: a 128-bit LDC is an
+                    // illegal encoding (NAK's nak_mem_vectorize_cb caps
+                    // ldc at 8 bytes; the card said so, 2026-12-22).
+                    let take = if left >= 2 && at % 8 == 0 { 2 } else { 1 };
                     out.extend(words(self, at, take)?);
                     k += take as u32;
                 }
@@ -1124,6 +1127,7 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
     let mut read_bar: BTreeMap<u8, u8> = BTreeMap::new();
     let mut ready: BTreeMap<u8, (u64, Class)> = BTreeMap::new();
     let mut busy = [false; 6];
+    let mut since = [0usize; 6];
     let mut cycle: Vec<u64> = Vec::new();
     let mut set_by_prev: Option<(Option<u8>, Option<u8>)> = None;
 
@@ -1157,14 +1161,26 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
                 read_bar.retain(|_, x| *x != b);
             }
         }
-        let mut take = || -> Result<u8, String> {
-            let b = (0..6u8).find(|b| !busy[*b as usize]).ok_or("out of scoreboards")?;
+        // A free scoreboard; with all six busy, the one set longest ago
+        // is waited for here and taken over (NAK's free_some_bar).
+        let mut take = |wait: &mut u8| -> u8 {
+            let b = match (0..6u8).find(|b| !busy[*b as usize]) {
+                Some(b) => b,
+                None => {
+                    let b = (0..6u8).min_by_key(|b| since[*b as usize]).unwrap_or(0);
+                    *wait |= 1 << b;
+                    write_bar.retain(|_, x| *x != b);
+                    read_bar.retain(|_, x| *x != b);
+                    b
+                }
+            };
             busy[b as usize] = true;
-            Ok(b)
+            since[b as usize] = at;
+            b
         };
         let variable = matches!(c, Class::Agu | Class::Decoupled) && !matches!(o, Op::Exit);
-        let wr = if variable && !dsts.is_empty() { Some(take()?) } else { None };
-        let rd = if variable && needs_read_scoreboard(ops, at) { Some(take()?) } else { None };
+        let wr = if variable && !dsts.is_empty() { Some(take(&mut wait)) } else { None };
+        let rd = if variable && needs_read_scoreboard(ops, at) { Some(take(&mut wait)) } else { None };
 
         // When it may issue.
         let mut earliest = cycle.last().map(|c| c + 1).unwrap_or(0);

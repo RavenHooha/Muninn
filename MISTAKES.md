@@ -2588,3 +2588,17 @@ now read NAK's headers from the binaries and clear that one bit, with
 the reason written beside it. The pattern: an oracle test is only as
 good as the path from the oracle to the expected value - take expected
 values out of the artefact by program, not by hand.
+
+## 2026-12-22 — a 128-bit LDC, which does not exist
+
+The first uniform-buffer shaders loaded a vec4 or a matrix column with
+one LDC of 128 bits. The card refused both shaders: "Graphics SM Warp
+Exception: Illegal Instruction Encoding", the frame's fence never came.
+I had taken the size field from NAK's memory-type list - which has a
+B128 - without asking whether LDC itself takes it. NAK's own vectoriser
+says it does not: nak_mem_vectorize_cb caps ldc_nv at 8 bytes. The
+pre-boot review read the same list and agreed with me. Loads are now 64
+bits at most, and the encoder asserts it. The pattern: a field's legal
+values belong to the instruction, not to the enum that names them - for
+an instruction never yet run, find where the reference compiler decides
+what it emits, not only how it encodes it.
