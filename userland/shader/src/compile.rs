@@ -50,6 +50,9 @@ type V = u32;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Val {
     Imm(u32),
+    /// A value negated: free as an ALU source (a modifier bit), made
+    /// real only where a modifier cannot go (stores, outputs, samples).
+    N(V),
     V(V),
 }
 
@@ -58,11 +61,15 @@ enum Ir {
     /// Load attribute words from `addr` into consecutive values.
     Ald { dst: Vec<V>, addr: u16 },
     Ipa { dst: V, addr: u16, freq: Freq },
-    Rcp { dst: V, src: V },
-    FMul { dst: V, a: V, b: Val, rnd: Round, ftz: bool },
-    FAdd { dst: V, a: V, b: Val },
+    /// A special function (reciprocal, square root, exp2, ...).
+    MuFu { dst: V, op: MuFu, src: Val },
+    /// The smaller (or with `max` the larger) of two values.
+    FMnMx { dst: V, a: Val, b: Val, max: bool },
+    Mov { dst: V, src: Val },
+    FMul { dst: V, a: Val, b: Val, rnd: Round, ftz: bool },
+    FAdd { dst: V, a: Val, b: Val, sat: bool },
     /// a * b + c, rounded once.
-    FFma { dst: V, a: V, b: Val, c: Val },
+    FFma { dst: V, a: Val, b: Val, c: Val },
     /// Load `dst.len()` (1 or 2) words of constant buffer `cb` from
     /// byte `offset`.
     Ldc { dst: Vec<V>, cb: u8, offset: u16 },
@@ -246,7 +253,7 @@ impl Lower<'_> {
                                     let w = self.value();
                                     self.ir.push(Ir::Ipa { dst: w, addr: POSITION_W, freq: Freq::Pass });
                                     let r = self.value();
-                                    self.ir.push(Ir::Rcp { dst: r, src: w });
+                                    self.ir.push(Ir::MuFu { dst: r, op: MuFu::Rcp, src: Val::V(w) });
                                     self.rcp_w = Some(r);
                                     r
                                 }
@@ -254,7 +261,7 @@ impl Lower<'_> {
                             let i = self.value();
                             self.ir.push(Ir::Ipa { dst: i, addr: a, freq: Freq::Pass });
                             let d = self.value();
-                            self.ir.push(Ir::FMul { dst: d, a: i, b: Val::V(rcp), rnd: Round::Zero, ftz: true });
+                            self.ir.push(Ir::FMul { dst: d, a: Val::V(i), b: Val::V(rcp), rnd: Round::Zero, ftz: true });
                             out.push(Val::V(d));
                         }
                     }
@@ -294,24 +301,147 @@ impl Lower<'_> {
     fn binary(&mut self, a: &[Val], b: &[Val], add: bool, negate_b: bool) -> Result<Vec<Val>, String> {
         let mut out = Vec::new();
         for (x, y) in a.iter().zip(b.iter()) {
-            let y = match (*y, negate_b) {
-                (Val::Imm(bits), true) => Val::Imm(bits ^ 0x8000_0000),
-                (Val::V(_), true) => return Err("a subtraction of a non-constant (needs negation)".into()),
-                (v, false) => v,
-            };
-            let r = match (*x, y) {
-                (Val::Imm(p), Val::Imm(q)) => {
-                    let (p, q) = (f32::from_bits(p), f32::from_bits(q));
-                    Val::Imm(if add { p + q } else { p * q }.to_bits())
+            let y = if negate_b { neg(*y) } else { *y };
+            out.push(if add { self.add(*x, y) } else { self.mul(*x, y) });
+        }
+        Ok(out)
+    }
+
+    /// a + b, folded where the answer is known: both constant; adding
+    /// -0.0 (an exact identity); adding +0.0 unless exact.
+    fn add(&mut self, a: Val, b: Val) -> Val {
+        const NEG_ZERO: u32 = 0x8000_0000;
+        match (a, b) {
+            (Val::Imm(p), Val::Imm(q)) => Val::Imm((f32::from_bits(p) + f32::from_bits(q)).to_bits()),
+            (Val::Imm(NEG_ZERO), x) | (x, Val::Imm(NEG_ZERO)) => x,
+            (Val::Imm(0), x) | (x, Val::Imm(0)) if !self.m.exact => x,
+            _ => {
+                let (a, b) = split(a, b).expect("one is a register");
+                let d = self.value();
+                self.ir.push(Ir::FAdd { dst: d, a, b, sat: false });
+                Val::V(d)
+            }
+        }
+    }
+
+    /// a * b + c in one rounding.
+    fn fma(&mut self, a: Val, b: Val, c: Val) -> Val {
+        const ONE: u32 = 0x3f80_0000;
+        match (a, b) {
+            (Val::Imm(ONE), x) | (x, Val::Imm(ONE)) => self.add(x, c),
+            (Val::Imm(p), Val::Imm(q)) => {
+                let p = Val::Imm((f32::from_bits(p) * f32::from_bits(q)).to_bits());
+                self.add(p, c)
+            }
+            _ => {
+                let (a, b) = split(a, b).expect("one is a register");
+                let d = self.value();
+                self.ir.push(Ir::FFma { dst: d, a, b, c });
+                Val::V(d)
+            }
+        }
+    }
+
+    /// A special function of a value, in a register first if constant.
+    fn mufu(&mut self, op: MuFu, v: Val) -> Val {
+        let src = match v {
+            Val::Imm(_) => {
+                let r = self.value();
+                self.ir.push(Ir::Mov { dst: r, src: v });
+                Val::V(r)
+            }
+            v => v,
+        };
+        let d = self.value();
+        self.ir.push(Ir::MuFu { dst: d, op, src });
+        Val::V(d)
+    }
+
+    fn min_max(&mut self, a: Val, b: Val, max: bool) -> Val {
+        if let (Val::Imm(p), Val::Imm(q)) = (a, b) {
+            let (p, q) = (f32::from_bits(p), f32::from_bits(q));
+            return Val::Imm(if max { p.max(q) } else { p.min(q) }.to_bits());
+        }
+        let (a, b) = split(a, b).expect("one is a register");
+        let d = self.value();
+        self.ir.push(Ir::FMnMx { dst: d, a, b, max });
+        Val::V(d)
+    }
+
+    /// A value made real: a negated one computed as -x + -0.0, which is
+    /// exact for every x, zeros included.
+    fn plain(&mut self, v: Val) -> Val {
+        match v {
+            Val::N(_) => {
+                let d = self.value();
+                self.ir.push(Ir::FAdd { dst: d, a: v, b: Val::Imm(0x8000_0000), sat: false });
+                Val::V(d)
+            }
+            v => v,
+        }
+    }
+
+    /// GLSL.std.450, the instructions DXVK and glslang emit, applied
+    /// component by component.
+    fn ext_inst(&mut self, inst: u32, args: &[Vec<Val>]) -> Result<Vec<Val>, String> {
+        const FABS: u32 = 4;
+        const EXP2: u32 = 29;
+        const LOG2: u32 = 30;
+        const SQRT: u32 = 31;
+        const INVERSE_SQRT: u32 = 32;
+        const FMIN: u32 = 37;
+        const FMAX: u32 = 40;
+        const FCLAMP: u32 = 43;
+        const FMA: u32 = 50;
+        const NMIN: u32 = 79;
+        const NMAX: u32 = 80;
+        const NCLAMP: u32 = 81;
+        let n = args.first().map(|a| a.len()).unwrap_or(0);
+        let arg = |k: usize, i: usize| -> Result<Val, String> {
+            let a = args.get(k).ok_or("an extended instruction with too few operands")?;
+            Ok(if a.len() == 1 { a[0] } else { a[i] })
+        };
+        let mut out = Vec::new();
+        for i in 0..n {
+            let x = arg(0, i)?;
+            out.push(match inst {
+                FMA => {
+                    let (b, c) = (arg(1, i)?, arg(2, i)?);
+                    self.fma(x, b, c)
                 }
-                (a, b) if !add => self.mul(a, b),
-                (Val::V(a), b) | (b, Val::V(a)) => {
-                    let d = self.value();
-                    self.ir.push(Ir::FAdd { dst: d, a, b });
-                    Val::V(d)
+                INVERSE_SQRT => self.mufu(MuFu::Rsq, x),
+                SQRT => self.mufu(MuFu::Sqrt, x),
+                EXP2 => self.mufu(MuFu::Exp2, x),
+                LOG2 => self.mufu(MuFu::Log2, x),
+                FABS => match x {
+                    Val::Imm(bits) => Val::Imm(bits & 0x7fff_ffff),
+                    x => self.min_max(x, neg(x), true),
+                },
+                FMIN | NMIN => {
+                    let b = arg(1, i)?;
+                    self.min_max(x, b, false)
                 }
-            };
-            out.push(r);
+                FMAX | NMAX => {
+                    let b = arg(1, i)?;
+                    self.min_max(x, b, true)
+                }
+                FCLAMP | NCLAMP => {
+                    let (lo, hi) = (arg(1, i)?, arg(2, i)?);
+                    match (x, lo, hi) {
+                        // Saturation: one add with the clamp built in.
+                        (Val::V(_) | Val::N(_), Val::Imm(0), Val::Imm(0x3f80_0000)) => {
+                            let d = self.value();
+                            self.ir.push(Ir::FAdd { dst: d, a: x, b: Val::Imm(0x8000_0000), sat: true });
+                            Val::V(d)
+                        }
+                        _ => {
+                            let m = self.min_max(x, lo, true);
+                            self.min_max(m, hi, false)
+                        }
+                    }
+                }
+                other => return Err(format!("GLSL.std.450 instruction {other} is not compiled yet")),
+            });
         }
         Ok(out)
     }
@@ -382,6 +512,7 @@ impl Lower<'_> {
                         return Err("a texture coordinate with too few components".into());
                     }
                     coords.truncate(wanted);
+                    let coords: Vec<Val> = coords.into_iter().map(|c| self.plain(c)).collect();
                     let dst = [self.value(), self.value(), self.value(), self.value()];
                     self.ir.push(Ir::Tex { dst, coords, cb, offset, dim, nodep: true });
                     self.values.insert(w[2], dst.iter().map(|v| Val::V(*v)).collect());
@@ -424,6 +555,18 @@ impl Lower<'_> {
                         out.push(if s < a.len() { a[s] } else { *b.get(s - a.len()).ok_or("a shuffle past the end")? });
                     }
                     self.values.insert(w[2], out);
+                }
+                op::F_NEGATE => {
+                    let v = self.get(w[3])?;
+                    self.values.insert(w[2], v.into_iter().map(neg).collect());
+                }
+                op::EXT_INST => {
+                    let mut args = Vec::new();
+                    for id in &w[5..] {
+                        args.push(self.get(*id)?);
+                    }
+                    let r = self.ext_inst(w[4], &args)?;
+                    self.values.insert(w[2], r);
                 }
                 op::F_MUL => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
@@ -518,9 +661,10 @@ impl Lower<'_> {
             (Val::Imm(p), Val::Imm(q)) => Val::Imm((f32::from_bits(p) * f32::from_bits(q)).to_bits()),
             (Val::Imm(ONE), x) | (x, Val::Imm(ONE)) => x,
             (Val::Imm(z), _) | (_, Val::Imm(z)) if z & 0x7fff_ffff == 0 && !self.m.exact => Val::Imm(0),
-            (Val::V(x), y) | (y, Val::V(x)) => {
+            (x, y) => {
+                let (a, b) = split(x, y).expect("one is a register");
                 let d = self.value();
-                self.ir.push(Ir::FMul { dst: d, a: x, b: y, rnd: Round::NearestEven, ftz: false });
+                self.ir.push(Ir::FMul { dst: d, a, b, rnd: Round::NearestEven, ftz: false });
                 Val::V(d)
             }
         }
@@ -543,17 +687,7 @@ impl Lower<'_> {
                     let p = if a == Val::Imm(ONE) { b } else { a };
                     self.binary(&[c], &[p], true, false)?[0]
                 }
-                Some(c) => match (a, b) {
-                    (Val::V(x), y) | (y, Val::V(x)) => {
-                        let d = self.value();
-                        self.ir.push(Ir::FFma { dst: d, a: x, b: y, c });
-                        Val::V(d)
-                    }
-                    (Val::Imm(_), Val::Imm(_)) => {
-                        let p = self.mul(a, b);
-                        self.binary(&[c], &[p], true, false)?[0]
-                    }
-                },
+                Some(c) => self.fma(a, b, c),
             });
         }
         Ok(acc.unwrap_or(Val::Imm(0)))
@@ -664,6 +798,12 @@ impl Lower<'_> {
     /// The collected outputs, stored: vertex outputs one store per run
     /// of consecutive words within a vector, pixel outputs at the exit.
     fn finish(&mut self) {
+        // A store takes no modifier: negated outputs are made real.
+        let keys: Vec<u16> = self.outputs.keys().copied().collect();
+        for k in keys {
+            let v = self.plain(self.outputs[&k]);
+            self.outputs.insert(k, v);
+        }
         match self.stage {
             Stage::Vertex => {
                 let words: Vec<(u16, Val)> = self.outputs.iter().map(|(a, v)| (*a, *v)).collect();
@@ -690,6 +830,26 @@ impl Lower<'_> {
     }
 }
 
+/// A value negated: a constant's sign flipped, a register's modifier
+/// toggled.
+fn neg(v: Val) -> Val {
+    match v {
+        Val::Imm(bits) => Val::Imm(bits ^ 0x8000_0000),
+        Val::V(x) => Val::N(x),
+        Val::N(x) => Val::V(x),
+    }
+}
+
+/// Two operands with one in a register, that one first - the order an
+/// ALU op takes them in. None when both are constants.
+fn split(a: Val, b: Val) -> Option<(Val, Val)> {
+    match (a, b) {
+        (Val::Imm(_), Val::Imm(_)) => None,
+        (Val::Imm(_), r) => Some((r, a)),
+        (r, o) => Some((r, o)),
+    }
+}
+
 // ---- register allocation and instruction selection -----------------------
 
 struct Alloc {
@@ -701,20 +861,15 @@ struct Alloc {
 }
 
 fn uses(ir: &Ir) -> Vec<V> {
-    let vals = |vs: &[Val]| vs.iter().filter_map(|v| if let Val::V(x) = v { Some(*x) } else { None }).collect::<Vec<_>>();
+    let vals = |vs: &[Val]| vs.iter().filter_map(|v| match v {
+        Val::V(x) | Val::N(x) => Some(*x),
+        Val::Imm(_) => None,
+    }).collect::<Vec<_>>();
     match ir {
         Ir::Ald { .. } | Ir::Ipa { .. } => vec![],
-        Ir::Rcp { src, .. } => vec![*src],
-        Ir::FMul { a, b, .. } | Ir::FAdd { a, b, .. } => {
-            let mut v = vec![*a];
-            v.extend(vals(&[*b]));
-            v
-        }
-        Ir::FFma { a, b, c, .. } => {
-            let mut v = vec![*a];
-            v.extend(vals(&[*b, *c]));
-            v
-        }
+        Ir::MuFu { src, .. } | Ir::Mov { src, .. } => vals(&[*src]),
+        Ir::FMul { a, b, .. } | Ir::FAdd { a, b, .. } | Ir::FMnMx { a, b, .. } => vals(&[*a, *b]),
+        Ir::FFma { a, b, c, .. } => vals(&[*a, *b, *c]),
         Ir::Ldc { .. } => vec![],
         Ir::Ast { vals: vs, .. } => vals(vs),
         Ir::Out { vals: vs } => vals(&vs.iter().map(|x| x.1).collect::<Vec<_>>()),
@@ -725,8 +880,8 @@ fn uses(ir: &Ir) -> Vec<V> {
 fn defs(ir: &Ir) -> Vec<V> {
     match ir {
         Ir::Ald { dst, .. } => dst.clone(),
-        Ir::Ipa { dst, .. } | Ir::Rcp { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
-        | Ir::FFma { dst, .. } => vec![*dst],
+        Ir::Ipa { dst, .. } | Ir::MuFu { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
+        | Ir::FFma { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } => vec![*dst],
         Ir::Ldc { dst, .. } => dst.clone(),
         Ir::Tex { dst, .. } => dst.to_vec(),
         Ir::Ast { .. } | Ir::Out { .. } => vec![],
@@ -811,6 +966,7 @@ impl Alloc {
             Val::Imm(0) => Src::Zero,
             Val::Imm(bits) => Src::Imm(bits),
             Val::V(x) => Src::R(self.reg[&x]),
+            Val::N(x) => Src::Neg(self.reg[&x]),
         }
     }
 
@@ -840,26 +996,40 @@ impl Alloc {
                     self.reg.insert(*dst, r);
                     self.out.push(Op::Ipa { dst: r, addr: *addr, freq: *freq });
                 }
-                Ir::Rcp { dst, src } => {
-                    let s = self.src(Val::V(*src));
+                Ir::MuFu { dst, op, src } => {
+                    let s = self.src(*src);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
                     self.reg.insert(*dst, r);
-                    self.out.push(Op::MuFu { dst: r, op: MuFu::Rcp, src: s });
+                    self.out.push(Op::MuFu { dst: r, op: *op, src: s });
+                }
+                Ir::Mov { dst, src } => {
+                    let s = self.src(*src);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::Mov { dst: r, src: s });
+                }
+                Ir::FMnMx { dst, a, b, max } => {
+                    let (sa, sb) = (self.src(*a), self.src(*b));
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::FMnMx { dst: r, a: sa, b: sb, max: *max });
                 }
                 Ir::FMul { dst, a, b, rnd, ftz } => {
-                    let (sa, sb) = (self.src(Val::V(*a)), self.src(*b));
+                    let (sa, sb) = (self.src(*a), self.src(*b));
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
                     self.reg.insert(*dst, r);
                     self.out.push(Op::FMul { dst: r, a: sa, b: sb, rnd: *rnd, ftz: *ftz });
                 }
-                Ir::FAdd { dst, a, b } => {
-                    let (sa, sb) = (self.src(Val::V(*a)), self.src(*b));
+                Ir::FAdd { dst, a, b, sat } => {
+                    let (sa, sb) = (self.src(*a), self.src(*b));
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
                     self.reg.insert(*dst, r);
-                    self.out.push(Op::FAdd { dst: r, a: sa, b: sb, rnd: Round::NearestEven, ftz: false });
+                    self.out.push(Op::FAdd { dst: r, a: sa, b: sb, rnd: Round::NearestEven, ftz: false, sat: *sat });
                 }
                 Ir::FFma { dst, a, b, c } => {
                     // The second and third sources cannot both be
@@ -874,7 +1044,7 @@ impl Alloc {
                         }
                         _ => self.src(*c),
                     };
-                    let (sa, sb) = (self.src(Val::V(*a)), self.src(*b));
+                    let (sa, sb) = (self.src(*a), self.src(*b));
                     if let Some(r) = temp {
                         self.used[r as usize] = false;
                     }
@@ -1016,7 +1186,8 @@ impl Alloc {
                     }
                 }
             }
-            if !matches!(i, Ir::Rcp { .. } | Ir::FMul { .. } | Ir::FAdd { .. } | Ir::FFma { .. }) {
+            if !matches!(i, Ir::MuFu { .. } | Ir::Mov { .. } | Ir::FMnMx { .. } | Ir::FMul { .. }
+                | Ir::FAdd { .. } | Ir::FFma { .. }) {
                 self.release_dead(at, &read);
             }
         }
@@ -1039,7 +1210,7 @@ enum Class {
 
 fn class(op: &Op) -> Class {
     match op {
-        Op::Mov { .. } | Op::UMov { .. } | Op::Nop => Class::Alu,
+        Op::Mov { .. } | Op::UMov { .. } | Op::FMnMx { .. } | Op::Nop => Class::Alu,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } => Class::Fma,
         Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } => Class::Agu,
         Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit => Class::Decoupled,
@@ -1060,7 +1231,7 @@ fn raw(writer: Class, reader: Class) -> u8 {
 }
 
 fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
-    let r = |s: &Src| if let Src::R(x) = s { vec![*x] } else { vec![] };
+    let r = |s: &Src| if let Src::R(x) | Src::Neg(x) = s { vec![*x] } else { vec![] };
     match op {
         Op::Mov { dst, src } => (vec![*dst], r(src)),
         Op::UMov { .. } | Op::Exit | Op::Nop => (vec![], vec![]),
@@ -1068,7 +1239,7 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
         Op::ASt { data, comps, .. } => (vec![], (*data..*data + *comps).collect()),
         Op::Ipa { dst, .. } => (vec![*dst], vec![]),
         Op::MuFu { dst, src, .. } => (vec![*dst], r(src)),
-        Op::FMul { dst, a, b, .. } | Op::FAdd { dst, a, b, .. } => {
+        Op::FMul { dst, a, b, .. } | Op::FAdd { dst, a, b, .. } | Op::FMnMx { dst, a, b, .. } => {
             let mut s = r(a);
             s.extend(r(b));
             (vec![*dst], s)

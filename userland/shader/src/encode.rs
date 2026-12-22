@@ -29,6 +29,8 @@
 pub enum Src {
     /// A general register, 0..=254.
     R(u8),
+    /// A general register, negated by the instruction's source modifier.
+    Neg(u8),
     /// A uniform register, 0..=62.
     UR(u8),
     /// The zero register (R255 / UR63).
@@ -98,7 +100,10 @@ pub enum Op {
     Ipa { dst: u8, addr: u16, freq: Freq },
     MuFu { dst: u8, op: MuFu, src: Src },
     FMul { dst: u8, a: Src, b: Src, rnd: Round, ftz: bool },
-    FAdd { dst: u8, a: Src, b: Src, rnd: Round, ftz: bool },
+    /// `sat` clamps the result to [0, 1].
+    FAdd { dst: u8, a: Src, b: Src, rnd: Round, ftz: bool, sat: bool },
+    /// The smaller of a and b, or with `max` the larger.
+    FMnMx { dst: u8, a: Src, b: Src, max: bool },
     FFma { dst: u8, a: Src, b: Src, c: Src, rnd: Round, ftz: bool },
     /// Sample a texture whose handle (TIC index | TSC index << 20) is a
     /// word of constant buffer `cb` at byte `offset`. Four results in
@@ -160,7 +165,7 @@ impl Bits {
 
 fn gpr(src: Src) -> u8 {
     match src {
-        Src::R(r) => r,
+        Src::R(r) | Src::Neg(r) => r,
         Src::Zero => RZ,
         _ => panic!("not a general register: {src:?}"),
     }
@@ -177,13 +182,13 @@ fn alu(e: &mut Bits, opcode: u16, dst: Option<u8>, a: Option<Src>, b: Option<Src
         e.set(24, 8, gpr(a) as u64);
     }
     let form = match c {
-        None | Some(Src::R(_)) | Some(Src::Zero) => {
+        None | Some(Src::R(_)) | Some(Src::Neg(_)) | Some(Src::Zero) => {
             if let Some(c) = c {
                 e.set(64, 8, gpr(c) as u64);
             }
             match b {
                 None => 1,
-                Some(Src::R(_)) | Some(Src::Zero) => {
+                Some(Src::R(_)) | Some(Src::Neg(_)) | Some(Src::Zero) => {
                     e.set(32, 8, gpr(b.unwrap()) as u64);
                     1
                 }
@@ -216,6 +221,17 @@ fn alu(e: &mut Bits, opcode: u16, dst: Option<u8>, a: Option<Src>, b: Option<Src
     };
     e.set(0, 9, opcode as u64);
     e.set(9, 3, form);
+    // Negation modifiers, by the slot each source landed in: src0 72,
+    // the 39:32 slot 63, the 71:64 slot 75 (NAK's set_alu_reg).
+    let neg = |s: Option<Src>| matches!(s, Some(Src::Neg(_)));
+    e.bit(72, neg(a));
+    match form {
+        2 | 7 => e.bit(75, neg(b)),
+        _ => {
+            e.bit(63, neg(b));
+            e.bit(75, neg(c));
+        }
+    }
 }
 
 /// One instruction, as the four words the hardware fetches.
@@ -244,7 +260,7 @@ pub fn encode(i: &Instr) -> [u32; 4] {
                     e.set(32, 32, v as u64);
                     4
                 }
-                Src::R(_) => panic!("umov from a general register"),
+                Src::R(_) | Src::Neg(_) => panic!("umov from a general register"),
             };
             e.set(9, 3, form);
         }
@@ -284,13 +300,21 @@ pub fn encode(i: &Instr) -> [u32; 4] {
             e.bit(80, ftz);
             e.set(84, 3, 0x4);
         }
-        Op::FAdd { dst, a, b, rnd, ftz } => {
+        Op::FAdd { dst, a, b, rnd, ftz, sat } => {
             match b {
-                Src::R(_) | Src::Zero => alu(&mut e, 0x021, Some(dst), Some(a), Some(b), None),
+                Src::R(_) | Src::Neg(_) | Src::Zero => alu(&mut e, 0x021, Some(dst), Some(a), Some(b), None),
                 _ => alu(&mut e, 0x021, Some(dst), Some(a), Some(Src::Zero), Some(b)),
             }
+            e.bit(77, sat);
             e.set(78, 2, rnd as u64);
             e.bit(80, ftz);
+        }
+        Op::FMnMx { dst, a, b, max } => {
+            alu(&mut e, 0x009, Some(dst), Some(a), Some(b), None);
+            // The choosing predicate: PT picks the minimum, !PT the
+            // maximum (NAK's OpFMnMx, `min` at 89:87 with not at 90).
+            e.set(87, 3, PT as u64);
+            e.bit(90, max);
         }
         Op::FFma { dst, a, b, c, rnd, ftz } => {
             alu(&mut e, 0x023, Some(dst), Some(a), Some(b), Some(c));

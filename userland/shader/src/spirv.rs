@@ -109,6 +109,7 @@ pub mod op {
     pub const FUNCTION: u16 = 54;
     pub const FUNCTION_END: u16 = 56;
     pub const VARIABLE: u16 = 59;
+    pub const EXT_INST: u16 = 12;
     pub const LOAD: u16 = 61;
     pub const STORE: u16 = 62;
     pub const ACCESS_CHAIN: u16 = 65;
