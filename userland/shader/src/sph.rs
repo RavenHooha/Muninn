@@ -105,6 +105,14 @@ impl Header {
         self.set(160, 32, value);
     }
 
+    /// System values a vertex shader reads from 0x2c0 up, the C word
+    /// (IMAP_SYSTEM_VALUES_C for VTG stages, bits 351:336): bit 14 the
+    /// instance id (0x2f8), bit 15 the vertex id (0x2fc).
+    pub fn set_system_values_in_c(&mut self, value: u16) {
+        assert!(self.stage == Stage::Vertex);
+        self.set(336, 16, value as u32);
+    }
+
     /// How a pixel shader receives generic input component `index` (two
     /// bits each from bit 192).
     pub fn set_pixel_input(&mut self, index: usize, imap: PixelImap) {

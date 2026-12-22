@@ -77,6 +77,14 @@ enum Ir {
     IMad { dst: V, a: Val, b: Val, c: Val },
     /// A shift by a constant.
     Shf { dst: V, x: V, by: u8, right: bool, signed: bool },
+    /// A shift by a value (clamped: 32 or more gives 0 or the sign).
+    ShfR { dst: V, x: V, by: V, right: bool, signed: bool },
+    /// A bitwise function of `a` and up to two more sources, by truth
+    /// table (a = 0xf0, b = 0xcc, c = 0xaa). At most one of `b` and `c`
+    /// a constant other than zero.
+    Lop3 { dst: V, a: V, b: Val, c: Val, lut: u8 },
+    /// Integer to float (`to_float`) or float to integer, 32-bit.
+    Cvt { dst: V, src: V, to_float: bool, signed: bool },
     /// Control flow: a block's start, a branch (on a predicate value,
     /// negated or not), demote, reconvergence, a no-op for BSSY to name.
     Label(u32),
@@ -100,7 +108,8 @@ enum Ir {
     /// invocation needs the result (nothing takes a derivative of it).
     /// With `handle`, the texture is named by that value (TIC index |
     /// TSC index << 20) instead of by a constant buffer word.
-    Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool, handle: Option<V> },
+    /// With `fetch`, a texel fetch (TLD) at integer coordinates, level 0.
+    Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool, handle: Option<V>, fetch: bool },
 }
 
 /// What a SPIR-V boolean is at a branch: known when the compiler made
@@ -158,6 +167,8 @@ pub type Bindings<'a> = &'a dyn Fn(u32, u32, Kind) -> Option<(u8, u16)>;
 const GENERIC: u16 = 0x80;
 const POSITION: u16 = 0x70;
 const POSITION_W: u16 = 0x7c;
+/// The vertex id system value's attribute address (NAK_ATTR_VERTEX_ID).
+const VERTEX_ID: u16 = 0x2fc;
 
 /// Where a pointer points: an interface word, or a local variable.
 #[derive(Clone, Copy, Debug)]
@@ -222,6 +233,18 @@ impl Lower<'_> {
     fn value(&mut self) -> V {
         self.next += 1;
         self.next
+    }
+
+    /// An integer value in a register: a constant is moved into one.
+    fn int_reg(&mut self, v: Val) -> V {
+        match v {
+            Val::V(x) => x,
+            other => {
+                let d = self.value();
+                self.ir.push(Ir::Mov { dst: d, src: other });
+                d
+            }
+        }
     }
 
     fn get(&self, id: Id) -> Result<Vec<Val>, String> {
@@ -297,6 +320,12 @@ impl Lower<'_> {
         match (storage, d.builtin, d.location) {
             (spirv::STORAGE_OUTPUT, Some(spirv::BUILTIN_POSITION), _) => {
                 Ok(Place::Output { addr: POSITION, comps: 4 })
+            }
+            // The vertex's index, which on this hardware already
+            // includes the draw's first vertex or vertex offset - what
+            // Vulkan's VertexIndex is (NAK: load_vertex_id at 0x2fc).
+            (spirv::STORAGE_INPUT, Some(42), _) if self.stage == Stage::Vertex => {
+                Ok(Place::Input { addr: VERTEX_ID, comps: 1, flat: false, linear: false })
             }
             (spirv::STORAGE_INPUT, None, Some(loc)) => Ok(Place::Input {
                 addr: addr(loc), comps, flat: d.flat, linear: d.no_perspective,
@@ -743,7 +772,7 @@ impl Lower<'_> {
                     let coords: Vec<Val> = coords.into_iter().map(|c| self.plain(c)).collect();
                     let dst = [self.value(), self.value(), self.value(), self.value()];
                     let tex = match src {
-                        TexSrc::Bound(cb, offset) => Ir::Tex { dst, coords, cb, offset, dim, nodep: true, handle: None },
+                        TexSrc::Bound(cb, offset) => Ir::Tex { dst, coords, cb, offset, dim, nodep: true, handle: None, fetch: false },
                         TexSrc::Pair(image, sampler) => {
                             // The handle: the sampler's index above bit
                             // 20, the image's below - one multiply-add.
@@ -751,10 +780,35 @@ impl Lower<'_> {
                             let s = self.word(sampler)?;
                             let h = self.value();
                             self.ir.push(Ir::IMad { dst: h, a: s, b: Val::Imm(1 << 20), c: t });
-                            Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h) }
+                            Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: false }
                         }
                     };
                     self.ir.push(tex);
+                    self.values.insert(w[2], dst.iter().map(|v| Val::V(*v)).collect());
+                }
+                // texelFetch: integer coordinates, an image without a
+                // sampler, level 0. TLD with the level-zero mode, the
+                // image's descriptor word (its TIC index) as the handle.
+                op::IMAGE_FETCH => {
+                    if w.len() > 5 {
+                        let lod_zero = w[5] == 2 && w.len() == 7
+                            && matches!(self.get(w[6])?.as_slice(), [Val::Imm(0)]);
+                        if !lod_zero {
+                            return Err("a texel fetch with operands other than level 0 is not compiled yet".into());
+                        }
+                    }
+                    let (image, dim) = *self.parts.get(&w[3]).ok_or("a fetch from an image that was not loaded")?;
+                    let dim = dim.ok_or("a fetch from a sampler")?;
+                    let wanted = if dim == TexDim::D1 { 1 } else { 2 };
+                    let mut coords = self.get(w[4])?;
+                    if coords.len() < wanted {
+                        return Err("a texel coordinate with too few components".into());
+                    }
+                    coords.truncate(wanted);
+                    let t = self.word(image)?;
+                    let h = self.int_reg(t);
+                    let dst = [self.value(), self.value(), self.value(), self.value()];
+                    self.ir.push(Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: true });
                     self.values.insert(w[2], dst.iter().map(|v| Val::V(*v)).collect());
                 }
                 op::STORE => {
@@ -804,6 +858,222 @@ impl Lower<'_> {
                     }
                     self.kills = true;
                     self.ir.push(Ir::Kill { cond: None });
+                }
+                // Bitwise and/or/xor: one LOP3 per component, the
+                // register first (they commute).
+                op::BITWISE_OR | op::BITWISE_XOR | op::BITWISE_AND => {
+                    let (a, b) = (self.get(w[3])?, self.get(w[4])?);
+                    let (lut, f): (u8, fn(u32, u32) -> u32) = match inst.opcode {
+                        op::BITWISE_OR => (0xfc, |p, q| p | q),
+                        op::BITWISE_XOR => (0x3c, |p, q| p ^ q),
+                        _ => (0xc0, |p, q| p & q),
+                    };
+                    let mut out = Vec::new();
+                    for (x, y) in a.into_iter().zip(b) {
+                        out.push(match (x, y) {
+                            (Val::Imm(p), Val::Imm(q)) => Val::Imm(f(p, q)),
+                            (x, y) => {
+                                let (r, o) = split(x, y).expect("one is a register");
+                                let r = self.int_reg(r);
+                                let d = self.value();
+                                self.ir.push(Ir::Lop3 { dst: d, a: r, b: o, c: Val::Imm(0), lut });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.values.insert(w[2], out);
+                }
+                op::NOT => {
+                    let a = self.get(w[3])?;
+                    let mut out = Vec::new();
+                    for x in a {
+                        out.push(match x {
+                            Val::Imm(p) => Val::Imm(!p),
+                            x => {
+                                let r = self.int_reg(x);
+                                let d = self.value();
+                                self.ir.push(Ir::Lop3 { dst: d, a: r, b: Val::Imm(0), c: Val::Imm(0), lut: 0x0f });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.values.insert(w[2], out);
+                }
+                op::I_MUL => {
+                    let (a, b) = (self.get(w[3])?, self.get(w[4])?);
+                    let mut out = Vec::new();
+                    for (x, y) in a.into_iter().zip(b) {
+                        out.push(match (x, y) {
+                            (Val::Imm(p), Val::Imm(q)) => Val::Imm(p.wrapping_mul(q)),
+                            (x, y) => {
+                                let (r, o) = split(x, y).expect("one is a register");
+                                let d = self.value();
+                                self.ir.push(Ir::IMad { dst: d, a: r, b: o, c: Val::Imm(0) });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.values.insert(w[2], out);
+                }
+                // Shifts: by a constant (taken mod 32, as SPIR-V leaves
+                // larger ones undefined), or by a value.
+                op::SHIFT_RIGHT_LOGICAL | 195 | 196 => {
+                    let (a, b) = (self.get(w[3])?, self.get(w[4])?);
+                    let right = inst.opcode != 196;
+                    let signed = inst.opcode == 195;
+                    let mut out = Vec::new();
+                    for (i, x) in a.into_iter().enumerate() {
+                        let y = if b.len() == 1 { b[0] } else { b[i] };
+                        out.push(match (x, y) {
+                            (Val::Imm(p), Val::Imm(q)) => Val::Imm(match (right, signed) {
+                                (false, _) => p.wrapping_shl(q),
+                                (true, false) => p.wrapping_shr(q),
+                                (true, true) => (p as i32).wrapping_shr(q) as u32,
+                            }),
+                            (x, Val::Imm(q)) => {
+                                if q & 31 == 0 {
+                                    x
+                                } else {
+                                    let r = self.int_reg(x);
+                                    let d = self.value();
+                                    self.ir.push(Ir::Shf { dst: d, x: r, by: (q & 31) as u8, right, signed });
+                                    Val::V(d)
+                                }
+                            }
+                            (x, y) => {
+                                let (r, by) = (self.int_reg(x), self.int_reg(y));
+                                let d = self.value();
+                                self.ir.push(Ir::ShfR { dst: d, x: r, by, right, signed });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.values.insert(w[2], out);
+                }
+                // Float <-> integer, 32-bit: 109 FToU, 110 FToS, 111 SToF,
+                // 112 UToF.
+                109..=112 => {
+                    let a = self.get(w[3])?;
+                    let to_float = inst.opcode >= 111;
+                    let signed = matches!(inst.opcode, 110 | 111);
+                    let mut out = Vec::new();
+                    for x in a {
+                        out.push(match x {
+                            Val::Imm(p) => Val::Imm(match (to_float, signed) {
+                                (true, true) => (p as i32 as f32).to_bits(),
+                                (true, false) => (p as f32).to_bits(),
+                                (false, true) => f32::from_bits(p) as i32 as u32,
+                                (false, false) => f32::from_bits(p) as u32,
+                            }),
+                            Val::N(_) if to_float => return Err("a negated integer".into()),
+                            x => {
+                                let r = match x {
+                                    Val::V(r) => r,
+                                    other => {
+                                        // A negated float: make it plain first.
+                                        let d = self.value();
+                                        self.ir.push(Ir::FAdd { dst: d, a: other, b: Val::Imm(0x8000_0000), sat: false });
+                                        d
+                                    }
+                                };
+                                let d = self.value();
+                                self.ir.push(Ir::Cvt { dst: d, src: r, to_float, signed });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.values.insert(w[2], out);
+                }
+                // Bitfield extract: shift the field to the top, then back
+                // down (arithmetically for the signed form). A count of
+                // zero gives zero either way, because the shifts clamp.
+                202 | 203 => {
+                    let (a, off, count) = (self.get(w[3])?, self.get(w[4])?, self.get(w[5])?);
+                    let signed = inst.opcode == 202;
+                    let (off, count) = (off[0], count[0]);
+                    let mut out = Vec::new();
+                    for x in a {
+                        out.push(match (x, off, count) {
+                            (_, _, Val::Imm(0)) => Val::Imm(0),
+                            (Val::Imm(p), Val::Imm(o), Val::Imm(c)) => {
+                                let up = p.wrapping_shl(32u32.saturating_sub(o + c));
+                                Val::Imm(if signed {
+                                    ((up as i32) >> (32 - c).min(31)) as u32
+                                } else {
+                                    up.checked_shr(32 - c).unwrap_or(0)
+                                })
+                            }
+                            (x, Val::Imm(o), Val::Imm(c)) => {
+                                let r = self.int_reg(x);
+                                let (o, c) = (o & 31, c.min(32 - (o & 31)));
+                                let up = if 32 - o - c == 0 {
+                                    r
+                                } else {
+                                    let d = self.value();
+                                    self.ir.push(Ir::Shf { dst: d, x: r, by: (32 - o - c) as u8, right: false, signed: false });
+                                    d
+                                };
+                                if c == 32 {
+                                    Val::V(up)
+                                } else {
+                                    let d = self.value();
+                                    self.ir.push(Ir::Shf { dst: d, x: up, by: (32 - c) as u8, right: true, signed });
+                                    Val::V(d)
+                                }
+                            }
+                            (x, o, c) => {
+                                // Down by the offset, then up and down by
+                                // 32 - count.
+                                let r = self.int_reg(x);
+                                let o = self.int_reg(o);
+                                let low = self.value();
+                                self.ir.push(Ir::ShfR { dst: low, x: r, by: o, right: true, signed: false });
+                                let k = self.value();
+                                let c = self.int_reg(c);
+                                self.ir.push(Ir::IMad { dst: k, a: Val::V(c), b: Val::Imm(u32::MAX), c: Val::Imm(32) });
+                                let up = self.value();
+                                self.ir.push(Ir::ShfR { dst: up, x: low, by: k, right: false, signed: false });
+                                let d = self.value();
+                                self.ir.push(Ir::ShfR { dst: d, x: up, by: k, right: true, signed });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.values.insert(w[2], out);
+                }
+                // Bitfield insert with a constant offset and count: the
+                // base outside the mask, the shifted insert inside it.
+                201 => {
+                    let (base, ins) = (self.get(w[3])?, self.get(w[4])?);
+                    let (off, count) = (self.get(w[5])?, self.get(w[6])?);
+                    let (Val::Imm(o), Val::Imm(c)) = (off[0], count[0]) else {
+                        return Err("a bitfield insert at a varying offset or count is not compiled yet".into());
+                    };
+                    let (o, c) = (o & 31, c.min(32 - (o & 31)));
+                    let mask = if c == 32 { u32::MAX } else { ((1u32 << c) - 1) << o };
+                    let mut out = Vec::new();
+                    for (x, y) in base.into_iter().zip(ins) {
+                        out.push(match (x, y) {
+                            _ if c == 0 => x,
+                            (Val::Imm(p), Val::Imm(q)) => Val::Imm((p & !mask) | ((q << o) & mask)),
+                            (x, y) => {
+                                let r = self.int_reg(x);
+                                let y = self.int_reg(y);
+                                let shifted = if o == 0 {
+                                    y
+                                } else {
+                                    let d = self.value();
+                                    self.ir.push(Ir::Shf { dst: d, x: y, by: o as u8, right: false, signed: false });
+                                    d
+                                };
+                                let d = self.value();
+                                // (a & ~c) | (b & c)
+                                self.ir.push(Ir::Lop3 { dst: d, a: r, b: Val::V(shifted), c: Val::Imm(mask), lut: 0xd8 });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.values.insert(w[2], out);
                 }
                 op::I_ADD | op::I_SUB => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
@@ -919,6 +1189,25 @@ impl Lower<'_> {
                         args.push(self.get(*id)?);
                     }
                     let r = self.ext_inst(w[4], &args)?;
+                    self.values.insert(w[2], r);
+                }
+                // a / b as a * (1 / b): MUFU.RCP then a multiply, which
+                // is what NAK emits for a float divide without the
+                // exact-rounding requirement SPIR-V does not make.
+                136 => {
+                    let (a, b) = (self.get(w[3])?, self.get(w[4])?);
+                    let mut inv = Vec::new();
+                    for y in b {
+                        inv.push(match y {
+                            Val::Imm(q) => Val::Imm((1.0f32 / f32::from_bits(q)).to_bits()),
+                            y => {
+                                let d = self.value();
+                                self.ir.push(Ir::MuFu { dst: d, op: MuFu::Rcp, src: y });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    let r = self.binary(&a, &inv, false, false)?;
                     self.values.insert(w[2], r);
                 }
                 op::F_MUL => {
@@ -1690,6 +1979,13 @@ fn uses(ir: &Ir) -> Vec<V> {
         Ir::Ldc { index, .. } => index.iter().flat_map(|i| vals(&[*i])).collect(),
         Ir::IMad { a, b, c, .. } => vals(&[*a, *b, *c]),
         Ir::Shf { x, .. } => vec![*x],
+        Ir::ShfR { x, by, .. } => vec![*x, *by],
+        Ir::Lop3 { a, b, c, .. } => {
+            let mut v = vec![*a];
+            v.extend(vals(&[*b, *c]));
+            v
+        }
+        Ir::Cvt { src, .. } => vec![*src],
         Ir::Ast { vals: vs, .. } => vals(vs),
         Ir::Out { vals: vs } => vals(&vs.iter().map(|x| x.1).collect::<Vec<_>>()),
         Ir::Tex { coords, handle, .. } => {
@@ -1709,7 +2005,7 @@ fn defs(ir: &Ir) -> Vec<V> {
         Ir::Ald { dst, .. } => dst.clone(),
         Ir::Ipa { dst, .. } | Ir::MuFu { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
         | Ir::FFma { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::IMad { dst, .. }
-        | Ir::Shf { dst, .. } => vec![*dst],
+        | Ir::Shf { dst, .. } | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. } => vec![*dst],
         Ir::Ldc { dst, .. } => dst.clone(),
         Ir::Tex { dst, .. } => dst.to_vec(),
         Ir::SetP { dst, .. } => vec![*dst],
@@ -2134,6 +2430,31 @@ impl Alloc {
                     self.reg.insert(*dst, r);
                     self.out.push(Op::FFma { dst: r, a: sa, b: sb, c: sc, rnd: Round::NearestEven, ftz: false });
                 }
+                Ir::ShfR { dst, x, by, right, signed } => {
+                    let (sx, sb) = (self.reg[x], self.reg[by]);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::ShfR { dst: r, x: sx, by: sb, right: *right, signed: *signed });
+                }
+                Ir::Lop3 { dst, a, b, c, lut } => {
+                    let (sa, sb, sc) = (Src::R(self.reg[a]), self.src(*b), self.src(*c));
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::Lop3 { dst: r, a: sa, b: sb, c: sc, lut: *lut });
+                }
+                Ir::Cvt { dst, src, to_float, signed } => {
+                    let s = Src::R(self.reg[src]);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(if *to_float {
+                        Op::I2F { dst: r, src: s, signed: *signed }
+                    } else {
+                        Op::F2I { dst: r, src: s, signed: *signed }
+                    });
+                }
                 Ir::Shf { dst, x, by, right, signed } => {
                     let sx = self.reg[x];
                     self.release_dead(at, &read);
@@ -2223,7 +2544,7 @@ impl Alloc {
                         }
                     }
                 }
-                Ir::Tex { dst, coords, cb, offset, dim, nodep, handle } => {
+                Ir::Tex { dst, coords, cb, offset, dim, nodep, handle, fetch } => {
                     // Coordinates in registers (a constant one moved into
                     // one); the scalar form takes them one register each,
                     // the bindless form as one aligned vector.
@@ -2276,7 +2597,7 @@ impl Alloc {
                     self.out.push(Op::Tex {
                         dst0: d0, dst1: d1, src0: src[0], src1: src.get(1).copied().unwrap_or(255),
                         cb: *cb, offset: *offset, dim: *dim, mask: 0xf, scalar: handle.is_none(),
-                        nodep: *nodep, bindless: handle.is_some(),
+                        nodep: *nodep, bindless: handle.is_some(), fetch: *fetch,
                     });
                     // A result nothing reads is free again at once.
                     for v in dst {
@@ -2297,6 +2618,7 @@ impl Alloc {
                 }
             }
             if !matches!(i, Ir::MuFu { .. } | Ir::Mov { .. } | Ir::FMnMx { .. } | Ir::FMul { .. } | Ir::Shf { .. }
+                | Ir::ShfR { .. } | Ir::Lop3 { .. } | Ir::Cvt { .. }
                 | Ir::FAdd { .. } | Ir::FFma { .. }) {
                 self.release_dead(at, &read);
             }
@@ -2320,13 +2642,15 @@ enum Class {
 
 fn class(op: &Op) -> Class {
     match op {
-        Op::Mov { .. } | Op::UMov { .. } | Op::FMnMx { .. } | Op::Shf { .. } | Op::Nop
+        Op::Mov { .. } | Op::UMov { .. } | Op::FMnMx { .. } | Op::Shf { .. } | Op::ShfR { .. }
+        | Op::Lop3 { .. } | Op::Nop
         | Op::FSetP { .. } | Op::ISetP { .. } => Class::Alu,
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
         | Op::BClear { .. } => Class::Decoupled,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
         Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } => Class::Agu,
-        Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit => Class::Decoupled,
+        Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit
+        | Op::I2F { .. } | Op::F2I { .. } => Class::Decoupled,
     }
 }
 
@@ -2373,6 +2697,14 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             ((*dst..*dst + mem.words()).collect(), if *index != 255 { vec![*index] } else { vec![] })
         }
         Op::Shf { dst, x, .. } => (vec![*dst], vec![*x]),
+        Op::ShfR { dst, x, by, .. } => (vec![*dst], vec![*x, *by]),
+        Op::Lop3 { dst, a, b, c, .. } => {
+            let mut s = r(a);
+            s.extend(r(b));
+            s.extend(r(c));
+            (vec![*dst], s)
+        }
+        Op::I2F { dst, src, .. } | Op::F2I { dst, src, .. } => (vec![*dst], r(src)),
         Op::IMad { dst, a, b, c, .. } => {
             let mut s = r(a);
             s.extend(r(b));
@@ -2676,10 +3008,18 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
     match stage {
         Stage::Vertex => {
             let mut mask: u128 = 0;
+            let mut system_c = 0u16;
             for addr in l.inputs.keys() {
-                mask |= 1 << ((addr - GENERIC) / 4);
+                if (0x2c0..0x300).contains(addr) {
+                    system_c |= 1 << ((addr - 0x2c0) / 4);
+                } else {
+                    mask |= 1 << ((addr - GENERIC) / 4);
+                }
             }
             h.set_vertex_inputs(mask);
+            if system_c != 0 {
+                h.set_system_values_in_c(system_c);
+            }
             let mut out_mask: u128 = 0;
             let mut position = 0u8;
             for addr in l.outputs.keys() {

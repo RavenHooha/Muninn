@@ -181,6 +181,7 @@ pub mod op {
     pub const COMPOSITE_EXTRACT: u16 = 81;
     pub const SAMPLED_IMAGE: u16 = 86;
     pub const IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+    pub const IMAGE_FETCH: u16 = 95;
     pub const F_NEGATE: u16 = 127;
     pub const F_ADD: u16 = 129;
     pub const F_SUB: u16 = 131;

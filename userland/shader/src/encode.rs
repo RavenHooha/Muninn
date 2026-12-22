@@ -132,6 +132,8 @@ pub enum Op {
     Tex {
         dst0: u8, dst1: u8, src0: u8, src1: u8, cb: u8, offset: u16,
         dim: TexDim, mask: u8, scalar: bool, nodep: bool, bindless: bool,
+        /// TLD rather than TEX: a fetch at integer coordinates, level 0.
+        fetch: bool,
     },
     /// a * b + c on 32-bit integers.
     IMad { dst: u8, a: Src, b: Src, c: Src, signed: bool },
@@ -143,6 +145,17 @@ pub enum Op {
     /// register `index` (RZ for none), into registers from `dst`: one
     /// word, two, or a 16- or 8-bit value widened. There is no 128-bit LDC.
     Ldc { dst: u8, cb: u8, offset: u16, mem: Mem, index: u8 },
+    /// A 32-bit shift by a register amount. Not wrapped: a shift of 32
+    /// or more gives 0 (or the sign, shifting right signed).
+    ShfR { dst: u8, x: u8, by: u8, right: bool, signed: bool },
+    /// Any function of three sources' bits. `lut` is its truth table
+    /// over a = 0xf0, b = 0xcc, c = 0xaa (NAK's LogicOp3).
+    Lop3 { dst: u8, a: Src, b: Src, c: Src, lut: u8 },
+    /// A 32-bit integer to a 32-bit float, rounded to nearest even.
+    I2F { dst: u8, src: Src, signed: bool },
+    /// A 32-bit float to a 32-bit integer, rounded toward zero, as
+    /// SPIR-V's conversions are.
+    F2I { dst: u8, src: Src, signed: bool },
     Exit,
     Nop,
     /// A place a branch can name; no instruction of its own.
@@ -407,17 +420,17 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(78, 2, rnd as u64);
             e.bit(80, ftz);
         }
-        Op::Tex { dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep, bindless } => {
+        Op::Tex { dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep, bindless, fetch } => {
             e.set(16, 8, dst0 as u64);
             e.set(64, 8, dst1 as u64);
             e.set(24, 8, src0 as u64);
             e.set(32, 8, src1 as u64);
             if bindless {
                 // TEX.B: the handle in a register (NAK's TexRef::Bindless).
-                e.set(0, 12, 0x361);
+                e.set(0, 12, if fetch { 0x367 } else { 0x361 });
                 e.bit(59, true);
             } else {
-                e.set(0, 12, 0xb60);
+                e.set(0, 12, if fetch { 0xb66 } else { 0xb60 });
                 e.set(40, 14, (offset / 4) as u64);
                 e.set(54, 5, cb as u64);
             }
@@ -427,7 +440,12 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(81, 3, PT as u64); // no fault predicate
             e.set(84, 3, 1); // eviction priority: normal
             // 76 offsets, 77 non-divergent, 78 depth compare, 87:89
-            // LOD mode: all zero, implicit LOD.
+            // LOD mode: all zero, implicit LOD. A fetch (NAK OpTld) has
+            // to say its level explicitly: 1, level zero; its 78 is
+            // multisample, off.
+            if fetch {
+                e.set(87, 3, 1);
+            }
             e.bit(90, nodep);
         }
         Op::Shf { dst, x, by, right, signed } => {
@@ -439,6 +457,45 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.bit(75, true);
             e.bit(76, right);
             e.bit(80, right);
+        }
+        Op::ShfR { dst, x, by, right, signed } => {
+            let (low, high) = if right { (Src::Zero, Src::R(x)) } else { (Src::R(x), Src::Zero) };
+            alu(&mut e, 0x019, Some(dst), Some(low), Some(Src::R(by)), Some(high));
+            e.set(73, 2, if right && !signed { 3 } else { 2 });
+            e.bit(75, false); // clamp, not wrap
+            e.bit(76, right);
+            e.bit(80, right);
+        }
+        // NAK sm70_encode.rs OpLop3: 0x012, the table in 79:72, no .PAND,
+        // the predicate result to PT and the predicate input false.
+        Op::Lop3 { dst, a, b, c, lut } => {
+            alu(&mut e, 0x012, Some(dst), Some(a), Some(b), Some(c));
+            e.set(72, 8, lut as u64);
+            e.bit(80, false);
+            e.set(81, 3, PT as u64);
+            e.set(87, 3, PT as u64);
+            e.bit(90, true);
+        }
+        // NAK OpI2F (32-bit): 0x106, the source in the second slot,
+        // signedness 74, sizes as log2 of bytes at 76:75 (dst) and 85:84
+        // (src), rounding 79:78 nearest even.
+        Op::I2F { dst, src, signed } => {
+            alu(&mut e, 0x106, Some(dst), None, Some(src), None);
+            e.bit(74, signed);
+            e.set(75, 2, 2);
+            e.set(78, 2, 0);
+            e.set(84, 2, 2);
+        }
+        // NAK OpF2I (32-bit): 0x105, destination signedness 72, rounding
+        // toward zero (3) at 79:78, no flush-to-zero.
+        Op::F2I { dst, src, signed } => {
+            alu(&mut e, 0x105, Some(dst), None, Some(src), None);
+            e.bit(72, signed);
+            e.set(75, 2, 2);
+            e.bit(77, false);
+            e.set(78, 2, 3);
+            e.bit(80, false);
+            e.set(84, 2, 2);
         }
         Op::IMad { dst, a, b, c, signed } => {
             alu(&mut e, 0x024, Some(dst), Some(a), Some(b), Some(c));
