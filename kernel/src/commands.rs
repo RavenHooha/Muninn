@@ -47,7 +47,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
-    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr] - what the graphics card says about itself", run: gpu_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask] - what the graphics card says about itself; ask puts a question to the running firmware", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
@@ -3245,6 +3245,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
     crate::println!("  PMC_BOOT_0 {:#010x} - {}", card.boot0, card.describe());
 
     match words.first().copied() {
+        Some("ask") => firmware_answers_after_boot(&card),
         Some("read") => {
             let Some(off) = words.get(1).and_then(|w| parse_u32(w)) else {
                 crate::println!("  gpu read <offset>, e.g. gpu read 0x200");
@@ -6882,6 +6883,60 @@ impl FbCarve {
         self.next = at;
         crate::println!("    {} KiB for {} at {:#x}", bytes / 1024, what, at);
         Some(at)
+    }
+}
+
+/// A question for the firmware after boot, through the conversation the
+/// desktop parked.
+///
+/// Until now every call to the firmware happened inside the boot step
+/// that started it, or at poweroff. A program that draws with the card
+/// will need to ask for channels and memory while the desktop runs, so
+/// the first thing to prove is that the conversation can be picked up
+/// mid-session - its cursor intact, the firmware still listening - and
+/// put down again for the next caller.
+///
+/// The question is the cluster mask, asked at boot already: a GA106 has
+/// three, so the answer is known and anything else is a broken pickup.
+fn firmware_answers_after_boot(card: &crate::nvidia::Card) {
+    use crate::gsp::{alloc, control, send};
+    let mut held = DESKTOP_RPC.lock();
+    let Some(rpc) = held.as_mut() else {
+        crate::println!("  nothing is talking to the firmware: the desktop \
+            did not come up on the card this boot, or poweroff has already \
+            said goodbye.");
+        return;
+    };
+    let plan = crate::gsp::shared::plan();
+    let mut call = [0u8; control::BYTES + control::GPC_INFO_BYTES];
+    let params = [0u8; control::GPC_INFO_BYTES];
+    let Some(len) = control::build(&mut call, alloc::OUR_CLIENT,
+                                   alloc::OUR_SUBDEVICE,
+                                   control::GET_FERMI_GPC_INFO, &params) else {
+        crate::println!("  the question would not build.");
+        return;
+    };
+    crate::println!("  asking the running firmware which graphics clusters \
+        are enabled (the boot asked the same; a GA106 has three):");
+    let answered = ask_the_firmware(card, rpc.block_at, &plan, &mut rpc.link,
+                                    rpc.regions_at, rpc.app_version,
+                                    send::GSP_RM_CONTROL, &call[..len], 8000);
+    match answered.as_ref().and_then(|(_, r)| control::answer(r)) {
+        Some((0, p)) if p.len() >= 4 => {
+            let mask = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            crate::println!("  NV_OK: mask {:#x}, {} cluster(s) - {}", mask,
+                mask.count_ones(),
+                if mask.count_ones() == 3 {
+                    "the conversation picks up after boot"
+                } else {
+                    "an answer, but not the card's"
+                });
+        }
+        Some((0, p)) => crate::println!("  NV_OK with {} byte(s) of answer, \
+            too few for the mask.", p.len()),
+        Some((e, _)) => crate::println!("  refused: {:#010x} ({})", e,
+            send::result_name(e)),
+        None => crate::println!("  no answer."),
     }
 }
 
