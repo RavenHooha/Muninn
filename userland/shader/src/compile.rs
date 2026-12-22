@@ -103,6 +103,15 @@ enum Ir {
     Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool, handle: Option<V> },
 }
 
+/// What a SPIR-V boolean is at a branch: known when the compiler made
+/// it (a constant, a specialization constant, a comparison of
+/// constants), or a predicate value, negated or not.
+#[derive(Clone, Copy, Debug)]
+enum Cond {
+    Known(bool),
+    Pred(V, bool),
+}
+
 /// A comparison: float (FSETP) or integer (ISETP, signed or not).
 #[derive(Clone, Copy, Debug)]
 enum Cmp {
@@ -191,13 +200,15 @@ struct Lower<'a> {
     rcp_w: Option<V>,
     /// Control flow: whether the shader has more than one block, the
     /// block being lowered, predicate values and the SPIR-V booleans they
-    /// hold (with their block), the variables a store writes when
-    /// control flow makes a store conditional, whether it demotes, and
-    /// the next label a construct of the compiler's own takes.
+    /// hold (negated or not, with their block; a boolean the compiler
+    /// knows is a value instead, Imm(1) or Imm(0)), the variables a
+    /// store writes when control flow makes a store conditional, whether
+    /// it demotes, and the next label a construct of the compiler's own
+    /// takes.
     has_cf: bool,
     block: usize,
     preds: BTreeSet<V>,
-    bools: BTreeMap<Id, (V, usize)>,
+    bools: BTreeMap<Id, (V, bool, usize)>,
     out_vars: BTreeMap<u16, V>,
     local_vars: BTreeMap<Id, Vec<V>>,
     kills: bool,
@@ -577,8 +588,87 @@ impl Lower<'_> {
             if w.len() >= 3 && !matches!(inst.opcode, op::STORE | op::LABEL | op::RETURN) {
                 self.types.insert(w[2], w[1]);
             }
+            // What specialization (or the shader) made constant is
+            // computed here, not on the card: integer arithmetic,
+            // comparisons, logic, select, conversions. Extracts and
+            // shuffles of constants already come out constant below.
+            if matches!(inst.opcode,
+                op::S_NEGATE | op::I_ADD | op::I_SUB | op::I_MUL | op::U_DIV | op::S_DIV | op::U_MOD
+                | op::S_REM | op::S_MOD | op::SHIFT_RIGHT_LOGICAL..=op::NOT
+                | op::LOGICAL_EQUAL..=op::F_UNORD_GREATER_THAN_EQUAL
+                | op::U_CONVERT | op::S_CONVERT | op::COMPOSITE_INSERT)
+            {
+                if let Some(v) = self.fold(inst) {
+                    self.values.insert(w[2], v);
+                    return Ok(());
+                }
+            }
             match inst.opcode {
                 op::LABEL | op::RETURN => {}
+                // A known boolean with a predicate: and, or, equality
+                // and negation decide or pass the predicate on; two
+                // predicates would need a predicate operation.
+                op::LOGICAL_NOT => match self.cond(w[3])? {
+                    Cond::Pred(p, n) => { self.bools.insert(w[2], (p, !n, self.block)); }
+                    Cond::Known(k) => { self.values.insert(w[2], vec![Val::Imm(!k as u32)]); }
+                },
+                op::LOGICAL_EQUAL..=op::LOGICAL_AND => {
+                    let (k, p, n) = match (self.cond(w[3])?, self.cond(w[4])?) {
+                        (Cond::Known(k), Cond::Pred(p, n)) | (Cond::Pred(p, n), Cond::Known(k)) => (k, p, n),
+                        (Cond::Known(a), Cond::Known(b)) => {
+                            let r = match inst.opcode {
+                                op::LOGICAL_EQUAL => a == b,
+                                op::LOGICAL_NOT_EQUAL => a != b,
+                                op::LOGICAL_OR => a || b,
+                                _ => a && b,
+                            };
+                            self.values.insert(w[2], vec![Val::Imm(r as u32)]);
+                            return Ok(());
+                        }
+                        _ => return Err("a logical operation on two comparisons is not compiled yet".into()),
+                    };
+                    // The answer, or the predicate (negated or not).
+                    let r = match (inst.opcode, k) {
+                        (op::LOGICAL_AND, false) => Some(false),
+                        (op::LOGICAL_OR, true) => Some(true),
+                        (op::LOGICAL_AND | op::LOGICAL_OR, _) => None,
+                        _ => {
+                            // Equal to true, or not equal to false: p.
+                            let same = (inst.opcode == op::LOGICAL_EQUAL) == k;
+                            self.bools.insert(w[2], (p, if same { n } else { !n }, self.block));
+                            return Ok(());
+                        }
+                    };
+                    match r {
+                        Some(r) => { self.values.insert(w[2], vec![Val::Imm(r as u32)]); }
+                        None => { self.bools.insert(w[2], (p, n, self.block)); }
+                    }
+                }
+                // Select on a condition the compiler knows: the operand
+                // it picks (component by component for a vector of
+                // conditions).
+                op::SELECT => {
+                    if self.bools.contains_key(&w[3]) {
+                        return Err("a select on a condition that is not a constant is not compiled yet".into());
+                    }
+                    let c = self.get(w[3]).ok().and_then(|c| c.iter().map(|x| match x {
+                        Val::Imm(b) => Some(*b != 0),
+                        _ => None,
+                    }).collect::<Option<Vec<bool>>>());
+                    let Some(c) = c else {
+                        return Err("a select on a condition that is not a constant is not compiled yet".into());
+                    };
+                    if c.len() == 1 {
+                        self.alias(w[2], if c[0] { w[4] } else { w[5] })?;
+                    } else {
+                        let (a, b) = (self.get(w[4])?, self.get(w[5])?);
+                        if a.len() != c.len() || b.len() != c.len() {
+                            return Err("a select whose condition and operands differ in size".into());
+                        }
+                        let out = (0..c.len()).map(|k| if c[k] { a[k] } else { b[k] }).collect();
+                        self.values.insert(w[2], out);
+                    }
+                }
                 op::VARIABLE => {
                     self.places.insert(w[2], Place::Local(w[2]));
                 }
@@ -707,10 +797,7 @@ impl Lower<'_> {
                     self.values.insert(w[2], out);
                 }
                 op::FUNCTION_CALL => self.call(inst)?,
-                op::COPY_OBJECT => {
-                    let v = self.get(w[3])?;
-                    self.values.insert(w[2], v);
-                }
+                op::COPY_OBJECT => self.alias(w[2], w[3])?,
                 op::DEMOTE => {
                     if self.stage != Stage::Fragment {
                         return Err("demote outside a pixel shader".into());
@@ -772,7 +859,7 @@ impl Lower<'_> {
                     }
                     let p = self.value();
                     self.preds.insert(p);
-                    self.bools.insert(w[2], (p, self.block));
+                    self.bools.insert(w[2], (p, false, self.block));
                     self.ir.push(Ir::SetP { dst: p, a, b, cmp });
                 }
                 op::SAMPLED_IMAGE => {
@@ -1017,8 +1104,17 @@ impl Lower<'_> {
                 }
             }
         }
-        let next_label = |i: usize, skip: &BTreeSet<usize>| -> Option<u32> {
-            let j = (i + 1..n).find(|j| !skip.contains(j))?;
+        // A block is lowered when control can reach it. A branch on a
+        // boolean the compiler knows (a specialization constant, say)
+        // reaches only the side it takes, and what only the other side
+        // reaches is not compiled. Blocks are in structured order, every
+        // edge into a block from before it but a loop's back edge, so by
+        // the time a block's turn comes every edge that could reach it
+        // has been decided - and so is which block is lowered next.
+        let mut reachable = vec![false; n];
+        reachable[0] = true;
+        let next_label = |i: usize, skip: &BTreeSet<usize>, reachable: &[bool]| -> Option<u32> {
+            let j = (i + 1..n).find(|j| !skip.contains(j) && reachable[*j])?;
             Some(entry.get(&blocks[j].0).copied().unwrap_or(blocks[j].0))
         };
         // Whether a construct's blocks only ever leave by its merge.
@@ -1032,8 +1128,14 @@ impl Lower<'_> {
             if skip.contains(&i) {
                 continue;
             }
-            self.block = i;
             let label = blocks[i].0;
+            if !reachable[i] {
+                if stack.iter().any(|x| x.0 == label) {
+                    return Err("a construct whose merge cannot be reached is not compiled yet".into());
+                }
+                continue;
+            }
+            self.block = i;
             if let Some(m) = merge_of(i, op::LOOP_MERGE) {
                 let bar = stack.len() as u8;
                 if bar >= 16 {
@@ -1059,74 +1161,110 @@ impl Lower<'_> {
                 }
             }
             let t = insts.last().unwrap();
-            let next = next_label(i, &skip);
+            // Where this block goes: one block, decided (a branch, or a
+            // branch on a boolean the compiler knows, which is lowered as
+            // exactly a branch to the side it takes), or two on a
+            // predicate.
+            let mut to = None;
+            let mut on = None;
             match t.opcode {
                 op::RETURN => {}
-                op::BRANCH => {
-                    let to = t.words[1];
-                    self.copies(label, to, &blocks[pos[&to]].1)?;
-                    let l = target(i, to);
+                op::BRANCH => to = Some(t.words[1]),
+                _ => {
+                    let (tt, ff) = (t.words[2], t.words[3]);
+                    match self.cond(t.words[1])? {
+                        Cond::Known(k) => {
+                            if let Some((_, negate)) = kill_at.get(&i) {
+                                // A conditional demote decided: demote
+                                // if the demoting side is the one taken,
+                                // and on to the merge either way.
+                                if k != *negate {
+                                    self.kills = true;
+                                    self.ir.push(Ir::Kill { cond: None });
+                                }
+                                to = Some(if *negate { tt } else { ff });
+                            } else {
+                                to = Some(if k { tt } else { ff });
+                            }
+                        }
+                        Cond::Pred(p, n) => {
+                            on = Some((p, n));
+                            for s in [tt, ff] {
+                                reachable[pos[&s]] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(to) = to {
+                reachable[pos[&to]] = true;
+            }
+            let next = next_label(i, &skip, &reachable);
+            if let Some(to) = to {
+                self.copies(label, to, &blocks[pos[&to]].1)?;
+                let l = target(i, to);
+                if next != Some(l) {
+                    self.ir.push(Ir::Bra { to: l, cond: None });
+                }
+            }
+            if let Some((p, pn)) = on {
+                let (tt, ff) = (t.words[2], t.words[3]);
+                if let Some((_, negate)) = kill_at.get(&i) {
+                    // @p KILL (or @!p), then on to the merge.
+                    self.kills = true;
+                    self.ir.push(Ir::Kill { cond: Some((p, *negate != pn)) });
+                    let m = if *negate { tt } else { ff };
+                    self.copies(label, m, &blocks[pos[&m]].1)?;
+                    let l = target(i, m);
                     if next != Some(l) {
                         self.ir.push(Ir::Bra { to: l, cond: None });
                     }
+                    continue;
                 }
-                _ => {
-                    let (c, tt, ff) = (t.words[1], t.words[2], t.words[3]);
-                    let (p, _) = self.pred(c)?;
-                    if let Some((_, negate)) = kill_at.get(&i) {
-                        // @p KILL (or @!p), then on to the merge.
-                        self.kills = true;
-                        self.ir.push(Ir::Kill { cond: Some((p, *negate)) });
-                        let m = if *negate { tt } else { ff };
-                        self.copies(label, m, &blocks[pos[&m]].1)?;
-                        let l = target(i, m);
-                        if next != Some(l) {
-                            self.ir.push(Ir::Bra { to: l, cond: None });
+                if let Some(m) = merge_of(i, op::SELECTION_MERGE) {
+                    // A barrier only where threads meet again from
+                    // several paths, none leaving the construct
+                    // another way (NAK's block_is_merge rule).
+                    if into.get(&m).copied().unwrap_or(0) > 1 && contained(i, m) {
+                        let bar = stack.len() as u8;
+                        if bar >= 16 {
+                            return Err("control flow nested deeper than sixteen".into());
                         }
-                        continue;
+                        let after = self.label();
+                        self.ir.push(Ir::BClear { bar });
+                        self.ir.push(Ir::BSsy { bar, to: after });
+                        stack.push((m, bar, after));
                     }
-                    if let Some(m) = merge_of(i, op::SELECTION_MERGE) {
-                        // A barrier only where threads meet again from
-                        // several paths, none leaving the construct
-                        // another way (NAK's block_is_merge rule).
-                        if into.get(&m).copied().unwrap_or(0) > 1 && contained(i, m) {
-                            let bar = stack.len() as u8;
-                            if bar >= 16 {
-                                return Err("control flow nested deeper than sixteen".into());
-                            }
-                            let after = self.label();
-                            self.ir.push(Ir::BClear { bar });
-                            self.ir.push(Ir::BSsy { bar, to: after });
-                            stack.push((m, bar, after));
-                        }
-                    }
-                    let (lt, lf) = (target(i, tt), target(i, ff));
-                    let ct = self.edge(label, tt, &blocks[pos[&tt]].1)?;
-                    let cf = self.edge(label, ff, &blocks[pos[&ff]].1)?;
-                    if ct.is_empty() && cf.is_empty() {
-                        if next == Some(lt) {
-                            self.ir.push(Ir::Bra { to: lf, cond: Some((p, true)) });
-                        } else if next == Some(lf) {
-                            self.ir.push(Ir::Bra { to: lt, cond: Some((p, false)) });
-                        } else {
-                            self.ir.push(Ir::Bra { to: lt, cond: Some((p, false)) });
-                            self.ir.push(Ir::Bra { to: lf, cond: None });
-                        }
+                }
+                let (lt, lf) = (target(i, tt), target(i, ff));
+                let ct = self.edge(label, tt, &blocks[pos[&tt]].1)?;
+                let cf = self.edge(label, ff, &blocks[pos[&ff]].1)?;
+                // Taken on true: @p (@!p if the boolean is p's
+                // negation); on false the other way.
+                let (yes, no) = (Some((p, pn)), Some((p, !pn)));
+                if ct.is_empty() && cf.is_empty() {
+                    if next == Some(lt) {
+                        self.ir.push(Ir::Bra { to: lf, cond: no });
+                    } else if next == Some(lf) {
+                        self.ir.push(Ir::Bra { to: lt, cond: yes });
                     } else {
-                        // Each edge's phi copies on its own path.
-                        let split = self.label();
-                        self.ir.push(Ir::Bra { to: split, cond: Some((p, false)) });
-                        if !cf.is_empty() {
-                            self.ir.push(Ir::Copy { moves: cf });
-                        }
+                        self.ir.push(Ir::Bra { to: lt, cond: yes });
                         self.ir.push(Ir::Bra { to: lf, cond: None });
-                        self.ir.push(Ir::Label(split));
-                        if !ct.is_empty() {
-                            self.ir.push(Ir::Copy { moves: ct });
-                        }
-                        if next != Some(lt) {
-                            self.ir.push(Ir::Bra { to: lt, cond: None });
-                        }
+                    }
+                } else {
+                    // Each edge's phi copies on its own path.
+                    let split = self.label();
+                    self.ir.push(Ir::Bra { to: split, cond: yes });
+                    if !cf.is_empty() {
+                        self.ir.push(Ir::Copy { moves: cf });
+                    }
+                    self.ir.push(Ir::Bra { to: lf, cond: None });
+                    self.ir.push(Ir::Label(split));
+                    if !ct.is_empty() {
+                        self.ir.push(Ir::Copy { moves: ct });
+                    }
+                    if next != Some(lt) {
+                        self.ir.push(Ir::Bra { to: lt, cond: None });
                     }
                 }
             }
@@ -1142,13 +1280,57 @@ impl Lower<'_> {
         self.next_label
     }
 
-    /// The predicate holding a SPIR-V boolean, in the block that made it.
+    /// The predicate holding a SPIR-V boolean, in the block that made
+    /// it, and whether the boolean is its negation.
     fn pred(&self, id: Id) -> Result<(V, bool), String> {
-        let (p, b) = *self.bools.get(&id).ok_or("a condition that is not a comparison")?;
+        let (p, n, b) = *self.bools.get(&id).ok_or("a condition that is not a comparison")?;
         if b != self.block {
             return Err("a boolean used outside the block that made it is not compiled yet".into());
         }
-        Ok((p, false))
+        Ok((p, n))
+    }
+
+    /// A SPIR-V boolean as a condition: a predicate, or a value the
+    /// compiler knows. Anything else - a boolean loaded from a variable,
+    /// say - is refused.
+    fn cond(&self, id: Id) -> Result<Cond, String> {
+        if self.bools.contains_key(&id) {
+            let (p, n) = self.pred(id)?;
+            return Ok(Cond::Pred(p, n));
+        }
+        match self.get(id).ok().as_deref() {
+            Some([Val::Imm(b)]) => Ok(Cond::Known(*b != 0)),
+            _ => Err("a condition that is neither a comparison nor a constant".into()),
+        }
+    }
+
+    /// `dst` is `src`: the same values, or the same predicate.
+    fn alias(&mut self, dst: Id, src: Id) -> Result<(), String> {
+        if let Some(b) = self.bools.get(&src).copied() {
+            self.bools.insert(dst, b);
+        } else {
+            let v = self.get(src)?;
+            self.values.insert(dst, v);
+        }
+        Ok(())
+    }
+
+    /// An operation whose operands all came out constant, folded into
+    /// its constant result (spirv::Module::fold), if it is one folded.
+    fn fold(&self, inst: &Inst) -> Option<Vec<Val>> {
+        let w = &inst.words;
+        let look = |id: Id| -> Option<(Id, Vec<u32>)> {
+            let v = self.get(id).ok()?;
+            let bits = v.iter().map(|x| match x {
+                Val::Imm(b) => Some(*b),
+                _ => None,
+            }).collect::<Option<Vec<u32>>>()?;
+            Some((self.type_of(id).ok()?, bits))
+        };
+        match self.m.fold(inst.opcode, *w.get(1)?, w.get(3..)?, &look) {
+            spirv::Fold::Done(bits) => Some(bits.into_iter().map(Val::Imm).collect()),
+            _ => None,
+        }
     }
 
     /// The copies an edge `from` -> `to` makes into `to`'s phis.
@@ -2441,7 +2623,17 @@ pub fn compile(words: &[u32]) -> Result<Compiled, String> {
 
 /// SPIR-V words to what the card runs, descriptors where `bind` says.
 pub fn compile_with(words: &[u32], bind: Bindings<'_>) -> Result<Compiled, String> {
-    let m = spirv::parse(words)?;
+    compile_specialized(words, bind, &[])
+}
+
+/// SPIR-V words to what the card runs, descriptors where `bind` says
+/// and specialization constants as `spec` sets them: (SpecId, value),
+/// the value a VkSpecializationMapEntry's bytes read little-endian and
+/// zero-extended (a boolean is true if not zero). What the constants
+/// decide is folded: comparisons and logic on them, selects on them,
+/// branches on them - the side not taken is not compiled at all.
+pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)]) -> Result<Compiled, String> {
+    let m = spirv::parse_specialized(words, spec)?;
     let stage = match m.model {
         spirv::MODEL_VERTEX => Stage::Vertex,
         spirv::MODEL_FRAGMENT => Stage::Fragment,
