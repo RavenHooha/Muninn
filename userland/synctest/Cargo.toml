@@ -1,0 +1,15 @@
+[package]
+name = "synctest"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "synctest"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

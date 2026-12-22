@@ -278,6 +278,27 @@ pub const SYS_GPU: u64 = 54;
 /// programs assumed three gigahertz - and on the laptop, whose counter
 /// runs about ten percent faster, every Windows timer ran fast with it.
 pub const SYS_CLOCK_HZ: u64 = 55;
+/// `address(size, at, value)` - sleep while a word of memory holds a
+/// value; `address(0, at)` - wake everything sleeping on it.
+///
+/// What `WaitOnAddress` and `WakeByAddress*` are, and so what every
+/// critical section, slim reader/writer lock, condition variable, event
+/// and semaphore in `kernel32` waits through. They polled: a waiter
+/// yielded and looked again, so a program with six threads parked on
+/// condition variables - which is DXVK at rest - kept the core busy
+/// handing it round six threads with nothing to do.
+///
+/// `size` is 1, 2, 4 or 8, and the word must be aligned to it. The
+/// sleep is armed before the word is read, so a wake that lands between
+/// the read and the sleep cancels the sleep rather than being lost. It
+/// returns after a wake, or after the scheduler's one-millisecond
+/// backstop; either way the caller reads the word again and decides,
+/// which is also how a timeout is kept - ring 3 holds the deadline.
+/// Returns 1 if the word already differed, 0 if it slept.
+///
+/// Numbered well clear of the last call so that a call added on another
+/// branch at 56 does not collide with this one.
+pub const SYS_ADDRESS: u64 = 60;
 /// What a non-blocking receive returns when there is nothing yet.
 pub const WOULD_BLOCK: u64 = u64::MAX - 1;
 
@@ -480,6 +501,7 @@ extern "C" fn dispatch(r: &mut Regs) {
         }
         SYS_ALLOC => crate::user::alloc(r.rdi),
         SYS_UPTIME => crate::time::cycles(),
+        SYS_ADDRESS => address_wait(r.rdi, r.rsi, r.rdx),
         SYS_CLOCK_HZ => match crate::time::hz() {
             0 => 3_000_000_000,
             hz => hz,
@@ -1475,6 +1497,40 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
         },
         _ => 0,
     }
+}
+
+/// `SYS_ADDRESS`: sleep while a word holds a value, or wake whoever is.
+///
+/// The read happens after `arm`, not before. A thread releasing a lock
+/// writes the word and then wakes; if this read the word first and armed
+/// second, a release landing between the two would wake nobody and the
+/// waiter would sleep on a lock that was already free - until the
+/// backstop, a millisecond later, on every contended acquire.
+fn address_wait(size: u64, at: u64, value: u64) -> u64 {
+    if size == 0 {
+        crate::thread::wake(crate::thread::Wait::Address(at));
+        return 0;
+    }
+    if !matches!(size, 1 | 2 | 4 | 8) || at % size != 0 || !crate::user::readable(at, size) {
+        return REFUSED;
+    }
+    let read = || unsafe {
+        match size {
+            1 => core::ptr::read_volatile(at as *const u8) as u64,
+            2 => core::ptr::read_volatile(at as *const u16) as u64,
+            4 => core::ptr::read_volatile(at as *const u32) as u64,
+            _ => core::ptr::read_volatile(at as *const u64),
+        }
+    };
+    let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
+    crate::thread::arm(crate::thread::Wait::Address(at));
+    if read() != value & mask {
+        crate::thread::disarm();
+        return 1;
+    }
+    crate::thread::sleep();
+    crate::thread::disarm();
+    0
 }
 
 /// A program's line for the log. Trailing line ends are dropped; the

@@ -32,6 +32,9 @@
 
 use core::ffi::c_void;
 
+// The Universal CRT's additions, in a file of their own - see its top.
+mod ucrt;
+
 /// A symbol the Microsoft linker demands as soon as a translation unit
 /// mentions a float, and whose value nothing ever reads. It exists so
 /// the linker can tell that floating point is in use and pull in the
@@ -504,8 +507,20 @@ pub extern "C" fn toupper(c: i32) -> i32 {
 /// Shared by every `strto*`: skips space, takes a sign, works out the
 /// base, and accumulates. Written once because four functions differ
 /// only in what they do with the result.
-unsafe fn parse(s: *const u8, end: *mut *mut u8, mut base: i32) -> (bool, u64, usize) {
+unsafe fn parse(s: *const u8, end: *mut *mut u8, base: i32) -> (bool, u64, usize) {
     unsafe {
+        let (negative, value, used, _) = parse_full(s, end, base);
+        (negative, value, used)
+    }
+}
+
+/// `parse`, and whether the digits overflowed sixty-four bits. The
+/// value is the wrapped one either way; `strtoll` and `strtoull` are
+/// the callers that saturate and set `ERANGE`, as the standard has them
+/// do, and they need to know.
+unsafe fn parse_full(s: *const u8, end: *mut *mut u8, mut base: i32) -> (bool, u64, usize, bool) {
+    unsafe {
+        let mut overflowed = false;
         let mut i = 0usize;
         while isspace(*s.add(i) as i32) != 0 {
             i += 1;
@@ -550,7 +565,13 @@ unsafe fn parse(s: *const u8, end: *mut *mut u8, mut base: i32) -> (bool, u64, u
             if digit >= base {
                 break;
             }
-            value = value.wrapping_mul(base as u64).wrapping_add(digit as u64);
+            match value.checked_mul(base as u64).and_then(|v| v.checked_add(digit as u64)) {
+                Some(v) => value = v,
+                None => {
+                    overflowed = true;
+                    value = value.wrapping_mul(base as u64).wrapping_add(digit as u64);
+                }
+            }
             any = true;
             i += 1;
         }
@@ -560,7 +581,7 @@ unsafe fn parse(s: *const u8, end: *mut *mut u8, mut base: i32) -> (bool, u64, u
             // "the value was zero".
             *end = if any { s.add(i) as *mut u8 } else { s as *mut u8 };
         }
-        (negative, value, if any { i } else { 0 })
+        (negative, value, if any { i } else { 0 }, overflowed)
     }
 }
 
@@ -1893,7 +1914,85 @@ fn float_digits(value: f64, precision: usize, into: &mut [u8; 64]) -> usize {
     n
 }
 
-unsafe fn format(out: &mut Out, fmt: *const u8, mut args: Args) -> i32 {
+unsafe fn format(out: &mut Out, fmt: *const u8, args: Args) -> i32 {
+    unsafe { format_as(out, fmt, args, false) }
+}
+
+/// Whether a `%s` or `%c` takes a wide argument.
+///
+/// Microsoft's rules, which the C standard only half agrees with. An `l`
+/// (or Microsoft's own `w`) always means wide and an `h` always means
+/// narrow. Without either, the lower-case letter means the function's
+/// own width and the upper-case `S` and `C` mean the other one - so in
+/// `printf` `%S` is a wide string, and in a legacy `wprintf` `%s` is.
+/// `wide_default` is that "function's own width", and it is true only
+/// for a wide format being read with the UCRT's legacy-wide option; in
+/// standard mode a wide format's `%s` is narrow, as C says.
+fn takes_wide(conversion: u8, size: Width, wide_default: bool) -> bool {
+    match size {
+        Width::Long => true,
+        Width::Short => false,
+        _ => conversion.is_ascii_uppercase() != wide_default,
+    }
+}
+
+/// One code point as UTF-8, returned as the number of bytes used.
+///
+/// Wide text leaves the formatter as UTF-8 whatever it is going into:
+/// a narrow buffer gets it as is, and the wide entry points decode it
+/// back, so a wide string printed through `swprintf` survives the trip
+/// unchanged.
+fn utf8(cp: u32, into: &mut [u8; 4]) -> usize {
+    if cp < 0x80 {
+        into[0] = cp as u8;
+        1
+    } else if cp < 0x800 {
+        into[0] = 0xC0 | (cp >> 6) as u8;
+        into[1] = 0x80 | (cp & 0x3F) as u8;
+        2
+    } else if cp < 0x1_0000 {
+        into[0] = 0xE0 | (cp >> 12) as u8;
+        into[1] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+        into[2] = 0x80 | (cp & 0x3F) as u8;
+        3
+    } else {
+        into[0] = 0xF0 | (cp >> 18) as u8;
+        into[1] = 0x80 | ((cp >> 12) & 0x3F) as u8;
+        into[2] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+        into[3] = 0x80 | (cp & 0x3F) as u8;
+        4
+    }
+}
+
+/// `n` UTF-16 units from `s`, out as UTF-8. A surrogate pair becomes the
+/// one code point it encodes; a surrogate on its own is passed through
+/// as its own value, which is what a lenient decoder does with it rather
+/// than dropping text a program will later go looking for.
+unsafe fn emit_wide(out: &mut Out, s: *const u16, n: usize) {
+    unsafe {
+        let mut k = 0;
+        while k < n {
+            let u = *s.add(k) as u32;
+            k += 1;
+            let mut cp = u;
+            if (0xD800..0xDC00).contains(&u) && k < n {
+                let low = *s.add(k) as u32;
+                if (0xDC00..0xE000).contains(&low) {
+                    cp = 0x1_0000 + ((u - 0xD800) << 10) + (low - 0xDC00);
+                    k += 1;
+                }
+            }
+            let mut b = [0u8; 4];
+            let used = utf8(cp, &mut b);
+            out.bytes(&b[..used]);
+        }
+    }
+}
+
+/// The formatter proper. `wide_default` is whether a bare `%s` and `%c`
+/// take wide arguments - see `takes_wide`; it is false for everything
+/// narrow.
+unsafe fn format_as(out: &mut Out, fmt: *const u8, mut args: Args, wide_default: bool) -> i32 {
     unsafe {
         let mut i = 0usize;
         loop {
@@ -1990,6 +2089,12 @@ unsafe fn format(out: &mut Out, fmt: *const u8, mut args: Args) -> i32 {
                         size = Width::Size;
                         i += 1;
                     }
+                    // Microsoft's "wide", which only `s` and `c` care
+                    // about and which means the same as `l` to them.
+                    b'w' => {
+                        size = Width::Long;
+                        i += 1;
+                    }
                     b'j' | b't' => {
                         size = Width::LongLong;
                         i += 1;
@@ -2012,18 +2117,45 @@ unsafe fn format(out: &mut Out, fmt: *const u8, mut args: Args) -> i32 {
 
             let mut buf = [0u8; 24];
             match conversion {
-                b'c' => {
-                    let ch = args.word() as u8;
+                b'c' | b'C' => {
+                    let raw = args.word();
                     let span = 1;
                     if !left {
                         out.pad(b' ', width.saturating_sub(span));
                     }
-                    out.byte(ch);
+                    if takes_wide(conversion, size, wide_default) {
+                        // A `wint_t`, sixteen bits here, as UTF-8.
+                        let unit = raw as u16;
+                        emit_wide(out, &unit, 1);
+                    } else {
+                        out.byte(raw as u8);
+                    }
                     if left {
                         out.pad(b' ', width.saturating_sub(span));
                     }
                 }
-                b's' => {
+                b's' | b'S' if takes_wide(conversion, size, wide_default) => {
+                    // Width and precision count UTF-16 units of the
+                    // argument, not bytes of what it becomes. Exact for
+                    // ASCII, which is all this kernel can display, and
+                    // the only reading under which a precision cannot
+                    // cut a character in half.
+                    let p = args.word() as *const u16;
+                    const NULL_TEXT: [u16; 6] = [40, 110, 117, 108, 108, 41]; // "(null)"
+                    let (s, mut n) =
+                        if p.is_null() { (NULL_TEXT.as_ptr(), 6) } else { (p, wcslen(p)) };
+                    if let Some(limit) = precision {
+                        n = n.min(limit);
+                    }
+                    if !left {
+                        out.pad(b' ', width.saturating_sub(n));
+                    }
+                    emit_wide(out, s, n);
+                    if left {
+                        out.pad(b' ', width.saturating_sub(n));
+                    }
+                }
+                b's' | b'S' => {
                     let p = args.word() as *const u8;
                     let s = if p.is_null() { b"(null)".as_ptr() } else { p };
                     let mut n = len(s);
@@ -2044,10 +2176,14 @@ unsafe fn format(out: &mut Out, fmt: *const u8, mut args: Args) -> i32 {
                 }
                 b'd' | b'i' => {
                     let raw = args.word();
+                    // `long` is thirty-two bits on Windows, so `%ld`
+                    // reads four bytes like `%d`. Reading eight took
+                    // whatever the upper half of the slot held - the
+                    // same garbage the width comment above is about.
                     let v = match size {
                         Width::Char => raw as i8 as i64,
                         Width::Short => raw as i16 as i64,
-                        Width::Int => raw as i32 as i64,
+                        Width::Int | Width::Long => raw as i32 as i64,
                         _ => raw as i64,
                     };
                     let negative = v < 0;
@@ -2069,7 +2205,7 @@ unsafe fn format(out: &mut Out, fmt: *const u8, mut args: Args) -> i32 {
                     let v = match size {
                         Width::Char => raw as u8 as u64,
                         Width::Short => raw as u16 as u64,
-                        Width::Int => raw as u32 as u64,
+                        Width::Int | Width::Long => raw as u32 as u64,
                         _ => raw,
                     };
                     let (base, upper) = match conversion {
@@ -2398,12 +2534,6 @@ unsafe fn free_slot() -> Option<*mut FileHandle> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fopen(name: *const u8, mode: *const u8) -> *mut FileHandle {
     unsafe {
-        let wants_write = !strpbrk(mode, b"wa+\0".as_ptr()).is_null();
-        let appending = !strchr(mode, b'a' as i32).is_null();
-        let Some(f) = free_slot() else {
-            return failed(ENOMEM, core::ptr::null_mut());
-        };
-
         // Widened a byte at a time. The shim takes wide names because
         // that is what the Windows call takes; nothing above ASCII
         // survives either way on a kernel with 128 glyphs.
@@ -2412,13 +2542,27 @@ pub unsafe extern "C" fn fopen(name: *const u8, mode: *const u8) -> *mut FileHan
         for i in 0..n {
             wide[i] = *name.add(i) as u16;
         }
+        open_stream(wide.as_ptr(), mode)
+    }
+}
+
+/// `fopen` once the name is wide, which is where `_wfopen` joins it -
+/// a wide name goes to `CreateFileW` as it is rather than being narrowed
+/// only to be widened again.
+unsafe fn open_stream(wide: *const u16, mode: *const u8) -> *mut FileHandle {
+    unsafe {
+        let wants_write = !strpbrk(mode, b"wa+\0".as_ptr()).is_null();
+        let appending = !strchr(mode, b'a' as i32).is_null();
+        let Some(f) = free_slot() else {
+            return failed(ENOMEM, core::ptr::null_mut());
+        };
         const GENERIC_READ: u32 = 0x8000_0000;
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const CREATE_ALWAYS: u32 = 2;
         const OPEN_EXISTING: u32 = 3;
         const OPEN_ALWAYS: u32 = 4;
         let handle = CreateFileW(
-            wide.as_ptr(),
+            wide,
             if wants_write { GENERIC_READ | GENERIC_WRITE } else { GENERIC_READ },
             1,
             core::ptr::null_mut(),
@@ -2515,9 +2659,13 @@ pub unsafe extern "C" fn fwrite(from: *const u8, size: usize, count: usize, f: *
         if f.is_null() || size == 0 {
             return 0;
         }
+        // Locked for the whole call, so one `fwrite` is not interleaved
+        // byte by byte with another thread's.
+        ucrt::_lock_file(f);
         for i in 0..size * count {
             file_write_byte(f, *from.add(i));
         }
+        ucrt::_unlock_file(f);
         if (*f).flag & FLAG_ERROR != 0 { 0 } else { count }
     }
 }
@@ -2569,9 +2717,11 @@ pub unsafe extern "C" fn putchar(c: i32) -> i32 {
 pub unsafe extern "C" fn fputs(s: *const u8, f: *mut FileHandle) -> i32 {
     unsafe {
         let n = len(s);
+        ucrt::_lock_file(f);
         for i in 0..n {
             file_write_byte(f, *s.add(i));
         }
+        ucrt::_unlock_file(f);
         0
     }
 }
@@ -2710,7 +2860,10 @@ pub unsafe extern "C" fn vfprintf(f: *mut FileHandle, fmt: *const u8, args: *con
             total: 0,
             file: Some(f),
         };
-        format(&mut out, fmt, Args(args))
+        ucrt::_lock_file(f);
+        let n = format(&mut out, fmt, Args(args));
+        ucrt::_unlock_file(f);
+        n
     }
 }
 
@@ -3650,8 +3803,17 @@ pub extern "C" fn strerror(number: i32) -> *const u8 {
     }
 }
 
-/// A locale with nothing in it but the decimal point, which is the one
-/// field a program formatting a number actually reads.
+/// `struct lconv`, the "C" locale's, in the full layout the UCRT header
+/// declares.
+///
+/// It was the first five fields only, which is all a program formatting
+/// a number reads - until one reads a sixth. `localeconv` hands out a
+/// pointer to the whole structure, so a program asking for
+/// `mon_thousands_sep` or `frac_digits` read past the end of this one
+/// into whatever static followed it. Every field is here now, with the
+/// values the standard gives the "C" locale: "." for the decimal point,
+/// empty strings for the rest, and `CHAR_MAX` - "not available" - for
+/// every number. The wide copies at the end are the UCRT's additions.
 #[repr(C)]
 pub struct Lconv {
     pub decimal_point: *const u8,
@@ -3659,27 +3821,88 @@ pub struct Lconv {
     pub grouping: *const u8,
     pub int_curr_symbol: *const u8,
     pub currency_symbol: *const u8,
+    pub mon_decimal_point: *const u8,
+    pub mon_thousands_sep: *const u8,
+    pub mon_grouping: *const u8,
+    pub positive_sign: *const u8,
+    pub negative_sign: *const u8,
+    pub int_frac_digits: u8,
+    pub frac_digits: u8,
+    pub p_cs_precedes: u8,
+    pub p_sep_by_space: u8,
+    pub n_cs_precedes: u8,
+    pub n_sep_by_space: u8,
+    pub p_sign_posn: u8,
+    pub n_sign_posn: u8,
+    pub w_decimal_point: *const u16,
+    pub w_thousands_sep: *const u16,
+    pub w_int_curr_symbol: *const u16,
+    pub w_currency_symbol: *const u16,
+    pub w_mon_decimal_point: *const u16,
+    pub w_mon_thousands_sep: *const u16,
+    pub w_positive_sign: *const u16,
+    pub w_negative_sign: *const u16,
 }
 
 static EMPTY: [u8; 1] = [0];
 static POINT: [u8; 2] = [b'.', 0];
+static WIDE_EMPTY: [u16; 1] = [0];
+static WIDE_POINT: [u16; 2] = [b'.' as u16, 0];
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn localeconv() -> *mut Lconv {
+    // `CHAR_MAX`: the standard's "this locale does not say".
+    const UNSAID: u8 = 127;
     static mut LOCALE: Lconv = Lconv {
         decimal_point: core::ptr::null(),
         thousands_sep: core::ptr::null(),
         grouping: core::ptr::null(),
         int_curr_symbol: core::ptr::null(),
         currency_symbol: core::ptr::null(),
+        mon_decimal_point: core::ptr::null(),
+        mon_thousands_sep: core::ptr::null(),
+        mon_grouping: core::ptr::null(),
+        positive_sign: core::ptr::null(),
+        negative_sign: core::ptr::null(),
+        int_frac_digits: UNSAID,
+        frac_digits: UNSAID,
+        p_cs_precedes: UNSAID,
+        p_sep_by_space: UNSAID,
+        n_cs_precedes: UNSAID,
+        n_sep_by_space: UNSAID,
+        p_sign_posn: UNSAID,
+        n_sign_posn: UNSAID,
+        w_decimal_point: core::ptr::null(),
+        w_thousands_sep: core::ptr::null(),
+        w_int_curr_symbol: core::ptr::null(),
+        w_currency_symbol: core::ptr::null(),
+        w_mon_decimal_point: core::ptr::null(),
+        w_mon_thousands_sep: core::ptr::null(),
+        w_positive_sign: core::ptr::null(),
+        w_negative_sign: core::ptr::null(),
     };
     unsafe {
         let p = &raw mut LOCALE;
+        let e = EMPTY.as_ptr();
+        let we = WIDE_EMPTY.as_ptr();
         (*p).decimal_point = POINT.as_ptr();
-        (*p).thousands_sep = EMPTY.as_ptr();
-        (*p).grouping = EMPTY.as_ptr();
-        (*p).int_curr_symbol = EMPTY.as_ptr();
-        (*p).currency_symbol = EMPTY.as_ptr();
+        (*p).thousands_sep = e;
+        (*p).grouping = e;
+        (*p).int_curr_symbol = e;
+        (*p).currency_symbol = e;
+        (*p).mon_decimal_point = e;
+        (*p).mon_thousands_sep = e;
+        (*p).mon_grouping = e;
+        (*p).positive_sign = e;
+        (*p).negative_sign = e;
+        (*p).w_decimal_point = WIDE_POINT.as_ptr();
+        (*p).w_thousands_sep = we;
+        (*p).w_int_curr_symbol = we;
+        (*p).w_currency_symbol = we;
+        (*p).w_mon_decimal_point = we;
+        (*p).w_mon_thousands_sep = we;
+        (*p).w_positive_sign = we;
+        (*p).w_negative_sign = we;
         p
     }
 }

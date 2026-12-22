@@ -120,6 +120,27 @@ WANTED = [
     "SetCurrentDirectoryW", "SetEnvironmentVariableW", "SetStdHandle", "SizeofResource",
     "UnhandledExceptionFilter", "WaitNamedPipeA",
     "InitializeCriticalSectionEx", "LCMapStringEx", "LocaleNameToLCID", "SetDefaultDllDirectories",
+    # The locks and waitable objects DXVK uses, 2026-12-22 (sync.rs).
+    "InitializeSRWLock", "TryAcquireSRWLockExclusive",
+    "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+    "TryAcquireSRWLockShared", "AcquireSRWLockShared",
+    "ReleaseSRWLockShared", "InitializeConditionVariable",
+    "SleepConditionVariableSRW", "SleepConditionVariableCS",
+    "WakeConditionVariable", "WakeAllConditionVariable",
+    "WaitForMultipleObjectsEx", "CreateEventW", "CreateEventExW",
+    "CreateSemaphoreA", "CreateSemaphoreW", "CreateSemaphoreExW",
+    "ReleaseSemaphore", "CreateMutexW",
+    # And the rest of what DXVK imports, plus the setupapi, version and
+    # ntdll names that resolve here by name (wanted_by_dxvk.rs).
+    "GetModuleHandleExA", "GetTickCount64", "GetThreadPriority",
+    "SetThreadPriority", "ResumeThread", "SuspendThread",
+    "GetThreadContext", "SetThreadContext", "SetProcessAffinityMask",
+    "ProcessIdToSessionId", "OutputDebugStringA", "CreateDirectoryW",
+    "DeleteFileW", "GetTempPathW", "GetTempFileNameW",
+    "RtlDllShutdownInProgress", "SetupDiGetClassDevsW",
+    "SetupDiEnumDeviceInterfaces", "SetupDiGetDeviceInterfaceDetailW",
+    "SetupDiOpenDevRegKey", "SetupDiDestroyDeviceInfoList",
+    "GetFileVersionInfoSizeA", "GetFileVersionInfoA", "VerQueryValueA",
 ]
 
 TABLE_AT = 0

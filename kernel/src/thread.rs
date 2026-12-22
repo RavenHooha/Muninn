@@ -749,6 +749,16 @@ pub enum Wait {
     /// lost wakes are both absorbed by that design plus the sleep
     /// backstop.
     Gpu,
+    /// A word of a program's memory to change, named by its address.
+    ///
+    /// What `WaitOnAddress` is, and what every lock and condition
+    /// variable in `kernel32` is built on: a thread that finds a lock
+    /// taken sleeps here, and the thread that releases it wakes whoever
+    /// named the same address. The waiter re-reads the word on waking,
+    /// so memory stays the authority - which is why two processes that
+    /// happen to use the same virtual address costing each other a
+    /// spurious wake is harmless rather than wrong.
+    Address(u64),
     /// A moment, as a reading of the cycle counter. The only wait that
     /// needs no waker - the scheduler compares the clock.
     Until(u64),
@@ -771,6 +781,7 @@ impl Wait {
             Wait::Disk(n) => (4, n as u64),
             Wait::Until(_) => (5, 0),
             Wait::Gpu => (6, 0),
+            Wait::Address(at) => (7, at),
         };
         (tag << 56) | (subject & 0x00FF_FFFF_FFFF_FFFF)
     }

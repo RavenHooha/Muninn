@@ -14,6 +14,7 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -683,6 +684,76 @@ pub extern "win64" fn RegFlushKey(_key: usize) -> i32 {
     request.path = empty.as_ptr() as u64;
     unsafe { call(SYS_REGISTRY, 9, &raw mut request as u64, 0) };
     ERROR_SUCCESS
+}
+
+/// A request to be told when a key changes.
+///
+/// The tree is the machine's, so a key can change under a program: the
+/// program itself, another program, or the shell's `reg` command can
+/// write it. What is missing is the telling - the kernel keeps no list
+/// of watchers and signals no event when it writes. So an asynchronous
+/// request is accepted and its event is simply never set, which a
+/// program sees exactly as it sees a key nobody touched; the cost is
+/// that a change made elsewhere is noticed only when the program next
+/// reads the key on its own. DXVK's DXGI asks this of
+/// `HKCU\Software\Wine\VR`, the key Wine's OpenVR bridge publishes its
+/// state under; that key does not exist here, so the open before it
+/// fails and DXVK carries on without VR - but if it is ever reached, an
+/// accepted request that never fires is the answer that lets it go on.
+///
+/// A synchronous request would wait until a change that will never be
+/// reported, which is a hang, not an answer: it is refused with
+/// ERROR_NOT_SUPPORTED instead. An asynchronous one with no event to
+/// set is a bad parameter, as on Windows.
+#[unsafe(no_mangle)]
+pub extern "win64" fn RegNotifyChangeKeyValue(
+    key: usize, _subtree: i32, _filter: u32, event: *mut c_void, asynchronous: i32,
+) -> i32 {
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    if root_of(key).is_none() {
+        let which = key.wrapping_sub(0x100);
+        if which >= PATHS || !unsafe { TAKEN[which] } {
+            return ERROR_INVALID_HANDLE;
+        }
+    }
+    if asynchronous == 0 {
+        return ERROR_NOT_SUPPORTED as i32;
+    }
+    if event.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    ERROR_SUCCESS
+}
+
+// ---- locally unique identifiers --------------------------------------
+
+/// The next LUID to hand out. Low values are spoken for - 0x3E7 is the
+/// SYSTEM logon session, 0x3E4 to 0x3E6 the network, local and anonymous
+/// ones - so this starts well clear of them.
+static NEXT_LUID: AtomicU64 = AtomicU64::new(0x1_0000);
+
+/// A 64-bit value no other call in this process will return: a counter.
+/// `LUID` is a `DWORD LowPart` followed by a `LONG HighPart`.
+///
+/// Windows makes these unique across the whole machine until it
+/// restarts; this library's counter is per process, because each
+/// process loads its own copy of it. Nothing here compares a LUID across
+/// processes - the calls that would carry one between them, the D3DKMT
+/// adapter and sharing calls in `gdi32`, are refused - so within one
+/// process, where DXVK uses it as an adapter's identity, it is as good
+/// as the real thing.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn AllocateLocallyUniqueId(out: *mut u32) -> i32 {
+    if out.is_null() {
+        unsafe { SetLastError(998) };  // ERROR_NOACCESS
+        return 0;
+    }
+    let value = NEXT_LUID.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        out.write_unaligned(value as u32);
+        (out.add(1) as *mut i32).write_unaligned((value >> 32) as i32);
+    }
+    1
 }
 
 // ---- what the compiler assumes exists --------------------------------
