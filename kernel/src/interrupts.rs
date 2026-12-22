@@ -554,6 +554,14 @@ fn user_fault_returns(what: &str, vector: u8, f: *mut Frame) {
                   x86_64::registers::control::Cr2::read_raw(),
                   frame.rip, frame.cs & 3);
     if frame.cs & 3 == 3 && crate::user::running() {
+        // An import nothing provides, called. Before the program's own
+        // handlers, because this is not a fault the program made: it is
+        // the loader saying "not implemented", and a handler that
+        // swallowed it would turn the clearest report this system can
+        // make into a program that carries on without a function.
+        if vector == 14 {
+            unimported(f);
+        }
         // The program first, if it asked for the chance. Only when it
         // did not, or could not be given it, is any of this printed -
         // a caught exception is not a fault report, it is a program
@@ -632,6 +640,55 @@ fn user_fault_returns(what: &str, vector: u8, f: *mut Frame) {
         }
         unsafe { crate::user::kill(what) }
     }
+}
+
+/// Stops a program that called an import the loader bound to a trap
+/// (see `user::PE_TRAPS`), naming the import and its caller. Returns
+/// only when the fault was not one of those.
+fn unimported(f: *mut Frame) {
+    let frame = unsafe { &*f };
+    let touched = x86_64::registers::control::Cr2::read_raw();
+    let Some(label) = crate::user::trapped(touched) else { return };
+    let Some(process) = crate::process::current() else { return };
+    open_the_output();
+    serial_println!("");
+    if frame.rip == touched {
+        // A call: the processor faulted fetching the import's first
+        // instruction, so nothing has moved the stack since the `call`
+        // pushed where it came from.
+        let back = if crate::user::readable(frame.rsp, 8) {
+            unsafe { (frame.rsp as *const u64).read_unaligned() }
+        } else {
+            0
+        };
+        let from = process.place_returning(back);
+        serial_println!("  {} called but not implemented", label);
+        serial_println!("    called from {} (return address {:#x})", from, back);
+        *crate::user::LAST_TRAP_FROM.lock() = from;
+        let mut reg = [0u64; 16];
+        reg[4] = frame.rsp + 8;
+        reg[5] = frame.rbp;
+        reg[3] = frame.rbx;
+        reg[6] = frame.rsi;
+        reg[7] = frame.rdi;
+        reg[12] = frame.r12;
+        reg[13] = frame.r13;
+        reg[14] = frame.r14;
+        reg[15] = frame.r15;
+        serial_println!("  call stack");
+        print_stack(process, crate::unwind::Frame { rip: back, rsp: frame.rsp + 8, reg }, 16);
+    } else {
+        // Read or written as data - an imported variable, not a
+        // function - by the instruction at rip.
+        serial_println!("  {} used as data but not provided ({:#x} bytes in)", label,
+                        (touched - crate::user::PE_TRAPS) % crate::user::PE_TRAP_STRIDE);
+        let from = process.place(frame.rip);
+        serial_println!("    by the instruction at {}", from);
+        *crate::user::LAST_TRAP_FROM.lock() = from;
+    }
+    *crate::user::LAST_TRAP.lock() = label.clone();
+    let what = alloc::format!("{} is not implemented", label);
+    unsafe { crate::user::kill_with(&what, crate::user::UNRESOLVED_IMPORT) }
 }
 
 fn fault(what: &str, vector: u8, f: *mut Frame, has_error: bool) -> ! {

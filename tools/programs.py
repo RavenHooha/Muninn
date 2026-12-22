@@ -117,6 +117,9 @@ PROGRAMS = [
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),
+    # And one that imports by ordinal, imports a function nobody
+    # provides and calls it, and uses what DXVK looks up at start.
+    ("imptest", "x86_64-pc-windows-msvc", "imptest.exe", "IMPTEST.EXE"),
 ]
 
 # The one program that is not a cargo crate, because what it tests is
@@ -167,6 +170,10 @@ LIBRARIES = [
     ("shell32", "x86_64-pc-windows-msvc", "shell32.dll", "SHELL32.DLL"),
     ("comdlg32", "x86_64-pc-windows-msvc", "comdlg32.dll",
      "COMDLG32.DLL"),
+    # What DXVK imports from the device installer and the version
+    # library: an empty device class, and version resources refused.
+    ("setupapi", "x86_64-pc-windows-msvc", "setupapi.dll", "SETUPAPI.DLL"),
+    ("version", "x86_64-pc-windows-msvc", "version.dll", "VERSION.DLL"),
 ]
 
 

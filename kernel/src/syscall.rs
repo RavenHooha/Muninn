@@ -1637,6 +1637,9 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             Some(name) => crate::user::export_address(a, &name).unwrap_or(0),
             None => 0,
         },
+        // By ordinal: `GetProcAddress` handed a number where the name
+        // would be.
+        3 => crate::user::export_by_ordinal(a, b as u32).unwrap_or(0),
         _ => 0,
     }
 }

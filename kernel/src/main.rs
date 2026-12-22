@@ -4669,6 +4669,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_large_file();
     waiting_gives_up_the_core();
     a_stack_walk();
+    imports_by_number_and_imports_nobody_has();
     catching_an_exception();
     catching_a_throw();
     catching_a_gcc_throw();
@@ -7064,6 +7065,66 @@ fn a_stack_walk() {
     } else {
         check::record("a faulting program's stack is walked", false,
                       "the walk stopped before it had left the faulting function");
+    }
+}
+
+/// Imports the loader binds by ordinal, and an import it cannot bind.
+///
+/// `IMPTEST.EXE` imports Winsock's `WSAStartup`, `htons` and `WSACleanup`
+/// by number, the way anything linked against Microsoft's `ws2_32.lib`
+/// does; asks `GetProcAddress` for an ordinal; exercises what DXVK looks
+/// up at start and the setupapi and version libraries; and then calls
+/// `kernel32.dll!MuninnNoSuchFunction`, which nothing provides. The
+/// loader binds that to a trap, so the call stops the program with the
+/// import's name and its caller, and the process ends with
+/// STATUS_ENTRYPOINT_NOT_FOUND. Any earlier check that fails ends it
+/// with 100 and up instead - so 0xC0000139 is a pass for all of it.
+fn imports_by_number_and_imports_nobody_has() {
+    serial_println!("");
+    serial_println!("  ---- imports by number, and imports nobody has ----");
+
+    const PROGRAM: &str = "IMPTEST.EXE";
+    const NAME: &str = "imports bind by ordinal, and a missing one traps";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "IMPTEST.EXE is not on this disk");
+        return;
+    }
+    user::LAST_TRAP.lock().clear();
+    user::LAST_TRAP_FROM.lock().clear();
+
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record(NAME, false, "it did not finish within ten seconds");
+            return;
+        }
+    }
+
+    let status = thread::status(slot);
+    let trap = user::LAST_TRAP.lock().clone();
+    let from = user::LAST_TRAP_FROM.lock().clone();
+    serial_println!("  it ended with {:#x}; the trap named {:?}, called from {:?}",
+                    status, trap, from);
+    if status == user::UNRESOLVED_IMPORT
+        && trap.eq_ignore_ascii_case("kernel32.dll!MuninnNoSuchFunction")
+        && from.starts_with(PROGRAM)
+    {
+        check::record(NAME, true,
+                      "three ordinal imports and GetProcAddress by ordinal resolved; the missing import trapped with its name and caller");
+    } else if (100..200).contains(&status) {
+        check::record(NAME, false,
+                      "one of the checks before the trap failed - its line says which");
+    } else if status == user::UNRESOLVED_IMPORT {
+        check::record(NAME, false,
+                      "it trapped, but on a different import or from the wrong place");
+    } else {
+        check::record(NAME, false,
+                      "it did not end at the trap");
     }
 }
 

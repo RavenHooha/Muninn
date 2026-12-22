@@ -1,7 +1,8 @@
 //! What DXVK's d3d11.dll and dxgi.dll ask kernel32 for beyond the locks
-//! (those are in sync.rs), plus the handful of setupapi, version and
-//! ntdll names they import, which resolve here by name because no
-//! library of those names exists on this system.
+//! (those are in sync.rs), plus the ntdll name they import, which
+//! resolves here by name because the shim is ntdll too. setupapi and
+//! version are libraries of their own (userland/setupapi,
+//! userland/version).
 //!
 //! Two kinds of answer. Where DXVK depends on the result - a module
 //! handle, the clock, the affinity it sizes its worker pool from - the
@@ -13,8 +14,6 @@
 use super::*;
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
-const ERROR_NO_MORE_ITEMS: u32 = 259;
-const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
 const ERROR_FILE_EXISTS: u32 = 80;
 
 /// UTF-16 to bytes, NUL-terminated, anything past Latin-1 as '?'. Every
@@ -335,89 +334,160 @@ pub extern "win64" fn RtlDllShutdownInProgress() -> u8 {
     0
 }
 
-// ---- setupapi --------------------------------------------------------
+// ---- what DXVK looks up and was not finding ---------------------------
 //
-// dxgi.dll enumerates monitor devices through setupapi to read each
-// monitor's EDID from the registry, for HDR metadata and the panel's
-// name. There is no device tree to enumerate here. The failures below
-// are the ones Windows gives for an empty class, and DXVK treats that as
-// "no EDID", reporting the output without HDR capabilities.
+// The hardware boot of D3DTEST on 2026-12-22 logged "lookup: no function"
+// for three names, each looked up with GetProcAddress at start. setupapi
+// and version, which used to be answered here by name, are libraries of
+// their own now (userland/setupapi, userland/version).
 
-const INVALID_HANDLE: usize = usize::MAX;
+const HANDLE_FLAG_INHERIT: u32 = 0x1;
+const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x2;
 
+/// The flags `SetHandleInformation` sets: inheritance and protection
+/// from `CloseHandle`. No handle here is inherited by a child - a
+/// program started by another gets none of its parent's handles - and
+/// none is protected, so both bits are clear, which is also what
+/// `SetHandleInformation` (which accepts and keeps nothing) leaves them
+/// as. A null handle is refused with ERROR_INVALID_HANDLE.
 #[unsafe(no_mangle)]
-pub extern "win64" fn SetupDiGetClassDevsW(
-    _guid: *const c_void, _enumerator: *const u16, _parent: Handle, _flags: u32,
-) -> Handle {
-    set_error(ERROR_NOT_SUPPORTED);
-    INVALID_HANDLE as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetupDiEnumDeviceInterfaces(
-    _set: Handle, _info: *mut c_void, _guid: *const c_void, _index: u32, _data: *mut c_void,
-) -> i32 {
-    set_error(ERROR_NO_MORE_ITEMS);
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetupDiGetDeviceInterfaceDetailW(
-    _set: Handle, _data: *mut c_void, _detail: *mut c_void, _size: u32,
-    _required: *mut u32, _info: *mut c_void,
-) -> i32 {
-    set_error(ERROR_NO_MORE_ITEMS);
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetupDiOpenDevRegKey(
-    _set: Handle, _info: *mut c_void, _scope: u32, _profile: u32, _kind: u32, _access: u32,
-) -> Handle {
-    set_error(ERROR_NOT_SUPPORTED);
-    INVALID_HANDLE as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetupDiDestroyDeviceInfoList(_set: Handle) -> i32 {
+pub extern "win64" fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32 {
+    let _ = (HANDLE_FLAG_INHERIT, HANDLE_FLAG_PROTECT_FROM_CLOSE);
+    if handle.is_null() {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if flags.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe { flags.write_unaligned(0) };
     1
 }
 
-// ---- version ---------------------------------------------------------
-//
-// DXVK reads a file's version resource only to log which driver or
-// program it is running under. No binary here is asked for one; the
-// answer is the one Windows gives a file that has no version resource,
-// and DXVK logs nothing.
-
+/// The system time at the best precision there is. Microsoft documents
+/// the difference from `GetSystemTimeAsFileTime` as precision only (the
+/// plain one may be a tick stale); here both read the processor's
+/// counter, so both are already as precise as the clock is.
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetFileVersionInfoSizeA(_name: *const u8, handle: *mut u32) -> u32 {
-    if !handle.is_null() {
-        unsafe { *handle = 0 };
+pub extern "win64" fn GetSystemTimePreciseAsFileTime(out: *mut u64) {
+    GetSystemTimeAsFileTime(out)
+}
+
+// Thread descriptions: a name per thread, which a debugger shows and
+// `GetThreadDescription` reads back. DXVK names every worker it starts
+// ("dxvk-submit", "dxvk-shader-n"). Kept in the shim's heap, a copy per
+// thread, keyed by the thread's id; a thread that ends keeps its entry
+// until a thread with the same id names itself, which is harmless
+// because ids are only reused by a later thread with the same slot.
+
+const MAX_DESCRIPTIONS: usize = 128;
+const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+const E_HANDLE: i32 = 0x8007_0006u32 as i32;
+
+struct Description {
+    thread: u32,
+    /// A heap copy of the name, NUL-terminated; null when unused.
+    name: *mut u16,
+}
+
+static mut DESCRIPTIONS: [Description; MAX_DESCRIPTIONS] =
+    [const { Description { thread: 0, name: core::ptr::null_mut() } }; MAX_DESCRIPTIONS];
+static DESCRIPTIONS_HELD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn hold_descriptions() {
+    use core::sync::atomic::Ordering;
+    while DESCRIPTIONS_HELD
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        SwitchToThread();
     }
-    set_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
-    0
+}
+
+fn release_descriptions() {
+    DESCRIPTIONS_HELD.store(false, core::sync::atomic::Ordering::Release);
+}
+
+/// The id of the thread a handle names: the pseudo-handle for "this
+/// thread", or a handle `CreateThread` gave out. Ids are the kernel's
+/// handle plus one (see `THREAD_MARK`).
+fn described_thread(handle: Handle) -> Option<u32> {
+    if handle as isize == -2 {
+        return Some(GetCurrentThreadId() & 0x00FF_FFFF);
+    }
+    thread_of(handle).map(|which| ((which + 1) & 0x00FF_FFFF) as u32)
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetFileVersionInfoA(
-    _name: *const u8, _handle: u32, _size: u32, _data: *mut c_void,
-) -> i32 {
-    set_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
-    0
+pub unsafe extern "win64" fn SetThreadDescription(thread: Handle, name: *const u16) -> i32 {
+    let Some(id) = described_thread(thread) else { return E_HANDLE };
+    if name.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut n = 0usize;
+    while unsafe { name.add(n).read_unaligned() } != 0 {
+        n += 1;
+    }
+    let copy = heap_alloc((n + 1) * 2) as *mut u16;
+    if copy.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    unsafe { core::ptr::copy_nonoverlapping(name, copy, n + 1) };
+
+    hold_descriptions();
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(DESCRIPTIONS) };
+    let slot = table.iter().position(|d| !d.name.is_null() && d.thread == id)
+        .or_else(|| table.iter().position(|d| d.name.is_null()));
+    let result = match slot {
+        Some(i) => {
+            let old = core::mem::replace(&mut table[i].name, copy);
+            table[i].thread = id;
+            release_descriptions();
+            if !old.is_null() {
+                heap_free(old as *mut u8);
+            }
+            0
+        }
+        None => {
+            release_descriptions();
+            heap_free(copy as *mut u8);
+            E_OUTOFMEMORY
+        }
+    };
+    result
 }
 
+/// The name `SetThreadDescription` gave a thread, in a buffer the
+/// caller frees with `LocalFree` - an empty string for a thread nobody
+/// named, which is what Windows returns too.
 #[unsafe(no_mangle)]
-pub extern "win64" fn VerQueryValueA(
-    _block: *const c_void, _sub: *const u8, out: *mut *mut c_void, length: *mut u32,
-) -> i32 {
-    unsafe {
-        if !out.is_null() {
-            *out = core::ptr::null_mut();
-        }
-        if !length.is_null() {
-            *length = 0;
+pub unsafe extern "win64" fn GetThreadDescription(thread: Handle, out: *mut *mut u16) -> i32 {
+    let Some(id) = described_thread(thread) else { return E_HANDLE };
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    hold_descriptions();
+    let table = unsafe { &*core::ptr::addr_of!(DESCRIPTIONS) };
+    let found = table.iter().find(|d| !d.name.is_null() && d.thread == id).map(|d| d.name);
+    let mut n = 0usize;
+    if let Some(name) = found {
+        while unsafe { name.add(n).read() } != 0 {
+            n += 1;
         }
     }
-    0
+    let copy = heap_alloc((n + 1) * 2) as *mut u16;
+    if !copy.is_null() {
+        unsafe {
+            if let Some(name) = found {
+                core::ptr::copy_nonoverlapping(name, copy, n);
+            }
+            copy.add(n).write(0);
+        }
+    }
+    release_descriptions();
+    unsafe { *out = copy };
+    if copy.is_null() { E_OUTOFMEMORY } else { 0 }
 }

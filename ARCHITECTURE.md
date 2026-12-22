@@ -347,6 +347,20 @@ and ends.
 Images are relocated if they need it. A 140 KiB Rust binary needs 295
 fixups.
 
+Imports are found **by name or by ordinal**: an import whose thunk has
+the top bit set names an export by number, which is how anything linked
+against Microsoft's `ws2_32.lib` imports the classic Winsock calls
+(`ws2_32`'s `build.rs` pins those to Windows' ordinals). `GetProcAddress`
+takes an ordinal too. An import **nothing provides** is not left holding
+the file's bytes: it is bound to a trap address of its own in
+`user::PE_TRAPS`, a range that is never mapped. The program loads - most
+programs import functions they never call - and the first call through
+one faults on that address, which the page-fault handler recognises: it
+prints `library!function called but not implemented` with the caller as
+`image + offset` and its call stack, and ends the process with
+STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139), before the program's own
+exception handlers are asked. `IMPTEST.EXE` is the check.
+
 ### The shim
 
 `userland/kernel32` is about two hundred and forty functions of kernel32
