@@ -2820,7 +2820,7 @@ fn teb_write(teb: u64, field: u64, value: u64) {
 /// # Safety
 /// The block must be mapped in the active tables.
 unsafe fn name_thread_in_block(teb: u64) {
-    teb_write(teb, teb::CLIENT_THREAD, crate::thread::current_slot() as u64 + 1);
+    teb_write(teb, teb::CLIENT_THREAD, crate::thread::current_handle().as_u64() + 1);
 }
 
 /// Maps fresh, zeroed pages over `[start, end)` in a process, leaving any

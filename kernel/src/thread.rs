@@ -114,6 +114,16 @@ impl VectorState {
     /// exceptions masked, round to nearest, extended precision.
     fn new() -> Box<Self> {
         let mut v = Box::new(VectorState([0u8; 512]));
+        v.reset();
+        v
+    }
+
+    /// What a thread that has never run holds, written over whatever
+    /// this held before - for a slot whose thread finished and which is
+    /// being given to a new one.
+    fn reset(&mut self) {
+        let v = self;
+        v.0 = [0u8; 512];
         // x87 control word: mask everything, 64-bit precision.
         v.0[0] = 0x7F;
         v.0[1] = 0x03;
@@ -125,7 +135,6 @@ impl VectorState {
         // runs on supports anyway.
         v.0[28] = 0xBF;
         v.0[29] = 0xFF;
-        v
     }
 }
 
@@ -259,6 +268,18 @@ pub struct Thread {
     /// program uses constantly.
     vectors: Box<VectorState>,
     _stack: Option<Box<[u8]>>,
+    /// Which thread this slot holds, counting from the first: raised
+    /// every time a finished thread's slot is given to a new one, and
+    /// carried in every `Handle`, so that a handle to the thread that
+    /// finished goes on saying "finished" rather than naming the thread
+    /// that replaced it. Atomic because joiners on other cores read it.
+    pub generation: core::sync::atomic::AtomicU32,
+    /// Whether this slot can be given to a new thread: its thread has
+    /// finished *and* its core has switched away from it for the last
+    /// time, so nothing will ever run on its stacks or save into its
+    /// context again. Set only by the owning core, which is the only one
+    /// that can know the second half; cleared by whoever reuses it.
+    pub free: core::sync::atomic::AtomicBool,
 }
 
 impl Thread {
@@ -287,6 +308,8 @@ impl Thread {
             vectors: VectorState::new(),
             _landing: Some(landing),
             _stack: None,
+            generation: core::sync::atomic::AtomicU32::new(0),
+            free: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -295,27 +318,10 @@ impl Thread {
         let top = stack.as_mut_ptr() as usize + STACK;
         let (landing, landing_top) = landing_stack();
 
-        // Land on 16, then step back 8, so that when `ret` pops the entry
-        // address the callee sees rsp ≡ 8 (mod 16) — which is what the
-        // ABI promises a function on entry.
-        let mut p = (top & !0xF) - 8;
-
-        unsafe {
-            // The address `ret` will jump to.
-            p -= 8;
-            (p as *mut u64).write(entry as usize as u64);
-            // What `popfq` will consume, just below it.
-            p -= 8;
-            (p as *mut u64).write(FRESH_FLAGS);
-            // Six zeroed callee-saved registers for the pops to consume.
-            for _ in 0..6 {
-                p -= 8;
-                (p as *mut u64).write(0);
-            }
-        }
+        let p = unsafe { first_frame(top, entry) };
 
         Self {
-            ctx: Context { rsp: p as u64 },
+            ctx: Context { rsp: p },
             name,
             done: core::sync::atomic::AtomicBool::new(false),
             asleep: core::sync::atomic::AtomicBool::new(false),
@@ -334,18 +340,105 @@ impl Thread {
             vectors: VectorState::new(),
             _landing: Some(landing),
             _stack: Some(stack),
+            generation: core::sync::atomic::AtomicU32::new(0),
+            free: core::sync::atomic::AtomicBool::new(false),
         }
     }
+
+    /// Makes this slot's finished thread into a new one, in place.
+    ///
+    /// In place rather than by putting a new `Thread` in the slot,
+    /// because other cores read slots without a lock - a waker scans
+    /// every one, a joiner reads `done` and `status` - and overwriting
+    /// the whole thing under them would tear the atomics they are
+    /// reading. Each field a reader can reach is atomic and is written
+    /// as one; the rest belong to the owning core, which leaves a slot
+    /// alone while its thread is done.
+    ///
+    /// The generation moves first and `done` clears last, so a reader
+    /// holding the old thread's handle sees either the old thread,
+    /// finished, or a generation that is not its own - which it also
+    /// reads as finished. Never the new thread under the old name.
+    ///
+    /// The stacks are the old thread's, reused: nothing runs on them
+    /// once the slot is `free`.
+    ///
+    /// # Safety
+    /// The slot must be `free`, claimed by the caller.
+    unsafe fn renew(&mut self, name: &'static str, entry: extern "C" fn() -> !, arg: u64) -> u32 {
+        use core::sync::atomic::Ordering;
+        let generation = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+        self.generation.store(generation, Ordering::Release);
+
+        let top = match self._stack.as_mut() {
+            Some(stack) => stack.as_mut_ptr() as usize + STACK,
+            None => return generation,
+        };
+        self.ctx.rsp = unsafe { first_frame(top, entry) };
+        self.name = name;
+        self.asleep.store(false, Ordering::Relaxed);
+        self.waiting.store(0, Ordering::Relaxed);
+        self.waiting_until = 0;
+        self.status.store(0, Ordering::Relaxed);
+        self.weight.store(1, Ordering::Relaxed);
+        self.slice_left = 0;
+        self.ran_cycles.store(0, Ordering::Relaxed);
+        self.process = core::ptr::null_mut();
+        self.start_arg = arg;
+        self.terminal = 0;
+        self.teb = 0;
+        self.return_rsp = 0;
+        self.vectors.reset();
+        // The landing stack keeps its place, so `kernel_stack` is right
+        // as it is.
+        self.done.store(false, Ordering::Release);
+        generation
+    }
+}
+
+/// Lays out a stack so that the first switch to it lands on `entry`, and
+/// says where the saved stack pointer must be.
+///
+/// # Safety
+/// `top` must be the end of a stack nothing is running on.
+unsafe fn first_frame(top: usize, entry: extern "C" fn() -> !) -> u64 {
+    // Land on 16, then step back 8, so that when `ret` pops the entry
+    // address the callee sees rsp ≡ 8 (mod 16) — which is what the
+    // ABI promises a function on entry.
+    let mut p = (top & !0xF) - 8;
+
+    unsafe {
+        // The address `ret` will jump to.
+        p -= 8;
+        (p as *mut u64).write(entry as usize as u64);
+        // What `popfq` will consume, just below it.
+        p -= 8;
+        (p as *mut u64).write(FRESH_FLAGS);
+        // Six zeroed callee-saved registers for the pops to consume.
+        for _ in 0..6 {
+            p -= 8;
+            (p as *mut u64).write(0);
+        }
+    }
+    p as u64
 }
 
 // ---- a scheduler, for now in the loosest sense ----------------------
 
-/// How many threads one core can hold.
+/// How many threads one core can hold at once.
 ///
 /// A fixed number rather than a growing list, and that is the whole
 /// reason this is not a `Vec`: a waker on another core walks these slots
 /// without a lock, and a list that reallocated while it walked would
 /// have it reading memory that had been freed. Fixed slots never move.
+///
+/// At once, not ever. A slot whose thread has finished is given to the
+/// next thread once the list is full (see `place_on`). It was ever: the
+/// count of slots used only rose, so a core could start sixty-four
+/// threads in its life, and the boot checks - every program they run is
+/// a thread, and so is every thread those programs make - ran out
+/// partway through and started the rest "as thread none", which exited
+/// with nothing printed.
 pub const PER_CORE: usize = 64;
 
 pub struct Threads {
@@ -359,7 +452,14 @@ pub struct Threads {
     /// When the ledger last changed hands: the cycle count at the
     /// most recent switch, so the next one knows what to charge.
     pub last_switch: u64,
+    /// A finished thread this core has just switched away from, to be
+    /// marked `free` at the next switch - by which time the switch that
+    /// saved its context for the last time has certainly completed.
+    /// `NONE_RETIRING` when there is none.
+    pub retiring: usize,
 }
+
+const NONE_RETIRING: usize = usize::MAX;
 
 /// One list per core, which is the arrangement the plan has called for
 /// since phase 2: per-CPU run queues rather than one list behind one
@@ -432,6 +532,7 @@ pub fn init() {
         current: 0,
         switches: 0,
         last_switch: crate::time::cycles(),
+        retiring: NONE_RETIRING,
     }));
     unsafe {
         (*(&raw mut THREADS))[cpu] = held as *mut Threads;
@@ -457,7 +558,23 @@ fn with_thread<T>(handle: Handle, f: impl FnOnce(&Thread) -> T) -> Option<T> {
     if (handle.slot as usize) >= used {
         return None;
     }
-    t.list[handle.slot as usize].as_ref().map(f)
+    // Only the thread the handle was given for. The generation is read
+    // on both sides of the question, so a slot reused while it was being
+    // asked about counts as the old thread gone rather than as the new
+    // one's answer.
+    let th = t.list[handle.slot as usize].as_ref()?;
+    let is_it = || Handle::same_generation(
+        th.generation.load(core::sync::atomic::Ordering::Acquire),
+        handle.generation,
+    );
+    if !is_it() {
+        return None;
+    }
+    let answer = f(th);
+    if !is_it() {
+        return None;
+    }
+    Some(answer)
 }
 
 /// Serialises whoever is filling a slot. Readers never take it - they
@@ -474,7 +591,22 @@ static FILLING: spin::Mutex<()> = spin::Mutex::new(());
 /// ordering, so a scheduler reading the count with acquire sees either
 /// a thread that is entirely there or no thread at all. It never sees
 /// half of one.
-fn place_on(cpu: usize, th: Thread) -> Option<usize> {
+///
+/// A slot never used comes first. Once there are none, the slot of a
+/// thread that has finished is given to the new one - which is what
+/// keeps a core's sixty-four from being a lifetime's. Reusing only when
+/// the list is full leaves a finished thread's handle answering its own
+/// status for as long as possible; once reused, the generation in the
+/// handle no longer matches, and the handle reads as finished.
+///
+/// Returns the slot and its generation, which together with the core are
+/// the thread's handle.
+fn place_on(
+    cpu: usize,
+    name: &'static str,
+    entry: extern "C" fn() -> !,
+    arg: u64,
+) -> Option<(usize, u32)> {
     use core::sync::atomic::Ordering;
     let _filling = FILLING.lock();
     let at = unsafe { (*(&raw const THREADS))[cpu] };
@@ -483,17 +615,29 @@ fn place_on(cpu: usize, th: Thread) -> Option<usize> {
     }
     let t = unsafe { &mut *at };
     let used = t.used.load(Ordering::Relaxed);
-    if used >= PER_CORE {
-        return None;
+    if used < PER_CORE {
+        let mut th = Thread::new(name, entry);
+        th.start_arg = arg;
+        t.list[used] = Some(th);
+        t.used.store(used + 1, Ordering::Release);
+        return Some((used, 0));
     }
-    t.list[used] = Some(th);
-    t.used.store(used + 1, Ordering::Release);
-    Some(used)
-}
-
-/// Puts a thread in this core's next free slot.
-fn place(th: Thread) -> Option<usize> {
-    place_on(which_core(), th)
+    for slot in 1..PER_CORE {
+        let Some(th) = t.list[slot].as_mut() else { continue };
+        // Claimed, so the owning core's next switch cannot be deciding
+        // about it at the same moment - it only ever sets `free`, and a
+        // slot that is not free is never touched by anyone but its own
+        // running thread.
+        if th
+            .free
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let generation = unsafe { th.renew(name, entry, arg) };
+            return Some((slot, generation));
+        }
+    }
+    None
 }
 
 /// Starts a thread on a named core.
@@ -503,8 +647,7 @@ fn place(th: Thread) -> Option<usize> {
 /// to - which is the simple half of the design and the half that needs
 /// no lock on the scheduling path.
 pub fn spawn_on(cpu: usize, name: &'static str, entry: extern "C" fn() -> !) -> Option<Handle> {
-    place_on(cpu, Thread::new(name, entry))
-        .map(|slot| Handle { core: cpu as u16, slot: slot as u16 })
+    place_on(cpu, name, entry, 0).map(|(slot, generation)| Handle::new(cpu, slot, generation))
 }
 
 /// How many cores have a list, and so could be given a thread.
@@ -527,7 +670,7 @@ pub fn on_core(cpu: usize) -> (usize, u64) {
 }
 
 pub fn spawn(name: &'static str, entry: extern "C" fn() -> !) {
-    place(Thread::new(name, entry));
+    place_on(which_core(), name, entry, 0);
 }
 
 /// Spawns a thread with something to start from.
@@ -556,10 +699,8 @@ pub fn spawn_with_on(
     entry: extern "C" fn() -> !,
     arg: u64,
 ) -> Handle {
-    let mut th = Thread::new(name, entry);
-    th.start_arg = arg;
-    match place_on(cpu, th) {
-        Some(slot) => Handle { core: cpu as u16, slot: slot as u16 },
+    match place_on(cpu, name, entry, arg) {
+        Some((slot, generation)) => Handle::new(cpu, slot, generation),
         None => Handle::NONE,
     }
 }
@@ -685,6 +826,10 @@ pub fn set_teb(at: u64) {
 pub struct Handle {
     pub core: u16,
     pub slot: u16,
+    /// Which of the threads that slot has held: see `Thread::generation`.
+    /// Only its low eight bits travel in `as_u64`, which is enough to
+    /// tell a thread from the next few to have its slot.
+    pub generation: u8,
 }
 
 impl core::fmt::Display for Handle {
@@ -700,7 +845,16 @@ impl core::fmt::Display for Handle {
 
 impl Handle {
     /// No thread. What a failed spawn gives back.
-    pub const NONE: Handle = Handle { core: u16::MAX, slot: u16::MAX };
+    pub const NONE: Handle = Handle { core: u16::MAX, slot: u16::MAX, generation: u8::MAX };
+
+    fn new(core: usize, slot: usize, generation: u32) -> Handle {
+        Handle { core: core as u16, slot: slot as u16, generation: generation as u8 }
+    }
+
+    /// Whether a slot's generation is the one a handle was given for.
+    fn same_generation(slot: u32, handle: u8) -> bool {
+        slot as u8 == handle
+    }
 
     pub fn is_none(self) -> bool {
         self == Handle::NONE
@@ -709,14 +863,23 @@ impl Handle {
     /// One number, for crossing into ring 3 and back. A program holds
     /// this and hands it to `wait` and `status`; what is inside it is
     /// the kernel's business.
+    ///
+    /// Slot, core and generation a byte each, and nothing above the
+    /// low twenty-four bits: Windows promises a handle fits in thirty-two
+    /// (programs truncate them), and the shim keeps its own kinds of
+    /// handle apart by a mark in the top byte of those thirty-two.
     pub fn as_u64(self) -> u64 {
-        ((self.core as u64) << 16) | self.slot as u64
+        ((self.generation as u64) << 16) | ((self.core as u64 & 0xFF) << 8) | (self.slot as u64 & 0xFF)
     }
 
     pub fn from_u64(value: u64) -> Handle {
+        if value >> 24 != 0 {
+            return Handle::NONE;
+        }
         Handle {
-            core: ((value >> 16) & 0xFFFF) as u16,
-            slot: (value & 0xFFFF) as u16,
+            core: ((value >> 8) & 0xFF) as u16,
+            slot: (value & 0xFF) as u16,
+            generation: ((value >> 16) & 0xFF) as u8,
         }
     }
 }
@@ -990,6 +1153,22 @@ pub fn yield_now() {
 
     unsafe {
         let t = threads();
+        // The finished thread the last switch left, if it left one. That
+        // switch has completed - this code is running on whatever it
+        // switched to, or on something later - so the finished thread's
+        // context was saved for the last time and nothing will run on
+        // its stacks again. Only now can its slot be given away.
+        if t.retiring != NONE_RETIRING {
+            let r = t.retiring;
+            t.retiring = NONE_RETIRING;
+            if r != t.current {
+                if let Some(th) = t.list[r].as_ref() {
+                    if th.done.load(core::sync::atomic::Ordering::Acquire) {
+                        th.free.store(true, core::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+        }
         let n = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
         if n < 2 {
             if was_on {
@@ -1023,6 +1202,14 @@ pub fn yield_now() {
         t.current = to;
         t.switches += 1;
         crate::trace!(Switch, from, to, t.switches);
+        // Leaving a finished thread for the last time: its slot can be
+        // reused once this switch is over, which the next one will know.
+        if t.list[from]
+            .as_ref()
+            .is_some_and(|th| th.done.load(core::sync::atomic::Ordering::Acquire))
+        {
+            t.retiring = from;
+        }
 
         // The ledger: the cycles since the last switch belong to the
         // thread that just spent them, and the incoming thread's turn
@@ -1435,23 +1622,19 @@ pub fn set_weight(word: &str, weight: u32) -> usize {
 }
 
 pub fn finish() -> ! {
-    let which = unsafe {
+    unsafe {
         let t = threads();
         if let Some(th) = t.list[t.current].as_mut() {
             th.done.store(true, core::sync::atomic::Ordering::Release);
         }
-        t.current
-    };
+    }
     // Whoever was waiting for this one. Without it a joiner sleeps until
     // the scheduler's no-runnable-threads escape wakes it, which works
     // and takes a whole timeslice to notice.
     // Named by core as well as slot: whoever is waiting may be on a
     // different core, and a bare slot there names somebody else's
     // thread.
-    wake(Wait::Thread(Handle {
-        core: which_core() as u16,
-        slot: which as u16,
-    }));
+    wake(Wait::Thread(current_handle()));
     loop {
         yield_now();
         x86_64::instructions::hlt();
@@ -1474,9 +1657,12 @@ pub fn current_slot() -> usize {
 
 /// This thread, named so that another core can find it.
 pub fn current_handle() -> Handle {
-    Handle {
-        core: which_core() as u16,
-        slot: unsafe { threads().current } as u16,
+    unsafe {
+        let t = threads();
+        let generation = t.list[t.current]
+            .as_ref()
+            .map_or(0, |th| th.generation.load(core::sync::atomic::Ordering::Relaxed));
+        Handle::new(which_core(), t.current, generation)
     }
 }
 
