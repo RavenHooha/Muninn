@@ -8,11 +8,18 @@
 //!
 //! The state a draw takes from the command buffer - vertex and index
 //! buffers, viewport, scissor, cull mode, descriptor sets, push
-//! constants - is held here as recorded and written out whole with each
-//! draw, so a draw never depends on what an earlier one left behind.
+//! constants - is held here as recorded, and each draw describes all of
+//! it to nvpush. What reaches the card is only what changed: every word
+//! for the 3D engine goes through the command buffer's shadow of the
+//! engine's state (`nvpush::state`), which drops a run of methods that
+//! already hold those values. The shadow forgets everything when the
+//! command buffer begins, so a command buffer never depends on what ran
+//! before it. `MUNINN_VK_STATE=full` sends everything with every draw
+//! instead, as before the shadow; `check` recomputes what the shadow
+//! skipped and counts any word it should have sent.
 
 use crate::descriptor::{uniform_buffer, DescriptorSet};
-use crate::device::{Buffer, Device, COPY_AT, PUSH_AT, REPORT_AT, ZERO_AT};
+use crate::device::{Buffer, Device, State, COPY_AT, PUSH_AT, REPORT_AT, ZERO_AT};
 use crate::image::{texel_bytes, Image, ImageView, POOL_ENTRIES};
 use crate::instance::Callbacks;
 use crate::pipeline::{Pipeline, PipelineLayout};
@@ -20,7 +27,10 @@ use crate::{format, handle, log, object, once, release, Once};
 use alloc::vec::Vec;
 use ash::vk;
 use core::ffi::c_void;
+use alloc::boxed::Box;
+use core::sync::atomic::Ordering::Relaxed;
 use nvpush::gpfifo::{draw, ClearTarget};
+use nvpush::state::{Recorder, Shadow};
 
 pub struct CommandPool {
     device: *mut Device,
@@ -54,6 +64,10 @@ pub struct CommandBuffer {
     null_buffers: u16,
     /// Whether anything was pushed: slot 0 is bound only then.
     pushed: bool,
+    /// What the 3D engine holds as these words leave it: made on first
+    /// use, kept (and forgotten) across vkBeginCommandBuffer for its room.
+    shadow: Option<Box<Shadow>>,
+    state: State,
 }
 
 impl CommandBuffer {
@@ -64,7 +78,32 @@ impl CommandBuffer {
             cull: (vk::CullModeFlags::NONE, vk::FrontFace::COUNTER_CLOCKWISE),
             depth_bias: [0.0; 3], blend_constants: [0.0; 4],
             sets: [(0, 0); draw::SETS], buffers: [(0, 0); draw::BUFFERS], null_buffers: 0,
-            pushed: false,
+            pushed: false, shadow: None, state: unsafe { (*device).state },
+        }
+    }
+
+    /// Every word through the shadow.
+    fn shadowed(&self) -> bool {
+        self.state != State::Full
+    }
+
+    /// Words written through the shadow, into this command buffer.
+    fn recorder(&mut self) -> Recorder<'_> {
+        let shadow = self.shadow.get_or_insert_with(|| {
+            let mut s = Shadow::boxed();
+            s.forget();
+            s
+        });
+        shadow.check = self.state == State::Check;
+        Recorder { shadow, out: &mut self.words }
+    }
+
+    /// The end of a command recorded through the shadow (it may have
+    /// sent nothing at all).
+    fn mark(&mut self) {
+        let at = self.words.len();
+        if self.marks.last().copied().unwrap_or(0) != at {
+            self.marks.push(at);
         }
     }
 
@@ -144,11 +183,17 @@ pub unsafe extern "system" fn vkBeginCommandBuffer(
         Some(b) => {
             // Everything recorded forgotten; the word vectors kept for
             // their room.
+            // The shadow too, and forgotten: the card may run anything
+            // between this command buffer and the last.
             let mut words = core::mem::take(&mut b.words);
             let mut marks = core::mem::take(&mut b.marks);
+            let mut shadow = b.shadow.take();
             words.clear();
             marks.clear();
-            *b = CommandBuffer { words, marks, ..CommandBuffer::new(b.device) };
+            if let Some(s) = &mut shadow {
+                s.forget();
+            }
+            *b = CommandBuffer { words, marks, shadow, ..CommandBuffer::new(b.device) };
             vk::Result::SUCCESS
         }
         None => vk::Result::ERROR_INITIALIZATION_FAILED,
@@ -167,6 +212,9 @@ pub unsafe extern "system" fn vkResetCommandBuffer(
     if let Some(b) = unsafe { buffer(cb) } {
         b.words.clear();
         b.marks.clear();
+        if let Some(s) = &mut b.shadow {
+            s.forget();
+        }
     }
     vk::Result::SUCCESS
 }
@@ -183,13 +231,17 @@ fn clear(b: &mut CommandBuffer, image: &Image, area: vk::Rect2D, c: [f32; 4]) {
     let dev = unsafe { &*b.device };
     let x = area.offset.x.max(0) as u32;
     let y = area.offset.y.max(0) as u32;
-    let words = nvpush::gpfifo::gr_clear_as(
-        dev.gr, &ClearTarget { va: image.gpu, pitch: image.pitch, height: image.height }, target,
-        (x, y, area.extent.width.min(image.width.saturating_sub(x)),
-         area.extent.height.min(image.height.saturating_sub(y))),
-        [c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), c[3].to_bits()],
-        dev.scratch.1 + REPORT_AT, 0);
-    b.emit(&words);
+    let surface = ClearTarget { va: image.gpu, pitch: image.pitch, height: image.height };
+    let clip = (x, y, area.extent.width.min(image.width.saturating_sub(x)),
+                area.extent.height.min(image.height.saturating_sub(y)));
+    let rgba = [c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), c[3].to_bits()];
+    let (gr, report) = (dev.gr, dev.scratch.1 + REPORT_AT);
+    if b.shadowed() {
+        b.recorder().clear(gr, &surface, target, clip, rgba, report, 0);
+        b.mark();
+    } else {
+        b.emit(&nvpush::gpfifo::gr_clear_as(gr, &surface, target, clip, rgba, report, 0));
+    }
 }
 
 /// Rendering begins: the first colour attachment is the target, and a
@@ -527,13 +579,15 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
     });
     // The streams the pipeline describes, up to the last of them.
     let used = pipeline.bindings.iter().rposition(|b| b.is_some()).map(|i| i + 1).unwrap_or(0);
-    let streams = (0..used).map(|s| match pipeline.bindings[s] {
-        Some((stride, divisor)) => draw::Stream {
-            va: b.streams[s].0, bytes: b.streams[s].1,
-            stride: stride.unwrap_or(b.streams[s].2), divisor,
-        },
-        None => draw::Stream::default(),
-    }).collect();
+    let mut streams = [draw::Stream::default(); draw::STREAMS];
+    for (s, st) in streams.iter_mut().enumerate().take(used) {
+        if let Some((stride, divisor)) = pipeline.bindings[s] {
+            *st = draw::Stream {
+                va: b.streams[s].0, bytes: b.streams[s].1,
+                stride: stride.unwrap_or(b.streams[s].2), divisor,
+            };
+        }
+    }
     let (cull_mode, front) = pipeline.cull.unwrap_or(b.cull);
     let cull = match cull_mode {
         vk::CullModeFlags::NONE => None,
@@ -553,7 +607,7 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
     };
     let textures = b.pushed || b.null_buffers != 0
         || b.sets.iter().chain(b.buffers.iter()).any(|s| s.1 != 0);
-    let words = draw::draw_stream(&draw::Draw {
+    let d = draw::Draw {
         class_engine: dev.gr,
         target: ClearTarget { va: image.gpu, pitch: image.pitch, height: image.height },
         width: image.width,
@@ -562,7 +616,7 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
         target_format,
         scissor,
         zero_va: dev.scratch.1 + ZERO_AT,
-        streams,
+        streams: &streams[..used],
         attributes: pipeline.attributes,
         vs_va: pipeline.vs.0,
         vs_registers: pipeline.vs.1,
@@ -589,8 +643,23 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
             push: if b.pushed { dev.scratch.1 + PUSH_AT } else { 0 },
             null_buffers: b.null_buffers,
         }),
-    });
-    b.emit(&words);
+    };
+    let before = b.words.len();
+    if b.shadowed() {
+        let mut r = b.recorder();
+        r.draw(&d);
+        let missed = core::mem::take(&mut r.shadow.violations);
+        if missed > 0 {
+            log!("vulkan: STATE CHECK - a skipped state group would have sent {missed} runs at draw {}",
+                 dev.draws.load(Relaxed));
+            dev.violations.fetch_add(missed as u64, Relaxed);
+        }
+        b.mark();
+    } else {
+        b.emit(&draw::draw_stream(&d));
+    }
+    dev.draws.fetch_add(1, Relaxed);
+    dev.draw_words.fetch_add((b.words.len() - before) as u64, Relaxed);
 }
 
 #[unsafe(no_mangle)]
@@ -627,8 +696,13 @@ fn push(b: &mut CommandBuffer, offset: u32, size: u32, values: *const c_void) {
     }
     let data = unsafe { core::slice::from_raw_parts(values as *const u32, size as usize / 4) };
     let dev = unsafe { &*b.device };
-    let words = draw::push_constants(dev.gr, dev.scratch.1 + PUSH_AT, offset, data);
-    b.emit(&words);
+    let (gr, va) = (dev.gr, dev.scratch.1 + PUSH_AT);
+    if b.shadowed() {
+        b.recorder().push_constants(gr, va, offset, data);
+        b.mark();
+    } else {
+        b.emit(&draw::push_constants(gr, va, offset, data));
+    }
     b.pushed = true;
 }
 
@@ -822,7 +896,12 @@ pub unsafe extern "system" fn vkCmdUpdateBuffer(
     let Some(buf) = (unsafe { object::<_, Buffer>(dst) }) else { return };
     let words = unsafe { core::slice::from_raw_parts(data as *const u32, size as usize / 4) };
     let gr = unsafe { (*b.device).gr };
-    b.emit(&nvpush::gpfifo::gr_inline_write(gr, buf.gpu + offset, words));
+    if b.shadowed() {
+        b.recorder().inline_write(gr, buf.gpu + offset, words);
+        b.mark();
+    } else {
+        b.emit(&nvpush::gpfifo::gr_inline_write(gr, buf.gpu + offset, words));
+    }
 }
 
 /// Fill: the copy engine writing its remap constant, a 128 KiB row at a
@@ -946,7 +1025,12 @@ pub unsafe extern "system" fn vkCmdCopyImage2(cb: vk::CommandBuffer, info: *cons
 fn barrier(cb: vk::CommandBuffer) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let gr = unsafe { (*b.device).gr };
-    b.emit(&draw::invalidate_texture_data(gr));
+    if b.shadowed() {
+        b.recorder().barrier(gr);
+        b.mark();
+    } else {
+        b.emit(&draw::invalidate_texture_data(gr));
+    }
 }
 
 #[unsafe(no_mangle)]

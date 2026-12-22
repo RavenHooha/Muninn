@@ -80,6 +80,30 @@ the build order. It is worth doing even if user-mode submission waits.
 
 ## 1. Dirty-state tracking
 
+> **Built 2026-12-22 (branch wt-dirty), not yet booted on the card.**
+> `nvpush::state` (`Shadow`, `Recorder`) and the replay proof in
+> `nvpush/src/state/replay.rs`; `cmd.rs` records through it. Where the
+> build differs from the design below:
+> - **Layer 2 is a memo, not Vulkan-call dirty bits.** Each group keeps
+>   the inputs it was last emitted from and is skipped when they are
+>   equal. The shadow remembers which group last wrote each method, and
+>   any other write that changes one of those methods drops that group's
+>   memo. Skipping is then provably only skipping words the shadow would
+>   have dropped, with no rule table in `cmd.rs` to get wrong, and the
+>   whole thing runs under `cargo test`. The §1.4 rules are subsumed:
+>   a pipeline bind, a new target, a clear or a push changes inputs or
+>   methods, and that is what drops the memo.
+> - Ground is the memoised `GROUND` group, so it goes once per command
+>   buffer in effect. Scissor 0's enable and the unused streams' enables
+>   moved out of it (to the call state and the vertex input), because
+>   draws change them.
+> - The self-check (§1.5 B) is `Shadow::check`: on in the fuzz, and in
+>   the driver with `MUNINN_VK_STATE=check`. `full` reproduces the old
+>   words exactly. Counters (draws, words a draw) are logged at
+>   `vkDestroyDevice`. Not built: p99, rdtsc cycles, the `vkdraws`
+>   program, GPU timestamps.
+> - Clears keep their report release. Only the per-draw one is gone.
+
 ### 1.1 Shape: two layers
 
 **Layer 1: a method shadow. This is where correctness is enforced.**

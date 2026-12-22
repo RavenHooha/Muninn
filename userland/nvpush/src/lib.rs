@@ -18,6 +18,7 @@
 extern crate alloc;
 
 pub mod shaders;
+pub mod state;
 
 /// The pushbuffer: what actually goes down the channel.
 ///
@@ -176,7 +177,7 @@ pub mod gpfifo {
     /// A pitch-linear render target. `pitch` is bytes per row, and
     /// both it and `va` must be 128-byte aligned - the reference
     /// drivers use 256 and so does this one.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Debug)]
     pub struct ClearTarget {
         pub va: u64,
         pub pitch: u32,
@@ -1042,7 +1043,7 @@ t.blend.emit(&mut m);
         /// `attribute`, `ATTRIBUTE_INACTIVE` for the rest), the two
         /// shaders, the topology, which vertices, and the semaphore
         /// released behind it. `Triangle` is the boot's fixed case of it.
-        pub struct Draw {
+        pub struct Draw<'a> {
             pub class_engine: u32,
             pub target: ClearTarget,
             /// The target's size: the surface clip.
@@ -1058,7 +1059,7 @@ t.blend.emit(&mut m);
             /// The vertex streams, by binding number; stream 0 is always
             /// set (as nothing when the list is empty), the rest only
             /// when given.
-            pub streams: ::alloc::vec::Vec<Stream>,
+            pub streams: &'a [Stream],
             pub attributes: [u32; ATTRIBUTES],
             pub vs_va: u64,
             pub vs_registers: u32,
@@ -1093,7 +1094,7 @@ t.blend.emit(&mut m);
 
         /// One vertex stream: where, how many bytes may be read, the
         /// stride, and the instance divisor (zero: per vertex).
-        #[derive(Clone, Copy, Default)]
+        #[derive(Clone, Copy, Default, PartialEq, Debug)]
         pub struct Stream {
             pub va: u64,
             pub bytes: u32,
@@ -1102,7 +1103,7 @@ t.blend.emit(&mut m);
         }
 
         /// An index buffer and the indices a draw takes from it.
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, PartialEq, Debug)]
         pub struct Index {
             pub va: u64,
             pub bytes: u32,
@@ -1176,7 +1177,7 @@ t.blend.emit(&mut m);
         pub const BUFFER_SLOT: u32 = 1 + SETS as u32;
         pub const BUFFERS: usize = 16 - BUFFER_SLOT as usize;
 
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, PartialEq, Debug)]
         pub struct Textures {
             /// The pools, 32 bytes an entry, and their highest index.
             pub tic_va: u64,
@@ -1224,10 +1225,10 @@ t.blend.emit(&mut m);
         pub const TOPOLOGY_TRIANGLE_STRIP: (u32, u32) = (5, 5);
         pub const TOPOLOGY_TRIANGLE_FAN: (u32, u32) = (6, 6);
         /// SET_DRAW_CONTROL_A's INSTANCE_ITERATE, bit 9.
-        const INSTANCE_ITERATE: u32 = 1 << 9;
+        pub(crate) const INSTANCE_ITERATE: u32 = 1 << 9;
         /// SET_VERTEX_STREAM_A_FORMAT's ENABLE, bit 12, beside the
         /// stride in 11:0.
-        const STREAM_ENABLE: u32 = 1 << 12;
+        pub(crate) const STREAM_ENABLE: u32 = 1 << 12;
 
         /// The boot's triangle: the general draw with three vertices of
         /// one vec3, the target's whole extent, depth zero to one.
@@ -1244,7 +1245,7 @@ t.blend.emit(&mut m);
                 target_format: GR_FORMAT_A8R8G8B8,
                 scissor: None,
                 zero_va: t.zero_va,
-                streams: ::alloc::vec![Stream {
+                streams: &[Stream {
                     va: t.vertex_buffer_va, bytes: t.vertex_bytes,
                     stride: STREAM_VEC3 & 0xfff, divisor: 0,
                 }],
@@ -1608,7 +1609,7 @@ t.blend.emit(&mut m);
                     target: ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 },
                     width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
                     target_format: GR_FORMAT_A8R8G8B8, scissor: None, zero_va: 0x20_0000_0d00,
-                    streams: std::vec![Stream { va: 0x20_0000_0c00, bytes: 36, stride: 12, divisor: 0 }],
+                    streams: &[Stream { va: 0x20_0000_0c00, bytes: 36, stride: 12, divisor: 0 }],
                     attributes, vs_va: 0x60_0000_0000, vs_registers: 24, vs_prefetch: 1,
                     fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1,
                     topology: TRIANGLELIST, draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
@@ -1642,7 +1643,7 @@ t.blend.emit(&mut m);
                     target: ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 },
                     width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
                     target_format: super::super::GR_FORMAT_A8B8G8R8, scissor: Some([8, 16, 100, 50]),
-                    zero_va: 0, streams: std::vec::Vec::new(), attributes: [ATTRIBUTE_INACTIVE; ATTRIBUTES],
+                    zero_va: 0, streams: &[], attributes: [ATTRIBUTE_INACTIVE; ATTRIBUTES],
                     vs_va: 0, vs_registers: 24, vs_prefetch: 1, fs_va: 0, fs_registers: 24,
                     fs_prefetch: 1, topology: TRIANGLELIST, draw_topology: 4, first_vertex: 0,
                     vertex_count: 0, instances: (3, 2),
