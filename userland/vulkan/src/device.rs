@@ -392,7 +392,10 @@ pub unsafe extern "system" fn vkQueueSubmit(
     q: vk::Queue, count: u32, submits: *const vk::SubmitInfo<'_>, fence: vk::Fence,
 ) -> vk::Result {
     let Some(dev) = (unsafe { queue_device(q) }) else { return vk::Result::ERROR_DEVICE_LOST };
-    let mut words: Vec<u32> = Vec::new();
+    // What the program wrote into memory before submitting is what the
+    // card reads: a submission begins with the 3D engine's texture and
+    // constant caches dropped.
+    let mut words: Vec<u32> = nvpush::gpfifo::draw::invalidate_caches_no_wfi(dev.gr).to_vec();
     for i in 0..count as usize {
         let s = unsafe { &*submits.add(i) };
         for j in 0..s.command_buffer_count as usize {

@@ -108,6 +108,9 @@ pub enum Op {
         dst0: u8, dst1: u8, src0: u8, src1: u8, cb: u8, offset: u16,
         dim: TexDim, mask: u8, scalar: bool, nodep: bool,
     },
+    /// Load 1, 2 or 4 words of bound constant buffer `cb` from byte
+    /// `offset` into registers from `dst`.
+    Ldc { dst: u8, cb: u8, offset: u16, words: u8 },
     Exit,
     Nop,
 }
@@ -310,6 +313,16 @@ pub fn encode(i: &Instr) -> [u32; 4] {
             // 76 offsets, 77 non-divergent, 78 depth compare, 87:89
             // LOD mode: all zero, implicit LOD.
             e.bit(90, nodep);
+        }
+        Op::Ldc { dst, cb, offset, words } => {
+            e.set(0, 12, 0xb82);
+            e.set(16, 8, dst as u64);
+            e.set(24, 8, RZ as u64); // no register offset
+            e.set(38, 16, offset as u64);
+            e.set(54, 5, cb as u64);
+            // Memory type: B32 4, B64 5, B128 6. Mode 79:78 indexed (0);
+            // bit 91 clear: a bound buffer, not a bindless handle.
+            e.set(73, 3, match words { 1 => 4, 2 => 5, _ => 6 });
         }
         Op::Exit => {
             e.set(0, 12, 0x94d);

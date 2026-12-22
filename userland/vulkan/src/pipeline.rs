@@ -8,7 +8,7 @@
 //! card (captured 2026-12-20, the blobs in `nvpush`); the log says
 //! which path every shader took, so a fallback is never silent.
 
-use crate::descriptor::{DescriptorSetLayout, Shape};
+use crate::descriptor::{is_uniform_buffer, DescriptorSetLayout, Shape};
 use crate::device::device;
 use crate::instance::Callbacks;
 use crate::{handle, log, object, release};
@@ -45,11 +45,19 @@ pub unsafe extern "system" fn vkCreateShaderModule(
 
 /// A module's SPIR-V compiled against a pipeline layout: the code and
 /// its register count, or why not.
-fn compile(module: &ShaderModule, layout: &[Shape]) -> Result<(Vec<u8>, u32), vk::Result> {
-    let bind = |set: u32, binding: u32| -> Option<(u8, u16)> {
-        let slot = layout.get(set as usize)?.find(binding)?;
-        (slot.kind == vk::DescriptorType::COMBINED_IMAGE_SAMPLER && set < 4)
-            .then_some(((1 + set) as u8, slot.offset as u16))
+fn compile(module: &ShaderModule, layout: &PipelineLayout) -> Result<(Vec<u8>, u32), vk::Result> {
+    let bind = |set: u32, binding: u32, kind: shader::Kind| -> Option<(u8, u16)> {
+        match kind {
+            shader::Kind::Texture => {
+                let slot = layout.sets.get(set as usize)?.find(binding)?;
+                (slot.kind == vk::DescriptorType::COMBINED_IMAGE_SAMPLER && set < 4)
+                    .then_some(((1 + set) as u8, slot.offset as u16))
+            }
+            shader::Kind::Uniform => {
+                let b = layout.buffers.iter().find(|b| b.set == set && b.binding == binding)?;
+                Some(((draw::BUFFER_SLOT as usize + b.first) as u8, 0))
+            }
+        }
     };
     let why = match shader::compile_with(&module.spirv, &bind) {
         Ok(c) => {
@@ -78,8 +86,20 @@ pub unsafe extern "system" fn vkDestroyShaderModule(_d: vk::Device, m: vk::Shade
 }
 
 /// The sets' shapes, copied: a layout outlives nothing it was made of.
+/// And where each uniform buffer binding goes: the constant buffer
+/// slots, in order of set, binding and element.
 pub struct PipelineLayout {
-    sets: Vec<Shape>,
+    pub sets: Vec<Shape>,
+    pub buffers: Vec<UniformBinding>,
+}
+
+/// A uniform buffer binding of a layout: its elements take buffer
+/// slots `first..first + count`.
+pub struct UniformBinding {
+    pub set: u32,
+    pub binding: u32,
+    pub first: usize,
+    pub count: u32,
 }
 
 #[unsafe(no_mangle)]
@@ -100,7 +120,23 @@ pub unsafe extern "system" fn vkCreatePipelineLayout(
         log!("vulkan: a pipeline layout of {} sets - {} are bound here", sets.len(), draw::SETS);
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
-    unsafe { *out = handle(PipelineLayout { sets }) };
+    let mut buffers = Vec::new();
+    let mut next = 0usize;
+    for (s, shape) in sets.iter().enumerate() {
+        for slot in &shape.slots {
+            if is_uniform_buffer(slot.kind) {
+                buffers.push(UniformBinding {
+                    set: s as u32, binding: slot.binding, first: next, count: slot.count,
+                });
+                next += slot.count as usize;
+            }
+        }
+    }
+    if next > draw::BUFFERS {
+        log!("vulkan: a pipeline layout of {next} uniform buffers - {} are bound here", draw::BUFFERS);
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    }
+    unsafe { *out = handle(PipelineLayout { sets, buffers }) };
     vk::Result::SUCCESS
 }
 
@@ -155,10 +191,10 @@ pub unsafe extern "system" fn vkCreateGraphicsPipelines(
     let Some(dev) = (unsafe { device(d) }) else { return vk::Result::ERROR_DEVICE_LOST };
     for n in 0..count as usize {
         let info = unsafe { &*infos.add(n) };
-        let empty: [Shape; 0] = [];
+        let empty = PipelineLayout { sets: Vec::new(), buffers: Vec::new() };
         let layout = match unsafe { object::<_, PipelineLayout>(info.layout) } {
-            Some(l) => &l.sets[..],
-            None => &empty[..],
+            Some(l) => &*l,
+            None => &empty,
         };
         let mut vs = None;
         let mut fs = None;

@@ -21,6 +21,8 @@ pub enum Type {
     Int { width: u32, signed: bool },
     Float { width: u32 },
     Vector { component: Id, count: u32 },
+    /// Columns of a vector type.
+    Matrix { column: Id, count: u32 },
     Array { element: Id, length: Id },
     Struct { members: Vec<Id> },
     Pointer { storage: u32, pointee: Id },
@@ -42,6 +44,14 @@ pub struct Decor {
     pub no_perspective: bool,
     pub set: Option<u32>,
     pub binding: Option<u32>,
+    /// Buffer layout: a member's byte offset, a matrix member's column
+    /// (or row) stride and order, an array type's element stride, and
+    /// whether a struct is a uniform block.
+    pub offset: Option<u32>,
+    pub matrix_stride: Option<u32>,
+    pub row_major: bool,
+    pub array_stride: Option<u32>,
+    pub block: bool,
 }
 
 /// One instruction of the function body, kept as words.
@@ -64,6 +74,9 @@ pub struct Module {
     pub decor: BTreeMap<Id, Decor>,
     pub member_decor: BTreeMap<(Id, u32), Decor>,
     pub body: Vec<Inst>,
+    /// The shader asked for exact float semantics: no folding of
+    /// multiplications by zero or additions of it.
+    pub exact: bool,
 }
 
 pub mod op {
@@ -86,6 +99,7 @@ pub mod op {
     pub const TYPE_IMAGE: u16 = 25;
     pub const TYPE_SAMPLER: u16 = 26;
     pub const TYPE_SAMPLED_IMAGE: u16 = 27;
+    pub const TYPE_MATRIX: u16 = 24;
     pub const TYPE_ARRAY: u16 = 28;
     pub const TYPE_STRUCT: u16 = 30;
     pub const TYPE_POINTER: u16 = 32;
@@ -110,6 +124,11 @@ pub mod op {
     pub const F_SUB: u16 = 131;
     pub const F_MUL: u16 = 133;
     pub const VECTOR_TIMES_SCALAR: u16 = 142;
+    pub const MATRIX_TIMES_SCALAR: u16 = 143;
+    pub const VECTOR_TIMES_MATRIX: u16 = 144;
+    pub const MATRIX_TIMES_VECTOR: u16 = 145;
+    pub const MATRIX_TIMES_MATRIX: u16 = 146;
+    pub const DOT: u16 = 148;
     pub const LABEL: u16 = 248;
     pub const RETURN: u16 = 253;
     pub const NO_LINE: u16 = 317;
@@ -120,6 +139,7 @@ pub const MODEL_VERTEX: u32 = 0;
 pub const MODEL_FRAGMENT: u32 = 4;
 pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 pub const STORAGE_INPUT: u32 = 1;
+pub const STORAGE_UNIFORM: u32 = 2;
 pub const STORAGE_OUTPUT: u32 = 3;
 pub const STORAGE_FUNCTION: u32 = 7;
 pub const BUILTIN_POSITION: u32 = 0;
@@ -130,6 +150,13 @@ const DECORATION_LOCATION: u32 = 30;
 const DECORATION_COMPONENT: u32 = 31;
 const DECORATION_FLAT: u32 = 14;
 const DECORATION_NO_PERSPECTIVE: u32 = 13;
+const DECORATION_BLOCK: u32 = 2;
+const DECORATION_ROW_MAJOR: u32 = 4;
+const DECORATION_ARRAY_STRIDE: u32 = 6;
+const DECORATION_MATRIX_STRIDE: u32 = 7;
+const DECORATION_OFFSET: u32 = 35;
+/// SignedZeroInfNanPreserve: the shader asks that x * 0 stay x * 0.
+const MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
 const DECORATION_BINDING: u32 = 33;
 const DECORATION_DESCRIPTOR_SET: u32 = 34;
 
@@ -142,6 +169,11 @@ fn apply(d: &mut Decor, kind: u32, value: Option<u32>) {
         DECORATION_NO_PERSPECTIVE => d.no_perspective = true,
         DECORATION_BINDING => d.binding = value,
         DECORATION_DESCRIPTOR_SET => d.set = value,
+        DECORATION_BLOCK => d.block = true,
+        DECORATION_ROW_MAJOR => d.row_major = true,
+        DECORATION_ARRAY_STRIDE => d.array_stride = value,
+        DECORATION_MATRIX_STRIDE => d.matrix_stride = value,
+        DECORATION_OFFSET => d.offset = value,
         _ => {}
     }
 }
@@ -162,6 +194,7 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
         decor: BTreeMap::new(),
         member_decor: BTreeMap::new(),
         body: Vec::new(),
+        exact: false,
     };
     let mut at = 5;
     let mut functions = 0;
@@ -195,6 +228,12 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
             op::TYPE_INT => { m.types.insert(w[1], Type::Int { width: w[2], signed: w[3] != 0 }); }
             op::TYPE_FLOAT => { m.types.insert(w[1], Type::Float { width: w[2] }); }
             op::TYPE_VECTOR => { m.types.insert(w[1], Type::Vector { component: w[2], count: w[3] }); }
+            op::TYPE_MATRIX => { m.types.insert(w[1], Type::Matrix { column: w[2], count: w[3] }); }
+            op::EXECUTION_MODE => {
+                if w.get(2) == Some(&MODE_SIGNED_ZERO_INF_NAN_PRESERVE) {
+                    m.exact = true;
+                }
+            }
             op::TYPE_ARRAY => { m.types.insert(w[1], Type::Array { element: w[2], length: w[3] }); }
             op::TYPE_STRUCT => { m.types.insert(w[1], Type::Struct { members: w[2..].to_vec() }); }
             op::TYPE_POINTER => { m.types.insert(w[1], Type::Pointer { storage: w[2], pointee: w[3] }); }
@@ -237,7 +276,7 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
             }
             op::NAME | op::MEMBER_NAME | op::SOURCE | op::SOURCE_EXTENSION | op::STRING
             | op::LINE | op::NO_LINE | op::EXT_INST_IMPORT | op::MEMORY_MODEL
-            | op::EXECUTION_MODE | op::CAPABILITY | op::MODULE_PROCESSED => {}
+            | op::CAPABILITY | op::MODULE_PROCESSED => {}
             other => return Err(format!("module-level opcode {other} is not read yet")),
         }
     }
@@ -254,6 +293,8 @@ impl Module {
         match self.types.get(&t)? {
             Type::Float { width: 32 } | Type::Int { width: 32, .. } => Some(1),
             Type::Vector { component, count } => Some(self.components(*component)? * count),
+            Type::Matrix { column, count } => Some(self.components(*column)? * count),
+            Type::Array { element, length } => Some(self.components(*element)? * *self.constants.get(length)?),
             _ => None,
         }
     }

@@ -5,10 +5,13 @@
 //! A binding is words at an offset the layout gives it; for a combined
 //! image-sampler, one word per element: the view's texture header index
 //! with the sampler's index above it (`tic | tsc << 20`), the handle the
-//! hardware's TEX takes. The other kinds have room set aside, sixteen
-//! bytes each, for when the compiler reads them.
+//! hardware's TEX takes. A uniform buffer's element is sixteen bytes -
+//! its card address, low and high, and its range - which the command
+//! buffer reads when the set is bound and binds as a constant buffer
+//! of its own. The other kinds have room set aside, sixteen bytes each,
+//! for when the compiler reads them.
 
-use crate::device::card_memory;
+use crate::device::{card_memory, Buffer};
 use crate::image::{ImageView, Sampler};
 use crate::instance::Callbacks;
 use crate::{handle, log, muninn_gpu, object, op, release};
@@ -196,6 +199,17 @@ pub unsafe extern "system" fn vkFreeDescriptorSets(
     vk::Result::SUCCESS
 }
 
+pub fn is_uniform_buffer(kind: vk::DescriptorType) -> bool {
+    kind == vk::DescriptorType::UNIFORM_BUFFER || kind == vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+}
+
+/// A uniform buffer element of a set: (card address, range).
+pub fn uniform_buffer(set: &DescriptorSet, slot: &Slot, element: u32) -> (u64, u64) {
+    let at = set.cpu + slot.offset as u64 + 16 * element as u64;
+    let w = |i: usize| unsafe { core::ptr::read_volatile((at as *const u32).add(i)) };
+    (w(0) as u64 | (w(1) as u64) << 32, w(2) as u64)
+}
+
 /// The word a combined image-sampler element holds.
 fn texture_word(info: &vk::DescriptorImageInfo) -> Option<u32> {
     let view = unsafe { object::<_, ImageView>(info.image_view) }?;
@@ -212,6 +226,23 @@ pub unsafe extern "system" fn vkUpdateDescriptorSets(
         let write = unsafe { &*w.add(i) };
         let Some(set) = (unsafe { object::<_, DescriptorSet>(write.dst_set) }) else { continue };
         let Some(slot) = set.shape.find(write.dst_binding).copied() else { continue };
+        if is_uniform_buffer(write.descriptor_type) {
+            for k in 0..write.descriptor_count {
+                let element = write.dst_array_element + k;
+                if element >= slot.count {
+                    break;
+                }
+                let info = unsafe { &*write.p_buffer_info.add(k as usize) };
+                let Some(buf) = (unsafe { object::<_, Buffer>(info.buffer) }) else { continue };
+                let range = if info.range == vk::WHOLE_SIZE { buf.size - info.offset } else { info.range };
+                let va = buf.gpu + info.offset;
+                let at = set.cpu + slot.offset as u64 + 16 * element as u64;
+                for (i, w) in [va as u32, (va >> 32) as u32, range.min(u32::MAX as u64) as u32, 0].iter().enumerate() {
+                    unsafe { core::ptr::write_volatile((at as *mut u32).add(i), *w) };
+                }
+            }
+            continue;
+        }
         if write.descriptor_type != vk::DescriptorType::COMBINED_IMAGE_SAMPLER {
             log!("vulkan: descriptors of type {} are not written yet", write.descriptor_type.as_raw());
             continue;

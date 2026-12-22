@@ -513,6 +513,7 @@ pub mod gpfifo {
         /// gone idle (clc797.h): what a copy wrote is what a sample
         /// then reads.
         pub const INVALIDATE_TEXTURE_DATA_CACHE: u32 = 0x1338;
+        pub const INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: u32 = 0x1288;
         pub const WAIT_FOR_IDLE: u32 = 0x0110;
         /// The shader caches, without waiting; bit 12 the constant
         /// cache, so a descriptor rewritten between submissions is
@@ -945,6 +946,20 @@ t.blend.emit(&mut m);
         /// is idle - for after something else wrote what it samples.
         /// The engine is named first: the subchannel may never have
         /// been bound on this channel yet.
+        /// The same caches dropped without waiting for the engine: for
+        /// the start of a submission, where what changed was written by
+        /// the processor before it, not by work still running.
+        pub fn invalidate_caches_no_wfi(class_engine: u32) -> [u32; 6] {
+            [
+                header(SET_OBJECT, 1, GR_SUBCHANNEL),
+                class_engine,
+                header(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 1, GR_SUBCHANNEL),
+                0,
+                header(INVALIDATE_SHADER_CACHES_NO_WFI, 1, GR_SUBCHANNEL),
+                INVALIDATE_CONSTANT,
+            ]
+        }
+
         pub fn invalidate_texture_data(class_engine: u32) -> [u32; 6] {
             [
                 header(SET_OBJECT, 1, GR_SUBCHANNEL),
@@ -960,6 +975,11 @@ t.blend.emit(&mut m);
         /// `1 + s` of both stages' groups, the slot a compiled shader's
         /// texture handles are read from.
         pub const SETS: usize = 4;
+        /// Uniform buffers, each a constant buffer of its own: buffer
+        /// `k` at slot `BUFFER_SLOT + k`, up to slot 15 - the highest
+        /// NVK ever binds; the class has eighteen, the last two unproven.
+        pub const BUFFER_SLOT: u32 = 1 + SETS as u32;
+        pub const BUFFERS: usize = 16 - BUFFER_SLOT as usize;
 
         #[derive(Clone, Copy)]
         pub struct Textures {
@@ -970,6 +990,8 @@ t.blend.emit(&mut m);
             pub tsc_limit: u32,
             /// (card address, bytes) of each bound set; zero bytes, none.
             pub sets: [(u64, u32); SETS],
+            /// (card address, bytes) of each uniform buffer; zero, none.
+            pub buffers: [(u64, u32); BUFFERS],
         }
 
         /// `NVC797_SET_VERTEX_ATTRIBUTE_A` for an active attribute on
@@ -1082,7 +1104,11 @@ t.blend.emit(&mut m);
                 m(INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, &[0]);
                 m(INVALIDATE_SAMPLER_CACHE_NO_WFI, &[0]);
                 m(SET_SAMPLER_BINDING, &[0]);
-                for (s, (va, bytes)) in x.sets.iter().enumerate() {
+                let slots = x.sets.iter().enumerate()
+                    .map(|(s, b)| (1 + s as u32, b))
+                    .chain(x.buffers.iter().enumerate()
+                        .map(|(k, b)| (BUFFER_SLOT + k as u32, b)));
+                for (slot, (va, bytes)) in slots {
                     if *bytes == 0 {
                         continue;
                     }
@@ -1090,7 +1116,7 @@ t.blend.emit(&mut m);
                       &[*bytes, (*va >> 32) as u32, *va as u32]);
                     for group in [VERTEX_BINDING, PIXEL_BINDING] {
                         m(BIND_GROUP_CONSTANT_BUFFER + group * BIND_GROUP_STRIDE,
-                          &[1 | ((1 + s as u32) << 4)]);
+                          &[1 | (slot << 4)]);
                     }
                 }
             }

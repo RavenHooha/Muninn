@@ -101,6 +101,52 @@ fn quad_frag() {
 #[test]
 fn a_binding_the_layout_lacks_is_refused() {
     let (spirv, _) = capture!("21", "quad.frag");
-    let e = shader::compile_with(&spirv, &|_, _| None).err().expect("refused");
+    let e = shader::compile_with(&spirv, &|_, _, _| None).err().expect("refused");
     assert!(e.contains("set 0 binding 0"), "{e}");
+}
+
+/// The uniform-buffer pair VKSPIN draws with (userland/vkspin/shaders,
+/// compiled by glslang 16.7.0): no NAK capture of these exists, so the
+/// code is checked by shape - the loads it must make and the stores it
+/// must reach - and on the card.
+#[test]
+fn spin_vert_reads_its_matrix_from_the_uniform_buffer() {
+    let spirv = words(include_bytes!("../../vkspin/shaders/spin.vert.spv"));
+    let c = shader::compile_with(&spirv, &|set, binding, kind| match (set, binding, kind) {
+        (0, 1, shader::Kind::Uniform) => Some((5, 0)),
+        _ => None,
+    }).unwrap();
+    println!("spin.vert:\n    {}", show(&c.code));
+    let ops: Vec<u32> = c.code.chunks(4).map(|i| i[0] & 0xfff).collect();
+    // Columns 0, 1 and 3, each one 128-bit LDC from c[5]; column 2 is
+    // multiplied by z = 0, so its load is dead and dropped.
+    let ldcs: Vec<&[u32]> = c.code.chunks(4).filter(|i| i[0] & 0xfff == 0xb82).collect();
+    assert_eq!(ldcs.len(), 3);
+    for (i, at) in ldcs.iter().zip([0u32, 16, 48]) {
+        assert_eq!((i[1] >> 22) & 0x1f, 5, "constant buffer 5");
+        assert_eq!((i[1] >> 6) & 0xffff, at, "a column at {at}");
+        assert_eq!((i[2] >> 9) & 7, 6, "128-bit");
+    }
+    // Per row: x * column 0, + y * column 1 fused, + column 3 added.
+    assert_eq!(ops.iter().filter(|o| **o & 0x1ff == 0x020).count(), 4);
+    assert_eq!(ops.iter().filter(|o| **o & 0x1ff == 0x023).count(), 4);
+    assert_eq!(ops.iter().filter(|o| **o & 0x1ff == 0x021).count(), 4);
+    assert_eq!(*ops.last().unwrap(), 0x94d);
+}
+
+#[test]
+fn spin_frag_tints_the_sample() {
+    let spirv = words(include_bytes!("../../vkspin/shaders/spin.frag.spv"));
+    let c = shader::compile_with(&spirv, &|set, binding, kind| match (set, binding, kind) {
+        (0, 0, shader::Kind::Texture) => Some((1, 0)),
+        (0, 1, shader::Kind::Uniform) => Some((5, 0)),
+        _ => None,
+    }).unwrap();
+    println!("spin.frag:\n    {}", show(&c.code));
+    let ldc: Vec<&[u32]> = c.code.chunks(4).filter(|i| i[0] & 0xfff == 0xb82).collect();
+    assert_eq!(ldc.len(), 1, "the tint, one 128-bit load");
+    assert_eq!((ldc[0][1] >> 6) & 0xffff, 64, "at byte 64");
+    // Two perspective multiplies for the coordinate, four for the tint.
+    let fmuls = c.code.chunks(4).filter(|i| i[0] & 0x1ff == 0x020).count();
+    assert_eq!(fmuls, 2 + 4);
 }

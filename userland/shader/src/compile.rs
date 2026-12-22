@@ -61,6 +61,11 @@ enum Ir {
     Rcp { dst: V, src: V },
     FMul { dst: V, a: V, b: Val, rnd: Round, ftz: bool },
     FAdd { dst: V, a: V, b: Val },
+    /// a * b + c, rounded once.
+    FFma { dst: V, a: V, b: Val, c: Val },
+    /// Load `dst.len()` (1, 2 or 4) words of constant buffer `cb` from
+    /// byte `offset`.
+    Ldc { dst: Vec<V>, cb: u8, offset: u16 },
     /// Store words to consecutive attributes from `addr`.
     Ast { addr: u16, vals: Vec<Val> },
     /// The pixel shader's outputs, in the registers the header names.
@@ -71,10 +76,21 @@ enum Ir {
     Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool },
 }
 
-/// Where a pipeline's layout puts a descriptor: the constant buffer
-/// slot its set is bound at and the byte offset of the binding's word.
-/// None: the layout has no such binding.
-pub type Bindings<'a> = &'a dyn Fn(u32, u32) -> Option<(u8, u16)>;
+/// What kind of resource a binding is, as the shader uses it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// A combined image-sampler: its handle word is read from a
+    /// constant buffer at an offset.
+    Texture,
+    /// A uniform buffer: bound as a constant buffer of its own.
+    Uniform,
+}
+
+/// Where a pipeline's layout puts a descriptor (set, binding, kind):
+/// the constant buffer slot it is read from, and for a texture the
+/// byte offset of its handle word. None: the layout has no such
+/// binding of that kind.
+pub type Bindings<'a> = &'a dyn Fn(u32, u32, Kind) -> Option<(u8, u16)>;
 
 /// The attribute address of an input or output word.
 const GENERIC: u16 = 0x80;
@@ -90,6 +106,11 @@ enum Place {
     Local(Id),
     /// A combined image and sampler, by descriptor set and binding.
     Texture { set: u32, binding: u32, dim: TexDim },
+    /// A place in a uniform buffer: its constant buffer, the byte
+    /// offset, the type there, the stride and order of a matrix met on
+    /// the way, and the stride between a vector's components (four,
+    /// or a row-major matrix's stride for one of its columns).
+    Uniform { cb: u8, offset: u32, ty: Id, mstride: u32, row_major: bool, vstride: u32 },
 }
 
 struct Lower<'a> {
@@ -108,6 +129,8 @@ struct Lower<'a> {
     /// Input words read, and the pixel interpolation of each.
     inputs: BTreeMap<u16, PixelImap>,
     rcp_w: Option<V>,
+    /// The SPIR-V type of each value, for extracts from composites.
+    types: BTreeMap<Id, Id>,
 }
 
 impl Lower<'_> {
@@ -139,6 +162,19 @@ impl Lower<'_> {
         let d = self.m.decor.get(&var).copied().unwrap_or_default();
         if storage == spirv::STORAGE_FUNCTION {
             return Ok(Place::Local(var));
+        }
+        if storage == spirv::STORAGE_UNIFORM {
+            let block = self.m.decor.get(&pointee).map(|d| d.block).unwrap_or(false);
+            if !block {
+                return Err("a uniform variable that is not a Block (storage buffers are not compiled yet)".into());
+            }
+            let (Some(set), Some(binding)) = (d.set, d.binding) else {
+                return Err("a uniform buffer without a descriptor set and binding".into());
+            };
+            let (cb, _) = (self.bind)(set, binding, Kind::Uniform).ok_or_else(|| {
+                format!("uniform buffer set {set} binding {binding} is not in the pipeline layout")
+            })?;
+            return Ok(Place::Uniform { cb, offset: 0, ty: pointee, mstride: 0, row_major: false, vstride: 4 });
         }
         if storage == spirv::STORAGE_UNIFORM_CONSTANT {
             let image = match self.m.types.get(&pointee) {
@@ -226,6 +262,9 @@ impl Lower<'_> {
                 }
             },
             Place::Local(var) => self.locals.get(&var).cloned().ok_or_else(|| "a local read before it was written".into()),
+            Place::Uniform { cb, offset, ty, mstride, row_major, vstride } => {
+                self.load_uniform(cb, offset, ty, mstride, row_major, vstride)
+            }
             _ => Err("a load from an output".into()),
         }
     }
@@ -265,13 +304,10 @@ impl Lower<'_> {
                     let (p, q) = (f32::from_bits(p), f32::from_bits(q));
                     Val::Imm(if add { p + q } else { p * q }.to_bits())
                 }
+                (a, b) if !add => self.mul(a, b),
                 (Val::V(a), b) | (b, Val::V(a)) => {
                     let d = self.value();
-                    self.ir.push(if add {
-                        Ir::FAdd { dst: d, a, b }
-                    } else {
-                        Ir::FMul { dst: d, a, b, rnd: Round::NearestEven, ftz: false }
-                    });
+                    self.ir.push(Ir::FAdd { dst: d, a, b });
                     Val::V(d)
                 }
             };
@@ -284,6 +320,10 @@ impl Lower<'_> {
         let body = self.m.body.clone();
         for inst in &body {
             let w = &inst.words;
+            // Every instruction with a result says its type first.
+            if w.len() >= 3 && !matches!(inst.opcode, op::STORE | op::LABEL | op::RETURN) {
+                self.types.insert(w[2], w[1]);
+            }
             match inst.opcode {
                 op::LABEL | op::RETURN => {}
                 op::VARIABLE => {
@@ -292,6 +332,11 @@ impl Lower<'_> {
                 op::ACCESS_CHAIN => {
                     let base = self.place(w[3])?;
                     let index = |i: usize| self.m.constants.get(&w[i]).copied();
+                    if let Place::Uniform { .. } = base {
+                        let p = self.uniform_chain(base, &w[4..])?;
+                        self.places.insert(w[2], p);
+                        continue;
+                    }
                     let p = match base {
                         Place::PerVertex => match (index(4), self.stage) {
                             (Some(0), Stage::Vertex) => Place::Output { addr: POSITION, comps: 4 },
@@ -312,7 +357,7 @@ impl Lower<'_> {
                 op::LOAD => {
                     let p = self.place(w[3])?;
                     if let Place::Texture { set, binding, dim } = p {
-                        let (cb, offset) = (self.bind)(set, binding).ok_or_else(|| {
+                        let (cb, offset) = (self.bind)(set, binding, Kind::Texture).ok_or_else(|| {
                             format!("descriptor set {set} binding {binding} is not in the pipeline layout")
                         })?;
                         self.textures.insert(w[2], (cb, offset, dim));
@@ -320,6 +365,7 @@ impl Lower<'_> {
                     }
                     let v = self.load(p)?;
                     self.values.insert(w[2], v);
+                    self.types.insert(w[2], w[1]);
                 }
                 op::IMAGE_SAMPLE_IMPLICIT_LOD => {
                     if w.len() > 5 {
@@ -353,12 +399,22 @@ impl Lower<'_> {
                     self.values.insert(w[2], out);
                 }
                 op::COMPOSITE_EXTRACT => {
-                    if w.len() != 5 {
-                        return Err("a nested extract".into());
-                    }
                     let v = self.get(w[3])?;
-                    let c = *v.get(w[4] as usize).ok_or("an extract past the end")?;
-                    self.values.insert(w[2], vec![c]);
+                    let mut ty = self.type_of(w[3])?;
+                    let mut at = 0usize;
+                    for index in &w[4..] {
+                        let (element, size) = match self.m.types.get(&ty) {
+                            Some(Type::Vector { component, .. }) => (*component, 1),
+                            Some(Type::Matrix { column, .. }) => (*column, self.size(*column)?),
+                            Some(Type::Array { element, .. }) => (*element, self.size(*element)?),
+                            _ => return Err("an extract from a composite not carried yet".into()),
+                        };
+                        at += *index as usize * size;
+                        ty = element;
+                    }
+                    let n = self.size(ty)?;
+                    let out = v.get(at..at + n).ok_or("an extract past the end")?.to_vec();
+                    self.values.insert(w[2], out);
                 }
                 op::VECTOR_SHUFFLE => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
@@ -384,16 +440,212 @@ impl Lower<'_> {
                     let r = self.binary(&a, &b, true, true)?;
                     self.values.insert(w[2], r);
                 }
-                op::VECTOR_TIMES_SCALAR => {
+                op::VECTOR_TIMES_SCALAR | op::MATRIX_TIMES_SCALAR => {
                     let (a, s) = (self.get(w[3])?, self.get(w[4])?);
                     let b = vec![s[0]; a.len()];
                     let r = self.binary(&a, &b, false, false)?;
                     self.values.insert(w[2], r);
                 }
+                op::MATRIX_TIMES_VECTOR => {
+                    // r[j] = sum over columns i of M[i][j] * v[i].
+                    let (m, v) = (self.get(w[3])?, self.get(w[4])?);
+                    let rows = self.size(w[1])?;
+                    let r = (0..rows).map(|j| {
+                        let terms: Vec<(Val, Val)> = (0..v.len()).map(|i| (m[i * rows + j], v[i])).collect();
+                        self.sum_of_products(&terms)
+                    }).collect::<Result<Vec<_>, _>>()?;
+                    self.values.insert(w[2], r);
+                }
+                op::VECTOR_TIMES_MATRIX => {
+                    // r[c] = sum over rows j of v[j] * M[c][j].
+                    let (v, m) = (self.get(w[3])?, self.get(w[4])?);
+                    let rows = v.len();
+                    let cols = self.size(w[1])?;
+                    let r = (0..cols).map(|c| {
+                        let terms: Vec<(Val, Val)> = (0..rows).map(|j| (v[j], m[c * rows + j])).collect();
+                        self.sum_of_products(&terms)
+                    }).collect::<Result<Vec<_>, _>>()?;
+                    self.values.insert(w[2], r);
+                }
+                op::MATRIX_TIMES_MATRIX => {
+                    // Each column of the result: A times B's column.
+                    let (a, b) = (self.get(w[3])?, self.get(w[4])?);
+                    let Some(Type::Matrix { column, count }) = self.m.types.get(&w[1]).cloned() else {
+                        return Err("a matrix product that is not a matrix".into());
+                    };
+                    let rows = self.size(column)?;
+                    let inner = a.len() / rows;
+                    let mut r = Vec::new();
+                    for c in 0..count as usize {
+                        for j in 0..rows {
+                            let terms: Vec<(Val, Val)> =
+                                (0..inner).map(|k| (a[k * rows + j], b[c * inner + k])).collect();
+                            r.push(self.sum_of_products(&terms)?);
+                        }
+                    }
+                    self.values.insert(w[2], r);
+                }
+                op::DOT => {
+                    let (a, b) = (self.get(w[3])?, self.get(w[4])?);
+                    let terms: Vec<(Val, Val)> = a.iter().copied().zip(b.iter().copied()).collect();
+                    let r = self.sum_of_products(&terms)?;
+                    self.values.insert(w[2], vec![r]);
+                }
                 other => return Err(format!("opcode {other} is not compiled yet")),
             }
         }
         Ok(())
+    }
+
+    /// A value's SPIR-V type: recorded when it was made, or a constant's.
+    fn type_of(&self, id: Id) -> Result<Id, String> {
+        self.types.get(&id).or_else(|| self.m.constant_type.get(&id)).copied()
+            .ok_or_else(|| format!("the type of %{id} is not known"))
+    }
+
+    /// How many words a value of a type is.
+    fn size(&self, ty: Id) -> Result<usize, String> {
+        self.m.components(ty).map(|n| n as usize).ok_or_else(|| "a type of no known size".into())
+    }
+
+    /// a * b, folded where the answer is known: both constant; one of
+    /// them 1.0; one of them 0.0 unless the shader asked for exact
+    /// zeros, infinities and NaNs (Vulkan leaves them to the
+    /// implementation otherwise).
+    fn mul(&mut self, a: Val, b: Val) -> Val {
+        const ONE: u32 = 0x3f80_0000;
+        match (a, b) {
+            (Val::Imm(p), Val::Imm(q)) => Val::Imm((f32::from_bits(p) * f32::from_bits(q)).to_bits()),
+            (Val::Imm(ONE), x) | (x, Val::Imm(ONE)) => x,
+            (Val::Imm(z), _) | (_, Val::Imm(z)) if z & 0x7fff_ffff == 0 && !self.m.exact => Val::Imm(0),
+            (Val::V(x), y) | (y, Val::V(x)) => {
+                let d = self.value();
+                self.ir.push(Ir::FMul { dst: d, a: x, b: y, rnd: Round::NearestEven, ftz: false });
+                Val::V(d)
+            }
+        }
+    }
+
+    /// The sum of a * b over the terms: a multiply, then fused
+    /// multiply-adds, with the known-zero terms left out.
+    fn sum_of_products(&mut self, terms: &[(Val, Val)]) -> Result<Val, String> {
+        let mut acc: Option<Val> = None;
+        for &(a, b) in terms {
+            let zero = |v: Val| matches!(v, Val::Imm(z) if z & 0x7fff_ffff == 0);
+            if !self.m.exact && (zero(a) || zero(b)) {
+                continue;
+            }
+            const ONE: u32 = 0x3f80_0000;
+            acc = Some(match acc {
+                None => self.mul(a, b),
+                // A term times one is an addition.
+                Some(c) if a == Val::Imm(ONE) || b == Val::Imm(ONE) => {
+                    let p = if a == Val::Imm(ONE) { b } else { a };
+                    self.binary(&[c], &[p], true, false)?[0]
+                }
+                Some(c) => match (a, b) {
+                    (Val::V(x), y) | (y, Val::V(x)) => {
+                        let d = self.value();
+                        self.ir.push(Ir::FFma { dst: d, a: x, b: y, c });
+                        Val::V(d)
+                    }
+                    (Val::Imm(_), Val::Imm(_)) => {
+                        let p = self.mul(a, b);
+                        self.binary(&[c], &[p], true, false)?[0]
+                    }
+                },
+            });
+        }
+        Ok(acc.unwrap_or(Val::Imm(0)))
+    }
+
+    /// An access chain's constant indices walked through a uniform
+    /// block's layout.
+    fn uniform_chain(&self, base: Place, indices: &[Id]) -> Result<Place, String> {
+        let Place::Uniform { cb, mut offset, mut ty, mut mstride, mut row_major, mut vstride } = base else {
+            unreachable!()
+        };
+        for id in indices {
+            let i = *self.m.constants.get(id).ok_or("a dynamic index into a uniform buffer")?;
+            match self.m.types.get(&ty).cloned() {
+                Some(Type::Struct { members }) => {
+                    let d = self.m.member_decor.get(&(ty, i)).copied().unwrap_or_default();
+                    offset += d.offset.ok_or("a uniform member without an offset")?;
+                    if let Some(s) = d.matrix_stride {
+                        mstride = s;
+                        row_major = d.row_major;
+                    }
+                    ty = *members.get(i as usize).ok_or("a member past the end")?;
+                }
+                Some(Type::Matrix { column, .. }) => {
+                    if row_major {
+                        offset += 4 * i;
+                        vstride = mstride;
+                    } else {
+                        offset += mstride * i;
+                    }
+                    ty = column;
+                }
+                Some(Type::Vector { component, .. }) => {
+                    offset += vstride * i;
+                    ty = component;
+                }
+                Some(Type::Array { element, .. }) => {
+                    let stride = self.m.decor.get(&ty).and_then(|d| d.array_stride)
+                        .ok_or("a uniform array without a stride")?;
+                    offset += stride * i;
+                    ty = element;
+                }
+                _ => return Err("an access chain into a uniform type not carried yet".into()),
+            }
+        }
+        Ok(Place::Uniform { cb, offset, ty, mstride, row_major, vstride })
+    }
+
+    /// Words of a constant buffer into values: a vector in one load
+    /// when it is aligned to its size, a matrix column by column.
+    fn load_uniform(&mut self, cb: u8, offset: u32, ty: Id, mstride: u32, row_major: bool,
+                    vstride: u32) -> Result<Vec<Val>, String> {
+        let words = |l: &mut Self, at: u32, n: usize| -> Result<Vec<Val>, String> {
+            if at + 4 * n as u32 > 65536 {
+                return Err("a uniform past 64 KiB".into());
+            }
+            let dst: Vec<V> = (0..n).map(|_| l.value()).collect();
+            l.ir.push(Ir::Ldc { dst: dst.clone(), cb, offset: at as u16 });
+            Ok(dst.into_iter().map(Val::V).collect())
+        };
+        match self.m.types.get(&ty).cloned() {
+            Some(Type::Float { width: 32 }) | Some(Type::Int { width: 32, .. }) => words(self, offset, 1),
+            Some(Type::Vector { count, .. }) => {
+                let n = count as usize;
+                if vstride != 4 {
+                    let mut out = Vec::new();
+                    for k in 0..n as u32 {
+                        out.extend(words(self, offset + k * vstride, 1)?);
+                    }
+                    return Ok(out);
+                }
+                let mut out = Vec::new();
+                let mut k = 0u32;
+                while (k as usize) < n {
+                    let left = n - k as usize;
+                    let at = offset + 4 * k;
+                    let take = if left >= 4 && at % 16 == 0 { 4 } else if left >= 2 && at % 8 == 0 { 2 } else { 1 };
+                    out.extend(words(self, at, take)?);
+                    k += take as u32;
+                }
+                Ok(out)
+            }
+            Some(Type::Matrix { column, count }) => {
+                let mut out = Vec::new();
+                for c in 0..count {
+                    let (at, vs) = if row_major { (offset + 4 * c, mstride) } else { (offset + mstride * c, 4) };
+                    out.extend(self.load_uniform(cb, at, column, mstride, row_major, vs)?);
+                }
+                Ok(out)
+            }
+            _ => Err("a load of a uniform type not carried yet".into()),
+        }
     }
 
     fn place(&self, id: Id) -> Result<Place, String> {
@@ -455,6 +707,12 @@ fn uses(ir: &Ir) -> Vec<V> {
             v.extend(vals(&[*b]));
             v
         }
+        Ir::FFma { a, b, c, .. } => {
+            let mut v = vec![*a];
+            v.extend(vals(&[*b, *c]));
+            v
+        }
+        Ir::Ldc { .. } => vec![],
         Ir::Ast { vals: vs, .. } => vals(vs),
         Ir::Out { vals: vs } => vals(&vs.iter().map(|x| x.1).collect::<Vec<_>>()),
         Ir::Tex { coords, .. } => vals(coords),
@@ -464,9 +722,30 @@ fn uses(ir: &Ir) -> Vec<V> {
 fn defs(ir: &Ir) -> Vec<V> {
     match ir {
         Ir::Ald { dst, .. } => dst.clone(),
-        Ir::Ipa { dst, .. } | Ir::Rcp { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. } => vec![*dst],
+        Ir::Ipa { dst, .. } | Ir::Rcp { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
+        | Ir::FFma { dst, .. } => vec![*dst],
+        Ir::Ldc { dst, .. } => dst.clone(),
         Ir::Tex { dst, .. } => dst.to_vec(),
         Ir::Ast { .. } | Ir::Out { .. } => vec![],
+    }
+}
+
+/// Operations whose results nothing reads, removed - repeatedly, since
+/// removing one can leave another unread. Stores and outputs stay.
+fn drop_dead(ir: &mut Vec<Ir>) {
+    loop {
+        let mut read: BTreeSet<V> = BTreeSet::new();
+        for i in ir.iter() {
+            read.extend(uses(i));
+        }
+        let before = ir.len();
+        ir.retain(|i| match i {
+            Ir::Ast { .. } | Ir::Out { .. } => true,
+            other => defs(other).iter().any(|v| read.contains(v)),
+        });
+        if ir.len() == before {
+            return;
+        }
     }
 }
 
@@ -578,6 +857,40 @@ impl Alloc {
                     let r = self.take(1)?;
                     self.reg.insert(*dst, r);
                     self.out.push(Op::FAdd { dst: r, a: sa, b: sb, rnd: Round::NearestEven, ftz: false });
+                }
+                Ir::FFma { dst, a, b, c } => {
+                    // The second and third sources cannot both be
+                    // immediates: the third goes into a register then.
+                    let mut temp = None;
+                    let sc = match (b, c) {
+                        (Val::Imm(_), Val::Imm(bits)) if *bits != 0 => {
+                            let r = self.take(1)?;
+                            self.out.push(Op::Mov { dst: r, src: Src::Imm(*bits) });
+                            temp = Some(r);
+                            Src::R(r)
+                        }
+                        _ => self.src(*c),
+                    };
+                    let (sa, sb) = (self.src(Val::V(*a)), self.src(*b));
+                    if let Some(r) = temp {
+                        self.used[r as usize] = false;
+                    }
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::FFma { dst: r, a: sa, b: sb, c: sc, rnd: Round::NearestEven, ftz: false });
+                }
+                Ir::Ldc { dst, cb, offset } => {
+                    let base = self.take(dst.len())?;
+                    for (k, v) in dst.iter().enumerate() {
+                        self.reg.insert(*v, base + k as u8);
+                    }
+                    self.out.push(Op::Ldc { dst: base, cb: *cb, offset: *offset, words: dst.len() as u8 });
+                    for v in dst {
+                        if !self.last_use.contains_key(v) {
+                            self.used[self.reg[v] as usize] = false;
+                        }
+                    }
                 }
                 Ir::Ast { addr, vals } => {
                     let n = vals.len();
@@ -700,7 +1013,7 @@ impl Alloc {
                     }
                 }
             }
-            if !matches!(i, Ir::Rcp { .. } | Ir::FMul { .. } | Ir::FAdd { .. }) {
+            if !matches!(i, Ir::Rcp { .. } | Ir::FMul { .. } | Ir::FAdd { .. } | Ir::FFma { .. }) {
                 self.release_dead(at, &read);
             }
         }
@@ -726,7 +1039,7 @@ fn class(op: &Op) -> Class {
         Op::Mov { .. } | Op::UMov { .. } | Op::Nop => Class::Alu,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } => Class::Fma,
         Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } => Class::Agu,
-        Op::MuFu { .. } | Op::Tex { .. } | Op::Exit => Class::Decoupled,
+        Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit => Class::Decoupled,
     }
 }
 
@@ -763,6 +1076,7 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             s.extend(r(c));
             (vec![*dst], s)
         }
+        Op::Ldc { dst, words, .. } => ((*dst..*dst + *words).collect(), vec![]),
         Op::Tex { dst0, dst1, src0, src1, .. } => {
             let mut d = vec![*dst0, *dst0 + 1];
             if *dst1 != 255 {
@@ -901,7 +1215,10 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
 /// buffer `1 + s` and binding `b` at byte `4 * b` - the layout of a
 /// set of single combined image-samplers.
 pub fn compile(words: &[u32]) -> Result<Compiled, String> {
-    compile_with(words, &|set, binding| Some(((1 + set) as u8, (4 * binding) as u16)))
+    compile_with(words, &|set, binding, kind| match kind {
+        Kind::Texture => Some(((1 + set) as u8, (4 * binding) as u16)),
+        Kind::Uniform => Some(((5 + binding) as u8, 0)),
+    })
 }
 
 /// SPIR-V words to what the card runs, descriptors where `bind` says.
@@ -915,9 +1232,11 @@ pub fn compile_with(words: &[u32], bind: Bindings<'_>) -> Result<Compiled, Strin
     let mut l = Lower {
         m: &m, bind, textures: BTreeMap::new(), stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
         locals: BTreeMap::new(), outputs: BTreeMap::new(), inputs: BTreeMap::new(), rcp_w: None,
+        types: BTreeMap::new(),
     };
     l.run()?;
     l.finish();
+    drop_dead(&mut l.ir);
     mark_nodep(&mut l.ir);
 
     let mut last_use = BTreeMap::new();

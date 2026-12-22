@@ -4,11 +4,11 @@
 //! records - nvpush's encodings, the same the desktop uses - and copied
 //! into a slot the card can read when the queue submits it.
 
-use crate::descriptor::DescriptorSet;
+use crate::descriptor::{uniform_buffer, DescriptorSet};
 use crate::device::{Buffer, Device, COPY_AT, REPORT_AT, ZERO_AT};
 use crate::image::{texel_bytes, Image, ImageView, POOL_ENTRIES};
 use crate::instance::Callbacks;
-use crate::pipeline::Pipeline;
+use crate::pipeline::{Pipeline, PipelineLayout};
 use crate::{handle, log, object, release};
 use alloc::vec::Vec;
 use ash::vk;
@@ -28,6 +28,8 @@ pub struct CommandBuffer {
     viewport: Option<vk::Viewport>,
     /// (card address, bytes) of each bound descriptor set.
     sets: [(u64, u32); draw::SETS],
+    /// (card address, bytes) of each bound uniform buffer.
+    buffers: [(u64, u32); draw::BUFFERS],
 }
 
 #[unsafe(no_mangle)]
@@ -64,6 +66,7 @@ pub unsafe extern "system" fn vkAllocateCommandBuffers(
             *out.add(i) = handle(CommandBuffer {
                 device: pool.device, words: Vec::new(), pipeline: core::ptr::null(),
                 target: None, vertices: (0, 0), viewport: None, sets: [(0, 0); draw::SETS],
+                buffers: [(0, 0); draw::BUFFERS],
             });
         }
     }
@@ -94,6 +97,7 @@ pub unsafe extern "system" fn vkBeginCommandBuffer(
             b.pipeline = core::ptr::null();
             b.viewport = None;
             b.sets = [(0, 0); draw::SETS];
+            b.buffers = [(0, 0); draw::BUFFERS];
             vk::Result::SUCCESS
         }
         None => vk::Result::ERROR_INITIALIZATION_FAILED,
@@ -236,11 +240,12 @@ pub unsafe extern "system" fn vkCmdDraw(
         vertex_count,
         semaphore_va: dev.scratch.1 + REPORT_AT + 16,
         payload: 0,
-        textures: if b.sets.iter().any(|s| s.1 != 0) {
+        textures: if b.sets.iter().chain(b.buffers.iter()).any(|s| s.1 != 0) {
             Some(draw::Textures {
                 tic_va: dev.tic.mem.1, tic_limit: POOL_ENTRIES - 1,
                 tsc_va: dev.tsc.mem.1, tsc_limit: POOL_ENTRIES - 1,
                 sets: b.sets,
+                buffers: b.buffers,
             })
         } else {
             None
@@ -249,25 +254,61 @@ pub unsafe extern "system" fn vkCmdDraw(
     b.words.extend_from_slice(&words);
 }
 
+/// Sets bound: each set's memory as its constant buffer, and each of
+/// its uniform buffers - read out of the set now, which Vulkan allows
+/// since a bound set may not change until the commands are done - as
+/// constant buffers of their own, at the slots the layout gave them.
+/// Dynamic offsets are taken in order of set, binding and element.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdBindDescriptorSets(
-    cb: vk::CommandBuffer, _point: vk::PipelineBindPoint, _layout: vk::PipelineLayout,
-    first: u32, count: u32, sets: *const vk::DescriptorSet, dynamic: u32, _offsets: *const u32,
+    cb: vk::CommandBuffer, _point: vk::PipelineBindPoint, layout: vk::PipelineLayout,
+    first: u32, count: u32, sets: *const vk::DescriptorSet, dynamic: u32, offsets: *const u32,
 ) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
-    if dynamic != 0 {
-        log!("vulkan: dynamic offsets are not applied yet");
-    }
+    let layout = unsafe { object::<_, PipelineLayout>(layout) };
+    let mut next_dynamic = 0u32;
     for i in 0..count as usize {
         let n = first as usize + i;
         if n >= draw::SETS {
             log!("vulkan: descriptor set {n} - {} are bound here", draw::SETS);
             break;
         }
-        b.sets[n] = match unsafe { object::<_, DescriptorSet>(*sets.add(i)) } {
-            Some(s) => (s.gpu, s.shape.bytes),
-            None => (0, 0),
+        let Some(set) = (unsafe { object::<_, DescriptorSet>(*sets.add(i)) }) else {
+            b.sets[n] = (0, 0);
+            continue;
         };
+        b.sets[n] = (set.gpu, set.shape.bytes);
+        // Every dynamic descriptor of the set takes the next offset, in
+        // binding order - storage buffers too, so a uniform buffer after
+        // one gets its own.
+        let mut taken: Vec<(u32, u32)> = Vec::new();
+        for slot in &set.shape.slots {
+            if slot.kind == vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                || slot.kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+            {
+                for e in 0..slot.count {
+                    let o = if next_dynamic < dynamic { unsafe { *offsets.add(next_dynamic as usize) } } else { 0 };
+                    next_dynamic += 1;
+                    if slot.kind == vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC {
+                        taken.push((slot.binding * 0x1_0000 + e, o));
+                    }
+                }
+            }
+        }
+        let Some(layout) = layout.as_ref() else { continue };
+        for ub in layout.buffers.iter().filter(|u| u.set == n as u32) {
+            let Some(slot) = set.shape.find(ub.binding) else { continue };
+            for e in 0..ub.count {
+                let (mut va, range) = uniform_buffer(set, slot, e);
+                if let Some((_, o)) = taken.iter().find(|t| t.0 == ub.binding * 0x1_0000 + e) {
+                    va += *o as u64;
+                }
+                // A constant buffer is at most 64 KiB; bound in 256-byte
+                // steps, the alignment its address already keeps.
+                let bytes = range.min(65536).next_multiple_of(256).min(65536) as u32;
+                b.buffers[ub.first + e as usize] = (va, bytes);
+            }
+        }
     }
 }
 
