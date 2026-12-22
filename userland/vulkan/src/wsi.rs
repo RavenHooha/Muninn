@@ -7,6 +7,7 @@
 //! over with the fence of the last submission, FIFO or mailbox.
 
 use crate::device::{device, queue_device, Fence};
+use crate::image::Image;
 use crate::instance::Callbacks;
 use crate::{enumerate, handle, log, muninn_gpu, object, op, release, REFUSED};
 use alloc::vec::Vec;
@@ -103,14 +104,6 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceSurfacePresentModesKHR(
     unsafe { enumerate(&[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX], count, out) }
 }
 
-/// An image: a window's swapchain image today, the only kind there is.
-pub struct Image {
-    pub gpu: u64,
-    pub pitch: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
 pub struct Swapchain {
     window: u64,
     fifo: bool,
@@ -139,7 +132,8 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
     let (pitch, width, height, count) = (shape[2], shape[3], shape[4], shape[5]);
     let stride = shape[6] as u64 | (shape[7] as u64) << 32;
     let images = (0..count as u64)
-        .map(|j| handle(Image { gpu: image0 + j * stride, pitch, width, height }))
+        .map(|j| handle(Image { gpu: image0 + j * stride, pitch, width, height,
+                                format: vk::Format::B8G8R8A8_UNORM }))
         .collect();
     let fifo = info.present_mode != vk::PresentModeKHR::MAILBOX;
     log!("vulkan: a swapchain of {} images, {}x{}, {}", count, width, height,
@@ -223,34 +217,4 @@ pub unsafe extern "system" fn vkQueuePresentKHR(
         }
     }
     result
-}
-
-/// A view of an image: the image itself is all a draw here needs.
-pub struct ImageView {
-    pub image: *mut Image,
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn vkCreateImageView(
-    _d: vk::Device, info: *const vk::ImageViewCreateInfo<'_>, _: *const Callbacks,
-    out: *mut vk::ImageView,
-) -> vk::Result {
-    let image = unsafe { (*info).image.as_raw_ptr() };
-    unsafe { *out = handle(ImageView { image }) };
-    vk::Result::SUCCESS
-}
-
-trait RawPtr {
-    fn as_raw_ptr(self) -> *mut Image;
-}
-
-impl RawPtr for vk::Image {
-    fn as_raw_ptr(self) -> *mut Image {
-        vk::Handle::as_raw(self) as *mut Image
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn vkDestroyImageView(_d: vk::Device, v: vk::ImageView, _: *const Callbacks) {
-    unsafe { release::<_, ImageView>(v) };
 }

@@ -1,12 +1,14 @@
 //! Shader modules and graphics pipelines.
 //!
-//! A module is compiled when it is created, by Muninn's own compiler
-//! (`userland/shader`, SPIR-V to the card's machine code). What that
-//! compiler cannot do yet it says, and then the module is looked up by
-//! its exact SPIR-V among the shaders NVK compiled on this card
-//! (captured 2026-12-20, the blobs in `nvpush`); the log says which
-//! path every module took, so a fallback is never silent.
+//! A shader is compiled when a pipeline is made, by Muninn's own
+//! compiler (`userland/shader`, SPIR-V to the card's machine code) -
+//! then, because only the pipeline's layout says where each descriptor
+//! set's resources sit. What the compiler cannot do yet it says, and
+//! then the SPIR-V is looked up among the shaders NVK compiled on this
+//! card (captured 2026-12-20, the blobs in `nvpush`); the log says
+//! which path every shader took, so a fallback is never silent.
 
+use crate::descriptor::{DescriptorSetLayout, Shape};
 use crate::device::device;
 use crate::instance::Callbacks;
 use crate::{handle, log, object, release};
@@ -25,8 +27,7 @@ static KNOWN: [(&[u8], &[u8], u32); 2] = [
 ];
 
 pub struct ShaderModule {
-    code: Vec<u8>,
-    registers: u32,
+    spirv: Vec<u32>,
 }
 
 #[unsafe(no_mangle)]
@@ -38,24 +39,35 @@ pub unsafe extern "system" fn vkCreateShaderModule(
     let spirv = unsafe { core::slice::from_raw_parts(info.p_code as *const u8, info.code_size) };
     let words: Vec<u32> = spirv.chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    let why = match shader::compile(&words) {
+    unsafe { *out = handle(ShaderModule { spirv: words }) };
+    vk::Result::SUCCESS
+}
+
+/// A module's SPIR-V compiled against a pipeline layout: the code and
+/// its register count, or why not.
+fn compile(module: &ShaderModule, layout: &[Shape]) -> Result<(Vec<u8>, u32), vk::Result> {
+    let bind = |set: u32, binding: u32| -> Option<(u8, u16)> {
+        let slot = layout.get(set as usize)?.find(binding)?;
+        (slot.kind == vk::DescriptorType::COMBINED_IMAGE_SAMPLER && set < 4)
+            .then_some(((1 + set) as u8, slot.offset as u16))
+    };
+    let why = match shader::compile_with(&module.spirv, &bind) {
         Ok(c) => {
             log!("vulkan: compiled a {:?} shader: {} instructions, {} registers",
                  c.stage, c.code.len() / 4, c.registers);
-            unsafe { *out = handle(ShaderModule { code: c.bytes(), registers: c.registers }) };
-            return vk::Result::SUCCESS;
+            return Ok((c.bytes(), c.registers));
         }
         Err(why) => why,
     };
-    match KNOWN.iter().find(|k| k.0 == spirv) {
+    let bytes: Vec<u8> = module.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    match KNOWN.iter().find(|k| k.0 == bytes.as_slice()) {
         Some(&(_, code, registers)) => {
             log!("vulkan: the compiler refused a shader ({why}); using NVK's capture of it");
-            unsafe { *out = handle(ShaderModule { code: code.to_vec(), registers }) };
-            vk::Result::SUCCESS
+            Ok((code.to_vec(), registers))
         }
         None => {
-            log!("vulkan: a shader of {} bytes of SPIR-V not compiled: {why}", info.code_size);
-            vk::Result::ERROR_INVALID_SHADER_NV
+            log!("vulkan: a shader of {} words of SPIR-V not compiled: {why}", module.spirv.len());
+            Err(vk::Result::ERROR_INVALID_SHADER_NV)
         }
     }
 }
@@ -65,14 +77,30 @@ pub unsafe extern "system" fn vkDestroyShaderModule(_d: vk::Device, m: vk::Shade
     unsafe { release::<_, ShaderModule>(m) };
 }
 
-pub struct PipelineLayout;
+/// The sets' shapes, copied: a layout outlives nothing it was made of.
+pub struct PipelineLayout {
+    sets: Vec<Shape>,
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCreatePipelineLayout(
-    _d: vk::Device, _info: *const vk::PipelineLayoutCreateInfo<'_>, _: *const Callbacks,
+    _d: vk::Device, info: *const vk::PipelineLayoutCreateInfo<'_>, _: *const Callbacks,
     out: *mut vk::PipelineLayout,
 ) -> vk::Result {
-    unsafe { *out = handle(PipelineLayout) };
+    let info = unsafe { &*info };
+    let mut sets = Vec::new();
+    for i in 0..info.set_layout_count as usize {
+        let l = unsafe { *info.p_set_layouts.add(i) };
+        match unsafe { object::<_, DescriptorSetLayout>(l) } {
+            Some(layout) => sets.push(layout.shape.clone()),
+            None => sets.push(Shape { slots: Vec::new(), bytes: 0 }),
+        }
+    }
+    if sets.len() > draw::SETS {
+        log!("vulkan: a pipeline layout of {} sets - {} are bound here", sets.len(), draw::SETS);
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    }
+    unsafe { *out = handle(PipelineLayout { sets }) };
     vk::Result::SUCCESS
 }
 
@@ -127,6 +155,11 @@ pub unsafe extern "system" fn vkCreateGraphicsPipelines(
     let Some(dev) = (unsafe { device(d) }) else { return vk::Result::ERROR_DEVICE_LOST };
     for n in 0..count as usize {
         let info = unsafe { &*infos.add(n) };
+        let empty: [Shape; 0] = [];
+        let layout = match unsafe { object::<_, PipelineLayout>(info.layout) } {
+            Some(l) => &l.sets[..],
+            None => &empty[..],
+        };
         let mut vs = None;
         let mut fs = None;
         for s in 0..info.stage_count as usize {
@@ -134,17 +167,21 @@ pub unsafe extern "system" fn vkCreateGraphicsPipelines(
             let Some(module) = (unsafe { object::<_, ShaderModule>(stage.module) }) else {
                 return vk::Result::ERROR_INVALID_SHADER_NV;
             };
+            let (code, registers) = match compile(module, layout) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
             // The code into the card's memory, 256-aligned, where the
             // pipeline names it.
             let at = dev.code_used.next_multiple_of(256);
-            if at + module.code.len() as u64 > 256 * 1024 {
+            if at + code.len() as u64 > 256 * 1024 {
                 return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
             }
-            for (i, b) in module.code.iter().enumerate() {
+            for (i, b) in code.iter().enumerate() {
                 unsafe { core::ptr::write_volatile((dev.code.0 + at + i as u64) as *mut u8, *b) };
             }
-            dev.code_used = at + module.code.len() as u64;
-            let shader = (dev.code.1 + at, module.registers, shaders::prefetch(module.code.len()));
+            dev.code_used = at + code.len() as u64;
+            let shader = (dev.code.1 + at, registers, shaders::prefetch(code.len()));
             if stage.stage == vk::ShaderStageFlags::VERTEX {
                 vs = Some(shader);
             } else if stage.stage == vk::ShaderStageFlags::FRAGMENT {

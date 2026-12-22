@@ -25,6 +25,11 @@ pub enum Type {
     Struct { members: Vec<Id> },
     Pointer { storage: u32, pointee: Id },
     Function,
+    /// An image: its dimensionality (SPIR-V's Dim: 0 1D, 1 2D, 2 3D,
+    /// 3 cube), and whether it is arrayed, multisampled or a depth image.
+    Image { dim: u32, depth: bool, arrayed: bool, ms: bool },
+    Sampler,
+    SampledImage { image: Id },
 }
 
 /// Where an interface variable or struct member is, by decoration.
@@ -35,6 +40,8 @@ pub struct Decor {
     pub builtin: Option<u32>,
     pub flat: bool,
     pub no_perspective: bool,
+    pub set: Option<u32>,
+    pub binding: Option<u32>,
 }
 
 /// One instruction of the function body, kept as words.
@@ -76,6 +83,9 @@ pub mod op {
     pub const TYPE_INT: u16 = 21;
     pub const TYPE_FLOAT: u16 = 22;
     pub const TYPE_VECTOR: u16 = 23;
+    pub const TYPE_IMAGE: u16 = 25;
+    pub const TYPE_SAMPLER: u16 = 26;
+    pub const TYPE_SAMPLED_IMAGE: u16 = 27;
     pub const TYPE_ARRAY: u16 = 28;
     pub const TYPE_STRUCT: u16 = 30;
     pub const TYPE_POINTER: u16 = 32;
@@ -93,6 +103,8 @@ pub mod op {
     pub const VECTOR_SHUFFLE: u16 = 79;
     pub const COMPOSITE_CONSTRUCT: u16 = 80;
     pub const COMPOSITE_EXTRACT: u16 = 81;
+    pub const SAMPLED_IMAGE: u16 = 86;
+    pub const IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
     pub const F_NEGATE: u16 = 127;
     pub const F_ADD: u16 = 129;
     pub const F_SUB: u16 = 131;
@@ -106,6 +118,7 @@ pub mod op {
 
 pub const MODEL_VERTEX: u32 = 0;
 pub const MODEL_FRAGMENT: u32 = 4;
+pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 pub const STORAGE_INPUT: u32 = 1;
 pub const STORAGE_OUTPUT: u32 = 3;
 pub const STORAGE_FUNCTION: u32 = 7;
@@ -117,6 +130,8 @@ const DECORATION_LOCATION: u32 = 30;
 const DECORATION_COMPONENT: u32 = 31;
 const DECORATION_FLAT: u32 = 14;
 const DECORATION_NO_PERSPECTIVE: u32 = 13;
+const DECORATION_BINDING: u32 = 33;
+const DECORATION_DESCRIPTOR_SET: u32 = 34;
 
 fn apply(d: &mut Decor, kind: u32, value: Option<u32>) {
     match kind {
@@ -125,6 +140,8 @@ fn apply(d: &mut Decor, kind: u32, value: Option<u32>) {
         DECORATION_BUILTIN => d.builtin = value,
         DECORATION_FLAT => d.flat = true,
         DECORATION_NO_PERSPECTIVE => d.no_perspective = true,
+        DECORATION_BINDING => d.binding = value,
+        DECORATION_DESCRIPTOR_SET => d.set = value,
         _ => {}
     }
 }
@@ -182,6 +199,13 @@ pub fn parse(words: &[u32]) -> Result<Module, String> {
             op::TYPE_STRUCT => { m.types.insert(w[1], Type::Struct { members: w[2..].to_vec() }); }
             op::TYPE_POINTER => { m.types.insert(w[1], Type::Pointer { storage: w[2], pointee: w[3] }); }
             op::TYPE_FUNCTION => { m.types.insert(w[1], Type::Function); }
+            op::TYPE_IMAGE => {
+                m.types.insert(w[1], Type::Image {
+                    dim: w[3], depth: w[4] == 1, arrayed: w[5] != 0, ms: w[6] != 0,
+                });
+            }
+            op::TYPE_SAMPLER => { m.types.insert(w[1], Type::Sampler); }
+            op::TYPE_SAMPLED_IMAGE => { m.types.insert(w[1], Type::SampledImage { image: w[2] }); }
             op::CONSTANT => {
                 if count != 4 {
                     return Err("a constant wider than 32 bits".into());

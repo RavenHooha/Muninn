@@ -4,10 +4,11 @@
 //! records - nvpush's encodings, the same the desktop uses - and copied
 //! into a slot the card can read when the queue submits it.
 
-use crate::device::{Buffer, Device, REPORT_AT, ZERO_AT};
+use crate::descriptor::DescriptorSet;
+use crate::device::{Buffer, Device, COPY_AT, REPORT_AT, ZERO_AT};
+use crate::image::{texel_bytes, Image, ImageView, POOL_ENTRIES};
 use crate::instance::Callbacks;
 use crate::pipeline::Pipeline;
-use crate::wsi::{Image, ImageView};
 use crate::{handle, log, object, release};
 use alloc::vec::Vec;
 use ash::vk;
@@ -25,6 +26,8 @@ pub struct CommandBuffer {
     /// (card address, bytes left) of the bound vertex buffer.
     vertices: (u64, u32),
     viewport: Option<vk::Viewport>,
+    /// (card address, bytes) of each bound descriptor set.
+    sets: [(u64, u32); draw::SETS],
 }
 
 #[unsafe(no_mangle)]
@@ -60,7 +63,7 @@ pub unsafe extern "system" fn vkAllocateCommandBuffers(
         unsafe {
             *out.add(i) = handle(CommandBuffer {
                 device: pool.device, words: Vec::new(), pipeline: core::ptr::null(),
-                target: None, vertices: (0, 0), viewport: None,
+                target: None, vertices: (0, 0), viewport: None, sets: [(0, 0); draw::SETS],
             });
         }
     }
@@ -90,6 +93,7 @@ pub unsafe extern "system" fn vkBeginCommandBuffer(
             b.target = None;
             b.pipeline = core::ptr::null();
             b.viewport = None;
+            b.sets = [(0, 0); draw::SETS];
             vk::Result::SUCCESS
         }
         None => vk::Result::ERROR_INITIALIZATION_FAILED,
@@ -124,6 +128,11 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
     let attachment = unsafe { &*info.p_color_attachments };
     let Some(view) = (unsafe { object::<_, ImageView>(attachment.image_view) }) else { return };
     let Some(image) = (unsafe { view.image.as_ref() }) else { return };
+    if image.format != vk::Format::B8G8R8A8_UNORM {
+        log!("vulkan: rendering into format {} - only B8G8R8A8 targets are drawn yet",
+             image.format.as_raw());
+        return;
+    }
     b.target = Some(view.image);
     if attachment.load_op == vk::AttachmentLoadOp::CLEAR {
         let dev = unsafe { &*b.device };
@@ -227,16 +236,114 @@ pub unsafe extern "system" fn vkCmdDraw(
         vertex_count,
         semaphore_va: dev.scratch.1 + REPORT_AT + 16,
         payload: 0,
+        textures: if b.sets.iter().any(|s| s.1 != 0) {
+            Some(draw::Textures {
+                tic_va: dev.tic.mem.1, tic_limit: POOL_ENTRIES - 1,
+                tsc_va: dev.tsc.mem.1, tsc_limit: POOL_ENTRIES - 1,
+                sets: b.sets,
+            })
+        } else {
+            None
+        },
     });
     b.words.extend_from_slice(&words);
 }
 
-/// The queue runs in order and every submission ends with a wait for
-/// idle, so a barrier between commands has nothing to add yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdBindDescriptorSets(
+    cb: vk::CommandBuffer, _point: vk::PipelineBindPoint, _layout: vk::PipelineLayout,
+    first: u32, count: u32, sets: *const vk::DescriptorSet, dynamic: u32, _offsets: *const u32,
+) {
+    let Some(b) = (unsafe { buffer(cb) }) else { return };
+    if dynamic != 0 {
+        log!("vulkan: dynamic offsets are not applied yet");
+    }
+    for i in 0..count as usize {
+        let n = first as usize + i;
+        if n >= draw::SETS {
+            log!("vulkan: descriptor set {n} - {} are bound here", draw::SETS);
+            break;
+        }
+        b.sets[n] = match unsafe { object::<_, DescriptorSet>(*sets.add(i)) } {
+            Some(s) => (s.gpu, s.shape.bytes),
+            None => (0, 0),
+        };
+    }
+}
+
+/// One rectangle by the copy engine, and the queue held until it is
+/// done: the word at `COPY_AT` zeroed by the channel itself, released
+/// as one by the copy engine when its last line has landed, and waited
+/// for before anything after it - the same order the desktop puts its
+/// copies before its draws. Zeroing first makes it right however many
+/// times a recorded buffer is submitted.
+#[allow(clippy::too_many_arguments)]
+fn copy(b: &mut CommandBuffer, src: u64, src_pitch: u32, dst: u64, dst_pitch: u32,
+        line_bytes: u32, lines: u32) {
+    let dev = unsafe { &*b.device };
+    let word = dev.scratch.1 + COPY_AT;
+    b.words.extend_from_slice(&nvpush::gpfifo::release(word, 0));
+    b.words.extend_from_slice(&nvpush::gpfifo::ce_copy_rect(
+        dev.ce, src, src_pitch, dst, dst_pitch, line_bytes, lines, word, 1));
+    b.words.extend_from_slice(&nvpush::gpfifo::acquire(word, 1));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdCopyBuffer(
+    cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, count: u32, regions: *const vk::BufferCopy,
+) {
+    let Some(b) = (unsafe { buffer(cb) }) else { return };
+    let (Some(s), Some(d)) = (unsafe { object::<_, Buffer>(src) }, unsafe { object::<_, Buffer>(dst) }) else {
+        return;
+    };
+    let (s, d) = (s.gpu, d.gpu);
+    for i in 0..count as usize {
+        let r = unsafe { *regions.add(i) };
+        // Rows of 128 KiB, as NVK cuts them, then what is left.
+        const ROW: u64 = 128 * 1024;
+        let (rows, rest) = (r.size / ROW, r.size % ROW);
+        let (from, to) = (s + r.src_offset, d + r.dst_offset);
+        if rows > 0 {
+            copy(b, from, ROW as u32, to, ROW as u32, ROW as u32, rows as u32);
+        }
+        if rest > 0 {
+            let done = rows * ROW;
+            copy(b, from + done, rest as u32, to + done, rest as u32, rest as u32, 1);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdCopyBufferToImage(
+    cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Image, _layout: vk::ImageLayout,
+    count: u32, regions: *const vk::BufferImageCopy,
+) {
+    let Some(b) = (unsafe { buffer(cb) }) else { return };
+    let (Some(buf), Some(image)) = (unsafe { object::<_, Buffer>(src) }, unsafe { object::<_, Image>(dst) }) else {
+        return;
+    };
+    let Some(texel) = texel_bytes(image.format) else { return };
+    let (from, to, pitch) = (buf.gpu, image.gpu, image.pitch);
+    for i in 0..count as usize {
+        let r = unsafe { *regions.add(i) };
+        let row = if r.buffer_row_length == 0 { r.image_extent.width } else { r.buffer_row_length };
+        let (x, y) = (r.image_offset.x.max(0) as u64, r.image_offset.y.max(0) as u64);
+        copy(b, from + r.buffer_offset, row * texel, to + y * pitch as u64 + x * texel as u64, pitch,
+             r.image_extent.width * texel, r.image_extent.height);
+    }
+}
+
+/// The queue runs in order, and every copy is waited for where it was
+/// recorded; what a barrier adds is that the 3D engine forgets texels
+/// it cached before the barrier, so a sample after it reads what was
+/// written.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdPipelineBarrier(
-    _cb: vk::CommandBuffer, _src: vk::PipelineStageFlags, _dst: vk::PipelineStageFlags,
+    cb: vk::CommandBuffer, _src: vk::PipelineStageFlags, _dst: vk::PipelineStageFlags,
     _dep: vk::DependencyFlags, _m: u32, _mb: *const vk::MemoryBarrier<'_>,
     _b: u32, _bb: *const vk::BufferMemoryBarrier<'_>, _i: u32, _ib: *const vk::ImageMemoryBarrier<'_>,
 ) {
+    let Some(b) = (unsafe { buffer(cb) }) else { return };
+    let gr = unsafe { (*b.device).gr };
+    b.words.extend_from_slice(&draw::invalidate_texture_data(gr));
 }

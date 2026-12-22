@@ -327,6 +327,17 @@ pub mod gpfifo {
     pub fn ce_blit_rect(class_engine_id: u32, src_va: u64, dst_va: u64,
                         pitch: u32, line_bytes: u32, lines: u32,
                         semaphore_va: u64, payload: u32) -> [u32; 17] {
+        ce_copy_rect(class_engine_id, src_va, pitch, dst_va, pitch,
+                     line_bytes, lines, semaphore_va, payload)
+    }
+
+    /// The general rectangle copy: each surface at its own pitch -
+    /// a buffer's tightly packed rows into an image's padded ones.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ce_copy_rect(class_engine_id: u32, src_va: u64, src_pitch: u32,
+                        dst_va: u64, dst_pitch: u32, line_bytes: u32,
+                        lines: u32, semaphore_va: u64,
+                        payload: u32) -> [u32; 17] {
         [
             header(SET_OBJECT, 1, COPY_SUBCHANNEL),
             class_engine_id,
@@ -335,8 +346,8 @@ pub mod gpfifo {
             src_va as u32,
             (dst_va >> 32) as u32 & 0xff,
             dst_va as u32,
-            pitch,
-            pitch,
+            src_pitch,
+            dst_pitch,
             line_bytes,
             lines,
             header(CE_SEMAPHORE_A, 3, COPY_SUBCHANNEL),
@@ -498,6 +509,16 @@ pub mod gpfifo {
         pub const SET_TEX_HEADER_POOL_A: u32 = 0x1574;
         pub const INVALIDATE_SAMPLER_CACHE_NO_WFI: u32 = 0x1424;
         pub const INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: u32 = 0x1428;
+        /// The texture data cache, all lines, after the engine has
+        /// gone idle (clc797.h): what a copy wrote is what a sample
+        /// then reads.
+        pub const INVALIDATE_TEXTURE_DATA_CACHE: u32 = 0x1338;
+        pub const WAIT_FOR_IDLE: u32 = 0x0110;
+        /// The shader caches, without waiting; bit 12 the constant
+        /// cache, so a descriptor rewritten between submissions is
+        /// read fresh (clc797.h).
+        pub const INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x0da4;
+        pub const INVALIDATE_CONSTANT: u32 = 1 << 12;
         pub const SET_SAMPLER_BINDING: u32 = 0x1234;
         pub const SET_CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380;
         /// `BIND_GROUP_CONSTANT_BUFFER(g)`, stride 32: VALID bit 0,
@@ -915,6 +936,40 @@ t.blend.emit(&mut m);
             pub vertex_count: u32,
             pub semaphore_va: u64,
             pub payload: u32,
+            /// The texture pools and the descriptor sets, when the
+            /// shaders sample.
+            pub textures: Option<Textures>,
+        }
+
+        /// Words that make the 3D engine drop its cached texels once it
+        /// is idle - for after something else wrote what it samples.
+        /// The engine is named first: the subchannel may never have
+        /// been bound on this channel yet.
+        pub fn invalidate_texture_data(class_engine: u32) -> [u32; 6] {
+            [
+                header(SET_OBJECT, 1, GR_SUBCHANNEL),
+                class_engine,
+                header(INVALIDATE_TEXTURE_DATA_CACHE, 1, GR_SUBCHANNEL),
+                0,
+                header(INVALIDATE_SHADER_CACHES_NO_WFI, 1, GR_SUBCHANNEL),
+                INVALIDATE_CONSTANT,
+            ]
+        }
+
+        /// Descriptor sets bound as constant buffers: set `s` at slot
+        /// `1 + s` of both stages' groups, the slot a compiled shader's
+        /// texture handles are read from.
+        pub const SETS: usize = 4;
+
+        #[derive(Clone, Copy)]
+        pub struct Textures {
+            /// The pools, 32 bytes an entry, and their highest index.
+            pub tic_va: u64,
+            pub tic_limit: u32,
+            pub tsc_va: u64,
+            pub tsc_limit: u32,
+            /// (card address, bytes) of each bound set; zero bytes, none.
+            pub sets: [(u64, u32); SETS],
         }
 
         /// `NVC797_SET_VERTEX_ATTRIBUTE_A` for an active attribute on
@@ -974,6 +1029,7 @@ t.blend.emit(&mut m);
                 vertex_count: 3,
                 semaphore_va: t.semaphore_va,
                 payload: t.payload,
+                textures: None,
             })
         }
 
@@ -1011,6 +1067,32 @@ t.blend.emit(&mut m);
             }
             for s in 1..STREAMS as u32 {
                 m(SET_VERTEX_STREAM_A_FORMAT + s * STREAM_STRIDE, &[0]);
+            }
+
+            // ---- the textures ----------------------------------------
+            //
+            // The pools named and their caches dropped - a header or a
+            // sampler written since the last draw is read fresh - and
+            // each set's memory bound where the shaders look for it.
+            if let Some(x) = &t.textures {
+                m(SET_TEX_HEADER_POOL_A,
+                  &[(x.tic_va >> 32) as u32, x.tic_va as u32, x.tic_limit]);
+                m(SET_TEX_SAMPLER_POOL_A,
+                  &[(x.tsc_va >> 32) as u32, x.tsc_va as u32, x.tsc_limit]);
+                m(INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, &[0]);
+                m(INVALIDATE_SAMPLER_CACHE_NO_WFI, &[0]);
+                m(SET_SAMPLER_BINDING, &[0]);
+                for (s, (va, bytes)) in x.sets.iter().enumerate() {
+                    if *bytes == 0 {
+                        continue;
+                    }
+                    m(SET_CONSTANT_BUFFER_SELECTOR_A,
+                      &[*bytes, (*va >> 32) as u32, *va as u32]);
+                    for group in [VERTEX_BINDING, PIXEL_BINDING] {
+                        m(BIND_GROUP_CONSTANT_BUFFER + group * BIND_GROUP_STRIDE,
+                          &[1 | ((1 + s as u32) << 4)]);
+                    }
+                }
             }
 
             // ---- the target ------------------------------------------
@@ -1359,8 +1441,18 @@ t.blend.emit(&mut m);
         /// identity swizzle, one level, normalized coordinates.
         pub fn tic_2d_linear(va: u64, width: u32, height: u32,
                              pitch: u32) -> [u32; 8] {
-            // sources X,Y,Z,W = IN_R(2), IN_G(3), IN_B(4), IN_A(5).
-            tic_2d(va, width, height, pitch, 0x58d2_4908)
+            tic_2d_sources(va, width, height, pitch, [2, 3, 4, 5])
+        }
+
+        /// The same image with each of X, Y, Z, W taken from any
+        /// source: IN_ZERO 0, IN_R 2, IN_G 3, IN_B 4, IN_A 5,
+        /// IN_ONE_FLOAT 7 (clb097tex.h), in bits 21:19, 24:22, 27:25,
+        /// 30:28 over the A8B8G8R8, all-UNORM component layout.
+        pub fn tic_2d_sources(va: u64, width: u32, height: u32,
+                              pitch: u32, src: [u32; 4]) -> [u32; 8] {
+            let dw0 = 0x0002_4908 | (src[0] << 19) | (src[1] << 22)
+                | (src[2] << 25) | (src[3] << 28);
+            tic_2d(va, width, height, pitch, dw0)
         }
 
         /// The same image with the red and blue sources exchanged, for
@@ -1370,7 +1462,7 @@ t.blend.emit(&mut m);
         pub fn tic_2d_linear_bgra(va: u64, width: u32, height: u32,
                                   pitch: u32) -> [u32; 8] {
             // sources X,Y,Z,W = IN_B(4), IN_G(3), IN_R(2), IN_A(5).
-            tic_2d(va, width, height, pitch, 0x54e2_4908)
+            tic_2d_sources(va, width, height, pitch, [4, 3, 2, 5])
         }
 
         fn tic_2d(va: u64, width: u32, height: u32, pitch: u32,
@@ -1401,14 +1493,76 @@ t.blend.emit(&mut m);
 
         /// Nearest-neighbour, clamp-to-edge, no mips.
         pub fn tsc_nearest_clamp() -> [u32; 8] {
+            tsc(&Sampler {
+                mag_linear: false, min_linear: false, mip_linear: false,
+                address: [ADDRESS_CLAMP_TO_EDGE; 3],
+                lod_bias: 0.0, min_lod: 0.0, max_lod: 0.0, border: [0; 4],
+            })
+        }
+
+        /// TEXSAMP0 address modes (clb097tex.h).
+        pub const ADDRESS_WRAP: u32 = 0;
+        pub const ADDRESS_MIRROR: u32 = 1;
+        pub const ADDRESS_CLAMP_TO_EDGE: u32 = 2;
+        pub const ADDRESS_BORDER: u32 = 3;
+        pub const ADDRESS_MIRROR_ONCE_CLAMP_TO_EDGE: u32 = 5;
+
+        /// A way of sampling, in the terms a sampler is made of.
+        pub struct Sampler {
+            pub mag_linear: bool,
+            pub min_linear: bool,
+            pub mip_linear: bool,
+            /// U, V, P: the ADDRESS_ values.
+            pub address: [u32; 3],
+            pub lod_bias: f32,
+            pub min_lod: f32,
+            pub max_lod: f32,
+            /// The border colour's R, G, B, A as the shader would read
+            /// them: float bits, or integers for an integer format.
+            pub border: [u32; 4],
+        }
+
+        /// A level of detail as the header's unsigned 4.8 fixed point.
+        fn lod(v: f32) -> u32 {
+            ((v.clamp(0.0, 15.996) * 256.0) as u32) & 0xfff
+        }
+
+        /// The sampler's eight words, fields from clb097tex.h's
+        /// TEXSAMP0..3; the constants nothing here chooses - the sRGB
+        /// conversion bit and the font filter sizes in word 0, the
+        /// cube-map seam filtering in word 1 - are the reference
+        /// driver's.
+        pub fn tsc(x: &Sampler) -> [u32; 8] {
+            let filter = |linear: bool| if linear { 2 } else { 1 };
+            let bias = ((x.lod_bias.clamp(-16.0, 15.996) * 256.0) as i32 as u32) & 0x1fff;
             [
-                // clamp-to-edge(2) for U,V,P; the sRGB-conversion bit the
-                // reference always sets; font filter sizes.
-                0x0002_6092,
-                // point mag(1)/min(1)/mip(2), cubemap auto-span(2).
-                0x0000_0291,
-                0, 0, 0, 0, 0, 0,
+                x.address[0] | (x.address[1] << 3) | (x.address[2] << 6)
+                    | (1 << 13) | (1 << 14) | (1 << 17),
+                filter(x.mag_linear) | (filter(x.min_linear) << 4)
+                    | ((if x.mip_linear { 3 } else { 2 }) << 6) | (2 << 8)
+                    | (bias << 12),
+                lod(x.min_lod) | (lod(x.max_lod) << 12),
+                0,
+                x.border[0], x.border[1], x.border[2], x.border[3],
             ]
+        }
+
+        #[cfg(test)]
+        mod same {
+            extern crate std;
+            use super::*;
+
+            #[test]
+            fn the_headers_are_word_for_word_what_they_were() {
+                std::assert_eq!(tic_2d_linear(0x1000, 4, 4, 256)[0], 0x58d2_4908);
+                std::assert_eq!(tic_2d_linear_bgra(0x1000, 4, 4, 256)[0], 0x54e2_4908);
+            }
+
+            #[test]
+            fn the_general_sampler_makes_the_nearest_one_word_for_word() {
+                std::assert_eq!(tsc_nearest_clamp(),
+                                [0x0002_6092, 0x0000_0291, 0, 0, 0, 0, 0, 0]);
+            }
         }
     }
 }

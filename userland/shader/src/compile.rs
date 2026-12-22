@@ -18,10 +18,10 @@
 //!    sets a scoreboard the next one waits on stalls two.
 //! 4. **Header**: what the shader reads and writes, for the hardware.
 
-use crate::encode::{Deps, Freq, Instr, MuFu, Op, Round, Src};
+use crate::encode::{Deps, Freq, Instr, MuFu, Op, Round, Src, TexDim};
 use crate::spirv::{self, op, Id, Module, Type};
 use crate::sph::{Header, PixelImap, Stage};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -65,7 +65,16 @@ enum Ir {
     Ast { addr: u16, vals: Vec<Val> },
     /// The pixel shader's outputs, in the registers the header names.
     Out { vals: Vec<(u8, Val)> },
+    /// Sample the texture whose handle is constant buffer `cb`'s word
+    /// at `offset`, at `coords`, into four values. `nodep`: no helper
+    /// invocation needs the result (nothing takes a derivative of it).
+    Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool },
 }
+
+/// Where a pipeline's layout puts a descriptor: the constant buffer
+/// slot its set is bound at and the byte offset of the binding's word.
+/// None: the layout has no such binding.
+pub type Bindings<'a> = &'a dyn Fn(u32, u32) -> Option<(u8, u16)>;
 
 /// The attribute address of an input or output word.
 const GENERIC: u16 = 0x80;
@@ -79,10 +88,15 @@ enum Place {
     Output { addr: u16, comps: u32 },
     PerVertex,
     Local(Id),
+    /// A combined image and sampler, by descriptor set and binding.
+    Texture { set: u32, binding: u32, dim: TexDim },
 }
 
 struct Lower<'a> {
     m: &'a Module,
+    bind: Bindings<'a>,
+    /// Loaded combined image-samplers: (constant buffer, offset, shape).
+    textures: BTreeMap<Id, (u8, u16, TexDim)>,
     stage: Stage,
     ir: Vec<Ir>,
     next: V,
@@ -125,6 +139,24 @@ impl Lower<'_> {
         let d = self.m.decor.get(&var).copied().unwrap_or_default();
         if storage == spirv::STORAGE_FUNCTION {
             return Ok(Place::Local(var));
+        }
+        if storage == spirv::STORAGE_UNIFORM_CONSTANT {
+            let image = match self.m.types.get(&pointee) {
+                Some(Type::SampledImage { image }) => *image,
+                Some(Type::Image { .. }) | Some(Type::Sampler) => {
+                    return Err("separate images and samplers are not compiled yet".into());
+                }
+                _ => return Err("a uniform-constant variable of a type not carried yet".into()),
+            };
+            let dim = match self.m.types.get(&image) {
+                Some(Type::Image { dim: 1, depth: false, arrayed: false, ms: false }) => TexDim::D2,
+                Some(Type::Image { dim: 0, depth: false, arrayed: false, ms: false }) => TexDim::D1,
+                _ => return Err("an image shape other than plain 1D or 2D is not compiled yet".into()),
+            };
+            let (Some(set), Some(binding)) = (d.set, d.binding) else {
+                return Err("a texture without a descriptor set and binding".into());
+            };
+            return Ok(Place::Texture { set, binding, dim });
         }
         if let Some(Type::Struct { .. }) = self.m.types.get(&pointee) {
             return Ok(Place::PerVertex);
@@ -279,8 +311,34 @@ impl Lower<'_> {
                 }
                 op::LOAD => {
                     let p = self.place(w[3])?;
+                    if let Place::Texture { set, binding, dim } = p {
+                        let (cb, offset) = (self.bind)(set, binding).ok_or_else(|| {
+                            format!("descriptor set {set} binding {binding} is not in the pipeline layout")
+                        })?;
+                        self.textures.insert(w[2], (cb, offset, dim));
+                        continue;
+                    }
                     let v = self.load(p)?;
                     self.values.insert(w[2], v);
+                }
+                op::IMAGE_SAMPLE_IMPLICIT_LOD => {
+                    if w.len() > 5 {
+                        return Err("image operands (bias, LOD, offsets) are not compiled yet".into());
+                    }
+                    if self.stage != Stage::Fragment {
+                        return Err("an implicit-LOD sample outside a pixel shader".into());
+                    }
+                    let (cb, offset, dim) = *self.textures.get(&w[3])
+                        .ok_or("a sample of an image that is not a loaded texture")?;
+                    let wanted = if dim == TexDim::D1 { 1 } else { 2 };
+                    let mut coords = self.get(w[4])?;
+                    if coords.len() < wanted {
+                        return Err("a texture coordinate with too few components".into());
+                    }
+                    coords.truncate(wanted);
+                    let dst = [self.value(), self.value(), self.value(), self.value()];
+                    self.ir.push(Ir::Tex { dst, coords, cb, offset, dim, nodep: true });
+                    self.values.insert(w[2], dst.iter().map(|v| Val::V(*v)).collect());
                 }
                 op::STORE => {
                     let p = self.place(w[1])?;
@@ -399,6 +457,40 @@ fn uses(ir: &Ir) -> Vec<V> {
         }
         Ir::Ast { vals: vs, .. } => vals(vs),
         Ir::Out { vals: vs } => vals(&vs.iter().map(|x| x.1).collect::<Vec<_>>()),
+        Ir::Tex { coords, .. } => vals(coords),
+    }
+}
+
+fn defs(ir: &Ir) -> Vec<V> {
+    match ir {
+        Ir::Ald { dst, .. } => dst.clone(),
+        Ir::Ipa { dst, .. } | Ir::Rcp { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. } => vec![*dst],
+        Ir::Tex { dst, .. } => dst.to_vec(),
+        Ir::Ast { .. } | Ir::Out { .. } => vec![],
+    }
+}
+
+/// A sample may skip helper invocations unless its result reaches the
+/// coordinates of a later implicit-LOD sample, whose derivatives the
+/// helpers exist to provide.
+fn mark_nodep(ir: &mut [Ir]) {
+    for i in 0..ir.len() {
+        let Ir::Tex { dst, .. } = &ir[i] else { continue };
+        let mut tainted: BTreeSet<V> = dst.iter().copied().collect();
+        let mut needed = false;
+        for later in &ir[i + 1..] {
+            if !uses(later).iter().any(|v| tainted.contains(v)) {
+                continue;
+            }
+            if matches!(later, Ir::Tex { .. }) {
+                needed = true;
+                break;
+            }
+            tainted.extend(defs(later));
+        }
+        if let Ir::Tex { nodep, .. } = &mut ir[i] {
+            *nodep = !needed;
+        }
     }
 }
 
@@ -530,25 +622,81 @@ impl Alloc {
                         }
                     }
                 }
-                Ir::Out { vals } => {
-                    // Every value sitting in an output register it is not
-                    // headed for moves out of the way first.
-                    let targets: Vec<u8> = vals.iter().map(|x| x.0).collect();
-                    for (_, v) in vals {
-                        if let Val::V(x) = v {
-                            let r = self.reg[x];
-                            if targets.contains(&r) && !vals.iter().any(|(t, w)| *t == r && w == v) {
-                                let tmp = (0..255u8).find(|q| !self.used[*q as usize] && !targets.contains(q))
-                                    .ok_or("out of registers")?;
-                                self.used[tmp as usize] = true;
-                                self.out.push(Op::Mov { dst: tmp, src: Src::R(r) });
-                                self.reg.insert(*x, tmp);
+                Ir::Tex { dst, coords, cb, offset, dim, nodep } => {
+                    // Coordinates in registers (a constant one moved into
+                    // one); the scalar form takes them one register each.
+                    let mut src = Vec::new();
+                    let mut temps = Vec::new();
+                    for c in coords {
+                        match c {
+                            Val::V(x) => src.push(self.reg[x]),
+                            imm => {
+                                let r = self.take(1)?;
+                                let s = self.src(*imm);
+                                self.out.push(Op::Mov { dst: r, src: s });
+                                src.push(r);
+                                temps.push(r);
                             }
                         }
                     }
+                    // Results in two fresh pairs - not over the
+                    // coordinates, which the sampler reads late.
+                    let d0 = self.take(2)?;
+                    let d1 = self.take(2)?;
+                    for (k, v) in dst.iter().enumerate() {
+                        self.reg.insert(*v, if k < 2 { d0 + k as u8 } else { d1 + k as u8 - 2 });
+                    }
+                    for r in temps {
+                        self.used[r as usize] = false;
+                    }
+                    self.out.push(Op::Tex {
+                        dst0: d0, dst1: d1, src0: src[0], src1: src.get(1).copied().unwrap_or(255),
+                        cb: *cb, offset: *offset, dim: *dim, mask: 0xf, scalar: true, nodep: *nodep,
+                    });
+                    // A result nothing reads is free again at once.
+                    for v in dst {
+                        if !self.last_use.contains_key(v) {
+                            self.used[self.reg[v] as usize] = false;
+                        }
+                    }
+                }
+                Ir::Out { vals } => {
+                    // A parallel copy into the output registers: a move
+                    // goes once no other pending move still reads its
+                    // target; a cycle is broken through a spare register.
+                    let targets: Vec<u8> = vals.iter().map(|x| x.0).collect();
+                    let mut pending: Vec<(u8, Src)> = Vec::new();
                     for (t, v) in vals {
                         self.highest = self.highest.max(*t);
-                        self.mov(*t, *v);
+                        let s = self.src(*v);
+                        if s != Src::R(*t) {
+                            pending.push((*t, s));
+                        }
+                    }
+                    while !pending.is_empty() {
+                        let free = (0..pending.len()).find(|&i| {
+                            let t = pending[i].0;
+                            !pending.iter().enumerate().any(|(j, p)| j != i && p.1 == Src::R(t))
+                        });
+                        match free {
+                            Some(i) => {
+                                let (t, s) = pending.remove(i);
+                                self.out.push(Op::Mov { dst: t, src: s });
+                            }
+                            None => {
+                                let t = pending[0].0;
+                                let tmp = (0..255u8).find(|q| !self.used[*q as usize] && !targets.contains(q))
+                                    .ok_or("out of registers")?;
+                                self.used[tmp as usize] = true;
+                                self.highest = self.highest.max(tmp);
+                                self.out.push(Op::Mov { dst: tmp, src: Src::R(t) });
+                                for p in pending.iter_mut() {
+                                    if p.1 == Src::R(t) {
+                                        p.1 = Src::R(tmp);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -578,7 +726,7 @@ fn class(op: &Op) -> Class {
         Op::Mov { .. } | Op::UMov { .. } | Op::Nop => Class::Alu,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } => Class::Fma,
         Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } => Class::Agu,
-        Op::MuFu { .. } | Op::Exit => Class::Decoupled,
+        Op::MuFu { .. } | Op::Tex { .. } | Op::Exit => Class::Decoupled,
     }
 }
 
@@ -615,7 +763,43 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             s.extend(r(c));
             (vec![*dst], s)
         }
+        Op::Tex { dst0, dst1, src0, src1, .. } => {
+            let mut d = vec![*dst0, *dst0 + 1];
+            if *dst1 != 255 {
+                d.extend([*dst1, *dst1 + 1]);
+            }
+            let mut s = vec![*src0];
+            if *src1 != 255 {
+                s.push(*src1);
+            }
+            (d, s)
+        }
     }
+}
+
+/// Whether a variable-latency op needs a read scoreboard: NAK's rule.
+/// It does when a later instruction overwrites one of its sources
+/// before anything has waited for its results (a wait for the results
+/// covers the reads), and at EXIT, which waits for everything, when it
+/// has no results to wait for.
+fn needs_read_scoreboard(ops: &[Op], at: usize) -> bool {
+    let (dsts, srcs) = regs(&ops[at]);
+    if srcs.is_empty() {
+        return false;
+    }
+    for later in &ops[at + 1..] {
+        if matches!(later, Op::Exit) {
+            return dsts.is_empty();
+        }
+        let (d, s) = regs(later);
+        if d.iter().chain(s.iter()).any(|r| dsts.contains(r)) {
+            return false;
+        }
+        if d.iter().any(|r| srcs.contains(r)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
@@ -629,7 +813,7 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
     let mut cycle: Vec<u64> = Vec::new();
     let mut set_by_prev: Option<(Option<u8>, Option<u8>)> = None;
 
-    for o in ops {
+    for (at, o) in ops.iter().enumerate() {
         let (dsts, srcs) = regs(o);
         let c = class(o);
         let mut wait = 0u8;
@@ -666,7 +850,7 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
         };
         let variable = matches!(c, Class::Agu | Class::Decoupled) && !matches!(o, Op::Exit);
         let wr = if variable && !dsts.is_empty() { Some(take()?) } else { None };
-        let rd = if matches!(o, Op::ASt { .. }) { Some(take()?) } else { None };
+        let rd = if variable && needs_read_scoreboard(ops, at) { Some(take()?) } else { None };
 
         // When it may issue.
         let mut earliest = cycle.last().map(|c| c + 1).unwrap_or(0);
@@ -713,8 +897,15 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
 
 // ---- the whole thing -------------------------------------------------------
 
-/// SPIR-V words to what the card runs.
+/// SPIR-V words to what the card runs, descriptor set `s` at constant
+/// buffer `1 + s` and binding `b` at byte `4 * b` - the layout of a
+/// set of single combined image-samplers.
 pub fn compile(words: &[u32]) -> Result<Compiled, String> {
+    compile_with(words, &|set, binding| Some(((1 + set) as u8, (4 * binding) as u16)))
+}
+
+/// SPIR-V words to what the card runs, descriptors where `bind` says.
+pub fn compile_with(words: &[u32], bind: Bindings<'_>) -> Result<Compiled, String> {
     let m = spirv::parse(words)?;
     let stage = match m.model {
         spirv::MODEL_VERTEX => Stage::Vertex,
@@ -722,11 +913,12 @@ pub fn compile(words: &[u32]) -> Result<Compiled, String> {
         other => return Err(format!("execution model {other} is not compiled yet")),
     };
     let mut l = Lower {
-        m: &m, stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
+        m: &m, bind, textures: BTreeMap::new(), stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
         locals: BTreeMap::new(), outputs: BTreeMap::new(), inputs: BTreeMap::new(), rcp_w: None,
     };
     l.run()?;
     l.finish();
+    mark_nodep(&mut l.ir);
 
     let mut last_use = BTreeMap::new();
     for (at, i) in l.ir.iter().enumerate() {

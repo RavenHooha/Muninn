@@ -223,12 +223,20 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceMemoryProperties2(
 pub unsafe extern "system" fn vkGetPhysicalDeviceFormatProperties(
     _p: vk::PhysicalDevice, format: vk::Format, out: *mut vk::FormatProperties,
 ) {
-    let colour = vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_DST;
+    let colour = vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_DST
+        | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    let sampled = vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::TRANSFER_SRC
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
     let vertex = vk::FormatFeatureFlags::VERTEX_BUFFER;
     let p = match format {
         vk::Format::B8G8R8A8_UNORM => vk::FormatProperties {
             linear_tiling_features: colour, optimal_tiling_features: colour,
             buffer_features: vk::FormatFeatureFlags::empty(),
+        },
+        vk::Format::R8G8B8A8_UNORM => vk::FormatProperties {
+            linear_tiling_features: sampled, optimal_tiling_features: sampled,
+            buffer_features: vertex,
         },
         vk::Format::R32G32B32_SFLOAT | vk::Format::R32G32_SFLOAT
         | vk::Format::R32G32B32A32_SFLOAT | vk::Format::R32_SFLOAT => vk::FormatProperties {

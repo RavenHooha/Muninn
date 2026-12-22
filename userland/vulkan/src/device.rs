@@ -1,6 +1,7 @@
 //! The device: a channel of the program's own with the 3D engine on it.
 //! Memory, buffers, the one queue, its submissions and their fences.
 
+use crate::image::{Pool, POOL_ENTRIES};
 use crate::instance::Callbacks;
 use crate::{handle, log, muninn_gpu, object, op, release, REFUSED};
 use alloc::vec::Vec;
@@ -19,7 +20,6 @@ pub struct Device {
     /// SET_OBJECT's values for the 3D engine and the copy engine; the
     /// copy engine's is for transfers, which come next.
     pub gr: u32,
-    #[allow(dead_code)]
     pub ce: u32,
     /// A page of the driver's own: zeros the vertex stream substitute
     /// reads (0x000), and the words draws and clears release (0x100).
@@ -29,6 +29,9 @@ pub struct Device {
     next_slot: usize,
     pub code: (u64, u64),
     pub code_used: u64,
+    /// The texture header and sampler pools every draw names.
+    pub tic: Pool,
+    pub tsc: Pool,
     pub queue: Queue,
     /// The last fence any submission was given.
     pub last: u32,
@@ -40,6 +43,9 @@ pub struct Queue {
 
 pub const ZERO_AT: u64 = 0x000;
 pub const REPORT_AT: u64 = 0x100;
+/// The word a copy releases when done, and the queue waits for before
+/// what follows: see `cmd::copy`.
+pub const COPY_AT: u64 = 0x200;
 
 /// Memory both sides see: (program address, card address).
 pub(crate) fn card_memory(bytes: u64) -> Option<(u64, u64)> {
@@ -66,14 +72,17 @@ pub unsafe extern "system" fn vkCreateDevice(
     if unsafe { muninn_gpu(op::INFO, ids.as_mut_ptr() as u64, 0) } == REFUSED {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
-    let (Some(scratch), Some(ring), Some(code)) =
-        (card_memory(4096), card_memory(SLOTS as u64 * SLOT_BYTES), card_memory(CODE_BYTES))
+    let pool = POOL_ENTRIES as u64 * 32;
+    let (Some(scratch), Some(ring), Some(code), Some(tic), Some(tsc)) =
+        (card_memory(4096), card_memory(SLOTS as u64 * SLOT_BYTES), card_memory(CODE_BYTES),
+         card_memory(pool), card_memory(pool))
     else {
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     };
     let device = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Device {
         gr: ids[0], ce: ids[1], scratch, ring, ring_fences: [0; SLOTS], next_slot: 0,
-        code, code_used: 0, queue: Queue { device: core::ptr::null_mut() }, last: 0,
+        code, code_used: 0, tic: Pool::new(tic), tsc: Pool::new(tsc),
+        queue: Queue { device: core::ptr::null_mut() }, last: 0,
     }));
     unsafe {
         (*device).queue.device = device;

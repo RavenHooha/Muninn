@@ -72,6 +72,18 @@ pub enum Freq {
 }
 
 /// One instruction's operation and operands.
+/// A texture's shape, in the encoding's numbering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexDim {
+    D1 = 0,
+    D2 = 1,
+    D3 = 2,
+    Cube = 3,
+    Array1 = 4,
+    Array2 = 5,
+    ArrayCube = 7,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     /// `dst = src`, a GPR destination.
@@ -88,6 +100,14 @@ pub enum Op {
     FMul { dst: u8, a: Src, b: Src, rnd: Round, ftz: bool },
     FAdd { dst: u8, a: Src, b: Src, rnd: Round, ftz: bool },
     FFma { dst: u8, a: Src, b: Src, c: Src, rnd: Round, ftz: bool },
+    /// Sample a texture whose handle (TIC index | TSC index << 20) is a
+    /// word of constant buffer `cb` at byte `offset`. Four results in
+    /// two register pairs (`dst1` RZ when two or fewer); the coordinates
+    /// in `src0`/`src1`, which `scalar` lets be single registers.
+    Tex {
+        dst0: u8, dst1: u8, src0: u8, src1: u8, cb: u8, offset: u16,
+        dim: TexDim, mask: u8, scalar: bool, nodep: bool,
+    },
     Exit,
     Nop,
 }
@@ -273,6 +293,23 @@ pub fn encode(i: &Instr) -> [u32; 4] {
             alu(&mut e, 0x023, Some(dst), Some(a), Some(b), Some(c));
             e.set(78, 2, rnd as u64);
             e.bit(80, ftz);
+        }
+        Op::Tex { dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep } => {
+            e.set(0, 12, 0xb60);
+            e.set(16, 8, dst0 as u64);
+            e.set(64, 8, dst1 as u64);
+            e.set(24, 8, src0 as u64);
+            e.set(32, 8, src1 as u64);
+            e.set(40, 14, (offset / 4) as u64);
+            e.set(54, 5, cb as u64);
+            e.bit(60, scalar);
+            e.set(61, 3, dim as u64);
+            e.set(72, 4, mask as u64);
+            e.set(81, 3, PT as u64); // no fault predicate
+            e.set(84, 3, 1); // eviction priority: normal
+            // 76 offsets, 77 non-divergent, 78 depth compare, 87:89
+            // LOD mode: all zero, implicit LOD.
+            e.bit(90, nodep);
         }
         Op::Exit => {
             e.set(0, 12, 0x94d);

@@ -26,7 +26,9 @@
 extern crate alloc;
 
 mod cmd;
+mod descriptor;
 mod device;
+mod image;
 mod instance;
 mod mem;
 mod pipeline;
@@ -205,7 +207,16 @@ table! {
     vkResetFences => device, vkGetFenceStatus => device,
     vkCreateSemaphore => device, vkDestroySemaphore => device,
     vkQueueSubmit => device,
-    vkCreateImageView => wsi, vkDestroyImageView => wsi,
+    vkCreateImage => image, vkDestroyImage => image,
+    vkGetImageMemoryRequirements => image, vkBindImageMemory => image,
+    vkGetImageSubresourceLayout => image,
+    vkCreateImageView => image, vkDestroyImageView => image,
+    vkCreateSampler => image, vkDestroySampler => image,
+    vkCreateDescriptorSetLayout => descriptor, vkDestroyDescriptorSetLayout => descriptor,
+    vkGetDescriptorSetLayoutSupport => descriptor,
+    vkCreateDescriptorPool => descriptor, vkDestroyDescriptorPool => descriptor,
+    vkResetDescriptorPool => descriptor, vkAllocateDescriptorSets => descriptor,
+    vkFreeDescriptorSets => descriptor, vkUpdateDescriptorSets => descriptor,
     vkCreateShaderModule => pipeline, vkDestroyShaderModule => pipeline,
     vkCreatePipelineLayout => pipeline, vkDestroyPipelineLayout => pipeline,
     vkCreateGraphicsPipelines => pipeline, vkDestroyPipeline => pipeline,
@@ -215,7 +226,8 @@ table! {
     vkCmdBeginRendering => cmd, vkCmdEndRendering => cmd,
     vkCmdBindPipeline => cmd, vkCmdBindVertexBuffers => cmd,
     vkCmdSetViewport => cmd, vkCmdSetScissor => cmd, vkCmdDraw => cmd,
-    vkCmdPipelineBarrier => cmd,
+    vkCmdPipelineBarrier => cmd, vkCmdBindDescriptorSets => cmd,
+    vkCmdCopyBufferToImage => cmd, vkCmdCopyBuffer => cmd,
     vkGetInstanceProcAddr => self_, vkGetDeviceProcAddr => self_,
 }
 

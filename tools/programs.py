@@ -92,6 +92,7 @@ PROGRAMS = [
     # and a Vulkan program that knows nothing else.
     ("vulkan", "x86_64-pc-windows-msvc", "vulkan_1.dll", "VULKAN-1.DLL"),
     ("vktri", "x86_64-pc-windows-msvc", "vktri.exe", "VKTRI.EXE"),
+    ("vkquad", "x86_64-pc-windows-msvc", "vkquad.exe", "VKQUAD.EXE"),
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),

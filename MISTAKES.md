@@ -2572,3 +2572,19 @@ itself with GetTickCount, which assumed a 3 GHz counter. The pattern:
 when a program's measurement and the kernel's disagree, check the
 measuring stick before building the fix - a number that does not move
 when the thing it measures changes is a broken ruler.
+
+## 2026-12-22 — "every header equals NAK's", checked against values I typed
+
+The compiler's first end-to-end tests compared our shader headers to
+NAK's, and I reported that every header matched. The expected values
+were ones I had typed from reading the capture log, not words read out
+of NAK's binaries; they left out bit 611 (USES_INNER_COVERAGE), which
+NAK set in every pixel shader of the capture. Extracting the headers
+from the .nvkbin files found it the next day. The bit is NVK's choice
+for shaders compiled with no pipeline state - which is how the capture
+tool compiled them - and is off for a normal pipeline, so our headers
+were right for real use; the claim was still wrong as stated. The tests
+now read NAK's headers from the binaries and clear that one bit, with
+the reason written beside it. The pattern: an oracle test is only as
+good as the path from the oracle to the expected value - take expected
+values out of the artefact by program, not by hand.

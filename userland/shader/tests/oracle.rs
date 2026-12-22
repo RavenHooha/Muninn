@@ -3,7 +3,7 @@
 //! to exactly NAK's headers. Every number here is copied from
 //! tools/tridump/capture-2026-12-21/tridump.stderr.log.
 
-use shader::encode::{encode_all, Deps, Freq, Instr, MuFu, Op, Round, Src};
+use shader::encode::{encode, encode_all, Deps, Freq, Instr, MuFu, Op, Round, Src, TexDim};
 use shader::sph::{Header, PixelImap, Stage};
 
 fn d(delay: u8, wr: Option<u8>, rd: Option<u8>, wait: u8) -> Deps {
@@ -151,4 +151,18 @@ fn quad_frag_interpolation() {
     want[6] = 0x0000000a;
     want[18] = 0x0000000f;
     check("quad.frag header", &h.words, &want);
+}
+
+/// The TEX of the captured quad.frag (NAK, 2026-12-21; the bytes are in
+/// nvpush's QUAD_FRAGMENT): `tex.2d.scr.nodep r4..5 r2..3, c[1][0], r1 r0`.
+#[test]
+fn quad_frag_tex() {
+    let i = Instr {
+        op: Op::Tex {
+            dst0: 4, dst1: 2, src0: 1, src1: 0, cb: 1, offset: 0,
+            dim: TexDim::D2, mask: 0xf, scalar: true, nodep: true,
+        },
+        deps: Deps { delay: 2, yld: false, wr: Some(0), rd: None, wait: 0, reuse: 0 },
+    };
+    assert_eq!(encode(&i), [0x01047b60, 0x30400000, 0x041e0f02, 0x000e0400]);
 }
