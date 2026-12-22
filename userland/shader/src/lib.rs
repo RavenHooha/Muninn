@@ -17,5 +17,9 @@
 
 extern crate alloc;
 
+pub mod compile;
 pub mod encode;
 pub mod sph;
+pub mod spirv;
+
+pub use compile::{compile, Compiled};

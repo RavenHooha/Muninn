@@ -13,9 +13,14 @@ name = "nvpush"
 version = "0.1.0"
 
 [[package]]
+name = "shader"
+version = "0.1.0"
+
+[[package]]
 name = "vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
  "nvpush",
+ "shader",
 ]

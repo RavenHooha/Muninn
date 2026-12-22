@@ -12,9 +12,8 @@
 //! window's images with acquire and present. The command words come
 //! from `nvpush`, the same encodings the desktop draws with.
 //!
-//! What it is not yet: a shader compiler. A shader module is recognised
-//! by its SPIR-V and paired with machine code compiled ahead of time; an
-//! unknown one is refused and said so. That is the next large piece.
+//! Shaders are compiled by Muninn's own compiler (`userland/shader`)
+//! when a module is created; see `pipeline`.
 //!
 //! The structure layouts are `ash`'s, generated from Khronos' registry:
 //! the API's shape, transcribed by a machine, so a field in the wrong

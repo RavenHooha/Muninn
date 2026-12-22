@@ -1,16 +1,18 @@
 //! Shader modules and graphics pipelines.
 //!
-//! There is no shader compiler yet. A module is recognised by its exact
-//! SPIR-V and paired with the machine code NVK compiled from the same
-//! SPIR-V on this card (captured 2026-12-20, the blobs in `nvpush`): a
-//! shader cache with nothing to fall back on. A module it does not know
-//! is refused, and the log says it was the compiler that was missing.
+//! A module is compiled when it is created, by Muninn's own compiler
+//! (`userland/shader`, SPIR-V to the card's machine code). What that
+//! compiler cannot do yet it says, and then the module is looked up by
+//! its exact SPIR-V among the shaders NVK compiled on this card
+//! (captured 2026-12-20, the blobs in `nvpush`); the log says which
+//! path every module took, so a fallback is never silent.
 
 use crate::device::device;
 use crate::instance::Callbacks;
 use crate::{handle, log, object, release};
 use ash::vk;
 use nvpush::gpfifo::draw;
+use alloc::vec::Vec;
 use nvpush::shaders;
 
 /// SPIR-V this driver has machine code for, and that code (header then
@@ -23,7 +25,7 @@ static KNOWN: [(&[u8], &[u8], u32); 2] = [
 ];
 
 pub struct ShaderModule {
-    code: &'static [u8],
+    code: Vec<u8>,
     registers: u32,
 }
 
@@ -34,14 +36,25 @@ pub unsafe extern "system" fn vkCreateShaderModule(
 ) -> vk::Result {
     let info = unsafe { &*info };
     let spirv = unsafe { core::slice::from_raw_parts(info.p_code as *const u8, info.code_size) };
+    let words: Vec<u32> = spirv.chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let why = match shader::compile(&words) {
+        Ok(c) => {
+            log!("vulkan: compiled a {:?} shader: {} instructions, {} registers",
+                 c.stage, c.code.len() / 4, c.registers);
+            unsafe { *out = handle(ShaderModule { code: c.bytes(), registers: c.registers }) };
+            return vk::Result::SUCCESS;
+        }
+        Err(why) => why,
+    };
     match KNOWN.iter().find(|k| k.0 == spirv) {
         Some(&(_, code, registers)) => {
-            unsafe { *out = handle(ShaderModule { code, registers }) };
+            log!("vulkan: the compiler refused a shader ({why}); using NVK's capture of it");
+            unsafe { *out = handle(ShaderModule { code: code.to_vec(), registers }) };
             vk::Result::SUCCESS
         }
         None => {
-            log!("vulkan: a shader of {} bytes of SPIR-V this driver has no machine code \
-                  for - there is no compiler yet", info.code_size);
+            log!("vulkan: a shader of {} bytes of SPIR-V not compiled: {why}", info.code_size);
             vk::Result::ERROR_INVALID_SHADER_NV
         }
     }
