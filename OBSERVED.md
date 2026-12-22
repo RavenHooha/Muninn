@@ -1862,3 +1862,26 @@ sampler: black from sampler 0's border, yellow from sampler 1's repeat
 (207 is linear filtering between a full and a half-bright texel). Also
 the first render into an image of the program's own, read back by the
 processor. Sean watched it and said it looked like it worked.
+
+## Control flow on the card: DXVK's lit shader (2026-12-22)
+
+Build 991190c, VKLIT: the SPIR-V DXVK 3.2.1 made of
+tools/dxvkdump/lit.hlsl - two inlined calls, an alpha test, a fog loop
+with four phis, pow as exp2/log2 - compiled by userland/shader and run
+with DXVK's binding layout. First runs on the card of BRA (forward,
+conditional and the back edge), BMOV.CLEAR/BSSY/BSYNC, a predicated
+KILL, FSETP and ISETP, guard predicates, and block-boundary scheduling.
+
+```text
+  vulkan: compiled a Vertex shader: 60 instructions, 24 registers
+  vulkan: compiled a Fragment shader: 86 instructions, 24 registers
+  a red texel lit and fogged: rgb 255 107 112; the cut quadrant: 127 127 127
+  the shader: lit, fogged by its loop, gamma by exp2/log2, the alpha test killing - as computed by hand
+  1652 frames in 10004 ms - 165 a second, DXVK's lit shaders
+  VKLIT.EXE exited with 0
+```
+
+255 107 112 is exactly the hand computation: red 1.2 lit, three steps of
+x*0.9 + fog*0.1 toward (0.5, 0.55, 0.6), then ^(1/2.2). The cut
+quadrant kept the clear colour: the alpha test killed it. The loop ran,
+reconverged and exited every pixel. Sean watched it and said it worked.
