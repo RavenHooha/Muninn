@@ -405,8 +405,12 @@ pub unsafe extern "win64" fn CreateWindowExA(
         // window never shown has no surface for a swapchain to draw on.
         // (Direct3D programs do exactly this; DXVK found the window had
         // no surface and reported every frame occluded.)
+        // A child that reached here (one whose parent is not a dialog
+        // this library manages) is not shown and activated as if it were
+        // a top-level window: that would take the keyboard from its parent.
         const WS_VISIBLE: u32 = 0x1000_0000;
-        if _style & WS_VISIBLE != 0 {
+        const WS_CHILD: u32 = 0x4000_0000;
+        if _style & WS_VISIBLE != 0 && _style & WS_CHILD == 0 {
             ShowWindow(window, 1);
         }
         window

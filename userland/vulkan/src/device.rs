@@ -402,21 +402,41 @@ pub unsafe extern "system" fn vkDestroyFence(_d: vk::Device, f: vk::Fence, _: *c
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkWaitForFences(
-    _d: vk::Device, count: u32, fences: *const vk::Fence, _all: vk::Bool32, timeout: u64,
+    _d: vk::Device, count: u32, fences: *const vk::Fence, all: vk::Bool32, timeout: u64,
 ) -> vk::Result {
-    for i in 0..count as usize {
-        let f = unsafe { *fences.add(i) };
-        let Some(fence) = (unsafe { object::<_, Fence>(f) }) else { continue };
-        if fence.seq == UNSIGNALED {
-            // Reset and never submitted: nothing will signal it.
+    // All of them, or any one, within the timeout. A fence reset and not
+    // yet submitted is waited on too: another thread may submit with it
+    // while this one waits, which Vulkan allows.
+    let start = unsafe { GetTickCount() };
+    loop {
+        let (mut every, mut some) = (true, false);
+        let mut pending = None;
+        for i in 0..count as usize {
+            let Some(fence) = (unsafe { object::<_, Fence>(*fences.add(i)) }) else { continue };
+            if fence.seq != UNSIGNALED && wait_for(fence.seq, 0) {
+                fence.seq = 0;
+                some = true;
+            } else {
+                every = false;
+                if fence.seq != UNSIGNALED {
+                    pending = Some(fence.seq);
+                }
+            }
+        }
+        if (all != 0 && every) || (all == 0 && some) {
+            return vk::Result::SUCCESS;
+        }
+        if left(timeout, start).is_none() {
             return vk::Result::TIMEOUT;
         }
-        if !wait_for(fence.seq, timeout) {
-            return vk::Result::TIMEOUT;
+        // A short wait on something submitted, or a nap when nothing is.
+        match pending {
+            Some(seq) => {
+                wait_for(seq, 1_000_000);
+            }
+            None => unsafe { Sleep(1) },
         }
-        fence.seq = 0;
     }
-    vk::Result::SUCCESS
 }
 
 #[unsafe(no_mangle)]
@@ -690,6 +710,14 @@ struct Work<'a> {
 /// the cache invalidation every submission begins with: what the
 /// program wrote into memory before submitting is what the card reads),
 /// signals recorded against the fence, the fence given it.
+///
+/// Known limit: a wait on a timeline value no earlier submission or host
+/// signal has produced blocks the submitting thread until one does. With
+/// one queue that is right when another thread will signal it; a thread
+/// that waits here for a value it would itself submit next deadlocks
+/// (Vulkan allows that order - it needs submissions held back and
+/// released when their waits are met). DXVK submits from one thread and
+/// only waits for values earlier submissions signalled, so it never does.
 fn submit(dev: &mut Device, work: Vec<Work<'_>>, fence: vk::Fence) -> vk::Result {
     let start = unsafe { GetTickCount() };
     let head = nvpush::gpfifo::draw::invalidate_caches_no_wfi(dev.gr);
