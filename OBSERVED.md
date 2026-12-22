@@ -1767,3 +1767,17 @@ FIFO 162 a second by GPUSPIN's own count (the kernel's 803 presents in
 5004 ms), mailbox 4,718 a second (23,404 in 5000 ms). One FIFO run had
 19 gaps over 9.1 ms, the longest 24.6 ms, where the runs either side
 had 2 - a hiccup to watch, not yet a pattern.
+
+## A Vulkan program, through Muninn's Vulkan driver (2026-12-22)
+
+VKTRI.EXE - a program that speaks only Vulkan, loading VULKAN-1.DLL -
+ran on the laptop the first time it booted: instance, "NVIDIA GA106
+(Muninn)", Win32 surface, device (a channel with the 3D engine,
+SET_OBJECT 0xc797), a FIFO swapchain of two 640x480 images, a pipeline
+from the triangle's own SPIR-V (the driver's cache paired it with the
+machine code captured from NVK), a vertex buffer, and a turning
+triangle recorded, submitted and presented every frame: 1653 frames in
+10004 ms, 165 a second, exit 0. The kernel counted 826 presents in
+5003 ms and the compositor composed 826 frames in the same window -
+every frame presented reached the glass. No compiler: the next large
+piece is the one that turns SPIR-V into SM86.
