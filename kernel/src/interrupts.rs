@@ -272,6 +272,7 @@ extern "C" fn on_general_protection(f: *mut Frame) -> ! {
     // yet is gone. The trace is the part that says why; it goes first.
     crate::trace::dump(64);
     registers(frame);
+    crate::serial::last_words();
     halt();
 }
 
@@ -282,6 +283,7 @@ extern "C" fn on_double_fault(f: *mut Frame) -> ! {
     serial_println!("  === DOUBLE FAULT ===");
     serial_println!("  the handler for the first fault faulted too.");
     registers(frame);
+    crate::serial::last_words();
     halt();
 }
 
@@ -336,6 +338,7 @@ extern "C" fn on_page_fault(f: *mut Frame) -> ! {
     // and everything not yet printed is lost. That is what hid this.
     crate::trace::dump(64);
     registers(frame);
+    crate::serial::last_words();
     halt();
 }
 
@@ -628,6 +631,7 @@ fn fault(what: &str, vector: u8, f: *mut Frame, has_error: bool) -> ! {
         serial_println!("  error code {:#x}", frame.error);
     }
     registers(frame);
+    crate::serial::last_words();
     halt();
 }
 

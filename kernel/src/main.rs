@@ -4979,6 +4979,10 @@ fn panic(info: &PanicInfo) -> ! {
     serial_raw!("muninn: PANIC");
     serial_raw!("{}", info);
     screen::_print(format_args!("\n  PANIC: {}\n", info));
+    // Into the transcript, and the transcript onto the stick, because
+    // with the desktop up the line above may land on glass nobody sees.
+    serial::note(format_args!("\n  PANIC: {}\n", info));
+    serial::last_words();
     halt()
 }
 

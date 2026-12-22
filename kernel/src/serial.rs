@@ -84,6 +84,29 @@ pub fn save_now(why: &str) {
     }
 }
 
+/// The log written to BOOT.LOG by a machine that is stopping - a panic or
+/// a fault in the kernel - if the disk can be had without waiting.
+///
+/// The laptop froze with the desktop up three times and left a log that
+/// ended before the freeze each time: the message saying why went to a
+/// console nobody could see, and nothing wrote it down. Once, and only
+/// through locks that are free; a failure here costs nothing more.
+pub fn last_words() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let text = match LOG.try_lock() {
+        Some(held) => held.clone().unwrap_or_default(),
+        None => return,
+    };
+    match crate::vfs::write_if_free("BOOT.LOG", text.as_bytes()) {
+        Some(_) => _print(format_args!("  last words saved to BOOT.LOG ({} bytes)\n", text.len())),
+        None => _print(format_args!("  last words could not be saved - the disk was busy\n")),
+    }
+}
+
 pub fn _both(args: fmt::Arguments) {
     // A section of the checks starting, timed: the boot was found to
     // take two and a half minutes and nothing in the log said where.

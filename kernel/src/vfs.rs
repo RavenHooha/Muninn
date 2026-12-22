@@ -238,6 +238,27 @@ pub fn list_dir(path: &str) -> Option<(String, Vec<crate::fat::Entry>)> {
 /// layer, and moving the layer underneath it nearly lost it - mount
 /// order put the internal disk first and the results quietly started
 /// going somewhere nobody could carry away.
+/// The same as `write`, but only if nothing holds the volume table or
+/// the USB stack: for a machine that is dying, which must not wait on a
+/// lock the thing that killed it may be holding.
+pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
+    let mounts = MOUNTS.try_lock()?;
+    if crate::usb::STACK.try_lock().is_none() {
+        return None;
+    }
+    for removable in [true, false] {
+        for m in mounts.iter() {
+            if (m.disk != Disk::Internal) != removable {
+                continue;
+            }
+            if with_disk(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
+                return Some(m.label.clone());
+            }
+        }
+    }
+    None
+}
+
 pub fn write(name: &str, data: &[u8]) -> Option<String> {
     let mounts = crate::thread::hold(&MOUNTS);
     for removable in [true, false] {
