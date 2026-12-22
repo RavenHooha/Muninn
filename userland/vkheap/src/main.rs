@@ -13,13 +13,20 @@
 //! - set 2, binding 0: the image alone, sampled through
 //!   OpSampledImage(image, heap[index]).
 //!
-//! What right looks like: two squares turning, one each way, both
-//! tinted by a colour that pulses toward cyan and back; the left one
-//! sharp-edged (sampler 0, nearest), the right one soft (sampler 1,
-//! linear).
+//! The two samplers differ where no eye can miss it: the squares'
+//! texture coordinates run from -0.5 to 1.5, and sampler 0 (nearest)
+//! puts a black border outside the texture while sampler 1 (linear)
+//! repeats it. So the left square is one texture framed in black, the
+//! right one the texture tiled two by two. Both are tinted by a colour
+//! that pulses between white and (0.3, 1, 1) - which on this texture
+//! turns yellow green and darkens red.
+//!
+//! Before drawing, the program proves it without anyone looking: each
+//! sampler's square is drawn into an image of its own, read back, and
+//! a corner checked - black from the border, yellow from the repeat.
 //!
 //! Exit codes: 0 ran; 3 no card or no desktop; 4 the upload was wrong;
-//! 10 and up name the call that failed.
+//! 5 a sampler drew the wrong thing; 10 and up name the call that failed.
 
 #![no_std]
 #![no_main]
@@ -553,12 +560,16 @@ pub extern "win64" fn start() -> ! {
             image: texture, view_type: vk::ImageViewType::TYPE_2D, format: vk::Format::R8G8B8A8_UNORM,
             subresource_range: range, ..Default::default() }, null, &mut tview), 48, b"vkCreateImageView (texture)");
         let mut samplers = [vk::Sampler::null(); 2];
-        for (k, filter) in [vk::Filter::NEAREST, vk::Filter::LINEAR].iter().enumerate() {
+        // Sampler 0: nearest, a black border outside the texture.
+        // Sampler 1: linear, the texture repeated.
+        for (k, (filter, address)) in [
+            (vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_BORDER),
+            (vk::Filter::LINEAR, vk::SamplerAddressMode::REPEAT),
+        ].iter().enumerate() {
             check(vkCreateSampler(device, &vk::SamplerCreateInfo {
                 mag_filter: *filter, min_filter: *filter, mipmap_mode: vk::SamplerMipmapMode::NEAREST,
-                address_mode_u: vk::SamplerAddressMode::CLAMP_TO_EDGE,
-                address_mode_v: vk::SamplerAddressMode::CLAMP_TO_EDGE,
-                address_mode_w: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+                address_mode_u: *address, address_mode_v: *address, address_mode_w: *address,
+                border_color: vk::BorderColor::FLOAT_OPAQUE_BLACK,
                 max_lod: 0.25, ..Default::default() }, null, &mut samplers[k]), 49, b"vkCreateSampler");
         }
         // The uniform buffer: each square's matrix every 256 bytes, the
@@ -717,14 +728,109 @@ pub extern "win64" fn start() -> ! {
         let (vb, _vmem, vbytes) = buffer_with_memory(device, 6 * 32, vk::BufferUsageFlags::VERTEX_BUFFER);
         let verts = vbytes as *mut f32;
         let mut k = 0;
-        for (x, y, u, v) in [(-0.5f32, -0.5f32, 0.0f32, 0.0f32), (0.5, -0.5, 1.0, 0.0), (-0.5, 0.5, 0.0, 1.0),
-                             (0.5, -0.5, 1.0, 0.0), (0.5, 0.5, 1.0, 1.0), (-0.5, 0.5, 0.0, 1.0)] {
+        // Coordinates from -0.5 to 1.5: half a texture outside every edge.
+        for (x, y, u, v) in [(-0.5f32, -0.5f32, -0.5f32, -0.5f32), (0.5, -0.5, 1.5, -0.5), (-0.5, 0.5, -0.5, 1.5),
+                             (0.5, -0.5, 1.5, -0.5), (0.5, 0.5, 1.5, 1.5), (-0.5, 0.5, -0.5, 1.5)] {
             for value in [x, y, 0.0, 0.0, 0.0, -1.0, u, v] {
                 *verts.add(k) = value;
                 k += 1;
             }
         }
         let aspect = extent.height as f32 / extent.width as f32;
+
+        // ---- the proof: each sampler's square off screen, read back ----
+        // White tint, each square scaled to fill a 64x64 image. The
+        // pixel at (4, 4) has coordinates near (-0.36, -0.36): outside
+        // the texture, so sampler 0 gives its black border and sampler
+        // 1 the repeat - the yellow quadrant (bottom right) wrapped round.
+        for i in 0..4 {
+            uniforms.add(TINT as usize / 4 + i).write_volatile(1.0);
+        }
+        let fill = [2.0f32, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        for square in 0..2 {
+            for (i, v) in fill.iter().enumerate() {
+                uniforms.add(square * SQUARE as usize / 4 + i).write_volatile(*v);
+            }
+        }
+        let mut corner = [[0u8; 4]; 2];
+        for k in 0..2usize {
+            let mut target = vk::Image::null();
+            check(vkCreateImage(device, &vk::ImageCreateInfo {
+                image_type: vk::ImageType::TYPE_2D, format: vk::Format::B8G8R8A8_UNORM,
+                extent: vk::Extent3D { width: 64, height: 64, depth: 1 },
+                mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::TYPE_1,
+                tiling: vk::ImageTiling::OPTIMAL, usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                ..Default::default() }, null, &mut target), 60, b"vkCreateImage (proof)");
+            let mut treq = vk::MemoryRequirements::default();
+            vkGetImageMemoryRequirements(device, target, &mut treq);
+            let mut tmem2 = vk::DeviceMemory::null();
+            check(vkAllocateMemory(device, &vk::MemoryAllocateInfo {
+                allocation_size: treq.size, memory_type_index: 0, ..Default::default() }, null, &mut tmem2),
+                  61, b"vkAllocateMemory (proof)");
+            check(vkBindImageMemory(device, target, tmem2, 0), 62, b"vkBindImageMemory (proof)");
+            let mut tv = vk::ImageView::null();
+            check(vkCreateImageView(device, &vk::ImageViewCreateInfo {
+                image: target, view_type: vk::ImageViewType::TYPE_2D, format: vk::Format::B8G8R8A8_UNORM,
+                subresource_range: range, ..Default::default() }, null, &mut tv), 63, b"vkCreateImageView (proof)");
+
+            check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 64, b"vkBeginCommandBuffer");
+            let attachment = vk::RenderingAttachmentInfo {
+                image_view: tv, image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                load_op: vk::AttachmentLoadOp::CLEAR, store_op: vk::AttachmentStoreOp::STORE,
+                clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: [0.5, 0.5, 0.5, 1.0] } },
+                ..Default::default()
+            };
+            let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 64, height: 64 } };
+            vkCmdBeginRendering(cmd, &vk::RenderingInfo {
+                render_area: area, layer_count: 1, color_attachment_count: 1, p_color_attachments: &attachment,
+                ..Default::default() });
+            vkCmdBindPipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            vkCmdSetViewport(cmd, 0, 1, &vk::Viewport {
+                x: 0.0, y: 0.0, width: 64.0, height: 64.0, min_depth: 0.0, max_depth: 1.0 });
+            vkCmdSetScissor(cmd, 0, 1, &area);
+            let zero = 0u64;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &zero);
+            vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 2, 1, &sets[2], 0, core::ptr::null());
+            vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, 1, &sets[0], 0, core::ptr::null());
+            let offset = k as u32 * SQUARE as u32;
+            vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 1, 1, &sets[1], 1, &offset);
+            let index = k as u32;
+            vkCmdPushConstants(cmd, layout, frag, 32, 4, &index as *const u32 as *const c_void);
+            vkCmdDraw(cmd, 6, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+            check(vkEndCommandBuffer(cmd), 65, b"vkEndCommandBuffer");
+            check(vkQueueSubmit(queue, 1, &vk::SubmitInfo {
+                command_buffer_count: 1, p_command_buffers: &cmd, ..Default::default() }, vk::Fence::null()),
+                  66, b"vkQueueSubmit (proof)");
+            check(vkQueueWaitIdle(queue), 67, b"vkQueueWaitIdle (proof)");
+
+            let mut tl = vk::SubresourceLayout::default();
+            vkGetImageSubresourceLayout(device, target, &vk::ImageSubresource {
+                aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 }, &mut tl);
+            let mut px: *mut c_void = core::ptr::null_mut();
+            check(vkMapMemory(device, tmem2, 0, treq.size, vk::MemoryMapFlags::empty(), &mut px), 68,
+                  b"vkMapMemory (proof)");
+            let at = (px as *const u8).add((tl.offset + 4 * tl.row_pitch) as usize + 4 * 4);
+            // B, G, R, A in memory.
+            corner[k] = [at.add(2).read_volatile(), at.add(1).read_volatile(), at.read_volatile(), at.add(3).read_volatile()];
+        }
+        let show = |name: &[u8], c: [u8; 4]| {
+            say(name);
+            for v in &c[..3] {
+                say(b" ");
+                number(*v as u64);
+            }
+        };
+        show(b"  sampler 0 at the corner: rgb", corner[0]);
+        show(b"; sampler 1:", corner[1]);
+        say(b"\n");
+        let border = corner[0][..3].iter().all(|v| *v < 24);
+        let repeat = corner[1][0] > 64 && corner[1][1] > 64 && corner[1][2] < 32;
+        if !(border && repeat) {
+            say(b"  WRONG: each draw should take its own sampler from the heap - black from the border, yellow from the repeat\n");
+            ExitProcess(5);
+        }
+        say(b"  the sampler heap: draw 0 took the bordered sampler, draw 1 the repeating one\n");
 
         let mut fence = vk::Fence::null();
         check(vkCreateFence(device, &vk::FenceCreateInfo {
