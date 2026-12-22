@@ -399,7 +399,17 @@ pub unsafe extern "win64" fn CreateWindowExA(
             .write(true);
         extras::window_words_made(handle as usize, _style, _extended,
                                   _menu as usize, _instance as usize);
-        (WINDOW_MARK | handle as usize) as Handle
+        let window = (WINDOW_MARK | handle as usize) as Handle;
+        // WS_VISIBLE: shown at once, as on Windows - a program that
+        // creates its window visible never calls ShowWindow, and a
+        // window never shown has no surface for a swapchain to draw on.
+        // (Direct3D programs do exactly this; DXVK found the window had
+        // no surface and reported every frame occluded.)
+        const WS_VISIBLE: u32 = 0x1000_0000;
+        if _style & WS_VISIBLE != 0 {
+            ShowWindow(window, 1);
+        }
+        window
     }
 }
 
