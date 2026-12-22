@@ -7440,6 +7440,16 @@ fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
 static GR_CONTEXT: spin::Mutex<Option<[(u16, u64, u64, bool, bool); 9]>> =
     spin::Mutex::new(None);
 
+/// The boot channel's own nine, as promoted: (id, card memory, address
+/// in its space or 0, bytes, initialised). A buffer the firmware keeps
+/// for the whole engine can be shared from here.
+static BOOT_CONTEXT: spin::Mutex<Option<[(u16, u64, u64, u64, bool); 9]>> =
+    spin::Mutex::new(None);
+
+pub(crate) fn boot_context() -> Option<[(u16, u64, u64, u64, bool); 9]> {
+    *BOOT_CONTEXT.lock()
+}
+
 /// (promote id, size, alignment, needs zeroing, mapped) for each of the
 /// nine, or None when the boot never asked.
 pub(crate) fn context_sizes() -> Option<[(u16, u64, u64, bool, bool); 9]> {
@@ -8260,6 +8270,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         crate::println!("      all nine placed; the card's memory now holds \
             a graphics context nobody has built yet.");
         gr_entries = Some(entries);
+        *BOOT_CONTEXT.lock() = Some(entries);
 
         // ---- an offscreen render target, and the scanout ------------
         //

@@ -565,18 +565,60 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
             if s != 0 { return Err(Refusal::Firmware("the copy engine", s)); }
             reached = 4;
             // The context, promoted: the nine buffers handed to the
-            // firmware for this channel, the ones it is to initialise
-            // by physical address, the rest by address alone.
+            // firmware for this channel, the ones it is to initialise by
+            // physical address, the rest by address alone.
+            //
+            // One at a time, each answer in the log. All nine at once,
+            // as the boot does it, came back INVALID_ARGUMENT for a
+            // second channel - and the boot's own promote, the same
+            // nine, was taken when no other graphics channel existed.
+            // The suspicion is the buffers the firmware keeps for the
+            // whole engine; a refused one is retried as the boot's own
+            // copy, mapped into this space at the same address and
+            // promoted by address alone - shared, not duplicated.
             {
                 use crate::gsp::control::gr as g;
-                let mut p = [0u8; g::PROMOTE_BYTES];
-                g::begin(&mut p, rm::OUR_CLIENT, chan, ch.context.len() as u32)
-                    .ok_or(Refusal::Tables)?;
-                for (n, (id, phys, va, size, init)) in ch.context.iter().enumerate() {
-                    g::entry(&mut p, n, *id, *phys, *va, *size, *init);
+                let promote = |fw: &mut crate::commands::Firmware,
+                               e: (u16, u64, u64, u64, bool)| -> u32 {
+                    let mut p = [0u8; g::PROMOTE_BYTES];
+                    if g::begin(&mut p, rm::OUR_CLIENT, chan, 1).is_none() {
+                        return u32::MAX;
+                    }
+                    g::entry(&mut p, 0, e.0, e.1, e.2, e.3, e.4);
+                    fw.control(rm::OUR_SUBDEVICE, g::PROMOTE_CTX, &p).0
+                };
+                let entries = ch.context.clone();
+                let boot = crate::commands::boot_context();
+                for e in entries {
+                    let s = promote(fw, e);
+                    crate::log_println!("  gpu: slot {} promotes buffer {} ({} KiB at {:#x}, \
+                        address {:#x}, {}): {}", slot, e.0, e.3 >> 10, e.1, e.2,
+                        if e.4 { "initialised" } else { "address only" },
+                        crate::commands::status_name(s));
+                    if s == 0 {
+                        continue;
+                    }
+                    let Some(b) = boot.and_then(|b| b.into_iter().find(|b| b.0 == e.0)) else {
+                        return Err(Refusal::Firmware("the context promote", s));
+                    };
+                    if e.2 == 0 {
+                        crate::log_println!("  gpu: slot {} buffer {} has no address to share \
+                            by; left to the firmware's own", slot, e.0);
+                        continue;
+                    }
+                    let pages: Vec<u64> = (0..e.3.div_ceil(0x1000)).map(|p| b.1 + p * 0x1000).collect();
+                    if !ch.enter(e.2, &pages, crate::nvmmu::Aperture::Video,
+                                 e.0 != g::ID_UNRESTRICTED, true) || !ch.write_tables() {
+                        return Err(Refusal::Tables);
+                    }
+                    let s = promote(fw, (e.0, 0, e.2, e.3, false));
+                    crate::log_println!("  gpu: slot {} buffer {}: the boot's copy at {:#x}, \
+                        shared at {:#x}: {}", slot, e.0, b.1, e.2,
+                        crate::commands::status_name(s));
+                    if s != 0 {
+                        return Err(Refusal::Firmware("the context promote", s));
+                    }
                 }
-                let (s, _) = fw.control(rm::OUR_SUBDEVICE, g::PROMOTE_CTX, &p);
-                if s != 0 { return Err(Refusal::Firmware("the context promote", s)); }
             }
             // The 3D object: no parameters; the firmware builds the
             // golden context image as it makes it.
