@@ -2542,3 +2542,20 @@ in one read. The pattern: when every variant fails identically, the
 experiment is wrong, not the variants - check what each call actually
 does and when it runs before adding a fifth. And `free` shipped trusting
 the no-op, which is a cross-process write waiting to happen.
+
+## 2026-12-22 — the recipe was in my own notes
+
+Program channels copied the boot's promote - all nine context buffers
+their own, the firmware to initialise them - and every one came back
+INVALID_ARGUMENT. The research I did on 12/19 (gr_report.md, step 4)
+had already written down how every channel after the golden one is
+promoted: MAIN and PATCH its own, the six engine-wide buffers shared
+from the first by address alone, UNRESTRICTED skipped - which is what
+NVIDIA's RM and nouveau both do. I built from the boot's code instead
+of from that note. Then the fallback I staged would have shared any
+refused buffer, MAIN included - two channels on one live context - and
+a second initialisation the firmware accepted would have left
+engine-wide state in memory a program's exit frees. The consult caught
+both before a boot. The pattern: before copying a working path for a
+second instance, ask what is per-instance and what is global; and read
+my own earlier research before re-deriving it.

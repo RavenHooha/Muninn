@@ -191,9 +191,12 @@ pub struct Channel {
     next: u64,
     usermode: u32,
     token: u32,
-    /// The graphics context: (promote id, card memory, address in this
-    /// space or 0, bytes, initialised by the promote).
+    /// The graphics context as promoted: (promote id, card memory,
+    /// address in this space, bytes, initialised by the promote).
     context: Vec<(u16, u64, u64, u64, bool)>,
+    /// The part of it that is this channel's own card memory - MAIN and
+    /// PATCH. The rest is the boot channel's, shared.
+    owned_context: Vec<u64>,
     /// SET_OBJECT's values for the 3D engine and the copy engine.
     gr_class: u32,
     ce_class: u32,
@@ -266,37 +269,62 @@ impl Channel {
         true
     }
 
-    /// The graphics context's nine buffers: card memory from the heap,
-    /// the ones the promote initialises zeroed first (the heap hands out
-    /// whatever its last owner left), and all but the priv-access map
-    /// entered privileged at CONTEXT_VA, as the boot lays its own out.
+    /// The graphics context, the way every channel after the first gets
+    /// one. MAIN and PATCH are the channel's own: card memory from the
+    /// heap, zeroed (the heap hands out whatever its last owner left),
+    /// initialised by the promote. The engine-wide buffers - bundle,
+    /// page pool, attribute, RTV, the FECS event buffer and the
+    /// priv-access map - are the boot channel's, which the firmware
+    /// initialised once at the golden pass: mapped into this space and
+    /// promoted by address alone. The unrestricted priv-access map is
+    /// left out.
+    ///
+    /// The first version gave every channel all nine of its own and had
+    /// the firmware initialise them, as the boot does for the first:
+    /// INVALID_ARGUMENT, every time. NVIDIA's RM initialises the global
+    /// buffers once per GPU and never again
+    /// (`kgrctxPrepareInitializeCtxBuffer`: `if bInitialized return`),
+    /// and nouveau's GSP path promotes later channels exactly so - which
+    /// this project's own research notes said on 12/19.
     fn lay_out_the_context(&mut self, card: &crate::nvidia::Card) -> bool {
         use crate::gsp::control::gr;
-        let Some(sizes) = crate::commands::context_sizes() else { return false };
+        let (Some(sizes), Some(boot)) =
+            (crate::commands::context_sizes(), crate::commands::boot_context()) else {
+            return false;
+        };
         let mut va = CONTEXT_VA;
-        for (id, size, align, zero, mapped) in sizes {
-            let Some(at) = crate::commands::vram_take(size, align.max(0x1000),
-                                                      "a program's graphics context") else {
-                return false;
-            };
-            self.context.push((id, at, 0, size, zero));
-            if zero && !crate::gsp::regs::pramin::fill(card, at, size.next_multiple_of(4), 0) {
-                return false;
+        for (id, size, align, _, _) in sizes {
+            if id == gr::ID_UNRESTRICTED {
+                continue;
             }
-            if mapped {
-                let a = if id == gr::ID_ATTRIBUTE_CB { size.next_power_of_two() }
-                        else { align.max(0x1000) };
-                va = va.next_multiple_of(a);
-                let pages: Vec<u64> = (0..size.div_ceil(0x1000)).map(|p| at + p * 0x1000).collect();
-                if !self.enter(va, &pages, crate::nvmmu::Aperture::Video,
-                               id != gr::ID_UNRESTRICTED, true) {
+            let own = id == gr::ID_MAIN || id == gr::ID_PATCH;
+            let at = if own {
+                let Some(at) = crate::commands::vram_take(size, align.max(0x1000),
+                                                          "a program's graphics context") else {
+                    return false;
+                };
+                self.owned_context.push(at);
+                if !crate::gsp::regs::pramin::fill(card, at, size.next_multiple_of(4), 0) {
                     return false;
                 }
-                if let Some(last) = self.context.last_mut() {
-                    last.2 = va;
+                at
+            } else {
+                match boot.iter().find(|b| b.0 == id) {
+                    Some(b) => b.1,
+                    None => return false,
                 }
-                va += pages.len() as u64 * 0x1000;
+            };
+            let a = if id == gr::ID_ATTRIBUTE_CB { size.next_power_of_two() }
+                    else { align.max(0x1000) };
+            va = va.next_multiple_of(a);
+            let pages: Vec<u64> = (0..size.div_ceil(0x1000)).map(|p| at + p * 0x1000).collect();
+            // The priv-access map is read by the engine, never written.
+            if !self.enter(va, &pages, crate::nvmmu::Aperture::Video,
+                           id != gr::ID_PRIV_ACCESS, true) {
+                return false;
             }
+            self.context.push((id, at, va, size, own));
+            va += pages.len() as u64 * 0x1000;
         }
         self.write_tables()
     }
@@ -513,7 +541,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         root: 0, put: 0, submitted: 0, 
         memory: Vec::new(), next: 0, usermode,
         token: (runlist << 16) | id,
-        context: Vec::new(), gr_class: 0, ce_class: 0,
+        context: Vec::new(), owned_context: Vec::new(), gr_class: 0, ce_class: 0,
     };
     let kernel_page: PhysFrame<Size4KiB> =
         PhysFrame::containing_address(x86_64::PhysAddr::new(ch.page.phys));
@@ -564,60 +592,35 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
             let s = fw.make(chan, copy, rm::AMPERE_DMA_COPY_B, &p[..n]);
             if s != 0 { return Err(Refusal::Firmware("the copy engine", s)); }
             reached = 4;
-            // The context, promoted: the nine buffers handed to the
-            // firmware for this channel, the ones it is to initialise by
-            // physical address, the rest by address alone.
-            //
-            // One at a time, each answer in the log. All nine at once,
-            // as the boot does it, came back INVALID_ARGUMENT for a
-            // second channel - and the boot's own promote, the same
-            // nine, was taken when no other graphics channel existed.
-            // The suspicion is the buffers the firmware keeps for the
-            // whole engine; a refused one is retried as the boot's own
-            // copy, mapped into this space at the same address and
-            // promoted by address alone - shared, not duplicated.
+            // The context, promoted in one call: MAIN and PATCH by
+            // physical address, to be initialised; the shared buffers by
+            // address alone. Refused, it is asked again one buffer at a
+            // time so the log names the one the firmware will not take -
+            // for the diagnosis only; nothing is retried differently.
             {
                 use crate::gsp::control::gr as g;
                 let promote = |fw: &mut crate::commands::Firmware,
-                               e: (u16, u64, u64, u64, bool)| -> u32 {
+                               entries: &[(u16, u64, u64, u64, bool)]| -> u32 {
                     let mut p = [0u8; g::PROMOTE_BYTES];
-                    if g::begin(&mut p, rm::OUR_CLIENT, chan, 1).is_none() {
+                    if g::begin(&mut p, rm::OUR_CLIENT, chan, entries.len() as u32).is_none() {
                         return u32::MAX;
                     }
-                    g::entry(&mut p, 0, e.0, e.1, e.2, e.3, e.4);
+                    for (n, e) in entries.iter().enumerate() {
+                        g::entry(&mut p, n, e.0, e.1, e.2, e.3, e.4);
+                    }
                     fw.control(rm::OUR_SUBDEVICE, g::PROMOTE_CTX, &p).0
                 };
                 let entries = ch.context.clone();
-                let boot = crate::commands::boot_context();
-                for e in entries {
-                    let s = promote(fw, e);
-                    crate::log_println!("  gpu: slot {} promotes buffer {} ({} KiB at {:#x}, \
-                        address {:#x}, {}): {}", slot, e.0, e.3 >> 10, e.1, e.2,
-                        if e.4 { "initialised" } else { "address only" },
-                        crate::commands::status_name(s));
-                    if s == 0 {
-                        continue;
+                let s = promote(fw, &entries);
+                if s != 0 {
+                    for e in &entries {
+                        let one = promote(fw, core::slice::from_ref(e));
+                        crate::log_println!("  gpu: slot {} buffer {} ({} KiB at {:#x}, address \
+                            {:#x}, {}) alone: {}", slot, e.0, e.3 >> 10, e.1, e.2,
+                            if e.4 { "initialised" } else { "address only" },
+                            crate::commands::status_name(one));
                     }
-                    let Some(b) = boot.and_then(|b| b.into_iter().find(|b| b.0 == e.0)) else {
-                        return Err(Refusal::Firmware("the context promote", s));
-                    };
-                    if e.2 == 0 {
-                        crate::log_println!("  gpu: slot {} buffer {} has no address to share \
-                            by; left to the firmware's own", slot, e.0);
-                        continue;
-                    }
-                    let pages: Vec<u64> = (0..e.3.div_ceil(0x1000)).map(|p| b.1 + p * 0x1000).collect();
-                    if !ch.enter(e.2, &pages, crate::nvmmu::Aperture::Video,
-                                 e.0 != g::ID_UNRESTRICTED, true) || !ch.write_tables() {
-                        return Err(Refusal::Tables);
-                    }
-                    let s = promote(fw, (e.0, 0, e.2, e.3, false));
-                    crate::log_println!("  gpu: slot {} buffer {}: the boot's copy at {:#x}, \
-                        shared at {:#x}: {}", slot, e.0, b.1, e.2,
-                        crate::commands::status_name(s));
-                    if s != 0 {
-                        return Err(Refusal::Firmware("the context promote", s));
-                    }
+                    return Err(Refusal::Firmware("the context promote", s));
                 }
             }
             // The 3D object: no parameters; the firmware builds the
@@ -671,8 +674,8 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
 /// Everything a channel holds on the host and the card, given back. Only
 /// once the firmware has let go of it, or never had it.
 fn discard(ch: Channel) {
-    let Channel { instance_at, userd, method, page, table_memory, memory, owner, context, .. } = ch;
-    for (_, at, _, _, _) in context {
+    let Channel { instance_at, userd, method, page, table_memory, memory, owner, owned_context, .. } = ch;
+    for at in owned_context {
         crate::commands::vram_give(at);
     }
     let here = crate::process::current().map(|p| p.id) == Some(owner);
