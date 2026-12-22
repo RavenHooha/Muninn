@@ -1589,7 +1589,7 @@ fn devices(
 /// Whether a large read goes as large commands, queued without waiting
 /// for each other, and comes back the same as small ones.
 ///
-/// Read-only, from block zero, so it is safe on any disk - including the
+/// Read-only, so it is safe on any disk - including the
 /// laptop's, which belongs to Windows. Two answers: the bytes agree with
 /// the same range read one page at a time, and the driver really had more
 /// than one command queued at once (a number it keeps, not an
@@ -1599,8 +1599,13 @@ fn devices(
 fn the_disk_reads_in_large_commands(c: &nvme::Nvme) {
     use core::sync::atomic::Ordering;
     let bs = c.block_size.max(512) as u64;
-    // Eight megabytes, or the disk if it is smaller.
-    let total = (8 * 1024 * 1024u64).min(c.max_lba * bs / 4096 * 4096) as usize;
+    // Thirty-two megabytes from the first megabyte on, or the disk if
+    // it is smaller. Not from block zero: the first megabyte of a GPT
+    // disk is mostly blocks never written, which a drive answers without
+    // reading flash at all, and a rate measured on those is the
+    // controller's, not the disk's.
+    let start = (1024 * 1024 / bs).min(c.max_lba / 2);
+    let total = (32 * 1024 * 1024u64).min((c.max_lba - start) * bs / 4096 * 4096) as usize;
     if total < 64 * 1024 {
         check::absent("nvme large reads", "the disk is too small to test");
         return;
@@ -1609,8 +1614,10 @@ fn the_disk_reads_in_large_commands(c: &nvme::Nvme) {
     let big = unsafe { core::slice::from_raw_parts_mut(big.as_mut_ptr() as *mut u8, total) };
     let peak_before = nvme::PEAK.swap(0, Ordering::Relaxed);
     let started = time::cycles();
-    let read = c.read_into(0, big);
-    let took = time::ms_since(started).max(1);
+    let read = c.read_into(start, big);
+    // Microseconds, from the cycle counter: whole milliseconds made a
+    // 2 ms read anything from 2.7 to 8 GB/s.
+    let took = time::us_since(started).max(1);
     let peak = nvme::PEAK.load(Ordering::Relaxed);
     nvme::PEAK.fetch_max(peak_before, Ordering::Relaxed);
 
@@ -1620,15 +1627,15 @@ fn the_disk_reads_in_large_commands(c: &nvme::Nvme) {
     let small = unsafe { core::slice::from_raw_parts_mut(small.as_mut_ptr() as *mut u8, small_len) };
     let mut pages = true;
     for (i, page) in small.chunks_mut(4096).enumerate() {
-        if !c.read_into(i as u64 * 4096 / bs, page) {
+        if !c.read_into(start + i as u64 * 4096 / bs, page) {
             pages = false;
             break;
         }
     }
     let same = read && pages && big[..small_len] == small[..];
-    println!("  read {} MiB in {} ms ({} MiB/s): {} KiB per command, up to {} queued at once",
-             total / (1024 * 1024), took,
-             (total as u64 / 1024) * 1000 / took / 1024,
+    println!("  read {} MiB from block {} in {} us ({} MiB/s): {} KiB per command, up to {} queued at once",
+             total / (1024 * 1024), start, took,
+             (total as u64) * 1_000_000 / took / (1024 * 1024),
              c.max_transfer / 1024, peak);
     let deep = peak > 1;
     check::record("nvme large reads", same && deep,
