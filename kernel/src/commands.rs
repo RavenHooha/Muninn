@@ -1091,12 +1091,17 @@ fn mkdir(args: &[&str], _: &mut Ctx) {
 }
 
 fn disk(_: &[&str], _: &mut Ctx) {
-    match crate::nvme::DISK.lock().as_ref() {
+    match crate::nvme::disk() {
         Some(n) => {
             let model = core::str::from_utf8(&n.model).unwrap_or("?").trim();
             crate::serial_println!("  {}  {} blocks of {} bytes = {} MiB",
                 model, n.max_lba, n.block_size,
                 n.max_lba * n.block_size as u64 / (1024 * 1024));
+            crate::serial_println!("  {} KiB per command, deepest queue {}, write cache {}{}",
+                n.max_transfer / 1024,
+                crate::nvme::PEAK.load(core::sync::atomic::Ordering::Relaxed),
+                if n.volatile_cache { "volatile" } else { "none reported" },
+                if n.is_dead() { " - STOPPED after a command timed out" } else { "" });
         }
         None => crate::serial_println!("  no disk"),
     }

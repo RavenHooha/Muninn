@@ -604,3 +604,47 @@ impl FrameDeallocator<Size4KiB> for GlobalFrames {
         }
     }
 }
+
+/// The physical address behind a kernel virtual address, by walking the
+/// page tables that are live on this core.
+///
+/// For devices. A controller that moves data by DMA is handed physical
+/// addresses and nothing else, and a buffer that came from the heap has
+/// only a virtual one. Copying through a page whose physical address is
+/// known is the alternative, and it costs a copy of every byte that
+/// crosses the bus - which for a disk is every byte there is.
+///
+/// Read-only and lock-free: it reads entries and changes none, so it is
+/// safe from any context the page tables themselves are stable in. The
+/// kernel half is shared by every address space, so which process is
+/// current does not change the answer for a kernel address.
+pub fn phys_of(virt: VirtAddr) -> Option<u64> {
+    use x86_64::structures::paging::PageTableFlags as F;
+    let offset = phys_offset().as_u64();
+    if offset == 0 {
+        return None;
+    }
+    let at = virt.as_u64();
+    let mut table = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    // Level 4 down to level 1, with the bits of the address each level
+    // leaves as offset when its entry is a leaf.
+    for (shift, leaf_mask) in [(39u32, 0u64), (30, (1 << 30) - 1), (21, (1 << 21) - 1), (12, 0xFFF)] {
+        let index = (at >> shift) & 0x1FF;
+        let entry = unsafe {
+            core::ptr::read_volatile((offset + table + index * 8) as *const u64)
+        };
+        let flags = F::from_bits_truncate(entry);
+        if !flags.contains(F::PRESENT) {
+            return None;
+        }
+        let frame = entry & 0x000F_FFFF_FFFF_F000;
+        if shift == 12 {
+            return Some(frame | (at & 0xFFF));
+        }
+        if shift != 39 && flags.contains(F::HUGE_PAGE) {
+            return Some((frame & !leaf_mask) | (at & leaf_mask));
+        }
+        table = frame;
+    }
+    None
+}

@@ -72,6 +72,23 @@ fn with_disk<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) ->
     }
 }
 
+/// `with_disk` for an operation that changes the volume: when it is
+/// done, the device is told to put everything on media before this
+/// returns, so "saved" means saved and not "in the drive's cache".
+///
+/// The flush is per operation, which is the right cost for a filesystem
+/// that writes whole files at a time and the wrong one for the page cache
+/// that will replace it - that one flushes per `fsync` and per writeback.
+fn durable<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    with_disk(disk, |b| {
+        let done = f(b);
+        if !b.flush() {
+            crate::serial_println!("  vfs: the device refused a cache flush - the write may not survive a power cut");
+        }
+        done
+    })
+}
+
 /// A USB stick reached one block at a time, with the USB stack's lock
 /// taken for each block and let go between them.
 ///
@@ -137,9 +154,17 @@ impl crate::fat::Blocks for OneBlockAtATime {
 pub fn mount_all() -> usize {
     let mut found = Vec::new();
 
+    // The internal disk only if the volume on it is one we made. Every
+    // mounted volume is a write target, and a FAT volume on an internal
+    // disk is far more likely to be somebody's EFI system partition than
+    // ours - on an MBR disk this would have mounted it and written to it.
     if crate::nvme::present() {
         if let Some(Some(fs)) = crate::nvme::with_blocks(|b| Fat::mount(b)) {
-            found.push(Mount { disk: Disk::Internal, label: fs.label.clone(), fs });
+            if fs.label == "MUNINN" {
+                found.push(Mount { disk: Disk::Internal, label: fs.label.clone(), fs });
+            } else {
+                crate::serial_println!("  internal disk: FAT volume [{}] is not ours - left unmounted", fs.label);
+            }
         }
     }
 
@@ -219,7 +244,7 @@ pub fn mkdir(path: &str) -> Option<String> {
             if (m.disk != Disk::Internal) != removable {
                 continue;
             }
-            if with_disk(m.disk, |b| m.fs.mkdir(b, path)).flatten().is_some() {
+            if durable(m.disk, |b| m.fs.mkdir(b, path)).flatten().is_some() {
                 return Some(m.label.clone());
             }
         }
@@ -267,7 +292,7 @@ pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
             if (m.disk != Disk::Internal) != removable {
                 continue;
             }
-            if with_disk(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
+            if durable(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
                 return Some(m.label.clone());
             }
         }
@@ -282,7 +307,7 @@ pub fn write(name: &str, data: &[u8]) -> Option<String> {
             if (m.disk != Disk::Internal) != removable {
                 continue;
             }
-            if with_disk(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
+            if durable(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
                 return Some(m.label.clone());
             }
         }
@@ -408,7 +433,7 @@ pub fn describe(handle: u64) -> Option<(String, String)> {
 pub fn remove(path: &str) -> Option<String> {
     let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
-        if with_disk(m.disk, |b| m.fs.remove(b, path)).unwrap_or(false) {
+        if durable(m.disk, |b| m.fs.remove(b, path)).unwrap_or(false) {
             return Some(m.label.clone());
         }
     }
@@ -419,7 +444,7 @@ pub fn remove(path: &str) -> Option<String> {
 pub fn rename(from: &str, to: &str) -> Option<String> {
     let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
-        if with_disk(m.disk, |b| m.fs.rename(b, from, to)).unwrap_or(false) {
+        if durable(m.disk, |b| m.fs.rename(b, from, to)).unwrap_or(false) {
             return Some(m.label.clone());
         }
     }
@@ -451,7 +476,7 @@ pub fn append(path: &str, data: &[u8]) -> Option<String> {
     // is - otherwise the first append would move it.
     for m in mounts.iter() {
         let there = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten().is_some();
-        if there && with_disk(m.disk, |b| m.fs.append(b, path, data)).unwrap_or(false) {
+        if there && durable(m.disk, |b| m.fs.append(b, path, data)).unwrap_or(false) {
             return Some(m.label.clone());
         }
     }
@@ -460,7 +485,7 @@ pub fn append(path: &str, data: &[u8]) -> Option<String> {
             if (m.disk != Disk::Internal) != removable {
                 continue;
             }
-            if with_disk(m.disk, |b| m.fs.append(b, path, data)).unwrap_or(false) {
+            if durable(m.disk, |b| m.fs.append(b, path, data)).unwrap_or(false) {
                 return Some(m.label.clone());
             }
         }

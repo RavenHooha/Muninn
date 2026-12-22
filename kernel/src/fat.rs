@@ -41,6 +41,24 @@ pub trait Blocks {
         }
         true
     }
+
+    /// Consecutive blocks from one buffer. A block at a time unless the
+    /// device can do better.
+    fn write_many(&mut self, lba: u64, from: &[u8]) -> bool {
+        let bs = self.block_size().max(512) as usize;
+        for (i, chunk) in from.chunks(bs).enumerate() {
+            if !self.write(lba + i as u64, chunk) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Makes everything written so far survive a power cut. A device
+    /// with no cache to lose, or no way to be told, has nothing to do.
+    fn flush(&mut self) -> bool {
+        true
+    }
 }
 
 pub struct Fat {

@@ -513,10 +513,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // shape a system call can use - it arrives from ring 3 holding a
     // name and no borrow of anything.
     if let Some(d) = disk.take() {
-        match nvme::Nvme::scratch_frame(&mut mapper, frames, 9) {
-            Some(scratch) => nvme::install(d, scratch),
-            None => println!("  no scratch page for the disk - it stays unmounted"),
-        }
+        nvme::install(d);
     }
     let mounted = vfs::mount_all();
     println!("");
@@ -1494,6 +1491,8 @@ fn devices(
         }
     }
 
+    the_disk_reads_in_large_commands(&c);
+
     // The read/write test wrote four kilobytes at block 1000. Under the
     // emulator that is the middle of a scratch image. On the laptop it
     // was the middle of a 512 GB SSD holding an operating system, and it
@@ -1506,6 +1505,7 @@ fn devices(
     if !ours {
         println!("  not our disk - skipping the write test.");
         check::absent("nvme read/write", "no disk of ours to write to");
+        check::absent("nvme flush", "no disk of ours to write to");
         return Some(c);
     }
 
@@ -1551,11 +1551,12 @@ fn devices(
     let back = unsafe { core::slice::from_raw_parts(buf.as_ptr::<u8>(), msg.len()) };
     let same = back == msg;
 
-    // And put it back, before anything else touches the disk. Then read
-    // it again: a restore that silently failed would leave exactly the
-    // damage this is here to avoid, so it is checked rather than
-    // assumed.
-    let restored = c.write(AT, blocks, saved_phys).is_some();
+    // And put it back, before anything else touches the disk, written
+    // through the drive's cache so the restore is on media when this
+    // returns. Then read it again: a restore that silently failed would
+    // leave exactly the damage this is here to avoid, so it is checked
+    // rather than assumed.
+    let restored = c.write_through(AT, blocks, saved_phys).is_some();
     let verified = restored
         && c.read(AT, blocks, phys).is_some()
         && unsafe {
@@ -1567,6 +1568,15 @@ fn devices(
              wrote, read, AT,
              core::str::from_utf8(back).unwrap_or("<not text>"));
     println!("  and put back what was there: {}", verified);
+    // And the cache flush every durable write will end with. On the
+    // emulator the drive reports a volatile cache, so this is a real
+    // command with real work behind it.
+    let flushed = c.flush();
+    println!("  flush: {} (the drive {} a volatile write cache)",
+             flushed, if c.volatile_cache { "has" } else { "reports no" });
+    check::record("nvme flush", flushed,
+                  if flushed { "the drive acknowledged a cache flush" }
+                  else { "the flush failed" });
     check::record("nvme read/write", wrote && read && same && verified,
                   if !verified { "it wrote and read back, but could not restore what was there" }
                   else if same { "what went in came back, and what was there went back" }
@@ -1574,51 +1584,57 @@ fn devices(
     Some(c)
 }
 
-/// Gives the FAT code a way to ask for sectors.
+/// Whether a large read goes as large commands, queued without waiting
+/// for each other, and comes back the same as small ones.
 ///
-/// The driver reads whole pages by DMA into a frame it owns; the
-/// filesystem wants 512 bytes at an arbitrary offset. This sits between
-/// them and does not pretend to be efficient — one page read per sector
-/// is wasteful and correct, and nothing here is in a hot path yet.
-pub struct DiskShim<'a> {
-    nvme: &'a mut nvme::Nvme,
-    buf: x86_64::VirtAddr,
-    phys: u64,
-}
+/// Read-only, from block zero, so it is safe on any disk - including the
+/// laptop's, which belongs to Windows. Two answers: the bytes agree with
+/// the same range read one page at a time, and the driver really had more
+/// than one command queued at once (a number it keeps, not an
+/// assumption). That says the driver did not wait between commands; how
+/// far the drive overlapped them is its business, and the rate printed
+/// for the record is the only measure of it.
+fn the_disk_reads_in_large_commands(c: &nvme::Nvme) {
+    use core::sync::atomic::Ordering;
+    let bs = c.block_size.max(512) as u64;
+    // Eight megabytes, or the disk if it is smaller.
+    let total = (8 * 1024 * 1024u64).min(c.max_lba * bs / 4096 * 4096) as usize;
+    if total < 64 * 1024 {
+        check::absent("nvme large reads", "the disk is too small to test");
+        return;
+    }
+    let mut big = alloc::vec![0u64; total / 8];
+    let big = unsafe { core::slice::from_raw_parts_mut(big.as_mut_ptr() as *mut u8, total) };
+    let peak_before = nvme::PEAK.swap(0, Ordering::Relaxed);
+    let started = time::cycles();
+    let read = c.read_into(0, big);
+    let took = time::ms_since(started).max(1);
+    let peak = nvme::PEAK.load(Ordering::Relaxed);
+    nvme::PEAK.fetch_max(peak_before, Ordering::Relaxed);
 
-impl fat::Blocks for DiskShim<'_> {
-    fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
-        let bs = self.nvme.block_size.max(512);
-        let per_page = (4096 / bs).max(1) as u16;
-        if self.nvme.read(lba, per_page, self.phys).is_none() {
-            return false;
+    // The first 256 KiB again, a page at a time, to compare against.
+    let small_len = (256 * 1024).min(total);
+    let mut small = alloc::vec![0u64; small_len / 8];
+    let small = unsafe { core::slice::from_raw_parts_mut(small.as_mut_ptr() as *mut u8, small_len) };
+    let mut pages = true;
+    for (i, page) in small.chunks_mut(4096).enumerate() {
+        if !c.read_into(i as u64 * 4096 / bs, page) {
+            pages = false;
+            break;
         }
-        let n = into.len().min(bs as usize);
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.buf.as_ptr::<u8>(), into.as_mut_ptr(), n);
-        }
-        true
     }
-    fn write(&mut self, lba: u64, from: &[u8]) -> bool {
-        let bs = self.nvme.block_size.max(512) as usize;
-        // Read, patch, write back. The controller moves whole pages and
-        // the filesystem thinks in sectors, so the rest of the page has
-        // to survive the trip — writing a page of mostly zeros over four
-        // sectors is how a filesystem loses three of them.
-        let per_page = (4096 / bs).max(1) as u16;
-        if self.nvme.read(lba, per_page, self.phys).is_none() {
-            return false;
-        }
-        let n = from.len().min(bs);
-        unsafe {
-            core::ptr::copy_nonoverlapping(from.as_ptr(), self.buf.as_mut_ptr::<u8>(), n);
-        }
-        self.nvme.write(lba, per_page, self.phys).is_some()
-    }
-
-    fn block_size(&self) -> u32 {
-        self.nvme.block_size.max(512)
-    }
+    let same = read && pages && big[..small_len] == small[..];
+    println!("  read {} MiB in {} ms ({} MiB/s): {} KiB per command, up to {} queued at once",
+             total / (1024 * 1024), took,
+             (total as u64 / 1024) * 1000 / took / 1024,
+             c.max_transfer / 1024, peak);
+    let deep = peak > 1;
+    check::record("nvme large reads", same && deep,
+                  if !read { "the large read failed" }
+                  else if !pages { "the page-at-a-time read failed" }
+                  else if !same { "large and small reads disagree" }
+                  else if !deep { "agreed, but the driver never queued a second command" }
+                  else { "large commands, queued without waiting, same bytes as small ones" });
 }
 
 /// Returns whether this disk carries a volume we made.
@@ -1631,8 +1647,8 @@ fn mount(
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
 ) -> bool {
-    let Some((buf, phys)) = nvme::Nvme::scratch_frame(mapper, frames, 4) else { return false };
-    let mut disk = DiskShim { nvme: c, buf, phys };
+    let _ = (mapper, frames);
+    let mut disk = nvme::Shim { nvme: c };
 
     let Some(fs) = fat::Fat::mount(&mut disk) else {
         // An internal disk holding NTFS is the expected case, not a
@@ -5016,8 +5032,7 @@ fn prove() {
 
 /// Stop every controller we started.
 pub fn quiesce() {
-    let mut held = nvme::DISK.lock();
-    let disk = held.as_mut();
+    let disk = nvme::disk();
     let mut stopped = 0;
     if let Some(mut held) = usb::STACK.try_lock() {
         for stack in held.iter_mut() {

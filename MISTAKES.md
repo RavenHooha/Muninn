@@ -2627,3 +2627,20 @@ callers written in the same codebase is tested against its own
 assumptions - the first foreign caller is the real test, and it is
 worth building one deliberately (GCCTEST.EXE) before the program that
 needs it.
+
+## 2026-12-22 — a disk declared dead before it was
+
+The NVMe rewrite stops the controller when a command never completes,
+so that a late transfer cannot land in a buffer its caller has freed.
+My first version published "dead" first and then disabled the
+controller - so every other waiter saw "dead", returned, and freed its
+buffer during exactly the window the stop existed to close. And
+disabling alone was never the guarantee: a controller may keep moving
+data until it reports idle, which the spec bounds only by CAP.TO (up to
+127 s). Clearing bus master enable is the one hard stop. The review
+agent also caught that a namespace with separate metadata would have
+been driven with a metadata pointer of zero - every read writing
+physical address 0 - and that the 5 s timeout was per wait, so a full
+queue could kill a healthy disk. The pattern: a safety path is a
+sequence, and the step that releases others has to come after every
+step it is protecting, not before.
