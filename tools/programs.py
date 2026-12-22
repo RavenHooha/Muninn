@@ -68,6 +68,10 @@ PROGRAMS = [
     # last decade does - from ucrtbase and the api-ms-win-crt-* pieces
     # rather than from msvcrt by name.
     ("modern", "x86_64-pc-windows-msvc", "modern.exe", "MODERN.EXE"),
+    # And one whose threads fight over critical sections, SRW locks and
+    # condition variables, and count what got through - the locks DXVK
+    # is built on, checked by arithmetic rather than by trust.
+    ("synctest", "x86_64-pc-windows-msvc", "synctest.exe", "SYNCTEST.EXE"),
     # And one that puts a window on the screen with a pattern in it a
     # check can read back - the first program here to draw anything.
     ("windowtest", "x86_64-pc-windows-msvc", "windowtest.exe", "WINDOWT.EXE"),

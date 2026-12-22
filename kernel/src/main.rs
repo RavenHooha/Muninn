@@ -4638,6 +4638,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     pipes();
     shell_pipeline();
     modern_imports();
+    locks_and_waits();
     a_large_file();
     waiting_gives_up_the_core();
     a_stack_walk();
@@ -6074,6 +6075,54 @@ fn modern_imports() {
             serial_println!("  it exited with {}", other);
             check::record("a program using the modern runtime names runs", false,
                           "a modern name resolved to something that did not work");
+        }
+    }
+}
+
+/// Locks that exclude and waits that wait, under contention.
+///
+/// kernel32's critical sections were counters and its waits returned at
+/// once - correct with one thread, and a lie with two that share
+/// anything. DXVK runs several threads that hand work to each other
+/// through critical sections, SRW locks and condition variables, so the
+/// program does the same: four threads that give up the core in the
+/// middle of their critical sections, a bounded queue with a producer
+/// and a consumer, two threads taking turns, events, semaphores, a
+/// timed wait nobody ends. It checks totals, not messages - a lock that
+/// fails to exclude even once loses an update and the count comes out
+/// short. Then the C runtime and display calls DXVK makes on its way in.
+fn locks_and_waits() {
+    serial_println!("");
+    serial_println!("  ---- locks and waits ----");
+
+    const PROGRAM: &str = "SYNCTEST.EXE";
+    const CHECK: &str = "locks exclude and waits wait, across threads";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(CHECK, "SYNCTEST.EXE is not on this disk");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(CHECK, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 60_000 {
+            check::record(CHECK, false, "it did not finish within a minute");
+            return;
+        }
+    }
+    match thread::status(slot) {
+        7 => check::record(CHECK, true,
+                           "critical sections, SRW locks, condition variables, events and \
+                            semaphores held under contention; the UCRT and display calls answered"),
+        other => {
+            // The program prints which case failed; the code says which
+            // too - 41-49 the locks and condition variables, 50-62 the
+            // objects and joins, 70-80 the runtime and the display.
+            serial_println!("  it exited with {}", other);
+            check::record(CHECK, false, "a lock, a wait or a DXVK import answered wrongly");
         }
     }
 }
