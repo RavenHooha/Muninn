@@ -92,6 +92,27 @@ const INVALIDATE_TLB: u32 = 0x0080_180c;
 /// `NV906F_CTRL_CMD_GET_MMU_FAULT_INFO`: the channel's own fault record,
 /// filled at RC time - address high/low, a type, a 32-byte name.
 const GET_MMU_FAULT_INFO: u32 = 0x906f_0106;
+/// Host methods, from NVIDIA's `clc56f.h` (MIT): MEM_OP_A..D at
+/// 0x28..0x34; D's operation in bits 31:27 - MMU_TLB_INVALIDATE 9,
+/// L2_SYSMEM_INVALIDATE 0xe; C's PDB bit 0 (ALL), ACK_TYPE GLOBALLY 6:5.
+const MEM_OP_A: u32 = 0x28;
+const SYSMEMBAR: u32 = 1 << 11;
+const PDB_ALL: u32 = 1;
+const ACK_GLOBALLY: u32 = 1 << 5;
+const TLB_INVALIDATE: u32 = 9 << 27;
+const L2_SYSMEM_INVALIDATE: u32 = 0xe << 27;
+
+/// How a channel's TLB is told its tables changed. Under test: the first
+/// two tries - in-band PDB_ONE, then the firmware's call for this address
+/// space - both left a page mapped beside a used one reading as invalid
+/// (FAULT_PTE at the new page, the table in memory correct). The modes
+/// are the remaining candidates; GPUTEST runs each on its own channel.
+///   0  the firmware's INVALIDATE_TLB for this address space
+///   1  the firmware's INVALIDATE_TLB, global (flags ALL)
+///   2  in-band MEM_OP, PDB_ALL, ahead of the next submission
+///   3  in-band L2_SYSMEM_INVALIDATE, then MEM_OP PDB_ALL
+pub const DEFAULT_MODE: u8 = 1;
+
 /// SEM_EXECUTE's RELEASE_WFI, bit 20: the release waits for the engines
 /// to go idle, so the fence does not run ahead of the work before it.
 const RELEASE_WFI: u32 = 1 << 20;
@@ -153,6 +174,10 @@ pub struct Channel {
     put: u32,
     /// The last fence handed out.
     submitted: u32,
+    /// Which invalidate this channel uses (see DEFAULT_MODE).
+    mode: u8,
+    /// An in-band invalidate is owed ahead of the next submission.
+    pending: bool,
     memory: Vec<Memory>,
     /// How far into the program's memory region the next request goes.
     /// Bumped, never reused, so a freed address is never a live one.
@@ -285,10 +310,22 @@ fn firmware_down(fw: &mut crate::commands::Firmware, slot: usize, reached: u8) -
 /// The firmware's TLB invalidate for one channel's address space. Called
 /// with the channel's tables already written: what the card cached from
 /// before is dropped, and its next walk reads what is there now.
-fn invalidate(slot: usize) -> Result<(), Refusal> {
+fn invalidate(ch: &mut Channel) -> Result<(), Refusal> {
+    match ch.mode {
+        0 => firmware_invalidate(ch.slot, false),
+        1 => firmware_invalidate(ch.slot, true),
+        _ => {
+            ch.pending = true;
+            Ok(())
+        }
+    }
+}
+
+fn firmware_invalidate(slot: usize, all: bool) -> Result<(), Refusal> {
     let (space, _, _) = handles(slot);
     let mut p = [0u8; 8];
     p[..4].copy_from_slice(&space.to_le_bytes());
+    p[4] = all as u8;
     let s = crate::commands::with_firmware(|fw| fw.control(rm::OUR_DEVICE, INVALIDATE_TLB, &p).0)
         .ok_or(Refusal::NoCard)?;
     if s != 0 {
@@ -359,7 +396,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         owner, slot, instance_at, userd, method, page,
         tables: crate::nvmmu::Builder::new(false),
         table_memory: Vec::new(),
-        root: 0, put: 0, submitted: 0,
+        root: 0, put: 0, submitted: 0, mode: DEFAULT_MODE, pending: false,
         memory: Vec::new(), next: 0, usermode,
         token: (runlist << 16) | id,
     };
@@ -505,11 +542,10 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
         return Err(Refusal::Tables);
     }
     ch.next += pages * 0x1000;
-    let slot = ch.slot;
     ch.memory.push(Memory { cpu, gpu, frames });
     // Mapped, but the card may hold the old tables: told before the
     // program can submit anything that uses this.
-    invalidate(slot)?;
+    invalidate(ch)?;
     Ok((cpu, gpu))
 }
 
@@ -557,12 +593,17 @@ pub fn free(owner: u64, cpu: u64) -> Result<(), Refusal> {
         ch.tables.unmap(m.gpu + p * 0x1000);
     }
     ch.write_tables();
-    let slot = ch.slot;
     unsafe { crate::user::unmap_view(m.cpu, m.frames.len() as u64) };
-    // The card forgets the pages before anything else can be given them.
-    // If it cannot be told, they are kept: a leak, not a stranger's
-    // memory written by a translation the card still holds.
-    if let Err(why) = invalidate(slot) {
+    // The card forgets the pages before anything else can be given them -
+    // now, not at the next submission, whatever this channel's mode. If
+    // it cannot be told, they are kept: a leak, not a stranger's memory
+    // written by a translation the card still holds.
+    if ch.mode >= 2 {
+        ch.pending = true;
+    }
+    let now = if ch.mode == 0 { firmware_invalidate(ch.slot, false) }
+              else { firmware_invalidate(ch.slot, true) };
+    if let Err(why) = now {
         core::mem::forget(m);
         return Err(why);
     }
@@ -582,7 +623,7 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
         let all = CHANNELS.lock();
         let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         let in_flight = (ch.put + RING_ENTRIES - ch.gp_get()) % RING_ENTRIES;
-        if in_flight + 2 < RING_ENTRIES {
+        if in_flight + 3 < RING_ENTRIES {
             break all;
         }
         drop(all);
@@ -603,9 +644,32 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
     let seq = ch.submitted.wrapping_add(1);
     let slot_at = KPUSH_AT + (seq % KPUSH_SLOTS) as usize * KPUSH_SLOT;
     let slot_va = KERNEL_VA + slot_at as u64;
-    let mut entries: [(u64, u32); 2] = [(0, 0); 2];
+    let mut entries: [(u64, u32); 3] = [(0, 0); 3];
     let mut n = 0;
     unsafe {
+        // An owed in-band invalidate, in the slot's last 40 bytes.
+        if ch.pending {
+            let tlb = [gpfifo::header(MEM_OP_A, 4, 0), SYSMEMBAR, 0,
+                       PDB_ALL | ACK_GLOBALLY, TLB_INVALIDATE];
+            let l2 = [gpfifo::header(MEM_OP_A, 4, 0), 0, 0, 0, L2_SYSMEM_INVALIDATE];
+            let mut words_at = slot_at + 24;
+            let mut count = 0;
+            if ch.mode == 3 {
+                for w in l2 {
+                    core::ptr::write_volatile(ch.word(words_at), w);
+                    words_at += 4;
+                    count += 1;
+                }
+            }
+            for w in tlb {
+                core::ptr::write_volatile(ch.word(words_at), w);
+                words_at += 4;
+                count += 1;
+            }
+            entries[n] = (slot_va + 24, count);
+            n += 1;
+            ch.pending = false;
+        }
         if words != 0 {
             entries[n] = (gpu, words);
             n += 1;
@@ -632,6 +696,19 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
     card.write(ch.usermode as u64 + crate::commands::DOORBELL_IN_USERMODE as u64, ch.token);
     ch.submitted = seq;
     Ok(seq)
+}
+
+/// Choose how `owner`'s channel invalidates (see DEFAULT_MODE). For the
+/// test that decides which one is right; nothing else calls it.
+pub fn set_mode(owner: u64, mode: u8) -> Result<(), Refusal> {
+    if mode > 3 {
+        return Err(Refusal::Range);
+    }
+    let mut all = CHANNELS.lock();
+    let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    ch.mode = mode;
+    crate::log_println!("  gpu: slot {} uses invalidate mode {}", ch.slot, mode);
+    Ok(())
 }
 
 /// Take `owner`'s channel down: the card finishes, the firmware lets
