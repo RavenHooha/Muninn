@@ -64,7 +64,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "desktop", help: "how the resident desktop is doing - frames composed, and a live witness read off the glass", run: desktop_cmd },
     Command { name: "colours", help: "the sixteen colours a program can ask for, and what they look like here", run: colours_cmd },
     Command { name: "pane", help: "pane [new | close | list] - another view of this one console (sessions come later); drag the strip to move, the corner to resize", run: pane_cmd },
-    Command { name: "close", help: "close - ask the program in the top window pane to close its window", run: close_cmd },
+    Command { name: "close", help: "close - ask the program in the top window pane to close its window; asked again after 2 s untaken, it is ended", run: close_cmd },
     Command { name: "resize", help: "resize <w> <h> - ask the program in the top window to take this size, as dragging its pane's corner does", run: resize_cmd },
     Command { name: "checks", help: "checks - run the whole suite now, as a full boot does, and save the verdict", run: checks_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
@@ -120,10 +120,21 @@ fn close_cmd(_: &[&str], _: &mut Ctx) {
         .find(|p| p.session >= 10)
         .map(|p| p.session as usize - 10);
     match top {
-        Some(k) => {
-            crate::window::ask_close(k);
-            crate::println!("  asked the window on surface {} to close.", k);
-        }
+        Some(k) => match crate::window::ask_close(k) {
+            crate::window::Closing::Asked => crate::println!(
+                "  asked the window on surface {} to close. If its program does not \
+                 take that within {} s, `close` again ends it.", k,
+                crate::window::UNANSWERED_MS / 1000),
+            crate::window::Closing::StillAsked => crate::println!(
+                "  the window on surface {} was asked a moment ago and has not taken \
+                 it yet - `close` again after {} s ends its program.", k,
+                crate::window::UNANSWERED_MS / 1000),
+            crate::window::Closing::Ended(id, name) => crate::println!(
+                "  {} (process {}) never took the close, so it is not reading its \
+                 input: it is ended.", name, id),
+            crate::window::Closing::Nothing => crate::println!(
+                "  nothing is on surface {} any more.", k),
+        },
         None => crate::println!("  no program has a window on the desktop."),
     }
 }
@@ -12178,7 +12189,9 @@ fn the_resident_desktop(rig: &mut Rig) {
                     let session = top.session as usize;
                     if session >= 10 {
                         drop(held);
-                        crate::window::ask_close(session - 10);
+                        // Asked; asked again after two seconds untaken,
+                        // the program is ended - it says so in the log.
+                        let _ = crate::window::ask_close(session - 10);
                     } else if held.len() > 1 {
                         held.pop();
                         drop(held);
