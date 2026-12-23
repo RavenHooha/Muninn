@@ -90,6 +90,16 @@ WANTED = [
     "DuplicateHandle", "SetHandleInformation", "SetErrorMode", "SleepEx",
     "FormatMessageA", "LoadLibraryExA", "TlsAlloc", "TlsGetValue",
     "TlsSetValue", "TlsFree", "VirtualProtect", "VirtualQuery",
+    # The address space, the heap, file mappings and what the machine
+    # says about its memory (mem.rs, heap.rs), 2026-12-23.
+    "VirtualAllocEx", "VirtualFreeEx", "VirtualProtectEx", "VirtualQueryEx",
+    "VirtualLock", "VirtualUnlock", "GetLargePageMinimum", "GetWriteWatch",
+    "ResetWriteWatch", "HeapCreate", "HeapDestroy", "HeapValidate",
+    "HeapCompact", "HeapLock", "HeapUnlock", "HeapSetInformation",
+    "HeapQueryInformation", "GetProcessHeaps", "HeapWalk", "RtlAllocateHeap",
+    "RtlFreeHeap", "RtlReAllocateHeap", "RtlSizeHeap", "CreateFileMappingW",
+    "MapViewOfFileEx", "FlushViewOfFile", "GetNativeSystemInfo", "GlobalMemoryStatusEx",
+    "GetPhysicallyInstalledSystemMemory", "K32GetProcessMemoryInfo", "RemoveVectoredExceptionHandler",
     "CreateEventA", "ResetEvent", "SetEvent", "WaitForMultipleObjects",
     "UnlockFile", "SetSystemTime", "SetEnvironmentVariableA", "ReadDirectoryChangesW",
     "Process32First", "Process32Next", "CreateNamedPipeA",

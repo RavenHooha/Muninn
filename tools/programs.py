@@ -130,6 +130,9 @@ PROGRAMS = [
     # 200-character name four directories down a `\\?\` path over 400
     # characters long, through names in three alphabets.
     ("pathtest", "x86_64-pc-windows-msvc", "pathtest.exe", "PATHTEST.EXE"),
+    # And one that reserves four gigabytes, commits, touches, protects,
+    # walks the address space, churns the heap and maps files.
+    ("memtest", "x86_64-pc-windows-msvc", "memtest.exe", "MEMTEST.EXE"),
 ]
 
 # The one program that is not a cargo crate, because what it tests is

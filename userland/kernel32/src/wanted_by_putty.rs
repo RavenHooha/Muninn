@@ -135,27 +135,6 @@ pub unsafe extern "win64" fn GetThreadTimes(
     1
 }
 
-/// MEMORYSTATUS: a length, a load percentage, then six sizes. The
-/// kernel does not yet say how much memory it has to give, so this is
-/// a plausible machine rather than this one - a program that scales a
-/// cache by it gets a reasonable cache.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GlobalMemoryStatus(status: *mut u8) {
-    unsafe {
-        if status.is_null() {
-            return;
-        }
-        const GIB: u64 = 1 << 30;
-        (status as *mut u32).write_unaligned(64);
-        (status.add(4) as *mut u32).write_unaligned(50);
-        for (n, v) in [GIB, GIB / 2, 2 * GIB, GIB, 128 * 1024 * GIB, 127 * 1024 * GIB]
-            .iter().enumerate()
-        {
-            (status.add(8 + 8 * n) as *mut u64).write_unaligned(*v);
-        }
-    }
-}
-
 /// `(a * b) / c`, rounded to nearest, in 64 bits so the product cannot
 /// overflow. -1 for a zero divisor, as documented.
 #[unsafe(no_mangle)]
@@ -312,17 +291,6 @@ pub extern "win64" fn GlobalLock(mem: Handle) -> *mut c_void { mem }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GlobalUnlock(_mem: Handle) -> i32 { 1 }
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn HeapSize(_heap: Handle, _flags: u32, mem: *const c_void) -> usize {
-    match heap_size(mem as *const u8) {
-        Some(n) => n,
-        None => {
-            set_error(EINVAL);
-            usize::MAX
-        }
-    }
-}
 
 // ---- places ----------------------------------------------------------
 //

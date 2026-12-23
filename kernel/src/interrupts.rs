@@ -289,6 +289,22 @@ extern "C" fn on_double_fault(f: *mut Frame) -> ! {
 
 extern "C" fn on_page_fault(f: *mut Frame) -> ! {
     let frame = unsafe { &*f };
+    // First, whether this is a page the program has and has not been
+    // given yet: committed memory gets its frame on first touch, and a
+    // guard page faults once (`vm.rs`). Either ring - the kernel writing
+    // into a buffer a program just committed lands here too.
+    match crate::vm::fault(x86_64::registers::control::Cr2::read_raw(), frame.error,
+                           frame.cs & 3 == 3) {
+        crate::vm::Fault::Resolved => unsafe { resume(f) },
+        crate::vm::Fault::Guard => {
+            offer_code(14, Some(crate::seh::GUARD_PAGE_VIOLATION), f);
+            // Nobody wanted it. The page is an ordinary one now, so
+            // reporting it as an access violation would be untrue.
+            unsafe { crate::user::kill_with("a guard page was touched and nothing caught it",
+                                            crate::seh::GUARD_PAGE_VIOLATION as u64) }
+        }
+        crate::vm::Fault::No => {}
+    }
     // Decoded before the ring 3 path can take the fault away, because
     // "page fault in ring 3 at 0" was being read as the address and is
     // the instruction pointer. They are different numbers and only one
@@ -478,6 +494,13 @@ unsafe extern "C" fn resume(_frame: *mut Frame) -> ! {
 /// This is what `__try`/`__except` is, seen from here: the program said
 /// it wanted the chance, so it gets the chance.
 fn offer_to_the_program(vector: u8, f: *mut Frame) {
+    offer_code(vector, None, f)
+}
+
+/// The same, with the exception code said rather than worked out from
+/// the vector - a guard page is a page fault that is not an access
+/// violation.
+fn offer_code(vector: u8, code: Option<u32>, f: *mut Frame) {
     use core::sync::atomic::Ordering;
 
     // Read through the pointer, written through the pointer. Never a
@@ -516,7 +539,7 @@ fn offer_to_the_program(vector: u8, f: *mut Frame) {
     let delivery = unsafe {
         crate::seh::deliver(
             dispatcher,
-            crate::seh::code_for(vector, frame.error),
+            code.unwrap_or_else(|| crate::seh::code_for(vector, frame.error)),
             if vector == 14 { Some(faulting) } else { None },
             writing,
             &regs,
