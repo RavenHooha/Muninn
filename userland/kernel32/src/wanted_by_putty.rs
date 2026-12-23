@@ -362,10 +362,19 @@ pub unsafe extern "win64" fn SetCurrentDirectoryA(path: *const u8) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
-    unsafe {
-        let mut n = [0u8; 16];
-        narrow(path, &mut n);
-        SetCurrentDirectoryA(n.as_ptr())
+    // Through the same rewriting every other name gets, so `C:\`, `\`,
+    // `C:\.` and `\\?\C:\` are all the root. It was narrowed into 16
+    // bytes, which only happened to work because the root is short.
+    match crate::files::from_wide(path, crate::winpath::OPEN) {
+        Ok(p) if p.bytes() == b"\\" => 1,
+        Ok(_) => {
+            set_error(ENOTSUP);
+            0
+        }
+        Err(e) => {
+            set_error(e);
+            0
+        }
     }
 }
 

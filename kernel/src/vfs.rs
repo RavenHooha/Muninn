@@ -540,12 +540,49 @@ pub fn stat_size(path: &str) -> Option<(bool, u64)> {
 /// directory for a name it knows compares names, and never found it.
 /// The record has room for any name FAT can hold now, so the name is
 /// the name.
+///
+/// Every volume that has the directory is listed, in mount order, a name
+/// already listed from an earlier one left out - the same union that
+/// `stat`, `open` and `read` search. It listed only the first volume that
+/// had the directory, and every volume has a root: a file written to the
+/// stick could be opened by name and was missing from a listing of the
+/// root, because the internal disk's root was the one listed.
 pub fn entry(path: &str, index: usize) -> Option<crate::fat::Entry> {
-    let (_, entries) = list_dir(path)?;
-    entries
-        .into_iter()
-        .filter(|e| e.name != "." && e.name != "..")
-        .nth(index)
+    use alloc::collections::BTreeSet;
+    let mounts = crate::thread::hold(&MOUNTS);
+    // Upper-cased names from the volumes already listed; only filled
+    // once a second volume turns out to have the directory too, so a
+    // directory on one volume costs nothing extra.
+    let mut earlier: BTreeSet<String> = BTreeSet::new();
+    let mut listed: Vec<crate::fat::Entry> = Vec::new();
+    let mut n = 0usize;
+    for m in mounts.iter() {
+        let Some(dir) = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten() else { continue };
+        if !dir.directory {
+            continue;
+        }
+        let Some(entries) = with_disk(m.disk, |b| m.fs.list(b, dir.cluster)) else { continue };
+        for e in listed.drain(..) {
+            earlier.insert(e.name.chars().map(crate::fat::upcase).collect());
+        }
+        for e in entries {
+            if e.name == "." || e.name == ".." {
+                continue;
+            }
+            if !earlier.is_empty() {
+                let up: String = e.name.chars().map(crate::fat::upcase).collect();
+                if earlier.contains(&up) {
+                    continue;
+                }
+            }
+            if n == index {
+                return Some(e);
+            }
+            n += 1;
+            listed.push(e);
+        }
+    }
+    None
 }
 
 /// Runs `f` on the internal disk's volume, holding the volume table for
