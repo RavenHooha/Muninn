@@ -4134,6 +4134,7 @@ fn graphics(all: &[pci::Device]) {
     serial_println!("");
     serial_println!("  ---- what a channel is made of ----");
     gsp::check_the_layouts();
+    gpu::check_rc_mapping();
 
     // Which of them is holding the panel.
     //

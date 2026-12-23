@@ -963,6 +963,34 @@ pub fn shut_down() {
     }
 }
 
+/// `heard_rc`'s mapping, checked at boot before any channel exists (and
+/// left as found): an RC on the graphics engine naming channel id 1 is
+/// slot 0's; the desktop's id 0, the kernel's own `KCH_ID` and any
+/// engine but graphics are no program's; the first exception heard is
+/// the one kept.
+pub fn check_rc_mapping() {
+    use crate::check::record;
+    let heard = |slot: usize| RC_HEARD[slot].load(Ordering::Acquire);
+    let mapped = heard_rc(ENGINE_GR, 1, RC_MMU_FAULT) == Some(0)
+        && heard_rc(ENGINE_GR, SLOTS as u32, RC_PBDMA_ERROR) == Some(SLOTS - 1);
+    let first_kept = heard_rc(ENGINE_GR, 1, RC_GR_EXCEPTION) == Some(0)
+        && heard(0) == HEARD | RC_MMU_FAULT && heard(SLOTS - 1) == HEARD | RC_PBDMA_ERROR;
+    let others = heard_rc(ENGINE_GR, 0, RC_MMU_FAULT).is_none()
+        && heard_rc(ENGINE_GR, KCH_ID, RC_MMU_FAULT).is_none()
+        && heard_rc(ENGINE_GR + 1, 2, RC_MMU_FAULT).is_none()
+        && (1..SLOTS - 1).all(|s| heard(s) == 0);
+    for slot in RC_HEARD.iter() {
+        slot.store(0, Ordering::Release);
+    }
+    record("an RC names a program slot", mapped && first_kept && others,
+           "graphics engine, channel id = slot + 1; the desktop's (0), the kernel's \
+            and other engines' ids are no program's; the first exception kept");
+    record("the witness sits below the context", WITNESS_VA + 0x1000 == CONTEXT_VA
+           && WITNESS_VA > FENCE_VA && CONTEXT_VA < window_va(0),
+           "one privileged page directly under CONTEXT_VA, clear of the channel's \
+            page, its fence and the windows");
+}
+
 /// What the channel itself recorded about a fault: the address the card
 /// could not reach, the type (`FAULT_PDE` 0, `FAULT_PTE` 2,
 /// `FAULT_PRIV_VIOLATION` 5, `FAULT_RO_VIOLATION` 6, ...) and the
