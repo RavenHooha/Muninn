@@ -18,6 +18,14 @@
 //! instead, as before the shadow; `check` recomputes what the shadow
 //! skipped and counts any word it should have sent.
 //!
+//! A dispatch is a QMD - the grid, the code, the constant buffers -
+//! written into card memory the command buffer keeps for the purpose
+//! (`Uploads`), with a constant buffer of its own beside it: the push
+//! constants as they stand at the dispatch, the group counts, the
+//! dynamic storage buffers' offsets. The launch is compute's words on
+//! subchannel 1 (nvpush's `compute`). A barrier waits for compute as
+//! well as for the 3D engine once the command buffer has dispatched.
+//!
 //! A pass with a depth attachment draws its colour attachment through
 //! the image's block-linear shadow (`image::Shadow`): copied in when the
 //! pass begins with LOAD, back out when it ends with STORE, by the copy
@@ -25,11 +33,11 @@
 //! colour target only (nvpush's `depth`).
 
 use crate::descriptor::{uniform_buffer, DescriptorSet};
-use crate::device::{Buffer, Device, State, COPY_AT, DRAW_AT, PUSH_AT, REPORT_AT, ZERO_AT};
+use crate::device::{card_memory, Buffer, Device, State, COPY_AT, DRAW_AT, PUSH_AT, REPORT_AT, ZERO_AT};
 use crate::image::{texel_bytes, Image, ImageView, POOL_ENTRIES};
 use crate::instance::Callbacks;
-use crate::pipeline::{DepthStencil, Pipeline, PipelineLayout};
-use crate::{format, handle, log, object, once, release, Once};
+use crate::pipeline::{AnyPipeline, ComputePipeline, DepthStencil, Pipeline, PipelineLayout, COMPUTE_SLOTS};
+use crate::{format, handle, log, muninn_gpu, object, once, op, release, Once};
 use alloc::vec::Vec;
 use ash::vk;
 use core::ffi::c_void;
@@ -41,6 +49,62 @@ use nvpush::state::{Recorder, Shadow};
 
 pub struct CommandPool {
     device: *mut Device,
+}
+
+/// Card memory a command buffer writes as it records - each dispatch's
+/// QMD and constant buffer - in chunks, handed out in order and reused
+/// when the command buffer begins again (it is not pending then); given
+/// back when the command buffer goes.
+#[derive(Default)]
+pub struct Uploads {
+    chunks: Vec<(u64, u64)>,
+    /// The chunk being used, and how much of it is.
+    at: (usize, u64),
+}
+
+impl Uploads {
+    const CHUNK: u64 = 64 * 1024;
+
+    /// `bytes`, 256-aligned: (program address, card address).
+    fn take(&mut self, bytes: u64) -> Option<(u64, u64)> {
+        loop {
+            if let Some(&(cpu, gpu)) = self.chunks.get(self.at.0) {
+                let off = self.at.1.next_multiple_of(256);
+                if off + bytes <= Self::CHUNK {
+                    self.at.1 = off + bytes;
+                    return Some((cpu + off, gpu + off));
+                }
+                self.at = (self.at.0 + 1, 0);
+                continue;
+            }
+            let c = card_memory(Self::CHUNK)?;
+            self.chunks.push(c);
+        }
+    }
+
+    fn rewind(&mut self) {
+        self.at = (0, 0);
+    }
+}
+
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        for (cpu, _) in self.chunks.drain(..) {
+            unsafe { muninn_gpu(op::FREE, cpu, 0) };
+        }
+    }
+}
+
+/// What a dispatch takes from the command buffer: the bound compute
+/// pipeline, the sets and uniform buffers bound at the compute point
+/// (their own, as Vulkan keeps a binding point's), and the dynamic
+/// storage buffers' offsets.
+struct Compute {
+    pipeline: *const ComputePipeline,
+    sets: [(u64, u32); draw::SETS],
+    buffers: [(u64, u32); draw::BUFFERS],
+    null_buffers: u16,
+    dynamic: [u32; draw::DYNAMIC_WORDS],
 }
 
 pub struct CommandBuffer {
@@ -73,6 +137,13 @@ pub struct CommandBuffer {
     null_buffers: u16,
     /// Whether anything was pushed: slot 0 is bound only then.
     pushed: bool,
+    /// The push constants as last pushed: a dispatch's copy of them.
+    push_data: [u32; 64],
+    compute: Compute,
+    uploads: Uploads,
+    /// Whether this command buffer has dispatched: barriers then wait
+    /// for compute too, and its end waits for every grid.
+    dispatched: bool,
     /// What the 3D engine holds as these words leave it: made on first
     /// use, kept (and forgotten) across vkBeginCommandBuffer for its room.
     shadow: Option<Box<Shadow>>,
@@ -105,7 +176,13 @@ impl CommandBuffer {
             cull: (vk::CullModeFlags::NONE, vk::FrontFace::COUNTER_CLOCKWISE),
             blend_constants: [0.0; 4], ds: DepthStencil::OFF,
             sets: [(0, 0); draw::SETS], buffers: [(0, 0); draw::BUFFERS], null_buffers: 0,
-            pushed: false, shadow: None, state: unsafe { (*device).state },
+            pushed: false, push_data: [0; 64],
+            compute: Compute {
+                pipeline: core::ptr::null(), sets: [(0, 0); draw::SETS], buffers: [(0, 0); draw::BUFFERS],
+                null_buffers: 0, dynamic: [0; draw::DYNAMIC_WORDS],
+            },
+            uploads: Uploads::default(), dispatched: false,
+            shadow: None, state: unsafe { (*device).state },
         }
     }
 
@@ -215,20 +292,30 @@ pub unsafe extern "system" fn vkBeginCommandBuffer(
             let mut words = core::mem::take(&mut b.words);
             let mut marks = core::mem::take(&mut b.marks);
             let mut shadow = b.shadow.take();
+            let mut uploads = core::mem::take(&mut b.uploads);
             words.clear();
             marks.clear();
+            uploads.rewind();
             if let Some(s) = &mut shadow {
                 s.forget();
             }
-            *b = CommandBuffer { words, marks, shadow, ..CommandBuffer::new(b.device) };
+            *b = CommandBuffer { words, marks, shadow, uploads, ..CommandBuffer::new(b.device) };
             vk::Result::SUCCESS
         }
         None => vk::Result::ERROR_INITIALIZATION_FAILED,
     }
 }
 
+/// The end: after a dispatch, every grid waited for - the fence the
+/// kernel puts after the submission then means compute is done too.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn vkEndCommandBuffer(_cb: vk::CommandBuffer) -> vk::Result {
+pub unsafe extern "system" fn vkEndCommandBuffer(cb: vk::CommandBuffer) -> vk::Result {
+    if let Some(b) = unsafe { buffer(cb) } {
+        if b.dispatched {
+            let compute = unsafe { (*b.device).compute };
+            b.emit(&nvpush::gpfifo::compute::barrier(compute));
+        }
+    }
     vk::Result::SUCCESS
 }
 
@@ -239,6 +326,7 @@ pub unsafe extern "system" fn vkResetCommandBuffer(
     if let Some(b) = unsafe { buffer(cb) } {
         b.words.clear();
         b.marks.clear();
+        b.uploads.rewind();
         if let Some(s) = &mut b.shadow {
             s.forget();
         }
@@ -563,12 +651,13 @@ pub unsafe extern "system" fn vkCmdClearAttachments(
 pub unsafe extern "system" fn vkCmdBindPipeline(
     cb: vk::CommandBuffer, point: vk::PipelineBindPoint, p: vk::Pipeline,
 ) {
-    if point != vk::PipelineBindPoint::GRAPHICS {
-        log!("vulkan: a pipeline bound at point {} - graphics only here yet", point.as_raw());
-        return;
-    }
-    if let Some(b) = unsafe { buffer(cb) } {
-        b.pipeline = vk::Handle::as_raw(p) as *const Pipeline;
+    let Some(b) = (unsafe { buffer(cb) }) else { return };
+    match (point, unsafe { object::<_, AnyPipeline>(p) }) {
+        (vk::PipelineBindPoint::GRAPHICS, Some(AnyPipeline::Graphics(g))) => b.pipeline = g,
+        (vk::PipelineBindPoint::COMPUTE, Some(AnyPipeline::Compute(c))) => b.compute.pipeline = c,
+        (vk::PipelineBindPoint::GRAPHICS, None) => b.pipeline = core::ptr::null(),
+        (vk::PipelineBindPoint::COMPUTE, None) => b.compute.pipeline = core::ptr::null(),
+        _ => log!("vulkan: a pipeline bound at point {} that is not of that kind", point.as_raw()),
     }
 }
 
@@ -1058,6 +1147,7 @@ fn push(b: &mut CommandBuffer, offset: u32, size: u32, values: *const c_void) {
         return;
     }
     let data = unsafe { core::slice::from_raw_parts(values as *const u32, size as usize / 4) };
+    b.push_data[offset as usize / 4..(offset + size) as usize / 4].copy_from_slice(data);
     let dev = unsafe { &*b.device };
     let (gr, va) = (dev.gr, dev.scratch.1 + PUSH_AT);
     if b.shadowed() {
@@ -1095,22 +1185,29 @@ pub unsafe extern "system" fn vkCmdPushConstants2KHR(
 /// since a bound set may not change until the commands are done (and
 /// update-after-bind is refused for uniform buffers) - as constant
 /// buffers of their own, at the slots the layout gave them. Dynamic
-/// offsets are taken in order of set, binding and element.
+/// offsets are taken in order of set, binding and element: a uniform
+/// buffer's moves its constant buffer; a storage buffer's is a word of
+/// slot 0 the shader adds (draw::DYNAMIC_AT) - written into the stream
+/// for draws, kept for each dispatch's own copy. `compute`: the compute
+/// binding point, which has bindings of its own.
 fn bind_sets(b: &mut CommandBuffer, layout: vk::PipelineLayout, first: u32, sets: &[vk::DescriptorSet],
-             offsets: &[u32]) {
+             offsets: &[u32], compute: bool) {
     let layout = unsafe { object::<_, PipelineLayout>(layout) };
     let mut next_dynamic = 0usize;
+    // Dynamic storage offsets for draws, written once the sets are read.
+    let mut storage_words: Vec<(usize, u32)> = Vec::new();
     for (i, s) in sets.iter().enumerate() {
         let n = first as usize + i;
         if n >= draw::SETS {
             log!("vulkan: descriptor set {n} - {} are bound here", draw::SETS);
             break;
         }
+        let (bound_sets, _, _) = targets(b, compute);
         let Some(set) = (unsafe { object::<_, DescriptorSet>(*s) }) else {
-            b.sets[n] = (0, 0);
+            bound_sets[n] = (0, 0);
             continue;
         };
-        b.sets[n] = (set.gpu, set.shape.bytes);
+        bound_sets[n] = (set.gpu, set.shape.bytes);
         // Every dynamic descriptor of the set takes the next offset, in
         // binding order - storage buffers too, so a uniform buffer after
         // one gets its own.
@@ -1124,6 +1221,12 @@ fn bind_sets(b: &mut CommandBuffer, layout: vk::PipelineLayout, first: u32, sets
                     next_dynamic += 1;
                     if slot.kind == vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC {
                         taken.push((slot.binding * 0x1_0000 + e, o));
+                    } else if let Some(d) = layout.as_ref().and_then(|l| {
+                        l.dynamic_storage.iter().find(|d| d.set == n as u32 && d.binding == slot.binding)
+                    }) {
+                        if e < d.count && d.first + (e as usize) < draw::DYNAMIC_WORDS {
+                            storage_words.push((d.first + e as usize, o));
+                        }
                     }
                 }
             }
@@ -1134,10 +1237,14 @@ fn bind_sets(b: &mut CommandBuffer, layout: vk::PipelineLayout, first: u32, sets
             for e in 0..ub.count {
                 let (mut va, range) = uniform_buffer(set, slot, e);
                 let k = ub.first + e as usize;
+                let (_, buffers, null_buffers) = targets(b, compute);
+                if k >= buffers.len() {
+                    continue;
+                }
                 if va == 0 {
                     // A null descriptor: bound invalid, read as zeros.
-                    b.buffers[k] = (0, 0);
-                    b.null_buffers |= 1 << k;
+                    buffers[k] = (0, 0);
+                    *null_buffers |= 1 << k;
                     continue;
                 }
                 if let Some((_, o)) = taken.iter().find(|t| t.0 == ub.binding * 0x1_0000 + e) {
@@ -1146,10 +1253,39 @@ fn bind_sets(b: &mut CommandBuffer, layout: vk::PipelineLayout, first: u32, sets
                 // A constant buffer is at most 64 KiB; bound in 256-byte
                 // steps, the alignment its address already keeps.
                 let bytes = range.min(65536).next_multiple_of(256).min(65536) as u32;
-                b.buffers[k] = (va, bytes);
-                b.null_buffers &= !(1 << k);
+                buffers[k] = (va, bytes);
+                *null_buffers &= !(1 << k);
             }
         }
+    }
+    if compute {
+        for (k, o) in storage_words {
+            b.compute.dynamic[k] = o;
+        }
+    } else if !storage_words.is_empty() {
+        let dev = unsafe { &*b.device };
+        let (gr, va) = (dev.gr, dev.scratch.1 + PUSH_AT);
+        for (k, o) in storage_words {
+            let at = draw::DYNAMIC_AT + 4 * k as u32;
+            if b.shadowed() {
+                b.recorder().push_constants(gr, va, at, &[o]);
+                b.mark();
+            } else {
+                b.emit(&draw::push_constants(gr, va, at, &[o]));
+            }
+        }
+        b.pushed = true;
+    }
+}
+
+/// A binding point's sets, uniform buffers and null-buffer mask.
+#[allow(clippy::type_complexity)]
+fn targets(b: &mut CommandBuffer, compute: bool)
+           -> (&mut [(u64, u32); draw::SETS], &mut [(u64, u32); draw::BUFFERS], &mut u16) {
+    if compute {
+        (&mut b.compute.sets, &mut b.compute.buffers, &mut b.compute.null_buffers)
+    } else {
+        (&mut b.sets, &mut b.buffers, &mut b.null_buffers)
     }
 }
 
@@ -1163,28 +1299,107 @@ pub unsafe extern "system" fn vkCmdBindDescriptorSets(
     first: u32, count: u32, sets: *const vk::DescriptorSet, dynamic: u32, offsets: *const u32,
 ) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
-    if point != vk::PipelineBindPoint::GRAPHICS {
-        return;
-    }
+    let compute = match point {
+        vk::PipelineBindPoint::GRAPHICS => false,
+        vk::PipelineBindPoint::COMPUTE => true,
+        _ => return,
+    };
     let (sets, offsets) = unsafe { (slice(sets, count), slice(offsets, dynamic)) };
-    bind_sets(b, layout, first, sets, offsets);
+    bind_sets(b, layout, first, sets, offsets, compute);
 }
 
-/// Maintenance 6's: the stages say which bind points; only graphics
-/// stages are drawn with here.
+/// Maintenance 6's: the stages say which bind points - graphics,
+/// compute, or both.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdBindDescriptorSets2KHR(
     cb: vk::CommandBuffer, info: *const vk::BindDescriptorSetsInfoKHR<'_>,
 ) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let i = unsafe { &*info };
-    if !i.stage_flags.intersects(vk::ShaderStageFlags::ALL_GRAPHICS) {
-        return;
-    }
     let (sets, offsets) = unsafe {
         (slice(i.p_descriptor_sets, i.descriptor_set_count), slice(i.p_dynamic_offsets, i.dynamic_offset_count))
     };
-    bind_sets(b, i.layout, i.first_set, sets, offsets);
+    if i.stage_flags.intersects(vk::ShaderStageFlags::ALL_GRAPHICS) {
+        bind_sets(b, i.layout, i.first_set, sets, offsets, false);
+    }
+    if i.stage_flags.contains(vk::ShaderStageFlags::COMPUTE) {
+        bind_sets(b, i.layout, i.first_set, sets, offsets, true);
+    }
+}
+
+// ---- dispatches --------------------------------------------------------------
+
+/// A grid: its constant buffer (the push constants as they stand, the
+/// group counts at byte 256, the dynamic storage offsets) and its QMD
+/// written into the command buffer's upload memory, and the launch.
+/// Slot 0 is that buffer, 1-4 the sets, 5-7 the first three uniform
+/// buffers; a null uniform buffer is bound to zeros.
+fn record_dispatch(b: &mut CommandBuffer, groups: [u32; 3]) {
+    let Some(p) = (unsafe { b.compute.pipeline.as_ref() }) else {
+        log!("vulkan: a dispatch with no compute pipeline bound");
+        return;
+    };
+    if groups.contains(&0) {
+        return;
+    }
+    let dev = unsafe { &*b.device };
+    let (Some(root), Some(qmd_at)) = (b.uploads.take(draw::PUSH_BYTES as u64), b.uploads.take(256)) else {
+        log!("vulkan: no card memory for a dispatch's QMD");
+        return;
+    };
+    let mut words = [0u32; draw::PUSH_BYTES as usize / 4];
+    words[..64].copy_from_slice(&b.push_data);
+    words[64..67].copy_from_slice(&groups);
+    let d = draw::DYNAMIC_AT as usize / 4;
+    words[d..d + draw::DYNAMIC_WORDS].copy_from_slice(&b.compute.dynamic);
+    for (k, w) in words.iter().enumerate() {
+        unsafe { core::ptr::write_volatile((root.0 as *mut u32).add(k), *w) };
+    }
+    let mut cbs = [(0u64, 0u32); COMPUTE_SLOTS];
+    cbs[0] = (root.1, draw::PUSH_BYTES);
+    for (s, set) in b.compute.sets.iter().enumerate() {
+        cbs[1 + s] = *set;
+    }
+    for k in 0..COMPUTE_SLOTS - draw::BUFFER_SLOT as usize {
+        cbs[draw::BUFFER_SLOT as usize + k] = if b.compute.null_buffers & (1 << k) != 0 {
+            (dev.scratch.1 + ZERO_AT, 256)
+        } else {
+            b.compute.buffers[k]
+        };
+    }
+    let grid = nvpush::gpfifo::compute::Grid {
+        code_va: p.code, registers: p.registers, groups, local: p.info.local_size,
+        shared_bytes: p.info.shared_bytes, barriers: p.info.barriers, cbs,
+    };
+    let qmd = nvpush::gpfifo::compute::grid_qmd(&grid);
+    for (k, w) in qmd.iter().enumerate() {
+        unsafe { core::ptr::write_volatile((qmd_at.0 as *mut u32).add(k), *w) };
+    }
+    let pools = Some((dev.tic.mem.1, POOL_ENTRIES - 1, dev.tsc.mem.1, POOL_ENTRIES - 1));
+    b.emit(&nvpush::gpfifo::compute::launch(dev.compute, qmd_at.1, pools));
+    b.dispatched = true;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdDispatch(cb: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+    if let Some(b) = unsafe { buffer(cb) } {
+        record_dispatch(b, [x, y, z]);
+    }
+}
+
+/// With a base: the ids start at the base, which this driver's
+/// compiled shaders cannot add yet - a base of zero only.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdDispatchBase(
+    cb: vk::CommandBuffer, bx: u32, by: u32, bz: u32, x: u32, y: u32, z: u32,
+) {
+    if [bx, by, bz] != [0, 0, 0] {
+        log!("vulkan: a dispatch with a base workgroup ({bx}, {by}, {bz}) - not done; dropped");
+        return;
+    }
+    if let Some(b) = unsafe { buffer(cb) } {
+        record_dispatch(b, [x, y, z]);
+    }
 }
 
 // ---- transfers ---------------------------------------------------------------
@@ -1435,7 +1650,12 @@ pub unsafe extern "system" fn vkCmdCopyImage2(cb: vk::CommandBuffer, info: *cons
 /// written.
 fn barrier(cb: vk::CommandBuffer) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
-    let gr = unsafe { (*b.device).gr };
+    let (gr, compute) = unsafe { ((*b.device).gr, (*b.device).compute) };
+    // After a dispatch: the grids finished and their writes flushed
+    // before what follows, whichever engine it is.
+    if b.dispatched {
+        b.emit(&nvpush::gpfifo::compute::barrier(compute));
+    }
     if b.shadowed() {
         b.recorder().barrier(gr);
         b.mark();

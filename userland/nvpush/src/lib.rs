@@ -1165,7 +1165,7 @@ t.blend.emit(&mut m);
                 header(SET_OBJECT, 1, GR_SUBCHANNEL),
                 class_engine,
                 header(SET_CONSTANT_BUFFER_SELECTOR_A, 3, GR_SUBCHANNEL),
-                256,
+                PUSH_BYTES,
                 (va >> 32) as u32,
                 va as u32,
             ]);
@@ -1227,6 +1227,12 @@ t.blend.emit(&mut m);
         /// `1 + s` of both stages' groups, the slot a compiled shader's
         /// texture handles are read from.
         pub const SETS: usize = 4;
+        /// Slot 0's bytes: the 256 of push constants, then words the
+        /// driver keeps there - a compute dispatch's group counts at
+        /// 256, dynamic storage buffers' offsets from `DYNAMIC_AT`.
+        pub const PUSH_BYTES: u32 = 512;
+        pub const DYNAMIC_AT: u32 = 272;
+        pub const DYNAMIC_WORDS: usize = 60;
         /// Uniform buffers, each a constant buffer of its own: buffer
         /// `k` at slot `BUFFER_SLOT + k`, up to slot 15 - the highest
         /// NVK ever binds; the class has eighteen, the last two unproven.
@@ -1244,7 +1250,8 @@ t.blend.emit(&mut m);
             pub sets: [(u64, u32); SETS],
             /// (card address, bytes) of each uniform buffer; zero, none.
             pub buffers: [(u64, u32); BUFFERS],
-            /// The push constants' 256 bytes, bound at slot 0; zero, none.
+            /// The push constants' bytes (`PUSH_BYTES`), bound at slot
+            /// 0; zero, none.
             pub push: u64,
             /// Uniform buffers (bit k: buffer k) whose descriptor is null:
             /// bound as invalid, so the shader reads zeros rather than
@@ -1425,7 +1432,7 @@ t.blend.emit(&mut m);
                 m(INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, &[0]);
                 m(INVALIDATE_SAMPLER_CACHE_NO_WFI, &[0]);
                 m(SET_SAMPLER_BINDING, &[0]);
-                let push = [(x.push, if x.push != 0 { 256 } else { 0 })];
+                let push = [(x.push, if x.push != 0 { PUSH_BYTES } else { 0 })];
                 let slots = push.iter().map(|b| (0u32, b))
                     .chain(x.sets.iter().enumerate().map(|(s, b)| (1 + s as u32, b)))
                     .chain(x.buffers.iter().enumerate()
@@ -1902,6 +1909,247 @@ t.blend.emit(&mut m);
                 header(SEND_SIGNALING_PCAS2_B, 1, SUBCHANNEL),
                 INVALIDATE_COPY_SCHEDULE,
             ]
+        }
+
+        /// What a dispatch's QMD says: the code and its registers, the
+        /// grid and the workgroup, the shared memory a workgroup takes,
+        /// whether it waits at barriers, and the constant buffers bound
+        /// at slots 0-7 ((card address, bytes); zero bytes, none).
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        pub struct Grid {
+            pub code_va: u64,
+            pub registers: u32,
+            pub groups: [u32; 3],
+            pub local: [u32; 3],
+            pub shared_bytes: u32,
+            pub barriers: bool,
+            pub cbs: [(u64, u32); 8],
+        }
+
+        /// The shared memory configurations a GA10x SM can take, in KiB
+        /// (NVK's ampere_shared_mem for SM 8.6: 0, 8, 16, 32, 64, 100).
+        const SMEM_KB: [u32; 6] = [0, 8, 16, 32, 64, 100];
+        /// Warps an SM holds at most (SM 8.6: 1536 threads).
+        const MAX_WARPS_PER_SM: u32 = 48;
+
+        /// NAK's gv100_pick_smem_size_kb: the smallest configuration
+        /// that holds `size` bytes for as many workgroups as fit, then
+        /// the hardware's (KiB / 4) + 1.
+        fn smem_config(size: u32, workgroups: u32) -> u32 {
+            let highest = SMEM_KB[SMEM_KB.len() - 1];
+            let workgroups = workgroups.min(highest * 1024 / size.max(1)).max(1);
+            let kb = SMEM_KB.iter().copied().find(|kb| kb * 1024 >= size * workgroups).unwrap_or(highest);
+            kb / 4 + 1
+        }
+
+        /// The QMD (version 3.0) for a grid, as sixty-four words. The
+        /// positions are `clc7c0qmd.h`'s MW(hi:lo) as (word lo/32, bit
+        /// lo%32); the choice of fields NAK's fill_qmd with Qmd3_0:
+        ///
+        /// - word 4 bit 6: SM_GLOBAL_CACHING_ENABLE (MW 134)
+        /// - word 5 bits 26-31: INVALIDATE_TEXTURE_HEADER_CACHE (186),
+        ///   _SAMPLER (187), _TEXTURE_DATA (188), _SHADER_DATA (189),
+        ///   _INSTRUCTION (190), _SHADER_CONSTANT (191) - every cache a
+        ///   grid reads, dropped as it starts: constant buffers here are
+        ///   per dispatch and their memory is reused
+        /// - word 11 bit 26: API_VISIBLE_CALL_LIMIT = NO_CHECK (378);
+        ///   SAMPLER_INDEX (382) 0, independently
+        /// - words 12, 13, 14: CTA_RASTER_WIDTH (415:384), HEIGHT
+        ///   (431:416), DEPTH (463:448) - the group counts
+        /// - word 17: SHARED_MEMORY_SIZE (561:544, in 256-byte steps),
+        ///   MIN_SM_CONFIG_SHARED_MEM_SIZE (567:562), MAX (574:569)
+        /// - word 18: QMD_VERSION 0 (579:576), QMD_MAJOR_VERSION 3
+        ///   (583:580), CTA_THREAD_DIMENSION0 (607:592)
+        /// - word 19: CTA_THREAD_DIMENSION1 (623:608), 2 (639:624)
+        /// - word 20: CONSTANT_BUFFER_VALID(i) (640 + i),
+        ///   REGISTER_COUNT_V (656:648), TARGET_SM_CONFIG (662:657)
+        /// - word 23: BARRIER_COUNT (767:763), one when it waits
+        /// - words 32 + 2i, 33 + 2i: CONSTANT_BUFFER_ADDR_LOWER(i)
+        ///   (1055+64i:1024+64i), ADDR_UPPER (1072+64i:1056+64i),
+        ///   INVALIDATE(i) (1074+64i), SIZE_SHIFTED4 (1087+64i:1075+64i)
+        /// - words 48, 49: PROGRAM_ADDRESS_LOWER (1567:1536), UPPER
+        ///   (1584:1568) - absolute, no header in front
+        pub fn grid_qmd(g: &Grid) -> [u32; 64] {
+            let mut q = [0u32; 64];
+            q[4] = 1 << 6;
+            q[5] = 0x3f << 26;
+            q[11] = 1 << 26;
+            q[12] = g.groups[0];
+            q[13] = g.groups[1] & 0xffff;
+            q[14] = g.groups[2] & 0xffff;
+            let shared = g.shared_bytes.next_multiple_of(256);
+            let threads = g.local[0] * g.local[1] * g.local[2];
+            let per_sm = MAX_WARPS_PER_SM / threads.div_ceil(32).max(1);
+            let (min, target, max) = (smem_config(shared, 1), smem_config(shared, per_sm),
+                                      SMEM_KB[SMEM_KB.len() - 1] / 4 + 1);
+            q[17] = (shared & 0x3_ffff) | (min << 18) | (max << 25);
+            q[18] = (3 << 4) | ((g.local[0] & 0xffff) << 16);
+            q[19] = (g.local[1] & 0xffff) | ((g.local[2] & 0xffff) << 16);
+            q[20] = ((g.registers & 0x1ff) << 8) | (target << 17);
+            q[23] = (g.barriers as u32) << 27;
+            for (i, &(va, bytes)) in g.cbs.iter().enumerate() {
+                if bytes == 0 {
+                    continue;
+                }
+                q[20] |= 1 << i;
+                q[32 + 2 * i] = va as u32;
+                q[33 + 2 * i] = ((va >> 32) as u32 & 0x1_ffff) | (1 << 18)
+                    | ((bytes.next_multiple_of(16) >> 4) << 19);
+            }
+            q[48] = g.code_va as u32;
+            q[49] = (g.code_va >> 32) as u32 & 0x1_ffff;
+            q
+        }
+
+        /// `SET_TEX_HEADER_POOL_A` and `SET_TEX_SAMPLER_POOL_A`
+        /// (clc7c0.h: the 3D class's numbers): the pools a grid's
+        /// texture instructions index, as the 3D engine's.
+        pub const SET_TEX_HEADER_POOL_A: u32 = 0x1574;
+        pub const SET_TEX_SAMPLER_POOL_A: u32 = 0x155c;
+
+        /// The words that launch a grid whose QMD is at `qmd_va`: the
+        /// texture pools named if given (tic address, highest index,
+        /// tsc address, highest index), then `dispatch`'s fourteen - the
+        /// class on subchannel 1, the memory windows where NVK parks
+        /// them, the scheduler's caches dropped, the QMD handed over:
+        /// the firmware-era launch.
+        pub fn launch(class_engine: u32, qmd_va: u64, pools: Option<(u64, u32, u64, u32)>) -> ::alloc::vec::Vec<u32> {
+            let mut w = ::alloc::vec::Vec::with_capacity(24);
+            let d = dispatch(class_engine, qmd_va);
+            w.extend_from_slice(&d[..2]);
+            if let Some((tic, tic_limit, tsc, tsc_limit)) = pools {
+                w.extend_from_slice(&[
+                    header(SET_TEX_HEADER_POOL_A, 3, SUBCHANNEL), (tic >> 32) as u32, tic as u32, tic_limit,
+                    header(SET_TEX_SAMPLER_POOL_A, 3, SUBCHANNEL), (tsc >> 32) as u32, tsc as u32, tsc_limit,
+                ]);
+            }
+            w.extend_from_slice(&d[2..]);
+            w
+        }
+
+        /// `INVALIDATE_SHADER_CACHES` (0x021c, clc7c0.h; the same in
+        /// clc797.h) with DATA (4), FLUSH_DATA (2) and CONSTANT (12):
+        /// the grid's writes out of L1 and every cached constant dropped,
+        /// after the engine idles - and `WAIT_FOR_IDLE` (0x0110).
+        pub const INVALIDATE_SHADER_CACHES: u32 = 0x021c;
+        pub const SHADER_CACHES_DATA_FLUSH_CONSTANT: u32 = (1 << 4) | (1 << 2) | (1 << 12);
+        pub const WAIT_FOR_IDLE: u32 = 0x0110;
+
+        /// What a barrier asks of compute: every grid finished and its
+        /// writes where the next reader sees them.
+        pub fn barrier(class_engine: u32) -> [u32; 6] {
+            [
+                header(SET_OBJECT, 1, SUBCHANNEL),
+                class_engine,
+                header(WAIT_FOR_IDLE, 1, SUBCHANNEL),
+                0,
+                header(INVALIDATE_SHADER_CACHES, 1, SUBCHANNEL),
+                SHADER_CACHES_DATA_FLUSH_CONSTANT,
+            ]
+        }
+
+        #[cfg(test)]
+        mod grid_tests {
+            use super::*;
+
+            /// MW(hi:lo) of a QMD, read back: clc7c0qmd.h's numbering.
+            fn mw(q: &[u32; 64], hi: usize, lo: usize) -> u64 {
+                let mut v = 0u64;
+                for (i, bit) in (lo..=hi).enumerate() {
+                    v |= (((q[bit / 32] >> (bit % 32)) & 1) as u64) << i;
+                }
+                v
+            }
+
+            const NONE: [(u64, u32); 8] = [(0, 0); 8];
+
+            /// One thread, no shared memory, no constant buffers: the
+            /// QMD the card ran on 2026-12-20 (`qmd`), but for the
+            /// release semaphore that one carried (words 24-26) and the
+            /// cache invalidations a grid here asks for (word 5).
+            #[test]
+            fn one_thread_is_the_qmd_the_card_ran() {
+                let ran = qmd(0x70_0000_0000, 16, 0, 0);
+                let mut ours = grid_qmd(&Grid {
+                    code_va: 0x70_0000_0000, registers: 16, groups: [1, 1, 1], local: [1, 1, 1],
+                    shared_bytes: 0, barriers: false, cbs: NONE,
+                });
+                assert_eq!(ours[5], 0x3f << 26);
+                ours[5] = 0;
+                let mut ran = ran;
+                ran[24] = 0;
+                ran[25] = 0;
+                ran[26] = 0;
+                assert_eq!(ours, ran);
+            }
+
+            /// Every field a grid sets, read back at its MW() position.
+            #[test]
+            fn a_grid_reads_back_field_by_field() {
+                let mut cbs = NONE;
+                cbs[0] = (0x10_0000_0400, 512);
+                cbs[3] = (0x1_2345_6700, 100);
+                let q = grid_qmd(&Grid {
+                    code_va: 0x10_8000_0100, registers: 32, groups: [4, 2, 3], local: [64, 2, 1],
+                    shared_bytes: 300, barriers: true, cbs,
+                });
+                assert_eq!(mw(&q, 134, 134), 1); // SM_GLOBAL_CACHING_ENABLE
+                for bit in 186..=191 {
+                    assert_eq!(mw(&q, bit, bit), 1, "invalidate bit {bit}");
+                }
+                assert_eq!(mw(&q, 378, 378), 1); // API_VISIBLE_CALL_LIMIT NO_CHECK
+                assert_eq!(mw(&q, 382, 382), 0); // SAMPLER_INDEX INDEPENDENTLY
+                assert_eq!((mw(&q, 415, 384), mw(&q, 431, 416), mw(&q, 463, 448)), (4, 2, 3));
+                // 300 bytes in 256-byte steps; 128 threads are 4 warps,
+                // 12 workgroups an SM: 512 * 12 = 6 KiB, the 8 KiB
+                // configuration both ways (8/4 + 1 = 3); the ceiling 100
+                // KiB (26).
+                assert_eq!(mw(&q, 561, 544), 512);
+                assert_eq!((mw(&q, 567, 562), mw(&q, 662, 657), mw(&q, 574, 569)), (3, 3, 26));
+                assert_eq!((mw(&q, 579, 576), mw(&q, 583, 580)), (0, 3));
+                assert_eq!((mw(&q, 607, 592), mw(&q, 623, 608), mw(&q, 639, 624)), (64, 2, 1));
+                assert_eq!(mw(&q, 656, 648), 32);
+                assert_eq!(mw(&q, 767, 763), 1);
+                for i in 0..8 {
+                    let valid = mw(&q, 640 + i, 640 + i);
+                    let lo = mw(&q, 1055 + 64 * i, 1024 + 64 * i);
+                    let hi = mw(&q, 1072 + 64 * i, 1056 + 64 * i);
+                    let invalidate = mw(&q, 1074 + 64 * i, 1074 + 64 * i);
+                    let size = mw(&q, 1087 + 64 * i, 1075 + 64 * i);
+                    let want = match i {
+                        0 => (1, 0x400, 0x10, 1, 512 >> 4),
+                        3 => (1, 0x2345_6700, 0x1, 1, 112 >> 4),
+                        _ => (0, 0, 0, 0, 0),
+                    };
+                    assert_eq!((valid, lo, hi, invalidate, size), want, "constant buffer {i}");
+                }
+                assert_eq!((mw(&q, 1567, 1536), mw(&q, 1584, 1568)), (0x8000_0100, 0x10));
+                // Nothing else: no release semaphores, no local memory.
+                assert_eq!((mw(&q, 831, 768), mw(&q, 1623, 1600)), (0, 0));
+            }
+
+            #[test]
+            fn shared_memory_picks_the_configuration_nak_would() {
+                // 48 KiB for one 1024-thread workgroup: one fits, 64 KiB.
+                assert_eq!(smem_config(48 * 1024, 1), 64 / 4 + 1);
+                // 20 KiB, sixteen of them wanted: 320 KiB is more than
+                // 100 holds, so five - 100 KiB.
+                assert_eq!(smem_config(20 * 1024, 16), 100 / 4 + 1);
+                assert_eq!(smem_config(0, 48), 1);
+            }
+
+            #[test]
+            fn the_launch_is_the_firmware_era_dispatch() {
+                assert_eq!(launch(0xc7c0, 0x70_0000_0100, None)[..], dispatch(0xc7c0, 0x70_0000_0100)[..]);
+                let l = launch(0xc7c0, 0x70_0000_0100, Some((0x10_0000_2000, 4095, 0x10_0001_0000, 4095)));
+                assert_eq!(l.len(), 22);
+                assert_eq!(&l[2..10], &[header(0x1574, 3, 1), 0x10, 0x2000, 4095, header(0x155c, 3, 1), 0x10, 0x1_0000, 4095]);
+                assert_eq!(&l[10..], &dispatch(0xc7c0, 0x70_0000_0100)[2..]);
+                let b = barrier(0x1_c7c0);
+                assert_eq!(b[1], 0x1_c7c0);
+                assert_eq!(b[3], 0);
+                assert_eq!(b[5], 0x1014);
+            }
         }
     }
 

@@ -1,0 +1,14 @@
+#version 450
+// uaddCarry, usubBorrow and bitCount on words a storage buffer holds:
+// IAddCarry and ISubBorrow (struct results) and OpBitCount (POPC).
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) buffer B { uint a, b, sum, carry, diff, borrow, bits; } buf;
+void main() {
+    uint c;
+    buf.sum = uaddCarry(buf.a, buf.b, c);
+    buf.carry = c;
+    uint br;
+    buf.diff = usubBorrow(buf.a, buf.b, br);
+    buf.borrow = br;
+    buf.bits = uint(bitCount(buf.a));
+}

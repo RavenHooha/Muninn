@@ -54,6 +54,9 @@ pub struct Decor {
     pub row_major: bool,
     pub array_stride: Option<u32>,
     pub block: bool,
+    /// The older spelling of a storage buffer: a Uniform-class struct
+    /// decorated BufferBlock.
+    pub buffer_block: bool,
     /// A specialization constant's SpecId: the constantID a pipeline's
     /// VkSpecializationInfo names it by.
     pub spec_id: Option<u32>,
@@ -85,6 +88,9 @@ pub struct Module {
     /// The shader asked for exact float semantics: no folding of
     /// multiplications by zero or additions of it.
     pub exact: bool,
+    /// A compute shader's workgroup size: LocalSize, LocalSizeId, or a
+    /// constant decorated BuiltIn WorkgroupSize, which overrides both.
+    pub local_size: [u32; 3],
 }
 
 pub mod op {
@@ -204,6 +210,9 @@ pub mod op {
 
 pub const MODEL_VERTEX: u32 = 0;
 pub const MODEL_FRAGMENT: u32 = 4;
+pub const MODEL_GL_COMPUTE: u32 = 5;
+pub const STORAGE_WORKGROUP: u32 = 4;
+pub const STORAGE_STORAGE_BUFFER: u32 = 12;
 pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 pub const STORAGE_INPUT: u32 = 1;
 pub const STORAGE_UNIFORM: u32 = 2;
@@ -220,6 +229,10 @@ const DECORATION_COMPONENT: u32 = 31;
 const DECORATION_FLAT: u32 = 14;
 const DECORATION_NO_PERSPECTIVE: u32 = 13;
 const DECORATION_BLOCK: u32 = 2;
+const DECORATION_BUFFER_BLOCK: u32 = 3;
+const MODE_LOCAL_SIZE: u32 = 17;
+const MODE_LOCAL_SIZE_ID: u32 = 38;
+const BUILTIN_WORKGROUP_SIZE: u32 = 25;
 const DECORATION_ROW_MAJOR: u32 = 4;
 const DECORATION_ARRAY_STRIDE: u32 = 6;
 const DECORATION_MATRIX_STRIDE: u32 = 7;
@@ -239,6 +252,7 @@ fn apply(d: &mut Decor, kind: u32, value: Option<u32>) {
         DECORATION_BINDING => d.binding = value,
         DECORATION_DESCRIPTOR_SET => d.set = value,
         DECORATION_BLOCK => d.block = true,
+        DECORATION_BUFFER_BLOCK => d.buffer_block = true,
         DECORATION_ROW_MAJOR => d.row_major = true,
         DECORATION_ARRAY_STRIDE => d.array_stride = value,
         DECORATION_MATRIX_STRIDE => d.matrix_stride = value,
@@ -278,7 +292,9 @@ pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, S
         body: Vec::new(),
         functions: BTreeMap::new(),
         exact: false,
+        local_size: [1, 1, 1],
     };
+    let mut local_size_id: Option<[Id; 3]> = None;
     // Constants the reader makes itself (the zero parts of a null
     // composite, the parts of a folded vector) take ids past the
     // module's bound, where no id of its own can be.
@@ -318,6 +334,12 @@ pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, S
             op::EXECUTION_MODE => {
                 if w.get(2) == Some(&MODE_SIGNED_ZERO_INF_NAN_PRESERVE) {
                     m.exact = true;
+                }
+                if w.len() >= 6 && w[2] == MODE_LOCAL_SIZE {
+                    m.local_size = [w[3], w[4], w[5]];
+                }
+                if w.len() >= 6 && w[2] == MODE_LOCAL_SIZE_ID {
+                    local_size_id = Some([w[3], w[4], w[5]]);
                 }
             }
             op::TYPE_ARRAY => { m.types.insert(w[1], Type::Array { element: w[2], length: w[3] }); }
@@ -410,6 +432,21 @@ pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, S
         return Err("no entry point".into());
     }
     m.body = m.functions.get(&m.entry).cloned().ok_or("no body for the entry point")?;
+    // The workgroup size by id is known once every constant is (and
+    // specialized); a WorkgroupSize constant wins over either mode.
+    if let Some(ids) = local_size_id {
+        for (k, id) in ids.iter().enumerate() {
+            m.local_size[k] = *m.constants.get(id).ok_or("a LocalSizeId that is not a constant")?;
+        }
+    }
+    let size_constant = m.composites.keys().copied()
+        .find(|id| m.decor.get(id).and_then(|d| d.builtin) == Some(BUILTIN_WORKGROUP_SIZE));
+    if let Some(id) = size_constant {
+        let parts = m.composites[&id].clone();
+        for (k, p) in parts.iter().take(3).enumerate() {
+            m.local_size[k] = *m.constants.get(p).ok_or("a WorkgroupSize that is not constant")?;
+        }
+    }
     Ok(m)
 }
 

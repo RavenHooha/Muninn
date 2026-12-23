@@ -110,7 +110,7 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.max_descriptor_set_uniform_buffers = draw::BUFFERS as u32;
     l.max_descriptor_set_uniform_buffers_dynamic = draw::BUFFERS as u32;
     l.max_descriptor_set_storage_buffers = 4096;
-    l.max_descriptor_set_storage_buffers_dynamic = 4096;
+    l.max_descriptor_set_storage_buffers_dynamic = draw::DYNAMIC_WORDS as u32;
     l.max_descriptor_set_sampled_images = 16384;
     l.max_descriptor_set_storage_images = 4096;
     l.max_descriptor_set_input_attachments = 0;
@@ -260,7 +260,7 @@ unsafe fn fill_properties(mut next: *mut vk::BaseOutStructure<'_>) {
                     max_descriptor_set_update_after_bind_uniform_buffers: draw::BUFFERS as u32,
                     max_descriptor_set_update_after_bind_uniform_buffers_dynamic: draw::BUFFERS as u32,
                     max_descriptor_set_update_after_bind_storage_buffers: 4096,
-                    max_descriptor_set_update_after_bind_storage_buffers_dynamic: 4096,
+                    max_descriptor_set_update_after_bind_storage_buffers_dynamic: draw::DYNAMIC_WORDS as u32,
                     max_descriptor_set_update_after_bind_sampled_images: 16384,
                     max_descriptor_set_update_after_bind_storage_images: 4096,
                     supported_depth_resolve_modes: vk::ResolveModeFlags::NONE,

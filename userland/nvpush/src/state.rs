@@ -528,7 +528,7 @@ impl Recorder<'_> {
     pub fn push_constants(&mut self, class_engine: u32, va: u64, offset: u32, data: &[u32]) {
         let (s, out) = (&mut *self.shadow, &mut *self.out);
         s.object(out, class_engine);
-        s.set(out, draw::SET_CONSTANT_BUFFER_SELECTOR_A, &[256, (va >> 32) as u32, va as u32]);
+        s.set(out, draw::SET_CONSTANT_BUFFER_SELECTOR_A, &[draw::PUSH_BYTES, (va >> 32) as u32, va as u32]);
         out.push(header_once(draw::LOAD_CONSTANT_BUFFER_OFFSET, 1 + data.len() as u32, GR_SUBCHANNEL));
         out.push(offset);
         out.extend_from_slice(data);
@@ -604,7 +604,7 @@ fn textures(s: &mut Shadow, out: &mut Vec<u32>, x: &Textures) {
                 }
             }
         }
-        let push = [(x.push, if x.push != 0 { 256 } else { 0 })];
+        let push = [(x.push, if x.push != 0 { PUSH_BYTES } else { 0 })];
         let slots = push.iter().map(|b| (0u32, b))
             .chain(x.sets.iter().enumerate().map(|(n, b)| (1 + n as u32, b)))
             .chain(x.buffers.iter().enumerate().map(|(k, b)| (BUFFER_SLOT + k as u32, b)));

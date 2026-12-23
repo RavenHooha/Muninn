@@ -1627,14 +1627,20 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         // clear and mailbox when set, and the image (bits 7:0).
         9 => gpu::present(me, a as usize, (b & 0xff) as usize, (b >> 32) as u32,
                           b & 0x100 == 0),
+        // The class-engine ids: 3D and copy at `a`, and with `b` not
+        // zero compute's after them.
         6 => {
-            if a == 0 || !crate::user::writable(a, 8) {
+            let bytes = if b != 0 { 12 } else { 8 };
+            if a == 0 || !crate::user::writable(a, bytes) {
                 Err(Refusal::Range)
             } else {
-                gpu::info(me).map(|(gr, ce)| {
+                gpu::info(me).map(|(gr, ce, compute)| {
                     unsafe {
                         (a as *mut u32).write_unaligned(gr);
                         ((a + 4) as *mut u32).write_unaligned(ce);
+                        if b != 0 {
+                            ((a + 8) as *mut u32).write_unaligned(compute);
+                        }
                     }
                     0
                 })

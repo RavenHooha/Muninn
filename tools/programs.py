@@ -119,6 +119,7 @@ PROGRAMS = [
     ("vkheap", "x86_64-pc-windows-msvc", "vkheap.exe", "VKHEAP.EXE"),
     ("vklit", "x86_64-pc-windows-msvc", "vklit.exe", "VKLIT.EXE"),
     ("vkdepth", "x86_64-pc-windows-msvc", "vkdepth.exe", "VKDEPTH.EXE"),
+    ("vkcompute", "x86_64-pc-windows-msvc", "vkcompute.exe", "VKCOMPUT.EXE"),
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),

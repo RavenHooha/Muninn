@@ -1,4 +1,4 @@
-//! Shader modules and graphics pipelines.
+//! Shader modules, graphics pipelines and compute pipelines.
 //!
 //! A shader is compiled when a pipeline is made, by Muninn's own
 //! compiler (`userland/shader`, SPIR-V to the card's machine code) -
@@ -47,6 +47,17 @@ pub unsafe extern "system" fn vkCreateShaderModule(
 /// stage's specialization constants: the code and its register count,
 /// or why not.
 fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) -> Result<(Vec<u8>, u32), vk::Result> {
+    compile_full(module, layout, spec, false).map(|(code, registers, _)| (code, registers))
+}
+
+/// The constant buffers a QMD binds.
+pub const COMPUTE_SLOTS: usize = 8;
+
+/// The same, with what a compute shader's QMD needs. A compute shader's
+/// constant buffers are the QMD's eight: uniform buffers past slot 7
+/// are refused.
+fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], compute: bool)
+                -> Result<(Vec<u8>, u32, Option<shader::ComputeInfo>), vk::Result> {
     let bind = |set: u32, binding: u32, kind: shader::Kind| -> Option<(u8, u16)> {
         match kind {
             shader::Kind::Texture => {
@@ -54,9 +65,30 @@ fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) 
                 (is_texture_word(slot.kind) && set < 4).then_some(((1 + set) as u8, slot.offset as u16))
             }
             shader::Kind::Push => Some((0, 0)),
+            // A storage buffer's sixteen bytes (address, range) in its
+            // set's memory, the set's constant buffer.
+            shader::Kind::Storage => {
+                let slot = layout.sets.get(set as usize)?.find(binding)?;
+                let storage = slot.kind == vk::DescriptorType::STORAGE_BUFFER
+                    || slot.kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
+                (storage && set < 4).then_some(((1 + set) as u8, slot.offset as u16))
+            }
+            // A dynamic storage buffer's offset: a word of slot 0, past
+            // the push constants, which binding the set writes.
+            shader::Kind::DynamicOffset => {
+                let d = layout.dynamic_storage.iter().find(|d| d.set == set && d.binding == binding)?;
+                Some((0, (draw::DYNAMIC_AT as usize + 4 * d.first) as u16))
+            }
             shader::Kind::Uniform => {
                 let b = layout.buffers.iter().find(|b| b.set == set && b.binding == binding)?;
-                Some(((draw::BUFFER_SLOT as usize + b.first) as u8, 0))
+                let slot = draw::BUFFER_SLOT as usize + b.first;
+                // A grid has the QMD's eight constant buffers, no more.
+                if compute && slot >= COMPUTE_SLOTS {
+                    log!("vulkan: a compute shader's uniform buffer at constant buffer {slot} - \
+                          a dispatch binds {COMPUTE_SLOTS}");
+                    return None;
+                }
+                Some((slot as u8, 0))
             }
         }
     };
@@ -64,7 +96,7 @@ fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) 
         Ok(c) => {
             log!("vulkan: compiled a {:?} shader: {} instructions, {} registers",
                  c.stage, c.code.len() / 4, c.registers);
-            return Ok((c.bytes(), c.registers));
+            return Ok((c.bytes(), c.registers, c.compute));
         }
         Err(why) => why,
     };
@@ -72,7 +104,7 @@ fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) 
     match KNOWN.iter().find(|k| k.0 == bytes.as_slice() && spec.is_empty()) {
         Some(&(_, code, registers)) => {
             log!("vulkan: the compiler refused a shader ({why}); using NVK's capture of it");
-            Ok((code.to_vec(), registers))
+            Ok((code.to_vec(), registers, None))
         }
         None => {
             log!("vulkan: a shader of {} words of SPIR-V not compiled: {why}", module.spirv.len());
@@ -92,6 +124,10 @@ pub unsafe extern "system" fn vkDestroyShaderModule(_d: vk::Device, m: vk::Shade
 pub struct PipelineLayout {
     pub sets: Vec<Shape>,
     pub buffers: Vec<UniformBinding>,
+    /// Dynamic storage buffers, in order of set, binding and element:
+    /// element `e` of one takes word `first + e` of the offsets in slot
+    /// 0 (draw::DYNAMIC_AT).
+    pub dynamic_storage: Vec<UniformBinding>,
 }
 
 /// A uniform buffer binding of a layout: its elements take buffer
@@ -122,7 +158,9 @@ pub unsafe extern "system" fn vkCreatePipelineLayout(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
     let mut buffers = Vec::new();
+    let mut dynamic_storage = Vec::new();
     let mut next = 0usize;
+    let mut next_dynamic = 0usize;
     for (s, shape) in sets.iter().enumerate() {
         for slot in &shape.slots {
             if is_uniform_buffer(slot.kind) {
@@ -131,13 +169,24 @@ pub unsafe extern "system" fn vkCreatePipelineLayout(
                 });
                 next += slot.count as usize;
             }
+            if slot.kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC {
+                dynamic_storage.push(UniformBinding {
+                    set: s as u32, binding: slot.binding, first: next_dynamic, count: slot.count,
+                });
+                next_dynamic += slot.count as usize;
+            }
         }
+    }
+    if next_dynamic > draw::DYNAMIC_WORDS {
+        log!("vulkan: a pipeline layout of {next_dynamic} dynamic storage buffers - {} are held here",
+             draw::DYNAMIC_WORDS);
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
     if next > draw::BUFFERS {
         log!("vulkan: a pipeline layout of {next} uniform buffers - {} are bound here", draw::BUFFERS);
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
-    unsafe { *out = handle(PipelineLayout { sets, buffers }) };
+    unsafe { *out = handle(PipelineLayout { sets, buffers, dynamic_storage }) };
     vk::Result::SUCCESS
 }
 
@@ -466,7 +515,7 @@ fn reads_draw_params(spirv: &[u32]) -> bool {
 
 unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelineCreateInfo<'_>)
                      -> Result<Pipeline, vk::Result> {
-    let empty = PipelineLayout { sets: Vec::new(), buffers: Vec::new() };
+    let empty = PipelineLayout { sets: Vec::new(), buffers: Vec::new(), dynamic_storage: Vec::new() };
     let layout = match unsafe { object::<_, PipelineLayout>(info.layout) } {
         Some(l) => &*l,
         None => &empty,
@@ -580,7 +629,7 @@ pub unsafe extern "system" fn vkCreateGraphicsPipelines(
     for n in 0..count as usize {
         // Every pipeline is tried; a failed one is a null handle.
         match unsafe { create_one(dev, &*infos.add(n)) } {
-            Ok(p) => unsafe { *out.add(n) = handle(p) },
+            Ok(p) => unsafe { *out.add(n) = handle(AnyPipeline::Graphics(p)) },
             Err(e) => {
                 unsafe { *out.add(n) = vk::Pipeline::null() };
                 result = e;
@@ -592,5 +641,71 @@ pub unsafe extern "system" fn vkCreateGraphicsPipelines(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkDestroyPipeline(_d: vk::Device, p: vk::Pipeline, _: *const Callbacks) {
-    unsafe { release::<_, Pipeline>(p) };
+    unsafe { release::<_, AnyPipeline>(p) };
+}
+
+/// What a pipeline handle names: graphics or compute.
+pub enum AnyPipeline {
+    Graphics(Pipeline),
+    Compute(ComputePipeline),
+}
+
+/// What a dispatch needs from its pipeline: the code (no header in
+/// front - the QMD names it), the registers a thread takes, and the
+/// workgroup's size, shared memory and barrier use.
+pub struct ComputePipeline {
+    pub code: u64,
+    pub registers: u32,
+    pub info: shader::ComputeInfo,
+}
+
+unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipelineCreateInfo<'_>)
+                         -> Result<ComputePipeline, vk::Result> {
+    if dev.compute == 0 {
+        log!("vulkan: a compute pipeline, and the kernel gave this channel no compute object");
+        return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+    }
+    let empty = PipelineLayout { sets: Vec::new(), buffers: Vec::new(), dynamic_storage: Vec::new() };
+    let layout = match unsafe { object::<_, PipelineLayout>(info.layout) } {
+        Some(l) => &*l,
+        None => &empty,
+    };
+    let Some(module) = stage_module(&info.stage) else {
+        log!("vulkan: a compute pipeline stage with no module and no SPIR-V chained");
+        return Err(vk::Result::ERROR_INVALID_SHADER_NV);
+    };
+    let spec = specialization(unsafe { info.stage.p_specialization_info.as_ref() });
+    let (code, registers, compute) = compile_full(&module, layout, &spec, true)?;
+    let Some(info) = compute else {
+        log!("vulkan: a compute pipeline whose shader is not a compute shader");
+        return Err(vk::Result::ERROR_INVALID_SHADER_NV);
+    };
+    if info.shared_bytes > 48 * 1024 {
+        log!("vulkan: a compute shader of {} bytes of shared memory - 48 KiB are offered", info.shared_bytes);
+        return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+    }
+    let Some(va) = dev.place_code(&code) else { return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) };
+    log!("vulkan: a compute pipeline: workgroup {:?}, {} bytes shared, barriers {}, code at {:#x}",
+         info.local_size, info.shared_bytes, info.barriers, va);
+    Ok(ComputePipeline { code: va, registers, info })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCreateComputePipelines(
+    d: vk::Device, _cache: vk::PipelineCache, count: u32,
+    infos: *const vk::ComputePipelineCreateInfo<'_>, _: *const Callbacks,
+    out: *mut vk::Pipeline,
+) -> vk::Result {
+    let Some(dev) = (unsafe { device(d) }) else { return vk::Result::ERROR_DEVICE_LOST };
+    let mut result = vk::Result::SUCCESS;
+    for n in 0..count as usize {
+        match unsafe { create_compute(dev, &*infos.add(n)) } {
+            Ok(p) => unsafe { *out.add(n) = handle(AnyPipeline::Compute(p)) },
+            Err(e) => {
+                unsafe { *out.add(n) = vk::Pipeline::null() };
+                result = e;
+            }
+        }
+    }
+    result
 }

@@ -20,7 +20,7 @@
 //!    sets a scoreboard the next one waits on stalls two.
 //! 4. **Header**: what the shader reads and writes, for the hardware.
 
-use crate::encode::{Deps, FCmp, Freq, ICmp, Instr, Mem, MuFu, Op, Round, Src, TexDim};
+use crate::encode::{Atom, AtomTy, Deps, FCmp, Freq, ICmp, Instr, Mem, MuFu, Op, Round, Scope, Src, TexDim};
 use crate::spirv::{self, op, Id, Inst, Module, Type};
 use crate::sph::{Header, PixelImap, Stage};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -29,19 +29,36 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod memory;
+pub use memory::NUM_WORKGROUPS_AT;
+
 /// What the card runs: the program header, the code, and how many
-/// registers a thread needs (SET_PIPELINE_REGISTER_COUNT).
+/// registers a thread needs (SET_PIPELINE_REGISTER_COUNT). A compute
+/// shader has no header; what its dispatch's QMD needs is `compute`.
 pub struct Compiled {
     pub stage: Stage,
     pub header: [u32; 32],
     pub code: Vec<u32>,
     pub registers: u32,
+    pub compute: Option<ComputeInfo>,
+}
+
+/// A compute shader's facts for the QMD: the workgroup size, the bytes
+/// of shared memory a workgroup needs, and whether it waits at a
+/// barrier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ComputeInfo {
+    pub local_size: [u32; 3],
+    pub shared_bytes: u32,
+    pub barriers: bool,
 }
 
 impl Compiled {
-    /// Header then code, as bytes: the blob a pipeline points at.
+    /// Header then code, as bytes: the blob a pipeline points at. A
+    /// compute shader's is its code alone.
     pub fn bytes(&self) -> Vec<u8> {
-        self.header.iter().chain(self.code.iter()).flat_map(|w| w.to_le_bytes()).collect()
+        let header: &[u32] = if self.stage == Stage::Compute { &[] } else { &self.header };
+        header.iter().chain(self.code.iter()).flat_map(|w| w.to_le_bytes()).collect()
     }
 }
 
@@ -133,6 +150,23 @@ enum Ir {
     /// [handle, level] as one register pair.
     /// With `lod`, an explicit level of detail (a float).
     Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool, handle: Option<V>, fetch: bool, query: bool, lod: Option<Val> },
+    /// Memory (compile/memory.rs): global loads, stores and atomics at
+    /// an address pair, bounded by a predicate value; shared memory at an
+    /// address value (or none) plus an offset; a system register;
+    /// barriers; an address plus a 32-bit offset.
+    Ldg { dst: Vec<V>, addr: [V; 2], offset: i32, pred: Option<(V, bool)> },
+    Stg { addr: [V; 2], offset: i32, vals: Vec<Val>, pred: Option<(V, bool)> },
+    AtomG { dst: V, addr: [V; 2], offset: i32, data: Val, cmp: Option<Val>, op: Atom, ty: AtomTy, pred: Option<(V, bool)> },
+    Lds { dst: Vec<V>, addr: Option<V>, offset: i32 },
+    Sts { addr: Option<V>, offset: i32, vals: Vec<Val> },
+    AtomS { dst: V, addr: Option<V>, offset: i32, data: Val, cmp: Option<Val>, op: Atom, ty: AtomTy },
+    S2R { dst: V, sr: u8 },
+    Bar,
+    MemBar { scope: Scope },
+    CCtl { op: u8 },
+    IMadWide { dst: [V; 2], a: V, b: Val, c: [V; 2] },
+    /// The set bits of a value (POPC).
+    PopC { dst: V, src: V },
 }
 
 /// What a SPIR-V boolean is at a branch: known when the compiler made
@@ -161,6 +195,12 @@ pub enum Kind {
     Uniform,
     /// The push constants (set and binding mean nothing).
     Push,
+    /// A storage buffer: its sixteen-byte descriptor (address, then
+    /// range) is read from a constant buffer at an offset.
+    Storage,
+    /// A dynamic storage buffer's offset: the word (one per element)
+    /// added to its address. None: not dynamic.
+    DynamicOffset,
 }
 
 /// One word of a descriptor set: its constant buffer and byte offset,
@@ -225,6 +265,26 @@ enum Place {
     /// the way, and the stride between a vector's components (four,
     /// or a row-major matrix's stride for one of its columns).
     Uniform { cb: u8, offset: u32, ty: Id, mstride: u32, row_major: bool, vstride: u32 },
+    /// A place in memory (compile/memory.rs): which memory, the byte
+    /// offset known now and the part known at run time, the type there,
+    /// a matrix's stride and order and a vector's component stride as
+    /// for uniforms, and the alignment the address before `offset` is
+    /// known to keep.
+    Mem { space: Space, offset: u32, dynoff: Option<V>, ty: Id, mstride: u32, row_major: bool, vstride: u32, align: u32 },
+    /// An array of storage buffers, before an element is chosen; `ty`
+    /// the element's (block) type.
+    BufferArray { set: u32, binding: u32, ty: Id },
+    /// A compute system value (its BuiltIn), whole or one component.
+    Builtin { which: u32, comp: Option<u32> },
+}
+
+/// Which memory a `Place::Mem` is in: a storage buffer, by where its
+/// descriptor is (and the element of an array of them, and where a
+/// dynamic offset is), or the workgroup's shared memory.
+#[derive(Clone, Copy, Debug)]
+enum Space {
+    Buffer { cb: u8, desc: u16, index: Option<Val>, dynamic: Option<(u8, u16)> },
+    Shared,
 }
 
 struct Lower<'a> {
@@ -283,6 +343,11 @@ struct Lower<'a> {
     /// predicate is known to be its own block's.
     depth: u8,
     blocks_lowered: usize,
+    /// Workgroup variables' byte offsets, the bytes they take, and
+    /// whether the shader waits at a workgroup barrier.
+    shared: BTreeMap<Id, u32>,
+    shared_bytes: u32,
+    barrier: bool,
 }
 
 impl Lower<'_> {
@@ -329,6 +394,18 @@ impl Lower<'_> {
         // is a local like any other.
         if storage == spirv::STORAGE_FUNCTION || storage == 6 {
             return Ok(Place::Local(var));
+        }
+        if storage == spirv::STORAGE_STORAGE_BUFFER
+            || (storage == spirv::STORAGE_UNIFORM && self.is_buffer_block(pointee))
+        {
+            return self.buffer_variable(pointee, d);
+        }
+        if storage == spirv::STORAGE_WORKGROUP {
+            return self.shared_variable(var, pointee);
+        }
+        if storage == spirv::STORAGE_INPUT && self.stage == Stage::Compute {
+            let which = d.builtin.ok_or("a compute shader input that is not a system value")?;
+            return Ok(Place::Builtin { which, comp: None });
         }
         if storage == spirv::STORAGE_PUSH_CONSTANT {
             let (cb, _) = (self.bind)(0, 0, Kind::Push).ok_or("push constants the pipeline layout has no room for")?;
@@ -473,7 +550,10 @@ impl Lower<'_> {
                     }
                     Ok(out)
                 }
+                Stage::Compute => Err("an attribute input in a compute shader".into()),
             },
+            Place::Mem { .. } => self.load_mem(place),
+            Place::Builtin { which, comp } => self.load_builtin(which, comp),
             Place::Local(var) if self.has_cf => {
                 if let Some((v, b)) = self.local_known.get(&var) {
                     if *b == self.block {
@@ -657,6 +737,7 @@ impl Lower<'_> {
                 }
                 Ok(())
             }
+            Place::Mem { .. } => self.store_mem(place, vals),
             _ => Err("a store to an input".into()),
         }
     }
@@ -667,6 +748,7 @@ impl Lower<'_> {
         match self.stage {
             Stage::Vertex => addr + 4 * c,
             Stage::Fragment => (addr - GENERIC) / 4 + c,
+            Stage::Compute => addr + 4 * c,
         }
     }
 
@@ -1216,6 +1298,11 @@ impl Lower<'_> {
                         self.places.insert(w[2], p);
                         return Ok(());
                     }
+                    if let Place::Mem { .. } | Place::BufferArray { .. } | Place::Builtin { .. } = base {
+                        let p = self.mem_chain(base, &w[4..])?;
+                        self.places.insert(w[2], p);
+                        return Ok(());
+                    }
                     if let Place::PartArray { set, binding, dim } = base {
                         if w.len() != 5 {
                             return Err("an access chain into an array of arrays of descriptors".into());
@@ -1425,6 +1512,17 @@ impl Lower<'_> {
                             Some(Type::Vector { component, .. }) => (*component, 1),
                             Some(Type::Matrix { column, .. }) => (*column, self.size(*column)?),
                             Some(Type::Array { element, .. }) => (*element, self.size(*element)?),
+                            // A struct value (IAddCarry's, ISubBorrow's):
+                            // its members' words one after another.
+                            Some(Type::Struct { members }) => {
+                                let members = members.clone();
+                                let i = *index as usize;
+                                let m = *members.get(i).ok_or("an extract past a struct's end")?;
+                                for x in &members[..i] {
+                                    at += self.size(*x)?;
+                                }
+                                (m, 0)
+                            }
                             _ => return Err("an extract from a composite not carried yet".into()),
                         };
                         at += *index as usize * size;
@@ -1994,6 +2092,48 @@ impl Lower<'_> {
                     let r = self.sum_of_products(&terms)?;
                     self.set_values(w[2], vec![r]);
                 }
+                // The set bits of each component: POPC.
+                205 => {
+                    let a = self.get(w[3])?;
+                    let mut out = Vec::new();
+                    for x in a {
+                        out.push(match x {
+                            Val::Imm(k) => Val::Imm(k.count_ones()),
+                            x => {
+                                let src = self.int_reg(x);
+                                let d = self.value();
+                                self.ir.push(Ir::PopC { dst: d, src });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.set_values(w[2], out);
+                }
+                // IAddCarry and ISubBorrow, 32-bit scalars: the result
+                // and whether it carried (borrowed), 1 or 0 - a struct
+                // of two words.
+                149 | 150 => {
+                    let (a, b) = (self.get(w[3])?, self.get(w[4])?);
+                    let (&[x], &[y]) = (a.as_slice(), b.as_slice()) else {
+                        return Err("a carry or borrow of vectors is not compiled yet".into());
+                    };
+                    let add = inst.opcode == 149;
+                    let xr = self.int_reg(x);
+                    let yr = self.int_reg(y);
+                    let r = self.value();
+                    let (b_, c_) = if add { (Val::Imm(1), Val::V(yr)) } else { (Val::Imm(u32::MAX), Val::V(xr)) };
+                    let a_ = if add { Val::V(xr) } else { Val::V(yr) };
+                    self.ir.push(Ir::IMad { dst: r, a: a_, b: b_, c: c_ });
+                    // Carried: the sum below an operand; borrowed: x < y.
+                    let p = self.value();
+                    self.preds.insert(p);
+                    let (pa, pb) = if add { (Val::V(r), Val::V(xr)) } else { (Val::V(xr), Val::V(yr)) };
+                    self.ir.push(Ir::SetP { dst: p, a: pa, b: pb, cmp: Cmp::I(ICmp::Lt, false) });
+                    let flag = self.select(p, false, Val::Imm(1), Val::Imm(0));
+                    self.set_values(w[2], vec![Val::V(r), flag]);
+                }
+                // Array lengths, barriers, atomics: compile/memory.rs.
+                68 | 224 | 225 | 227..=242 | 6035 => self.memory_inst(inst)?,
                 other => return Err(format!("opcode {other} is not compiled yet")),
             }
         }
@@ -2791,8 +2931,15 @@ impl Lower<'_> {
             .ok_or_else(|| format!("the type of %{id} is not known"))
     }
 
-    /// How many words a value of a type is.
+    /// How many words a value of a type is (a struct's, its members').
     fn size(&self, ty: Id) -> Result<usize, String> {
+        if let Some(Type::Struct { members }) = self.m.types.get(&ty) {
+            let mut n = 0;
+            for m in members {
+                n += self.size(*m)?;
+            }
+            return Ok(n);
+        }
         self.m.components(ty).map(|n| n as usize).ok_or_else(|| "a type of no known size".into())
     }
 
@@ -2990,6 +3137,7 @@ impl Lower<'_> {
                 let vals = self.outputs.iter().map(|(r, v)| (*r as u8, *v)).collect();
                 self.ir.push(Ir::Out { vals });
             }
+            Stage::Compute => {}
         }
     }
 }
@@ -3095,6 +3243,44 @@ fn uses(ir: &Ir) -> Vec<V> {
         Ir::PLop3 { a, b, .. } => vec![*a, *b],
         Ir::Copy { moves } => vals(&moves.iter().map(|m| m.1).collect::<Vec<_>>()),
         Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
+        Ir::Ldg { addr, pred, .. } => {
+            let mut v = addr.to_vec();
+            v.extend(pred.iter().map(|p| p.0));
+            v
+        }
+        Ir::Stg { addr, vals: vs, pred, .. } => {
+            let mut v = addr.to_vec();
+            v.extend(vals(vs));
+            v.extend(pred.iter().map(|p| p.0));
+            v
+        }
+        Ir::AtomG { addr, data, cmp, pred, .. } => {
+            let mut v = addr.to_vec();
+            v.extend(vals(&[*data]));
+            v.extend(cmp.iter().flat_map(|c| vals(&[*c])));
+            v.extend(pred.iter().map(|p| p.0));
+            v
+        }
+        Ir::Lds { addr, .. } => addr.iter().copied().collect(),
+        Ir::Sts { addr, vals: vs, .. } => {
+            let mut v: Vec<V> = addr.iter().copied().collect();
+            v.extend(vals(vs));
+            v
+        }
+        Ir::AtomS { addr, data, cmp, .. } => {
+            let mut v: Vec<V> = addr.iter().copied().collect();
+            v.extend(vals(&[*data]));
+            v.extend(cmp.iter().flat_map(|c| vals(&[*c])));
+            v
+        }
+        Ir::S2R { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. } => vec![],
+        Ir::IMadWide { a, b, c, .. } => {
+            let mut v = vec![*a];
+            v.extend(vals(&[*b]));
+            v.extend(c.iter().copied());
+            v
+        }
+        Ir::PopC { src, .. } => vec![*src],
     }
 }
 
@@ -3111,6 +3297,10 @@ fn defs(ir: &Ir) -> Vec<V> {
         Ir::Copy { moves } => moves.iter().map(|m| m.0).collect(),
         Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
         | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
+        Ir::Ldg { dst, .. } | Ir::Lds { dst, .. } => dst.clone(),
+        Ir::AtomG { dst, .. } | Ir::AtomS { dst, .. } | Ir::S2R { dst, .. } | Ir::PopC { dst, .. } => vec![*dst],
+        Ir::IMadWide { dst, .. } => dst.to_vec(),
+        Ir::Stg { .. } | Ir::Sts { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. } => vec![],
     }
 }
 
@@ -3248,6 +3438,10 @@ fn drop_dead(ir: &mut Vec<Ir>) {
             Ir::Copy { moves } => !moves.is_empty(),
             Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
             | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => true,
+            // Memory writes and barriers do something whether or not
+            // their result is read.
+            Ir::Stg { .. } | Ir::Sts { .. } | Ir::AtomG { .. } | Ir::AtomS { .. } | Ir::Bar
+            | Ir::MemBar { .. } | Ir::CCtl { .. } => true,
             other => defs(other).iter().any(|v| read.contains(v)),
         });
         if ir.len() == before && !moves_dropped {
@@ -3288,6 +3482,38 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
         Ir::Sel { cond, a, b, .. } => { cond.0 = f(cond.0); val(a); val(b); }
         Ir::PLop3 { a, b, .. } => { *a = f(*a); *b = f(*b); }
         Ir::Copy { moves } => { for (_, v) in moves { val(v) } }
+        Ir::Ldg { addr, pred, .. } => {
+            for a in addr.iter_mut() { *a = f(*a) }
+            if let Some(p) = pred { p.0 = f(p.0) }
+        }
+        Ir::Stg { addr, vals, pred, .. } => {
+            for a in addr.iter_mut() { *a = f(*a) }
+            for v in vals { val(v) }
+            if let Some(p) = pred { p.0 = f(p.0) }
+        }
+        Ir::AtomG { addr, data, cmp, pred, .. } => {
+            for a in addr.iter_mut() { *a = f(*a) }
+            val(data);
+            if let Some(c) = cmp { val(c) }
+            if let Some(p) = pred { p.0 = f(p.0) }
+        }
+        Ir::Lds { addr, .. } => { if let Some(a) = addr { *a = f(*a) } }
+        Ir::Sts { addr, vals, .. } => {
+            if let Some(a) = addr { *a = f(*a) }
+            for v in vals { val(v) }
+        }
+        Ir::AtomS { addr, data, cmp, .. } => {
+            if let Some(a) = addr { *a = f(*a) }
+            val(data);
+            if let Some(c) = cmp { val(c) }
+        }
+        Ir::S2R { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. } => {}
+        Ir::IMadWide { a, b, c, .. } => {
+            *a = f(*a);
+            val(b);
+            for x in c.iter_mut() { *x = f(*x) }
+        }
+        Ir::PopC { src, .. } => *src = f(*src),
     }
 }
 
@@ -3795,7 +4021,7 @@ impl Alloc {
                     let (sa, sb) = (Src::R(self.reg[a]), self.src(*b));
                     self.release_dead(at, &read);
                     let pair = self.take(2)?;
-                    self.out.push(Op::IMadWide { dst: pair, a: sa, b: sb, signed: *signed });
+                    self.out.push(Op::IMadWide { dst: pair, a: sa, b: sb, c: 255, signed: *signed });
                     self.used[pair as usize] = false;
                     self.reg.insert(*dst, pair + 1);
                 }
@@ -4003,6 +4229,16 @@ impl Alloc {
                         }
                     }
                 }
+                Ir::Ldg { .. } | Ir::Stg { .. } | Ir::AtomG { .. } | Ir::Lds { .. } | Ir::Sts { .. }
+                | Ir::AtomS { .. } | Ir::S2R { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. }
+                | Ir::IMadWide { .. } => self.memory(at, i)?,
+                Ir::PopC { dst, src } => {
+                    let s = Src::R(self.reg[src]);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::PopC { dst: r, src: s });
+                }
                 Ir::Out { vals } => {
                     // A parallel copy into the output registers.
                     let targets: Vec<u8> = vals.iter().map(|x| x.0).collect();
@@ -4036,6 +4272,9 @@ enum Class {
     Agu,
     /// Other variable-latency ops.
     Decoupled,
+    /// IMAD.WIDE: fixed latency, its high word late (NAK's
+    /// IMADWideWriteDH: up to 6 cycles to a reader).
+    Wide,
 }
 
 fn class(op: &Op) -> Class {
@@ -4046,20 +4285,30 @@ fn class(op: &Op) -> Class {
         | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } => Class::Alu,
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
         | Op::BClear { .. } => Class::Decoupled,
-        Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. }
-        // IMAD.WIDE's high word is written with IMAD's latency (NAK's
-        // sm80 tables: IMADWideWriteDH 5 to an ALU reader, 4 to an FMA).
-        | Op::IMadWide { .. } => Class::Fma,
+        Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
         Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } | Op::Shfl { .. } => Class::Agu,
         Op::FSwzAdd { .. } => Class::Fma,
         Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit
         | Op::I2F { .. } | Op::F2I { .. } | Op::FRnd { .. } => Class::Decoupled,
+        Op::IMadWide { .. } => Class::Wide,
+        // Memory, system registers and barriers: variable latency
+        // (NAK's sm80 table: Decoupled, BAR DecoupledAgu).
+        Op::Ldg { .. } | Op::Stg { .. } | Op::AtomG { .. } | Op::Lds { .. } | Op::Sts { .. }
+        | Op::AtomS { .. } | Op::S2R { .. } | Op::Bar | Op::MemBar { .. } | Op::CCtl { .. } => Class::Decoupled,
+        // POPC: variable latency (NAK: BRev, Flo, PopC are not fixed).
+        Op::PopC { .. } => Class::Decoupled,
     }
 }
 
 /// Cycles from a fixed-latency writer to a reader of its result
 /// (Ampere; NAK's sm80_instr_latencies.rs).
 fn raw(writer: Class, reader: Class) -> u8 {
+    // IMAD.WIDE reads as an FMA does (NAK: IMADWideReadAB/CL against
+    // the coupled writers), and its result is ready for anything in 6.
+    let reader = if reader == Class::Wide { Class::Fma } else { reader };
+    if writer == Class::Wide {
+        return 6;
+    }
     match (writer, reader) {
         (Class::Alu, Class::Alu) => 4,
         (Class::Alu, Class::Fma) | (Class::Fma, Class::Alu) => 5,
@@ -4072,6 +4321,9 @@ fn raw(writer: Class, reader: Class) -> u8 {
 
 fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
     let r = |s: &Src| if let Src::R(x) | Src::Neg(x) = s { vec![*x] } else { vec![] };
+    // An address register, or pair; RZ is none.
+    let one = |x: u8| if x != 255 { vec![x] } else { vec![] };
+    let pair = |x: u8| if x != 255 { vec![x, x + 1] } else { vec![] };
     match op {
         Op::Mov { dst, src } => (vec![*dst], r(src)),
         Op::UMov { .. } | Op::Exit | Op::Nop | Op::Label(_) | Op::Bra { .. } | Op::Kill { .. }
@@ -4114,11 +4366,6 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
         }
         Op::I2F { dst, src, .. } | Op::F2I { dst, src, .. } | Op::FRnd { dst, src, .. } => (vec![*dst], r(src)),
         Op::Shfl { dst, src, .. } => (vec![*dst], vec![*src]),
-        Op::IMadWide { dst, a, b, .. } => {
-            let mut s = r(a);
-            s.extend(r(b));
-            (vec![*dst, *dst + 1], s)
-        }
         Op::FSwzAdd { dst, a, b, .. } => (vec![*dst], vec![*a, *b]),
         Op::IMad { dst, a, b, c, .. } => {
             let mut s = r(a);
@@ -4126,6 +4373,32 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             s.extend(r(c));
             (vec![*dst], s)
         }
+        Op::IMadWide { dst, a, b, c, .. } => {
+            let mut s = r(a);
+            s.extend(r(b));
+            if *c != 255 {
+                s.extend([*c, *c + 1]);
+            }
+            (vec![*dst, *dst + 1], s)
+        }
+        Op::Ldg { dst, addr, mem, .. } | Op::Lds { dst, addr, mem, .. } => {
+            let a = match op { Op::Ldg { .. } => pair(*addr), _ => one(*addr) };
+            ((*dst..*dst + mem.words()).collect(), a)
+        }
+        Op::Stg { addr, data, mem, .. } | Op::Sts { addr, data, mem, .. } => {
+            let mut s = match op { Op::Stg { .. } => pair(*addr), _ => one(*addr) };
+            s.extend(*data..*data + mem.words());
+            (vec![], s)
+        }
+        Op::AtomG { dst, addr, data, cmp, .. } | Op::AtomS { dst, addr, data, cmp, .. } => {
+            let mut s = match op { Op::AtomG { .. } => pair(*addr), _ => one(*addr) };
+            s.push(*data);
+            s.extend(cmp.iter().copied());
+            (one(*dst), s)
+        }
+        Op::S2R { dst, .. } => (vec![*dst], vec![]),
+        Op::PopC { dst, src } => (vec![*dst], r(src)),
+        Op::Bar | Op::MemBar { .. } | Op::CCtl { .. } => (vec![], vec![]),
         Op::Tex { dst0, dst1, src0, src1, scalar, dim, src1_pair, .. } => {
             let mut d = vec![*dst0, *dst0 + 1];
             if *dst1 != 255 {
@@ -4179,7 +4452,9 @@ fn pregs(op: &Op) -> (Option<u8>, Vec<u8>) {
     match op {
         Op::FSetP { dst, .. } | Op::ISetP { dst, .. } => (Some(*dst), vec![]),
         Op::PLop3 { dst, a, b, .. } => (Some(*dst), vec![*a, *b]),
-        Op::Bra { cond: Some((p, _)), .. } | Op::Kill { cond: Some((p, _)) } | Op::Sel { cond: (p, _), .. } => (None, vec![*p]),
+        Op::Bra { cond: Some((p, _)), .. } | Op::Kill { cond: Some((p, _)) } | Op::Sel { cond: (p, _), .. }
+        | Op::Ldg { pred: Some((p, _)), .. } | Op::Stg { guard: Some((p, _)), .. }
+        | Op::AtomG { guard: Some((p, _)), .. } => (None, vec![*p]),
         _ => (None, vec![]),
     }
 }
@@ -4226,7 +4501,7 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
 
     // When every fixed-latency result now pending is readable by anything.
     let drained = |ready: &BTreeMap<u8, (u64, Class)>, ready_p: &BTreeMap<u8, u64>| -> u64 {
-        let r = ready.values().map(|(at, _)| at + MAX_RAW).max().unwrap_or(0);
+        let r = ready.values().map(|(at, c)| at + if *c == Class::Wide { 6 } else { MAX_RAW }).max().unwrap_or(0);
         let p = ready_p.values().map(|at| at + PRED_LATENCY).max().unwrap_or(0);
         r.max(p)
     };
@@ -4363,12 +4638,15 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
 
 /// SPIR-V words to what the card runs, descriptor set `s` at constant
 /// buffer `1 + s` and binding `b` at byte `4 * b` - the layout of a
-/// set of single combined image-samplers.
+/// set of single combined image-samplers (a storage buffer's sixteen
+/// bytes at `16 * b`).
 pub fn compile(words: &[u32]) -> Result<Compiled, String> {
     compile_with(words, &|set, binding, kind| match kind {
         Kind::Texture => Some(((1 + set) as u8, (4 * binding) as u16)),
         Kind::Uniform => Some(((5 + binding) as u8, 0)),
         Kind::Push => Some((0, 0)),
+        Kind::Storage => Some(((1 + set) as u8, (16 * binding) as u16)),
+        Kind::DynamicOffset => None,
     })
 }
 
@@ -4388,6 +4666,7 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
     let stage = match m.model {
         spirv::MODEL_VERTEX => Stage::Vertex,
         spirv::MODEL_FRAGMENT => Stage::Fragment,
+        spirv::MODEL_GL_COMPUTE => Stage::Compute,
         other => return Err(format!("execution model {other} is not compiled yet")),
     };
     let mut l = Lower {
@@ -4398,7 +4677,9 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         kills: false, next_label: 0x8000_0000, calls: 0,
         bvecs: BTreeMap::new(), bool_locals: BTreeMap::new(), bool_phis: BTreeMap::new(), local_known: BTreeMap::new(),
         depth: 0, blocks_lowered: 0,
+        shared: BTreeMap::new(), shared_bytes: 0, barrier: false,
     };
+    l.lay_out_shared()?;
     l.run()?;
     l.finish();
     // With no branch left - every one decided, by specialization say -
@@ -4487,12 +4768,22 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
                 h.set_kills_pixels();
             }
         }
+        Stage::Compute => {}
     }
+    // A compute shader's register count is the QMD's: NAK's, with the
+    // two the hardware reserves on SM70 and later.
+    let compute = (stage == Stage::Compute).then(|| ComputeInfo {
+        local_size: m.local_size,
+        shared_bytes: l.shared_bytes,
+        barriers: l.barrier,
+    });
+    let registers = if stage == Stage::Compute { (a.highest as u32 + 3).max(24) } else { (a.highest as u32 + 1).max(24) };
     Ok(Compiled {
         stage,
-        header: h.words,
+        header: if stage == Stage::Compute { [0; 32] } else { h.words },
         code: crate::encode::encode_all(&instrs),
-        registers: (a.highest as u32 + 1).max(24),
+        registers,
+        compute,
     })
 }
 

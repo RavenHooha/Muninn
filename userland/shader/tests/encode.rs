@@ -156,12 +156,12 @@ fn imad_wide_with_an_immediate() {
     // value at 63:32) and src2 the RZ pair at 71:64; carry-out predicate
     // 83:81 PT; signed at 73 clear.
     assert_eq!(
-        op(Op::IMadWide { dst: 4, a: Src::R(2), b: Src::Imm(0xaaaa_aaab), signed: false }),
+        op(Op::IMadWide { dst: 4, a: Src::R(2), b: Src::Imm(0xaaaa_aaab), c: 255, signed: false }),
         word(&[(0, 9, 0x025), (9, 3, 4), (12, 3, PT), (16, 8, 4), (24, 8, 2), (32, 32, 0xaaaa_aaab), (64, 8, 255), (81, 3, PT)]),
     );
     // Signed, with a register: form 1, the register at 39:32, 73 set.
     assert_eq!(
-        op(Op::IMadWide { dst: 6, a: Src::R(1), b: Src::R(3), signed: true }),
+        op(Op::IMadWide { dst: 6, a: Src::R(1), b: Src::R(3), c: 255, signed: true }),
         word(&[(0, 9, 0x025), (9, 3, 1), (12, 3, PT), (16, 8, 6), (24, 8, 1), (32, 8, 3), (64, 8, 255), (73, 1, 1), (81, 3, PT)]),
     );
 }

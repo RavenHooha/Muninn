@@ -83,13 +83,62 @@ pub enum Mem {
     I16 = 3,
     B32 = 4,
     B64 = 5,
+    /// Memory loads and stores only (LDG, STG, LDS, STS): LDC has none.
+    B128 = 6,
 }
 
 impl Mem {
     /// Registers the loaded value fills.
     pub fn words(self) -> u8 {
-        if self == Mem::B64 { 2 } else { 1 }
+        match self {
+            Mem::B64 => 2,
+            Mem::B128 => 4,
+            _ => 1,
+        }
     }
+}
+
+/// What an atomic does, in the encoding's numbering (NAK's set_atom_op);
+/// compare-and-swap is an opcode of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Atom {
+    Add = 0,
+    Min = 1,
+    Max = 2,
+    Inc = 3,
+    Dec = 4,
+    And = 5,
+    Or = 6,
+    Xor = 7,
+    Exch = 8,
+    CmpExch = 15,
+}
+
+/// An atomic's operand type (NAK's set_atom_type before SM90).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomTy {
+    U32 = 0,
+    I32 = 1,
+    F32 = 3,
+}
+
+/// A memory barrier's reach (NAK's OpMemBar scope field).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Cta = 0,
+    Gpu = 2,
+    Sys = 3,
+}
+
+/// The system registers S2R reads (NAK's NAK_SV_*).
+pub mod sr {
+    pub const LANE_ID: u8 = 0x00;
+    pub const TID_X: u8 = 0x21;
+    pub const TID_Y: u8 = 0x22;
+    pub const TID_Z: u8 = 0x23;
+    pub const CTAID_X: u8 = 0x25;
+    pub const CTAID_Y: u8 = 0x26;
+    pub const CTAID_Z: u8 = 0x27;
 }
 
 /// A texture's shape, in the encoding's numbering.
@@ -167,10 +216,6 @@ pub enum Op {
     /// Round to an integral float, 32-bit: `mode` 0 nearest even, 1
     /// toward -inf (floor), 2 toward +inf (ceil), 3 toward zero.
     FRnd { dst: u8, src: Src, mode: u8 },
-    /// IMAD.WIDE with no addend: the 64-bit product of `a` and `b` into
-    /// the pair from `dst` (even), signed or not. Its high word is the
-    /// multiply-high a constant division uses.
-    IMadWide { dst: u8, a: Src, b: Src, signed: bool },
     /// SHFL with an immediate lane (57:53) and clamp/segment word
     /// (52:40), `mode` at 59:58; no in-bounds predicate.
     Shfl { dst: u8, src: u8, lane: u8, c: u16, mode: u8 },
@@ -203,6 +248,38 @@ pub enum Op {
     /// A predicate made from two predicates by truth table `lut` over
     /// a = 0xf0, b = 0xcc and a third source fixed true (0xaa).
     PLop3 { dst: u8, a: u8, b: u8, lut: u8 },
+    /// IMAD.WIDE: `a * b + c` with `c` and the result 64-bit register
+    /// pairs (`c` RZ for zero) - an address plus a 32-bit offset in one.
+    IMadWide { dst: u8, a: Src, b: Src, c: u8, signed: bool },
+    /// LDG: `mem` from global memory at the 64-bit address in the pair
+    /// from `addr` plus the signed 24-bit `offset`, into registers from
+    /// `dst`. Read only where `pred` (a predicate register, negated or
+    /// not) holds; elsewhere the registers get zeros - NAK's
+    /// load_global_nv, which bounds-checked buffers lower to.
+    Ldg { dst: u8, addr: u8, offset: i32, mem: Mem, pred: Option<(u8, bool)> },
+    /// STG: `mem` from registers `data..` to global memory, the thread
+    /// guarded by `guard`.
+    Stg { addr: u8, offset: i32, data: u8, mem: Mem, guard: Option<(u8, bool)> },
+    /// ATOMG: an atomic on the 32-bit word at the address, the old value
+    /// to `dst` (RZ: unwanted). `cmp`: compare-and-swap's comparand.
+    AtomG { dst: u8, addr: u8, offset: i32, data: u8, cmp: Option<u8>, op: Atom, ty: AtomTy, guard: Option<(u8, bool)> },
+    /// LDS and STS: shared memory at the 32-bit address in `addr` (RZ:
+    /// none) plus `offset`.
+    Lds { dst: u8, addr: u8, offset: i32, mem: Mem },
+    Sts { addr: u8, offset: i32, data: u8, mem: Mem },
+    /// ATOMS: an atomic on shared memory.
+    AtomS { dst: u8, addr: u8, offset: i32, data: u8, cmp: Option<u8>, op: Atom, ty: AtomTy },
+    /// A system register (thread and block ids) into `dst`.
+    S2R { dst: u8, sr: u8 },
+    /// BAR.SYNC: wait for every thread of the workgroup.
+    Bar,
+    /// MEMBAR: order this thread's memory accesses before and after.
+    MemBar { scope: Scope },
+    /// POPC: the set bits of `src`.
+    PopC { dst: u8, src: Src },
+    /// CCTL on every global line the SM caches: `op` 4 IVALL (drop
+    /// them, to see other threads' stores) or 7 WBALL (write them back).
+    CCtl { op: u8 },
 }
 
 /// FSETP comparisons, NAK's set_float_cmp_op numbering.
@@ -559,13 +636,6 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(64, 8, b as u64);
             e.set(32, 8, ops as u64);
         }
-        // NAK OpIMad64: encode_alu(0x025, dst, a, b, c) with c the RZ
-        // pair, no carry-out predicate (83:81 PT), signedness at 73.
-        Op::IMadWide { dst, a, b, signed } => {
-            alu(&mut e, 0x025, Some(dst), Some(a), Some(b), Some(Src::Zero));
-            e.set(81, 3, PT as u64);
-            e.bit(73, signed);
-        }
         // NAK OpFRnd (32-bit): 0x107, source size 85:84 and destination
         // size 76:75 (log2 bytes, 2), rounding 79:78, flush-to-zero 80.
         Op::FRnd { dst, src, mode } => {
@@ -670,6 +740,166 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(16, 8, 0);
             e.set(81, 3, dst as u64);
             e.set(84, 3, PT as u64);
+        }
+        // NAK OpIMad64: IMAD's layout under 0x025, c a register pair
+        // (never an immediate), no carry-out predicate.
+        Op::IMadWide { dst, a, b, c, signed } => {
+            alu(&mut e, 0x025, Some(dst), Some(a), Some(b), Some(Src::R(c)));
+            e.set(81, 3, PT as u64);
+            e.bit(73, signed);
+        }
+        // NAK OpLd, MemSpace::Global with UGPRs (SM73+): 0x981; the
+        // address pair at 31:24 with its 64-bit bit 90; URZ at 37:32,
+        // counted 64-bit (bit 72); the load predicate at 66:64 stored
+        // backwards (7 - P, so PT is 0) with its not at 67; no fault
+        // predicate (PT at 83:81); type 75:73, order 80:77 strong GPU
+        // (7 on SM80+), eviction 86:84 normal; the offset in 63:40;
+        // bit 91, UGPR mode.
+        Op::Ldg { dst, addr, offset, mem, pred } => {
+            e.set(0, 12, 0x981);
+            e.set(16, 8, dst as u64);
+            e.set(24, 8, addr as u64);
+            e.bit(90, addr != RZ);
+            e.set(32, 6, URZ as u64);
+            e.bit(72, true);
+            let (p, not) = pred.unwrap_or((PT, false));
+            e.set(64, 3, (7 - p) as u64);
+            e.bit(67, not);
+            e.set(81, 3, PT as u64);
+            e.set(73, 3, mem as u64);
+            e.set(77, 4, 0x7);
+            e.set(84, 3, 1);
+            e.set(40, 24, (offset as u32 & 0xff_ffff) as u64);
+            e.bit(91, true);
+        }
+        // NAK OpSt, global: 0x986, the address as LDG's, URZ at 69:64
+        // (64-bit, bit 72), the data at 39:32.
+        Op::Stg { addr, offset, data, mem, guard: g } => {
+            e.set(0, 12, 0x986);
+            e.set(24, 8, addr as u64);
+            e.bit(90, addr != RZ);
+            e.set(64, 6, URZ as u64);
+            e.bit(72, true);
+            e.set(73, 3, mem as u64);
+            e.set(77, 4, 0x7);
+            e.set(84, 3, 1);
+            e.set(32, 8, data as u64);
+            e.set(40, 24, (offset as u32 & 0xff_ffff) as u64);
+            e.bit(91, true);
+            guard = g;
+        }
+        // NAK OpAtom, global, with a destination: 0x9a8 (UGPR form), the
+        // op at 90:87; the address at 31:24 with its 64-bit bit at 70
+        // and URZ at 69:64 (bit 72); compare-and-swap is 0x3a9, the
+        // comparand at 39:32 and the data at 71:64, the address's size
+        // bit then at 72. Type 75:73, order 80:77 strong GPU, eviction
+        // normal, no fault predicate.
+        Op::AtomG { dst, addr, offset, data, cmp, op, ty, guard: g } => {
+            e.set(16, 8, dst as u64);
+            e.set(24, 8, addr as u64);
+            match cmp {
+                Some(c) => {
+                    e.set(0, 12, 0x3a9);
+                    e.bit(72, addr != RZ);
+                    e.set(32, 8, c as u64);
+                    e.set(64, 8, data as u64);
+                }
+                None => {
+                    e.set(0, 12, 0x9a8);
+                    e.set(87, 4, op as u64);
+                    e.bit(70, addr != RZ);
+                    e.set(64, 6, URZ as u64);
+                    e.bit(72, true);
+                    e.set(32, 8, data as u64);
+                    e.bit(91, true);
+                }
+            }
+            e.set(40, 24, (offset as u32 & 0xff_ffff) as u64);
+            e.set(81, 3, PT as u64);
+            e.set(73, 3, ty as u64);
+            e.set(77, 4, 0x7);
+            e.set(84, 3, 1);
+            guard = g;
+        }
+        // NAK OpLd, shared: 0x984, the address at 31:24, URZ at 37:32,
+        // type 75:73, offset stride 79:78 (x1, 0), bit 87 clear, UGPR
+        // mode at 91. No order or eviction fields.
+        Op::Lds { dst, addr, offset, mem } => {
+            e.set(0, 12, 0x984);
+            e.set(16, 8, dst as u64);
+            e.set(24, 8, addr as u64);
+            e.set(32, 6, URZ as u64);
+            e.set(73, 3, mem as u64);
+            e.set(78, 2, 0);
+            e.set(40, 24, (offset as u32 & 0xff_ffff) as u64);
+            e.bit(91, true);
+        }
+        // NAK OpSt, shared: 0x988, URZ at 69:64, the data at 39:32.
+        Op::Sts { addr, offset, data, mem } => {
+            e.set(0, 12, 0x988);
+            e.set(24, 8, addr as u64);
+            e.set(64, 6, URZ as u64);
+            e.set(32, 8, data as u64);
+            e.set(73, 3, mem as u64);
+            e.set(78, 2, 0);
+            e.set(40, 24, (offset as u32 & 0xff_ffff) as u64);
+            e.bit(91, true);
+        }
+        // NAK OpAtom, shared: 0x98c (UGPR form, URZ at 69:64, bit 91),
+        // the op at 90:87, the data at 39:32; compare-and-swap 0x38d,
+        // the comparand at 39:32 and the data at 71:64.
+        Op::AtomS { dst, addr, offset, data, cmp, op, ty } => {
+            e.set(16, 8, dst as u64);
+            e.set(24, 8, addr as u64);
+            match cmp {
+                Some(c) => {
+                    e.set(0, 12, 0x38d);
+                    e.set(32, 8, c as u64);
+                    e.set(64, 8, data as u64);
+                }
+                None => {
+                    e.set(0, 12, 0x98c);
+                    e.set(64, 6, URZ as u64);
+                    e.bit(91, true);
+                    e.set(32, 8, data as u64);
+                    e.set(87, 4, op as u64);
+                }
+            }
+            e.set(40, 24, (offset as u32 & 0xff_ffff) as u64);
+            e.set(78, 2, 0);
+            e.set(73, 3, ty as u64);
+        }
+        // NAK OpS2R (not uniform): 0x919, the register index at 79:72.
+        Op::S2R { dst, sr } => {
+            e.set(0, 12, 0x919);
+            e.set(16, 8, dst as u64);
+            e.set(72, 8, sr as u64);
+        }
+        // NAK OpBar: 0xb1d, every other field zero - BAR.SYNC on
+        // barrier 0 for every thread.
+        Op::Bar => {
+            e.set(0, 12, 0xb1d);
+        }
+        // NAK OpMemBar: 0x992, not MMIO (72), the scope at 78:76, not
+        // .SC (80).
+        Op::MemBar { scope } => {
+            e.set(0, 12, 0x992);
+            e.bit(72, false);
+            e.set(76, 3, scope as u64);
+            e.bit(80, false);
+        }
+        // NAK OpPopC: 0x109, the source in the second slot, its bitwise
+        // not at 63 (clear).
+        Op::PopC { dst, src } => {
+            alu(&mut e, 0x109, Some(dst), None, Some(src), None);
+            e.bit(63, false);
+        }
+        // NAK OpCCtl, global: 0x98f, the address RZ at 31:24 with no
+        // offset (63:32), the op at 90:87 (IVALL 4, WBALL 7).
+        Op::CCtl { op } => {
+            e.set(0, 12, 0x98f);
+            e.set(24, 8, RZ as u64);
+            e.set(87, 4, op as u64);
         }
         Op::Exit => {
             e.set(0, 12, 0x94d);

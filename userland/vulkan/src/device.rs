@@ -24,6 +24,9 @@ pub struct Device {
     /// copy engine's is for transfers, which come next.
     pub gr: u32,
     pub ce: u32,
+    /// Compute's (AMPERE_COMPUTE_B on the same context); zero from a
+    /// kernel that makes none.
+    pub compute: u32,
     /// A page of the driver's own: zeros the vertex stream substitute
     /// reads (0x000), and the words clears release (0x100) - draws too,
     /// at 0x110, only with MUNINN_VK_STATE=full. Nothing reads either.
@@ -96,11 +99,14 @@ pub const REPORT_AT: u64 = 0x100;
 /// The word a copy releases when done, and the queue waits for before
 /// what follows: see `cmd::copy`.
 pub const COPY_AT: u64 = 0x200;
-/// The push constants' 256 bytes: constant buffer slot 0.
+/// The push constants' 256 bytes, and the words after them a draw's
+/// slot 0 holds (nvpush's draw::PUSH_BYTES): constant buffer slot 0.
 pub const PUSH_AT: u64 = 0x400;
 /// The draw parameters' constant buffer (base vertex, base instance,
-/// draw index): constant buffer slot `draw::DRAW_PARAMS_SLOT`.
-pub const DRAW_AT: u64 = 0x500;
+/// draw index): constant buffer slot `draw::DRAW_PARAMS_SLOT`. Past
+/// slot 0's 512 bytes (PUSH_AT + PUSH_BYTES), so the two never share a
+/// word.
+pub const DRAW_AT: u64 = 0x600;
 
 /// Memory both sides see: (program address, card address).
 pub(crate) fn card_memory(bytes: u64) -> Option<(u64, u64)> {
@@ -152,9 +158,14 @@ pub unsafe extern "system" fn vkCreateDevice(
         log!("vulkan: the kernel would not open a channel - no card, or no desktop on it");
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
-    let mut ids = [0u32; 2];
-    if unsafe { muninn_gpu(op::INFO, ids.as_mut_ptr() as u64, 0) } == REFUSED {
-        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    // The 3D engine's, the copy engine's and compute's ids; a kernel
+    // without compute refuses the third, and is asked for two.
+    let mut ids = [0u32; 3];
+    if unsafe { muninn_gpu(op::INFO, ids.as_mut_ptr() as u64, 1) } == REFUSED {
+        ids[2] = 0;
+        if unsafe { muninn_gpu(op::INFO, ids.as_mut_ptr() as u64, 0) } == REFUSED {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
     }
     let pool = POOL_ENTRIES as u64 * 32;
     let (Some(scratch), Some(ring), Some(code), Some(tic), Some(tsc)) =
@@ -164,7 +175,7 @@ pub unsafe extern "system" fn vkCreateDevice(
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     };
     let device = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Device {
-        gr: ids[0], ce: ids[1], scratch, ring, ring_fences: [0; SLOTS], next_slot: 0,
+        gr: ids[0], ce: ids[1], compute: ids[2], scratch, ring, ring_fences: [0; SLOTS], next_slot: 0,
         code, code_used: 0, tic: Pool::new(tic), tsc: Pool::new(tsc), lock: Lock::new(),
         queue: Queue { device: core::ptr::null_mut() }, last: 0, state: State::from_environment(),
         draws: AtomicU64::new(0), draw_words: AtomicU64::new(0), violations: AtomicU64::new(0),
@@ -174,8 +185,8 @@ pub unsafe extern "system" fn vkCreateDevice(
         (*device).queue.device = device;
         *out = vk::Handle::from_raw(device as u64);
     }
-    log!("vulkan: a device - a channel with the 3D engine (SET_OBJECT {:#x}), state {}", ids[0],
-         unsafe { (*device).state.name() });
+    log!("vulkan: a device - a channel with the 3D engine (SET_OBJECT {:#x}) and compute ({:#x}), state {}",
+         ids[0], ids[2], unsafe { (*device).state.name() });
     vk::Result::SUCCESS
 }
 

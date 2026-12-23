@@ -1,0 +1,608 @@
+//! Compute shaders and storage buffers on Muninn's Vulkan driver,
+//! proved by readback.
+//!
+//! Two cases, every value worked out by hand and printed as wanted and
+//! got, so one boot settles it:
+//!
+//! - **reduce**: four workgroups of 64 threads over a storage buffer of
+//!   256 words, word i holding i + 1 (and 0xdeadbeef past the 1 KiB the
+//!   descriptor's range allows). Each workgroup sums its words times the
+//!   push constant 3 in shared memory - a tree, BAR.SYNC a level - and
+//!   thread 0 stores the sum: 3 * (4096 g + 2080) for workgroup g. Every
+//!   thread also adds its word atomically into a total, 32896 (the sum
+//!   of 1..=256). Thread 0 of the grid writes the group count (4, from
+//!   the dispatch), the source's array length (256, from its range), a
+//!   word read past the range (0, not 0xdeadbeef - the bounds check),
+//!   and stores past the destination's 64-byte range, which must leave
+//!   0xdeadbeef where it would have landed.
+//! - **palette**: a compute shader of four threads writes four colours
+//!   and a selector into a storage buffer; a barrier; then a draw whose
+//!   pixel shader reads that buffer picks a colour per 32x32 quadrant of
+//!   a 64x64 target: entry (quadrant xor 1). The buffer's words and the
+//!   four quadrants' pixels are read back.
+//!
+//! Exit codes: 0 every value right; 3 no card or no desktop; 5 a value
+//! came back wrong; 10 and up name the call that failed.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use ash::vk;
+use core::ffi::c_void;
+
+type Handle = *mut c_void;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetStdHandle(which: u32) -> Handle;
+    fn WriteConsoleA(handle: Handle, buffer: *const u8, to_write: u32,
+                     written: *mut u32, reserved: *mut c_void) -> i32;
+    fn ExitProcess(code: u32) -> !;
+    fn GetProcessHeap() -> Handle;
+    fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void;
+    fn HeapFree(heap: Handle, flags: u32, at: *mut c_void) -> i32;
+}
+
+type Cb = *const c_void;
+
+#[link(name = "vulkan-1", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn vkCreateInstance(info: *const vk::InstanceCreateInfo<'_>, cb: Cb, out: *mut vk::Instance) -> vk::Result;
+    fn vkEnumeratePhysicalDevices(i: vk::Instance, n: *mut u32, out: *mut vk::PhysicalDevice) -> vk::Result;
+    fn vkCreateDevice(p: vk::PhysicalDevice, info: *const vk::DeviceCreateInfo<'_>, cb: Cb,
+                      out: *mut vk::Device) -> vk::Result;
+    fn vkGetDeviceQueue(d: vk::Device, family: u32, index: u32, out: *mut vk::Queue);
+    fn vkCreateImageView(d: vk::Device, info: *const vk::ImageViewCreateInfo<'_>, cb: Cb,
+                         out: *mut vk::ImageView) -> vk::Result;
+    fn vkCreateShaderModule(d: vk::Device, info: *const vk::ShaderModuleCreateInfo<'_>, cb: Cb,
+                            out: *mut vk::ShaderModule) -> vk::Result;
+    fn vkCreateDescriptorSetLayout(d: vk::Device, info: *const vk::DescriptorSetLayoutCreateInfo<'_>, cb: Cb,
+                                   out: *mut vk::DescriptorSetLayout) -> vk::Result;
+    fn vkCreateDescriptorPool(d: vk::Device, info: *const vk::DescriptorPoolCreateInfo<'_>, cb: Cb,
+                              out: *mut vk::DescriptorPool) -> vk::Result;
+    fn vkAllocateDescriptorSets(d: vk::Device, info: *const vk::DescriptorSetAllocateInfo<'_>,
+                                out: *mut vk::DescriptorSet) -> vk::Result;
+    fn vkUpdateDescriptorSets(d: vk::Device, writes: u32, w: *const vk::WriteDescriptorSet<'_>,
+                              copies: u32, c: *const vk::CopyDescriptorSet<'_>);
+    fn vkCreatePipelineLayout(d: vk::Device, info: *const vk::PipelineLayoutCreateInfo<'_>, cb: Cb,
+                              out: *mut vk::PipelineLayout) -> vk::Result;
+    fn vkCreateGraphicsPipelines(d: vk::Device, cache: vk::PipelineCache, n: u32,
+                                 infos: *const vk::GraphicsPipelineCreateInfo<'_>, cb: Cb,
+                                 out: *mut vk::Pipeline) -> vk::Result;
+    fn vkCreateComputePipelines(d: vk::Device, cache: vk::PipelineCache, n: u32,
+                                infos: *const vk::ComputePipelineCreateInfo<'_>, cb: Cb,
+                                out: *mut vk::Pipeline) -> vk::Result;
+    fn vkCreateBuffer(d: vk::Device, info: *const vk::BufferCreateInfo<'_>, cb: Cb, out: *mut vk::Buffer) -> vk::Result;
+    fn vkGetBufferMemoryRequirements(d: vk::Device, b: vk::Buffer, out: *mut vk::MemoryRequirements);
+    fn vkAllocateMemory(d: vk::Device, info: *const vk::MemoryAllocateInfo<'_>, cb: Cb,
+                        out: *mut vk::DeviceMemory) -> vk::Result;
+    fn vkBindBufferMemory(d: vk::Device, b: vk::Buffer, m: vk::DeviceMemory, offset: u64) -> vk::Result;
+    fn vkMapMemory(d: vk::Device, m: vk::DeviceMemory, offset: u64, size: u64, flags: vk::MemoryMapFlags,
+                   out: *mut *mut c_void) -> vk::Result;
+    fn vkCreateCommandPool(d: vk::Device, info: *const vk::CommandPoolCreateInfo<'_>, cb: Cb,
+                           out: *mut vk::CommandPool) -> vk::Result;
+    fn vkAllocateCommandBuffers(d: vk::Device, info: *const vk::CommandBufferAllocateInfo<'_>,
+                                out: *mut vk::CommandBuffer) -> vk::Result;
+    fn vkBeginCommandBuffer(c: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result;
+    fn vkEndCommandBuffer(c: vk::CommandBuffer) -> vk::Result;
+    fn vkCmdBeginRendering(c: vk::CommandBuffer, info: *const vk::RenderingInfo<'_>);
+    fn vkCmdEndRendering(c: vk::CommandBuffer);
+    fn vkCmdBindPipeline(c: vk::CommandBuffer, point: vk::PipelineBindPoint, p: vk::Pipeline);
+    fn vkCmdBindDescriptorSets(c: vk::CommandBuffer, point: vk::PipelineBindPoint, layout: vk::PipelineLayout,
+                               first: u32, n: u32, sets: *const vk::DescriptorSet, dynamic: u32, offsets: *const u32);
+    fn vkCmdPushConstants(c: vk::CommandBuffer, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags,
+                          offset: u32, size: u32, values: *const c_void);
+    fn vkCmdDispatch(c: vk::CommandBuffer, x: u32, y: u32, z: u32);
+    fn vkCmdPipelineBarrier(c: vk::CommandBuffer, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags,
+                            dep: vk::DependencyFlags, m: u32, mb: *const vk::MemoryBarrier<'_>,
+                            b: u32, bb: *const vk::BufferMemoryBarrier<'_>, i: u32,
+                            ib: *const vk::ImageMemoryBarrier<'_>);
+    fn vkCmdSetViewport(c: vk::CommandBuffer, first: u32, n: u32, v: *const vk::Viewport);
+    fn vkCmdSetScissor(c: vk::CommandBuffer, first: u32, n: u32, r: *const vk::Rect2D);
+    fn vkCmdDraw(c: vk::CommandBuffer, vertices: u32, instances: u32, first: u32, first_instance: u32);
+    fn vkQueueSubmit(q: vk::Queue, n: u32, s: *const vk::SubmitInfo<'_>, fence: vk::Fence) -> vk::Result;
+    fn vkQueueWaitIdle(q: vk::Queue) -> vk::Result;
+    fn vkCreateImage(d: vk::Device, info: *const vk::ImageCreateInfo<'_>, cb: Cb, out: *mut vk::Image) -> vk::Result;
+    fn vkGetImageMemoryRequirements(d: vk::Device, i: vk::Image, out: *mut vk::MemoryRequirements);
+    fn vkBindImageMemory(d: vk::Device, i: vk::Image, m: vk::DeviceMemory, offset: u64) -> vk::Result;
+    fn vkGetImageSubresourceLayout(d: vk::Device, i: vk::Image, s: *const vk::ImageSubresource,
+                                   out: *mut vk::SubresourceLayout);
+    fn vkDestroyDevice(d: vk::Device, cb: Cb);
+}
+
+
+// ---- the runtime this program brings ---------------------------------------
+
+struct Heap;
+unsafe impl core::alloc::GlobalAlloc for Heap {
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        unsafe { HeapAlloc(GetProcessHeap(), 0, l.size().max(1)) as *mut u8 }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, _: core::alloc::Layout) {
+        unsafe { HeapFree(GetProcessHeap(), 0, at as *mut c_void) };
+    }
+}
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(dst: *mut c_void, value: i32, n: usize) -> *mut c_void {
+    let d = dst as *mut u8;
+    unsafe { for i in 0..n { d.add(i).write_volatile(value as u8); } }
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
+    let (d, s) = (dst as *mut u8, src as *const u8);
+    unsafe { for i in 0..n { d.add(i).write_volatile(s.add(i).read_volatile()); } }
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+    let (a, b) = (a as *const u8, b as *const u8);
+    unsafe {
+        for i in 0..n {
+            let (x, y) = (a.add(i).read_volatile(), b.add(i).read_volatile());
+            if x != y {
+                return x as i32 - y as i32;
+            }
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub static _fltused: i32 = 0;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strlen(s: *const core::ffi::c_char) -> usize {
+    let mut n = 0;
+    unsafe { while s.add(n).read_volatile() != 0 { n += 1; } }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __CxxFrameHandler3() -> ! {
+    unsafe { ExitProcess(103) }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { ExitProcess(101) }
+}
+
+fn say(text: &[u8]) {
+    let mut written = 0u32;
+    unsafe {
+        WriteConsoleA(GetStdHandle(-11i32 as u32), text.as_ptr(), text.len() as u32,
+                      &mut written, core::ptr::null_mut());
+    }
+}
+
+fn number(mut v: u64) {
+    let mut b = [0u8; 20];
+    let mut n = b.len();
+    loop {
+        n -= 1;
+        b[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    say(&b[n..]);
+}
+
+fn hex(v: u64) {
+    let mut b = [0u8; 16];
+    let mut n = b.len();
+    let mut v = v;
+    loop {
+        n -= 1;
+        let d = (v & 0xf) as u8;
+        b[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        v >>= 4;
+        if v == 0 {
+            break;
+        }
+    }
+    say(b"0x");
+    say(&b[n..]);
+}
+
+/// A call that must succeed, or the program says which and stops.
+fn check(r: vk::Result, code: u32, what: &[u8]) {
+    if r != vk::Result::SUCCESS {
+        say(b"  WRONG: ");
+        say(what);
+        say(b" returned ");
+        number(r.as_raw() as i64 as u64 & 0xffff_ffff);
+        say(b"\n");
+        unsafe { ExitProcess(code) }
+    }
+}
+
+fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+static REDUCE: &[u8] = include_bytes!("../shaders/reduce.comp.spv");
+static PALETTE: &[u8] = include_bytes!("../shaders/palette.comp.spv");
+static VERT: &[u8] = include_bytes!("../shaders/quad.vert.spv");
+static FRAG: &[u8] = include_bytes!("../shaders/palette.frag.spv");
+
+const SIDE: u32 = 64;
+const COLOUR: vk::Format = vk::Format::B8G8R8A8_UNORM;
+const SENTINEL: u32 = 0xdead_beef;
+
+/// The four probes: one pixel in each quadrant.
+const PROBES: [(u32, u32, &[u8]); 4] = [(16, 16, b"top-left"), (48, 16, b"top-right"),
+                                        (16, 48, b"bottom-left"), (48, 48, b"bottom-right")];
+
+unsafe fn memory_for(device: vk::Device, req: &vk::MemoryRequirements, code: u32) -> vk::DeviceMemory {
+    let mut m = vk::DeviceMemory::null();
+    unsafe {
+        check(vkAllocateMemory(device, &vk::MemoryAllocateInfo {
+            allocation_size: req.size, memory_type_index: 0, ..Default::default() }, core::ptr::null(), &mut m),
+              code, b"vkAllocateMemory");
+    }
+    m
+}
+
+/// A storage buffer of `bytes`, its memory, and where the program sees it.
+unsafe fn storage(device: vk::Device, bytes: u64, code: u32) -> (vk::Buffer, *mut u32) {
+    let null = core::ptr::null();
+    unsafe {
+        let mut b = vk::Buffer::null();
+        check(vkCreateBuffer(device, &vk::BufferCreateInfo {
+            size: bytes, usage: vk::BufferUsageFlags::STORAGE_BUFFER, ..Default::default() }, null, &mut b),
+              code, b"vkCreateBuffer");
+        let mut req = vk::MemoryRequirements::default();
+        vkGetBufferMemoryRequirements(device, b, &mut req);
+        let m = memory_for(device, &req, code + 1);
+        check(vkBindBufferMemory(device, b, m, 0), code + 2, b"vkBindBufferMemory");
+        let mut p: *mut c_void = core::ptr::null_mut();
+        check(vkMapMemory(device, m, 0, bytes, vk::MemoryMapFlags::empty(), &mut p), code + 3, b"vkMapMemory");
+        (b, p as *mut u32)
+    }
+}
+
+unsafe fn module(device: vk::Device, spirv: &[u8], code: u32) -> vk::ShaderModule {
+    let w = words(spirv);
+    let mut m = vk::ShaderModule::null();
+    unsafe {
+        check(vkCreateShaderModule(device, &vk::ShaderModuleCreateInfo {
+            code_size: spirv.len(), p_code: w.as_ptr(), ..Default::default() }, core::ptr::null(), &mut m),
+              code, b"vkCreateShaderModule");
+    }
+    m
+}
+
+unsafe fn compute_pipeline(device: vk::Device, layout: vk::PipelineLayout, spirv: &[u8], code: u32) -> vk::Pipeline {
+    let mut p = vk::Pipeline::null();
+    unsafe {
+        let m = module(device, spirv, code);
+        let info = vk::ComputePipelineCreateInfo {
+            stage: vk::PipelineShaderStageCreateInfo {
+                stage: vk::ShaderStageFlags::COMPUTE, module: m, p_name: c"main".as_ptr(), ..Default::default()
+            },
+            layout,
+            ..Default::default()
+        };
+        check(vkCreateComputePipelines(device, vk::PipelineCache::null(), 1, &info, core::ptr::null(), &mut p),
+              code + 1, b"vkCreateComputePipelines");
+    }
+    p
+}
+
+/// A layout of one set of storage buffers (`bindings` of them, seen by
+/// `stages`), with `push` bytes of push constants: the set's layout and
+/// the pipeline layout.
+unsafe fn layout(device: vk::Device, bindings: u32, stages: vk::ShaderStageFlags, push: u32, code: u32)
+                 -> (vk::DescriptorSetLayout, vk::PipelineLayout) {
+    let null = core::ptr::null();
+    let b: Vec<vk::DescriptorSetLayoutBinding<'_>> = (0..bindings).map(|k| vk::DescriptorSetLayoutBinding {
+        binding: k, descriptor_type: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1,
+        stage_flags: stages, ..Default::default()
+    }).collect();
+    let mut set = vk::DescriptorSetLayout::null();
+    let mut pl = vk::PipelineLayout::null();
+    unsafe {
+        check(vkCreateDescriptorSetLayout(device, &vk::DescriptorSetLayoutCreateInfo {
+            binding_count: bindings, p_bindings: b.as_ptr(), ..Default::default() }, null, &mut set),
+              code, b"vkCreateDescriptorSetLayout");
+        let range = vk::PushConstantRange { stage_flags: stages, offset: 0, size: push };
+        check(vkCreatePipelineLayout(device, &vk::PipelineLayoutCreateInfo {
+            set_layout_count: 1, p_set_layouts: &set,
+            push_constant_range_count: (push > 0) as u32, p_push_constant_ranges: &range,
+            ..Default::default() }, null, &mut pl), code + 1, b"vkCreatePipelineLayout");
+    }
+    (set, pl)
+}
+
+unsafe fn submit(queue: vk::Queue, cmd: vk::CommandBuffer) {
+    unsafe {
+        check(vkEndCommandBuffer(cmd), 60, b"vkEndCommandBuffer");
+        check(vkQueueSubmit(queue, 1, &vk::SubmitInfo {
+            command_buffer_count: 1, p_command_buffers: &cmd, ..Default::default() }, vk::Fence::null()),
+              61, b"vkQueueSubmit");
+        check(vkQueueWaitIdle(queue), 62, b"vkQueueWaitIdle");
+    }
+}
+
+/// One word's line: wanted, got, and the verdict.
+fn word(what: &[u8], want: u32, got: u32) -> bool {
+    say(b"  ");
+    say(what);
+    say(b": want ");
+    hex(want as u64);
+    say(b" got ");
+    hex(got as u64);
+    let right = want == got;
+    say(if right { b"\n" } else { b" - WRONG\n" });
+    right
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn start() -> ! {
+    say(b"vkcompute: compute shaders and storage buffers through Muninn's driver - read back\n");
+    let null = core::ptr::null();
+    unsafe {
+        let app = vk::ApplicationInfo {
+            p_application_name: c"vkcompute".as_ptr(),
+            api_version: vk::make_api_version(0, 1, 3, 0),
+            ..Default::default()
+        };
+        let mut instance = vk::Instance::null();
+        check(vkCreateInstance(&vk::InstanceCreateInfo { p_application_info: &app, ..Default::default() },
+                               null, &mut instance), 10, b"vkCreateInstance");
+        let mut n = 1u32;
+        let mut physical = vk::PhysicalDevice::null();
+        check(vkEnumeratePhysicalDevices(instance, &mut n, &mut physical), 11, b"vkEnumeratePhysicalDevices");
+        let priority = [1.0f32];
+        let qinfo = vk::DeviceQueueCreateInfo {
+            queue_family_index: 0, queue_count: 1, p_queue_priorities: priority.as_ptr(), ..Default::default()
+        };
+        let mut v13 = vk::PhysicalDeviceVulkan13Features { dynamic_rendering: vk::TRUE, ..Default::default() };
+        let features = vk::PhysicalDeviceFeatures { fragment_stores_and_atomics: vk::TRUE, ..Default::default() };
+        let dinfo = vk::DeviceCreateInfo {
+            p_next: &mut v13 as *mut _ as *const c_void,
+            queue_create_info_count: 1, p_queue_create_infos: &qinfo, p_enabled_features: &features,
+            ..Default::default()
+        };
+        let mut device = vk::Device::null();
+        let r = vkCreateDevice(physical, &dinfo, null, &mut device);
+        if r == vk::Result::ERROR_INITIALIZATION_FAILED {
+            say(b"  no device - no card here, or no desktop on it.\n");
+            ExitProcess(3);
+        }
+        check(r, 12, b"vkCreateDevice");
+        let mut queue = vk::Queue::null();
+        vkGetDeviceQueue(device, 0, 0, &mut queue);
+        let mut pool = vk::CommandPool::null();
+        check(vkCreateCommandPool(device, &vk::CommandPoolCreateInfo::default(), null, &mut pool),
+              13, b"vkCreateCommandPool");
+        let mut cmd = vk::CommandBuffer::null();
+        check(vkAllocateCommandBuffers(device, &vk::CommandBufferAllocateInfo {
+            command_pool: pool, level: vk::CommandBufferLevel::PRIMARY, command_buffer_count: 1,
+            ..Default::default() }, &mut cmd), 14, b"vkAllocateCommandBuffers");
+
+        // ---- the buffers --------------------------------------------
+        let (src, src_w) = storage(device, 2048, 20);
+        let (dst, dst_w) = storage(device, 2048, 24);
+        let (pal, pal_w) = storage(device, 256, 28);
+        for i in 0..512 {
+            src_w.add(i).write_volatile(if i < 256 { i as u32 + 1 } else { SENTINEL });
+            dst_w.add(i).write_volatile(if i < 16 { 0 } else { SENTINEL });
+        }
+        for i in 0..64 {
+            pal_w.add(i).write_volatile(0);
+        }
+
+        // ---- layouts, sets, pipelines -------------------------------
+        let (reduce_set_layout, reduce_layout) = layout(device, 2, vk::ShaderStageFlags::COMPUTE, 8, 32);
+        let (pal_set_layout, pal_layout) =
+            layout(device, 1, vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT, 0, 34);
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 3 }];
+        let mut dpool = vk::DescriptorPool::null();
+        check(vkCreateDescriptorPool(device, &vk::DescriptorPoolCreateInfo {
+            max_sets: 2, pool_size_count: 1, p_pool_sizes: sizes.as_ptr(), ..Default::default() }, null, &mut dpool),
+              36, b"vkCreateDescriptorPool");
+        let layouts = [reduce_set_layout, pal_set_layout];
+        let mut sets = [vk::DescriptorSet::null(); 2];
+        check(vkAllocateDescriptorSets(device, &vk::DescriptorSetAllocateInfo {
+            descriptor_pool: dpool, descriptor_set_count: 2, p_set_layouts: layouts.as_ptr(), ..Default::default() },
+            sets.as_mut_ptr()), 37, b"vkAllocateDescriptorSets");
+        // src: the first 1 KiB of 2; dst: 64 bytes of 2 KiB; the palette
+        // 80 bytes - four colours and the selector.
+        let infos = [
+            vk::DescriptorBufferInfo { buffer: src, offset: 0, range: 1024 },
+            vk::DescriptorBufferInfo { buffer: dst, offset: 0, range: 64 },
+            vk::DescriptorBufferInfo { buffer: pal, offset: 0, range: 80 },
+        ];
+        let writes = [
+            vk::WriteDescriptorSet { dst_set: sets[0], dst_binding: 0, descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::STORAGE_BUFFER, p_buffer_info: &infos[0], ..Default::default() },
+            vk::WriteDescriptorSet { dst_set: sets[0], dst_binding: 1, descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::STORAGE_BUFFER, p_buffer_info: &infos[1], ..Default::default() },
+            vk::WriteDescriptorSet { dst_set: sets[1], dst_binding: 0, descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::STORAGE_BUFFER, p_buffer_info: &infos[2], ..Default::default() },
+        ];
+        vkUpdateDescriptorSets(device, 3, writes.as_ptr(), 0, core::ptr::null());
+        let reduce = compute_pipeline(device, reduce_layout, REDUCE, 38);
+        let palette = compute_pipeline(device, pal_layout, PALETTE, 40);
+
+        // ---- reduce ---------------------------------------------------
+        check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 42, b"vkBeginCommandBuffer");
+        vkCmdBindPipeline(cmd, vk::PipelineBindPoint::COMPUTE, reduce);
+        vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::COMPUTE, reduce_layout, 0, 1, &sets[0], 0, core::ptr::null());
+        let push = [3u32, 256];
+        vkCmdPushConstants(cmd, reduce_layout, vk::ShaderStageFlags::COMPUTE, 0, 8, push.as_ptr() as *const c_void);
+        vkCmdDispatch(cmd, 4, 1, 1);
+        submit(queue, cmd);
+        let mut right = true;
+        say(b"  reduce: 4 workgroups x 64 over words 1..=256, scale 3\n");
+        right &= word(b"reduce total (atomic add of every word, 32896)", 32896, dst_w.read_volatile());
+        right &= word(b"reduce groups (gl_NumWorkGroups.x)", 4, dst_w.add(1).read_volatile());
+        right &= word(b"reduce length (src.data.length(), 1 KiB range)", 256, dst_w.add(2).read_volatile());
+        right &= word(b"reduce outside (src.data[256], past the range: zero)", 0, dst_w.add(3).read_volatile());
+        for g in 0..4u32 {
+            let mut what = *b"reduce sums[g] (shared-memory tree, 3 * (4096 g + 2080))";
+            what[12] = b'0' + g as u8;
+            right &= word(&what, 3 * (4096 * g + 2080), dst_w.add(4 + g as usize).read_volatile());
+        }
+        right &= word(b"reduce dst word 4 + 256 (a store past the 64-byte range: untouched)", SENTINEL,
+                      dst_w.add(4 + 256).read_volatile());
+        right &= word(b"reduce dst word 16 (past the range, never written)", SENTINEL, dst_w.add(16).read_volatile());
+
+        // ---- palette: compute writes, a pixel shader reads -------------
+        let mut colour = vk::Image::null();
+        check(vkCreateImage(device, &vk::ImageCreateInfo {
+            image_type: vk::ImageType::TYPE_2D, format: COLOUR,
+            extent: vk::Extent3D { width: SIDE, height: SIDE, depth: 1 },
+            mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::TYPE_1,
+            tiling: vk::ImageTiling::OPTIMAL, usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ..Default::default() }, null, &mut colour), 44, b"vkCreateImage");
+        let mut req = vk::MemoryRequirements::default();
+        vkGetImageMemoryRequirements(device, colour, &mut req);
+        let cmem = memory_for(device, &req, 45);
+        check(vkBindImageMemory(device, colour, cmem, 0), 46, b"vkBindImageMemory");
+        let mut view = vk::ImageView::null();
+        check(vkCreateImageView(device, &vk::ImageViewCreateInfo {
+            image: colour, view_type: vk::ImageViewType::TYPE_2D, format: COLOUR,
+            subresource_range: vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1,
+                base_array_layer: 0, layer_count: 1,
+            }, ..Default::default() }, null, &mut view), 47, b"vkCreateImageView");
+        let mut cl = vk::SubresourceLayout::default();
+        vkGetImageSubresourceLayout(device, colour, &vk::ImageSubresource {
+            aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 }, &mut cl);
+        let mut cp: *mut c_void = core::ptr::null_mut();
+        check(vkMapMemory(device, cmem, 0, req.size, vk::MemoryMapFlags::empty(), &mut cp), 48, b"vkMapMemory");
+        let pixels = (cp as *const u8).add(cl.offset as usize);
+
+        let stages = [
+            vk::PipelineShaderStageCreateInfo {
+                stage: vk::ShaderStageFlags::VERTEX, module: module(device, VERT, 49), p_name: c"main".as_ptr(),
+                ..Default::default()
+            },
+            vk::PipelineShaderStageCreateInfo {
+                stage: vk::ShaderStageFlags::FRAGMENT, module: module(device, FRAG, 49), p_name: c"main".as_ptr(),
+                ..Default::default()
+            },
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo {
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST, ..Default::default()
+        };
+        let viewport_state = vk::PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1, ..Default::default() };
+        let raster = vk::PipelineRasterizationStateCreateInfo {
+            polygon_mode: vk::PolygonMode::FILL, cull_mode: vk::CullModeFlags::NONE, line_width: 1.0,
+            ..Default::default()
+        };
+        let multisample = vk::PipelineMultisampleStateCreateInfo {
+            rasterization_samples: vk::SampleCountFlags::TYPE_1, ..Default::default()
+        };
+        let blend_attachment = vk::PipelineColorBlendAttachmentState {
+            color_write_mask: vk::ColorComponentFlags::RGBA, ..Default::default()
+        };
+        let blend = vk::PipelineColorBlendStateCreateInfo {
+            attachment_count: 1, p_attachments: &blend_attachment, ..Default::default()
+        };
+        let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state = vk::PipelineDynamicStateCreateInfo {
+            dynamic_state_count: 2, p_dynamic_states: dynamic.as_ptr(), ..Default::default()
+        };
+        let format = COLOUR;
+        let mut rendering = vk::PipelineRenderingCreateInfo {
+            color_attachment_count: 1, p_color_attachment_formats: &format, ..Default::default()
+        };
+        let info = vk::GraphicsPipelineCreateInfo {
+            p_next: &mut rendering as *mut _ as *const c_void,
+            stage_count: 2, p_stages: stages.as_ptr(),
+            p_vertex_input_state: &vertex_input, p_input_assembly_state: &assembly,
+            p_viewport_state: &viewport_state, p_rasterization_state: &raster,
+            p_multisample_state: &multisample, p_color_blend_state: &blend,
+            p_dynamic_state: &dynamic_state, layout: pal_layout,
+            ..Default::default()
+        };
+        let mut draw = vk::Pipeline::null();
+        check(vkCreateGraphicsPipelines(device, vk::PipelineCache::null(), 1, &info, null, &mut draw),
+              50, b"vkCreateGraphicsPipelines");
+
+        check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 51, b"vkBeginCommandBuffer");
+        vkCmdBindPipeline(cmd, vk::PipelineBindPoint::COMPUTE, palette);
+        vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::COMPUTE, pal_layout, 0, 1, &sets[1], 0, core::ptr::null());
+        vkCmdDispatch(cmd, 1, 1, 1);
+        let mb = vk::MemoryBarrier {
+            src_access_mask: vk::AccessFlags::SHADER_WRITE, dst_access_mask: vk::AccessFlags::SHADER_READ,
+            ..Default::default()
+        };
+        vkCmdPipelineBarrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::FRAGMENT_SHADER,
+                             vk::DependencyFlags::empty(), 1, &mb, 0, core::ptr::null(), 0, core::ptr::null());
+        let attachment = vk::RenderingAttachmentInfo {
+            image_view: view, image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            load_op: vk::AttachmentLoadOp::CLEAR, store_op: vk::AttachmentStoreOp::STORE,
+            clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: [0.5, 0.5, 0.5, 1.0] } },
+            ..Default::default()
+        };
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: SIDE, height: SIDE } };
+        vkCmdBeginRendering(cmd, &vk::RenderingInfo {
+            render_area: area, layer_count: 1, color_attachment_count: 1, p_color_attachments: &attachment,
+            ..Default::default()
+        });
+        vkCmdSetViewport(cmd, 0, 1, &vk::Viewport {
+            x: 0.0, y: 0.0, width: SIDE as f32, height: SIDE as f32, min_depth: 0.0, max_depth: 1.0 });
+        vkCmdSetScissor(cmd, 0, 1, &area);
+        vkCmdBindPipeline(cmd, vk::PipelineBindPoint::GRAPHICS, draw);
+        vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::GRAPHICS, pal_layout, 0, 1, &sets[1], 0, core::ptr::null());
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+        submit(queue, cmd);
+
+        say(b"  palette: four threads write colours[i] = (i & 1, i >> 1, i / 4, 1) and pick = 1\n");
+        let want_pal: [f32; 16] = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.25, 1.0, 0.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.75, 1.0];
+        for (k, w) in want_pal.iter().enumerate() {
+            let mut what = *b"palette word 00";
+            what[13] = b'0' + (k / 10) as u8;
+            what[14] = b'0' + (k % 10) as u8;
+            right &= word(&what, w.to_bits(), pal_w.add(k).read_volatile());
+        }
+        right &= word(b"palette pick", 1, pal_w.add(16).read_volatile());
+        // Quadrant q shows colours[q ^ 1], as 8-bit unorm.
+        let want_px: [[u8; 3]; 4] = [[255, 0, 64], [0, 0, 0], [255, 255, 191], [0, 255, 128]];
+        say(b"  palette draw: each quadrant's pixel from a storage buffer the pixel shader read\n");
+        for (k, (x, y, name)) in PROBES.iter().enumerate() {
+            let at = pixels.add((*y as u64 * cl.row_pitch + *x as u64 * 4) as usize);
+            // B, G, R, A in memory.
+            let got = [at.add(2).read_volatile(), at.add(1).read_volatile(), at.read_volatile()];
+            let near = (0..3).all(|c| (got[c] as i32 - want_px[k][c] as i32).abs() <= 2);
+            right &= near;
+            say(b"  palette ");
+            say(name);
+            say(b": want");
+            for c in want_px[k] {
+                say(b" ");
+                number(c as u64);
+            }
+            say(b" got");
+            for c in got {
+                say(b" ");
+                number(c as u64);
+            }
+            say(if near { b"\n" } else { b" - WRONG\n" });
+        }
+        vkDestroyDevice(device, null);
+        if right {
+            say(b"  every compute and storage buffer value as worked out by hand\n");
+            ExitProcess(0)
+        }
+        say(b"  WRONG: a value came back other than worked out - see the lines above\n");
+        ExitProcess(5)
+    }
+}
