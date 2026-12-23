@@ -44,6 +44,8 @@ pub const RECORD_SIZE: usize = 152;
 /// and a program compares against them by number, so they are written
 /// out rather than named by a crate.
 pub const ACCESS_VIOLATION: u32 = 0xC000_0005;
+/// A guard page was touched, and is now an ordinary page (`vm.rs`).
+pub const GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
 pub const ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
 pub const DIVIDE_BY_ZERO: u32 = 0xC000_0094;
 pub const PRIVILEGED_INSTRUCTION: u32 = 0xC000_0096;

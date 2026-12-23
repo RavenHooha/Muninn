@@ -113,6 +113,8 @@ pub mod serial;
 pub mod time;
 pub mod tlb;
 pub mod uefi;
+pub mod vad;
+pub mod vm;
 pub mod ui;
 pub mod usb;
 pub mod vbios;
@@ -4688,6 +4690,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_stack_walk();
     imports_by_number_and_imports_nobody_has();
     long_paths_through_win32();
+    virtual_memory_through_win32();
     catching_an_exception();
     catching_a_throw();
     catching_a_gcc_throw();
@@ -7424,6 +7427,63 @@ fn long_paths_through_win32() {
                        every error what Windows gives");
     } else if (100..=250).contains(&status) {
         check::record(NAME, false, "a check did not pass - the program's MISMATCH line says which");
+    } else {
+        check::record(NAME, false, "it did not finish its checks");
+    }
+}
+
+/// The address space, the heap and file mappings, through Win32.
+///
+/// `MEMTEST.EXE` reserves four gigabytes in one call and commits sixteen
+/// scattered megabytes of it, checking against the kernel's free-frame
+/// count that reserving and committing cost nothing until the pages are
+/// touched and that decommitting and releasing give every frame back;
+/// walks the reservation and then the whole address space with
+/// `VirtualQuery`; catches a touch of a no-access page, a write to a
+/// read-only one and a guard page firing once, through a vectored
+/// handler; runs a million heap allocations on one thread and a million
+/// on four, grows a block to 64 MiB and holds 120 MB at once; maps a
+/// file it wrote, an offset view, a copy-on-write view, a pagefile
+/// mapping through two views and DXVK's d3d11.dll; and checks write
+/// watching, top-down allocation and the commit limit. A line per check;
+/// 0 when every one passed.
+///
+/// It writes a 3 MiB file only where the internal volume is ours, for
+/// the reason `long_paths_through_win32` gives; elsewhere it is told not
+/// to and maps what is already there.
+fn virtual_memory_through_win32() {
+    serial_println!("");
+    serial_println!("  ---- the address space, the heap and file mappings, through Win32 ----");
+    const PROGRAM: &str = "MEMTEST.EXE";
+    const NAME: &str = "four gigabytes reserved, pages committed, protected, walked and given back; \
+                        the heap and file mappings";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "MEMTEST.EXE is not on this disk");
+        return;
+    }
+    let ours = vfs::on_internal(|_, _| ()).is_some();
+    let line = if ours { "MEMTEST.EXE" } else { "MEMTEST.EXE --no-write" };
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, line) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 120_000 {
+            check::record(NAME, false, "it did not finish within two minutes");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    let said = serial::log_text().contains("memtest: all ") && serial::log_text().contains(" checks passed");
+    serial_println!("  it ended with {} after {} ms", status, time::ms_since(began));
+    if status == 0 && said {
+        check::record(NAME, true,
+                      "reserve, commit on touch, decommit and release measured in frames; \
+                       VirtualQuery truthful; protection, guard pages, the heap and mappings as Windows has them");
+    } else if (100..=250).contains(&status) {
+        check::record(NAME, false, "a check did not pass - the program's WRONG line says which");
     } else {
         check::record(NAME, false, "it did not finish its checks");
     }

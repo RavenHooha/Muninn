@@ -170,7 +170,7 @@ fn mutex_try(word: &AtomicU32) -> bool {
 }
 
 /// Takes the mutex, or gives up at the deadline. True if it was taken.
-fn mutex_lock(word: &AtomicU32, until: Option<u64>) -> bool {
+pub(crate) fn mutex_lock(word: &AtomicU32, until: Option<u64>) -> bool {
     if mutex_try(word) {
         return true;
     }
@@ -188,7 +188,7 @@ fn mutex_lock(word: &AtomicU32, until: Option<u64>) -> bool {
     }
 }
 
-fn mutex_unlock(word: &AtomicU32) {
+pub(crate) fn mutex_unlock(word: &AtomicU32) {
     if word.swap(0, Ordering::Release) == 2 {
         wake(word.as_ptr() as *const c_void);
     }
