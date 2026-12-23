@@ -1,0 +1,8 @@
+#version 450
+// Step 1: thread ids (S2R) and a store (STG) - no load, no shared memory.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    dst.d[t] = t + 100u;
+}

@@ -1,0 +1,7 @@
+#version 450
+// Step 4: a global atomic (ATOMG): word 0 gets 1 + 2 + ... + 64 = 2080.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+void main() {
+    atomicAdd(dst.d[0], gl_LocalInvocationID.x + 1u);
+}

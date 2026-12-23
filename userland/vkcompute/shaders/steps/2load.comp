@@ -1,0 +1,9 @@
+#version 450
+// Step 2: a load (LDG) as well: dst[t] = src[t] * 2.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std430) readonly buffer Src { uint s[]; } src;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    dst.d[t] = src.s[t] * 2u;
+}

@@ -1,0 +1,13 @@
+#version 450
+// Step 5: four workgroups, the workgroup id, the group count (read from
+// the dispatch's constant buffer) and a push constant:
+// dst[g] = 1000 g + 10 * groups + k, written by thread 0 of each group.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(push_constant) uniform Push { uint k; } pc;
+void main() {
+    if (gl_LocalInvocationID.x == 0u) {
+        uint g = gl_WorkGroupID.x;
+        dst.d[g] = 1000u * g + 10u * gl_NumWorkGroups.x + pc.k;
+    }
+}

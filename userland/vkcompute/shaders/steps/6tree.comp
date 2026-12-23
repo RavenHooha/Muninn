@@ -1,0 +1,20 @@
+#version 450
+// Step 6: the reduction's loop alone - shared memory, a barrier in a
+// loop, branches - with no global load: word 0 gets 0 + 1 + ... + 63.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+shared uint part[64];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    part[t] = t;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            part[t] += part[t + s];
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        dst.d[0] = part[0];
+    }
+}

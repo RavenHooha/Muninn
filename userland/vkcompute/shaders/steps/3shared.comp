@@ -1,0 +1,12 @@
+#version 450
+// Step 3: workgroup memory (STS, LDS) and a barrier: dst[t] = 63 - t, by
+// way of shared memory written by the mirror thread.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+shared uint part[64];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    part[t] = t;
+    barrier();
+    dst.d[t] = part[63u - t];
+}

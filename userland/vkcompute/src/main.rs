@@ -111,6 +111,8 @@ unsafe extern "system" {
     fn vkGetImageSubresourceLayout(d: vk::Device, i: vk::Image, s: *const vk::ImageSubresource,
                                    out: *mut vk::SubresourceLayout);
     fn vkDestroyDevice(d: vk::Device, cb: Cb);
+    fn vkCreateFence(d: vk::Device, info: *const vk::FenceCreateInfo<'_>, cb: Cb, out: *mut vk::Fence) -> vk::Result;
+    fn vkWaitForFences(d: vk::Device, n: u32, fences: *const vk::Fence, all: vk::Bool32, timeout: u64) -> vk::Result;
 }
 
 
@@ -325,13 +327,126 @@ unsafe fn layout(device: vk::Device, bindings: u32, stages: vk::ShaderStageFlags
     (set, pl)
 }
 
-unsafe fn submit(queue: vk::Queue, cmd: vk::CommandBuffer) {
+/// Submit and wait at most two seconds: a grid that faults leaves its
+/// channel dead, and a wait without an end would hold the boot (it did,
+/// 2026-12-23). True when the work finished.
+unsafe fn submit_bounded(device: vk::Device, queue: vk::Queue, cmd: vk::CommandBuffer) -> bool {
     unsafe {
         check(vkEndCommandBuffer(cmd), 60, b"vkEndCommandBuffer");
-        check(vkQueueSubmit(queue, 1, &vk::SubmitInfo {
-            command_buffer_count: 1, p_command_buffers: &cmd, ..Default::default() }, vk::Fence::null()),
-              61, b"vkQueueSubmit");
-        check(vkQueueWaitIdle(queue), 62, b"vkQueueWaitIdle");
+        let mut fence = vk::Fence::null();
+        check(vkCreateFence(device, &vk::FenceCreateInfo::default(), core::ptr::null(), &mut fence),
+              63, b"vkCreateFence");
+        let r = vkQueueSubmit(queue, 1, &vk::SubmitInfo {
+            command_buffer_count: 1, p_command_buffers: &cmd, ..Default::default() }, fence);
+        if r != vk::Result::SUCCESS {
+            say(b"  vkQueueSubmit refused\n");
+            return false;
+        }
+        vkWaitForFences(device, 1, &fence, vk::TRUE, 2_000_000_000) == vk::Result::SUCCESS
+    }
+}
+
+unsafe fn submit(device: vk::Device, queue: vk::Queue, cmd: vk::CommandBuffer) {
+    unsafe {
+        if !submit_bounded(device, queue, cmd) {
+            say(b"  WRONG: the work did not finish in 2 s - the grid faulted or hung (see the firmware's lines above)\n");
+            ExitProcess(5);
+        }
+    }
+}
+
+static STEP_STORE: &[u8] = include_bytes!("../shaders/steps/1store.comp.spv");
+static STEP_LOAD: &[u8] = include_bytes!("../shaders/steps/2load.comp.spv");
+static STEP_SHARED: &[u8] = include_bytes!("../shaders/steps/3shared.comp.spv");
+static STEP_ATOMIC: &[u8] = include_bytes!("../shaders/steps/4atomic.comp.spv");
+static STEP_GROUPS: &[u8] = include_bytes!("../shaders/steps/5groups.comp.spv");
+static STEP_TREE: &[u8] = include_bytes!("../shaders/steps/6tree.comp.spv");
+
+/// One small grid on a device of its own, so a fault in it takes down
+/// only that step's channel and the next step starts clean: binding 0
+/// the destination (sentinels, word 0 zeroed when `zero0`), binding 1
+/// (when `bindings` is 2) a source of words 1, 2, 3..., `push` one push
+/// constant (7) or none. Says each word wanted and got; true when all
+/// came back as worked out.
+unsafe fn step(physical: vk::PhysicalDevice, name: &[u8], spirv: &[u8], bindings: u32, push: bool,
+               groups: u32, zero0: bool, want: &[(usize, u32)]) -> bool {
+    let null = core::ptr::null();
+    say(b"  step ");
+    say(name);
+    say(b"\n");
+    unsafe {
+        let priority = [1.0f32];
+        let qinfo = vk::DeviceQueueCreateInfo {
+            queue_family_index: 0, queue_count: 1, p_queue_priorities: priority.as_ptr(), ..Default::default()
+        };
+        let mut device = vk::Device::null();
+        check(vkCreateDevice(physical, &vk::DeviceCreateInfo {
+            queue_create_info_count: 1, p_queue_create_infos: &qinfo, ..Default::default() }, null, &mut device),
+              70, b"vkCreateDevice (step)");
+        let mut queue = vk::Queue::null();
+        vkGetDeviceQueue(device, 0, 0, &mut queue);
+        let mut pool = vk::CommandPool::null();
+        check(vkCreateCommandPool(device, &vk::CommandPoolCreateInfo::default(), null, &mut pool),
+              71, b"vkCreateCommandPool (step)");
+        let mut cmd = vk::CommandBuffer::null();
+        check(vkAllocateCommandBuffers(device, &vk::CommandBufferAllocateInfo {
+            command_pool: pool, level: vk::CommandBufferLevel::PRIMARY, command_buffer_count: 1,
+            ..Default::default() }, &mut cmd), 72, b"vkAllocateCommandBuffers (step)");
+        let (dst, dst_w) = storage(device, 1024, 73);
+        let (src, src_w) = storage(device, 1024, 77);
+        for i in 0..256 {
+            dst_w.add(i).write_volatile(SENTINEL);
+            src_w.add(i).write_volatile(i as u32 + 1);
+        }
+        if zero0 {
+            dst_w.write_volatile(0);
+        }
+        let (set_layout, pl) = layout(device, bindings, vk::ShaderStageFlags::COMPUTE, if push { 4 } else { 0 }, 81);
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 2 }];
+        let mut dpool = vk::DescriptorPool::null();
+        check(vkCreateDescriptorPool(device, &vk::DescriptorPoolCreateInfo {
+            max_sets: 1, pool_size_count: 1, p_pool_sizes: sizes.as_ptr(), ..Default::default() }, null, &mut dpool),
+              83, b"vkCreateDescriptorPool (step)");
+        let mut set = vk::DescriptorSet::null();
+        check(vkAllocateDescriptorSets(device, &vk::DescriptorSetAllocateInfo {
+            descriptor_pool: dpool, descriptor_set_count: 1, p_set_layouts: &set_layout, ..Default::default() },
+            &mut set), 84, b"vkAllocateDescriptorSets (step)");
+        let infos = [
+            vk::DescriptorBufferInfo { buffer: dst, offset: 0, range: 1024 },
+            vk::DescriptorBufferInfo { buffer: src, offset: 0, range: 1024 },
+        ];
+        let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..bindings).map(|k| vk::WriteDescriptorSet {
+            dst_set: set, dst_binding: k, descriptor_count: 1, descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            p_buffer_info: &infos[k as usize], ..Default::default() }).collect();
+        vkUpdateDescriptorSets(device, bindings, writes.as_ptr(), 0, core::ptr::null());
+        let pipeline = compute_pipeline(device, pl, spirv, 85);
+        check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 87, b"vkBeginCommandBuffer (step)");
+        vkCmdBindPipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::COMPUTE, pl, 0, 1, &set, 0, core::ptr::null());
+        if push {
+            let k = 7u32;
+            vkCmdPushConstants(cmd, pl, vk::ShaderStageFlags::COMPUTE, 0, 4, &k as *const u32 as *const c_void);
+        }
+        vkCmdDispatch(cmd, groups, 1, 1);
+        let done = submit_bounded(device, queue, cmd);
+        let mut right = done;
+        if !done {
+            say(b"    the grid did not finish in 2 s: it faulted or hung - WRONG (the firmware's lines above say how)\n");
+        } else {
+            for &(i, w) in want {
+                let got = dst_w.add(i).read_volatile();
+                say(b"    word ");
+                number(i as u64);
+                say(b": want ");
+                hex(w as u64);
+                say(b" got ");
+                hex(got as u64);
+                say(if got == w { b"\n" } else { b" - WRONG\n" });
+                right &= got == w;
+            }
+        }
+        vkDestroyDevice(device, null);
+        right
     }
 }
 
@@ -364,6 +479,39 @@ pub extern "win64" fn start() -> ! {
         let mut n = 1u32;
         let mut physical = vk::PhysicalDevice::null();
         check(vkEnumeratePhysicalDevices(instance, &mut n, &mut physical), 11, b"vkEnumeratePhysicalDevices");
+        // ---- the steps: one kind of instruction more at a time --------
+        // Each on its own device, so the first that faults names the
+        // instructions at fault and the rest still run.
+        {
+            let mut probe = vk::Device::null();
+            let pr = [1.0f32];
+            let q = vk::DeviceQueueCreateInfo { queue_family_index: 0, queue_count: 1, p_queue_priorities: pr.as_ptr(), ..Default::default() };
+            let r = vkCreateDevice(physical, &vk::DeviceCreateInfo {
+                queue_create_info_count: 1, p_queue_create_infos: &q, ..Default::default() }, null, &mut probe);
+            if r == vk::Result::ERROR_INITIALIZATION_FAILED {
+                say(b"  no device - no card here, or no desktop on it.\n");
+                ExitProcess(3);
+            }
+            check(r, 12, b"vkCreateDevice");
+            vkDestroyDevice(probe, null);
+        }
+        let w64 = |f: &dyn Fn(u32) -> u32| -> Vec<(usize, u32)> { (0..64).map(|t| (t as usize, f(t))).collect() };
+        let mut steps_right = 0u32;
+        let s1 = w64(&|t| t + 100);
+        steps_right += step(physical, b"1: thread ids and a store (S2R, LDC, IMAD.WIDE, STG)", STEP_STORE, 1, false, 1, false, &s1) as u32;
+        let s2 = w64(&|t| (t + 1) * 2);
+        steps_right += step(physical, b"2: a load as well (LDG)", STEP_LOAD, 2, false, 1, false, &s2) as u32;
+        let s3 = w64(&|t| 63 - t);
+        steps_right += step(physical, b"3: workgroup memory and a barrier (STS, BAR, LDS)", STEP_SHARED, 1, false, 1, false, &s3) as u32;
+        steps_right += step(physical, b"4: a global atomic add (ATOMG), 1 + ... + 64", STEP_ATOMIC, 1, false, 1, true, &[(0, 2080)]) as u32;
+        steps_right += step(physical, b"5: four workgroups, the group count, a push constant", STEP_GROUPS, 1, true, 4, false,
+                            &[(0, 47), (1, 1047), (2, 2047), (3, 3047)]) as u32;
+        steps_right += step(physical, b"6: the reduction's tree alone (shared memory, a barrier in a loop)", STEP_TREE, 1, false, 1, false,
+                            &[(0, 2016)]) as u32;
+        say(b"  steps right: ");
+        number(steps_right as u64);
+        say(b" of 6\n");
+
         let priority = [1.0f32];
         let qinfo = vk::DeviceQueueCreateInfo {
             queue_family_index: 0, queue_count: 1, p_queue_priorities: priority.as_ptr(), ..Default::default()
@@ -444,7 +592,7 @@ pub extern "win64" fn start() -> ! {
         let push = [3u32, 256];
         vkCmdPushConstants(cmd, reduce_layout, vk::ShaderStageFlags::COMPUTE, 0, 8, push.as_ptr() as *const c_void);
         vkCmdDispatch(cmd, 4, 1, 1);
-        submit(queue, cmd);
+        submit(device, queue, cmd);
         let mut right = true;
         say(b"  reduce: 4 workgroups x 64 over words 1..=256, scale 3\n");
         right &= word(b"reduce total (atomic add of every word, 32896)", 32896, dst_w.read_volatile());
@@ -563,7 +711,7 @@ pub extern "win64" fn start() -> ! {
         vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::GRAPHICS, pal_layout, 0, 1, &sets[1], 0, core::ptr::null());
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
-        submit(queue, cmd);
+        submit(device, queue, cmd);
 
         say(b"  palette: four threads write colours[i] = (i & 1, i >> 1, i / 4, 1) and pick = 1\n");
         let want_pal: [f32; 16] = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.25, 1.0, 0.0, 1.0, 0.5, 1.0, 1.0, 1.0, 0.75, 1.0];
