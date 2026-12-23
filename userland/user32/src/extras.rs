@@ -101,6 +101,15 @@ pub unsafe extern "win64" fn SetClipboardData(
     }
 }
 
+/// Whether the clipboard holds a format: text (`CF_TEXT`, and
+/// `CF_OEMTEXT`, which are the same bytes here) when something has been
+/// put on it, and nothing else ever - the same answer `GetClipboardData`
+/// gives.
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsClipboardFormatAvailable(format: u32) -> i32 {
+    ((format == 1 || format == 7) && CLIP_LEN.load(Ordering::Relaxed) != 0) as i32
+}
+
 /// A format nobody else will ask for, which is all a private
 /// clipboard format has to be.
 #[unsafe(no_mangle)]
@@ -483,9 +492,35 @@ pub extern "win64" fn LoadImageA(
     (CURSOR_MARK | 3) as Handle
 }
 
+/// The wide forms, with the same answers: the name is not looked at, so
+/// its width changes nothing.
+#[unsafe(no_mangle)]
+pub extern "win64" fn LoadIconW(instance: Handle, name: *const u16) -> Handle {
+    LoadIconA(instance, name as *const u8)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn LoadImageW(
+    instance: Handle, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32,
+) -> Handle {
+    LoadImageA(instance, name as *const u8, kind, cx, cy, flags)
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn DestroyIcon(_icon: Handle) -> i32 {
     1
+}
+
+/// A cursor this library handed out is given back; nothing is held for
+/// it, so there is nothing to free. Anything else is not a cursor.
+#[unsafe(no_mangle)]
+pub extern "win64" fn DestroyCursor(cursor: Handle) -> i32 {
+    const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
+    if cursor as usize & 0xFF00_0000 == CURSOR_MARK && cursor as usize & 0xFF != 0 {
+        return 1;
+    }
+    crate::fail(ERROR_INVALID_CURSOR_HANDLE);
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -625,6 +660,33 @@ pub extern "win64" fn SetForegroundWindow(_window: Handle) -> i32 {
     1
 }
 
+/// Lets another process take the foreground. Every process here may
+/// already - `SetForegroundWindow` refuses nobody - so the permission
+/// asked for is one the process has, and saying so is the truth.
+#[unsafe(no_mangle)]
+pub extern "win64" fn AllowSetForegroundWindow(_process: u32) -> i32 {
+    1
+}
+
+/// A thread's desktop. There are no desktop objects here - one screen,
+/// no window stations, nothing to switch between - so there is no handle
+/// to give, and the call fails rather than invent one.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetThreadDesktop(_thread: u32) -> Handle {
+    crate::fail(crate::ERROR_NOT_SUPPORTED);
+    core::ptr::null_mut()
+}
+
+/// About a desktop or window station. No handle to either exists here
+/// (see above), so whatever is passed is not one.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetUserObjectInformationA(
+    _object: Handle, _index: i32, _into: *mut u8, _size: u32, _needed: *mut u32,
+) -> i32 {
+    crate::fail(crate::ERROR_INVALID_HANDLE);
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetActiveWindow(window: Handle) -> Handle {
     window
@@ -679,15 +741,15 @@ pub extern "win64" fn GetKeyboardLayout(_thread: u32) -> Handle {
     0x0409 as Handle  // US English, which is the only layout here
 }
 
+/// Every key's state, as `GetKeyState` would answer each one (see
+/// `keyboard.rs`): all up, but the left mouse button when it is down.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetKeyboardState(into: *mut u8) -> i32 {
     unsafe {
         if into.is_null() {
             return 0;
         }
-        for i in 0..256 {
-            into.add(i).write_volatile(0);
-        }
+        crate::keyboard::fill_keyboard_state(into);
         1
     }
 }
@@ -1156,11 +1218,27 @@ pub unsafe extern "win64" fn GetScrollInfo(
 /// OK button - and handed to the dialog manager, so a message box is
 /// drawn by the same code that draws everything else and gets focus,
 /// the keyboard and the mouse for free.
+/// Whether a message box's style is one Windows would draw: the buttons
+/// are one of the seven sets (OK up to Cancel/Try Again/Continue). Any
+/// other value fails with ERROR_INVALID_MSGBOX_STYLE before anything is
+/// shown.
+fn style_ok(kind: u32) -> bool {
+    const ERROR_INVALID_MSGBOX_STYLE: u32 = 1438;
+    if kind & 0xF > 6 {
+        crate::fail(ERROR_INVALID_MSGBOX_STYLE);
+        return false;
+    }
+    true
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn MessageBoxA(
-    _parent: Handle, text: *const u8, _caption: *const u8, _kind: u32,
+    _parent: Handle, text: *const u8, _caption: *const u8, kind: u32,
 ) -> i32 {
     unsafe {
+        if !style_ok(kind) {
+            return 0;
+        }
         let mut t = [0u8; 256];
         let mut n = 0;
         if !text.is_null() {
@@ -1177,18 +1255,225 @@ pub unsafe extern "win64" fn MessageBoxA(
     }
 }
 
+/// The wide form: the text narrowed - a character this font cannot draw
+/// becomes a question mark - and the same box shown.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn MessageBoxW(
+    parent: Handle, text: *const u16, _caption: *const u16, kind: u32,
+) -> i32 {
+    unsafe {
+        let mut t = [0u8; 256];
+        let mut n = 0;
+        if !text.is_null() {
+            while n + 1 < t.len() {
+                let c = text.add(n).read_unaligned();
+                if c == 0 {
+                    break;
+                }
+                t[n] = if c < 0x80 { c as u8 } else { b'?' };
+                n += 1;
+            }
+        }
+        MessageBoxA(parent, t.as_ptr(), core::ptr::null(), kind)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn MessageBoxIndirectW(_params: *const u8) -> i32 {
     dialog::message_box(b"")
 }
 
-/// What a program asks about the system's preferences. The two it
-/// usually wants are the work area and whether anything animates;
-/// neither idea exists here, so the answer is "no" rather than a
-/// rectangle that would be wrong.
+// ---- the system's preferences ----------------------------------------
+//
+// `SystemParametersInfo` answers for the settings a user changes in the
+// control panel. The ones answered here are those this system has a
+// true value for: the work area is the screen (nothing reserves a strip
+// of it, as `GetMonitorInfo` says too), the accessibility features -
+// Sticky Keys, Toggle Keys, Filter Keys, high contrast - do not exist,
+// nothing animates, there is no screen saver, and the mouse and wheel
+// settings are the defaults because nothing here changes them. Asking
+// to turn a feature off that does not exist succeeds, since off is what
+// it is; asking to turn one on fails with ERROR_NOT_SUPPORTED. An
+// action this library does not know fails with ERROR_INVALID_SPI_VALUE,
+// which is Windows' own answer for an action it does not know.
+
+const SPI_GETSCREENSAVEACTIVE: u32 = 0x0010;
+const SPI_SETSCREENSAVEACTIVE: u32 = 0x0011;
+const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
+const SPI_GETWORKAREA: u32 = 0x0030;
+const SPI_GETFILTERKEYS: u32 = 0x0032;
+const SPI_SETFILTERKEYS: u32 = 0x0033;
+const SPI_GETTOGGLEKEYS: u32 = 0x0034;
+const SPI_SETTOGGLEKEYS: u32 = 0x0035;
+const SPI_GETSTICKYKEYS: u32 = 0x003A;
+const SPI_SETSTICKYKEYS: u32 = 0x003B;
+const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+const SPI_GETANIMATION: u32 = 0x0048;
+const SPI_GETMOUSEHOVERWIDTH: u32 = 0x0062;
+const SPI_GETMOUSEHOVERHEIGHT: u32 = 0x0064;
+const SPI_GETMOUSEHOVERTIME: u32 = 0x0066;
+const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
+const SPI_GETWHEELSCROLLCHARS: u32 = 0x006C;
+const SPI_GETMOUSESPEED: u32 = 0x0070;
+const SPI_GETSCREENSAVERRUNNING: u32 = 0x0072;
+const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+
+const ERROR_INVALID_SPI_VALUE: u32 = 1439;
+
+/// The bits of each accessibility structure's `dwFlags` that mean the
+/// feature, or its shortcut, is on: STICKYKEYSON/HOTKEYACTIVE and their
+/// FILTERKEYS and TOGGLEKEYS twins, which use the same two bits.
+const FEATURE_ON: u32 = 0x0000_0001 | 0x0000_0004;
+
+unsafe fn put_u32(at: *mut u8, offset: usize, v: u32) {
+    unsafe { (at.add(offset) as *mut u32).write_unaligned(v) }
+}
+
+/// `NONCLIENTMETRICS`, at either width: the metrics the window frame is
+/// drawn with, and five fonts. The sizes come from `GetSystemMetrics`,
+/// so the two agree - a border of one, scroll bars of sixteen, and no
+/// caption or menu bar, because a window here has neither. Each font is
+/// the default font (no face name, no height: whatever the system
+/// draws with), described as what it is - fixed pitch, normal weight.
+unsafe fn nonclient_metrics(into: *mut u8, wide: bool) -> bool {
+    unsafe {
+        let size = (into as *const u32).read_unaligned();
+        let (full, font) = if wide { (504u32, 92usize) } else { (344u32, 60usize) };
+        // The structure grew by its last field in Vista; both sizes are
+        // still in use and both are answered.
+        if size != full && size != full - 4 {
+            return false;
+        }
+        for i in 4..size as usize {
+            into.add(i).write(0);
+        }
+        let put_font = |at: usize| {
+            put_u32(into, at + 16, 400);       // lfWeight
+            into.add(at + 27).write(0x31);     // lfPitchAndFamily: FIXED_PITCH | FF_MODERN
+        };
+        put_u32(into, 4, GetSystemMetrics(5) as u32);    // iBorderWidth
+        put_u32(into, 8, GetSystemMetrics(2) as u32);    // iScrollWidth
+        put_u32(into, 12, GetSystemMetrics(3) as u32);   // iScrollHeight
+        put_u32(into, 16, GetSystemMetrics(30) as u32);  // iCaptionWidth
+        put_u32(into, 20, GetSystemMetrics(31) as u32);  // iCaptionHeight
+        let mut at = 24;
+        put_font(at);                                    // lfCaptionFont
+        at += font;
+        put_u32(into, at, GetSystemMetrics(52) as u32);  // iSmCaptionWidth
+        put_u32(into, at + 4, GetSystemMetrics(53) as u32);
+        at += 8;
+        put_font(at);                                    // lfSmCaptionFont
+        at += font;
+        put_u32(into, at, GetSystemMetrics(54) as u32);  // iMenuWidth
+        put_u32(into, at + 4, GetSystemMetrics(55) as u32);
+        at += 8;
+        for _ in 0..3 {                                  // menu, status, message
+            put_font(at);
+            at += font;
+        }
+        if size == full {
+            put_u32(into, at, GetSystemMetrics(92) as u32);  // iPaddedBorderWidth
+        }
+        true
+    }
+}
+
+/// The two widths share everything but `NONCLIENTMETRICS`, whose fonts
+/// carry their face names in characters of the caller's width.
+unsafe fn parameters(action: u32, param: u32, data: *mut u8, wide: bool) -> i32 {
+    unsafe {
+        let needs_data = !matches!(action, SPI_SETSCREENSAVEACTIVE);
+        if needs_data && data.is_null() {
+            crate::fail(crate::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let refuse = |code: u32| {
+            crate::fail(code);
+            0
+        };
+        match action {
+            SPI_GETWORKAREA => {
+                for (n, v) in [0, 0, GetSystemMetrics(0), GetSystemMetrics(1)].iter().enumerate() {
+                    put_u32(data, 4 * n, *v as u32);
+                }
+                1
+            }
+            SPI_GETSTICKYKEYS | SPI_GETTOGGLEKEYS | SPI_GETFILTERKEYS
+            | SPI_SETSTICKYKEYS | SPI_SETTOGGLEKEYS | SPI_SETFILTERKEYS => {
+                // STICKYKEYS and TOGGLEKEYS are cbSize and dwFlags;
+                // FILTERKEYS adds four timings.
+                let want = if matches!(action, SPI_GETFILTERKEYS | SPI_SETFILTERKEYS) { 24 } else { 8 };
+                if (data as *const u32).read_unaligned() != want {
+                    return refuse(crate::ERROR_INVALID_PARAMETER);
+                }
+                let flags = (data.add(4) as *const u32).read_unaligned();
+                if matches!(action, SPI_SETSTICKYKEYS | SPI_SETTOGGLEKEYS | SPI_SETFILTERKEYS) {
+                    return if flags & FEATURE_ON == 0 { 1 } else { refuse(crate::ERROR_NOT_SUPPORTED) };
+                }
+                for i in (4..want as usize).step_by(4) {
+                    put_u32(data, i, 0);
+                }
+                1
+            }
+            SPI_GETHIGHCONTRAST => {
+                // cbSize, dwFlags, lpszDefaultScheme: sixteen bytes on x64.
+                if (data as *const u32).read_unaligned() != 16 {
+                    return refuse(crate::ERROR_INVALID_PARAMETER);
+                }
+                put_u32(data, 4, 0);
+                (data.add(8) as *mut usize).write_unaligned(0);
+                1
+            }
+            SPI_GETANIMATION => {
+                if (data as *const u32).read_unaligned() != 8 {
+                    return refuse(crate::ERROR_INVALID_PARAMETER);
+                }
+                put_u32(data, 4, 0);
+                1
+            }
+            SPI_GETNONCLIENTMETRICS => {
+                if nonclient_metrics(data, wide) { 1 } else { refuse(crate::ERROR_INVALID_PARAMETER) }
+            }
+            SPI_GETSCREENSAVEACTIVE | SPI_GETSCREENSAVERRUNNING | SPI_GETCLIENTAREAANIMATION => {
+                put_u32(data, 0, 0);
+                1
+            }
+            SPI_SETSCREENSAVEACTIVE => {
+                if param == 0 { 1 } else { refuse(crate::ERROR_NOT_SUPPORTED) }
+            }
+            SPI_GETMOUSESPEED => {
+                // The middle of 1 to 20: the pointer moves as the mouse
+                // does, unscaled.
+                put_u32(data, 0, 10);
+                1
+            }
+            SPI_GETWHEELSCROLLLINES | SPI_GETWHEELSCROLLCHARS => {
+                put_u32(data, 0, 3);
+                1
+            }
+            SPI_GETMOUSEHOVERTIME => {
+                put_u32(data, 0, crate::input::HOVER_DEFAULT_MS);
+                1
+            }
+            SPI_GETMOUSEHOVERWIDTH | SPI_GETMOUSEHOVERHEIGHT => {
+                put_u32(data, 0, 4);
+                1
+            }
+            _ => refuse(ERROR_INVALID_SPI_VALUE),
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "win64" fn SystemParametersInfoA(
-    _action: u32, _param: u32, _data: *mut u8, _flags: u32,
+pub unsafe extern "win64" fn SystemParametersInfoA(
+    action: u32, param: u32, data: *mut u8, _flags: u32,
 ) -> i32 {
-    0
+    unsafe { parameters(action, param, data, false) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SystemParametersInfoW(
+    action: u32, param: u32, data: *mut u8, _flags: u32,
+) -> i32 {
+    unsafe { parameters(action, param, data, true) }
 }

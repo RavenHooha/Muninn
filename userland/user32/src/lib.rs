@@ -31,7 +31,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 mod dialog;
 mod display;
+mod dpi;
 mod extras;
+mod input;
+mod keyboard;
 mod resource;
 
 /// The compiler emits calls to these when a structure is copied or
@@ -102,7 +105,24 @@ unsafe extern "system" {
         overlapped: *mut core::ffi::c_void,
     ) -> i32;
     fn ExitProcess(code: u32) -> !;
+    fn SetLastError(code: u32);
 }
+
+/// Says why a call failed, the way every Windows function does: the
+/// code goes where `GetLastError` reads it, and the caller's return
+/// value carries the failure itself.
+pub(crate) fn fail(code: u32) {
+    unsafe { SetLastError(code) }
+}
+
+pub(crate) const ERROR_INVALID_HANDLE: u32 = 6;
+pub(crate) const ERROR_NOT_SUPPORTED: u32 = 50;
+pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
+pub(crate) const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+pub(crate) const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
+const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
+const ERROR_CLASS_HAS_WINDOWS: u32 = 1412;
 
 // `FillRect` is a `user32` call that does `gdi32` work, which is where
 // Windows draws the line too - the brush is a GDI object and the
@@ -171,7 +191,11 @@ pub(crate) const WINDOW_MARK: usize = 0x1300_0000;
 // rest of `WNDCLASS` - the cursor, the icon, the background brush - has
 // nothing here to act on and is ignored.
 
-const MAX_CLASSES: usize = 8;
+/// How many classes a process may have registered at once. Eight was
+/// enough for the first programs; a game engine registers several of its
+/// own beside the ones its libraries register, and a class that did not
+/// fit is now a window that cannot be made (see `CreateWindowExA`).
+const MAX_CLASSES: usize = 32;
 static mut CLASS_NAMES: [[u8; 32]; MAX_CLASSES] = [[0; 32]; MAX_CLASSES];
 static mut CLASS_PROCS: [usize; MAX_CLASSES] = [0; MAX_CLASSES];
 static CLASS_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -194,54 +218,123 @@ pub struct WndClassA {
 
 unsafe fn remember_class(name: *const u8, proc_: usize) -> u16 {
     unsafe {
+        if proc_ == 0 {
+            return 0;
+        }
+        // A place a class was unregistered from is used again before the
+        // table grows, so a program that registers and unregisters the
+        // same class over and over does not run out.
         let count = CLASS_COUNT.load(Ordering::Relaxed);
-        if count >= MAX_CLASSES || proc_ == 0 {
+        let mut at = count;
+        for i in 0..count {
+            if (&raw const CLASS_PROCS as *const usize).add(i).read() == 0 {
+                at = i;
+                break;
+            }
+        }
+        if at >= MAX_CLASSES {
             return 0;
         }
         let names = &raw mut CLASS_NAMES as *mut [u8; 32];
-        let slot = names.add(count) as *mut u8;
+        let slot = names.add(at) as *mut u8;
         let mut i = 0usize;
         while i < 31 && !name.is_null() && *name.add(i) != 0 {
             slot.add(i).write(*name.add(i));
             i += 1;
         }
         slot.add(i).write(0);
-        (&raw mut CLASS_PROCS as *mut usize).add(count).write(proc_);
-        CLASS_COUNT.store(count + 1, Ordering::Relaxed);
+        (&raw mut CLASS_PROCS as *mut usize).add(at).write(proc_);
+        if at == count {
+            CLASS_COUNT.store(count + 1, Ordering::Relaxed);
+        }
         // A class atom is any non-zero number that identifies the class.
-        (count + 1) as u16
+        (at + 1) as u16
     }
 }
 
-pub(crate) unsafe fn find_class(name: *const u8) -> usize {
+/// Where a registered class is kept, by name or by atom. None for a
+/// class nobody registered, or one that has been unregistered.
+unsafe fn class_slot(name: *const u8) -> Option<usize> {
     unsafe {
         // A class may be named by its atom rather than its string: the
         // value `RegisterClass` returned, passed as a pointer with
         // nothing but a small number in it. Both forms are in use and a
         // program picks whichever it kept.
         let as_atom = name as usize;
-        if as_atom != 0 && as_atom <= MAX_CLASSES {
-            return (&raw const CLASS_PROCS as *const usize)
-                .add(as_atom - 1)
-                .read();
+        if as_atom <= 0xFFFF {
+            if as_atom == 0 || as_atom > MAX_CLASSES {
+                return None;
+            }
+            let proc_ = (&raw const CLASS_PROCS as *const usize).add(as_atom - 1).read();
+            return if proc_ != 0 { Some(as_atom - 1) } else { None };
         }
         let names = &raw const CLASS_NAMES as *const [u8; 32];
         for i in 0..CLASS_COUNT.load(Ordering::Relaxed) {
+            if (&raw const CLASS_PROCS as *const usize).add(i).read() == 0 {
+                continue;
+            }
+            // Compared without regard to case, as Windows compares
+            // class names.
             let stored = names.add(i) as *const u8;
             let mut k = 0usize;
             loop {
                 let a = *stored.add(k);
-                let b = if name.is_null() { 0 } else { *name.add(k) };
-                if a != b {
+                let b = *name.add(k);
+                if a == 0 {
+                    // The table keeps 31 characters; a longer name is
+                    // the class whose first 31 they are.
+                    if b == 0 || k == 31 {
+                        return Some(i);
+                    }
                     break;
                 }
-                if a == 0 {
-                    return (&raw const CLASS_PROCS as *const usize).add(i).read();
+                if !a.eq_ignore_ascii_case(&b) {
+                    break;
                 }
                 k += 1;
             }
         }
-        0
+        None
+    }
+}
+
+/// The classes Windows registers for every process before it runs, and
+/// the common controls `comctl32` registers (which here are the dialog
+/// manager's, there before any program runs - see `comctl32`), by name,
+/// compared without regard to case as class names are. A window of one
+/// of these is made even though nothing here registered it: the
+/// controls of a dialog are drawn by the dialog manager, and a top-level
+/// window of such a class gets no procedure of its own, as before.
+unsafe fn system_class(name: *const u8) -> bool {
+    const SYSTEM: [&[u8]; 33] = [
+        b"BUTTON", b"COMBOBOX", b"EDIT", b"LISTBOX", b"MDICLIENT",
+        b"SCROLLBAR", b"STATIC", b"COMBOLBOX", b"DDEMLEVENT", b"MESSAGE",
+        b"#32768", b"#32769", b"#32770", b"#32772",
+        b"TOOLBARWINDOW32", b"REBARWINDOW32", b"TOOLTIPS_CLASS32",
+        b"MSCTLS_STATUSBAR32", b"MSCTLS_TRACKBAR32", b"MSCTLS_UPDOWN32",
+        b"MSCTLS_PROGRESS32", b"MSCTLS_HOTKEY32", b"SYSHEADER32",
+        b"SYSLISTVIEW32", b"SYSTREEVIEW32", b"COMBOBOXEX32",
+        b"SYSTABCONTROL32", b"SYSANIMATE32", b"SYSMONTHCAL32",
+        b"SYSDATETIMEPICK32", b"SYSIPADDRESS32", b"SYSPAGER", b"SYSLINK",
+    ];
+    unsafe {
+        let as_atom = name as usize;
+        if as_atom <= 0xFFFF {
+            // An atom no `RegisterClass` here handed out is one of the
+            // system's own (the dialog class is 0x8002, for one).
+            return as_atom > MAX_CLASSES;
+        }
+        'names: for want in SYSTEM {
+            for (i, &w) in want.iter().enumerate() {
+                if (*name.add(i)).to_ascii_uppercase() != w {
+                    continue 'names;
+                }
+            }
+            if *name.add(want.len()) == 0 {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -318,13 +411,74 @@ pub unsafe extern "win64" fn RegisterClassExW(class: *const c_void) -> u16 {
     }
 }
 
+/// Takes a class out of the table, after which a window of it cannot be
+/// made. Refused, as on Windows, while a window of the class still
+/// exists, and for a class that is not registered. The instance is not
+/// compared: this table has one namespace per process, which is what a
+/// program that registers a class under its own module sees anyway.
 #[unsafe(no_mangle)]
-pub extern "win64" fn UnregisterClassA(_name: *const u8, _instance: Handle) -> i32 { 1 }
+pub unsafe extern "win64" fn UnregisterClassA(name: *const u8, _instance: Handle) -> i32 {
+    unsafe {
+        if name.is_null() {
+            fail(ERROR_CLASS_DOES_NOT_EXIST);
+            return 0;
+        }
+        let Some(slot) = class_slot(name) else {
+            fail(ERROR_CLASS_DOES_NOT_EXIST);
+            return 0;
+        };
+        for i in 0..MAX_WINDOWS {
+            if (&raw const WINDOW_CLASS as *const usize).add(i).read() == slot + 1 {
+                fail(ERROR_CLASS_HAS_WINDOWS);
+                return 0;
+            }
+        }
+        (&raw mut CLASS_PROCS as *mut usize).add(slot).write(0);
+        (&raw mut CLASS_NAMES as *mut [u8; 32]).add(slot).write([0; 32]);
+        1
+    }
+}
+
+/// The wide form, narrowed the way `RegisterClassW` narrows the name it
+/// keeps, so the two find the same class.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn UnregisterClassW(name: *const u16, instance: Handle) -> i32 {
+    unsafe {
+        if (name as usize) <= 0xFFFF {
+            return UnregisterClassA(name as *const u8, instance);
+        }
+        let narrow = narrow_name(name);
+        UnregisterClassA(narrow.as_ptr(), instance)
+    }
+}
+
+/// A class name in UTF-16 as the table keeps it: ASCII, at most 31
+/// characters, anything else a question mark.
+pub(crate) unsafe fn narrow_name(wide: *const u16) -> [u8; 32] {
+    unsafe {
+        let mut narrow = [0u8; 32];
+        let mut n = 0;
+        while n < 31 {
+            let c = wide.add(n).read_unaligned();
+            if c == 0 {
+                break;
+            }
+            narrow[n] = if c < 0x80 { c as u8 } else { b'?' };
+            n += 1;
+        }
+        narrow
+    }
+}
 
 // ---- windows ---------------------------------------------------------
 
 pub(crate) const MAX_WINDOWS: usize = 8;
 pub(crate) static mut WINDOW_PROCS: [usize; MAX_WINDOWS] = [0; MAX_WINDOWS];
+
+/// Which class each window was made from, as its place in the class
+/// table plus one (zero for a system class or no window), so a class
+/// with windows still made from it is not unregistered under them.
+static mut WINDOW_CLASS: [usize; MAX_WINDOWS] = [0; MAX_WINDOWS];
 
 /// Whether each window has been asked to paint and has not yet. Set when
 /// the window appears and by `InvalidateRect`; cleared by `EndPaint`.
@@ -359,6 +513,14 @@ pub unsafe extern "win64" fn CreateWindowExA(
         }
         say(&[b"window of class ", cstr(class_name), b" ", b"x"],
             &[i64::MIN, i64::MIN, width as i64, height as i64]);
+        // The class has to exist, as on Windows: a name nobody
+        // registered - or one unregistered since - makes no window. The
+        // system's own classes are made without a registration here.
+        let slot = if class_name.is_null() { None } else { class_slot(class_name) };
+        if slot.is_none() && (class_name.is_null() || !system_class(class_name)) {
+            fail(ERROR_CANNOT_FIND_WND_CLASS);
+            return core::ptr::null_mut();
+        }
         // `CW_USEDEFAULT` is 0x80000000, which as a signed integer is
         // the most negative one there is - and it means "you decide".
         // Written as a cast rather than a negated literal, because the
@@ -390,10 +552,16 @@ pub unsafe extern "win64" fn CreateWindowExA(
         // given a message with a window in it and has to find the right
         // one, and two windows of different classes have different
         // procedures.
-        let found = find_class(class_name);
+        let found = match slot {
+            Some(i) => (&raw const CLASS_PROCS as *const usize).add(i).read(),
+            None => 0,
+        };
         (&raw mut WINDOW_PROCS as *mut usize)
             .add(handle as usize)
             .write(found);
+        (&raw mut WINDOW_CLASS as *mut usize)
+            .add(handle as usize)
+            .write(slot.map_or(0, |i| i + 1));
         (&raw mut WINDOW_DIRTY as *mut bool)
             .add(handle as usize)
             .write(true);
@@ -431,18 +599,9 @@ pub unsafe extern "win64" fn RegisterClassW(class: *const WndClassA) -> u16 {
         // narrows the name it looks up the same way. An atom - a small
         // number where the pointer would be - passes through as it is.
         let mut copy = class.read();
-        let mut narrow = [0u8; 32];
+        let narrow;
         if (copy.class_name as usize) > 0xFFFF {
-            let wide = copy.class_name as *const u16;
-            let mut n = 0;
-            while n < 31 {
-                let c = wide.add(n).read_unaligned();
-                if c == 0 {
-                    break;
-                }
-                narrow[n] = if c < 0x80 { c as u8 } else { b'?' };
-                n += 1;
-            }
+            narrow = narrow_name(copy.class_name as *const u16);
             copy.class_name = narrow.as_ptr();
         }
         RegisterClassA(&copy)
@@ -457,18 +616,15 @@ pub unsafe extern "win64" fn CreateWindowExW(
 ) -> Handle {
     unsafe {
         // Narrowed a character at a time, which is enough for a class
-        // name - those are ASCII in every program that has one.
-        let mut narrow = [0u8; 32];
-        if !class_name.is_null() && (class_name as usize) > MAX_CLASSES {
-            let mut i = 0usize;
-            while i < 31 && *class_name.add(i) != 0 {
-                narrow[i] = *class_name.add(i) as u8;
-                i += 1;
-            }
-        }
-        let name = if (class_name as usize) <= MAX_CLASSES {
+        // name - those are ASCII in every program that has one. Anything
+        // that fits in sixteen bits is an atom, not a pointer: the
+        // system's own atoms are larger than any handed out here, and
+        // one of those was read as a string once.
+        let narrow;
+        let name = if (class_name as usize) <= 0xFFFF {
             class_name as *const u8
         } else {
+            narrow = narrow_name(class_name);
             narrow.as_ptr()
         };
         CreateWindowExA(extended, name, core::ptr::null(), style, x, y, width,
@@ -601,8 +757,10 @@ pub unsafe extern "win64" fn DestroyWindow(window: Handle) -> i32 {
         let proc_ = (&raw const WINDOW_PROCS as *const usize).add(i).read();
         say(&[b"window ", b" destroyed"], &[i as i64]);
         (&raw mut WINDOW_PROCS as *mut usize).add(i).write(0);
+        (&raw mut WINDOW_CLASS as *mut usize).add(i).write(0);
         (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(false);
         clear_active(i);
+        input::window_gone(window);
         if proc_ != 0 {
             let f: extern "win64" fn(Handle, u32, usize, isize) -> isize =
                 core::mem::transmute(proc_);
@@ -867,7 +1025,7 @@ pub(crate) fn clear_active(i: usize) {
 
 /// Which window a key or click is for: the one the kernel named (its
 /// handle plus one), or the active one, or the first with a procedure.
-fn input_window(named: u64) -> Handle {
+pub(crate) fn input_window(named: u64) -> Handle {
     let named = named as usize;
     if named != 0 && named - 1 < MAX_WINDOWS {
         return (WINDOW_MARK | (named - 1)) as Handle;
@@ -887,6 +1045,12 @@ fn input_window(named: u64) -> Handle {
 /// What the pointer was doing last time anybody asked.
 static POINTER_WAS: AtomicU64 = AtomicU64::new(0);
 
+/// The pointer as the program has last been told of it - the state a
+/// message-driven question like `GetKeyState` answers from.
+pub(crate) fn pointer_was() -> u64 {
+    POINTER_WAS.load(Ordering::Relaxed)
+}
+
 /// Turns the pointer's state into the events a program expects.
 ///
 /// The kernel keeps a state because that is what a pointer is; a
@@ -899,6 +1063,11 @@ pub(crate) unsafe fn mouse_message(msg: *mut Msg) -> bool {
         const HERE: u64 = 1 << 63;
         let now = muninn_mouse();
         let was = POINTER_WAS.swap(now, Ordering::Relaxed);
+        // What the change means beyond the classic messages: a leave or
+        // a hover a window asked to hear about, and a raw-input record
+        // for a program that registered for the mouse. Those are queued
+        // and come out of the next poll.
+        input::pointer_changed(was, now);
         if now & HERE == 0 {
             return false;
         }
@@ -916,6 +1085,11 @@ pub(crate) unsafe fn mouse_message(msg: *mut Msg) -> bool {
         } else {
             return false;
         };
+        // A program that registered the mouse with RIDEV_NOLEGACY hears
+        // it only as raw input, which `pointer_changed` has queued.
+        if input::mouse_without_legacy() {
+            return false;
+        }
         (*msg).message = message;
         (*msg).wparam = if down { 1 } else { 0 };
         // The position goes where Windows puts it: y in the high half
@@ -941,6 +1115,77 @@ static mut PENDING: Msg = Msg {
     time: 0, x: 0, y: 0, private: 0,
 };
 
+/// Messages this library made for itself to deliver, in order: raw
+/// input, the leave and hover notifications a window asked for, and the
+/// character a key's raw records are wrapped around. Small and bounded,
+/// because each comes from something the user did and a program that
+/// stops reading must not make it grow.
+const QUEUE_MAX: usize = 64;
+static mut QUEUE: [Msg; QUEUE_MAX] = [Msg {
+    window: core::ptr::null_mut(), message: 0, wparam: 0, lparam: 0,
+    time: 0, x: 0, y: 0, private: 0,
+}; QUEUE_MAX];
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many more messages the queue can take.
+pub(crate) fn queue_room() -> usize {
+    QUEUE_MAX - QUEUED.load(Ordering::Relaxed)
+}
+
+/// Adds a message at the back. False when the queue is full.
+pub(crate) fn post(window: Handle, message: u32, wparam: usize, lparam: isize) -> bool {
+    let n = QUEUED.load(Ordering::Relaxed);
+    if n >= QUEUE_MAX {
+        return false;
+    }
+    unsafe {
+        (&raw mut QUEUE as *mut Msg).add(n).write(Msg {
+            window, message, wparam, lparam,
+            time: extras::ticks(), x: 0, y: 0, private: 0,
+        });
+    }
+    QUEUED.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// The first queued message that `want` accepts, taken out of the queue.
+pub(crate) fn take_queued_where(want: impl Fn(&Msg) -> bool) -> Option<Msg> {
+    let n = QUEUED.load(Ordering::Relaxed);
+    unsafe {
+        let q = &raw mut QUEUE as *mut Msg;
+        for i in 0..n {
+            let m = q.add(i).read();
+            if want(&m) {
+                for k in i..n - 1 {
+                    q.add(k).write(q.add(k + 1).read());
+                }
+                QUEUED.store(n - 1, Ordering::Relaxed);
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+/// The first queued message that `want` accepts, left where it is.
+pub(crate) fn peek_queued_where(want: impl Fn(&Msg) -> bool) -> Option<Msg> {
+    let n = QUEUED.load(Ordering::Relaxed);
+    unsafe {
+        let q = &raw const QUEUE as *const Msg;
+        (0..n).map(|i| q.add(i).read()).find(|m| want(m))
+    }
+}
+
+unsafe fn take_queued(msg: *mut Msg) -> bool {
+    match take_queued_where(|_| true) {
+        Some(m) => {
+            unsafe { msg.write(m) };
+            true
+        }
+        None => false,
+    }
+}
+
 unsafe fn next_message(msg: *mut Msg) -> bool {
     unsafe {
         if PENDING_IS {
@@ -953,6 +1198,10 @@ unsafe fn next_message(msg: *mut Msg) -> bool {
         if QUITTING.load(Ordering::Relaxed) {
             (*msg).message = WM_QUIT;
             (*msg).wparam = QUIT_CODE.load(Ordering::Relaxed) as usize;
+            return true;
+        }
+
+        if take_queued(msg) {
             return true;
         }
 
@@ -978,6 +1227,14 @@ unsafe fn next_message(msg: *mut Msg) -> bool {
             (*msg).message = WM_CHAR;
             (*msg).wparam = code as usize;
             (*msg).lparam = 1;
+            // A program that registered the keyboard for raw input gets
+            // the key's records around the character, queued in the
+            // order they would have happened.
+            let legacy = msg.read();
+            if input::keyboard_char(code, legacy) && take_queued(msg) {
+                return true;
+            }
+            msg.write(legacy);
             return true;
         }
 
@@ -986,6 +1243,11 @@ unsafe fn next_message(msg: *mut Msg) -> bool {
         // window is dirty, and putting it first would starve
         // everything else.
         if mouse_message(msg) {
+            return true;
+        }
+        // A pointer change can have queued something without producing a
+        // classic message of its own: a leave, or raw input alone.
+        if take_queued(msg) {
             return true;
         }
 
@@ -1232,6 +1494,145 @@ pub unsafe extern "win64" fn SendMessageA(
         };
         DispatchMessageA(&msg)
     }
+}
+
+/// The wide form. A window procedure here is not marked narrow or wide,
+/// so a message to a program's own window goes to it exactly as sent.
+/// A control, or a dialog's window, keeps its text narrow, so the
+/// messages that carry text are converted on the way: the string a
+/// program hands in is narrowed, and the one it asks for is widened
+/// into its buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SendMessageW(
+    window: Handle, message: u32, wparam: usize, lparam: isize,
+) -> isize {
+    unsafe {
+        if dialog::control_index(window).is_some()
+            || dialog::dialog_of_window(window).is_some()
+        {
+            return dialog::send_wide(window, message, wparam, lparam);
+        }
+        SendMessageA(window, message, wparam, lparam)
+    }
+}
+
+/// A send that gives up after a time. A window here belongs to this
+/// process and its procedure is called on this thread, so a send cannot
+/// wait on anyone: it is `SendMessage`, with the result stored where the
+/// caller asked. `HWND_BROADCAST` goes to every top-level window, which
+/// here means every window this process has. A handle that is not a
+/// window fails as Windows fails it.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SendMessageTimeoutA(
+    window: Handle, message: u32, wparam: usize, lparam: isize,
+    _flags: u32, _timeout: u32, result: *mut usize,
+) -> isize {
+    const HWND_BROADCAST: usize = 0xFFFF;
+    unsafe {
+        if window as usize == HWND_BROADCAST {
+            for i in 0..MAX_WINDOWS {
+                if (&raw const WINDOW_PROCS as *const usize).add(i).read() != 0 {
+                    SendMessageA((WINDOW_MARK | i) as Handle, message, wparam, lparam);
+                }
+            }
+            if !result.is_null() {
+                result.write_unaligned(0);
+            }
+            return 1;
+        }
+        if dialog::IsWindow(window) == 0 {
+            fail(ERROR_INVALID_WINDOW_HANDLE);
+            return 0;
+        }
+        let answer = SendMessageA(window, message, wparam, lparam);
+        if !result.is_null() {
+            result.write_unaligned(answer as usize);
+        }
+        1
+    }
+}
+
+/// Marks a window as painted without painting it, which is what a
+/// program that draws some other way - a game through Direct3D - says
+/// in answer to WM_PAINT so it is not asked again.
+///
+/// The paint owed is kept as one flag per window, not a region, so only
+/// a rectangle covering the whole client area (or none, which means all
+/// of it) settles it; part of a window leaves the window still owed a
+/// paint, which is true. No window at all asks Windows to invalidate
+/// and redraw every window, and that is what happens.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ValidateRect(window: Handle, rect: *const Rect) -> i32 {
+    unsafe {
+        if window.is_null() {
+            for i in 0..MAX_WINDOWS {
+                if (&raw const WINDOW_PROCS as *const usize).add(i).read() != 0 {
+                    (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(true);
+                }
+            }
+            return 1;
+        }
+        let Some(i) = window_index(window) else {
+            fail(ERROR_INVALID_WINDOW_HANDLE);
+            return 0;
+        };
+        if !rect.is_null() {
+            let mut client = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            GetClientRect(window, &mut client);
+            let r = &*rect;
+            if r.left > 0 || r.top > 0 || r.right < client.right || r.bottom < client.bottom {
+                return 1;
+            }
+        }
+        (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(false);
+        1
+    }
+}
+
+/// The window this process last activated by showing it, or none. The
+/// same window input goes to when the kernel does not name one.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetActiveWindow() -> Handle {
+    let active = ACTIVE.load(Ordering::Relaxed);
+    if active != 0 && active - 1 < MAX_WINDOWS {
+        (WINDOW_MARK | (active - 1)) as Handle
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
+/// The extra value a device driver or `SendInput` attached to the last
+/// input message. Nothing here attaches one, so it is zero, which is
+/// what Windows gives for input that came from a plain keyboard or
+/// mouse.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetMessageExtraInfo() -> isize {
+    0
+}
+
+/// `WNDENUMPROC`: a window and the caller's value; FALSE stops.
+pub type WndEnumProc = extern "win64" fn(Handle, isize) -> i32;
+
+/// Calls the program back for each top-level window it can see, which
+/// on this system means its own: the kernel does not tell one process
+/// about another's windows (`FindWindowA` finds none either). Both the
+/// windows it made and its dialogs are top-level. Stops when the
+/// callback returns FALSE, and returns FALSE then, as Windows does.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn EnumWindows(callback: Option<WndEnumProc>, data: isize) -> i32 {
+    let Some(callback) = callback else {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    for i in 0..MAX_WINDOWS {
+        let window = (WINDOW_MARK | i) as Handle;
+        let ours = unsafe { (&raw const WINDOW_PROCS as *const usize).add(i).read() } != 0
+            || dialog::dialog_of_window(window).is_some();
+        if ours && callback(window, data) == 0 {
+            return 0;
+        }
+    }
+    1
 }
 
 /// Waits for a message or a handle. The handles cannot be signalled

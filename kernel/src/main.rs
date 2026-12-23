@@ -4727,6 +4727,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_stack_walk();
     imports_by_number_and_imports_nobody_has();
     long_paths_through_win32();
+    what_a_unity_player_imports();
     virtual_memory_through_win32();
     catching_an_exception();
     catching_a_throw();
@@ -7464,6 +7465,56 @@ fn long_paths_through_win32() {
                        every error what Windows gives");
     } else if (100..=250).contains(&status) {
         check::record(NAME, false, "a check did not pass - the program's MISMATCH line says which");
+    } else {
+        check::record(NAME, false, "it did not finish its checks");
+    }
+}
+
+/// The functions a Unity player imports that Muninn lacked, called.
+///
+/// `APITEST.EXE` calls each one with known inputs and checks the answer
+/// against a value worked out by hand - a date converted both ways, a
+/// version compared, a locale read, a list pushed and popped, a timer
+/// waited on, a window's DPI asked - or, where the honest answer is a
+/// refusal, that the refusal is the documented one. A line per check;
+/// 0 when every one passed.
+///
+/// Where the internal volume is not ours - on the laptop - it is told
+/// `nowrite`, and leaves out the checks that make, copy and replace
+/// files, for the reason `long_names` gives.
+fn what_a_unity_player_imports() {
+    serial_println!("");
+    serial_println!("  ---- what a Unity player imports ----");
+    const PROGRAM: &str = "APITEST.EXE";
+    const NAME: &str = "what a Unity player imports answers as Windows does";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "APITEST.EXE is not on this disk");
+        return;
+    }
+    let line = if vfs::on_internal(|_, _| ()).is_some() { "APITEST.EXE" } else { "APITEST.EXE nowrite" };
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, line) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 60_000 {
+            check::record(NAME, false, "it did not finish within a minute");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    let said = serial::log_text().contains("apitest: all ") && serial::log_text().contains(" checks passed");
+    serial_println!("  it ended with {:#x}", status);
+    if status == 0 && said {
+        check::record(NAME, true,
+                      "times, versions, locale, lists, once, timers, windows, DPI and keys answered; \
+                       every refusal the documented one");
+    } else if status == 1 {
+        check::record(NAME, false, "a check did not pass - its FAIL line says which");
+    } else if status == user::UNRESOLVED_IMPORT {
+        check::record(NAME, false, "it called an import nothing provides - the trap line says which");
     } else {
         check::record(NAME, false, "it did not finish its checks");
     }

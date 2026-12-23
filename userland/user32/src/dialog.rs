@@ -1782,9 +1782,33 @@ pub unsafe extern "win64" fn DialogBoxParamA(
     unsafe {
         let template = crate::resource::dialog(instance, name);
         if template.is_null() {
+            crate::fail(ERROR_RESOURCE_NAME_NOT_FOUND);
             return -1;
         }
         DialogBoxIndirectParamA(instance, template, parent, proc_, param)
+    }
+}
+
+/// The program has no dialog template by that name. What Windows says
+/// when the resource lookup underneath `DialogBoxParam` finds nothing.
+const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
+
+/// The wide form. A template is found by number, and a template's own
+/// strings are UTF-16 whichever form is called, so the name is the only
+/// thing the width could change - and a name given as a string finds
+/// nothing in either form, because the resource walker looks templates
+/// up by number only.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DialogBoxParamW(
+    instance: Handle, name: *const u16, parent: Handle,
+    proc_: usize, param: isize,
+) -> isize {
+    unsafe {
+        if (name as usize) > 0xFFFF {
+            crate::fail(ERROR_RESOURCE_NAME_NOT_FOUND);
+            return -1;
+        }
+        DialogBoxParamA(instance, name as *const u8, parent, proc_, param)
     }
 }
 
@@ -2053,6 +2077,81 @@ pub unsafe extern "win64" fn SendDlgItemMessageA(
     match by_id(d, id as u16) {
         Some(i) => control_message(i, message, wparam, lparam),
         None => 0,
+    }
+}
+
+/// The wide form: the control found by id, then sent the message as
+/// `SendMessageW` sends it, so text crosses at the same width. A window
+/// that is not one fails as an invalid handle; a window with no control
+/// of that id fails as Windows' `GetDlgItem` does.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SendDlgItemMessageW(
+    window: Handle, id: i32, message: u32, wparam: usize, lparam: isize,
+) -> isize {
+    const ERROR_CONTROL_ID_NOT_FOUND: u32 = 1421;
+    unsafe {
+        if IsWindow(window) == 0 {
+            crate::fail(crate::ERROR_INVALID_WINDOW_HANDLE);
+            return 0;
+        }
+        let control = GetDlgItem(window, id);
+        if control.is_null() {
+            crate::fail(ERROR_CONTROL_ID_NOT_FOUND);
+            return 0;
+        }
+        crate::SendMessageW(control, message, wparam, lparam)
+    }
+}
+
+/// `send`, for a caller whose text is UTF-16. The messages that carry a
+/// string in are given a narrowed copy; the ones that fill a buffer fill
+/// a narrow one, which is then widened into the caller's. Everything
+/// else carries numbers and goes across as it is.
+pub(crate) unsafe fn send_wide(
+    window: Handle, message: u32, wparam: usize, lparam: isize,
+) -> isize {
+    unsafe {
+        match message {
+            WM_SETTEXT | LB_ADDSTRING | CB_ADDSTRING => {
+                if lparam == 0 {
+                    return send(window, message, wparam, 0);
+                }
+                let from = lparam as *const u16;
+                let mut narrow = [0u8; TEXT_MAX];
+                let mut n = 0;
+                while n + 1 < TEXT_MAX {
+                    let c = from.add(n).read_unaligned();
+                    if c == 0 {
+                        break;
+                    }
+                    narrow[n] = if c < 0x80 { c as u8 } else { b'?' };
+                    n += 1;
+                }
+                send(window, message, wparam, narrow.as_ptr() as isize)
+            }
+            WM_GETTEXT | LB_GETTEXT => {
+                let into = lparam as *mut u16;
+                if into.is_null() {
+                    return send(window, message, wparam, 0);
+                }
+                // WM_GETTEXT's buffer is wparam characters long; an
+                // item's text is at most what an item holds.
+                let room = if message == WM_GETTEXT { wparam.min(TEXT_MAX) } else { TEXT_MAX };
+                let mut narrow = [0u8; TEXT_MAX];
+                let got = send(window, message, room, narrow.as_mut_ptr() as isize);
+                if got < 0 {
+                    return got;
+                }
+                for k in 0..got as usize {
+                    into.add(k).write_unaligned(narrow[k] as u16);
+                }
+                if message == LB_GETTEXT || room > 0 {
+                    into.add(got as usize).write_unaligned(0);
+                }
+                got
+            }
+            _ => send(window, message, wparam, lparam),
+        }
     }
 }
 
