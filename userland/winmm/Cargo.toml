@@ -1,0 +1,15 @@
+[package]
+name = "winmmlib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "winmm"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

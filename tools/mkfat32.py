@@ -127,6 +127,29 @@ def entry(name, ext, cluster, size, attr=0x20):
     struct.pack_into("<I", e, 28, size)
     return e
 
+def lfn_entries(text, shortname):
+    """The long-name records that go before a short entry, last piece
+    first - as tools/mkstick.py writes them, where the format is
+    explained."""
+    s = 0
+    for b in shortname.encode():
+        s = (((s & 1) << 7) + (s >> 1) + b) & 0xFF
+    chunks = [text[i:i + 13] for i in range(0, len(text), 13)] or [""]
+    out = []
+    for i, chunk in enumerate(chunks):
+        e = bytearray(32)
+        e[0] = (i + 1) | (0x40 if i == len(chunks) - 1 else 0)
+        e[11] = 0x0F
+        e[13] = s
+        padded = chunk + "\0" + "\uffff" * (13 - len(chunk) - 1)
+        u = padded[:13].encode("utf-16-le")
+        e[1:11] = u[0:10]
+        e[14:26] = u[10:22]
+        e[28:32] = u[22:26]
+        out.append(e)
+    return list(reversed(out))
+
+
 CLUSTER = SPC * SECTOR
 root = data_start * SECTOR
 
@@ -135,7 +158,9 @@ root = data_start * SECTOR
 # the FAT the way a reader will follow it.
 next_cluster = 3
 listed = []
-for i, (name, ext, data) in enumerate(files):
+slot = 0
+aliases = 0
+for name, ext, data in files:
     need = max(1, (len(data) + CLUSTER - 1) // CLUSTER)
     first = next_cluster
     for n in range(need):
@@ -143,7 +168,25 @@ for i, (name, ext, data) in enumerate(files):
         put_fat(c, 0x0FFFFFFF if n == need - 1 else c + 1)
         at = (data_start + (c - 2) * SPC) * SECTOR
         img[at:at + CLUSTER] = data[n * CLUSTER:(n + 1) * CLUSTER].ljust(CLUSTER, b"\0")
-    img[root + i * 32:root + (i + 1) * 32] = entry(name, ext, first, len(data))
+    records = []
+    if len(name) > 8 or len(ext) > 3:
+        # A name that is not 8.3 (UIAutomationCore.dll): a long name, and
+        # an alias of the usual shape for readers that know only short
+        # ones. Numbered across the volume, so no two aliases collide.
+        aliases += 1
+        tail = f"~{aliases}"
+        short_name = name[:8 - len(tail)].upper() + tail
+        short_ext = ext[:3].upper()
+        records += lfn_entries(f"{name}.{ext}" if ext else name,
+                               short_name.ljust(8) + short_ext.ljust(3))
+        records.append(entry(short_name, short_ext, first, len(data)))
+    else:
+        records.append(entry(name, ext, first, len(data)))
+    for r in records:
+        if (slot + 1) * 32 > CLUSTER:
+            sys.exit("mkfat32.py: the root directory is one cluster and it is full")
+        img[root + slot * 32:root + (slot + 1) * 32] = r
+        slot += 1
     listed.append(f"{name}.{ext} = {len(data)} bytes over {need} cluster(s)")
     next_cluster += need
 

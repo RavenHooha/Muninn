@@ -478,7 +478,22 @@ split it into. They all answer to `msvcrt.dll`, which is what Wine does
 and for the same reason: shipping dozens of near-empty forwarders would
 copy a decision made for independent servicing, and nothing here is
 serviced. `api-ms-win-core-*` is the kernel32 split and is skipped the
-same way kernel32 is.
+same way kernel32 is - except the Windows Runtime's sets
+(`api-ms-win-core-winrt-*`, `-winrt-string-*`, `-winrt-error-*`), which
+go to `combase.dll` as Windows' API set schema sends them, and
+`api-ms-win-shcore-scaling-*`, which goes to `shcore.dll`.
+
+What Unity's player imports beyond those has a library each, under the
+name Windows gives it: `winmm` (the timer, on the same clock as
+`GetTickCount64`; no wave devices), `hid` (no devices), `UIAutomationCore`
+(no clients), `oleaut32` (BSTR, VARIANT and SAFEARRAY, real, at Windows'
+ordinals), `crypt32` (no store, and a chain is never reported trusted),
+`opengl32` (no context), `winhttp` (sessions, and no proxy), `iphlpapi`
+(no ICMP for programs), `dwmapi` (no compositor), `shlwapi`, `bcrypt`
+(`RDRAND`, then `RDSEED`, or a failure - never a weak substitute),
+`shcore` (96 dpi), `secur32` (a table with no packages) and `combase`
+(real HSTRINGs and apartments; no classes to activate). Each says what is
+true here, in its own comments. `DLLTEST.EXE` calls every function.
 
 ### Names
 

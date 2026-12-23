@@ -1470,8 +1470,12 @@ unsafe fn means_the_shim(name: *const u8) -> bool {
             lower[i] = name.add(bare_start + i).read().to_ascii_lowercase();
         }
         let bare = &lower[..m];
+        // The Windows Runtime's API sets are combase.dll's, not the
+        // shim's (the kernel's `stand_in_for` sends them there), so a
+        // name of one is a library like any other.
+        let winrt = bare.starts_with(b"api-ms-win-core-winrt-");
         bare.starts_with(b"kernel32") || bare.starts_with(b"ntdll")
-            || bare.starts_with(b"api-ms-win-core") || bare.starts_with(b"kernelbase")
+            || (bare.starts_with(b"api-ms-win-core") && !winrt) || bare.starts_with(b"kernelbase")
     }
 }
 
