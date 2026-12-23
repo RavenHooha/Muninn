@@ -153,6 +153,8 @@ pub const SET_ZT_LAYER: u32 = 0x179c;
 pub const SET_ZT_READ_ONLY: u32 = 0x07f8;
 pub const SET_ZT_SPARSE: u32 = 0x1208;
 pub const SET_Z_COMPRESSION: u32 = 0x19cc;
+/// `SET_COLOR_COMPRESSION(0)`: colour target 0's compression enable.
+pub const SET_COLOR_COMPRESSION: u32 = 0x19e0;
 pub const SET_STENCIL_COMPRESSION: u32 = 0x111c;
 /// No zcull region active (NVK's word when it has no zcull storage),
 /// and zcull itself off: nothing culls against storage never set up.
@@ -303,6 +305,11 @@ impl Targets {
         m(GR_SET_CT_SELECT, &[1]);
         m(GR_SET_COLOR_TARGET, &[(c.va >> 32) as u32 & 0xff, c.va as u32, c.pitch, c.height, self.format,
                                  self.memory, 1, 0, 0]);
+        // A block-linear target uncompressed, as NVK says per image: its
+        // pages are generic memory, which has no compression tags.
+        if self.memory & crate::gpfifo::GR_LAYOUT_PITCH == 0 && self.format != 0 {
+            m(SET_COLOR_COMPRESSION, &[0]);
+        }
         match &self.zeta {
             Some(z) => z.emit(m),
             None => no_zeta(m),

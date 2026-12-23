@@ -1438,19 +1438,11 @@ t.blend.emit(&mut m);
             m(SET_BLEND, &[0]);
             m(GR_SET_SURFACE_CLIP,
               &[t.width << 16, t.height << 16]);
-            m(GR_SET_CT_SELECT, &[1]);
-            m(GR_SET_COLOR_TARGET,
-              &[(t.target.va >> 32) as u32 & 0xff,
-                t.target.va as u32,
-                t.target.pitch,
-                t.target.height,
-                t.target_format,
-                t.target_memory,
-                1, 0, 0]);
-            match &t.zeta {
-                Some(z) => z.emit(&mut m),
-                None => super::super::depth::no_zeta(&mut m),
-            }
+            // The colour target and the zeta target, the same words the
+            // shadow's target group sends.
+            super::super::depth::Targets {
+                color: t.target, format: t.target_format, memory: t.target_memory, zeta: t.zeta,
+            }.emit(&mut m);
 
             // ---- the viewport ----------------------------------------
             let [vx, vy, vw, vh, near, far] = t.viewport;
