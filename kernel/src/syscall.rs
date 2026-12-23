@@ -502,7 +502,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_NETINFO => "netinfo", SYS_REGISTRY => "registry", SYS_MOUSE => "mouse",
         SYS_LIBRARY => "library", SYS_LOG => "log", SYS_SOCKREADY => "sockready",
         SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_ADDRESS => "address",
-        SYS_SUSPEND => "suspend", SYS_FILEINFO => "fileinfo",
+        SYS_SUSPEND => "suspend", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
         _ => "an unknown call",
     }
 }
@@ -1116,9 +1116,21 @@ fn serve(r: &mut Regs) {
             }
             None => REFUSED,
         },
-        SYS_MAP => unsafe {
-            crate::user::virtual_alloc(r.rdi, r.rsi, r.rdx != 0).unwrap_or(REFUSED)
+        // The old way in, kept for anything built against it: reserve,
+        // and commit too when asked, read-write.
+        SYS_MAP => match crate::process::current() {
+            Some(p) => {
+                let kind = match (r.rdi != 0, r.rdx != 0) {
+                    (true, true) => crate::vad::MEM_COMMIT,
+                    (_, true) => crate::vad::MEM_RESERVE | crate::vad::MEM_COMMIT,
+                    (_, false) => crate::vad::MEM_RESERVE,
+                };
+                crate::vm::allocate(p, r.rdi, r.rsi, kind, crate::vad::PAGE_READWRITE)
+                    .unwrap_or(REFUSED)
+            }
+            None => REFUSED,
         },
+        crate::vm::SYS_VM => crate::vm::call(r.rdi, r.rsi, r.rdx, r.r10, r.r8),
         SYS_DESCRIPTOR => match crate::process::current() {
             Some(p) => {
                 let mut table = p.descriptors.lock();

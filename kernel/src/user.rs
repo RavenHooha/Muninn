@@ -58,22 +58,17 @@ pub fn is_user_range(start: u64, end: u64) -> bool {
 ///
 /// Every page in the range is walked before anything reads it.
 pub fn readable(start: u64, len: u64) -> bool {
-    use x86_64::structures::paging::Translate;
     let Some(end) = start.checked_add(len) else {
         return false;
     };
     if !is_user_range(start, end) {
         return false;
     }
-    let m = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
-    let mut at = start & !0xFFF;
-    while at < end {
-        if m.translate_addr(VirtAddr::new(at)).is_none() {
-            return false;
-        }
-        at += 0x1000;
-    }
-    true
+    // Asked of `vm`, which also gives a committed page its frame if the
+    // program has not touched it yet - a buffer fresh from VirtualAlloc
+    // is committed and has no frame until somebody writes to it, and the
+    // kernel writing to it on the program's behalf counts.
+    crate::vm::probe(start, end, false)
 }
 
 /// Whether the kernel can safely *write* a range ring 3 handed it.
@@ -90,28 +85,13 @@ pub fn readable(start: u64, len: u64) -> bool {
 /// mapped something of its own there would otherwise be a hole with
 /// no symptom.
 pub fn writable(start: u64, len: u64) -> bool {
-    use x86_64::structures::paging::mapper::TranslateResult;
-    use x86_64::structures::paging::{PageTableFlags, Translate};
-
     let Some(end) = start.checked_add(len) else {
         return false;
     };
     if !is_user_range(start, end) {
         return false;
     }
-    let want = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::USER_ACCESSIBLE;
-    let m = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
-    let mut at = start & !0xFFF;
-    while at < end {
-        match m.translate(VirtAddr::new(at)) {
-            TranslateResult::Mapped { flags, .. } if flags.contains(want) => {}
-            _ => return false,
-        }
-        at += 0x1000;
-    }
-    true
+    crate::vm::probe(start, end, true)
 }
 
 /// The program. Position-independent on purpose: it is copied to an
@@ -855,11 +835,13 @@ pub fn run_image(
 ///   0x00700000  stack              256 KiB  (a Linux program's; see below)
 ///   0x00800000  process blocks     32 KiB   (PEB, parameters, command line)
 ///   0x01000000  growable heap      64 MiB
-///   0x06000000  views of shared    64 MiB
-///   0x20000000  VirtualAlloc       256 MiB
+///   0x06000000  window buffers     64 MiB
+///   0x0A000000  VirtualAlloc       to 1 GiB  (vm.rs)
 ///   0x40000000  card memory        1 GiB    (gpu::MEMORY_AT)
 ///   0x80000000  loaded libraries   1 GiB
 ///  0x100000000  thread slots       64 x 32 MiB
+///  0x180000000  VirtualAlloc       to 508 GiB (vm.rs)
+/// 0x7F00000000  import traps       to the end of the slot
 ///
 /// The last two moved out of the bottom sixteen megabytes, where they
 /// had four megabytes of libraries and sixteen 64 KiB stacks between
@@ -933,16 +915,9 @@ pub const PE_BLOCKS: u64 = 0x8000;
 /// contiguous run. That matters to whoever is keeping track on the other
 /// side: an allocator that walks block headers from the start cannot
 /// walk across a gap, and the shim's does.
-/// Where `VirtualAlloc` hands out memory.
-///
-/// Its own window rather than part of the heap, because the two mean
-/// different things: the heap is a run of pages a program subdivides,
-/// and this is the program asking the system directly for pages at a
-/// page granularity. A program that uses both - and most do, since the
-/// C runtime's `malloc` sits on the heap while a large allocation goes
-/// straight here - must not have one eat the other.
-pub const PE_ALLOC: u64 = crate::process::USER_BASE + 0x2000_0000;
-pub const PE_ALLOC_SPAN: u64 = 256 * 1024 * 1024;
+// `VirtualAlloc` used to have a window here of its own, a quarter of a
+// gigabyte at +0x2000_0000. It is now everything the layout below does
+// not fix in place - about 503 GiB - and is kept by `vm.rs`.
 
 /// Where a view of a shared region lands.
 ///
@@ -1809,6 +1784,8 @@ pub unsafe fn release(
     }
     // Taken out of the process rather than beside it, so a process
     // that is not released is a process that is not dropped.
+    // What it committed and never touched is no longer promised.
+    crate::vm::forget(&process);
     let crate::process::Process { space, .. } = *process;
     unsafe { space.release(frames) };
 }
@@ -3770,113 +3747,6 @@ pub unsafe fn unmap_view(at: u64, pages: u64) {
         }
     }
     crate::tlb::everything();
-}
-
-/// `VirtualAlloc`, as the thing it actually is: address space, and then
-/// pages in it.
-///
-/// Reserving and committing are genuinely different and both are
-/// honoured. A reservation takes a range and no memory, which is what a
-/// program wants when it means to grow into something later; committing
-/// is what maps the frames. Treating a reservation as a commitment
-/// would have a program that reserves a gigabyte it will never touch
-/// exhaust the machine, and treating a commitment as a reservation
-/// would have it fault on first use.
-///
-/// `at` of zero means "anywhere", which is the common case and takes
-/// the next range off the window. A non-zero `at` must already be
-/// inside the window - this does not map at an arbitrary address a
-/// program names, because every other part of a process's layout is at
-/// a fixed place and letting a program choose would put it on top of
-/// one of them.
-///
-/// # Safety
-/// Called from a system call, with the caller's tables active.
-pub unsafe fn virtual_alloc(at: u64, bytes: u64, commit: bool) -> Option<u64> {
-    use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Size4KiB};
-
-    if bytes == 0 {
-        return None;
-    }
-    let process = crate::process::current()?;
-
-    // Rounded out to whole pages at both ends, which is what the call
-    // promises: a program asking for one byte at an address halfway
-    // into a page gets that whole page.
-    let (base, span) = if at == 0 {
-        let span = bytes.next_multiple_of(0x1000);
-        let offset = process
-            .alloc_used
-            .fetch_add(span, core::sync::atomic::Ordering::Relaxed);
-        if offset + span > PE_ALLOC_SPAN {
-            return None;
-        }
-        (PE_ALLOC + offset, span)
-    } else {
-        if at < PE_ALLOC || at >= PE_ALLOC + PE_ALLOC_SPAN {
-            return None;
-        }
-        let base = at & !0xFFF;
-        let span = (at - base + bytes).next_multiple_of(0x1000);
-        if base + span > PE_ALLOC + PE_ALLOC_SPAN {
-            return None;
-        }
-        (base, span)
-    };
-
-    if !commit {
-        // A reservation is the range and nothing else. Nothing is
-        // written down about it: the bump has moved, which is the only
-        // record this needs, and committing later checks the window
-        // rather than a list.
-        return Some(base);
-    }
-
-    let flags = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::USER_ACCESSIBLE
-        | PageTableFlags::NO_EXECUTE;
-    unsafe {
-        let mut m = crate::memory::page_table(crate::memory::phys_offset());
-        for i in 0..span / 0x1000 {
-            let page =
-                Page::<Size4KiB>::containing_address(x86_64::VirtAddr::new(base + i * 0x1000));
-            let frame = match <crate::memory::GlobalFrames as x86_64::structures::paging::FrameAllocator<Size4KiB>>::allocate_frame(
-                &mut crate::memory::GlobalFrames,
-            ) {
-                Some(f) => f,
-                // Already mapped, most likely: committing a range twice
-                // is legal and common. Nothing to do for a page that is
-                // there.
-                None => return Some(base),
-            };
-            // Zeroed, because this call promises zeroed memory and
-            // because the frame last held somebody else's.
-            core::ptr::write_bytes(
-                (crate::memory::phys_offset() + frame.start_address().as_u64())
-                    .as_mut_ptr::<u8>(),
-                0,
-                0x1000,
-            );
-            match m.map_to_with_table_flags(
-                page,
-                frame,
-                flags,
-                AddressSpace::parent_flags(),
-                &mut crate::memory::GlobalFrames,
-            ) {
-                Ok(f) => f.flush(),
-                // Already mapped. The frame just taken is given back
-                // rather than leaked.
-                Err(_) => {
-                    <crate::memory::GlobalFrames as x86_64::structures::paging::FrameDeallocator<Size4KiB>>::deallocate_frame(
-                        &mut crate::memory::GlobalFrames, frame,
-                    );
-                }
-            }
-        }
-    }
-    Some(base)
 }
 
 /// Prints what nobody caught, with the call stack of where it happened.

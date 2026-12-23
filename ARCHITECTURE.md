@@ -306,6 +306,35 @@ left out of the copy and built fresh. That slot is the process. The
 address its code sits at translates to **nothing** in the kernel's own
 tables.
 
+### Virtual memory (`vad.rs`, `vm.rs`)
+
+The slot is 512 GiB. The loader keeps three fixed stretches of it: the
+image, the shim and the window buffers in the first 160 MiB; the card's
+window, the libraries and the thread slots from 1 GiB to 6 GiB; the
+import traps in the last 4 GiB. The rest - about 503 GiB, in two pieces -
+is `VirtualAlloc`'s, kept per process as a map of reservations
+(`vad.rs`): each starts on a 64 KiB boundary and holds runs of reserved
+or committed pages with a protection. That map is pure bookkeeping and
+is tested on the build machine (`tools/memcheck`).
+
+**A commit is a promise, not a frame.** A committed page gets a zeroed
+frame the first time anything touches it - the program, or the kernel on
+its behalf, since `readable`/`writable` fault pages in too. A commit is
+refused when the free frames would not cover every committed-and-untouched
+page on the machine, so a touch never finds nothing there; with no paging
+file, the commit limit is the memory. Protection lives in the page
+tables: no-access and guard pages keep their frame and lose the user bit,
+and a guard page faults once into STATUS_GUARD_PAGE_VIOLATION.
+`VirtualQuery` answers from the map, and over the loader's ranges from
+the page tables, so a walk from the lowest address to the highest is
+truthful the whole way. Mappings are taken away under the process's
+lock, every core is told after it is dropped, and frames go back last.
+
+The heap (`userland/kernel32/src/heap.rs`) sits on top: sixty size
+classes with a free list each, carved from reserved arenas a run at a
+time, one lock per heap, and anything over 508 KiB a reservation of its
+own.
+
 ### The boundary
 
 `syscall`/`sysret`, with `swapgs` at both ends. Ring 3 can zero the GS

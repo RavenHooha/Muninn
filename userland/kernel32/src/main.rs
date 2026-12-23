@@ -42,6 +42,10 @@ mod sync;
 mod wanted_by_dxvk;
 mod winpath;
 mod files;
+mod heap;
+mod mem;
+use mem::heap_os;
+use mem::{heap_alloc, heap_free, HeapFree};
 use sync::*;
 use files::*;
 
@@ -576,130 +580,9 @@ pub extern "win64" fn win_memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     0
 }
 
-// ---- the heap --------------------------------------------------------
-
-const HEAP: u64 = 0x48_4541_5000;
-const HEAP_ZERO_MEMORY: u32 = 0x08;
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetProcessHeap() -> Handle {
-    HEAP as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn HeapAlloc(_heap: Handle, flags: u32, bytes: usize) -> *mut c_void {
-    let p = heap_alloc(bytes);
-    if p.is_null() {
-        set_error(ERROR_NOT_ENOUGH_MEMORY);
-        return core::ptr::null_mut();
-    }
-    if flags & HEAP_ZERO_MEMORY != 0 {
-        unsafe { core::ptr::write_bytes(p, 0, bytes) };
-    }
-    p as *mut c_void
-}
-
-/// Allocate, copy, abandon the old block.
-///
-/// Without a `free` underneath, growing a block costs the old one. A
-/// program that grows a buffer repeatedly will run out sooner than it
-/// should, which is a real limit and better than returning null and
-/// breaking it now.
-#[unsafe(no_mangle)]
-pub extern "win64" fn HeapReAlloc(
-    heap: Handle,
-    flags: u32,
-    mem: *mut c_void,
-    bytes: usize,
-) -> *mut c_void {
-    if mem.is_null() {
-        return HeapAlloc(heap, flags, bytes);
-    }
-    let fresh = HeapAlloc(heap, flags, bytes);
-    if fresh.is_null() {
-        return fresh;
-    }
-    // Bounded by the smaller of the two, which is now knowable: every
-    // block carries its size in front of it. Copying the *new* size out
-    // of the old block reads past the end of it whenever the block is
-    // growing, which is the usual reason to call this at all - it
-    // happened to be harmless while the heap never reused anything and
-    // would not be now.
-    let old = heap_size(mem as *const u8).unwrap_or(bytes);
-    unsafe {
-        core::ptr::copy_nonoverlapping(mem as *const u8, fresh as *mut u8, old.min(bytes));
-    }
-    // And the old block goes back, which is the whole point of there
-    // being a free.
-    heap_free(mem as *mut u8);
-    fresh
-}
-
-/// Returns a block to the heap.
-#[unsafe(no_mangle)]
-pub extern "win64" fn HeapFree(_heap: Handle, _flags: u32, mem: *mut c_void) -> i32 {
-    // Actually returns it now. This used to do nothing and report
-    // success, which is a lie a program cannot detect and which turns
-    // any loop that allocates into one that runs out.
-    if heap_free(mem as *mut u8) {
-        1
-    } else {
-        set_error(ERROR_INVALID_PARAMETER);
-        0
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn free(mem: *mut c_void) {
-    heap_free(mem as *mut u8);
-}
-
-/// Pages, from the system rather than from the heap.
-///
-/// This used to be `HeapAlloc`, which worked for a program that only
-/// wanted memory and was wrong in three ways for one that meant this
-/// call: an address could not be asked for, the size was bounded by the
-/// heap, and `VirtualFree` had nothing to free.
-///
-/// Reserving and committing are both honoured and are different. A
-/// reservation takes a range of addresses and no memory; committing is
-/// what puts pages there. A program that reserves a large range and
-/// commits a little of it - which is how a growable structure is built
-/// on Windows - gets what it asked for rather than either the whole
-/// thing at once or a fault on first touch.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn VirtualAlloc(
-    at: *mut c_void,
-    bytes: usize,
-    kind: u32,
-    _protect: u32,
-) -> *mut c_void {
-    unsafe {
-        const MEM_COMMIT: u32 = 0x1000;
-        const MEM_RESERVE: u32 = 0x2000;
-        if bytes == 0 || kind & (MEM_COMMIT | MEM_RESERVE) == 0 {
-            set_error(ERROR_INVALID_PARAMETER);
-            return core::ptr::null_mut();
-        }
-        let got = call(SYS_MAP, at as u64, bytes as u64,
-                       (kind & MEM_COMMIT != 0) as u64);
-        if got == REFUSED {
-            set_error(ERROR_NOT_ENOUGH_MEMORY);
-            return core::ptr::null_mut();
-        }
-        got as *mut c_void
-    }
-}
-
-/// `VirtualFree`. The pages stay mapped.
-///
-/// Releasing them would need the window to track which ranges are in use
-/// rather than being a bump, and a program that frees is a program that
-/// stops growing - so the cost of not doing it is address space, not
-/// correctness. Said here rather than hidden, and reported as success,
-/// because a program told the free failed often treats that as fatal.
-#[unsafe(no_mangle)]
-pub extern "win64" fn VirtualFree(_at: *mut c_void, _bytes: usize, _kind: u32) -> i32 { 1 }
+// ---- the heap and pages ----------------------------------------------
+//
+// In mem.rs (the calls) and heap.rs (the allocator).
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn _set_new_mode(_mode: i32) -> i32 {
@@ -819,9 +702,8 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     // saying what kind of thing it refers to, because there is no handle
     // table to look one up in. A mapping closed as though it were a file
     // would close whichever file has that number.
-    if (h as usize) & 0xFF00_0000 == MAPPING_MARK {
-        let index = (h as usize & 0xFF) as u64;
-        return if unsafe { call(SYS_UNSHARE, index, 0, 0) } == REFUSED { 0 } else { 1 };
+    if let Some(done) = mem::close_mapping(handle) {
+        return done;
     }
     if (h as usize) & 0xFF00_0000 == SEARCH_MARK {
         return unsafe { FindClose(handle) };
@@ -1607,10 +1489,81 @@ pub extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn AddVectoredExceptionHandler(
-    _first: u32,
-    _handler: *mut c_void,
+    first: u32,
+    handler: *mut c_void,
 ) -> *mut c_void {
-    core::ptr::null_mut()
+    // Asked before any frame is walked, in the order they were added -
+    // or ahead of the rest, for `first`. The handle is the slot's own
+    // address, which RemoveVectoredExceptionHandler is given back.
+    if handler.is_null() {
+        return core::ptr::null_mut();
+    }
+    let slot = VECTORED.iter().position(|v| {
+        v.handler.compare_exchange(0, handler as usize, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    });
+    let Some(i) = slot else { return core::ptr::null_mut() };
+    let order = if first != 0 {
+        VECTORED_FIRST.fetch_sub(1, Ordering::Relaxed)
+    } else {
+        VECTORED_LAST.fetch_add(1, Ordering::Relaxed)
+    };
+    VECTORED[i].order.store(order, Ordering::Release);
+    &VECTORED[i] as *const Vectored as *mut c_void
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32 {
+    for v in VECTORED.iter() {
+        if v as *const Vectored as *mut c_void == handle {
+            v.handler.store(0, Ordering::Release);
+            return 1;
+        }
+    }
+    0
+}
+
+/// One vectored handler, and where it stands in the order.
+struct Vectored {
+    handler: AtomicUsize,
+    order: core::sync::atomic::AtomicIsize,
+}
+
+const MAX_VECTORED: usize = 32;
+static VECTORED: [Vectored; MAX_VECTORED] = [const {
+    Vectored { handler: AtomicUsize::new(0), order: core::sync::atomic::AtomicIsize::new(0) }
+}; MAX_VECTORED];
+static VECTORED_FIRST: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(-1);
+static VECTORED_LAST: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(1);
+
+/// Offers an exception to the vectored handlers, lowest order first.
+/// True when one of them said to carry on where it happened.
+unsafe fn vectored(record: *mut u8, context: *mut u8) -> bool {
+    type Vector = extern "win64" fn(*mut ExceptionPointers) -> i32;
+    let mut done = [false; MAX_VECTORED];
+    loop {
+        let mut best: Option<(usize, isize)> = None;
+        for (i, v) in VECTORED.iter().enumerate() {
+            if done[i] || v.handler.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let o = v.order.load(Ordering::Acquire);
+            if best.is_none_or(|(_, b)| o < b) {
+                best = Some((i, o));
+            }
+        }
+        let Some((i, _)) = best else { return false };
+        done[i] = true;
+        let h = VECTORED[i].handler.load(Ordering::Acquire);
+        if h == 0 {
+            continue;
+        }
+        let mut pointers = ExceptionPointers { record, context };
+        let f: Vector = unsafe { core::mem::transmute(h) };
+        // EXCEPTION_CONTINUE_EXECUTION.
+        if f(&mut pointers) == -1 {
+            return true;
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1964,280 +1917,6 @@ pub unsafe extern "win64" fn ReadConsoleA(
     1
 }
 
-// ---- the heap --------------------------------------------------------
-//
-// A real allocator, in the program's own address space, over memory the
-// kernel hands out in pages.
-//
-// That split is deliberate and it is how every system does it. The
-// kernel's job is "give me more address space"; deciding which parts of
-// it are in use is the program's, and keeping that decision in the
-// program means each one pays for its own bookkeeping out of its own
-// memory rather than out of a kernel table that has to be sized for the
-// worst program anybody might run.
-//
-// What was here before was a bump: `HeapAlloc` moved a cursor forward
-// and `HeapFree` did nothing at all. Every program so far has worked
-// because it allocates a little and exits. Anything that loops, or
-// allocates in a thread, or runs for a while, exhausts it and gets a
-// null back - which a C runtime reports as an out-of-memory condition on
-// a machine with four gigabytes free.
-
-/// Sixteen bytes, carried in front of every block.
-///
-/// `size` is the usable size. `free` is a whole word rather than a bit
-/// so that a block header is never ambiguous when read from a pointer
-/// that may not be a block at all - a free call on a bad pointer is then
-/// a refusal rather than a corruption.
-#[repr(C)]
-struct Block {
-    size: usize,
-    state: usize,
-}
-
-const BLOCK: usize = core::mem::size_of::<Block>();
-const IN_USE: usize = 0x5553_4544; // "USED"
-const FREE: usize = 0x4652_4545; // "FREE"
-
-/// The first block, and the end of what has been asked for so far.
-// The heap is a list of chunks the kernel has given, each a run of
-// blocks. It was one contiguous run for as long as nothing else asked
-// the kernel for pages between two growths - and then a library loaded
-// at run time did, the next chunk landed past a gap, and the walk from
-// the first block never reached it: every allocation after that failed
-// while the heap's end kept advancing by 64 KiB a time. Each chunk is
-// walked on its own now. A chunk that happens to begin exactly where
-// the last one ends extends it, so the common case is still one run.
-const MAX_CHUNKS: usize = 64;
-
-#[derive(Clone, Copy)]
-struct Chunk {
-    base: usize,
-    size: usize,
-}
-
-static mut CHUNKS: [Chunk; MAX_CHUNKS] = [Chunk { base: 0, size: 0 }; MAX_CHUNKS];
-static CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-const GROW_BY: usize = 64 * 1024;
-
-fn align_up(n: usize) -> usize {
-    (n + 15) & !15
-}
-
-fn chunks() -> &'static [Chunk] {
-    let n = CHUNK_COUNT.load(Ordering::Relaxed).min(MAX_CHUNKS);
-    unsafe { core::slice::from_raw_parts(&raw const CHUNKS as *const Chunk, n) }
-}
-
-/// Whether an address is a block's payload inside some chunk.
-fn in_heap(at: usize) -> bool {
-    chunks().iter().any(|c| at >= c.base + BLOCK && at < c.base + c.size)
-}
-
-fn grow(at_least: usize) -> bool {
-    let want = align_up(at_least + BLOCK).max(GROW_BY);
-    let got = unsafe { call(SYS_ALLOC, want as u64, 0, 0) };
-    if got == 0 || got == REFUSED {
-        return false;
-    }
-    let base = got as usize;
-    unsafe {
-        let b = base as *mut Block;
-        (*b).size = want - BLOCK;
-        (*b).state = FREE;
-    }
-    let n = CHUNK_COUNT.load(Ordering::Relaxed);
-    unsafe {
-        let table = &raw mut CHUNKS as *mut Chunk;
-        if n > 0 {
-            let last = table.add(n - 1);
-            if (*last).base + (*last).size == base {
-                // Contiguous: the previous chunk's last block ends
-                // where this one's first begins, so one walk covers
-                // both.
-                (*last).size += want;
-                return true;
-            }
-        }
-        if n >= MAX_CHUNKS {
-            // The pages stay mapped and unused; sixty-four separate
-            // growths means something else is wrong, and this says so
-            // by failing rather than by walking off the table.
-            return false;
-        }
-        table.add(n).write(Chunk { base, size: want });
-    }
-    CHUNK_COUNT.store(n + 1, Ordering::Relaxed);
-    true
-}
-
-unsafe fn coalesce() {
-    for c in chunks() {
-        let end = c.base + c.size;
-        let mut at = c.base;
-        while at + BLOCK <= end {
-            unsafe {
-                let b = at as *mut Block;
-                if (*b).state != FREE {
-                    at += BLOCK + (*b).size;
-                    continue;
-                }
-                let next = at + BLOCK + (*b).size;
-                if next + BLOCK > end {
-                    break;
-                }
-                let n = next as *mut Block;
-                if (*n).state == FREE {
-                    (*b).size += BLOCK + (*n).size;
-                    continue;
-                }
-                at = next;
-            }
-        }
-    }
-}
-
-unsafe fn take(bytes: usize) -> *mut u8 {
-    let want = align_up(bytes.max(1));
-    for c in chunks() {
-        let end = c.base + c.size;
-        let mut at = c.base;
-        while at + BLOCK <= end {
-            unsafe {
-                let b = at as *mut Block;
-                let size = (*b).size;
-                if (*b).state == FREE && size >= want {
-                    if size >= want + BLOCK + 16 {
-                        let rest = (at + BLOCK + want) as *mut Block;
-                        (*rest).size = size - want - BLOCK;
-                        (*rest).state = FREE;
-                        (*b).size = want;
-                    }
-                    (*b).state = IN_USE;
-                    return (at + BLOCK) as *mut u8;
-                }
-                at += BLOCK + size;
-            }
-        }
-    }
-    core::ptr::null_mut()
-}
-
-fn heap_alloc(bytes: usize) -> *mut u8 {
-    if bytes == 0 {
-        return core::ptr::null_mut();
-    }
-    unsafe {
-        let p = take(bytes);
-        if !p.is_null() {
-            return p;
-        }
-        coalesce();
-        let p = take(bytes);
-        if !p.is_null() {
-            return p;
-        }
-        if !grow(bytes) {
-            refused(bytes);
-            return core::ptr::null_mut();
-        }
-        coalesce();
-        let p = take(bytes);
-        if p.is_null() {
-            refused(bytes);
-        }
-        p
-    }
-}
-
-/// An allocation the heap could not make, said on the log with the
-/// size and the heap's shape - because a program's answer to it is
-/// usually a fatal error whose own message needs memory, and the log
-/// line is then the only account of what happened.
-fn refused(bytes: usize) {
-    let (used, total) = heap_in_use();
-    let mut a = [0u8; 20];
-    let mut b = [0u8; 20];
-    let mut c = [0u8; 20];
-    let mut d = [0u8; 20];
-    wanted_by_putty::log_line(&[
-        b"heap: could not give ", digits(bytes, &mut a), b" bytes; ",
-        digits(used, &mut b), b" of ", digits(total, &mut c), b" in use across ",
-        digits(chunks().len(), &mut d), b" chunk(s)",
-    ]);
-}
-
-/// Decimal digits of a number, in a caller's buffer.
-fn digits(mut v: usize, into: &mut [u8; 20]) -> &[u8] {
-    let mut k = into.len();
-    loop {
-        k -= 1;
-        into[k] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    &into[k..]
-}
-
-fn heap_free(mem: *mut u8) -> bool {
-    if mem.is_null() {
-        return true;
-    }
-    let at = mem as usize;
-    if !in_heap(at) {
-        return false;
-    }
-    unsafe {
-        let b = (at - BLOCK) as *mut Block;
-        if (*b).state != IN_USE {
-            return false;
-        }
-        (*b).state = FREE;
-    }
-    true
-}
-
-fn heap_size(mem: *const u8) -> Option<usize> {
-    if mem.is_null() {
-        return None;
-    }
-    let at = mem as usize;
-    if !in_heap(at) {
-        return None;
-    }
-    unsafe {
-        let b = (at - BLOCK) as *const Block;
-        if (*b).state != IN_USE {
-            return None;
-        }
-        Some((*b).size)
-    }
-}
-
-/// How much is in use and how much has been asked for, for reporting.
-pub fn heap_in_use() -> (usize, usize) {
-    let mut used = 0usize;
-    let mut total = 0usize;
-    for c in chunks() {
-        total += c.size;
-        let end = c.base + c.size;
-        let mut at = c.base;
-        unsafe {
-            while at + BLOCK <= end {
-                let b = at as *const Block;
-                if (*b).state == IN_USE {
-                    used += (*b).size;
-                }
-                at += BLOCK + (*b).size;
-            }
-        }
-    }
-    (used, total)
-}
-
 // ---- what a real program turns out to ask for ------------------------
 //
 // Every function below was added because a downloaded program imported
@@ -2359,155 +2038,7 @@ pub extern "win64" fn PeekNamedPipe(
     0
 }
 
-/// Memory two processes can both see, found by name.
-///
-/// Only the page-file-backed kind: a mapping handle other than
-/// `INVALID_HANDLE_VALUE` means "back this with that file", and nothing
-/// here does that - a program asking for it is refused rather than
-/// handed anonymous memory that silently is not the file.
-///
-/// A name is required for the same reason: two processes find the same
-/// region by asking for the same string, and an unnamed mapping can only
-/// be shared by inheriting the handle, which nothing here can do.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn CreateFileMappingA(
-    file: Handle, _security: *mut c_void, _protect: u32,
-    high: u32, low: u32, name: *const u8,
-) -> Handle {
-    unsafe {
-        if high != 0 {
-            set_error(ERROR_INVALID_PARAMETER);
-            return core::ptr::null_mut();
-        }
-        if !file.is_null() && file as isize != -1 {
-            set_error(ERROR_NOT_SUPPORTED);
-            return core::ptr::null_mut();
-        }
-        if name.is_null() {
-            // An unnamed mapping. On Windows these are shared by letting
-            // a child inherit the handle, which needs a handle table to
-            // inherit from. There is none here - a handle is a number,
-            // and a mapping's number is its index in one table the whole
-            // system shares - so a handle value already means the same
-            // thing in every process. Giving it a name nobody asked for
-            // is enough.
-            //
-            // `busybox`'s shell asks this way for the state it hands a
-            // child in place of forking, so refusing it meant the shell
-            // could run one command and nothing with a `;` or a `|` in
-            // it.
-            let serial = ANONYMOUS.fetch_add(1, Ordering::Relaxed);
-            let mut made = *b"anon:0000000000\0";
-            let mut v = serial;
-            let mut at = 14;
-            while at >= 5 {
-                made[at] = b'0' + (v % 10) as u8;
-                v /= 10;
-                at -= 1;
-            }
-            return share(made.as_ptr(), low as u64, 1);
-        }
-        share(name, low as u64, 1)
-    }
-}
-
-/// Opens one that exists, and never makes one.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn OpenFileMappingA(
-    _access: u32, _inherit: i32, name: *const u8,
-) -> Handle {
-    unsafe { share(name, 0, 0) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn OpenFileMappingW(
-    _access: u32, _inherit: i32, name: *const u16,
-) -> Handle {
-    unsafe {
-        let mut narrow = [0u8; 64];
-        let mut n = 0;
-        while n < narrow.len() - 1 && *name.add(n) != 0 {
-            narrow[n] = *name.add(n) as u8;
-            n += 1;
-        }
-        share(narrow.as_ptr(), 0, 0)
-    }
-}
-
-/// A mapping handle is the kernel's index with a mark, so that handing
-/// one to `CloseHandle` is distinguishable from a file's.
-const MAPPING_MARK: usize = 0x1200_0000;
-
-/// Numbers the names given to mappings a program did not name.
-static ANONYMOUS: AtomicUsize = AtomicUsize::new(1);
-
-/// Remembered per handle, because `MapViewOfFile` is told how much to
-/// map and may be told zero, which means "all of it" - and only the
-/// kernel knows how much that is.
-const MAX_MAPPINGS: usize = 8;
-static mut MAPPING_SIZE: [u64; MAX_MAPPINGS] = [0; MAX_MAPPINGS];
-
-unsafe fn share(name: *const u8, bytes: u64, create: u64) -> Handle {
-    unsafe {
-        if name.is_null() {
-            set_error(ERROR_INVALID_PARAMETER);
-            return core::ptr::null_mut();
-        }
-        let answer = call_four(SYS_SHARE, name as u64, name_len(name) as u64, bytes, create);
-        if answer == REFUSED {
-            set_error(if create != 0 { ERROR_NOT_ENOUGH_MEMORY } else { ERROR_FILE_NOT_FOUND });
-            return core::ptr::null_mut();
-        }
-        let handle = (answer & 0xFFFF_FFFF) as usize;
-        let size = answer >> 32;
-        if handle == 0 || handle >= MAX_MAPPINGS {
-            set_error(ERROR_NOT_ENOUGH_MEMORY);
-            return core::ptr::null_mut();
-        }
-        (&raw mut MAPPING_SIZE as *mut u64).add(handle).write(size);
-        (MAPPING_MARK | handle) as Handle
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn MapViewOfFile(
-    mapping: Handle, _access: u32, high: u32, low: u32, bytes: usize,
-) -> *mut c_void {
-    unsafe {
-        let h = mapping as usize;
-        if h & 0xFF00_0000 != MAPPING_MARK {
-            set_error(ERROR_INVALID_HANDLE);
-            return core::ptr::null_mut();
-        }
-        // An offset into the region is not supported: a view starts at
-        // the beginning. Refused rather than ignored, because a program
-        // given the wrong part of a region writes over somebody else's
-        // data and finds out much later.
-        if high != 0 || low != 0 {
-            set_error(ERROR_NOT_SUPPORTED);
-            return core::ptr::null_mut();
-        }
-        let index = h & 0xFF;
-        if index == 0 || index >= MAX_MAPPINGS {
-            set_error(ERROR_INVALID_HANDLE);
-            return core::ptr::null_mut();
-        }
-        let want = if bytes == 0 {
-            (&raw const MAPPING_SIZE as *const u64).add(index).read()
-        } else {
-            bytes as u64
-        };
-        let at = call(SYS_VIEW, index as u64, want, 0);
-        if at == REFUSED {
-            set_error(ERROR_NOT_ENOUGH_MEMORY);
-            return core::ptr::null_mut();
-        }
-        at as *mut c_void
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn UnmapViewOfFile(_at: *mut c_void) -> i32 { 1 }
+// File mappings are in mem.rs.
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn DeviceIoControl(
@@ -2964,39 +2495,6 @@ pub unsafe extern "win64" fn GetVersionExA(into: *mut OsVersionInfoA) -> i32 {
     1
 }
 
-#[repr(C)]
-pub struct SystemInfo {
-    pub architecture: u16,
-    pub reserved: u16,
-    pub page_size: u32,
-    pub min_address: *mut c_void,
-    pub max_address: *mut c_void,
-    pub active_mask: usize,
-    pub processors: u32,
-    pub processor_type: u32,
-    pub allocation_granularity: u32,
-    pub level: u16,
-    pub revision: u16,
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetSystemInfo(into: *mut SystemInfo) {
-    unsafe {
-        if into.is_null() {
-            return;
-        }
-        (*into).architecture = 9; // x64
-        (*into).page_size = 0x1000;
-        (*into).min_address = 0x1000 as *mut c_void;
-        (*into).max_address = usize::MAX as *mut c_void;
-        // One processor runs ring 3. Saying more would have a program
-        // start threads that all queue behind each other.
-        (*into).active_mask = 1;
-        (*into).processors = 1;
-        (*into).allocation_granularity = 0x1000;
-    }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetSystemDirectoryA(into: *mut u8, size: u32) -> u32 {
     unsafe {
@@ -3311,40 +2809,6 @@ pub unsafe extern "win64" fn LoadLibraryExA(name: *const u8, _file: Handle, _fla
     unsafe { LoadLibraryA(name) }
 }
 
-
-/// Every page a program has is already readable and writable, and none
-/// of them are executable except the ones that started that way. There
-/// is nothing to change, and reporting failure would stop a runtime that
-/// was only being careful.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn VirtualProtect(
-    _at: *mut c_void, _size: usize, _protect: u32, old: *mut u32,
-) -> i32 {
-    unsafe {
-        if !old.is_null() {
-            *old = 0x04; // PAGE_READWRITE
-        }
-    }
-    1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn VirtualQuery(
-    at: *const c_void, into: *mut c_void, size: usize,
-) -> usize {
-    unsafe {
-        if into.is_null() || size < 48 {
-            return 0;
-        }
-        // MEMORY_BASIC_INFORMATION, enough of it to answer "is this
-        // mapped": the base, a size, and committed-and-writable.
-        core::ptr::write_bytes(into as *mut u8, 0, 48);
-        (into as *mut u64).write_unaligned(at as u64 & !0xFFF);
-        (into.add(24) as *mut u32).write_unaligned(0x1000); // MEM_COMMIT
-        (into.add(32) as *mut u32).write_unaligned(0x04); // PAGE_READWRITE
-        48
-    }
-}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn UnlockFile(
@@ -4299,6 +3763,11 @@ pub unsafe extern "win64" fn __C_specific_handler(
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn muninn_dispatch(record: *mut u8, context: *mut u8) -> ! {
     unsafe {
+        // The vectored handlers first, as on Windows: before any frame.
+        if vectored(record, context) {
+            call(SYS_HANDLER, 1, 0, 0);
+            RtlRestoreContext(context, record)
+        }
         // A copy to walk with, so the original still describes where the
         // fault happened - a handler that decides to continue execution
         // needs that, and the walk destroys it.

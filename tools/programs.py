@@ -134,6 +134,9 @@ PROGRAMS = [
     # an offset, every change refused write-protected, a library found
     # beside the program and one loaded by full path.
     ("winread", "x86_64-pc-windows-msvc", "winread.exe", "WINREAD.EXE"),
+    # And one that reserves four gigabytes, commits, touches, protects,
+    # walks the address space, churns the heap and maps files.
+    ("memtest", "x86_64-pc-windows-msvc", "memtest.exe", "MEMTEST.EXE"),
 ]
 
 # The one program that is not a cargo crate, because what it tests is

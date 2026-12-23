@@ -579,14 +579,15 @@ pub struct Process {
     pub std_in: u64,
     pub std_out: u64,
     pub std_err: u64,
-    /// How much of the `VirtualAlloc` window has been handed out.
-    ///
-    /// A bump, like the view window: a program that reserves and
-    /// releases in a loop spends address space it does not get back. The
-    /// window is a quarter of a gigabyte and nothing here reserves more
-    /// than a few megabytes, so the trade is a free list nobody needs
-    /// against an allocator that cannot run out in practice.
-    pub alloc_used: AtomicU64,
+    /// Its address space as `VirtualAlloc` sees it: which ranges are
+    /// reserved, which pages committed and how protected (`vm.rs`). It
+    /// replaced a bump through a quarter of a gigabyte that never gave
+    /// anything back, which Unity's first four-gigabyte reservation
+    /// overran on its own.
+    pub vm: spin::Mutex<crate::vm::Vm>,
+    /// Pages it has committed and not yet touched, which the machine has
+    /// promised to find frames for (see `vm::charge`).
+    pub vm_unbacked: AtomicU64,
     /// How much of the shared-mapping window has been used for views.
     ///
     /// A bump, never reused: unmapping a view leaves its address spent
@@ -650,7 +651,8 @@ impl Process {
             stack_reserve: 0,
             dll_used: AtomicU64::new(0),
             views_used: AtomicU64::new(0),
-            alloc_used: AtomicU64::new(0),
+            vm: spin::Mutex::new(crate::vm::Vm::new()),
+            vm_unbacked: AtomicU64::new(0),
             std_in: 0,
             std_out: 0,
             std_err: 0,

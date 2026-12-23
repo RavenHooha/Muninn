@@ -50,9 +50,11 @@ static REGIONS: spin::Mutex<Vec<Option<Region>>> = spin::Mutex::new(Vec::new());
 /// one.
 pub fn create(name: &str, bytes: u64) -> Option<(u64, u64)> {
     let pages = bytes.div_ceil(0x1000).max(1);
-    // A bound, because the name comes from a program and nothing else
-    // limits it.
-    if pages > 1024 {
+    // A bound, because the size comes from a program and nothing else
+    // limits it: a gigabyte, and never more than half of what is free.
+    // It was four megabytes, when the only caller was a shell handing its
+    // child a page of state; file mappings and DXVK use these now.
+    if pages > 1 << 18 || pages * 0x1000 > crate::memory::frame_stats().0 / 2 {
         return None;
     }
 
