@@ -71,6 +71,44 @@ pub(crate) mod op {
     pub const PRESENT: u64 = 9;
     pub const ALIAS: u64 = 10;
     pub const UNALIAS: u64 = 11;
+    pub const STATUS: u64 = 12;
+}
+
+/// Set once the kernel has said this program's channel is lost.
+static LOST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device is lost: the card's firmware took this program's
+/// channel down (a fault, a forbidden method, a shader gone wrong), so
+/// nothing submitted will run again and no fence still pending will
+/// ever pass. Every refusal from the kernel looks the same, so after
+/// one the driver asks (`STATUS`) which kind it was; once lost, always
+/// lost, and that is said in the log once. Everything that waits or
+/// submits answers `VK_ERROR_DEVICE_LOST` from then on.
+pub(crate) fn lost() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    if LOST.load(Relaxed) {
+        return true;
+    }
+    let mut st = [0u32; 8];
+    if unsafe { muninn_gpu(op::STATUS, st.as_mut_ptr() as u64, 0) } != 1 {
+        return false;
+    }
+    if !LOST.swap(true, Relaxed) {
+        let fault = if st[2] == u32::MAX {
+            alloc::string::String::new()
+        } else {
+            alloc::format!(", fault type {} at {:#x}", st[2], st[4] as u64 | (st[5] as u64) << 32)
+        };
+        log!("vulkan: VK_ERROR_DEVICE_LOST - the card's firmware took this program's channel down \
+              (exception {}{}); every wait, submit, acquire and present answers that from now on",
+             st[1], fault);
+    }
+    true
+}
+
+/// Lost already, as far as the driver knows, without asking the kernel.
+pub(crate) fn known_lost() -> bool {
+    LOST.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 struct Heap;

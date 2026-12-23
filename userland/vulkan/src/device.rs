@@ -3,7 +3,7 @@
 
 use crate::image::{Pool, POOL_ENTRIES};
 use crate::instance::Callbacks;
-use crate::{handle, log, muninn_gpu, object, op, release, Lock, REFUSED};
+use crate::{handle, known_lost, log, lost, muninn_gpu, object, op, release, Lock, REFUSED};
 use alloc::vec::Vec;
 use ash::vk;
 use core::ffi::c_void;
@@ -246,33 +246,56 @@ pub unsafe extern "system" fn vkGetDeviceQueue(
     }
 }
 
+/// How a wait for a fence ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Waited {
+    Reached,
+    /// The caller's timeout came first.
+    Timeout,
+    /// The device is lost (`crate::lost`): the fence will never come.
+    Lost,
+}
+
 /// Wait for a fence number: the kernel's wait, in slices, as long as
-/// the caller allows. True when it was reached.
-pub(crate) fn wait_for(seq: u32, timeout_ns: u64) -> bool {
+/// the caller allows - and not a moment past the device being lost,
+/// which is what lets a wait with no timeout end at all when the
+/// channel is taken down (VKCOMPUT.EXE on 12/23 waited for ever).
+pub(crate) fn wait_for(seq: u32, timeout_ns: u64) -> Waited {
     if seq == 0 {
-        return true;
+        return Waited::Reached;
     }
     let mut left_ms = if timeout_ns == u64::MAX { u64::MAX } else { timeout_ns / 1_000_000 };
     loop {
         let slice = left_ms.min(1000);
         if unsafe { muninn_gpu(op::WAIT, seq as u64, slice) } != REFUSED {
-            return true;
+            return Waited::Reached;
+        }
+        if lost() {
+            return Waited::Lost;
         }
         if left_ms == u64::MAX {
             continue;
         }
         left_ms -= slice;
         if left_ms == 0 {
-            return false;
+            return Waited::Timeout;
         }
+    }
+}
+
+/// A wait with no timeout: reached, or the device is lost.
+fn idle(seq: u32) -> vk::Result {
+    match wait_for(seq, u64::MAX) {
+        Waited::Reached => vk::Result::SUCCESS,
+        _ => vk::Result::ERROR_DEVICE_LOST,
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkDeviceWaitIdle(d: vk::Device) -> vk::Result {
     match unsafe { device(d) } {
-        Some(dev) if wait_for(dev.last, u64::MAX) => vk::Result::SUCCESS,
-        _ => vk::Result::ERROR_DEVICE_LOST,
+        Some(dev) => idle(dev.last),
+        None => vk::Result::ERROR_DEVICE_LOST,
     }
 }
 
@@ -286,8 +309,8 @@ pub(crate) unsafe fn queue_device<'a>(q: vk::Queue) -> Option<&'a mut Device> {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkQueueWaitIdle(q: vk::Queue) -> vk::Result {
     match unsafe { queue_device(q) } {
-        Some(dev) if wait_for(dev.last, u64::MAX) => vk::Result::SUCCESS,
-        _ => vk::Result::ERROR_DEVICE_LOST,
+        Some(dev) => idle(dev.last),
+        None => vk::Result::ERROR_DEVICE_LOST,
     }
 }
 
@@ -522,7 +545,11 @@ pub unsafe extern "system" fn vkWaitForFences(
         let mut pending = None;
         for i in 0..count as usize {
             let Some(fence) = (unsafe { object::<_, Fence>(*fences.add(i)) }) else { continue };
-            if fence.seq != UNSIGNALED && wait_for(fence.seq, 0) {
+            let now = if fence.seq != UNSIGNALED { wait_for(fence.seq, 0) } else { Waited::Timeout };
+            if now == Waited::Lost {
+                return vk::Result::ERROR_DEVICE_LOST;
+            }
+            if now == Waited::Reached {
                 fence.seq = 0;
                 some = true;
             } else {
@@ -538,11 +565,16 @@ pub unsafe extern "system" fn vkWaitForFences(
         if left(timeout, start).is_none() {
             return vk::Result::TIMEOUT;
         }
-        // A short wait on something submitted, or a nap when nothing is.
+        // A short wait on something submitted, or a nap when nothing is
+        // - which, on a lost device, is a wait for a submission that
+        // cannot come.
         match pending {
             Some(seq) => {
-                wait_for(seq, 1_000_000);
+                if wait_for(seq, 1_000_000) == Waited::Lost {
+                    return vk::Result::ERROR_DEVICE_LOST;
+                }
             }
+            None if lost() => return vk::Result::ERROR_DEVICE_LOST,
             None => unsafe { Sleep(1) },
         }
     }
@@ -562,8 +594,11 @@ pub unsafe extern "system" fn vkResetFences(_d: vk::Device, count: u32, fences: 
 pub unsafe extern "system" fn vkGetFenceStatus(_d: vk::Device, f: vk::Fence) -> vk::Result {
     match unsafe { object::<_, Fence>(f) } {
         Some(fence) if fence.seq == UNSIGNALED => vk::Result::NOT_READY,
-        Some(fence) if wait_for(fence.seq, 0) => vk::Result::SUCCESS,
-        Some(_) => vk::Result::NOT_READY,
+        Some(fence) => match wait_for(fence.seq, 0) {
+            Waited::Reached => vk::Result::SUCCESS,
+            Waited::Timeout => vk::Result::NOT_READY,
+            Waited::Lost => vk::Result::ERROR_DEVICE_LOST,
+        },
         None => vk::Result::ERROR_DEVICE_LOST,
     }
 }
@@ -601,7 +636,7 @@ impl Semaphore {
         let mut i = 0;
         while i < self.pending.len() {
             let (value, seq) = self.pending[i];
-            if wait_for(seq, 0) {
+            if wait_for(seq, 0) == Waited::Reached {
                 self.reached = self.reached.max(value);
                 self.pending.swap_remove(i);
             } else {
@@ -669,7 +704,9 @@ pub unsafe extern "system" fn vkGetSemaphoreCounterValue(
     match unsafe { object::<_, Semaphore>(s) } {
         Some(sem) => {
             unsafe { *out = sem.value() };
-            vk::Result::SUCCESS
+            // `value` asked about every pending signal's fence; one that
+            // will never pass is how a lost device shows here.
+            if known_lost() { vk::Result::ERROR_DEVICE_LOST } else { vk::Result::SUCCESS }
         }
         None => vk::Result::ERROR_DEVICE_LOST,
     }
@@ -701,20 +738,23 @@ fn left(timeout_ns: u64, start: u32) -> Option<u64> {
 /// Wait for a semaphore to reach a value: on the fence of the
 /// submission that brings it there, or - when none has been submitted
 /// yet, the value being another thread's to signal - a millisecond at
-/// a time. False if the timeout came first.
-fn wait_value(sem: &mut Semaphore, value: u64, timeout_ns: u64, start: u32) -> bool {
+/// a time - until the device is lost, when no submission will bring it
+/// anywhere.
+fn wait_value(sem: &mut Semaphore, value: u64, timeout_ns: u64, start: u32) -> Waited {
     loop {
         if sem.value() >= value {
-            return true;
+            return Waited::Reached;
         }
-        let Some(ms) = left(timeout_ns, start) else { return false };
+        let Some(ms) = left(timeout_ns, start) else { return Waited::Timeout };
         match sem.fence_for(value) {
             Some(seq) => {
                 let ns = if ms == u64::MAX { u64::MAX } else { ms.saturating_mul(1_000_000) };
-                if !wait_for(seq, ns) {
-                    return false;
+                match wait_for(seq, ns) {
+                    Waited::Reached => {}
+                    other => return other,
                 }
             }
+            None if lost() => return Waited::Lost,
             None => unsafe { Sleep(1) },
         }
     }
@@ -734,8 +774,10 @@ pub unsafe extern "system" fn vkWaitSemaphores(
     if !any {
         for i in 0..n {
             if let (Some(sem), value) = get(i) {
-                if !wait_value(sem, value, timeout, start) {
-                    return vk::Result::TIMEOUT;
+                match wait_value(sem, value, timeout, start) {
+                    Waited::Reached => {}
+                    Waited::Timeout => return vk::Result::TIMEOUT,
+                    Waited::Lost => return vk::Result::ERROR_DEVICE_LOST,
                 }
             }
         }
@@ -748,6 +790,9 @@ pub unsafe extern "system" fn vkWaitSemaphores(
                     return vk::Result::SUCCESS;
                 }
             }
+        }
+        if lost() {
+            return vk::Result::ERROR_DEVICE_LOST;
         }
         if left(timeout, start).is_none() {
             return vk::Result::TIMEOUT;
@@ -763,7 +808,7 @@ pub unsafe extern "system" fn vkWaitSemaphores(
 fn submit_slot(dev: &mut Device, words: &[u32]) -> Option<u32> {
     let slot = dev.next_slot;
     dev.next_slot = (slot + 1) % SLOTS;
-    if !wait_for(dev.ring_fences[slot], u64::MAX) {
+    if wait_for(dev.ring_fences[slot], u64::MAX) != Waited::Reached {
         return None;
     }
     let (cpu, gpu) = (dev.ring.0 + slot as u64 * SLOT_BYTES, dev.ring.1 + slot as u64 * SLOT_BYTES);
@@ -773,6 +818,9 @@ fn submit_slot(dev: &mut Device, words: &[u32]) -> Option<u32> {
     let at = if words.is_empty() { 0 } else { gpu };
     let seq = unsafe { muninn_gpu(op::SUBMIT, at, words.len() as u64) };
     if seq == REFUSED {
+        // Lost or not, the submission did not happen; asking says which
+        // in the log.
+        lost();
         return None;
     }
     dev.ring_fences[slot] = seq as u32;
@@ -834,7 +882,9 @@ fn submit(dev: &mut Device, work: Vec<Work<'_>>, fence: vk::Fence) -> vk::Result
     let mut last = None;
     for w in work {
         for (sem, value) in w.waits {
-            if sem.fence_for(value).is_none() && !wait_value(sem, value, u64::MAX, start) {
+            if sem.fence_for(value).is_none()
+                && wait_value(sem, value, u64::MAX, start) != Waited::Reached
+            {
                 return vk::Result::ERROR_DEVICE_LOST;
             }
         }

@@ -183,6 +183,17 @@ extern "C" void start() {
         ctx->Draw(6, 0);
         HRESULT hr = sc->Present(1, 0);
         if (frames == 0) step("first Present", hr);
+        // A failed Present after the first is the device gone - DXVK
+        // answers DXGI_ERROR_DEVICE_RESET once the Vulkan driver has said
+        // VK_ERROR_DEVICE_LOST - and drawing on would be ten seconds of
+        // presents that show nothing. Said, with the device's own reason,
+        // and out.
+        if (hr < 0) {
+            say("  Present failed at frame "); num(frames); say(": "); hex((unsigned)hr);
+            say(", the device's removed reason "); hex((unsigned)dev->GetDeviceRemovedReason());
+            say("  FAILED\n");
+            ExitProcess(21);
+        }
         frames++;
     }
     DWORD ms = GetTickCount() - began;
