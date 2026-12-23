@@ -9,7 +9,7 @@
 use crate::device::{device, queue_device, Fence};
 use crate::image::Image;
 use crate::instance::Callbacks;
-use crate::{enumerate, handle, log, muninn_gpu, object, op, release, REFUSED};
+use crate::{enumerate, handle, log, lost, muninn_gpu, object, op, release, REFUSED};
 use alloc::vec::Vec;
 use ash::vk;
 
@@ -177,6 +177,9 @@ pub unsafe extern "system" fn vkAcquireNextImageKHR(
     let ms = if timeout == u64::MAX { 1000 } else { (timeout / 1_000_000).max(1) };
     let j = unsafe { muninn_gpu(op::ACQUIRE, sc.window, ms) };
     if j == REFUSED {
+        if lost() {
+            return vk::Result::ERROR_DEVICE_LOST;
+        }
         return if timeout == 0 { vk::Result::NOT_READY } else { vk::Result::TIMEOUT };
     }
     // The kernel returns an image only once nothing reads it: whatever
@@ -204,7 +207,7 @@ pub unsafe extern "system" fn vkQueuePresentKHR(
                 // it before the image is shown.
                 let packed = (dev.last as u64) << 32 | if sc.fifo { 0 } else { 0x100 } | image;
                 if unsafe { muninn_gpu(op::PRESENT, sc.window, packed) } == REFUSED {
-                    vk::Result::ERROR_OUT_OF_DATE_KHR
+                    if lost() { vk::Result::ERROR_DEVICE_LOST } else { vk::Result::ERROR_OUT_OF_DATE_KHR }
                 } else {
                     vk::Result::SUCCESS
                 }

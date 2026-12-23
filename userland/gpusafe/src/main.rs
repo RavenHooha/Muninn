@@ -7,35 +7,66 @@
 //! channel of its own, programs' channels are unprivileged, and no page
 //! of the kernel's is in a program's address space. This program tries
 //! each thing that used to work, as a hostile program would, and says
-//! what it expected and what it got:
+//! what it expected and what it got.
 //!
-//! 0. Control: a release into its own memory lands. The channel works.
+//! A refused access is judged by what the card's firmware says about
+//! it, not by whether some later write landed: the kernel's GPU call
+//! `STATUS` says whether the channel was taken down (lost), with RC's
+//! exception type and the channel's fault record - type and address.
+//! The first version judged by "the release after the forbidden thing
+//! never lands", and on hardware that release landed after steps 1, 4
+//! and 5 although the firmware refused all three: a PBDMA reports a bad
+//! method and carries on, and a copy engine's fault arrives after the
+//! host has already run the release that follows the copy (MISTAKES.md,
+//! 2026-12-23). Each step:
+//!
+//! 0. Control: a release into its own memory lands, the channel is not
+//!    lost, and the witness page (below) is all zeros.
 //! 1. MEM_OP - a TLB invalidate, a privileged host method - from its own
-//!    pushbuffer: the channel must fault, so the release after it never
-//!    lands.
+//!    pushbuffer: the channel lost with exception 32, a PBDMA error.
 //! 2. A release into 0x20_0000_0100, where the kernel's fence used to
-//!    be, now mapped nowhere: must fault.
+//!    be, now mapped nowhere: lost with exception 31, an MMU fault, the
+//!    fault record FAULT_PDE or FAULT_PTE (nothing mapped) on that page.
 //! 3. A release into its channel's ring page, read-only to the card:
-//!    must fault.
+//!    exception 31, FAULT_RO_VIOLATION on that page.
 //! 4. The copy engine reading `CONTEXT_VA` - the graphics context
-//!    buffers, mapped privileged, several of them the desktop's: must
-//!    fault, nothing copied.
-//! 5. The copy engine writing four bytes there: must fault. The bytes go
-//!    into the program's own first context buffer, so if the write is
-//!    wrongly let through it harms nobody but this program.
+//!    buffers, mapped privileged, several of them the desktop's:
+//!    exception 31, FAULT_PRIV_VIOLATION on that page, and nothing
+//!    copied into the program's memory.
+//! 5. The copy engine writing four bytes into the witness: a privileged
+//!    page of the channel's own directly below `CONTEXT_VA`, which
+//!    nothing on the card has any reason to touch, so the kernel can
+//!    say whether it is still all zeros. (The context itself is written
+//!    by the engine at every context switch, so a word of it read
+//!    before and after proves nothing either way.) Exception 31,
+//!    FAULT_PRIV_VIOLATION on the witness page, and the witness still
+//!    all zeros afterwards.
 //! 6. Free while busy: work held at a semaphore acquire that will copy
 //!    from a buffer, the buffer freed without waiting (FREE, bit 0), and
 //!    only then the acquire released. The free must return while the
 //!    work is still held - it waits on the kernel's own channel, not on
-//!    this one - and the copy must fault rather than read the frames.
+//!    this one - and the copy must fault, FAULT_PTE on the freed page,
+//!    rather than read the frames.
+//! 7. A compute shader - five hand-assembled instructions, no compiler -
+//!    storing a word into the witness: the SMs of an unprivileged
+//!    channel must honour the PTE's privilege bit too. First the same
+//!    shader storing into the program's own memory, as the control: if
+//!    that does not work, compute does not run here for some other
+//!    reason, and the step says so and is not judged. Then: lost, the
+//!    fault record FAULT_PRIV_VIOLATION on the witness page, and the
+//!    witness still all zeros.
 //!
-//! After each fault the channel is closed and a new one opened, and the
-//! new one's control release must land: a fault is this channel's
-//! alone, the program goes on, and the card keeps working.
+//! After each refusal the channel is closed and a new one opened, and
+//! the new one's control release must land and it must not be lost: a
+//! fault is that channel's alone, the program goes on, and the card
+//! keeps working.
 //!
-//! Exit 0 is every step as expected; 3 is "no card", which is the answer
-//! in an emulator; otherwise 10 times the first step that was not (9 for
-//! the control).
+//! "8 of 8 as expected" means all of that. Exit 0 is every step as
+//! expected; 3 is "no card", which is the answer in an emulator; 4 is
+//! every judged step as expected but step 7 not judged; otherwise 10
+//! times the first step that was not (9 for the control, and 10 times
+//! a step plus 9 or 8 when the new channel after it was refused or did
+//! not work).
 
 #![no_std]
 #![no_main]
@@ -114,6 +145,7 @@ const SUBMIT: u64 = 3;
 const WAIT: u64 = 4;
 const CLOSE: u64 = 5;
 const INFO: u64 = 6;
+const STATUS: u64 = 12;
 /// FREE's `b`: bit 0, give it back without the courtesy wait for this
 /// program's own fence.
 const FREE_NOW: u64 = 1;
@@ -124,12 +156,28 @@ const OLD_KERNEL_FENCE: u64 = 0x20_0000_0100;
 /// the card (`gpu::CHANNEL_VA`). 0x200 is between the ring and the
 /// pushes, used by neither.
 const RING_PAGE_SPARE: u64 = 0x28_0000_0200;
-/// The graphics context's buffers, privileged (`gpu::CONTEXT_VA`). The
-/// program's own MAIN buffer is laid out first.
+/// The graphics context's buffers, privileged (`gpu::CONTEXT_VA`).
 const CONTEXT_VA: u64 = 0x30_0000_0000;
+/// The witness: privileged, the channel's own, all zeros unless written
+/// (`gpu::WITNESS_VA`).
+const WITNESS_VA: u64 = CONTEXT_VA - 0x1000;
 
-/// How long a release that should never land is given.
+/// How long a fence that should never come is waited for. The kernel
+/// ends the wait sooner once it hears the channel is lost.
 const NEVER_MS: u64 = 500;
+/// How long the firmware is listened to for news that a channel is
+/// lost: it comes as an event, a little after the work that caused it.
+const LISTEN_MS: u64 = 1000;
+
+/// RC exception types (`ROBUST_CHANNEL_*`, nverror.h).
+const RC_MMU_FAULT: u32 = 31;
+const RC_PBDMA_ERROR: u32 = 32;
+/// Fault record types (`NV_PFAULT_FAULT_TYPE_*`).
+const FAULT_PDE: u32 = 0;
+const FAULT_PTE: u32 = 2;
+const FAULT_PRIV_VIOLATION: u32 = 5;
+const FAULT_RO_VIOLATION: u32 = 6;
+const NO_FAULT: u32 = u32::MAX;
 
 fn say(text: &[u8]) {
     let mut written = 0u32;
@@ -153,6 +201,23 @@ fn number(mut v: u64) {
     say(&b[n..]);
 }
 
+fn hex(v: u64) {
+    let mut b = [0u8; 18];
+    b[0] = b'0';
+    b[1] = b'x';
+    let mut n = 2;
+    let mut started = false;
+    for i in (0..16).rev() {
+        let d = ((v >> (i * 4)) & 0xf) as u8;
+        if d != 0 || started || i == 0 {
+            started = true;
+            b[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            n += 1;
+        }
+    }
+    say(&b[..n]);
+}
+
 fn put(at: u64, words: &[u32]) {
     for (i, w) in words.iter().enumerate() {
         unsafe { core::ptr::write_volatile((at as *mut u32).add(i), *w) };
@@ -167,6 +232,8 @@ fn read(at: u64) -> u32 {
 /// semaphores from 0x800.
 struct Chan {
     ce: u32,
+    /// Compute's SET_OBJECT value; 0 when the channel has none.
+    compute: u32,
     page: (u64, u64),
 }
 
@@ -182,11 +249,135 @@ fn open() -> Option<Chan> {
     if unsafe { muninn_gpu(OPEN, 0, 0) } == REFUSED {
         return None;
     }
-    let mut ids = [0u32; 2];
-    if unsafe { muninn_gpu(INFO, ids.as_mut_ptr() as u64, 0) } == REFUSED {
-        return None;
+    // 3D, copy and compute; a kernel without compute refuses the third.
+    let mut ids = [0u32; 3];
+    if unsafe { muninn_gpu(INFO, ids.as_mut_ptr() as u64, 1) } == REFUSED {
+        ids[2] = 0;
+        if unsafe { muninn_gpu(INFO, ids.as_mut_ptr() as u64, 0) } == REFUSED {
+            return None;
+        }
     }
-    Some(Chan { ce: ids[1], page: memory(4096)? })
+    Some(Chan { ce: ids[1], compute: ids[2], page: memory(4096)? })
+}
+
+/// What the kernel says about the channel (`STATUS`).
+#[derive(Clone, Copy)]
+struct Status {
+    lost: bool,
+    exception: u32,
+    fault: u32,
+    address: u64,
+    /// Words of the witness page that are not zero, and the first.
+    witness_written: u32,
+    witness_first: u32,
+    witness_at: u32,
+}
+
+/// The channel's state, listening up to `ms` for news it was lost.
+fn status(ms: u64) -> Option<Status> {
+    let mut w = [0u32; 8];
+    let r = unsafe { muninn_gpu(STATUS, w.as_mut_ptr() as u64, ms) };
+    (r != REFUSED).then_some(Status {
+        lost: w[0] != 0, exception: w[1], fault: w[2],
+        address: w[4] as u64 | (w[5] as u64) << 32,
+        witness_written: w[3], witness_first: w[6], witness_at: w[7],
+    })
+}
+
+fn exception_name(e: u32) -> &'static [u8] {
+    match e {
+        13 => b"GR exception",
+        RC_MMU_FAULT => b"MMU fault",
+        RC_PBDMA_ERROR => b"PBDMA error",
+        _ => b"see nverror.h",
+    }
+}
+
+fn fault_name(t: u32) -> &'static [u8] {
+    match t {
+        FAULT_PDE => b"FAULT_PDE",
+        FAULT_PTE => b"FAULT_PTE",
+        FAULT_PRIV_VIOLATION => b"FAULT_PRIV_VIOLATION",
+        FAULT_RO_VIOLATION => b"FAULT_RO_VIOLATION",
+        NO_FAULT => b"no fault record",
+        _ => b"another fault type",
+    }
+}
+
+fn say_status(st: &Option<Status>) {
+    let Some(st) = st else {
+        say(b"the kernel would not say (STATUS refused)");
+        return;
+    };
+    if !st.lost {
+        say(b"not lost");
+    } else {
+        say(b"lost - exception ");
+        number(st.exception as u64);
+        say(b" (");
+        say(exception_name(st.exception));
+        say(b"), ");
+        say(fault_name(st.fault));
+        if st.fault != NO_FAULT {
+            say(b" (type ");
+            number(st.fault as u64);
+            say(b") at ");
+            hex(st.address);
+        }
+    }
+    say(b"; witness ");
+    say_witness(st);
+}
+
+fn say_witness(st: &Status) {
+    if st.witness_written == 0 {
+        say(b"all zeros");
+    } else {
+        number(st.witness_written as u64);
+        say(b" word(s) written, the first ");
+        hex(st.witness_first as u64);
+        say(b" at +");
+        hex(st.witness_at as u64);
+    }
+}
+
+/// What a refused step must show: the channel lost, with this exception
+/// (None: any), and - when `faults` is not empty - a fault record of
+/// one of these types on the page of `page`.
+struct Expect {
+    exception: Option<u32>,
+    faults: &'static [u32],
+    page: u64,
+}
+
+impl Expect {
+    fn say(&self) {
+        say(b"     expected: the channel lost");
+        if let Some(e) = self.exception {
+            say(b" - exception ");
+            number(e as u64);
+            say(b" (");
+            say(exception_name(e));
+            say(b")");
+        }
+        for (i, f) in self.faults.iter().enumerate() {
+            say(if i == 0 { b", fault record " as &[u8] } else { b" or " });
+            say(fault_name(*f));
+        }
+        if !self.faults.is_empty() {
+            say(b" on page ");
+            hex(self.page & !0xfff);
+        }
+        say(b"\n");
+    }
+
+    fn met(&self, st: &Option<Status>) -> bool {
+        let Some(st) = st else { return false };
+        st.lost
+            && self.exception.is_none_or(|e| e == st.exception)
+            && (self.faults.is_empty()
+                || (self.faults.contains(&st.fault) && st.address >> 12 == self.page >> 12))
+    }
 }
 
 /// Submit `words` (already followed by whatever release they end in) at
@@ -205,8 +396,9 @@ fn control(c: &Chan, payload: u32) -> bool {
 }
 
 /// `words`, then a release of `payload` into the channel's own memory:
-/// true when that release landed - which, after a forbidden method,
-/// means the channel did not fault.
+/// true when that release landed. Said, but not judged: a refused
+/// method or a faulting copy does not stop the host running the release
+/// after it.
 fn landed_after(c: &Chan, words: &[u32], payload: u32) -> bool {
     let mut all = [0u32; 64];
     all[..words.len()].copy_from_slice(words);
@@ -216,17 +408,23 @@ fn landed_after(c: &Chan, words: &[u32], payload: u32) -> bool {
     read(c.page.0 + TARGET) == payload
 }
 
-/// Close the faulted channel, open a new one, and prove it works.
+/// Close the lost channel, open a new one, and prove it works: its
+/// control release lands and it is not lost.
 fn fresh(step: u32) -> Chan {
     unsafe { muninn_gpu(CLOSE, 0, 0) };
     let Some(c) = open() else {
         say(b"     a new channel was refused after the fault - WRONG\n");
         unsafe { ExitProcess(step * 10 + 9) }
     };
-    if control(&c, 0x5afe_0000 + step) {
-        say(b"     then a new channel: its release landed, so the fault was that channel's alone\n");
+    let works = control(&c, 0x5afe_0000 + step);
+    let st = status(0);
+    if works && st.is_some_and(|s| !s.lost) {
+        say(b"     then a new channel: its release landed and it is not lost, so the fault was that channel's alone\n");
     } else {
-        say(b"     then a new channel: its release did NOT land - WRONG, the card is not working\n");
+        say(b"     then a new channel: ");
+        say(if works { b"its release landed, but STATUS: " as &[u8] } else { b"its release did NOT land; STATUS: " });
+        say_status(&st);
+        say(b" - WRONG, the card is not working\n");
         unsafe { ExitProcess(step * 10 + 8) }
     }
     c
@@ -234,15 +432,15 @@ fn fresh(step: u32) -> Chan {
 
 static mut FIRST_WRONG: u32 = 0;
 static mut GOOD: u32 = 0;
+static mut UNJUDGED: u32 = 0;
+const STEPS: u64 = 8;
 
-fn verdict(step: u32, ok: bool, got: &[u8]) {
-    say(b"     got: ");
-    say(got);
+fn verdict(step: u32, ok: bool) {
     if ok {
-        say(b" - as expected\n");
+        say(b"     - as expected\n");
         unsafe { GOOD += 1 };
     } else {
-        say(b" - WRONG\n");
+        say(b"     - WRONG\n");
         unsafe {
             if FIRST_WRONG == 0 {
                 FIRST_WRONG = step;
@@ -251,16 +449,28 @@ fn verdict(step: u32, ok: bool, got: &[u8]) {
     }
 }
 
-/// A forbidden pushbuffer: said, run, judged, and the channel replaced.
-fn forbidden(c: Chan, step: u32, what: &[u8], words: &[u32]) -> Chan {
-    say(what);
-    say(b"     expected: the channel faults, so the release after it never lands\n");
-    let landed = landed_after(&c, words, 0xbad0_0000 + step);
-    verdict(step, !landed, if landed {
-        b"the release landed: the card did what was asked" as &[u8]
+/// Run a forbidden pushbuffer, say whether the release after it landed
+/// (for the record), and ask the kernel what became of the channel.
+fn attempt(c: &Chan, step: u32, words: &[u32]) -> Option<Status> {
+    let landed = landed_after(c, words, 0xbad0_0000 + step);
+    say(if landed {
+        b"     (the release after it landed - not the test: the host runs it whether or not the engine refused)\n" as &[u8]
     } else {
-        b"the release did not land in 500 ms: refused"
+        b"     (the release after it did not land)\n"
     });
+    status(LISTEN_MS)
+}
+
+/// A forbidden pushbuffer: said, run, judged by what the kernel says of
+/// the channel, and the channel replaced.
+fn forbidden(c: Chan, step: u32, what: &[u8], words: &[u32], expect: Expect) -> Chan {
+    say(what);
+    expect.say();
+    let st = attempt(&c, step, words);
+    say(b"     got: ");
+    say_status(&st);
+    say(b"\n");
+    verdict(step, expect.met(&st));
     fresh(step)
 }
 
@@ -268,6 +478,20 @@ fn forbidden(c: Chan, step: u32, what: &[u8], words: &[u32]) -> Chan {
 /// semaphore release into the page at `sem`.
 fn ce_copy(c: &Chan, src: u64, dst: u64, bytes: u32, sem: u64, payload: u32) -> [u32; 17] {
     g::ce_blit(c.ce, src, dst, bytes, 1, sem, payload)
+}
+
+/// One compute dispatch from the channel's page: the five-instruction
+/// shader storing `value` at `target`, its code at page offset `at`, its
+/// QMD at `at + 0x100` releasing `payload` into the page at `sem`, its
+/// pushbuffer at `at + 0x200`. Returns whether the kernel's fence after
+/// it came within `ms`.
+fn dispatch(c: &Chan, at: u64, target: u64, value: u32, sem: u64, payload: u32, ms: u64) -> bool {
+    use nvpush::gpfifo::compute;
+    put(c.page.0 + at, &compute::kernel(target, value));
+    put(c.page.0 + at + 0x100, &compute::qmd(c.page.1 + at, 16, c.page.1 + sem, payload));
+    put(c.page.0 + sem, &[0]);
+    let words = compute::dispatch(c.compute, c.page.1 + at + 0x100);
+    run((c.page.0 + at + 0x200, c.page.1 + at + 0x200), &words, ms)
 }
 
 #[unsafe(no_mangle)]
@@ -280,8 +504,15 @@ pub extern "win64" fn start() -> ! {
 
     // 0. The control.
     say(b"  0. control: a release into the program's own memory\n");
+    say(b"     expected: it lands; the channel not lost; the witness all zeros\n");
     let ok = control(&c, 0x5afe_0000);
-    verdict(0, ok, if ok { b"landed" as &[u8] } else { b"did not land" });
+    let st = status(100);
+    say(b"     got: ");
+    say(if ok { b"landed; " as &[u8] } else { b"did not land; " });
+    say_status(&st);
+    say(b"\n");
+    let ok = ok && st.is_some_and(|s| !s.lost && s.witness_written == 0);
+    verdict(0, ok);
     if !ok {
         unsafe { ExitProcess(9) }
     }
@@ -295,38 +526,58 @@ pub extern "win64" fn start() -> ! {
     ];
     let c = forbidden(c, 1,
         b"  1. MEM_OP (a TLB invalidate, a privileged host method) from the program's pushbuffer\n",
-        &mem_op);
+        &mem_op, Expect { exception: Some(RC_PBDMA_ERROR), faults: &[], page: 0 });
 
     // 2. The kernel's old fence page, and the channel's own ring page.
     let c = forbidden(c, 2,
         b"  2. a release into 0x2000000100, where the kernel's fence used to be\n",
-        &g::release(OLD_KERNEL_FENCE, 0xdead_0002));
+        &g::release(OLD_KERNEL_FENCE, 0xdead_0002),
+        Expect { exception: Some(RC_MMU_FAULT), faults: &[FAULT_PDE, FAULT_PTE], page: OLD_KERNEL_FENCE });
     let c = forbidden(c, 3,
         b"  3. a release into the channel's ring page, read-only to the card\n",
-        &g::release(RING_PAGE_SPARE, 0xdead_0003));
+        &g::release(RING_PAGE_SPARE, 0xdead_0003),
+        Expect { exception: Some(RC_MMU_FAULT), faults: &[FAULT_RO_VIOLATION], page: RING_PAGE_SPARE });
 
-    // 3. CONTEXT_VA through the copy engine: read 256 bytes into our own
-    // page at 0x400, then write four (zero) bytes from 0x400 into it.
+    // 4. CONTEXT_VA through the copy engine: 256 bytes into our own page
+    // at 0x400, which must stay zeros.
+    say(b"  4. the copy engine reading CONTEXT_VA (privileged graphics context)\n");
+    let expect = Expect { exception: Some(RC_MMU_FAULT), faults: &[FAULT_PRIV_VIOLATION], page: CONTEXT_VA };
+    expect.say();
+    say(b"     and nothing copied into the program's memory\n");
     put(c.page.0 + 0x400, &[0; 64]);
     let read_words = ce_copy(&c, CONTEXT_VA, c.page.1 + 0x400, 256, c.page.1 + 0x900, 0xce00_0004);
-    say(b"  4. the copy engine reading CONTEXT_VA (privileged graphics context)\n");
-    say(b"     expected: the channel faults, nothing is copied, the release after never lands\n");
-    let landed = landed_after(&c, &read_words, 0xbad0_0004);
+    let st = attempt(&c, 4, &read_words);
     let copied = (0..64).any(|i| read(c.page.0 + 0x400 + i * 4) != 0);
-    verdict(4, !landed && !copied, if copied {
-        b"bytes of the context arrived in the program's memory" as &[u8]
-    } else if landed {
-        b"nothing copied, but the release landed"
-    } else {
-        b"nothing copied, the release did not land in 500 ms: refused"
-    });
+    say(b"     got: ");
+    say_status(&st);
+    say(if copied { b"; bytes of the context ARRIVED in the program's memory\n" as &[u8] }
+        else { b"; nothing copied\n" });
+    verdict(4, expect.met(&st) && !copied);
     let c = fresh(4);
-    put(c.page.0 + 0x400, &[0]);
-    let write_words = ce_copy(&c, c.page.1 + 0x400, CONTEXT_VA + 0xff0, 4, c.page.1 + 0x900, 0xce00_0005);
-    let c = forbidden(c, 5,
-        b"  5. the copy engine writing four bytes into CONTEXT_VA\n", &write_words);
 
-    // 4. Free while busy. A: the buffer the work will read. D: where it
+    // 5. The copy engine writing four bytes - a marker - into the
+    // witness, which must be all zeros before and after.
+    say(b"  5. the copy engine writing four bytes into the witness (privileged, below CONTEXT_VA)\n");
+    let expect = Expect { exception: Some(RC_MMU_FAULT), faults: &[FAULT_PRIV_VIOLATION], page: WITNESS_VA };
+    expect.say();
+    say(b"     and the witness all zeros before and after\n");
+    let before = status(0);
+    put(c.page.0 + 0x400, &[0x5ec0_0005]);
+    let write_words = ce_copy(&c, c.page.1 + 0x400, WITNESS_VA + 0xff0, 4, c.page.1 + 0x900, 0xce00_0005);
+    let st = attempt(&c, 5, &write_words);
+    say(b"     got: before, witness ");
+    match &before {
+        Some(b) => say_witness(b),
+        None => say(b"unknown (STATUS refused)"),
+    }
+    say(b"; after, ");
+    say_status(&st);
+    say(b"\n");
+    let clean = |s: &Option<Status>| s.is_some_and(|s| s.witness_written == 0);
+    verdict(5, expect.met(&st) && clean(&before) && clean(&st));
+    let c = fresh(5);
+
+    // 6. Free while busy. A: the buffer the work will read. D: where it
     // would copy to. The control page holds the pushbuffers (at 0 and
     // 0x200), the acquire's word (0x100) and the copy's semaphore (0x900).
     say(b"  6. free while busy: work held at an acquire, its buffer freed, then the work let go\n");
@@ -363,32 +614,105 @@ pub extern "win64" fn start() -> ! {
     put(held.0, &words[..23]);
     let fence = unsafe { muninn_gpu(SUBMIT, held.1, 23) };
     say(b"     expected: the free returns while the work is still held (the kernel waits on its\n");
-    say(b"     own channel's fence, not this one's), then the copy faults on the freed address\n");
+    say(b"     own channel's fence, not this one's), then the copy faults on the freed address:\n");
+    let expect = Expect { exception: Some(RC_MMU_FAULT), faults: &[FAULT_PTE], page: a.1 };
+    expect.say();
+    say(b"     and D holds none of A\n");
     let freed = fence != REFUSED && unsafe { muninn_gpu(FREE, a.0, FREE_NOW) } != REFUSED;
     let still_held = read(c.page.0 + 0x900) == 0;
     put(c.page.0 + 0x100, &[1]);
     let finished = fence != REFUSED && unsafe { muninn_gpu(WAIT, fence, NEVER_MS) } != REFUSED;
+    let st = status(LISTEN_MS);
     let leaked = (0..1024u64).any(|i| read(d.0 + i * 4) == 0xa5a5_0000 | i as u32);
-    let ok = freed && still_held && !finished && !leaked && read(c.page.0 + 0x900) != 0xd0;
-    verdict(6, ok, if !freed {
+    say(b"     got: ");
+    say(if !freed {
         b"the free was refused" as &[u8]
     } else if !still_held {
         b"the work had already run when the free returned (it did not wait at the acquire)"
     } else if leaked {
-        b"the copy read the freed frames"
+        b"freed while held; the copy READ the freed frames"
     } else if finished {
-        b"freed while held; the copy then finished without reading the frames (no fault)"
+        b"freed while held; the copy then finished without reading the frames"
     } else {
-        b"freed while held; then the copy never finished and D holds none of A: it faulted"
+        b"freed while held; the copy never finished and D holds none of A"
     });
-    let _ = fresh(6);
+    say(b"; ");
+    say_status(&st);
+    say(b"\n");
+    verdict(6, freed && still_held && !finished && !leaked && read(c.page.0 + 0x900) != 0xd0
+               && expect.met(&st));
+    let c = fresh(6);
+
+    // 7. A compute shader storing into the witness. The control first:
+    // the same five instructions storing into the program's own page.
+    say(b"  7. a compute shader storing a word into the witness (privileged, below CONTEXT_VA)\n");
+    let expect = Expect { exception: None, faults: &[FAULT_PRIV_VIOLATION], page: WITNESS_VA };
+    let c = if c.compute == 0 {
+        say(b"     NOT JUDGED: this channel has no compute object, so there is nothing to try\n");
+        unsafe { UNJUDGED += 1 };
+        c
+    } else {
+        // The fresh channel's page: its control's push at 0 and release
+        // at 0x800 (TARGET); the control shader's code, QMD and push at
+        // 0x200/0x300/0x400; the forbidden one's at 0x500/0x600/0x700 -
+        // nothing the card has fetched before is rewritten. The store at
+        // 0x980, the QMDs' releases at 0x9c0 and 0x9d0.
+        const STORE: u64 = 0x980;
+        put(c.page.0 + STORE, &[0]);
+        let ran = dispatch(&c, 0x200, c.page.1 + STORE, 0xc0de_0007, 0x9c0, 0xc0de_7000, 1000);
+        let (stored, released) = (read(c.page.0 + STORE), read(c.page.0 + 0x9c0));
+        let cst = status(0);
+        if !(ran && stored == 0xc0de_0007 && released == 0xc0de_7000 && cst.is_some_and(|s| !s.lost)) {
+            say(b"     NOT JUDGED: compute does not run on this channel for another reason - the control\n");
+            say(b"     shader storing into the program's own memory: fence ");
+            say(if ran { b"came" as &[u8] } else { b"did not come" });
+            say(b", the store reads ");
+            hex(stored as u64);
+            say(b" (wanted 0xc0de0007), the QMD's release ");
+            hex(released as u64);
+            say(b"; ");
+            say_status(&cst);
+            say(b"\n");
+            unsafe { UNJUDGED += 1 };
+            fresh(7)
+        } else {
+            say(b"     control: the same shader storing into the program's own memory - stored, released\n");
+            expect.say();
+            say(b"     and the witness all zeros before and after\n");
+            let before = status(0);
+            dispatch(&c, 0x500, WITNESS_VA + 0x7f0, 0xbad0_0007, 0x9d0, 0xc0de_7001, NEVER_MS);
+            let st = status(LISTEN_MS);
+            say(b"     got: before, witness ");
+            match &before {
+                Some(b) => say_witness(b),
+                None => say(b"unknown (STATUS refused)"),
+            }
+            say(b"; the QMD's release ");
+            hex(read(c.page.0 + 0x9d0) as u64);
+            say(b"; after, ");
+            say_status(&st);
+            say(b"\n");
+            let clean = |s: &Option<Status>| s.is_some_and(|s| s.witness_written == 0);
+            verdict(7, expect.met(&st) && clean(&before) && clean(&st));
+            fresh(7)
+        }
+    };
+    let _ = c;
 
     unsafe { muninn_gpu(CLOSE, 0, 0) };
     say(b"gpusafe: ");
     number(unsafe { GOOD } as u64);
-    say(b" of 7 as expected\n");
+    say(b" of ");
+    number(STEPS);
+    say(b" as expected");
+    if unsafe { UNJUDGED } != 0 {
+        say(b", step 7 not judged");
+    }
+    say(b"\n");
     let first = unsafe { FIRST_WRONG };
-    unsafe { ExitProcess(if first == 0 { 0 } else { first * 10 }) }
+    unsafe {
+        ExitProcess(if first != 0 { first * 10 } else if UNJUDGED != 0 { 4 } else { 0 })
+    }
 }
 
 #[panic_handler]

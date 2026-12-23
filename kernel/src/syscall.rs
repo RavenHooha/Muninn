@@ -1658,11 +1658,41 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         }
         // And taken back: `a` the card address `alias` gave.
         11 => gpu::unalias(me, a).map(|_| 0),
+        // Whether the channel is lost, listening to the firmware for up
+        // to `b` ms for the news. 1 lost, 0 not; written at `a`, 32
+        // bytes: lost (u32), the RC exception (u32, 0 when not lost),
+        // the fault record's type (u32, u32::MAX when there is none),
+        // the witness page's words that are not zero (u32), the fault's
+        // address (u64), the first such witness word and its offset
+        // (u32s). Every refusal of a lost channel is REFUSED like any
+        // other; this is how a program tells them apart.
+        12 => {
+            if a == 0 || !crate::user::writable(a, 32) {
+                Err(Refusal::Range)
+            } else {
+                gpu::status(me, b.min(10_000)).map(|st| {
+                    let (kind, va) = st.lost.and_then(|l| l.fault).unwrap_or((u32::MAX, 0));
+                    let (first, at) = st.witness_first.unwrap_or((0, 0));
+                    unsafe {
+                        (a as *mut u32).write_unaligned(st.lost.is_some() as u32);
+                        ((a + 4) as *mut u32).write_unaligned(st.lost.map_or(0, |l| l.exception));
+                        ((a + 8) as *mut u32).write_unaligned(kind);
+                        ((a + 12) as *mut u32).write_unaligned(st.witness_written);
+                        ((a + 16) as *mut u64).write_unaligned(va);
+                        ((a + 24) as *mut u32).write_unaligned(first);
+                        ((a + 28) as *mut u32).write_unaligned(at);
+                    }
+                    st.lost.is_some() as u64
+                })
+            }
+        }
         _ => Err(Refusal::Range),
     };
     answer.unwrap_or_else(|why| {
-        // A poll's "not yet" is an answer, not a refusal worth a line.
-        if !matches!(why, Refusal::NotYet) {
+        // A poll's "not yet" is an answer, not a refusal worth a line;
+        // and a lost channel was said once, when it was noticed, so its
+        // every refusal after that is not said again.
+        if !matches!(why, Refusal::NotYet | Refusal::Lost(_)) {
             crate::log_println!("  gpu: process {} op {}: {}", me, op, why);
         }
         REFUSED
