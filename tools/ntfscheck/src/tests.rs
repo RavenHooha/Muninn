@@ -1,0 +1,450 @@
+//! Tests that need no image: the building blocks one at a time, and
+//! hostile inputs that must come back as errors rather than panics.
+
+use super::ntfs::{self, Error, Ntfs, Run, Sectors};
+use super::Rng;
+use core::cmp::Ordering;
+
+/// A 1 KiB MFT record with $STANDARD_INFORMATION, $FILE_NAME and a
+/// non-resident $DATA, fixups not yet applied (`protect` does that).
+fn record() -> Vec<u8> {
+    let mut r = vec![0u8; 1024];
+    r[0..4].copy_from_slice(b"FILE");
+    r[4..6].copy_from_slice(&0x30u16.to_le_bytes());
+    r[6..8].copy_from_slice(&3u16.to_le_bytes());
+    r[0x10..0x12].copy_from_slice(&7u16.to_le_bytes()); // sequence
+    r[0x12..0x14].copy_from_slice(&1u16.to_le_bytes()); // links
+    r[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes()); // first attribute
+    r[0x16..0x18].copy_from_slice(&1u16.to_le_bytes()); // in use
+    r[0x1C..0x20].copy_from_slice(&1024u32.to_le_bytes());
+    r[0x2C..0x30].copy_from_slice(&42u32.to_le_bytes());
+    let mut at = 0x38;
+    // $STANDARD_INFORMATION, resident, 0x48 bytes of value.
+    let si = attr_resident(0x10, &[0x11u8; 0x48]);
+    r[at..at + si.len()].copy_from_slice(&si);
+    at += si.len();
+    // $FILE_NAME "hello.txt".
+    let name: Vec<u16> = "hello.txt".encode_utf16().collect();
+    let mut fname = vec![0u8; 0x42 + 2 * name.len()];
+    fname[0..8].copy_from_slice(&(5u64 | 5 << 48).to_le_bytes());
+    fname[0x40] = name.len() as u8;
+    fname[0x41] = 1;
+    for (i, u) in name.iter().enumerate() {
+        fname[0x42 + 2 * i..0x44 + 2 * i].copy_from_slice(&u.to_le_bytes());
+    }
+    let fna = attr_resident(0x30, &fname);
+    r[at..at + fna.len()].copy_from_slice(&fna);
+    at += fna.len();
+    // $DATA, non-resident: 16 clusters at 100, a 4-cluster hole, 8
+    // clusters at 90 (a negative delta).
+    let runs = [0x21u8, 0x10, 100, 0, 0x01, 0x04, 0x11, 0x08, 0xF6, 0x00];
+    let len = (0x40 + runs.len() + 7) / 8 * 8;
+    let d = &mut r[at..at + len];
+    d[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+    d[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    d[8] = 1;
+    d[10..12].copy_from_slice(&0x40u16.to_le_bytes());
+    d[0x18..0x20].copy_from_slice(&27u64.to_le_bytes()); // last VCN
+    d[0x20..0x22].copy_from_slice(&0x40u16.to_le_bytes());
+    d[0x28..0x30].copy_from_slice(&(28u64 * 4096).to_le_bytes());
+    d[0x30..0x38].copy_from_slice(&(27u64 * 4096 + 5).to_le_bytes());
+    d[0x38..0x40].copy_from_slice(&(27u64 * 4096 + 5).to_le_bytes());
+    d[0x40..0x40 + runs.len()].copy_from_slice(&runs);
+    at += len;
+    r[at..at + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    at += 8;
+    r[0x18..0x1C].copy_from_slice(&(at as u32).to_le_bytes());
+    r
+}
+
+fn attr_resident(ty: u32, value: &[u8]) -> Vec<u8> {
+    let len = (0x18 + value.len() + 7) / 8 * 8;
+    let mut a = vec![0u8; len];
+    a[0..4].copy_from_slice(&ty.to_le_bytes());
+    a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    a[10..12].copy_from_slice(&0x18u16.to_le_bytes());
+    a[0x10..0x14].copy_from_slice(&(value.len() as u32).to_le_bytes());
+    a[0x14..0x16].copy_from_slice(&0x18u16.to_le_bytes());
+    a[0x18..0x18 + value.len()].copy_from_slice(value);
+    a
+}
+
+/// What a writer does: the last two bytes of each 512-byte stride go into
+/// the update sequence array and the sequence number takes their place.
+fn protect(r: &mut [u8], usn: u16) {
+    let usa = u16::from_le_bytes([r[4], r[5]]) as usize;
+    r[usa..usa + 2].copy_from_slice(&usn.to_le_bytes());
+    for i in 0..r.len() / 512 {
+        let end = (i + 1) * 512;
+        let (a, b) = (r[end - 2], r[end - 1]);
+        r[usa + 2 + 2 * i] = a;
+        r[usa + 3 + 2 * i] = b;
+        r[end - 2..end].copy_from_slice(&usn.to_le_bytes());
+    }
+}
+
+#[test]
+fn fixups_restore_and_detect_tears() {
+    let mut plain = record();
+    plain[510] = 0xAB;
+    plain[511] = 0xCD;
+    plain[1022] = 0x12;
+    plain[1023] = 0x34;
+    let mut r = plain.clone();
+    protect(&mut r, 0x0102);
+    assert_eq!(&r[510..512], &[2, 1]);
+    let mut ok = r.clone();
+    ntfs::apply_fixups(&mut ok).unwrap();
+    assert_eq!(ok[..0x30], plain[..0x30]);
+    assert_eq!(ok[0x38..], plain[0x38..]);
+
+    // The second sector didn't make it to the disk: its check bytes are
+    // still the old sequence number.
+    let mut torn = r.clone();
+    torn[1022..1024].copy_from_slice(&0x0101u16.to_le_bytes());
+    assert!(ntfs::apply_fixups(&mut torn).unwrap_err().contains("torn"));
+
+    // An update sequence array that claims the wrong size, or sits off
+    // the end, is refused before it is used.
+    let mut wrong = r.clone();
+    wrong[6..8].copy_from_slice(&5u16.to_le_bytes());
+    assert!(ntfs::apply_fixups(&mut wrong).is_err());
+    let mut off = r.clone();
+    off[4..6].copy_from_slice(&0x1FCu16.to_le_bytes());
+    assert!(ntfs::apply_fixups(&mut off).is_err());
+    assert!(ntfs::apply_fixups(&mut [0u8; 100]).is_err());
+    assert!(ntfs::apply_fixups(&mut []).is_err());
+}
+
+#[test]
+fn record_parses() {
+    let mut r = record();
+    protect(&mut r, 9);
+    assert_eq!(ntfs::check_record(&mut r, 42, 1000), Ok(3));
+    // Its own number is checked.
+    let mut r = record();
+    protect(&mut r, 9);
+    assert!(ntfs::check_record(&mut r, 43, 1000).unwrap_err().contains("record 42"));
+    // A run past the end of a 100-cluster volume.
+    let mut r = record();
+    protect(&mut r, 9);
+    assert!(ntfs::check_record(&mut r, 42, 100).unwrap_err().contains("past the end"));
+}
+
+#[test]
+fn runs_decode() {
+    let d = |b: &[u8], s, l| ntfs::decode_runs(b, s, l, 1 << 40);
+    let r = d(&[0x21, 0x10, 0x00, 0x01, 0x01, 0x04, 0x11, 0x08, 0xF0, 0x00], 0, 27).unwrap();
+    assert_eq!(
+        r,
+        vec![
+            Run { vcn: 0, lcn: Some(0x100), len: 0x10 },
+            Run { vcn: 0x10, lcn: None, len: 4 },
+            Run { vcn: 0x14, lcn: Some(0xF0), len: 8 },
+        ]
+    );
+    // An extent that starts later.
+    let r = d(&[0x11, 0x05, 0x20, 0x00], 100, 104).unwrap();
+    assert_eq!(r, vec![Run { vcn: 100, lcn: Some(0x20), len: 5 }]);
+    // Empty attribute: last VCN is one before the first.
+    assert_eq!(d(&[0x00], 0, u64::MAX).unwrap(), vec![]);
+    // Eight-byte offset, negative.
+    let mut b = vec![0x81, 0x01];
+    b.extend_from_slice(&(1u64 << 30).to_le_bytes());
+    b.extend_from_slice(&[0x81, 0x01]);
+    b.extend_from_slice(&(-(1i64 << 29)).to_le_bytes());
+    b.push(0);
+    let r = d(&b, 0, 1).unwrap();
+    assert_eq!(r[1].lcn, Some(1 << 29));
+
+    // Bad headers: zero-byte length, nine-byte length or offset.
+    assert!(d(&[0x10, 0x05, 0x00], 0, 4).is_err());
+    assert!(d(&[0x19, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0], 0, 0).is_err());
+    assert!(d(&[0x91, 0x01, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0], 0, 0).is_err());
+    // Zero length.
+    assert!(d(&[0x11, 0x00, 0x05, 0x00], 0, 0).is_err());
+    // No terminator.
+    assert!(d(&[0x11, 0x05, 0x05], 0, 4).is_err());
+    // Doesn't cover the VCNs it should.
+    assert!(d(&[0x11, 0x05, 0x05, 0x00], 0, 5).is_err());
+    assert!(d(&[0x11, 0x05, 0x05, 0x00], 0, 3).is_err());
+    // Before the start of the volume.
+    assert!(d(&[0x11, 0x05, 0xFB, 0x00], 0, 4).is_err());
+    // Past the end.
+    assert!(ntfs::decode_runs(&[0x11, 0x05, 0x10, 0x00], 0, 4, 20).is_err());
+    assert!(ntfs::decode_runs(&[0x11, 0x05, 0x0F, 0x00], 0, 4, 20).is_ok());
+    // Last before first.
+    assert!(d(&[0x00], 10, 5).is_err());
+}
+
+fn boot(spc: u8, rec: u8, idx: u8) -> Vec<u8> {
+    let mut b = vec![0u8; 512];
+    b[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+    b[3..11].copy_from_slice(b"NTFS    ");
+    b[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+    b[0x0D] = spc;
+    b[0x28..0x30].copy_from_slice(&(1u64 << 21).to_le_bytes()); // 1 GiB
+    b[0x30..0x38].copy_from_slice(&4u64.to_le_bytes());
+    b[0x38..0x40].copy_from_slice(&2u64.to_le_bytes());
+    b[0x40] = rec;
+    b[0x44] = idx;
+    b[0x48..0x50].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    b[510] = 0x55;
+    b[511] = 0xAA;
+    b
+}
+
+#[test]
+fn boot_sector_checks() {
+    let gib = 1u64 << 30;
+    let b = ntfs::parse_boot(&boot(8, 0xF6, 1), gib).unwrap();
+    assert_eq!((b.cluster_size, b.record_size, b.index_record_size), (4096, 1024, 4096));
+    assert_eq!(b.total_clusters, gib / 4096);
+    assert_eq!(b.serial, 0x1122_3344_5566_7788);
+    // Large clusters: 0xF4 is 2^12 sectors, 2 MiB; records then must be
+    // given in bytes.
+    let b = ntfs::parse_boot(&boot(0xF4, 0xF4, 0xF4), gib).unwrap();
+    assert_eq!((b.cluster_size, b.record_size, b.index_record_size), (2 << 20, 4096, 4096));
+    // 0xF3 would be 4 MiB clusters: too big.
+    assert!(matches!(ntfs::parse_boot(&boot(0xF3, 0xF6, 0xF4), gib), Err(Error::Corrupt(_))));
+    // 128 sectors per cluster as itself (64 KiB).
+    assert_eq!(ntfs::parse_boot(&boot(0x80, 0xF6, 0xF4), gib).unwrap().cluster_size, 65536);
+    // Not a power of two.
+    assert!(ntfs::parse_boot(&boot(3, 0xF6, 1), gib).is_err());
+    assert!(ntfs::parse_boot(&boot(0, 0xF6, 1), gib).is_err());
+    // A record size of a whole 4 KiB cluster, and silly sizes.
+    assert_eq!(ntfs::parse_boot(&boot(8, 1, 1), gib).unwrap().record_size, 4096);
+    assert!(ntfs::parse_boot(&boot(8, 0, 1), gib).is_err());
+    assert!(ntfs::parse_boot(&boot(8, 0xEF, 1), gib).is_err()); // 128 KiB
+    assert!(ntfs::parse_boot(&boot(8, 0xF8, 1), gib).is_err()); // 256 bytes
+    assert!(ntfs::parse_boot(&boot(8, 0x7F, 1), gib).is_err()); // 127 clusters
+    // Longer than the partition.
+    assert!(ntfs::parse_boot(&boot(8, 0xF6, 1), gib - 512).is_err());
+    // BitLocker, other filesystems, no signature.
+    let mut fve = boot(8, 0xF6, 1);
+    fve[3..11].copy_from_slice(b"-FVE-FS-");
+    assert_eq!(ntfs::parse_boot(&fve, gib).unwrap_err(), Error::Bitlocker);
+    let mut fat = boot(8, 0xF6, 1);
+    fat[3..11].copy_from_slice(b"MSDOS5.0");
+    assert_eq!(ntfs::parse_boot(&fat, gib).unwrap_err(), Error::NotNtfs);
+    let mut nosig = boot(8, 0xF6, 1);
+    nosig[511] = 0;
+    assert_eq!(ntfs::parse_boot(&nosig, gib).unwrap_err(), Error::NotNtfs);
+    assert_eq!(ntfs::parse_boot(&[0u8; 10], gib).unwrap_err(), Error::NotNtfs);
+    // $MFT outside the volume.
+    let mut far = boot(8, 0xF6, 1);
+    far[0x30..0x38].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    assert!(ntfs::parse_boot(&far, gib).is_err());
+}
+
+#[test]
+fn boot_record_size_minus_16() {
+    // -16 is 64 KiB, the largest allowed.
+    assert_eq!(ntfs::parse_boot(&boot(8, 0xF6, 0xF0), 1 << 30).unwrap().index_record_size, 65536);
+}
+
+fn upcase() -> Vec<u16> {
+    (0..=0xFFFFu32)
+        .map(|c| match c {
+            0x61..=0x7A => (c - 0x20) as u16,
+            0xE0..=0xFE if c != 0xF7 => (c - 0x20) as u16,
+            _ => c as u16,
+        })
+        .collect()
+}
+
+#[test]
+fn collation() {
+    let u = upcase();
+    let w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+    assert_eq!(ntfs::collate(&u, &w("a"), &w("B")), Ordering::Less);
+    assert_eq!(ntfs::collate(&u, &w("b"), &w("A")), Ordering::Greater);
+    // Equal ignoring case; then raw units, upper case first.
+    assert_eq!(ntfs::collate_ci(&u, &w("abc"), &w("ABC")), Ordering::Equal);
+    assert_eq!(ntfs::collate(&u, &w("ABC"), &w("abc")), Ordering::Less);
+    assert_eq!(ntfs::collate(&u, &w("abc"), &w("abc")), Ordering::Equal);
+    // Shorter first on a common prefix.
+    assert_eq!(ntfs::collate(&u, &w("ab"), &w("ABC")), Ordering::Less);
+    // '_' (0x5F) sorts after letters once they are upper-cased (0x41-0x5A).
+    assert_eq!(ntfs::collate(&u, &w("z"), &w("_")), Ordering::Less);
+    // Through the table, not ASCII rules: ö and Ö are one letter.
+    assert_eq!(ntfs::collate_ci(&u, &w("größe"), &w("GRÖßE")), Ordering::Equal);
+    // A table that says nothing (all identity) makes it case-sensitive.
+    let id: Vec<u16> = (0..=0xFFFFu32).map(|c| c as u16).collect();
+    assert_eq!(ntfs::collate_ci(&id, &w("a"), &w("A")), Ordering::Greater);
+}
+
+fn link(tag: u32, sub: &str, flags: Option<u32>) -> Vec<u8> {
+    let s: Vec<u8> = sub.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let mut body = Vec::new();
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&(s.len() as u16).to_le_bytes());
+    body.extend_from_slice(&(s.len() as u16 + 2).to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    if let Some(f) = flags {
+        body.extend_from_slice(&f.to_le_bytes());
+    }
+    body.extend_from_slice(&s);
+    body.extend_from_slice(&[0, 0]);
+    let mut v = Vec::new();
+    v.extend_from_slice(&tag.to_le_bytes());
+    v.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    v.extend_from_slice(&[0, 0]);
+    v.extend_from_slice(&body);
+    v
+}
+
+#[test]
+fn link_targets() {
+    let t = |v: &[u8]| ntfs::parse_link_target(v);
+    let p = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t(&link(0xA0000003, "\\??\\C:\\Users\\x", None)), Ok(Some((true, p(&["Users", "x"])))));
+    assert_eq!(t(&link(0xA0000003, "\\??\\D:\\", None)), Ok(Some((true, vec![]))));
+    assert_eq!(t(&link(0xA000000C, "..\\a\\b", Some(1))), Ok(Some((false, p(&["..", "a", "b"])))));
+    assert_eq!(t(&link(0xA000000C, "\\??\\C:\\a", Some(0))), Ok(Some((true, p(&["a"])))));
+    assert_eq!(t(&link(0xA000000C, "\\a", Some(1))), Ok(Some((true, p(&["a"])))));
+    let off = |r: Result<Option<(bool, Vec<String>)>, Error>| matches!(r, Err(Error::Unsupported(s)) if s.contains("off this volume"));
+    assert!(off(t(&link(0xA0000003, "\\??\\Volume{1234}\\", None))));
+    assert!(off(t(&link(0xA000000C, "\\??\\UNC\\server\\share", Some(0)))));
+    assert!(off(t(&link(0xA000000C, "\\\\server\\share", Some(1)))));
+    // Not a link at all.
+    assert_eq!(t(&link(0x80000017, "x", None)), Ok(None));
+    // Cut off.
+    let v = link(0xA000000C, "\\??\\C:\\a", Some(0));
+    for n in 0..v.len() {
+        assert!(t(&v[..n]).is_err() || n >= v.len() - 2, "cut at {}", n);
+    }
+}
+
+#[test]
+fn hostile_records_dont_panic() {
+    let mut base = record();
+    protect(&mut base, 0x0303);
+    let mut rng = Rng(12345);
+    let mut parsed = 0;
+    for _ in 0..200_000 {
+        let mut r = base.clone();
+        for _ in 0..1 + rng.below(8) {
+            let at = rng.below(r.len() as u64) as usize;
+            // Bias toward the header and the attribute headers, where
+            // the offsets and lengths are.
+            let at = if rng.below(2) == 0 { at % 0x120 } else { at };
+            r[at] = match rng.below(4) {
+                0 => 0,
+                1 => 0xFF,
+                _ => rng.next() as u8,
+            };
+        }
+        if ntfs::check_record(&mut r, 42, 1 << 20).is_ok() {
+            parsed += 1;
+        }
+    }
+    // Plenty of mutations land in values rather than structure.
+    assert!(parsed > 1000, "{}", parsed);
+}
+
+#[test]
+fn hostile_links_dont_panic() {
+    let mut rng = Rng(777);
+    let base = link(0xA000000C, "..\\nested\\level1\\target.txt", Some(1));
+    for _ in 0..100_000 {
+        let mut v = base.clone();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(v.len() as u64) as usize;
+            v[at] = rng.next() as u8;
+        }
+        let n = rng.below(v.len() as u64 + 1) as usize;
+        let _ = ntfs::parse_link_target(&v[..n]);
+    }
+}
+
+/// A volume in memory.
+struct Mem {
+    bytes: Vec<u8>,
+    sector: u32,
+}
+
+impl Sectors for Mem {
+    fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        let at = lba as usize * self.sector as usize;
+        match self.bytes.get(at..at + into.len()) {
+            Some(b) => {
+                into.copy_from_slice(b);
+                true
+            }
+            None => false,
+        }
+    }
+    fn sector_size(&self) -> u32 {
+        self.sector
+    }
+    fn sectors(&self) -> u64 {
+        self.bytes.len() as u64 / self.sector as u64
+    }
+}
+
+#[test]
+fn hostile_volumes_dont_panic() {
+    // A valid boot sector over noise, over zeros, and with the $MFT
+    // pointing at a record that is ours to break.
+    let mut rng = Rng(99);
+    for round in 0..300 {
+        let mut bytes = vec![0u8; 1 << 20];
+        if round % 3 == 0 {
+            for b in bytes.iter_mut() {
+                *b = rng.next() as u8;
+            }
+        }
+        let mut bs = boot(8, 0xF6, 1);
+        bs[0x28..0x30].copy_from_slice(&2047u64.to_le_bytes());
+        bs[0x30..0x38].copy_from_slice(&4u64.to_le_bytes());
+        bytes[..512].copy_from_slice(&bs);
+        if round % 3 == 2 {
+            let mut r = record();
+            protect(&mut r, 1);
+            for _ in 0..rng.below(6) {
+                let at = 0x38 + rng.below(0x100) as usize;
+                r[at] = rng.next() as u8;
+            }
+            r[0x2C..0x30].copy_from_slice(&0u32.to_le_bytes());
+            bytes[4 * 4096..4 * 4096 + 1024].copy_from_slice(&r);
+        }
+        let mut dev = Mem { bytes, sector: 512 };
+        assert!(Ntfs::mount(&mut dev).is_err());
+    }
+    // BitLocker is named, through mount too.
+    let mut bytes = vec![0u8; 1 << 20];
+    let mut bs = boot(8, 0xF6, 1);
+    bs[3..11].copy_from_slice(b"-FVE-FS-");
+    bytes[..512].copy_from_slice(&bs);
+    assert_eq!(Ntfs::mount(&mut Mem { bytes, sector: 512 }).err(), Some(Error::Bitlocker));
+}
+
+fn restart(in_use: u16, flags: u16, lsn: u64) -> Vec<u8> {
+    let mut p = vec![0u8; 4096];
+    p[0..4].copy_from_slice(b"RSTR");
+    p[4..6].copy_from_slice(&0x1Eu16.to_le_bytes());
+    p[6..8].copy_from_slice(&9u16.to_le_bytes());
+    p[0x10..0x14].copy_from_slice(&4096u32.to_le_bytes());
+    p[0x14..0x18].copy_from_slice(&4096u32.to_le_bytes());
+    p[0x18..0x1A].copy_from_slice(&0x30u16.to_le_bytes());
+    p[0x30..0x38].copy_from_slice(&lsn.to_le_bytes());
+    p[0x3C..0x3E].copy_from_slice(&in_use.to_le_bytes());
+    p[0x3E..0x40].copy_from_slice(&flags.to_le_bytes());
+    protect(&mut p, 0x0505);
+    p
+}
+
+#[test]
+fn logfile_restart_pages() {
+    assert_eq!(ntfs::restart_page(&mut restart(0xFFFF, 0, 10)), Some((10, true)));
+    assert_eq!(ntfs::restart_page(&mut restart(0, 2, 11)), Some((11, true)));
+    // A client still in the log and no clean flag: Windows didn't finish.
+    assert_eq!(ntfs::restart_page(&mut restart(0, 0, 12)), Some((12, false)));
+    let mut torn = restart(0xFFFF, 0, 10);
+    torn[2046] ^= 1;
+    assert_eq!(ntfs::restart_page(&mut torn), None);
+    let mut other = restart(0xFFFF, 0, 10);
+    other[0..4].copy_from_slice(b"RCRD");
+    assert_eq!(ntfs::restart_page(&mut other), None);
+}
