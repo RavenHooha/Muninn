@@ -374,9 +374,7 @@ impl Recorder<'_> {
             s.set(out, SET_VIEWPORT_SCALE_X,
                   &[half_w.to_bits(), half_h.to_bits(), (far - near).to_bits(),
                     (vx + half_w).to_bits(), (vy + half_h).to_bits(), near.to_bits()]);
-            s.set(out, SET_VIEWPORT_CLIP_HORIZONTAL,
-                  &[(vx as u32) | ((vw as u32) << 16), (vy as u32) | ((vh as u32) << 16),
-                    near.to_bits(), far.to_bits()]);
+            s.set(out, SET_VIEWPORT_CLIP_HORIZONTAL, &draw::viewport_clip(t.viewport));
         });
 
         // ---- the shaders -----------------------------------------------

@@ -547,6 +547,33 @@ pub mod gpfifo {
         /// `SET_VIEWPORT_CLIP_HORIZONTAL(0)` - then VERTICAL, MIN_Z,
         /// MAX_Z, four consecutive.
         pub const SET_VIEWPORT_CLIP_HORIZONTAL: u32 = 0x0c00;
+
+        /// The four `SET_VIEWPORT_CLIP_*` words for a Vulkan viewport
+        /// `[x, y, width, height, min_depth, max_depth]`: the rectangle
+        /// from the smaller edge to the larger, and the depth range low
+        /// to high. A negative height is a flipped viewport (Vulkan 1.1,
+        /// and what DXVK gives every Direct3D draw, y at the bottom):
+        /// its scale is negative, but the clip is still the rectangle it
+        /// covers. Taken as `height as u32` a negative height became 0,
+        /// a clip with no rows, and every triangle was clipped away.
+        /// NVK computes it the same way (min/max of y and y + height).
+        pub fn viewport_clip(v: [f32; 6]) -> [u32; 4] {
+            let [x, y, w, h, near, far] = v;
+            let floor = |f: f32| -> u32 { if f <= 0.0 { 0 } else { (f as u32).min(0xffff) } };
+            let ceil = |f: f32| -> u32 {
+                if f <= 0.0 { return 0 }
+                let t = f as u32;
+                (if (t as f32) < f { t + 1 } else { t }).min(0xffff)
+            };
+            let (x0, x1) = if w < 0.0 { (x + w, x) } else { (x, x + w) };
+            let (y0, y1) = if h < 0.0 { (y + h, y) } else { (y, y + h) };
+            let (left, right) = (floor(x0), ceil(x1));
+            let (top, bottom) = (floor(y0), ceil(y1));
+            let (lo, hi) = if far < near { (far, near) } else { (near, far) };
+            [left | (right.saturating_sub(left) << 16),
+             top | (bottom.saturating_sub(top) << 16),
+             lo.to_bits(), hi.to_bits()]
+        }
         /// `SET_VERTEX_ATTRIBUTE_A(i)`, stride 4 - one INC burst
         /// covers all sixteen.
         pub const SET_VERTEX_ATTRIBUTE_A: u32 = 0x1160;
@@ -1411,10 +1438,7 @@ t.blend.emit(&mut m);
               &[half_w.to_bits(), half_h.to_bits(), (far - near).to_bits(),
                 (vx + half_w).to_bits(), (vy + half_h).to_bits(),
                 near.to_bits()]);
-            m(SET_VIEWPORT_CLIP_HORIZONTAL,
-              &[(vx as u32) | ((vw as u32) << 16),
-                (vy as u32) | ((vh as u32) << 16),
-                near.to_bits(), far.to_bits()]);
+            m(SET_VIEWPORT_CLIP_HORIZONTAL, &viewport_clip(t.viewport));
 
             // ---- the shaders -----------------------------------------
             //
@@ -1983,5 +2007,29 @@ t.blend.emit(&mut m);
                                 [0x0002_6092, 0x0000_0291, 0, 0, 0, 0, 0, 0]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod viewport_clip_tests {
+    extern crate std;
+    use crate::gpfifo::draw::viewport_clip;
+
+    #[test]
+    fn a_flipped_viewport_clips_to_the_rectangle_it_covers() {
+        // DXVK's 640x480 Direct3D viewport: y at the bottom, height negative.
+        let flipped = viewport_clip([0.0, 480.0, 640.0, -480.0, 0.0, 1.0]);
+        let plain = viewport_clip([0.0, 0.0, 640.0, 480.0, 0.0, 1.0]);
+        std::assert_eq!(flipped, plain);
+        std::assert_eq!(plain[0], 640 << 16);
+        std::assert_eq!(plain[1], 480 << 16);
+    }
+
+    #[test]
+    fn a_fractional_viewport_is_covered_and_depth_is_ordered() {
+        let c = viewport_clip([10.5, 20.25, 100.0, 50.5, 1.0, 0.0]);
+        std::assert_eq!(c[0], 10 | (101 << 16)); // 10 .. 110.5 -> 10 .. 111
+        std::assert_eq!(c[1], 20 | (51 << 16)); // 20.25 .. 70.75 -> 20 .. 71
+        std::assert_eq!((f32::from_bits(c[2]), f32::from_bits(c[3])), (0.0, 1.0));
     }
 }

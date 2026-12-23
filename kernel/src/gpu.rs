@@ -912,6 +912,7 @@ pub fn map_window(owner: u64, handle: usize)
             invalidate(ch)?;
             let pages = all_pages.first().map(|p| p.len()).unwrap_or(0) as u64;
             ch.windows.push((handle, k, pages, count));
+            SEEN[k].store(0, Ordering::Relaxed);
             crate::log_println!("  gpu: slot {} draws window {} directly: surface {}, {} image(s) \
                 of {} pages at card {:#x}, {}x{} at pitch {}", ch.slot, handle, k, count, pages,
                 window_va(k), width, height, stride * 4);
@@ -988,6 +989,10 @@ pub fn present(owner: u64, handle: usize, image: usize, fence: u32, fifo: bool)
     // The front first, the damage second: a copy chosen in between
     // carries the new image under the old count, and is copied again -
     // never the old image under the new count.
+    let n = SEEN[k].fetch_add(1, Ordering::Relaxed) + 1;
+    if matches!(n, 1 | 2 | 3 | 60 | 600) {
+        say_the_picture(owner, handle, image, n);
+    }
     let t2 = crate::time::cycles();
     crate::window::flip(k, image);
     crate::commands::hurry();
@@ -996,6 +1001,35 @@ pub fn present(owner: u64, handle: usize, image: usize, fence: u32, fifo: bool)
     crate::window::LAST_PRESENT[k].store(made, Ordering::Release);
     PACE.note_present(t0, t1, t2);
     Ok(made)
+}
+
+/// Presents seen on each surface since its swapchain was mapped.
+static SEEN: [core::sync::atomic::AtomicU64; crate::window::SURFACES] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::window::SURFACES];
+
+/// What a presented frame actually holds, read back from the image once
+/// its fence has passed: a corner, the centre and a point between - so a
+/// window that looks empty says whether the program's clear, its draw or
+/// the copy into the swapchain is what is missing. Said for a few
+/// presents only; each is three reads of memory the kernel already has.
+fn say_the_picture(owner: u64, handle: usize, image: usize, n: u64) {
+    let Some((k, images, len, stride, width, height)) = crate::window::surface_for(handle, owner) else {
+        return;
+    };
+    let Some(&base) = images.get(image).filter(|a| **a != 0) else { return };
+    let at = |x: usize, y: usize| -> Option<u32> {
+        let off = (y * stride + x) * 4;
+        if x >= width || y >= height || off + 4 > len {
+            return None;
+        }
+        Some(unsafe { core::ptr::read_volatile((base + off) as *const u32) })
+    };
+    let rgb = |p: Option<u32>| match p {
+        Some(v) => alloc::format!("{} {} {} (a {})", (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff, v >> 24),
+        None => alloc::string::String::from("outside"),
+    };
+    crate::log_println!("  gpu: surface {} present {} (image {}): corner rgb {}, centre {}, a quarter in {}",
+        k, n, image, rgb(at(8, 8)), rgb(at(width / 2, height / 2)), rgb(at(width / 4, height / 2)));
 }
 
 /// Where a presenting program's time goes, said in the log every five
