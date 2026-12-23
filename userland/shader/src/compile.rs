@@ -4291,10 +4291,17 @@ fn class(op: &Op) -> Class {
         Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit
         | Op::I2F { .. } | Op::F2I { .. } | Op::FRnd { .. } => Class::Decoupled,
         Op::IMadWide { .. } => Class::Wide,
-        // Memory, system registers and barriers: variable latency
-        // (NAK's sm80 table: Decoupled, BAR DecoupledAgu).
+        // Memory and barriers read their registers late, as attribute
+        // loads do: NAK's sm80 table has Ld, St, Atom, Bar and CCtl as
+        // DecoupledAgu - five cycles from a coupled writer, not the four
+        // plain decoupled readers get. Classed Decoupled, an STS read its
+        // address a cycle before the IMAD that scaled it had written it,
+        // and every warp of a grid with shared memory faulted on the card
+        // with "Misaligned Address" (2026-12-23). S2R and MEMBAR are plain
+        // Decoupled.
         Op::Ldg { .. } | Op::Stg { .. } | Op::AtomG { .. } | Op::Lds { .. } | Op::Sts { .. }
-        | Op::AtomS { .. } | Op::S2R { .. } | Op::Bar | Op::MemBar { .. } | Op::CCtl { .. } => Class::Decoupled,
+        | Op::AtomS { .. } | Op::Bar | Op::CCtl { .. } => Class::Agu,
+        Op::S2R { .. } | Op::MemBar { .. } => Class::Decoupled,
         // POPC: variable latency (NAK: BRev, Flo, PopC are not fixed).
         Op::PopC { .. } => Class::Decoupled,
     }

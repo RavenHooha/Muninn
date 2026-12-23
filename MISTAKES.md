@@ -2866,3 +2866,17 @@ dead channel's fence never comes, and an infinite wait had nothing else
 to go by. The pattern: a test of "this was refused" has to read the
 thing that does the refusing, not a downstream effect whose timing
 nobody measured.
+
+## 2026-12-23 - memory instructions read their registers a cycle early
+
+The compute work classed LDG, STG, the atomics, LDS, STS, BAR and CCTL as
+plain decoupled ops, which wait four cycles after a coupled (IMAD, LOP3)
+writer. NAK's sm80 table has them as DecoupledAgu: five. On the card,
+every warp of a grid using shared memory faulted with "Misaligned
+Address": the STS read its address one cycle before the IMAD that scaled
+the thread id by four had written it, so it stored at the raw thread id.
+Global accesses got away with it only because their addresses came from
+IMAD.WIDE, which the scheduler already gave six cycles. The host
+simulator could not see it: it models results, not latency. The class
+of every new op is now taken from NAK's table line by line, not by
+analogy with a neighbour.
