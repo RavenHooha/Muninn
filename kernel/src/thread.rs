@@ -1264,6 +1264,26 @@ pub fn hold<T>(lock: &spin::Mutex<T>) -> spin::MutexGuard<'_, T> {
     }
 }
 
+/// `hold` with a deadline: None when the lock was not had in `ms`
+/// milliseconds - for a path that must finish whether or not whoever
+/// holds the lock ever lets go (poweroff).
+pub fn hold_for<T>(lock: &spin::Mutex<T>, ms: u64) -> Option<spin::MutexGuard<'_, T>> {
+    let began = crate::time::cycles();
+    loop {
+        if let Some(held) = lock.try_lock() {
+            return Some(held);
+        }
+        if crate::time::ms_since(began) >= ms {
+            return None;
+        }
+        if ready() && preempt_off_here() == 0 {
+            yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 pub fn yield_now() {
     let was_on = x86_64::instructions::interrupts::are_enabled();
     x86_64::instructions::interrupts::disable();

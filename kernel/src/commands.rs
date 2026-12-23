@@ -922,7 +922,11 @@ fn poweroff(_: &[&str], ctx: &mut Ctx) {
         crate::serial_println!("  no acpi power-off method on this machine.");
         return;
     };
-    // The desktop first, while everything it needs still runs: the
+    // The log first, as it stands: if anything below hangs, this is
+    // what is left (2026-12-23: a stuck firmware conversation held
+    // poweroff, and the log of the run that caused it was never written).
+    crate::serial::save_now("poweroff begins");
+    // The desktop next, while everything it needs still runs: the
     // compositor stops, the console takes the glass back, and the
     // account with the firmware is settled - all of it printed, so it
     // lands in the boot log written below.
@@ -7078,7 +7082,22 @@ pub(crate) struct Firmware<'a> {
 /// card this boot, or poweroff has said goodbye.
 pub(crate) fn with_firmware<R>(f: impl FnOnce(&mut Firmware) -> R) -> Option<R> {
     let card = desktop_card()?;
-    let mut held = DESKTOP_RPC.lock();
+    // Taken with `hold`, not spun for: a call waits for its answer with
+    // interrupts let in, so the holder can be preempted, and a thread of
+    // the same core spinning for the lock with interrupts off would never
+    // let it run again (2026-12-23: a lost D3D11 program froze the
+    // machine, poweroff included). `hold` yields to it instead.
+    let mut held = crate::thread::hold(&DESKTOP_RPC);
+    let rpc = held.as_mut()?;
+    let mut fw = Firmware { card: &card, rpc, plan: crate::gsp::shared::plan() };
+    Some(f(&mut fw))
+}
+
+/// `with_firmware`, giving up when the conversation is not had in `ms`
+/// milliseconds: for poweroff, which must finish either way.
+pub(crate) fn with_firmware_within<R>(ms: u64, f: impl FnOnce(&mut Firmware) -> R) -> Option<R> {
+    let card = desktop_card()?;
+    let mut held = crate::thread::hold_for(&DESKTOP_RPC, ms)?;
     let rpc = held.as_mut()?;
     let mut fw = Firmware { card: &card, rpc, plan: crate::gsp::shared::plan() };
     Some(f(&mut fw))
@@ -7245,7 +7264,7 @@ fn a_channel_after_boot(_card: &crate::nvidia::Card) {
 /// three, so the answer is known and anything else is a broken pickup.
 fn firmware_answers_after_boot(card: &crate::nvidia::Card) {
     use crate::gsp::{alloc, control, send};
-    let mut held = DESKTOP_RPC.lock();
+    let mut held = crate::thread::hold(&DESKTOP_RPC);
     let Some(rpc) = held.as_mut() else {
         crate::println!("  nothing is talking to the firmware: the desktop \
             did not come up on the card this boot, or poweroff has already \
@@ -12735,7 +12754,18 @@ pub fn desktop_shutdown() {
         DESKTOP_FRAMES.load(Ordering::Acquire));
 
     let desk = DESKTOP.lock().take();
-    let rpc = DESKTOP_RPC.lock().take();
+    // Two seconds for whoever is mid-conversation to finish; a
+    // conversation held longer than that is stuck, and the goodbye is
+    // skipped rather than waited for for ever - the machine still goes
+    // off, and the log below still gets written.
+    let rpc = match crate::thread::hold_for(&DESKTOP_RPC, 2000) {
+        Some(mut held) => held.take(),
+        None => {
+            crate::println!("  the firmware conversation is held and has not been let go in \
+                2 s - something is stuck inside a call; the goodbye is skipped");
+            None
+        }
+    };
     let (Some(desk), Some(rpc)) = (desk, rpc) else {
         crate::println!("  but the teardown's machinery is not all \
             here, so the channel outlives this boot.");

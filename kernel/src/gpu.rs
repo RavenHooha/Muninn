@@ -348,6 +348,9 @@ pub struct Channel {
 pub struct Lost {
     pub exception: u32,
     pub fault: Option<(u32, u64)>,
+    /// Whether the firmware has been asked for the fault record yet:
+    /// that is a firmware call, made with no lock of this file held.
+    pub asked: bool,
 }
 
 /// RC_TRIGGERED's exception types this file names (`ROBUST_CHANNEL_*`
@@ -755,7 +758,7 @@ fn kernel_discard(k: KernelChannel) {
 /// build it. Its first act is an invalidate of its own page directory,
 /// timed, as the boot's evidence that it works.
 fn kernel_channel_up(card: &crate::nvidia::Card) -> Result<(), Refusal> {
-    let mut held = KCH.lock();
+    let mut held = crate::thread::hold(&KCH);
     if let Some(k) = held.as_ref() {
         return if k.stuck { Err(Refusal::Timeout) } else { Ok(()) };
     }
@@ -896,7 +899,7 @@ fn kernel_channel_up(card: &crate::nvidia::Card) -> Result<(), Refusal> {
 /// through a translation the card still holds.
 fn invalidate_space(root: u64) -> Result<(u32, u64), Refusal> {
     let card = crate::commands::desktop_card().ok_or(Refusal::NoCard)?;
-    let mut held = KCH.lock();
+    let mut held = crate::thread::hold(&KCH);
     let k = held.as_mut().ok_or(Refusal::NoChannel)?;
     if k.stuck {
         return Err(Refusal::Timeout);
@@ -954,8 +957,8 @@ fn invalidate_space(root: u64) -> Result<(u32, u64), Refusal> {
 /// The kernel's own channel taken down, for poweroff: off the runlist,
 /// its objects freed, its memory given back.
 pub fn shut_down() {
-    let Some(k) = KCH.lock().take() else { return };
-    let clean = crate::commands::with_firmware(|fw| kernel_firmware_down(fw, 4)).unwrap_or(false);
+    let Some(k) = crate::thread::hold(&KCH).take() else { return };
+    let clean = crate::commands::with_firmware_within(2000, |fw| kernel_firmware_down(fw, 4)).unwrap_or(false);
     if clean {
         kernel_discard(k);
     } else {
@@ -1034,29 +1037,58 @@ fn say_the_fault_record(slot: usize) {
 /// rather than an MMU fault; a record that is not one says
 /// UNRECOGNIZED_FAULT, type u32::MAX), and one line in the log. Called with `CHANNELS` held,
 /// which is the order `open` takes the two locks in too.
+/// Whether `ch` has been lost, marked the first time anything looks.
+/// No firmware call here: every caller holds CHANNELS, and a firmware
+/// call waits with interrupts let in, where the holder can be preempted
+/// while another thread of the same core spins for CHANNELS with them
+/// off - which is how a lost D3D11 program froze the machine, poweroff
+/// included (2026-12-23). The fault record is fetched by `fault_after`,
+/// with no lock held.
 fn notice_loss(ch: &mut Channel) -> Option<Lost> {
     if ch.lost.is_none() {
         let heard = RC_HEARD[ch.slot].load(Ordering::Acquire);
         if heard != 0 {
             let exception = heard & !HEARD;
-            let record = fault_record(ch.slot);
             let whose = if ch.owner == KERNEL {
                 alloc::string::String::from("the kernel's test channel")
             } else {
                 alloc::format!("the channel of process {}", ch.owner)
             };
-            let fault = match &record {
-                Some((va, kind, name)) =>
-                    alloc::format!(", fault record {} (type {}) at {:#x}", name, kind, va),
-                None => alloc::string::String::from(", no fault record"),
-            };
-            crate::log_println!("  gpu: {} (slot {}) is lost: exception {} ({}){} - from now on its \
+            crate::log_println!("  gpu: {} (slot {}) is lost: exception {} ({}) - from now on its \
                 waits, submits, acquires and presents are refused at once, and closing it gives \
-                everything back", whose, ch.slot, exception, exception_name(exception), fault);
-            ch.lost = Some(Lost { exception, fault: record.map(|(va, kind, _)| (kind, va)) });
+                everything back", whose, ch.slot, exception, exception_name(exception));
+            ch.lost = Some(Lost { exception, fault: None, asked: false });
         }
     }
     ch.lost
+}
+
+/// The fault record of `owner`'s lost channel, asked of the firmware
+/// once, with no lock of this file held, and kept with the loss.
+fn fault_after(owner: u64) {
+    let slot = {
+        let mut all = crate::thread::hold(&CHANNELS);
+        let Some(ch) = all.iter_mut().flatten().find(|c| c.owner == owner) else { return };
+        match ch.lost.as_mut() {
+            Some(l) if !l.asked => {
+                l.asked = true;
+                ch.slot
+            }
+            _ => return,
+        }
+    };
+    let record = fault_record(slot);
+    match &record {
+        Some((va, kind, name)) => crate::log_println!("  gpu: slot {}'s fault record: {} (type {}) at {:#x}",
+                                                      slot, name, kind, va),
+        None => crate::log_println!("  gpu: slot {} has no fault record", slot),
+    }
+    let mut all = crate::thread::hold(&CHANNELS);
+    if let Some(ch) = all.iter_mut().flatten().find(|c| c.owner == owner) {
+        if let Some(l) = ch.lost.as_mut() {
+            l.fault = record.map(|(va, kind, _)| (kind, va));
+        }
+    }
 }
 
 /// How often a waiting thread reads the firmware's queue for news of its
@@ -1066,7 +1098,7 @@ const LISTEN_US: u64 = 2000;
 
 /// A channel for `owner`, or the one it has.
 pub fn open(owner: u64) -> Result<usize, Refusal> {
-    let mut all = CHANNELS.lock();
+    let mut all = crate::thread::hold(&CHANNELS);
     if let Some(s) = all.iter().position(|c| c.as_ref().is_some_and(|c| c.owner == owner)) {
         return Ok(s);
     }
@@ -1323,7 +1355,7 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
     if bytes == 0 || owner == KERNEL {
         return Err(Refusal::Range);
     }
-    let mut all = CHANNELS.lock();
+    let mut all = crate::thread::hold(&CHANNELS);
     let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
     let pages = bytes.div_ceil(0x1000);
     if ch.next + pages * 0x1000 > MEMORY_SPAN {
@@ -1400,7 +1432,7 @@ pub fn wait(owner: u64, seq: u32, timeout_ms: u64) -> Result<(), Refusal> {
             heard = Some(crate::time::cycles());
         }
         let slot = {
-            let mut all = CHANNELS.lock();
+            let mut all = crate::thread::hold(&CHANNELS);
             let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
             if (ch.fence_now().wrapping_sub(seq) as i32) >= 0 {
                 return Ok(());
@@ -1445,7 +1477,7 @@ pub fn wait(owner: u64, seq: u32, timeout_ms: u64) -> Result<(), Refusal> {
 /// happens either way.
 pub fn free(owner: u64, cpu: u64, courteous: bool) -> Result<(), Refusal> {
     let seq = {
-        let all = CHANNELS.lock();
+        let all = crate::thread::hold(&CHANNELS);
         let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         if !ch.memory.iter().any(|m| m.cpu == cpu) {
             return Err(Refusal::Range);
@@ -1453,7 +1485,7 @@ pub fn free(owner: u64, cpu: u64, courteous: bool) -> Result<(), Refusal> {
         ch.submitted
     };
     let waited = if courteous { wait(owner, seq, 2000).is_ok() } else { false };
-    let mut all = CHANNELS.lock();
+    let mut all = crate::thread::hold(&CHANNELS);
     let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
     let i = ch.memory.iter().position(|m| m.cpu == cpu).ok_or(Refusal::Range)?;
     let m = ch.memory.remove(i);
@@ -1514,7 +1546,7 @@ pub fn alias(owner: u64, cpu: u64, bytes: u64, kind: u64) -> Result<u64, Refusal
         return Err(Refusal::Range);
     }
     let pages = bytes.div_ceil(0x1000);
-    let mut all = CHANNELS.lock();
+    let mut all = crate::thread::hold(&CHANNELS);
     let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
     let i = ch.memory.iter()
         .position(|m| cpu >= m.cpu && cpu + pages * 0x1000 <= m.cpu + m.bytes())
@@ -1544,7 +1576,7 @@ pub fn alias(owner: u64, cpu: u64, bytes: u64, kind: u64) -> Result<u64, Refusal
 /// the memory's.
 pub fn unalias(owner: u64, gpu: u64) -> Result<(), Refusal> {
     let seq = {
-        let all = CHANNELS.lock();
+        let all = crate::thread::hold(&CHANNELS);
         let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         if !ch.memory.iter().any(|m| m.aliases.iter().any(|a| a.0 == gpu)) {
             return Err(Refusal::Range);
@@ -1553,7 +1585,7 @@ pub fn unalias(owner: u64, gpu: u64) -> Result<(), Refusal> {
     };
     // A courtesy, as in `free`: the pages stay the memory's either way.
     let _ = wait(owner, seq, 2000);
-    let mut all = CHANNELS.lock();
+    let mut all = crate::thread::hold(&CHANNELS);
     let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
     let mut pages = 0;
     for m in ch.memory.iter_mut() {
@@ -1576,7 +1608,7 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
     let began = crate::time::cycles();
     crate::commands::listen();
     let mut all = loop {
-        let mut all = CHANNELS.lock();
+        let mut all = crate::thread::hold(&CHANNELS);
         let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         if let Some(lost) = notice_loss(ch) {
             return Err(Refusal::Lost(lost.exception));
@@ -1630,7 +1662,7 @@ pub fn map_window(owner: u64, handle: usize)
     }
     let count = all_pages.len();
     {
-        let mut all = CHANNELS.lock();
+        let mut all = crate::thread::hold(&CHANNELS);
         let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         if !ch.windows.iter().any(|w| w.1 == k) {
             for (j, pages) in all_pages.iter().enumerate() {
@@ -1660,7 +1692,7 @@ pub fn map_window(owner: u64, handle: usize)
 /// and is not lost: a lost channel draws nothing more, so it has no
 /// image to acquire and no frame to present.
 fn swapchain_of(owner: u64, handle: usize) -> Result<(usize, usize), Refusal> {
-    let mut all = CHANNELS.lock();
+    let mut all = crate::thread::hold(&CHANNELS);
     let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
     if let Some(lost) = notice_loss(ch) {
         return Err(Refusal::Lost(lost.exception));
@@ -1848,7 +1880,7 @@ impl Pace {
 /// be anyone else's. Called by the window code with none of its own
 /// locks held.
 pub fn forget_surface(k: usize) {
-    let mut all = CHANNELS.lock();
+    let mut all = crate::thread::hold(&CHANNELS);
     for ch in all.iter_mut().flatten() {
         let Some(i) = ch.windows.iter().position(|w| w.1 == k) else { continue };
         let (_, _, pages, count) = ch.windows.remove(i);
@@ -1868,7 +1900,7 @@ pub fn forget_surface(k: usize) {
 /// The class-engine ids `owner`'s pushbuffers name in SET_OBJECT: the 3D
 /// engine's, the copy engine's, compute's.
 pub fn info(owner: u64) -> Result<(u32, u32, u32), Refusal> {
-    let all = CHANNELS.lock();
+    let all = crate::thread::hold(&CHANNELS);
     let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
     Ok((ch.gr_class, ch.ce_class, ch.compute_class))
 }
@@ -1891,8 +1923,17 @@ pub fn status(owner: u64, listen_ms: u64) -> Result<Status, Refusal> {
     let began = crate::time::cycles();
     loop {
         crate::commands::listen();
+        // A loss's fault record first, outside the lock.
+        let newly_lost = {
+            let mut all = crate::thread::hold(&CHANNELS);
+            let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+            notice_loss(ch).is_some_and(|l| !l.asked)
+        };
+        if newly_lost {
+            fault_after(owner);
+        }
         {
-            let mut all = CHANNELS.lock();
+            let mut all = crate::thread::hold(&CHANNELS);
             let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
             let lost = notice_loss(ch);
             if lost.is_some() || crate::time::us_since(began) >= listen_ms * 1000
@@ -1921,10 +1962,13 @@ pub fn status(owner: u64, listen_ms: u64) -> Result<Status, Refusal> {
 pub fn close(owner: u64) -> Result<(), Refusal> {
     crate::commands::listen();
     let (seq, lost) = {
-        let mut all = CHANNELS.lock();
+        let mut all = crate::thread::hold(&CHANNELS);
         let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         (ch.submitted, notice_loss(ch).is_some())
     };
+    if lost {
+        fault_after(owner);
+    }
     // Waited for, but not required: a channel that faulted never
     // reaches its fence, the firmware takes the channel off the engine
     // as it frees it, and `retire` makes the card's TLBs forget the
@@ -1934,7 +1978,7 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
         let _ = wait(owner, seq, 2000);
     }
     let ch = {
-        let mut all = CHANNELS.lock();
+        let mut all = crate::thread::hold(&CHANNELS);
         let s = all.iter().position(|c| c.as_ref().is_some_and(|c| c.owner == owner))
             .ok_or(Refusal::NoChannel)?;
         all[s].take().ok_or(Refusal::NoChannel)?
@@ -1967,7 +2011,7 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
 /// Whatever a finished process left open. Called before its address
 /// space goes, so the card stops before the pages are anyone else's.
 pub fn close_all(owner: u64) {
-    if CHANNELS.lock().iter().flatten().any(|c| c.owner == owner) {
+    if crate::thread::hold(&CHANNELS).iter().flatten().any(|c| c.owner == owner) {
         if let Err(why) = close(owner) {
             crate::log_println!("  gpu: process {}'s channel did not close cleanly: {}", owner, why);
         }

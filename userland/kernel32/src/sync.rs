@@ -503,15 +503,23 @@ pub unsafe extern "win64" fn InitializeConditionVariable(cv: *mut u64) {
 
 /// Shared between the SRW and critical-section forms: the lock is given
 /// up and retaken by the two closures, and everything else is the same.
+///
+/// An infinite sleep wakes every 100 ms and says it was woken - the
+/// spurious wakeup Windows documents a condition variable may give, and
+/// every caller must loop on its predicate for. DXVK's presenter sleeps
+/// on a predicate that also asks whether the device is lost, but only a
+/// present notifies it, and after a loss it presents no more: without
+/// the wakeup its main thread slept for ever (2026-12-23).
 unsafe fn cv_sleep(cv: *mut u64, ms: u32, release: impl FnOnce(), retake: impl FnOnce()) -> i32 {
+    const RECHECK_MS: u32 = 100;
     let word = unsafe { cv_word(cv) };
-    let until = deadline(ms);
+    let until = deadline(if ms == INFINITE { RECHECK_MS } else { ms });
     let seen = word.fetch_add(CV_SLEEPER, Ordering::SeqCst) as u32;
     release();
     let woken = wait_while(cv as *const u32, seen, until);
     word.fetch_sub(CV_SLEEPER, Ordering::SeqCst);
     retake();
-    if woken {
+    if woken || ms == INFINITE {
         1
     } else {
         set_error(ERROR_TIMEOUT);

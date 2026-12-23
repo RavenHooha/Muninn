@@ -2880,3 +2880,22 @@ IMAD.WIDE, which the scheduler already gave six cycles. The host
 simulator could not see it: it models results, not latency. The class
 of every new op is now taken from NAK's table line by line, not by
 analogy with a neighbour.
+
+## 2026-12-23 - a firmware call under a spun-for lock froze the machine
+
+The lost-channel work fetched the fault record (a firmware call) inside
+`notice_loss`, with CHANNELS held. A firmware call waits for its answer
+with interrupts let in, so the holder could be preempted - and CHANNELS
+and the firmware conversation were plain spin locks taken with `lock()`,
+spun for with interrupts off by syscalls. A D3D11 program has five or
+more threads on one core making GPU calls; when its channel was lost,
+one took CHANNELS and the conversation, was preempted mid-call, and
+another on the same core spun for CHANNELS for ever. The shell on that
+core stopped, so did the log saves, and poweroff spun for the
+conversation. A one-thread compute program had lost its channel the
+same way an hour earlier and come through, which hid it. Now: no
+firmware call with CHANNELS held; CHANNELS, the kernel channel and the
+conversation are taken with `thread::hold`, which yields; poweroff
+saves the log first and gives a held conversation two seconds. And
+DXVK's presenter, which sleeps on a condition only a present notifies,
+is woken every 100 ms by an infinite condition-variable sleep.
