@@ -24,6 +24,7 @@
 extern crate std;
 
 use super::{Recorder, Shadow};
+use crate::depth::{self, BlockLinear, Depth, Face, Zeta};
 use crate::gpfifo::draw::{self, Draw, Index, Stream, Textures};
 use crate::gpfifo::{self, ClearTarget};
 use std::vec::Vec;
@@ -274,6 +275,10 @@ pub enum Op {
     Draw { first: u32, count: u32, instances: (u32, u32) },
     Indexed { first: u32, count: u32, base: i32, instances: (u32, u32) },
     Clear(usize, (u32, u32, u32, u32), [u32; 4]),
+    /// A clear of any of a target's colour, depth and stencil.
+    Clears(usize, (u32, u32, u32, u32), depth::Clear),
+    /// The depth and stencil state for the draws after it.
+    Depth(Depth),
     Inline(u64, Vec<u32>),
     Barrier,
     Copy(u64, u64, u32),
@@ -296,13 +301,15 @@ struct Bound {
     buffers: [(u64, u32); draw::BUFFERS],
     null: u16,
     pushed: bool,
+    depth: Depth,
 }
 
 impl Bound {
     fn new() -> Bound {
         Bound { pipe: 0, target: 0, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0], scissor: None,
                 cull: (None, draw::FRONT_FACE_CCW), streams: [(0, 0); draw::STREAMS], index: None,
-                sets: [(0, 0); draw::SETS], buffers: [(0, 0); draw::BUFFERS], null: 0, pushed: false }
+                sets: [(0, 0); draw::SETS], buffers: [(0, 0); draw::BUFFERS], null: 0, pushed: false,
+                depth: Depth::OFF }
     }
 }
 
@@ -310,6 +317,21 @@ impl Bound {
 pub struct World {
     pub pipes: Vec<Pipe>,
     pub targets: Vec<(ClearTarget, u32, u32, u32)>,
+    /// Each target's colour MEMORY word and zeta target; a target past
+    /// the end of this is pitch-linear with none.
+    pub zetas: Vec<(u32, Option<Zeta>)>,
+}
+
+impl World {
+    fn zeta(&self, t: usize) -> (u32, Option<Zeta>) {
+        self.zetas.get(t).copied().unwrap_or((gpfifo::GR_LAYOUT_PITCH, None))
+    }
+
+    fn targets_of(&self, t: usize) -> depth::Targets {
+        let (color, _, _, format) = self.targets[t];
+        let (memory, zeta) = self.zeta(t);
+        depth::Targets { color, format, memory, zeta }
+    }
 }
 
 /// Two pushbuffers - always-emit and shadowed - per command buffer,
@@ -340,6 +362,13 @@ pub fn record(world: &World, ops: &[Op], check: bool) -> Recorded {
         let mut rec = Recorder { shadow: &mut shadow, out: new };
         match op {
             Op::Pipeline(p) => b.pipe = *p,
+            Op::Depth(d) => b.depth = *d,
+            Op::Clears(t, clip, c) => {
+                let targets = world.targets_of(*t);
+                old.extend_from_slice(&depth::gr_clear_targets(GR, &targets, *clip, c, CLEAR_SEM, 0));
+                rec.clear_targets(GR, &targets, *clip, c, CLEAR_SEM, 0);
+                draws.push(None);
+            }
             Op::Target(t) => b.target = *t,
             Op::Viewport(v) => b.viewport = *v,
             Op::Scissor(s) => b.scissor = *s,
@@ -382,9 +411,10 @@ pub fn record(world: &World, ops: &[Op], check: bool) -> Recorded {
                 };
                 let samples = b.pushed || b.null != 0
                     || b.sets.iter().chain(b.buffers.iter()).any(|s| s.1 != 0);
+                let (target_memory, zeta) = world.zeta(b.target);
                 let d = Draw {
                     class_engine: GR, target, width, height, viewport: b.viewport,
-                    target_format: format, scissor: b.scissor, zero_va: ZERO, streams: &streams,
+                    target_format: format, target_memory, zeta, depth: b.depth, scissor: b.scissor, zero_va: ZERO, streams: &streams,
                     attributes: pipe.attributes, vs_va: pipe.vs.0, vs_registers: pipe.vs.1,
                     vs_prefetch: pipe.vs.2, fs_va: pipe.fs.0, fs_registers: pipe.fs.1,
                     fs_prefetch: pipe.fs.2, topology: pipe.topology.0, draw_topology: pipe.topology.1,
@@ -538,12 +568,47 @@ fn world(rng: &mut Rng) -> World {
         });
     }
     let mut targets = Vec::new();
+    let mut zetas = Vec::new();
     for t in 0..3u64 {
         let (w, h) = rng.pick(&[(64u32, 64u32), (640, 480), (256, 128)]);
-        targets.push((ClearTarget { va: 0x40_0000_0000 + t * 0x100_0000, pitch: w * 4, height: h }, w, h,
-                      rng.pick(&[gpfifo::GR_FORMAT_A8R8G8B8, gpfifo::GR_FORMAT_A8B8G8R8])));
+        let format = rng.pick(&[gpfifo::GR_FORMAT_A8R8G8B8, gpfifo::GR_FORMAT_A8B8G8R8]);
+        if rng.chance(50) {
+            // A pass with depth: the colour target block-linear (its
+            // width in texels), a zeta target of some format beside it.
+            let colour = BlockLinear::new(w, h, 4);
+            let z = rng.pick(&[depth::D16, depth::D24S8, depth::D32, depth::D32S8]);
+            let zeta = Zeta { va: 0x48_0000_0000 + t * 0x100_0000, format: z.zt,
+                              layout: BlockLinear::new(w, h, z.texel), texel: z.texel, height: h };
+            targets.push((ClearTarget { va: 0x44_0000_0000 + t * 0x100_0000, pitch: colour.row_stride / 4,
+                                        height: h }, w, h, format));
+            zetas.push((depth::block_linear_memory(&colour), Some(zeta)));
+        } else {
+            targets.push((ClearTarget { va: 0x40_0000_0000 + t * 0x100_0000, pitch: w * 4, height: h }, w, h,
+                          format));
+            zetas.push((gpfifo::GR_LAYOUT_PITCH, None));
+        }
     }
-    World { pipes, targets }
+    World { pipes, targets, zetas }
+}
+
+fn face(rng: &mut Rng) -> Face {
+    Face { fail: rng.below(8) as u32, pass: rng.below(8) as u32, depth_fail: rng.below(8) as u32,
+           compare: rng.below(8) as u32, compare_mask: rng.pick(&[0xff, 0x0f]),
+           write_mask: rng.pick(&[0xff, 0, 0x80]), reference: rng.pick(&[0, 1, 0x5a]) }
+}
+
+fn depth_state(rng: &mut Rng) -> Depth {
+    if rng.chance(20) {
+        return Depth::OFF;
+    }
+    let front = face(rng);
+    Depth {
+        test: rng.chance(70), write: rng.chance(60), compare: rng.pick(&[1, 3, 7, 4]),
+        bounds_test: rng.chance(10), bounds: rng.pick(&[(0.0, 1.0), (0.25, 0.75)]),
+        stencil_test: rng.chance(30), front, back: if rng.chance(50) { front } else { face(rng) },
+        bias: rng.chance(20), bias_factors: rng.pick(&[[0.0; 3], [1.0, 0.0, 2.0], [4.0, 0.01, 1.5]]),
+        clamp: rng.chance(70), clip: rng.chance(80), float_depth: rng.chance(60),
+    }
 }
 
 fn ops(rng: &mut Rng) -> Vec<Op> {
@@ -551,7 +616,7 @@ fn ops(rng: &mut Rng) -> Vec<Op> {
     let n = 1 + rng.below(60);
     let va = |rng: &mut Rng| 0x50_0000_0000 + rng.below(4) * 0x1_0000;
     for _ in 0..n {
-        let op = match rng.below(100) {
+        let op = match rng.below(110) {
             0..=7 => Op::Pipeline(rng.below(3) as usize),
             8..=11 => Op::Target(rng.below(3) as usize),
             12..=15 => Op::Viewport(rng.pick(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
@@ -591,6 +656,14 @@ fn ops(rng: &mut Rng) -> Vec<Op> {
             }
             93 => Op::Barrier,
             94..=95 => Op::Copy(va(rng), va(rng), 256),
+            100..=105 => Op::Depth(depth_state(rng)),
+            106..=109 => Op::Clears(rng.below(3) as usize,
+                                    rng.pick(&[(0, 0, 64, 64), (0, 0, 640, 480), (8, 8, 16, 16)]),
+                                    depth::Clear {
+                                        rgba: rng.pick(&[None, Some([0x3f80_0000; 4])]),
+                                        depth: rng.pick(&[None, Some(1.0), Some(0.5)]),
+                                        stencil: rng.pick(&[None, Some(0), Some(0x5a)]),
+                                    }),
             _ => Op::End,
         };
         v.push(op);
@@ -657,7 +730,8 @@ fn a_stale_shadow_is_caught() {
     let (target, width, height, format) = w.targets[0];
     let d = Draw {
         class_engine: GR, target, width, height, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
-        target_format: format, scissor: None, zero_va: ZERO, streams: &streams,
+        target_format: format, target_memory: gpfifo::GR_LAYOUT_PITCH, zeta: None,
+        depth: crate::depth::Depth::OFF, scissor: None, zero_va: ZERO, streams: &streams,
         attributes: w.pipes[0].attributes, vs_va: w.pipes[0].vs.0, vs_registers: w.pipes[0].vs.1,
         vs_prefetch: w.pipes[0].vs.2, fs_va: w.pipes[0].fs.0, fs_registers: w.pipes[0].fs.1,
         fs_prefetch: w.pipes[0].fs.2, topology: w.pipes[0].topology.0,
@@ -687,7 +761,8 @@ fn the_self_check_catches_a_stale_memo() {
     let streams: Vec<Stream> = Vec::new();
     let mut d = Draw {
         class_engine: GR, target, width, height, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
-        target_format: format, scissor: None, zero_va: ZERO, streams: &streams,
+        target_format: format, target_memory: gpfifo::GR_LAYOUT_PITCH, zeta: None,
+        depth: crate::depth::Depth::OFF, scissor: None, zero_va: ZERO, streams: &streams,
         attributes: [draw::ATTRIBUTE_INACTIVE; draw::ATTRIBUTES], vs_va: 0, vs_registers: 16,
         vs_prefetch: 1, fs_va: 0, fs_registers: 16, fs_prefetch: 1, topology: 4, draw_topology: 4,
         first_vertex: 0, vertex_count: 3, instances: (1, 0), index: None, restart: false, cull: None,
@@ -731,7 +806,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
     begin(&mut v);
     v.push(Op::Draw { first: 0, count: 3, instances: (1, 0) });
     out.push(("vktri", World { pipes: vec![pipe(&[attribute(0, WIDTHS_R32_G32_B32, NUM_FLOAT)], 12)],
-                               targets: vec![target(w, h)] }, v));
+                               targets: vec![target(w, h)], zetas: Vec::new() }, v));
 
     // vkquad: two textured quads, a set each.
     let mut v = Vec::new();
@@ -741,7 +816,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
         v.push(Op::Draw { first: 6 * k, count: 6, instances: (1, 0) });
     }
     let quad = pipe(&[attribute(0, WIDTHS_R32_G32, NUM_FLOAT), attribute(8, WIDTHS_R32_G32, NUM_FLOAT)], 16);
-    out.push(("vkquad", World { pipes: vec![quad.clone()], targets: vec![target(w, h)] }, v));
+    out.push(("vkquad", World { pipes: vec![quad.clone()], targets: vec![target(w, h)], zetas: Vec::new() }, v));
 
     // vkspin: one set, its dynamic uniform buffer at two offsets.
     let mut v = Vec::new();
@@ -751,7 +826,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
         v.push(Op::Buffer(0, (0x71_0000_0000 + k * 256, 256)));
         v.push(Op::Draw { first: 0, count: 6, instances: (1, 0) });
     }
-    out.push(("vkspin", World { pipes: vec![quad], targets: vec![target(w, h)] }, v));
+    out.push(("vkspin", World { pipes: vec![quad], targets: vec![target(w, h)], zetas: Vec::new() }, v));
 
     // vkheap and vklit: sets 2 and 0, then per square set 1 with its
     // dynamic matrix and its tint, a push constant, a draw.
@@ -769,8 +844,30 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
         }
         let lit = pipe(&[attribute(0, WIDTHS_R32_G32_B32, NUM_FLOAT), attribute(12, WIDTHS_R32_G32_B32, NUM_FLOAT),
                          attribute(24, WIDTHS_R32_G32, NUM_FLOAT)], 32);
-        out.push((name, World { pipes: vec![lit], targets: vec![target(w, h)] }, v));
+        out.push((name, World { pipes: vec![lit], targets: vec![target(w, h)], zetas: Vec::new() }, v));
     }
+
+    // vkdepth: a pass with depth - the colour target block-linear (the
+    // linear image's tiled shadow), a D32 zeta target, both cleared,
+    // LESS with writes, two overlapping triangles.
+    let colour = BlockLinear::new(w, h, 4);
+    let z = Zeta { va: 0x48_0000_0000, format: depth::ZT_ZF32, layout: BlockLinear::new(w, h, 4), texel: 4,
+                   height: h };
+    let mut v = Vec::new();
+    v.push(Op::Clears(0, (0, 0, w, h), depth::Clear { rgba: Some([0; 4]), depth: Some(1.0), stencil: None }));
+    v.push(Op::Viewport([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]));
+    v.push(Op::Scissor(Some([0, 0, w, h])));
+    v.push(Op::Stream(0, 0x50_0000_0000, 4096));
+    v.push(Op::Depth(Depth { test: true, write: true, compare: 1, float_depth: true, ..Depth::OFF }));
+    v.push(Op::Draw { first: 0, count: 3, instances: (1, 0) });
+    v.push(Op::Draw { first: 3, count: 3, instances: (1, 0) });
+    let col = pipe(&[attribute(0, WIDTHS_R32_G32_B32, NUM_FLOAT), attribute(12, WIDTHS_R32_G32_B32, NUM_FLOAT)], 24);
+    out.push(("vkdepth", World {
+        pipes: vec![col],
+        targets: vec![(ClearTarget { va: 0x44_0000_0000, pitch: colour.row_stride / 4, height: h }, w, h,
+                       gpfifo::GR_FORMAT_A8R8G8B8)],
+        zetas: vec![(depth::block_linear_memory(&colour), Some(z))],
+    }, v));
     out
 }
 
@@ -815,9 +912,14 @@ fn a_repeated_draw_recomputes_nothing() {
         let (target, width, height, format) = world.targets[0];
         let streams = [Stream { va: 0x50_0000_0000, bytes: 4096, stride: world.pipes[0].streams[0].0, divisor: 0 }];
         let p = &world.pipes[0];
+        let (target_memory, zeta) = world.zeta(0);
+        let targets = world.targets_of(0);
+        let wipe = depth::Clear { rgba: Some([0; 4]), depth: zeta.map(|_| 1.0), stencil: None };
         let d = Draw {
             class_engine: GR, target, width, height, viewport: [0.0, 0.0, width as f32, height as f32, 0.0, 1.0],
-            target_format: format, scissor: Some([0, 0, width, height]), zero_va: ZERO, streams: &streams,
+            target_format: format, target_memory, zeta,
+            depth: Depth { test: zeta.is_some(), write: zeta.is_some(), compare: 1, ..Depth::OFF },
+            scissor: Some([0, 0, width, height]), zero_va: ZERO, streams: &streams,
             attributes: p.attributes, vs_va: p.vs.0, vs_registers: p.vs.1, vs_prefetch: p.vs.2,
             fs_va: p.fs.0, fs_registers: p.fs.1, fs_prefetch: p.fs.2, topology: p.topology.0,
             draw_topology: p.topology.1, first_vertex: 0, vertex_count: 6, instances: (1, 0), index: None,
@@ -830,11 +932,11 @@ fn a_repeated_draw_recomputes_nothing() {
         let mut rec = Recorder { shadow: &mut shadow, out: &mut out };
         rec.draw(&d);
         rec.push_constants(GR, PUSH, 32, &[1]);
-        rec.clear(GR, &target, format, (0, 0, width, height), [0; 4], CLEAR_SEM, 0);
+        rec.clear_targets(GR, &targets, (0, 0, width, height), &wipe, CLEAR_SEM, 0);
         let before = rec.shadow.groups_run;
         rec.draw(&d);
         assert_eq!(rec.shadow.groups_run - before, 0, "{name}: groups rerun after a push and a full clear");
-        rec.clear(GR, &target, format, (0, 0, 16, 16), [0; 4], CLEAR_SEM, 0);
+        rec.clear_targets(GR, &targets, (0, 0, 16, 16), &wipe, CLEAR_SEM, 0);
         let before = rec.shadow.groups_run;
         rec.draw(&d);
         assert_eq!(rec.shadow.groups_run - before, 1, "{name}: a partial clear moves the clip: target only");

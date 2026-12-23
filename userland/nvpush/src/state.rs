@@ -11,7 +11,7 @@
 //! layer 1).
 //!
 //! On top of it, a draw's state is cut into groups - ground, pools,
-//! target, viewport, shaders, vertex input, bindings - and a group whose
+//! target, viewport, shaders, vertex input, bindings, depth - and a group whose
 //! inputs are what they were last time is not even recomputed (layer 2,
 //! purely a CPU saving). A group's memo is dropped whenever any method
 //! the group wrote is changed by anything else, so skipping it is only
@@ -30,8 +30,12 @@
 //!   writes TIC/TSC entries before submitting, and Vulkan forbids
 //!   changing what a pending command buffer uses);
 //! - the per-draw `REPORT_SEMAPHORE` release, which nothing reads, is
-//!   gone. Clears keep theirs.
+//!   gone. Clears keep theirs;
+//! - `SET_VIEWPORT_CLIP_CONTROL` is the depth group's alone: the
+//!   always-emit stream writes the ground's fixed word and then the
+//!   draw's own over it, the shadow only the draw's.
 
+use crate::depth::{self, Depth, Zeta};
 use crate::gpfifo::draw::{self, Draw, Stream, Textures};
 use crate::gpfifo::{header, header_once, ClearTarget, GR_SUBCHANNEL, SET_OBJECT};
 use alloc::boxed::Box;
@@ -51,6 +55,8 @@ pub const VERTEX: u8 = 6;
 pub const BINDINGS: u8 = 7;
 /// The draw call's own state: never memoised, always compared.
 pub const CALL: u8 = 8;
+/// The depth and stencil tests, bias, clamp and clip.
+pub const DEPTH: u8 = 9;
 
 /// A derived constant buffer binding: what BIND_GROUP_CONSTANT_BUFFER
 /// bound, which is the selector at bind time.
@@ -73,7 +79,10 @@ const BOUND: u8 = 2;
 struct Memo {
     ground: (u32, u64),
     pools: (u64, u32, u64, u32),
-    target: (ClearTarget, u32, u32, u32),
+    /// The zeta target as (bound, target): an Option is not known to be
+    /// valid as zero bytes, which is how the memo is made.
+    target: (ClearTarget, u32, u32, u32, u32, (bool, Zeta)),
+    depth: Depth,
     viewport: [u32; 6],
     shaders: [(u64, u32, u32); 2],
     attributes: [u32; draw::ATTRIBUTES],
@@ -120,8 +129,8 @@ impl Shadow {
     /// on the stack would need `__chkstk`, which the driver has not got.
     pub fn boxed() -> Box<Shadow> {
         let layout = core::alloc::Layout::new::<Shadow>();
-        // SAFETY: every field of Shadow is an integer, a bool or an
-        // array or tuple of them, for which all-zero bytes is a valid
+        // SAFETY: every field of Shadow is an integer, a float, a bool or
+        // a struct, array or tuple of them, for which all-zero bytes is a valid
         // value - and all-zero is exactly "nothing known".
         unsafe {
             let at = alloc::alloc::alloc_zeroed(layout) as *mut Shadow;
@@ -328,7 +337,7 @@ impl Recorder<'_> {
             s.set(out, SET_WINDOW_OFFSET_X, &[0, 0]);
             s.set(out, SET_VIEWPORT_PIXEL, &[0]);
             s.set(out, SET_VIEWPORT_SCALE_OFFSET, &[1]);
-            s.set(out, SET_VIEWPORT_CLIP_CONTROL, &[VIEWPORT_CLIP_CONTROL]);
+            // SET_VIEWPORT_CLIP_CONTROL is the depth group's.
             s.set(out, SET_PRIMITIVE_TOPOLOGY_CONTROL, &[1]);
             s.set(out, SET_CT_MRT_ENABLE, &[1]);
             s.set(out, SET_ANTI_ALIAS_ENABLE, &[1]);
@@ -350,18 +359,24 @@ impl Recorder<'_> {
         }
 
         // ---- the target ------------------------------------------------
-        let target = (t.target, t.width, t.height, t.target_format);
+        let zeta = (t.zeta.is_some(), t.zeta.unwrap_or_default());
+        let target = (t.target, t.width, t.height, t.target_format, t.target_memory, zeta);
         let same = s.memo.target == target;
         s.memo.target = target;
         s.group(out, TARGET, same, |s, out| {
             use crate::gpfifo::*;
             s.set(out, SET_BLEND, &[0]);
             s.set(out, GR_SET_SURFACE_CLIP, &[t.width << 16, t.height << 16]);
-            s.set(out, GR_SET_CT_SELECT, &[1]);
-            s.set(out, GR_SET_COLOR_TARGET,
-                  &[(t.target.va >> 32) as u32 & 0xff, t.target.va as u32, t.target.pitch,
-                    t.target.height, t.target_format, GR_LAYOUT_PITCH, 1, 0, 0]);
-            s.set(out, GR_SET_ZT_SELECT, &[0]);
+            let targets = depth::Targets { color: t.target, format: t.target_format,
+                                           memory: t.target_memory, zeta: t.zeta };
+            targets.emit(&mut |m, d| { s.set(out, m, d); });
+        });
+
+        // ---- the depth and stencil tests -------------------------------
+        let same = s.memo.depth == t.depth;
+        s.memo.depth = t.depth;
+        s.group(out, DEPTH, same, |s, out| {
+            t.depth.emit(&mut |m, d| { s.set(out, m, d); });
         });
 
         // ---- the viewport ----------------------------------------------
@@ -484,6 +499,28 @@ impl Recorder<'_> {
         s.always(out, GR_REPORT_SEMAPHORE_A,
                  &[((semaphore_va >> 32) & 0xff) as u32, (semaphore_va & 0xffff_ffff) as u32,
                    payload, GR_REPORT_D_RELEASE_ONE_WORD]);
+    }
+
+    /// `depth::gr_clear_targets` through the shadow: a clear of any of a
+    /// pass's targets.
+    pub fn clear_targets(&mut self, class_engine: u32, t: &depth::Targets, clip: (u32, u32, u32, u32),
+                         c: &depth::Clear, semaphore_va: u64, payload: u32) {
+        use crate::gpfifo::*;
+        let (s, out) = (&mut *self.shadow, &mut *self.out);
+        s.object(out, class_engine);
+        c.emit(t, clip, &mut |m, d| { s.set(out, m, d); });
+        s.always(out, GR_CLEAR_SURFACE, &[c.word()]);
+        s.always(out, GR_REPORT_SEMAPHORE_A,
+                 &[((semaphore_va >> 32) & 0xff) as u32, (semaphore_va & 0xffff_ffff) as u32,
+                   payload, GR_REPORT_D_RELEASE_ONE_WORD]);
+    }
+
+    /// The 3D engine idle before what follows - a copy engine reading
+    /// what the draws above wrote.
+    pub fn wait_for_idle(&mut self, class_engine: u32) {
+        let (s, out) = (&mut *self.shadow, &mut *self.out);
+        s.object(out, class_engine);
+        s.always(out, draw::WAIT_FOR_IDLE, &[0]);
     }
 
     /// `draw::push_constants` through the shadow: the selector compared,
