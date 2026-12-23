@@ -162,6 +162,8 @@ enum Ir {
     MemBar { scope: Scope },
     CCtl { op: u8 },
     IMadWide { dst: [V; 2], a: V, b: Val, c: [V; 2] },
+    /// The set bits of a value (POPC).
+    PopC { dst: V, src: V },
 }
 
 /// What a SPIR-V boolean is at a branch: known when the compiler made
@@ -1310,6 +1312,17 @@ impl Lower<'_> {
                             Some(Type::Vector { component, .. }) => (*component, 1),
                             Some(Type::Matrix { column, .. }) => (*column, self.size(*column)?),
                             Some(Type::Array { element, .. }) => (*element, self.size(*element)?),
+                            // A struct value (IAddCarry's, ISubBorrow's):
+                            // its members' words one after another.
+                            Some(Type::Struct { members }) => {
+                                let members = members.clone();
+                                let i = *index as usize;
+                                let m = *members.get(i).ok_or("an extract past a struct's end")?;
+                                for x in &members[..i] {
+                                    at += self.size(*x)?;
+                                }
+                                (m, 0)
+                            }
                             _ => return Err("an extract from a composite not carried yet".into()),
                         };
                         at += *index as usize * size;
@@ -1840,6 +1853,46 @@ impl Lower<'_> {
                     let terms: Vec<(Val, Val)> = a.iter().copied().zip(b.iter().copied()).collect();
                     let r = self.sum_of_products(&terms)?;
                     self.set_values(w[2], vec![r]);
+                }
+                // The set bits of each component: POPC.
+                205 => {
+                    let a = self.get(w[3])?;
+                    let mut out = Vec::new();
+                    for x in a {
+                        out.push(match x {
+                            Val::Imm(k) => Val::Imm(k.count_ones()),
+                            x => {
+                                let src = self.int_reg(x);
+                                let d = self.value();
+                                self.ir.push(Ir::PopC { dst: d, src });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.set_values(w[2], out);
+                }
+                // IAddCarry and ISubBorrow, 32-bit scalars: the result
+                // and whether it carried (borrowed), 1 or 0 - a struct
+                // of two words.
+                149 | 150 => {
+                    let (a, b) = (self.get(w[3])?, self.get(w[4])?);
+                    let (&[x], &[y]) = (a.as_slice(), b.as_slice()) else {
+                        return Err("a carry or borrow of vectors is not compiled yet".into());
+                    };
+                    let add = inst.opcode == 149;
+                    let xr = self.int_reg(x);
+                    let yr = self.int_reg(y);
+                    let r = self.value();
+                    let (b_, c_) = if add { (Val::Imm(1), Val::V(yr)) } else { (Val::Imm(u32::MAX), Val::V(xr)) };
+                    let a_ = if add { Val::V(xr) } else { Val::V(yr) };
+                    self.ir.push(Ir::IMad { dst: r, a: a_, b: b_, c: c_ });
+                    // Carried: the sum below an operand; borrowed: x < y.
+                    let p = self.value();
+                    self.preds.insert(p);
+                    let (pa, pb) = if add { (Val::V(r), Val::V(xr)) } else { (Val::V(xr), Val::V(yr)) };
+                    self.ir.push(Ir::SetP { dst: p, a: pa, b: pb, cmp: Cmp::I(ICmp::Lt, false) });
+                    let flag = self.select(p, false, Val::Imm(1), Val::Imm(0));
+                    self.set_values(w[2], vec![Val::V(r), flag]);
                 }
                 // Array lengths, barriers, atomics: compile/memory.rs.
                 68 | 224 | 225 | 227..=242 | 6035 => self.memory_inst(inst)?,
@@ -2640,8 +2693,15 @@ impl Lower<'_> {
             .ok_or_else(|| format!("the type of %{id} is not known"))
     }
 
-    /// How many words a value of a type is.
+    /// How many words a value of a type is (a struct's, its members').
     fn size(&self, ty: Id) -> Result<usize, String> {
+        if let Some(Type::Struct { members }) = self.m.types.get(&ty) {
+            let mut n = 0;
+            for m in members {
+                n += self.size(*m)?;
+            }
+            return Ok(n);
+        }
         self.m.components(ty).map(|n| n as usize).ok_or_else(|| "a type of no known size".into())
     }
 
@@ -2974,6 +3034,7 @@ fn uses(ir: &Ir) -> Vec<V> {
             v.extend(c.iter().copied());
             v
         }
+        Ir::PopC { src, .. } => vec![*src],
     }
 }
 
@@ -2991,7 +3052,7 @@ fn defs(ir: &Ir) -> Vec<V> {
         Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
         | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
         Ir::Ldg { dst, .. } | Ir::Lds { dst, .. } => dst.clone(),
-        Ir::AtomG { dst, .. } | Ir::AtomS { dst, .. } | Ir::S2R { dst, .. } => vec![*dst],
+        Ir::AtomG { dst, .. } | Ir::AtomS { dst, .. } | Ir::S2R { dst, .. } | Ir::PopC { dst, .. } => vec![*dst],
         Ir::IMadWide { dst, .. } => dst.to_vec(),
         Ir::Stg { .. } | Ir::Sts { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. } => vec![],
     }
@@ -3204,6 +3265,7 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
             val(b);
             for x in c.iter_mut() { *x = f(*x) }
         }
+        Ir::PopC { src, .. } => *src = f(*src),
     }
 }
 
@@ -3879,6 +3941,13 @@ impl Alloc {
                 Ir::Ldg { .. } | Ir::Stg { .. } | Ir::AtomG { .. } | Ir::Lds { .. } | Ir::Sts { .. }
                 | Ir::AtomS { .. } | Ir::S2R { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. }
                 | Ir::IMadWide { .. } => self.memory(at, i)?,
+                Ir::PopC { dst, src } => {
+                    let s = Src::R(self.reg[src]);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::PopC { dst: r, src: s });
+                }
                 Ir::Out { vals } => {
                     // A parallel copy into the output registers.
                     let targets: Vec<u8> = vals.iter().map(|x| x.0).collect();
@@ -3935,6 +4004,8 @@ fn class(op: &Op) -> Class {
         // (NAK's sm80 table: Decoupled, BAR DecoupledAgu).
         Op::Ldg { .. } | Op::Stg { .. } | Op::AtomG { .. } | Op::Lds { .. } | Op::Sts { .. }
         | Op::AtomS { .. } | Op::S2R { .. } | Op::Bar | Op::MemBar { .. } | Op::CCtl { .. } => Class::Decoupled,
+        // POPC: variable latency (NAK: BRev, Flo, PopC are not fixed).
+        Op::PopC { .. } => Class::Decoupled,
     }
 }
 
@@ -4035,6 +4106,7 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             (one(*dst), s)
         }
         Op::S2R { dst, .. } => (vec![*dst], vec![]),
+        Op::PopC { dst, src } => (vec![*dst], r(src)),
         Op::Bar | Op::MemBar { .. } | Op::CCtl { .. } => (vec![], vec![]),
         Op::Tex { dst0, dst1, src0, src1, scalar, dim, .. } => {
             let mut d = vec![*dst0, *dst0 + 1];

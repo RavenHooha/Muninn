@@ -158,6 +158,14 @@ fn imad_wide_adds_an_offset_to_an_address() {
 }
 
 #[test]
+fn popc_counts_bits() {
+    // POPC R3, R7: encode_alu(0x109, dst, None, src, None) - the source
+    // in the second slot, form 1, its bitwise not at 63 clear.
+    assert_eq!(op(Op::PopC { dst: 3, src: Src::R(7) }),
+               word(&[(0, 9, 0x109), (9, 3, 1), (12, 3, PT), (16, 8, 3), (32, 8, 7)]));
+}
+
+#[test]
 fn system_registers_and_barriers() {
     // S2R R0, SR_TID.Y: 0x919, the index at 79:72.
     assert_eq!(op(Op::S2R { dst: 0, sr: sr::TID_Y }), word(&[(0, 12, 0x919), (12, 3, PT), (16, 8, 0), (72, 8, 0x22)]));

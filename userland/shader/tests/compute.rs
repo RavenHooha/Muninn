@@ -16,6 +16,7 @@ static REDUCE: &[u8] = include_bytes!("../../vkcompute/shaders/reduce.comp.spv")
 static PALETTE: &[u8] = include_bytes!("../../vkcompute/shaders/palette.comp.spv");
 static PALETTE_FRAG: &[u8] = include_bytes!("../../vkcompute/shaders/palette.frag.spv");
 static QUAD_VERT: &[u8] = include_bytes!("../../vkcompute/shaders/quad.vert.spv");
+static CARRY: &[u8] = include_bytes!("glsl/carry.comp.spv");
 
 /// With DUMP_DIR set, the code is written there too, for a disassembler.
 fn dump(name: &str, code: &[u32]) {
@@ -295,6 +296,7 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
             0x105 => {
                 t.r[dst] = if f(w, 72, 1) == 1 { fl(s1) as i32 as u32 } else { fl(s1) as u32 };
             }
+            0x109 => t.r[dst] = s1.count_ones(),
             0x020 => t.r[dst] = (fl(a) * fl(s1)).to_bits(),
             0x021 => t.r[dst] = (fl(a) + fl(if f(w, 9, 3) == 2 { s2 } else { s1 })).to_bits(),
             0x023 => t.r[dst] = (fl(a) * fl(s1) + fl(s2)).to_bits(),
@@ -413,4 +415,21 @@ fn a_pixel_shader_reads_a_storage_buffer() {
     assert!(c.compute.is_none());
     // And the vertex shader that draws it: the vertex index alone.
     compile_with(&words(QUAD_VERT), &bind).unwrap();
+}
+
+#[test]
+fn carries_borrows_and_bit_counts() {
+    let c = compile_with(&words(CARRY), &bind).unwrap();
+    for (a, b) in [(0xffff_fff0u32, 0x20u32), (5, 9), (9, 5), (0, 0)] {
+        let set = le(&[DST as u32, (DST >> 32) as u32, 28, 0]);
+        let mut card = Card {
+            cbs: BTreeMap::from([(0, vec![0; 512]), (1, set)]),
+            memory: vec![(DST, le(&[a, b, 0, 0, 0, 0, 0, 0]))],
+        };
+        dispatch(&mut card, &c.code, [1, 1, 1], [1, 1, 1], 0);
+        let got: Vec<u32> = (0..7).map(|k| card.read(DST + 4 * k)).collect();
+        let (sum, carried) = a.overflowing_add(b);
+        let (diff, borrowed) = a.overflowing_sub(b);
+        assert_eq!(got, [a, b, sum, carried as u32, diff, borrowed as u32, a.count_ones()], "a {a:#x} b {b:#x}");
+    }
 }

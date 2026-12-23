@@ -269,6 +269,8 @@ pub enum Op {
     Bar,
     /// MEMBAR: order this thread's memory accesses before and after.
     MemBar { scope: Scope },
+    /// POPC: the set bits of `src`.
+    PopC { dst: u8, src: Src },
     /// CCTL on every global line the SM caches: `op` 4 IVALL (drop
     /// them, to see other threads' stores) or 7 WBALL (write them back).
     CCtl { op: u8 },
@@ -882,6 +884,12 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.bit(72, false);
             e.set(76, 3, scope as u64);
             e.bit(80, false);
+        }
+        // NAK OpPopC: 0x109, the source in the second slot, its bitwise
+        // not at 63 (clear).
+        Op::PopC { dst, src } => {
+            alu(&mut e, 0x109, Some(dst), None, Some(src), None);
+            e.bit(63, false);
         }
         // NAK OpCCtl, global: 0x98f, the address RZ at 31:24 with no
         // offset (63:32), the op at 90:87 (IVALL 4, WBALL 7).
