@@ -1560,7 +1560,9 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
                 })
             }
         }
-        2 => gpu::free(me, a).map(|_| 0),
+        // Bit 0 of `b` set: free now, without the courtesy wait for the
+        // program's own fence. Safe either way - see `gpu::free`.
+        2 => gpu::free(me, a, b & 1 == 0).map(|_| 0),
         3 => gpu::submit(me, a, b as u32).map(|seq| seq as u64),
         4 => gpu::wait(me, a as u32, b).map(|_| 0),
         5 => gpu::close(me).map(|_| 0),

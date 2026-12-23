@@ -2762,3 +2762,30 @@ none of our words matched any combination it builds. The word is now
 the depth group's, from the pipeline (`depth::clip_control`). The
 pattern: a log line describing what the hardware does is a claim, and
 it was written from the method's name, not from the bits sent.
+
+## 2026-12-23 — a "single-user bargain" that crossed processes
+
+Programs' GPU channels were made privileged because the TLB invalidate
+the kernel sent on each one (MEM_OP) needs a privileged channel. The
+comment at the top of `gpu.rs` called that a single-user system's
+bargain: a program's pushbuffer could say anything a privileged channel
+may, but it was the user's own program. It was not contained to the
+user's own program. The fence the kernel waited on after each invalidate
+sat in `KERNEL_VA`, a page mapped writable, and not privileged, in the
+same channel's address space. A pushbuffer could release a big number
+into it, `free` would read "invalidate finished", and the frames went
+back to the allocator while the card's TLB still mapped them - a GPU
+write into whatever process was given those frames next. A privileged
+channel could very likely also write the desktop's shared graphics
+context buffers through `CONTEXT_VA`. The design pass for GPU speed-ups
+found it by asking, for every value the kernel reads back from the card,
+who else can write it. Now the invalidates go on a channel of the
+kernel's own, whose ring and fence no program's address space maps;
+programs' channels are unprivileged; `free` waits only on the kernel's
+fence; and a closed channel's page directory is invalidated before its
+frames go back (that last one was missing too: a reused page-directory
+frame could have served the next program the last one's translations).
+The pattern: "it is only the user's own program" is a claim about
+everything that program can reach, and the reach was checked in one
+direction - what the kernel gives the program - and not in the other:
+which of the kernel's own decisions read memory the program can write.

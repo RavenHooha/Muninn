@@ -1517,14 +1517,19 @@ pub mod alloc {
         ///
         /// `CHANNEL_TYPE` in bits 1:0 must be `PHYSICAL`, which is zero
         /// and is hard-asserted.
-        pub fn flags_for(channel_id: u32) -> u32 {
+        ///
+        /// `PRIVILEGED_CHANNEL`, bit 5, only for the kernel's own
+        /// channels: the desktop's and the one that invalidates every
+        /// program's TLB. A program's channel goes without it.
+        pub fn flags_for(channel_id: u32, privileged: bool) -> u32 {
             ((channel_id % 8) << 8) | ((channel_id / 8) << 12) | (1 << 21)
-                | PRIVILEGED
+                | if privileged { PRIVILEGED } else { 0 }
         }
 
         /// `NVOS04_FLAGS_PRIVILEGED_CHANNEL`, bit 5. The reference
-        /// driver sets it on its own kernel-made channels, and ours are
-        /// nothing else.
+        /// driver's CPU half sets it on kernel and admin clients'
+        /// channels only (kernel_channel.c:248-261 at 535, MIT); a
+        /// user's channel goes without.
         pub const PRIVILEGED: u32 = 1 << 5;
 
         /// `internalFlags`: the word that cost two firmware assertions
@@ -1537,7 +1542,20 @@ pub mod alloc {
         /// types should be set on all RM configurations") while still
         /// returning NV_OK. Admin privilege, no notifier, no ECC
         /// notifier: 1 | (1 << 2) | (1 << 4).
+        ///
+        /// On GSP this word is where a channel's privilege comes from:
+        /// the firmware cannot see who the client is, so the CPU half
+        /// of NVIDIA's driver sends it here ("GSP-RM needs
+        /// privilegeLevel passed in as an alloc param because it cannot
+        /// check pRmClient for kernel/admin", kernel_channel.c:213-231
+        /// at 535, MIT). The boot showed the firmware reads it: with 0
+        /// the allocation tripped two assertions, with 0x15 none.
         pub const INTERNAL_ADMIN_NO_NOTIFIERS: u32 = 0x15;
+        /// A program's channel: PRIVILEGE_USER (0), notifiers none as
+        /// above - 0 | (1 << 2) | (1 << 4). MEM_OP and the other
+        /// privileged host methods fault on such a channel, and a page
+        /// entry with the PRIVILEGE bit is out of its engines' reach.
+        pub const INTERNAL_USER_NO_NOTIFIERS: u32 = 0x14;
 
         /// Everything the firmware has to be told to build a channel.
         ///
@@ -1566,6 +1584,9 @@ pub mod alloc {
             pub engine: u32,
             /// The channel id, which the host chooses.
             pub id: u32,
+            /// The kernel's own channel (PRIVILEGED_CHANNEL, ADMIN), or
+            /// a program's (neither). Never a program's privileged.
+            pub privileged: bool,
         }
 
         /// How big an instance block is.
@@ -1628,10 +1649,11 @@ pub mod alloc {
 
             long(out, GPFIFO_OFFSET, s.ring_va);
             word(out, GPFIFO_ENTRIES, s.ring_entries);
-            word(out, FLAGS, flags_for(s.id));
+            word(out, FLAGS, flags_for(s.id, s.privileged));
             word(out, HVASPACE, s.vaspace);
             word(out, ENGINE_TYPE, s.engine);
-            word(out, INTERNAL_FLAGS, INTERNAL_ADMIN_NO_NOTIFIERS);
+            word(out, INTERNAL_FLAGS, if s.privileged { INTERNAL_ADMIN_NO_NOTIFIERS }
+                                      else { INTERNAL_USER_NO_NOTIFIERS });
 
             // The card's own memory, uncached: the GPU reaches these
             // physically and nothing on the host caches them.
@@ -4893,6 +4915,7 @@ pub fn check_the_layouts() {
         method_bytes: METHOD_BYTES,
         engine: ENGINE,
         id: 0,
+        privileged: true,
     };
     let mut p = [0u8; channel::BYTES];
     let built = channel::build(&mut p, &setup);
@@ -4953,18 +4976,38 @@ pub fn check_the_layouts() {
            "process ids, both IVs and the nonce stay zero");
     record("the internal flags say admin, and notifiers none-not-unknown",
            word(channel::INTERNAL_FLAGS) == 0x15,
-           "zero here means notifier type UNKNOWN twice over, which is             two firmware assertions per allocation");
+           "zero here means notifier type UNKNOWN twice over, which is \
+            two firmware assertions per allocation");
+    // A program's channel: the same parameters but for the privilege,
+    // which is the whole difference - user in internalFlags, and no
+    // PRIVILEGED_CHANNEL in the flags.
+    let mut u = [0u8; channel::BYTES];
+    let user_built = channel::build(&mut u, &channel::Setup { privileged: false, ..setup });
+    let uword = |at: usize| u32::from_le_bytes(u[at..at + 4].try_into().unwrap());
+    record("a program's channel says user, notifiers none",
+           user_built == Some(channel::BYTES) && uword(channel::INTERNAL_FLAGS) == 0x14,
+           "PRIVILEGE_USER is 0 in bits 1:0; both notifier types NONE (1)");
+    record("a program's channel is not a privileged one",
+           uword(channel::FLAGS) & channel::PRIVILEGED == 0
+           && word(channel::FLAGS) & channel::PRIVILEGED != 0,
+           "PRIVILEGED_CHANNEL (bit 5) only on the kernel's own");
+    record("and nothing else differs between the two",
+           (0..channel::BYTES).all(|at| at / 4 == channel::FLAGS / 4
+                                   || at / 4 == channel::INTERNAL_FLAGS / 4
+                                   || p[at] == u[at]),
+           "the flags word and internalFlags, nothing more");
 
     // ---- the channel id, which travels in the flags ------------------
-    record("channel zero's flags are the fixed bit and the privilege",
-           channel::flags_for(0) == (1 << 21) | (1 << 5),
+    record("channel zero's flags are the fixed bit, and the privilege when asked",
+           channel::flags_for(0, true) == (1 << 21) | (1 << 5)
+           && channel::flags_for(0, false) == 1 << 21,
            "USERD_INDEX_PAGE_FIXED and PRIVILEGED_CHANNEL, index values zero");
     record("channel nine splits across both index fields",
-           channel::flags_for(9)
+           channel::flags_for(9, true)
            == (1 << 8) | (1 << 12) | (1 << 21) | (1 << 5),
            "9 % 8 = 1 into bits 10:8, 9 / 8 = 1 into bits 20:12");
     record("the channel type stays physical",
-           channel::flags_for(0) & 0b11 == 0,
+           channel::flags_for(0, true) & 0b11 == 0 && channel::flags_for(0, false) & 0b11 == 0,
            "PHYSICAL is zero and the firmware hard-asserts it");
 
     // ---- the two controls -------------------------------------------
