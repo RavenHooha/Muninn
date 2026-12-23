@@ -88,7 +88,7 @@ const SYS_RENAME: u64 = 17;
 const SYS_APPEND: u64 = 18;
 /// About a path: attributes, size and times, or whether it can be
 /// changed. See the kernel's `SYS_FILEINFO`.
-pub const SYS_FILEINFO: u64 = 70;
+pub const SYS_FILEINFO: u64 = 74;
 
 const REFUSED: u64 = u64::MAX;
 

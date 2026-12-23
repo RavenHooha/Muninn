@@ -321,8 +321,10 @@ pub const SYS_SUSPEND: u64 = 61;
 ///   it nor its directory is anywhere. kernel32 asks this after a write
 ///   was refused, to give the reason Windows would give.
 ///
-/// Numbered far from the others for the same reason as SYS_ADDRESS.
-pub const SYS_FILEINFO: u64 = 70;
+/// Numbered far from the others for the same reason as SYS_ADDRESS, and
+/// clear of 70, which the address-space work took for `SYS_VM` on another
+/// branch at the same time.
+pub const SYS_FILEINFO: u64 = 74;
 /// What a non-blocking receive returns when there is nothing yet.
 pub const WOULD_BLOCK: u64 = u64::MAX - 1;
 
