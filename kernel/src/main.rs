@@ -7295,7 +7295,8 @@ fn a_stack_walk() {
 /// `IMPTEST.EXE` imports Winsock's `WSAStartup`, `htons` and `WSACleanup`
 /// by number, the way anything linked against Microsoft's `ws2_32.lib`
 /// does; asks `GetProcAddress` for an ordinal; exercises what DXVK looks
-/// up at start and the setupapi and version libraries; and then calls
+/// up at start - its logger's `__wine_dbg_output` among them, whose line
+/// must reach the log - and the setupapi and version libraries; and then calls
 /// `kernel32.dll!MuninnNoSuchFunction`, which nothing provides. The
 /// loader binds that to a trap, so the call stops the program with the
 /// import's name and its caller, and the process ends with
@@ -7332,9 +7333,15 @@ fn imports_by_number_and_imports_nobody_has() {
     let from = user::LAST_TRAP_FROM.lock().clone();
     serial_println!("  it ended with {:#x}; the trap named {:?}, called from {:?}",
                     status, trap, from);
+    // The line it handed DXVK's logger's way, which must be in the log.
+    let logged = serial::log_text().contains("imptest: __wine_dbg_output reached the log");
+    if !logged {
+        serial_println!("  the line IMPTEST gave __wine_dbg_output is not in the log");
+    }
     if status == user::UNRESOLVED_IMPORT
         && trap.eq_ignore_ascii_case("kernel32.dll!MuninnNoSuchFunction")
         && from.starts_with(PROGRAM)
+        && logged
     {
         check::record(NAME, true,
                       "three ordinal imports and GetProcAddress by ordinal resolved; the missing import trapped with its name and caller");

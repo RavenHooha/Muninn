@@ -376,6 +376,7 @@ rustflags = [
     "-C", "link-arg=--undefined=GetTempPathW",
     "-C", "link-arg=--undefined=GetTempFileNameW",
     "-C", "link-arg=--undefined=RtlDllShutdownInProgress",
+    "-C", "link-arg=--undefined=__wine_dbg_output",
     "-C", "link-arg=--undefined=GetHandleInformation",
     "-C", "link-arg=--undefined=GetSystemTimePreciseAsFileTime",
     "-C", "link-arg=--undefined=SetThreadDescription",
