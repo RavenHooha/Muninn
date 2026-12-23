@@ -2762,3 +2762,51 @@ none of our words matched any combination it builds. The word is now
 the depth group's, from the pipeline (`depth::clip_control`). The
 pattern: a log line describing what the hardware does is a claim, and
 it was written from the method's name, not from the bits sent.
+
+## 2026-12-23 — every name-taking call had its own idea of a name
+
+Monsters & Memories keeps its data four directories down under names
+sixty characters long. None of it could be opened, and there was no
+one bug to find: each call that takes a file's name converted it its
+own way, and each way was a limit somebody had once thought generous.
+`CreateFileW` narrowed into 64 bytes and refused anything past ASCII
+with "file not found"; the narrow calls measured names to 255 bytes;
+`CreateDirectoryW` and `DeleteFileW` narrowed into 260 with `?` for
+anything past Latin-1; `SetCurrentDirectoryW` into 16; the kernel
+refused any path over 64 bytes as "long enough for anything FAT32 can
+hold" - while the FAT driver underneath it held 255-unit names in
+UTF-16 correctly the whole time. A directory listing handed a name over
+55 bytes back as its 8.3 alias, which opens the file but is not its
+name, so a program looking for a file by name in a listing never found
+it. Three more turned up on the way through:
+
+- **`WIN32_FIND_DATAW` was missing its two reserved words.** The narrow
+  record had them - a comment there tells the story of the same mistake
+  made with `FILETIME` - and the wide one, written later, did not, so
+  `FindFirstFileW` put the name eight bytes early and a program read it
+  from its fifth character. The same class as the narrow one: a
+  structure the program compiles against.
+- **Write handles were never given back.** A file opened for writing is
+  a name kernel32 keeps in a table of eight; `CloseHandle` passed the
+  handle to the kernel, which had never seen it, and the slot stayed
+  taken. A program's ninth file opened for writing failed for want of
+  memory, however many it had closed.
+- **A listing showed one volume and a lookup searched all of them.**
+  Every volume has a root, so listing `\` listed the internal disk's,
+  while the file just written had gone to the stick, where `open` and
+  `stat` found it. The new test's first run in the emulator caught it:
+  `GetFileAttributesW` saw the file and `FindFirstFileA` did not.
+- **The wide command line was one unit per byte**, so a program path
+  with an `é` came back from `GetModuleFileNameW` as two characters that
+  are not an `é`, and a line over 2 047 bytes was written past the end
+  of its page - the units are two bytes and the page was measured in one.
+
+And one of mine, caught before shipping: I wrote that Windows answers a
+path past MAX_PATH with ERROR_FILENAME_EXCED_RANGE. Running the new
+test program on Windows 11 itself said ERROR_PATH_NOT_FOUND, that
+Windows lists `.` and `..`, that a narrow `\\?\` path is not held to
+MAX_PATH any more, and that a new file's attributes say ARCHIVE. The
+pattern: a limit chosen as "plenty" in each of several places is a
+limit nobody owns, and the fix is one conversion that every call goes
+through; and where the answer is "what Windows does", Windows is on
+the next desk and can be asked.

@@ -406,6 +406,21 @@ copy a decision made for independent servicing, and nothing here is
 serviced. `api-ms-win-core-*` is the kernel32 split and is skipped the
 same way kernel32 is.
 
+### Names
+
+Every kernel32 call that takes a file's name goes through one
+conversion, `userland/kernel32/src/winpath.rs`, into the one spelling
+the kernel takes: UTF-8, rooted, `\` between the parts, nothing left to
+interpret. A `\\?\` path is taken as written and may run to 32 767
+UTF-16 units; any other is rewritten the way Windows rewrites it (`/`,
+`.`, `..`, the drive letter, trailing dots and spaces) and held to
+MAX_PATH. Names run to 255 units, in any script, stored by the FAT
+driver as the UTF-16 a long-name record holds. The narrow calls widen
+through code page 437, which is what `GetACP` says, and are then the
+wide ones. Where Windows' answer to a bad name was in doubt,
+`userland/pathtest` was run on Windows 11 and its answers are the ones
+given; `tools/pathcheck` tests the rules on the host as built.
+
 ### What runs
 
 An ordinary Rust program built for Windows: full C runtime, 90 imports

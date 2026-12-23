@@ -511,37 +511,78 @@ pub fn append(path: &str, data: &[u8]) -> Option<String> {
 /// program asking "does this exist" and one asking "is this a folder"
 /// are asking different questions of the same call.
 pub fn stat(path: &str) -> Option<bool> {
+    stat_size(path).map(|(directory, _)| directory)
+}
+
+/// `stat`, and the size: what the directory record says, which for a
+/// directory is zero. Answered from the record, so asking costs a walk
+/// and not a read of the file.
+pub fn stat_size(path: &str) -> Option<(bool, u64)> {
     let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
         if let Some(e) = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten() {
-            return Some(e.directory);
+            return Some((e.directory, e.size as u64));
         }
     }
     None
 }
 
-/// The nth thing in a directory, skipping `.` and `..`.
+/// The nth thing in a directory, skipping `.` and `..`, with its long
+/// name and its 8.3 alias both.
 ///
 /// Those two are real entries and a program enumerating a directory does
 /// not want them - every caller would filter them out, so filtering here
 /// means one place rather than every place.
-pub fn entry(path: &str, index: usize) -> Option<(String, u32, bool)> {
-    const ENTRY_NAME: usize = 55;
-    let (_, entries) = list_dir(path)?;
-    entries
-        .into_iter()
-        .filter(|e| e.name != "." && e.name != "..")
-        .nth(index)
-        .map(|e| {
-            // The record a program reads this into has room for 55 bytes
-            // of name. A long name that does not fit is handed over as
-            // its 8.3 alias, which opens the same file - what Windows
-            // itself falls back to for a program that cannot take the
-            // long one - rather than cut short into a name that opens
-            // nothing, or cut through the middle of a character.
-            let name = if e.name.len() > ENTRY_NAME && !e.short.is_empty() { e.short } else { e.name };
-            (name, e.size, e.directory)
-        })
+///
+/// A long name used to be swapped for its alias when it was over 55
+/// bytes, because the record a program read it into had room for 55.
+/// The alias opens the same file, but a program looking through a
+/// directory for a name it knows compares names, and never found it.
+/// The record has room for any name FAT can hold now, so the name is
+/// the name.
+///
+/// Every volume that has the directory is listed, in mount order, a name
+/// already listed from an earlier one left out - the same union that
+/// `stat`, `open` and `read` search. It listed only the first volume that
+/// had the directory, and every volume has a root: a file written to the
+/// stick could be opened by name and was missing from a listing of the
+/// root, because the internal disk's root was the one listed.
+pub fn entry(path: &str, index: usize) -> Option<crate::fat::Entry> {
+    use alloc::collections::BTreeSet;
+    let mounts = crate::thread::hold(&MOUNTS);
+    // Upper-cased names from the volumes already listed; only filled
+    // once a second volume turns out to have the directory too, so a
+    // directory on one volume costs nothing extra.
+    let mut earlier: BTreeSet<String> = BTreeSet::new();
+    let mut listed: Vec<crate::fat::Entry> = Vec::new();
+    let mut n = 0usize;
+    for m in mounts.iter() {
+        let Some(dir) = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten() else { continue };
+        if !dir.directory {
+            continue;
+        }
+        let Some(entries) = with_disk(m.disk, |b| m.fs.list(b, dir.cluster)) else { continue };
+        for e in listed.drain(..) {
+            earlier.insert(e.name.chars().map(crate::fat::upcase).collect());
+        }
+        for e in entries {
+            if e.name == "." || e.name == ".." {
+                continue;
+            }
+            if !earlier.is_empty() {
+                let up: String = e.name.chars().map(crate::fat::upcase).collect();
+                if earlier.contains(&up) {
+                    continue;
+                }
+            }
+            if n == index {
+                return Some(e);
+            }
+            n += 1;
+            listed.push(e);
+        }
+    }
+    None
 }
 
 /// Runs `f` on the internal disk's volume, holding the volume table for

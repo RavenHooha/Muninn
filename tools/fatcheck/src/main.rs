@@ -351,6 +351,61 @@ fn scenario(fs: &Fat, dev: &mut Image) -> Result<(), String> {
             slots_before, raw.len());
     ensure!(orphans(&raw) == 0, "orphans after reuse");
 
+    // A path as deep as a game's install tree, which is what Win32 now
+    // hands down whole: four long-named directories with é, ß and Ł in
+    // their names, then a 200-unit name, the whole well over 400
+    // characters. Left in place, so that the round trip's mdir listing
+    // has to agree on every one of these names too.
+    let deep = [
+        "Monsters and Memories_Data, a directory with a long name é",
+        "StreamingAssets and a second directory, also long - Straße",
+        "aa StandaloneWindows64 and a third one - Łódź and more",
+        "il2cpp_data Metadata, the fourth directory down the long path",
+    ];
+    let mut dir = String::new();
+    for d in deep {
+        if !dir.is_empty() {
+            dir.push('/');
+        }
+        dir.push_str(d);
+        ensure!(fs.mkdir(dev, &dir).is_some(), "mkdir {dir}");
+    }
+    let mut name = String::from("Global-Metadata é ß Ł ");
+    let mut k = 0u8;
+    while name.encode_utf16().count() < 196 {
+        name.push((b'0' + k % 10) as char);
+        k += 1;
+    }
+    name.push_str(".dat");
+    ensure!(name.encode_utf16().count() == 200, "200 units");
+    let full = format!("{dir}/{name}");
+    ensure!(full.encode_utf16().count() > 400, "the path is over 400 characters");
+    ensure!(fs.create(dev, &full, b"deep\n").is_some(), "create the deep file");
+    // Found again with every part in upper case - ß has no capital and
+    // stays - and through the directories' aliases.
+    let shout: String = full.chars().map(|c| if c == 'ß' { c } else { fat::upcase(c) }).collect();
+    let e = fs.walk(dev, &shout).ok_or("the deep file by its upper-case path")?;
+    ensure!(fs.read_file(dev, &e) == b"deep\n", "deep contents");
+    ensure!(e.short == "GLOBAL~1.DAT", "deep alias {}", e.short);
+    let mut by_alias = String::new();
+    let mut so_far = String::new();
+    for d in deep {
+        so_far = if so_far.is_empty() { d.to_string() } else { format!("{so_far}/{d}") };
+        let a = fs.walk(dev, &so_far).ok_or("a deep directory")?.short;
+        ensure!(a.len() <= 8 && a.contains('~'), "a deep directory's alias {a}");
+        by_alias = format!("{by_alias}/{a}");
+    }
+    let by_alias = format!("{by_alias}/{}", e.short);
+    ensure!(fs.walk(dev, &by_alias).is_some(), "the deep file by aliases alone: {by_alias}");
+    let mut other = String::from("Renamed ÉßŁ ");
+    while other.encode_utf16().count() < 196 {
+        other.push('r');
+    }
+    other.push_str(".bin");
+    ensure!(fs.rename(dev, &full, &other), "rename the deep file");
+    ensure!(fs.walk(dev, &full).is_none(), "the old deep name is gone");
+    ensure!(fs.walk(dev, &format!("{dir}/{}", other.to_lowercase())).is_some(), "the new deep name, lower-cased");
+
     // A file over 4096 clusters, freed whole. This was the release bug:
     // it stopped at 4096 and leaked the rest.
     let free1 = free_by_table(fs, dev);
@@ -385,6 +440,18 @@ fn poke(fs: &Fat, dev: &mut Image) -> Result<(), String> {
     ensure!(fs.create(dev, "An empty file.txt", b"").is_some(), "empty");
     ensure!(fs.walk(dev, "an empty file.txt").map(|e| e.cluster) == Some(0), "empty has cluster 0");
     ensure!(fs.create(dev, "UPPER.TXT", b"").is_some(), "emptied");
+    // The deep path mtools made: three directories with é, ß and Ł, a
+    // 200-character name at the bottom. Found in upper case, read, and
+    // renamed to another long name for mdir to agree on.
+    let deep = "Deep directory é/Second, Straße ß/Third, Łódź Ł";
+    let long = format!("Written by mtools é ß Ł {}.txt", "0".repeat(172));
+    ensure!(long.encode_utf16().count() == 200, "200 units");
+    let shout: String = format!("{deep}/{long}").chars()
+        .map(|c| if c == 'ß' { c } else { fat::upcase(c) }).collect();
+    let e = fs.walk(dev, &shout).ok_or("mtools' deep file, in upper case")?;
+    ensure!(fs.read_file(dev, &e) == b"one\n", "mtools' deep file's contents");
+    ensure!(fs.rename(dev, &format!("{deep}/{long}"), &format!("Renamed by Muninn ł {}.txt", "1".repeat(170))),
+            "rename mtools' deep file");
     Ok(())
 }
 

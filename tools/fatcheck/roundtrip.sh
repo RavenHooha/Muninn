@@ -53,6 +53,14 @@ for i in $(seq 1 30); do
     mcopy -i theirs-$$.img one.txt "::/Monsters and Memories/A fairly long file name number $i.asset"
 done
 mdel -i theirs-$$.img "::/Monsters and Memories/A fairly long file name number 7.asset"
+# A deep path in three alphabets with a 200-character name at the bottom,
+# which poke finds, reads and renames.
+DEEP="::/Deep directory é/Second, Straße ß/Third, Łódź Ł"
+mmd -i theirs-$$.img "::/Deep directory é"
+mmd -i theirs-$$.img "::/Deep directory é/Second, Straße ß"
+mmd -i theirs-$$.img "$DEEP"
+LONG="Written by mtools é ß Ł $(printf '%0172d' 0).txt"
+mcopy -i theirs-$$.img one.txt "$DEEP/$LONG"
 fsck.fat -n theirs-$$.img > /dev/null
 "$FC" list theirs-$$.img > theirs-$$.img.list
 mdir -i theirs-$$.img -/ -a :: > theirs-$$.img.mdir

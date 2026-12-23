@@ -3510,19 +3510,44 @@ unsafe fn write_command_line(line: &str) {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), PE_CMDLINE as *mut u8, n);
         (PE_CMDLINE as *mut u8).add(n).write(0);
 
-        // UTF-16, one unit per byte. Anything outside ASCII is already
-        // not representable in this kernel's font, so widening a byte at
-        // a time loses nothing it had.
+        // UTF-16, from the characters rather than the bytes. It was one
+        // unit per byte - "nothing outside ASCII survives the font
+        // anyway" - which turned a program's path with an `é` in it into
+        // two characters that are not an `é`, and that is the path
+        // `GetModuleFileNameW` hands back to be opened. And it was up to
+        // as many units as there were bytes, which past 2 047 is past the
+        // end of its page: the units are two bytes each and the page was
+        // measured in one.
         let wide = PE_CMDLINE_W as *mut u16;
-        for i in 0..n {
-            wide.add(i).write(bytes[i] as u16);
+        let room = PE_CMDLINE_MAX / 2;
+        let mut units = 0usize;
+        let mut first = None;
+        // The narrow copy may have been cut through a character; the
+        // wide one stops before it.
+        let text = match core::str::from_utf8(&bytes[..n]) {
+            Ok(t) => t,
+            Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
+        };
+        for c in text.chars() {
+            let mut pair = [0u16; 2];
+            let piece = c.encode_utf16(&mut pair);
+            if units + piece.len() > room {
+                break;
+            }
+            if c == ' ' && first.is_none() {
+                first = Some(units);
+            }
+            for &u in piece.iter() {
+                wide.add(units).write(u);
+                units += 1;
+            }
         }
-        wide.add(n).write(0);
+        wide.add(units).write(0);
 
         // The same line in the parameters block, and the image path as
         // its first word - the program's own name, as it was typed.
-        let first = bytes[..n].iter().position(|&b| b == b' ').unwrap_or(n);
-        unicode_string(PE_PARAMS + 0x70, PE_CMDLINE_W, n);       // CommandLine
+        let first = first.unwrap_or(units);
+        unicode_string(PE_PARAMS + 0x70, PE_CMDLINE_W, units);   // CommandLine
         unicode_string(PE_PARAMS + 0x60, PE_CMDLINE_W, first);   // ImagePathName
     }
 }
