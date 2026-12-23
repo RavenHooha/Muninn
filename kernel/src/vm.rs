@@ -91,7 +91,7 @@ const ERROR_NOACCESS: u32 = 998;
 /// the mark.
 pub struct Vm {
     pub space: Space,
-    guards: Vec<(u64, u32)>,
+    guards: vad::Ranges,
 }
 
 impl Vm {
@@ -104,7 +104,7 @@ impl Vm {
             (crate::gpu::MEMORY_AT, threads_end),
             (crate::user::PE_TRAPS, USER_BASE + SLOT_SIZE),
         ];
-        Vm { space: Space::new(USER_BASE, USER_BASE + SLOT_SIZE, &system), guards: Vec::new() }
+        Vm { space: Space::new(USER_BASE, USER_BASE + SLOT_SIZE, &system), guards: vad::Ranges::new() }
     }
 }
 
@@ -174,6 +174,15 @@ fn sub(counter: &AtomicU64, pages: u64) {
     }
 }
 
+/// Whether `pages` frames can be taken for something other than
+/// committed memory - a copy-on-write view, a shared region, the card's
+/// memory - without taking frames a committed page was promised. The
+/// frames are then taken at once by the caller; two callers racing can
+/// both pass by at most what the slack covers.
+pub fn take(pages: u64) -> bool {
+    UNBACKED.load(Ordering::Relaxed) + pages + SLACK_PAGES <= free_pages()
+}
+
 fn uncharge(p: &Process, pages: u64) {
     sub(&UNBACKED, pages);
     sub(&p.vm_unbacked, pages);
@@ -194,6 +203,9 @@ const USER: u64 = 1 << 2;
 const ACCESSED: u64 = 1 << 5;
 const DIRTY: u64 = 1 << 6;
 const NX: u64 = 1 << 63;
+const WRITE_THROUGH: u64 = 1 << 3;
+const CACHE_DISABLE: u64 = 1 << 4;
+const PAT: u64 = 1 << 7;
 
 /// The level-one entry for an address in the live tables, or - where a
 /// table above it is missing - the first address the next table could
@@ -329,7 +341,10 @@ fn clear(from: u64, to: u64, freed: &mut Vec<PhysFrame<Size4KiB>>) -> u64 {
 /// frame, its shared mark and what the processor recorded about it.
 /// Returns how many changed.
 fn reflag(from: u64, to: u64, flags: F) -> u64 {
-    let keep = ADDRESS | ACCESSED | DIRTY | SHARED.bits();
+    // The memory type the page was mapped with stays: write-through,
+    // cache-disable and the attribute-table bit are how it was made, not
+    // part of a protection. A protection asking for no-cache adds to it.
+    let keep = ADDRESS | ACCESSED | DIRTY | SHARED.bits() | WRITE_THROUGH | CACHE_DISABLE | PAT;
     let mut at = from;
     let mut n = 0;
     while at < to {
@@ -351,6 +366,62 @@ fn reflag(from: u64, to: u64, flags: F) -> u64 {
     n
 }
 
+fn table_empty(table: u64) -> bool {
+    let off = crate::memory::phys_offset().as_u64();
+    (0..512).all(|i| unsafe { core::ptr::read_volatile((off + table + i * 8) as *const u64) } == 0)
+}
+
+/// Gives back the page tables under `[from, to)` that no longer map
+/// anything: level-one tables, then level-two ones, into `freed`. Only
+/// ever reached for `VirtualAlloc`'s own ranges, whose tables the loader
+/// never shares at those levels; a table that still maps something -
+/// the loader's, in the gigabyte the low piece shares - is not empty and
+/// stays. Without this, reserving, touching and releasing across the
+/// whole space would pin a gigabyte of tables. True if any went.
+fn prune(from: u64, to: u64, freed: &mut Vec<PhysFrame<Size4KiB>>) -> bool {
+    const GIB: u64 = 1 << 30;
+    const TWO_MIB: u64 = 1 << 21;
+    let off = crate::memory::phys_offset().as_u64();
+    let root = Cr3::read().0.start_address().as_u64();
+    let read = |at: u64| unsafe { core::ptr::read_volatile((off + at) as *const u64) };
+    let huge = 1u64 << 7;
+    let mut any = false;
+    let mut gib = from & !(GIB - 1);
+    while gib < to {
+        let l4 = read(root + ((gib >> 39) & 0x1FF) * 8);
+        let next = gib + GIB;
+        if l4 & PRESENT == 0 {
+            gib = next;
+            continue;
+        }
+        let l3e_at = (l4 & ADDRESS) + ((gib >> 30) & 0x1FF) * 8;
+        let l3 = read(l3e_at);
+        if l3 & PRESENT == 0 || l3 & huge != 0 {
+            gib = next;
+            continue;
+        }
+        let l2t = l3 & ADDRESS;
+        let mut m = from.max(gib) & !(TWO_MIB - 1);
+        while m < to.min(next) {
+            let l2e_at = l2t + ((m >> 21) & 0x1FF) * 8;
+            let l2 = read(l2e_at);
+            if l2 & PRESENT != 0 && l2 & huge == 0 && table_empty(l2 & ADDRESS) {
+                unsafe { core::ptr::write_volatile((off + l2e_at) as *mut u64, 0) };
+                freed.push(PhysFrame::containing_address(PhysAddr::new(l2 & ADDRESS)));
+                any = true;
+            }
+            m += TWO_MIB;
+        }
+        if table_empty(l2t) {
+            unsafe { core::ptr::write_volatile((off + l3e_at) as *mut u64, 0) };
+            freed.push(PhysFrame::containing_address(PhysAddr::new(l2t)));
+            any = true;
+        }
+        gib = next;
+    }
+    any
+}
+
 fn present_in(from: u64, to: u64) -> u64 {
     let mut at = from;
     let mut n = 0;
@@ -370,9 +441,12 @@ fn present_in(from: u64, to: u64) -> u64 {
 
 /// Every core told that `[from, to)` changed. A few pages one at a time;
 /// more than that, everything cached under the process's tag.
-fn tell_everyone(p: &Process, from: u64, to: u64) {
+fn tell_everyone(p: &Process, from: u64, to: u64, tables_freed: bool) {
     let pages = (to - from) / PAGE;
-    if pages <= 16 {
+    // A page table given back may still be cached by a core as the table
+    // for addresses this range never touched, so that takes everything
+    // under the tag, not a page at a time.
+    if pages <= 16 && !tables_freed {
         let mut at = from;
         while at < to {
             crate::tlb::page_changed(at);
@@ -480,7 +554,7 @@ pub fn allocate(p: &Process, at: u64, size: u64, kind: u32, protect: u32) -> Res
     let changed = reflag(from, to, flags_for(protect));
     drop(vm);
     if changed != 0 {
-        tell_everyone(p, from, to);
+        tell_everyone(p, from, to, false);
     }
     Ok(from)
 }
@@ -495,7 +569,7 @@ pub fn free(p: &Process, at: u64, size: u64, kind: u32) -> Result<(), u32> {
         return Err(ERROR_INVALID_PARAMETER);
     }
     let mut freed = Vec::new();
-    let (lo, hi);
+    let (lo, hi, tables);
     {
         let mut vm = hold(p);
         let ranges = if kind == MEM_RELEASE {
@@ -515,9 +589,10 @@ pub fn free(p: &Process, at: u64, size: u64, kind: u32) -> Result<(), u32> {
         uncharge(p, committed.saturating_sub(present));
         lo = ranges.first().map_or(0, |r| r.0);
         hi = ranges.last().map_or(0, |r| r.1);
+        tables = lo < hi && prune(lo, hi, &mut freed);
     }
     if !freed.is_empty() {
-        tell_everyone(p, lo, hi);
+        tell_everyone(p, lo, hi, tables);
         give_back(freed);
     }
     Ok(())
@@ -548,25 +623,19 @@ pub fn protect(p: &Process, at: u64, size: u64, protect: u32) -> Result<u32, u32
                 return Err(ERROR_INVALID_ADDRESS);
             }
             let first = entry(from);
-            old = match vm.vm.guards.iter().find(|g| g.0 == from) {
-                Some(g) => g.1 | vad::PAGE_GUARD,
+            old = match vm.vm.guards.get(from) {
+                Some(base) => base | vad::PAGE_GUARD,
                 None => protect_of(first),
             };
-            let mut page = from;
-            while page < to {
-                vm.vm.guards.retain(|g| g.0 != page);
-                if protect & vad::PAGE_GUARD != 0 {
-                    vm.vm.guards.push((page, protect & !vad::PAGE_GUARD));
-                }
-                page += PAGE;
-            }
+            let guard = (protect & vad::PAGE_GUARD != 0).then_some(protect & !vad::PAGE_GUARD);
+            vm.vm.guards.set(from, to, guard);
             changed = reflag(from, to, flags_for(protect));
         }
         _ => return Err(ERROR_INVALID_ADDRESS),
     }
     drop(vm);
     if changed != 0 {
-        tell_everyone(p, from, to);
+        tell_everyone(p, from, to, false);
     }
     Ok(old)
 }
@@ -626,7 +695,7 @@ fn image_at(p: &Process, at: u64) -> Option<crate::process::Module> {
 fn system_info(p: &Process, vm: &Vm, at: u64, start: u64, end: u64) -> Info {
     let page = at & !(PAGE - 1);
     let module = image_at(p, page);
-    let guard_of = |a: u64| vm.guards.iter().find(|g| g.0 == a).map(|g| g.1);
+    let guard_of = |a: u64| vm.guards.get(a);
     let in_image = |a: u64| module.is_some_and(|m| m.holds(a));
     let here = describe(entry(page), in_image(page), guard_of(page));
     let limit = match module {
@@ -729,7 +798,30 @@ pub fn map_view(p: &Process, v: ViewArgs) -> Result<u64, u32> {
         return Ok(base);
     }
 
-    let frames = crate::shm::frames(v.section).ok_or(ERROR_INVALID_HANDLE)?;
+    // The handle is a number in this process's own table; a region it
+    // does not name cannot be reached. The hold is taken with the lookup,
+    // and every way out below either keeps it (a view of the region) or
+    // gives it back.
+    let (region, frames) = p.hold_mapping(v.section).ok_or(ERROR_INVALID_HANDLE)?;
+    let private = matches!(v.protect & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY);
+    let made = map_section(p, &v, at, region, &frames, private);
+    if made.is_ok() && !private {
+        // The view holds the region open, as a view holds a section on
+        // Windows: closing the mapping handle while a view is mapped is
+        // what IL2CPP does with its metadata.
+        p.view_holds.lock().push(region);
+    } else {
+        crate::shm::close(region);
+    }
+    made
+}
+
+/// The pages of a view of a shared region: its frames, or for a
+/// copy-on-write view a private copy of them, made now rather than a page
+/// at a time on the first write.
+fn map_section(p: &Process, v: &ViewArgs, at: Option<u64>, region: u64,
+               frames: &[PhysFrame<Size4KiB>], private: bool) -> Result<u64, u32> {
+    use vad::*;
     if v.offset % GRANULE != 0 {
         return Err(ERROR_MAPPED_ALIGNMENT);
     }
@@ -738,19 +830,20 @@ pub fn map_view(p: &Process, v: ViewArgs) -> Result<u64, u32> {
         return Err(ERROR_ACCESS_DENIED);
     }
     let size = if v.size == 0 { total - v.offset } else { v.size };
-    if v.offset + size > total {
+    if v.offset.checked_add(size).is_none_or(|end| end > total) {
         return Err(ERROR_ACCESS_DENIED);
     }
-    // A copy-on-write view of a shared region is a private copy, made
-    // now rather than a page at a time on the first write.
-    let private = matches!(v.protect & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY);
+    let pages = size.div_ceil(PAGE) as usize;
+    // A private copy takes frames nobody was promised, or none.
+    if private && !take(pages as u64) {
+        return Err(ERROR_COMMITMENT_LIMIT);
+    }
     let mut vm = hold(p);
     let base = vm.vm.space
-        .reserve(at, size, false, MEM_MAPPED, v.protect, false, if private { 0 } else { v.section })
+        .reserve(at, size, false, MEM_MAPPED, v.protect, false, if private { 0 } else { region })
         .map_err(win32)?;
     vm.vm.space.commit_view(base, v.protect).map_err(win32)?;
     let first = (v.offset / PAGE) as usize;
-    let pages = size.div_ceil(PAGE) as usize;
     let flags = flags_for(v.protect);
     for i in 0..pages {
         let page = base + i as u64 * PAGE;
@@ -776,18 +869,10 @@ pub fn map_view(p: &Process, v: ViewArgs) -> Result<u64, u32> {
             clear(base, page, &mut freed);
             let _ = vm.vm.space.unmap_view(base);
             drop(vm);
-            tell_everyone(p, base, page.max(base + PAGE));
+            tell_everyone(p, base, page.max(base + PAGE), false);
             give_back(freed);
             return Err(ERROR_NOT_ENOUGH_MEMORY);
         }
-    }
-    drop(vm);
-    if !private {
-        // The view holds the region open, as a view holds a section on
-        // Windows: closing the mapping handle while a view is mapped is
-        // what IL2CPP does with its metadata.
-        crate::shm::hold(v.section);
-        p.mappings.lock().push(v.section);
     }
     Ok(base)
 }
@@ -797,7 +882,7 @@ pub fn unmap_view(p: &Process, at: u64) -> Result<(), u32> {
         return Err(ERROR_INVALID_PARAMETER);
     }
     let mut freed = Vec::new();
-    let (base, end, section);
+    let (base, end, section, tables);
     {
         let mut vm = hold(p);
         let r = vm.vm.space.unmap_view(at).map_err(win32)?;
@@ -809,17 +894,17 @@ pub fn unmap_view(p: &Process, at: u64) -> Result<(), u32> {
         base = r.base;
         end = r.end();
         section = r.section;
+        tables = prune(base, end, &mut freed);
     }
-    tell_everyone(p, base, end);
+    tell_everyone(p, base, end, tables);
     give_back(freed);
     if section != 0 {
-        {
-            let mut held = p.mappings.lock();
-            if let Some(i) = held.iter().position(|h| *h == section) {
-                held.remove(i);
-            }
+        let mut held = p.view_holds.lock();
+        if let Some(i) = held.iter().position(|h| *h == section) {
+            held.swap_remove(i);
+            drop(held);
+            crate::shm::close(section);
         }
-        crate::shm::close(section);
     }
     Ok(())
 }
@@ -869,7 +954,7 @@ pub fn write_watch(p: &Process, at: u64, size: u64, into: Option<&mut Vec<u64>>,
         }
     }
     if cleared {
-        tell_everyone(p, from, to);
+        tell_everyone(p, from, to, false);
     }
     Ok(found)
 }
@@ -954,8 +1039,7 @@ pub fn fault(at: u64, error: u64, user: bool) -> Fault {
         }
         Some(_) => Fault::No,
         None => {
-            if let Some(i) = vm.vm.guards.iter().position(|g| g.0 == page) {
-                let base = vm.vm.guards.remove(i).1;
+            if let Some(base) = vm.vm.guards.take(page) {
                 reflag(page, page + PAGE, flags_for(base));
                 drop(vm);
                 x86_64::instructions::tlb::flush(VirtAddr::new(page));
@@ -1006,6 +1090,138 @@ fn touch(p: &Process, page: u64, write: bool) -> bool {
         }
         _ => false,
     }
+}
+
+// ---- the kernel touching a program's memory ------------------------------
+//
+// Checking a buffer and then using it are two moments, and a program has
+// other threads. A system call that checks a buffer, sleeps (a pipe read
+// waiting for a writer), and then copies into it can find the buffer
+// freed or made read-only by a sibling in between. The copy then faults
+// in ring 0, at an address the program no longer has - which used to
+// halt the machine, at any program's say-so.
+//
+// So copies that can outlive their check go through `user_copy`, whose
+// one faulting instruction is known: a fault there that `fault` cannot
+// resolve ends the copy with an error instead (`fixup`). Anything else in
+// the kernel that faults on a program's address it no longer has is
+// caught by `rescue`, which ends the program and lets the kernel's access
+// finish on a page of the program's own. Either way the machine goes on.
+
+#[unsafe(naked)]
+unsafe extern "C" fn user_copy(_dst: *mut u8, _src: *const u8, _n: usize) -> u64 {
+    core::arch::naked_asm!(
+        "mov rcx, rdx",
+        ".global muninn_user_copy_go",
+        "muninn_user_copy_go:",
+        "rep movsb",
+        "xor eax, eax",
+        "ret",
+        ".global muninn_user_copy_fault",
+        "muninn_user_copy_fault:",
+        "mov eax, 1",
+        "ret",
+    )
+}
+
+unsafe extern "C" {
+    static muninn_user_copy_go: u8;
+    static muninn_user_copy_fault: u8;
+}
+
+/// Where a fault at `rip` should resume instead, if `rip` is the copy.
+pub fn fixup(rip: u64) -> Option<u64> {
+    let go = &raw const muninn_user_copy_go as u64;
+    (rip == go).then(|| &raw const muninn_user_copy_fault as u64)
+}
+
+fn in_slot(at: u64, len: u64) -> bool {
+    at.checked_add(len).is_some_and(|end| crate::user::is_user_range(at, end))
+}
+
+/// Copies into a program's memory. False if any of it was not there to
+/// be written - including a page taken away while the caller slept.
+pub fn copy_to_user(dst: u64, src: &[u8]) -> bool {
+    if src.is_empty() {
+        return true;
+    }
+    in_slot(dst, src.len() as u64)
+        && crate::user::writable(dst, src.len() as u64)
+        && unsafe { user_copy(dst as *mut u8, src.as_ptr(), src.len()) } == 0
+}
+
+/// Copies out of a program's memory. False if any of it was not there.
+pub fn copy_from_user(dst: &mut [u8], src: u64) -> bool {
+    if dst.is_empty() {
+        return true;
+    }
+    in_slot(src, dst.len() as u64)
+        && crate::user::readable(src, dst.len() as u64)
+        && unsafe { user_copy(dst.as_mut_ptr(), src as *const u8, dst.len()) } == 0
+}
+
+/// A ring 0 fault on a program's address that `fault` would not resolve,
+/// outside the copy: the kernel reached for memory the program took away
+/// from under it. The program is ended - it raced its own system call -
+/// and the access is let finish on a page of its own that it cannot see
+/// (no user bit), freed with the rest of it. A read-only page is made
+/// writable for the kernel, or, if it is a shared region's, replaced by
+/// a private copy, so nothing outside the program is written. True if
+/// the access can be retried.
+pub fn rescue(at: u64, error: u64) -> bool {
+    if at < USER_BASE || at >= USER_BASE + SLOT_SIZE {
+        return false;
+    }
+    let page = at & !(PAGE - 1);
+    let p = crate::process::current();
+    let held = p.filter(|p| live(p)).map(hold);
+    let e = entry(page);
+    let ok = if e & PRESENT == 0 {
+        map_fresh(page, F::PRESENT | F::WRITABLE | F::NO_EXECUTE)
+    } else if error & 2 != 0 && e & WRITABLE == 0 {
+        let Ok(ptr) = leaf(page) else { return false };
+        if e & SHARED.bits() != 0 {
+            match crate::memory::GlobalFrames.allocate_frame() {
+                Some(frame) => {
+                    let off = crate::memory::phys_offset();
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            (off + (e & ADDRESS)).as_ptr::<u8>(),
+                            (off + frame.start_address().as_u64()).as_mut_ptr::<u8>(),
+                            PAGE as usize,
+                        );
+                        core::ptr::write_volatile(
+                            ptr,
+                            frame.start_address().as_u64() | PRESENT | WRITABLE | NX,
+                        );
+                    }
+                    true
+                }
+                None => false,
+            }
+        } else {
+            unsafe { core::ptr::write_volatile(ptr, e | WRITABLE) };
+            true
+        }
+    } else {
+        false
+    };
+    drop(held);
+    x86_64::instructions::tlb::flush(VirtAddr::new(page));
+    if !ok {
+        return false;
+    }
+    match p {
+        Some(p) => {
+            crate::log_println!("  process {} ({}): the kernel reached {:#x} on its behalf and it was \
+                gone - taken away while the call was using it. The program is ended; the machine goes on.",
+                p.id, p.name(), at);
+            p.end(crate::seh::ACCESS_VIOLATION as u64);
+        }
+        None => crate::log_println!("  the kernel reached {:#x}, a program's address nobody has; \
+            a page was put there so it could carry on", at),
+    }
+    true
 }
 
 // ---- the system call -----------------------------------------------------

@@ -40,6 +40,7 @@ const ERROR_NO_MORE_ITEMS: u32 = 259;
 const ERROR_FILE_INVALID: u32 = 1006;
 const ERROR_MAPPED_ALIGNMENT: u32 = 1132;
 const ERROR_INVALID_ADDRESS: u32 = 487;
+
 const STATUS_NO_MEMORY: u32 = 0xC000_0017;
 
 /// The call, and its answer split into a value or a Win32 error.
@@ -460,126 +461,96 @@ pub fn heap_free(mem: *mut u8) -> bool {
     heap::free(mem)
 }
 
-pub fn heap_size(mem: *const u8) -> Option<usize> {
-    heap::size(mem)
-}
-
 // ---- file mappings ---------------------------------------------------------
 //
-// Two kinds. Backed by the paging file - `INVALID_HANDLE_VALUE` for the
-// file - is a region of frames the kernel holds (`kernel/src/shm.rs`),
-// found by name so two processes can share it, and every view of it is
-// those frames. Backed by a file is the file's bytes: each view is pages
-// of its own, read from the file when it is mapped, and written back by
-// `FlushViewOfFile` and `UnmapViewOfFile` when the view could change it.
-// That is not coherent with writes made to the file meanwhile, which
-// Windows' page cache would be; nothing that maps a file here also
-// writes it through a handle at the same time.
+// Every mapping is a region of frames the kernel holds (`kernel/src/shm.rs`):
+// named, so two processes can share it, and every view of it is those
+// frames. One backed by the paging file - `INVALID_HANDLE_VALUE` for the
+// file - starts as zeroes. One backed by a file is filled from the file
+// when the mapping is made, through the caller's handle, which is then
+// not needed again: closing the file afterwards, which Windows allows and
+// IL2CPP does, cannot leave a view reading zeroes or some other file that
+// was given the same number.
+//
+// What is not here is writing a mapping back to its file. The filesystem
+// can append to a file and cannot yet write at an offset, so a view that
+// could change the file would have its changes silently lost. A view
+// asked for with FILE_MAP_WRITE on a file's mapping is refused
+// (ERROR_NOT_SUPPORTED) instead; read-only and copy-on-write views, which
+// never write back, are what programs map files with. Lifting this needs
+// a kernel file handle that can write at an offset; filling mappings
+// lazily rather than at creation needs one the region can own and read at
+// an offset when a page is first touched.
 
-/// A pagefile-backed mapping's handle: the kernel's region number under a
+/// A mapping's handle: the kernel's number for it in this process under a
 /// mark, so `CloseHandle` can tell it from a file's.
 pub const MAPPING_MARK: usize = 0x1200_0000;
-/// A file-backed mapping's handle: a slot in `SECTIONS`.
-pub const FILE_MAPPING_MARK: usize = 0x1300_0000;
 
 #[derive(Clone, Copy)]
-struct Section {
-    used: bool,
-    file: u64,
-    size: u64,
+struct Mapping {
+    /// The protection it was made with, which bounds what a view may be.
     protect: u32,
+    /// Filled from a file: views that could write are refused.
+    file: bool,
 }
 
-#[derive(Clone, Copy)]
-struct View {
-    base: u64,
-    size: u64,
-    file: u64,
-    offset: u64,
-    /// Changes go back to the file.
-    write_back: bool,
-}
+/// By the kernel's number (this process's own; small, and reused).
+const MAX_MAPPINGS: usize = 1024;
 
-const MAX_SECTIONS: usize = 64;
-const MAX_VIEWS: usize = 256;
-/// How big each pagefile-backed region is, by the kernel's number, so a
-/// view of size zero can be all of it.
-const MAX_SHARED: usize = 1024;
+static mut MAPPINGS: [Mapping; MAX_MAPPINGS] = [Mapping { protect: 0, file: false }; MAX_MAPPINGS];
+static MAPPINGS_LOCK: AtomicU32 = AtomicU32::new(0);
 
-struct Tables {
-    sections: [Section; MAX_SECTIONS],
-    views: [View; MAX_VIEWS],
-    shared_size: [u64; MAX_SHARED],
-}
-
-static mut TABLES: Tables = Tables {
-    sections: [Section { used: false, file: 0, size: 0, protect: 0 }; MAX_SECTIONS],
-    views: [View { base: 0, size: 0, file: 0, offset: 0, write_back: false }; MAX_VIEWS],
-    shared_size: [0; MAX_SHARED],
-};
-static TABLES_LOCK: AtomicU32 = AtomicU32::new(0);
-
-/// The tables, under their lock, for the length of `f`.
-fn with_tables<T>(f: impl FnOnce(&mut Tables) -> T) -> T {
-    crate::sync::mutex_lock(&TABLES_LOCK, None);
-    let r = f(unsafe { &mut *(&raw mut TABLES) });
-    crate::sync::mutex_unlock(&TABLES_LOCK);
+fn with_mappings<T>(f: impl FnOnce(&mut [Mapping; MAX_MAPPINGS]) -> T) -> T {
+    crate::sync::mutex_lock(&MAPPINGS_LOCK, None);
+    let r = f(unsafe { &mut *(&raw mut MAPPINGS) });
+    crate::sync::mutex_unlock(&MAPPINGS_LOCK);
     r
 }
 
 /// Numbers the names given to mappings a program did not name.
 static ANONYMOUS: AtomicUsize = AtomicUsize::new(1);
 
-unsafe fn share(name: *const u8, bytes: u64, create: u64) -> Handle {
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+/// Makes (or with `create` zero, opens) a region by name, and records it.
+/// Returns the kernel's number for it and the region's real size, which
+/// for one that existed is the size it was made with.
+unsafe fn share(name: *const u8, bytes: u64, create: u64, protect: u32, file: bool) -> Option<(usize, u64)> {
     unsafe {
         if name.is_null() {
-            return fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
+            return fail(ERROR_INVALID_PARAMETER, None);
         }
         let answer = call_four(SYS_SHARE, name as u64, name_len(name) as u64, bytes, create);
         if answer == REFUSED {
-            return fail(if create != 0 { ERROR_NOT_ENOUGH_MEMORY } else { ERROR_FILE_NOT_FOUND },
-                        core::ptr::null_mut());
+            return fail(if create != 0 { ERROR_NOT_ENOUGH_MEMORY } else { ERROR_FILE_NOT_FOUND }, None);
         }
-        let handle = (answer & 0xFFFF_FFFF) as usize;
-        let size = (answer >> 32).max(bytes);
-        if handle == 0 || handle >= MAX_SHARED {
+        let handle = (answer & 0x7FFF_FFFF) as usize;
+        let existed = answer & 1 << 31 != 0;
+        let size = answer >> 32;
+        if handle == 0 || handle >= MAX_MAPPINGS {
             call(SYS_UNSHARE, handle as u64, 0, 0);
-            return fail(ERROR_NOT_ENOUGH_MEMORY, core::ptr::null_mut());
+            return fail(ERROR_NOT_ENOUGH_MEMORY, None);
         }
-        with_tables(|t| t.shared_size[handle] = size);
-        (MAPPING_MARK | handle) as Handle
+        with_mappings(|t| t[handle] = Mapping { protect, file });
+        set_error(if existed && create != 0 { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS });
+        Some((handle, size))
     }
 }
 
-/// A pagefile-backed mapping, named or not. An unnamed one is given a
-/// name nobody else will ask for: a handle value means the same thing in
-/// every process here, so a child handed one finds the region by it.
-unsafe fn pagefile_mapping(name: Option<&[u8]>, size: u64) -> Handle {
-    unsafe {
-        if size == 0 {
-            return fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
-        }
-        match name {
-            Some(n) => {
-                let mut z = [0u8; 256];
-                let k = n.len().min(255);
-                z[..k].copy_from_slice(&n[..k]);
-                share(z.as_ptr(), size, 1)
-            }
-            None => {
-                let serial = ANONYMOUS.fetch_add(1, Ordering::Relaxed);
-                let mut made = *b"anon:0000000000\0";
-                let mut v = serial;
-                let mut at = 14;
-                while at >= 5 {
-                    made[at] = b'0' + (v % 10) as u8;
-                    v /= 10;
-                    at -= 1;
-                }
-                share(made.as_ptr(), size, 1)
-            }
-        }
+/// A name for a mapping the program did not name: a handle is a number in
+/// this process's own table, so a child that inherits it finds the region
+/// by the number, and the name only has to be one nobody else asks for.
+fn anonymous() -> [u8; 16] {
+    let serial = ANONYMOUS.fetch_add(1, Ordering::Relaxed);
+    let mut made = *b"anon:0000000000\0";
+    let mut v = serial;
+    let mut at = 14;
+    while at >= 5 {
+        made[at] = b'0' + (v % 10) as u8;
+        v /= 10;
+        at -= 1;
     }
+    made
 }
 
 const SEC_IMAGE: u32 = 0x100_0000;
@@ -590,6 +561,15 @@ fn mapping_protect_ok(p: u32) -> bool {
              | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
 }
 
+/// A file's whole length - all sixty-four bits.
+fn file_length(file: Handle) -> Option<u64> {
+    let n = match crate::files::size_of_named(file) {
+        Some(n) => n,
+        None => unsafe { call(SYS_SIZE, file as u64, 0, 0) },
+    };
+    if n == REFUSED { None } else { Some(n) }
+}
+
 unsafe fn create_mapping(file: Handle, protect: u32, high: u32, low: u32, name: Option<&[u8]>) -> Handle {
     unsafe {
         if !mapping_protect_ok(protect) {
@@ -598,31 +578,67 @@ unsafe fn create_mapping(file: Handle, protect: u32, high: u32, low: u32, name: 
         if protect & (SEC_IMAGE | SEC_LARGE_PAGES) != 0 {
             return fail(ERROR_NOT_SUPPORTED, core::ptr::null_mut());
         }
+        let base_protect = protect & 0xFF;
         let size = (high as u64) << 32 | low as u64;
-        if file.is_null() || file as isize == -1 {
-            return pagefile_mapping(name, size);
+        let mut z = [0u8; 256];
+        let name_at = match name {
+            Some(n) => {
+                let k = n.len().min(255);
+                z[..k].copy_from_slice(&n[..k]);
+                z.as_ptr()
+            }
+            None => {
+                let a = anonymous();
+                z[..16].copy_from_slice(&a);
+                z.as_ptr()
+            }
+        };
+        let paging = file.is_null() || file as isize == -1;
+        if paging {
+            if size == 0 {
+                return fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
+            }
+            return match share(name_at, size, 1, base_protect, false) {
+                Some((h, _)) => (MAPPING_MARK | h) as Handle,
+                None => core::ptr::null_mut(),
+            };
         }
+
         // A file: its length, unless a length was given.
-        let mut length = 0i64;
-        if GetFileSizeEx(file, &mut length) == 0 {
+        let Some(length) = file_length(file) else {
             return fail(ERROR_INVALID_HANDLE, core::ptr::null_mut());
-        }
-        let size = if size == 0 { length as u64 } else { size };
+        };
+        let size = if size == 0 { length } else { size };
         if size == 0 {
             return fail(ERROR_FILE_INVALID, core::ptr::null_mut());
         }
-        if size > length as u64 && !matches!(protect & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE) {
+        if size > length && !matches!(base_protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE) {
             return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
         }
-        let slot = with_tables(|t| {
-            let i = t.sections.iter().position(|s| !s.used)?;
-            t.sections[i] = Section { used: true, file: file as u64, size, protect: protect & 0xFF };
-            Some(i)
-        });
-        match slot {
-            Some(i) => (FILE_MAPPING_MARK | i) as Handle,
-            None => fail(ERROR_NOT_ENOUGH_MEMORY, core::ptr::null_mut()),
+        let Some((h, real)) = share(name_at, size, 1, base_protect, true) else {
+            return core::ptr::null_mut();
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Somebody made it already, from this file or another: it is
+            // theirs as it is, as on Windows.
+            return (MAPPING_MARK | h) as Handle;
         }
+        // Filled now, through a view of its own that goes when it is done.
+        let args = ViewArgs { at: 0, size: real, protect: PAGE_READWRITE, pad: 0, section: h as u64, offset: 0 };
+        let filled = match vm(OP_VIEW, &args as *const ViewArgs as u64, 0, 0, 0) {
+            Ok(base) => {
+                let ok = read_into(file, 0, base as *mut u8, length.min(size));
+                let _ = vm(OP_UNVIEW, base, 0, 0, 0);
+                ok
+            }
+            Err(_) => false,
+        };
+        if !filled {
+            close_mapping((MAPPING_MARK | h) as Handle);
+            return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
+        }
+        set_error(ERROR_SUCCESS);
+        (MAPPING_MARK | h) as Handle
     }
 }
 
@@ -664,39 +680,45 @@ pub unsafe extern "win64" fn CreateFileMappingA(
     }
 }
 
+unsafe fn open_mapping(name: *const u8) -> Handle {
+    // What it was made with is not known here; the views it allows are
+    // the ones any mapping allows.
+    match unsafe { share(name, 0, 0, PAGE_EXECUTE_READWRITE, false) } {
+        Some((h, _)) => (MAPPING_MARK | h) as Handle,
+        None => core::ptr::null_mut(),
+    }
+}
+
 /// Opens one that exists, and never makes one.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn OpenFileMappingA(_access: u32, _inherit: i32, name: *const u8) -> Handle {
-    unsafe { share(name, 0, 0) }
+    unsafe { open_mapping(name) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn OpenFileMappingW(_access: u32, _inherit: i32, name: *const u16) -> Handle {
     let mut buf = [0u8; 256];
     match narrow_name(name, &mut buf) {
-        Some(_) => unsafe { share(buf.as_ptr(), 0, 0) },
+        Some(_) => unsafe { open_mapping(buf.as_ptr()) },
         None => fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut()),
     }
 }
 
-/// `CloseHandle` on a mapping. Views stay: a view holds what it shows.
+/// `CloseHandle` on a mapping. Views stay: a view holds what it shows. A
+/// handle closed already is refused by the kernel, not closed twice.
 pub fn close_mapping(handle: Handle) -> Option<i32> {
     let h = handle as usize;
-    if h & 0xFF00_0000 == MAPPING_MARK {
-        let index = (h & 0x00FF_FFFF) as u64;
-        return Some(if unsafe { call(SYS_UNSHARE, index, 0, 0) } == REFUSED { 0 } else { 1 });
+    if h & 0xFF00_0000 != MAPPING_MARK {
+        return None;
     }
-    if h & 0xFF00_0000 == FILE_MAPPING_MARK {
-        let i = h & 0x00FF_FFFF;
-        return Some(with_tables(|t| match t.sections.get_mut(i) {
-            Some(s) if s.used => {
-                s.used = false;
-                1
-            }
-            _ => 0,
-        }));
+    let index = h & 0x00FF_FFFF;
+    if unsafe { call(SYS_UNSHARE, index as u64, 0, 0) } == REFUSED {
+        return Some(fail(ERROR_INVALID_HANDLE, 0));
     }
-    None
+    if index < MAX_MAPPINGS {
+        with_mappings(|t| t[index] = Mapping { protect: 0, file: false });
+    }
+    Some(1)
 }
 
 const FILE_MAP_COPY: u32 = 0x01;
@@ -708,7 +730,11 @@ const FILE_MAP_EXECUTE: u32 = 0x20;
 /// allows. None where the mapping does not allow it.
 fn view_protect(access: u32, mapping: u32) -> Option<u32> {
     let writable = matches!(mapping, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+    let executable = matches!(mapping, PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
     let exec = access & FILE_MAP_EXECUTE != 0;
+    if exec && !executable {
+        return None;
+    }
     // FILE_MAP_COPY is the value 1 alone (with execute, at most): it is
     // also SECTION_QUERY, so FILE_MAP_ALL_ACCESS has that bit set too and
     // means read-write, not copy.
@@ -782,34 +808,6 @@ unsafe fn read_into(file: Handle, offset: u64, at: *mut u8, bytes: u64) -> bool 
     }
 }
 
-/// A view's pages back to its file, at the offset they came from. Only
-/// where the handle can seek: a handle opened for writing is a name the
-/// filesystem appends to, and appending a view's pages to the end of the
-/// file would be worse than not writing them.
-unsafe fn write_back(v: &View, from: u64, bytes: u64) -> bool {
-    unsafe {
-        let mut was = 0i64;
-        if SetFilePointerEx(v.file as Handle, 0, &mut was, 1) == 0 {
-            return false;
-        }
-        let mut ok = SetFilePointerEx(v.file as Handle, (v.offset + from - v.base) as i64,
-                                      core::ptr::null_mut(), 0) != 0;
-        let mut done = 0u64;
-        while ok && done < bytes {
-            let want = (bytes - done).min(64 << 10) as u32;
-            let mut put = 0u32;
-            if WriteFile(v.file as Handle, (from + done) as *const u8, want, &mut put,
-                         core::ptr::null_mut()) == 0 || put == 0 {
-                ok = false;
-                break;
-            }
-            done += put as u64;
-        }
-        SetFilePointerEx(v.file as Handle, was, core::ptr::null_mut(), 0);
-        ok
-    }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn MapViewOfFileEx(
     mapping: Handle, access: u32, high: u32, low: u32, bytes: usize, at: *mut c_void,
@@ -820,69 +818,34 @@ pub unsafe extern "win64" fn MapViewOfFileEx(
         if offset % 0x1_0000 != 0 {
             return fail(ERROR_MAPPED_ALIGNMENT, core::ptr::null_mut());
         }
-        if h & 0xFF00_0000 == MAPPING_MARK {
-            let index = h & 0x00FF_FFFF;
-            // A region of frames can always be written; the view is what
-            // the caller asked for.
-            let Some(protect) = view_protect(access, PAGE_EXECUTE_READWRITE) else {
-                return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
-            };
-            let size = if bytes == 0 {
-                with_tables(|t| t.shared_size.get(index).copied().unwrap_or(0)).saturating_sub(offset)
-            } else {
-                bytes as u64
-            };
-            let args = ViewArgs { at: at as u64, size, protect, pad: 0, section: index as u64, offset };
-            return match vm(OP_VIEW, &args as *const ViewArgs as u64, 0, 0, 0) {
-                Ok(a) => a as *mut c_void,
-                Err(e) => fail(e, core::ptr::null_mut()),
-            };
-        }
-        if h & 0xFF00_0000 != FILE_MAPPING_MARK {
+        if h & 0xFF00_0000 != MAPPING_MARK {
             return fail(ERROR_INVALID_HANDLE, core::ptr::null_mut());
         }
-        let Some(s) = with_tables(|t| t.sections.get(h & 0x00FF_FFFF).copied().filter(|s| s.used)) else {
+        let index = h & 0x00FF_FFFF;
+        let Some(mut m) = (index < MAX_MAPPINGS).then(|| with_mappings(|t| t[index])) else {
             return fail(ERROR_INVALID_HANDLE, core::ptr::null_mut());
         };
-        let Some(protect) = view_protect(access, s.protect) else {
+        if m.protect == 0 {
+            // Not made in this process: inherited from the parent, whose
+            // handle means the same region here. What it was made with is
+            // the parent's to know; the kernel refuses a handle that names
+            // nothing.
+            m = Mapping { protect: PAGE_EXECUTE_READWRITE, file: false };
+        }
+        let Some(protect) = view_protect(access, m.protect) else {
             return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
         };
-        if offset >= s.size {
-            return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
+        if m.file && matches!(protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE) {
+            // Its changes could never reach the file (see above).
+            return fail(ERROR_NOT_SUPPORTED, core::ptr::null_mut());
         }
-        let size = if bytes == 0 { s.size - offset } else { bytes as u64 };
-        if offset + size > s.size {
-            return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
+        // Zero is the rest of the region from the offset, which the
+        // kernel works out from the region itself.
+        let args = ViewArgs { at: at as u64, size: bytes as u64, protect, pad: 0, section: index as u64, offset };
+        match vm(OP_VIEW, &args as *const ViewArgs as u64, 0, 0, 0) {
+            Ok(a) => a as *mut c_void,
+            Err(e) => fail(e, core::ptr::null_mut()),
         }
-        // Pages of its own, writable while the file is read into them.
-        let args = ViewArgs { at: at as u64, size, protect: PAGE_READWRITE, pad: 0, section: 0, offset: 0 };
-        let base = match vm(OP_VIEW, &args as *const ViewArgs as u64, 0, 0, 0) {
-            Ok(a) => a,
-            Err(e) => return fail(e, core::ptr::null_mut()),
-        };
-        let mut length = 0i64;
-        GetFileSizeEx(s.file as Handle, &mut length);
-        let in_file = (length as u64).saturating_sub(offset).min(size);
-        if in_file > 0 && !read_into(s.file as Handle, offset, base as *mut u8, in_file) {
-            let _ = vm(OP_UNVIEW, base, 0, 0, 0);
-            return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
-        }
-        if protect != PAGE_READWRITE {
-            let _ = vm(OP_PROTECT, base, size, protect as u64, 0);
-        }
-        let write_back = protect == PAGE_READWRITE || protect == PAGE_EXECUTE_READWRITE;
-        let recorded = with_tables(|t| {
-            let i = t.views.iter().position(|v| v.base == 0)?;
-            t.views[i] = View { base, size, file: s.file, offset, write_back };
-            Some(())
-        });
-        if recorded.is_none() && write_back {
-            // Without a record its changes could never be written back;
-            // refusing is better than losing them silently.
-            let _ = vm(OP_UNVIEW, base, 0, 0, 0);
-            return fail(ERROR_NOT_ENOUGH_MEMORY, core::ptr::null_mut());
-        }
-        base as *mut c_void
     }
 }
 
@@ -893,49 +856,23 @@ pub unsafe extern "win64" fn MapViewOfFile(
     unsafe { MapViewOfFileEx(mapping, access, high, low, bytes, core::ptr::null_mut()) }
 }
 
-fn view_holding(at: u64) -> Option<(usize, View)> {
-    with_tables(|t| {
-        t.views.iter().position(|v| v.base != 0 && at >= v.base && at < v.base + v.size)
-            .map(|i| (i, t.views[i]))
-    })
-}
-
 #[unsafe(no_mangle)]
 pub extern "win64" fn UnmapViewOfFile(at: *mut c_void) -> i32 {
-    let at = at as u64;
-    if let Some((i, v)) = view_holding(at) {
-        if v.write_back {
-            unsafe { write_back(&v, v.base, v.size) };
-        }
-        with_tables(|t| t.views[i].base = 0);
-    }
-    match vm(OP_UNVIEW, at, 0, 0, 0) {
+    match vm(OP_UNVIEW, at as u64, 0, 0, 0) {
         Ok(_) => 1,
         Err(e) => fail(e, 0),
     }
 }
 
+/// Nothing to write: a view of a file's mapping never holds changes for
+/// the file (writable ones are refused), and a view of the paging file's
+/// has nowhere to go. An address in no view is an error.
 #[unsafe(no_mangle)]
-pub extern "win64" fn FlushViewOfFile(at: *const c_void, bytes: usize) -> i32 {
-    let at = at as u64;
-    match view_holding(at) {
-        Some((_, v)) => {
-            if !v.write_back {
-                return 1;
-            }
-            let end = if bytes == 0 { v.base + v.size } else { (at + bytes as u64).min(v.base + v.size) };
-            let from = at & !0xFFF;
-            if unsafe { write_back(&v, from, end - from) } { 1 } else { fail(ERROR_ACCESS_DENIED, 0) }
-        }
-        // A view of a region of frames has nowhere to be flushed to, and
-        // nothing to do; an address in no view at all is an error.
-        None => {
-            let mut info = [0u64; 6];
-            match vm(OP_QUERY, at, info.as_mut_ptr() as u64, 0, 0) {
-                Ok(_) if (info[5] & 0xFFFF_FFFF) as u32 == 0x4_0000 => 1,
-                _ => fail(ERROR_INVALID_ADDRESS, 0),
-            }
-        }
+pub extern "win64" fn FlushViewOfFile(at: *const c_void, _bytes: usize) -> i32 {
+    let mut info = [0u64; 6];
+    match vm(OP_QUERY, at as u64, info.as_mut_ptr() as u64, 0, 0) {
+        Ok(_) if (info[5] & 0xFFFF_FFFF) as u32 == 0x4_0000 => 1,
+        _ => fail(ERROR_INVALID_ADDRESS, 0),
     }
 }
 
