@@ -166,6 +166,10 @@ pub mod op {
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
     pub const RETURN_VALUE: u16 = 254;
+    pub const SWITCH: u16 = 251;
+    pub const UNREACHABLE: u16 = 255;
+    pub const ANY: u16 = 154;
+    pub const ALL: u16 = 155;
     pub const DEMOTE: u16 = 5380;
     pub const LOAD: u16 = 61;
     pub const STORE: u16 = 62;

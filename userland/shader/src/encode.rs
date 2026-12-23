@@ -175,6 +175,15 @@ pub enum Op {
     /// Compare into a predicate.
     FSetP { dst: u8, a: Src, b: Src, cmp: FCmp },
     ISetP { dst: u8, a: Src, b: Src, cmp: ICmp, signed: bool },
+    /// `dst = cond ? a : b`, the condition a predicate register, negated
+    /// or not. `a` a register (or RZ), `b` a register or an immediate.
+    Sel { dst: u8, a: Src, b: Src, cond: (u8, bool) },
+    /// The smaller (or with `max` the larger) of two 32-bit integers,
+    /// signed or not. `a` a register.
+    IMnMx { dst: u8, a: Src, b: Src, max: bool, signed: bool },
+    /// A predicate made from two predicates by truth table `lut` over
+    /// a = 0xf0, b = 0xcc and a third source fixed true (0xaa).
+    PLop3 { dst: u8, a: u8, b: u8, lut: u8 },
 }
 
 /// FSETP comparisons, NAK's set_float_cmp_op numbering.
@@ -574,6 +583,39 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(81, 3, dst as u64);
             e.set(84, 3, PT as u64);
             e.set(87, 3, PT as u64);
+        }
+        // NAK OpSel: 0x007, the condition at 89:87 with its not at 90.
+        Op::Sel { dst, a, b, cond } => {
+            alu(&mut e, 0x007, Some(dst), Some(a), Some(b), None);
+            e.set(87, 3, cond.0 as u64);
+            e.bit(90, cond.1);
+        }
+        // NAK OpIMnMx: 0x017, the choosing predicate at 89:87 (PT picks
+        // the minimum, !PT the maximum, as FMNMX), signedness at 73.
+        Op::IMnMx { dst, a, b, max, signed } => {
+            alu(&mut e, 0x017, Some(dst), Some(a), Some(b), None);
+            e.set(87, 3, PT as u64);
+            e.bit(90, max);
+            e.bit(73, signed);
+        }
+        // NAK OpPLop3 (warp form): 0x81c; sources 0, 1, 2 at 89:87,
+        // 79:77, 70:68 with their nots at 90, 80, 71; the first table's
+        // low three bits at 66:64 and high five at 76:72; the second
+        // table (for the second destination, unused: PT, constant
+        // false) at 23:16; destinations at 83:81 and 86:84.
+        Op::PLop3 { dst, a, b, lut } => {
+            e.set(0, 12, 0x81c);
+            e.set(87, 3, a as u64);
+            e.bit(90, false);
+            e.set(77, 3, b as u64);
+            e.bit(80, false);
+            e.set(68, 3, PT as u64);
+            e.bit(71, false);
+            e.set(64, 3, (lut & 7) as u64);
+            e.set(72, 5, (lut >> 3) as u64);
+            e.set(16, 8, 0);
+            e.set(81, 3, dst as u64);
+            e.set(84, 3, PT as u64);
         }
         Op::Exit => {
             e.set(0, 12, 0x94d);
