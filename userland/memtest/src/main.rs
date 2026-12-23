@@ -80,6 +80,10 @@ unsafe extern "system" {
     fn QueryPerformanceCounter(into: *mut i64) -> i32;
     fn QueryPerformanceFrequency(into: *mut i64) -> i32;
     fn GetCommandLineA() -> *const u8;
+    fn CreatePipe(read: *mut Handle, write: *mut Handle, security: *mut c_void, size: u32) -> i32;
+    fn Sleep(ms: u32);
+    fn CreateFileMappingW(file: Handle, security: *mut c_void, protect: u32, high: u32, low: u32,
+                          name: *const u16) -> Handle;
 }
 
 #[repr(C)]
@@ -496,6 +500,9 @@ pub extern "win64" fn start() -> ! {
         protection(&mut c);
         heap(&mut c);
         mappings(&mut c);
+        handles(&mut c);
+        racing_a_sleeping_call(&mut c);
+        the_promise(&mut c);
         odds(&mut c);
     }
     if c.first_bad == 0 {
@@ -619,7 +626,11 @@ unsafe fn reserve_and_commit(c: &mut Checks) {
         // Released whole.
         let released = VirtualFree(base as *mut c_void, 0, MEM_RELEASE) != 0;
         let after = free_frames();
-        c.that("releasing the reservation gave every frame back", released && before.abs_diff(after) < SLACK,
+        // Page tables included: the ones under a released range go back
+        // too, so the count comes back to where it was, give or take the
+        // kernel's own doings.
+        c.that("releasing the reservation gave every frame back, page tables too",
+               released && before.abs_diff(after) <= 4,
                seen().d(before).s(" free at the start, ").d(after).s(" at the end"));
         let q = query(base);
         c.eq("the released range is free", MEM_FREE as u64, q.map_or(0, |m| m.state) as u64);
@@ -967,10 +978,32 @@ unsafe fn written_file(c: &mut Checks) {
         }
         c.that("a 3 MiB file to map", wrote, seen().d(TEST_SIZE).s(" bytes written"));
 
+        // Read-write, then the file closed before anything is mapped -
+        // which Windows allows: the mapping holds what it shows.
+        let f = CreateFileA(TEST_FILE.as_ptr(), GENERIC_READ, 1, core::ptr::null_mut(), OPEN_EXISTING, 0,
+                            core::ptr::null_mut());
+        let rw = CreateFileMappingA(f, core::ptr::null_mut(), PAGE_READWRITE, 0, 0, core::ptr::null());
+        CloseHandle(f);
+        let writing = MapViewOfFile(rw, FILE_MAP_WRITE, 0, 0, 0);
+        let refused = GetLastError();
+        c.that("a writable view of a file is refused, not silently lost", writing.is_null() && refused == 50,
+               seen().x(writing as u64).s(", error ").d(refused as u64));
+        let after_close = MapViewOfFile(rw, FILE_MAP_READ, 0, 0, 0) as *const u8;
+        let mut h = FNV;
+        if !after_close.is_null() {
+            fnv(&mut h, after_close, TEST_SIZE as usize);
+            UnmapViewOfFile(after_close as *const c_void);
+        }
+        c.eq("a mapping made, its file closed, then viewed, holds the file", want, h);
+        CloseHandle(rw);
+
         let f = CreateFileA(TEST_FILE.as_ptr(), GENERIC_READ, 1, core::ptr::null_mut(), OPEN_EXISTING, 0,
                             core::ptr::null_mut());
         let m = CreateFileMappingA(f, core::ptr::null_mut(), PAGE_READONLY, 0, 0, core::ptr::null());
         let made = GetLastError();
+        let w = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0);
+        c.that("FILE_MAP_WRITE on a read-only mapping is refused", w.is_null() && GetLastError() == 5,
+               seen().x(w as u64));
         let view = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) as *const u8;
         let mapped = GetLastError();
         c.that("CreateFileMapping and MapViewOfFile of the file", f as isize != -1 && !m.is_null() && !view.is_null(),
@@ -1102,6 +1135,184 @@ unsafe fn pagefile_and_dll(c: &mut Checks) {
             Line::new().s("d3d11.dll is not on this disk; that mapping is not checked").say();
         }
         HeapFree(GetProcessHeap(), 0, chunk as *mut c_void);
+    }
+}
+
+/// Mapping handles are the process's own and close once.
+unsafe fn handles(c: &mut Checks) {
+    unsafe {
+        let m = CreateFileMappingA(-1isize as Handle, core::ptr::null_mut(), PAGE_READWRITE, 0,
+                                   (MIB) as u32, core::ptr::null());
+        let v = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0) as *mut u64;
+        if v.is_null() {
+            c.eq("a pagefile mapping to close twice", 1, 0);
+            return;
+        }
+        let mut i = 0;
+        while i < (MIB / 8) as usize {
+            v.add(i).write_volatile(0xC0FFEE ^ i as u64);
+            i += 512;
+        }
+        let first = CloseHandle(m);
+        let second = CloseHandle(m);
+        c.that("a mapping handle closes once, and the second close is refused", first == 1 && second == 0,
+               seen().d(first as u64).s(" then ").d(second as u64));
+        // Another region the same size, written all over: if the second
+        // close had let the first go, its frames would be these.
+        let other = CreateFileMappingA(-1isize as Handle, core::ptr::null_mut(), PAGE_READWRITE, 0,
+                                       (MIB) as u32, core::ptr::null());
+        let o = MapViewOfFile(other, FILE_MAP_WRITE, 0, 0, 0) as *mut u64;
+        if !o.is_null() {
+            let mut i = 0;
+            while i < (MIB / 8) as usize {
+                o.add(i).write_volatile(0xDEAD);
+                i += 1;
+            }
+        }
+        let mut kept = true;
+        let mut i = 0;
+        while i < (MIB / 8) as usize {
+            kept &= v.add(i).read_volatile() == 0xC0FFEE ^ i as u64;
+            i += 512;
+        }
+        c.that("the view still holds its own memory after both closes", kept, seen().s("1 MiB checked"));
+        UnmapViewOfFile(v as *const c_void);
+        UnmapViewOfFile(o as *const c_void);
+        CloseHandle(other);
+
+        // A number this process was never given names nothing, here or
+        // in anybody else's table.
+        let stranger = MapViewOfFile((0x1200_0000usize | 777) as Handle, FILE_MAP_READ, 0, 0, 0);
+        c.that("a mapping handle this process was never given maps nothing", stranger.is_null(),
+               seen().x(stranger as u64).s(", error ").d(GetLastError() as u64));
+
+        // A read-only pagefile mapping takes no write views.
+        let ro = CreateFileMappingA(-1isize as Handle, core::ptr::null_mut(), PAGE_READONLY, 0, 65536,
+                                    core::ptr::null());
+        let w = MapViewOfFile(ro, FILE_MAP_WRITE, 0, 0, 0);
+        c.that("FILE_MAP_WRITE on a read-only pagefile mapping is refused", w.is_null() && GetLastError() == 5,
+               seen().x(w as u64));
+        CloseHandle(ro);
+
+        // A name made twice is the same region, and says so.
+        let name: [u16; 12] = [b'M' as u16, b'E' as u16, b'M' as u16, b'T' as u16, b'E' as u16, b'S' as u16,
+                               b'T' as u16, b'-' as u16, b'O' as u16, b'N' as u16, b'E' as u16, 0];
+        let a = CreateFileMappingW(-1isize as Handle, core::ptr::null_mut(), PAGE_READWRITE, 0, 8192, name.as_ptr());
+        let first = GetLastError();
+        let b = CreateFileMappingW(-1isize as Handle, core::ptr::null_mut(), PAGE_READWRITE, 0, 1 << 20, name.as_ptr());
+        let second = GetLastError();
+        let va = MapViewOfFile(a, FILE_MAP_WRITE, 0, 0, 0) as *mut u64;
+        let vb = MapViewOfFile(b, FILE_MAP_READ, 0, 0, 0) as *const u64;
+        let q = query(vb as u64);
+        let same = !va.is_null() && !vb.is_null() && {
+            va.write_volatile(0x1234_5678);
+            vb.read_volatile() == 0x1234_5678
+        };
+        c.that("CreateFileMapping of a name that exists is that mapping, with ERROR_ALREADY_EXISTS",
+               first == 0 && second == 183 && same && q.is_some_and(|q| q.size == 8192),
+               seen().s("errors ").d(first as u64).s(" and ").d(second as u64).s(", view of the second ")
+                   .x(q.map_or(0, |q| q.size)).s(" bytes"));
+        UnmapViewOfFile(va as *const c_void);
+        UnmapViewOfFile(vb as *const c_void);
+        CloseHandle(a);
+        CloseHandle(b);
+    }
+}
+
+static PIPE_READ: AtomicU64 = AtomicU64::new(0);
+static PIPE_BUFFER: AtomicU64 = AtomicU64::new(0);
+static PIPE_RESULT: AtomicU64 = AtomicU64::new(0);
+
+extern "system" fn sleeping_reader(_: *mut c_void) -> u32 {
+    unsafe {
+        let mut got = 0u32;
+        let ok = ReadFile(PIPE_READ.load(Ordering::SeqCst) as Handle, PIPE_BUFFER.load(Ordering::SeqCst) as *mut u8,
+                          4096, &mut got, core::ptr::null_mut());
+        PIPE_RESULT.store(1 | (ok as u64) << 1 | (got as u64) << 8, Ordering::SeqCst);
+    }
+    0
+}
+
+/// A thread asleep in a pipe read, its buffer freed - or made read-only -
+/// by a sibling before the data arrives. The read fails; the program and
+/// the machine go on. This used to write into the freed page in ring 0,
+/// and a ring 0 fault halted the machine.
+unsafe fn racing_a_sleeping_call(c: &mut Checks) {
+    unsafe {
+        for (what, free) in [("freed", true), ("made read-only", false)] {
+            let mut r = core::ptr::null_mut();
+            let mut w = core::ptr::null_mut();
+            if CreatePipe(&mut r, &mut w, core::ptr::null_mut(), 0) == 0 {
+                c.eq("a pipe to race", 1, 0);
+                return;
+            }
+            let buffer = VirtualAlloc(core::ptr::null_mut(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            PIPE_READ.store(r as u64, Ordering::SeqCst);
+            PIPE_BUFFER.store(buffer as u64, Ordering::SeqCst);
+            PIPE_RESULT.store(0, Ordering::SeqCst);
+            let t = CreateThread(core::ptr::null_mut(), 0, sleeping_reader as *mut c_void, core::ptr::null_mut(), 0,
+                                 core::ptr::null_mut());
+            // Long enough for the reader to be asleep in the call.
+            Sleep(200);
+            let mut old = 0u32;
+            if free {
+                VirtualFree(buffer, 0, MEM_RELEASE);
+            } else {
+                VirtualProtect(buffer, 4096, PAGE_READONLY, &mut old);
+            }
+            let mut put = 0u32;
+            WriteFile(w, b"now".as_ptr(), 3, &mut put, core::ptr::null_mut());
+            WaitForSingleObject(t, 10_000);
+            let result = PIPE_RESULT.load(Ordering::SeqCst);
+            let mut l = seen();
+            l.s("the read returned ").d((result >> 1) & 1).s(" with ").d(result >> 8).s(" bytes");
+            let name = if free {
+                "a pipe read whose buffer is freed while it sleeps fails, and the program goes on"
+            } else {
+                "a pipe read whose buffer is made read-only while it sleeps fails, and the program goes on"
+            };
+            let _ = what;
+            c.that(name, result & 1 == 1 && (result >> 1) & 1 == 0, &mut l);
+            if !free {
+                VirtualFree(buffer, 0, MEM_RELEASE);
+            }
+            CloseHandle(r);
+            CloseHandle(w);
+        }
+    }
+}
+
+/// What was committed is promised: other uses of memory cannot spend it.
+unsafe fn the_promise(c: &mut Checks) {
+    unsafe {
+        let mut ms: MemoryStatusEx = core::mem::zeroed();
+        ms.length = 64;
+        GlobalMemoryStatusEx(&mut ms);
+        // Commit nearly all of what may be committed, and touch none of it.
+        let keep = 384 * MIB;
+        let want = ms.avail_page_file.saturating_sub(keep) & !0xFFFF;
+        let big = VirtualAlloc(core::ptr::null_mut(), want as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if big.is_null() {
+            c.eq("nearly all of the commit limit committed", 1, 0);
+            return;
+        }
+        // A 512 MiB pagefile mapping would have to take frames those
+        // pages were promised.
+        let m = CreateFileMappingA(-1isize as Handle, core::ptr::null_mut(), PAGE_READWRITE, 0,
+                                   (512 * MIB) as u32, core::ptr::null());
+        let e = GetLastError();
+        c.that("a pagefile mapping cannot spend frames committed memory was promised", m.is_null(),
+               seen().d(want / MIB).s(" MiB committed; the mapping ").x(m as u64).s(", error ").d(e as u64));
+        if !m.is_null() {
+            CloseHandle(m);
+        }
+        VirtualFree(big, 0, MEM_RELEASE);
+        let m = CreateFileMappingA(-1isize as Handle, core::ptr::null_mut(), PAGE_READWRITE, 0,
+                                   (512 * MIB) as u32, core::ptr::null());
+        c.that("... and can once the commitment is released", !m.is_null(), seen().x(m as u64));
+        if !m.is_null() {
+            CloseHandle(m);
+        }
     }
 }
 

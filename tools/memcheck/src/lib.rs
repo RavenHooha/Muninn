@@ -196,6 +196,37 @@ mod vad_tests {
     }
 
     #[test]
+    fn ranges_split_merge_and_scale() {
+        let mut r = Ranges::new();
+        // A gigabyte of guard in one go: one entry, not 262,144.
+        r.set(LOW, LOW + GIB, Some(PAGE_READWRITE));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r.get(LOW + 0x5000), Some(PAGE_READWRITE));
+        assert_eq!(r.get(LOW + GIB), None);
+        // One page taken out of the middle splits it.
+        assert_eq!(r.take(LOW + 0x5000), Some(PAGE_READWRITE));
+        assert_eq!(r.get(LOW + 0x5000), None);
+        assert_eq!(r.get(LOW + 0x4000), Some(PAGE_READWRITE));
+        assert_eq!(r.get(LOW + 0x6000), Some(PAGE_READWRITE));
+        assert_eq!(r.len(), 2);
+        // Overwritten across both pieces.
+        r.set(LOW + 0x1000, LOW + 0x10000, Some(PAGE_READONLY));
+        assert_eq!(r.get(LOW), Some(PAGE_READWRITE));
+        assert_eq!(r.get(LOW + 0x5000), Some(PAGE_READONLY));
+        assert_eq!(r.get(LOW + 0x10000), Some(PAGE_READWRITE));
+        // Cleared entirely.
+        r.set(LOW, LOW + GIB, None);
+        assert_eq!(r.len(), 0);
+        let started = std::time::Instant::now();
+        for i in 0..100_000u64 {
+            r.set(LOW + i * 0x2000, LOW + i * 0x2000 + 0x1000, Some(1));
+        }
+        r.set(LOW, LOW + GIB, None);
+        assert_eq!(r.len(), 0);
+        assert!(started.elapsed().as_secs() < 5);
+    }
+
+    #[test]
     fn top_down_and_reuse() {
         let mut s = space();
         let top = s.reserve(None, 0x10000, true, MEM_PRIVATE, PAGE_READWRITE, false, 0).unwrap();

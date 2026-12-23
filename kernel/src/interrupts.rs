@@ -303,7 +303,26 @@ extern "C" fn on_page_fault(f: *mut Frame) -> ! {
             unsafe { crate::user::kill_with("a guard page was touched and nothing caught it",
                                             crate::seh::GUARD_PAGE_VIOLATION as u64) }
         }
-        crate::vm::Fault::No => {}
+        crate::vm::Fault::No => {
+            // The kernel itself, on a program's address the program no
+            // longer has: never a reason to stop the machine. In the
+            // copy routine the copy fails; anywhere else the program is
+            // ended and the kernel's access finishes (`vm::rescue`).
+            if frame.cs & 3 == 0 {
+                let at = x86_64::registers::control::Cr2::read_raw();
+                if crate::user::is_user_range(at, at + 1) {
+                    if let Some(to) = crate::vm::fixup(frame.rip) {
+                        unsafe {
+                            (*f).rip = to;
+                            resume(f)
+                        }
+                    }
+                    if crate::vm::rescue(at, frame.error) {
+                        unsafe { resume(f) }
+                    }
+                }
+            }
+        }
     }
     // Decoded before the ring 3 path can take the fault away, because
     // "page fault in ring 3 at 0" was being read as the address and is
@@ -515,7 +534,7 @@ fn offer_code(vector: u8, code: Option<u32>, f: *mut Frame) {
     // A fault inside the dispatcher is not something the dispatcher can
     // be asked to handle. A few levels are allowed because a handler may
     // legitimately touch memory that faults; beyond that it is a loop.
-    let depth = process.dispatching.load(Ordering::Relaxed);
+    let depth = process.dispatch_depth();
     if depth >= 4 {
         crate::serial_println!("  the handler itself faulted {} deep - ending it", depth);
         return;
@@ -547,7 +566,7 @@ fn offer_code(vector: u8, code: Option<u32>, f: *mut Frame) {
     };
     let Some(delivery) = delivery else { return };
 
-    process.dispatching.store(depth + 1, Ordering::Relaxed);
+    process.set_dispatch_depth(depth + 1);
     // The frame is the stub's own push area, so writing to it is writing
     // what `iretq` will load.
     unsafe {

@@ -252,7 +252,7 @@ pub fn heap_of(handle: usize) -> *mut Heap {
     if handle == 0 || handle == p as usize {
         return p;
     }
-    if HEAPS.iter().any(|h| h.load(Ordering::Acquire) == handle) {
+    if handle != usize::MAX && HEAPS.iter().any(|h| h.load(Ordering::Acquire) == handle) {
         return handle as *mut Heap;
     }
     p
@@ -260,13 +260,14 @@ pub fn heap_of(handle: usize) -> *mut Heap {
 
 /// Whether a handle is one this made and has not destroyed.
 pub fn is_heap(handle: usize) -> bool {
-    handle != 0 && (handle == process_heap() as usize
+    // usize::MAX holds a slot while HeapCreate fills it; it is no heap.
+    handle != 0 && handle != usize::MAX && (handle == process_heap() as usize
         || HEAPS.iter().any(|h| h.load(Ordering::Acquire) == handle))
 }
 
 fn heap_in_slot(slot: usize) -> Option<*mut Heap> {
     match HEAPS.get(slot)?.load(Ordering::Acquire) {
-        0 => None,
+        0 | usize::MAX => None,
         h => Some(h as *mut Heap),
     }
 }
@@ -277,7 +278,7 @@ pub fn all_heaps(into: &mut [usize]) -> usize {
     let mut n = 0;
     for h in HEAPS.iter() {
         let v = h.load(Ordering::Acquire);
-        if v != 0 {
+        if v != 0 && v != usize::MAX {
             if n < into.len() {
                 into[n] = v;
             }
@@ -633,7 +634,7 @@ pub fn size(p: *const u8) -> Option<usize> {
 /// How many bytes a block can hold without moving.
 fn capacity(p: *const u8, t: usize) -> usize {
     match tag_state(t) {
-        USED => CLASS_SIZE[tag_class(t)] - HEADER,
+        USED => CLASS_SIZE.get(tag_class(t)).map_or(0, |c| c - HEADER),
         LARGE => unsafe {
             let l = (p as usize - LARGE_FRONT) as *const LargeHeader;
             (*l).reserved - LARGE_FRONT
@@ -813,6 +814,7 @@ pub fn unlock(h: *mut Heap) -> bool {
 }
 
 /// Bytes in use and bytes committed, across every heap.
+#[allow(dead_code)]
 pub fn totals() -> (usize, usize) {
     process_heap();
     let mut used = 0;

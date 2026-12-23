@@ -325,6 +325,76 @@ pub fn module_at(at: u64) -> Option<Module> {
 }
 
 impl Process {
+    /// A region's number in `shm`, given a place in this process's table.
+    /// The handle a program gets is the place plus one.
+    pub fn add_mapping(&self, region: u64) -> u64 {
+        let mut table = self.mappings.lock();
+        match table.iter().position(|h| *h == 0) {
+            Some(i) => {
+                table[i] = region;
+                i as u64 + 1
+            }
+            None => {
+                table.push(region);
+                table.len() as u64
+            }
+        }
+    }
+
+    /// The region a program's handle names, if it names one.
+    pub fn mapping(&self, handle: u64) -> Option<u64> {
+        let i = handle.checked_sub(1)? as usize;
+        self.mappings.lock().get(i).copied().filter(|r| *r != 0)
+    }
+
+    /// The region a handle names and its frames, with a hold taken on it
+    /// for a view - all under this table's lock, so a close racing on
+    /// another thread cannot free the region (and its number be given to
+    /// somebody else's) between the lookup and the hold.
+    pub fn hold_mapping(&self, handle: u64)
+        -> Option<(u64, alloc::vec::Vec<x86_64::structures::paging::PhysFrame>)>
+    {
+        let i = handle.checked_sub(1)? as usize;
+        let table = self.mappings.lock();
+        let region = table.get(i).copied().filter(|r| *r != 0)?;
+        let frames = crate::shm::frames_and_hold(region)?;
+        Some((region, frames))
+    }
+
+    /// Takes a handle out of the table, giving back the region it named -
+    /// once: a second close of the same handle finds nothing.
+    pub fn take_mapping(&self, handle: u64) -> Option<u64> {
+        let i = handle.checked_sub(1)? as usize;
+        let mut table = self.mappings.lock();
+        let slot = table.get_mut(i)?;
+        let region = core::mem::replace(slot, 0);
+        (region != 0).then_some(region)
+    }
+
+    /// How deep the running thread is in exceptions delivered to itself.
+    pub fn dispatch_depth(&self) -> u64 {
+        let me = crate::thread::current_handle().as_u64();
+        let _np = crate::thread::NoPreempt::new();
+        self.dispatching_threads.lock().iter().find(|e| e.0 == me).map_or(0, |e| e.1)
+    }
+
+    /// Sets it; zero drops the thread's entry.
+    pub fn set_dispatch_depth(&self, depth: u64) {
+        let me = crate::thread::current_handle().as_u64();
+        let _np = crate::thread::NoPreempt::new();
+        let mut list = self.dispatching_threads.lock();
+        match list.iter().position(|e| e.0 == me) {
+            Some(i) if depth == 0 => {
+                list.swap_remove(i);
+            }
+            Some(i) => list[i].1 = depth,
+            None if depth != 0 => list.push((me, depth)),
+            None => {}
+        }
+    }
+}
+
+impl Process {
     /// Which image an address is in, for this process - which need not
     /// be the one running. A report on a stuck program is made from
     /// another thread, and has to ask the program's own list.
@@ -516,8 +586,6 @@ pub struct Process {
     /// something the dispatcher can be asked to handle, and sending it
     /// there would loop.
     pub dispatcher: AtomicU64,
-    /// Whether a fault is being delivered right now.
-    pub dispatching: AtomicU64,
     /// Where this program's function table is, and how big.
     ///
     /// Kept so a fault can be reported with a call stack. The table is
@@ -567,7 +635,24 @@ pub struct Process {
     /// Without this the region went the moment the parent closed, and
     /// the child - which had been told the handle on its command line -
     /// found nothing.
+    ///
+    /// It is this process's own table: the handle a program is given is
+    /// an index into it (plus one), and the entry is the region's number
+    /// in `shm`, or zero for a closed slot. A program could once pass any
+    /// number and reach whichever region had it - another process's
+    /// mapping, read-write. Now a number means something only if this
+    /// table says so. A child gets a copy of the table, so the number its
+    /// parent hands it on the command line means the same region in it.
     pub mappings: spin::Mutex<alloc::vec::Vec<u64>>,
+    /// The regions this process's views hold open, one entry per view.
+    /// A view keeps its region alive after the handle closes, as on
+    /// Windows; these go when the views are unmapped or the process ends.
+    pub view_holds: spin::Mutex<alloc::vec::Vec<u64>>,
+    /// How deep each thread is in delivering an exception to itself:
+    /// (thread handle, depth). Per thread, because two threads of one
+    /// program faulting at once are two deliveries, not one nested in
+    /// the other.
+    pub dispatching_threads: spin::Mutex<alloc::vec::Vec<(u64, u64)>>,
     /// Where this program's standard input, output and error go.
     ///
     /// Zero means the console, which is what every program had until a
@@ -657,12 +742,13 @@ impl Process {
             std_out: 0,
             std_err: 0,
             mappings: spin::Mutex::new(alloc::vec::Vec::new()),
+            view_holds: spin::Mutex::new(alloc::vec::Vec::new()),
+            dispatching_threads: spin::Mutex::new(alloc::vec::Vec::new()),
             descriptors: spin::Mutex::new([0; MAX_DESCRIPTORS]),
             modules: spin::Mutex::new([Module::NONE; MAX_MODULES]),
             libraries: spin::Mutex::new(alloc::vec::Vec::new()),
             unresolved: spin::Mutex::new(alloc::vec::Vec::new()),
             dispatcher: AtomicU64::new(0),
-            dispatching: AtomicU64::new(0),
             functions_rva: 0,
             functions_size: 0,
             image_size: 0,

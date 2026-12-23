@@ -43,20 +43,18 @@ static REGIONS: spin::Mutex<Vec<Option<Region>>> = spin::Mutex::new(Vec::new());
 
 /// Makes a region, or takes another handle on one that exists.
 ///
-/// Returns a handle and how many bytes it is. The size is reported
-/// because an existing region keeps the size it was made with: a second
-/// caller asking for more does not get more, and silently handing back a
-/// smaller region than asked for is how a program writes past the end of
-/// one.
-pub fn create(name: &str, bytes: u64) -> Option<(u64, u64)> {
+/// Returns a handle, how many bytes it is, and whether it was there
+/// already - which `CreateFileMapping` reports as ERROR_ALREADY_EXISTS.
+/// The size is reported because an existing region keeps the size it was
+/// made with: a second caller asking for more does not get more, and
+/// silently handing back a smaller region than asked for is how a program
+/// writes past the end of one.
+///
+/// The handle is the whole system's - an index here. A program never sees
+/// it: the system call gives the program a number in its own table
+/// (`Process::mappings`), so one program cannot name another's region.
+pub fn create(name: &str, bytes: u64) -> Option<(u64, u64, bool)> {
     let pages = bytes.div_ceil(0x1000).max(1);
-    // A bound, because the size comes from a program and nothing else
-    // limits it: a gigabyte, and never more than half of what is free.
-    // It was four megabytes, when the only caller was a shell handing its
-    // child a page of state; file mappings and DXVK use these now.
-    if pages > 1 << 18 || pages * 0x1000 > crate::memory::frame_stats().0 / 2 {
-        return None;
-    }
 
     let mut regions = REGIONS.lock();
     if let Some(i) = regions
@@ -66,9 +64,17 @@ pub fn create(name: &str, bytes: u64) -> Option<(u64, u64)> {
         let region = regions[i].as_mut()?;
         region.holders += 1;
         let size = region.frames.len() as u64 * 0x1000;
-        return Some((i as u64 + 1, size));
+        return Some((i as u64 + 1, size, true));
     }
 
+    // A bound, because the size comes from a program and nothing else
+    // limits it: a gigabyte. And the frames must be ones nobody was
+    // promised: committed memory not yet touched has a claim on the free
+    // frames (`vm::take`), and taking them here would leave a later touch
+    // with nothing.
+    if pages > 1 << 18 || !crate::vm::take(pages) {
+        return None;
+    }
     let mut frames = Vec::new();
     for _ in 0..pages {
         match crate::memory::GlobalFrames.allocate_frame() {
@@ -104,7 +110,7 @@ pub fn create(name: &str, bytes: u64) -> Option<(u64, u64)> {
         frames,
         holders: 1,
     });
-    Some((slot as u64 + 1, size))
+    Some((slot as u64 + 1, size, false))
 }
 
 /// Takes another handle on a region that already exists, and nothing
@@ -138,10 +144,14 @@ pub fn hold(handle: u64) -> bool {
     }
 }
 
-/// The frames of a region, for a caller that is about to map them.
-pub fn frames(handle: u64) -> Option<Vec<PhysFrame<Size4KiB>>> {
-    let regions = REGIONS.lock();
-    let region = regions.get((handle.checked_sub(1)?) as usize)?.as_ref()?;
+/// The frames of a region, with a holder taken on it in the same breath,
+/// for a caller about to map them. The view the frames go into is what
+/// holds the region from then on; taking the hold after mapping left a
+/// moment where the last handle closing freed frames already mapped.
+pub fn frames_and_hold(handle: u64) -> Option<Vec<PhysFrame<Size4KiB>>> {
+    let mut regions = REGIONS.lock();
+    let region = regions.get_mut((handle.checked_sub(1)?) as usize)?.as_mut()?;
+    region.holders += 1;
     Some(region.frames.clone())
 }
 
