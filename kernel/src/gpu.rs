@@ -1361,6 +1361,11 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
     if ch.next + pages * 0x1000 > MEMORY_SPAN {
         return Err(Refusal::NoMemory);
     }
+    // Frames committed memory was not promised (`vm::take`): taking those
+    // would leave a program's later first touch with nothing.
+    if !crate::vm::take(pages) {
+        return Err(Refusal::NoMemory);
+    }
     let mut frames = Vec::with_capacity(pages as usize);
     for _ in 0..pages {
         match crate::memory::GlobalFrames.allocate_frame() {

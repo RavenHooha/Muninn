@@ -286,8 +286,18 @@ is tested on the build machine (`tools/memcheck`).
 frame the first time anything touches it - the program, or the kernel on
 its behalf, since `readable`/`writable` fault pages in too. A commit is
 refused when the free frames would not cover every committed-and-untouched
-page on the machine, so a touch never finds nothing there; with no paging
-file, the commit limit is the memory. Protection lives in the page
+page on the machine; with no paging file, the commit limit is the memory.
+Shared regions, copy-on-write views and the card's memory take frames
+only past that promise (`vm::take`). Page tables, window buffers and the
+kernel's own frames are not checked against it: they come out of 32 MiB
+held back for them, and page tables under a released range are given
+back. So the promise holds while those stay inside the slack, which is
+not the same as never failing.
+
+A system call that sleeps copies through the kernel and out after
+(`vm::copy_to_user`), so a buffer freed meanwhile fails the call. Any
+other ring 0 fault on an address the program no longer has ends that
+program (`vm::rescue`) and never the machine. Protection lives in the page
 tables: no-access and guard pages keep their frame and lose the user bit,
 and a guard page faults once into STATUS_GUARD_PAGE_VIOLATION.
 `VirtualQuery` answers from the map, and over the loader's ranges from

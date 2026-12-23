@@ -1760,8 +1760,11 @@ pub unsafe fn release(
     // address space goes, because closing the last handle is what frees
     // the frames and the page tables are about to stop referring to
     // them. A process that exits without closing is the normal case.
-    for handle in process.mappings.lock().iter() {
-        crate::shm::close(*handle);
+    for region in process.mappings.lock().iter().filter(|r| **r != 0) {
+        crate::shm::close(*region);
+    }
+    for region in process.view_holds.lock().iter() {
+        crate::shm::close(*region);
     }
     // And any pipe end it still held. A program that exits without
     // closing is the normal case, and a writer whose count never
@@ -3428,8 +3431,8 @@ unsafe fn spawn_process_on(
             crate::pipe::inherit(h);
         }
     }
-    for handle in &inherited {
-        crate::shm::hold(*handle);
+    for region in inherited.iter().filter(|r| **r != 0) {
+        crate::shm::hold(*region);
     }
 
     unsafe {
@@ -3564,13 +3567,22 @@ pub unsafe fn read_console(into: u64, len: u64) -> u64 {
     if len == 0 || !writable(into, len) {
         return 0;
     }
+    // Gathered here and copied out when the line is done: waiting for
+    // keys can take as long as the person takes, and the program's buffer
+    // can be freed by another of its threads meanwhile. The copy fails
+    // rather than faults (`vm::copy_to_user`).
+    let mut line = [0u8; 4096];
+    let len = len.min(line.len() as u64);
     let mut written = 0u64;
+    let done = |line: &[u8]| {
+        if crate::vm::copy_to_user(into, line) { line.len() as u64 } else { 0 }
+    };
     loop {
         let Some(c) = crate::input::key() else {
             // A program that has been ended is not waiting for a line
             // any more; what it had is all it gets.
             if crate::process::ending() {
-                return written;
+                return done(&line[..written as usize]);
             }
             // Nothing yet. Hand the core over; whatever delivers a key
             // may be the thing that needs it.
@@ -3581,10 +3593,10 @@ pub unsafe fn read_console(into: u64, len: u64) -> u64 {
             '\n' | '\r' => {
                 crate::serial::_both(format_args!("\n"));
                 if written < len {
-                    unsafe { ((into + written) as *mut u8).write_volatile(b'\n') };
+                    line[written as usize] = b'\n';
                     written += 1;
                 }
-                return written;
+                return done(&line[..written as usize]);
             }
             '\u{8}' | '\u{7f}' => {
                 // Backspace, which has to undo on screen as well as in
@@ -3596,12 +3608,12 @@ pub unsafe fn read_console(into: u64, len: u64) -> u64 {
             }
             c if (c as u32) >= 0x20 => {
                 if written < len {
-                    unsafe { ((into + written) as *mut u8).write_volatile(c as u8) };
+                    line[written as usize] = c as u8;
                     written += 1;
                     crate::serial::_both(format_args!("{}", c));
                 }
                 if written == len {
-                    return written;
+                    return done(&line[..written as usize]);
                 }
             }
             _ => {}
@@ -3619,7 +3631,12 @@ pub unsafe fn read_console(into: u64, len: u64) -> u64 {
 /// # Safety
 /// Called from a system call, with the caller's tables active.
 pub unsafe fn map_view(handle: u64, bytes: u64) -> Option<u64> {
-    let frames = crate::shm::frames(handle)?;
+    let process = crate::process::current()?;
+    let (region, frames) = process.hold_mapping(handle)?;
+    // The view holds the region until the process ends - views here have
+    // no way to be unmapped - and keeps holding it if mapping failed part
+    // way, because some of its frames may be mapped already.
+    process.view_holds.lock().push(region);
     unsafe { map_frames(&frames, bytes) }
 }
 

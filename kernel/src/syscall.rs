@@ -766,10 +766,11 @@ fn serve(r: &mut Regs) {
                 {
                     REFUSED
                 } else {
-                    let data = unsafe {
-                        core::slice::from_raw_parts(r.rdx as *const u8, r.r10 as usize)
-                    };
-                    if crate::vfs::append(&name, data).is_some() { 0 } else { REFUSED }
+                    // Copied in first: writing the disk waits for it.
+                    let mut data = alloc::vec![0u8; r.r10 as usize];
+                    if !crate::vm::copy_from_user(&mut data, r.rdx) {
+                        REFUSED
+                    } else if crate::vfs::append(&name, &data).is_some() { 0 } else { REFUSED }
                 }
             }
             None => REFUSED,
@@ -832,43 +833,42 @@ fn serve(r: &mut Regs) {
         // says it has; a running one reports zero, which is why the two
         // are separate calls rather than one that tries to mean both.
         SYS_STATUS => crate::thread::status(crate::thread::Handle::from_u64(r.rdi)),
-        SYS_SHARE => match name_from_user(r.rdi, r.rsi) {
-            Some(name) => {
+        SYS_SHARE => match (name_from_user(r.rdi, r.rsi), crate::process::current()) {
+            (Some(name), Some(p)) => {
                 let made = if r.r10 != 0 {
                     crate::shm::create(&name, r.rdx)
                 } else {
-                    crate::shm::open(&name)
+                    crate::shm::open(&name).map(|(h, size)| (h, size, true))
                 };
-                // The handle in the low 32 bits and the size in the
-                // high ones, because a caller needs both and there is
-                // one register to put them in. A size over 4 GiB cannot
-                // be expressed, which is fine: `create` refuses
-                // anything over 4 MiB.
+                // The program's handle in the low 31 bits, whether the
+                // region was there already in bit 31, and the size in
+                // the high half: a caller needs all three and there is
+                // one register to put them in. Sizes stop at a gigabyte
+                // (`shm::create`), so the half is enough.
                 match made {
-                    Some((handle, size)) => {
-                        // Remembered on the process, so a child can
-                        // inherit it and so releasing this process
-                        // drops whatever it still holds.
-                        if let Some(p) = crate::process::current() {
-                            p.mappings.lock().push(handle);
-                        }
-                        handle | (size << 32)
+                    Some((region, size, existed)) => {
+                        // A number in this process's own table: what the
+                        // program is given names a region only here.
+                        let handle = p.add_mapping(region);
+                        handle | (existed as u64) << 31 | size << 32
                     }
                     None => REFUSED,
                 }
             }
-            None => REFUSED,
+            _ => REFUSED,
         },
         SYS_VIEW => unsafe { crate::user::map_view(r.rdi, r.rsi).unwrap_or(REFUSED) },
-        SYS_UNSHARE => {
-            if let Some(p) = crate::process::current() {
-                let mut held = p.mappings.lock();
-                if let Some(i) = held.iter().position(|h| *h == r.rdi) {
-                    held.remove(i);
-                }
+        // Closes a handle - once. The region is let go only when the
+        // handle was really in this process's table: closing the same
+        // handle twice used to drop the region's count twice, and a view
+        // still mapping its frames found them handed to somebody else.
+        SYS_UNSHARE => match crate::process::current().and_then(|p| p.take_mapping(r.rdi)) {
+            Some(region) => {
+                crate::shm::close(region);
+                0
             }
-            if crate::shm::close(r.rdi) { 0 } else { REFUSED }
-        }
+            None => REFUSED,
+        },
         SYS_PIPE => match crate::pipe::make() {
             Some((read_end, write_end)) => {
                 return_pair(PIPE_MARK | read_end as u64, PIPE_MARK | write_end as u64)
@@ -910,8 +910,8 @@ fn serve(r: &mut Regs) {
                     0
                 }
                 1 => {
-                    let depth = p.dispatching.load(Ordering::Relaxed);
-                    p.dispatching.store(depth.saturating_sub(1), Ordering::Relaxed);
+                    let depth = p.dispatch_depth();
+                    p.set_dispatch_depth(depth.saturating_sub(1));
                     0
                 }
                 // Nothing handled it. This is the second chance: on
@@ -958,10 +958,16 @@ fn serve(r: &mut Regs) {
         },
         SYS_SEND => match crate::socket::slot(r.rdi) {
             Some(which) if crate::user::readable(r.rsi, r.rdx) => {
-                let data = unsafe {
-                    core::slice::from_raw_parts(r.rsi as *const u8, r.rdx as usize)
-                };
-                crate::socket::send(which, data).map_or(REFUSED, |n| n as u64)
+                // Copied in first: a send waits for the window, and the
+                // buffer may not be there when it opens. Up to a
+                // megabyte a call; a short send is a legal answer.
+                let n = r.rdx.min(1 << 20) as usize;
+                let mut data = alloc::vec![0u8; n];
+                if crate::vm::copy_from_user(&mut data, r.rsi) {
+                    crate::socket::send(which, &data).map_or(REFUSED, |n| n as u64)
+                } else {
+                    REFUSED
+                }
             }
             _ => REFUSED,
         },
@@ -977,14 +983,18 @@ fn serve(r: &mut Regs) {
                 if no_wait && matches!(crate::socket::ready(which), Some((0, _, false))) {
                     WOULD_BLOCK
                 } else {
-                    let into = unsafe {
-                        core::slice::from_raw_parts_mut(r.rsi as *mut u8, r.rdx as usize)
-                    };
-                    if peek {
-                        crate::socket::peek(which, into).map_or(REFUSED, |n| n as u64)
+                    // Into the kernel, and out after: a receive can wait
+                    // half a minute, and the buffer with it.
+                    let mut into = alloc::vec![0u8; r.rdx.min(1 << 20) as usize];
+                    let got = if peek {
+                        crate::socket::peek(which, &mut into)
                     } else {
                         let wait = if no_wait { 0 } else { 30_000 };
-                        crate::socket::recv(which, into, wait).map_or(REFUSED, |n| n as u64)
+                        crate::socket::recv(which, &mut into, wait)
+                    };
+                    match got {
+                        Some(n) if crate::vm::copy_to_user(r.rsi, &into[..n]) => n as u64,
+                        _ => REFUSED,
                     }
                 }
             }
@@ -1465,7 +1475,13 @@ fn read_pipe(index: usize, writing: bool, ptr: u64, len: u64) -> u64 {
     if writing {
         return u64::MAX;
     }
-    let into = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) };
+    // Read into the kernel's own buffer and copied out after: the wait
+    // below can be long, and a sibling thread can free or protect the
+    // program's buffer meanwhile. A copy that finds it gone fails the
+    // read (`vm::copy_to_user`) - it used to write there regardless, in
+    // ring 0, and a fault there halted the machine.
+    let mut bounce = [0u8; MAX as usize];
+    let into = &mut bounce[..len as usize];
     let mut rounds = 0u32;
     loop {
         // Armed before the pipe is looked at, so a writer that puts
@@ -1477,7 +1493,9 @@ fn read_pipe(index: usize, writing: bool, ptr: u64, len: u64) -> u64 {
             crate::thread::disarm();
         }
         match answer {
-            crate::pipe::Read::Got(n) => return n as u64,
+            crate::pipe::Read::Got(n) => {
+                return if crate::vm::copy_to_user(ptr, &into[..n]) { n as u64 } else { u64::MAX };
+            }
             crate::pipe::Read::Done => return 0,
             crate::pipe::Read::Gone => return u64::MAX,
             crate::pipe::Read::Empty => {
@@ -1518,10 +1536,13 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
     if len == 0 {
         return u64::MAX;
     }
-    if !crate::user::readable(ptr, len) {
+    // Taken into the kernel first: a pipe write can wait for room, and
+    // the program's buffer may not be there when it wakes.
+    let mut bounce = [0u8; MAX as usize];
+    if !crate::vm::copy_from_user(&mut bounce[..len as usize], ptr) {
         return u64::MAX;
     }
-    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let bytes = &bounce[..len as usize];
 
     // The sound device takes what it can and says how much, which is
     // the pipe contract and not the console one: a caller loops.
@@ -1780,13 +1801,15 @@ fn address_wait(size: u64, at: u64, value: u64) -> u64 {
     if !matches!(size, 1 | 2 | 4 | 8) || at % size != 0 || !crate::user::readable(at, size) {
         return REFUSED;
     }
-    let read = || unsafe {
-        match size {
-            1 => core::ptr::read_volatile(at as *const u8) as u64,
-            2 => core::ptr::read_volatile(at as *const u16) as u64,
-            4 => core::ptr::read_volatile(at as *const u32) as u64,
-            _ => core::ptr::read_volatile(at as *const u64),
+    // Through the copy that fails rather than faults: another thread can
+    // free the word between the check above and the read. A word the
+    // program no longer has reads as whatever it is not waiting for.
+    let read = || {
+        let mut word = [0u8; 8];
+        if !crate::vm::copy_from_user(&mut word[..size as usize], at) {
+            return !value;
         }
+        u64::from_le_bytes(word)
     };
     let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
     crate::thread::arm(crate::thread::Wait::Address(at));
@@ -1954,8 +1977,13 @@ fn read(handle: u64, into: u64, len: u64) -> u64 {
     if !crate::user::writable(into, len) {
         return REFUSED;
     }
-    let buf = unsafe { core::slice::from_raw_parts_mut(into as *mut u8, len as usize) };
-    crate::vfs::read_handle(handle, buf).map_or(REFUSED, |n| n as u64)
+    // Into the kernel, then out: reading the disk waits for it, and the
+    // program's buffer may be gone by then (`vm::copy_to_user`).
+    let mut buf = alloc::vec![0u8; len as usize];
+    match crate::vfs::read_handle(handle, &mut buf) {
+        Some(n) if crate::vm::copy_to_user(into, &buf[..n]) => n as u64,
+        _ => REFUSED,
+    }
 }
 
 /// A name from ring 3, checked before it is believed.

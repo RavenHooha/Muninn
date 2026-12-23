@@ -652,3 +652,62 @@ impl Space {
         })
     }
 }
+
+/// Ranges of pages carrying a value, `[start, end)` and disjoint: the
+/// guard pages set on the loader's ranges, which have no region to keep
+/// the mark in. Setting or clearing a range costs the ranges it touches,
+/// not one step per page - a guard over a gigabyte of stack is one entry.
+#[derive(Default)]
+pub struct Ranges {
+    map: BTreeMap<u64, (u64, u32)>,
+}
+
+impl Ranges {
+    pub fn new() -> Self {
+        Ranges { map: BTreeMap::new() }
+    }
+
+    /// The value at an address, if a range holds it.
+    pub fn get(&self, at: u64) -> Option<u32> {
+        self.map.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(_, (_, v))| *v)
+    }
+
+    /// Gives `[from, to)` a value, or none.
+    pub fn set(&mut self, from: u64, to: u64, value: Option<u32>) {
+        if from >= to {
+            return;
+        }
+        // A range that starts before `from` and reaches into it is cut
+        // at `from`, keeping what lies past `to`.
+        if let Some((&s, &(e, v))) = self.map.range(..from).next_back() {
+            if e > from {
+                self.map.insert(s, (from, v));
+                if e > to {
+                    self.map.insert(to, (e, v));
+                }
+            }
+        }
+        // Ranges starting inside go, their tail past `to` kept.
+        let inside: Vec<u64> = self.map.range(from..to).map(|(s, _)| *s).collect();
+        for s in inside {
+            let (e, v) = self.map.remove(&s).expect("listed");
+            if e > to {
+                self.map.insert(to, (e, v));
+            }
+        }
+        if let Some(v) = value {
+            self.map.insert(from, (to, v));
+        }
+    }
+
+    /// Takes the value off one page, giving back what it was.
+    pub fn take(&mut self, page: u64) -> Option<u32> {
+        let v = self.get(page)?;
+        self.set(page, page + PAGE, None);
+        Some(v)
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+}

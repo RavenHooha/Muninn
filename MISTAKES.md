@@ -2899,3 +2899,53 @@ conversation are taken with `thread::hold`, which yields; poweroff
 saves the log first and gives a held conversation two seconds. And
 DXVK's presenter, which sleeps on a condition only a present notifies,
 is woken every 100 ms by an infinite condition-variable sleep.
+
+## 2026-12-23 - a region handle that was the whole system's number
+
+File mappings backed by the paging file are shared regions in the
+kernel, and the handle a program got for one was the region's index in
+the kernel's one table. `MapViewOfFile` passed that number to the kernel,
+which looked the region up and mapped it - without asking whether the
+caller had ever been given it. Any program could count upwards and map
+another program's region read-write. Closing had the same hole from the
+other side: `SYS_UNSHARE` dropped the region's count whether or not the
+handle was in the caller's list, so a second `CloseHandle` of the same
+handle took the count to zero while a view still mapped the frames. Those
+pages are marked shared, so nothing freed them from under the view, and
+they went to the next allocation while the program was still writing to
+them. And a view took its hold after mapping, so a close racing the
+mapping freed frames already mapped. The independent review found all
+three, before this was pushed. It hid because every test was one
+process, used its own handles, and closed once. The handle shown to a
+program is now an index into that process's own table (`mappings`); a
+close takes the handle out once and closes the region only then; a view
+looks up and holds the region in one step under the table's lock. A
+child gets a copy of its parent's table, so a number handed down on a
+command line still means the same region in the child. The pattern: a
+number a program hands back is a claim, and the kernel has to check the
+claim against something that is that program's own, not against what
+exists.
+
+## 2026-12-23 - a checked buffer is not a buffer that stays
+
+`readable` and `writable` walked a buffer's pages before a system call
+used it, and that was taken as the end of the question. A pipe read
+checks the buffer, sleeps until a writer comes, then copies in. Another
+thread of the same program can free the buffer or make it read-only
+meanwhile; the copy then faults in ring 0 at an address the program no
+longer has, the new fault path finds nothing to resolve, and a ring 0
+fault halts the machine - any program could stop it with two threads
+and a pipe. Before the address-space work it could not happen, because
+nothing could be freed or protected; giving programs `VirtualFree` and
+`VirtualProtect` made the old check-then-use pattern a hole, and the
+review found it, before this was pushed. Calls that sleep (pipe, console
+and socket reads and writes, file reads and appends, address waits) now
+copy through the kernel and out after, through a copy whose faulting
+instruction the fault handler knows: a fault there fails the copy. Any
+other ring 0 fault on a program's address that the program took away
+ends that program and lets the kernel's access finish on a page of the
+program's own; it never halts the machine. MEMTEST frees, and protects,
+the buffer of a pipe read asleep in another thread, and the read fails
+and the program goes on. The pattern: a check made before a wait is
+about the moment before the wait. When a feature makes a thing
+revocable, every place that checked it once has to be looked at again.
