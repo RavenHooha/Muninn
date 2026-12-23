@@ -1310,6 +1310,47 @@ impl Lower<'_> {
                 }
                 // Shifts: by a constant (taken mod 32, as SPIR-V leaves
                 // larger ones undefined), or by a value.
+                // Unsigned division and remainder: folded when both are
+                // constant; by a constant power of two, a shift or a mask.
+                // Anything else (NAK's reciprocal sequence with IMAD.HI)
+                // is not compiled yet.
+                op::U_DIV | op::U_MOD => {
+                    let (a, b) = (self.get(w[3])?, self.get(w[4])?);
+                    let div = inst.opcode == op::U_DIV;
+                    let mut out = Vec::new();
+                    for (i, x) in a.into_iter().enumerate() {
+                        let y = if b.len() == 1 { b[0] } else { b[i] };
+                        out.push(match (x, y) {
+                            // Division by zero is undefined; the folding
+                            // in spirv.rs gives the same answers.
+                            (Val::Imm(p), Val::Imm(q)) => Val::Imm(match (div, q) {
+                                (true, 0) => u32::MAX,
+                                (false, 0) => p,
+                                (true, q) => p / q,
+                                (false, q) => p % q,
+                            }),
+                            (x, Val::Imm(q)) if q.is_power_of_two() => {
+                                let k = q.trailing_zeros();
+                                if div && k == 0 {
+                                    x
+                                } else if div {
+                                    let r = self.int_reg(x);
+                                    let d = self.value();
+                                    self.ir.push(Ir::Shf { dst: d, x: r, by: k as u8, right: true, signed: false });
+                                    Val::V(d)
+                                } else {
+                                    let r = self.int_reg(x);
+                                    let d = self.value();
+                                    self.ir.push(Ir::Lop3 { dst: d, a: r, b: Val::Imm(q - 1), c: Val::Imm(0), lut: 0xc0 });
+                                    Val::V(d)
+                                }
+                            }
+                            _ => return Err("an unsigned division or remainder by a value that is not a \
+                                             constant power of two is not compiled yet".into()),
+                        });
+                    }
+                    self.set_values(w[2], out);
+                }
                 op::SHIFT_RIGHT_LOGICAL | 195 | 196 => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
                     let right = inst.opcode != 196;
