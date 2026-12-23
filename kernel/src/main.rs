@@ -1444,10 +1444,11 @@ fn devices(
         return None;
     }
 
-    // Before anything can write: a namespace holding a partition table
-    // belongs to an operating system (on the laptop, Windows), and from
-    // here on the driver refuses every write to it.
-    c.fence_partitioned();
+    // Before anything can write. Every namespace starts fenced, and only
+    // one proven to be Muninn's own is unfenced; the decision, and why,
+    // is a line per namespace in the log. On the laptop the whole
+    // internal disk stays fenced.
+    c.decide_fences();
     for ns in c.namespaces().iter().skip(1) {
         println!("  namespace {}: {} blocks of {} bytes", ns.nsid, ns.max_lba, ns.block_size);
     }
@@ -1458,6 +1459,8 @@ fn devices(
     // Mount first, because whether this disk is ours decides whether
     // the next part happens at all.
     let ours = mount(&mut c, mapper, frames);
+    let ours_end = ours;
+    let ours = ours.is_some();
 
     // Whether being told to signal actually made it signal. A read of
     // block zero, which is harmless on any disk including one that
@@ -1552,6 +1555,16 @@ fn devices(
     let (buf, phys) = nvme::Nvme::scratch_frame(mapper, frames, 0)?;
     let (saved, saved_phys) = nvme::Nvme::scratch_frame(mapper, frames, 1)?;
     let blocks = (4096 / c.block_size.max(1)) as u16;
+    // Inside the volume the decision found, and nowhere the driver would
+    // refuse: block 1000 is a scratch block of the emulator's image only
+    // because that image's volume is far larger than a thousand blocks.
+    let inside = ours_end.is_some_and(|end| AT + blocks as u64 <= end) && c.write_allowed(1, AT, blocks as u64);
+    if !inside {
+        println!("  block {} is not inside a volume of ours - skipping the write test.", AT);
+        check::absent("nvme read/write", "no room inside a volume of ours to write to");
+        check::absent("nvme flush", "no room inside a volume of ours to write to");
+        return Some(c);
+    }
 
     let kept = c.read(AT, blocks, saved_phys).is_some();
     if !kept {
@@ -1670,15 +1683,22 @@ fn the_disk_reads_in_large_commands(c: &nvme::Nvme) {
 /// Not "did it mount". A disk can mount and still belong to somebody -
 /// an EFI system partition is FAT32 - and the answer this returns is
 /// what decides whether anything gets written to it.
+/// The internal disk's volume, if the fence decision said the disk is
+/// Muninn's - a FAT32 volume from block 0 - and where that volume ends,
+/// which bounds the write test. Nothing else on an internal disk is
+/// mounted here: a FAT volume found through a partition table is
+/// somebody's EFI system partition far more often than it is ours.
 fn mount(
     c: &mut nvme::Nvme,
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
     frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB> + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
-) -> bool {
+) -> Option<u64> {
     let _ = (mapper, frames);
+    let ours = c.is_ours(1);
     let mut disk = nvme::Shim { nvme: c };
 
-    let Some(fs) = fat::Fat::mount(&mut disk) else {
+    let found = if ours { fat::Fat::mount_at(&mut disk, 0) } else { None };
+    let Some(fs) = found else {
         // An internal disk holding NTFS is the expected case, not a
         // failure of ours.
         println!("  no FAT32 volume on this disk.");
@@ -1690,7 +1710,7 @@ fn mount(
         // missing. A check that vanishes is worse than one that reports
         // n/a, because the absence is invisible.
         check::absent("read a file", "no FAT32 volume on the internal disk");
-        return false;
+        return None;
     };
     println!("  fat32 [{}]  {} bytes per cluster, root at cluster {}",
              fs.label, fs.cluster_bytes(), fs.root_cluster);
@@ -1723,8 +1743,8 @@ fn mount(
         exec::stash(fs.read_file(&mut disk, e));
     }
 
-    // The fixture names itself. Anything else is somebody's disk.
-    fs.label == "MUNINN"
+    // The fixture names itself - and the fence decision already insisted.
+    (fs.label == "MUNINN").then(|| fs.end())
 }
 
 /// Runs a Windows executable.

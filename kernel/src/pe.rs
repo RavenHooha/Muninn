@@ -187,39 +187,88 @@ impl Rejected {
     }
 }
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+/// Where an image's bytes come from: the whole file in memory, or a file
+/// read where it lies, a piece at a time.
+///
+/// Everything here used to take the whole file as a slice, so loading a
+/// library meant reading all of it into the kernel heap first - a
+/// hundred-megabyte `GameAssembly.dll` on a 256 MiB heap. The parser
+/// only ever wants a header, a section table and the tables they point
+/// at, and the loader wants each section once, straight into the
+/// process's own pages; both are a read at an offset.
+pub trait Bytes {
+    fn len(&self) -> usize;
+    /// Fills `into` from file offset `at`. False if any of it lies past
+    /// the end or could not be read.
+    fn read(&self, at: usize, into: &mut [u8]) -> bool;
 }
 
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+impl Bytes for [u8] {
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+    fn read(&self, at: usize, into: &mut [u8]) -> bool {
+        match at.checked_add(into.len()).and_then(|end| self.get(at..end)) {
+            Some(src) => {
+                into.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Bytes for Vec<u8> {
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn read(&self, at: usize, into: &mut [u8]) -> bool {
+        self.as_slice().read(at, into)
+    }
+}
+
+fn u16_at<B: Bytes + ?Sized>(b: &B, at: usize) -> Option<u16> {
+    let mut v = [0u8; 2];
+    b.read(at, &mut v).then(|| u16::from_le_bytes(v))
+}
+
+fn u32_at<B: Bytes + ?Sized>(b: &B, at: usize) -> Option<u32> {
     let mut v = [0u8; 4];
-    v.copy_from_slice(b.get(at..at + 4)?);
-    Some(u32::from_le_bytes(v))
+    b.read(at, &mut v).then(|| u32::from_le_bytes(v))
 }
 
-fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+fn u64_at<B: Bytes + ?Sized>(b: &B, at: usize) -> Option<u64> {
     let mut v = [0u8; 8];
-    v.copy_from_slice(b.get(at..at + 8)?);
-    Some(u64::from_le_bytes(v))
+    b.read(at, &mut v).then(|| u64::from_le_bytes(v))
+}
+
+/// Up to `max` bytes from `at`, fewer if the file ends first.
+fn piece<B: Bytes + ?Sized>(b: &B, at: usize, max: usize) -> Option<Vec<u8>> {
+    if at >= b.len() {
+        return None;
+    }
+    let n = max.min(b.len() - at);
+    let mut v = alloc::vec![0u8; n];
+    b.read(at, &mut v).then_some(v)
 }
 
 /// A NUL-terminated name, bounded so a missing terminator cannot walk
 /// off the end of the file.
-fn cstr_at(b: &[u8], at: usize, max: usize) -> Option<String> {
-    let slice = b.get(at..)?;
-    let end = slice.iter().take(max).position(|c| *c == 0)?;
-    core::str::from_utf8(&slice[..end]).ok().map(String::from)
+fn cstr_at<B: Bytes + ?Sized>(b: &B, at: usize, max: usize) -> Option<String> {
+    let v = piece(b, at, max)?;
+    let end = v.iter().position(|c| *c == 0)?;
+    core::str::from_utf8(&v[..end]).ok().map(String::from)
 }
 
-pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
+pub fn parse<B: Bytes + ?Sized>(b: &B) -> Result<Image, Rejected> {
     if b.len() < 0x40 {
         return Err(Rejected::TooSmall);
     }
-    if &b[0..2] != b"MZ" {
+    if u16_at(b, 0) != Some(u16::from_le_bytes(*b"MZ")) {
         return Err(Rejected::NotMZ);
     }
     let pe_at = u32_at(b, 0x3C).ok_or(Rejected::TooSmall)? as usize;
-    if b.get(pe_at..pe_at + 4) != Some(b"PE\0\0") {
+    if u32_at(b, pe_at) != Some(u32::from_le_bytes(*b"PE\0\0")) {
         return Err(Rejected::NotPE);
     }
 
@@ -292,7 +341,10 @@ pub fn parse(b: &[u8]) -> Result<Image, Rejected> {
     let mut sections = Vec::new();
     for i in 0..section_count {
         let at = table + i * 40;
-        let raw = b.get(at..at + 8).ok_or(Rejected::TooSmall)?;
+        let mut raw = [0u8; 8];
+        if !b.read(at, &mut raw) {
+            return Err(Rejected::TooSmall);
+        }
         let end = raw.iter().position(|c| *c == 0).unwrap_or(8);
         let name = core::str::from_utf8(&raw[..end]).unwrap_or("?");
         let s = Section {
@@ -359,7 +411,7 @@ pub fn file_offset(sections: &[Section], rva: u32) -> Option<usize> {
     None
 }
 
-fn read_imports(b: &[u8], sections: &[Section], rva: u32) -> Option<Vec<Import>> {
+fn read_imports<B: Bytes + ?Sized>(b: &B, sections: &[Section], rva: u32) -> Option<Vec<Import>> {
     let mut out = Vec::new();
     if rva == 0 {
         return Some(out);
@@ -425,7 +477,7 @@ fn read_imports(b: &[u8], sections: &[Section], rva: u32) -> Option<Vec<Import>>
 /// and are skipped; anything else is from a different architecture and
 /// is refused by being counted and reported rather than quietly
 /// ignored.
-pub fn relocations(b: &[u8], image: &Image, mut f: impl FnMut(u32)) -> (usize, usize) {
+pub fn relocations<B: Bytes + ?Sized>(src: &B, image: &Image, mut f: impl FnMut(u32)) -> (usize, usize) {
     const ABSOLUTE: u16 = 0;
     const DIR64: u16 = 10;
 
@@ -436,7 +488,20 @@ pub fn relocations(b: &[u8], image: &Image, mut f: impl FnMut(u32)) -> (usize, u
     let Some(start) = file_offset(&image.sections, image.relocations_rva) else {
         return (0, 0);
     };
-    let end = start + image.relocations_size as usize;
+    // The table in one read, then walked in memory: thousands of small
+    // reads of a file a piece at a time would cost more than the table.
+    // Sixty-four megabytes is far past any real one.
+    let size = image.relocations_size as usize;
+    if size > 64 << 20 {
+        return (0, 0);
+    }
+    let mut table = alloc::vec![0u8; size];
+    if !src.read(start, &mut table) {
+        return (0, 0);
+    }
+    let b: &[u8] = &table;
+    let start = 0usize;
+    let end = size;
 
     let mut at = start;
     while at + 8 <= end {
@@ -489,8 +554,8 @@ pub fn relocations(b: &[u8], image: &Image, mut f: impl FnMut(u32)) -> (usize, u
 /// code: it is a string naming another library to go and ask instead.
 /// Much of a real `kernel32` is these. Treating one as an address jumps
 /// into the middle of a string.
-fn read_exports(
-    b: &[u8],
+fn read_exports<B: Bytes + ?Sized>(
+    b: &B,
     sections: &[Section],
     rva: u32,
     size: u32,
@@ -567,13 +632,6 @@ fn read_exports(
 
 /// A NUL-terminated string in the file, bounded so a missing terminator
 /// cannot read to the end of the image.
-fn string_at(b: &[u8], at: usize) -> Option<alloc::string::String> {
-    if at >= b.len() {
-        return None;
-    }
-    let end = (at + 512).min(b.len());
-    let stop = b[at..end].iter().position(|&c| c == 0)? + at;
-    core::str::from_utf8(&b[at..stop])
-        .ok()
-        .map(alloc::string::String::from)
+fn string_at<B: Bytes + ?Sized>(b: &B, at: usize) -> Option<alloc::string::String> {
+    cstr_at(b, at, 512)
 }

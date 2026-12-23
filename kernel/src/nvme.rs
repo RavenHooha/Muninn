@@ -157,14 +157,75 @@ pub struct Nvme {
     /// carry a partitioned test disk without disturbing the first.
     pub extra: [Option<Namespace>; 3],
     /// Namespaces no write may reach, by namespace id (index 0 unused).
-    /// Set from the disk's own contents - a partition table means the
-    /// disk belongs to an operating system - and never cleared. Checked
-    /// in `start`, which every command on the I/O queue goes through, so
-    /// no caller anywhere can get a write past it.
+    /// Every one starts fenced. `decide_fences` lifts the fence from a
+    /// namespace only when it proves the namespace is Muninn's own, and
+    /// anything it cannot prove - a read that fails, a partition table, a
+    /// volume it does not recognise - leaves the fence where it was.
+    /// Checked in `start`, which every command on the I/O queue goes
+    /// through, so no caller anywhere can get a write past it.
     fenced: [core::sync::atomic::AtomicBool; 5],
+    /// Why each namespace is fenced or not, as decided at bring-up: a
+    /// `Fence` as its number. Kept so a check, and the log, can say what
+    /// the decision was rather than only what the flag is now.
+    fence_reason: [core::sync::atomic::AtomicU8; 5],
     /// Writes `start` refused because of a fence. Zero on every healthy
     /// boot; the checks look at it.
     pub refused_writes: core::sync::atomic::AtomicU64,
+}
+
+/// Why a namespace is writable or not - the one decision both the write
+/// fence and "is the internal disk ours" are read from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u8)]
+pub enum Fence {
+    /// Not looked at yet. Fenced.
+    Undecided = 0,
+    /// Block 0 is a FAT32 volume labelled MUNINN filling the namespace
+    /// from block 0, with no partition table anywhere. The only state
+    /// that is writable.
+    Muninn = 1,
+    /// A block that had to be read to decide could not be. Fenced.
+    ReadFailed = 2,
+    /// Nothing recognisable as Muninn's. Fenced.
+    NotMuninn = 3,
+    /// Block 1 holds a GPT header. Fenced.
+    PartitionTable = 4,
+    /// The last block holds a GPT header (a backup table whose primary
+    /// is damaged is still somebody's disk). Fenced.
+    BackupTable = 5,
+    /// Block 0 has MBR partition entries. Fenced.
+    MbrPartitions = 6,
+    /// Blocks are not 512 bytes, which the FAT code here is written for.
+    /// Fenced, and not mounted.
+    BlockSize = 7,
+}
+
+impl Fence {
+    fn from_u8(v: u8) -> Fence {
+        match v {
+            1 => Fence::Muninn,
+            2 => Fence::ReadFailed,
+            3 => Fence::NotMuninn,
+            4 => Fence::PartitionTable,
+            5 => Fence::BackupTable,
+            6 => Fence::MbrPartitions,
+            7 => Fence::BlockSize,
+            _ => Fence::Undecided,
+        }
+    }
+
+    pub fn why(self) -> &'static str {
+        match self {
+            Fence::Undecided => "not decided yet",
+            Fence::Muninn => "a FAT32 volume labelled MUNINN from block 0, no partition table",
+            Fence::ReadFailed => "a block needed to decide could not be read",
+            Fence::NotMuninn => "not a volume of Muninn's",
+            Fence::PartitionTable => "a GUID partition table (block 1)",
+            Fence::BackupTable => "a backup GUID partition table (last block)",
+            Fence::MbrPartitions => "MBR partition entries in block 0",
+            Fence::BlockSize => "blocks other than 512 bytes",
+        }
+    }
 }
 
 /// One namespace's geometry.
@@ -265,7 +326,8 @@ impl Nvme {
             max_transfer: 4096,
             volatile_cache: false,
             extra: [None; 3],
-            fenced: [const { core::sync::atomic::AtomicBool::new(false) }; 5],
+            fenced: [const { core::sync::atomic::AtomicBool::new(true) }; 5],
+            fence_reason: [const { core::sync::atomic::AtomicU8::new(Fence::Undecided as u8) }; 5],
             refused_writes: core::sync::atomic::AtomicU64::new(0),
         };
 
@@ -424,10 +486,13 @@ impl Nvme {
     /// core to, and the admin queue has no interrupt (its vector is fixed
     /// at zero by the standard and the emulator does not raise it).
     fn admin(&mut self, mut cmd: Command) -> Option<()> {
-        // Format NVM, sanitize and namespace management erase or reshape
-        // a disk. Nothing here sends them; refusing them here makes that
-        // a property of the driver rather than of its callers.
-        if matches!(cmd.opcode, 0x80 | 0x84 | 0x0D) {
+        // Only what this driver sends: identify, create a completion
+        // queue, create a submission queue, and deleting either. Anything
+        // else - format, sanitize, security send (which can revert a
+        // self-encrypting drive), firmware download and commit, set
+        // features, namespace management - is refused here, so that not
+        // sending them is a property of the driver and not of its callers.
+        if !matches!(cmd.opcode, 0x06 | 0x05 | 0x01 | 0x04 | 0x00) {
             return None;
         }
         let q = &self.admin;
@@ -659,13 +724,17 @@ impl Nvme {
     /// Issues one command without waiting for it.
     fn start(&self, mut cmd: Command, data: Data) -> Start {
         use core::sync::atomic::{fence, Ordering};
-        // Everything that changes what is on the media: write, write
-        // uncorrectable, compare-and-write, write zeroes, dataset
-        // management (deallocate). Read and flush are the only commands
-        // this driver sends; anything else is refused on a fenced
-        // namespace too, because the cost of being wrong about a new
-        // opcode is a damaged disk and the cost of refusing is an error.
-        if cmd.opcode != READ && cmd.opcode != FLUSH && self.is_fenced(cmd.nsid) {
+        // What this driver sends and nothing else: read and flush
+        // anywhere, write only to a namespace the boot decided is
+        // Muninn's. Write zeroes, deallocate, compare-and-write, write
+        // uncorrectable and every opcode not yet invented are refused
+        // everywhere - adding one is a deliberate change here.
+        let allowed = match cmd.opcode {
+            READ | FLUSH => true,
+            WRITE => !self.is_fenced(cmd.nsid),
+            _ => false,
+        };
+        if !allowed {
             self.refused_writes.fetch_add(1, Ordering::Relaxed);
             crate::serial_println!("  nvme: refused command {:#04x} to read-only namespace {} at block {}",
                                    cmd.opcode, cmd.nsid,
@@ -960,12 +1029,13 @@ spun {}, interrupts seen {}, preemptible {}",
     }
 
     /// Whether a write of `blocks` blocks at `lba` on namespace `nsid`
-    /// would be let through. Asks the same question `start` asks, without
-    /// sending anything - which is how a check can prove the fence covers
-    /// a disk without trying to write to it.
+    /// would be let through: the namespace unfenced and the range inside
+    /// it. Asks what `start` asks, without sending anything - which is
+    /// how a check can prove the fence covers a disk without trying to
+    /// write to it.
     pub fn write_allowed(&self, nsid: u32, lba: u64, blocks: u64) -> bool {
-        let _ = (lba, blocks);
-        !self.is_fenced(nsid)
+        let Some(ns) = self.namespace(nsid) else { return false };
+        !self.is_fenced(nsid) && blocks > 0 && lba.checked_add(blocks).is_some_and(|end| end <= ns.max_lba)
     }
 
     fn is_fenced(&self, nsid: u32) -> bool {
@@ -975,38 +1045,72 @@ spun {}, interrupts seen {}, preemptible {}",
         self.fenced.get(nsid as usize).is_none_or(|f| f.load(Ordering::Acquire))
     }
 
-    /// Makes a namespace unwritable for the rest of this boot.
-    pub fn fence(&self, nsid: u32) {
-        if let Some(f) = self.fenced.get(nsid as usize) {
-            f.store(true, core::sync::atomic::Ordering::Release);
+    /// What the boot decided about a namespace, and so why it is or is not
+    /// fenced.
+    pub fn fence_reason(&self, nsid: u32) -> Fence {
+        self.fence_reason
+            .get(nsid as usize)
+            .map_or(Fence::Undecided, |r| Fence::from_u8(r.load(core::sync::atomic::Ordering::Acquire)))
+    }
+
+    /// Whether a namespace is Muninn's own - the only kind anything may
+    /// write, and the only kind the internal FAT volume is mounted from.
+    pub fn is_ours(&self, nsid: u32) -> bool {
+        self.fence_reason(nsid) == Fence::Muninn && !self.is_fenced(nsid)
+    }
+
+    /// Decides, once, which namespaces may be written - and says so, a
+    /// line each, on every boot. Run as soon as the I/O queue exists and
+    /// before anything else can write; until it has run every namespace
+    /// is fenced.
+    ///
+    /// It fails closed. A namespace is unfenced only when all of this is
+    /// read and true: 512-byte blocks; no GPT header in block 1 or in the
+    /// last block; no MBR partition entries in block 0; and block 0 a
+    /// FAT32 volume labelled MUNINN that fits the namespace. In the
+    /// emulator that is the scratch image `tools/mkfat32.py` makes. On
+    /// the laptop it is nothing: the whole internal disk stays fenced.
+    pub fn decide_fences(&self) {
+        use core::sync::atomic::Ordering;
+        for ns in self.namespaces() {
+            let reason = self.judge(ns);
+            if let Some(r) = self.fence_reason.get(ns.nsid as usize) {
+                r.store(reason as u8, Ordering::Release);
+            }
+            if reason == Fence::Muninn {
+                if let Some(f) = self.fenced.get(ns.nsid as usize) {
+                    f.store(false, Ordering::Release);
+                }
+            }
+            crate::serial_println!("  nvme: namespace {} {} - {}", ns.nsid,
+                if reason == Fence::Muninn { "writable" } else { "fenced, read-only" }, reason.why());
         }
     }
 
-    /// Fences every namespace that holds a GUID partition table, and says
-    /// so. Run once, as soon as the I/O queue exists and before anything
-    /// else can write.
-    ///
-    /// A disk with a partition table on it is a disk an operating system
-    /// laid out - on the laptop, Windows - and nothing Muninn does today
-    /// writes to such a disk: its own volume is the stick, and in the
-    /// emulator a bare FAT image with no table. So the rule is the whole
-    /// namespace, not the partitions the table lists: the gaps between
-    /// partitions and the table itself are somebody's too. When Muninn
-    /// has a partition of its own on an internal disk this becomes "every
-    /// range except that one", and the exception is what will need
-    /// arguing for.
-    pub fn fence_partitioned(&self) {
-        for ns in self.namespaces() {
-            let bs = ns.block_size as usize;
-            let mut block = alloc::vec![0u64; bs / 8];
-            let bytes = unsafe { core::slice::from_raw_parts_mut(block.as_mut_ptr() as *mut u8, bs) };
-            let gpt = self.read_ns(ns.nsid, 1, bytes) && crate::gpt::looks_like_gpt(bytes);
-            if gpt {
-                self.fence(ns.nsid);
-                crate::serial_println!("  nvme: namespace {} has a partition table - read-only from here on", ns.nsid);
-            }
-        }
+    fn judge(&self, ns: Namespace) -> Fence {
+        let mut b0 = [0u64; 64];
+        let mut b1 = [0u64; 64];
+        let mut last = [0u64; 64];
+        let bytes = |b: &mut [u64; 64]| -> &mut [u8] {
+            unsafe { core::slice::from_raw_parts_mut(b.as_mut_ptr() as *mut u8, 512) }
+        };
+        let ok = ns.block_size == 512 && ns.max_lba >= 2;
+        let r0 = ok && self.read_ns(ns.nsid, 0, bytes(&mut b0));
+        let r1 = ok && self.read_ns(ns.nsid, 1, bytes(&mut b1));
+        let rl = ok && self.read_ns(ns.nsid, ns.max_lba - 1, bytes(&mut last));
+        let (b0, b1, last) = (bytes(&mut b0).to_vec(), bytes(&mut b1).to_vec(), bytes(&mut last).to_vec());
+        classify(
+            ns.block_size,
+            r0.then_some(&b0[..]),
+            r1.then_some(&b1[..]),
+            rl.then_some(&last[..]),
+            || {
+                let mut dev = ReadOnlyBlocks { nvme: self, nsid: ns.nsid };
+                crate::fat::Fat::mount_at(&mut dev, 0).map(|fs| fs.label == "MUNINN" && fs.end() <= ns.max_lba)
+            },
+        )
     }
+
 
     /// Reads whole blocks into a kernel buffer, by DMA straight into it.
     pub fn read_into(&self, lba: u64, into: &mut [u8]) -> bool {
@@ -1155,8 +1259,17 @@ pub fn present() -> bool {
 }
 
 /// Runs `f` with block access to the internal disk, if there is one.
+///
+/// Only on 512-byte blocks. Everything above this - FAT, the volume
+/// table - counts in 512-byte sectors, and `Shim` passes those numbers
+/// to the drive as block numbers: on a 4 KiB-block namespace every
+/// address would be eight times too far. Refused rather than translated
+/// until something needs it.
 pub fn with_blocks<T>(f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
     let nvme = DISK.get()?;
+    if nvme.block_size != 512 {
+        return None;
+    }
     let mut shim = Shim { nvme };
     Some(f(&mut shim))
 }
@@ -1361,5 +1474,71 @@ impl crate::ntfs::Sectors for ReadOnlyPart {
     }
     fn sectors(&self) -> u64 {
         self.blocks
+    }
+}
+
+/// A namespace read through the FAT driver's trait during the fence
+/// decision - with a write that always fails, so that even looking at a
+/// volume to decide whether it is ours cannot change it.
+struct ReadOnlyBlocks<'a> {
+    nvme: &'a Nvme,
+    nsid: u32,
+}
+
+impl crate::fat::Blocks for ReadOnlyBlocks<'_> {
+    fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        let mut tmp = [0u64; 64];
+        let block = unsafe { core::slice::from_raw_parts_mut(tmp.as_mut_ptr() as *mut u8, 512) };
+        if !self.nvme.read_ns(self.nsid, lba, block) {
+            return false;
+        }
+        let n = into.len().min(512);
+        into[..n].copy_from_slice(&block[..n]);
+        true
+    }
+    fn write(&mut self, _: u64, _: &[u8]) -> bool {
+        false
+    }
+    fn block_size(&self) -> u32 {
+        512
+    }
+}
+
+/// The fence decision on what was read, kept apart from the reading so a
+/// check can put every case to it: block 0, block 1 and the last block
+/// (None where the read failed), and a way to ask the FAT driver whether
+/// block 0 is a MUNINN volume that fits (None if no FAT volume mounts).
+/// Every path that is not all-true ends fenced.
+pub fn classify(
+    block_size: u32,
+    b0: Option<&[u8]>,
+    b1: Option<&[u8]>,
+    last: Option<&[u8]>,
+    muninn_fat: impl FnOnce() -> Option<bool>,
+) -> Fence {
+    if block_size != 512 {
+        return Fence::BlockSize;
+    }
+    let (Some(b0), Some(b1), Some(last)) = (b0, b1, last) else {
+        return Fence::ReadFailed;
+    };
+    if b0.len() < 512 {
+        return Fence::ReadFailed;
+    }
+    if crate::gpt::looks_like_gpt(b1) {
+        return Fence::PartitionTable;
+    }
+    if crate::gpt::looks_like_gpt(last) {
+        return Fence::BackupTable;
+    }
+    // Four sixteen-byte entries at 0x1BE; a type byte that is not zero is
+    // an entry. A FAT32 boot sector Muninn made has nothing there; one
+    // whose boot code reaches into that space is not one Muninn made.
+    if (0..4).any(|i| b0[0x1BE + i * 16 + 4] != 0) {
+        return Fence::MbrPartitions;
+    }
+    match muninn_fat() {
+        Some(true) => Fence::Muninn,
+        _ => Fence::NotMuninn,
     }
 }

@@ -315,6 +315,12 @@ impl Fat {
         None
     }
 
+    /// The block after the volume's last: where its data region ends,
+    /// counted from the start of the device.
+    pub fn end(&self) -> u64 {
+        self.data_start + self.clusters as u64 * self.sectors_per_cluster as u64
+    }
+
     pub fn cluster_bytes(&self) -> usize {
         (self.bytes_per_sector * self.sectors_per_cluster) as usize
     }

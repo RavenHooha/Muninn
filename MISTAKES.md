@@ -2899,3 +2899,26 @@ conversation are taken with `thread::hold`, which yields; poweroff
 saves the log first and gives a held conversation two seconds. And
 DXVK's presenter, which sleeps on a condition only a present notifies,
 is woken every 100 ms by an infinite condition-variable sleep.
+
+## 2026-12-23 - a write fence that failed open
+
+The NVMe write fence for the Windows drive (`fence_partitioned`) started
+every namespace unfenced and fenced one only if a read of block 1 worked
+and said `EFI PART`. Every way that read could not prove a partition
+table - the read failing, a damaged primary header with the backup
+intact, an MBR-partitioned disk, a GPT laid out for another block size -
+left the disk writable, and the "is this disk ours" test that gated the
+NVMe self-test write was a separate decision (a MUNINN label found by a
+FAT mount that also looks through MBR partitions), so the two could
+disagree. Nothing wrote to the laptop's disk, because nothing in the
+write paths aimed there; the fence was the one thing meant to make that
+a property rather than a fact about the callers, and it was the wrong
+way round. Caught by review before it shipped. Now every namespace
+starts fenced and `decide_fences` unfences one only when it reads, whole,
+a FAT32 volume labelled MUNINN from block 0 on 512-byte blocks with no
+GPT in block 1 or the last block and no MBR entries; the internal mount
+and the self-test's "ours" are read from that one decision, the
+self-test writes only inside that volume, and a boot check puts every
+refusal case to the decision. The lesson is the usual one for safety
+code: write the default as the safe state and make the exception prove
+itself, never the reverse.

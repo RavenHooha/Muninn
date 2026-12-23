@@ -257,6 +257,11 @@ const MAX_FOLLOWS: usize = 32;
 const MAX_NODES: usize = 1 << 16;
 /// Entries in one index node: a 64 KiB node of 16-byte entries.
 const MAX_NODE_ENTRIES: usize = 4096;
+/// The most names one directory listing gathers. Windows' biggest
+/// directories (WinSxS, System32) hold tens of thousands; the bound is
+/// what keeps a hostile index - 65,536 nodes of 4,096 entries each - from
+/// asking the kernel heap for gigabytes.
+const MAX_LIST_ENTRIES: usize = 1 << 17;
 /// An attribute list larger than this is not one a real file has: 1,024
 /// extension records' worth of entries is well under it.
 const MAX_LIST_BYTES: u64 = 1 << 20;
@@ -621,6 +626,14 @@ struct Attribute {
 enum Value {
     Resident(Vec<u8>),
     NonResident(Extent),
+}
+
+/// How many runs a set of attributes holds, for the budget in `gather`.
+fn run_count(attrs: &[Attribute]) -> usize {
+    attrs.iter().map(|a| match &a.value {
+        Value::NonResident(e) => e.runs.len(),
+        Value::Resident(_) => 0,
+    }).sum()
 }
 
 /// A non-resident attribute's piece in one record. Sizes are meaningful
@@ -1327,6 +1340,10 @@ impl Ntfs {
                 return Err(corrupt(format!("record {}: more than 1,024 extension records", n)));
             }
         }
+        // A budget for runs across every record gathered, not only per
+        // attribute: 1,024 extension records of 64 KiB can each hold tens
+        // of thousands, which together is more memory than the kernel has.
+        let mut runs = run_count(&attrs);
         let mut read = 0usize;
         for r in ext {
             let m = r & REF_MASK;
@@ -1343,8 +1360,13 @@ impl Ntfs {
             if (rseq != 0 && eh.seq != rseq) || eh.base & REF_MASK != n {
                 return Err(corrupt(format!("record {}: extension record {} belongs elsewhere", n, m)));
             }
+            let before = attrs.len();
             parse_attrs(&eb, &eh, clusters, &|ty| want.has(ty), &mut attrs)
                 .map_err(|e| corrupt(format!("record {}: {}", m, e)))?;
+            runs += run_count(&attrs[before..]);
+            if runs > MAX_RUNS {
+                return Err(corrupt(format!("record {}: more than {} runs across its extension records", n, MAX_RUNS)));
+            }
             read += 1;
         }
         Ok(File { rec: n, seq: h.seq, flags: h.flags, links: h.links, attrs, ext: read })
@@ -1542,6 +1564,9 @@ impl Ntfs {
                 self.collect(dev, idx, &sub, depth + 1, seen, out)?;
             }
             if let Some(k) = &e.key {
+                if out.len() >= MAX_LIST_ENTRIES {
+                    return Err(corrupt(format!("record {}: more than {} names in one directory", idx.rec, MAX_LIST_ENTRIES)));
+                }
                 out.push((e.file, k.clone()));
             }
         }

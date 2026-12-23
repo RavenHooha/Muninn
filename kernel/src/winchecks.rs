@@ -114,6 +114,8 @@ fn manifest() -> Option<String> {
 
 /// Runs the checks. Called with the rest of the suite.
 pub fn run() {
+    the_fence_fails_closed();
+    the_boot_decided_every_namespace();
     let Some((info, place)) = crate::vfs::windows_info() else {
         check::absent("the Windows drive mounts read-only", "no NTFS Windows partition on this machine's disk");
         check::absent("the Windows drive refuses every write", "no Windows drive");
@@ -176,7 +178,13 @@ fn the_drive_refuses_writes(place: &crate::vfs::WindowsPlace) {
         if crate::vfs::truncate(f).is_some() { landed.push("truncate a file"); }
     }
     let says = crate::vfs::writable(&new_file) == Some(false);
-    let fenced = !nvme.write_allowed(place.nsid, place.first_lba, 1);
+    // Fenced, and fenced by the decision made at bring-up - before any
+    // self-test could write - not by anything that ran since.
+    let reason = nvme.fence_reason(place.nsid);
+    let fenced = !nvme.write_allowed(place.nsid, place.first_lba, 1)
+        && !nvme.write_allowed(place.nsid, 0, 1)
+        && !matches!(reason, crate::nvme::Fence::Muninn | crate::nvme::Fence::Undecided);
+    say!("  namespace {} was fenced at bring-up: {}", place.nsid, reason.why());
     let sent = nvme.refused_writes.load(Ordering::Relaxed) - refused_before;
     say!("  aimed at {}: {} of 9 changes landed{}; the driver would {} a write there; {} reached it",
          dir, landed.len(),
@@ -577,4 +585,55 @@ fn through_win32(manifest: &str) {
         Some(_) => check::record(NAME, false, "it did not finish its checks"),
         None => check::record(NAME, false, "it did not start, or did not finish within a minute"),
     }
+}
+
+/// The fence decision put to every case it has to refuse, with blocks
+/// made up here: it must end fenced unless every condition holds.
+fn the_fence_fails_closed() {
+    use crate::nvme::{classify, Fence};
+    let zero = [0u8; 512];
+    let mut gpt = [0u8; 512];
+    gpt[..8].copy_from_slice(b"EFI PART");
+    let mut mbr = [0u8; 512];
+    mbr[0x1BE + 4] = 0x07;
+    let yes = || Some(true);
+    let cases: [(&str, Fence, Fence); 9] = [
+        ("all of it true", classify(512, Some(&zero), Some(&zero), Some(&zero), yes), Fence::Muninn),
+        ("4 KiB blocks", classify(4096, Some(&zero), Some(&zero), Some(&zero), yes), Fence::BlockSize),
+        ("block 0 unreadable", classify(512, None, Some(&zero), Some(&zero), yes), Fence::ReadFailed),
+        ("last block unreadable", classify(512, Some(&zero), Some(&zero), None, yes), Fence::ReadFailed),
+        ("a GPT", classify(512, Some(&zero), Some(&gpt), Some(&gpt), yes), Fence::PartitionTable),
+        ("only the backup GPT", classify(512, Some(&zero), Some(&zero), Some(&gpt), yes), Fence::BackupTable),
+        ("MBR partitions", classify(512, Some(&mbr), Some(&zero), Some(&zero), yes), Fence::MbrPartitions),
+        ("FAT, not MUNINN", classify(512, Some(&zero), Some(&zero), Some(&zero), || Some(false)), Fence::NotMuninn),
+        ("no FAT at all", classify(512, Some(&zero), Some(&zero), Some(&zero), || None), Fence::NotMuninn),
+    ];
+    let mut wrong = 0;
+    for (what, got, want) in cases.iter() {
+        if got != want {
+            say!("  WRONG fence decision for {}: {:?}, wanted {:?}", what, got, want);
+            wrong += 1;
+        }
+    }
+    check::record("the NVMe write fence fails closed", wrong == 0,
+                  "unfenced only for a MUNINN FAT32 volume from block 0 with no partition table, read whole");
+}
+
+/// What the boot decided for each namespace, said again, and held to the
+/// rule: writable exactly when the decision was "Muninn's".
+fn the_boot_decided_every_namespace() {
+    let Some(nvme) = crate::nvme::disk() else {
+        check::absent("every NVMe namespace has a fence decision", "no NVMe disk");
+        return;
+    };
+    let mut right = true;
+    for ns in nvme.namespaces() {
+        let reason = nvme.fence_reason(ns.nsid);
+        let writable = nvme.write_allowed(ns.nsid, 0, 1);
+        say!("  namespace {}: {} - {}", ns.nsid, if writable { "writable" } else { "fenced" }, reason.why());
+        right &= reason != crate::nvme::Fence::Undecided
+            && writable == (reason == crate::nvme::Fence::Muninn);
+    }
+    check::record("every NVMe namespace has a fence decision", right,
+                  "decided at bring-up; writable exactly where the decision was Muninn's own volume");
 }

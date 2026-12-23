@@ -235,10 +235,13 @@ fn mount_windows() -> Option<String> {
             Ok(t) => t,
             Err(_) => continue,
         };
-        // A disk with a table is fenced already (`fence_partitioned`);
-        // said again here so that the volume below can never be mounted
-        // over a namespace that is not.
-        nvme.fence(ns.nsid);
+        // A namespace with a table was fenced by the boot's decision. If
+        // it somehow is not, nothing on it is mounted: the read-only
+        // promise rests on that decision, not on this function.
+        if nvme.write_allowed(ns.nsid, 0, 1) {
+            crate::serial_println!("  namespace {} has a partition table and is not fenced - not mounting anything on it", ns.nsid);
+            continue;
+        }
         for p in table.partitions.iter() {
             crate::serial_println!("  namespace {} partition {}: {:?} at block {}, {} MiB [{}]",
                 ns.nsid, p.index + 1, p.role, p.first,
@@ -495,8 +498,14 @@ pub fn mount_all() -> usize {
     // mounted volume is a write target, and a FAT volume on an internal
     // disk is far more likely to be somebody's EFI system partition than
     // ours - on an MBR disk this would have mounted it and written to it.
-    if crate::nvme::present() {
-        if let Some(Some(fs)) = crate::nvme::with_blocks(|b| Fat::mount(b)) {
+    //
+    // "One we made" is the NVMe driver's fence decision, the same one
+    // that decides whether the disk can be written at all: a FAT32 volume
+    // labelled MUNINN from block 0, on 512-byte blocks, with no partition
+    // table. A volume found any other way is not mounted, so it cannot be
+    // a write target.
+    if crate::nvme::present() && crate::nvme::disk().is_some_and(|d| d.is_ours(1)) {
+        if let Some(Some(fs)) = crate::nvme::with_blocks(|b| Fat::mount_at(b, 0)) {
             if fs.label == "MUNINN" {
                 found.push(Mount { disk: Disk::Internal, label: fs.label.clone(), fs });
             } else {
