@@ -1608,7 +1608,10 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         _ => Err(Refusal::Range),
     };
     answer.unwrap_or_else(|why| {
-        crate::log_println!("  gpu: process {} op {}: {}", me, op, why);
+        // A poll's "not yet" is an answer, not a refusal worth a line.
+        if !matches!(why, Refusal::NotYet) {
+            crate::log_println!("  gpu: process {} op {}: {}", me, op, why);
+        }
         REFUSED
     })
 }
