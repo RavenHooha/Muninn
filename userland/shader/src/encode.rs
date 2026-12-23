@@ -136,6 +136,12 @@ pub enum Op {
         fetch: bool,
         /// TXQ: the size query, `src0` the pair [handle, level].
         query: bool,
+        /// The level of detail (87:89): 0 implicit, 1 level zero, 3 a
+        /// level from the sources (NAK's TexLodMode).
+        lod_mode: u8,
+        /// `src1` is a register pair (bindless with an explicit level:
+        /// [handle, level]), not one register.
+        src1_pair: bool,
     },
     /// a * b + c on 32-bit integers.
     IMad { dst: u8, a: Src, b: Src, c: Src, signed: bool },
@@ -453,7 +459,7 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(81, 3, PT as u64);
             e.bit(90, nodep);
         }
-        Op::Tex { dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep, bindless, fetch, .. } => {
+        Op::Tex { dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep, bindless, fetch, lod_mode, .. } => {
             e.set(16, 8, dst0 as u64);
             e.set(64, 8, dst1 as u64);
             e.set(24, 8, src0 as u64);
@@ -472,13 +478,10 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(72, 4, mask as u64);
             e.set(81, 3, PT as u64); // no fault predicate
             e.set(84, 3, 1); // eviction priority: normal
-            // 76 offsets, 77 non-divergent, 78 depth compare, 87:89
-            // LOD mode: all zero, implicit LOD. A fetch (NAK OpTld) has
-            // to say its level explicitly: 1, level zero; its 78 is
-            // multisample, off.
-            if fetch {
-                e.set(87, 3, 1);
-            }
+            // 76 offsets, 77 non-divergent, 78 depth compare (for a fetch,
+            // multisample) all off; 87:89 the LOD mode. A fetch (NAK
+            // OpTld) has to say its level: 1, level zero.
+            e.set(87, 3, if fetch { 1 } else { lod_mode } as u64);
             e.bit(90, nodep);
         }
         Op::Shf { dst, x, by, right, signed } => {

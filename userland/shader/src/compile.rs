@@ -129,7 +129,8 @@ enum Ir {
     /// With `fetch`, a texel fetch (TLD) at integer coordinates, level 0.
     /// With `query`, TXQ: the image's size at a level, `coords` being
     /// [handle, level] as one register pair.
-    Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool, handle: Option<V>, fetch: bool, query: bool },
+    /// With `lod`, an explicit level of detail (a float).
+    Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool, handle: Option<V>, fetch: bool, query: bool, lod: Option<Val> },
 }
 
 /// What a SPIR-V boolean is at a branch: known when the compiler made
@@ -1120,13 +1121,26 @@ impl Lower<'_> {
                     self.set_values(w[2], v);
                     self.types.insert(w[2], w[1]);
                 }
-                op::IMAGE_SAMPLE_IMPLICIT_LOD => {
-                    if w.len() > 5 {
-                        return Err("image operands (bias, LOD, offsets) are not compiled yet".into());
-                    }
-                    if self.stage != Stage::Fragment {
-                        return Err("an implicit-LOD sample outside a pixel shader".into());
-                    }
+                // A sample: implicit level of detail (pixel shaders only),
+                // or explicit - the Lod image operand (0x2) and nothing
+                // else, in any stage.
+                op::IMAGE_SAMPLE_IMPLICIT_LOD | 88 => {
+                    let explicit = inst.opcode == 88;
+                    let lod = if explicit {
+                        if w.len() != 7 || w[5] != 0x2 {
+                            return Err("an explicit-LOD sample with operands other than Lod is not compiled yet".into());
+                        }
+                        let l = self.get(w[6])?.first().copied().ok_or("a sample with no level")?;
+                        Some(self.plain(l))
+                    } else {
+                        if w.len() > 5 {
+                            return Err("image operands (bias, LOD, offsets) are not compiled yet".into());
+                        }
+                        if self.stage != Stage::Fragment {
+                            return Err("an implicit-LOD sample outside a pixel shader".into());
+                        }
+                        None
+                    };
                     let (src, dim) = *self.textures.get(&w[3])
                         .ok_or("a sample of an image that is not a loaded texture")?;
                     let wanted = if dim == TexDim::D1 { 1 } else { 2 };
@@ -1138,7 +1152,7 @@ impl Lower<'_> {
                     let coords: Vec<Val> = coords.into_iter().map(|c| self.plain(c)).collect();
                     let dst = [self.value(), self.value(), self.value(), self.value()];
                     let tex = match src {
-                        TexSrc::Bound(cb, offset) => Ir::Tex { dst, coords, cb, offset, dim, nodep: true, handle: None, fetch: false, query: false },
+                        TexSrc::Bound(cb, offset) => Ir::Tex { dst, coords, cb, offset, dim, nodep: true, handle: None, fetch: false, query: false, lod },
                         TexSrc::Pair(image, sampler) => {
                             // The handle: the sampler's index above bit
                             // 20, the image's below - one multiply-add.
@@ -1146,7 +1160,7 @@ impl Lower<'_> {
                             let s = self.word(sampler)?;
                             let h = self.value();
                             self.ir.push(Ir::IMad { dst: h, a: s, b: Val::Imm(1 << 20), c: t });
-                            Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: false, query: false }
+                            Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: false, query: false, lod }
                         }
                     };
                     self.ir.push(tex);
@@ -1174,7 +1188,7 @@ impl Lower<'_> {
                     let t = self.word(image)?;
                     let h = self.int_reg(t);
                     let dst = [self.value(), self.value(), self.value(), self.value()];
-                    self.ir.push(Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: true, query: false });
+                    self.ir.push(Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: true, query: false, lod: None });
                     self.set_values(w[2], dst.iter().map(|v| Val::V(*v)).collect());
                 }
                 // textureSize: TXQ's dimension query at a level, the
@@ -1190,7 +1204,7 @@ impl Lower<'_> {
                     let dst = [self.value(), self.value(), self.value(), self.value()];
                     self.ir.push(Ir::Tex {
                         dst, coords: vec![Val::V(h), lod], cb: 0, offset: 0, dim: TexDim::D2,
-                        nodep: true, handle: None, fetch: false, query: true,
+                        nodep: true, handle: None, fetch: false, query: true, lod: None,
                     });
                     self.set_values(w[2], dst[..wanted.min(4)].iter().map(|v| Val::V(*v)).collect());
                 }
@@ -2833,9 +2847,12 @@ fn uses(ir: &Ir) -> Vec<V> {
         Ir::FSwzAdd { a, b, .. } => vec![*a, *b],
         Ir::Ast { vals: vs, .. } => vals(vs),
         Ir::Out { vals: vs } => vals(&vs.iter().map(|x| x.1).collect::<Vec<_>>()),
-        Ir::Tex { coords, handle, .. } => {
+        Ir::Tex { coords, handle, lod, .. } => {
             let mut v = vals(coords);
             v.extend(handle.iter().copied());
+            if let Some(l) = lod {
+                v.extend(vals(&[*l]));
+            }
             v
         }
         Ir::Bra { cond, .. } | Ir::Kill { cond } => cond.iter().map(|c| c.0).collect(),
@@ -3032,9 +3049,10 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
         Ir::FSwzAdd { a, b, .. } => { *a = f(*a); *b = f(*b); }
         Ir::Ast { vals, .. } => { for v in vals { val(v) } }
         Ir::Out { vals } => { for (_, v) in vals { val(v) } }
-        Ir::Tex { coords, handle, .. } => {
+        Ir::Tex { coords, handle, lod, .. } => {
             for c in coords { val(c) }
             if let Some(h) = handle { *h = f(*h) }
+            if let Some(l) = lod { val(l) }
         }
         Ir::Bra { cond, .. } | Ir::Kill { cond } => { if let Some(c) = cond { c.0 = f(c.0) } }
         Ir::Sel { cond, a, b, .. } => { cond.0 = f(cond.0); val(a); val(b); }
@@ -3650,13 +3668,23 @@ impl Alloc {
                         }
                     }
                 }
-                Ir::Tex { dst, coords, cb, offset, dim, nodep, handle, fetch, query } => {
+                Ir::Tex { dst, coords, cb, offset, dim, nodep, handle, fetch, query, lod } => {
+                    // The level: level zero needs no source (LOD mode 1),
+                    // any other one is a source after the coordinates -
+                    // with the handle, the pair [handle, level] (NAK's
+                    // src1 order).
+                    let level = match lod {
+                        None => None,
+                        Some(Val::Imm(0)) | Some(Val::Imm(0x8000_0000)) => None,
+                        Some(l) => Some(*l),
+                    };
+                    let lod_mode = match lod { None => 0, Some(_) if level.is_none() => 1, Some(_) => 3 };
                     // Coordinates in registers (a constant one moved into
                     // one); the scalar form takes them one register each,
-                    // the bindless form as one aligned vector.
+                    // the others as one aligned vector.
                     let mut src = Vec::new();
                     let mut temps = Vec::new();
-                    let together = (handle.is_some() || *query) && coords.len() > 1;
+                    let together = (handle.is_some() || *query || level.is_some()) && coords.len() > 1;
                     let in_place = together && match (coords[0], coords[1]) {
                         (Val::V(x), Val::V(y)) => self.reg[&x] % 2 == 0 && self.reg[&y] == self.reg[&x] + 1,
                         _ => false,
@@ -3686,9 +3714,30 @@ impl Alloc {
                             src.truncate(1);
                         }
                     }
-                    if let Some(h) = handle {
-                        src.truncate(1);
-                        src.push(self.reg[h]);
+                    let mut src1_pair = false;
+                    match (handle, level) {
+                        (Some(h), None) => {
+                            src.truncate(1);
+                            src.push(self.reg[h]);
+                        }
+                        (h, Some(l)) => {
+                            // One register for the level, or an aligned
+                            // pair [handle, level].
+                            src.truncate(1);
+                            let n = if h.is_some() { 2 } else { 1 };
+                            let base = self.take(n)?;
+                            if let Some(h) = h {
+                                self.out.push(Op::Mov { dst: base, src: Src::R(self.reg[h]) });
+                            }
+                            let s = self.src(l);
+                            self.out.push(Op::Mov { dst: base + n as u8 - 1, src: s });
+                            for k in 0..n {
+                                temps.push(base + k as u8);
+                            }
+                            src.push(base);
+                            src1_pair = h.is_some();
+                        }
+                        (None, None) => {}
                     }
                     // Results in two fresh pairs - not over the
                     // coordinates, which the sampler reads late.
@@ -3702,8 +3751,10 @@ impl Alloc {
                     }
                     self.out.push(Op::Tex {
                         dst0: d0, dst1: d1, src0: src[0], src1: src.get(1).copied().unwrap_or(255),
-                        cb: *cb, offset: *offset, dim: *dim, mask: 0xf, scalar: handle.is_none() && !*query,
+                        cb: *cb, offset: *offset, dim: *dim, mask: 0xf,
+                        scalar: handle.is_none() && !*query && level.is_none(),
                         nodep: *nodep, bindless: handle.is_some() || *query, fetch: *fetch, query: *query,
+                        lod_mode, src1_pair,
                     });
                     // A result nothing reads is free again at once.
                     for v in dst {
@@ -3827,7 +3878,7 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             s.extend(r(c));
             (vec![*dst], s)
         }
-        Op::Tex { dst0, dst1, src0, src1, scalar, dim, .. } => {
+        Op::Tex { dst0, dst1, src0, src1, scalar, dim, src1_pair, .. } => {
             let mut d = vec![*dst0, *dst0 + 1];
             if *dst1 != 255 {
                 d.extend([*dst1, *dst1 + 1]);
@@ -3839,6 +3890,9 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             }
             if *src1 != 255 {
                 s.push(*src1);
+                if *src1_pair {
+                    s.push(*src1 + 1);
+                }
             }
             (d, s)
         }

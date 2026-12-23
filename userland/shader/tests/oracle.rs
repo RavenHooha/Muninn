@@ -177,6 +177,7 @@ fn quad_frag_tex() {
         op: Op::Tex {
             dst0: 4, dst1: 2, src0: 1, src1: 0, cb: 1, offset: 0,
             dim: TexDim::D2, mask: 0xf, scalar: true, nodep: true, bindless: false, fetch: false, query: false,
+            lod_mode: 0, src1_pair: false,
         },
         deps: Deps { delay: 2, yld: false, wr: Some(0), rd: None, wait: 0, reuse: 0 },
     };

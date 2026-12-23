@@ -5,7 +5,7 @@
 //! our own `alu` helper. No NAK capture contains these instructions, so
 //! this is the check that the encoder writes what NAK writes.
 
-use shader::encode::{encode, Deps, Instr, Op, Src};
+use shader::encode::{encode, Deps, Instr, Op, Src, TexDim};
 
 /// 128 bits from (low bit, width, value) fields, plus the scheduling
 /// every test here leaves empty: no stall, no scoreboards (7 = none).
@@ -118,5 +118,33 @@ fn shfl_butterfly_and_fswzadd_for_a_derivative() {
     assert_eq!(
         op(Op::FSwzAdd { dst: 5, a: 4, b: 2, ops: 0x66 }),
         word(&[(0, 12, 0x822), (12, 3, PT), (16, 8, 5), (24, 8, 4), (32, 8, 0x66), (64, 8, 2)]),
+    );
+}
+
+#[test]
+fn tex_with_an_explicit_level() {
+    // TEX (bound) with LOD mode 3: NAK's non-scalar form, the coordinate
+    // pair from src0 (R2..R3), the level in src1 (R6); 0xb60, cb 1 at
+    // byte 0x10 (offset/4 at 53:40, cb 58:54), dim at 63:61 (the 2D code
+    // the captured NAK TEX carries), mask
+    // 75:72, fault predicate PT, eviction 86:84 = 1, LOD mode 89:87 = 3.
+    assert_eq!(
+        op(Op::Tex {
+            dst0: 8, dst1: 10, src0: 2, src1: 6, cb: 1, offset: 0x10, dim: TexDim::D2, mask: 0xf,
+            scalar: false, nodep: false, bindless: false, fetch: false, query: false,
+            lod_mode: 3, src1_pair: false,
+        }),
+        word(&[(0, 12, 0xb60), (12, 3, PT), (16, 8, 8), (24, 8, 2), (32, 8, 6), (40, 14, 4), (54, 5, 1), (61, 3, TexDim::D2 as u64),
+               (64, 8, 10), (72, 4, 0xf), (81, 3, PT), (84, 3, 1), (87, 3, 3)]),
+    );
+    // TEX.B at level zero (mode 1): no level source, the handle in src1.
+    assert_eq!(
+        op(Op::Tex {
+            dst0: 4, dst1: 6, src0: 2, src1: 1, cb: 0, offset: 0, dim: TexDim::D2, mask: 0xf,
+            scalar: false, nodep: true, bindless: true, fetch: false, query: false,
+            lod_mode: 1, src1_pair: false,
+        }),
+        word(&[(0, 12, 0x361), (12, 3, PT), (16, 8, 4), (24, 8, 2), (32, 8, 1), (59, 1, 1), (61, 3, TexDim::D2 as u64),
+               (64, 8, 6), (72, 4, 0xf), (81, 3, PT), (84, 3, 1), (87, 3, 1), (90, 1, 1)]),
     );
 }
