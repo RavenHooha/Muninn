@@ -182,6 +182,9 @@ struct Memory {
     cpu: u64,
     gpu: u64,
     frames: Vec<PhysFrame<Size4KiB>>,
+    /// The same pages seen again at other card addresses with another
+    /// kind (`alias`): (card address, first page, pages).
+    aliases: Vec<(u64, u64, u64)>,
 }
 
 impl Memory {
@@ -208,6 +211,8 @@ pub struct Channel {
     /// How far into the program's memory region the next request goes.
     /// Bumped, never reused, so a freed address is never a live one.
     next: u64,
+    /// The same for the alias region.
+    alias_next: u64,
     usermode: u32,
     token: u32,
     /// The graphics context as promoted: (promote id, card memory,
@@ -276,6 +281,12 @@ impl Channel {
     /// Page entries into the builder, not yet written out.
     fn enter(&mut self, gpu: u64, pages: &[u64], aperture: crate::nvmmu::Aperture,
              writable: bool, privileged: bool) -> bool {
+        self.enter_kind(gpu, pages, aperture, writable, privileged, crate::nvmmu::KIND_GENERIC)
+    }
+
+    /// The same, the pages seen as `kind`.
+    fn enter_kind(&mut self, gpu: u64, pages: &[u64], aperture: crate::nvmmu::Aperture,
+                  writable: bool, privileged: bool, kind: u64) -> bool {
         let Channel { tables, table_memory, .. } = self;
         let mut place = |_level: usize, bytes: u64| -> Option<u64> {
             let b = host(bytes as usize, bytes, Caching::Uncached)?;
@@ -284,7 +295,7 @@ impl Channel {
             Some(at)
         };
         for (i, p) in pages.iter().enumerate() {
-            if !tables.map(gpu + i as u64 * 0x1000, *p, aperture, writable, privileged, &mut place) {
+            if !tables.map_kind(gpu + i as u64 * 0x1000, *p, aperture, writable, privileged, kind, &mut place) {
                 return false;
             }
         }
@@ -561,7 +572,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         tables: crate::nvmmu::Builder::new(false),
         table_memory: Vec::new(),
         root: 0, put: 0, submitted: 0, 
-        memory: Vec::new(), next: 0, usermode,
+        memory: Vec::new(), next: 0, alias_next: 0, usermode,
         token: (runlist << 16) | id,
         context: Vec::new(), owned_context: Vec::new(), gr_class: 0, ce_class: 0,
         windows: Vec::new(),
@@ -762,7 +773,7 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
         return Err(Refusal::Tables);
     }
     ch.next += pages * 0x1000;
-    ch.memory.push(Memory { cpu, gpu, frames });
+    ch.memory.push(Memory { cpu, gpu, frames, aliases: Vec::new() });
     // Mapped, but the card may hold the old tables: told before the
     // program can submit anything that uses this.
     invalidate(ch)?;
@@ -830,6 +841,11 @@ pub fn free(owner: u64, cpu: u64) -> Result<(), Refusal> {
     for p in 0..m.frames.len() as u64 {
         ch.tables.unmap(m.gpu + p * 0x1000);
     }
+    for &(at, _, pages) in &m.aliases {
+        for p in 0..pages {
+            ch.tables.unmap(at + p * 0x1000);
+        }
+    }
     ch.write_tables();
     unsafe { crate::user::unmap_view(m.cpu, m.frames.len() as u64) };
     // If the card cannot be told, the frames are kept: a leak, not a
@@ -842,6 +858,79 @@ pub fn free(owner: u64, cpu: u64) -> Result<(), Refusal> {
         unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
     }
     Ok(())
+}
+
+/// Where a channel's aliases go: right after the card's view of the
+/// program's memory region (which starts `MEMORY_AT - USER_BASE` into
+/// the card's user range), in sixteen gigabytes of their own, under a
+/// terabyte like everything else.
+const ALIAS_BASE: u64 = MEMORY_AT - crate::process::USER_BASE + GPU_USER_BASE + MEMORY_SPAN;
+const ALIAS_SPAN: u64 = 0x4_0000_0000;
+const _: () = assert!(ALIAS_BASE >= MEMORY_AT - crate::process::USER_BASE + GPU_USER_BASE + MEMORY_SPAN
+                      && ALIAS_BASE + ALIAS_SPAN <= KERNEL_VA);
+
+/// Pages of `owner`'s memory - `bytes` from program address `cpu`, both
+/// whole pages - mapped again at a new card address with PTE kind
+/// `kind`: the card address. What a depth image needs, which NVK binds
+/// with its format's kind: the program's view, and its first card
+/// address, stay as they were (generic memory), and the image is drawn
+/// through the new one. Bumped like `memory`, never reused.
+pub fn alias(owner: u64, cpu: u64, bytes: u64, kind: u64) -> Result<u64, Refusal> {
+    if bytes == 0 || cpu % 0x1000 != 0 || !crate::nvmmu::kind_allowed(kind) {
+        return Err(Refusal::Range);
+    }
+    let pages = bytes.div_ceil(0x1000);
+    let mut all = CHANNELS.lock();
+    let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    let i = ch.memory.iter()
+        .position(|m| cpu >= m.cpu && cpu + pages * 0x1000 <= m.cpu + m.bytes())
+        .ok_or(Refusal::Range)?;
+    if ch.alias_next + pages * 0x1000 > ALIAS_SPAN {
+        return Err(Refusal::NoMemory);
+    }
+    let first = (cpu - ch.memory[i].cpu) / 0x1000;
+    let frames: Vec<u64> = ch.memory[i].frames[first as usize..(first + pages) as usize].iter()
+        .map(|f| f.start_address().as_u64()).collect();
+    let gpu = ALIAS_BASE + ch.alias_next;
+    if !(ch.enter_kind(gpu, &frames, crate::nvmmu::Aperture::SystemCoherent, true, false, kind)
+         && ch.write_tables())
+    {
+        return Err(Refusal::Tables);
+    }
+    ch.alias_next += pages * 0x1000;
+    ch.memory[i].aliases.push((gpu, first, pages));
+    crate::log_println!("  gpu: slot {} sees {} page(s) of {:#x} again at card {:#x}, kind {:#x}, leaf {:#018x}",
+                        ch.slot, pages, cpu, gpu, kind, ch.leaf(gpu).unwrap_or(0));
+    invalidate(ch)?;
+    Ok(gpu)
+}
+
+/// An alias taken back, once the card has finished with what was
+/// submitted before: its entries gone and the TLB told. The pages stay
+/// the memory's.
+pub fn unalias(owner: u64, gpu: u64) -> Result<(), Refusal> {
+    let seq = {
+        let all = CHANNELS.lock();
+        let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+        if !ch.memory.iter().any(|m| m.aliases.iter().any(|a| a.0 == gpu)) {
+            return Err(Refusal::Range);
+        }
+        ch.submitted
+    };
+    wait(owner, seq, 2000)?;
+    let mut all = CHANNELS.lock();
+    let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    let mut pages = 0;
+    for m in ch.memory.iter_mut() {
+        if let Some(k) = m.aliases.iter().position(|a| a.0 == gpu) {
+            pages = m.aliases.remove(k).2;
+        }
+    }
+    for p in 0..pages {
+        ch.tables.unmap(gpu + p * 0x1000);
+    }
+    ch.write_tables();
+    invalidate(ch)
 }
 
 /// Put `words` of pushbuffer at card address `gpu` on `owner`'s ring,

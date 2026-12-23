@@ -109,6 +109,17 @@ pub(crate) fn card_memory(bytes: u64) -> Option<(u64, u64)> {
     Some((out[0], out[1]))
 }
 
+/// Pages of memory already given, `bytes` from program address `cpu`,
+/// seen again by the card at a new address with PTE kind `kind`: that
+/// address. A depth image is drawn through one (nvpush's `depth`).
+pub(crate) fn card_alias(cpu: u64, bytes: u64, kind: u8) -> Option<u64> {
+    let ask = [bytes, kind as u64];
+    match unsafe { muninn_gpu(op::ALIAS, cpu, ask.as_ptr() as u64) } {
+        REFUSED => None,
+        gpu => Some(gpu),
+    }
+}
+
 /// The program's address of card memory is the card's address plus one
 /// constant (the kernel maps both views at fixed bases); known once any
 /// memory was allocated. For reading what a buffer holds when a draw is
@@ -268,9 +279,19 @@ pub unsafe extern "system" fn vkQueueWaitIdle(q: vk::Queue) -> vk::Result {
 
 // ---- memory and buffers -----------------------------------------------
 
+/// Where an allocation starts, in both views: the strictest alignment
+/// any memory requirement here asks (a block-linear image's block, up to
+/// 16 KiB), with room to spare. The kernel's pages are only page-aligned,
+/// so each allocation takes this much more and starts at the first
+/// boundary in it.
+pub const MEMORY_ALIGN: u64 = 64 * 1024;
+
 pub struct Memory {
+    /// Both views, from the aligned start.
     pub cpu: u64,
     pub gpu: u64,
+    /// The program address the kernel gave, which `free` takes.
+    pub given: u64,
 }
 
 #[unsafe(no_mangle)]
@@ -279,9 +300,10 @@ pub unsafe extern "system" fn vkAllocateMemory(
     out: *mut vk::DeviceMemory,
 ) -> vk::Result {
     let size = unsafe { (*info).allocation_size };
-    match card_memory(size) {
+    match card_memory(size + MEMORY_ALIGN - 0x1000) {
         Some((cpu, gpu)) => {
-            unsafe { *out = handle(Memory { cpu, gpu }) };
+            let skip = gpu.next_multiple_of(MEMORY_ALIGN) - gpu;
+            unsafe { *out = handle(Memory { cpu: cpu + skip, gpu: gpu + skip, given: cpu }) };
             vk::Result::SUCCESS
         }
         None => vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
@@ -292,7 +314,7 @@ pub unsafe extern "system" fn vkAllocateMemory(
 pub unsafe extern "system" fn vkFreeMemory(_d: vk::Device, m: vk::DeviceMemory, _: *const Callbacks) {
     unsafe {
         if let Some(mem) = object::<_, Memory>(m) {
-            muninn_gpu(op::FREE, mem.cpu, 0);
+            muninn_gpu(op::FREE, mem.given, 0);
             release::<_, Memory>(m);
         }
     }

@@ -7,6 +7,7 @@
 //! apart. A format not in the table is refused everywhere, by name.
 
 use ash::vk;
+use nvpush::depth::{self, ZetaFormat};
 use nvpush::gpfifo::{self, draw};
 
 /// What the driver knows about a format.
@@ -21,18 +22,31 @@ pub struct Info {
     pub sampled: Option<[u32; 4]>,
     /// SET_COLOR_TARGET_FORMAT's value - the format can be drawn into.
     pub target: Option<u32>,
+    /// What a depth format is to the zeta target: an image of it is
+    /// block-linear, its pages carry the format's kind, and it can be a
+    /// depth (and stencil) attachment - optimal tiling only, as on every
+    /// NVIDIA driver (see nvpush's `depth`).
+    pub zeta: Option<ZetaFormat>,
 }
 
 pub fn info(format: vk::Format) -> Option<Info> {
     Some(match format {
         vk::Format::R8G8B8A8_UNORM => Info {
-            texel: 4, sampled: Some([2, 3, 4, 5]), target: Some(gpfifo::GR_FORMAT_A8B8G8R8),
+            texel: 4, sampled: Some([2, 3, 4, 5]), target: Some(gpfifo::GR_FORMAT_A8B8G8R8), zeta: None,
         },
         vk::Format::B8G8R8A8_UNORM => Info {
-            texel: 4, sampled: Some([4, 3, 2, 5]), target: Some(gpfifo::GR_FORMAT_A8R8G8B8),
+            texel: 4, sampled: Some([4, 3, 2, 5]), target: Some(gpfifo::GR_FORMAT_A8R8G8B8), zeta: None,
         },
+        vk::Format::D16_UNORM => zeta(depth::D16),
+        vk::Format::D24_UNORM_S8_UINT => zeta(depth::D24S8),
+        vk::Format::D32_SFLOAT => zeta(depth::D32),
+        vk::Format::D32_SFLOAT_S8_UINT => zeta(depth::D32S8),
         _ => return None,
     })
+}
+
+fn zeta(z: ZetaFormat) -> Info {
+    Info { texel: z.texel, sampled: None, target: None, zeta: Some(z) }
 }
 
 /// The 3D class's component widths and numerical type for a vertex
@@ -58,11 +72,23 @@ pub fn vertex(format: vk::Format) -> Option<(u32, u32)> {
 }
 
 /// The features of a format, as VkFormatProperties3 states them:
-/// (linear tiling, optimal tiling, buffer). Every image is linear here,
-/// so both tilings are the same.
+/// (linear tiling, optimal tiling, buffer). Every colour image is
+/// linear here, so both tilings are the same for them; a depth format
+/// is optimal tiling only (block-linear).
+///
+/// A depth format reports sampling, which is not done yet - a view of
+/// one reads as zeros and says so - because DXVK refuses to make a
+/// Direct3D depth texture a shader can read without it, and every Unity
+/// scene makes one. Copies of depth images are done between images of
+/// the same format and to and from buffers for the depth aspect of D16,
+/// D32 and D24S8; the rest say so.
 pub fn features(format: vk::Format) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
     use vk::FormatFeatureFlags2 as F;
     let mut image = F::empty();
+    if info(format).is_some_and(|i| i.zeta.is_some()) {
+        let optimal = F::DEPTH_STENCIL_ATTACHMENT | F::TRANSFER_SRC | F::TRANSFER_DST | F::SAMPLED_IMAGE;
+        return (F::empty(), optimal, F::empty());
+    }
     if let Some(i) = info(format) {
         image |= F::TRANSFER_SRC | F::TRANSFER_DST;
         if i.sampled.is_some() {

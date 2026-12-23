@@ -69,6 +69,8 @@ pub(crate) mod op {
     pub const MAP_WINDOW: u64 = 7;
     pub const ACQUIRE: u64 = 8;
     pub const PRESENT: u64 = 9;
+    pub const ALIAS: u64 = 10;
+    pub const UNALIAS: u64 = 11;
 }
 
 struct Heap;
@@ -149,13 +151,13 @@ impl Drop for Held {
 pub(crate) enum Once {
     Anisotropy,
     Blend,
-    Depth,
+    DepthSampling,
+    DepthCopy,
     Viewports,
     Scissors,
     Attachments,
     PolygonMode,
     SampleShading,
-    DepthClip,
     LogicOp,
     TexelBuffers,
 }
@@ -312,6 +314,7 @@ table! {
     vkCmdClearColorImage => cmd, vkCmdFillBuffer => cmd, vkCmdCopyBuffer2 => cmd,
     vkCmdCopyBufferToImage2 => cmd, vkCmdCopyImageToBuffer2 => cmd, vkCmdCopyImage2 => cmd,
     vkCmdDrawIndexed => cmd, vkCmdUpdateBuffer => cmd, vkCmdClearAttachments => cmd,
+    vkCmdClearDepthStencilImage => cmd,
     vkGetInstanceProcAddr => self_, vkGetDeviceProcAddr => self_,
 }
 
@@ -382,7 +385,7 @@ missing! {
     vkCmdSetRasterizerDiscardEnable, vkCmdSetPrimitiveRestartEnable, vkCmdDrawIndirect,
     vkCmdDrawIndirectCount, vkCmdDrawIndexedIndirect, vkCmdDrawIndexedIndirectCount,
     vkCmdDispatch, vkCmdDispatchIndirect, vkCmdCopyImage, vkCmdBlitImage, vkCmdBlitImage2,
-    vkCmdCopyImageToBuffer, vkCmdClearDepthStencilImage, vkCmdResolveImage, vkCmdResolveImage2,
+    vkCmdCopyImageToBuffer, vkCmdResolveImage, vkCmdResolveImage2,
     vkCmdSetEvent, vkCmdSetEvent2, vkCmdResetEvent, vkCmdResetEvent2, vkCmdWaitEvents,
     vkCmdWaitEvents2, vkCmdBeginQuery, vkCmdEndQuery, vkCmdResetQueryPool, vkCmdWriteTimestamp,
     vkCmdWriteTimestamp2, vkCmdCopyQueryPoolResults, vkCmdBeginRenderPass,

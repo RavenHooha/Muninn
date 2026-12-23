@@ -346,8 +346,6 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 /// stops the program and names what it called (see `lib.rs`) - so a
 /// program never draws wrongly in silence. Reported but not done yet:
 ///
-/// - depthBiasClamp, depthClamp: there is no depth buffer (no depth
-///   format can be made); a pipeline that enables depth says so.
 /// - dualSrcBlend, independentBlend: no blending; a pipeline that blends
 ///   says so.
 /// - fillModeNonSolid, sampleRateShading: a pipeline asking says so.
@@ -466,8 +464,8 @@ unsafe fn fill_features(mut next: *mut vk::BaseOutStructure<'_>) {
                 S::PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES => fill(next, vk::PhysicalDeviceSynchronization2Features {
                     synchronization2: t, ..Default::default()
                 }),
-                // Depth clip: there is no depth yet, and a pipeline that
-                // turns clipping off says so.
+                // Depth clip: the geometry clipper's Z clip, on or off
+                // per pipeline (`depth::clip_control`).
                 S::PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT => fill(next, vk::PhysicalDeviceDepthClipEnableFeaturesEXT {
                     depth_clip_enable: t, ..Default::default()
                 }),
@@ -611,11 +609,12 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceFormatProperties2(
 /// What an image of a format can be: a 2D image of one level and one
 /// layer, one sample, for the uses its features allow - all an image
 /// is here (`image`).
-fn image_format(format: vk::Format, ty: vk::ImageType, usage: vk::ImageUsageFlags,
+fn image_format(format: vk::Format, ty: vk::ImageType, tiling: vk::ImageTiling, usage: vk::ImageUsageFlags,
                 flags: vk::ImageCreateFlags) -> Option<vk::ImageFormatProperties> {
     use vk::FormatFeatureFlags2 as F;
     use vk::ImageUsageFlags as U;
-    let (features, _, _) = format::features(format);
+    let (linear, optimal, _) = format::features(format);
+    let features = if tiling == vk::ImageTiling::LINEAR { linear } else { optimal };
     if features.is_empty() || ty != vk::ImageType::TYPE_2D
         || flags.intersects(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::CUBE_COMPATIBLE)
     {
@@ -641,10 +640,10 @@ fn image_format(format: vk::Format, ty: vk::ImageType, usage: vk::ImageUsageFlag
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkGetPhysicalDeviceImageFormatProperties(
-    _p: vk::PhysicalDevice, format: vk::Format, ty: vk::ImageType, _tiling: vk::ImageTiling,
+    _p: vk::PhysicalDevice, format: vk::Format, ty: vk::ImageType, tiling: vk::ImageTiling,
     usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags, out: *mut vk::ImageFormatProperties,
 ) -> vk::Result {
-    match image_format(format, ty, usage, flags) {
+    match image_format(format, ty, tiling, usage, flags) {
         Some(p) => {
             unsafe { *out = p };
             vk::Result::SUCCESS
@@ -671,7 +670,7 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceImageFormatProperties2(
             }
             next = (*next).p_next;
         }
-        match image_format(info.format, info.ty, info.usage, info.flags) {
+        match image_format(info.format, info.ty, info.tiling, info.usage, info.flags) {
             Some(p) => {
                 (*out).image_format_properties = p;
                 vk::Result::SUCCESS

@@ -1605,6 +1605,20 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
                 })
             }
         }
+        // Pages of the caller's memory seen again with a PTE kind: `a`
+        // the program address, `b` two u64s - bytes, kind. The answer is
+        // the new card address.
+        10 => {
+            if b == 0 || !crate::user::readable(b, 16) {
+                Err(Refusal::Range)
+            } else {
+                let (bytes, kind) = unsafe { ((b as *const u64).read_unaligned(),
+                                              ((b + 8) as *const u64).read_unaligned()) };
+                gpu::alias(me, a, bytes, kind)
+            }
+        }
+        // And taken back: `a` the card address `alias` gave.
+        11 => gpu::unalias(me, a).map(|_| 0),
         _ => Err(Refusal::Range),
     };
     answer.unwrap_or_else(|why| {
