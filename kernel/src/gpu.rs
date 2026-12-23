@@ -485,8 +485,9 @@ fn write_out_tables(tables: &mut crate::nvmmu::Builder, memory: &[Buffer]) -> (b
 }
 
 /// The firmware's half of a channel, undone in reverse from however far
-/// it got: 6 scheduled, 5 3D object (the promoted context goes with the
-/// channel), 4 copy engine, 3 channel, 2 handed, 1 space.
+/// it got: 7 scheduled, 6 compute object, 5 3D object (the promoted
+/// context goes with the channel), 4 copy engine, 3 channel, 2 handed,
+/// 1 space.
 /// True when every step said NV_OK.
 /// `compute`: whether the compute object was made (a channel works
 /// without one).

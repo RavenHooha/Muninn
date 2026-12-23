@@ -1599,8 +1599,6 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         3 => gpu::submit(me, a, b as u32).map(|seq| seq as u64),
         4 => gpu::wait(me, a as u32, b).map(|_| 0),
         5 => gpu::close(me).map(|_| 0),
-        // The class-engine ids SET_OBJECT takes: 3D, then copy, as two
-        // 32-bit words at `a`.
         // A window's swapchain into the channel, written at `b`: image
         // 0's card address (u64), pitch, width, height, images (u32s),
         // and the card bytes from one image to the next (u64).

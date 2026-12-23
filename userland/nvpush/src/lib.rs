@@ -1189,6 +1189,13 @@ t.blend.emit(&mut m);
         /// reads its own.
         pub fn draw_params(class_engine: u32, va: u64, data: &[u32; 3]) -> ::alloc::vec::Vec<u32> {
             let mut w = push_constants(class_engine, va, 0, data);
+            // Selected at 256 bytes, not slot 0's PUSH_BYTES that
+            // push_constants selects: the binding takes the selector's
+            // size, and the state shadow binds this slot at 256 too.
+            w.extend_from_slice(&[
+                header(SET_CONSTANT_BUFFER_SELECTOR_A, 3, GR_SUBCHANNEL),
+                256, (va >> 32) as u32, va as u32,
+            ]);
             w.push(header(BIND_GROUP_CONSTANT_BUFFER + VERTEX_BINDING * BIND_GROUP_STRIDE, 1, GR_SUBCHANNEL));
             w.push(1 | (DRAW_PARAMS_SLOT << 4));
             w
