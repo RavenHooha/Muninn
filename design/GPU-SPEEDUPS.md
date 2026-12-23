@@ -76,6 +76,11 @@ memory another process may get next. §3.4 has the details. The fix (a
 kernel-owned MMU channel and unprivileged program channels) is step B of
 the build order. It is worth doing even if user-mode submission waits.
 
+**Built 2026-12-23** (`gpu.rs`, "the kernel's own channel"): §3.2 steps 1
+and 2 of §3.8, plus page-directory retirement on close. Not yet booted on
+the card; `GPUSAFE.EXE` in the hardware boot is the test that answers the
+**verify** items in §3.2 and open question 5.
+
 ---
 
 ## 1. Dirty-state tracking

@@ -271,6 +271,7 @@ fn build_programs(root: &Path) {
         ("gditest.exe", "userland/gditest"),
         ("dlgtest.exe", "userland/dlgtest"),
         ("gputest.exe", "userland/gputest"),
+        ("gpusafe.exe", "userland/gpusafe"),
         ("gputri.exe", "userland/gputri"),
         ("gpuspin.exe", "userland/gpuspin"),
         ("vulkan_1.dll", "userland/vulkan"),
@@ -373,7 +374,7 @@ fn step(label: &str, cmd: &mut Command) {
 /// was being answered wrongly.
 fn report_artifacts(root: &Path) {
     let now = std::time::SystemTime::now();
-    let items: [(&str, PathBuf); 67] = [
+    let items: [(&str, PathBuf); 68] = [
         ("kernel", root.join("kernel/target/x86_64-unknown-none/release/muninn-kernel")),
         ("HELLO.HK", root.join("target/HELLO.HK")),
         ("KERNEL32.SHM", root.join("target/KERNEL32.SHM")),
@@ -417,6 +418,7 @@ fn report_artifacts(root: &Path) {
         ("GDITEST.EXE", root.join("userland/gditest/target/x86_64-pc-windows-msvc/release/gditest.exe")),
         ("DLGTEST.EXE", root.join("userland/dlgtest/target/x86_64-pc-windows-msvc/release/dlgtest.exe")),
         ("GPUTEST.EXE", root.join("userland/gputest/target/x86_64-pc-windows-msvc/release/gputest.exe")),
+        ("GPUSAFE.EXE", root.join("userland/gpusafe/target/x86_64-pc-windows-msvc/release/gpusafe.exe")),
         ("GPUTRI.EXE", root.join("userland/gputri/target/x86_64-pc-windows-msvc/release/gputri.exe")),
         ("GPUSPIN.EXE", root.join("userland/gpuspin/target/x86_64-pc-windows-msvc/release/gpuspin.exe")),
         ("VULKAN-1.DLL", root.join("userland/vulkan/target/x86_64-pc-windows-msvc/release/vulkan_1.dll")),

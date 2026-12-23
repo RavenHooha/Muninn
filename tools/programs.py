@@ -100,6 +100,10 @@ PROGRAMS = [
     # And the first program to use the graphics card: a channel of its
     # own, memory both sides see, and numbers the card writes into it.
     ("gputest", "x86_64-pc-windows-msvc", "gputest.exe", "GPUTEST.EXE"),
+    # And what a program's channel must no longer do: privileged host
+    # methods, the kernel's old fence page, the shared graphics context,
+    # and memory freed under work still in flight - each one tried.
+    ("gpusafe", "x86_64-pc-windows-msvc", "gpusafe.exe", "GPUSAFE.EXE"),
     # And the first to draw with it: a triangle into its own memory,
     # read back, then shown in a window.
     ("gputri", "x86_64-pc-windows-msvc", "gputri.exe", "GPUTRI.EXE"),

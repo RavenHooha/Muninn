@@ -7091,6 +7091,17 @@ pub(crate) fn desktop_card() -> Option<crate::nvidia::Card> {
     held.as_ref().map(|d| crate::nvidia::Card { regs: d.card.regs, boot0: d.card.boot0 })
 }
 
+/// The copy engine the kernel's own channel runs on: bit 31 set, the
+/// engine type in 30:16, its runlist in 15:0. Zero until the boot found
+/// one whose runlist is not the graphics engine's.
+static KERNEL_COPY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// (engine type, runlist) for the kernel's own channel, once known.
+pub(crate) fn kernel_copy_engine() -> Option<(u32, u32)> {
+    let v = KERNEL_COPY.load(core::sync::atomic::Ordering::Acquire);
+    (v != 0).then_some(((v >> 16) & 0x7fff, v & 0xffff))
+}
+
 /// What the boot learned that every channel needs, once it has: the
 /// usermode region, the method buffer size, and the copy engine's
 /// runlist.
@@ -7734,6 +7745,8 @@ fn what_a_channel_needs_to_know(card: &crate::nvidia::Card, block_at: u64,
     let count = d::devices::count(&table)?;
     crate::println!("    {} engine(s) on this card:", count);
     let mut copy0 = None;
+    let mut graphics = None;
+    let mut copies: Vec<(u32, u32)> = Vec::new();
     for n in 0..count {
         let kind = d::devices::data(&table, n, d::devices::RM_ENGINE_TYPE)
             .unwrap_or(0);
@@ -7745,6 +7758,27 @@ fn what_a_channel_needs_to_know(card: &crate::nvidia::Card, block_at: u64,
         if kind == crate::gsp::alloc::ENGINE_COPY0 && copy0.is_none() {
             copy0 = Some(runlist);
         }
+        if kind == 1 && graphics.is_none() {
+            graphics = Some(runlist);
+        }
+        // NV2080_ENGINE_TYPE_COPY0..COPY9 are 9..18.
+        if (9..=18).contains(&kind) {
+            copies.push((kind, runlist));
+        }
+    }
+    // The kernel's own channel - TLB invalidates for every program's
+    // address space - goes on a copy engine whose runlist is not the
+    // graphics one, so it never waits behind a program's draws or
+    // takes the 3D engine's time.
+    match (graphics, copies.iter().find(|c| Some(c.1) != graphics)) {
+        (Some(_), Some(&(kind, runlist))) => {
+            crate::println!("    the kernel's own channel will use copy engine type {} \
+                on runlist {}, away from the graphics runlist", kind, runlist);
+            KERNEL_COPY.store(0x8000_0000 | (kind << 16) | runlist,
+                              core::sync::atomic::Ordering::Release);
+        }
+        _ => crate::println!("    no copy engine off the graphics runlist, so no \
+            channel of the kernel's own - programs will get no card"),
     }
     let Some(runlist) = copy0 else {
         crate::println!("    but no copy engine is in the table, and that is \
@@ -12679,6 +12713,9 @@ pub fn desktop_shutdown() {
     if DESKTOP.lock().is_none() {
         return;
     }
+    // The kernel's own channel first, while the firmware conversation
+    // is still there to free it through.
+    crate::gpu::shut_down();
     // Whoever typed poweroff - a session shell included - reports to
     // the console from here on: the canvases are about to stop being
     // presented, and the teardown's account belongs on the glass.
@@ -13476,6 +13513,8 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
         method_bytes: memory.method_buffer.len as u64,
         engine: channel_engine,
         id: CHANNEL_ID,
+        // The desktop's channel is the kernel's own.
+        privileged: true,
     };
     let mut params = [0u8; channel::BYTES];
     let Some(n) = channel::build(&mut params, &setup) else {
@@ -13487,7 +13526,7 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
         CHANNEL, alloc::AMPERE_CHANNEL_GPFIFO_A, alloc::OUR_DEVICE);
     crate::println!("      ring at {:#x} in the card's address space, {} \
         entries, flags {:#010x} for channel {}", ring_va,
-        shared_page::RING_ENTRIES, channel::flags_for(CHANNEL_ID), CHANNEL_ID);
+        shared_page::RING_ENTRIES, channel::flags_for(CHANNEL_ID, true), CHANNEL_ID);
     crate::println!("      instance block {:#x} in the card's memory, userd \
         {:#x} and a {} byte method buffer at {:#x} in the host's",
         memory.instance_at, memory.userd.phys, memory.method_buffer.len,
