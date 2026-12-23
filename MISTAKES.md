@@ -2837,3 +2837,32 @@ The pattern: "it is only the user's own program" is a claim about
 everything that program can reach, and the reach was checked in one
 direction - what the kernel gives the program - and not in the other:
 which of the kernel's own decisions read memory the program can write.
+
+## 2026-12-23 — a security test that judged the refusal by its side effect
+
+GPUSAFE, written with the fix above to prove it, said 4 of 7 on its
+first hardware boot: steps 1, 4 and 5 printed WRONG because "the release
+landed". In the same log the firmware had refused all three - MEM_OP
+from the unprivileged channel came back as RC exception 32 (a PBDMA
+method error), and both copy-engine accesses to `CONTEXT_VA` as fault
+records saying FAULT_PRIV_VIOLATION, with nothing copied. The protection
+worked; the test's idea of what a refusal looks like was wrong. It
+judged each step by whether a semaphore release placed after the
+forbidden thing landed, on the theory that a faulted channel stops. It
+does not stop at once: the PBDMA reports a bad method and carries on to
+the next one, and a copy-engine fault arrives after the host has already
+run the release that follows the copy (only a release with
+wait-for-idle - the kernel's own fence - waits for the engine). The
+three steps that happened to pass did so because their faults were in
+the host's own release, which does stop. Nothing on the program's side
+had ever been given the real evidence: the RC events sat unread in the
+firmware's queue until the kernel's next call, and no system call
+exposed them. Now the kernel marks a channel lost when RC names it,
+`STATUS` says why, and GPUSAFE judges each step by the exception and
+fault record it expects, on the page it aimed at - and, for the writes,
+by a witness page that must still be all zeros afterwards. The same
+missing evidence hung VKCOMPUT.EXE for ever when its shader faulted: a
+dead channel's fence never comes, and an infinite wait had nothing else
+to go by. The pattern: a test of "this was refused" has to read the
+thing that does the refusing, not a downstream effect whose timing
+nobody measured.

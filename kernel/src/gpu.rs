@@ -118,7 +118,7 @@
 //! names (`heard_rc`, one atomic store - it runs with the firmware
 //! conversation held and takes no other lock), and the first thing that
 //! looks at the channel afterwards marks it **lost**, with the exception
-//! and, for an MMU fault, the channel's fault record (its type and
+//! and the channel's fault record (its type and
 //! address), and says so in the log once.
 //!
 //! A lost channel's `wait`, `submit`, `acquire` and `present` are refused
@@ -341,9 +341,9 @@ pub struct Channel {
     lost: Option<Lost>,
 }
 
-/// Why a channel was lost: RC_TRIGGERED's exception type, and for an MMU
-/// fault the channel's own fault record - (type, address) - as
-/// `GET_MMU_FAULT_INFO` gave it.
+/// Why a channel was lost: RC_TRIGGERED's exception type, and the
+/// channel's own fault record - (type, address) - as `GET_MMU_FAULT_INFO`
+/// gave it.
 #[derive(Clone, Copy, Debug)]
 pub struct Lost {
     pub exception: u32,
@@ -1001,15 +1001,17 @@ fn say_the_fault_record(slot: usize) {
 
 /// Whether the firmware has taken `ch` down, noticed here the first time
 /// it is asked after the queue's reader heard it: the exception kept,
-/// for an MMU fault the channel's fault record fetched (one firmware
-/// call, once), and one line in the log. Called with `CHANNELS` held,
+/// the channel's fault record fetched (one firmware call, once - for
+/// any exception, since a shader's bad access may come as a GR exception
+/// rather than an MMU fault; a record that is not one says
+/// UNRECOGNIZED_FAULT, type u32::MAX), and one line in the log. Called with `CHANNELS` held,
 /// which is the order `open` takes the two locks in too.
 fn notice_loss(ch: &mut Channel) -> Option<Lost> {
     if ch.lost.is_none() {
         let heard = RC_HEARD[ch.slot].load(Ordering::Acquire);
         if heard != 0 {
             let exception = heard & !HEARD;
-            let record = if exception == RC_MMU_FAULT { fault_record(ch.slot) } else { None };
+            let record = fault_record(ch.slot);
             let whose = if ch.owner == KERNEL {
                 alloc::string::String::from("the kernel's test channel")
             } else {
@@ -1018,9 +1020,7 @@ fn notice_loss(ch: &mut Channel) -> Option<Lost> {
             let fault = match &record {
                 Some((va, kind, name)) =>
                     alloc::format!(", fault record {} (type {}) at {:#x}", name, kind, va),
-                None if exception == RC_MMU_FAULT =>
-                    alloc::string::String::from(", no fault record"),
-                None => alloc::string::String::new(),
+                None => alloc::string::String::from(", no fault record"),
             };
             crate::log_println!("  gpu: {} (slot {}) is lost: exception {} ({}){} - from now on its \
                 waits, submits, acquires and presents are refused at once, and closing it gives \
