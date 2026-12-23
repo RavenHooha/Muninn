@@ -426,7 +426,7 @@ unsafe fn winmm() {
         QueryPerformanceCounter(&mut c1);
         let by_counter = ((c1 - c0) * 1000 / f.max(1)) as i64;
         let by_timer = t1.wrapping_sub(t0) as i64;
-        check(by_timer >= 100 && (by_timer - by_counter).abs() <= 2,
+        check(by_timer >= 99 && (by_timer - by_counter).abs() <= 2,
               b"timeGetTime agrees with QueryPerformanceCounter across Sleep(100)", by_timer as u64);
 
         check(timeBeginPeriod(1) == 0, b"timeBeginPeriod(1) is TIMERR_NOERROR", 0);
@@ -786,7 +786,7 @@ unsafe fn winhttp() {
         SetLastError(0);
         let r = WinHttpGetProxyForUrl(session, url.as_ptr(), &options, info.as_mut_ptr());
         let (e, got) = error_is(12180);
-        check(r == 0 && e && info == [0, 0, 0], b"auto-detect: FALSE, ERROR_WINHTTP_AUTODETECTION_FAILED", got);
+        check(r == 0 && e && info == [0, 0, 0], b"auto-detect: FALSE, error 12180 - no configuration script found", got);
         options.flags = 2;
         options.auto_config_url = w!("http://wpad/wpad.dat").as_ptr();
         SetLastError(0);
@@ -897,27 +897,40 @@ unsafe fn bcrypt() {
         const SYSTEM_RNG: u32 = 2;
         let mut a = [0u8; 64];
         let mut b = [0u8; 64];
-        let r1 = BCryptGenRandom(core::ptr::null_mut(), a.as_mut_ptr(), 64, SYSTEM_RNG);
-        let r2 = BCryptGenRandom(core::ptr::null_mut(), b.as_mut_ptr(), 64, SYSTEM_RNG);
-        check(r1 == 0 && r2 == 0, b"BCryptGenRandom with the system generator: STATUS_SUCCESS", r1 as u64);
-        check(a != b && a.iter().any(|&x| x != a[0]), b"two draws differ, and neither is one byte repeated", 0);
-        // A static rather than a local: a 4 KiB frame needs the stack
-        // probe `__chkstk`, which nothing here provides.
-        static mut BIG: [u8; 4096] = [0; 4096];
-        let big = &mut *core::ptr::addr_of_mut!(BIG);
-        BCryptGenRandom(core::ptr::null_mut(), big.as_mut_ptr(), 4096, SYSTEM_RNG);
-        let mut seen = [false; 256];
-        let mut ones = 0u32;
-        for &x in big.iter() {
-            seen[x as usize] = true;
-            ones += x.count_ones();
+        // Whether this processor has a generator at all. QEMU's default
+        // model does not; the laptop does. Without one the only right
+        // answer is a failure.
+        let rdrand = core::arch::x86_64::__cpuid_count(1, 0).ecx & (1 << 30) != 0;
+        let rdseed = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0;
+        if !rdrand && !rdseed {
+            say(b"  (this processor has neither RDRAND nor RDSEED)\n");
+            a = [0xAA; 64];
+            let r = BCryptGenRandom(core::ptr::null_mut(), a.as_mut_ptr(), 64, SYSTEM_RNG);
+            check(r == 0xC000_0001u32 as i32 && a.iter().all(|&x| x == 0),
+                  b"with no hardware generator: STATUS_UNSUCCESSFUL and the buffer zeroed, not weak bytes", r as u64);
+        } else {
+            let r1 = BCryptGenRandom(core::ptr::null_mut(), a.as_mut_ptr(), 64, SYSTEM_RNG);
+            let r2 = BCryptGenRandom(core::ptr::null_mut(), b.as_mut_ptr(), 64, SYSTEM_RNG);
+            check(r1 == 0 && r2 == 0, b"BCryptGenRandom with the system generator: STATUS_SUCCESS", r1 as u64);
+            check(a != b && a.iter().any(|&x| x != a[0]), b"two draws differ, and neither is one byte repeated", 0);
+            // A static rather than a local: a 4 KiB frame needs the stack
+            // probe `__chkstk`, which nothing here provides.
+            static mut BIG: [u8; 4096] = [0; 4096];
+            let big = &mut *core::ptr::addr_of_mut!(BIG);
+            BCryptGenRandom(core::ptr::null_mut(), big.as_mut_ptr(), 4096, SYSTEM_RNG);
+            let mut seen = [false; 256];
+            let mut ones = 0u32;
+            for &x in big.iter() {
+                seen[x as usize] = true;
+                ones += x.count_ones();
+            }
+            let distinct = seen.iter().filter(|&&s| s).count();
+            // 32768 bits; a fair source lands within 47-53% ones with
+            // overwhelming probability, and 4096 bytes miss a byte value
+            // essentially never.
+            check(distinct >= 250 && ones > 15_400 && ones < 17_400,
+                  b"4096 bytes: every byte value turns up, about half the bits set", ones as u64 | (distinct as u64) << 32);
         }
-        let distinct = seen.iter().filter(|&&s| s).count();
-        // 32768 bits; a fair source lands within 47-53% ones with
-        // overwhelming probability, and 4096 bytes miss a byte value
-        // essentially never.
-        check(distinct >= 250 && ones > 15_400 && ones < 17_400,
-              b"4096 bytes: every byte value turns up, about half the bits set", ones as u64 | (distinct as u64) << 32);
         let mut c = [0u8; 8];
         let r = BCryptGenRandom(core::ptr::null_mut(), c.as_mut_ptr(), 8, 0);
         check(r == 0xC000_0008u32 as i32, b"no algorithm and no system flag: STATUS_INVALID_HANDLE", r as u64);

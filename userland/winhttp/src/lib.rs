@@ -172,10 +172,10 @@ pub unsafe extern "system" fn WinHttpGetProxyForUrl(
     if url.is_null() || options.is_null() || info.is_null() {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    unsafe {
-        (&raw mut (*info).access_type).write_unaligned(0);
-        (&raw mut (*info).proxy).write_unaligned(core::ptr::null_mut());
-        (&raw mut (*info).proxy_bypass).write_unaligned(core::ptr::null_mut());
+    // All 24 bytes, the padding after the access type included, so the
+    // caller's structure reads back as zero whichever way it is read.
+    for i in 0..3 {
+        unsafe { (info as *mut u64).add(i).write_unaligned(0) };
     }
     let flags = unsafe { (&raw const (*options).flags).read_unaligned() };
     let script = unsafe { (&raw const (*options).auto_config_url).read_unaligned() };

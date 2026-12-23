@@ -18,9 +18,12 @@
 //!
 //! There is no third source. The kernel has none either - it uses these
 //! same instructions - so a processor with neither, or one that keeps
-//! refusing, gets STATUS_UNSUCCESSFUL and a buffer put back to zeros,
+//! refusing, gets STATUS_UNSUCCESSFUL and the whole buffer set to zeros,
 //! never bytes that look random and are not. A half-filled key is worse
-//! than none, because it looks like a key.
+//! than none, because it looks like a key. That includes the emulator:
+//! QEMU's default processor model does not offer `RDRAND` (the kernel
+//! logs "random from neither" there), so in QEMU this always fails, and
+//! says so.
 //!
 //! One check on the hardware's word: all ones is refused and drawn
 //! again. Some AMD processors returned exactly that from `RDRAND` after
@@ -162,9 +165,9 @@ pub unsafe extern "system" fn BCryptGenRandom(
     let mut at = 0usize;
     while at < n {
         let Some(w) = word() else {
-            // Back to zeros: nothing that looks like random bytes and
-            // is only partly so.
-            for i in 0..at {
+            // All of it to zeros: nothing that looks like random bytes
+            // and is only partly so, and nothing left over from before.
+            for i in 0..n {
                 unsafe { buffer.add(i).write_volatile(0) };
             }
             return STATUS_UNSUCCESSFUL;
