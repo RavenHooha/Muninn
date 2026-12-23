@@ -400,6 +400,9 @@ pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, S
             op::NAME | op::MEMBER_NAME | op::SOURCE | op::SOURCE_EXTENSION | op::STRING
             | op::LINE | op::NO_LINE | op::EXT_INST_IMPORT | op::MEMORY_MODEL
             | op::CAPABILITY | op::MODULE_PROCESSED => {}
+            // OpExtension: what DXVK declares (subgroup uniform control flow
+            // and the like) are hints or are refused where they are used.
+            10 => {}
             other => return Err(format!("module-level opcode {other} is not read yet")),
         }
     }
