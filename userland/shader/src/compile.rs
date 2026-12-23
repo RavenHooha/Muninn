@@ -332,6 +332,12 @@ impl Lower<'_> {
             (spirv::STORAGE_INPUT, Some(42), _) if self.stage == Stage::Vertex => {
                 Ok(Place::Input { addr: VERTEX_ID, comps: 1, flat: false, linear: false })
             }
+            // The pixel's position: x, y and z in the window, w the
+            // reciprocal of clip w - all four screen-linear reads of
+            // the position attributes, as NAK loads them.
+            (spirv::STORAGE_INPUT, Some(15), _) if self.stage == Stage::Fragment => {
+                Ok(Place::Input { addr: POSITION, comps: 4, flat: false, linear: true })
+            }
             (spirv::STORAGE_INPUT, None, Some(loc)) => Ok(Place::Input {
                 addr: addr(loc), comps, flat: d.flat, linear: d.no_perspective,
             }),
@@ -564,6 +570,28 @@ impl Lower<'_> {
         const NMIN: u32 = 79;
         const NMAX: u32 = 80;
         const NCLAMP: u32 = 81;
+        const POW: u32 = 26;
+        const MATRIX_INVERSE: u32 = 34;
+        const UMIN: u32 = 38;
+        const SMIN: u32 = 39;
+        const UMAX: u32 = 41;
+        const SMAX: u32 = 42;
+        const FMIX: u32 = 46;
+        // A matrix inverse is of the whole matrix, not component by
+        // component. Only a constant one is compiled: it is worked out
+        // here, in double precision, and becomes constants.
+        if inst == MATRIX_INVERSE {
+            let m = args.first().ok_or("a matrix inverse of nothing")?;
+            let k: Option<Vec<f64>> = m.iter().map(|v| match v {
+                Val::Imm(b) => Some(f32::from_bits(*b) as f64),
+                _ => None,
+            }).collect();
+            let Some(k) = k else {
+                return Err("a matrix inverse of a matrix that is not constant is not compiled yet".into());
+            };
+            let inv = invert(&k).ok_or("a matrix inverse of a matrix that has none")?;
+            return Ok(inv.into_iter().map(|x| Val::Imm((x as f32).to_bits())).collect());
+        }
         let n = args.first().map(|a| a.len()).unwrap_or(0);
         let arg = |k: usize, i: usize| -> Result<Val, String> {
             let a = args.get(k).ok_or("an extended instruction with too few operands")?;
@@ -592,6 +620,36 @@ impl Lower<'_> {
                 FMAX | NMAX => {
                     let b = arg(1, i)?;
                     self.min_max(x, b, true)
+                }
+                // x^y as 2^(y log2 x), as NAK does: undefined for x < 0,
+                // as SPIR-V leaves it.
+                POW => {
+                    let y = arg(1, i)?;
+                    // Not folded when constant: there is no exact pow
+                    // here without std, and the card's answer is the one
+                    // a run would give.
+                    let l = self.mufu(MuFu::Log2, x);
+                    let t = self.mul(l, y);
+                    self.mufu(MuFu::Exp2, t)
+                }
+                // x + (y - x) a.
+                FMIX => {
+                    let (y, t) = (arg(1, i)?, arg(2, i)?);
+                    let diff = self.add(y, neg(x));
+                    self.fma(diff, t, x)
+                }
+                // Integer minimum and maximum: only of constants yet.
+                UMIN | SMIN | UMAX | SMAX => {
+                    let y = arg(1, i)?;
+                    let (Val::Imm(p), Val::Imm(q)) = (x, y) else {
+                        return Err(format!("GLSL.std.450 instruction {inst} of a value that is not constant is not compiled yet"));
+                    };
+                    Val::Imm(match inst {
+                        UMIN => p.min(q),
+                        UMAX => p.max(q),
+                        SMIN => (p as i32).min(q as i32) as u32,
+                        _ => (p as i32).max(q as i32) as u32,
+                    })
                 }
                 FCLAMP | NCLAMP => {
                     let (lo, hi) = (arg(1, i)?, arg(2, i)?);
@@ -1104,7 +1162,16 @@ impl Lower<'_> {
                         let y = match (y, inst.opcode == op::I_SUB) {
                             (Val::Imm(k), true) => Val::Imm(k.wrapping_neg()),
                             (y, false) => y,
-                            _ => return Err("an integer subtraction of a non-constant".into()),
+                            // x - y as y * -1 + x: one IMAD, its
+                            // immediate the -1, so x in a register.
+                            (y, true) => {
+                                let yr = self.int_reg(y);
+                                let xr = self.int_reg(x);
+                                let d = self.value();
+                                self.ir.push(Ir::IMad { dst: d, a: Val::V(yr), b: Val::Imm(u32::MAX), c: Val::V(xr) });
+                                out.push(Val::V(d));
+                                continue;
+                            }
                         };
                         out.push(match (x, y) {
                             (Val::Imm(p), Val::Imm(q)) => Val::Imm(p.wrapping_add(q)),
@@ -3058,10 +3125,18 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
             }
         }
         Stage::Fragment => {
-            h.set_system_values_in_ab(0x8000_0000);
+            // Position w always (perspective inputs divide by it); the
+            // system values below the generic inputs by bit, one a word
+            // (x at 0x70 is bit 28), as NAK sets them.
+            let mut ab = 0x8000_0000u32;
             for (addr, imap) in &l.inputs {
-                h.set_pixel_input(((addr - GENERIC) / 4) as usize, *imap);
+                if *addr < GENERIC {
+                    ab |= 1 << (addr / 4);
+                } else {
+                    h.set_pixel_input(((addr - GENERIC) / 4) as usize, *imap);
+                }
             }
+            h.set_system_values_in_ab(ab);
             let mut targets = 0u32;
             for r in l.outputs.keys() {
                 targets |= 1 << r;
@@ -3078,4 +3153,68 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         code: crate::encode::encode_all(&instrs),
         registers: (a.highest as u32 + 1).max(24),
     })
+}
+
+/// The inverse of a square matrix of 2, 3 or 4 columns, column by
+/// column as SPIR-V lays it out, by Gauss-Jordan elimination with
+/// partial pivoting. None if it has no inverse.
+fn invert(m: &[f64]) -> Option<Vec<f64>> {
+    let n = match m.len() { 4 => 2, 9 => 3, 16 => 4, _ => return None };
+    // a[r][c], from column-major m.
+    let mut a = vec![vec![0.0f64; 2 * n]; n];
+    for r in 0..n {
+        for c in 0..n {
+            a[r][c] = m[c * n + r];
+        }
+        a[r][n + r] = 1.0;
+    }
+    for c in 0..n {
+        let abs = |v: f64| if v < 0.0 { -v } else { v };
+        let p = (c..n).max_by(|&x, &y| abs(a[x][c]).partial_cmp(&abs(a[y][c])).unwrap_or(core::cmp::Ordering::Equal))?;
+        if abs(a[p][c]) < 1e-30 {
+            return None;
+        }
+        a.swap(c, p);
+        let d = a[c][c];
+        for v in a[c].iter_mut() {
+            *v /= d;
+        }
+        for r in 0..n {
+            if r != c {
+                let f = a[r][c];
+                if f != 0.0 {
+                    for k in 0..2 * n {
+                        a[r][k] -= f * a[c][k];
+                    }
+                }
+            }
+        }
+    }
+    let mut out = vec![0.0; n * n];
+    for c in 0..n {
+        for r in 0..n {
+            out[c * n + r] = a[r][n + c];
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod invert_tests {
+    use super::invert;
+
+    #[test]
+    fn a_matrix_times_its_inverse_is_the_identity() {
+        // Column-major 3x3, not symmetric, needing a pivot (a zero first).
+        let m = [0.0, 2.0, 1.0, 1.0, 0.0, 3.0, 4.0, 1.0, 0.0];
+        let inv = invert(&m).unwrap();
+        for r in 0..3 {
+            for c in 0..3 {
+                let v: f64 = (0..3).map(|k| m[k * 3 + r] * inv[c * 3 + k]).sum();
+                let want = if r == c { 1.0 } else { 0.0 };
+                assert!((v - want).abs() < 1e-12, "({r},{c}) = {v}");
+            }
+        }
+        assert!(invert(&[1.0, 2.0, 2.0, 4.0]).is_none());
+    }
 }
