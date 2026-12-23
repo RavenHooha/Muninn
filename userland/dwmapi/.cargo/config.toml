@@ -1,0 +1,15 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # Nothing from a C runtime. This library imports only user32, for
+    # whether a window is one and its rectangle.
+    "-C", "link-arg=/NODEFAULTLIB",
+    "-C", "link-arg=/ENTRY:DllMain",
+    # Identical functions are not merged. The default folds them, which
+    # saves bytes and reports a crash in whichever name the linker kept -
+    # two functions that compiled to the same few instructions would be
+    # one address, and a fault would name a function nothing had called.
+    "-C", "link-arg=/OPT:NOICF",
+]

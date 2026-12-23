@@ -2227,6 +2227,22 @@ fn stand_in_for(lower: &str) -> Option<alloc::string::String> {
     if crt && !lower.starts_with("msvcrt") {
         return Some(alloc::string::String::from("msvcrt.dll"));
     }
+    // API sets that are not the kernel32 split, sent where Windows' own
+    // API set schema sends them. The Windows Runtime's core, string and
+    // error sets are combase.dll's (Unity imports HSTRINGs and
+    // `RoInitialize` through them), and shcore's scaling set is
+    // shcore.dll's. Checked before the `api-ms-win-core` rule in
+    // `gather_libraries_with` would hand them to the shim, which has
+    // none of these functions.
+    if lower.starts_with("api-ms-win-core-winrt-l1-")
+        || lower.starts_with("api-ms-win-core-winrt-string-l1-")
+        || lower.starts_with("api-ms-win-core-winrt-error-l1-")
+    {
+        return Some(alloc::string::String::from("combase.dll"));
+    }
+    if lower.starts_with("api-ms-win-shcore-scaling-l1-") {
+        return Some(alloc::string::String::from("shcore.dll"));
+    }
     None
 }
 
@@ -2276,9 +2292,12 @@ pub fn gather_libraries_with(
         // `RtlNtStatusToDosError` have been in there from the start.
         // `__C_specific_handler` is the one that made it matter: the
         // compiler names ntdll for it in every `__try` it emits.
-        if lower.starts_with("kernel32")
+        // Except the `api-ms-win-core` sets that belong to a library of
+        // their own (the WinRT ones, combase's): `stand_in_for` names it.
+        if (lower.starts_with("kernel32")
             || lower.starts_with("ntdll")
-            || lower.starts_with("api-ms-win-core")
+            || lower.starts_with("api-ms-win-core"))
+            && stand_in_for(&lower).is_none()
         {
             continue;
         }
