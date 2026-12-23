@@ -102,6 +102,10 @@ fn durable<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> O
 /// by letting go between them; file operations still do not interleave
 /// with each other, because the volume table's lock is held around
 /// each of them.
+///
+/// Letting go did not give the mouse its turn, though (MISTAKES.md,
+/// 2026-12-23): what does is each block serving the input devices
+/// before it lets go - `usb::serve_input`.
 struct OneBlockAtATime {
     stick: usize,
 }
@@ -112,7 +116,14 @@ impl OneBlockAtATime {
         let stack = stacks.get_mut(self.stick)?;
         let s = stack.disk.as_mut()?;
         let mut shim = crate::msc::UsbDisk { c: &mut stack.c, s };
-        Some(f(&mut shim))
+        let done = f(&mut shim);
+        // Letting go between blocks was not enough: the desktop tries
+        // for this lock once every few milliseconds and the next block
+        // takes it back within a microsecond. So the block that holds
+        // it serves the keyboard and mouse on its way out, and the
+        // desktop reads what was taken without needing the lock.
+        crate::usb::serve_input(&mut stacks);
+        Some(done)
     }
 }
 

@@ -12041,6 +12041,11 @@ fn the_resident_desktop(rig: &mut Rig) {
     let (mut st_frames, mut st_compose, mut st_compose_max, mut st_vblank,
          mut st_naps, mut st_bytes) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut st_copies = 0u64;
+    // Polls of the pointer, and how many of them reached nobody - the
+    // USB stack busy and no disk block serving it either. Said with the
+    // frame stats: a pointer that froze while a program wrote files
+    // shows here as a large share, which the log could not say before.
+    let (mut st_polls, mut st_unreached) = (0u64, 0u64);
     let mut beat_phase = false;
     while DESKTOP_RUN.load(Ordering::Acquire) {
         step(1);
@@ -12073,6 +12078,12 @@ fn the_resident_desktop(rig: &mut Rig) {
         step(2);
         let report = rig.cursor();
         step(3);
+        if rig.mouse {
+            st_polls += 1;
+            if report.is_none() {
+                st_unreached += 1;
+            }
+        }
         if rig.mouse {
             match (report.is_some(), starved_since) {
                 (true, _) => starved_since = None,
@@ -12545,13 +12556,15 @@ fn the_resident_desktop(rig: &mut Rig) {
             let secs = crate::time::ms_since(stat_at).max(1);
             crate::log_println!("  desktop: {} frames in {} ms on core {}; composing {} us \
                 average, {} us at most; {} us waiting for vblank and presenting; {} MB \
-                copied in {} copies; {} naps", st_frames, secs, crate::percpu::core_index(),
+                copied in {} copies; {} naps; the pointer unreached in {} of {} polls",
+                st_frames, secs, crate::percpu::core_index(),
                 st_compose / st_frames, st_compose_max, st_vblank / st_frames,
-                st_bytes >> 20, st_copies, st_naps);
+                st_bytes >> 20, st_copies, st_naps, st_unreached, st_polls);
             stat_at = crate::time::cycles();
             (st_frames, st_compose, st_compose_max, st_vblank, st_naps, st_bytes) =
                 (0, 0, 0, 0, 0, 0);
             st_copies = 0;
+            (st_polls, st_unreached) = (0, 0);
         }
     }
 }
