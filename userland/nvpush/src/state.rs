@@ -564,7 +564,7 @@ impl Recorder<'_> {
         let (s, out) = (&mut *self.shadow, &mut *self.out);
         s.object(out, class_engine);
         s.always(out, draw::INVALIDATE_TEXTURE_DATA_CACHE, &[0]);
-        s.always(out, draw::INVALIDATE_SHADER_CACHES_NO_WFI, &[draw::INVALIDATE_CONSTANT]);
+        s.always(out, draw::INVALIDATE_SHADER_CACHES_NO_WFI, &[draw::INVALIDATE_INSTRUCTION_AND_CONSTANT]);
     }
 }
 

@@ -676,6 +676,15 @@ pub mod gpfifo {
         /// read fresh (clc797.h).
         pub const INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x0da4;
         pub const INVALIDATE_CONSTANT: u32 = 1 << 12;
+        /// Bit 0, the instruction cache, with the constant cache: every
+        /// program's code lands at the same card addresses in its own
+        /// space, and a compute grid's code sits where the next
+        /// program's vertex shader header goes. A D3D11 program run
+        /// after a compute program faulted with 'Illegal Instruction
+        /// Encoding' (2026-12-23); graphics never dropped the instruction
+        /// cache - only a QMD did. Now each command buffer starts by
+        /// dropping it.
+        pub const INVALIDATE_INSTRUCTION_AND_CONSTANT: u32 = 1 | (1 << 12);
         pub const SET_SAMPLER_BINDING: u32 = 0x1234;
         pub const SET_CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380;
         /// Words written into the selected constant buffer from the
@@ -1215,7 +1224,7 @@ t.blend.emit(&mut m);
                 header(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 1, GR_SUBCHANNEL),
                 0,
                 header(INVALIDATE_SHADER_CACHES_NO_WFI, 1, GR_SUBCHANNEL),
-                INVALIDATE_CONSTANT,
+                INVALIDATE_INSTRUCTION_AND_CONSTANT,
             ]
         }
 
@@ -1226,7 +1235,7 @@ t.blend.emit(&mut m);
                 header(INVALIDATE_TEXTURE_DATA_CACHE, 1, GR_SUBCHANNEL),
                 0,
                 header(INVALIDATE_SHADER_CACHES_NO_WFI, 1, GR_SUBCHANNEL),
-                INVALIDATE_CONSTANT,
+                INVALIDATE_INSTRUCTION_AND_CONSTANT,
             ]
         }
 
