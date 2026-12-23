@@ -50,6 +50,48 @@ fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) 
     compile_full(module, layout, spec, false).map(|(code, registers, _)| (code, registers))
 }
 
+/// Shaders compiled so far: each one's dump number.
+static DUMPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A compiled shader said whole in the log, so what the card ran can be
+/// disassembled and the compile repeated on the build machine: the
+/// layout's bindings (set, binding, descriptor type, offset in the set),
+/// its uniform and dynamic storage buffers, the specialization
+/// constants, the SPIR-V as given and the code as made (header first
+/// for a graphics stage), each as hex lines. A D3D11 program's shaders
+/// are made by DXVK at run time for this driver's features, so no
+/// capture from elsewhere is the shader the card ran (2026-12-23: an
+/// illegal instruction in D3DTEST that no captured shader reproduced).
+fn dump(n: u32, module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], code: &[u8]) {
+    let mut sets = alloc::string::String::new();
+    for (s, shape) in layout.sets.iter().enumerate() {
+        for slot in &shape.slots {
+            sets.push_str(&alloc::format!(" {s}.{}:{}x{}@{}", slot.binding, slot.kind.as_raw(), slot.count, slot.offset));
+        }
+    }
+    let ub: Vec<alloc::string::String> = layout.buffers.iter()
+        .map(|b| alloc::format!("{}.{}->{}+{}", b.set, b.binding, b.first, b.count)).collect();
+    let ds: Vec<alloc::string::String> = layout.dynamic_storage.iter()
+        .map(|b| alloc::format!("{}.{}->{}+{}", b.set, b.binding, b.first, b.count)).collect();
+    let sp: Vec<alloc::string::String> = spec.iter().map(|(id, v)| alloc::format!("{id}={v:#x}")).collect();
+    log!("vulkan: dump {n} layout:{sets} | uniform {} | dynamic {} | spec {}",
+         ub.join(" "), ds.join(" "), sp.join(" "));
+    let hex = |tag: &str, bytes: &[u8]| {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        for (k, chunk) in bytes.chunks(64).enumerate() {
+            let mut line = alloc::string::String::with_capacity(160);
+            for b in chunk {
+                line.push(DIGITS[(b >> 4) as usize] as char);
+                line.push(DIGITS[(b & 15) as usize] as char);
+            }
+            log!("vulkan: dump {n} {tag} {k:04} {line}");
+        }
+    };
+    let spirv: Vec<u8> = module.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    hex("spirv", &spirv);
+    hex("code", code);
+}
+
 /// The constant buffers a QMD binds.
 pub const COMPUTE_SLOTS: usize = 8;
 
@@ -94,9 +136,12 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     };
     let why = match shader::compile_specialized(&module.spirv, &bind, spec) {
         Ok(c) => {
-            log!("vulkan: compiled a {:?} shader: {} instructions, {} registers",
+            let n = DUMPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            log!("vulkan: compiled a {:?} shader: {} instructions, {} registers (dump {n})",
                  c.stage, c.code.len() / 4, c.registers);
-            return Ok((c.bytes(), c.registers, c.compute));
+            let bytes = c.bytes();
+            dump(n, module, layout, spec, &bytes);
+            return Ok((bytes, c.registers, c.compute));
         }
         Err(why) => why,
     };
@@ -537,6 +582,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
         let spec = specialization(unsafe { stage.p_specialization_info.as_ref() });
         let (code, registers) = compile(&module, layout, &spec)?;
         let Some(va) = dev.place_code(&code) else { return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) };
+        log!("vulkan: stage {:#x}'s code ({} bytes) at {:#x}", stage.stage.as_raw(), code.len(), va);
         let shader = (va, registers, shaders::prefetch(code.len()));
         if stage.stage == vk::ShaderStageFlags::VERTEX {
             draw_params = reads_draw_params(&module.spirv);
