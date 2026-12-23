@@ -22,4 +22,4 @@ pub mod encode;
 pub mod sph;
 pub mod spirv;
 
-pub use compile::{compile, compile_specialized, compile_with, Bindings, Compiled, Kind};
+pub use compile::{compile, compile_specialized, compile_with, Bindings, Compiled, ComputeInfo, Kind, NUM_WORKGROUPS_AT};

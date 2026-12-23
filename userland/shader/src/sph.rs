@@ -12,6 +12,9 @@
 pub enum Stage {
     Vertex,
     Fragment,
+    /// A compute shader: no header at all - the QMD a dispatch builds
+    /// stands in for it.
+    Compute,
 }
 
 /// How a pixel shader receives one input component.

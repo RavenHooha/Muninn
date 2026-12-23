@@ -54,6 +54,15 @@ fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) 
                 (is_texture_word(slot.kind) && set < 4).then_some(((1 + set) as u8, slot.offset as u16))
             }
             shader::Kind::Push => Some((0, 0)),
+            // A storage buffer's sixteen bytes (address, range) in its
+            // set's memory, the set's constant buffer.
+            shader::Kind::Storage => {
+                let slot = layout.sets.get(set as usize)?.find(binding)?;
+                let storage = slot.kind == vk::DescriptorType::STORAGE_BUFFER
+                    || slot.kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
+                (storage && set < 4).then_some(((1 + set) as u8, slot.offset as u16))
+            }
+            shader::Kind::DynamicOffset => None,
             shader::Kind::Uniform => {
                 let b = layout.buffers.iter().find(|b| b.set == set && b.binding == binding)?;
                 Some(((draw::BUFFER_SLOT as usize + b.first) as u8, 0))

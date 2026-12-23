@@ -1,0 +1,40 @@
+#version 450
+// Four workgroups of 64: each sums its scaled elements in shared memory
+// (a tree, a barrier a level), every thread adds its element atomically,
+// and thread 0 of the grid writes what only it should - including one
+// read and one write past the buffers' ranges, which must come to
+// nothing.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint data[]; } src;
+layout(set = 0, binding = 1, std430) buffer Dst {
+    uint total;
+    uint groups;
+    uint len;
+    uint outside;
+    uint sums[];
+} dst;
+layout(push_constant) uniform Push { uint scale; uint far; } pc;
+shared uint part[64];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint g = gl_GlobalInvocationID.x;
+    uint v = src.data[g];
+    part[t] = v * pc.scale;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            part[t] += part[t + s];
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        dst.sums[gl_WorkGroupID.x] = part[0];
+    }
+    atomicAdd(dst.total, v);
+    if (g == 0u) {
+        dst.groups = gl_NumWorkGroups.x;
+        dst.len = uint(src.data.length());
+        dst.outside = src.data[pc.far];
+        dst.sums[pc.far] = 0x12345678u;
+    }
+}
