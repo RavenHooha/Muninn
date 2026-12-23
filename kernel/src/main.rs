@@ -58,6 +58,9 @@ pub mod e1000;
 pub mod elf;
 pub mod exec;
 mod fat;
+mod gpt;
+mod ntfs;
+mod dllpath;
 pub mod gdt;
 pub mod gpuvm;
 pub mod gsp;
@@ -1432,6 +1435,14 @@ fn devices(
     if c.create_io_queue(mapper, frames, signalling.map(|(_, entry)| entry)).is_none() {
         println!("  could not create an I/O queue.");
         return None;
+    }
+
+    // Before anything can write: a namespace holding a partition table
+    // belongs to an operating system (on the laptop, Windows), and from
+    // here on the driver refuses every write to it.
+    c.fence_partitioned();
+    for ns in c.namespaces().iter().skip(1) {
+        println!("  namespace {}: {} blocks of {} bytes", ns.nsid, ns.max_lba, ns.block_size);
     }
 
     // Write a sentence to a block and read it back from the disk. The
@@ -7116,7 +7127,7 @@ fn a_large_file() {
                       "the file would not open");
         return;
     };
-    let expected = crate::vfs::size(handle).unwrap_or(0);
+    let expected = crate::vfs::size(handle).unwrap_or(0) as usize;
     crate::vfs::close(handle);
     if expected == 0 {
         check::record("a large file streams through a pipe", false,

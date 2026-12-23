@@ -587,6 +587,41 @@ mod tests {
         scenario(&fs, &mut dev).unwrap();
     }
 
+    /// Positional reads through the cluster runs give the same bytes as
+    /// reading the whole file, at every awkward offset: inside a sector,
+    /// across sectors, across clusters, across a break in the chain.
+    #[test]
+    fn reads_at_an_offset_match_the_whole_file() {
+        let (fs, mut dev) = fresh(1);
+        // Two files written alternately so the chain of the first is in
+        // pieces: a short one in between keeps taking the next cluster.
+        let mut data = Vec::new();
+        let mut x = 12345u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            data.push(x as u8);
+        }
+        fs.create(&mut dev, "A.BIN", &data[..3000]).unwrap();
+        fs.create(&mut dev, "GAP.BIN", b"gap").unwrap();
+        assert!(fs.append(&mut dev, "A.BIN", &data[3000..]));
+        let e = fs.walk(&mut dev, "A.BIN").unwrap();
+        let whole = fs.read_file(&mut dev, &e);
+        assert_eq!(whole, data);
+        let runs = fs.extents(&mut dev, e.cluster, e.size as u64);
+        assert!(!runs.is_empty());
+        for &(at, len) in &[(0usize, 1usize), (1, 511), (511, 2), (500, 1100), (2999, 2), (4095, 4097),
+                            (0, 20_000), (19_999, 1), (12_345, 6_789)] {
+            let mut buf = vec![0u8; len];
+            assert!(fs.read_extents(&mut dev, &runs, at as u64, &mut buf), "read at {at}+{len}");
+            assert_eq!(&buf[..], &data[at..at + len], "bytes at {at}+{len}");
+        }
+        // Past the end of the runs is refused, not zero-filled.
+        let mut buf = vec![0u8; 4096];
+        assert!(!fs.read_extents(&mut dev, &runs, 19_000, &mut buf));
+    }
+
     #[test]
     fn cluster_count_excludes_table_slack() {
         let (fs, _) = fresh(8);

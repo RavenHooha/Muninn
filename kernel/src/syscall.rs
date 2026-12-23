@@ -309,6 +309,20 @@ pub const SYS_ADDRESS: u64 = 60;
 /// `ResumeThread`. `u64::MAX` names the calling thread. Only a thread of
 /// the caller's own process; anything else is refused.
 pub const SYS_SUSPEND: u64 = 61;
+/// `fileinfo(what, path, len, into)`, about a path:
+///
+/// - `what = 0`: 48 bytes into `into` - FILE_ATTRIBUTE_* bits at 0, flags
+///   at 4 (bit 0 a directory, bit 1 on a read-only volume), the size at
+///   8, then four FILETIMEs: created 16, written 24, accessed 32,
+///   changed 40 (zero where the volume keeps none). REFUSED if nothing
+///   is there.
+/// - `what = 1`: whether the path could be changed - 1 yes, 0 no
+///   because it is on the read-only Windows volume, REFUSED if neither
+///   it nor its directory is anywhere. kernel32 asks this after a write
+///   was refused, to give the reason Windows would give.
+///
+/// Numbered far from the others for the same reason as SYS_ADDRESS.
+pub const SYS_FILEINFO: u64 = 70;
 /// What a non-blocking receive returns when there is nothing yet.
 pub const WOULD_BLOCK: u64 = u64::MAX - 1;
 
@@ -486,7 +500,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_NETINFO => "netinfo", SYS_REGISTRY => "registry", SYS_MOUSE => "mouse",
         SYS_LIBRARY => "library", SYS_LOG => "log", SYS_SOCKREADY => "sockready",
         SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_ADDRESS => "address",
-        SYS_SUSPEND => "suspend",
+        SYS_SUSPEND => "suspend", SYS_FILEINFO => "fileinfo",
         _ => "an unknown call",
     }
 }
@@ -825,6 +839,7 @@ fn serve(r: &mut Regs) {
                 .map_or(REFUSED, |h| h.as_u64())
         },
         SYS_SUSPEND => suspend_call(r.rdi, r.rsi != 0),
+        SYS_FILEINFO => file_info(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_JOINED => {
             if crate::thread::finished(crate::thread::Handle::from_u64(r.rdi)) { 1 } else { 0 }
         }
@@ -1700,7 +1715,9 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
 }
 
 fn user_text(at: u64, len: u64) -> Option<alloc::string::String> {
-    if len == 0 || len > 260 || !crate::user::readable(at, len) {
+    // Long enough for a library asked for by full path, deep in a game's
+    // folder; names alone are far shorter.
+    if len == 0 || len > 4096 || !crate::user::readable(at, len) {
         return None;
     }
     let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) };
@@ -1726,6 +1743,26 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
         // By ordinal: `GetProcAddress` handed a number where the name
         // would be.
         3 => crate::user::export_by_ordinal(a, b as u32).unwrap_or(0),
+        // `SetDllDirectoryW`: a kernel path, or nothing (b = 0) for none.
+        5 => {
+            if b == 0 {
+                crate::dllpath::set_directory(None) as u64
+            } else {
+                match user_text(a, b) {
+                    Some(dir) => crate::dllpath::set_directory(Some(&dir)) as u64,
+                    None => 0,
+                }
+            }
+        }
+        // `GetDllDirectoryW`: the kernel path into `a` (room `b`), and
+        // its length; zero when none is set or it would not fit.
+        6 => match crate::dllpath::directory() {
+            Some(dir) if dir.len() as u64 <= b && crate::user::writable(a, dir.len() as u64) => {
+                unsafe { core::ptr::copy_nonoverlapping(dir.as_ptr(), a as *mut u8, dir.len()) };
+                dir.len() as u64
+            }
+            _ => 0,
+        },
         _ => 0,
     }
 }
@@ -1932,7 +1969,11 @@ fn open(ptr: u64, len: u64) -> u64 {
 /// two have different values. A short read is not an error either: it
 /// means the file ended inside the buffer.
 fn read(handle: u64, into: u64, len: u64) -> u64 {
-    const MAX: u64 = 64 * 1024;
+    // Four megabytes a call. It was sixty-four kilobytes when a read was
+    // a copy out of a file held whole; reads now come through the block
+    // cache and the disk, and a program reading a large file in large
+    // pieces should not have to make sixty-four calls for each of them.
+    const MAX: u64 = 4 * 1024 * 1024;
     if len == 0 || len > MAX {
         return REFUSED;
     }
@@ -1944,6 +1985,45 @@ fn read(handle: u64, into: u64, len: u64) -> u64 {
     }
     let buf = unsafe { core::slice::from_raw_parts_mut(into as *mut u8, len as usize) };
     crate::vfs::read_handle(handle, buf).map_or(REFUSED, |n| n as u64)
+}
+
+/// `SYS_FILEINFO`.
+fn file_info(what: u64, path: u64, len: u64, into: u64) -> u64 {
+    let Some(name) = name_from_user(path, len) else { return REFUSED };
+    match what {
+        0 => {
+            if !crate::user::writable(into, 48) {
+                return REFUSED;
+            }
+            let mut out = [0u8; 48];
+            if let Some(a) = crate::vfs::windows_attr_if_windows(&name) {
+                // Read-only as well as whatever Windows says, because on
+                // this volume it is.
+                let flags = a.directory as u32 | 2;
+                out[0..4].copy_from_slice(&(a.attributes | 0x01).to_le_bytes());
+                out[4..8].copy_from_slice(&flags.to_le_bytes());
+                out[8..16].copy_from_slice(&a.size.to_le_bytes());
+                out[16..24].copy_from_slice(&a.created.to_le_bytes());
+                out[24..32].copy_from_slice(&a.modified.to_le_bytes());
+                out[32..40].copy_from_slice(&a.accessed.to_le_bytes());
+                out[40..48].copy_from_slice(&a.changed.to_le_bytes());
+            } else {
+                let Some((directory, size)) = crate::vfs::stat_size(&name) else { return REFUSED };
+                let attributes: u32 = if directory { 0x10 } else { 0x80 };
+                out[0..4].copy_from_slice(&attributes.to_le_bytes());
+                out[4..8].copy_from_slice(&(directory as u32).to_le_bytes());
+                out[8..16].copy_from_slice(&size.to_le_bytes());
+            }
+            unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), into as *mut u8, 48) };
+            0
+        }
+        1 => match crate::vfs::writable(&name) {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => REFUSED,
+        },
+        _ => REFUSED,
+    }
 }
 
 /// A name from ring 3, checked before it is believed.

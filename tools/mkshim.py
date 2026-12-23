@@ -121,7 +121,7 @@ WANTED = [
     "SetCommBreak", "SetCommState", "SetCommTimeouts", "SetCurrentDirectoryA",
     "SetCurrentDirectoryW", "SetEnvironmentVariableW", "SetStdHandle", "SizeofResource",
     "UnhandledExceptionFilter", "WaitNamedPipeA",
-    "InitializeCriticalSectionEx", "LCMapStringEx", "LocaleNameToLCID", "SetDefaultDllDirectories",
+    "InitializeCriticalSectionEx", "LCMapStringEx", "LocaleNameToLCID", "LoadLibraryW", "SetDllDirectoryW", "SetDllDirectoryA", "GetDllDirectoryW", "SetDefaultDllDirectories",
     # The locks and waitable objects DXVK uses, 2026-12-22 (sync.rs).
     "InitializeSRWLock", "TryAcquireSRWLockExclusive",
     "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",

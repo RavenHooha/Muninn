@@ -1749,6 +1749,7 @@ pub unsafe fn release(
     frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
 ) {
     let raw = process as *mut crate::process::Process;
+    crate::dllpath::forget(unsafe { (*raw).id });
     // Its other threads, gone before anything they run on is.
     //
     // The thread that started a program is the one that frees it, and
@@ -2325,10 +2326,15 @@ pub fn gather_libraries_with(
         // busybox asks ADVAPI32 for fifteen things and said so fifteen
         // times, which buries the second missing library under the
         // first.
-        let Some(bytes) = crate::vfs::read(&imp.library) else {
+        // Beside the program first, then the system directory - Windows'
+        // order, `dllpath` has the whole of it.
+        let Some((bytes, from)) = crate::dllpath::read_library(&imp.library) else {
             missing_libraries.push(imp.library.clone());
             continue;
         };
+        if from.contains(['\\', '/']) {
+            crate::log_println!("  {} from {}", imp.library, from);
+        }
         let image = match crate::pe::parse(&bytes) {
             Ok(i) => i,
             Err(why) => {
@@ -2566,6 +2572,8 @@ pub fn load_library_now(asked: &str) -> Option<u64> {
     if let Some(base) = library_named(asked) {
         return Some(base);
     }
+    // By full path: that file, and its imports looked for beside it.
+    let _search = asked.contains(['\\', '/']).then(|| crate::dllpath::loading_from(asked));
     let process = crate::process::current()?;
     let name = library_file_name(asked);
     let already: alloc::vec::Vec<alloc::string::String> = {
@@ -3394,6 +3402,8 @@ unsafe fn spawn_process_on(
     core: Option<usize>,
 ) -> Option<crate::thread::Handle> {
     let bytes = crate::vfs::read(name)?;
+    // Its libraries are looked for beside it first.
+    let _search = crate::dllpath::laying_out(name);
 
     // Which loader, decided by what the file actually is rather than by
     // its name. A program asking to run something is not required to
@@ -3457,6 +3467,7 @@ unsafe fn spawn_process_on(
 
     unsafe {
         let p = process as *mut crate::process::Process;
+        crate::dllpath::adopt((*p).id, name);
         (*p).command_line = alloc::string::String::from(command_line);
         (*p).std_in = standard[0];
         (*p).std_out = standard[1];

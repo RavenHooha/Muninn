@@ -86,6 +86,9 @@ const SYS_REMOVE: u64 = 15;
 const SYS_MKDIR: u64 = 16;
 const SYS_RENAME: u64 = 17;
 const SYS_APPEND: u64 = 18;
+/// About a path: attributes, size and times, or whether it can be
+/// changed. See the kernel's `SYS_FILEINFO`.
+pub const SYS_FILEINFO: u64 = 70;
 
 const REFUSED: u64 = u64::MAX;
 
@@ -713,7 +716,7 @@ pub extern "win64" fn ReadFile(
     read: *mut u32,
     _overlapped: *mut c_void,
 ) -> i32 {
-    let n = unsafe { call(SYS_READ, handle as u64, buffer as u64, to_read as u64) };
+    let n = read_all(handle, buffer, to_read as u64);
     if n == REFUSED {
         if !read.is_null() {
             unsafe { *read = 0 };
@@ -725,6 +728,31 @@ pub extern "win64" fn ReadFile(
         unsafe { *read = n as u32 };
     }
     1
+}
+
+/// Reads up to `len` bytes, in as many calls as the kernel's limit per
+/// call makes it - Windows reads what was asked for unless the file ends
+/// first, and a program asking for eight megabytes and getting four
+/// would take the rest as the end of the file. The total, or REFUSED if
+/// the first call was.
+fn read_all(handle: Handle, buffer: *mut u8, len: u64) -> u64 {
+    const MOST: u64 = 4 * 1024 * 1024;
+    if len == 0 {
+        return 0;
+    }
+    let mut done = 0u64;
+    while done < len {
+        let ask = (len - done).min(MOST);
+        let n = unsafe { call(SYS_READ, handle as u64, buffer as u64 + done, ask) };
+        if n == REFUSED {
+            return if done == 0 { REFUSED } else { done };
+        }
+        done += n;
+        if n < ask {
+            break;
+        }
+    }
+    done
 }
 
 #[unsafe(no_mangle)]
@@ -836,7 +864,7 @@ pub extern "win64" fn NtReadFile(
                 call(SYS_SEEK, file as u64, want as u64, 0);
             }
         }
-        let n = call(SYS_READ, file as u64, buffer as u64, length as u64);
+        let n = read_all(file, buffer, length as u64);
         if !status_block.is_null() {
             *status_block = 0;
             *status_block.add(1) = if n == REFUSED { 0 } else { n };
@@ -2301,11 +2329,17 @@ pub unsafe extern "win64" fn GetFileSizeEx(handle: Handle, into: *mut i64) -> i3
         if into.is_null() {
             return 0;
         }
-        let low = GetFileSize(handle, core::ptr::null_mut());
-        if low == u32::MAX {
+        // The whole size, not the low half of it: a file over 4 GB
+        // has a size whose low word can be anything, u32::MAX included.
+        let n = match size_of_named(handle) {
+            Some(size) => size,
+            None => call(SYS_SIZE, handle as u64, 0, 0),
+        };
+        if n == REFUSED {
+            set_error(ERROR_INVALID_HANDLE);
             return 0;
         }
-        *into = low as i64;
+        *into = n as i64;
         1
     }
 }

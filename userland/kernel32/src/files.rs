@@ -25,12 +25,15 @@ use crate::{
     call, call_four, heap_alloc, heap_free, set_error, Handle, ERROR_INVALID_HANDLE,
     ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ERROR_SUCCESS,
     GENERIC_WRITE, HANDLE_INVALID, REFUSED, SYS_ENTRY, SYS_MKDIR, SYS_OPEN, SYS_REMOVE,
-    SYS_RENAME, SYS_STAT, SYS_TRUNCATE,
+    SYS_FILEINFO, SYS_RENAME, SYS_STAT, SYS_TRUNCATE,
 };
 
 pub use crate::winpath::ERROR_PATH_NOT_FOUND;
 pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const ERROR_NO_MORE_FILES: u32 = 18;
+/// What Windows says about a change to a volume that cannot be written:
+/// `STATUS_MEDIA_WRITE_PROTECTED` as a Win32 code.
+pub const ERROR_WRITE_PROTECT: u32 = 19;
 pub const ERROR_FILE_EXISTS: u32 = 80;
 pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub const ERROR_INVALID_NAME: u32 = 123;
@@ -179,6 +182,31 @@ fn stat(path: &[u8]) -> Option<(bool, u64)> {
     }
 }
 
+/// Whether a path is on a volume that cannot be written - the laptop's
+/// Windows drive, read-only from here. Asked before a change is tried,
+/// so the program gets Windows' own reason for the refusal rather than
+/// "access denied" or, worse, a handle that fails at the first write.
+fn read_only(path: &KernelPath) -> bool {
+    unsafe { call_four(SYS_FILEINFO, 1, path.at(), path.n(), 0) == 0 }
+}
+
+/// What `SYS_FILEINFO` says about a path: attributes, flags (bit 0 a
+/// directory, bit 1 read-only volume), size, and created, written,
+/// accessed and changed times.
+fn file_info(path: &[u8]) -> Option<(u32, u32, u64, [u64; 4])> {
+    let mut out = [0u8; 48];
+    if unsafe { call_four(SYS_FILEINFO, 0, path.as_ptr() as u64, path.len() as u64, out.as_mut_ptr() as u64) } != 0 {
+        return None;
+    }
+    let u32_at = |at: usize| u32::from_le_bytes([out[at], out[at + 1], out[at + 2], out[at + 3]]);
+    let u64_at = |at: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&out[at..at + 8]);
+        u64::from_le_bytes(b)
+    };
+    Some((u32_at(0), u32_at(4), u64_at(8), [u64_at(16), u64_at(24), u64_at(32), u64_at(40)]))
+}
+
 /// Which of Windows' two "not there" errors a missing path gets: the
 /// file is missing if its directory is there, and the path is if not.
 fn missing(path: &KernelPath) -> u32 {
@@ -265,6 +293,14 @@ pub extern "win64" fn CreateFileW(
 fn open(path: KernelPath, access: u32, disposition: u32) -> Handle {
     let there = stat(path.bytes());
     let for_writing = access & GENERIC_WRITE != 0;
+    // Anything that would change the file - writing it, creating it,
+    // emptying it - on a volume that cannot be changed.
+    let changes = for_writing
+        || matches!((there, disposition), (None, CREATE_NEW | CREATE_ALWAYS | OPEN_ALWAYS))
+        || matches!((there, disposition), (Some(_), CREATE_ALWAYS | TRUNCATE_EXISTING));
+    if changes && read_only(&path) {
+        return fail(ERROR_WRITE_PROTECT, invalid());
+    }
     match (there, disposition) {
         (Some(_), CREATE_NEW) => return fail(ERROR_FILE_EXISTS, invalid()),
         (None, OPEN_EXISTING | TRUNCATE_EXISTING) => return fail(missing(&path), invalid()),
@@ -409,9 +445,8 @@ pub fn size_of_named(handle: Handle) -> Option<u64> {
 // ---- what is there ---------------------------------------------------
 
 fn attributes(path: &KernelPath) -> u32 {
-    match stat(path.bytes()) {
-        Some((true, _)) => FILE_ATTRIBUTE_DIRECTORY,
-        Some((false, _)) => FILE_ATTRIBUTE_NORMAL,
+    match file_info(path.bytes()) {
+        Some((attributes, _, _, _)) => attributes,
         None => fail(missing(path), INVALID_FILE_ATTRIBUTES),
     }
 }
@@ -443,14 +478,19 @@ fn attribute_data(path: &KernelPath, level: u32, into: *mut c_void) -> i32 {
     if level != 0 {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let Some((directory, size)) = stat(path.bytes()) else {
+    let Some((attributes, _, size, times)) = file_info(path.bytes()) else {
         return fail(missing(path), 0);
     };
     if !into.is_null() {
         let p = into as *mut u8;
         unsafe {
             core::ptr::write_bytes(p, 0, 36);
-            (p as *mut u32).write_unaligned(if directory { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL });
+            (p as *mut u32).write_unaligned(attributes);
+            // Created, last accessed, last written: zero on a volume
+            // that keeps none here (FAT, for now), real on NTFS.
+            (p.add(4) as *mut u64).write_unaligned(times[0]);
+            (p.add(12) as *mut u64).write_unaligned(times[2]);
+            (p.add(20) as *mut u64).write_unaligned(times[1]);
             (p.add(28) as *mut u32).write_unaligned((size >> 32) as u32);
             (p.add(32) as *mut u32).write_unaligned(size as u32);
         }
@@ -483,6 +523,9 @@ fn delete(path: &KernelPath) -> i32 {
         // A directory is RemoveDirectory's to delete.
         Some((true, _)) => fail(ERROR_ACCESS_DENIED, 0),
         Some((false, _)) => {
+            if read_only(path) {
+                return fail(ERROR_WRITE_PROTECT, 0);
+            }
             if unsafe { call(SYS_REMOVE, path.at(), path.n(), 0) } == 0 {
                 fail(ERROR_SUCCESS, 1)
             } else {
@@ -515,6 +558,9 @@ fn remove_directory(path: &KernelPath) -> i32 {
         Some((true, _)) => {
             if path.bytes() == b"\\" {
                 return fail(ERROR_ACCESS_DENIED, 0);
+            }
+            if read_only(path) {
+                return fail(ERROR_WRITE_PROTECT, 0);
             }
             // The filesystem refuses a directory with anything in it,
             // which is the one reason left for this to fail.
@@ -549,6 +595,9 @@ fn make_directory(path: &KernelPath) -> i32 {
     }
     if missing(path) == ERROR_PATH_NOT_FOUND {
         return fail(ERROR_PATH_NOT_FOUND, 0);
+    }
+    if read_only(path) {
+        return fail(ERROR_WRITE_PROTECT, 0);
     }
     if unsafe { call(SYS_MKDIR, path.at(), path.n(), 0) } == 0 {
         fail(ERROR_SUCCESS, 1)
@@ -590,6 +639,9 @@ fn rename(from: &KernelPath, to: &KernelPath, flags: u32) -> i32 {
     let Some(source) = stat(from.bytes()) else {
         return fail(missing(from), 0);
     };
+    if read_only(from) || read_only(to) {
+        return fail(ERROR_WRITE_PROTECT, 0);
+    }
     let (from_dir, _) = winpath::split_last(from.bytes());
     let (to_dir, leaf) = winpath::split_last(to.bytes());
     if leaf.is_empty() {

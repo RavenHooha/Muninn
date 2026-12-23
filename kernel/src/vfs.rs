@@ -16,7 +16,9 @@
 //! later" since before there was a disk driver.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::fat::Fat;
@@ -43,21 +45,341 @@ pub struct Mount {
 
 static MOUNTS: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
 
-/// A file somebody has open. Index into `OPEN`, plus a generation so a
-/// stale number from a program that closed and kept using it is
-/// refused rather than silently reading somebody else's file.
-pub struct Open {
+/// Which volume an open file is on: an index into `MOUNTS`, or this for
+/// the Windows volume, which is not in that table.
+const WINDOWS_VOLUME: usize = usize::MAX;
+
+/// A file somebody has open: what it is and where its bytes are, never
+/// the bytes themselves.
+///
+/// It used to hold the whole file, read at open time. That was fine for
+/// a boot log and impossible for a game whose largest file is 1.9 GB on
+/// a 256 MiB kernel heap - and every process that opened the file paid
+/// for its own copy. Now opening costs a path walk (and for FAT, one walk
+/// of the cluster chain), and a read at offset N reads the blocks around
+/// N through the block cache below.
+pub struct File {
     volume: usize,
     name: String,
-    /// Read whole at open time. Every file this kernel will be asked
-    /// for fits in memory many times over, and streaming from a FAT
-    /// chain while another core writes to it is a problem worth not
-    /// having yet.
-    data: Vec<u8>,
-    at: usize,
+    inner: Mutex<FileInner>,
+}
+
+struct FileInner {
+    size: u64,
+    backing: Backing,
+}
+
+enum Backing {
+    /// A directory: opens, holds no bytes (see `open`).
+    Nothing,
+    /// A FAT file: its first cluster and the runs its chain makes. `gen`
+    /// is `FAT_GEN` when the runs were made; a write to any FAT volume
+    /// since then means the file may have been rewritten somewhere else,
+    /// so the runs are made again from the name before the next read.
+    Fat { first: u32, runs: Vec<(u32, u32)>, gen: u64 },
+    /// A file on the Windows volume, which nothing can change while
+    /// Muninn runs.
+    Ntfs { file: u64, stream: crate::ntfs::Stream },
+}
+
+/// An open handle: the file, and where this handle reads next.
+struct Open {
+    file: Arc<File>,
+    at: u64,
 }
 
 static OPEN: Mutex<Vec<Option<Open>>> = Mutex::new(Vec::new());
+
+/// Bumped by every operation that changes a FAT volume. Cached blocks
+/// and open files' cluster runs carry the value they were made under,
+/// and anything older is made again: a rewrite can move a file to other
+/// clusters, and reading the old ones would return whatever is there now.
+static FAT_GEN: AtomicU64 = AtomicU64::new(1);
+
+// ---- the block cache --------------------------------------------------
+//
+// File contents, in blocks of `BLOCK` bytes keyed by (volume, file,
+// block number). Bounded: `CACHE_BLOCKS` blocks, eight megabytes, least
+// recently used out first. A read of a 300 MB file streams through it in
+// eight megabytes; a program reading the same small region over and over
+// (a header, an index) reads the disk once.
+//
+// Keyed by file rather than by disk block because NTFS has files whose
+// bytes are not plain disk blocks (resident data, sparse runs), and
+// because a key by file is what lets a FAT rewrite be told apart: the
+// key carries `FAT_GEN`.
+
+const BLOCK: usize = 128 * 1024;
+const CACHE_BLOCKS: usize = 64;
+
+struct Cached {
+    volume: usize,
+    file: u64,
+    index: u64,
+    gen: u64,
+    used: u64,
+    data: Vec<u8>,
+}
+
+struct Cache {
+    blocks: Vec<Cached>,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache { blocks: Vec::new(), clock: 0, hits: 0, misses: 0 });
+
+impl Cache {
+    /// Copies `into.len()` bytes from `skip` into a cached block, if it
+    /// is there and current.
+    fn copy(&mut self, volume: usize, file: u64, index: u64, gen: u64, skip: usize, into: &mut [u8]) -> bool {
+        self.clock += 1;
+        let clock = self.clock;
+        match self.blocks.iter_mut().find(|b| b.volume == volume && b.file == file && b.index == index && b.gen == gen) {
+            Some(b) if b.data.len() >= skip + into.len() => {
+                b.used = clock;
+                into.copy_from_slice(&b.data[skip..skip + into.len()]);
+                self.hits += 1;
+                true
+            }
+            _ => {
+                self.misses += 1;
+                false
+            }
+        }
+    }
+
+    fn put(&mut self, volume: usize, file: u64, index: u64, gen: u64, data: Vec<u8>) {
+        self.clock += 1;
+        let used = self.clock;
+        // The same block again (two readers missed at once), or a stale
+        // copy of it: replaced in place.
+        if let Some(b) = self.blocks.iter_mut().find(|b| b.volume == volume && b.file == file && b.index == index) {
+            *b = Cached { volume, file, index, gen, used, data };
+            return;
+        }
+        if self.blocks.len() < CACHE_BLOCKS {
+            self.blocks.push(Cached { volume, file, index, gen, used, data });
+            return;
+        }
+        if let Some(oldest) = self.blocks.iter_mut().min_by_key(|b| b.used) {
+            *oldest = Cached { volume, file, index, gen, used, data };
+        }
+    }
+}
+
+/// How the cache is doing: blocks held, bytes held, hits, misses.
+pub fn cache_stats() -> (usize, usize, u64, u64) {
+    let c = CACHE.lock();
+    (c.blocks.len(), c.blocks.iter().map(|b| b.data.len()).sum(), c.hits, c.misses)
+}
+
+// ---- the Windows volume -----------------------------------------------
+
+/// The laptop's Windows partition, mounted read-only. Not in `MOUNTS`:
+/// every volume there is a write target, and this one is never anything
+/// but read. Its device is a `nvme::ReadOnlyPart`, which has no way to
+/// write, over a namespace the NVMe driver has fenced against writes.
+struct Windows {
+    fs: crate::ntfs::Ntfs,
+    dev: crate::nvme::ReadOnlyPart,
+    /// Where it is, for the log and the checks.
+    place: WindowsPlace,
+    /// The last directory listed, by path: `entry` is asked for one name
+    /// at a time, and System32 has twenty thousand of them.
+    listed: Option<(String, Vec<crate::ntfs::DirEntry>)>,
+}
+
+/// Where the Windows volume was found.
+#[derive(Clone, Debug)]
+pub struct WindowsPlace {
+    pub nsid: u32,
+    pub partition: u32,
+    pub first_lba: u64,
+    pub blocks: u64,
+    pub block_size: u32,
+    pub name: String,
+}
+
+static WINDOWS: Mutex<Option<Windows>> = Mutex::new(None);
+
+/// Runs `f` on the Windows volume and its read-only device, if one is
+/// mounted.
+pub fn with_windows<T>(f: impl FnOnce(&mut crate::ntfs::Ntfs, &mut dyn crate::ntfs::Sectors) -> T) -> Option<T> {
+    let mut held = crate::thread::hold(&WINDOWS);
+    let w = held.as_mut()?;
+    Some(f(&mut w.fs, &mut w.dev))
+}
+
+/// What the Windows volume says about itself, and where it was found.
+pub fn windows_info() -> Option<(crate::ntfs::VolumeInfo, WindowsPlace)> {
+    let held = crate::thread::hold(&WINDOWS);
+    let w = held.as_ref()?;
+    Some((w.fs.info().clone(), w.place.clone()))
+}
+
+/// Finds a Windows NTFS volume on the internal disk and mounts it
+/// read-only. Only GPT Basic Data partitions are looked at: the EFI
+/// system partition, Microsoft's reserved partition and the recovery
+/// partition are listed and never opened. Returns a line for the log.
+fn mount_windows() -> Option<String> {
+    use crate::gpt::Role;
+    let nvme = crate::nvme::disk()?;
+    if nvme.is_dead() {
+        return None;
+    }
+    let mut found: Option<Windows> = None;
+    for ns in nvme.namespaces() {
+        let table = match crate::gpt::read(ns.block_size, ns.max_lba, &mut |lba, into| nvme.read_ns(ns.nsid, lba, into)) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        // A disk with a table is fenced already (`fence_partitioned`);
+        // said again here so that the volume below can never be mounted
+        // over a namespace that is not.
+        nvme.fence(ns.nsid);
+        for p in table.partitions.iter() {
+            crate::serial_println!("  namespace {} partition {}: {:?} at block {}, {} MiB [{}]",
+                ns.nsid, p.index + 1, p.role, p.first,
+                p.blocks() * ns.block_size as u64 / (1024 * 1024), p.name);
+        }
+        for p in table.partitions.iter().filter(|p| p.role == Role::BasicData) {
+            let Some(mut dev) = crate::nvme::ReadOnlyPart::new(nvme, ns.nsid, p.first, p.blocks()) else { continue };
+            match crate::ntfs::Ntfs::mount(&mut dev) {
+                Ok(mut fs) => {
+                    let has_windows = fs.walk(&mut dev, "Windows").is_ok();
+                    let place = WindowsPlace {
+                        nsid: ns.nsid, partition: p.index + 1, first_lba: p.first,
+                        blocks: p.blocks(), block_size: ns.block_size, name: p.name.clone(),
+                    };
+                    let better = match &found {
+                        None => true,
+                        Some(_) => has_windows,
+                    };
+                    if better {
+                        found = Some(Windows { fs, dev, place, listed: None });
+                    }
+                    if has_windows {
+                        break;
+                    }
+                }
+                Err(crate::ntfs::Error::Bitlocker) => {
+                    crate::serial_println!("  partition {}: BitLocker-encrypted - Muninn can't read it without the recovery key", p.index + 1);
+                }
+                Err(crate::ntfs::Error::NotNtfs) => {}
+                Err(e) => {
+                    crate::serial_println!("  partition {}: NTFS that did not mount: {:?}", p.index + 1, e);
+                }
+            }
+        }
+    }
+    let w = found?;
+    let i = w.fs.info();
+    let mut line = alloc::format!("Windows (NTFS {}.{}) [{}] serial {:016X}, read-only",
+                                  i.version.0, i.version.1, i.label, i.serial);
+    // Never written, whatever these say - but they say how far what is
+    // read can be trusted, and that is worth one sentence.
+    if i.hiberfil_live == Some(true) || i.log_clean == Some(false) {
+        line.push_str(" - Windows wasn't fully shut down (Fast Startup or hibernation): files may be out of date; Shift+Shut down in Windows for a current view");
+    }
+    if i.dirty {
+        line.push_str(" - marked dirty: Windows will check this drive on its next start");
+    }
+    *crate::thread::hold(&WINDOWS) = Some(w);
+    Some(line)
+}
+
+/// Whether the Windows volume has this path: `Some(true)` a directory,
+/// `Some(false)` a file.
+fn windows_stat(path: &str) -> Option<(bool, u64)> {
+    with_windows(|fs, dev| {
+        let f = fs.walk(dev, path).ok()?;
+        let a = fs.stat(dev, f).ok()?;
+        Some((a.directory, a.size))
+    })
+    .flatten()
+}
+
+/// The Windows volume's attributes for a path, but only when that is
+/// where the path resolves - when none of Muninn's volumes has it first.
+pub fn windows_attr_if_windows(path: &str) -> Option<crate::ntfs::Attr> {
+    {
+        let mounts = crate::thread::hold(&MOUNTS);
+        if mounts.iter().any(|m| with_disk(m.disk, |b| m.fs.walk(b, path)).flatten().is_some()) {
+            return None;
+        }
+    }
+    windows_attr(path)
+}
+
+/// Full attributes of a path on the Windows volume.
+pub fn windows_attr(path: &str) -> Option<crate::ntfs::Attr> {
+    with_windows(|fs, dev| {
+        let f = fs.walk(dev, path).ok()?;
+        fs.stat(dev, f).ok()
+    })
+    .flatten()
+}
+
+/// The part of a path before its last component, and whether that is
+/// the root.
+fn parent_of(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    match trimmed.rfind(['\\', '/']) {
+        Some(at) => &trimmed[..at],
+        None => "",
+    }
+}
+
+fn is_root(path: &str) -> bool {
+    path.chars().all(|c| c == '\\' || c == '/')
+}
+
+/// Whether a change to `path` would land on the Windows volume and must
+/// be refused.
+///
+/// Muninn's own volumes come first in every lookup, so a path that is
+/// on one of them is theirs to change, even when Windows has the same
+/// path. A path on none of them is the Windows volume's if Windows has
+/// it - or, for something not there yet, if Windows has its directory.
+/// The root is Muninn's: a new file in the root goes to the stick, as it
+/// always has.
+pub fn protected(path: &str) -> bool {
+    if WINDOWS.lock().is_none() {
+        return false;
+    }
+    let on_ours = |p: &str| -> bool {
+        let mounts = crate::thread::hold(&MOUNTS);
+        mounts.iter().any(|m| with_disk(m.disk, |b| m.fs.walk(b, p)).flatten().is_some())
+    };
+    if on_ours(path) {
+        return false;
+    }
+    if windows_stat(path).is_some() {
+        return true;
+    }
+    let parent = parent_of(path);
+    if is_root(parent) || on_ours(parent) {
+        return false;
+    }
+    matches!(windows_stat(parent), Some((true, _)))
+}
+
+/// Whether a path can be changed: `Some(true)` if it is (or would be)
+/// on a volume of Muninn's own, `Some(false)` if it is on the read-only
+/// Windows volume, `None` if neither has it or its directory. The system
+/// call behind it lets kernel32 give a refused write Windows' own reason,
+/// ERROR_WRITE_PROTECT, rather than a guess.
+pub fn writable(path: &str) -> Option<bool> {
+    if protected(path) {
+        return Some(false);
+    }
+    let mounts = crate::thread::hold(&MOUNTS);
+    let parent = parent_of(path);
+    let there = |p: &str| mounts.iter().any(|m| with_disk(m.disk, |b| m.fs.walk(b, p)).flatten().is_some());
+    (there(path) || is_root(parent) || there(parent)).then_some(true)
+}
 
 /// Runs `f` with block access to whichever disk this volume is on.
 fn with_disk<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
@@ -80,8 +402,12 @@ fn with_disk<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) ->
 /// that writes whole files at a time and the wrong one for the page cache
 /// that will replace it - that one flushes per `fsync` and per writeback.
 fn durable<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    // Before and after: a reader that made its runs while this was
+    // under way must not keep them.
+    FAT_GEN.fetch_add(1, Ordering::AcqRel);
     with_disk(disk, |b| {
         let done = f(b);
+        FAT_GEN.fetch_add(1, Ordering::AcqRel);
         if !b.flush() {
             crate::serial_println!("  vfs: the device refused a cache flush - the write may not survive a power cut");
         }
@@ -188,7 +514,16 @@ pub fn mount_all() -> usize {
 
     let n = found.len();
     *crate::thread::hold(&MOUNTS) = found;
-    n
+
+    // And Windows' own drive, if the internal disk has one, read-only.
+    // After Muninn's volumes, so it is last in every lookup.
+    match mount_windows() {
+        Some(line) => {
+            crate::serial_println!("  {}", line);
+            n + 1
+        }
+        None => n,
+    }
 }
 
 /// What is mounted, as labels, for anything that wants to say so.
@@ -238,7 +573,32 @@ pub fn read(name: &str) -> Option<Vec<u8>> {
             return with_disk(m.disk, |b| m.fs.read_file(b, &e));
         }
     }
-    None
+    drop(mounts);
+    read_windows_whole(name)
+}
+
+/// A whole file from the Windows volume, for the loader, which wants a
+/// program or library in one piece. A gigabyte is the most it will hold:
+/// past that the caller is not loading a library.
+fn read_windows_whole(name: &str) -> Option<Vec<u8>> {
+    with_windows(|fs, dev| {
+        let f = fs.walk(dev, name).ok()?;
+        let stream = fs.open(dev, f).ok()?;
+        let size = usize::try_from(stream.size()).ok().filter(|&n| n <= 1 << 30)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(size).ok()?;
+        out.resize(size, 0);
+        let mut at = 0usize;
+        while at < size {
+            let n = fs.read(dev, &stream, at as u64, &mut out[at..]).ok()?;
+            if n == 0 {
+                return None;
+            }
+            at += n;
+        }
+        Some(out)
+    })
+    .flatten()
 }
 
 /// Makes a directory, on the first volume that will take it.
@@ -247,6 +607,11 @@ pub fn read(name: &str) -> Option<Vec<u8>> {
 /// the stick is the disk that is ours and that can be carried to another
 /// machine and read.
 pub fn mkdir(path: &str) -> Option<String> {
+    // The Windows volume is read-only, and a change meant for it does
+    // not go to the stick instead.
+    if protected(path) {
+        return None;
+    }
     let mounts = crate::thread::hold(&MOUNTS);
     // Removable first, the same two-pass shape `write` uses - a mount
     // does not record whether it is removable, it is known from the disk.
@@ -276,7 +641,25 @@ pub fn list_dir(path: &str) -> Option<(String, Vec<crate::fat::Entry>)> {
             return Some((m.label.clone(), entries));
         }
     }
-    None
+    drop(mounts);
+    // The Windows volume's, in the same shape. A size past what a FAT
+    // record holds is shown as the most it can hold; this is for the
+    // shell's `ls`, and `stat` has the real one.
+    let mut held = crate::thread::hold(&WINDOWS);
+    let w = held.as_mut()?;
+    let f = w.fs.walk(&mut w.dev, path).ok()?;
+    if !w.fs.stat(&mut w.dev, f).ok()?.directory {
+        return None;
+    }
+    let entries = w.fs.list(&mut w.dev, f).ok()?;
+    let label = w.fs.info().label.clone();
+    Some((label, entries.into_iter().map(|e| crate::fat::Entry {
+        name: e.name,
+        short: e.short.unwrap_or_default(),
+        cluster: 0,
+        size: e.attr.size.min(u32::MAX as u64) as u32,
+        directory: e.attr.directory,
+    }).collect()))
 }
 
 /// Writes a whole file. Returns the volume it landed on.
@@ -312,6 +695,11 @@ pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
 }
 
 pub fn write(name: &str, data: &[u8]) -> Option<String> {
+    // The Windows volume is read-only, and a change meant for it does
+    // not go to the stick instead.
+    if protected(name) {
+        return None;
+    }
     let mounts = crate::thread::hold(&MOUNTS);
     for removable in [true, false] {
         for m in mounts.iter() {
@@ -332,58 +720,176 @@ pub fn write(name: &str, data: &[u8]) -> Option<String> {
 ///
 /// Numbers start at 1 so that zero is always "no file", which saves
 /// every caller from inventing its own sentinel.
+///
+/// Muninn's own volumes first, in mount order, then the Windows volume:
+/// the same order every other lookup here uses, so that a name opens the
+/// file `stat` described.
 pub fn open(name: &str) -> Option<u64> {
-    // Through `walk`, so a path with directories in it works. This used
-    // to list the root and compare names against it, which meant only a
-    // file sitting in the root could be opened at all.
-    let (volume, is_dir) = {
-        let mut mounts = crate::thread::hold(&MOUNTS);
-        let mut found = None;
-        for i in 0..mounts.len() {
-            let (disk, entry) = {
-                let m = &mounts[i];
-                (m.disk, with_disk(m.disk, |b| m.fs.walk(b, name)).flatten())
-            };
-            let _ = disk;
-            if let Some(e) = entry {
-                found = Some((i, e.directory));
-                break;
-            }
-        }
-        let _ = &mut mounts;
-        found?
-    };
-
-    // A directory opens, and holds no bytes.
-    //
-    // A program asks for a handle on a directory to keep a reference to
-    // it - a shell opens `.` at startup so it can come back to it - and
-    // refusing meant `busybox ash` exited before running anything, with
-    // an error message that was empty because the failure had no errno
-    // behind it. Reading one gives zero bytes, which is the one honest
-    // answer: a FAT directory's cluster holds records, not contents, and
-    // handing those back as file bytes is plausible nonsense.
-    let data = if is_dir { alloc::vec::Vec::new() } else { read(name)? };
-
+    let file = open_fat(name).or_else(|| open_windows(name))?;
     let mut open = OPEN.lock();
     let slot = open.iter().position(|s| s.is_none()).unwrap_or_else(|| {
         open.push(None);
         open.len() - 1
     });
-    open[slot] = Some(Open { volume, name: String::from(name), data, at: 0 });
+    open[slot] = Some(Open { file: Arc::new(file), at: 0 });
     Some(slot as u64 + 1)
+}
+
+fn open_fat(name: &str) -> Option<File> {
+    let mounts = crate::thread::hold(&MOUNTS);
+    for (i, m) in mounts.iter().enumerate() {
+        let Some(e) = with_disk(m.disk, |b| m.fs.walk(b, name)).flatten() else { continue };
+        // A directory opens, and holds no bytes.
+        //
+        // A program asks for a handle on a directory to keep a reference
+        // to it - a shell opens `.` at startup so it can come back to it
+        // - and refusing meant `busybox ash` exited before running
+        // anything. Reading one gives zero bytes, which is the one honest
+        // answer: a FAT directory's cluster holds records, not contents.
+        if e.directory {
+            return Some(File { volume: i, name: String::from(name),
+                               inner: Mutex::new(FileInner { size: 0, backing: Backing::Nothing }) });
+        }
+        let gen = FAT_GEN.load(Ordering::Acquire);
+        let size = e.size as u64;
+        let runs = with_disk(m.disk, |b| m.fs.extents(b, e.cluster, size)).unwrap_or_default();
+        return Some(File {
+            volume: i,
+            name: String::from(name),
+            inner: Mutex::new(FileInner { size, backing: Backing::Fat { first: e.cluster, runs, gen } }),
+        });
+    }
+    None
+}
+
+fn open_windows(name: &str) -> Option<File> {
+    with_windows(|fs, dev| {
+        let f = fs.walk(dev, name).ok()?;
+        let a = fs.stat(dev, f).ok()?;
+        if a.directory {
+            return Some(File { volume: WINDOWS_VOLUME, name: String::from(name),
+                               inner: Mutex::new(FileInner { size: 0, backing: Backing::Nothing }) });
+        }
+        match fs.open(dev, f) {
+            Ok(stream) => Some(File {
+                volume: WINDOWS_VOLUME,
+                name: String::from(name),
+                inner: Mutex::new(FileInner { size: stream.size(), backing: Backing::Ntfs { file: f, stream } }),
+            }),
+            Err(why) => {
+                // Said once per open, with the reason, because the program
+                // only sees "access denied" and that alone explains nothing.
+                crate::serial_println!("  vfs: {} on the Windows volume can't be read: {:?}", name, why);
+                None
+            }
+        }
+    })
+    .flatten()
+}
+
+/// The open file behind a handle, and where the handle reads next.
+fn handle(handle: u64) -> Option<(Arc<File>, u64)> {
+    let open = OPEN.lock();
+    let slot = open.get((handle.checked_sub(1)?) as usize)?.as_ref()?;
+    Some((slot.file.clone(), slot.at))
 }
 
 /// Copies the next `into.len()` bytes out of an open file. Returns how
 /// many there were, which is zero at the end.
-pub fn read_handle(handle: u64, into: &mut [u8]) -> Option<usize> {
+///
+/// The position is read, the bytes are read with no table lock held -
+/// a read can sleep on the disk - and the position is moved after.
+pub fn read_handle(h: u64, into: &mut [u8]) -> Option<usize> {
+    let (file, at) = handle(h)?;
+    let n = read_file_at(&file, at, into)?;
     let mut open = OPEN.lock();
-    let slot = open.get_mut((handle.checked_sub(1)?) as usize)?.as_mut()?;
-    let left = slot.data.len().saturating_sub(slot.at);
-    let n = left.min(into.len());
-    into[..n].copy_from_slice(&slot.data[slot.at..slot.at + n]);
-    slot.at += n;
+    if let Some(Some(slot)) = open.get_mut((h - 1) as usize) {
+        if Arc::ptr_eq(&slot.file, &file) {
+            slot.at = at + n as u64;
+        }
+    }
     Some(n)
+}
+
+/// Reads at a stated offset without moving the handle's position.
+#[allow(dead_code)]
+pub fn read_at(h: u64, offset: u64, into: &mut [u8]) -> Option<usize> {
+    let (file, _) = handle(h)?;
+    read_file_at(&file, offset, into)
+}
+
+/// The bytes of a file from `offset`, through the block cache.
+fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
+    let mut inner = crate::thread::hold(&file.inner);
+    refresh(file, &mut inner)?;
+    if offset >= inner.size || into.is_empty() {
+        return Some(0);
+    }
+    let n = ((inner.size - offset) as usize).min(into.len());
+    let (key, gen) = match &inner.backing {
+        Backing::Nothing => return Some(0),
+        Backing::Fat { first, gen, .. } => (*first as u64, *gen),
+        Backing::Ntfs { file, .. } => (*file, 0),
+    };
+    let mut done = 0usize;
+    while done < n {
+        let at = offset + done as u64;
+        let index = at / BLOCK as u64;
+        let skip = (at % BLOCK as u64) as usize;
+        let take = (BLOCK - skip).min(n - done);
+        let out = &mut into[done..done + take];
+        if !CACHE.lock().copy(file.volume, key, index, gen, skip, out) {
+            // Not cached: read the whole block - or what of it the file
+            // has - and keep it.
+            let start = index * BLOCK as u64;
+            let len = ((inner.size - start) as usize).min(BLOCK);
+            let mut block = alloc::vec![0u8; len];
+            if !fill(file.volume, &inner.backing, start, &mut block) {
+                return if done > 0 { Some(done) } else { None };
+            }
+            out.copy_from_slice(&block[skip..skip + take]);
+            CACHE.lock().put(file.volume, key, index, gen, block);
+        }
+        done += take;
+    }
+    Some(n)
+}
+
+/// A FAT file's runs made again if any FAT volume has changed since they
+/// were made - it may have been rewritten elsewhere on its volume, or
+/// removed. None if it no longer exists.
+fn refresh(file: &File, inner: &mut FileInner) -> Option<()> {
+    let Backing::Fat { gen, .. } = &inner.backing else { return Some(()) };
+    let now = FAT_GEN.load(Ordering::Acquire);
+    if *gen == now {
+        return Some(());
+    }
+    let mounts = crate::thread::hold(&MOUNTS);
+    let m = mounts.get(file.volume)?;
+    let e = with_disk(m.disk, |b| m.fs.walk(b, &file.name)).flatten()?;
+    if e.directory {
+        return None;
+    }
+    let runs = with_disk(m.disk, |b| m.fs.extents(b, e.cluster, e.size as u64)).unwrap_or_default();
+    inner.size = e.size as u64;
+    inner.backing = Backing::Fat { first: e.cluster, runs, gen: now };
+    Some(())
+}
+
+/// Reads one cache block's worth of a file from its volume.
+fn fill(volume: usize, backing: &Backing, start: u64, into: &mut [u8]) -> bool {
+    match backing {
+        Backing::Nothing => true,
+        Backing::Fat { runs, .. } => {
+            let mounts = crate::thread::hold(&MOUNTS);
+            let Some(m) = mounts.get(volume) else { return false };
+            with_disk(m.disk, |b| m.fs.read_extents(b, runs, start, into)).unwrap_or(false)
+        }
+        Backing::Ntfs { stream, .. } => {
+            with_windows(|fs, dev| matches!(fs.read(dev, stream, start, into), Ok(n) if n == into.len()))
+                .unwrap_or(false)
+        }
+    }
 }
 
 /// Moves the read position. `from` is 0 for the start of the file, 1
@@ -393,26 +899,31 @@ pub fn read_handle(handle: u64, into: &mut [u8]) -> Option<usize> {
 /// Returns the new position. A seek past the end is allowed and reads
 /// nothing, which is what a file system is supposed to do; a seek
 /// before the start is refused.
-pub fn seek(handle: u64, offset: i64, from: u32) -> Option<usize> {
+pub fn seek(h: u64, offset: i64, from: u32) -> Option<u64> {
+    let size = size(h)?;
     let mut open = OPEN.lock();
-    let slot = open.get_mut((handle.checked_sub(1)?) as usize)?.as_mut()?;
+    let slot = open.get_mut((h.checked_sub(1)?) as usize)?.as_mut()?;
     let base = match from {
-        0 => 0i64,
-        1 => slot.at as i64,
-        2 => slot.data.len() as i64,
+        0 => 0i128,
+        1 => slot.at as i128,
+        2 => size as i128,
         _ => return None,
     };
-    let want = base.checked_add(offset)?;
-    if want < 0 {
+    let want = base + offset as i128;
+    if want < 0 || want > i64::MAX as i128 {
         return None;
     }
-    slot.at = want as usize;
+    slot.at = want as u64;
     Some(slot.at)
 }
 
-pub fn size(handle: u64) -> Option<usize> {
-    let open = OPEN.lock();
-    Some(open.get((handle.checked_sub(1)?) as usize)?.as_ref()?.data.len())
+/// How long an open file is. For a FAT file, what the directory says now,
+/// not when it was opened - the same file can grow under a handle.
+pub fn size(h: u64) -> Option<u64> {
+    let (file, _) = handle(h)?;
+    let mut inner = crate::thread::hold(&file.inner);
+    refresh(&file, &mut inner)?;
+    Some(inner.size)
 }
 
 pub fn close(handle: u64) -> bool {
@@ -428,12 +939,15 @@ pub fn close(handle: u64) -> bool {
 }
 
 /// For the places that want to say which volume a handle came from.
-pub fn describe(handle: u64) -> Option<(String, String)> {
-    let open = OPEN.lock();
-    let slot = open.get((handle.checked_sub(1)?) as usize)?.as_ref()?;
+pub fn describe(h: u64) -> Option<(String, String)> {
+    let (file, _) = handle(h)?;
+    if file.volume == WINDOWS_VOLUME {
+        let label = windows_info().map(|(i, _)| i.label).unwrap_or_default();
+        return Some((label, file.name.clone()));
+    }
     let mounts = crate::thread::hold(&MOUNTS);
-    let label = mounts.get(slot.volume)?.label.clone();
-    Some((label, slot.name.clone()))
+    let label = mounts.get(file.volume)?.label.clone();
+    Some((label, file.name.clone()))
 }
 
 /// Deletes a file or an empty directory, on whichever volume has it.
@@ -442,6 +956,11 @@ pub fn describe(handle: u64) -> Option<(String, String)> {
 /// name that exists on two disks has to be deleted from the one it was
 /// read from - and `read` searches in the same order, so they agree.
 pub fn remove(path: &str) -> Option<String> {
+    // The Windows volume is read-only, and a change meant for it does
+    // not go to the stick instead.
+    if protected(path) {
+        return None;
+    }
     let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
         if durable(m.disk, |b| m.fs.remove(b, path)).unwrap_or(false) {
@@ -453,6 +972,9 @@ pub fn remove(path: &str) -> Option<String> {
 
 /// Renames within a directory.
 pub fn rename(from: &str, to: &str) -> Option<String> {
+    if protected(from) || protected(to) {
+        return None;
+    }
     let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
         if durable(m.disk, |b| m.fs.rename(b, from, to)).unwrap_or(false) {
@@ -482,6 +1004,11 @@ pub fn truncate(path: &str) -> Option<String> {
 }
 
 pub fn append(path: &str, data: &[u8]) -> Option<String> {
+    // The Windows volume is read-only, and a change meant for it does
+    // not go to the stick instead.
+    if protected(path) {
+        return None;
+    }
     let mounts = crate::thread::hold(&MOUNTS);
     // An existing file is extended where it already is, wherever that
     // is - otherwise the first append would move it.
@@ -524,7 +1051,8 @@ pub fn stat_size(path: &str) -> Option<(bool, u64)> {
             return Some((e.directory, e.size as u64));
         }
     }
-    None
+    drop(mounts);
+    windows_stat(path)
 }
 
 /// The nth thing in a directory, skipping `.` and `..`, with its long
@@ -547,42 +1075,110 @@ pub fn stat_size(path: &str) -> Option<(bool, u64)> {
 /// had the directory, and every volume has a root: a file written to the
 /// stick could be opened by name and was missing from a listing of the
 /// root, because the internal disk's root was the one listed.
-pub fn entry(path: &str, index: usize) -> Option<crate::fat::Entry> {
+pub fn entry(path: &str, index: usize) -> Option<Listed> {
     use alloc::collections::BTreeSet;
-    let mounts = crate::thread::hold(&MOUNTS);
-    // Upper-cased names from the volumes already listed; only filled
-    // once a second volume turns out to have the directory too, so a
-    // directory on one volume costs nothing extra.
-    let mut earlier: BTreeSet<String> = BTreeSet::new();
-    let mut listed: Vec<crate::fat::Entry> = Vec::new();
-    let mut n = 0usize;
-    for m in mounts.iter() {
-        let Some(dir) = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten() else { continue };
-        if !dir.directory {
-            continue;
-        }
-        let Some(entries) = with_disk(m.disk, |b| m.fs.list(b, dir.cluster)) else { continue };
-        for e in listed.drain(..) {
-            earlier.insert(e.name.chars().map(crate::fat::upcase).collect());
-        }
-        for e in entries {
-            if e.name == "." || e.name == ".." {
+    let mut listed: Vec<Listed> = Vec::new();
+    {
+        let mounts = crate::thread::hold(&MOUNTS);
+        // Upper-cased names from the volumes already listed; only filled
+        // once a second volume turns out to have the directory too, so a
+        // directory on one volume costs nothing extra.
+        let mut earlier: BTreeSet<String> = BTreeSet::new();
+        let mut this: Vec<crate::fat::Entry> = Vec::new();
+        for m in mounts.iter() {
+            let Some(dir) = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten() else { continue };
+            if !dir.directory {
                 continue;
             }
-            if !earlier.is_empty() {
-                let up: String = e.name.chars().map(crate::fat::upcase).collect();
-                if earlier.contains(&up) {
+            let Some(entries) = with_disk(m.disk, |b| m.fs.list(b, dir.cluster)) else { continue };
+            for e in this.drain(..) {
+                earlier.insert(e.name.chars().map(crate::fat::upcase).collect());
+            }
+            for e in entries {
+                if e.name == "." || e.name == ".." {
                     continue;
                 }
+                if !earlier.is_empty() {
+                    let up: String = e.name.chars().map(crate::fat::upcase).collect();
+                    if earlier.contains(&up) {
+                        continue;
+                    }
+                }
+                if listed.len() == index {
+                    return Some(Listed::from_fat(&e));
+                }
+                listed.push(Listed::from_fat(&e));
+                this.push(e);
             }
-            if n == index {
-                return Some(e);
-            }
-            n += 1;
-            listed.push(e);
         }
     }
-    None
+    // Then the Windows volume's, after everything of Muninn's, leaving
+    // out names already listed. The listing is kept between calls: this
+    // is asked for one name at a time, and System32 has twenty thousand.
+    let mut held = crate::thread::hold(&WINDOWS);
+    let w = held.as_mut()?;
+    let fresh = !matches!(&w.listed, Some((p, _)) if p == path);
+    if fresh {
+        let f = w.fs.walk(&mut w.dev, path).ok()?;
+        let entries = w.fs.list(&mut w.dev, f).ok()?;
+        w.listed = Some((String::from(path), entries));
+    }
+    let (_, entries) = w.listed.as_ref()?;
+    let want = index - listed.len();
+    if listed.is_empty() {
+        return entries.get(want).map(Listed::from_ntfs);
+    }
+    let ours: BTreeSet<String> = listed.iter().map(|e| e.name.chars().map(crate::fat::upcase).collect()).collect();
+    entries
+        .iter()
+        .filter(|e| !ours.contains(&e.name.chars().map(crate::fat::upcase).collect::<String>()))
+        .nth(want)
+        .map(Listed::from_ntfs)
+}
+
+/// One thing in a directory, from whichever volume it is on.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub name: String,
+    /// The 8.3 alias, if the file has one apart from its name.
+    pub short: String,
+    pub size: u64,
+    pub directory: bool,
+    /// Windows FILE_ATTRIBUTE_* bits.
+    pub attributes: u32,
+    /// FILETIMEs, zero where the volume keeps none.
+    pub created: u64,
+    pub modified: u64,
+    pub accessed: u64,
+}
+
+impl Listed {
+    fn from_fat(e: &crate::fat::Entry) -> Listed {
+        Listed {
+            name: e.name.clone(),
+            short: e.short.clone(),
+            size: e.size as u64,
+            directory: e.directory,
+            attributes: if e.directory { 0x10 } else { 0x80 },
+            created: 0,
+            modified: 0,
+            accessed: 0,
+        }
+    }
+    fn from_ntfs(e: &crate::ntfs::DirEntry) -> Listed {
+        Listed {
+            name: e.name.clone(),
+            short: e.short.clone().unwrap_or_default(),
+            size: e.attr.size,
+            directory: e.attr.directory,
+            // Read-only, as the volume is: a program that checks before
+            // writing learns the truth up front.
+            attributes: e.attr.attributes | 0x01,
+            created: e.attr.created,
+            modified: e.attr.modified,
+            accessed: e.attr.accessed,
+        }
+    }
 }
 
 /// Runs `f` on the internal disk's volume, holding the volume table for

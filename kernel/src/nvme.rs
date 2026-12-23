@@ -152,6 +152,27 @@ pub struct Nvme {
     /// loses. When it does, a write is durable only after a flush or
     /// when written with force-unit-access.
     pub volatile_cache: bool,
+    /// Namespaces after the first, if the controller has any: 2 to 4.
+    /// The laptop's drive has one; the emulator is given a second to
+    /// carry a partitioned test disk without disturbing the first.
+    pub extra: [Option<Namespace>; 3],
+    /// Namespaces no write may reach, by namespace id (index 0 unused).
+    /// Set from the disk's own contents - a partition table means the
+    /// disk belongs to an operating system - and never cleared. Checked
+    /// in `start`, which every command on the I/O queue goes through, so
+    /// no caller anywhere can get a write past it.
+    fenced: [core::sync::atomic::AtomicBool; 5],
+    /// Writes `start` refused because of a fence. Zero on every healthy
+    /// boot; the checks look at it.
+    pub refused_writes: core::sync::atomic::AtomicU64,
+}
+
+/// One namespace's geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct Namespace {
+    pub nsid: u32,
+    pub max_lba: u64,
+    pub block_size: u32,
 }
 
 impl Nvme {
@@ -243,6 +264,9 @@ impl Nvme {
             model: [0; 40],
             max_transfer: 4096,
             volatile_cache: false,
+            extra: [None; 3],
+            fenced: [const { core::sync::atomic::AtomicBool::new(false) }; 5],
+            refused_writes: core::sync::atomic::AtomicU64::new(0),
         };
 
         let cap = unsafe {
@@ -400,6 +424,12 @@ impl Nvme {
     /// core to, and the admin queue has no interrupt (its vector is fixed
     /// at zero by the standard and the emulator does not raise it).
     fn admin(&mut self, mut cmd: Command) -> Option<()> {
+        // Format NVM, sanitize and namespace management erase or reshape
+        // a disk. Nothing here sends them; refusing them here makes that
+        // a property of the driver rather than of its callers.
+        if matches!(cmd.opcode, 0x80 | 0x84 | 0x0D) {
+            return None;
+        }
         let q = &self.admin;
         let (sq, cq, mut tail, mut head, mut phase) = (q.sq, q.cq, q.tail, q.head, q.phase);
         cmd.cid = tail as u16;
@@ -456,6 +486,8 @@ impl Nvme {
             // VWC, byte 525 bit 0: a volatile write cache is present.
             self.volatile_cache = core::ptr::read_volatile(p.add(525)) & 1 != 0;
         }
+        // NN, bytes 516-519: how many namespaces there can be.
+        let namespaces = unsafe { core::ptr::read_volatile(p.add(516) as *const u32) };
 
         // CNS 0: namespace 1.
         self.admin(Command { opcode: 0x06, nsid: 1, prp1: phys, cdw10: 0, ..Default::default() })?;
@@ -495,6 +527,35 @@ impl Nvme {
         // Whole blocks per command, and never less than one.
         let bs = self.block_size;
         self.max_transfer = (self.max_transfer / bs).max(1) * bs;
+
+        // The others, each only if it is active, has a block size this
+        // driver lays out, and carries no metadata - the same rules as
+        // the first. A namespace that fails any of them is left out, not
+        // guessed at. The transfer limit stays the first namespace's,
+        // rounded to whole blocks of the largest block size there is.
+        for nsid in 2..=namespaces.min(4) {
+            unsafe { core::ptr::write_bytes(p, 0, 4096) };
+            if self.admin(Command { opcode: 0x06, nsid, prp1: phys, cdw10: 0, ..Default::default() }).is_none() {
+                continue;
+            }
+            let (size, flbas, formats) = unsafe {
+                (core::ptr::read_volatile(p as *const u64),
+                 core::ptr::read_volatile(p.add(26)),
+                 core::ptr::read_volatile(p.add(25)) as usize + 1)
+            };
+            let mut index = (flbas & 0xF) as usize;
+            if formats > 16 {
+                index |= (((flbas >> 5) & 3) as usize) << 4;
+            }
+            let lbaf = unsafe { core::ptr::read_volatile(p.add(128 + index * 4) as *const u32) };
+            let lbads = (lbaf >> 16) & 0xFF;
+            if size == 0 || !(9..=12).contains(&lbads) || lbaf & 0xFFFF != 0 {
+                continue;
+            }
+            let ns = Namespace { nsid, max_lba: size, block_size: 1 << lbads };
+            self.max_transfer = (self.max_transfer / ns.block_size).max(1) * ns.block_size;
+            self.extra[(nsid - 2) as usize] = Some(ns);
+        }
         Some(())
     }
 
@@ -598,6 +659,19 @@ impl Nvme {
     /// Issues one command without waiting for it.
     fn start(&self, mut cmd: Command, data: Data) -> Start {
         use core::sync::atomic::{fence, Ordering};
+        // Everything that changes what is on the media: write, write
+        // uncorrectable, compare-and-write, write zeroes, dataset
+        // management (deallocate). Read and flush are the only commands
+        // this driver sends; anything else is refused on a fenced
+        // namespace too, because the cost of being wrong about a new
+        // opcode is a damaged disk and the cost of refusing is an error.
+        if cmd.opcode != READ && cmd.opcode != FLUSH && self.is_fenced(cmd.nsid) {
+            self.refused_writes.fetch_add(1, Ordering::Relaxed);
+            crate::serial_println!("  nvme: refused command {:#04x} to read-only namespace {} at block {}",
+                                   cmd.opcode, cmd.nsid,
+                                   cmd.cdw10 as u64 | (cmd.cdw11 as u64) << 32);
+            return Start::Failed;
+        }
         self.locked(|held| {
             if self.state.load(Ordering::Acquire) != RUNNING {
                 return Start::Failed;
@@ -803,14 +877,33 @@ spun {}, interrupts seen {}, preemptible {}",
     /// not: the caller's buffer is only theirs again once the controller
     /// has finished with all of it.
     fn transfer(&self, op: u8, lba: u64, virt: u64, len: usize, fua: bool) -> bool {
-        let bs = self.block_size as usize;
+        self.transfer_ns(op, 1, lba, virt, len, fua)
+    }
+
+    /// The geometry of a namespace this driver drives, by id.
+    pub fn namespace(&self, nsid: u32) -> Option<Namespace> {
+        if nsid == 1 {
+            return Some(Namespace { nsid: 1, max_lba: self.max_lba, block_size: self.block_size });
+        }
+        self.extra.get(nsid.checked_sub(2)? as usize).copied().flatten()
+    }
+
+    /// Every namespace this driver drives, the first first.
+    pub fn namespaces(&self) -> alloc::vec::Vec<Namespace> {
+        (1..=4).filter_map(|n| self.namespace(n)).collect()
+    }
+
+    /// `transfer`, on any namespace.
+    fn transfer_ns(&self, op: u8, nsid: u32, lba: u64, virt: u64, len: usize, fua: bool) -> bool {
+        let Some(ns) = self.namespace(nsid) else { return false };
+        let bs = ns.block_size as usize;
         if bs == 0 || len == 0 || len % bs != 0 || virt & 3 != 0 {
             return false;
         }
         // Bounds first. A read past the end is an error from the drive; a
         // write past the end of a partition is a bug the drive cannot see.
         let blocks = (len / bs) as u64;
-        if lba.checked_add(blocks).is_none_or(|end| end > self.max_lba) {
+        if lba.checked_add(blocks).is_none_or(|end| end > ns.max_lba) {
             return false;
         }
         let chunk = self.max_transfer as usize;
@@ -824,7 +917,7 @@ spun {}, interrupts seen {}, preemptible {}",
                 let here = lba + (at / bs) as u64;
                 let cmd = Command {
                     opcode: op,
-                    nsid: 1,
+                    nsid,
                     cdw10: here as u32,
                     cdw11: (here >> 32) as u32,
                     cdw12: (n / bs - 1) as u32 | if fua { FUA } else { 0 },
@@ -855,6 +948,62 @@ spun {}, interrupts seen {}, preemptible {}",
             count -= 1;
             if self.finish(slot) != Some(0) {
                 ok = false;
+            }
+        }
+    }
+
+    /// Reads whole blocks of any namespace into a kernel buffer. There is
+    /// deliberately no `write_ns`: the only namespace anything writes is
+    /// the first, through `write_from`.
+    pub fn read_ns(&self, nsid: u32, lba: u64, into: &mut [u8]) -> bool {
+        self.transfer_ns(READ, nsid, lba, into.as_mut_ptr() as u64, into.len(), false)
+    }
+
+    /// Whether a write of `blocks` blocks at `lba` on namespace `nsid`
+    /// would be let through. Asks the same question `start` asks, without
+    /// sending anything - which is how a check can prove the fence covers
+    /// a disk without trying to write to it.
+    pub fn write_allowed(&self, nsid: u32, lba: u64, blocks: u64) -> bool {
+        let _ = (lba, blocks);
+        !self.is_fenced(nsid)
+    }
+
+    fn is_fenced(&self, nsid: u32) -> bool {
+        use core::sync::atomic::Ordering;
+        // An id outside the table is fenced: nothing this driver knows
+        // about is there, so nothing it sends should be either.
+        self.fenced.get(nsid as usize).is_none_or(|f| f.load(Ordering::Acquire))
+    }
+
+    /// Makes a namespace unwritable for the rest of this boot.
+    pub fn fence(&self, nsid: u32) {
+        if let Some(f) = self.fenced.get(nsid as usize) {
+            f.store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Fences every namespace that holds a GUID partition table, and says
+    /// so. Run once, as soon as the I/O queue exists and before anything
+    /// else can write.
+    ///
+    /// A disk with a partition table on it is a disk an operating system
+    /// laid out - on the laptop, Windows - and nothing Muninn does today
+    /// writes to such a disk: its own volume is the stick, and in the
+    /// emulator a bare FAT image with no table. So the rule is the whole
+    /// namespace, not the partitions the table lists: the gaps between
+    /// partitions and the table itself are somebody's too. When Muninn
+    /// has a partition of its own on an internal disk this becomes "every
+    /// range except that one", and the exception is what will need
+    /// arguing for.
+    pub fn fence_partitioned(&self) {
+        for ns in self.namespaces() {
+            let bs = ns.block_size as usize;
+            let mut block = alloc::vec![0u64; bs / 8];
+            let bytes = unsafe { core::slice::from_raw_parts_mut(block.as_mut_ptr() as *mut u8, bs) };
+            let gpt = self.read_ns(ns.nsid, 1, bytes) && crate::gpt::looks_like_gpt(bytes);
+            if gpt {
+                self.fence(ns.nsid);
+                crate::serial_println!("  nvme: namespace {} has a partition table - read-only from here on", ns.nsid);
             }
         }
     }
@@ -1130,5 +1279,87 @@ impl crate::fat::Blocks for Shim<'_> {
 
     fn block_size(&self) -> u32 {
         self.nvme.block_size.max(512)
+    }
+}
+
+// ---- a partition that can only be read ------------------------------
+
+/// A partition of an NVMe namespace, readable and nothing else.
+///
+/// This is what the NTFS driver is handed for the Windows volume. It has
+/// no write method, does not implement `fat::Blocks` (whose trait has
+/// one), and the only device call it can make is `read_ns`: read-only is
+/// a type, not a flag the filesystem above could forget. Under it, the
+/// namespace is fenced in `start` as well, so even code that bypassed
+/// this type and reached the controller could not write there.
+///
+/// Every read is bounds-checked against the partition before the
+/// controller sees it, so a filesystem bug can at worst read the wrong
+/// part of its own partition.
+pub struct ReadOnlyPart {
+    nvme: &'static Nvme,
+    nsid: u32,
+    /// First block of the partition on the namespace, and its length.
+    base: u64,
+    blocks: u64,
+    block_size: u32,
+}
+
+impl ReadOnlyPart {
+    pub fn new(nvme: &'static Nvme, nsid: u32, base: u64, blocks: u64) -> Option<Self> {
+        let ns = nvme.namespace(nsid)?;
+        if base.checked_add(blocks).is_none_or(|end| end > ns.max_lba) || blocks == 0 {
+            return None;
+        }
+        Some(ReadOnlyPart { nvme, nsid, base, blocks, block_size: ns.block_size })
+    }
+    pub fn nsid(&self) -> u32 {
+        self.nsid
+    }
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+}
+
+impl crate::ntfs::Sectors for ReadOnlyPart {
+    fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        let bs = self.block_size as usize;
+        if into.is_empty() || into.len() % bs != 0 {
+            return false;
+        }
+        let n = (into.len() / bs) as u64;
+        if lba.checked_add(n).is_none_or(|end| end > self.blocks) {
+            return false;
+        }
+        // A megabyte per call: large enough that a sequential read is a
+        // few commands in flight, small enough that one caller does not
+        // hold the queue for a whole file. A buffer the controller can't
+        // address directly (not dword-aligned) goes through a copy.
+        const PIECE: usize = 1 << 20;
+        let piece = (PIECE / bs).max(1) * bs;
+        let direct = into.as_ptr() as usize & 3 == 0;
+        let mut at = lba + self.base;
+        for chunk in into.chunks_mut(piece) {
+            let ok = if direct {
+                self.nvme.read_ns(self.nsid, at, chunk)
+            } else {
+                let mut tmp = aligned(chunk.len());
+                let tmp = as_bytes(&mut tmp);
+                let ok = self.nvme.read_ns(self.nsid, at, &mut tmp[..chunk.len()]);
+                chunk.copy_from_slice(&tmp[..chunk.len()]);
+                ok
+            };
+            if !ok {
+                return false;
+            }
+            at += (chunk.len() / bs) as u64;
+        }
+        true
+    }
+    fn sector_size(&self) -> u32 {
+        self.block_size
+    }
+    fn sectors(&self) -> u64 {
+        self.blocks
     }
 }

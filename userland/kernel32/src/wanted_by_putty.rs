@@ -272,12 +272,123 @@ pub unsafe extern "win64" fn UnhandledExceptionFilter(info: *mut c_void) -> i32 
 #[unsafe(no_mangle)]
 pub extern "win64" fn FreeLibrary(_module: Handle) -> i32 { 1 }
 
+/// By name or by path. A path is converted whole, through the same
+/// rules as `CreateFileW`, so a plug-in deep in a game's folder with a
+/// name past ASCII still loads; a bare name is narrowed as before - every
+/// library name a program imports by is ASCII.
+///
+/// The flags change only where Windows looks, and the loader already
+/// looks beside a library loaded by path for that library's own imports
+/// (`LOAD_WITH_ALTERED_SEARCH_PATH`, `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`)
+/// whether asked or not. Loading as a data file or image resource is
+/// done as a full load, which runs the library's start-up where Windows
+/// would not.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: Handle, _flags: u32) -> Handle {
     unsafe {
+        if name.is_null() {
+            set_error(EINVAL);
+            return core::ptr::null_mut();
+        }
+        let n = wide_len(name);
+        if (0..n).any(|i| matches!(name.add(i).read_unaligned(), 0x5C | 0x2F)) {
+            return match crate::files::from_wide(name, crate::winpath::OPEN) {
+                Ok(path) => {
+                    // The kernel's spelling ends in a NUL, which is what
+                    // the shim's own name test measures to.
+                    if means_the_shim(path.bytes().as_ptr()) {
+                        return SHIM_HANDLE;
+                    }
+                    load_path(path.bytes())
+                }
+                Err(_) => {
+                    set_error(ERROR_MOD_NOT_FOUND);
+                    core::ptr::null_mut()
+                }
+            };
+        }
         let mut narrow_name = [0u8; 260];
         narrow(name, &mut narrow_name);
         LoadLibraryA(narrow_name.as_ptr())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LoadLibraryW(name: *const u16) -> Handle {
+    unsafe { LoadLibraryExW(name, core::ptr::null_mut(), 0) }
+}
+
+/// `SetDllDirectoryW`: one directory searched after the program's own
+/// and before the system directory; NULL puts the default order back,
+/// and an empty string does too (Windows' empty string also drops the
+/// current directory, which is never searched here).
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetDllDirectoryW(dir: *const u16) -> i32 {
+    unsafe {
+        if dir.is_null() || dir.read_unaligned() == 0 {
+            return (call(SYS_LIBRARY, 5, 0, 0) != 0) as i32;
+        }
+        match crate::files::from_wide(dir, crate::winpath::OPEN) {
+            Ok(path) => {
+                let b = path.bytes();
+                if call(SYS_LIBRARY, 5, b.as_ptr() as u64, b.len() as u64) != 0 {
+                    1
+                } else {
+                    set_error(EINVAL);
+                    0
+                }
+            }
+            Err(e) => {
+                set_error(e);
+                0
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetDllDirectoryA(dir: *const u8) -> i32 {
+    unsafe {
+        if dir.is_null() || dir.read() == 0 {
+            return SetDllDirectoryW(core::ptr::null());
+        }
+        match crate::files::widen_ansi(dir) {
+            Ok((wide, _)) => SetDllDirectoryW(wide.get().as_ptr()),
+            Err(e) => {
+                set_error(e);
+                0
+            }
+        }
+    }
+}
+
+/// What `SetDllDirectoryW` set, as a path from the root of the drive
+/// (`C:` and the kernel's path with `\`). Zero and nothing written when
+/// none is set; the room needed when `into` is too small.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetDllDirectoryW(room: u32, into: *mut u16) -> u32 {
+    unsafe {
+        let mut utf8 = [0u8; 1024];
+        let n = call(SYS_LIBRARY, 6, utf8.as_mut_ptr() as u64, utf8.len() as u64);
+        if n == 0 || n == u64::MAX || n as usize > utf8.len() {
+            if room > 0 && !into.is_null() {
+                into.write_unaligned(0);
+            }
+            set_error(0);
+            return 0;
+        }
+        let mut wide = [0u16; 1030];
+        wide[0] = b'C' as u16;
+        wide[1] = b':' as u16;
+        let units = 2 + crate::winpath::utf16_from_utf8(&utf8[..n as usize], &mut wide[2..]);
+        if into.is_null() || (room as usize) < units + 1 {
+            return units as u32 + 1;
+        }
+        for (i, &u) in wide[..units].iter().enumerate() {
+            into.add(i).write_unaligned(u);
+        }
+        into.add(units).write_unaligned(0);
+        units as u32
     }
 }
 
@@ -1445,8 +1556,32 @@ pub(super) unsafe fn load_library(name: *const u8) -> Handle {
         if means_the_shim(name) {
             return SHIM_HANDLE;
         }
+        // A name with a directory in it is a path, and the kernel takes
+        // paths in its own spelling - no drive letter, UTF-8 - which is
+        // `winpath`'s to make, the same as for every file call.
+        let n = narrow_len(name);
+        if (0..n).any(|i| matches!(name.add(i).read(), b'\\' | b'/')) {
+            return match crate::files::from_ansi(name, crate::winpath::OPEN) {
+                Ok(path) => load_path(path.bytes()),
+                Err(_) => {
+                    set_error(ERROR_MOD_NOT_FOUND);
+                    core::ptr::null_mut()
+                }
+            };
+        }
+        load_named(name, n)
+    }
+}
+
+/// A library by a kernel path: that file and no other.
+unsafe fn load_path(path: &[u8]) -> Handle {
+    unsafe { load_named(path.as_ptr(), path.len()) }
+}
+
+unsafe fn load_named(name: *const u8, len: usize) -> Handle {
+    unsafe {
         let _held = loader::hold();
-        let base = call(SYS_LIBRARY, 0, name as u64, narrow_len(name) as u64);
+        let base = call(SYS_LIBRARY, 0, name as u64, len as u64);
         if base == 0 {
             say_missing(b"no library ", name);
             set_error(ERROR_MOD_NOT_FOUND);

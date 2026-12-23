@@ -1091,6 +1091,82 @@ impl Fat {
         self.valid(v).then_some(v)
     }
 
+    /// Where a file's clusters are, as runs of consecutive clusters:
+    /// `(first cluster, how many)`. Walked once when a file is opened, so
+    /// that a read at any offset afterwards costs no table reads at all.
+    /// Stops at the end of the chain, at `size` worth of clusters, or at
+    /// the volume's cluster count - a corrupt table that loops cannot
+    /// make it run forever.
+    pub fn extents(&self, dev: &mut (impl Blocks + ?Sized), first: u32, size: u64) -> Vec<(u32, u32)> {
+        let cluster = self.cluster_bytes() as u64;
+        let want = size.div_ceil(cluster.max(1));
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        let mut table = [0u8; 512];
+        let mut table_at = u64::MAX;
+        let mut c = first;
+        let mut have = 0u64;
+        while have < want && have <= self.clusters as u64 && self.valid(c) {
+            match out.last_mut() {
+                Some((start, n)) if *start as u64 + *n as u64 == c as u64 => *n += 1,
+                _ => out.push((c, 1)),
+            }
+            have += 1;
+            if have >= want {
+                break;
+            }
+            match self.next_cached(dev, c, &mut table, &mut table_at) {
+                Some(n) => c = n,
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// Reads `into.len()` bytes of a file at byte `offset`, through the
+    /// runs `extents` made. False if the runs end before the bytes do.
+    /// Partial sectors at either end go through one sector's copy; the
+    /// middle is read straight into `into`, a run at a time.
+    pub fn read_extents(&self, dev: &mut (impl Blocks + ?Sized), runs: &[(u32, u32)],
+                        offset: u64, into: &mut [u8]) -> bool {
+        let cluster = self.cluster_bytes() as u64;
+        let sector = self.bytes_per_sector as u64;
+        let mut done = 0usize;
+        let mut run_start = 0u64; // file offset where the run begins
+        for &(first, count) in runs {
+            if done == into.len() {
+                break;
+            }
+            let run_len = count as u64 * cluster;
+            let at = offset + done as u64;
+            if at >= run_start + run_len {
+                run_start += run_len;
+                continue;
+            }
+            // Within this run, from `at` to the end of the run or of what
+            // is wanted, whichever comes first.
+            let within = at - run_start;
+            let n = ((run_len - within) as usize).min(into.len() - done);
+            let lba = self.cluster_lba(first) + within / sector;
+            let skip = (within % sector) as usize;
+            let piece = &mut into[done..done + n];
+            if skip == 0 && n % sector as usize == 0 {
+                if !dev.read_many(lba, piece) {
+                    return false;
+                }
+            } else {
+                let sectors = (skip + n).div_ceil(sector as usize);
+                let mut tmp = alloc::vec![0u8; sectors * sector as usize];
+                if !dev.read_many(lba, &mut tmp) {
+                    return false;
+                }
+                piece.copy_from_slice(&tmp[skip..skip + n]);
+            }
+            done += n;
+            run_start += run_len;
+        }
+        done == into.len()
+    }
+
     /// A file's bytes, read as runs of consecutive clusters - a file the
     /// stick was given in one copy is usually one run - with the table
     /// sector that says where the chain goes kept between steps rather
