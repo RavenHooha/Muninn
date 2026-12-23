@@ -245,10 +245,12 @@ fn a_switch_on_a_spec_constant_takes_its_case() {
 /// `vec4 f(float x) { if (x < 1) { if (x < 0.5) return red; } return blue; }`:
 /// the outer selection's merge is reached from two places, but a thread
 /// can also leave the construct by the return - a barrier there would
-/// wait for threads that never arrive. No barrier at all, then, but the
-/// comparisons and branches.
+/// wait for threads that never arrive. Instead the whole call gets one:
+/// armed before the callee's first comparison, waited on after its last
+/// branch, where its returns meet - so the code after the call runs with
+/// the threads together again.
 #[test]
-fn a_return_inside_a_construct_arms_no_barrier() {
+fn a_return_inside_a_construct_waits_where_the_returns_meet() {
     const F: u32 = 41;
     let f = vec![
         op(FUNCTION, &[V4, F, 0, FN_V4_F]),
@@ -268,9 +270,17 @@ fn a_return_inside_a_construct_arms_no_barrier() {
     ];
     let c = compile_with(&module(&[], &[], &store_call(F, true), &[f]), &bind).unwrap();
     assert_eq!(count(&c.code, FSETP), 2);
-    assert_eq!(ops(&c.code).iter().filter(|o| **o == BSSY).count(), 0, "no barrier");
-    assert!(ops(&c.code).iter().filter(|o| **o == BRA).count() >= 2);
-    assert_eq!(*ops(&c.code).last().unwrap(), 0x94d);
+    let o = ops(&c.code);
+    let at = |x: u32| o.iter().enumerate().filter(|(_, y)| **y == x).map(|(k, _)| k).collect::<Vec<_>>();
+    let (bssy, bsync, bra) = (at(BSSY), at(0x941), at(BRA));
+    assert_eq!((bssy.len(), bsync.len()), (1, 1), "one barrier, the call's");
+    let first_fsetp = o.iter().position(|x| x & 0x1ff == FSETP).unwrap();
+    assert!(bssy[0] < first_fsetp, "armed before the callee's code");
+    assert!(bra.len() >= 2 && bra.iter().all(|b| *b < bsync[0]), "waited on after every branch");
+    assert_eq!(*o.last().unwrap(), 0x94d);
+    assert_eq!(run(&c.code, 0.25), [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(run(&c.code, 0.75), [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(run(&c.code, 2.0), [0.0, 0.0, 1.0, 1.0]);
 }
 
 /// A select on a comparison: one FSETP, and a SEL on its predicate for
@@ -455,4 +465,262 @@ fn an_integer_max_at_run_time_is_imnmx() {
     assert_eq!(i[1], 5);
     assert_eq!((i[2] >> (73 - 64)) & 1, 1, "signed");
     assert_eq!((i[2] >> (90 - 64)) & 1, 1, "!PT: the maximum");
+}
+
+/// One thread of the code run, as far as these tests' code goes:
+/// interpolation (the input at a[0x80] is `x`, w at a[0x7c] is 1), the
+/// float and integer ALU ops, comparisons, SEL, PLOP3, branches (the
+/// barrier ops are nothing to one thread). R0..R3 at EXIT, as floats.
+/// The decoding is the encoder's field layout read back.
+fn run(code: &[u32], x: f32) -> [f32; 4] {
+    let f = |w: u128, lo: u32, n: u32| ((w >> lo) & ((1u128 << n) - 1)) as u32;
+    let mut r = [0u32; 256];
+    let mut p = [false; 8];
+    let insts: Vec<u128> = code.chunks(4)
+        .map(|c| c[0] as u128 | (c[1] as u128) << 32 | (c[2] as u128) << 64 | (c[3] as u128) << 96)
+        .collect();
+    let mut k = 0usize;
+    for _ in 0..100_000 {
+        let w = insts[k];
+        k += 1;
+        r[255] = 0;
+        p[7] = true;
+        let guard = p[f(w, 12, 3) as usize] != (f(w, 15, 1) == 1);
+        let reg = |r: &[u32; 256], at: u32, neg: u32| {
+            let v = r[f(w, at, 8) as usize];
+            if f(w, neg, 1) == 1 { v ^ 0x8000_0000 } else { v }
+        };
+        let a = reg(&r, 24, 72);
+        // The second and third sources by form: 1 both registers, 4 an
+        // immediate then a register, 2 a register then an immediate.
+        let (s1, s2) = match f(w, 9, 3) {
+            1 => (reg(&r, 32, 63), reg(&r, 64, 75)),
+            4 => (f(w, 32, 32), reg(&r, 64, 75)),
+            2 => (reg(&r, 64, 75), f(w, 32, 32)),
+            other => (other, other),
+        };
+        let fl = f32::from_bits;
+        let dst = f(w, 16, 8) as usize;
+        let pr = |p: &[bool; 8], at: u32, not: u32| p[f(w, at, 3) as usize] != (f(w, not, 1) == 1);
+        match f(w, 0, 12) {
+            0x94d => return [fl(r[0]), fl(r[1]), fl(r[2]), fl(r[3])],
+            0x947 => {
+                if guard {
+                    let mut rel = ((w >> 34) & ((1u128 << 48) - 1)) as i64;
+                    if rel >> 47 != 0 {
+                        rel -= 1 << 48;
+                    }
+                    k = (k as i64 + rel / 4) as usize;
+                }
+                continue;
+            }
+            0x945 | 0x941 | 0x355 | 0x918 => continue,
+            0x326 => {
+                r[dst] = match f(w, 64, 8) * 4 { 0x7c => 1f32.to_bits(), 0x80 => x.to_bits(), a => panic!("attribute {a:#x}") };
+                continue;
+            }
+            0x81c => {
+                let lut = f(w, 64, 3) | f(w, 72, 5) << 3;
+                let (x0, x1, x2) = (pr(&p, 87, 90), pr(&p, 77, 80), pr(&p, 68, 71));
+                let bit = (x0 as u32) << 2 | (x1 as u32) << 1 | x2 as u32;
+                p[f(w, 81, 3) as usize] = lut >> bit & 1 == 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !guard {
+            continue;
+        }
+        match f(w, 0, 9) {
+            0x002 => r[dst] = s1,
+            0x021 => r[dst] = (fl(a) + fl(if f(w, 9, 3) == 2 { s2 } else { s1 })).to_bits(),
+            0x020 => r[dst] = (fl(a) * fl(s1)).to_bits(),
+            0x023 => r[dst] = (fl(a) * fl(s1) + fl(s2)).to_bits(),
+            0x024 => r[dst] = a.wrapping_mul(s1).wrapping_add(s2),
+            0x009 => r[dst] = if f(w, 90, 1) == 1 { fl(a).max(fl(s1)) } else { fl(a).min(fl(s1)) }.to_bits(),
+            0x108 => r[dst] = match f(w, 74, 6) {
+                4 => 1.0 / fl(s1), 2 => fl(s1).exp2(), 3 => fl(s1).log2(), 5 => 1.0 / fl(s1).sqrt(), 8 => fl(s1).sqrt(),
+                o => panic!("mufu {o}"),
+            }.to_bits(),
+            0x007 => r[dst] = if pr(&p, 87, 90) { a } else { s1 },
+            0x00b => {
+                let (x, y) = (fl(a), fl(s1));
+                let c = f(w, 76, 4);
+                let unord = x.is_nan() || y.is_nan();
+                let v = match c & 7 { 1 => x < y, 2 => x == y, 3 => x <= y, 4 => x > y, 5 => x != y, 6 => x >= y, o => panic!("fsetp {o}") };
+                p[f(w, 81, 3) as usize] = if c & 8 != 0 { v || unord } else { v && !unord };
+            }
+            0x00c => {
+                let s = f(w, 73, 1) == 1;
+                let (x, y) = if s { (a as i32 as i64, s1 as i32 as i64) } else { (a as i64, s1 as i64) };
+                p[f(w, 81, 3) as usize] = match f(w, 76, 3) { 1 => x < y, 2 => x == y, 3 => x <= y, 4 => x > y, 5 => x != y, 6 => x >= y, o => panic!("isetp {o}") };
+            }
+            o => panic!("not simulated: {o:#x} at {}", k - 1),
+        }
+    }
+    panic!("ran too long");
+}
+
+/// `vec4 f(bool b) { return b ? red : blue; }` called twice, once on a
+/// comparison and once on `true`, in either order. A function inlined
+/// twice defines the same ids twice: the second inlining must not see
+/// the first's (a stale constant made the run-time call constant; a
+/// stale predicate made the constant call select).
+#[test]
+fn a_function_inlined_twice_does_not_see_its_first_inlining() {
+    const F: u32 = 41;
+    const FN_V4_B: u32 = 70;
+    const TRUE: u32 = 71;
+    let f = vec![
+        op(FUNCTION, &[V4, F, 0, FN_V4_B]),
+        op(FUNCTION_PARAMETER, &[BOOL, 42]),
+        op(LABEL, &[50]),
+        op(SELECT, &[V4, 43, 42, RED, BLUE]),
+        op(RETURN_VALUE, &[43]),
+        op(FUNCTION_END, &[]),
+    ];
+    for first_true in [false, true] {
+        let (a, b) = if first_true { (TRUE, 61) } else { (61, TRUE) };
+        let main = vec![
+            op(LABEL, &[ENTRY]),
+            op(LOAD, &[FLOAT, 60, IN]),
+            op(F_ORD_GREATER_THAN, &[BOOL, 61, 60, HALF]),
+            op(FUNCTION_CALL, &[V4, 62, F, a]),
+            op(FUNCTION_CALL, &[V4, 63, F, b]),
+            op(F_ADD, &[V4, 64, 62, 63]),
+            op(STORE, &[OUT, 64]),
+            op(RETURN, &[]),
+        ];
+        let m = module(&[], &[op(33, &[FN_V4_B, V4, BOOL]), op(41, &[BOOL, TRUE])], &main, &[f.clone()]);
+        let c = compile_with(&m, &bind).unwrap();
+        // The run-time call selects where red and blue differ (x, z).
+        assert_eq!(count(&c.code, SEL), 2, "true first: {first_true}");
+        assert_eq!(run(&c.code, 0.75), [2.0, 0.0, 0.0, 2.0]);
+        assert_eq!(run(&c.code, 0.25), [1.0, 0.0, 1.0, 2.0]);
+    }
+}
+
+/// The same with a vector of booleans: `all(b) ? red : blue`, called on
+/// a comparison of four components and then on a constant vector.
+#[test]
+fn a_function_inlined_twice_does_not_see_its_first_vector_of_booleans() {
+    const F: u32 = 41;
+    const FN_V4_BV: u32 = 70;
+    const TRUE: u32 = 71;
+    const TRUE4: u32 = 72;
+    let f = vec![
+        op(FUNCTION, &[V4, F, 0, FN_V4_BV]),
+        op(FUNCTION_PARAMETER, &[BV4, 42]),
+        op(LABEL, &[50]),
+        op(ALL, &[BOOL, 44, 42]),
+        op(SELECT, &[V4, 43, 44, RED, BLUE]),
+        op(RETURN_VALUE, &[43]),
+        op(FUNCTION_END, &[]),
+    ];
+    let main = vec![
+        op(LABEL, &[ENTRY]),
+        op(LOAD, &[FLOAT, 60, IN]),
+        op(COMPOSITE_CONSTRUCT, &[V4, 65, 60, 60, 60, 60]),
+        op(F_ORD_GREATER_THAN, &[BV4, 61, 65, BLUE]),
+        op(FUNCTION_CALL, &[V4, 62, F, 61]),
+        op(FUNCTION_CALL, &[V4, 63, F, TRUE4]),
+        op(F_ADD, &[V4, 64, 62, 63]),
+        op(STORE, &[OUT, 64]),
+        op(RETURN, &[]),
+    ];
+    let m = module(&[], &[op(33, &[FN_V4_BV, V4, BV4]), op(41, &[BOOL, TRUE]),
+                          op(CONSTANT_COMPOSITE, &[BV4, TRUE4, TRUE, TRUE, TRUE, TRUE])], &main, &[f]);
+    let c = compile_with(&m, &bind).unwrap();
+    assert_eq!(count(&c.code, SEL), 2);
+    // x > (0, 0, 1, 1) everywhere only for x > 1: red then; blue below.
+    assert_eq!(run(&c.code, 1.5), [2.0, 0.0, 0.0, 2.0]);
+    assert_eq!(run(&c.code, 0.5), [1.0, 0.0, 1.0, 2.0]);
+}
+
+/// `float l; for (float i = 0; i < 2; i++) { float v = i + x; if (i < 0.5) l = v; }`
+/// then `l` out: the variable is written once, in the loop, from a value
+/// the loop redefines every time round. Reading the value instead of
+/// the variable after the loop reads the last iteration's (1 + x).
+#[test]
+fn a_variable_written_once_in_a_loop_keeps_what_was_written() {
+    const VL: u32 = 79;
+    const LOOP_MERGE: u16 = 246;
+    let main = vec![
+        op(LABEL, &[ENTRY]),
+        op(VARIABLE, &[PTR_FN_F, VL, STORAGE_FUNCTION]),
+        op(LOAD, &[FLOAT, 60, IN]),
+        op(BRANCH, &[80]),
+        op(LABEL, &[80]),
+        op(PHI, &[FLOAT, 81, ZERO, ENTRY, 83, 85]),
+        op(LOOP_MERGE, &[89, 85, 0]),
+        op(F_ORD_LESS_THAN, &[BOOL, 82, 81, TWO]),
+        op(BRANCH_CONDITIONAL, &[82, 84, 89]),
+        op(LABEL, &[84]),
+        op(F_ORD_LESS_THAN, &[BOOL, 86, 81, HALF]),
+        op(F_ADD, &[FLOAT, 87, 81, 60]),
+        op(SELECTION_MERGE, &[88, 0]),
+        op(BRANCH_CONDITIONAL, &[86, 90, 88]),
+        op(LABEL, &[90]),
+        op(STORE, &[VL, 87]),
+        op(BRANCH, &[88]),
+        op(LABEL, &[88]),
+        op(BRANCH, &[85]),
+        op(LABEL, &[85]),
+        op(F_ADD, &[FLOAT, 83, 81, ONE]),
+        op(BRANCH, &[80]),
+        op(LABEL, &[89]),
+        op(LOAD, &[FLOAT, 91, VL]),
+        op(COMPOSITE_CONSTRUCT, &[V4, 92, 91, 91, 91, 91]),
+        op(STORE, &[OUT, 92]),
+        op(RETURN, &[]),
+    ];
+    let c = compile_with(&module(&[], &[], &main, &[]), &bind).unwrap();
+    assert_eq!(run(&c.code, 0.25), [0.25; 4]);
+}
+
+/// A vector variable written a component at a time in a loop: z on the
+/// second time round, x on the first. Its first write (in program
+/// order, z's) must not zero the rest each time it runs - x, written
+/// the time before, survives.
+#[test]
+fn a_part_written_in_a_loop_does_not_clear_the_rest() {
+    const VL: u32 = 79;
+    const I0: u32 = 95;
+    const LOOP_MERGE: u16 = 246;
+    let main = vec![
+        op(LABEL, &[ENTRY]),
+        op(VARIABLE, &[PTR_FN_V4, VL, STORAGE_FUNCTION]),
+        op(LOAD, &[FLOAT, 60, IN]),
+        op(BRANCH, &[80]),
+        op(LABEL, &[80]),
+        op(PHI, &[FLOAT, 81, ZERO, ENTRY, 83, 85]),
+        op(LOOP_MERGE, &[89, 85, 0]),
+        op(F_ORD_LESS_THAN, &[BOOL, 82, 81, TWO]),
+        op(BRANCH_CONDITIONAL, &[82, 84, 89]),
+        op(LABEL, &[84]),
+        op(F_ORD_GREATER_THAN, &[BOOL, 86, 81, HALF]),
+        op(F_ADD, &[FLOAT, 87, 81, 60]),
+        op(SELECTION_MERGE, &[88, 0]),
+        op(BRANCH_CONDITIONAL, &[86, 90, 93]),
+        op(LABEL, &[90]),
+        op(ACCESS_CHAIN, &[PTR_FN_F, 96, VL, INT_IDX2]),
+        op(STORE, &[96, 87]),
+        op(BRANCH, &[88]),
+        op(LABEL, &[93]),
+        op(ACCESS_CHAIN, &[PTR_FN_F, 97, VL, I0]),
+        op(STORE, &[97, 87]),
+        op(BRANCH, &[88]),
+        op(LABEL, &[88]),
+        op(BRANCH, &[85]),
+        op(LABEL, &[85]),
+        op(F_ADD, &[FLOAT, 83, 81, ONE]),
+        op(BRANCH, &[80]),
+        op(LABEL, &[89]),
+        op(LOAD, &[V4, 91, VL]),
+        op(STORE, &[OUT, 91]),
+        op(RETURN, &[]),
+    ];
+    let c = compile_with(&module(&[], &[op(CONSTANT, &[INT, I0, 0])], &main, &[]), &bind).unwrap();
+    let out = run(&c.code, 0.25);
+    assert_eq!((out[0], out[2]), (0.25, 1.25), "x from the first time round, z from the second");
 }

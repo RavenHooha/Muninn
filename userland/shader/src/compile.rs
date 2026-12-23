@@ -545,8 +545,9 @@ impl Lower<'_> {
                 Ok(())
             }
             // Part of a local: with control flow, copies into those of
-            // the variable's values (the rest made defined, as zeros, if
-            // this is its first store); without, the words replaced.
+            // the variable's values; without, the words replaced (the
+            // rest zeros if never written - there is no loop to keep
+            // an earlier write).
             Place::LocalAt { var, at, ty } => {
                 let n = self.size(ty)?;
                 let whole = self.size(self.local_type(var)?)?;
@@ -555,12 +556,15 @@ impl Lower<'_> {
                     return Err("a store of the wrong size into part of a local".into());
                 }
                 if self.has_cf {
+                    // The variable's values, if this is its first write:
+                    // the other parts are written elsewhere (or never -
+                    // `define_undefined` gives those a value). Nothing
+                    // is known about them here, round a loop least of
+                    // all, so nothing is remembered as known.
                     if !self.local_vars.contains_key(&var) {
                         let xs: Vec<V> = (0..whole).map(|_| self.value()).collect();
-                        let moves = xs.iter().map(|x| (*x, Val::Imm(0))).collect();
-                        self.ir.push(Ir::Copy { moves });
                         self.local_vars.insert(var, xs);
-                        self.local_known.insert(var, (vec![Val::Imm(0); whole], self.block));
+                        self.local_known.remove(&var);
                     }
                     let xs = self.local_vars[&var].clone();
                     if xs.len() != whole {
@@ -845,7 +849,7 @@ impl Lower<'_> {
                 | op::U_CONVERT | op::S_CONVERT | op::COMPOSITE_INSERT)
             {
                 if let Some(v) = self.fold(inst) {
-                    self.values.insert(w[2], v);
+                    self.set_values(w[2], v);
                     return Ok(());
                 }
             }
@@ -930,7 +934,7 @@ impl Lower<'_> {
                             Cond::Pred(p, n) => self.select(p, n, a[k], b[k]),
                         });
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 op::VARIABLE => {
                     self.places.insert(w[2], Place::Local(w[2]));
@@ -1020,7 +1024,7 @@ impl Lower<'_> {
                         }
                     }
                     let v = self.load(p)?;
-                    self.values.insert(w[2], v);
+                    self.set_values(w[2], v);
                     self.types.insert(w[2], w[1]);
                 }
                 op::IMAGE_SAMPLE_IMPLICIT_LOD => {
@@ -1053,7 +1057,7 @@ impl Lower<'_> {
                         }
                     };
                     self.ir.push(tex);
-                    self.values.insert(w[2], dst.iter().map(|v| Val::V(*v)).collect());
+                    self.set_values(w[2], dst.iter().map(|v| Val::V(*v)).collect());
                 }
                 // texelFetch: integer coordinates, an image without a
                 // sampler, level 0. TLD with the level-zero mode, the
@@ -1078,7 +1082,7 @@ impl Lower<'_> {
                     let h = self.int_reg(t);
                     let dst = [self.value(), self.value(), self.value(), self.value()];
                     self.ir.push(Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: true, query: false });
-                    self.values.insert(w[2], dst.iter().map(|v| Val::V(*v)).collect());
+                    self.set_values(w[2], dst.iter().map(|v| Val::V(*v)).collect());
                 }
                 // textureSize: TXQ's dimension query at a level, the
                 // image's descriptor word (its TIC index) as the handle,
@@ -1095,7 +1099,7 @@ impl Lower<'_> {
                         dst, coords: vec![Val::V(h), lod], cb: 0, offset: 0, dim: TexDim::D2,
                         nodep: true, handle: None, fetch: false, query: true,
                     });
-                    self.values.insert(w[2], dst[..wanted.min(4)].iter().map(|v| Val::V(*v)).collect());
+                    self.set_values(w[2], dst[..wanted.min(4)].iter().map(|v| Val::V(*v)).collect());
                 }
                 op::STORE => {
                     let p = self.place(w[1])?;
@@ -1117,7 +1121,7 @@ impl Lower<'_> {
                     for part in &w[3..] {
                         out.extend(self.get(*part)?);
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 op::COMPOSITE_EXTRACT => {
                     let v = self.get(w[3])?;
@@ -1135,7 +1139,7 @@ impl Lower<'_> {
                     }
                     let n = self.size(ty)?;
                     let out = v.get(at..at + n).ok_or("an extract past the end")?.to_vec();
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 op::VECTOR_SHUFFLE => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
@@ -1144,7 +1148,7 @@ impl Lower<'_> {
                         let s = *sel as usize;
                         out.push(if s < a.len() { a[s] } else { *b.get(s - a.len()).ok_or("a shuffle past the end")? });
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 op::FUNCTION_CALL => self.call(inst)?,
                 op::COPY_OBJECT => self.alias(w[2], w[3])?,
@@ -1177,7 +1181,7 @@ impl Lower<'_> {
                             }
                         });
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 op::NOT => {
                     let a = self.get(w[3])?;
@@ -1193,7 +1197,7 @@ impl Lower<'_> {
                             }
                         });
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 op::I_MUL => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
@@ -1209,7 +1213,7 @@ impl Lower<'_> {
                             }
                         });
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 // Shifts: by a constant (taken mod 32, as SPIR-V leaves
                 // larger ones undefined), or by a value.
@@ -1244,7 +1248,7 @@ impl Lower<'_> {
                             }
                         });
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 // Float <-> integer, 32-bit: 109 FToU, 110 FToS, 111 SToF,
                 // 112 UToF.
@@ -1278,7 +1282,7 @@ impl Lower<'_> {
                             }
                         });
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 // Bitfield extract: shift the field to the top, then back
                 // down (arithmetically for the signed form). A count of
@@ -1335,7 +1339,7 @@ impl Lower<'_> {
                             }
                         });
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 // Bitfield insert with a constant offset and count: the
                 // base outside the mask, the shifted insert inside it.
@@ -1369,7 +1373,7 @@ impl Lower<'_> {
                             }
                         });
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 op::I_ADD | op::I_SUB => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
@@ -1399,7 +1403,7 @@ impl Lower<'_> {
                             }
                         });
                     }
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 180..=191 | 170..=179 => {
                     let cmp = match inst.opcode {
@@ -1487,11 +1491,11 @@ impl Lower<'_> {
                         }
                         out
                     };
-                    self.values.insert(w[2], out);
+                    self.set_values(w[2], out);
                 }
                 op::F_NEGATE => {
                     let v = self.get(w[3])?;
-                    self.values.insert(w[2], v.into_iter().map(neg).collect());
+                    self.set_values(w[2], v.into_iter().map(neg).collect());
                 }
                 op::EXT_INST => {
                     let mut args = Vec::new();
@@ -1499,7 +1503,7 @@ impl Lower<'_> {
                         args.push(self.get(*id)?);
                     }
                     let r = self.ext_inst(w[4], &args)?;
-                    self.values.insert(w[2], r);
+                    self.set_values(w[2], r);
                 }
                 // a / b as a * (1 / b): MUFU.RCP then a multiply, which
                 // is what NAK emits for a float divide without the
@@ -1518,28 +1522,28 @@ impl Lower<'_> {
                         });
                     }
                     let r = self.binary(&a, &inv, false, false)?;
-                    self.values.insert(w[2], r);
+                    self.set_values(w[2], r);
                 }
                 op::F_MUL => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
                     let r = self.binary(&a, &b, false, false)?;
-                    self.values.insert(w[2], r);
+                    self.set_values(w[2], r);
                 }
                 op::F_ADD => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
                     let r = self.binary(&a, &b, true, false)?;
-                    self.values.insert(w[2], r);
+                    self.set_values(w[2], r);
                 }
                 op::F_SUB => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
                     let r = self.binary(&a, &b, true, true)?;
-                    self.values.insert(w[2], r);
+                    self.set_values(w[2], r);
                 }
                 op::VECTOR_TIMES_SCALAR | op::MATRIX_TIMES_SCALAR => {
                     let (a, s) = (self.get(w[3])?, self.get(w[4])?);
                     let b = vec![s[0]; a.len()];
                     let r = self.binary(&a, &b, false, false)?;
-                    self.values.insert(w[2], r);
+                    self.set_values(w[2], r);
                 }
                 op::MATRIX_TIMES_VECTOR => {
                     // r[j] = sum over columns i of M[i][j] * v[i].
@@ -1549,7 +1553,7 @@ impl Lower<'_> {
                         let terms: Vec<(Val, Val)> = (0..v.len()).map(|i| (m[i * rows + j], v[i])).collect();
                         self.sum_of_products(&terms)
                     }).collect::<Result<Vec<_>, _>>()?;
-                    self.values.insert(w[2], r);
+                    self.set_values(w[2], r);
                 }
                 op::VECTOR_TIMES_MATRIX => {
                     // r[c] = sum over rows j of v[j] * M[c][j].
@@ -1560,7 +1564,7 @@ impl Lower<'_> {
                         let terms: Vec<(Val, Val)> = (0..rows).map(|j| (v[j], m[c * rows + j])).collect();
                         self.sum_of_products(&terms)
                     }).collect::<Result<Vec<_>, _>>()?;
-                    self.values.insert(w[2], r);
+                    self.set_values(w[2], r);
                 }
                 op::MATRIX_TIMES_MATRIX => {
                     // Each column of the result: A times B's column.
@@ -1578,13 +1582,13 @@ impl Lower<'_> {
                             r.push(self.sum_of_products(&terms)?);
                         }
                     }
-                    self.values.insert(w[2], r);
+                    self.set_values(w[2], r);
                 }
                 op::DOT => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
                     let terms: Vec<(Val, Val)> = a.iter().copied().zip(b.iter().copied()).collect();
                     let r = self.sum_of_products(&terms)?;
-                    self.values.insert(w[2], vec![r]);
+                    self.set_values(w[2], vec![r]);
                 }
                 other => return Err(format!("opcode {other} is not compiled yet")),
             }
@@ -1606,7 +1610,9 @@ impl Lower<'_> {
             return Ok(());
         }
         let after = self.label();
-        if self.function(&body, None, after, false)? {
+        // The entry point's early returns meet only at its outputs and
+        // EXIT: nothing after them needs the threads together.
+        if self.function(&body, None, after, false)?.0 {
             self.ir.push(Ir::Label(after));
         }
         Ok(())
@@ -1634,9 +1640,11 @@ impl Lower<'_> {
     /// function can be inlined twice) and whose returns copy `ret`, the
     /// call's value, and go on to `after`. The entry point's blocks keep
     /// their SPIR-V labels and a return before its end goes to `after`
-    /// too. Whether anything branched to `after`: then the caller puts
-    /// it down once the function's code is done.
-    fn function(&mut self, body: &[Inst], ret: Option<&[V]>, after: u32, callee: bool) -> Result<bool, String> {
+    /// too. Returned: whether anything branched to `after` (then the
+    /// caller puts it down once the function's code is done), and
+    /// whether any branch was on a predicate - with both, threads can
+    /// arrive at `after` from different returns at different times.
+    fn function(&mut self, body: &[Inst], ret: Option<&[V]>, after: u32, callee: bool) -> Result<(bool, bool), String> {
         let mut blocks: Vec<(Id, Vec<Inst>)> = Vec::new();
         for inst in body {
             if inst.opcode == op::LABEL {
@@ -1719,7 +1727,7 @@ impl Lower<'_> {
                 }
                 let k = self.size(x.words[1])?;
                 let vals: Vec<Val> = (0..k).map(|_| Val::V(self.value())).collect();
-                self.values.insert(x.words[2], vals);
+                self.set_values(x.words[2], vals);
                 self.types.insert(x.words[2], x.words[1]);
             }
         }
@@ -1788,6 +1796,7 @@ impl Lower<'_> {
         };
 
         let mut used_after = false;
+        let mut diverged = false;
         let mut stack: Vec<(Id, u8, u32)> = Vec::new();
         for i in 0..n {
             if skip.contains(&i) {
@@ -1836,7 +1845,7 @@ impl Lower<'_> {
                     let p = self.value();
                     self.preds.insert(p);
                     self.ir.push(Ir::SetP { dst: p, a: Val::V(r), b: Val::Imm(0), cmp: Cmp::I(ICmp::Ne, false) });
-                    self.bools.insert(x.words[2], (p, false, self.block));
+                    self.set_bool(x.words[2], (p, false, self.block));
                 }
             }
             for x in &insts[..insts.len() - 1] {
@@ -1945,6 +1954,7 @@ impl Lower<'_> {
                     }
                     continue;
                 }
+                diverged = true;
                 if let Some(m) = merge_of(i, op::SELECTION_MERGE) {
                     // A barrier only where threads meet again from
                     // several paths, none leaving the construct
@@ -1998,7 +2008,7 @@ impl Lower<'_> {
             return Err("a construct whose merge was never reached".into());
         }
         self.depth = base;
-        Ok(used_after)
+        Ok((used_after, diverged))
     }
 
     fn label(&mut self) -> u32 {
@@ -2028,6 +2038,41 @@ impl Lower<'_> {
             Some([Val::Imm(b)]) => Ok(Cond::Known(*b != 0)),
             _ => Err("a condition that is neither a comparison nor a constant".into()),
         }
+    }
+
+    /// What an id was lowered to lives in exactly one of `values`,
+    /// `bools` and `bvecs`: setting it in one clears it from the others,
+    /// or a lookup that tries them in turn could find an older meaning
+    /// (a function inlined twice defines the same ids twice).
+    fn set_values(&mut self, id: Id, v: Vec<Val>) {
+        self.bools.remove(&id);
+        self.bvecs.remove(&id);
+        self.values.insert(id, v);
+    }
+
+    fn set_bool(&mut self, id: Id, b: (V, bool, usize)) {
+        self.values.remove(&id);
+        self.bvecs.remove(&id);
+        self.bools.insert(id, b);
+    }
+
+    fn set_bvec(&mut self, id: Id, b: (Vec<Cond>, usize)) {
+        self.values.remove(&id);
+        self.bools.remove(&id);
+        self.bvecs.insert(id, b);
+    }
+
+    /// Everything an id was lowered to, forgotten: before a function is
+    /// inlined again, for every id it defines.
+    fn forget(&mut self, id: Id) {
+        self.values.remove(&id);
+        self.bools.remove(&id);
+        self.bvecs.remove(&id);
+        self.types.remove(&id);
+        self.places.remove(&id);
+        self.textures.remove(&id);
+        self.parts.remove(&id);
+        self.bool_phis.remove(&id);
     }
 
     /// A SPIR-V boolean or vector of them, component by component.
@@ -2066,11 +2111,11 @@ impl Lower<'_> {
     fn set_conds(&mut self, id: Id, c: Vec<Cond>) {
         if c.len() == 1 {
             match c[0] {
-                Cond::Known(k) => { self.values.insert(id, vec![Val::Imm(k as u32)]); }
-                Cond::Pred(p, n) => { self.bools.insert(id, (p, n, self.block)); }
+                Cond::Known(k) => { self.set_values(id, vec![Val::Imm(k as u32)]); }
+                Cond::Pred(p, n) => { self.set_bool(id, (p, n, self.block)); }
             }
         } else {
-            self.bvecs.insert(id, (c, self.block));
+            self.set_bvec(id, (c, self.block));
         }
     }
 
@@ -2124,12 +2169,12 @@ impl Lower<'_> {
     /// `dst` is `src`: the same values, or the same predicate.
     fn alias(&mut self, dst: Id, src: Id) -> Result<(), String> {
         if let Some(b) = self.bools.get(&src).copied() {
-            self.bools.insert(dst, b);
+            self.set_bool(dst, b);
         } else if let Some(b) = self.bvecs.get(&src).cloned() {
-            self.bvecs.insert(dst, b);
+            self.set_bvec(dst, b);
         } else {
             let v = self.get(src)?;
-            self.values.insert(dst, v);
+            self.set_values(dst, v);
         }
         Ok(())
     }
@@ -2201,6 +2246,13 @@ impl Lower<'_> {
             return Err("calls nested too deep (recursion?)".into());
         }
         let body = self.m.functions.get(&w[3]).cloned().ok_or("a call to no function")?;
+        // The callee may have been inlined before: what its ids meant
+        // then is not what they mean now.
+        for x in &body {
+            if let Some(id) = result_id(x) {
+                self.forget(id);
+            }
+        }
         let mut args = w[4..].iter();
         for x in &body {
             match x.opcode {
@@ -2254,8 +2306,32 @@ impl Lower<'_> {
         };
         let after = self.label();
         let (block, depth) = (self.block, self.depth);
-        let used = self.function(&body, ret.as_deref(), after, true)?;
-        if used {
+        // Returns from inside the callee's constructs, on predicates,
+        // leave threads arriving after the call by different paths, and
+        // the caller's code after it may need them together again (an
+        // implicit-LOD sample's derivatives, a barrier of its own). So
+        // such a call is wrapped in a barrier of its own, B[depth], the
+        // callee's numbered from depth + 1: armed before the callee's
+        // code, waited on where its returns meet. Every thread gets
+        // there - a return from inside a loop is refused. It is what
+        // NIR's lowering of returns gives NAK: one merge at the end of
+        // the inlined body. Where every branch was decided there is
+        // nothing to wait for, and no barrier.
+        let start = self.ir.len();
+        self.depth = depth + 1;
+        let (used, diverged) = self.function(&body, ret.as_deref(), after, true)?;
+        if used && diverged {
+            if depth >= 16 {
+                return Err("control flow nested deeper than sixteen".into());
+            }
+            let bar = depth;
+            let after_sync = self.label();
+            self.ir.splice(start..start, [Ir::BClear { bar }, Ir::BSsy { bar, to: after_sync }]);
+            self.ir.push(Ir::Label(after));
+            self.ir.push(Ir::BSync { bar });
+            self.ir.push(Ir::Label(after_sync));
+            self.ir.push(Ir::Nop);
+        } else if used {
             self.ir.push(Ir::Label(after));
         }
         // Back in the caller's block: what it made before the call is
@@ -2263,7 +2339,7 @@ impl Lower<'_> {
         self.block = block;
         self.depth = depth;
         if let Some(r) = ret {
-            self.values.insert(w[2], r.into_iter().map(Val::V).collect());
+            self.set_values(w[2], r.into_iter().map(Val::V).collect());
         }
         Ok(())
     }
@@ -2512,6 +2588,21 @@ impl Lower<'_> {
             }
         }
     }
+}
+
+/// The id an instruction in a function body defines, if any: its
+/// second word after the result type, for every instruction but those
+/// SPIR-V gives no result (stores, branches, merges and the like).
+fn result_id(inst: &Inst) -> Option<Id> {
+    const NO_RESULT: [u16; 16] = [
+        0, 8, 62, 63, 99, 224, 225, 246, 247, 249, 250, 251, 252, 253, 254, 255,
+    ];
+    if inst.words.len() < 3 || NO_RESULT.contains(&inst.opcode)
+        || matches!(inst.opcode, op::LABEL | op::DEMOTE | 317 | 4416)
+    {
+        return None;
+    }
+    Some(inst.words[2])
 }
 
 /// A value negated: a constant's sign flipped, a register's modifier
@@ -2815,62 +2906,116 @@ fn straight_line_ssa(ir: &mut [Ir]) {
     }
 }
 
-/// Copies of a value that never changes, into a value that never
-/// changes, removed: what read the copy reads the value. Lowering makes
-/// many - a load of a variable is a copy, so are a call's arguments and
-/// its return - and every one is a register move. Both values must have
-/// one definition each: a variable written in several places (a phi, a
-/// local stored under control flow) is not one value, and a copy of it
-/// is what keeps a later write from changing what was read.
+/// Copies removed where what reads the copy can read its source
+/// instead: lowering makes many - a load of a variable is a copy, so are
+/// a call's arguments and its return - and each is a register move.
+///
+/// The copy and everything that reads it must be in one basic block,
+/// the reads after the copy, and the source defined once and not again
+/// between the copy and the last read. One definition is not enough by
+/// itself: in a loop it runs every time round, so a copy made on one
+/// iteration and read after the loop holds that iteration's value while
+/// the source holds the last one's. Within a block nothing runs twice.
+/// The copy must also be its value's only definition: a variable
+/// written in several places is not one value. Repeated until nothing
+/// changes, so chains of copies go too.
 fn propagate_copies(ir: &mut Vec<Ir>) {
-    let mut ndefs: BTreeMap<V, u32> = BTreeMap::new();
-    for i in ir.iter() {
-        for d in defs(i) {
-            *ndefs.entry(d).or_insert(0) += 1;
+    loop {
+        let mut block = Vec::new();
+        let mut b = 0usize;
+        for i in ir.iter() {
+            if let Ir::Label(_) = i {
+                b += 1;
+            }
+            block.push(b);
         }
-    }
-    let single = |v: V| ndefs.get(&v).copied() == Some(1);
-    let mut to: BTreeMap<V, V> = BTreeMap::new();
-    for i in ir.iter() {
-        match i {
-            Ir::Mov { dst, src: Val::V(x) } if single(*dst) && single(*x) => { to.insert(*dst, *x); }
-            Ir::Copy { moves } => {
-                for (d, s) in moves {
-                    if let Val::V(x) = s {
-                        if single(*d) && single(*x) {
-                            to.insert(*d, *x);
+        let mut ndefs: BTreeMap<V, u32> = BTreeMap::new();
+        let mut def_at: BTreeMap<V, usize> = BTreeMap::new();
+        let mut used_at: BTreeMap<V, Vec<usize>> = BTreeMap::new();
+        for (k, i) in ir.iter().enumerate() {
+            for d in defs(i) {
+                *ndefs.entry(d).or_insert(0) += 1;
+                def_at.insert(d, k);
+            }
+            for u in uses(i) {
+                used_at.entry(u).or_default().push(k);
+            }
+        }
+        let single = |v: V| ndefs.get(&v).copied() == Some(1);
+        let ok = |d: V, x: V, at: usize| -> bool {
+            if !single(d) || !single(x) {
+                return false;
+            }
+            let reads = used_at.get(&d).map(|v| v.as_slice()).unwrap_or(&[]);
+            let last = reads.iter().copied().max().unwrap_or(at);
+            reads.iter().all(|u| *u > at && block[*u] == block[at])
+                && !matches!(def_at.get(&x), Some(dx) if *dx > at && *dx <= last)
+        };
+        let mut to: BTreeMap<V, V> = BTreeMap::new();
+        for (k, i) in ir.iter().enumerate() {
+            match i {
+                Ir::Mov { dst, src: Val::V(x) } if ok(*dst, *x, k) => { to.insert(*dst, *x); }
+                Ir::Copy { moves } => {
+                    for (d, s) in moves {
+                        if let Val::V(x) = s {
+                            if ok(*d, *x, k) {
+                                to.insert(*d, *x);
+                            }
                         }
                     }
                 }
-            }
-            _ => {}
-        }
-    }
-    if to.is_empty() {
-        return;
-    }
-    // Chains followed to their end (bounded: each step is to a value
-    // with one definition, so a chain cannot loop unless the code
-    // copies a value into itself round a loop, which it does not).
-    let resolve = |mut v: V| -> V {
-        for _ in 0..64 {
-            match to.get(&v) {
-                Some(x) => v = *x,
-                None => break,
+                _ => {}
             }
         }
-        v
-    };
-    for i in ir.iter_mut() {
-        rename_uses(i, &resolve);
+        // One step at a time: a copy's source that is itself a copy
+        // removed here is renamed to its source on the next round, when
+        // the conditions are checked again against the new reads.
+        let to: BTreeMap<V, V> = {
+            let mut one: BTreeMap<V, V> = BTreeMap::new();
+            for (d, x) in &to {
+                if !to.contains_key(x) {
+                    one.insert(*d, *x);
+                }
+            }
+            one
+        };
+        if to.is_empty() {
+            return;
+        }
+        for i in ir.iter_mut() {
+            rename_uses(i, &|v| to.get(&v).copied().unwrap_or(v));
+        }
+        ir.retain(|i| !matches!(i, Ir::Mov { dst, .. } if to.contains_key(dst)));
+        for i in ir.iter_mut() {
+            if let Ir::Copy { moves } = i {
+                moves.retain(|(d, _)| !to.contains_key(d));
+            }
+        }
+        ir.retain(|i| !matches!(i, Ir::Copy { moves } if moves.is_empty()));
     }
-    ir.retain(|i| !matches!(i, Ir::Mov { dst, .. } if to.contains_key(dst)));
-    for i in ir.iter_mut() {
-        if let Ir::Copy { moves } = i {
-            moves.retain(|(d, _)| !to.contains_key(d));
+}
+
+/// Values read but never written anywhere - a part of a local that no
+/// path writes, read anyway (undefined in SPIR-V) - given a definition,
+/// zero, before anything runs: the allocator needs one, and a definition
+/// at the place of the first write would rerun round a loop and wipe
+/// what earlier iterations wrote.
+fn define_undefined(ir: &mut Vec<Ir>) {
+    let mut defined: BTreeSet<V> = BTreeSet::new();
+    for i in ir.iter() {
+        defined.extend(defs(i));
+    }
+    let mut moves: Vec<(V, Val)> = Vec::new();
+    for i in ir.iter() {
+        for u in uses(i) {
+            if !defined.contains(&u) && !moves.iter().any(|m| m.0 == u) {
+                moves.push((u, Val::Imm(0)));
+            }
         }
     }
-    ir.retain(|i| !matches!(i, Ir::Copy { moves } if moves.is_empty()));
+    if !moves.is_empty() {
+        ir.insert(0, Ir::Copy { moves });
+    }
 }
 
 /// A sample may skip helper invocations unless its result reaches the
@@ -3770,6 +3915,7 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
     straight_line_ssa(&mut l.ir);
     propagate_copies(&mut l.ir);
     drop_dead(&mut l.ir);
+    define_undefined(&mut l.ir);
     mark_nodep(&mut l.ir);
 
     let (last_use, first) = last_uses(&l.ir);

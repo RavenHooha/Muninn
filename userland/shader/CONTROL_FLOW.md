@@ -30,9 +30,17 @@ Added 2026-12-23, for DXVK's presenter (dxvk_present_frag):
   value into values of the call's own and branches to a label after the
   callee's code (falling into it from the last block lowered); the
   callee's barriers are numbered after those the constructs around the
-  call hold. Recursion is refused. A return inside a construct makes it
-  not "contained", so it gets no barrier: a thread that returns never
-  reaches the merge to wait there.
+  call hold, plus one. Recursion is refused. A return inside a construct
+  makes it not "contained", so it gets no barrier: a thread that returns
+  never reaches the merge to wait there. Instead, a call whose returns
+  went through a branch on a predicate is wrapped in a barrier of its
+  own (that "plus one": BMOV.CLEAR/BSSY before the callee's code, BSYNC
+  where the returns meet), so the code after the call runs with the
+  threads together again - the single merge at the end of the body that
+  NIR's lowering of returns gives NAK. A return inside a loop is
+  refused, so every thread reaches it. Before each inlining, every id
+  the callee defines is forgotten, and an id lives in exactly one of
+  the value, predicate and predicate-vector maps.
 - **Switch** on a value the compiler knows (DXVK's colour spaces are
   specialization constants) is a branch to the case it picks; on a value
   it does not know, refused. `OpUnreachable` ends a block (DXVK's merge
@@ -50,10 +58,15 @@ Added 2026-12-23, for DXVK's presenter (dxvk_present_frag):
   load in the block that stored the local is the stored value itself, so
   a constant stored stays a constant there.
 - **Clean-up after lowering**: code left with no branch (all decided) loses
-  its labels and is renamed single-assignment; then copies of a value
-  defined once into a value defined once are removed, and copies into
-  values nothing reads. Lowering makes many - every load of a local, a
-  call's arguments and its return are copies.
+  its labels and is renamed single-assignment; then a copy is removed
+  when it and its readers share one basic block (readers after it) and
+  its source, defined once, is not defined again in between - "defined
+  once" alone is not enough, since in a loop that one definition runs
+  every time round. Copies into values nothing reads go too. Lowering
+  makes many - every load of a local, a call's arguments and its return
+  are copies. Values read but never written anywhere (a part of a local
+  no path writes) get a zero at the very start, not where the first
+  write is: round a loop that would wipe earlier iterations' writes.
 
 The proposal, kept for the record:
 

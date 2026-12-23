@@ -2712,3 +2712,35 @@ could only ask - a program blocked for good inside a library never
 reads the ask, so there was no way to close it but `kill` or the power
 button. The pattern: when a library has its own log, the first
 question about it is where that log went.
+
+## 2026-12-23 — three miscompiles in the presenter work, found by a reviewer
+
+The commit that made DXVK's presenter compile shipped three wrong
+answers and one risk, all found by an independent review, none by my
+tests:
+
+- **A function inlined twice saw its first inlining.** What an id was
+  lowered to lives in one of three maps (values, predicates, vectors
+  of predicates); setting it in one never cleared the others, and the
+  lookups try them in turn. `f(x > 0.5) + f(true)` compiled the second
+  call as a select on the first call's predicate, or the first as a
+  constant. Each test I had called a function once.
+- **Copy propagation trusted "defined once" across a loop.** A
+  variable written once inside a loop, from a value the loop
+  recomputes, was replaced by that value - which after the loop holds
+  the last iteration's, not the one the store saw. My argument for
+  the transformation said "a value defined once never changes"; that
+  is true of the program text and false of the program running.
+- **A partial store's zero-fill ran wherever the first store was.**
+  Inside a loop it ran every time round and wiped what earlier
+  iterations had written to the other components.
+- The risk: a call whose returns were on predicates left the warp
+  split for whatever came after the call, with no barrier anywhere.
+
+The pattern: every transformation was argued about straight-line
+code, and every one of the tests that would have caught them needed
+the same thing - a loop, or a second call. The fix for the testing
+was a small simulator in tests/calls.rs that runs the generated code
+for one thread, so a test can say what the output is instead of what
+the code looks like; the loop cases were checked that way, against
+values worked out by hand.
