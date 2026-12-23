@@ -148,6 +148,9 @@ WANTED = [
     # finding (the hardware boot of 2026-12-22).
     "GetHandleInformation", "GetSystemTimePreciseAsFileTime",
     "SetThreadDescription", "GetThreadDescription",
+    # The wide file calls a Unity player makes (files.rs), 2026-12-23.
+    "GetFileAttributesW", "GetFileAttributesExW", "RemoveDirectoryW",
+    "MoveFileExW", "MoveFileW",
 ]
 
 TABLE_AT = 0

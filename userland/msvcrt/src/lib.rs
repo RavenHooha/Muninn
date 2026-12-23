@@ -2314,6 +2314,14 @@ fn emit_number(
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn MultiByteToWideChar(
+        code_page: u32,
+        flags: u32,
+        narrow: *const u8,
+        narrow_len: i32,
+        wide: *mut u16,
+        wide_len: i32,
+    ) -> i32;
     fn GetStdHandle(which: u32) -> *mut c_void;
     fn WriteConsoleA(
         handle: *mut c_void,
@@ -2534,15 +2542,38 @@ unsafe fn free_slot() -> Option<*mut FileHandle> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fopen(name: *const u8, mode: *const u8) -> *mut FileHandle {
     unsafe {
-        // Widened a byte at a time. The shim takes wide names because
-        // that is what the Windows call takes; nothing above ASCII
-        // survives either way on a kernel with 128 glyphs.
         let mut wide = [0u16; 260];
-        let n = len(name).min(wide.len() - 1);
-        for i in 0..n {
-            wide[i] = *name.add(i) as u16;
+        if !widen_name(name, &mut wide) {
+            return failed(ENAMETOOLONG, core::ptr::null_mut());
         }
         open_stream(wide.as_ptr(), mode)
+    }
+}
+
+/// A narrow name widened through the ANSI code page, as kernel32's own
+/// narrow calls widen one; false if it does not fit MAX_PATH, which is
+/// where `CreateFileA` would stop it too.
+///
+/// It was widened a byte at a time into 260 units and cut there without
+/// a word, so a long name opened a shorter one, and a byte past ASCII
+/// became whichever character has that number in Latin-1 rather than in
+/// the code page the program was told it had.
+unsafe fn widen_name(name: *const u8, into: &mut [u16; 260]) -> bool {
+    unsafe {
+        let n = len(name);
+        if n >= into.len() {
+            return false;
+        }
+        if n == 0 {
+            into[0] = 0;
+            return true;
+        }
+        let got = MultiByteToWideChar(0, 0, name, n as i32, into.as_mut_ptr(), (into.len() - 1) as i32);
+        if got <= 0 {
+            return false;
+        }
+        into[got as usize] = 0;
+        true
     }
 }
 
@@ -3154,9 +3185,8 @@ pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
             OPEN_EXISTING
         };
         let mut wide = [0u16; 260];
-        let n = len(name).min(wide.len() - 1);
-        for i in 0..n {
-            wide[i] = *name.add(i) as u16;
+        if !widen_name(name, &mut wide) {
+            return failed(ENAMETOOLONG, -1);
         }
         let handle = CreateFileW(
             wide.as_ptr(), access, 1, core::ptr::null_mut(),
@@ -3507,6 +3537,7 @@ pub unsafe extern "C" fn _putenv(_entry: *const u8) -> i32 { -1 }
 static mut ERRNO: i32 = 0;
 
 pub const ENOENT: i32 = 2;
+pub const ENAMETOOLONG: i32 = 38;
 pub const EBADF: i32 = 9;
 pub const ENOMEM: i32 = 12;
 pub const EACCES: i32 = 13;

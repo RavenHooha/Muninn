@@ -4672,6 +4672,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     waiting_gives_up_the_core();
     a_stack_walk();
     imports_by_number_and_imports_nobody_has();
+    long_paths_through_win32();
     catching_an_exception();
     catching_a_throw();
     catching_a_gcc_throw();
@@ -7354,6 +7355,62 @@ fn imports_by_number_and_imports_nobody_has() {
     } else {
         check::record(NAME, false,
                       "it did not end at the trap");
+    }
+}
+
+/// Long, deep and non-ASCII paths, the way a Windows program names them.
+///
+/// `PATHTEST.EXE` makes four directories down a `\\?\` path, under names
+/// with `é`, `ß` and `Ł` in them, a file with a 200-character name - a
+/// full path over 400 characters - and writes, lists, finds by pattern,
+/// reads under another case, renames, and deletes it and them, checking
+/// the errors Windows gives on the way: a 256-character name, a path past
+/// MAX_PATH without the prefix, a directory that is not there, a name
+/// that is taken. Then the narrow calls in code page 437. It prints a
+/// line per check and ends with 0 when every one passed. The same
+/// program passes on Windows 11, which is where its expectations were
+/// checked.
+///
+/// Only where the internal volume is ours - in the emulator - for the
+/// reason `long_names` gives: on the laptop the file would go to the
+/// stick the machine boots from, and new directory-writing code that
+/// goes wrong damages the volume it runs on.
+fn long_paths_through_win32() {
+    serial_println!("");
+    serial_println!("  ---- long paths, through Win32 ----");
+    const PROGRAM: &str = "PATHTEST.EXE";
+    const NAME: &str = "a 200-character name down a 400-character path, through Win32";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "PATHTEST.EXE is not on this disk");
+        return;
+    }
+    if vfs::on_internal(|_, _| ()).is_none() {
+        check::absent(NAME, "no volume of ours on the internal disk - not writing long names to the boot stick");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 60_000 {
+            check::record(NAME, false, "it did not finish within a minute");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    let said = serial::log_text().contains("pathtest: all ") && serial::log_text().contains(" checks passed");
+    serial_println!("  it ended with {}", status);
+    if status == 0 && said {
+        check::record(NAME, true,
+                      "made, written, listed, found by pattern, read in another case, renamed and deleted; \
+                       every error what Windows gives");
+    } else if (100..=250).contains(&status) {
+        check::record(NAME, false, "a check did not pass - the program's MISMATCH line says which");
+    } else {
+        check::record(NAME, false, "it did not finish its checks");
     }
 }
 

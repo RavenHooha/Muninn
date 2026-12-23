@@ -15,28 +15,7 @@ use super::*;
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_FILE_EXISTS: u32 = 80;
-
-/// UTF-16 to bytes, NUL-terminated, anything past Latin-1 as '?'. Every
-/// name this system stores is ASCII. Returns None if it does not fit.
-unsafe fn narrowed(src: *const u16, into: &mut [u8]) -> Option<usize> {
-    if src.is_null() {
-        return None;
-    }
-    let mut n = 0;
-    loop {
-        let c = unsafe { src.add(n).read_unaligned() };
-        if c == 0 {
-            break;
-        }
-        if n + 1 >= into.len() {
-            return None;
-        }
-        into[n] = if c < 0x100 { c as u8 } else { b'?' };
-        n += 1;
-    }
-    into[n] = 0;
-    Some(n)
-}
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
 
 // ---- modules ---------------------------------------------------------
 
@@ -190,30 +169,6 @@ pub unsafe extern "win64" fn OutputDebugStringA(text: *const u8) {
 
 // ---- files, the wide spellings ---------------------------------------
 
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn CreateDirectoryW(name: *const u16, security: *mut c_void) -> i32 {
-    let mut n = [0u8; 260];
-    match unsafe { narrowed(name, &mut n) } {
-        Some(_) => unsafe { CreateDirectoryA(n.as_ptr(), security) },
-        None => {
-            set_error(ERROR_INVALID_PARAMETER);
-            0
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn DeleteFileW(name: *const u16) -> i32 {
-    let mut n = [0u8; 260];
-    match unsafe { narrowed(name, &mut n) } {
-        Some(_) => unsafe { DeleteFileA(n.as_ptr()) },
-        None => {
-            set_error(ERROR_INVALID_PARAMETER);
-            0
-        }
-    }
-}
-
 /// The root, as `GetTempPathA` says: there is one volume and no
 /// per-user directory to put temporary files in.
 #[unsafe(no_mangle)]
@@ -248,13 +203,27 @@ pub unsafe extern "win64" fn GetTempFileNameW(
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let mut name = [0u8; 260];
-    let Some(mut at) = (unsafe { narrowed(path, &mut name) }) else {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    if at > 0 && name[at - 1] != b'\\' && name[at - 1] != b'/' {
-        name[at] = b'\\';
+    // In UTF-16 throughout. It narrowed the path to 260 bytes with `?`
+    // for anything past Latin-1, so a temporary directory with any other
+    // letter in its name got its files made somewhere else, or nowhere.
+    // The documented limit is MAX_PATH less fourteen, room for the name
+    // this adds.
+    let mut name = [0u16; 260];
+    let mut at = 0usize;
+    loop {
+        let c = unsafe { path.add(at).read_unaligned() };
+        if c == 0 {
+            break;
+        }
+        if at + 14 >= name.len() {
+            set_error(ERROR_BUFFER_OVERFLOW);
+            return 0;
+        }
+        name[at] = c;
+        at += 1;
+    }
+    if at > 0 && name[at - 1] != b'\\' as u16 && name[at - 1] != b'/' as u16 {
+        name[at] = b'\\' as u16;
         at += 1;
     }
     if !prefix.is_null() {
@@ -263,16 +232,12 @@ pub unsafe extern "win64" fn GetTempFileNameW(
             if c == 0 {
                 break;
             }
-            name[at] = if c < 0x80 { c as u8 } else { b'_' };
+            name[at] = c;
             at += 1;
         }
     }
-    if at + 9 >= name.len() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
     let stem = at;
-    let write_number = |name: &mut [u8; 260], n: u32| {
+    let write_number = |name: &mut [u16; 260], n: u32| {
         // Up to four hex digits, which is what fits an 8.3 name.
         let digits = b"0123456789ABCDEF";
         let mut i = stem;
@@ -280,13 +245,13 @@ pub unsafe extern "win64" fn GetTempFileNameW(
         for shift in [12u32, 8, 4, 0] {
             let d = ((n >> shift) & 0xF) as usize;
             if d != 0 || started || shift == 0 {
-                name[i] = digits[d];
+                name[i] = digits[d] as u16;
                 i += 1;
                 started = true;
             }
         }
         for &b in b".TMP\0" {
-            name[i] = b;
+            name[i] = b as u16;
             i += 1;
         }
     };
@@ -299,9 +264,7 @@ pub unsafe extern "win64" fn GetTempFileNameW(
         }
         // CREATE_NEW: refuses if the file exists, which is the test and
         // the claim in one step.
-        let h = unsafe {
-            CreateFileA(name.as_ptr(), 0x4000_0000, 0, core::ptr::null_mut(), 1, 0x80, core::ptr::null_mut())
-        };
+        let h = CreateFileW(name.as_ptr(), 0x4000_0000, 0, core::ptr::null_mut(), 1, 0x80, core::ptr::null_mut());
         if h as u64 != u64::MAX && !h.is_null() {
             CloseHandle(h);
             break;
@@ -315,7 +278,7 @@ pub unsafe extern "win64" fn GetTempFileNameW(
     }
     let mut i = 0;
     while name[i] != 0 {
-        unsafe { into.add(i).write_unaligned(name[i] as u16) };
+        unsafe { into.add(i).write_unaligned(name[i]) };
         i += 1;
     }
     unsafe { into.add(i).write_unaligned(0) };

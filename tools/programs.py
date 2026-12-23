@@ -120,6 +120,10 @@ PROGRAMS = [
     # And one that imports by ordinal, imports a function nobody
     # provides and calls it, and uses what DXVK looks up at start.
     ("imptest", "x86_64-pc-windows-msvc", "imptest.exe", "IMPTEST.EXE"),
+    # And one that makes, finds, reads, renames and deletes a file with a
+    # 200-character name four directories down a `\\?\` path over 400
+    # characters long, through names in three alphabets.
+    ("pathtest", "x86_64-pc-windows-msvc", "pathtest.exe", "PATHTEST.EXE"),
 ]
 
 # The one program that is not a cargo crate, because what it tests is

@@ -40,7 +40,10 @@ mod wanted_by_putty;
 mod loader;
 mod sync;
 mod wanted_by_dxvk;
+mod winpath;
+mod files;
 use sync::*;
+use files::*;
 
 const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
@@ -341,15 +344,45 @@ pub extern "win64" fn RtlNtStatusToDosError(status: i32) -> u32 {
 
 // ---- text conversion -------------------------------------------------
 
+const CP_UTF8: u32 = 65_001;
+const MB_ERR_INVALID_CHARS: u32 = 0x08;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+
+/// Whether a code page is UTF-8. Every other one a program names is
+/// taken as the ANSI code page, 437: `CP_ACP`, `CP_OEMCP`, the thread's,
+/// 437 itself - and any other, which used to be ignored entirely and is
+/// now at least the one single-byte page there is rather than a refusal
+/// a program written for a Western Windows has never seen.
+fn is_utf8(code_page: u32) -> bool {
+    code_page == CP_UTF8
+}
+
+/// Text in a code page to UTF-16.
+///
+/// It turned every byte past ASCII into `?`, whatever the code page -
+/// UTF-8 included, so a name with an `é` in it came out as two question
+/// marks, and a program converting a path before opening it opened a
+/// different path. Now the ANSI page is code page 437, as `GetACP` has
+/// always said, and UTF-8 is UTF-8.
+///
+/// The counts are the documented ones: asked how much room, the answer
+/// is the whole length; given too little, nothing useful is promised and
+/// the call fails with ERROR_INSUFFICIENT_BUFFER rather than returning a
+/// short count a caller would take for the whole.
 #[unsafe(no_mangle)]
 pub extern "win64" fn MultiByteToWideChar(
-    _code_page: u32,
-    _flags: u32,
+    code_page: u32,
+    flags: u32,
     narrow: *const u8,
     narrow_len: i32,
     wide: *mut u16,
     wide_len: i32,
 ) -> i32 {
+    if narrow.is_null() || narrow_len == 0 || wide_len < 0 {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let n = if narrow_len < 0 {
         let mut i = 0usize;
         while unsafe { *narrow.add(i) } != 0 {
@@ -359,28 +392,66 @@ pub extern "win64" fn MultiByteToWideChar(
     } else {
         narrow_len as usize
     };
-    if wide_len == 0 || wide.is_null() {
-        return n as i32;
+    let from = unsafe { core::slice::from_raw_parts(narrow, n) };
+    let room = if wide.is_null() { 0 } else { wide_len as usize };
+    let out = |i: usize, u: u16| {
+        if i < room {
+            unsafe { *wide.add(i) = u };
+        }
+    };
+    let mut count = 0usize;
+    if is_utf8(code_page) {
+        let mut i = 0;
+        while i < n {
+            let (c, len) = winpath::next_char(&from[i..]);
+            if c == 0xFFFD && flags & MB_ERR_INVALID_CHARS != 0
+                && !from[i..].starts_with("\u{FFFD}".as_bytes())
+            {
+                set_error(ERROR_NO_UNICODE_TRANSLATION);
+                return 0;
+            }
+            i += len;
+            if c >= 0x10000 {
+                let v = c - 0x10000;
+                out(count, 0xD800 + (v >> 10) as u16);
+                out(count + 1, 0xDC00 + (v & 0x3FF) as u16);
+                count += 2;
+            } else {
+                out(count, c as u16);
+                count += 1;
+            }
+        }
+    } else {
+        for (i, &b) in from.iter().enumerate() {
+            out(i, winpath::wide_from_ansi(b));
+        }
+        count = n;
     }
-    let room = (wide_len as usize).min(n);
-    for i in 0..room {
-        let c = unsafe { *narrow.add(i) };
-        unsafe { *wide.add(i) = if c < 0x80 { c as u16 } else { b'?' as u16 } };
+    if wide_len != 0 && count > room {
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
     }
-    room as i32
+    count as i32
 }
 
+/// UTF-16 to a code page: UTF-8, or the ANSI page with the caller's
+/// default character (or `?`) for whatever it does not have, and
+/// `used_default` saying whether that happened.
 #[unsafe(no_mangle)]
 pub extern "win64" fn WideCharToMultiByte(
-    _code_page: u32,
+    code_page: u32,
     _flags: u32,
     wide: *const u16,
     wide_len: i32,
     narrow: *mut u8,
     narrow_len: i32,
-    _default: *const u8,
+    default: *const u8,
     used_default: *mut i32,
 ) -> i32 {
+    if wide.is_null() || wide_len == 0 || narrow_len < 0 {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let n = if wide_len < 0 {
         let mut i = 0usize;
         while unsafe { *wide.add(i) } != 0 {
@@ -390,18 +461,59 @@ pub extern "win64" fn WideCharToMultiByte(
     } else {
         wide_len as usize
     };
+    let from = unsafe { core::slice::from_raw_parts(wide, n) };
+    let room = if narrow.is_null() { 0 } else { narrow_len as usize };
+    let mut count = 0usize;
+    let mut put = |b: u8| {
+        if count < room {
+            unsafe { *narrow.add(count) = b };
+        }
+        count += 1;
+    };
+    let mut defaulted = false;
+    if is_utf8(code_page) {
+        let mut i = 0;
+        while i < n {
+            // A lone surrogate has no UTF-8; U+FFFD stands in, as it does
+            // on Windows.
+            let u = from[i] as u32;
+            let c = if (0xD800..0xDC00).contains(&u) && i + 1 < n
+                && (0xDC00..0xE000).contains(&(from[i + 1] as u32))
+            {
+                i += 1;
+                0x10000 + ((u - 0xD800) << 10) + (from[i] as u32 - 0xDC00)
+            } else if (0xD800..0xE000).contains(&u) {
+                0xFFFD
+            } else {
+                u
+            };
+            i += 1;
+            let mut bytes = [0u8; 4];
+            let s = char::from_u32(c).unwrap_or('\u{FFFD}').encode_utf8(&mut bytes);
+            for &b in s.as_bytes() {
+                put(b);
+            }
+        }
+    } else {
+        let fallback = if default.is_null() { b'?' } else { unsafe { *default } };
+        for &u in from {
+            match winpath::ansi_from_wide(u) {
+                Some(b) => put(b),
+                None => {
+                    defaulted = true;
+                    put(fallback);
+                }
+            }
+        }
+    }
     if !used_default.is_null() {
-        unsafe { *used_default = 0 };
+        unsafe { *used_default = defaulted as i32 };
     }
-    if narrow_len == 0 || narrow.is_null() {
-        return n as i32;
+    if narrow_len != 0 && count > room {
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
     }
-    let room = (narrow_len as usize).min(n);
-    for i in 0..room {
-        let c = unsafe { *wide.add(i) };
-        unsafe { *narrow.add(i) = if c < 0x80 { c as u8 } else { b'?' } };
-    }
-    room as i32
+    count as i32
 }
 
 #[unsafe(no_mangle)]
@@ -593,153 +705,6 @@ pub extern "win64" fn _set_new_mode(_mode: i32) -> i32 {
 
 // ---- files -----------------------------------------------------------
 
-const GENERIC_READ: u32 = 0x8000_0000;
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn CreateFileW(
-    name: *const u16,
-    access: u32,
-    _share: u32,
-    _security: *mut c_void,
-    disposition: u32,
-    _flags: u32,
-    _template: Handle,
-) -> Handle {
-    if name.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return HANDLE_INVALID as Handle;
-    }
-    // Write access used to be refused outright, because there was no way
-    // to write to a file. There is now, so a handle opened for writing
-    // is a handle that can be written to - see `WriteFile` for what that
-    // actually does and what it does not.
-    let for_writing = access & GENERIC_WRITE != 0;
-    let mut narrow = [0u8; 64];
-    let mut n = 0usize;
-    loop {
-        let wide = unsafe { *name.add(n) };
-        if wide == 0 || n == narrow.len() {
-            break;
-        }
-        // Separators are allowed now that there are directories to
-        // separate. They used to be refused because every name resolved
-        // in one flat root and a path could only have been a mistake.
-        if wide >= 0x80 {
-            set_error(ERROR_FILE_NOT_FOUND);
-            return HANDLE_INVALID as Handle;
-        }
-        narrow[n] = wide as u8;
-        n += 1;
-    }
-    if n == 0 {
-        set_error(ERROR_INVALID_PARAMETER);
-        return HANDLE_INVALID as Handle;
-    }
-    // A device is opened, not created. The write path below remembers
-    // a name and lets the first write make the file, which is right for
-    // a file and wrong for a thing that already exists and is not a
-    // file - so this comes first.
-    if device_name(&narrow, n) {
-        let h = unsafe { call(SYS_OPEN, narrow.as_ptr() as u64, n as u64, 0) };
-        if h == 0 || h == REFUSED {
-            set_error(ERROR_FILE_NOT_FOUND);
-            return HANDLE_INVALID as Handle;
-        }
-        set_error(ERROR_SUCCESS);
-        return h as Handle;
-    }
-
-    // A handle opened for writing need not exist yet, so there is
-    // nothing to open - the name is remembered and the first write
-    // creates it. One opened for reading has to be there.
-    if for_writing {
-        // `CREATE_ALWAYS` and `TRUNCATE_EXISTING` both mean the file
-        // starts empty, which is what `"w"` means to a C program and
-        // what this could not do: a write handle only ever appended, so
-        // writing the same file twice produced it twice. Nothing
-        // reported an error - the writes succeeded and the file was
-        // wrong.
-        const CREATE_ALWAYS: u32 = 2;
-        const TRUNCATE_EXISTING: u32 = 5;
-        if disposition == CREATE_ALWAYS || disposition == TRUNCATE_EXISTING {
-            let emptied = unsafe {
-                call(SYS_TRUNCATE, narrow.as_ptr() as u64, n as u64, 0)
-            };
-            // `TRUNCATE_EXISTING` requires the file to be there and
-            // `CREATE_ALWAYS` does not, but `truncate` makes one either
-            // way - so the first is treated as the second. A program
-            // relying on the difference to detect a missing file will
-            // not see it.
-            if emptied == REFUSED {
-                set_error(ERROR_NOT_ENOUGH_MEMORY);
-                return HANDLE_INVALID as Handle;
-            }
-        }
-        return match remember_name(&narrow, n) {
-            Some(h) => {
-                set_error(ERROR_SUCCESS);
-                h
-            }
-            None => {
-                set_error(ERROR_NOT_ENOUGH_MEMORY);
-                HANDLE_INVALID as Handle
-            }
-        };
-    }
-    let h = unsafe { call(SYS_OPEN, narrow.as_ptr() as u64, n as u64, 0) };
-    if h == 0 {
-        set_error(ERROR_FILE_NOT_FOUND);
-        return HANDLE_INVALID as Handle;
-    }
-    set_error(ERROR_SUCCESS);
-    h as Handle
-}
-
-/// Names of files open for writing, and the handles that stand for them.
-///
-/// A handle for reading is the kernel's own, and the kernel knows what
-/// it refers to. A handle for writing is not: the filesystem can append
-/// to a *name*, so the name is what has to be kept, and the handle is an
-/// index into this table marked so it cannot be mistaken for a kernel
-/// one.
-const WRITE_HANDLE_MARK: usize = 0x7700_0000;
-const MAX_WRITABLE: usize = 8;
-static mut WRITABLE: [[u8; 64]; MAX_WRITABLE] = [[0; 64]; MAX_WRITABLE];
-
-fn remember_name(name: &[u8; 64], n: usize) -> Option<Handle> {
-    unsafe {
-        let table = &raw mut WRITABLE as *mut [u8; 64];
-        for i in 0..MAX_WRITABLE {
-            let slot = table.add(i);
-            // Byte at a time through the pointer, because indexing
-            // through a raw pointer takes a reference to the whole array
-            // and that is what the compiler objects to here.
-            let bytes = slot as *mut u8;
-            if bytes.read() == 0 {
-                for k in 0..n {
-                    bytes.add(k).write(name[k]);
-                }
-                bytes.add(n).write(0);
-                return Some((WRITE_HANDLE_MARK | i) as Handle);
-            }
-        }
-        None
-    }
-}
-
-/// The name behind a writing handle, or `None` if this is not one.
-fn name_of_handle(handle: Handle) -> Option<&'static [u8; 64]> {
-    let h = handle as usize;
-    if h & 0xFF00_0000 != WRITE_HANDLE_MARK {
-        return None;
-    }
-    let i = h & 0xFF;
-    if i >= MAX_WRITABLE {
-        return None;
-    }
-    unsafe { Some(&*(&raw const WRITABLE as *const [u8; 64]).add(i)) }
-}
-
 #[unsafe(no_mangle)]
 pub extern "win64" fn ReadFile(
     handle: Handle,
@@ -767,8 +732,19 @@ pub extern "win64" fn GetFileSize(handle: Handle, high: *mut u32) -> u32 {
     if !high.is_null() {
         unsafe { *high = 0 };
     }
-    let n = unsafe { call(SYS_SIZE, handle as u64, 0, 0) };
-    if n == REFUSED { u32::MAX } else { n as u32 }
+    // A file open for writing is a name, and its size is what the
+    // directory says.
+    let n = match size_of_named(handle) {
+        Some(size) => size,
+        None => unsafe { call(SYS_SIZE, handle as u64, 0, 0) },
+    };
+    if n == REFUSED {
+        return u32::MAX;
+    }
+    if !high.is_null() {
+        unsafe { *high = (n >> 32) as u32 };
+    }
+    n as u32
 }
 
 /// A thread, or a process - which here is its first thread: the
@@ -821,6 +797,11 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     }
     if (h as usize) & 0xFF00_0000 == SEARCH_MARK {
         return unsafe { FindClose(handle) };
+    }
+    // A file open for writing is a name kernel32 keeps, and the kernel
+    // has never seen its handle - closing it is giving the slot back.
+    if (h as usize) & 0xFF00_0000 == WRITE_HANDLE_MARK {
+        return if forget_name(handle) { 1 } else { 0 };
     }
     if sync::is_sync_handle(handle) {
         return sync::close(handle);
@@ -889,29 +870,6 @@ pub extern "win64" fn SetFilePointerEx(
         unsafe { *new_position = at as i64 };
     }
     1
-}
-
-/// No directories and no current directory, so a path is its own full
-/// path. Said plainly rather than by refusing: a program that asks for
-/// this is about to open the name it gets back.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetFullPathNameW(
-    name: *const u16,
-    buffer_len: u32,
-    buffer: *mut u16,
-    file_part: *mut *mut u16,
-) -> u32 {
-    let n = wcslen(name);
-    if buffer.is_null() || (buffer_len as usize) < n + 1 {
-        return (n + 1) as u32;
-    }
-    for i in 0..=n {
-        unsafe { *buffer.add(i) = *name.add(i) };
-    }
-    if !file_part.is_null() {
-        unsafe { *file_part = buffer };
-    }
-    n as u32
 }
 
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -2277,11 +2235,11 @@ pub extern "win64" fn SetConsoleCP(_cp: u32) -> i32 { 1 }
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetConsoleOutputCP(_cp: u32) -> i32 { 1 }
 
-/// Only the one code page exists, and saying another is valid would
-/// invite a program to switch to it.
+/// The two code pages that convert as themselves: 437 and UTF-8.
+/// Saying another is valid would invite a program to switch to it.
 #[unsafe(no_mangle)]
 pub extern "win64" fn IsValidCodePage(cp: u32) -> i32 {
-    if cp == CP_OEM { 1 } else { 0 }
+    if cp == CP_OEM || cp == CP_UTF8 { 1 } else { 0 }
 }
 
 /// File APIs are the narrow ones here, which is what this answers.
@@ -2303,12 +2261,12 @@ pub struct CpInfo {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetCPInfo(_cp: u32, into: *mut CpInfo) -> i32 {
+pub unsafe extern "win64" fn GetCPInfo(cp: u32, into: *mut CpInfo) -> i32 {
     if into.is_null() {
         return 0;
     }
     unsafe {
-        (*into).max_char_size = 1;
+        (*into).max_char_size = if is_utf8(cp) { 4 } else { 1 };
         (*into).default_char = [b'?', 0];
         (*into).lead_byte = [0; 12];
     }
@@ -2318,28 +2276,6 @@ pub unsafe extern "win64" fn GetCPInfo(_cp: u32, into: *mut CpInfo) -> i32 {
 // Critical sections are in sync.rs, with the other locks.
 
 // ---- files, the narrow spellings -------------------------------------
-
-/// `CreateFileA`, which is `CreateFileW` with the name widened. Programs
-/// import whichever their source used and the two have to agree.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn CreateFileA(
-    name: *const u8,
-    access: u32,
-    share: u32,
-    security: *mut c_void,
-    disposition: u32,
-    flags: u32,
-    template: Handle,
-) -> Handle {
-    unsafe {
-        let mut wide = [0u16; 260];
-        let n = name_len(name).min(wide.len() - 1);
-        for i in 0..n {
-            wide[i] = *name.add(i) as u16;
-        }
-        CreateFileW(wide.as_ptr(), access, share, security, disposition, flags, template)
-    }
-}
 
 /// Nothing is buffered on the way to a disk - a write goes through the
 /// filesystem as it is made - so there is nothing to flush and reporting
@@ -2372,55 +2308,6 @@ pub unsafe extern "win64" fn GetFileSizeEx(handle: Handle, into: *mut i64) -> i3
         *into = low as i64;
         1
     }
-}
-
-const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-
-/// Asks the kernel what something is. A program calls this constantly -
-/// to test existence, to tell a file from a directory - and answering
-/// "normal file" for everything would make every `if (isdir)` wrong.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetFileAttributesA(name: *const u8) -> u32 {
-    unsafe {
-        match call(SYS_STAT, name as u64, name_len(name) as u64, 0) {
-            REFUSED => {
-                set_error(ERROR_FILE_NOT_FOUND);
-                INVALID_FILE_ATTRIBUTES
-            }
-            1 => FILE_ATTRIBUTE_DIRECTORY,
-            _ => FILE_ATTRIBUTE_NORMAL,
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn DeleteFileA(name: *const u8) -> i32 {
-    unsafe {
-        if call(SYS_REMOVE, name as u64, name_len(name) as u64, 0) == 0 {
-            1
-        } else {
-            set_error(ERROR_FILE_NOT_FOUND);
-            0
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn CreateDirectoryA(name: *const u8, _security: *mut c_void) -> i32 {
-    unsafe {
-        if call(SYS_MKDIR, name as u64, name_len(name) as u64, 0) == 0 {
-            1
-        } else {
-            set_error(ERROR_NOT_SUPPORTED);
-            0
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn RemoveDirectoryA(name: *const u8) -> i32 {
-    unsafe { DeleteFileA(name) }
 }
 
 // ---- things that cannot be done, said so ------------------------------
@@ -2799,7 +2686,7 @@ pub unsafe extern "win64" fn WriteFile(
         let result = call_four(
             SYS_APPEND,
             name.as_ptr() as u64,
-            name_len(name.as_ptr()) as u64,
+            name.len() as u64,
             buffer as u64,
             to_write as u64,
         );
@@ -2889,195 +2776,6 @@ fn device_name(narrow: &[u8], n: usize) -> bool {
     name.eq_ignore_ascii_case(b"audio")
         || name.eq_ignore_ascii_case(b"\\\\.\\audio")
         || name.eq_ignore_ascii_case(b"/dev/audio")
-}
-
-/// `WIN32_FIND_DATAA`, which a program reads field by field. The offsets
-/// are what matter: attributes first, three times, then the sizes, then
-/// the name at 44.
-#[repr(C)]
-pub struct FindData {
-    pub attributes: u32,
-    // A `FILETIME` is two 32-bit words, not a 64-bit one. The
-    // difference is four bytes of padding: Rust aligns a `u64` to
-    // eight, so writing these as `u64` put the first one at offset 8
-    // instead of 4 and moved the name from offset 44 to 48. A program
-    // then read four bytes of the preceding field as the start of the
-    // filename, found a zero there, and saw every entry as the empty
-    // string - which is what `finddir` reported for all twenty files on
-    // the volume.
-    //
-    // Nothing here keeps a timestamp, so the values are zero either
-    // way. It is the offsets that matter, and they are the program's to
-    // define, not this library's.
-    pub created: [u32; 2],
-    pub accessed: [u32; 2],
-    pub written: [u32; 2],
-    pub size_high: u32,
-    pub size_low: u32,
-    pub reserved0: u32,
-    pub reserved1: u32,
-    pub name: [u8; 260],
-    pub alternate: [u8; 14],
-}
-
-/// What the kernel writes for one entry: a name, a size, a flag.
-#[repr(C)]
-struct Entry {
-    name: [u8; 56],
-    size: u64,
-    directory: u64,
-}
-
-/// A search in progress: which directory, and how far through it.
-///
-/// The position is kept here rather than in the kernel, which is why the
-/// kernel's call takes an index. A cursor in the kernel would be state
-/// per program that something has to clean up when the program dies.
-const MAX_SEARCHES: usize = 8;
-const SEARCH_MARK: usize = 0x5300_0000;
-static mut SEARCH_DIR: [[u8; 64]; MAX_SEARCHES] = [[0; 64]; MAX_SEARCHES];
-static mut SEARCH_AT: [usize; MAX_SEARCHES] = [0; MAX_SEARCHES];
-
-unsafe fn fill_find(into: *mut FindData, e: &Entry) {
-    unsafe {
-        core::ptr::write_bytes(into as *mut u8, 0, core::mem::size_of::<FindData>());
-        (*into).attributes = if e.directory != 0 { 0x10 } else { 0x80 };
-        (*into).size_low = e.size as u32;
-        (*into).size_high = (e.size >> 32) as u32;
-        let n = name_len(e.name.as_ptr()).min(259);
-        for i in 0..n {
-            (*into).name[i] = e.name[i];
-        }
-    }
-}
-
-/// Takes the directory out of a pattern, ignoring the pattern itself.
-///
-/// A program asks for `DIR\*` or `DIR\*.TXT` and this returns `DIR` and
-/// then hands back everything in it. Not filtering by the pattern is
-/// wrong and is stated rather than hidden: a program looking for `*.TXT`
-/// gets every file and has to check the names itself, which most do
-/// anyway, and the ones that do not will list too much rather than too
-/// little.
-unsafe fn directory_of(pattern: *const u8, into: &mut [u8; 64]) -> usize {
-    unsafe {
-        let n = name_len(pattern);
-        let mut cut = n;
-        let mut i = 0;
-        while i < n {
-            let c = *pattern.add(i);
-            if c == b'\\' || c == b'/' {
-                cut = i;
-            }
-            i += 1;
-        }
-        if cut == n {
-            // No separator: the current directory, which is the root.
-            into[0] = b'\\';
-            into[1] = 0;
-            return 1;
-        }
-        let take = cut.min(63);
-        for i in 0..take {
-            into[i] = *pattern.add(i);
-        }
-        into[take] = 0;
-        // `.` and the empty string both mean the current directory,
-        // which here is the root - there is only one. A program listing
-        // the current directory asks for `.\*` or `./*`, and without
-        // this the directory came out as a literal `.`, which nothing
-        // on the volume is named. `busybox ls` with no arguments does
-        // exactly that: its `opendir` got nothing back, returned null,
-        // and its `readdir` faulted on it.
-        if take == 0 || (take == 1 && into[0] == b'.') {
-            into[0] = b'\\';
-            into[1] = 0;
-            return 1;
-        }
-        take
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn FindFirstFileA(pattern: *const u8, into: *mut FindData) -> Handle {
-    unsafe {
-        if pattern.is_null() || into.is_null() {
-            set_error(ERROR_INVALID_PARAMETER);
-            return HANDLE_INVALID as Handle;
-        }
-        let dirs = &raw mut SEARCH_DIR as *mut [u8; 64];
-        let positions = &raw mut SEARCH_AT as *mut usize;
-        for i in 0..MAX_SEARCHES {
-            let slot = (dirs.add(i)) as *mut u8;
-            if slot.read() != 0 {
-                continue;
-            }
-            let mut name = [0u8; 64];
-            let n = directory_of(pattern, &mut name);
-            for k in 0..=n.min(63) {
-                slot.add(k).write(if k < n { name[k] } else { 0 });
-            }
-            let mut e = Entry { name: [0; 56], size: 0, directory: 0 };
-            let got = call_four(SYS_ENTRY, slot as u64, n as u64, 0,
-                                &mut e as *mut Entry as u64);
-            if got != 0 {
-                slot.write(0);
-                set_error(ERROR_FILE_NOT_FOUND);
-                return HANDLE_INVALID as Handle;
-            }
-            fill_find(into, &e);
-            *positions.add(i) = 1;
-            return (SEARCH_MARK | i) as Handle;
-        }
-        set_error(ERROR_NOT_ENOUGH_MEMORY);
-        HANDLE_INVALID as Handle
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn FindNextFileA(handle: Handle, into: *mut FindData) -> i32 {
-    unsafe {
-        let h = handle as usize;
-        if h & 0xFF00_0000 != SEARCH_MARK || into.is_null() {
-            set_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        let i = h & 0xFF;
-        if i >= MAX_SEARCHES {
-            set_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        let slot = ((&raw mut SEARCH_DIR as *mut [u8; 64]).add(i)) as *mut u8;
-        let positions = &raw mut SEARCH_AT as *mut usize;
-        let at = *positions.add(i);
-        let mut e = Entry { name: [0; 56], size: 0, directory: 0 };
-        let got = call_four(SYS_ENTRY, slot as u64, name_len(slot) as u64, at as u64,
-                            &mut e as *mut Entry as u64);
-        if got != 0 {
-            // ERROR_NO_MORE_FILES, which is how a program knows to stop
-            // rather than that something went wrong.
-            set_error(18);
-            return 0;
-        }
-        fill_find(into, &e);
-        *positions.add(i) = at + 1;
-        1
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn FindClose(handle: Handle) -> i32 {
-    unsafe {
-        let h = handle as usize;
-        if h & 0xFF00_0000 != SEARCH_MARK {
-            return 0;
-        }
-        let i = h & 0xFF;
-        if i < MAX_SEARCHES {
-            ((&raw mut SEARCH_DIR as *mut [u8; 64]).add(i) as *mut u8).write(0);
-        }
-        1
-    }
 }
 
 // ---- the console, as much of it as there is --------------------------
@@ -3266,51 +2964,6 @@ pub unsafe extern "win64" fn GetSystemInfo(into: *mut SystemInfo) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetModuleFileNameA(
-    _module: Handle, into: *mut u8, size: u32,
-) -> u32 {
-    unsafe {
-        // The command line's first word, which is the closest thing to
-        // the program's own path that exists here.
-        let line = GetCommandLineA();
-        let mut n = 0u32;
-        while n < size.saturating_sub(1) {
-            let c = *line.add(n as usize);
-            if c == 0 || c == b' ' {
-                break;
-            }
-            into.add(n as usize).write(c);
-            n += 1;
-        }
-        if size > 0 {
-            into.add(n as usize).write(0);
-        }
-        n
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetFullPathNameA(
-    name: *const u8, size: u32, into: *mut u8, part: *mut *mut u8,
-) -> u32 {
-    unsafe {
-        // One directory, so a name is already a full path.
-        let n = name_len(name) as u32;
-        if into.is_null() || size <= n {
-            return n + 1;
-        }
-        for i in 0..n as usize {
-            into.add(i).write(*name.add(i));
-        }
-        into.add(n as usize).write(0);
-        if !part.is_null() {
-            *part = into;
-        }
-        n
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetSystemDirectoryA(into: *mut u8, size: u32) -> u32 {
     unsafe {
         let path = b"\\\0";
@@ -3424,27 +3077,6 @@ pub extern "win64" fn GetVolumePathNamesForVolumeNameA(
     0
 }
 
-/// Renaming, which the filesystem can do within a directory.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn MoveFileExA(from: *const u8, to: *const u8, _flags: u32) -> i32 {
-    unsafe {
-        if from.is_null() || to.is_null() {
-            return 0;
-        }
-        if call(SYS_RENAME, from as u64, name_len(from) as u64, to as u64) == 0 {
-            1
-        } else {
-            set_error(ERROR_NOT_SUPPORTED);
-            0
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn MoveFileA(from: *const u8, to: *const u8) -> i32 {
-    unsafe { MoveFileExA(from, to, 0) }
-}
-
 /// Truncation, which the filesystem cannot do - a file is written whole
 /// or appended to. A program told this failed can write the file out
 /// again instead.
@@ -3480,27 +3112,6 @@ pub unsafe extern "win64" fn SetFilePointer(
 pub extern "win64" fn SetFileAttributesA(_name: *const u8, _attributes: u32) -> i32 {
     set_error(ERROR_NOT_SUPPORTED);
     0
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetFileAttributesExA(
-    name: *const u8, _level: u32, into: *mut c_void,
-) -> i32 {
-    unsafe {
-        let attributes = GetFileAttributesA(name);
-        if attributes == u32::MAX {
-            return 0;
-        }
-        if !into.is_null() {
-            // WIN32_FILE_ATTRIBUTE_DATA: attributes, three times, two
-            // halves of a size. Zeroed and then the one field that is
-            // known, because inventing a timestamp is worse than a zero
-            // a program can recognise.
-            core::ptr::write_bytes(into as *mut u8, 0, 36);
-            (into as *mut u32).write_unaligned(attributes);
-        }
-    }
-    1
 }
 
 #[unsafe(no_mangle)]

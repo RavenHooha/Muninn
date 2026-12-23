@@ -392,10 +392,18 @@ pub fn pipe_slot(handle: u64) -> Option<usize> {
 /// needs to tell two failures apart is inventing it in the dark.
 pub const REFUSED: u64 = u64::MAX;
 
-/// The longest name a program may pass. Long enough for anything FAT32
-/// can hold, short enough that a bad length is refused rather than
-/// walked.
-const NAME_MAX: u64 = 64;
+/// The longest path a program may pass, in bytes of UTF-8.
+///
+/// This was 64, "long enough for anything FAT32 can hold" - which a
+/// single long name is not, let alone a path of them: FAT's names run to
+/// 255 UTF-16 units, and a game keeps its data four directories down
+/// under names sixty characters long. Now it is what Windows allows a
+/// `\\?\` path, 32 767 UTF-16 units, at the three bytes of UTF-8 the
+/// widest of those units takes. Still a bound, so a bad length is refused
+/// rather than walked; the length of each name within it is the
+/// filesystem's to judge, and kernel32 has already judged it the way
+/// Windows does.
+pub const PATH_MAX: u64 = 32_767 * 3;
 
 /// Records what the running program passed to exit.
 ///
@@ -713,10 +721,17 @@ fn serve(r: &mut Regs) {
             }
             None => REFUSED,
         },
+        // The third argument, if not zero, is where to write the size:
+        // `GetFileAttributesEx` reports it, and opening a file to learn it
+        // reads the whole file into memory here.
         SYS_STAT => match name_from_user(r.rdi, r.rsi) {
-            Some(name) => match crate::vfs::stat(&name) {
-                Some(true) => 1,
-                Some(false) => 0,
+            Some(name) => match crate::vfs::stat_size(&name) {
+                Some((directory, size)) => {
+                    if r.rdx != 0 && crate::user::writable(r.rdx, 8) {
+                        unsafe { (r.rdx as *mut u64).write_unaligned(size) };
+                    }
+                    if directory { 1 } else { 0 }
+                }
                 None => REFUSED,
             },
             None => REFUSED,
@@ -759,27 +774,45 @@ fn serve(r: &mut Regs) {
             }
             None => REFUSED,
         },
-        // 72 bytes: 56 for a name, 8 for a size, 8 for flags. The
+        // 832 bytes: the size at 0, flags at 8 (bit 0 a directory), the
+        // 8.3 alias at 16 as UTF-8 with room for 47 bytes and a NUL, and
+        // the long name at 64 as UTF-8 with room for 767 and a NUL. The
         // layout is the kernel's and the shim's to agree on, and it is
         // written down in both places because there is no third.
+        //
+        // It was 72 bytes with room for 55 of name, and a longer name was
+        // handed over as its alias - which opens the same file, but is
+        // not the name, and a program that lists a directory to find a
+        // file by name never found it.
         SYS_ENTRY => match name_from_user(r.rdi, r.rsi) {
             Some(dir) => {
-                const RECORD: u64 = 72;
+                const RECORD: u64 = 832;
+                const ALIAS_AT: usize = 16;
+                const ALIAS_ROOM: usize = 47;
+                const NAME_AT: usize = 64;
+                const NAME_ROOM: usize = 767;
                 if !crate::user::writable(r.r10, RECORD) {
                     REFUSED
                 } else {
                     match crate::vfs::entry(&dir, r.rdx as usize) {
-                        Some((name, size, is_dir)) => unsafe {
+                        // Neither can be longer than its room - 255 units
+                        // is at most 765 bytes, an alias at most twelve
+                        // characters - but a record cut short would be a
+                        // different name, so a name that did not fit would
+                        // be refused rather than written.
+                        Some(e) if e.name.len() <= NAME_ROOM && e.short.len() <= ALIAS_ROOM => unsafe {
                             let into = r.r10 as *mut u8;
                             core::ptr::write_bytes(into, 0, RECORD as usize);
-                            let n = name.len().min(55);
-                            core::ptr::copy_nonoverlapping(name.as_ptr(), into, n);
-                            (into.add(56) as *mut u64).write_unaligned(size as u64);
-                            (into.add(64) as *mut u64)
-                                .write_unaligned(if is_dir { 1 } else { 0 });
+                            (into as *mut u64).write_unaligned(e.size as u64);
+                            (into.add(8) as *mut u64)
+                                .write_unaligned(if e.directory { 1 } else { 0 });
+                            core::ptr::copy_nonoverlapping(
+                                e.short.as_ptr(), into.add(ALIAS_AT), e.short.len());
+                            core::ptr::copy_nonoverlapping(
+                                e.name.as_ptr(), into.add(NAME_AT), e.name.len());
                             0
                         },
-                        None => REFUSED,
+                        _ => REFUSED,
                     }
                 }
             }
@@ -1865,7 +1898,7 @@ fn read(handle: u64, into: u64, len: u64) -> u64 {
 
 /// A name from ring 3, checked before it is believed.
 fn name_from_user(ptr: u64, len: u64) -> Option<alloc::string::String> {
-    if len == 0 || len > NAME_MAX {
+    if len == 0 || len > PATH_MAX {
         return None;
     }
     if !crate::user::readable(ptr, len) {
@@ -2488,10 +2521,14 @@ fn writev(iov: u64, count: u64) -> u64 {
     total
 }
 
-/// How long a NUL-terminated path from a program is, bounded.
+/// How long a NUL-terminated path from a program is, bounded by
+/// `PATH_MAX`. It was bounded by 255 bytes, so the second name `rename`
+/// takes - and the path `open` takes from a Linux program - was cut
+/// there, and a long path became a shorter one that named something
+/// else or nothing.
 fn name_length(at: u64) -> u64 {
     let mut n = 0u64;
-    while n < 255 {
+    while n < PATH_MAX {
         if !crate::user::readable(at + n, 1) {
             break;
         }
