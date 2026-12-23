@@ -346,7 +346,7 @@ fn is_root(path: &str) -> bool {
 /// The root is Muninn's: a new file in the root goes to the stick, as it
 /// always has.
 pub fn protected(path: &str) -> bool {
-    if WINDOWS.lock().is_none() {
+    if crate::thread::hold(&WINDOWS).is_none() {
         return false;
     }
     let on_ours = |p: &str| -> bool {
@@ -836,6 +836,22 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
         let at = offset + done as u64;
         let index = at / BLOCK as u64;
         let skip = (at % BLOCK as u64) as usize;
+        // A large read that starts on a block boundary goes to the disk
+        // in one piece of up to four megabytes - a few commands in
+        // flight at once rather than one block at a time - and is not
+        // kept: a program reading a file through in large pieces will
+        // not ask for the same bytes again, and keeping them would push
+        // out everything that will be.
+        let whole = ((n - done) / BLOCK * BLOCK).min(32 * BLOCK);
+        if skip == 0 && whole >= 2 * BLOCK {
+            let mut piece = alloc::vec![0u8; whole];
+            if !fill(file.volume, &inner.backing, at, &mut piece) {
+                return if done > 0 { Some(done) } else { None };
+            }
+            into[done..done + whole].copy_from_slice(&piece);
+            done += whole;
+            continue;
+        }
         let take = (BLOCK - skip).min(n - done);
         let out = &mut into[done..done + take];
         if !CACHE.lock().copy(file.volume, key, index, gen, skip, out) {

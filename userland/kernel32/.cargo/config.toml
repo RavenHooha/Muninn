@@ -339,6 +339,10 @@ rustflags = [
     "-C", "link-arg=--undefined=LCMapStringEx",
     "-C", "link-arg=--undefined=LocaleNameToLCID",
     "-C", "link-arg=--undefined=SetDefaultDllDirectories",
+    "-C", "link-arg=--undefined=LoadLibraryW",
+    "-C", "link-arg=--undefined=SetDllDirectoryW",
+    "-C", "link-arg=--undefined=SetDllDirectoryA",
+    "-C", "link-arg=--undefined=GetDllDirectoryW",
     # The locks and waitable objects, and the rest of what DXVK imports.
     "-C", "link-arg=--undefined=InitializeSRWLock",
     "-C", "link-arg=--undefined=TryAcquireSRWLockExclusive",

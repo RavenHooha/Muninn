@@ -22,6 +22,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "cat", help: "cat <name> - print a file", run: cat_cmd },
     Command { name: "run", help: "run <NAME.EXE> [args] - start a program", run: run_cmd },
     Command { name: "disk", help: "the controller and its geometry", run: disk },
+    Command { name: "windows", help: "the Windows drive: label, serial, state, and hashes to compare on Windows", run: windows_drive },
     Command { name: "uptime", help: "how long since boot", run: uptime },
     Command { name: "write", help: "write <NAME.EXT> <text> - make a file", run: write_cmd },
     Command { name: "report", help: "write the verdict to VERDICT.TXT", run: report },
@@ -1189,6 +1190,10 @@ fn disk(_: &[&str], _: &mut Ctx) {
         crate::serial_println!("  mounted {:<12} {}", label,
             if internal { "the internal disk" } else { "a usb disk" });
     }
+}
+
+fn windows_drive(_: &[&str], _: &mut Ctx) {
+    crate::winchecks::report();
 }
 
 fn uptime(_: &[&str], _ctx: &mut Ctx) {

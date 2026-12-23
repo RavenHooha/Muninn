@@ -130,6 +130,10 @@ PROGRAMS = [
     # 200-character name four directories down a `\\?\` path over 400
     # characters long, through names in three alphabets.
     ("pathtest", "x86_64-pc-windows-msvc", "pathtest.exe", "PATHTEST.EXE"),
+    # And one that reads the Windows drive through Win32: a large file at
+    # an offset, every change refused write-protected, a library found
+    # beside the program and one loaded by full path.
+    ("winread", "x86_64-pc-windows-msvc", "winread.exe", "WINREAD.EXE"),
 ]
 
 # The one program that is not a cargo crate, because what it tests is

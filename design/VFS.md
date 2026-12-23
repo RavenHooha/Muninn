@@ -67,7 +67,9 @@ Correctness and compatibility:
 3. **Open = read whole file into the heap.** `open` calls `read(name)`
    → `Fat::read_file`, a `Vec::with_capacity(size)`. A 2 GB Unity
    `.resS` is a 2 GB kernel heap allocation per open, and per process
-   that opens it.
+   that opens it. *(Fixed 2026-12-23: a handle keeps the FAT cluster
+   runs or NTFS run list, and reads go through an 8 MiB block cache.
+   The loader still reads a library whole.)*
 4. **Writes are rewrite-the-world.** `append` is read-all + `create`,
    quadratic for a program writing a file in pieces. There is no
    write-at-offset, no `SetEndOfFile` to a nonzero length
@@ -115,7 +117,9 @@ Correctness and compatibility:
     only in QEMU with a bare FAT image. Separately, **type 0xEF (an EFI
     system partition) is mounted read-write** and is a write target;
     on the boot stick that is deliberate, on any other disk it must
-    not be.
+    not be. *(GPT read for the Windows NTFS partition, 2026-12-23:
+    `gpt.rs`; a GPT namespace is write-fenced in the NVMe driver. FAT
+    still does not look inside a GPT.)*
 14. **Durability is unstated.** No volume-dirty bit, no flush command
     to the device, no ordering promise; `create` orders chain → data →
     dirent, which is good, but a yank between the two FAT copies or

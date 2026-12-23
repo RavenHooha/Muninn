@@ -61,6 +61,7 @@ mod fat;
 mod gpt;
 mod ntfs;
 mod dllpath;
+mod winchecks;
 pub mod gdt;
 pub mod gpuvm;
 pub mod gsp;
@@ -574,6 +575,10 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     threads();
 
     ring_three(phys_offset, frames);
+
+    // The Windows drive: read-only, and in the emulator held to the
+    // manifest ntfs-3g wrote for the test volume.
+    winchecks::run();
 
     stealing(ncpus);
     }

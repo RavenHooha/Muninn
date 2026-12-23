@@ -24,6 +24,10 @@ extern crate alloc;
 #[allow(dead_code)]
 mod ntfs;
 
+#[path = "../../../kernel/src/gpt.rs"]
+#[allow(dead_code)]
+mod gpt;
+
 #[path = "../../../kernel/src/crypto.rs"]
 #[allow(dead_code)]
 mod crypto;
@@ -634,6 +638,53 @@ fn fuzz(img: &str, rounds: u64) -> ExitCode {
     }
 }
 
+/// The emulator's partitioned test disk (tools/mkntfsdisk.py), read the
+/// way the kernel reads the laptop's: the table through `gpt.rs`, then the
+/// Basic Data partition mounted as NTFS through a window on the disk -
+/// and nothing else opened.
+fn gpt_disk(path: &str) -> ExitCode {
+    let mut disk = Image::open(path, 512);
+    let blocks = disk.sectors;
+    let table = match gpt::read(512, blocks, &mut |lba, into| disk.read(lba, into)) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{}: {}", path, e);
+            return ExitCode::FAILURE;
+        }
+    };
+    for p in &table.partitions {
+        println!("partition {}: {:?} {} {}..{} [{}]", p.index + 1, p.role, gpt::guid_text(&p.type_guid),
+                 p.first, p.last, p.name);
+    }
+    let Some(p) = table.partitions.iter().find(|p| p.role == gpt::Role::BasicData) else {
+        eprintln!("no Basic Data partition");
+        return ExitCode::FAILURE;
+    };
+    struct Window<'a> { disk: &'a mut Image, first: u64, blocks: u64 }
+    impl Sectors for Window<'_> {
+        fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
+            let n = into.len() as u64 / 512;
+            if lba.checked_add(n).map_or(true, |e| e > self.blocks) {
+                return false;
+            }
+            self.disk.read(self.first + lba, into)
+        }
+        fn sector_size(&self) -> u32 { 512 }
+        fn sectors(&self) -> u64 { self.blocks }
+    }
+    let mut w = Window { disk: &mut disk, first: p.first, blocks: p.blocks() };
+    match Ntfs::mount(&mut w) {
+        Ok(fs) => {
+            println!("partition {} mounts: [{}] serial {:016x}", p.index + 1, fs.info().label, fs.info().serial);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("partition {} does not mount: {:?}", p.index + 1, e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a = |i: usize| args.get(i).map(String::as_str);
@@ -662,8 +713,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         (Some("fuzz"), Some(img), n) => fuzz(img, n.map_or(500, |n| n.parse().expect("rounds"))),
+        (Some("gpt"), Some(disk), _) => gpt_disk(disk),
         _ => {
-            eprintln!("usage: ntfscheck verify IMG MANIFEST [--sector N] | list IMG [PATH] | cat IMG PATH | stat IMG PATH | tear IMG OUT PATH | fuzz IMG [ROUNDS]");
+            eprintln!("usage: ntfscheck verify IMG MANIFEST [--sector N] | list IMG [PATH] | cat IMG PATH | stat IMG PATH | tear IMG OUT PATH | fuzz IMG [ROUNDS] | gpt DISK");
             ExitCode::FAILURE
         }
     }

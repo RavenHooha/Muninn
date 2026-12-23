@@ -123,6 +123,23 @@ fn main() {
                       stick_img.display());
         }
         let stick = format!("file={},if=none,id=stick,format=raw", stick_img.display());
+        // A second namespace on the same controller, when there is one to
+        // give it: a GPT disk laid out like the laptop's, its Windows
+        // partition the NTFS test volume (tools/mkntfsdisk.py). The first
+        // namespace stays the bare FAT image every other check knows.
+        let ntfs_img = disk.with_file_name("muninn-ntfs-disk.img");
+        let ntfs = format!("file={},if=none,id=ntfs,format=raw", ntfs_img.display());
+        let nvme_args: Vec<String> = if ntfs_img.exists() {
+            vec![
+                "-drive".into(), drive.clone(),
+                "-drive".into(), ntfs.clone(),
+                "-device".into(), "nvme,id=nvme0,serial=muninn0".into(),
+                "-device".into(), "nvme-ns,drive=nvm,bus=nvme0,nsid=1".into(),
+                "-device".into(), "nvme-ns,drive=ntfs,bus=nvme0,nsid=2".into(),
+            ]
+        } else {
+            vec!["-drive".into(), drive.clone(), "-device".into(), "nvme,serial=muninn0,drive=nvm".into()]
+        };
 
         let mut child = Command::new(&qemu)
             .args([
@@ -140,10 +157,9 @@ fn main() {
                 // steal from.
                 "-smp",
                 "4",
-                "-drive",
-                &drive,
-                "-device",
-                "nvme,serial=muninn0,drive=nvm",
+            ])
+            .args(&nvme_args)
+            .args([
                 // A USB controller and a keyboard on it. The laptop this
                 // is really for has no PS/2 controller behind its keys,
                 // so xHCI is not a feature here - it is the only input
@@ -287,6 +303,7 @@ fn build_programs(root: &Path) {
         ("faulter.exe", "userland/faulter"),
         ("imptest.exe", "userland/imptest"),
         ("pathtest.exe", "userland/pathtest"),
+        ("winread.exe", "userland/winread"),
         ("crttest.exe", "userland/crttest"),
         ("synctest.exe", "userland/synctest"),
         ("hangtest.exe", "userland/hangtest"),
@@ -343,6 +360,12 @@ fn build_programs(root: &Path) {
         Command::new(python())
             .arg(root.join("tools/mkstick.py"))
             .current_dir(root),
+    );
+    // Optional: without WSL there is no NTFS test volume, and the script
+    // says so and succeeds - the NTFS checks are then absent.
+    step(
+        "ntfs test disk",
+        Command::new(python()).arg(root.join("tools/mkntfsdisk.py")).current_dir(root),
     );
 }
 
@@ -435,6 +458,7 @@ fn report_artifacts(root: &Path) {
         ("FAULTER.EXE", root.join("userland/faulter/target/x86_64-pc-windows-msvc/release/faulter.exe")),
         ("IMPTEST.EXE", root.join("userland/imptest/target/x86_64-pc-windows-msvc/release/imptest.exe")),
         ("PATHTEST.EXE", root.join("userland/pathtest/target/x86_64-pc-windows-msvc/release/pathtest.exe")),
+        ("WINREAD.EXE", root.join("userland/winread/target/x86_64-pc-windows-msvc/release/winread.exe")),
         ("TRYTEST.EXE", root.join("userland/trytest/out/trytest.exe")),
         ("THROWTST.EXE", root.join("userland/throwtest/out/throwtest.exe")),
         ("THROW4.EXE", root.join("userland/throwtest/out/throw4test.exe")),

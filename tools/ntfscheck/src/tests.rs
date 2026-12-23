@@ -448,3 +448,64 @@ fn logfile_restart_pages() {
     other[0..4].copy_from_slice(b"RCRD");
     assert_eq!(ntfs::restart_page(&mut other), None);
 }
+
+/// GPT: a table this builds checks out, and one with a byte changed in
+/// the header or in the entries is refused rather than half-believed.
+#[test]
+fn gpt_tables_are_checked() {
+    use crate::gpt;
+    let blocks = 4096u64;
+    let mut disk = vec![0u8; blocks as usize * 512];
+    let mut entries = vec![0u8; 128 * 128];
+    entries[0..16].copy_from_slice(&gpt::BASIC_DATA);
+    entries[32..40].copy_from_slice(&2048u64.to_le_bytes());
+    entries[40..48].copy_from_slice(&3000u64.to_le_bytes());
+    for (i, u) in "Basic data partition".encode_utf16().enumerate() {
+        entries[56 + i * 2..58 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    let mut h = vec![0u8; 512];
+    h[0..8].copy_from_slice(b"EFI PART");
+    h[8..12].copy_from_slice(&0x00010000u32.to_le_bytes());
+    h[12..16].copy_from_slice(&92u32.to_le_bytes());
+    h[24..32].copy_from_slice(&1u64.to_le_bytes());
+    h[32..40].copy_from_slice(&(blocks - 1).to_le_bytes());
+    h[40..48].copy_from_slice(&34u64.to_le_bytes());
+    h[48..56].copy_from_slice(&(blocks - 34).to_le_bytes());
+    h[72..80].copy_from_slice(&2u64.to_le_bytes());
+    h[80..84].copy_from_slice(&128u32.to_le_bytes());
+    h[84..88].copy_from_slice(&128u32.to_le_bytes());
+    h[88..92].copy_from_slice(&gpt::crc32(&entries).to_le_bytes());
+    let crc = gpt::crc32(&h[..92]);
+    h[16..20].copy_from_slice(&crc.to_le_bytes());
+    disk[512..1024].copy_from_slice(&h);
+    disk[1024..1024 + entries.len()].copy_from_slice(&entries);
+
+    let read = |d: &Vec<u8>| {
+        let d = d.clone();
+        gpt::read(512, blocks, &mut move |lba, into: &mut [u8]| {
+            let at = lba as usize * 512;
+            match d.get(at..at + into.len()) {
+                Some(src) => { into.copy_from_slice(src); true }
+                None => false,
+            }
+        })
+    };
+    let t = read(&disk).expect("a good table");
+    assert_eq!(t.partitions.len(), 1);
+    assert_eq!(t.partitions[0].role, gpt::Role::BasicData);
+    assert_eq!((t.partitions[0].first, t.partitions[0].last), (2048, 3000));
+    assert_eq!(t.partitions[0].name, "Basic data partition");
+    assert_eq!(gpt::guid_text(&gpt::BASIC_DATA), "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7");
+    // The CRC-32 GPT uses is zlib's.
+    assert_eq!(gpt::crc32(b"123456789"), 0xCBF43926);
+
+    let mut torn = disk.clone();
+    torn[512 + 40] ^= 1;
+    assert!(read(&torn).is_err(), "header change not caught");
+    let mut torn = disk.clone();
+    torn[1024 + 33] ^= 1;
+    assert!(read(&torn).is_err(), "entry change not caught");
+    let mut none = disk.clone();
+    none[512] = b'X';
+    assert!(read(&none).is_err());
+}

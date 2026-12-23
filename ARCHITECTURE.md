@@ -231,6 +231,41 @@ used to live in one function and nearly vanished when the layer went in
 underneath it — mount order put the internal disk first and results
 quietly started landing somewhere nobody could carry away.
 
+**Opening a file does not read it.** A handle is the file's place - FAT
+cluster runs walked once at open, or the NTFS run list - and a read at
+offset N reads the 128 KiB blocks around N through a block cache bounded
+at eight megabytes. A FAT write anywhere bumps a generation number;
+cached blocks and open files' runs made under an older one are made
+again, because a rewrite can move a file.
+
+### The Windows drive (`gpt.rs`, `ntfs.rs`)
+
+The laptop's internal disk is GPT, and Windows' partition on it is NTFS.
+It is mounted **read-only, by construction, three times over**:
+
+- the NVMe driver fences any namespace whose block 1 says `EFI PART`, as
+  soon as its I/O queue exists, and `start` - which every command goes
+  through - refuses everything but read and flush to a fenced namespace;
+- the NTFS driver's device is `nvme::ReadOnlyPart`, a type with no write
+  method that does not implement `fat::Blocks`;
+- the VFS refuses any change whose path resolves to the Windows volume
+  before a filesystem is asked, and kernel32 reports it as
+  `ERROR_WRITE_PROTECT`, which is what Windows says about a
+  write-protected volume.
+
+Only GPT Basic Data partitions are probed; the EFI system, Microsoft
+reserved and recovery partitions are listed in the log and never opened.
+The volume is last in every lookup: a path on Muninn's own volumes is
+theirs, anything else that Windows has is read from Windows. `C:\...`
+paths therefore reach the Windows drive (`winpath` drops the letter, as
+it always has) while every file on the stick stays where it was.
+Compressed, EFS-encrypted, WOF (CompactOS), dedup and online-only
+OneDrive files are refused by name rather than read as zeros; a Fast
+Startup or hibernated Windows is mounted anyway and said so, since
+nothing is written. `tools/ntfscheck` holds the reader to ntfs-3g on a
+WSL-built image, and the emulator boots with that image as the Windows
+partition of a GPT disk on a second NVMe namespace (`tools/mkntfsdisk.py`).
+
 ---
 
 ## Userland (`user.rs`, `process.rs`, `syscall.rs`, `exec.rs`)
@@ -417,7 +452,12 @@ UTF-16 units; any other is rewritten the way Windows rewrites it (`/`,
 MAX_PATH. Names run to 255 units, in any script, stored by the FAT
 driver as the UTF-16 a long-name record holds. The narrow calls widen
 through code page 437, which is what `GetACP` says, and are then the
-wide ones. Where Windows' answer to a bad name was in doubt,
+wide ones. A change to the Windows drive fails `ERROR_WRITE_PROTECT`.
+Libraries are searched in Windows' order (`dllpath.rs`): a path names one
+file; a known DLL comes from the system directory; then the program's
+own directory, the directory of a library loaded by full path,
+`SetDllDirectoryW`'s, and the system directory - the volume roots. Where
+Windows' answer to a bad name was in doubt,
 `userland/pathtest` was run on Windows 11 and its answers are the ones
 given; `tools/pathcheck` tests the rules on the host as built.
 

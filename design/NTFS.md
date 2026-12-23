@@ -1,5 +1,14 @@
 # NTFS - reader first, writer later (design, 2026-12-22)
 
+**Status (2026-12-23):** milestones 1-5 are built - `kernel/src/ntfs.rs`
+(mount, MFT with fixups and $ATTRIBUTE_LIST, $I30 lookup and listing,
+plain/sparse/resident reads, links, reparse points, dirty and
+hibernation detection) with `kernel/src/gpt.rs` and the read-only NVMe
+handle under it; `tools/ntfscheck` checks it against ntfs-3g. Milestone
+6's decompressors (LZNT1, WOF) and 7 (BitLocker) are not: such files are
+refused by name. The laptop's C: was checked and is not encrypted.
+The rest of this document is the design as written.
+
 Design only. No code exists yet. The job: read the laptop's Windows
 partition from Muninn - list it, open files, read them byte-exact - with
 **no possibility of writing to it**. A write path is discussed at the end,
