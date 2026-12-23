@@ -1,16 +1,25 @@
 //! Images, their views, and samplers.
 //!
-//! Every image is pitch-linear: rows one after another at a pitch the
-//! copy engine, the sampler and the 3D engine's colour target all take.
-//! Tiling is the next step for speed; nothing above this file would
-//! change for it. A view that can be sampled holds an entry in the
+//! Every colour image is pitch-linear: rows one after another at a pitch
+//! the copy engine, the sampler and the 3D engine's colour target all
+//! take. Tiling is the next step for speed; nothing above this file
+//! would change for it.
+//!
+//! Depth images are the exception, because the hardware has no linear
+//! depth target: block-linear, laid out as nil lays them out, their
+//! pages seen by the card with their format's PTE kind through an alias
+//! the kernel makes when memory is bound (nvpush's `depth` says why).
+//! And a colour image drawn beside one is drawn through a block-linear
+//! shadow of itself, made the first time it is needed and copied in and
+//! out around the pass - NVK's tiled shadow. A view that can be sampled holds an entry in the
 //! device's texture header pool (TIC), a sampler one in the sampler
 //! pool (TSC); a descriptor names the pair by index.
 
-use crate::device::{device, requirements2, Device, Memory, ZERO_AT};
+use crate::device::{card_alias, card_memory, device, requirements2, Device, Memory, ZERO_AT};
 use crate::instance::Callbacks;
-use crate::{format, handle, log, object, release};
+use crate::{format, handle, log, muninn_gpu, object, op, release};
 use ash::vk;
+use nvpush::depth::{BlockLinear, ZetaFormat, KIND_GENERIC};
 use nvpush::gpfifo::tex;
 
 /// Row alignment: a multiple of the 32 the sampler and copy engine
@@ -18,11 +27,56 @@ use nvpush::gpfifo::tex;
 const PITCH_ALIGN: u32 = 256;
 
 pub struct Image {
+    /// Where the card draws and copies it: for a depth image whose
+    /// format has a kind of its own, the alias's address.
     pub gpu: u64,
+    /// Bytes a row: a depth image's row stride.
     pub pitch: u32,
     pub width: u32,
     pub height: u32,
     pub format: vk::Format,
+    /// A depth image's format to the zeta target, and its block-linear
+    /// layout.
+    pub zeta: Option<(ZetaFormat, BlockLinear)>,
+    /// The alias this image's binding made, taken back when it goes.
+    pub alias: Option<u64>,
+    /// A colour image's tiled shadow, once it has been drawn beside a
+    /// depth image.
+    pub shadow: Option<Shadow>,
+}
+
+/// A block-linear copy of a colour image, drawn into when a depth
+/// target is bound beside it: its card address and layout, and the
+/// program address the kernel gave, which frees it.
+#[derive(Clone, Copy)]
+pub struct Shadow {
+    pub gpu: u64,
+    pub layout: BlockLinear,
+    given: u64,
+}
+
+impl Image {
+    /// A pitch-linear colour image at a card address already known - a
+    /// swapchain's.
+    pub fn linear(gpu: u64, pitch: u32, width: u32, height: u32, format: vk::Format) -> Image {
+        Image { gpu, pitch, width, height, format, zeta: None, alias: None, shadow: None }
+    }
+
+    /// The image's tiled shadow, made the first time it is asked for:
+    /// card memory of its own, block-aligned. None if there is no
+    /// memory for it.
+    pub fn shadow(&mut self, dev: &Device) -> Option<Shadow> {
+        let _held = dev.lock.hold();
+        if self.shadow.is_none() {
+            let layout = BlockLinear::new(self.width, self.height, texel_bytes(self.format)?);
+            let (cpu, gpu) = card_memory(layout.size + layout.align as u64)?;
+            let gpu = gpu.next_multiple_of(layout.align as u64);
+            log!("vulkan: a {}x{} image of format {} drawn beside a depth image - through a tiled \
+                  shadow at {:#x}, {} bytes", self.width, self.height, self.format.as_raw(), gpu, layout.size);
+            self.shadow = Some(Shadow { gpu, layout, given: cpu });
+        }
+        self.shadow
+    }
 }
 
 /// Bytes a texel of a format, for the formats images are made of here.
@@ -47,8 +101,18 @@ fn shape(info: &vk::ImageCreateInfo<'_>) -> Option<Image> {
         return None;
     }
     let (width, height) = (info.extent.width, info.extent.height);
+    if let Some(z) = format::info(info.format).and_then(|i| i.zeta) {
+        if info.tiling == vk::ImageTiling::LINEAR {
+            log!("vulkan: a linear image of depth format {} - depth is block-linear only",
+                 info.format.as_raw());
+            return None;
+        }
+        let layout = BlockLinear::new(width, height, z.texel);
+        return Some(Image { gpu: 0, pitch: layout.row_stride, width, height, format: info.format,
+                            zeta: Some((z, layout)), alias: None, shadow: None });
+    }
     let pitch = (width * bytes).next_multiple_of(PITCH_ALIGN);
-    Some(Image { gpu: 0, pitch, width, height, format: info.format })
+    Some(Image::linear(0, pitch, width, height, info.format))
 }
 
 #[unsafe(no_mangle)]
@@ -65,13 +129,28 @@ pub unsafe extern "system" fn vkCreateImage(
 }
 
 fn image_requirements(image: &Image) -> vk::MemoryRequirements {
+    if let Some((_, layout)) = image.zeta {
+        return vk::MemoryRequirements { size: layout.size, alignment: layout.align as u64, memory_type_bits: 1 };
+    }
     let size = image.pitch as u64 * image.height as u64;
     vk::MemoryRequirements { size: size.next_multiple_of(256), alignment: 256, memory_type_bits: 1 }
 }
 
+/// An image goes: its alias and its shadow with it - each waits, in the
+/// kernel, for the card to finish what was submitted.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkDestroyImage(_d: vk::Device, i: vk::Image, _: *const Callbacks) {
-    unsafe { release::<_, Image>(i) };
+    unsafe {
+        if let Some(image) = object::<_, Image>(i) {
+            if let Some(at) = image.alias.take() {
+                muninn_gpu(op::UNALIAS, at, 0);
+            }
+            if let Some(s) = image.shadow.take() {
+                muninn_gpu(op::FREE, s.given, 0);
+            }
+        }
+        release::<_, Image>(i)
+    };
 }
 
 #[unsafe(no_mangle)]
@@ -136,6 +215,24 @@ pub unsafe extern "system" fn vkBindImageMemory(
         match (object::<_, Image>(i), object::<_, Memory>(m)) {
             (Some(image), Some(mem)) => {
                 image.gpu = mem.gpu + offset;
+                // A depth format with a kind of its own is drawn through
+                // the same pages seen with that kind, as NVK binds it.
+                if let Some((z, layout)) = image.zeta.filter(|(z, _)| z.kind != KIND_GENERIC) {
+                    if let Some(old) = image.alias.take() {
+                        muninn_gpu(op::UNALIAS, old, 0);
+                    }
+                    match card_alias(mem.cpu + offset, layout.size, z.kind) {
+                        Some(at) => {
+                            image.gpu = at;
+                            image.alias = Some(at);
+                        }
+                        None => {
+                            log!("vulkan: the kernel would not see a depth image's pages with kind {:#x}",
+                                 z.kind);
+                            return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+                        }
+                    }
+                }
                 vk::Result::SUCCESS
             }
             _ => vk::Result::ERROR_INITIALIZATION_FAILED,
@@ -144,12 +241,17 @@ pub unsafe extern "system" fn vkBindImageMemory(
 }
 
 fn layout(image: &Image) -> vk::SubresourceLayout {
-    let size = image.pitch as u64 * image.height as u64;
+    let size = match image.zeta {
+        Some((_, layout)) => layout.size,
+        None => image.pitch as u64 * image.height as u64,
+    };
     vk::SubresourceLayout { offset: 0, size, row_pitch: image.pitch as u64, array_pitch: size, depth_pitch: size }
 }
 
-/// Every image here is linear, so its layout is known whatever tiling
-/// was asked for.
+/// Every colour image here is linear, so its layout is known whatever
+/// tiling was asked for. A depth image is block-linear: its row pitch
+/// is the row stride of its blocks, which says nothing a program could
+/// use - Vulkan defines this only for linear tiling.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkGetImageSubresourceLayout(
     _d: vk::Device, i: vk::Image, _sub: *const vk::ImageSubresource, out: *mut vk::SubresourceLayout,
@@ -282,8 +384,14 @@ pub unsafe extern "system" fn vkCreateImageView(
             next = (*next).p_next;
         }
     }
+    let depth = img.zeta.is_some();
+    if usage.contains(vk::ImageUsageFlags::SAMPLED) && depth {
+        crate::once(crate::Once::DepthSampling,
+                    "vulkan: a view of a depth image that may be sampled - sampling depth is not done \
+                     yet, it reads as zeros");
+    }
     if usage.contains(vk::ImageUsageFlags::SAMPLED) && sources(info.format, &info.components).is_none()
-        && info.view_type == vk::ImageViewType::TYPE_2D
+        && info.view_type == vk::ImageViewType::TYPE_2D && !depth
     {
         log!("vulkan: a view of format {} cannot be sampled here yet - it reads as zeros",
              info.format.as_raw());

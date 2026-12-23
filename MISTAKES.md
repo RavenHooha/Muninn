@@ -2744,3 +2744,21 @@ was a small simulator in tests/calls.rs that runs the generated code
 for one thread, so a test can say what the output is instead of what
 the code looks like; the loop cases were checked that way, against
 values worked out by hand.
+
+## 2026-12-23 — "depth is clipped", said by a driver that never clipped depth
+
+The Vulkan driver reported VK_EXT_depth_clip_enable and, for a pipeline
+that turned depth clipping off, logged "not done yet, depth is clipped".
+Depth was not clipped at all. The one SET_VIEWPORT_CLIP_CONTROL word
+every draw sent (0x18, from NVK's one-time init) selects WZERO_CLIP -
+primitives are cut at w = 0 and nowhere else in z - with depth clamped
+per pixel; NVK replaces that word on the first draw with one built from
+the pipeline's clamp and clip state, and only that one clips z (XYZ
+frustum, with a tight Z guardband so the geometry clipper does it). We
+copied the init word and never the draw-time one. With no depth buffer
+nothing showed it: a clamped depth writes nowhere. The depth work found
+it by reading `nvk_flush_rs_state` for the clip bits and seeing that
+none of our words matched any combination it builds. The word is now
+the depth group's, from the pipeline (`depth::clip_control`). The
+pattern: a log line describing what the hardware does is a claim, and
+it was written from the method's name, not from the bits sent.

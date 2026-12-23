@@ -17,6 +17,7 @@
 
 extern crate alloc;
 
+pub mod depth;
 pub mod shaders;
 pub mod state;
 
@@ -1078,8 +1079,19 @@ t.blend.emit(&mut m);
             pub height: u32,
             /// x, y, width, height, minimum and maximum depth.
             pub viewport: [f32; 6],
-            /// SET_COLOR_TARGET_FORMAT for the target: GR_FORMAT_*.
+            /// SET_COLOR_TARGET_FORMAT for the target: GR_FORMAT_*, or 0
+            /// (DISABLED) for a draw with no colour attachment.
             pub target_format: u32,
+            /// SET_COLOR_TARGET_MEMORY: GR_LAYOUT_PITCH for a pitch-linear
+            /// target - `target.pitch` its bytes a row - or a block-linear
+            /// target's block size (`depth::block_linear_memory`), when
+            /// `target.pitch` is its width in texels.
+            pub target_memory: u32,
+            /// The depth target, if the draw has one: it binds beside a
+            /// block-linear colour target only (see `depth`).
+            pub zeta: Option<super::super::depth::Zeta>,
+            /// The depth and stencil tests, bias, clamp and clip.
+            pub depth: super::super::depth::Depth,
             /// The scissor rectangle (x, y, width, height); None, off.
             pub scissor: Option<[u32; 4]>,
             pub zero_va: u64,
@@ -1270,6 +1282,9 @@ t.blend.emit(&mut m);
                 height: t.height,
                 viewport: [0.0, 0.0, t.width as f32, t.height as f32, 0.0, 1.0],
                 target_format: GR_FORMAT_A8R8G8B8,
+                target_memory: GR_LAYOUT_PITCH,
+                zeta: None,
+                depth: super::super::depth::Depth::OFF,
                 scissor: None,
                 zero_va: t.zero_va,
                 streams: &[Stream {
@@ -1328,6 +1343,9 @@ t.blend.emit(&mut m);
                 m(SET_INDEX_BUFFER_SIZE_A, &[0, ix.bytes]);
                 m(SET_INDEX_BUFFER_E, &[ix.size]);
             }
+            // The depth and stencil state, whole: it also sets the clip
+            // control the ground wrote, for this draw's clamp and clip.
+            t.depth.emit(&mut m);
             w
         }
 
@@ -1420,16 +1438,11 @@ t.blend.emit(&mut m);
             m(SET_BLEND, &[0]);
             m(GR_SET_SURFACE_CLIP,
               &[t.width << 16, t.height << 16]);
-            m(GR_SET_CT_SELECT, &[1]);
-            m(GR_SET_COLOR_TARGET,
-              &[(t.target.va >> 32) as u32 & 0xff,
-                t.target.va as u32,
-                t.target.pitch,
-                t.target.height,
-                t.target_format,
-                GR_LAYOUT_PITCH,
-                1, 0, 0]);
-            m(GR_SET_ZT_SELECT, &[0]);
+            // The colour target and the zeta target, the same words the
+            // shadow's target group sends.
+            super::super::depth::Targets {
+                color: t.target, format: t.target_format, memory: t.target_memory, zeta: t.zeta,
+            }.emit(&mut m);
 
             // ---- the viewport ----------------------------------------
             let [vx, vy, vw, vh, near, far] = t.viewport;
@@ -1632,7 +1645,8 @@ t.blend.emit(&mut m);
                     class_engine: 0xc797,
                     target: ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 },
                     width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
-                    target_format: GR_FORMAT_A8R8G8B8, scissor: None, zero_va: 0x20_0000_0d00,
+                    target_format: GR_FORMAT_A8R8G8B8, target_memory: GR_LAYOUT_PITCH, zeta: None,
+                    depth: crate::depth::Depth::OFF, scissor: None, zero_va: 0x20_0000_0d00,
                     streams: &[Stream { va: 0x20_0000_0c00, bytes: 36, stride: 12, divisor: 0 }],
                     attributes, vs_va: 0x60_0000_0000, vs_registers: 24, vs_prefetch: 1,
                     fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1,
@@ -1642,12 +1656,14 @@ t.blend.emit(&mut m);
                     semaphore_va: 0x20_0000_0850, payload: 7, textures: None,
                 };
                 let block = draw_call_state(&d);
-                std::assert_eq!(block, std::vec![
+                let mut want = std::vec![
                     header(SET_VERTEX_ID_BASE, 1, GR_SUBCHANNEL), 0,
                     header(SET_GLOBAL_BASE_VERTEX_INDEX, 2, GR_SUBCHANNEL), 0, 0,
                     header(SET_DA_PRIMITIVE_RESTART, 2, GR_SUBCHANNEL), 0, u32::MAX,
                     header(OGL_SET_CULL, 3, GR_SUBCHANNEL), 0, FRONT_FACE_CCW, CULL_BACK,
-                ]);
+                ];
+                want.extend(crate::depth::words(|m| crate::depth::Depth::OFF.emit(m)));
+                std::assert_eq!(block, want);
                 let mut without = words(&d, false);
                 let at = without.iter()
                     .position(|x| *x == header(SET_PRIMITIVE_TOPOLOGY, 1, GR_SUBCHANNEL))
@@ -1666,7 +1682,8 @@ t.blend.emit(&mut m);
                     class_engine: 0xc797,
                     target: ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 },
                     width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
-                    target_format: super::super::GR_FORMAT_A8B8G8R8, scissor: Some([8, 16, 100, 50]),
+                    target_format: super::super::GR_FORMAT_A8B8G8R8, target_memory: GR_LAYOUT_PITCH,
+                    zeta: None, depth: crate::depth::Depth::OFF, scissor: Some([8, 16, 100, 50]),
                     zero_va: 0, streams: &[], attributes: [ATTRIBUTE_INACTIVE; ATTRIBUTES],
                     vs_va: 0, vs_registers: 24, vs_prefetch: 1, fs_va: 0, fs_registers: 24,
                     fs_prefetch: 1, topology: TRIANGLELIST, draw_topology: 4, first_vertex: 0,

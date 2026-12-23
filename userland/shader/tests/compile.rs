@@ -152,3 +152,19 @@ fn spin_frag_tints_the_sample() {
     let fmuls = c.code.chunks(4).filter(|i| i[0] & 0x1ff == 0x020).count();
     assert_eq!(fmuls, 2 + 4);
 }
+
+/// The pair VKDEPTH draws with (userland/vkdepth/shaders, glslang
+/// 16.7.0): a position with depth and a colour per vertex, straight
+/// through. No descriptors, so nothing is bound; the vertex shader must
+/// export the colour as an attribute and the pixel shader write it.
+#[test]
+fn the_depth_pair_compiles() {
+    for (name, bytes) in [("depth.vert", &include_bytes!("../../vkdepth/shaders/depth.vert.spv")[..]),
+                          ("depth.frag", &include_bytes!("../../vkdepth/shaders/depth.frag.spv")[..])] {
+        let c = shader::compile_with(&words(bytes), &|_, _, _| None)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        println!("{name}:\n    {}", show(&c.code));
+        let ops: Vec<u32> = c.code.chunks(4).map(|i| i[0] & 0xfff).collect();
+        assert_eq!(*ops.last().unwrap(), 0x94d, "{name} ends in EXIT");
+    }
+}

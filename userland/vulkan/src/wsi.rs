@@ -132,8 +132,8 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
     let (pitch, width, height, count) = (shape[2], shape[3], shape[4], shape[5]);
     let stride = shape[6] as u64 | (shape[7] as u64) << 32;
     let images = (0..count as u64)
-        .map(|j| handle(Image { gpu: image0 + j * stride, pitch, width, height,
-                                format: vk::Format::B8G8R8A8_UNORM }))
+        .map(|j| handle(Image::linear(image0 + j * stride, pitch, width, height,
+                                         vk::Format::B8G8R8A8_UNORM)))
         .collect();
     let fifo = info.present_mode != vk::PresentModeKHR::MAILBOX;
     log!("vulkan: a swapchain of {} images, {}x{}, {}", count, width, height,
@@ -146,8 +146,10 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
 pub unsafe extern "system" fn vkDestroySwapchainKHR(_d: vk::Device, s: vk::SwapchainKHR, _: *const Callbacks) {
     unsafe {
         if let Some(sc) = object::<_, Swapchain>(s) {
+            // Each image as vkDestroyImage takes one: a shadow it was
+            // drawn through goes with it.
             for image in sc.images.drain(..) {
-                release::<_, Image>(image);
+                crate::image::vkDestroyImage(_d, image, core::ptr::null());
             }
         }
         release::<_, Swapchain>(s);

@@ -3082,6 +3082,20 @@ fn the_page_table_entries_are_packed_right() {
             true, true, false, KIND_GENERIC),
         0x0600_0000_1000_000D);
 
+    // The same page seen as a ZF32_X24S8 depth surface - D32S8's kind,
+    // 0x04 from TU102's dev_mmu.h - differs only in bits 63:56.
+    want(&mut trouble, "a depth page", nvmmu::entry(0x1_0000_0000, Aperture::SystemCoherent,
+            true, true, false, 0x04),
+        0x0400_0000_1000_000D);
+    // A program may ask for the uncompressed kinds 1 to 6 and no other:
+    // not PITCH (0), not INVALID (7), not a compressible one (8 on).
+    for (kind, allowed) in [(0u64, false), (1, true), (4, true), (6, true), (7, false), (8, false), (0x0d, false)] {
+        if nvmmu::kind_allowed(kind) != allowed {
+            trouble.push(alloc::format!("kind {:#x} allowed {}, wanted {}", kind,
+                nvmmu::kind_allowed(kind), allowed));
+        }
+    }
+
     // The second page of video memory, read-only and privileged, not
     // volatile: valid 1, privilege at bit 5 is 0x20, read-only at bit
     // 6 is 0x40, address 1 at bit 8 is 0x100.

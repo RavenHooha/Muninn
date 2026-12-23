@@ -105,6 +105,16 @@ pub const KIND_GENERIC: u64 = 0x06;
 /// `NV_MMU_PTE_KIND_INVALID`.
 pub const KIND_INVALID: u64 = 0x07;
 
+/// The uncompressed kinds a program may ask its pages be seen as
+/// (dev_mmu.h for TU102, which Ampere shares): Z16 0x01, S8 0x02, S8Z24
+/// 0x03, ZF32_X24S8 0x04, Z24S8 0x05, generic 0x06. A depth surface's
+/// pages carry its format's kind, as NVK binds them; the compressible
+/// kinds need compression tags this kernel does not allocate, and are
+/// refused.
+pub fn kind_allowed(kind: u64) -> bool {
+    (0x01..=0x06).contains(&kind)
+}
+
 /// Field positions, straight from the reference.
 mod pte {
     pub const VALID: u32 = 0;
@@ -441,6 +451,22 @@ impl Builder {
         privileged: bool,
         place: &mut dyn FnMut(usize, u64) -> Option<u64>,
     ) -> bool {
+        self.map_kind(va, physical, aperture, writable, privileged, KIND_GENERIC, place)
+    }
+
+    /// The same with the leaf's kind given: how the card's memory system
+    /// is to see the page - generic memory, or a depth format's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_kind(
+        &mut self,
+        va: u64,
+        physical: u64,
+        aperture: Aperture,
+        writable: bool,
+        privileged: bool,
+        kind: u64,
+        place: &mut dyn FnMut(usize, u64) -> Option<u64>,
+    ) -> bool {
         if va % self.page() != 0 || physical % self.page() != 0 {
             self.refused += 1;
             return false;
@@ -462,7 +488,6 @@ impl Builder {
 
         // The leaf.
         let leaf = chain[depth - 1];
-        let kind = KIND_GENERIC;
         let index = self.walk()[depth - 1].index(va);
         self.tables[leaf].entries[index] =
             entry(physical, aperture, writable, true, privileged, kind);

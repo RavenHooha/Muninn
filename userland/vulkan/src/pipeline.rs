@@ -167,6 +167,151 @@ pub struct Pipeline {
     pub viewport: Option<vk::Viewport>,
     pub scissor: Option<vk::Rect2D>,
     pub cull: Option<(vk::CullModeFlags, vk::FrontFace)>,
+    /// The depth and stencil state it fixes, and which of it (`dynamic::*`
+    /// bits) the command buffer sets instead.
+    pub depth: DepthStencil,
+    pub depth_dynamic: u32,
+    /// Depth clamped to the viewport's range, and clipped by the
+    /// geometry clipper - VK_EXT_depth_clip_enable's state, or clipping
+    /// wherever clamping is off.
+    pub clamp: bool,
+    pub clip: bool,
+}
+
+/// The depth and stencil tests and depth bias, as a pipeline or a
+/// command buffer holds them, in Vulkan's own values.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct DepthStencil {
+    pub test: bool,
+    pub write: bool,
+    pub compare: u32,
+    pub bounds_test: bool,
+    pub bounds: (f32, f32),
+    pub stencil_test: bool,
+    pub front: Face,
+    pub back: Face,
+    pub bias: bool,
+    /// Constant, clamp, slope.
+    pub bias_factors: [f32; 3],
+}
+
+impl DepthStencil {
+    /// Everything off: a pipeline with no depth-stencil state.
+    pub const OFF: DepthStencil = DepthStencil {
+        test: false, write: false, compare: vk::CompareOp::ALWAYS.as_raw() as u32, bounds_test: false,
+        bounds: (0.0, 1.0), stencil_test: false, front: Face::KEEP, back: Face::KEEP, bias: false,
+        bias_factors: [0.0; 3],
+    };
+
+    /// The pipeline's values, with what it leaves dynamic taken from the
+    /// command buffer's.
+    pub fn with_dynamic(&self, mask: u32, cb: &DepthStencil) -> DepthStencil {
+        use dynamic::*;
+        let pick = |bit: u32| mask & bit != 0;
+        let mut d = *self;
+        if pick(TEST) { d.test = cb.test; }
+        if pick(WRITE) { d.write = cb.write; }
+        if pick(COMPARE) { d.compare = cb.compare; }
+        if pick(BOUNDS_TEST) { d.bounds_test = cb.bounds_test; }
+        if pick(BOUNDS) { d.bounds = cb.bounds; }
+        if pick(STENCIL_TEST) { d.stencil_test = cb.stencil_test; }
+        for (face, from) in [(&mut d.front, &cb.front), (&mut d.back, &cb.back)] {
+            if pick(STENCIL_OP) {
+                face.fail = from.fail;
+                face.pass = from.pass;
+                face.depth_fail = from.depth_fail;
+                face.compare = from.compare;
+            }
+            if pick(COMPARE_MASK) { face.compare_mask = from.compare_mask; }
+            if pick(WRITE_MASK) { face.write_mask = from.write_mask; }
+            if pick(REFERENCE) { face.reference = from.reference; }
+        }
+        if pick(BIAS_ENABLE) { d.bias = cb.bias; }
+        if pick(BIAS) { d.bias_factors = cb.bias_factors; }
+        d
+    }
+}
+
+pub use nvpush::depth::Face;
+
+/// Which depth and stencil state a pipeline leaves to the command
+/// buffer: one bit for each piece the Vulkan dynamic states name.
+pub mod dynamic {
+    pub const TEST: u32 = 1 << 0;
+    pub const WRITE: u32 = 1 << 1;
+    pub const COMPARE: u32 = 1 << 2;
+    pub const BOUNDS_TEST: u32 = 1 << 3;
+    pub const BOUNDS: u32 = 1 << 4;
+    pub const STENCIL_TEST: u32 = 1 << 5;
+    pub const STENCIL_OP: u32 = 1 << 6;
+    pub const COMPARE_MASK: u32 = 1 << 7;
+    pub const WRITE_MASK: u32 = 1 << 8;
+    pub const REFERENCE: u32 = 1 << 9;
+    pub const BIAS_ENABLE: u32 = 1 << 10;
+    pub const BIAS: u32 = 1 << 11;
+}
+
+/// A face's stencil state from the pipeline's.
+fn face(s: &vk::StencilOpState) -> Face {
+    Face {
+        fail: s.fail_op.as_raw() as u32, pass: s.pass_op.as_raw() as u32,
+        depth_fail: s.depth_fail_op.as_raw() as u32, compare: s.compare_op.as_raw() as u32,
+        compare_mask: s.compare_mask, write_mask: s.write_mask, reference: s.reference,
+    }
+}
+
+/// The pipeline's depth and stencil state, and which of it is dynamic.
+fn depth_stencil(info: &vk::GraphicsPipelineCreateInfo<'_>, dynamic: &[vk::DynamicState])
+                 -> (DepthStencil, u32) {
+    use vk::DynamicState as D;
+    let mut mask = 0;
+    for (state, bit) in [
+        (D::DEPTH_TEST_ENABLE, dynamic::TEST), (D::DEPTH_WRITE_ENABLE, dynamic::WRITE),
+        (D::DEPTH_COMPARE_OP, dynamic::COMPARE), (D::DEPTH_BOUNDS_TEST_ENABLE, dynamic::BOUNDS_TEST),
+        (D::DEPTH_BOUNDS, dynamic::BOUNDS), (D::STENCIL_TEST_ENABLE, dynamic::STENCIL_TEST),
+        (D::STENCIL_OP, dynamic::STENCIL_OP), (D::STENCIL_COMPARE_MASK, dynamic::COMPARE_MASK),
+        (D::STENCIL_WRITE_MASK, dynamic::WRITE_MASK), (D::STENCIL_REFERENCE, dynamic::REFERENCE),
+        (D::DEPTH_BIAS_ENABLE, dynamic::BIAS_ENABLE), (D::DEPTH_BIAS, dynamic::BIAS),
+    ] {
+        if dynamic.contains(&state) {
+            mask |= bit;
+        }
+    }
+    let mut d = DepthStencil::OFF;
+    if let Some(ds) = unsafe { info.p_depth_stencil_state.as_ref() } {
+        d.test = ds.depth_test_enable == vk::TRUE;
+        d.write = ds.depth_write_enable == vk::TRUE;
+        d.compare = ds.depth_compare_op.as_raw() as u32;
+        d.bounds_test = ds.depth_bounds_test_enable == vk::TRUE;
+        d.bounds = (ds.min_depth_bounds, ds.max_depth_bounds);
+        d.stencil_test = ds.stencil_test_enable == vk::TRUE;
+        d.front = face(&ds.front);
+        d.back = face(&ds.back);
+    }
+    if let Some(rs) = unsafe { info.p_rasterization_state.as_ref() } {
+        d.bias = rs.depth_bias_enable == vk::TRUE;
+        d.bias_factors = [rs.depth_bias_constant_factor, rs.depth_bias_clamp, rs.depth_bias_slope_factor];
+    }
+    (d, mask)
+}
+
+/// Depth clamp, and depth clip: VK_EXT_depth_clip_enable's state when
+/// chained, else clipping exactly when not clamping (Vulkan's rule).
+fn clamp_and_clip(info: &vk::GraphicsPipelineCreateInfo<'_>) -> (bool, bool) {
+    let Some(rs) = (unsafe { info.p_rasterization_state.as_ref() }) else { return (false, true) };
+    let clamp = rs.depth_clamp_enable == vk::TRUE;
+    let mut clip = !clamp;
+    let mut next = rs.p_next as *const vk::BaseInStructure<'_>;
+    while !next.is_null() {
+        unsafe {
+            if (*next).s_type == vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT {
+                clip = (*(next as *const vk::PipelineRasterizationDepthClipStateCreateInfoEXT<'_>))
+                    .depth_clip_enable == vk::TRUE;
+            }
+            next = (*next).p_next;
+        }
+    }
+    (clamp, clip)
 }
 
 fn topology(t: vk::PrimitiveTopology) -> Option<(u32, u32)> {
@@ -225,8 +370,9 @@ fn stage_module(stage: &vk::PipelineShaderStageCreateInfo<'_>) -> Option<ShaderM
 
 /// The pipeline's colour format, from its VkPipelineRenderingCreateInfo
 /// (dynamic rendering - the only kind here). One colour attachment is
-/// drawn; more, or a depth or stencil one, the draw cannot do yet, and a
-/// format the colour target does not speak is refused.
+/// drawn, more the draw cannot do yet; a format the colour target does
+/// not speak, or a depth or stencil format the zeta target does not, is
+/// refused.
 fn rendering(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<Option<vk::Format>, vk::Result> {
     let mut next = info.p_next as *const vk::BaseInStructure<'_>;
     while !next.is_null() {
@@ -244,12 +390,12 @@ fn rendering(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<Option<vk::For
                          used.iter().map(|u| u.0).collect::<Vec<_>>());
                     return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
                 }
-                if r.depth_attachment_format != vk::Format::UNDEFINED
-                    || r.stencil_attachment_format != vk::Format::UNDEFINED
-                {
-                    crate::once(crate::Once::Depth,
-                                "vulkan: a pipeline with a depth or stencil attachment - depth and \
-                                 stencil are not done yet, draws ignore them");
+                for f in [r.depth_attachment_format, r.stencil_attachment_format] {
+                    if f != vk::Format::UNDEFINED && format::info(f).and_then(|i| i.zeta).is_none() {
+                        log!("vulkan: a pipeline with depth or stencil format {} - not a depth target here",
+                             f.as_raw());
+                        return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+                    }
                 }
                 let color = used.first().map(|u| u.1);
                 if let Some(f) = color {
@@ -282,31 +428,10 @@ fn unsupported_state(info: &vk::GraphicsPipelineCreateInfo<'_>) {
                 once(Once::LogicOp, "vulkan: a pipeline with a logic op - not done yet");
             }
         }
-        if let Some(ds) = info.p_depth_stencil_state.as_ref() {
-            if ds.depth_test_enable == vk::TRUE || ds.stencil_test_enable == vk::TRUE
-                || ds.depth_write_enable == vk::TRUE
-            {
-                once(Once::Depth, "vulkan: a pipeline with depth or stencil tests - not done yet, \
-                                   draws ignore them");
-            }
-        }
         if let Some(rs) = info.p_rasterization_state.as_ref() {
             if rs.polygon_mode != vk::PolygonMode::FILL {
                 once(Once::PolygonMode, "vulkan: a pipeline drawing lines or points of polygons - \
                                          not done yet, they fill");
-            }
-            if rs.depth_clamp_enable == vk::TRUE || rs.depth_bias_enable == vk::TRUE {
-                once(Once::Depth, "vulkan: a pipeline with depth clamp or bias - depth is not done yet");
-            }
-            let mut next = rs.p_next as *const vk::BaseInStructure<'_>;
-            while !next.is_null() {
-                if (*next).s_type == vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT
-                    && (*(next as *const vk::PipelineRasterizationDepthClipStateCreateInfoEXT<'_>)).depth_clip_enable == vk::FALSE
-                {
-                    once(Once::DepthClip, "vulkan: a pipeline with depth clipping off - not done yet, \
-                                           depth is clipped");
-                }
-                next = (*next).p_next;
             }
         }
         if let Some(ms) = info.p_multisample_state.as_ref() {
@@ -415,7 +540,10 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
         Some(rs.map(|r| (r.cull_mode, r.front_face))
              .unwrap_or((vk::CullModeFlags::NONE, vk::FrontFace::COUNTER_CLOCKWISE)))
     };
-    Ok(Pipeline { vs, fs, bindings, attributes, topology, restart, color, viewport, scissor, cull })
+    let (depth, depth_dynamic) = depth_stencil(info, &dynamic);
+    let (clamp, clip) = clamp_and_clip(info);
+    Ok(Pipeline { vs, fs, bindings, attributes, topology, restart, color, viewport, scissor, cull,
+                  depth, depth_dynamic, clamp, clip })
 }
 
 #[unsafe(no_mangle)]
