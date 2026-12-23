@@ -158,6 +158,9 @@ pub enum Op {
     /// A 32-bit float to a 32-bit integer, rounded toward zero, as
     /// SPIR-V's conversions are.
     F2I { dst: u8, src: Src, signed: bool },
+    /// Round to an integral float, 32-bit: `mode` 0 nearest even, 1
+    /// toward -inf (floor), 2 toward +inf (ceil), 3 toward zero.
+    FRnd { dst: u8, src: Src, mode: u8 },
     Exit,
     Nop,
     /// A place a branch can name; no instruction of its own.
@@ -518,6 +521,15 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(75, 2, 2);
             e.bit(77, false);
             e.set(78, 2, 3);
+            e.bit(80, false);
+            e.set(84, 2, 2);
+        }
+        // NAK OpFRnd (32-bit): 0x107, source size 85:84 and destination
+        // size 76:75 (log2 bytes, 2), rounding 79:78, flush-to-zero 80.
+        Op::FRnd { dst, src, mode } => {
+            alu(&mut e, 0x107, Some(dst), None, Some(src), None);
+            e.set(75, 2, 2);
+            e.set(78, 2, mode as u64);
             e.bit(80, false);
             e.set(84, 2, 2);
         }

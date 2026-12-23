@@ -86,7 +86,7 @@ enum Ir {
     /// a constant other than zero.
     Lop3 { dst: V, a: V, b: Val, c: Val, lut: u8 },
     /// Integer to float (`to_float`) or float to integer, 32-bit.
-    Cvt { dst: V, src: V, to_float: bool, signed: bool },
+    Cvt { dst: V, src: V, to_float: bool, signed: bool, frnd: Option<u8> },
     /// Control flow: a block's start, a branch (on a predicate value,
     /// negated or not), demote, reconvergence, a no-op for BSSY to name.
     Label(u32),
@@ -665,6 +665,26 @@ impl Lower<'_> {
         }
     }
 
+    /// `v` rounded to an integral float in direction `mode` (FRND's
+    /// rounding field). A constant is rounded here.
+    fn frnd(&mut self, v: Val, mode: u8) -> Val {
+        if let Val::Imm(bits) = v {
+            if let Some(r) = round_constant(f32::from_bits(bits), mode) {
+                return Val::Imm(r.to_bits());
+            }
+        }
+        let src = match v {
+            Val::V(r) => r,
+            other => {
+                let other = self.plain(other);
+                self.int_reg(other)
+            }
+        };
+        let d = self.value();
+        self.ir.push(Ir::Cvt { dst: d, src, to_float: true, signed: false, frnd: Some(mode) });
+        Val::V(d)
+    }
+
     /// A special function of a value, in a register first if constant.
     fn mufu(&mut self, op: MuFu, v: Val) -> Val {
         let src = match v {
@@ -719,6 +739,12 @@ impl Lower<'_> {
         const NMIN: u32 = 79;
         const NMAX: u32 = 80;
         const NCLAMP: u32 = 81;
+        const ROUND: u32 = 1;
+        const ROUND_EVEN: u32 = 2;
+        const TRUNC: u32 = 3;
+        const FLOOR: u32 = 8;
+        const CEIL: u32 = 9;
+        const FRACT: u32 = 10;
         const POW: u32 = 26;
         const MATRIX_INVERSE: u32 = 34;
         const UMIN: u32 = 38;
@@ -780,6 +806,20 @@ impl Lower<'_> {
                     let l = self.mufu(MuFu::Log2, x);
                     let t = self.mul(l, y);
                     self.mufu(MuFu::Exp2, t)
+                }
+                // Rounding to an integral float: FRND, its mode the
+                // direction (NAK's FRndMode: 0 nearest even, 1 toward
+                // -inf, 2 toward +inf, 3 toward zero). Round's halfway
+                // direction is the implementation's to choose; nearest
+                // even, as NAK gives it.
+                ROUND | ROUND_EVEN => self.frnd(x, 0),
+                FLOOR => self.frnd(x, 1),
+                CEIL => self.frnd(x, 2),
+                TRUNC => self.frnd(x, 3),
+                // x - floor(x).
+                FRACT => {
+                    let f = self.frnd(x, 1);
+                    self.add(x, neg(f))
                 }
                 // x + (y - x) a.
                 FMIX => {
@@ -1277,7 +1317,7 @@ impl Lower<'_> {
                                     }
                                 };
                                 let d = self.value();
-                                self.ir.push(Ir::Cvt { dst: d, src: r, to_float, signed });
+                                self.ir.push(Ir::Cvt { dst: d, src: r, to_float, signed, frnd: None });
                                 Val::V(d)
                             }
                         });
@@ -3361,12 +3401,14 @@ impl Alloc {
                     self.reg.insert(*dst, r);
                     self.out.push(Op::Lop3 { dst: r, a: sa, b: sb, c: sc, lut: *lut });
                 }
-                Ir::Cvt { dst, src, to_float, signed } => {
+                Ir::Cvt { dst, src, to_float, signed, frnd } => {
                     let s = Src::R(self.reg[src]);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
                     self.reg.insert(*dst, r);
-                    self.out.push(if *to_float {
+                    self.out.push(if let Some(mode) = frnd {
+                        Op::FRnd { dst: r, src: s, mode: *mode }
+                    } else if *to_float {
                         Op::I2F { dst: r, src: s, signed: *signed }
                     } else {
                         Op::F2I { dst: r, src: s, signed: *signed }
@@ -3568,7 +3610,7 @@ fn class(op: &Op) -> Class {
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
         Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } => Class::Agu,
         Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit
-        | Op::I2F { .. } | Op::F2I { .. } => Class::Decoupled,
+        | Op::I2F { .. } | Op::F2I { .. } | Op::FRnd { .. } => Class::Decoupled,
     }
 }
 
@@ -3627,7 +3669,7 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             s.extend(r(c));
             (vec![*dst], s)
         }
-        Op::I2F { dst, src, .. } | Op::F2I { dst, src, .. } => (vec![*dst], r(src)),
+        Op::I2F { dst, src, .. } | Op::F2I { dst, src, .. } | Op::FRnd { dst, src, .. } => (vec![*dst], r(src)),
         Op::IMad { dst, a, b, c, .. } => {
             let mut s = r(a);
             s.extend(r(b));
@@ -4062,5 +4104,50 @@ mod invert_tests {
             }
         }
         assert!(invert(&[1.0, 2.0, 2.0, 4.0]).is_none());
+    }
+}
+
+/// A float rounded to an integral value in FRND's direction `mode`,
+/// for constants: no std here, so by hand. Every float of magnitude
+/// 2^23 or more is already integral; NaN and infinities are left to
+/// the card (None).
+fn round_constant(x: f32, mode: u8) -> Option<f32> {
+    if x.is_nan() || x.is_infinite() {
+        return None;
+    }
+    let a = if x < 0.0 { -x } else { x };
+    if a >= 8_388_608.0 {
+        return Some(x);
+    }
+    let t = x as i32 as f32; // toward zero
+    let r = match mode {
+        3 => t,
+        1 => if t > x { t - 1.0 } else { t },
+        2 => if t < x { t + 1.0 } else { t },
+        _ => {
+            let f = x - t; // signed fraction, |f| < 1
+            let fa = if f < 0.0 { -f } else { f };
+            let step = if x < 0.0 { -1.0 } else { 1.0 };
+            if fa > 0.5 || (fa == 0.5 && (t as i32) % 2 != 0) { t + step } else { t }
+        }
+    };
+    // Keep the sign of a zero result as the card does (-0.4 -> -0.0).
+    Some(if r == 0.0 && x < 0.0 { -0.0 } else { r })
+}
+
+#[cfg(test)]
+mod round_tests {
+    use super::round_constant;
+
+    #[test]
+    fn constants_round_in_each_direction() {
+        let r = |x: f32, m| round_constant(x, m).unwrap();
+        assert_eq!((r(2.7, 1), r(-2.2, 1), r(2.0, 1)), (2.0, -3.0, 2.0));
+        assert_eq!((r(2.2, 2), r(-2.7, 2)), (3.0, -2.0));
+        assert_eq!((r(2.7, 3), r(-2.7, 3)), (2.0, -2.0));
+        assert_eq!((r(2.5, 0), r(3.5, 0), r(-2.5, 0), r(2.6, 0)), (2.0, 4.0, -2.0, 3.0));
+        assert!(r(-0.4, 3).is_sign_negative() && r(-0.4, 3) == 0.0);
+        assert_eq!(r(1.0e10, 1), 1.0e10);
+        assert!(round_constant(f32::NAN, 1).is_none());
     }
 }

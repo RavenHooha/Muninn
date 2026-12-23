@@ -85,3 +85,20 @@ fn plop3_and_of_two_predicates() {
                (64, 3, lut & 7), (72, 5, lut >> 3), (81, 3, 6), (84, 3, PT)]),
     );
 }
+
+#[test]
+fn frnd_floor_and_nearest_even() {
+    // FRND.FLOOR R6, R11: NAK OpFRnd (32-bit) - encode_alu_base(0x107,
+    // dst, None, src, None), so the source in 39:32 (register form 1);
+    // then src size 85:84 = log2(4 bytes) = 2, ftz 80 = 0, rounding
+    // 79:78 (set_rnd_mode: NegInf = 1), dst size 76:75 = 2.
+    assert_eq!(
+        op(Op::FRnd { dst: 6, src: Src::R(11), mode: 1 }),
+        word(&[(0, 9, 0x107), (9, 3, 1), (12, 3, PT), (16, 8, 6), (32, 8, 11), (75, 2, 2), (78, 2, 1), (84, 2, 2)]),
+    );
+    // FRND R2, R3 (nearest even, mode 0): the rounding field clear.
+    assert_eq!(
+        op(Op::FRnd { dst: 2, src: Src::R(3), mode: 0 }),
+        word(&[(0, 9, 0x107), (9, 3, 1), (12, 3, PT), (16, 8, 2), (32, 8, 3), (75, 2, 2), (84, 2, 2)]),
+    );
+}
