@@ -101,9 +101,13 @@ extern "C" void start() {
     ID3D11InputLayout* layout;
     step("CreateInputLayout", dev->CreateInputLayout(il, 3, VS, sizeof VS, &layout));
 
+    // Clockwise as seen: Direct3D's default rasterizer state culls
+    // back faces, and a back face is a counter-clockwise one. (Listed
+    // the other way round, the square was culled on the card exactly as
+    // Windows would cull it, and the window held only the clear.)
     static float verts[6 * 8] = {
-        -0.5f,-0.5f,0, 0,0,-1, 0,0,   0.5f,-0.5f,0, 0,0,-1, 1,0,   -0.5f,0.5f,0, 0,0,-1, 0,1,
-         0.5f,-0.5f,0, 0,0,-1, 1,0,   0.5f,0.5f,0, 0,0,-1, 1,1,    -0.5f,0.5f,0, 0,0,-1, 0,1,
+        -0.5f,-0.5f,0, 0,0,-1, 0,0,   -0.5f,0.5f,0, 0,0,-1, 0,1,   0.5f,-0.5f,0, 0,0,-1, 1,0,
+         0.5f,-0.5f,0, 0,0,-1, 1,0,   -0.5f,0.5f,0, 0,0,-1, 0,1,   0.5f,0.5f,0, 0,0,-1, 1,1,
     };
     D3D11_BUFFER_DESC bd = { sizeof verts, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER };
     D3D11_SUBRESOURCE_DATA init = { verts };
