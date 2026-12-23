@@ -644,6 +644,9 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
             null_buffers: b.null_buffers,
         }),
     };
+    if matches!(dev.draws.load(Relaxed), 0 | 1 | 120 | 121) {
+        describe_draw(dev.draws.load(Relaxed), &d, pipeline);
+    }
     let before = b.words.len();
     if b.shadowed() {
         let mut r = b.recorder();
@@ -660,6 +663,59 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
     }
     dev.draws.fetch_add(1, Relaxed);
     dev.draw_words.fetch_add((b.words.len() - before) as u64, Relaxed);
+}
+
+/// A draw, said in full in the log: everything the card is told, and
+/// what the vertex and constant buffers hold as it is recorded (the
+/// values the previous frames left - a buffer this command buffer
+/// updates first is shown as it was before). For a window that stays
+/// empty while its clear shows, this is where the draw went.
+fn describe_draw(n: u64, d: &draw::Draw<'_>, pipeline: &Pipeline) {
+    let floats = |w: &[u32]| -> alloc::string::String {
+        let mut out = alloc::string::String::new();
+        for (i, x) in w.iter().enumerate() {
+            if i > 0 { out.push(' '); }
+            let f = f32::from_bits(*x);
+            // Two decimals by hand: no float formatting in the DLL.
+            let neg = f < 0.0;
+            let a = if neg { -f } else { f };
+            if !(a < 1.0e9) {
+                out.push_str(&alloc::format!("{:#x}", x));
+                continue;
+            }
+            let h = (a * 100.0 + 0.5) as u64;
+            out.push_str(&alloc::format!("{}{}.{:02}", if neg { "-" } else { "" }, h / 100, h % 100));
+        }
+        out
+    };
+    let vp: alloc::vec::Vec<u32> = d.viewport.iter().map(|f| f.to_bits()).collect();
+    log!("vulkan: draw {n}: {} vertices from {}, instances {:?}, indexed {}, topology {:#x}/{:#x}, \
+          viewport {}, scissor {:?}, cull {:?} front {:#x}, target {:#x} {}x{} format {:#x}",
+         d.vertex_count, d.first_vertex, d.instances, d.index.is_some(), d.topology, d.draw_topology,
+         floats(&vp), d.scissor, d.cull, d.front_face, d.target.va, d.width, d.height, d.target_format);
+    for (s, st) in d.streams.iter().enumerate() {
+        let first = crate::device::card_words(st.va, 8).map(|w| floats(&w)).unwrap_or_default();
+        log!("vulkan: draw {n}: stream {s} at {:#x}, {} bytes, stride {}, divisor {}; first vertex {first}",
+             st.va, st.bytes, st.stride, st.divisor);
+    }
+    let attrs: alloc::vec::Vec<alloc::string::String> = pipeline.attributes.iter().enumerate()
+        .filter(|(_, a)| **a != 0).map(|(i, a)| alloc::format!("{i}:{a:#x}")).collect();
+    log!("vulkan: draw {n}: attributes {}; shaders vs {:#x} ({} regs) fs {:#x} ({} regs)",
+         attrs.join(" "), d.vs_va, d.vs_registers, d.fs_va, d.fs_registers);
+    if let Some(x) = &d.textures {
+        for (k, (va, bytes)) in x.buffers.iter().enumerate() {
+            if *bytes == 0 {
+                continue;
+            }
+            let w = crate::device::card_words(*va, 16).map(|w| floats(&w)).unwrap_or_default();
+            log!("vulkan: draw {n}: constant buffer {k} at {:#x}, {} bytes: {w}", va, bytes);
+        }
+        let sets: alloc::vec::Vec<alloc::string::String> = x.sets.iter().enumerate()
+            .filter(|(_, s)| s.1 != 0).map(|(i, s)| alloc::format!("{i}:{:#x}+{}", s.0, s.1)).collect();
+        log!("vulkan: draw {n}: sets {}, push {:#x}, null buffers {:#x}", sets.join(" "), x.push, x.null_buffers);
+    } else {
+        log!("vulkan: draw {n}: no descriptors bound");
+    }
 }
 
 #[unsafe(no_mangle)]

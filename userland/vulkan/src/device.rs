@@ -105,7 +105,25 @@ pub(crate) fn card_memory(bytes: u64) -> Option<(u64, u64)> {
     if unsafe { muninn_gpu(op::MEMORY, bytes, out.as_mut_ptr() as u64) } == REFUSED {
         return None;
     }
+    CPU_MINUS_GPU.store(out[0].wrapping_sub(out[1]), core::sync::atomic::Ordering::Relaxed);
     Some((out[0], out[1]))
+}
+
+/// The program's address of card memory is the card's address plus one
+/// constant (the kernel maps both views at fixed bases); known once any
+/// memory was allocated. For reading what a buffer holds when a draw is
+/// described in the log.
+pub(crate) static CPU_MINUS_GPU: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Words of card memory at card address `gpu`, as the program sees them:
+/// None for an address no allocation of this program's could hold.
+pub(crate) fn card_words(gpu: u64, n: usize) -> Option<alloc::vec::Vec<u32>> {
+    let d = CPU_MINUS_GPU.load(core::sync::atomic::Ordering::Relaxed);
+    if d == 0 || gpu == 0 || gpu % 4 != 0 {
+        return None;
+    }
+    let cpu = gpu.wrapping_add(d);
+    Some((0..n).map(|i| unsafe { core::ptr::read_volatile((cpu + 4 * i as u64) as *const u32) }).collect())
 }
 
 #[unsafe(no_mangle)]
