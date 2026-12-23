@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 static REDUCE: &[u8] = include_bytes!("../../vkcompute/shaders/reduce.comp.spv");
 static PALETTE: &[u8] = include_bytes!("../../vkcompute/shaders/palette.comp.spv");
 static PALETTE_FRAG: &[u8] = include_bytes!("../../vkcompute/shaders/palette.frag.spv");
+static QUAD_VERT: &[u8] = include_bytes!("../../vkcompute/shaders/quad.vert.spv");
 
 /// With DUMP_DIR set, the code is written there too, for a disassembler.
 fn dump(name: &str, code: &[u32]) {
@@ -410,4 +411,6 @@ fn a_pixel_shader_reads_a_storage_buffer() {
     let ops: Vec<u32> = c.code.chunks(4).map(|i| i[0] & 0xfff).collect();
     assert!(ops.contains(&0x981), "an LDG");
     assert!(c.compute.is_none());
+    // And the vertex shader that draws it: the vertex index alone.
+    compile_with(&words(QUAD_VERT), &bind).unwrap();
 }

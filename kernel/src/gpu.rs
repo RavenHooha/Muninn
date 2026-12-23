@@ -12,10 +12,10 @@
 //! `open` builds it a channel: its own address space on the card, with
 //! page tables this kernel writes, an instance block from the
 //! after-boot heap, and the graphics engine - the nine context buffers
-//! the firmware asks for, promoted, and an AMPERE_B object - with a copy
-//! engine beside it, bound and scheduled. One per process. `info` says
-//! the two objects' class-engine ids, which a pushbuffer's SET_OBJECT
-//! names.
+//! the firmware asks for, promoted, and an AMPERE_B object with an
+//! AMPERE_COMPUTE_B beside it on the same context - and a copy engine,
+//! bound and scheduled. One per process. `info` says the objects'
+//! class-engine ids, which a pushbuffer's SET_OBJECT names.
 //!
 //! `memory` gives it pages both sides can see: mapped into the program
 //! at one address and into its channel's address space at another. They
@@ -221,9 +221,11 @@ pub struct Channel {
     /// The part of it that is this channel's own card memory - MAIN and
     /// PATCH. The rest is the boot channel's, shared.
     owned_context: Vec<u64>,
-    /// SET_OBJECT's values for the 3D engine and the copy engine.
+    /// SET_OBJECT's values for the 3D engine, the copy engine and
+    /// compute.
     gr_class: u32,
     ce_class: u32,
+    compute_class: u32,
     /// Window swapchains mapped in: (window handle, surface slot, pages
     /// an image, images).
     windows: Vec<(usize, usize, u64, usize)>,
@@ -240,6 +242,11 @@ static CHANNELS: spin::Mutex<[Option<Channel>; SLOTS]> =
 fn handles(slot: usize) -> (u32, u32, u32, u32) {
     let base = rm::OUR_PREFIX | (0x0200 + 0x10 * slot as u32);
     (base, base + 1, base + 2, base + 3)
+}
+
+/// A slot's compute object, the handle after the 3D object's.
+fn compute_handle(slot: usize) -> u32 {
+    handles(slot).3 + 1
 }
 
 fn host(bytes: usize, align: u64, caching: Caching) -> Option<Buffer> {
@@ -403,7 +410,9 @@ impl Channel {
 /// it got: 6 scheduled, 5 3D object (the promoted context goes with the
 /// channel), 4 copy engine, 3 channel, 2 handed, 1 space.
 /// True when every step said NV_OK.
-fn firmware_down(fw: &mut crate::commands::Firmware, slot: usize, reached: u8) -> bool {
+/// `compute`: whether the compute object was made (a channel works
+/// without one).
+fn firmware_down(fw: &mut crate::commands::Firmware, slot: usize, reached: u8, compute: bool) -> bool {
     let (space, chan, copy, gr) = handles(slot);
     let mut clean = true;
     let mut check = |what: &str, s: u32| {
@@ -413,12 +422,13 @@ fn firmware_down(fw: &mut crate::commands::Firmware, slot: usize, reached: u8) -
             clean = false;
         }
     };
-    if reached >= 6 {
+    if reached >= 7 {
         let mut p = [0u8; channel::SCHEDULE_BYTES];
         if let Some(n) = channel::schedule_params(&mut p, false) {
             check("the unschedule", fw.control(chan, channel::SCHEDULE, &p[..n]).0);
         }
     }
+    if reached >= 6 && compute { check("the compute object", fw.free(compute_handle(slot))); }
     if reached >= 5 { check("the 3D object", fw.free(gr)); }
     if reached >= 4 { check("the copy engine", fw.free(copy)); }
     if reached >= 3 { check("the channel", fw.free(chan)); }
@@ -574,7 +584,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         root: 0, put: 0, submitted: 0, 
         memory: Vec::new(), next: 0, alias_next: 0, usermode,
         token: (runlist << 16) | id,
-        context: Vec::new(), owned_context: Vec::new(), gr_class: 0, ce_class: 0,
+        context: Vec::new(), owned_context: Vec::new(), gr_class: 0, ce_class: 0, compute_class: 0,
         windows: Vec::new(),
     };
     let kernel_page: PhysFrame<Size4KiB> =
@@ -595,6 +605,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
     let (space, chan, copy, gr) = handles(slot);
     let built = crate::commands::with_firmware(|fw| -> Result<(), Refusal> {
         let mut reached = 0u8;
+        let mut compute = false;
         let r = (|| {
             let mut p = [0u8; vaspace::BYTES];
             let n = vaspace::build(&mut p, vaspace::IS_EXTERNALLY_OWNED).ok_or(Refusal::Tables)?;
@@ -662,6 +673,18 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
             let s = fw.make(chan, gr, rm::AMPERE_B, &[]);
             if s != 0 { return Err(Refusal::Firmware("the 3D object", s)); }
             reached = 5;
+            // Compute beside it, on the same context: no parameters, as
+            // the firmware-era dispatch made it (OBSERVED, 2026-12-20).
+            // Refused, the channel goes on without: graphics does not
+            // need it, and the driver then offers no compute pipelines.
+            let s = fw.make(chan, compute_handle(slot), rm::AMPERE_COMPUTE_B, &[]);
+            if s == 0 {
+                compute = true;
+            } else {
+                crate::log_println!("  gpu: slot {} has no compute object: {}", slot,
+                    crate::commands::status_name(s));
+            }
+            reached = 6;
             let mut p = [0u8; channel::BIND_BYTES];
             let n = channel::bind_params(&mut p, ENGINE_GR).ok_or(Refusal::Tables)?;
             let (s, _) = fw.control(chan, channel::BIND, &p[..n]);
@@ -670,7 +693,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
             let n = channel::schedule_params(&mut p, true).ok_or(Refusal::Tables)?;
             let (s, _) = fw.control(chan, channel::SCHEDULE, &p[..n]);
             if s != 0 { return Err(Refusal::Firmware("the schedule", s)); }
-            reached = 6;
+            reached = 7;
             // What a pushbuffer's SET_OBJECT says for each engine.
             let id_of = |fw: &mut crate::commands::Firmware, object: u32| {
                 let mut p = [0u8; 16];
@@ -682,10 +705,13 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
             };
             ch.gr_class = id_of(fw, gr)?;
             ch.ce_class = id_of(fw, copy)?;
+            if compute {
+                ch.compute_class = id_of(fw, compute_handle(slot))?;
+            }
             Ok(())
         })();
         if r.is_err() {
-            firmware_down(fw, slot, reached);
+            firmware_down(fw, slot, reached, compute);
         }
         r
     });
@@ -1216,11 +1242,11 @@ pub fn forget_surface(k: usize) {
 }
 
 /// The class-engine ids `owner`'s pushbuffers name in SET_OBJECT: the 3D
-/// engine's, then the copy engine's.
-pub fn info(owner: u64) -> Result<(u32, u32), Refusal> {
+/// engine's, the copy engine's, compute's.
+pub fn info(owner: u64) -> Result<(u32, u32, u32), Refusal> {
     let all = CHANNELS.lock();
     let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
-    Ok((ch.gr_class, ch.ce_class))
+    Ok((ch.gr_class, ch.ce_class, ch.compute_class))
 }
 
 /// Take `owner`'s channel down: the card finishes, the firmware lets
@@ -1245,7 +1271,8 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
     for (handle, _, _, _) in &ch.windows {
         crate::window::set_gpu_drawn(*handle, false);
     }
-    let clean = crate::commands::with_firmware(|fw| firmware_down(fw, ch.slot, 6))
+    let made = ch.compute_class != 0;
+    let clean = crate::commands::with_firmware(|fw| firmware_down(fw, ch.slot, 7, made))
         .unwrap_or(false);
     if clean {
         discard(ch);
