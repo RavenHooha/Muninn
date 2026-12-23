@@ -167,6 +167,10 @@ pub enum Op {
     /// Round to an integral float, 32-bit: `mode` 0 nearest even, 1
     /// toward -inf (floor), 2 toward +inf (ceil), 3 toward zero.
     FRnd { dst: u8, src: Src, mode: u8 },
+    /// IMAD.WIDE with no addend: the 64-bit product of `a` and `b` into
+    /// the pair from `dst` (even), signed or not. Its high word is the
+    /// multiply-high a constant division uses.
+    IMadWide { dst: u8, a: Src, b: Src, signed: bool },
     /// SHFL with an immediate lane (57:53) and clamp/segment word
     /// (52:40), `mode` at 59:58; no in-bounds predicate.
     Shfl { dst: u8, src: u8, lane: u8, c: u16, mode: u8 },
@@ -554,6 +558,13 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(24, 8, a as u64);
             e.set(64, 8, b as u64);
             e.set(32, 8, ops as u64);
+        }
+        // NAK OpIMad64: encode_alu(0x025, dst, a, b, c) with c the RZ
+        // pair, no carry-out predicate (83:81 PT), signedness at 73.
+        Op::IMadWide { dst, a, b, signed } => {
+            alu(&mut e, 0x025, Some(dst), Some(a), Some(b), Some(Src::Zero));
+            e.set(81, 3, PT as u64);
+            e.bit(73, signed);
         }
         // NAK OpFRnd (32-bit): 0x107, source size 85:84 and destination
         // size 76:75 (log2 bytes, 2), rounding 79:78, flush-to-zero 80.

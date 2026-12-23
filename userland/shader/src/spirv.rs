@@ -615,6 +615,9 @@ impl Module {
             Type::Vector { component, count } => Some(self.components(*component)? * count),
             Type::Matrix { column, count } => Some(self.components(*column)? * count),
             Type::Array { element, length } => Some(self.components(*element)? * *self.constants.get(length)?),
+            // A struct's words are its members', one after another (a
+            // value in registers, not a block in memory).
+            Type::Struct { members } => members.iter().map(|m| self.components(*m)).sum(),
             _ => None,
         }
     }

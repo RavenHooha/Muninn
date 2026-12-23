@@ -25,7 +25,7 @@
 //! colour target only (nvpush's `depth`).
 
 use crate::descriptor::{uniform_buffer, DescriptorSet};
-use crate::device::{Buffer, Device, State, COPY_AT, PUSH_AT, REPORT_AT, ZERO_AT};
+use crate::device::{Buffer, Device, State, COPY_AT, DRAW_AT, PUSH_AT, REPORT_AT, ZERO_AT};
 use crate::image::{texel_bytes, Image, ImageView, POOL_ENTRIES};
 use crate::instance::Callbacks;
 use crate::pipeline::{DepthStencil, Pipeline, PipelineLayout};
@@ -929,6 +929,21 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
             null_buffers: b.null_buffers,
         }),
     };
+    // The draw parameters, for a vertex shader that reads them: the
+    // base vertex (the first vertex, or the indexed draw's vertex
+    // offset), the base instance, and the draw index (0: no draw here
+    // is one of several from an indirect buffer).
+    if pipeline.draw_params {
+        let base_vertex = match &d.index { Some(i) => i.base_vertex as u32, None => first_vertex };
+        let data = [base_vertex, instances.1, 0];
+        let va = dev.scratch.1 + DRAW_AT;
+        if b.shadowed() {
+            b.recorder().draw_params(dev.gr, va, &data);
+            b.mark();
+        } else {
+            b.emit(&draw::draw_params(dev.gr, va, &data));
+        }
+    }
     if matches!(dev.draws.load(Relaxed), 0 | 1 | 120 | 121) {
         describe_draw(dev.draws.load(Relaxed), &d, pipeline);
     }

@@ -148,3 +148,20 @@ fn tex_with_an_explicit_level() {
                (64, 8, 6), (72, 4, 0xf), (81, 3, PT), (84, 3, 1), (87, 3, 1), (90, 1, 1)]),
     );
 }
+
+#[test]
+fn imad_wide_with_an_immediate() {
+    // IMAD.WIDE.U32 R4, R2, 0xaaaaaaab, RZ: NAK OpIMad64 - encode_alu(
+    // 0x025, dst, src0, src1, src2) with src1 immediate (form 4, the
+    // value at 63:32) and src2 the RZ pair at 71:64; carry-out predicate
+    // 83:81 PT; signed at 73 clear.
+    assert_eq!(
+        op(Op::IMadWide { dst: 4, a: Src::R(2), b: Src::Imm(0xaaaa_aaab), signed: false }),
+        word(&[(0, 9, 0x025), (9, 3, 4), (12, 3, PT), (16, 8, 4), (24, 8, 2), (32, 32, 0xaaaa_aaab), (64, 8, 255), (81, 3, PT)]),
+    );
+    // Signed, with a register: form 1, the register at 39:32, 73 set.
+    assert_eq!(
+        op(Op::IMadWide { dst: 6, a: Src::R(1), b: Src::R(3), signed: true }),
+        word(&[(0, 9, 0x025), (9, 3, 1), (12, 3, PT), (16, 8, 6), (24, 8, 1), (32, 8, 3), (64, 8, 255), (73, 1, 1), (81, 3, PT)]),
+    );
+}

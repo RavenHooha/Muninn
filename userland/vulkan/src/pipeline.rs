@@ -153,6 +153,9 @@ pub unsafe extern "system" fn vkDestroyPipelineLayout(_d: vk::Device, l: vk::Pip
 /// says so (None).
 pub struct Pipeline {
     pub vs: (u64, u32, u32),
+    /// The vertex shader reads a draw parameter (InstanceIndex, the
+    /// base vertex or instance, the draw index): each draw writes them.
+    pub draw_params: bool,
     pub fs: (u64, u32, u32),
     /// Each vertex binding's stride and instance divisor (zero: per
     /// vertex), by binding number; None for a binding not described.
@@ -443,6 +446,24 @@ fn unsupported_state(info: &vk::GraphicsPipelineCreateInfo<'_>) {
     }
 }
 
+/// Whether SPIR-V declares a built-in that is a draw parameter:
+/// InstanceIndex (43), BaseVertex (4424), BaseInstance (4425),
+/// DrawIndex (4426) - OpDecorate x BuiltIn n.
+fn reads_draw_params(spirv: &[u32]) -> bool {
+    let mut i = 5;
+    while i < spirv.len() {
+        let (op, n) = (spirv[i] & 0xffff, (spirv[i] >> 16) as usize);
+        if n == 0 {
+            break;
+        }
+        if op == 71 && n >= 4 && spirv[i + 2] == 11 && matches!(spirv[i + 3], 43 | 4424 | 4425 | 4426) {
+            return true;
+        }
+        i += n;
+    }
+    false
+}
+
 unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelineCreateInfo<'_>)
                      -> Result<Pipeline, vk::Result> {
     let empty = PipelineLayout { sets: Vec::new(), buffers: Vec::new() };
@@ -452,6 +473,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     };
     let mut vs = None;
     let mut fs = None;
+    let mut draw_params = false;
     for s in 0..info.stage_count as usize {
         let stage = unsafe { &*info.p_stages.add(s) };
         if stage.stage != vk::ShaderStageFlags::VERTEX && stage.stage != vk::ShaderStageFlags::FRAGMENT {
@@ -468,6 +490,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
         let Some(va) = dev.place_code(&code) else { return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) };
         let shader = (va, registers, shaders::prefetch(code.len()));
         if stage.stage == vk::ShaderStageFlags::VERTEX {
+            draw_params = reads_draw_params(&module.spirv);
             vs = Some(shader);
         } else {
             fs = Some(shader);
@@ -542,7 +565,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     };
     let (depth, depth_dynamic) = depth_stencil(info, &dynamic);
     let (clamp, clip) = clamp_and_clip(info);
-    Ok(Pipeline { vs, fs, bindings, attributes, topology, restart, color, viewport, scissor, cull,
+    Ok(Pipeline { vs, draw_params, fs, bindings, attributes, topology, restart, color, viewport, scissor, cull,
                   depth, depth_dynamic, clamp, clip })
 }
 

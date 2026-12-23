@@ -95,6 +95,8 @@ enum Ir {
     /// `ops` says (two bits a lane, lane 0 in the top pair: 0 add, 1
     /// subtract-left, 2 subtract-right, 3 move-left).
     FSwzAdd { dst: V, a: V, b: V, ops: u8 },
+    /// The high 32 bits of the 64-bit product a * b (IMAD.WIDE).
+    IMulHi { dst: V, a: V, b: Val, signed: bool },
     /// Control flow: a block's start, a branch (on a predicate value,
     /// negated or not), demote, reconvergence, a no-op for BSSY to name.
     Label(u32),
@@ -190,11 +192,21 @@ const POSITION: u16 = 0x70;
 const POSITION_W: u16 = 0x7c;
 /// The vertex id system value's attribute address (NAK_ATTR_VERTEX_ID).
 const VERTEX_ID: u16 = 0x2fc;
+/// The instance id system value's attribute address (NAK_ATTR_INSTANCE_ID).
+const INSTANCE_ID: u16 = 0x2f8;
+/// The constant buffer the driver writes each draw's parameters to
+/// (nvpush's DRAW_PARAMS_SLOT).
+const DRAW_PARAMS_CB: u8 = 16;
 
 /// Where a pointer points: an interface word, or a local variable.
 #[derive(Clone, Copy, Debug)]
 enum Place {
     Input { addr: u16, comps: u32, flat: bool, linear: bool },
+    /// A draw parameter word (base vertex 0, base instance 4, draw index
+    /// 8) in the driver's draw-parameter constant buffer; with
+    /// `instance`, InstanceIndex: the instance id attribute plus the
+    /// base instance.
+    DrawParam { offset: u16, instance: bool },
     Output { addr: u16, comps: u32 },
     PerVertex,
     Local(Id),
@@ -380,6 +392,17 @@ impl Lower<'_> {
             (spirv::STORAGE_INPUT, Some(15), _) if self.stage == Stage::Fragment => {
                 Ok(Place::Input { addr: POSITION, comps: 4, flat: false, linear: true })
             }
+            // InstanceIndex, BaseVertex, BaseInstance, DrawIndex: NVK
+            // reads the base instance and the draw index from its root
+            // table (nvk_nir_lower_descriptors) and adds the base to the
+            // instance id attribute (0x2f8); the driver writes them for
+            // every draw of a pipeline whose vertex shader declares one.
+            (spirv::STORAGE_INPUT, Some(43), _) if self.stage == Stage::Vertex => {
+                Ok(Place::DrawParam { offset: 4, instance: true })
+            }
+            (spirv::STORAGE_INPUT, Some(b @ 4424..=4426), _) if self.stage == Stage::Vertex => {
+                Ok(Place::DrawParam { offset: ((b - 4424) * 4) as u16, instance: false })
+            }
             (spirv::STORAGE_INPUT, None, Some(loc)) => Ok(Place::Input {
                 addr: addr(loc), comps, flat: d.flat, linear: d.no_perspective,
             }),
@@ -390,6 +413,19 @@ impl Lower<'_> {
 
     fn load(&mut self, place: Place) -> Result<Vec<Val>, String> {
         match place {
+            Place::DrawParam { offset, instance } => {
+                let word = self.value();
+                self.ir.push(Ir::Ldc { dst: vec![word], cb: DRAW_PARAMS_CB, offset, mem: Mem::B32, index: None });
+                if !instance {
+                    return Ok(vec![Val::V(word)]);
+                }
+                self.inputs.insert(INSTANCE_ID, PixelImap::Unused);
+                let id = self.value();
+                self.ir.push(Ir::Ald { dst: vec![id], addr: INSTANCE_ID });
+                let d = self.value();
+                self.ir.push(Ir::IMad { dst: d, a: Val::V(id), b: Val::Imm(1), c: Val::V(word) });
+                Ok(vec![Val::V(d)])
+            }
             Place::Input { addr, comps, flat, linear } => match self.stage {
                 Stage::Vertex => {
                     let dst: Vec<V> = (0..comps).map(|_| self.value()).collect();
@@ -487,13 +523,26 @@ impl Lower<'_> {
                 let mut out = Vec::new();
                 for c in 0..comps as u16 {
                     let key = self.output_key(addr, c);
+                    // A component not yet written: with control flow, its
+                    // variable made now - a store later in the program (round
+                    // a loop) writes the same one, and if none does it reads
+                    // as zero from the entry (define_undefined). Without, it
+                    // is undefined in SPIR-V: zero. (DXVK loads a whole
+                    // output after storing only some of its components.)
                     if self.has_cf {
-                        let x = *self.out_vars.get(&key).ok_or("an output read before it was written")?;
+                        let x = match self.out_vars.get(&key) {
+                            Some(&x) => x,
+                            None => {
+                                let x = self.value();
+                                self.out_vars.insert(key, x);
+                                x
+                            }
+                        };
                         let d = self.value();
                         self.ir.push(Ir::Mov { dst: d, src: Val::V(x) });
                         out.push(Val::V(d));
                     } else {
-                        out.push(*self.outputs.get(&key).ok_or("an output read before it was written")?);
+                        out.push(self.outputs.get(&key).copied().unwrap_or(Val::Imm(0)));
                     }
                 }
                 Ok(out)
@@ -716,6 +765,103 @@ impl Lower<'_> {
         }
     }
 
+    /// n / d for unsigned n in a register and a constant 0 < d < 2^31:
+    /// a shift for a power of two, else t = mulhi(m, n) and
+    /// (t + ((n - t) >> 1)) >> (l - 1) - the round-up method, right for
+    /// every n (Granlund and Montgomery; `udiv_magic`).
+    fn udiv_const(&mut self, n: V, d: u32) -> Val {
+        if d.is_power_of_two() {
+            let k = d.trailing_zeros() as u8;
+            if k == 0 {
+                return Val::V(n);
+            }
+            let q = self.value();
+            self.ir.push(Ir::Shf { dst: q, x: n, by: k, right: true, signed: false });
+            return Val::V(q);
+        }
+        let (m, l) = udiv_magic(d);
+        let t = self.value();
+        self.ir.push(Ir::IMulHi { dst: t, a: n, b: Val::Imm(m), signed: false });
+        // n - t: t * -1 + n.
+        let diff = self.value();
+        self.ir.push(Ir::IMad { dst: diff, a: Val::V(t), b: Val::Imm(u32::MAX), c: Val::V(n) });
+        let half = self.value();
+        self.ir.push(Ir::Shf { dst: half, x: diff, by: 1, right: true, signed: false });
+        let sum = self.value();
+        self.ir.push(Ir::IMad { dst: sum, a: Val::V(half), b: Val::Imm(1), c: Val::V(t) });
+        if l == 1 {
+            return Val::V(sum);
+        }
+        let q = self.value();
+        self.ir.push(Ir::Shf { dst: q, x: sum, by: (l - 1) as u8, right: true, signed: false });
+        Val::V(q)
+    }
+
+    /// n / d for signed n in a register and a constant d (not 0 and not
+    /// i32::MIN), truncating toward zero: Hacker's Delight 10-1 and 10-4.
+    fn sdiv_const(&mut self, n: V, d: i32) -> Val {
+        let ad = d.unsigned_abs();
+        let q = if ad == 1 {
+            Val::V(n)
+        } else if ad.is_power_of_two() {
+            // (n + (n < 0 ? 2^k - 1 : 0)) >> k, arithmetic.
+            let k = ad.trailing_zeros() as u8;
+            let sign = self.value();
+            self.ir.push(Ir::Shf { dst: sign, x: n, by: 31, right: true, signed: true });
+            let bias = self.value();
+            self.ir.push(Ir::Shf { dst: bias, x: sign, by: 32 - k, right: true, signed: false });
+            let t = self.value();
+            self.ir.push(Ir::IMad { dst: t, a: Val::V(bias), b: Val::Imm(1), c: Val::V(n) });
+            let q = self.value();
+            self.ir.push(Ir::Shf { dst: q, x: t, by: k, right: true, signed: true });
+            return if d < 0 { self.negate_int(q) } else { Val::V(q) };
+        } else {
+            let (m, s) = sdiv_magic(ad as i32);
+            let mut q = self.value();
+            self.ir.push(Ir::IMulHi { dst: q, a: n, b: Val::Imm(m as u32), signed: true });
+            if m < 0 {
+                let t = self.value();
+                self.ir.push(Ir::IMad { dst: t, a: Val::V(q), b: Val::Imm(1), c: Val::V(n) });
+                q = t;
+            }
+            if s > 0 {
+                let t = self.value();
+                self.ir.push(Ir::Shf { dst: t, x: q, by: s as u8, right: true, signed: true });
+                q = t;
+            }
+            // Plus one when the quotient so far is negative.
+            let sign = self.value();
+            self.ir.push(Ir::Shf { dst: sign, x: q, by: 31, right: true, signed: false });
+            let t = self.value();
+            self.ir.push(Ir::IMad { dst: t, a: Val::V(sign), b: Val::Imm(1), c: Val::V(q) });
+            Val::V(t)
+        };
+        if d < 0 {
+            match q {
+                Val::V(v) => self.negate_int(v),
+                other => other,
+            }
+        } else {
+            q
+        }
+    }
+
+    /// -x on integers: x * -1 + 0.
+    fn negate_int(&mut self, x: V) -> Val {
+        let d = self.value();
+        let zero = self.int_reg(Val::Imm(0));
+        self.ir.push(Ir::IMad { dst: d, a: Val::V(x), b: Val::Imm(u32::MAX), c: Val::V(zero) });
+        Val::V(d)
+    }
+
+    /// n - q * d: the remainder of a division whose quotient is `q`.
+    fn remainder(&mut self, n: V, q: Val, d: u32) -> Val {
+        let qr = self.int_reg(q);
+        let r = self.value();
+        self.ir.push(Ir::IMad { dst: r, a: Val::V(qr), b: Val::Imm(d.wrapping_neg()), c: Val::V(n) });
+        Val::V(r)
+    }
+
     /// |x|, as GLSL.std.450 FAbs does it.
     fn fabs(&mut self, x: Val) -> Val {
         match x {
@@ -827,6 +973,35 @@ impl Lower<'_> {
             };
             let inv = invert(&k).ok_or("a matrix inverse of a matrix that has none")?;
             return Ok(inv.into_iter().map(|x| Val::Imm((x as f32).to_bits())).collect());
+        }
+        // UnpackUnorm4x8 (64): byte k of the word over 255, as a vec4.
+        // Each byte isolated (a shift then a mask - LOP3 with 0xff),
+        // converted unsigned and multiplied by 1/255, the precision the
+        // spec allows for it; constants are worked out here.
+        if inst == 64 {
+            let x = args.first().and_then(|a| a.first().copied()).ok_or("an unpack of nothing")?;
+            let mut out = Vec::new();
+            for k in 0..4u32 {
+                out.push(match x {
+                    Val::Imm(w) => Val::Imm((((w >> (8 * k)) & 0xff) as f32 / 255.0).to_bits()),
+                    x => {
+                        let r = self.int_reg(x);
+                        let shifted = if k == 0 {
+                            r
+                        } else {
+                            let d = self.value();
+                            self.ir.push(Ir::Shf { dst: d, x: r, by: (8 * k) as u8, right: true, signed: false });
+                            d
+                        };
+                        let byte = self.value();
+                        self.ir.push(Ir::Lop3 { dst: byte, a: shifted, b: Val::Imm(0xff), c: Val::Imm(0), lut: 0xc0 });
+                        let f = self.value();
+                        self.ir.push(Ir::Cvt { dst: f, src: byte, to_float: true, signed: false, frnd: None });
+                        self.mul(Val::V(f), Val::Imm((1.0f32 / 255.0).to_bits()))
+                    }
+                });
+            }
+            return Ok(out);
         }
         let n = args.first().map(|a| a.len()).unwrap_or(0);
         let arg = |k: usize, i: usize| -> Result<Val, String> {
@@ -1061,6 +1236,17 @@ impl Lower<'_> {
                             let Some(Val::Imm(i)) = self.get(*id).ok().filter(|v| v.len() == 1).map(|v| v[0]) else {
                                 return Err("a dynamic index into a local is not compiled yet".into());
                             };
+                            // A struct member: the words of the members
+                            // before it.
+                            if let Some(Type::Struct { members }) = self.m.types.get(&ty).cloned() {
+                                let k = i as usize;
+                                let member = *members.get(k).ok_or("a struct member past the last")?;
+                                for m in &members[..k] {
+                                    at += self.size(*m)? as u32;
+                                }
+                                ty = member;
+                                continue;
+                            }
                             let (element, size) = match self.m.types.get(&ty) {
                                 Some(Type::Vector { component, .. }) => (*component, 1),
                                 Some(Type::Matrix { column, .. }) => (*column, self.size(*column)?),
@@ -1258,7 +1444,9 @@ impl Lower<'_> {
                     self.set_values(w[2], out);
                 }
                 op::FUNCTION_CALL => self.call(inst)?,
-                op::COPY_OBJECT => self.alias(w[2], w[3])?,
+                // OpCopyLogical (400): the same words under a type laid out
+                // the same way - a copy of the value, like OpCopyObject.
+                op::COPY_OBJECT | 400 => self.alias(w[2], w[3])?,
                 op::DEMOTE => {
                     if self.stage != Stage::Fragment {
                         return Err("demote outside a pixel shader".into());
@@ -1359,8 +1547,44 @@ impl Lower<'_> {
                                     Val::V(d)
                                 }
                             }
+                            // Any other constant below 2^31: a multiply-high
+                            // by its magic number.
+                            (x, Val::Imm(q)) if q != 0 && q < 0x8000_0000 => {
+                                let r = self.int_reg(x);
+                                let quot = self.udiv_const(r, q);
+                                if div { quot } else { self.remainder(r, quot, q) }
+                            }
                             _ => return Err("an unsigned division or remainder by a value that is not a \
-                                             constant power of two is not compiled yet".into()),
+                                             constant below 2^31 is not compiled yet".into()),
+                        });
+                    }
+                    self.set_values(w[2], out);
+                }
+                // Signed division and remainder (the remainder's sign
+                // that of the dividend - OpSRem): folded, or by a
+                // constant, Hacker's Delight's magic multiply.
+                op::S_DIV | 138 => {
+                    let (a, b) = (self.get(w[3])?, self.get(w[4])?);
+                    let div = inst.opcode == op::S_DIV;
+                    let mut out = Vec::new();
+                    for (i, x) in a.into_iter().enumerate() {
+                        let y = if b.len() == 1 { b[0] } else { b[i] };
+                        out.push(match (x, y) {
+                            (Val::Imm(p), Val::Imm(q)) => {
+                                let (p, q) = (p as i32, q as i32);
+                                Val::Imm(match (div, q) {
+                                    (_, 0) => if div { u32::MAX } else { p as u32 },
+                                    (true, q) => p.wrapping_div(q) as u32,
+                                    (false, q) => p.wrapping_rem(q) as u32,
+                                })
+                            }
+                            (x, Val::Imm(q)) if q != 0 && q as i32 != i32::MIN => {
+                                let r = self.int_reg(x);
+                                let quot = self.sdiv_const(r, q as i32);
+                                if div { quot } else { self.remainder(r, quot, q) }
+                            }
+                            _ => return Err("a signed division or remainder by a value that is not a \
+                                             constant is not compiled yet".into()),
                         });
                     }
                     self.set_values(w[2], out);
@@ -2845,6 +3069,11 @@ fn uses(ir: &Ir) -> Vec<V> {
         Ir::Cvt { src, .. } => vec![*src],
         Ir::Shfl { src, .. } => vec![*src],
         Ir::FSwzAdd { a, b, .. } => vec![*a, *b],
+        Ir::IMulHi { a, b, .. } => {
+            let mut v = vec![*a];
+            v.extend(vals(&[*b]));
+            v
+        }
         Ir::Ast { vals: vs, .. } => vals(vs),
         Ir::Out { vals: vs } => vals(&vs.iter().map(|x| x.1).collect::<Vec<_>>()),
         Ir::Tex { coords, handle, lod, .. } => {
@@ -2875,7 +3104,7 @@ fn defs(ir: &Ir) -> Vec<V> {
         Ir::Ipa { dst, .. } | Ir::MuFu { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
         | Ir::FFma { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::IMad { dst, .. }
         | Ir::Shf { dst, .. } | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. }
-        | Ir::Shfl { dst, .. } | Ir::FSwzAdd { dst, .. } => vec![*dst],
+        | Ir::Shfl { dst, .. } | Ir::FSwzAdd { dst, .. } | Ir::IMulHi { dst, .. } => vec![*dst],
         Ir::Ldc { dst, .. } => dst.clone(),
         Ir::Tex { dst, .. } => dst.to_vec(),
         Ir::SetP { dst, .. } | Ir::Sel { dst, .. } | Ir::IMnMx { dst, .. } | Ir::PLop3 { dst, .. } => vec![*dst],
@@ -3047,6 +3276,7 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
         Ir::Cvt { src, .. } => *src = f(*src),
         Ir::Shfl { src, .. } => *src = f(*src),
         Ir::FSwzAdd { a, b, .. } => { *a = f(*a); *b = f(*b); }
+        Ir::IMulHi { a, b, .. } => { *a = f(*a); val(b); }
         Ir::Ast { vals, .. } => { for v in vals { val(v) } }
         Ir::Out { vals } => { for (_, v) in vals { val(v) } }
         Ir::Tex { coords, handle, lod, .. } => {
@@ -3559,6 +3789,16 @@ impl Alloc {
                     self.reg.insert(*dst, r);
                     self.out.push(Op::Shfl { dst: r, src: s, lane: *lane, c: *c, mode: *mode });
                 }
+                Ir::IMulHi { dst, a, b, signed } => {
+                    // The product into an aligned pair, the high word
+                    // kept and the low one free again at once.
+                    let (sa, sb) = (Src::R(self.reg[a]), self.src(*b));
+                    self.release_dead(at, &read);
+                    let pair = self.take(2)?;
+                    self.out.push(Op::IMadWide { dst: pair, a: sa, b: sb, signed: *signed });
+                    self.used[pair as usize] = false;
+                    self.reg.insert(*dst, pair + 1);
+                }
                 Ir::FSwzAdd { dst, a, b, ops } => {
                     let (sa, sb) = (self.reg[a], self.reg[b]);
                     self.release_dead(at, &read);
@@ -3776,7 +4016,7 @@ impl Alloc {
             }
             if !matches!(i, Ir::MuFu { .. } | Ir::Mov { .. } | Ir::FMnMx { .. } | Ir::FMul { .. } | Ir::Shf { .. }
                 | Ir::ShfR { .. } | Ir::Lop3 { .. } | Ir::Cvt { .. } | Ir::Sel { .. } | Ir::IMnMx { .. }
-                | Ir::Shfl { .. } | Ir::FSwzAdd { .. }
+                | Ir::Shfl { .. } | Ir::FSwzAdd { .. } | Ir::IMulHi { .. }
                 | Ir::FAdd { .. } | Ir::FFma { .. }) {
                 self.release_dead(at, &read);
             }
@@ -3806,7 +4046,10 @@ fn class(op: &Op) -> Class {
         | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } => Class::Alu,
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
         | Op::BClear { .. } => Class::Decoupled,
-        Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
+        Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. }
+        // IMAD.WIDE's high word is written with IMAD's latency (NAK's
+        // sm80 tables: IMADWideWriteDH 5 to an ALU reader, 4 to an FMA).
+        | Op::IMadWide { .. } => Class::Fma,
         Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } | Op::Shfl { .. } => Class::Agu,
         Op::FSwzAdd { .. } => Class::Fma,
         Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit
@@ -3871,6 +4114,11 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
         }
         Op::I2F { dst, src, .. } | Op::F2I { dst, src, .. } | Op::FRnd { dst, src, .. } => (vec![*dst], r(src)),
         Op::Shfl { dst, src, .. } => (vec![*dst], vec![*src]),
+        Op::IMadWide { dst, a, b, .. } => {
+            let mut s = r(a);
+            s.extend(r(b));
+            (vec![*dst, *dst + 1], s)
+        }
         Op::FSwzAdd { dst, a, b, .. } => (vec![*dst], vec![*a, *b]),
         Op::IMad { dst, a, b, c, .. } => {
             let mut s = r(a);
@@ -4354,5 +4602,97 @@ mod round_tests {
         assert!(r(-0.4, 3).is_sign_negative() && r(-0.4, 3) == 0.0);
         assert_eq!(r(1.0e10, 1), 1.0e10);
         assert!(round_constant(f32::NAN, 1).is_none());
+    }
+}
+
+/// The magic number of unsigned division by a constant 1 < d < 2^31
+/// that is not a power of two: (m, l) with l = ceil(log2 d) and
+/// m = floor(2^(32+l) / d) + 1 - 2^32, so that with t = mulhi(m, n),
+/// n / d = (t + ((n - t) >> 1)) >> (l - 1) for every 32-bit n.
+fn udiv_magic(d: u32) -> (u32, u32) {
+    let l = 32 - (d - 1).leading_zeros();
+    let m = ((1u64 << (32 + l)) / d as u64 + 1 - (1u64 << 32)) as u32;
+    (m, l)
+}
+
+/// The magic number and shift of signed division by a constant d,
+/// 2 <= d < 2^31 (Hacker's Delight, figure 10-1): q = mulhi(M, n),
+/// plus n if M is negative, shifted right arithmetically by s, plus
+/// one if that is negative.
+fn sdiv_magic(d: i32) -> (i32, u32) {
+    const TWO31: u32 = 0x8000_0000;
+    let ad = d.unsigned_abs();
+    let t = TWO31.wrapping_add((d as u32) >> 31);
+    let anc = t - 1 - t % ad;
+    let mut p = 31u32;
+    let (mut q1, mut r1) = (TWO31 / anc, TWO31 - (TWO31 / anc) * anc);
+    let (mut q2, mut r2) = (TWO31 / ad, TWO31 - (TWO31 / ad) * ad);
+    loop {
+        p += 1;
+        q1 = q1.wrapping_mul(2);
+        r1 = r1.wrapping_mul(2);
+        if r1 >= anc {
+            q1 = q1.wrapping_add(1);
+            r1 = r1.wrapping_sub(anc);
+        }
+        q2 = q2.wrapping_mul(2);
+        r2 = r2.wrapping_mul(2);
+        if r2 >= ad {
+            q2 = q2.wrapping_add(1);
+            r2 = r2.wrapping_sub(ad);
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    (q2.wrapping_add(1) as i32, p - 32)
+}
+
+#[cfg(test)]
+mod division_tests {
+    use super::{sdiv_magic, udiv_magic};
+    use alloc::vec::Vec;
+
+    fn samples() -> Vec<u32> {
+        let mut v: Vec<u32> = (0..4096).collect();
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            v.push(x);
+        }
+        v.extend([u32::MAX, u32::MAX - 1, 0x8000_0000, 0x7fff_ffff, 0x8000_0001]);
+        v
+    }
+
+    #[test]
+    fn unsigned_magic_divides_like_division() {
+        for d in [3u32, 5, 6, 7, 9, 10, 12, 25, 100, 641, 1000, 65537, 0x7fff_ffff, 0x4000_0001] {
+            let (m, l) = udiv_magic(d);
+            for n in samples() {
+                let t = ((m as u64 * n as u64) >> 32) as u32;
+                let q = (t + ((n - t) >> 1)) >> (l - 1);
+                assert_eq!(q, n / d, "{n} / {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_magic_divides_like_division() {
+        for d in [3i32, 5, 6, 7, 9, 10, 12, 25, 100, 641, 1000, 65537, 0x7fff_ffff] {
+            let (m, s) = sdiv_magic(d);
+            for n in samples() {
+                let n = n as i32;
+                let mut q = ((m as i64 * n as i64) >> 32) as i32;
+                if m < 0 {
+                    q = q.wrapping_add(n);
+                }
+                q >>= s;
+                q = q.wrapping_add(((q as u32) >> 31) as i32);
+                assert_eq!(q, n.wrapping_div(d), "{n} / {d}");
+            }
+        }
     }
 }

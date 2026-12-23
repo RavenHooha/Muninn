@@ -98,6 +98,9 @@ pub const REPORT_AT: u64 = 0x100;
 pub const COPY_AT: u64 = 0x200;
 /// The push constants' 256 bytes: constant buffer slot 0.
 pub const PUSH_AT: u64 = 0x400;
+/// The draw parameters' constant buffer (base vertex, base instance,
+/// draw index): constant buffer slot `draw::DRAW_PARAMS_SLOT`.
+pub const DRAW_AT: u64 = 0x500;
 
 /// Memory both sides see: (program address, card address).
 pub(crate) fn card_memory(bytes: u64) -> Option<(u64, u64)> {

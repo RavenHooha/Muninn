@@ -1177,6 +1177,23 @@ t.blend.emit(&mut m);
             w
         }
 
+        /// The constant buffer slot the vertex shader reads its draw
+        /// parameters from: base vertex, base instance, draw index -
+        /// NVK's root-table draw words, on a slot of their own here (0
+        /// is push constants, 1-4 the sets, 5-15 uniform buffers).
+        pub const DRAW_PARAMS_SLOT: u32 = 16;
+
+        /// A draw's parameters into the constant buffer at `va` (its
+        /// 256 bytes), bound to the vertex stage's DRAW_PARAMS_SLOT:
+        /// written in stream order like push constants, so each draw
+        /// reads its own.
+        pub fn draw_params(class_engine: u32, va: u64, data: &[u32; 3]) -> ::alloc::vec::Vec<u32> {
+            let mut w = push_constants(class_engine, va, 0, data);
+            w.push(header(BIND_GROUP_CONSTANT_BUFFER + VERTEX_BINDING * BIND_GROUP_STRIDE, 1, GR_SUBCHANNEL));
+            w.push(1 | (DRAW_PARAMS_SLOT << 4));
+            w
+        }
+
         /// Words that make the 3D engine drop its cached texels once it
         /// is idle - for after something else wrote what it samples.
         /// The engine is named first: the subchannel may never have

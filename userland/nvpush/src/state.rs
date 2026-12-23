@@ -535,6 +535,14 @@ impl Recorder<'_> {
         s.unknown(draw::LOAD_CONSTANT_BUFFER_OFFSET, 2);
     }
 
+    /// `draw::draw_params` through the shadow: the words always (each
+    /// draw has its own), the binding only when it changed.
+    pub fn draw_params(&mut self, class_engine: u32, va: u64, data: &[u32; 3]) {
+        self.push_constants(class_engine, va, 0, data);
+        let (s, out) = (&mut *self.shadow, &mut *self.out);
+        s.bind_cbuf(out, draw::VERTEX_BINDING, draw::DRAW_PARAMS_SLOT, Some((va, 256)));
+    }
+
     /// `gpfifo::gr_inline_write` through the shadow.
     pub fn inline_write(&mut self, class_engine: u32, dst_va: u64, data: &[u32]) {
         use crate::gpfifo::*;
