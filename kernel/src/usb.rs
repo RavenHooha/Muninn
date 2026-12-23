@@ -766,36 +766,126 @@ pub struct Stack {
 /// and the thing you are looking for is not always on the first.
 pub static STACK: Mutex<Vec<Stack>> = Mutex::new(Vec::new());
 
-/// A character from a USB keyboard, if one is attached and a key moved.
-pub fn poll_char() -> Option<char> {
-    let mut held = STACK.try_lock()?;
-    for stack in held.iter_mut() {
+// ---- input, reached without waiting for the stack ------------------
+//
+// The desktop reads the keyboard and the mouse through `STACK`, and it
+// only ever tries for the lock: a compositor that waited for a disk
+// would freeze the screen. But the stick is on the same lock, and a
+// file written to it takes the lock back a few hundred nanoseconds
+// after letting it go, block after block - so a poll that tries once
+// every few milliseconds almost never lands in the gap, and the pointer
+// stood still for as long as any file was being written. On the laptop
+// that was every one of the 295 lines DXVK appended to its log files at
+// D3DTEST's start, each a rewrite of the file on the stick.
+//
+// So whoever holds the stack serves the input devices: the desktop's
+// own poll when it gets the lock, and the disk path after every block
+// it moves. What they take off the devices waits here, outside the
+// lock, for the next poll - which reads it whether or not it got the
+// lock itself.
+
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+static MOUSE_DX: AtomicI32 = AtomicI32::new(0);
+static MOUSE_DY: AtomicI32 = AtomicI32::new(0);
+static MOUSE_WHEEL: AtomicI32 = AtomicI32::new(0);
+static MOUSE_PRESSES: AtomicU32 = AtomicU32::new(0);
+static MOUSE_BUTTONS: AtomicU8 = AtomicU8::new(0);
+/// A mouse was found on a stack that was served.
+static MOUSE_THERE: AtomicBool = AtomicBool::new(false);
+/// The devices were served since the mouse was last asked about.
+static SERVED_SINCE_ASKED: AtomicBool = AtomicBool::new(false);
+/// Every time the devices were served, by anybody - for the boot check
+/// that measures how long input can go unreached during a write.
+static INPUT_SERVED: AtomicU64 = AtomicU64::new(0);
+
+/// Keys taken off the keyboard and not yet read. A ring with a bound:
+/// keys typed while nobody reads are type-ahead, not a heap's problem.
+const KEYS_HELD: usize = 64;
+static KEYS: Mutex<([char; KEYS_HELD], usize, usize)> = Mutex::new(([' '; KEYS_HELD], 0, 0));
+
+pub fn input_served() -> u64 {
+    INPUT_SERVED.load(Ordering::Relaxed)
+}
+
+/// Takes what every device on the stacks has to give: the mouse's
+/// motion into the counters above, the keyboard's characters into the
+/// ring. For a caller already holding `STACK`.
+pub fn serve_input(stacks: &mut [Stack]) {
+    for stack in stacks.iter_mut() {
         let Stack { c, kbd, mouse, .. } = stack;
-        // The mouse rides along on every keyboard poll, so its motion
-        // keeps folding up - and its endpoint keeps re-arming - while
-        // the shell only asks for keys.
         if let Some(m) = mouse.as_mut() {
             m.drain(c);
+            let (dx, dy, wheel, buttons, presses) = m.take();
+            MOUSE_DX.fetch_add(dx, Ordering::AcqRel);
+            MOUSE_DY.fetch_add(dy, Ordering::AcqRel);
+            MOUSE_WHEEL.fetch_add(wheel, Ordering::AcqRel);
+            MOUSE_PRESSES.fetch_add(presses, Ordering::AcqRel);
+            MOUSE_BUTTONS.store(buttons, Ordering::Release);
+            MOUSE_THERE.store(true, Ordering::Release);
         }
         if let Some(k) = kbd.as_mut() {
-            if let Some(ch) = k.poll(c) {
-                return Some(ch);
+            while let Some(ch) = k.poll(c) {
+                // Not preemptible while the ring is held: the reader
+                // may be the compositor on another core, spinning.
+                let _np = crate::thread::NoPreempt::new();
+                let mut ring = KEYS.lock();
+                let (buf, head, len) = &mut *ring;
+                if *len < KEYS_HELD {
+                    buf[(*head + *len) % KEYS_HELD] = ch;
+                    *len += 1;
+                }
             }
         }
     }
-    None
+    SERVED_SINCE_ASKED.store(true, Ordering::Release);
+    INPUT_SERVED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Serves the devices if the stack is free this instant. Never waits.
+fn serve_if_free() -> bool {
+    match STACK.try_lock() {
+        Some(mut held) => {
+            serve_input(&mut held);
+            true
+        }
+        None => false,
+    }
+}
+
+/// A character from a USB keyboard, if one is attached and a key moved.
+/// The mouse is served on the same visit, so its motion keeps folding
+/// up - and its endpoint keeps re-arming - while only keys are asked for.
+pub fn poll_char() -> Option<char> {
+    serve_if_free();
+    let _np = crate::thread::NoPreempt::new();
+    let mut ring = KEYS.lock();
+    let (buf, head, len) = &mut *ring;
+    if *len == 0 {
+        return None;
+    }
+    let ch = buf[*head];
+    *head = (*head + 1) % KEYS_HELD;
+    *len -= 1;
+    Some(ch)
 }
 
 /// What the mouse has done since last asked: dx, dy, wheel, buttons
-/// held, presses. None when no mouse is attached or the stack is busy.
+/// held, presses. None when no mouse is attached, or when nobody has
+/// reached the devices since the last ask - the stack busy and no disk
+/// block moved either, which is what the compositor's starvation alarm
+/// is for.
 pub fn poll_mouse() -> Option<(i32, i32, i32, u8, u32)> {
-    let mut held = STACK.try_lock()?;
-    for stack in held.iter_mut() {
-        let Stack { c, mouse, .. } = stack;
-        if let Some(m) = mouse.as_mut() {
-            m.drain(c);
-            return Some(m.take());
-        }
+    let reached = serve_if_free();
+    let served = SERVED_SINCE_ASKED.swap(false, Ordering::AcqRel);
+    if !MOUSE_THERE.load(Ordering::Acquire) || !(reached || served) {
+        return None;
     }
-    None
+    Some((
+        MOUSE_DX.swap(0, Ordering::AcqRel),
+        MOUSE_DY.swap(0, Ordering::AcqRel),
+        MOUSE_WHEEL.swap(0, Ordering::AcqRel),
+        MOUSE_BUTTONS.load(Ordering::Acquire),
+        MOUSE_PRESSES.swap(0, Ordering::AcqRel),
+    ))
 }

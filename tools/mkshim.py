@@ -141,6 +141,9 @@ WANTED = [
     "ProcessIdToSessionId", "OutputDebugStringA", "CreateDirectoryW",
     "DeleteFileW", "GetTempPathW", "GetTempFileNameW",
     "RtlDllShutdownInProgress",
+    # DXVK's logger, which writes to the boot log through this rather
+    # than appending to a file on the stick a line at a time.
+    "__wine_dbg_output",
     # What DXVK looks up with GetProcAddress at start and was not
     # finding (the hardware boot of 2026-12-22).
     "GetHandleInformation", "GetSystemTimePreciseAsFileTime",

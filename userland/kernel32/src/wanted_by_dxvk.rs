@@ -334,6 +334,38 @@ pub extern "win64" fn RtlDllShutdownInProgress() -> u8 {
     0
 }
 
+/// Debug output, by Wine's name for it: one line of text, to the log.
+///
+/// DXVK's logger looks this up in ntdll at its first message. Found,
+/// every line goes here and DXVK writes no log file of its own; not
+/// found, it opens `<program>_d3d11.log` and `<program>_dxgi.log` beside
+/// the program and flushes after every line. On Muninn that file is on
+/// the stick and an append rewrites the file, so the D3DTEST boot of
+/// 2026-12-22 rewrote those files once for each of 295 lines, several
+/// of them logged at 300-700 ms ("slow call: 18"), and its one line that
+/// mattered - "Exception on CS thread! Failed to create built-in
+/// graphics pipeline: VK_ERROR_INVALID_SHADER_NV", the reason it hung -
+/// was in a file on the stick, not in the boot log anybody reads.
+///
+/// DXVK calls it with lines of at most 1018 bytes, each ending in a
+/// newline; the kernel takes up to 1024 and trims the newline. Returns
+/// the length written, as Wine's does. Only the logger asks for it:
+/// nothing else in DXVK changes behaviour on finding it.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn __wine_dbg_output(text: *const u8) -> i32 {
+    if text.is_null() {
+        return 0;
+    }
+    let mut n = 0;
+    while n < 1024 && unsafe { text.add(n).read() } != 0 {
+        n += 1;
+    }
+    if n > 0 {
+        unsafe { call(SYS_LOG, text as u64, n as u64, 0) };
+    }
+    n as i32
+}
+
 // ---- what DXVK looks up and was not finding ---------------------------
 //
 // The hardware boot of D3DTEST on 2026-12-22 logged "lookup: no function"

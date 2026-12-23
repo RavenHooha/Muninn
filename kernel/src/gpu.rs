@@ -155,6 +155,9 @@ pub enum Refusal {
     Range,
     Full,
     Timeout,
+    /// A zero-timeout wait found the fence not yet passed: a poll's
+    /// ordinary answer, never logged.
+    NotYet,
 }
 
 impl core::fmt::Display for Refusal {
@@ -170,6 +173,7 @@ impl core::fmt::Display for Refusal {
             Refusal::Range => write!(f, "that is not memory this channel has"),
             Refusal::Full => write!(f, "the ring stayed full"),
             Refusal::Timeout => write!(f, "the fence did not arrive in time"),
+            Refusal::NotYet => write!(f, "the fence has not passed yet"),
         }
     }
 }
@@ -768,6 +772,15 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
 /// Wait, without the lock held across the wait, until `owner`'s fence
 /// reaches `seq`. Polls the fence page; the card writes it in host
 /// memory, so there is nothing to read across the bus.
+///
+/// A timeout of zero is a question, not a wait - `vkGetFenceStatus`,
+/// and the first look `vkWaitForFences` takes - so "not yet" is the
+/// answer, said to nobody. It used to go through the loop once and,
+/// when the fence had not passed in that microsecond, log a timeout and
+/// ask the firmware for the channel's fault record: a firmware call and
+/// two lines of alarm for an ordinary "not yet" (the D3DTEST boot of
+/// 2026-12-22, "fence 11 not reached in 0 ms", fault record NONE). A
+/// wait that gives up after a real timeout still says so, loudly.
 pub fn wait(owner: u64, seq: u32, timeout_ms: u64) -> Result<(), Refusal> {
     let began = crate::time::cycles();
     loop {
@@ -779,6 +792,9 @@ pub fn wait(owner: u64, seq: u32, timeout_ms: u64) -> Result<(), Refusal> {
             }
             ch.slot
         };
+        if timeout_ms == 0 {
+            return Err(Refusal::NotYet);
+        }
         // A program that has been ended does not need its answer, and
         // the end of its process waits for this thread to come back.
         if crate::process::ending() {

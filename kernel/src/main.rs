@@ -644,6 +644,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     if full {
     contention(percpu::installed() as u32);
     a_lock_held_on_another_core();
+    input_reached_while_a_file_is_written();
 
     diag::report();
 
@@ -6451,6 +6452,93 @@ fn a_lock_held_on_another_core() {
     }
 }
 
+/// The keyboard and mouse are reached while a file is written to the
+/// stick.
+///
+/// The desktop reads the mouse (and the laptop's keyboard, which is USB
+/// too) through the USB stack's lock, and only tries for it - it must
+/// never wait behind a disk. The stick is written one block at a time
+/// with that lock let go between blocks, which was meant to give the
+/// mouse its turn. It did not: the writer takes the lock back within a
+/// few hundred nanoseconds, and a poller that tries once every few
+/// milliseconds almost never lands in the gap. On the laptop, D3DTEST's
+/// libraries appended 295 lines to their log files, each append a
+/// rewrite of the file (several logged at 300-700 ms), and the pointer
+/// stood still through every one of them.
+///
+/// This writes a quarter of a megabyte from another core and polls
+/// input from this one the way the compositor does, and measures the
+/// longest stretch in which nothing reached the input devices.
+fn input_reached_while_a_file_is_written() {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const NAME: &str = "the mouse and keyboard are reached while a file is written";
+    const FILE: &str = "INPUTCHK.TMP";
+    static DONE: AtomicBool = AtomicBool::new(false);
+    static OK: AtomicBool = AtomicBool::new(false);
+    static TOOK_MS: AtomicU64 = AtomicU64::new(0);
+
+    extern "C" fn writer() -> ! {
+        let data = alloc::vec![0x5au8; 256 * 1024];
+        let began = time::cycles();
+        let ok = vfs::write(FILE, &data).is_some();
+        TOOK_MS.store(time::ms_since(began), Ordering::Release);
+        OK.store(ok, Ordering::Release);
+        DONE.store(true, Ordering::Release);
+        thread::finish()
+    }
+
+    serial_println!("");
+    serial_println!("  ---- input while the stick is written ----");
+    if !vfs::volumes().iter().any(|(_, internal)| !internal) {
+        check::absent(NAME, "no stick mounted");
+        return;
+    }
+    let Some(core) = thread::another_core() else {
+        check::absent(NAME, "one core - the writer and the poller need two");
+        return;
+    };
+    DONE.store(false, Ordering::Release);
+    OK.store(false, Ordering::Release);
+    if thread::spawn_on(core, "stick writer", writer).is_none() {
+        check::record(NAME, false, "the writer would not start");
+        return;
+    }
+    let began = time::cycles();
+    let mut last = usb::input_served();
+    let mut last_at = time::cycles();
+    let mut longest = 0u64;
+    while !DONE.load(Ordering::Acquire) {
+        if time::ms_since(began) > 60_000 {
+            break;
+        }
+        // As the compositor polls: keys, then the pointer, then a nap.
+        let _ = usb::poll_char();
+        let _ = usb::poll_mouse();
+        let now = usb::input_served();
+        if now != last {
+            last = now;
+            last_at = time::cycles();
+        }
+        longest = longest.max(time::ms_since(last_at));
+        thread::arm(thread::Wait::Until(time::cycles() + time::ms(2)));
+        thread::sleep();
+        thread::disarm();
+    }
+    let done = DONE.load(Ordering::Acquire);
+    let took = TOOK_MS.load(Ordering::Acquire);
+    let _ = vfs::remove(FILE);
+    serial_println!("  256 KB written in {} ms from core {}; the longest stretch with the \
+                     input devices unreached was {} ms", took, core, longest);
+    if !done || !OK.load(Ordering::Acquire) {
+        check::record(NAME, false, "the file was not written");
+    } else if longest <= 50 {
+        check::record(NAME, true, "input was reached throughout the write");
+    } else {
+        check::record(NAME, false,
+            "the write kept the input devices from the compositor's poll for longer than 50 ms");
+    }
+}
+
 /// A program that stops answering, reported and stopped; a process that
 /// ends with its threads still running; and the rest of a thread's life.
 ///
@@ -7207,7 +7295,8 @@ fn a_stack_walk() {
 /// `IMPTEST.EXE` imports Winsock's `WSAStartup`, `htons` and `WSACleanup`
 /// by number, the way anything linked against Microsoft's `ws2_32.lib`
 /// does; asks `GetProcAddress` for an ordinal; exercises what DXVK looks
-/// up at start and the setupapi and version libraries; and then calls
+/// up at start - its logger's `__wine_dbg_output` among them, whose line
+/// must reach the log - and the setupapi and version libraries; and then calls
 /// `kernel32.dll!MuninnNoSuchFunction`, which nothing provides. The
 /// loader binds that to a trap, so the call stops the program with the
 /// import's name and its caller, and the process ends with
@@ -7244,9 +7333,15 @@ fn imports_by_number_and_imports_nobody_has() {
     let from = user::LAST_TRAP_FROM.lock().clone();
     serial_println!("  it ended with {:#x}; the trap named {:?}, called from {:?}",
                     status, trap, from);
+    // The line it handed DXVK's logger's way, which must be in the log.
+    let logged = serial::log_text().contains("imptest: __wine_dbg_output reached the log");
+    if !logged {
+        serial_println!("  the line IMPTEST gave __wine_dbg_output is not in the log");
+    }
     if status == user::UNRESOLVED_IMPORT
         && trap.eq_ignore_ascii_case("kernel32.dll!MuninnNoSuchFunction")
         && from.starts_with(PROGRAM)
+        && logged
     {
         check::record(NAME, true,
                       "three ordinal imports and GetProcAddress by ordinal resolved; the missing import trapped with its name and caller");

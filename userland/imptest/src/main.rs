@@ -12,6 +12,9 @@
 //!    find the same function as asking by name.
 //! 3. `GetHandleInformation`, `SetThreadDescription` and
 //!    `GetThreadDescription`, `GetSystemTimePreciseAsFileTime`.
+//!    And what DXVK's logger looks up: `ntdll.dll!__wine_dbg_output`,
+//!    found, and called with a line the kernel's check then looks for in
+//!    the boot log.
 //! 4. setupapi's empty device class and version's refusal, from the
 //!    libraries of those names.
 //! 5. Last, a call to an import nothing provides. The loader binds it
@@ -40,6 +43,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn SetLastError(code: u32);
     fn LoadLibraryA(name: *const u8) -> Handle;
+    fn GetModuleHandleA(name: *const u8) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn GetCurrentThread() -> Handle;
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
@@ -179,6 +183,16 @@ pub extern "win64" fn start() -> ! {
         const EPOCH_1970: u64 = 116_444_736_000_000_000;
         require(a > EPOCH_1970 && b >= a && coarse >= a && b >= coarse, 111,
                 b"GetSystemTimePreciseAsFileTime is a FILETIME, in order with the plain one");
+
+        // DXVK's logger: ntdll's debug output, by Wine's name.
+        let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+        require(!ntdll.is_null(), 117, b"GetModuleHandleA(\"ntdll.dll\") is there");
+        let out_fn = GetProcAddress(ntdll, b"__wine_dbg_output\0".as_ptr());
+        require(!out_fn.is_null(), 118, b"GetProcAddress(ntdll, \"__wine_dbg_output\") finds it");
+        let dbg_output: unsafe extern "C" fn(*const u8) -> i32 = core::mem::transmute(out_fn);
+        let line = b"imptest: __wine_dbg_output reached the log\n\0";
+        require(dbg_output(line.as_ptr()) == (line.len() - 1) as i32, 119,
+                b"__wine_dbg_output returns the length it wrote");
 
         // 4. setupapi and version.
         let set = SetupDiGetClassDevsW(MONITOR_CLASS.as_ptr() as *const c_void, core::ptr::null(),

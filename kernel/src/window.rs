@@ -220,18 +220,80 @@ pub fn point_away(surface: usize) {
 /// end of Unicode, so no character can be mistaken for it.
 pub const CLOSE_CODE: u32 = 0x11_0000;
 
-/// Per surface: the user asked the window on it to close, and the
-/// program has not yet been told.
-static CLOSE_ASKED: [core::sync::atomic::AtomicBool; SURFACES] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; SURFACES];
+/// Per surface: when the user asked the window on it to close (a
+/// cycle-counter reading), if the program has not yet been told; zero
+/// when nothing is asked.
+static CLOSE_ASKED_AT: [AtomicU64; SURFACES] = [const { AtomicU64::new(0) }; SURFACES];
+
+/// How long a close may go untaken before asking again ends the program.
+pub const UNANSWERED_MS: u64 = 2000;
+
+/// What asking a window to close came to.
+pub enum Closing {
+    /// The program will hear WM_CLOSE the next time it reads its input.
+    Asked,
+    /// Asked before, not taken yet, and not long enough ago to judge.
+    StillAsked,
+    /// Asked before and never taken: the program is not reading its
+    /// input, so it was ended - its id and name.
+    Ended(u64, alloc::string::String),
+    /// Nothing on that surface.
+    Nothing,
+}
 
 /// Asks the program whose window is on a surface to close it. The
 /// program hears WM_CLOSE the next time it reads its input, and does
 /// what it does with that - which is what closing means on Windows.
-pub fn ask_close(surface: usize) {
-    if surface < SURFACES {
-        CLOSE_ASKED[surface].store(true, Ordering::Release);
+///
+/// Asked again when the first ask has gone untaken for two seconds, the
+/// program is ended. A program that never reads its input can never be
+/// closed by asking: D3DTEST, on the laptop, sat blocked inside DXVK
+/// for good after DXVK's command-stream thread died, and the close box
+/// and `q` both went into a queue nothing would ever read. Windows
+/// offers to end a program that stops answering; this ends it on the
+/// second ask, which is the same choice made by the same person.
+pub fn ask_close(surface: usize) -> Closing {
+    if surface >= SURFACES {
+        return Closing::Nothing;
     }
+    let now = crate::time::cycles().max(1);
+    let asked = match CLOSE_ASKED_AT[surface].compare_exchange(
+        0, now, Ordering::AcqRel, Ordering::Acquire)
+    {
+        Ok(_) => return Closing::Asked,
+        Err(asked) => asked,
+    };
+    let waited = now.saturating_sub(asked) / crate::time::ms(1).max(1);
+    if waited < UNANSWERED_MS {
+        return Closing::StillAsked;
+    }
+    let owner = WINDOWS.lock().iter().flatten()
+        .find(|w| w.surface == Some(surface))
+        .map(|w| w.owner);
+    let Some(owner) = owner else { return Closing::Nothing };
+    let ended = crate::process::with_live(&alloc::format!("{}", owner), |p| {
+        p.end(crate::user::KILLED);
+        alloc::string::String::from(p.name())
+    });
+    match ended {
+        Some(name) => {
+            crate::log_println!("  window on surface {}: {} (process {}) left a close \
+                                 untaken for {} ms - it is not reading its input, so it \
+                                 is ended", surface, name, owner, waited);
+            Closing::Ended(owner, name)
+        }
+        None => Closing::Nothing,
+    }
+}
+
+/// A surface's keys and requests, gone with the window they were for.
+/// Kept, a close asked of a program that was then ended - which never
+/// took it - would close the next program's window the moment it
+/// appeared on the same surface.
+fn forget_asks(k: usize) {
+    KEYS.lock()[k].clear();
+    CLOSE_ASKED_AT[k].store(0, Ordering::Release);
+    RESIZE_ASKED[k].store(0, Ordering::Release);
 }
 
 /// Each window a process owns that has a surface, with that surface.
@@ -295,7 +357,7 @@ pub fn point_away_all() {
 pub fn key_for_owner(owner: u64) -> Option<(u32, usize)> {
     let owned = owned_surfaces(owner);
     for &(h, k) in owned.iter() {
-        if CLOSE_ASKED[k].swap(false, Ordering::AcqRel) {
+        if CLOSE_ASKED_AT[k].swap(0, Ordering::AcqRel) != 0 {
             return Some((CLOSE_CODE, h));
         }
         let size = RESIZE_ASKED[k].swap(0, Ordering::AcqRel);
@@ -635,6 +697,7 @@ pub fn show(handle: usize, visible: bool) {
                 // larger than this window showed what was left of that
                 // one below it - PuTTY's settings box under its terminal.
                 clear_images(k, true);
+                forget_asks(k);
                 paint(handle);
                 crate::commands::win_pane_open(k, x, y, wd, ht);
             }
@@ -644,8 +707,7 @@ pub fn show(handle: usize, visible: bool) {
                 crate::gpu::forget_surface(k);
                 crate::commands::win_pane_close(k);
                 point_away(k);
-                KEYS.lock()[k].clear();
-                CLOSE_ASKED[k].store(false, Ordering::Release);
+                forget_asks(k);
             }
             None => {}
         }
@@ -882,6 +944,7 @@ pub fn destroy(handle: usize) {
     if let Some(k) = w.surface {
         crate::gpu::forget_surface(k);
         crate::commands::win_pane_close(k);
+        forget_asks(k);
     }
 
     // Put the console back where it was, before anything else draws.

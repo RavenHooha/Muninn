@@ -2671,3 +2671,44 @@ other, and the question is what else it limits; and a filesystem
 checked only by the code that wrote it is checked against its own
 assumptions - an independent reader (dosfstools, mtools) is the cheap
 second opinion, so `tools/fatcheck/roundtrip.sh` now asks for one.
+
+## 2026-12-23 — letting go of a lock is not giving somebody else a turn
+
+The pointer froze while files were written to the stick, so the stick
+was changed to take the USB stack's lock one block at a time and let
+it go between blocks, "so the mouse gets its turn". It never did. The
+desktop only ever *tries* for that lock, once every few milliseconds;
+the writer takes it back within a microsecond of letting go. A try
+landing in that gap is a fraction of a percent per block, so the
+pointer still stood still for the whole of every write - and on the
+laptop's D3DTEST boot that was DXVK appending 295 log lines to files
+on the stick (each append a rewrite of the file, several logged at
+300-700 ms), then a 242 KB log save. A boot check written now,
+`input_reached_while_a_file_is_written`, measured the old code: a
+256 KB write took 373 ms and the input devices went unreached for
+372 of them. Now the block that holds the lock serves the keyboard
+and mouse before letting go, and the desktop reads what was taken
+without the lock: 2 ms. The pattern: a fix for starvation is a claim
+about the starved side, and the only measurement that tests it is
+taken from that side - "the lock is released between blocks" was true
+and said nothing about whether anyone else ever got it.
+
+## 2026-12-23 — the reason for a hang, in a file nobody opened
+
+D3DTEST hung after a shader failed to compile, and the boot log said
+only that it was "still running". The reason was on the stick the
+whole time, in DXVK's own log: "Exception on CS thread! Failed to
+create built-in graphics pipeline: VK_ERROR_INVALID_SHADER_NV". DXVK
+compiles its presenter's pipeline on its command-stream thread; the
+error is thrown there, caught at the top of that thread's loop, logged,
+and the thread ends - after which the program's next Present waits for
+a frame the dead thread will never finish, for ever. DXVK wrote that
+to `D3DTEST_d3d11.log` because ntdll had no `__wine_dbg_output`, which
+is where its logger sends lines when it finds one. Now it does, and
+DXVK's log is in BOOT.LOG with everything else. The same boot showed
+two smaller things of ours: a zero-timeout fence poll logged itself as
+a timeout and asked the firmware for a fault record, and the close box
+could only ask - a program blocked for good inside a library never
+reads the ask, so there was no way to close it but `kill` or the power
+button. The pattern: when a library has its own log, the first
+question about it is where that log went.
