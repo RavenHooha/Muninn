@@ -14229,6 +14229,34 @@ impl Link {
     }
 }
 
+/// `drain_until`'s `want` for reading only what the firmware has raised
+/// by itself - its events - and returning once the queue is empty. No
+/// function has this number.
+const LISTEN: u32 = u32::MAX;
+
+/// Read whatever the firmware has said by itself since the conversation
+/// was last used - the events nobody asked for, RC_TRIGGERED among them
+/// - without asking it anything.
+///
+/// The queue used to be read only while waiting for the answer to a
+/// call, so an event sat in it until the next call happened to come,
+/// and a channel the firmware had taken down looked, to everything
+/// waiting on it, like a channel that was merely slow. `gpu::wait` and
+/// the rest call this. An empty queue costs one read of shared memory;
+/// a conversation someone else is holding is left to them - their call
+/// reads the same queue.
+pub(crate) fn listen() {
+    let Some(card) = desktop_card() else { return };
+    let Some(mut held) = DESKTOP_RPC.try_lock() else { return };
+    let Some(rpc) = held.as_mut() else { return };
+    if crate::gsp::recv::available(rpc.link.write_ptr(), rpc.link.read_ptr, rpc.link.slots) == 0 {
+        return;
+    }
+    let plan = crate::gsp::shared::plan();
+    let _ = drain_until(&card, &mut rpc.link, &plan, rpc.regions_at, rpc.app_version,
+                        LISTEN, 100);
+}
+
 /// Read the firmware's queue until it says the thing we are waiting
 /// for, handling whatever else turns up on the way.
 ///
@@ -14307,6 +14335,16 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
             // could be spending.
             for line in pending.drain(..) {
                 crate::println!("{}", line);
+            }
+            // Only listening: what had arrived is read, and that is all.
+            if want == LISTEN {
+                if seen > 0 {
+                    crate::println!("  {} message(s) the firmware raised by itself, read \
+                        in {} ms", seen, crate::time::ms_since(began));
+                    say_what_was_acknowledged();
+                    let_it_signal_again(card);
+                }
+                return None;
             }
             let was_on = x86_64::instructions::interrupts::are_enabled();
             if !was_on {
@@ -14437,18 +14475,18 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
         // address in text.
         if function == 0x1004 && length as usize >= rpc::BYTES + 16 {
             let body = element::RPC + rpc::BYTES;
-            let except = word(body + 8);
+            let (engine, channel, except) = (word(body), word(body + 4), word(body + 8));
             out.push(alloc::format!("      engine {}, channel {}, exception \
-                {} ({}), scope {}", word(body), word(body + 4), except,
-                match except {
-                    13 => "GR exception",
-                    31 => "FIFO: MMU fault - even a PBDMA one reports as 31",
-                    32 => "PBDMA error - methods, not memory",
-                    45 => "preemptive removal - an administrative teardown",
-                    69 => "GR class error",
-                    _ => "see ROBUST_CHANNEL_* in nverror.h for the name",
-                },
-                word(body + 12)));
+                {} ({}), scope {}", engine, channel, except,
+                crate::gpu::exception_name(except), word(body + 12)));
+            // Noted against the program slot whose channel it names, so
+            // the next look at that channel finds it lost. An atomic
+            // store: this runs with the conversation held.
+            out.push(match crate::gpu::heard_rc(engine, channel, except) {
+                Some(slot) => alloc::format!("      that is program slot {}'s channel: \
+                    marked lost", slot),
+                None => alloc::string::String::from("      that is not a program's channel"),
+            });
         }
         if function == 0x1006 && length as usize > rpc::BYTES + 12 {
             let body = element::RPC + rpc::BYTES;
@@ -14598,6 +14636,12 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
 
     for line in pending.drain(..) {
         crate::println!("{}", line);
+    }
+    if want == LISTEN {
+        crate::println!("  {} message(s) the firmware raised by itself, and its queue \
+            still not empty after {} ms", seen, limit_ms);
+        say_what_was_acknowledged();
+        return None;
     }
     crate::println!("  {} message(s) read in {} ms and no {}.",
         seen, limit_ms, recv::name(want));

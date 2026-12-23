@@ -95,8 +95,37 @@
 //! MISTAKES.md, 2026-12-23.
 //!
 //! A program whose work still touches memory it gave back faults its own
-//! channel: the firmware's RC takes that channel down, `wait` times out
-//! and says the channel's fault record, and the process goes on.
+//! channel, and the process goes on.
+//!
+//! ## A channel the firmware has taken down
+//!
+//! When a channel's work faults - a page it may not touch, a method it
+//! may not send, a shader that misbehaves - the firmware's robust-channel
+//! recovery (RC) takes that channel off the engine for good and says so
+//! in an `RC_TRIGGERED` event: the engine, the channel id and the
+//! exception type. Nothing about the channel's fence says it; the fence
+//! simply stops. So the events are what this file goes by.
+//!
+//! The firmware only posts events into its message queue, and until
+//! 2026-12-23 that queue was read only while the kernel waited for the
+//! answer to a call of its own - so a program waiting on a fence that
+//! would never come waited out every timeout, forever under Vulkan's
+//! "no timeout" (VKCOMPUT.EXE, the hardware boot of 12/23: "fence 1 not
+//! reached in 1000 ms" once a second after its shader faulted). Now
+//! `wait`, `status` and the rest read the queue themselves
+//! (`commands::listen`, nothing to do when it is empty), the queue's
+//! reader notes each RC against the program slot whose channel id it
+//! names (`heard_rc`, one atomic store - it runs with the firmware
+//! conversation held and takes no other lock), and the first thing that
+//! looks at the channel afterwards marks it **lost**, with the exception
+//! and, for an MMU fault, the channel's fault record (its type and
+//! address), and says so in the log once.
+//!
+//! A lost channel's `wait`, `submit`, `acquire` and `present` are refused
+//! at once with `Refusal::Lost`; `status` says why; `close` still gives
+//! everything back, without the courtesy wait for a fence that will never
+//! come - the invalidate through the kernel's channel is what protects
+//! the frees, as it always was.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
@@ -141,6 +170,14 @@ const fn window_va(k: usize) -> u64 {
 /// and a program's unprivileged channel - its pushbuffers, its copy
 /// engine, its shaders - does not reach them at all.
 const CONTEXT_VA: u64 = 0x30_0000_0000;
+/// A page of the channel's own, mapped privileged and writable directly
+/// below the context, that nothing on the card has any reason to touch:
+/// the witness GPUSAFE aims its forbidden writes at. The context itself
+/// is written by the engine at every context switch, so a word of it
+/// read before and after a forbidden write proves nothing either way;
+/// this page starts zeroed and stays zeroed unless something wrote it,
+/// and `status` says whether it still is.
+const WITNESS_VA: u64 = CONTEXT_VA - 0x1000;
 /// `NV2080_ENGINE_TYPE_GRAPHICS`: a channel bound here runs 3D work.
 const ENGINE_GR: u32 = 1;
 /// `NV906F_CTRL_CMD_GET_CLASS_ENGINEID`: an object's id for SET_OBJECT.
@@ -218,6 +255,10 @@ pub enum Refusal {
     /// A zero-timeout wait found the fence not yet passed: a poll's
     /// ordinary answer, never logged.
     NotYet,
+    /// The firmware took the channel down (RC) with this exception: it
+    /// will run nothing more. Said in the log once, when it is noticed,
+    /// not again with every refusal.
+    Lost(u32),
 }
 
 impl core::fmt::Display for Refusal {
@@ -234,6 +275,8 @@ impl core::fmt::Display for Refusal {
             Refusal::Full => write!(f, "the ring stayed full"),
             Refusal::Timeout => write!(f, "the fence did not arrive in time"),
             Refusal::NotYet => write!(f, "the fence has not passed yet"),
+            Refusal::Lost(e) => write!(f, "the channel is lost: the firmware took it down \
+                with exception {} ({})", e, exception_name(*e)),
         }
     }
 }
@@ -292,6 +335,63 @@ pub struct Channel {
     /// Window swapchains mapped in: (window handle, surface slot, pages
     /// an image, images).
     windows: Vec<(usize, usize, u64, usize)>,
+    /// The privileged page at `WITNESS_VA`.
+    witness: Buffer,
+    /// Set once the firmware's RC for this channel has been noticed.
+    lost: Option<Lost>,
+}
+
+/// Why a channel was lost: RC_TRIGGERED's exception type, and for an MMU
+/// fault the channel's own fault record - (type, address) - as
+/// `GET_MMU_FAULT_INFO` gave it.
+#[derive(Clone, Copy, Debug)]
+pub struct Lost {
+    pub exception: u32,
+    pub fault: Option<(u32, u64)>,
+}
+
+/// RC_TRIGGERED's exception types this file names (`ROBUST_CHANNEL_*`
+/// in NVIDIA's nverror.h, MIT).
+pub const RC_GR_EXCEPTION: u32 = 13;
+pub const RC_MMU_FAULT: u32 = 31;
+pub const RC_PBDMA_ERROR: u32 = 32;
+
+/// A name for an RC exception type, for the log.
+pub fn exception_name(e: u32) -> &'static str {
+    match e {
+        RC_GR_EXCEPTION => "GR exception - the graphics engine, a shader among it",
+        RC_MMU_FAULT => "FIFO: MMU fault - even a PBDMA one reports as 31",
+        RC_PBDMA_ERROR => "PBDMA error - methods, not memory",
+        45 => "preemptive removal - an administrative teardown",
+        69 => "GR class error",
+        _ => "see ROBUST_CHANNEL_* in nverror.h for the name",
+    }
+}
+
+/// What the firmware's queue reader has heard for each program slot's
+/// channel since it was opened: 0 nothing, else `HEARD` with the first
+/// RC exception type. Written by `heard_rc` with the firmware
+/// conversation held, so it is an atomic and not a field behind
+/// `CHANNELS`: the reader may run inside `open`, which holds both.
+static RC_HEARD: [core::sync::atomic::AtomicU32; SLOTS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; SLOTS];
+const HEARD: u32 = 1 << 31;
+
+/// RC_TRIGGERED, from the firmware queue's reader: the engine, the
+/// channel id and the exception type. A program slot's channel is bound
+/// to the graphics engine with id slot + 1 (`open`); the desktop's is 0
+/// and the kernel's own `KCH_ID`, on a copy engine. Anything else is
+/// not a program's channel. The first exception heard is the one kept:
+/// it is the cause, and what follows it is the recovery's own noise.
+/// Returns the slot, for the reader's log line.
+pub fn heard_rc(engine: u32, chid: u32, exception: u32) -> Option<usize> {
+    if engine != ENGINE_GR || chid == 0 || chid as usize > SLOTS {
+        return None;
+    }
+    let slot = chid as usize - 1;
+    let _ = RC_HEARD[slot].compare_exchange(0, HEARD | (exception & !HEARD),
+                                            Ordering::AcqRel, Ordering::Acquire);
+    Some(slot)
 }
 
 // Device buffers hold raw addresses; one owner at a time behind the lock.
@@ -863,31 +963,78 @@ pub fn shut_down() {
     }
 }
 
-/// What the channel itself recorded about a fault, said in the log: the
-/// address the card could not reach, the type, and the firmware's name
-/// for it. The firmware clears it on read.
-fn say_the_fault_record(slot: usize) {
+/// What the channel itself recorded about a fault: the address the card
+/// could not reach, the type (`FAULT_PDE` 0, `FAULT_PTE` 2,
+/// `FAULT_PRIV_VIOLATION` 5, `FAULT_RO_VIOLATION` 6, ...) and the
+/// firmware's name for it. None when the firmware would not say; the
+/// refusal is in the log.
+fn fault_record(slot: usize) -> Option<(u64, u32, alloc::string::String)> {
     let (_, chan, _, _) = handles(slot);
     let answer = crate::commands::with_firmware(|fw| fw.control(chan, GET_MMU_FAULT_INFO, &[0u8; 104]));
     match answer {
         Some((0, a)) if a.len() >= 44 => {
             let w = |at: usize| u32::from_le_bytes([a[at], a[at + 1], a[at + 2], a[at + 3]]);
             let va = ((w(0) as u64) << 32) | w(4) as u64;
-            let mut name = [0u8; 32];
-            let mut n = 0;
+            let mut name = alloc::string::String::new();
             for &b in &a[12..44] {
                 if b == 0 { break; }
-                name[n] = if (0x20..0x7f).contains(&b) { b } else { b'.' };
-                n += 1;
+                name.push(if (0x20..0x7f).contains(&b) { b as char } else { '.' });
             }
-            crate::log_println!("  gpu: slot {}'s fault record: address {:#x}, type {} (\"{}\")",
-                slot, va, w(8), core::str::from_utf8(&name[..n]).unwrap_or("?"));
+            Some((va, w(8), name))
         }
-        Some((s, _)) => crate::log_println!("  gpu: slot {}'s fault record: {}", slot,
-            crate::commands::status_name(s)),
-        None => {}
+        Some((s, _)) => {
+            crate::log_println!("  gpu: slot {}'s fault record: {}", slot,
+                crate::commands::status_name(s));
+            None
+        }
+        None => None,
     }
 }
+
+/// The fault record, said in the log.
+fn say_the_fault_record(slot: usize) {
+    if let Some((va, kind, name)) = fault_record(slot) {
+        crate::log_println!("  gpu: slot {}'s fault record: address {:#x}, type {} (\"{}\")",
+            slot, va, kind, name);
+    }
+}
+
+/// Whether the firmware has taken `ch` down, noticed here the first time
+/// it is asked after the queue's reader heard it: the exception kept,
+/// for an MMU fault the channel's fault record fetched (one firmware
+/// call, once), and one line in the log. Called with `CHANNELS` held,
+/// which is the order `open` takes the two locks in too.
+fn notice_loss(ch: &mut Channel) -> Option<Lost> {
+    if ch.lost.is_none() {
+        let heard = RC_HEARD[ch.slot].load(Ordering::Acquire);
+        if heard != 0 {
+            let exception = heard & !HEARD;
+            let record = if exception == RC_MMU_FAULT { fault_record(ch.slot) } else { None };
+            let whose = if ch.owner == KERNEL {
+                alloc::string::String::from("the kernel's test channel")
+            } else {
+                alloc::format!("the channel of process {}", ch.owner)
+            };
+            let fault = match &record {
+                Some((va, kind, name)) =>
+                    alloc::format!(", fault record {} (type {}) at {:#x}", name, kind, va),
+                None if exception == RC_MMU_FAULT =>
+                    alloc::string::String::from(", no fault record"),
+                None => alloc::string::String::new(),
+            };
+            crate::log_println!("  gpu: {} (slot {}) is lost: exception {} ({}){} - from now on its \
+                waits, submits, acquires and presents are refused at once, and closing it gives \
+                everything back", whose, ch.slot, exception, exception_name(exception), fault);
+            ch.lost = Some(Lost { exception, fault: record.map(|(va, kind, _)| (kind, va)) });
+        }
+    }
+    ch.lost
+}
+
+/// How often a waiting thread reads the firmware's queue for news of its
+/// channel: often enough that a lost channel's wait ends within a few
+/// milliseconds, and an empty queue costs one read of shared memory.
+const LISTEN_US: u64 = 2000;
 
 /// A channel for `owner`, or the one it has.
 pub fn open(owner: u64) -> Result<usize, Refusal> {
@@ -903,9 +1050,10 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
     // to this channel's tables will be invalidated through.
     kernel_channel_up(&card)?;
 
-    let (Some(userd), Some(method), Some(page), Some(fence_page)) = (
+    let (Some(userd), Some(method), Some(page), Some(fence_page), Some(witness)) = (
         host(512, 512, Caching::Uncached),
         host(method_bytes as usize, 4096, Caching::WriteBack),
+        host(4096, 4096, Caching::Uncached),
         host(4096, 4096, Caching::Uncached),
         host(4096, 4096, Caching::Uncached),
     ) else {
@@ -916,14 +1064,17 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         Some(at) if crate::gsp::regs::pramin::fill(&card, at, channel::INSTANCE_BYTES, 0) => at,
         Some(at) => {
             crate::commands::vram_give(at);
-            for b in [userd, method, page, fence_page] { give_back(b); }
+            for b in [userd, method, page, fence_page, witness] { give_back(b); }
             return Err(Refusal::NoMemory);
         }
         None => {
-            for b in [userd, method, page, fence_page] { give_back(b); }
+            for b in [userd, method, page, fence_page, witness] { give_back(b); }
             return Err(Refusal::NoMemory);
         }
     };
+    // Whatever was heard about the last channel in this slot is not
+    // this one's. (`close` clears it too, after the firmware let go.)
+    RC_HEARD[slot].store(0, Ordering::Release);
     let id = slot as u32 + 1;
     let mut ch = Channel {
         owner, slot, instance_at, userd, method, page, fence_page,
@@ -933,19 +1084,21 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         memory: Vec::new(), next: 0, alias_next: 0, usermode,
         token: (runlist << 16) | id,
         context: Vec::new(), owned_context: Vec::new(), gr_class: 0, ce_class: 0, compute_class: 0,
-        windows: Vec::new(),
+        windows: Vec::new(), witness, lost: None,
     };
     // The ring and the kernel's pushes read-only: the card fetches them
     // and has no reason to write them. The fence page writable: each
-    // submission's release lands there.
-    let (ring_page, fence_at) = (ch.page.phys, ch.fence_page.phys);
+    // submission's release lands there. The witness privileged.
+    let (ring_page, fence_at, witness_at) = (ch.page.phys, ch.fence_page.phys, ch.witness.phys);
     let mapped = ch.enter(CHANNEL_VA, &[ring_page], crate::nvmmu::Aperture::SystemCoherent,
                           false, false)
         && ch.enter(FENCE_VA, &[fence_at], crate::nvmmu::Aperture::SystemCoherent, true, false)
+        && ch.enter(WITNESS_VA, &[witness_at], crate::nvmmu::Aperture::SystemCoherent, true, true)
         && ch.write_tables();
     match ch.tables.root() {
         Some(r) if mapped && ch.tables.resolve(CHANNEL_VA) == Some(ring_page)
-                   && ch.tables.resolve(FENCE_VA) == Some(fence_at) => ch.root = r,
+                   && ch.tables.resolve(FENCE_VA) == Some(fence_at)
+                   && ch.tables.resolve(WITNESS_VA) == Some(witness_at) => ch.root = r,
         _ => {
             discard(ch);
             return Err(Refusal::Tables);
@@ -1118,8 +1271,8 @@ fn retire(ch: Channel) -> bool {
 /// once the firmware has let go of it, or never had it, and the card's
 /// TLBs have forgotten it (`retire`) or never held it.
 fn discard(ch: Channel) {
-    let Channel { instance_at, userd, method, page, fence_page, table_memory, memory, owner,
-                  owned_context, .. } = ch;
+    let Channel { instance_at, userd, method, page, fence_page, witness, table_memory, memory,
+                  owner, owned_context, .. } = ch;
     for at in owned_context {
         crate::commands::vram_give(at);
     }
@@ -1132,7 +1285,7 @@ fn discard(ch: Channel) {
             unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
         }
     }
-    for b in [userd, method, page, fence_page] { give_back(b); }
+    for b in [userd, method, page, fence_page, witness] { give_back(b); }
     for b in table_memory { give_back(b); }
     crate::commands::vram_give(instance_at);
 }
@@ -1203,14 +1356,29 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
 /// two lines of alarm for an ordinary "not yet" (the D3DTEST boot of
 /// 2026-12-22, "fence 11 not reached in 0 ms", fault record NONE). A
 /// wait that gives up after a real timeout still says so, loudly.
+///
+/// A fence that has passed is the answer even on a lost channel: that
+/// work did finish. A fence that has not, on a channel the firmware has
+/// taken down, never will: `Refusal::Lost` at once, polls included -
+/// and the firmware's queue is read every `LISTEN_US` while waiting, so
+/// a channel taken down mid-wait ends the wait within milliseconds
+/// rather than at its timeout, or never under Vulkan's "no timeout".
 pub fn wait(owner: u64, seq: u32, timeout_ms: u64) -> Result<(), Refusal> {
     let began = crate::time::cycles();
+    let mut heard: Option<u64> = None;
     loop {
+        if heard.is_none_or(|at| crate::time::us_since(at) >= LISTEN_US) {
+            crate::commands::listen();
+            heard = Some(crate::time::cycles());
+        }
         let slot = {
-            let all = CHANNELS.lock();
-            let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+            let mut all = CHANNELS.lock();
+            let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
             if (ch.fence_now().wrapping_sub(seq) as i32) >= 0 {
                 return Ok(());
+            }
+            if let Some(lost) = notice_loss(ch) {
+                return Err(Refusal::Lost(lost.exception));
             }
             ch.slot
         };
@@ -1378,9 +1546,13 @@ pub fn unalias(owner: u64, gpu: u64) -> Result<(), Refusal> {
 pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
     let card = crate::commands::desktop_card().ok_or(Refusal::NoCard)?;
     let began = crate::time::cycles();
+    crate::commands::listen();
     let mut all = loop {
-        let all = CHANNELS.lock();
-        let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+        let mut all = CHANNELS.lock();
+        let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+        if let Some(lost) = notice_loss(ch) {
+            return Err(Refusal::Lost(lost.exception));
+        }
         if room(ch) {
             break all;
         }
@@ -1391,6 +1563,11 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
         crate::thread::yield_now();
     };
     let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    // Nothing put on a ring the firmware has taken off the engine: it
+    // would never run, and its fence never come.
+    if let Some(lost) = notice_loss(ch) {
+        return Err(Refusal::Lost(lost.exception));
+    }
     if words != 0 {
         let end = gpu.checked_add(words as u64 * 4).ok_or(Refusal::Range)?;
         if words >= 1 << 21
@@ -1451,10 +1628,15 @@ pub fn map_window(owner: u64, handle: usize)
         crate::window::IMAGE_STRIDE))
 }
 
-/// The window's slot and its image count, for a channel that mapped it.
+/// The window's slot and its image count, for a channel that mapped it
+/// and is not lost: a lost channel draws nothing more, so it has no
+/// image to acquire and no frame to present.
 fn swapchain_of(owner: u64, handle: usize) -> Result<(usize, usize), Refusal> {
-    let all = CHANNELS.lock();
-    let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    let mut all = CHANNELS.lock();
+    let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    if let Some(lost) = notice_loss(ch) {
+        return Err(Refusal::Lost(lost.exception));
+    }
     ch.windows.iter().find(|w| w.0 == handle).map(|w| (w.1, w.3)).ok_or(Refusal::Range)
 }
 
@@ -1462,6 +1644,7 @@ fn swapchain_of(owner: u64, handle: usize) -> Result<(usize, usize), Refusal> {
 /// the front, not the one the compositor is reading. With one image,
 /// that image once the compositor is not reading it.
 pub fn acquire(owner: u64, handle: usize, timeout_ms: u64) -> Result<usize, Refusal> {
+    crate::commands::listen();
     let (k, count) = swapchain_of(owner, handle)?;
     let began = crate::time::cycles();
     loop {
@@ -1662,20 +1845,66 @@ pub fn info(owner: u64) -> Result<(u32, u32, u32), Refusal> {
     Ok((ch.gr_class, ch.ce_class, ch.compute_class))
 }
 
+/// What `status` says about a channel.
+pub struct Status {
+    pub lost: Option<Lost>,
+    /// The witness page: words in it that are not zero, and the first
+    /// such word with its offset.
+    pub witness_written: u32,
+    pub witness_first: Option<(u32, u32)>,
+}
+
+/// Whether `owner`'s channel is lost, and why - listening to the
+/// firmware for up to `listen_ms` for the news, which comes only as an
+/// event and may come a little after the work that caused it. A
+/// channel that is not lost after that long is answered as it is. And
+/// whether the witness page is still all zeros.
+pub fn status(owner: u64, listen_ms: u64) -> Result<Status, Refusal> {
+    let began = crate::time::cycles();
+    loop {
+        crate::commands::listen();
+        {
+            let mut all = CHANNELS.lock();
+            let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+            let lost = notice_loss(ch);
+            if lost.is_some() || crate::time::us_since(began) >= listen_ms * 1000
+                || crate::process::ending()
+            {
+                let words = ch.witness.at.as_ptr::<u32>();
+                let mut written = 0;
+                let mut first = None;
+                for i in 0..1024 {
+                    let w = unsafe { core::ptr::read_volatile(words.add(i)) };
+                    if w != 0 {
+                        written += 1;
+                        first.get_or_insert((w, i as u32 * 4));
+                    }
+                }
+                return Ok(Status { lost, witness_written: written, witness_first: first });
+            }
+        }
+        crate::thread::yield_now();
+    }
+}
+
 /// Take `owner`'s channel down: the card is given a moment to finish,
 /// the firmware lets go, the TLBs forget, and every page comes back. When the firmware will not let go of
 /// something, the memory is kept rather than freed under it.
 pub fn close(owner: u64) -> Result<(), Refusal> {
-    let seq = {
-        let all = CHANNELS.lock();
-        let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
-        ch.submitted
+    crate::commands::listen();
+    let (seq, lost) = {
+        let mut all = CHANNELS.lock();
+        let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+        (ch.submitted, notice_loss(ch).is_some())
     };
     // Waited for, but not required: a channel that faulted never
     // reaches its fence, the firmware takes the channel off the engine
     // as it frees it, and `retire` makes the card's TLBs forget the
-    // space before a frame goes back.
-    let _ = wait(owner, seq, 2000);
+    // space before a frame goes back. A channel known to be lost is not
+    // waited for at all - and `wait` stops as soon as it hears of a loss.
+    if !lost {
+        let _ = wait(owner, seq, 2000);
+    }
     let ch = {
         let mut all = CHANNELS.lock();
         let s = all.iter().position(|c| c.as_ref().is_some_and(|c| c.owner == owner))
@@ -1688,6 +1917,9 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
     let made = ch.compute_class != 0;
     let clean = crate::commands::with_firmware(|fw| firmware_down(fw, ch.slot, 7, made))
         .unwrap_or(false);
+    // Anything the firmware said about this channel while it was being
+    // freed was said about this channel, not the slot's next one.
+    RC_HEARD[ch.slot].store(0, Ordering::Release);
     if clean {
         // The firmware has let go; the card's TLBs may still hold this
         // space's translations, so they are told before the frames go.
