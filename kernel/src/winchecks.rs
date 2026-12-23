@@ -576,7 +576,21 @@ fn through_win32(manifest: &str) {
         let _ = fs.remove(dev, "APPDIR\\BESIDE.DLL");
         let _ = fs.remove(dev, "APPDIR");
     });
-    let said = crate::serial::log_text().contains("winread: all ");
+    let log = crate::serial::log_text();
+    let said = log.contains("winread: all ");
+    // The large library, if the test volume has one: bigger than the
+    // kernel's whole heap, so loading it at all says it was not read whole
+    // into the kernel - and the words checked say it landed right.
+    let huge = manifest.lines().any(|l| l.starts_with("F\tbig\\huge.dll\t"));
+    if huge {
+        let (_, largest) = crate::heap::room();
+        check::record("a 320 MB library loads from the Windows drive, read where it lies",
+                      log.contains("winread: ok and every word checked is the one the file holds"),
+                      "larger than the kernel heap; sections read from NTFS straight into the program's pages");
+        say!("  (the kernel heap's largest free block now: {} MiB)", largest >> 20);
+    } else {
+        check::absent("a 320 MB library loads from the Windows drive, read where it lies", "no big\\huge.dll on the test volume");
+    }
     say!("  WINREAD.EXE ended with {:?}", status);
     match status {
         Some(0) if said => check::record(NAME, true,

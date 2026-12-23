@@ -33,6 +33,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VOLUME = os.path.join(ROOT, "target", "ntfs", "volume.img")
 MANIFEST = os.path.join(ROOT, "target", "ntfs", "manifest.txt")
 OUT = os.path.join(ROOT, "target", "muninn-ntfs-disk.img")
+EXTRA = os.path.join(ROOT, "target", "ntfs", "extra")
+STAMP = os.path.join(ROOT, "target", "ntfs", "VERSION")
+# Raised whenever what goes on the volume changes, so an old volume is
+# made again rather than checked against expectations it predates.
+VERSION = "2: big\\huge.dll"
+# The library the large one is made from, and how large: past 300 MiB,
+# so that loading it whole into a 256 MiB kernel heap could not work.
+SMALL_DLL = os.path.join(ROOT, "userland", "testdll", "target", "x86_64-pc-windows-msvc", "release", "muninn.dll")
+HUGE_MIB = 320
 
 BLOCK = 512
 MIB = 1024 * 1024
@@ -50,16 +59,26 @@ def guid(text):
     return uuid.UUID(text).bytes_le
 
 
+def wsl_path(p):
+    drive, rest = os.path.splitdrive(os.path.abspath(p))
+    return "/mnt/" + drive[0].lower() + rest.replace("\\", "/")
+
+
 def make_volume():
     """Runs mkimage.sh in WSL. True if it produced a volume."""
     out = os.path.dirname(VOLUME)
     os.makedirs(out, exist_ok=True)
-    drive, rest = os.path.splitdrive(os.path.abspath(out))
-    wsl_out = "/mnt/" + drive[0].lower() + rest.replace("\\", "/")
+    wsl_out = wsl_path(out)
+    extra_args = []
+    if os.path.exists(SMALL_DLL):
+        os.makedirs(os.path.join(EXTRA, "big"), exist_ok=True)
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools", "mkbigdll.py"), SMALL_DLL,
+                        os.path.join(EXTRA, "big", "huge.dll"), str(HUGE_MIB)], check=True)
+        extra_args = [wsl_path(EXTRA)]
     script = os.path.relpath(os.path.join(ROOT, "tools", "ntfscheck", "mkimage.sh"), ROOT).replace("\\", "/")
     env = dict(os.environ, MSYS_NO_PATHCONV="1")
     try:
-        r = subprocess.run(["wsl", "-d", "archlinux", "--", "bash", script, wsl_out],
+        r = subprocess.run(["wsl", "-d", "archlinux", "--", "bash", script, wsl_out] + extra_args,
                            cwd=ROOT, env=env)
     except OSError as e:
         print(f"note: no WSL to build the NTFS test volume ({e}) - NTFS checks will be absent")
@@ -67,6 +86,8 @@ def make_volume():
     if r.returncode != 0 or not os.path.exists(VOLUME):
         print("note: tools/ntfscheck/mkimage.sh failed - NTFS checks will be absent")
         return False
+    with open(STAMP, "w") as f:
+        f.write(VERSION)
     return True
 
 
@@ -75,7 +96,8 @@ def newer(a, b):
 
 
 def main():
-    if not os.path.exists(VOLUME) or not os.path.exists(MANIFEST):
+    current = os.path.exists(STAMP) and open(STAMP).read() == VERSION
+    if not os.path.exists(VOLUME) or not os.path.exists(MANIFEST) or not current:
         if not make_volume():
             return 0
     if os.path.exists(OUT) and not newer(VOLUME, OUT) and not newer(MANIFEST, OUT) \

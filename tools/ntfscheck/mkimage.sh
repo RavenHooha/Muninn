@@ -30,7 +30,11 @@
 #     S  path  dosname                     the file also has this DOS 8.3 name
 set -euo pipefail
 
-out=${1:?usage: mkimage.sh OUTDIR}
+out=${1:?usage: mkimage.sh OUTDIR [EXTRA]}
+# EXTRA, if given, is a directory whose tree is copied into the volume
+# last, after the fragmented file (tools/mkntfsdisk.py puts a large
+# generated library there for the loader to stream).
+extra=${2:-}
 # Git Bash rewrites a /mnt/c/... argument into C:/Program Files/Git/mnt/c/...
 # before WSL sees it; run with MSYS_NO_PATHCONV=1 or give a relative path.
 case "$out" in *"Program Files/Git/"*) echo "OUTDIR mangled by Git Bash: $out" >&2; exit 2;; esac
@@ -218,6 +222,7 @@ with open(special_path, "w", encoding="utf-8") as f:
     f.write("\n".join(special) + "\n")
 PY
 
+if [ -n "$extra" ]; then cp -r "$extra"/. "$mnt"/; fi
 umount "$mnt"
 # Read back from a fresh, read-only mount: nothing cached from the writes.
 ntfs-3g -o ro "$img" "$mnt"

@@ -1075,11 +1075,11 @@ mod teb {
 ///
 /// Returns the process, which the caller owns and must eventually
 /// hand to `release`.
-pub fn prepare_pe(
+pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     phys_offset: VirtAddr,
     frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     image: &crate::pe::Image,
-    bytes: &[u8],
+    bytes: &B,
 ) -> Option<u64> {
     // Read what it imports from before anything is mapped, because how
     // much of the library region to map depends on the answer and there
@@ -1220,21 +1220,10 @@ pub fn prepare_pe(
             core::ptr::write_bytes(start as *mut u8, 0, len as usize);
         }
 
-        // The headers, because a program is entitled to read its own.
-        let n = (image.headers_size as usize).min(bytes.len());
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), PE_BASE as *mut u8, n);
-
-        for sec in image.sections.iter() {
-            if sec.zero_filled() || sec.file_size == 0 {
-                continue;
-            }
-            let from = sec.file_offset as usize;
-            let len = (sec.file_size as usize).min(bytes.len().saturating_sub(from));
-            core::ptr::copy_nonoverlapping(
-                bytes[from..from + len].as_ptr(),
-                (PE_BASE + sec.rva as u64) as *mut u8,
-                len,
-            );
+        // The headers, because a program is entitled to read its own,
+        // and the sections, from the file into place.
+        if !crate::image::place_sections(bytes, image, PE_BASE) {
+            crate::serial_println!("  the program could not be read whole into place");
         }
     }
 
@@ -2163,7 +2152,9 @@ unsafe fn build_initial_stack(entry: u64, phdr: u64, phent: u64, phnum: u64) -> 
 /// into a process - that happens once the process's tables are active.
 pub struct Library {
     pub name: alloc::string::String,
-    pub bytes: alloc::vec::Vec<u8>,
+    /// The file, kept open: sections are read from it straight into the
+    /// process when the library is placed, never held whole here.
+    pub source: crate::image::Source,
     pub image: crate::pe::Image,
     /// Where it will sit in the process.
     pub base: u64,
@@ -2308,14 +2299,14 @@ pub fn gather_libraries_with(
         // first.
         // Beside the program first, then the system directory - Windows'
         // order, `dllpath` has the whole of it.
-        let Some((bytes, from)) = crate::dllpath::read_library(&imp.library) else {
+        let Some((source, from)) = crate::dllpath::open_library(&imp.library) else {
             missing_libraries.push(imp.library.clone());
             continue;
         };
         if from.contains(['\\', '/']) {
             crate::log_println!("  {} from {}", imp.library, from);
         }
-        let image = match crate::pe::parse(&bytes) {
+        let image = match crate::pe::parse(&source) {
             Ok(i) => i,
             Err(why) => {
                 crate::log_println!("  {} refused: {}", imp.library, why.why());
@@ -2340,7 +2331,7 @@ pub fn gather_libraries_with(
         }
         out.push(Library {
             name: imp.library.clone(),
-            bytes,
+            source,
             image,
             base,
         });
@@ -2409,26 +2400,16 @@ pub unsafe fn place_libraries(libs: &[Library]) {
     for lib in libs {
         unsafe {
             // Headers first, because a library is entitled to read its
-            // own, and then each section where its own header says.
-            let n = (lib.image.headers_size as usize).min(lib.bytes.len());
-            core::ptr::copy_nonoverlapping(lib.bytes.as_ptr(), lib.base as *mut u8, n);
-
-            for sec in lib.image.sections.iter() {
-                let from = sec.file_offset as usize;
-                let take = (sec.file_size as usize).min(lib.bytes.len().saturating_sub(from));
-                if take > 0 {
-                    core::ptr::copy_nonoverlapping(
-                        lib.bytes[from..from + take].as_ptr(),
-                        (lib.base + sec.rva as u64) as *mut u8,
-                        take,
-                    );
-                }
+            // own, and then each section where its own header says - read
+            // from the file into the process a megabyte at a time.
+            if !crate::image::place_sections(&lib.source, &lib.image, lib.base) {
+                crate::log_println!("  {} could not be read whole into place", lib.name);
             }
 
             // Then every address inside it, because it was linked for
             // somewhere else and is now somewhere else again.
             let moved = lib.base.wrapping_sub(lib.image.preferred_base);
-            let (fixed, _) = crate::pe::relocations(&lib.bytes, &lib.image, |rva| {
+            let (fixed, _) = crate::pe::relocations(&lib.source, &lib.image, |rva| {
                 // Inside the library, or not at all. The table comes from
                 // the file, and an entry past the image's end would be the
                 // kernel writing into whatever is placed after it - the
@@ -3381,14 +3362,21 @@ unsafe fn spawn_process_on(
     standard: [u64; 3],
     core: Option<usize>,
 ) -> Option<crate::thread::Handle> {
-    let bytes = crate::vfs::read(name)?;
+    // Opened, not read: a Windows program is read where it lies, like
+    // its libraries. Only an ELF program, which comes from Muninn's own
+    // volume and is small, is still read whole.
+    let source = crate::image::Source::open(name)?;
     // Its libraries are looked for beside it first.
     let _search = crate::dllpath::laying_out(name);
 
     // Which loader, decided by what the file actually is rather than by
     // its name. A program asking to run something is not required to
     // know which format it is in, and the extension is not evidence.
-    let process = if crate::elf::looks_like_elf(&bytes) {
+    let mut magic = [0u8; 4];
+    let elf = crate::pe::Bytes::read(&source, 0, &mut magic) && crate::elf::looks_like_elf(&magic);
+    let process = if elf {
+        drop(source);
+        let bytes = crate::vfs::read(name)?;
         let image = crate::elf::parse(&bytes).ok()?;
         prepare_elf(
             crate::memory::phys_offset(),
@@ -3401,7 +3389,7 @@ unsafe fn spawn_process_on(
             crate::serial_println!("  no shim loaded - a PE cannot be started");
             return None;
         }
-        let image = crate::pe::parse(&bytes).ok()?;
+        let image = crate::pe::parse(&source).ok()?;
         if image.is_dll {
             crate::serial_println!("  {} is a library, not a program", name);
             return None;
@@ -3410,7 +3398,7 @@ unsafe fn spawn_process_on(
             crate::memory::phys_offset(),
             &mut crate::memory::GlobalFrames,
             &image,
-            &bytes,
+            &source,
         )?
     };
 

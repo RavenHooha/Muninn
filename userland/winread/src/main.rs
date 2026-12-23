@@ -239,6 +239,29 @@ fn fnv(bytes: &[u8]) -> u64 {
     h
 }
 
+/// A section of a loaded image, from its headers in memory: RVA and size.
+unsafe fn section(base: *const u8, name: &[u8]) -> (u32, u32) {
+    unsafe {
+        let pe = (base.add(0x3C) as *const u32).read_unaligned() as usize;
+        let count = (base.add(pe + 6) as *const u16).read_unaligned() as usize;
+        let optional = (base.add(pe + 20) as *const u16).read_unaligned() as usize;
+        let table = base.add(pe + 24 + optional);
+        for i in 0..count {
+            let e = table.add(i * 40);
+            let mut n = [0u8; 8];
+            for k in 0..8 {
+                n[k] = e.add(k).read();
+            }
+            if &n[..name.len()] == name && (name.len() == 8 || n[name.len()] == 0) {
+                let size = (e.add(8) as *const u32).read_unaligned();
+                let rva = (e.add(12) as *const u32).read_unaligned();
+                return (rva, size);
+            }
+        }
+        (0, 0)
+    }
+}
+
 fn wide(s: &str, into: &mut [u16; 256]) -> *const u16 {
     let mut n = 0;
     for u in s.encode_utf16() {
@@ -326,6 +349,35 @@ pub extern "C" fn start() -> ! {
         c.check("SetDllDirectoryW, read back", ok && n == 6 && back[..6] == want, n as u64, 6);
         let ok = SetDllDirectoryW(core::ptr::null()) != 0 && GetDllDirectoryW(64, back.as_mut_ptr()) == 0;
         c.check("and cleared", ok, 0, 0);
+
+        // A library larger than the kernel's whole heap, from the Windows
+        // drive (tools/mkbigdll.py made it): it can only load if it is
+        // read where it lies. Its `.big` section holds word i =
+        // i * 2654435761, checked here at every millionth word and at the
+        // ends, in the program's own memory.
+        if GetFileAttributesA(b"C:\\big\\huge.dll\0".as_ptr()) != u32::MAX {
+            let lib = LoadLibraryW(wide("C:\\big\\huge.dll", &mut wbuf)) as *const u8;
+            c.check("a library larger than the kernel heap loads", !lib.is_null(), GetLastError() as u64, 0);
+            if !lib.is_null() {
+                let (rva, size) = section(lib, b".big");
+                c.check("its large section is there, 300 MiB or more", size >= 300 << 20, size as u64, 300 << 20);
+                let words = size as usize / 4;
+                let at = lib.add(rva as usize) as *const u32;
+                let mut bad = 0u64;
+                let mut i = 0usize;
+                while i < words {
+                    if at.add(i).read_unaligned() != (i as u32).wrapping_mul(2654435761) {
+                        bad += 1;
+                    }
+                    i += if i + 1_000_003 < words { 1_000_003 } else { (words - i).max(2) - 1 };
+                }
+                let last = words.saturating_sub(1);
+                if words > 0 && at.add(last).read_unaligned() != (last as u32).wrapping_mul(2654435761) {
+                    bad += 1;
+                }
+                c.check("and every word checked is the one the file holds", words > 0 && bad == 0, bad, 0);
+            }
+        }
     }
 
     if c.first_bad == 0 {

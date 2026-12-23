@@ -586,14 +586,19 @@ pub fn read(name: &str) -> Option<Vec<u8>> {
     read_windows_whole(name)
 }
 
-/// A whole file from the Windows volume, for the loader, which wants a
-/// program or library in one piece. A gigabyte is the most it will hold:
-/// past that the caller is not loading a library.
+/// The most `read` will hold in memory for a file from the Windows
+/// volume. A whole-file read is for small things - a config, a manifest;
+/// programs and libraries are read where they lie (`image::Source`), and
+/// a reservation of hundreds of megabytes that succeeded would leave the
+/// rest of the kernel without a heap.
+const WHOLE_MAX: usize = 64 << 20;
+
+/// A whole file from the Windows volume, up to `WHOLE_MAX`.
 fn read_windows_whole(name: &str) -> Option<Vec<u8>> {
     with_windows(|fs, dev| {
         let f = fs.walk(dev, name).ok()?;
         let stream = fs.open(dev, f).ok()?;
-        let size = usize::try_from(stream.size()).ok().filter(|&n| n <= 1 << 30)?;
+        let size = usize::try_from(stream.size()).ok().filter(|&n| n <= WHOLE_MAX)?;
         let mut out = Vec::new();
         out.try_reserve_exact(size).ok()?;
         out.resize(size, 0);

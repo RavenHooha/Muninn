@@ -199,8 +199,10 @@ pub fn search_order(name: &str) -> Vec<String> {
     unique
 }
 
-/// Finds and reads a library: its bytes and the path it was read from.
-pub fn read_library(name: &str) -> Option<(Vec<u8>, String)> {
+/// Finds and opens a library: the open file and the path it is at. It is
+/// not read here - the loader reads its headers and sections where they
+/// lie (`image::Source`).
+pub fn open_library(name: &str) -> Option<(crate::image::Source, String)> {
     // Asked for by full path in this load: that file, whatever else
     // shares its name.
     let thread = me();
@@ -208,23 +210,16 @@ pub fn read_library(name: &str) -> Option<(Vec<u8>, String)> {
         .filter(|x| x.thread == thread)
         .find_map(|x| x.exact.clone().filter(|(n, _)| n.eq_ignore_ascii_case(name)));
     if let Some((_, path)) = exact {
-        return crate::vfs::read(&path).map(|b| (b, path));
+        return crate::image::Source::open(&path).map(|s| (s, path));
     }
     for dir in search_order(name) {
-        let path = if dir.is_empty() {
-            String::from(name)
-        } else if name.contains(['\\', '/']) {
+        let path = if dir.is_empty() || name.contains(['\\', '/']) {
             String::from(name)
         } else {
             alloc::format!("{}\\{}", dir, name)
         };
-        // Asked first, so a miss in the program's directory costs a walk
-        // and not a read attempt of something that is not a file.
-        if !matches!(crate::vfs::stat_size(&path), Some((false, _))) {
-            continue;
-        }
-        if let Some(bytes) = crate::vfs::read(&path) {
-            return Some((bytes, path));
+        if let Some(s) = crate::image::Source::open(&path) {
+            return Some((s, path));
         }
     }
     None

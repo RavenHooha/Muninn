@@ -61,6 +61,7 @@ mod fat;
 mod gpt;
 mod ntfs;
 mod dllpath;
+mod image;
 mod winchecks;
 pub mod gdt;
 pub mod gpuvm;

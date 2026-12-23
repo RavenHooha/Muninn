@@ -1792,10 +1792,7 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
         // `GetDllDirectoryW`: the kernel path into `a` (room `b`), and
         // its length; zero when none is set or it would not fit.
         6 => match crate::dllpath::directory() {
-            Some(dir) if dir.len() as u64 <= b && crate::user::writable(a, dir.len() as u64) => {
-                unsafe { core::ptr::copy_nonoverlapping(dir.as_ptr(), a as *mut u8, dir.len()) };
-                dir.len() as u64
-            }
+            Some(dir) if dir.len() as u64 <= b && crate::vm::copy_to_user(a, dir.as_bytes()) => dir.len() as u64,
             _ => 0,
         },
         _ => 0,
@@ -2056,8 +2053,7 @@ fn file_info(what: u64, path: u64, len: u64, into: u64) -> u64 {
                 out[4..8].copy_from_slice(&(directory as u32).to_le_bytes());
                 out[8..16].copy_from_slice(&size.to_le_bytes());
             }
-            unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), into as *mut u8, 48) };
-            0
+            if crate::vm::copy_to_user(into, &out) { 0 } else { REFUSED }
         }
         1 => match crate::vfs::writable(&name) {
             Some(true) => 1,
