@@ -1,0 +1,87 @@
+//! The bit layouts of SEL, IMNMX and PLOP3, each expected word built
+//! field by field from where Mesa's NAK encoder puts the field
+//! (src/nouveau/compiler/nak/sm70_encode.rs: OpSel, OpIMnMx, OpPLop3,
+//! and encode_alu_base for the shared source slots), independently of
+//! our own `alu` helper. No NAK capture contains these instructions, so
+//! this is the check that the encoder writes what NAK writes.
+
+use shader::encode::{encode, Deps, Instr, Op, Src};
+
+/// 128 bits from (low bit, width, value) fields, plus the scheduling
+/// every test here leaves empty: no stall, no scoreboards (7 = none).
+fn word(fields: &[(usize, usize, u64)]) -> [u32; 4] {
+    let mut w = [0u32; 4];
+    let mut put = |lo: usize, width: usize, v: u64| {
+        for i in 0..width {
+            if (v >> i) & 1 == 1 {
+                w[(lo + i) / 32] |= 1 << ((lo + i) % 32);
+            }
+        }
+    };
+    for &(lo, width, v) in fields {
+        put(lo, width, v);
+    }
+    put(110, 3, 7); // write scoreboard: none
+    put(113, 3, 7); // read scoreboard: none
+    w
+}
+
+fn op(o: Op) -> [u32; 4] {
+    encode(&Instr { op: o, deps: Deps::default() })
+}
+
+const PT: u64 = 7;
+
+#[test]
+fn sel_with_a_register_and_with_an_immediate() {
+    // SEL R3, R1, R9, P2: encode_alu(0x007, dst, src0, src1, None) -
+    // opcode 8:0, form 1 (register b) at 11:9, dst 23:16, src0 31:24,
+    // src1 39:32 - then set_pred_src(87..90, 90, cond).
+    assert_eq!(
+        op(Op::Sel { dst: 3, a: Src::R(1), b: Src::R(9), cond: (2, false) }),
+        word(&[(0, 9, 0x007), (9, 3, 1), (12, 3, PT), (16, 8, 3), (24, 8, 1), (32, 8, 9), (87, 3, 2)]),
+    );
+    // SEL R4, RZ, 0x1, !P5: form 4, the immediate in 63:32, the not at 90.
+    assert_eq!(
+        op(Op::Sel { dst: 4, a: Src::Zero, b: Src::Imm(1), cond: (5, true) }),
+        word(&[(0, 9, 0x007), (9, 3, 4), (12, 3, PT), (16, 8, 4), (24, 8, 255), (32, 32, 1), (87, 3, 5), (90, 1, 1)]),
+    );
+}
+
+#[test]
+fn imnmx_signed_max_and_unsigned_min() {
+    // IMNMX R5, R2, R9, !PT (max), signed: encode_alu(0x017, ...), the
+    // choosing predicate at 89:87 with its not at 90 (NAK: imax is
+    // min = false, i.e. PT negated), cmp_type at 73 (I32 = 1).
+    assert_eq!(
+        op(Op::IMnMx { dst: 5, a: Src::R(2), b: Src::R(9), max: true, signed: true }),
+        word(&[(0, 9, 0x017), (9, 3, 1), (12, 3, PT), (16, 8, 5), (24, 8, 2), (32, 8, 9), (73, 1, 1), (87, 3, PT), (90, 1, 1)]),
+    );
+    // IMNMX.U32 R0, R7, 0x40, PT (min): form 4, nothing at 73 or 90.
+    assert_eq!(
+        op(Op::IMnMx { dst: 0, a: Src::R(7), b: Src::Imm(0x40), max: false, signed: false }),
+        word(&[(0, 9, 0x017), (9, 3, 4), (12, 3, PT), (16, 8, 0), (24, 8, 7), (32, 32, 0x40), (87, 3, PT)]),
+    );
+}
+
+#[test]
+fn plop3_and_of_two_predicates() {
+    // PLOP3 P1, PT, P0, P2, PT, 0xc0, 0x00 - NAK's lop2(And, P0, P2):
+    // opcode 0x81c in 11:0; srcs[0] 89:87 (not 90), srcs[1] 79:77
+    // (not 80), srcs[2] = PT 70:68 (not 71); ops[0] low three bits
+    // 66:64, high five 76:72; ops[1] (constant false) 23:16; dsts[0]
+    // 83:81, dsts[1] none (PT) 86:84.
+    let lut = 0xc0u64;
+    assert_eq!(
+        op(Op::PLop3 { dst: 1, a: 0, b: 2, lut: 0xc0 }),
+        word(&[(0, 12, 0x81c), (12, 3, PT), (87, 3, 0), (77, 3, 2), (68, 3, PT),
+               (64, 3, lut & 7), (72, 5, lut >> 3), (81, 3, 1), (84, 3, PT)]),
+    );
+    // A table with low bits set lands in 66:64: 0x3f (not (a and b)).
+    let lut = 0x3fu64;
+    assert_eq!(
+        op(Op::PLop3 { dst: 6, a: 4, b: 3, lut: 0x3f }),
+        word(&[(0, 12, 0x81c), (12, 3, PT), (87, 3, 4), (77, 3, 3), (68, 3, PT),
+               (64, 3, lut & 7), (72, 5, lut >> 3), (81, 3, 6), (84, 3, PT)]),
+    );
+}

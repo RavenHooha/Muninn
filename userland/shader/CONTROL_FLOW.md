@@ -21,6 +21,40 @@ review. What was built differs from the proposal below:
 - `if (c) demote` is one predicated KILL (NAK's demote_if), and the header
   says KILLS_PIXELS.
 
+Added 2026-12-23, for DXVK's presenter (dxvk_present_frag):
+
+- **Calls with control flow** are inlined block by block: `function` lowers
+  the callee's blocks with the same structured walk as the entry point's,
+  in place of the call. Each inlining gives the callee's blocks labels of
+  their own (a function can be inlined twice); every return copies the
+  value into values of the call's own and branches to a label after the
+  callee's code (falling into it from the last block lowered); the
+  callee's barriers are numbered after those the constructs around the
+  call hold. Recursion is refused. A return inside a construct makes it
+  not "contained", so it gets no barrier: a thread that returns never
+  reaches the merge to wait there.
+- **Switch** on a value the compiler knows (DXVK's colour spaces are
+  specialization constants) is a branch to the case it picks; on a value
+  it does not know, refused. `OpUnreachable` ends a block (DXVK's merge
+  after a switch whose every case returns).
+- **Booleans**: a vector comparison is one FSETP/ISETP a component;
+  and/or/equality of two predicates is a PLOP3 (NAK's lop2), `all`/`any`
+  a chain of them; `OpSelect` on a predicate is SEL (NAK's choice for any
+  32-bit select). A boolean stored to a local is remembered as its
+  predicates and only read back in the block that stored it. A boolean
+  phi is a register holding 1 or 0 (a SEL on each edge), turned back into
+  a predicate by one ISETP where its block starts - simpler than
+  predicate copies, at a SEL and an ISETP.
+- **Locals** can be written and read a part at a time (an access chain of
+  constant indices); an output can be read back. With control flow, a
+  load in the block that stored the local is the stored value itself, so
+  a constant stored stays a constant there.
+- **Clean-up after lowering**: code left with no branch (all decided) loses
+  its labels and is renamed single-assignment; then copies of a value
+  defined once into a value defined once are removed, and copies into
+  values nothing reads. Lowering makes many - every load of a local, a
+  call's arguments and its return are copies.
+
 The proposal, kept for the record:
 
 ## What has to compile

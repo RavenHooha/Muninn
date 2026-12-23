@@ -2,10 +2,12 @@
 //!
 //! The shape is the textbook one, kept small enough to read in one go:
 //!
-//! 1. **Lower** the SPIR-V body to a straight-line list of operations
-//!    on scalar values (`Ir`), each value numbered once. Interface loads
-//!    become attribute loads (vertex) or interpolations (pixel);
-//!    interface stores are collected and written once at the end.
+//! 1. **Lower** the SPIR-V body to a list of operations on scalar values
+//!    (`Ir`), each value numbered once, with every call inlined; control
+//!    flow becomes labels, branches and barriers (CONTROL_FLOW.md).
+//!    Interface loads become attribute loads (vertex) or interpolations
+//!    (pixel); interface stores are collected and written once at the
+//!    end. Copies lowering left that change nothing are then removed.
 //! 2. **Allocate** registers in one pass: a value takes the lowest free
 //!    register (or block, for a load of several words), gives it back
 //!    after its last use, and a store whose words already sit in a run
@@ -96,6 +98,14 @@ enum Ir {
     Nop,
     /// A comparison into a predicate value.
     SetP { dst: V, a: Val, b: Val, cmp: Cmp },
+    /// `dst = cond ? a : b` on a predicate value (negated or not): SEL,
+    /// NAK's choice for a 32-bit OpSelect, float or integer.
+    Sel { dst: V, cond: (V, bool), a: Val, b: Val },
+    /// The smaller (or with `max` the larger) of two integers.
+    IMnMx { dst: V, a: Val, b: Val, max: bool, signed: bool },
+    /// A predicate value from two by truth table (a = 0xf0, b = 0xcc),
+    /// any negation folded into the table: PLOP3, as NAK's lop2 makes it.
+    PLop3 { dst: V, a: V, b: V, lut: u8 },
     /// A parallel copy into values defined in several places (phis,
     /// variables): every source read before any destination written.
     Copy { moves: Vec<(V, Val)> },
@@ -179,6 +189,9 @@ enum Place {
     Output { addr: u16, comps: u32 },
     PerVertex,
     Local(Id),
+    /// Part of a local variable: the words from `at` of the variable's
+    /// value, a value of type `ty` (a vector component, a matrix column).
+    LocalAt { var: Id, at: u32, ty: Id },
     /// A combined image and sampler, by descriptor set and binding.
     Texture { set: u32, binding: u32, dim: TexDim },
     /// An image or a sampler alone (dim None), perhaps one element of
@@ -229,6 +242,26 @@ struct Lower<'a> {
     calls: u32,
     /// The SPIR-V type of each value, for extracts from composites.
     types: BTreeMap<Id, Id>,
+    /// Vectors of booleans, component by component, with the block that
+    /// made them (their predicates are that block's, like `bools`).
+    bvecs: BTreeMap<Id, (Vec<Cond>, usize)>,
+    /// Boolean local variables: what was last stored, and in which
+    /// block. A load is only compiled in that same block, where the
+    /// store is certainly the one it reads.
+    bool_locals: BTreeMap<Id, (Vec<Cond>, usize)>,
+    /// With control flow, what a local was last given and in which
+    /// block: a load in that block is that value, no copy (so a
+    /// constant stored stays a constant to what reads it there).
+    local_known: BTreeMap<Id, (Vec<Val>, usize)>,
+    /// Boolean phis: each held as a register, 1 or 0, which each edge
+    /// in copies and the phi's block turns back into a predicate.
+    bool_phis: BTreeMap<Id, V>,
+    /// How many reconvergence barriers the constructs around the code
+    /// being lowered hold: a callee inlined inside them numbers its own
+    /// from here. And a count that numbers every block lowered, so a
+    /// predicate is known to be its own block's.
+    depth: u8,
+    blocks_lowered: usize,
 }
 
 impl Lower<'_> {
@@ -397,6 +430,11 @@ impl Lower<'_> {
                 }
             },
             Place::Local(var) if self.has_cf => {
+                if let Some((v, b)) = self.local_known.get(&var) {
+                    if *b == self.block {
+                        return Ok(v.clone());
+                    }
+                }
                 // A copy, so a later store cannot change what was read.
                 let xs = self.local_vars.get(&var).cloned().ok_or("a local read before it was written")?;
                 let mut out = Vec::new();
@@ -408,10 +446,50 @@ impl Lower<'_> {
                 Ok(out)
             }
             Place::Local(var) => self.locals.get(&var).cloned().ok_or_else(|| "a local read before it was written".into()),
+            Place::LocalAt { var, at, ty } => {
+                let n = self.size(ty)?;
+                let at = at as usize;
+                if self.has_cf {
+                    if let Some((v, b)) = self.local_known.get(&var) {
+                        if *b == self.block {
+                            return Ok(v.get(at..at + n).ok_or("a read past a local's end")?.to_vec());
+                        }
+                    }
+                    let xs = self.local_vars.get(&var).cloned().ok_or("a local read before it was written")?;
+                    let xs = xs.get(at..at + n).ok_or("a read past a local's end")?.to_vec();
+                    let mut out = Vec::new();
+                    for x in xs {
+                        let d = self.value();
+                        self.ir.push(Ir::Mov { dst: d, src: Val::V(x) });
+                        out.push(Val::V(d));
+                    }
+                    Ok(out)
+                } else {
+                    let xs = self.locals.get(&var).ok_or("a local read before it was written")?;
+                    Ok(xs.get(at..at + n).ok_or("a read past a local's end")?.to_vec())
+                }
+            }
             Place::Uniform { cb, offset, ty, mstride, row_major, vstride } => {
                 self.load_uniform(cb, offset, ty, mstride, row_major, vstride)
             }
-            _ => Err("a load from an output".into()),
+            // An output read back: what was last stored to it (DXVK
+            // stores its colour, then loads it to pass it on).
+            Place::Output { addr, comps } => {
+                let mut out = Vec::new();
+                for c in 0..comps as u16 {
+                    let key = self.output_key(addr, c);
+                    if self.has_cf {
+                        let x = *self.out_vars.get(&key).ok_or("an output read before it was written")?;
+                        let d = self.value();
+                        self.ir.push(Ir::Mov { dst: d, src: Val::V(x) });
+                        out.push(Val::V(d));
+                    } else {
+                        out.push(*self.outputs.get(&key).ok_or("an output read before it was written")?);
+                    }
+                }
+                Ok(out)
+            }
+            _ => Err("a load from a place not carried yet".into()),
         }
     }
 
@@ -419,12 +497,7 @@ impl Lower<'_> {
         match place {
             Place::Output { addr, comps } => {
                 for (c, v) in vals.into_iter().take(comps as usize).enumerate() {
-                    let key = match self.stage {
-                        Stage::Vertex => addr + 4 * c as u16,
-                        // A pixel output's word goes to register
-                        // 4 * location + component.
-                        Stage::Fragment => (addr - GENERIC) / 4 + c as u16,
-                    };
+                    let key = self.output_key(addr, c as u16);
                     // With branches, which store reached the end depends
                     // on the path: the word is a variable each store
                     // writes.
@@ -457,19 +530,91 @@ impl Lower<'_> {
                     return Err("a partial store to a local".into());
                 }
                 let mut moves = Vec::new();
+                let mut known = Vec::new();
                 for (x, v) in xs.iter().zip(vals) {
                     let v = self.plain(v);
                     moves.push((*x, v));
+                    known.push(v);
                 }
                 self.ir.push(Ir::Copy { moves });
+                self.local_known.insert(var, (known, self.block));
                 Ok(())
             }
             Place::Local(var) => {
                 self.locals.insert(var, vals);
                 Ok(())
             }
+            // Part of a local: with control flow, copies into those of
+            // the variable's values (the rest made defined, as zeros, if
+            // this is its first store); without, the words replaced.
+            Place::LocalAt { var, at, ty } => {
+                let n = self.size(ty)?;
+                let whole = self.size(self.local_type(var)?)?;
+                let at = at as usize;
+                if vals.len() != n || at + n > whole {
+                    return Err("a store of the wrong size into part of a local".into());
+                }
+                if self.has_cf {
+                    if !self.local_vars.contains_key(&var) {
+                        let xs: Vec<V> = (0..whole).map(|_| self.value()).collect();
+                        let moves = xs.iter().map(|x| (*x, Val::Imm(0))).collect();
+                        self.ir.push(Ir::Copy { moves });
+                        self.local_vars.insert(var, xs);
+                        self.local_known.insert(var, (vec![Val::Imm(0); whole], self.block));
+                    }
+                    let xs = self.local_vars[&var].clone();
+                    if xs.len() != whole {
+                        return Err("a local stored at two sizes".into());
+                    }
+                    let mut moves = Vec::new();
+                    let mut known = match self.local_known.get(&var) {
+                        Some((v, b)) if *b == self.block => Some(v.clone()),
+                        _ => None,
+                    };
+                    for (k, v) in vals.into_iter().enumerate() {
+                        let v = self.plain(v);
+                        moves.push((xs[at + k], v));
+                        if let Some(kn) = known.as_mut() {
+                            kn[at + k] = v;
+                        }
+                    }
+                    self.ir.push(Ir::Copy { moves });
+                    match known {
+                        Some(kn) => { self.local_known.insert(var, (kn, self.block)); }
+                        None => { self.local_known.remove(&var); }
+                    }
+                } else {
+                    let mut xs = self.locals.get(&var).cloned().unwrap_or_else(|| vec![Val::Imm(0); whole]);
+                    if xs.len() != whole {
+                        return Err("a local stored at two sizes".into());
+                    }
+                    for (k, v) in vals.into_iter().enumerate() {
+                        xs[at + k] = v;
+                    }
+                    self.locals.insert(var, xs);
+                }
+                Ok(())
+            }
             _ => Err("a store to an input".into()),
         }
+    }
+
+    /// Where an output word is kept: by attribute address (vertex) or,
+    /// for a pixel output, register 4 * location + component.
+    fn output_key(&self, addr: u16, c: u16) -> u16 {
+        match self.stage {
+            Stage::Vertex => addr + 4 * c,
+            Stage::Fragment => (addr - GENERIC) / 4 + c,
+        }
+    }
+
+    /// The type a local variable holds, from its pointer type.
+    fn local_type(&self, var: Id) -> Result<Id, String> {
+        let ptr = match self.m.variables.get(&var) {
+            Some((ptr, _)) => *ptr,
+            None => *self.types.get(&var).ok_or("a local of no known type")?,
+        };
+        self.m.pointee(ptr).ok_or_else(|| "a local that is not a pointer".into())
     }
 
     fn binary(&mut self, a: &[Val], b: &[Val], add: bool, negate_b: bool) -> Result<Vec<Val>, String> {
@@ -638,18 +783,27 @@ impl Lower<'_> {
                     let diff = self.add(y, neg(x));
                     self.fma(diff, t, x)
                 }
-                // Integer minimum and maximum: only of constants yet.
+                // Integer minimum and maximum: folded when constant,
+                // else IMNMX (NAK's imnmx), the register first.
                 UMIN | SMIN | UMAX | SMAX => {
                     let y = arg(1, i)?;
-                    let (Val::Imm(p), Val::Imm(q)) = (x, y) else {
-                        return Err(format!("GLSL.std.450 instruction {inst} of a value that is not constant is not compiled yet"));
-                    };
-                    Val::Imm(match inst {
-                        UMIN => p.min(q),
-                        UMAX => p.max(q),
-                        SMIN => (p as i32).min(q as i32) as u32,
-                        _ => (p as i32).max(q as i32) as u32,
-                    })
+                    let max = matches!(inst, UMAX | SMAX);
+                    let signed = matches!(inst, SMIN | SMAX);
+                    match (x, y) {
+                        (Val::Imm(p), Val::Imm(q)) => Val::Imm(match (max, signed) {
+                            (false, false) => p.min(q),
+                            (true, false) => p.max(q),
+                            (false, true) => (p as i32).min(q as i32) as u32,
+                            (true, true) => (p as i32).max(q as i32) as u32,
+                        }),
+                        (x, y) => {
+                            let (r, o) = split(x, y).expect("one is a register");
+                            let r = self.int_reg(r);
+                            let d = self.value();
+                            self.ir.push(Ir::IMnMx { dst: d, a: Val::V(r), b: o, max, signed });
+                            Val::V(d)
+                        }
+                    }
                 }
                 FCLAMP | NCLAMP => {
                     let (lo, hi) = (arg(1, i)?, arg(2, i)?);
@@ -697,69 +851,86 @@ impl Lower<'_> {
             }
             match inst.opcode {
                 op::LABEL | op::RETURN => {}
-                // A known boolean with a predicate: and, or, equality
-                // and negation decide or pass the predicate on; two
-                // predicates would need a predicate operation.
-                op::LOGICAL_NOT => match self.cond(w[3])? {
-                    Cond::Pred(p, n) => { self.bools.insert(w[2], (p, !n, self.block)); }
-                    Cond::Known(k) => { self.values.insert(w[2], vec![Val::Imm(!k as u32)]); }
-                },
-                op::LOGICAL_EQUAL..=op::LOGICAL_AND => {
-                    let (k, p, n) = match (self.cond(w[3])?, self.cond(w[4])?) {
-                        (Cond::Known(k), Cond::Pred(p, n)) | (Cond::Pred(p, n), Cond::Known(k)) => (k, p, n),
-                        (Cond::Known(a), Cond::Known(b)) => {
-                            let r = match inst.opcode {
-                                op::LOGICAL_EQUAL => a == b,
-                                op::LOGICAL_NOT_EQUAL => a != b,
-                                op::LOGICAL_OR => a || b,
-                                _ => a && b,
-                            };
-                            self.values.insert(w[2], vec![Val::Imm(r as u32)]);
-                            return Ok(());
-                        }
-                        _ => return Err("a logical operation on two comparisons is not compiled yet".into()),
-                    };
-                    // The answer, or the predicate (negated or not).
-                    let r = match (inst.opcode, k) {
-                        (op::LOGICAL_AND, false) => Some(false),
-                        (op::LOGICAL_OR, true) => Some(true),
-                        (op::LOGICAL_AND | op::LOGICAL_OR, _) => None,
-                        _ => {
-                            // Equal to true, or not equal to false: p.
-                            let same = (inst.opcode == op::LOGICAL_EQUAL) == k;
-                            self.bools.insert(w[2], (p, if same { n } else { !n }, self.block));
-                            return Ok(());
-                        }
-                    };
-                    match r {
-                        Some(r) => { self.values.insert(w[2], vec![Val::Imm(r as u32)]); }
-                        None => { self.bools.insert(w[2], (p, n, self.block)); }
-                    }
+                // Booleans: negation flips a predicate's sense; and, or,
+                // equality of a known boolean with a predicate decide or
+                // pass the predicate on; of two predicates, a PLOP3.
+                // Component by component for vectors.
+                op::LOGICAL_NOT => {
+                    let c = self.conds(w[3])?.into_iter().map(|c| match c {
+                        Cond::Known(k) => Cond::Known(!k),
+                        Cond::Pred(p, n) => Cond::Pred(p, !n),
+                    }).collect();
+                    self.set_conds(w[2], c);
                 }
-                // Select on a condition the compiler knows: the operand
-                // it picks (component by component for a vector of
-                // conditions).
-                op::SELECT => {
-                    if self.bools.contains_key(&w[3]) {
-                        return Err("a select on a condition that is not a constant is not compiled yet".into());
+                op::LOGICAL_EQUAL..=op::LOGICAL_AND => {
+                    let (a, b) = (self.conds(w[3])?, self.conds(w[4])?);
+                    if a.len() != b.len() {
+                        return Err("a logical operation on booleans of different sizes".into());
                     }
-                    let c = self.get(w[3]).ok().and_then(|c| c.iter().map(|x| match x {
-                        Val::Imm(b) => Some(*b != 0),
-                        _ => None,
-                    }).collect::<Option<Vec<bool>>>());
-                    let Some(c) = c else {
-                        return Err("a select on a condition that is not a constant is not compiled yet".into());
+                    let f: fn(bool, bool) -> bool = match inst.opcode {
+                        op::LOGICAL_EQUAL => |x, y| x == y,
+                        op::LOGICAL_NOT_EQUAL => |x, y| x != y,
+                        op::LOGICAL_OR => |x, y| x || y,
+                        _ => |x, y| x && y,
                     };
-                    if c.len() == 1 {
-                        self.alias(w[2], if c[0] { w[4] } else { w[5] })?;
-                    } else {
-                        let (a, b) = (self.get(w[4])?, self.get(w[5])?);
-                        if a.len() != c.len() || b.len() != c.len() {
-                            return Err("a select whose condition and operands differ in size".into());
-                        }
-                        let out = (0..c.len()).map(|k| if c[k] { a[k] } else { b[k] }).collect();
-                        self.values.insert(w[2], out);
+                    let mut out = Vec::new();
+                    for (x, y) in a.into_iter().zip(b) {
+                        out.push(self.combine(x, y, f));
                     }
+                    self.set_conds(w[2], out);
+                }
+                // All and any of a vector of booleans: an and (or) of
+                // its components.
+                op::ALL | op::ANY => {
+                    let c = self.conds(w[3])?;
+                    if c.is_empty() {
+                        return Err("all or any of nothing".into());
+                    }
+                    let f: fn(bool, bool) -> bool = if inst.opcode == op::ALL { |x, y| x && y } else { |x, y| x || y };
+                    let mut acc = c[0];
+                    for x in &c[1..] {
+                        acc = self.combine(acc, *x, f);
+                    }
+                    self.set_conds(w[2], vec![acc]);
+                }
+                // Select: on a condition the compiler knows, the operand
+                // it picks; on a predicate, SEL - component by component
+                // for a vector of conditions, or one condition for all.
+                op::SELECT => {
+                    let c = self.conds(w[3])?;
+                    if c.len() == 1 {
+                        if let Cond::Known(k) = c[0] {
+                            self.alias(w[2], if k { w[4] } else { w[5] })?;
+                            return Ok(());
+                        }
+                    }
+                    if self.is_bool_type(w[1]) {
+                        // Booleans picked component by component on
+                        // known conditions; on a predicate it would take
+                        // a predicate select.
+                        let (a, b) = (self.conds(w[4])?, self.conds(w[5])?);
+                        let mut out = Vec::new();
+                        for k in 0..a.len().min(b.len()) {
+                            match if c.len() == 1 { c[0] } else { c.get(k).copied().ok_or("a select whose condition and operands differ in size")? } {
+                                Cond::Known(t) => out.push(if t { a[k] } else { b[k] }),
+                                Cond::Pred(..) => return Err("a select between booleans on a condition that is not a constant is not compiled yet".into()),
+                            }
+                        }
+                        self.set_conds(w[2], out);
+                        return Ok(());
+                    }
+                    let (a, b) = (self.get(w[4])?, self.get(w[5])?);
+                    if a.len() != b.len() || (c.len() != 1 && c.len() != a.len()) {
+                        return Err("a select whose condition and operands differ in size".into());
+                    }
+                    let mut out = Vec::new();
+                    for k in 0..a.len() {
+                        out.push(match if c.len() == 1 { c[0] } else { c[k] } {
+                            Cond::Known(t) => if t { a[k] } else { b[k] },
+                            Cond::Pred(p, n) => self.select(p, n, a[k], b[k]),
+                        });
+                    }
+                    self.values.insert(w[2], out);
                 }
                 op::VARIABLE => {
                     self.places.insert(w[2], Place::Local(w[2]));
@@ -778,6 +949,30 @@ impl Lower<'_> {
                         }
                         let index = self.get(w[4])?[0];
                         self.places.insert(w[2], Place::Part { set, binding, dim, index: Some(index) });
+                        return Ok(());
+                    }
+                    // Into a local: constant indices only, walked through
+                    // the variable's type to the words they pick.
+                    if let Place::Local(_) | Place::LocalAt { .. } = base {
+                        let (var, mut at, mut ty) = match base {
+                            Place::LocalAt { var, at, ty } => (var, at, ty),
+                            Place::Local(var) => (var, 0, self.local_type(var)?),
+                            _ => unreachable!(),
+                        };
+                        for id in &w[4..] {
+                            let Some(Val::Imm(i)) = self.get(*id).ok().filter(|v| v.len() == 1).map(|v| v[0]) else {
+                                return Err("a dynamic index into a local is not compiled yet".into());
+                            };
+                            let (element, size) = match self.m.types.get(&ty) {
+                                Some(Type::Vector { component, .. }) => (*component, 1),
+                                Some(Type::Matrix { column, .. }) => (*column, self.size(*column)?),
+                                Some(Type::Array { element, .. }) => (*element, self.size(*element)?),
+                                _ => return Err("an access chain into a local of a type not carried yet".into()),
+                            };
+                            at += i * size as u32;
+                            ty = element;
+                        }
+                        self.places.insert(w[2], Place::LocalAt { var, at, ty });
                         return Ok(());
                     }
                     let p = match base {
@@ -812,6 +1007,17 @@ impl Lower<'_> {
                         })?;
                         self.parts.insert(w[2], (Word { cb, offset, index }, dim));
                         return Ok(());
+                    }
+                    // A boolean local, read back in the block that stored it.
+                    if let Place::Local(var) = p {
+                        if let Some((c, b)) = self.bool_locals.get(&var).cloned() {
+                            if b != self.block {
+                                return Err("a boolean variable read outside the block that wrote it is not compiled yet".into());
+                            }
+                            self.types.insert(w[2], w[1]);
+                            self.set_conds(w[2], c);
+                            return Ok(());
+                        }
                     }
                     let v = self.load(p)?;
                     self.values.insert(w[2], v);
@@ -893,6 +1099,16 @@ impl Lower<'_> {
                 }
                 op::STORE => {
                     let p = self.place(w[1])?;
+                    // A boolean into a local: its predicates remembered,
+                    // for a load in this block.
+                    if self.is_bool(w[2]) {
+                        let Place::Local(var) = p else {
+                            return Err("a boolean stored other than to a whole local is not compiled yet".into());
+                        };
+                        let c = self.conds(w[2])?;
+                        self.bool_locals.insert(var, (c, self.block));
+                        return Ok(());
+                    }
                     let v = self.get(w[2])?;
                     self.store(p, v)?;
                 }
@@ -1200,26 +1416,31 @@ impl Lower<'_> {
                         178 => Cmp::I(ICmp::Le, false), _ => Cmp::I(ICmp::Le, true),
                     };
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
-                    if a.len() != 1 {
-                        return Err("a vector comparison is not compiled yet".into());
+                    if a.len() != b.len() {
+                        return Err("a comparison of vectors of different sizes".into());
                     }
-                    let (mut a, mut b, mut cmp) = (a[0], b[0], cmp);
-                    // The first source must be a register (NAK's legalize
-                    // swaps and flips the comparison).
-                    if let Val::Imm(_) = a {
-                        if let Val::Imm(_) = b {
-                            return Err("a comparison of two constants".into());
+                    // One FSETP or ISETP a component.
+                    let mut out = Vec::new();
+                    for (a, b) in a.into_iter().zip(b) {
+                        let (mut a, mut b, mut cmp) = (a, b, cmp);
+                        // The first source must be a register (NAK's
+                        // legalize swaps and flips the comparison).
+                        if let Val::Imm(_) = a {
+                            if let Val::Imm(_) = b {
+                                return Err("a comparison of two constants".into());
+                            }
+                            core::mem::swap(&mut a, &mut b);
+                            cmp = match cmp {
+                                Cmp::F(c) => Cmp::F(c.flip()),
+                                Cmp::I(c, s) => Cmp::I(c.flip(), s),
+                            };
                         }
-                        core::mem::swap(&mut a, &mut b);
-                        cmp = match cmp {
-                            Cmp::F(c) => Cmp::F(c.flip()),
-                            Cmp::I(c, s) => Cmp::I(c.flip(), s),
-                        };
+                        let p = self.value();
+                        self.preds.insert(p);
+                        self.ir.push(Ir::SetP { dst: p, a, b, cmp });
+                        out.push(Cond::Pred(p, false));
                     }
-                    let p = self.value();
-                    self.preds.insert(p);
-                    self.bools.insert(w[2], (p, false, self.block));
-                    self.ir.push(Ir::SetP { dst: p, a, b, cmp });
+                    self.set_conds(w[2], out);
                 }
                 op::SAMPLED_IMAGE => {
                     let (image, dim) = *self.parts.get(&w[3]).ok_or("an image that was not loaded")?;
@@ -1371,31 +1592,76 @@ impl Lower<'_> {
         Ok(())
     }
 
-    /// The whole function: one block straight through; several, as
-    /// structured control flow (CONTROL_FLOW.md).
+    /// The entry point: one block straight through when nothing it runs
+    /// has control flow; otherwise as structured control flow
+    /// (CONTROL_FLOW.md), with callees that have control flow of their
+    /// own inlined block by block.
     fn run(&mut self) -> Result<(), String> {
         let body = self.m.body.clone();
-        let mut blocks: Vec<(Id, Vec<Inst>)> = Vec::new();
-        for inst in body {
-            if inst.opcode == op::LABEL {
-                blocks.push((inst.words[1], Vec::new()));
-            } else {
-                blocks.last_mut().ok_or("an instruction before the first label")?.1.push(inst);
-            }
-        }
-        self.has_cf = blocks.len() > 1;
+        self.has_cf = self.any_control_flow(&body, 0)?;
         if !self.has_cf {
-            for i in &blocks[0].1 {
+            for i in body.iter().filter(|x| x.opcode != op::LABEL) {
                 self.inst(i)?;
             }
             return Ok(());
         }
+        let after = self.label();
+        if self.function(&body, None, after, false)? {
+            self.ir.push(Ir::Label(after));
+        }
+        Ok(())
+    }
+
+    /// Whether a function, or anything it calls, has more than one block.
+    fn any_control_flow(&self, body: &[Inst], depth: u32) -> Result<bool, String> {
+        if depth > 64 {
+            return Err("calls nested too deep (recursion?)".into());
+        }
+        if body.iter().filter(|x| x.opcode == op::LABEL).count() > 1 {
+            return Ok(true);
+        }
+        for x in body.iter().filter(|x| x.opcode == op::FUNCTION_CALL) {
+            let callee = self.m.functions.get(&x.words[3]).ok_or("a call to no function")?;
+            if self.any_control_flow(callee, depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A function's blocks as structured control flow. `callee`: an
+    /// inlined call, whose blocks take labels of their own (the same
+    /// function can be inlined twice) and whose returns copy `ret`, the
+    /// call's value, and go on to `after`. The entry point's blocks keep
+    /// their SPIR-V labels and a return before its end goes to `after`
+    /// too. Whether anything branched to `after`: then the caller puts
+    /// it down once the function's code is done.
+    fn function(&mut self, body: &[Inst], ret: Option<&[V]>, after: u32, callee: bool) -> Result<bool, String> {
+        let mut blocks: Vec<(Id, Vec<Inst>)> = Vec::new();
+        for inst in body {
+            if inst.opcode == op::LABEL {
+                blocks.push((inst.words[1], Vec::new()));
+            } else if let Some(b) = blocks.last_mut() {
+                b.1.push(inst.clone());
+            } else if inst.opcode != op::FUNCTION_PARAMETER {
+                return Err("an instruction before the first label".into());
+            }
+        }
         let n = blocks.len();
+        if n == 0 || blocks.iter().any(|b| b.1.is_empty()) {
+            return Err("a function with an empty block".into());
+        }
+        // The barriers the constructs around this function hold: its own
+        // are numbered after them.
+        let base = self.depth;
         // (Maps are built by insertion throughout: collecting into one
         // sorts, which needs __chkstk the driver DLL does not link.)
         let mut pos: BTreeMap<Id, usize> = BTreeMap::new();
+        let mut lab: BTreeMap<Id, u32> = BTreeMap::new();
         for (i, (l, _)) in blocks.iter().enumerate() {
             pos.insert(*l, i);
+            let mine = if callee { self.label() } else { *l };
+            lab.insert(*l, mine);
         }
         let term = |i: usize| -> &Inst { blocks[i].1.last().expect("an empty block") };
         let succ = |i: usize| -> Vec<Id> {
@@ -1403,6 +1669,14 @@ impl Lower<'_> {
             match term(i).opcode {
                 op::BRANCH => vec![w[1]],
                 op::BRANCH_CONDITIONAL => vec![w[2], w[3]],
+                // The default, then (literal, label) pairs - one-word
+                // literals, a 32-bit selector (checked where it is
+                // lowered).
+                op::SWITCH => {
+                    let mut v = vec![w[2]];
+                    v.extend(w[3..].chunks(2).filter(|c| c.len() == 2).map(|c| c[1]));
+                    v
+                }
                 _ => vec![],
             }
         };
@@ -1411,9 +1685,7 @@ impl Lower<'_> {
         };
         for i in 0..n {
             match term(i).opcode {
-                op::BRANCH | op::BRANCH_CONDITIONAL => {}
-                op::RETURN if i == n - 1 => {}
-                op::RETURN => return Err("a return before the last block is not compiled yet".into()),
+                op::BRANCH | op::BRANCH_CONDITIONAL | op::SWITCH | op::RETURN | op::RETURN_VALUE | op::UNREACHABLE => {}
                 other => return Err(format!("a block ending in opcode {other} is not compiled yet")),
             }
             for s in succ(i) {
@@ -1430,11 +1702,20 @@ impl Lower<'_> {
             }
         }
         // Every phi's value made before anything is lowered: a block can
-        // write a phi of a block lowered after it.
+        // write a phi of a block lowered after it. A boolean phi is a
+        // register holding 1 or 0.
         for (_, insts) in &blocks {
             for x in insts.iter().filter(|x| x.opcode == op::PHI) {
-                if let Some(Type::Bool) = self.m.types.get(&x.words[1]) {
-                    return Err("a boolean phi is not compiled yet".into());
+                match self.m.types.get(&x.words[1]) {
+                    Some(Type::Bool) => {
+                        let v = self.value();
+                        self.bool_phis.insert(x.words[2], v);
+                        continue;
+                    }
+                    Some(Type::Vector { component, .. }) if matches!(self.m.types.get(component), Some(Type::Bool)) => {
+                        return Err("a phi of a vector of booleans is not compiled yet".into());
+                    }
+                    _ => {}
                 }
                 let k = self.size(x.words[1])?;
                 let vals: Vec<Val> = (0..k).map(|_| Val::V(self.value())).collect();
@@ -1458,7 +1739,7 @@ impl Lower<'_> {
         let target = |from: usize, to: Id| -> u32 {
             match entry.get(&to) {
                 Some(l) if pos[&to] > from => *l,
-                _ => to,
+                _ => lab[&to],
             }
         };
         // A conditional discard - a selection whose taken side only
@@ -1493,14 +1774,20 @@ impl Lower<'_> {
         reachable[0] = true;
         let next_label = |i: usize, skip: &BTreeSet<usize>, reachable: &[bool]| -> Option<u32> {
             let j = (i + 1..n).find(|j| !skip.contains(j) && reachable[*j])?;
-            Some(entry.get(&blocks[j].0).copied().unwrap_or(blocks[j].0))
+            Some(entry.get(&blocks[j].0).copied().unwrap_or(lab[&blocks[j].0]))
         };
-        // Whether a construct's blocks only ever leave by its merge.
+        // Whether a construct's blocks only ever leave by its merge. A
+        // return leaves it too: a thread that returns never reaches the
+        // merge to wait at a barrier there.
         let contained = |h: usize, m: Id| -> bool {
             let end = pos[&m];
-            (h..end).all(|j| succ(j).iter().all(|s| *s == m || (pos[s] > h && pos[s] < end) || (pos[s] == h && j > h)))
+            (h..end).all(|j| {
+                !matches!(term(j).opcode, op::RETURN | op::RETURN_VALUE)
+                    && succ(j).iter().all(|s| *s == m || (pos[s] > h && pos[s] < end) || (pos[s] == h && j > h))
+            })
         };
 
+        let mut used_after = false;
         let mut stack: Vec<(Id, u8, u32)> = Vec::new();
         for i in 0..n {
             if skip.contains(&i) {
@@ -1513,26 +1800,45 @@ impl Lower<'_> {
                 }
                 continue;
             }
-            self.block = i;
+            self.blocks_lowered += 1;
+            self.block = self.blocks_lowered;
             if let Some(m) = merge_of(i, op::LOOP_MERGE) {
-                let bar = stack.len() as u8;
+                // Every loop gets a barrier, and a thread that returns
+                // from inside one would never reach it.
+                if (i..pos[&m]).any(|j| matches!(term(j).opcode, op::RETURN | op::RETURN_VALUE)) {
+                    return Err("a return inside a loop is not compiled yet".into());
+                }
+                let bar = base as usize + stack.len();
                 if bar >= 16 {
                     return Err("control flow nested deeper than sixteen".into());
                 }
-                let after = self.label();
+                let bar = bar as u8;
+                let after_loop = self.label();
                 self.ir.push(Ir::Label(entry[&label]));
                 self.ir.push(Ir::BClear { bar });
-                self.ir.push(Ir::BSsy { bar, to: after });
-                stack.push((m, bar, after));
+                self.ir.push(Ir::BSsy { bar, to: after_loop });
+                stack.push((m, bar, after_loop));
             }
-            self.ir.push(Ir::Label(label));
+            self.ir.push(Ir::Label(lab[&label]));
             if stack.last().map(|x| x.0) == Some(label) {
-                let (_, bar, after) = stack.pop().unwrap();
+                let (_, bar, after_sync) = stack.pop().unwrap();
                 self.ir.push(Ir::BSync { bar });
-                self.ir.push(Ir::Label(after));
+                self.ir.push(Ir::Label(after_sync));
                 self.ir.push(Ir::Nop);
             }
+            // A callee inlined in this block numbers its barriers after
+            // the ones held here.
+            self.depth = base + stack.len() as u8;
             let insts = blocks[i].1.clone();
+            // Boolean phis back into predicates, this block's own.
+            for x in insts.iter().filter(|x| x.opcode == op::PHI) {
+                if let Some(r) = self.bool_phis.get(&x.words[2]).copied() {
+                    let p = self.value();
+                    self.preds.insert(p);
+                    self.ir.push(Ir::SetP { dst: p, a: Val::V(r), b: Val::Imm(0), cmp: Cmp::I(ICmp::Ne, false) });
+                    self.bools.insert(x.words[2], (p, false, self.block));
+                }
+            }
             for x in &insts[..insts.len() - 1] {
                 if !matches!(x.opcode, op::PHI | op::LOOP_MERGE | op::SELECTION_MERGE) {
                     self.inst(x)?;
@@ -1546,8 +1852,26 @@ impl Lower<'_> {
             let mut to = None;
             let mut on = None;
             match t.opcode {
-                op::RETURN => {}
+                op::RETURN | op::RETURN_VALUE | op::UNREACHABLE => {}
                 op::BRANCH => to = Some(t.words[1]),
+                // A switch on a value the compiler knows (DXVK's colour
+                // spaces are specialization constants): a branch to the
+                // case it picks.
+                op::SWITCH => {
+                    let w = &t.words;
+                    let width = self.type_of(w[1]).ok().and_then(|ty| match self.m.types.get(&ty) {
+                        Some(Type::Int { width, .. }) => Some(*width),
+                        _ => None,
+                    });
+                    if width != Some(32) {
+                        return Err("a switch on a selector that is not a 32-bit integer is not compiled yet".into());
+                    }
+                    let Some(Val::Imm(k)) = self.get(w[1]).ok().filter(|v| v.len() == 1).map(|v| v[0]) else {
+                        return Err("a switch on a value that is not a constant is not compiled yet".into());
+                    };
+                    let case = w[3..].chunks(2).find(|c| c.len() == 2 && c[0] == k).map(|c| c[1]);
+                    to = Some(case.unwrap_or(w[2]));
+                }
                 _ => {
                     let (tt, ff) = (t.words[2], t.words[3]);
                     match self.cond(t.words[1])? {
@@ -1578,6 +1902,28 @@ impl Lower<'_> {
                 reachable[pos[&to]] = true;
             }
             let next = next_label(i, &skip, &reachable);
+            if matches!(t.opcode, op::RETURN | op::RETURN_VALUE) {
+                // A return: the call's value copied out, then on to
+                // what follows the call - by falling into it when this
+                // is the last block lowered.
+                if t.opcode == op::RETURN_VALUE {
+                    let dst = ret.ok_or("a value returned where none is wanted")?;
+                    let src = self.get(t.words[1])?;
+                    if src.len() != dst.len() {
+                        return Err("a returned value of the wrong size".into());
+                    }
+                    let mut moves = Vec::new();
+                    for (d, s) in dst.iter().zip(src) {
+                        let s = self.plain(s);
+                        moves.push((*d, s));
+                    }
+                    self.ir.push(Ir::Copy { moves });
+                }
+                if next.is_some() {
+                    self.ir.push(Ir::Bra { to: after, cond: None });
+                    used_after = true;
+                }
+            }
             if let Some(to) = to {
                 self.copies(label, to, &blocks[pos[&to]].1)?;
                 let l = target(i, to);
@@ -1604,14 +1950,15 @@ impl Lower<'_> {
                     // several paths, none leaving the construct
                     // another way (NAK's block_is_merge rule).
                     if into.get(&m).copied().unwrap_or(0) > 1 && contained(i, m) {
-                        let bar = stack.len() as u8;
+                        let bar = base as usize + stack.len();
                         if bar >= 16 {
                             return Err("control flow nested deeper than sixteen".into());
                         }
-                        let after = self.label();
+                        let bar = bar as u8;
+                        let after_sync = self.label();
                         self.ir.push(Ir::BClear { bar });
-                        self.ir.push(Ir::BSsy { bar, to: after });
-                        stack.push((m, bar, after));
+                        self.ir.push(Ir::BSsy { bar, to: after_sync });
+                        stack.push((m, bar, after_sync));
                     }
                 }
                 let (lt, lf) = (target(i, tt), target(i, ff));
@@ -1650,7 +1997,8 @@ impl Lower<'_> {
         if !stack.is_empty() {
             return Err("a construct whose merge was never reached".into());
         }
-        Ok(())
+        self.depth = base;
+        Ok(used_after)
     }
 
     fn label(&mut self) -> u32 {
@@ -1682,10 +2030,103 @@ impl Lower<'_> {
         }
     }
 
+    /// A SPIR-V boolean or vector of them, component by component.
+    fn conds(&self, id: Id) -> Result<Vec<Cond>, String> {
+        if let Some((c, b)) = self.bvecs.get(&id) {
+            if *b != self.block {
+                return Err("a boolean used outside the block that made it is not compiled yet".into());
+            }
+            return Ok(c.clone());
+        }
+        if self.bools.contains_key(&id) {
+            return Ok(vec![self.cond(id)?]);
+        }
+        let v = self.get(id).map_err(|_| String::from("a condition that is neither a comparison nor a constant"))?;
+        v.iter().map(|x| match x {
+            Val::Imm(b) => Ok(Cond::Known(*b != 0)),
+            _ => Err(String::from("a condition that is neither a comparison nor a constant")),
+        }).collect()
+    }
+
+    /// Whether a value is a boolean or a vector of them, by its type.
+    fn is_bool(&self, id: Id) -> bool {
+        if self.bools.contains_key(&id) || self.bvecs.contains_key(&id) {
+            return true;
+        }
+        let Ok(ty) = self.type_of(id) else { return false };
+        match self.m.types.get(&ty) {
+            Some(Type::Bool) => true,
+            Some(Type::Vector { component, .. }) => matches!(self.m.types.get(component), Some(Type::Bool)),
+            _ => false,
+        }
+    }
+
+    /// Booleans made the value of `id`: one a constant or a predicate,
+    /// several a vector of them.
+    fn set_conds(&mut self, id: Id, c: Vec<Cond>) {
+        if c.len() == 1 {
+            match c[0] {
+                Cond::Known(k) => { self.values.insert(id, vec![Val::Imm(k as u32)]); }
+                Cond::Pred(p, n) => { self.bools.insert(id, (p, n, self.block)); }
+            }
+        } else {
+            self.bvecs.insert(id, (c, self.block));
+        }
+    }
+
+    /// Two predicates (each negated or not) combined by `f` into a new
+    /// one: PLOP3, the negations folded into its table as NAK's lop2
+    /// folds them, the third source true.
+    fn plop(&mut self, a: (V, bool), b: (V, bool), f: fn(bool, bool) -> bool) -> V {
+        let mut lut = 0u8;
+        for i in 0..8 {
+            let x = (0xf0u8 >> i) & 1 != 0;
+            let y = (0xccu8 >> i) & 1 != 0;
+            if f(x != a.1, y != b.1) {
+                lut |= 1 << i;
+            }
+        }
+        let d = self.value();
+        self.preds.insert(d);
+        self.ir.push(Ir::PLop3 { dst: d, a: a.0, b: b.0, lut });
+        d
+    }
+
+    /// Two conditions combined by `f`, folded where either is known and
+    /// that decides it or passes the other on.
+    fn combine(&mut self, a: Cond, b: Cond, f: fn(bool, bool) -> bool) -> Cond {
+        match (a, b) {
+            (Cond::Known(x), Cond::Known(y)) => Cond::Known(f(x, y)),
+            (Cond::Known(k), Cond::Pred(p, n)) | (Cond::Pred(p, n), Cond::Known(k)) => {
+                // f(k, x) as a function of x alone: constant, x, or !x.
+                match (f(k, false), f(k, true)) {
+                    (r, s) if r == s => Cond::Known(r),
+                    (false, true) => Cond::Pred(p, n),
+                    _ => Cond::Pred(p, !n),
+                }
+            }
+            (Cond::Pred(p, n), Cond::Pred(q, m)) => Cond::Pred(self.plop((p, n), (q, m), f), false),
+        }
+    }
+
+    /// `cond ? a : b` on one word: SEL, its operands made plain (SEL
+    /// takes no negation).
+    fn select(&mut self, p: V, n: bool, a: Val, b: Val) -> Val {
+        if a == b {
+            return a;
+        }
+        let (a, b) = (self.plain(a), self.plain(b));
+        let d = self.value();
+        self.ir.push(Ir::Sel { dst: d, cond: (p, n), a, b });
+        Val::V(d)
+    }
+
     /// `dst` is `src`: the same values, or the same predicate.
     fn alias(&mut self, dst: Id, src: Id) -> Result<(), String> {
         if let Some(b) = self.bools.get(&src).copied() {
             self.bools.insert(dst, b);
+        } else if let Some(b) = self.bvecs.get(&src).cloned() {
+            self.bvecs.insert(dst, b);
         } else {
             let v = self.get(src)?;
             self.values.insert(dst, v);
@@ -1720,6 +2161,16 @@ impl Lower<'_> {
             let Some((v, _)) = pairs.iter().find(|(_, parent)| *parent == from) else {
                 return Err("a phi with no value for an edge into it".into());
             };
+            // A boolean phi's register: 1 or 0, by SEL from the
+            // predicate on this edge.
+            if let Some(r) = self.bool_phis.get(&w[2]).copied() {
+                let s = match self.cond(*v)? {
+                    Cond::Known(k) => Val::Imm(k as u32),
+                    Cond::Pred(p, n) => self.select(p, n, Val::Imm(1), Val::Imm(0)),
+                };
+                moves.push((r, s));
+                continue;
+            }
             let dst = self.values[&w[2]].clone();
             let src = self.get(*v)?;
             for (d, s) in dst.iter().zip(src) {
@@ -1740,7 +2191,9 @@ impl Lower<'_> {
     }
 
     /// A call, inlined: the callee's parameters bound to the arguments,
-    /// its body lowered here. Straight-line callees only, so far.
+    /// its body lowered here - straight through for one block, as
+    /// structured control flow for several (`function`), its returns
+    /// then copying the call's value into values of the call's own.
     fn call(&mut self, inst: &Inst) -> Result<(), String> {
         let w = &inst.words;
         self.calls += 1;
@@ -1748,35 +2201,79 @@ impl Lower<'_> {
             return Err("calls nested too deep (recursion?)".into());
         }
         let body = self.m.functions.get(&w[3]).cloned().ok_or("a call to no function")?;
-        if body.iter().filter(|x| x.opcode == op::LABEL).count() != 1 {
-            return Err("a call to a function with control flow is not compiled yet".into());
-        }
         let mut args = w[4..].iter();
-        let mut ret = None;
         for x in &body {
             match x.opcode {
-                op::LABEL => {}
                 op::FUNCTION_PARAMETER => {
                     let a = *args.next().ok_or("a call with too few arguments")?;
                     if self.places.contains_key(&a) || self.m.variables.contains_key(&a) {
                         let p = self.place(a)?;
                         self.places.insert(x.words[2], p);
                     } else {
-                        let v = self.get(a)?;
-                        self.values.insert(x.words[2], v);
+                        self.alias(x.words[2], a)?;
                         self.types.insert(x.words[2], x.words[1]);
                     }
                 }
-                op::RETURN_VALUE => ret = Some(x.words[1]),
-                op::RETURN => {}
-                _ => self.inst(x)?,
+                // Each call's variables start unwritten: what an earlier
+                // call of the same function left in them is not theirs.
+                op::VARIABLE => {
+                    let v = x.words[2];
+                    self.local_vars.remove(&v);
+                    self.locals.remove(&v);
+                    self.bool_locals.remove(&v);
+                    self.local_known.remove(&v);
+                }
+                _ => {}
             }
         }
+        if body.iter().filter(|x| x.opcode == op::LABEL).count() == 1 {
+            let mut ret = None;
+            for x in &body {
+                match x.opcode {
+                    op::LABEL | op::FUNCTION_PARAMETER | op::RETURN => {}
+                    op::RETURN_VALUE => ret = Some(x.words[1]),
+                    _ => self.inst(x)?,
+                }
+            }
+            if let Some(r) = ret {
+                self.alias(w[2], r)?;
+            }
+            return Ok(());
+        }
+        // Control flow: the value comes back in values every return
+        // copies into. A boolean would need a predicate copied - not yet.
+        let void = matches!(self.m.types.get(&w[1]), Some(Type::Void));
+        if self.is_bool_type(w[1]) {
+            return Err("a call to a function with control flow returning a boolean is not compiled yet".into());
+        }
+        let ret: Option<Vec<V>> = if void {
+            None
+        } else {
+            let k = self.size(w[1])?;
+            Some((0..k).map(|_| self.value()).collect())
+        };
+        let after = self.label();
+        let (block, depth) = (self.block, self.depth);
+        let used = self.function(&body, ret.as_deref(), after, true)?;
+        if used {
+            self.ir.push(Ir::Label(after));
+        }
+        // Back in the caller's block: what it made before the call is
+        // still its own.
+        self.block = block;
+        self.depth = depth;
         if let Some(r) = ret {
-            let v = self.get(r)?;
-            self.values.insert(w[2], v);
+            self.values.insert(w[2], r.into_iter().map(Val::V).collect());
         }
         Ok(())
+    }
+
+    fn is_bool_type(&self, ty: Id) -> bool {
+        match self.m.types.get(&ty) {
+            Some(Type::Bool) => true,
+            Some(Type::Vector { component, .. }) => matches!(self.m.types.get(component), Some(Type::Bool)),
+            _ => false,
+        }
     }
 
     fn image_dim(&self, image: Id) -> Result<TexDim, String> {
@@ -2084,6 +2581,13 @@ fn uses(ir: &Ir) -> Vec<V> {
         }
         Ir::Bra { cond, .. } | Ir::Kill { cond } => cond.iter().map(|c| c.0).collect(),
         Ir::SetP { a, b, .. } => vals(&[*a, *b]),
+        Ir::Sel { cond, a, b, .. } => {
+            let mut v = vec![cond.0];
+            v.extend(vals(&[*a, *b]));
+            v
+        }
+        Ir::IMnMx { a, b, .. } => vals(&[*a, *b]),
+        Ir::PLop3 { a, b, .. } => vec![*a, *b],
         Ir::Copy { moves } => vals(&moves.iter().map(|m| m.1).collect::<Vec<_>>()),
         Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
     }
@@ -2097,7 +2601,7 @@ fn defs(ir: &Ir) -> Vec<V> {
         | Ir::Shf { dst, .. } | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. } => vec![*dst],
         Ir::Ldc { dst, .. } => dst.clone(),
         Ir::Tex { dst, .. } => dst.to_vec(),
-        Ir::SetP { dst, .. } => vec![*dst],
+        Ir::SetP { dst, .. } | Ir::Sel { dst, .. } | Ir::IMnMx { dst, .. } | Ir::PLop3 { dst, .. } => vec![*dst],
         Ir::Copy { moves } => moves.iter().map(|m| m.0).collect(),
         Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
         | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
@@ -2216,7 +2720,9 @@ fn last_uses(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>) {
 }
 
 /// Operations whose results nothing reads, removed - repeatedly, since
-/// removing one can leave another unread. Stores and outputs stay.
+/// removing one can leave another unread. Stores and outputs stay; a
+/// copy loses the moves into values nothing reads (a variable written
+/// and never read, a call's argument the callee only passed on).
 fn drop_dead(ir: &mut Vec<Ir>) {
     loop {
         let mut read: BTreeSet<V> = BTreeSet::new();
@@ -2224,15 +2730,147 @@ fn drop_dead(ir: &mut Vec<Ir>) {
             read.extend(uses(i));
         }
         let before = ir.len();
+        let mut moves_dropped = false;
+        for i in ir.iter_mut() {
+            if let Ir::Copy { moves } = i {
+                let n = moves.len();
+                moves.retain(|(d, _)| read.contains(d));
+                moves_dropped |= moves.len() != n;
+            }
+        }
         ir.retain(|i| match i {
+            Ir::Copy { moves } => !moves.is_empty(),
             Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
-            | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop | Ir::Copy { .. } => true,
+            | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => true,
             other => defs(other).iter().any(|v| read.contains(v)),
         });
-        if ir.len() == before {
+        if ir.len() == before && !moves_dropped {
             return;
         }
     }
+}
+
+/// Every value an operation reads, renamed by `f`.
+fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
+    let val = |v: &mut Val| match v {
+        Val::V(x) | Val::N(x) => *x = f(*x),
+        Val::Imm(_) => {}
+    };
+    match ir {
+        Ir::Ald { .. } | Ir::Ipa { .. } | Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. }
+        | Ir::BClear { .. } | Ir::Nop => {}
+        Ir::MuFu { src, .. } | Ir::Mov { src, .. } => val(src),
+        Ir::FMul { a, b, .. } | Ir::FAdd { a, b, .. } | Ir::FMnMx { a, b, .. } | Ir::SetP { a, b, .. }
+        | Ir::IMnMx { a, b, .. } => { val(a); val(b); }
+        Ir::FFma { a, b, c, .. } | Ir::IMad { a, b, c, .. } => { val(a); val(b); val(c); }
+        Ir::Ldc { index, .. } => { if let Some(i) = index { val(i) } }
+        Ir::Shf { x, .. } => *x = f(*x),
+        Ir::ShfR { x, by, .. } => { *x = f(*x); *by = f(*by); }
+        Ir::Lop3 { a, b, c, .. } => { *a = f(*a); val(b); val(c); }
+        Ir::Cvt { src, .. } => *src = f(*src),
+        Ir::Ast { vals, .. } => { for v in vals { val(v) } }
+        Ir::Out { vals } => { for (_, v) in vals { val(v) } }
+        Ir::Tex { coords, handle, .. } => {
+            for c in coords { val(c) }
+            if let Some(h) = handle { *h = f(*h) }
+        }
+        Ir::Bra { cond, .. } | Ir::Kill { cond } => { if let Some(c) = cond { c.0 = f(c.0) } }
+        Ir::Sel { cond, a, b, .. } => { cond.0 = f(cond.0); val(a); val(b); }
+        Ir::PLop3 { a, b, .. } => { *a = f(*a); *b = f(*b); }
+        Ir::Copy { moves } => { for (_, v) in moves { val(v) } }
+    }
+}
+
+/// Code with no branch left, made single-assignment: in one block a
+/// variable's writes simply follow one another, so each write can be a
+/// value of its own and each read the latest - after which the copies
+/// between them are copies of values that never change, for
+/// `propagate_copies` to remove.
+fn straight_line_ssa(ir: &mut [Ir]) {
+    if ir.iter().any(|i| matches!(i, Ir::Label(_) | Ir::Bra { .. } | Ir::BSsy { .. })) {
+        return;
+    }
+    let mut ndefs: BTreeMap<V, u32> = BTreeMap::new();
+    let mut next = 0;
+    for i in ir.iter() {
+        for v in defs(i).into_iter().chain(uses(i)) {
+            next = next.max(v);
+        }
+        for d in defs(i) {
+            *ndefs.entry(d).or_insert(0) += 1;
+        }
+    }
+    let mut now: BTreeMap<V, V> = BTreeMap::new();
+    for i in ir.iter_mut() {
+        rename_uses(i, &|v| now.get(&v).copied().unwrap_or(v));
+        if let Ir::Copy { moves } = i {
+            for (d, _) in moves.iter_mut() {
+                if ndefs.get(d).copied().unwrap_or(0) > 1 {
+                    next += 1;
+                    now.insert(*d, next);
+                    *d = next;
+                }
+            }
+        }
+    }
+}
+
+/// Copies of a value that never changes, into a value that never
+/// changes, removed: what read the copy reads the value. Lowering makes
+/// many - a load of a variable is a copy, so are a call's arguments and
+/// its return - and every one is a register move. Both values must have
+/// one definition each: a variable written in several places (a phi, a
+/// local stored under control flow) is not one value, and a copy of it
+/// is what keeps a later write from changing what was read.
+fn propagate_copies(ir: &mut Vec<Ir>) {
+    let mut ndefs: BTreeMap<V, u32> = BTreeMap::new();
+    for i in ir.iter() {
+        for d in defs(i) {
+            *ndefs.entry(d).or_insert(0) += 1;
+        }
+    }
+    let single = |v: V| ndefs.get(&v).copied() == Some(1);
+    let mut to: BTreeMap<V, V> = BTreeMap::new();
+    for i in ir.iter() {
+        match i {
+            Ir::Mov { dst, src: Val::V(x) } if single(*dst) && single(*x) => { to.insert(*dst, *x); }
+            Ir::Copy { moves } => {
+                for (d, s) in moves {
+                    if let Val::V(x) = s {
+                        if single(*d) && single(*x) {
+                            to.insert(*d, *x);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if to.is_empty() {
+        return;
+    }
+    // Chains followed to their end (bounded: each step is to a value
+    // with one definition, so a chain cannot loop unless the code
+    // copies a value into itself round a loop, which it does not).
+    let resolve = |mut v: V| -> V {
+        for _ in 0..64 {
+            match to.get(&v) {
+                Some(x) => v = *x,
+                None => break,
+            }
+        }
+        v
+    };
+    for i in ir.iter_mut() {
+        rename_uses(i, &resolve);
+    }
+    ir.retain(|i| !matches!(i, Ir::Mov { dst, .. } if to.contains_key(dst)));
+    for i in ir.iter_mut() {
+        if let Ir::Copy { moves } = i {
+            moves.retain(|(d, _)| !to.contains_key(d));
+        }
+    }
+    ir.retain(|i| !matches!(i, Ir::Copy { moves } if moves.is_empty()));
 }
 
 /// A sample may skip helper invocations unless its result reaches the
@@ -2428,6 +3066,48 @@ impl Alloc {
                         Cmp::I(c, signed) => Op::ISetP { dst: p, a: sa, b: sb, cmp: *c, signed: *signed },
                     });
                 }
+                Ir::PLop3 { dst, a, b, lut } => {
+                    let (pa, pb) = (self.pred_reg(*a), self.pred_reg(*b));
+                    self.release_dead(at, &read);
+                    let p = (0..7u8).find(|p| !self.pused[*p as usize]).ok_or("out of predicates")?;
+                    self.pused[p as usize] = true;
+                    self.preg.insert(*dst, p);
+                    self.out.push(Op::PLop3 { dst: p, a: pa, b: pb, lut: *lut });
+                }
+                Ir::Sel { dst, cond, a, b } => {
+                    // The first source must be a register (RZ counts):
+                    // otherwise the two swap and the condition flips
+                    // (NAK's legalize), or a constant goes into one.
+                    let is_reg = |s: Src| matches!(s, Src::R(_) | Src::Zero);
+                    let (mut sa, mut sb, mut not) = (self.src(*a), self.src(*b), cond.1);
+                    let mut temp = None;
+                    if !is_reg(sa) {
+                        if is_reg(sb) {
+                            core::mem::swap(&mut sa, &mut sb);
+                            not = !not;
+                        } else {
+                            let r = self.take(1)?;
+                            self.out.push(Op::Mov { dst: r, src: sa });
+                            temp = Some(r);
+                            sa = Src::R(r);
+                        }
+                    }
+                    let p = self.pred_reg(cond.0);
+                    if let Some(r) = temp {
+                        self.used[r as usize] = false;
+                    }
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::Sel { dst: r, a: sa, b: sb, cond: (p, not) });
+                }
+                Ir::IMnMx { dst, a, b, max, signed } => {
+                    let (sa, sb) = (self.src(*a), self.src(*b));
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::IMnMx { dst: r, a: sa, b: sb, max: *max, signed: *signed });
+                }
                 Ir::Copy { moves } => {
                     // A destination gets its register at its first
                     // definition and keeps it; a destination already
@@ -2474,7 +3154,10 @@ impl Alloc {
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
                     self.reg.insert(*dst, r);
-                    self.out.push(Op::Mov { dst: r, src: s });
+                    // A copy that lands where its source was is nothing.
+                    if s != Src::R(r) {
+                        self.out.push(Op::Mov { dst: r, src: s });
+                    }
                 }
                 Ir::FMnMx { dst, a, b, max } => {
                     let (sa, sb) = (self.src(*a), self.src(*b));
@@ -2707,7 +3390,7 @@ impl Alloc {
                 }
             }
             if !matches!(i, Ir::MuFu { .. } | Ir::Mov { .. } | Ir::FMnMx { .. } | Ir::FMul { .. } | Ir::Shf { .. }
-                | Ir::ShfR { .. } | Ir::Lop3 { .. } | Ir::Cvt { .. }
+                | Ir::ShfR { .. } | Ir::Lop3 { .. } | Ir::Cvt { .. } | Ir::Sel { .. } | Ir::IMnMx { .. }
                 | Ir::FAdd { .. } | Ir::FFma { .. }) {
                 self.release_dead(at, &read);
             }
@@ -2733,7 +3416,8 @@ fn class(op: &Op) -> Class {
     match op {
         Op::Mov { .. } | Op::UMov { .. } | Op::FMnMx { .. } | Op::Shf { .. } | Op::ShfR { .. }
         | Op::Lop3 { .. } | Op::Nop
-        | Op::FSetP { .. } | Op::ISetP { .. } => Class::Alu,
+        | Op::FSetP { .. } | Op::ISetP { .. }
+        | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } => Class::Alu,
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
         | Op::BClear { .. } => Class::Decoupled,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
@@ -2761,7 +3445,12 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
     match op {
         Op::Mov { dst, src } => (vec![*dst], r(src)),
         Op::UMov { .. } | Op::Exit | Op::Nop | Op::Label(_) | Op::Bra { .. } | Op::Kill { .. }
-        | Op::BSsy { .. } | Op::BSync { .. } | Op::BClear { .. } => (vec![], vec![]),
+        | Op::BSsy { .. } | Op::BSync { .. } | Op::BClear { .. } | Op::PLop3 { .. } => (vec![], vec![]),
+        Op::Sel { dst, a, b, .. } | Op::IMnMx { dst, a, b, .. } => {
+            let mut s = r(a);
+            s.extend(r(b));
+            (vec![*dst], s)
+        }
         Op::FSetP { a, b, .. } | Op::ISetP { a, b, .. } => {
             let mut s = r(a);
             s.extend(r(b));
@@ -2846,11 +3535,12 @@ fn needs_read_scoreboard(ops: &[Op], at: usize) -> bool {
 }
 
 /// Predicates an op writes and reads.
-fn pregs(op: &Op) -> (Option<u8>, Option<u8>) {
+fn pregs(op: &Op) -> (Option<u8>, Vec<u8>) {
     match op {
-        Op::FSetP { dst, .. } | Op::ISetP { dst, .. } => (Some(*dst), None),
-        Op::Bra { cond: Some((p, _)), .. } | Op::Kill { cond: Some((p, _)) } => (None, Some(*p)),
-        _ => (None, None),
+        Op::FSetP { dst, .. } | Op::ISetP { dst, .. } => (Some(*dst), vec![]),
+        Op::PLop3 { dst, a, b, .. } => (Some(*dst), vec![*a, *b]),
+        Op::Bra { cond: Some((p, _)), .. } | Op::Kill { cond: Some((p, _)) } | Op::Sel { cond: (p, _), .. } => (None, vec![*p]),
+        _ => (None, vec![]),
     }
 }
 
@@ -2984,8 +3674,8 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
                 }
             }
         }
-        if let Some(p) = psrc {
-            if let Some(at) = ready_p.get(&p) {
+        for p in &psrc {
+            if let Some(at) = ready_p.get(p) {
                 earliest = earliest.max(at + PRED_LATENCY);
             }
         }
@@ -3066,9 +3756,19 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         types: BTreeMap::new(), has_cf: false, block: 0, preds: BTreeSet::new(),
         bools: BTreeMap::new(), out_vars: BTreeMap::new(), local_vars: BTreeMap::new(),
         kills: false, next_label: 0x8000_0000, calls: 0,
+        bvecs: BTreeMap::new(), bool_locals: BTreeMap::new(), bool_phis: BTreeMap::new(), local_known: BTreeMap::new(),
+        depth: 0, blocks_lowered: 0,
     };
     l.run()?;
     l.finish();
+    // With no branch left - every one decided, by specialization say -
+    // the code is one block: its labels only name places nothing jumps
+    // to, and would cost a drain each.
+    if !l.ir.iter().any(|i| matches!(i, Ir::Bra { .. } | Ir::BSsy { .. })) {
+        l.ir.retain(|i| !matches!(i, Ir::Label(_)));
+    }
+    straight_line_ssa(&mut l.ir);
+    propagate_copies(&mut l.ir);
     drop_dead(&mut l.ir);
     mark_nodep(&mut l.ir);
 

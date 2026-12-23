@@ -412,18 +412,21 @@ fn an_unfolded_spec_constant_op_is_refused() {
     assert!(e.contains("OpSpecConstantOp of opcode 129 is not folded yet"), "{e}");
 }
 
-/// A select on a real comparison (of an input) is not compiled yet,
-/// and says so rather than picking a side.
+/// A select between booleans on a real comparison (of an input) is not
+/// compiled yet - it would need a predicate select - and says so
+/// rather than picking a side. (A select of values on one is SEL:
+/// tests/calls.rs.)
 #[test]
-fn a_select_on_a_comparison_is_refused() {
-    let m = frag(&[], &[], &[
+fn a_select_of_booleans_on_a_comparison_is_refused() {
+    let m = frag(&[], &[op(CONSTANT_TRUE, &[BOOL, 40]), op(CONSTANT_FALSE, &[BOOL, 41])], &[
         op(LABEL, &[ENTRY]),
         op(LOAD, &[FLOAT, 30, IN]),
         op(F_ORD_LESS_THAN, &[BOOL, 31, 30, ONE]),
-        op(SELECT, &[V4, 32, 31, RED, BLUE]),
-        op(STORE, &[OUT, 32]),
+        op(SELECT, &[BOOL, 32, 31, 40, 41]),
+        op(SELECT, &[V4, 33, 32, RED, BLUE]),
+        op(STORE, &[OUT, 33]),
         op(RETURN, &[]),
     ]);
     let e = compile_with(&m, &bind).err().expect("refused");
-    assert!(e.contains("select on a condition that is not a constant"), "{e}");
+    assert!(e.contains("select between booleans"), "{e}");
 }
