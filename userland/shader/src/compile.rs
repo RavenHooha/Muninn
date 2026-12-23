@@ -87,6 +87,14 @@ enum Ir {
     Lop3 { dst: V, a: V, b: Val, c: Val, lut: u8 },
     /// Integer to float (`to_float`) or float to integer, 32-bit.
     Cvt { dst: V, src: V, to_float: bool, signed: bool, frnd: Option<u8> },
+    /// A value from another lane of the warp: SHFL with an immediate
+    /// lane and clamp/segment word, `mode` 0 index, 1 up, 2 down, 3
+    /// butterfly (lane XOR `lane`).
+    Shfl { dst: V, src: V, lane: u8, c: u16, mode: u8 },
+    /// FSWZADD: per lane of a quad, `a` and `b` added or subtracted as
+    /// `ops` says (two bits a lane, lane 0 in the top pair: 0 add, 1
+    /// subtract-left, 2 subtract-right, 3 move-left).
+    FSwzAdd { dst: V, a: V, b: V, ops: u8 },
     /// Control flow: a block's start, a branch (on a predicate value,
     /// negated or not), demote, reconvergence, a no-op for BSSY to name.
     Label(u32),
@@ -665,6 +673,56 @@ impl Lower<'_> {
         }
     }
 
+    /// The derivative of `v` across the quad, in x or (with `vertical`)
+    /// in y. A constant's is zero.
+    fn derivative(&mut self, v: Val, vertical: bool) -> Val {
+        let src = match v {
+            Val::Imm(_) => return Val::Imm(0),
+            Val::V(r) => r,
+            other => {
+                let p = self.plain(other);
+                self.int_reg(p)
+            }
+        };
+        let other = self.value();
+        self.ir.push(Ir::Shfl { dst: other, src, lane: if vertical { 2 } else { 1 }, c: 0x1c03, mode: 3 });
+        let d = self.value();
+        // Lanes in quad order 0..3, two bits each from the top: x takes
+        // left, right, left, right; y takes left, left, right, right
+        // (NAK's FSwzAddOp lists; SubLeft 1, SubRight 2).
+        let ops = if vertical { 0b01_01_10_10 } else { 0b01_10_01_10 };
+        self.ir.push(Ir::FSwzAdd { dst: d, a: other, b: src, ops });
+        Val::V(d)
+    }
+
+    /// The smaller (or with `max` the larger) of two integers, signed or
+    /// not: folded when both are constant, else one IMNMX.
+    fn imnmx(&mut self, x: Val, y: Val, max: bool, signed: bool) -> Val {
+        match (x, y) {
+            (Val::Imm(p), Val::Imm(q)) => Val::Imm(match (max, signed) {
+                (false, false) => p.min(q),
+                (true, false) => p.max(q),
+                (false, true) => (p as i32).min(q as i32) as u32,
+                (true, true) => (p as i32).max(q as i32) as u32,
+            }),
+            (x, y) => {
+                let (r, o) = split(x, y).expect("one is a register");
+                let r = self.int_reg(r);
+                let d = self.value();
+                self.ir.push(Ir::IMnMx { dst: d, a: Val::V(r), b: o, max, signed });
+                Val::V(d)
+            }
+        }
+    }
+
+    /// |x|, as GLSL.std.450 FAbs does it.
+    fn fabs(&mut self, x: Val) -> Val {
+        match x {
+            Val::Imm(bits) => Val::Imm(bits & 0x7fff_ffff),
+            x => self.min_max(x, neg(x), true),
+        }
+    }
+
     /// `v` rounded to an integral float in direction `mode` (FRND's
     /// rounding field). A constant is rounded here.
     fn frnd(&mut self, v: Val, mode: u8) -> Val {
@@ -751,6 +809,8 @@ impl Lower<'_> {
         const SMIN: u32 = 39;
         const UMAX: u32 = 41;
         const SMAX: u32 = 42;
+        const UCLAMP: u32 = 44;
+        const SCLAMP: u32 = 45;
         const FMIX: u32 = 46;
         // A matrix inverse is of the whole matrix, not component by
         // component. Only a constant one is compiled: it is worked out
@@ -833,21 +893,14 @@ impl Lower<'_> {
                     let y = arg(1, i)?;
                     let max = matches!(inst, UMAX | SMAX);
                     let signed = matches!(inst, SMIN | SMAX);
-                    match (x, y) {
-                        (Val::Imm(p), Val::Imm(q)) => Val::Imm(match (max, signed) {
-                            (false, false) => p.min(q),
-                            (true, false) => p.max(q),
-                            (false, true) => (p as i32).min(q as i32) as u32,
-                            (true, true) => (p as i32).max(q as i32) as u32,
-                        }),
-                        (x, y) => {
-                            let (r, o) = split(x, y).expect("one is a register");
-                            let r = self.int_reg(r);
-                            let d = self.value();
-                            self.ir.push(Ir::IMnMx { dst: d, a: Val::V(r), b: o, max, signed });
-                            Val::V(d)
-                        }
-                    }
+                    self.imnmx(x, y, max, signed)
+                }
+                // min(max(x, lo), hi), as GLSL defines it.
+                UCLAMP | SCLAMP => {
+                    let (lo, hi) = (arg(1, i)?, arg(2, i)?);
+                    let signed = inst == SCLAMP;
+                    let m = self.imnmx(x, lo, true, signed);
+                    self.imnmx(m, hi, false, signed)
                 }
                 FCLAMP | NCLAMP => {
                     let (lo, hi) = (arg(1, i)?, arg(2, i)?);
@@ -1411,6 +1464,38 @@ impl Lower<'_> {
                                 self.ir.push(Ir::Lop3 { dst: d, a: r, b: Val::V(shifted), c: Val::Imm(mask), lut: 0xd8 });
                                 Val::V(d)
                             }
+                        });
+                    }
+                    self.set_values(w[2], out);
+                }
+                // Derivatives: what NAK emits for ddx/ddy on SM50 and
+                // later - the neighbour across the quad by SHFL.BFLY
+                // (lane 1 for x, 2 for y; clamp 0x3, segment mask 0x1c),
+                // then FSWZADD taking the right-minus-left (or bottom-
+                // minus-top) difference in every lane of the quad. Coarse
+                // and fine are the same here; the fine answer is always a
+                // valid coarse one. fwidth is |ddx| + |ddy|.
+                207..=215 => {
+                    if self.stage != Stage::Fragment {
+                        return Err("a derivative outside a fragment shader".into());
+                    }
+                    let v = self.get(w[3])?;
+                    let (x, y) = match inst.opcode {
+                        207 | 210 | 213 => (true, false),
+                        208 | 211 | 214 => (false, true),
+                        _ => (true, true),
+                    };
+                    let mut out = Vec::new();
+                    for c in v {
+                        let mut parts = Vec::new();
+                        if x { parts.push(self.derivative(c, false)); }
+                        if y { parts.push(self.derivative(c, true)); }
+                        out.push(if parts.len() == 1 {
+                            parts[0]
+                        } else {
+                            let ax = self.fabs(parts[0]);
+                            let ay = self.fabs(parts[1]);
+                            self.add(ax, ay)
                         });
                     }
                     self.set_values(w[2], out);
@@ -2703,6 +2788,8 @@ fn uses(ir: &Ir) -> Vec<V> {
             v
         }
         Ir::Cvt { src, .. } => vec![*src],
+        Ir::Shfl { src, .. } => vec![*src],
+        Ir::FSwzAdd { a, b, .. } => vec![*a, *b],
         Ir::Ast { vals: vs, .. } => vals(vs),
         Ir::Out { vals: vs } => vals(&vs.iter().map(|x| x.1).collect::<Vec<_>>()),
         Ir::Tex { coords, handle, .. } => {
@@ -2729,7 +2816,8 @@ fn defs(ir: &Ir) -> Vec<V> {
         Ir::Ald { dst, .. } => dst.clone(),
         Ir::Ipa { dst, .. } | Ir::MuFu { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
         | Ir::FFma { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::IMad { dst, .. }
-        | Ir::Shf { dst, .. } | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. } => vec![*dst],
+        | Ir::Shf { dst, .. } | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. }
+        | Ir::Shfl { dst, .. } | Ir::FSwzAdd { dst, .. } => vec![*dst],
         Ir::Ldc { dst, .. } => dst.clone(),
         Ir::Tex { dst, .. } => dst.to_vec(),
         Ir::SetP { dst, .. } | Ir::Sel { dst, .. } | Ir::IMnMx { dst, .. } | Ir::PLop3 { dst, .. } => vec![*dst],
@@ -2899,6 +2987,8 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
         Ir::ShfR { x, by, .. } => { *x = f(*x); *by = f(*by); }
         Ir::Lop3 { a, b, c, .. } => { *a = f(*a); val(b); val(c); }
         Ir::Cvt { src, .. } => *src = f(*src),
+        Ir::Shfl { src, .. } => *src = f(*src),
+        Ir::FSwzAdd { a, b, .. } => { *a = f(*a); *b = f(*b); }
         Ir::Ast { vals, .. } => { for v in vals { val(v) } }
         Ir::Out { vals } => { for (_, v) in vals { val(v) } }
         Ir::Tex { coords, handle, .. } => {
@@ -3083,7 +3173,9 @@ fn mark_nodep(ir: &mut [Ir]) {
             if !uses(later).iter().any(|v| tainted.contains(v)) {
                 continue;
             }
-            if matches!(later, Ir::Tex { .. }) {
+            // A later implicit-LOD sample, or a derivative: either reads
+            // the helper lanes' values.
+            if matches!(later, Ir::Tex { .. } | Ir::Shfl { .. } | Ir::FSwzAdd { .. }) {
                 needed = true;
                 break;
             }
@@ -3401,6 +3493,20 @@ impl Alloc {
                     self.reg.insert(*dst, r);
                     self.out.push(Op::Lop3 { dst: r, a: sa, b: sb, c: sc, lut: *lut });
                 }
+                Ir::Shfl { dst, src, lane, c, mode } => {
+                    let s = self.reg[src];
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::Shfl { dst: r, src: s, lane: *lane, c: *c, mode: *mode });
+                }
+                Ir::FSwzAdd { dst, a, b, ops } => {
+                    let (sa, sb) = (self.reg[a], self.reg[b]);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::FSwzAdd { dst: r, a: sa, b: sb, ops: *ops });
+                }
                 Ir::Cvt { dst, src, to_float, signed, frnd } => {
                     let s = Src::R(self.reg[src]);
                     self.release_dead(at, &read);
@@ -3578,6 +3684,7 @@ impl Alloc {
             }
             if !matches!(i, Ir::MuFu { .. } | Ir::Mov { .. } | Ir::FMnMx { .. } | Ir::FMul { .. } | Ir::Shf { .. }
                 | Ir::ShfR { .. } | Ir::Lop3 { .. } | Ir::Cvt { .. } | Ir::Sel { .. } | Ir::IMnMx { .. }
+                | Ir::Shfl { .. } | Ir::FSwzAdd { .. }
                 | Ir::FAdd { .. } | Ir::FFma { .. }) {
                 self.release_dead(at, &read);
             }
@@ -3608,7 +3715,8 @@ fn class(op: &Op) -> Class {
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
         | Op::BClear { .. } => Class::Decoupled,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
-        Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } => Class::Agu,
+        Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } | Op::Shfl { .. } => Class::Agu,
+        Op::FSwzAdd { .. } => Class::Fma,
         Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit
         | Op::I2F { .. } | Op::F2I { .. } | Op::FRnd { .. } => Class::Decoupled,
     }
@@ -3670,6 +3778,8 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             (vec![*dst], s)
         }
         Op::I2F { dst, src, .. } | Op::F2I { dst, src, .. } | Op::FRnd { dst, src, .. } => (vec![*dst], r(src)),
+        Op::Shfl { dst, src, .. } => (vec![*dst], vec![*src]),
+        Op::FSwzAdd { dst, a, b, .. } => (vec![*dst], vec![*a, *b]),
         Op::IMad { dst, a, b, c, .. } => {
             let mut s = r(a);
             s.extend(r(b));

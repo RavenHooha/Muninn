@@ -102,3 +102,21 @@ fn frnd_floor_and_nearest_even() {
         word(&[(0, 9, 0x107), (9, 3, 1), (12, 3, PT), (16, 8, 2), (32, 8, 3), (75, 2, 2), (84, 2, 2)]),
     );
 }
+
+#[test]
+fn shfl_butterfly_and_fswzadd_for_a_derivative() {
+    // SHFL.BFLY PT, R4, R2, 0x1, 0x1c03: NAK OpShfl with lane and c both
+    // immediate - opcode 0xf89, c at 52:40, lane at 57:53, op 59:58 (BFLY
+    // 3), in-bounds predicate 83:81 = PT, src 31:24, dst 23:16.
+    assert_eq!(
+        op(Op::Shfl { dst: 4, src: 2, lane: 1, c: 0x1c03, mode: 3 }),
+        word(&[(0, 12, 0xf89), (12, 3, PT), (16, 8, 4), (24, 8, 2), (40, 13, 0x1c03), (53, 5, 1), (58, 2, 3), (81, 3, PT)]),
+    );
+    // FSWZADD R5, R4, R2 with ddx's lanes (SubLeft, SubRight, SubLeft,
+    // SubRight = 1,2,1,2 from the top pair: 0x66): opcode 0x822, srcs[0]
+    // at 31:24, srcs[1] at 71:64, subop 39:32.
+    assert_eq!(
+        op(Op::FSwzAdd { dst: 5, a: 4, b: 2, ops: 0x66 }),
+        word(&[(0, 12, 0x822), (12, 3, PT), (16, 8, 5), (24, 8, 4), (32, 8, 0x66), (64, 8, 2)]),
+    );
+}

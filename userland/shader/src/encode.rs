@@ -161,6 +161,12 @@ pub enum Op {
     /// Round to an integral float, 32-bit: `mode` 0 nearest even, 1
     /// toward -inf (floor), 2 toward +inf (ceil), 3 toward zero.
     FRnd { dst: u8, src: Src, mode: u8 },
+    /// SHFL with an immediate lane (57:53) and clamp/segment word
+    /// (52:40), `mode` at 59:58; no in-bounds predicate.
+    Shfl { dst: u8, src: u8, lane: u8, c: u16, mode: u8 },
+    /// FSWZADD (0x822): `a` at 31:24, `b` at 71:64, the four lanes'
+    /// operations at 39:32.
+    FSwzAdd { dst: u8, a: u8, b: u8, ops: u8 },
     Exit,
     Nop,
     /// A place a branch can name; no instruction of its own.
@@ -523,6 +529,28 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(78, 2, 3);
             e.bit(80, false);
             e.set(84, 2, 2);
+        }
+        // NAK OpShfl, both lane and c immediate: opcode 0xf89, c at
+        // 52:40 (masked to 0x1f1f), lane at 57:53 (masked to 0x1f), op
+        // at 59:58, the in-bounds predicate destination 83:81 PT, the
+        // source at 31:24.
+        Op::Shfl { dst, src, lane, c, mode } => {
+            e.set(0, 12, 0xf89);
+            e.set(16, 8, dst as u64);
+            e.set(24, 8, src as u64);
+            e.set(40, 13, (c & 0x1f1f) as u64);
+            e.set(53, 5, (lane & 0x1f) as u64);
+            e.set(58, 2, mode as u64);
+            e.set(81, 3, PT as u64);
+        }
+        // NAK OpFSwzAdd: 0x822, srcs[0] at 31:24 and srcs[1] at 71:64,
+        // the subop at 39:32; ndv 77, rounding 79:78 and ftz 80 clear.
+        Op::FSwzAdd { dst, a, b, ops } => {
+            e.set(0, 12, 0x822);
+            e.set(16, 8, dst as u64);
+            e.set(24, 8, a as u64);
+            e.set(64, 8, b as u64);
+            e.set(32, 8, ops as u64);
         }
         // NAK OpFRnd (32-bit): 0x107, source size 85:84 and destination
         // size 76:75 (log2 bytes, 2), rounding 79:78, flush-to-zero 80.
