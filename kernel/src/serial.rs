@@ -210,11 +210,21 @@ pub fn note(args: fmt::Arguments) {
 /// still the thing you watch. This is the thing you read afterwards.
 static LOG: spin::Mutex<Option<alloc::string::String>> = spin::Mutex::new(None);
 
-/// Half a megabyte, after which it stops rather than grows. A boot
-/// says perhaps thirty kilobytes; a boot that has started looping says
-/// as much as you let it, and taking the heap down to record that is
-/// not a trade worth making.
-const LOG_LIMIT: usize = 512 * 1024;
+/// The log is bounded - a boot that has started looping says as much as
+/// you let it, and taking the heap down to record that is not a trade
+/// worth making - but it keeps both ends. It used to stop at half a
+/// megabyte, and a boot running every GPU program passed that before
+/// its last ones had said anything: the log ended mid-program and the
+/// answers were lost (2026-12-23). Now, past LOG_LIMIT, a stretch of
+/// LOG_CUT bytes after the first LOG_HEAD goes, replaced by a line that
+/// says how much went: the beginning (memory, paging, the firmware's
+/// bring-up) and the latest lines always survive.
+const LOG_LIMIT: usize = 1024 * 1024;
+const LOG_HEAD: usize = 256 * 1024;
+const LOG_CUT: usize = 256 * 1024;
+
+/// Bytes dropped from the middle so far.
+static LOG_DROPPED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// What was said before there was a heap to say it into.
 ///
@@ -248,8 +258,22 @@ fn log(args: fmt::Arguments) {
     // better than a machine that dies quietly.
     let Some(mut held) = LOG.try_lock() else { return };
     if let Some(s) = held.as_mut() {
-        if s.len() < LOG_LIMIT {
-            let _ = s.write_fmt(args);
+        let _ = s.write_fmt(args);
+        if s.len() > LOG_LIMIT {
+            // From the first line start after LOG_HEAD to the first after
+            // LOG_HEAD + LOG_CUT: whole lines only.
+            let line_after = |s: &alloc::string::String, at: usize| -> usize {
+                s.as_bytes()[at..].iter().position(|&b| b == b'\n').map(|p| at + p + 1).unwrap_or(s.len())
+            };
+            let from = line_after(s, LOG_HEAD);
+            let to = line_after(s, (from + LOG_CUT).min(s.len()));
+            if to > from {
+                let dropped = LOG_DROPPED.fetch_add(to - from, core::sync::atomic::Ordering::Relaxed) + (to - from);
+                let note = alloc::format!(
+                    "  [... the log is kept to {} KiB: {} bytes from the middle dropped so far ...]\n",
+                    LOG_LIMIT / 1024, dropped);
+                s.replace_range(from..to, &note);
+            }
         }
         return;
     }

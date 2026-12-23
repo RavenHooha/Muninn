@@ -14463,10 +14463,15 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
         // checker that this does not need to have.
         type Lines = alloc::vec::Vec<alloc::string::String>;
         let say_what_arrived = |out: &mut Lines| {
-        out.push(alloc::format!("    {} ({:#x}), {} bytes, result \
-            {:#x} ({}), mailboxes {:#010x} {:#010x}",
-            recv::name(function), function, length, result,
-            send::result_name(result), mbox0, mbox1));
+        // A plain answer with NV_OK is routine once the bring-up is past;
+        // events and anything not NV_OK are always said.
+        let routine = routine_quiet() && !recv::is_event(function) && result == 0;
+        if !routine {
+            out.push(alloc::format!("    {} ({:#x}), {} bytes, result \
+                {:#x} ({}), mailboxes {:#010x} {:#010x}",
+                recv::name(function), function, length, result,
+                send::result_name(result), mbox0, mbox1));
+        }
         // The two fault events, decoded rather than named. RC_TRIGGERED
         // carries five words - engine, channel, exception type, scope,
         // partition - and the exception type is the fault's class.
@@ -14558,7 +14563,7 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
             out.push(alloc::string::String::from("      that result is not a \
                 field the host reads for an event."));
         }
-        if !recv::is_event(function) && !matches!(function,
+        if !routine && !recv::is_event(function) && !matches!(function,
             send::SET_GUEST_SYSTEM_INFO | send::GET_GSP_STATIC_INFO) {
             out.push(alloc::string::String::from("      which is not something \
                 the firmware raises by itself."));
@@ -14619,8 +14624,10 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
             for line in pending.drain(..) {
                 crate::println!("{}", line);
             }
-            crate::println!("  {} after {} message(s) in {} ms",
-                recv::name(function), seen, crate::time::ms_since(began));
+            if !routine_quiet() || seen > 1 {
+                crate::println!("  {} after {} message(s) in {} ms",
+                    recv::name(function), seen, crate::time::ms_since(began));
+            }
             say_what_was_acknowledged();
             let_it_signal_again(card);
             if caller_was_listening {
@@ -15647,6 +15654,19 @@ fn build_the_firmware_layout(card: &crate::nvidia::Card,
 /// when its own receive counter is believed to restart.
 static SEQUENCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// Whether the routine lines of a firmware call - the doorbells all
+/// answering, the sequence number, the slot, its taking on the first
+/// try, the queue positions, a plain NV_OK reply - are left out of the
+/// log. Said in full for the first hundred calls, the bring-up, where
+/// the queue has been wrong before; after that they were most of the
+/// boot log - six lines a call - and pushed it past its limit before
+/// the programs that matter had finished (2026-12-23). Anything unusual
+/// is still said every time: a doorbell refused, a retry, an error, a
+/// reply that does not come, every event the firmware raises itself.
+pub fn routine_quiet() -> bool {
+    SEQUENCE.load(Ordering::Relaxed) >= 100
+}
+
 /// Whether the host can still write this block of registers.
 ///
 /// Twice on this card a host write has been refused in silence - after
@@ -15706,8 +15726,10 @@ fn probe_the_doorbells(card: &crate::nvidia::Card) {
         }
     }
     if refused == 0 {
-        crate::println!("    all {} unused doorbells took a host write and gave \
-            it back, so the block is not locked.", taken);
+        if !routine_quiet() {
+            crate::println!("    all {} unused doorbells took a host write and gave \
+                it back, so the block is not locked.", taken);
+        }
     } else if taken == 0 {
         crate::println!("    NONE of the {} unused doorbells took a host write. \
             The ring below will do nothing, and that would be why a call sits \
@@ -15807,10 +15829,13 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
     /// How long to let it pick a slot up before trying the next number.
     const SETTLE_US: u64 = 250_000;
 
+    let quiet = routine_quiet();
     let first = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    crate::println!("  sending it as sequence {} rather than as write pointer \
-        {} - these are different things, and the counter is no longer reset \
-        at the resume.", first, write_ptr);
+    if !quiet {
+        crate::println!("  sending it as sequence {} rather than as write pointer \
+            {} - these are different things, and the counter is no longer reset \
+            at the resume.", first, write_ptr);
+    }
 
     // The address, not the struct: a closure that borrowed `link` to
     // read this would still be holding that borrow when the drain below
@@ -15836,13 +15861,13 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
         used = n;
         let slot = command_at + PAGE as u64
             + (write_ptr % slots) as u64 * PAGE as u64;
-        crate::println!("  {} ({}) into slot {} as sequence {}, {} slot(s), {} \
+        if !quiet || attempt > 0 { crate::println!("  {} ({}) into slot {} as sequence {}, {} slot(s), {} \
             bytes, checksum {:#010x}", recv::name(function), function,
             write_ptr % slots, sequence, used, call.len(),
             unsafe {
                 core::ptr::read_volatile(
                     (slot + element::CHECKSUM as u64) as *const u32)
-            });
+            }); }
 
         if attempt == 0 {
             // The pointer moves only once the element is wholly
@@ -15873,8 +15898,10 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
             crate::time::spin_us(500);
         }
         if let Some(took) = accepted {
-            crate::println!("    it consumed the slot at sequence {}, on \
-                attempt {}. Its counter was {}.", took, attempt + 1, took);
+            if !quiet || attempt > 0 {
+                crate::println!("    it consumed the slot at sequence {}, on \
+                    attempt {}. Its counter was {}.", took, attempt + 1, took);
+            }
             break;
         }
         if attempt + 1 < ATTEMPTS {
@@ -15894,8 +15921,10 @@ fn ask_the_firmware(card: &crate::nvidia::Card, block_at: u64,
     }
 
     let ours_now = recv::advance(write_ptr, used as u32, slots);
-    crate::println!("    our queue is at {}, theirs was at {} when it went out",
-        ours_now, theirs);
+    if !quiet {
+        crate::println!("    our queue is at {}, theirs was at {} when it went out",
+            ours_now, theirs);
+    }
 
     let answer = drain_until(card, link, plan, regions_at, app_version,
                              function, limit_ms);
