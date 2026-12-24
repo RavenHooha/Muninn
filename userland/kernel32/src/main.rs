@@ -3458,8 +3458,34 @@ pub unsafe extern "win64" fn RtlCaptureContext(_context: *mut u8) {
 pub unsafe extern "win64" fn RtlRestoreContext(context: *mut u8, record: *mut u8) -> ! {
     unsafe {
         in_flight_leave((context.add(CTX_RSP) as *const u64).read_unaligned());
-        restore_registers(context, record)
+        restore_registers(context, record, mxcsr_writable())
     }
+}
+
+/// The MXCSR bits this processor lets a program set, from an `fxsave`
+/// image's MXCSR_MASK - 0xFFBF only if the processor reports none, as
+/// the architecture says to assume. Not 0xFFBF always: that leaves out
+/// DAZ (bit 6), and masking with it turned denormals-are-zero off in
+/// every engine that runs with it, at every exception it caught.
+fn mxcsr_writable() -> u32 {
+    static MASK: AtomicU32 = AtomicU32::new(0);
+    let known = MASK.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    #[repr(C, align(16))]
+    struct Image([u8; 512]);
+    let mut image = Image([0u8; 512]);
+    unsafe {
+        core::arch::asm!("fxsave [{at}]", at = in(reg) image.0.as_mut_ptr(),
+                         options(nostack, preserves_flags));
+    }
+    let mask = match u32::from_le_bytes([image.0[28], image.0[29], image.0[30], image.0[31]]) {
+        0 => 0xFFBF,
+        mask => mask,
+    };
+    MASK.store(mask, Ordering::Relaxed);
+    mask
 }
 
 /// The jump itself. Written as a `ret` into a pushed address because
@@ -3467,48 +3493,34 @@ pub unsafe extern "win64" fn RtlRestoreContext(context: *mut u8, record: *mut u8
 /// pointer in the same breath.
 ///
 /// The x87 and SSE state first, when the CONTEXT carries it
-/// (CONTEXT_FLOATING_POINT): `fxrstor` from `FltSave` when it is aligned,
-/// the XMM registers one by one when it is not, and MXCSR from `MxCsr`
-/// with the bits no processor lets a program set masked off - a
-/// CONTEXT written by hand must not be able to fault the restore. Then
-/// the flags, from `EFlags`, last of all, through `popfq` on the target
-/// stack: only the arithmetic flags and the direction flag, never the
-/// trap flag, whose single-step trap has nowhere to go here.
+/// (CONTEXT_FLOATING_POINT): `FltSave` is copied to an aligned buffer on
+/// this stack, its MXCSR replaced by the CONTEXT's `MxCsr` masked to the
+/// bits this processor lets software set (`mask`, the third argument),
+/// and that copy `fxrstor`ed. The copy is what makes a CONTEXT written
+/// by hand, or one at no particular alignment, safe to restore: a
+/// reserved MXCSR bit in an image `fxrstor` reads is a fault, and an
+/// unaligned image is one too. Then the flags, from `EFlags`, last of
+/// all, through `popfq` on the target stack: only the arithmetic flags
+/// and the direction flag, never the trap flag.
 #[unsafe(naked)]
-unsafe extern "win64" fn restore_registers(_context: *mut u8, _record: *mut u8) -> ! {
+unsafe extern "win64" fn restore_registers(_context: *mut u8, _record: *mut u8, _mask: u32) -> ! {
     core::arch::naked_asm!(
         "mov r11, rcx",
         "mov eax, [r11 + 0x30]",
         "and eax, 0x100008",
         "cmp eax, 0x100008",
         "jne 5f",
-        "test r11b, 15",
-        "jnz 2f",
-        "fxrstor [r11 + 0x100]",
-        "jmp 3f",
-        "2:",
-        "movdqu xmm0, [r11 + 0x1a0]",
-        "movdqu xmm1, [r11 + 0x1b0]",
-        "movdqu xmm2, [r11 + 0x1c0]",
-        "movdqu xmm3, [r11 + 0x1d0]",
-        "movdqu xmm4, [r11 + 0x1e0]",
-        "movdqu xmm5, [r11 + 0x1f0]",
-        "movdqu xmm6, [r11 + 0x200]",
-        "movdqu xmm7, [r11 + 0x210]",
-        "movdqu xmm8, [r11 + 0x220]",
-        "movdqu xmm9, [r11 + 0x230]",
-        "movdqu xmm10, [r11 + 0x240]",
-        "movdqu xmm11, [r11 + 0x250]",
-        "movdqu xmm12, [r11 + 0x260]",
-        "movdqu xmm13, [r11 + 0x270]",
-        "movdqu xmm14, [r11 + 0x280]",
-        "movdqu xmm15, [r11 + 0x290]",
-        "3:",
+        // 512 bytes on this stack, aligned; this stack is abandoned below.
+        "sub rsp, 528",
+        "and rsp, -16",
+        "lea rdi, [rsp]",
+        "lea rsi, [r11 + 0x100]",
+        "mov ecx, 512",
+        "rep movsb",
         "mov eax, [r11 + 0x34]",
-        "and eax, 0xffbf",
-        "push rax",
-        "ldmxcsr [rsp]",
-        "add rsp, 8",
+        "and eax, r8d",
+        "mov [rsp + 24], eax",
+        "fxrstor [rsp]",
         "5:",
         // The target stack, with the target instruction pointer pushed
         // on it so a `ret` goes there, and the flags below it for the

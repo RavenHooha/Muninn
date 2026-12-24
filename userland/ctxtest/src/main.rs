@@ -79,6 +79,12 @@ unsafe extern "system" {
     fn Sleep(ms: u32);
     fn GetTickCount() -> u32;
     fn GetLastError() -> u32;
+    fn CreateFileA(
+        name: *const u8, access: u32, share: u32, security: *mut c_void,
+        disposition: u32, flags: u32, template: Handle,
+    ) -> Handle;
+    fn WriteFile(file: Handle, buffer: *const u8, to_write: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
+    fn DeleteFileA(name: *const u8) -> i32;
 }
 
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
@@ -239,7 +245,7 @@ impl Block {
 }
 
 const GC_THREADS: usize = 8;
-static mut BLOCKS: [Block; 4 + GC_THREADS] = [const { Block::empty() }; 4 + GC_THREADS];
+static mut BLOCKS: [Block; 5 + GC_THREADS] = [const { Block::empty() }; 5 + GC_THREADS];
 
 fn block(i: usize) -> *mut Block {
     unsafe { (&raw mut BLOCKS[i]) as *mut Block }
@@ -1199,12 +1205,282 @@ fn stop_the_world() {
             fail(b"a counting thread never counted", 106);
         }
     }
+    // Held from here to the end of the process, so that the cases after
+    // this have the cores to themselves - the two-core one needs both
+    // threads it starts actually running at once.
+    for &h in threads.iter() {
+        unsafe { SuspendThread(h) };
+    }
     number(b"  stop-the-world: 1000 rounds of 8 threads, on another core: ", elsewhere);
     number(b"    words scanned: ", scanned);
     number(b"    milliseconds: ", took as u64);
     if elsewhere == 0 {
         fail(b"no counting thread was on another core", 107);
     }
+}
+
+// ---- a call's arguments are the call's own -------------------------------------
+
+/// The kernel's call that lists a directory entry by index: `entry(dir,
+/// len, index, record)`, the record 832 bytes - size, flag, alias, then
+/// the name at 64. Made directly, not through kernel32, so that nothing
+/// in this program depends on the registers the call comes back with: a
+/// `SetThreadContext` of the general registers decides those.
+const SYS_ENTRY: u64 = 19;
+const RECORD: usize = 832;
+const NAME_AT: usize = 64;
+
+#[unsafe(naked)]
+unsafe extern "win64" fn entry_call(_dir: *const u8, _len: u64, _index: u64, _record: *mut u8) -> u64 {
+    naked_asm!(
+        "push rdi",
+        "push rsi",
+        "mov rdi, rcx",
+        "mov rsi, rdx",
+        "mov rdx, r8",
+        "mov r10, r9",
+        "mov eax, {n}",
+        "syscall",
+        "pop rsi",
+        "pop rdi",
+        "ret",
+        n = const SYS_ENTRY,
+    )
+}
+
+#[repr(C, align(16))]
+struct Record([u8; RECORD]);
+
+static mut REAL: Record = Record([0; RECORD]);
+static mut DECOY: Record = Record([0; RECORD]);
+static mut EXPECTED: [[u8; 64]; 2] = [[0; 64]; 2];
+static ROOT: [u8; 1] = [b'\\'];
+static ARGS_STOP: AtomicU64 = AtomicU64::new(0);
+static ARGS_CALLS: AtomicU64 = AtomicU64::new(0);
+static ARGS_WRONG: AtomicU64 = AtomicU64::new(0);
+static CHURNED: AtomicU64 = AtomicU64::new(0);
+
+/// Lists the root's first two entries over and over, and checks each
+/// answer is the entry it asked for, in the record it named.
+extern "win64" fn lists(_: u64) -> u32 {
+    while ARGS_STOP.load(Ordering::Acquire) == 0 {
+        for index in 0..2u64 {
+            unsafe {
+                let real = (&raw mut REAL.0) as *mut u8;
+                memset(real, 0, RECORD);
+                entry_call(ROOT.as_ptr(), 1, index, real);
+                let got = core::slice::from_raw_parts(real.add(NAME_AT), 64);
+                let expected = &*(&raw const EXPECTED);
+                if got != &expected[index as usize][..] {
+                    ARGS_WRONG.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            ARGS_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    0
+}
+
+/// Writes and deletes a file in a loop, so that the listing above finds
+/// the volume busy and gives up its core in the middle of its call -
+/// which is the moment this case is about.
+extern "win64" fn churns(_: u64) -> u32 {
+    static BYTES: [u8; 16384] = [0x5A; 16384];
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_ALWAYS: u32 = 2;
+    while ARGS_STOP.load(Ordering::Acquire) == 0 {
+        unsafe {
+            let f = CreateFileA(b"CTXCHURN.TMP\0".as_ptr(), GENERIC_WRITE, 0, core::ptr::null_mut(),
+                                CREATE_ALWAYS, 0, core::ptr::null_mut());
+            if !f.is_null() && f as isize != -1 {
+                let mut wrote = 0u32;
+                WriteFile(f, BYTES.as_ptr(), BYTES.len() as u32, &mut wrote, core::ptr::null_mut());
+                CloseHandle(f);
+                DeleteFileA(b"CTXCHURN.TMP\0".as_ptr());
+            }
+            CHURNED.fetch_add(1, Ordering::AcqRel);
+            Sleep(0);
+        }
+    }
+    0
+}
+
+/// A thread inside a call that gives up its core partway - after the
+/// kernel has checked the buffer it was handed and before it writes it -
+/// has its general registers rewritten by `SetThreadContext`, over and
+/// over: the record pointer moved to a decoy, the index changed. The
+/// call must finish with the arguments it was made with: the decoy never
+/// written, every answer the entry asked for.
+///
+/// What this catches: a kernel that reads a call's arguments out of the
+/// thread's trap frame - which belongs to `SetThreadContext` while the
+/// thread is stopped - rather than a copy taken when the call began. The
+/// first version did, and a sibling thread could turn a call's checked
+/// buffer into a write anywhere.
+fn arguments_are_the_calls_own() {
+    unsafe {
+        for index in 0..2u64 {
+            let real = (&raw mut REAL.0) as *mut u8;
+            memset(real, 0, RECORD);
+            if entry_call(ROOT.as_ptr(), 1, index, real) != 0 {
+                fail(b"the root's first two entries could not be listed", 110);
+            }
+            let name = core::slice::from_raw_parts(real.add(NAME_AT), 64);
+            let expected = &mut *(&raw mut EXPECTED);
+            expected[index as usize].copy_from_slice(name);
+        }
+        let expected = &*(&raw const EXPECTED);
+        if expected[0] == expected[1] {
+            fail(b"the root's first two entries have the same name", 111);
+        }
+    }
+    let lister = spawn(lists, 0, 0);
+    let churner = spawn(churns, 0, 0);
+    let c = ctx();
+    let decoy = unsafe { (&raw mut DECOY.0) as *mut u8 as u64 };
+    let mut caught = 0u64;
+    let began = unsafe { GetTickCount() };
+    while caught < 300 && unsafe { GetTickCount() }.wrapping_sub(began) < 15_000 {
+        unsafe {
+            if SuspendThread(lister) == u32::MAX {
+                fail(b"SuspendThread on the lister refused", 112);
+            }
+            get_context(lister, c, CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_EXCEPTION_REQUEST);
+            // Inside its own call - the only call it makes - and so
+            // stopped where the call gave up the core.
+            if get32(c, C_FLAGS) & CONTEXT_SERVICE_ACTIVE != 0 && get64(c, C_RAX) == SYS_ENTRY {
+                let index = get64(c, C_RAX + 2 * 8);
+                put64(c, C_RAX + 10 * 8, decoy);
+                put64(c, C_RAX + 2 * 8, index ^ 1);
+                put32(c, C_FLAGS, CONTEXT_INTEGER);
+                if SetThreadContext(lister, c) == 0 {
+                    fail(b"SetThreadContext refused the lister inside its call", 113);
+                }
+                caught += 1;
+            }
+            if ResumeThread(lister) != 1 {
+                fail(b"ResumeThread on the lister did not report one", 114);
+            }
+            Sleep(0);
+        }
+    }
+    ARGS_STOP.store(1, Ordering::Release);
+    unsafe {
+        WaitForSingleObject(lister, 10_000);
+        WaitForSingleObject(churner, 10_000);
+        CloseHandle(lister);
+        CloseHandle(churner);
+        let d = core::slice::from_raw_parts((&raw const DECOY.0) as *const u8, RECORD);
+        if d.iter().any(|&b| b != 0) {
+            fail(b"a call wrote to a buffer SetThreadContext named after the call began", 115);
+        }
+    }
+    if ARGS_WRONG.load(Ordering::Acquire) != 0 {
+        number(b"  wrong answers: ", ARGS_WRONG.load(Ordering::Acquire));
+        fail(b"a call answered for an index SetThreadContext named after the call began", 116);
+    }
+    number(b"  a call's arguments are its own - stopped inside the call and rewritten, times: ", caught);
+    number(b"    calls made: ", ARGS_CALLS.load(Ordering::Acquire));
+    if caught == 0 {
+        fail(b"the lister was never caught inside its call, so nothing was tested", 117);
+    }
+}
+
+// ---- reads and writes from two cores at once ------------------------------------
+
+static mut CTX3: Ctx = Ctx([0; CONTEXT_SIZE]);
+static SETS_DONE: AtomicU64 = AtomicU64::new(0);
+static SET_TARGET: AtomicU64 = AtomicU64::new(0);
+
+/// How many writes the two-core case makes.
+const SETS: u64 = 20_000;
+
+/// Writes every general register and every XMM register of the target
+/// as one value, a different value each time - the XMM part being the
+/// 512-byte image, which is the widest window a read could land in.
+extern "win64" fn sets(_: u64) -> u32 {
+    let target = SET_TARGET.load(Ordering::Acquire) as Handle;
+    let c = unsafe { (&raw mut CTX3.0) as *mut u8 };
+    for i in 1..=SETS {
+        let v = 0x7E57_0000_0000_0000 | i;
+        unsafe {
+            memset(c, 0, CONTEXT_SIZE);
+            for r in 0..16 {
+                if r != 4 {
+                    put64(c, C_RAX + r * 8, v);
+                }
+                put64(c, C_XMM0 + r * 16, v);
+                put64(c, C_XMM0 + r * 16 + 8, !v);
+            }
+            put32(c, C_MXCSR, 0x1F80);
+            put32(c, C_FLTSAVE + 24, 0x1F80);
+            put32(c, C_FLAGS, CONTEXT_INTEGER | CONTEXT_FLOATING_POINT);
+            if SetThreadContext(target, c) == 0 {
+                SETS_DONE.store(2, Ordering::Release);
+                return 1;
+            }
+        }
+    }
+    SETS_DONE.store(1, Ordering::Release);
+    0
+}
+
+/// One thread writing a suspended thread's registers from another core
+/// while this one reads them: every read must be one write's registers,
+/// never two writes' mixed - general and vector registers alike.
+fn reads_and_writes_at_once() {
+    let here = this_core();
+    let b = block(4 + GC_THREADS);
+    // A counting thread, held for good once suspended: its registers are
+    // about to be nonsense, and the process's end takes it.
+    let target = spawn(counter, b as u64, CREATE_SUSPENDED);
+    if unsafe { ResumeThread(target) } != 1 {
+        fail(b"could not start the target", 120);
+    }
+    unsafe { Sleep(10) };
+    if unsafe { SuspendThread(target) } != 0 {
+        fail(b"SuspendThread on the target did not report zero", 121);
+    }
+    SET_TARGET.store(target as u64, Ordering::Release);
+    let setter = spawn_on(here ^ 1, sets, 0);
+    let c = ctx();
+    let mut reads = 0u64;
+    let mut distinct = 0u64;
+    let mut last = 0u64;
+    while SETS_DONE.load(Ordering::Acquire) == 0 {
+        get_context(target, c, CONTEXT_INTEGER | CONTEXT_FLOATING_POINT);
+        let first = get64(c, C_RAX);
+        if first >> 48 != 0x7E57 {
+            // Before the first write landed: the thread's own registers.
+            continue;
+        }
+        for r in 0..16 {
+            let general = if r == 4 { first } else { get64(c, C_RAX + r * 8) };
+            let low = get64(c, C_XMM0 + r * 16);
+            let high = get64(c, C_XMM0 + r * 16 + 8);
+            if general != first || low != first || high != !first {
+                number(b"  register ", r as u64);
+                hex(b"  rax  ", first);
+                hex(b"  this ", general);
+                hex(b"  xmm  ", low);
+                fail(b"one GetThreadContext returned two SetThreadContexts' registers mixed", 122);
+            }
+        }
+        if first != last {
+            distinct += 1;
+            last = first;
+        }
+        reads += 1;
+    }
+    if SETS_DONE.load(Ordering::Acquire) != 1 {
+        fail(b"SetThreadContext from another core refused", 123);
+    }
+    unsafe {
+        WaitForSingleObject(setter, 5000);
+        CloseHandle(setter);
+    }
+    number(b"  reads and writes at once from two cores, never mixed - reads: ", reads);
+    number(b"    different writes seen: ", distinct);
 }
 
 #[unsafe(no_mangle)]
@@ -1218,6 +1494,8 @@ pub extern "win64" fn start() -> ! {
     counts();
     self_suspension();
     stop_the_world();
+    arguments_are_the_calls_own();
+    reads_and_writes_at_once();
     say(b"  every answer was right\n");
     unsafe { ExitProcess(0) }
 }

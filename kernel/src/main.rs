@@ -6501,7 +6501,9 @@ fn locks_and_waits() {
 /// between its suspend and its resume. The program prints which case
 /// failed; its exit code says which too (10-30 spinning, 40-55 in a
 /// call, 60-65 counts, 70-76 itself, 80-82 its own thread, 90-98 the
-/// calls around it, 100-107 the stop-the-world).
+/// calls around it, 100-107 the stop-the-world, 110-117 a call's
+/// arguments surviving SetThreadContext while it sleeps, 120-123 reads
+/// and writes from two cores never mixing).
 fn another_threads_registers() {
     serial_println!("");
     serial_println!("  ---- another thread's registers ----");
@@ -6526,7 +6528,8 @@ fn another_threads_registers() {
     match status {
         0 => check::record(CHECK, true,
                            "every register exact spinning, on another core and asleep in a call; \
-                            SetThreadContext took; counts to 127; a thousand stop-the-worlds"),
+                            SetThreadContext took; counts to 127; a thousand stop-the-worlds; \
+                            a call's arguments its own; concurrent reads never mixed"),
         other => {
             serial_println!("  it exited with {}", other);
             check::record(CHECK, false, "a register, a count or a stop was wrong");

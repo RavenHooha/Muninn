@@ -81,9 +81,11 @@ const WIN_FS: u16 = 0x53;
 /// adjust, zero, sign, direction, overflow - the arithmetic flags and
 /// DF, which is everything an ordinary instruction sequence changes.
 ///
-/// Not the trap flag: a single-step trap from ring 3 arrives at a vector
-/// with no handler here, which stops the machine. Not alignment check,
-/// for the same reason. Not IOPL, NT, RF or VM, which are privileges or
+/// Not the trap flag or alignment check: a CONTEXT is not the way a
+/// program turns on single-stepping or alignment faults here, and a
+/// thread that never asked for either should not start taking them
+/// because a CONTEXT carried a stale bit. (Both now reach the program as
+/// exceptions if it sets them itself - they used to stop the machine.) Not IOPL, NT, RF or VM, which are privileges or
 /// processor bookkeeping. And interrupts always on, which a thread in
 /// ring 3 always is.
 const USER_FLAGS: u64 = 0x0CD5;
@@ -94,6 +96,34 @@ const ALWAYS_FLAGS: u64 = 0x0202;
 /// in ring 0, on the kernel's side of the return, and a fault there
 /// halts the machine.
 const USER_END: u64 = 0x0000_8000_0000_0000;
+
+/// The MXCSR bits this processor lets software set, from its own
+/// `fxsave` image - 0xFFBF, the architectural default, only when the
+/// processor reports none. Asked once. Not a constant, because 0xFFBF
+/// leaves out DAZ (bit 6), which every processor this runs on supports
+/// and a game running with flush-to-zero and denormals-are-zero relies
+/// on; masking with the default would turn DAZ off behind its back.
+pub fn mxcsr_writable() -> u32 {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static MASK: AtomicU32 = AtomicU32::new(0);
+    let known = MASK.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    #[repr(C, align(16))]
+    struct Image([u8; 512]);
+    let mut image = Image([0u8; 512]);
+    unsafe {
+        core::arch::asm!("fxsave [{at}]", at = in(reg) image.0.as_mut_ptr(),
+                         options(nostack, preserves_flags));
+    }
+    let mask = match get32(&image.0, FX_MXCSR_MASK) {
+        0 => 0xFFBF,
+        mask => mask,
+    };
+    MASK.store(mask, Ordering::Relaxed);
+    mask
+}
 
 /// A thread's registers as they stood when it last left ring 3.
 pub struct State<'a> {
@@ -224,7 +254,10 @@ pub fn delivered(s: &State) -> [u8; SIZE] {
 ///
 /// A system call's frame is marked to go back with `iretq`, so that
 /// every register written - `rcx` and `r11` too - is the one the thread
-/// resumes with.
+/// resumes with; and when the general registers were written, marked so
+/// that the call's answer does not replace the `rax` written here
+/// (`syscall::dispatch`). The call itself still acts on the arguments
+/// it was made with: it runs on a copy taken before anyone could write.
 pub fn apply(ctx: &[u8; SIZE], frame: &mut Frame, fx: &mut [u8; 512]) -> Option<bool> {
     let flags = flags_of(ctx);
     if wants(flags, CONTROL) && (get64(ctx, RIP) >= USER_END || get64(ctx, RSP) >= USER_END) {
@@ -249,14 +282,15 @@ pub fn apply(ctx: &[u8; SIZE], frame: &mut Frame, fx: &mut [u8; 512]) -> Option<
         frame.ss = crate::user::USER_SS;
         touched = true;
     }
-    if touched && frame.from_syscall() {
-        frame.error = crate::interrupts::RESTORE_ALL;
+    if frame.from_syscall() {
+        if wants(flags, INTEGER) {
+            frame.error = crate::interrupts::REWRITTEN;
+        } else if touched && frame.error == crate::interrupts::FROM_SYSCALL {
+            frame.error = crate::interrupts::RESTORE_ALL;
+        }
     }
     if wants(flags, FLOATING_POINT) {
-        let writable = match get32(fx, FX_MXCSR_MASK) {
-            0 => 0xFFBF,
-            mask => mask,
-        };
+        let writable = mxcsr_writable();
         // The mask field is the processor's, not the program's: kept.
         let mask_bytes: [u8; 4] = fx[FX_MXCSR_MASK..FX_MXCSR_MASK + 4].try_into().unwrap();
         fx.copy_from_slice(&ctx[FLT_SAVE..FLT_SAVE + 512]);

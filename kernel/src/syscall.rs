@@ -326,7 +326,8 @@ pub const TOO_SUSPENDED: u64 = u64::MAX - 1;
 /// whether or not it was suspended, the way Windows' own call is. Only a
 /// thread of the caller's process, and not the caller itself, which
 /// kernel32 answers in ring 3 (it is `RtlCaptureContext`). 0 when done;
-/// REFUSED for a handle that names none of the caller's threads,
+/// REFUSED for a handle that names none of the caller's threads (another
+/// process's answer the same, running or finished),
 /// `BAD_CONTEXT` for a CONTEXT that is not readable and writable or not
 /// aligned, `THREAD_GONE` for a thread that has finished, and
 /// `BAD_VALUES` for a write whose `Rip` or `Rsp` is not a user address.
@@ -671,16 +672,44 @@ pub fn entered(landing_top: u64) -> Option<Entered> {
 /// the middle of it. Finishing first is the point: a call holds locks
 /// and half-written state, and leaving partway would leave those behind.
 /// Out here it holds nothing, so leaving is the same act `exit` is.
-extern "C" fn dispatch(r: &mut Regs) {
-    // `r` is the start of the whole trap frame (see `entry`), and from
-    // here until the way out below another thread may read it as this
-    // one's registers - `GetThreadContext` on a thread inside a call.
-    crate::thread::came_from_user(r as *mut Regs as *mut crate::interrupts::Frame);
-    serve(r);
+///
+/// A raw pointer, not a reference: the memory is shared with whoever
+/// holds this thread for as long as the call runs (below).
+extern "C" fn dispatch(r: *mut Regs) {
+    let frame = r as *mut crate::interrupts::Frame;
+    // The call runs on a copy of the registers that is this thread's
+    // alone. From `came_from_user` until `park_while_suspended` hands it
+    // back, the frame belongs to whoever is holding this thread - a
+    // `SetThreadContext` from a sibling may rewrite it while the call is
+    // asleep - and a call that read its arguments out of it after a
+    // sleep would act on registers the program never passed: a buffer
+    // checked as the program's, then written at an address somebody
+    // else chose. So the arguments are taken here, once, before anyone
+    // else can see the frame, and the frame is not touched again until
+    // it is this thread's again.
+    let mut call = unsafe { core::ptr::read(r) };
+    crate::thread::came_from_user(frame);
+    serve(&mut call);
     // And whether it is wanted back yet: a thread suspended - by another
     // thread, or by itself in this very call - waits here, holding
-    // nothing, until it is resumed or its process ends.
+    // nothing, until it is resumed or its process ends; and nobody is
+    // reading or writing its registers when this returns.
     crate::thread::park_while_suspended();
+    // The frame is this thread's again. The answer goes in - unless a
+    // SetThreadContext wrote the general registers while the call was
+    // stopped, in which case they are what the program asked for and the
+    // answer is not one of them.
+    //
+    // The answer is the only register a call gives back today; no call
+    // rewrites the rest of its caller's frame (exceptions are delivered
+    // from the fault path, which never publishes its frame, and `exit`
+    // never comes back). A call that one day needs to must do it here,
+    // after `park_while_suspended`, and not from inside `serve`.
+    unsafe {
+        if (*frame).error != crate::interrupts::REWRITTEN {
+            (*frame).rax = call.rax;
+        }
+    }
     if crate::process::ending() {
         unsafe { end_here() }
     }
@@ -1975,19 +2004,21 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
 fn suspend_call(which: u64, more: bool) -> u64 {
     let me = crate::thread::current_handle();
     let thread = if which == u64::MAX { me } else { crate::thread::Handle::from_u64(which) };
-    // A thread that has finished has no count to change, and Windows
-    // answers zero for one rather than failing - the handle is still
-    // good. Asked first, because a finished thread belongs to no process
-    // any more and the question below would refuse it.
+    // Whose it is, first, and by the owner that outlives the thread: a
+    // thread of another process answers the same whether it is running
+    // or finished, so the answer says nothing about it.
+    let mine = crate::process::current_ptr();
+    if mine.is_null() || crate::thread::owner_of(thread) != mine {
+        return REFUSED;
+    }
+    // A thread of ours that has finished has no count to change, and
+    // Windows answers zero for one rather than failing - the handle is
+    // still good.
     if crate::thread::finished(thread) {
         return 0;
     }
-    let mine = crate::process::current_ptr();
-    if mine.is_null() || crate::thread::process_of(thread) != mine {
-        return REFUSED;
-    }
     match crate::thread::suspend(thread, more) {
-        None => REFUSED,
+        None => 0,
         Some(crate::thread::Suspended::TooMany) => TOO_SUSPENDED,
         Some(crate::thread::Suspended::Was(was)) => {
             // Not back until it has stopped - unless it is this thread,
@@ -2008,11 +2039,14 @@ fn context_call(which: u64, write: bool, at: u64) -> u64 {
     if thread == crate::thread::current_handle() || mine.is_null() {
         return REFUSED;
     }
+    // Ownership before anything else, by the owner that outlives the
+    // thread (`suspend_call`), so that another process's threads all
+    // answer REFUSED, finished or not.
+    if crate::thread::owner_of(thread) != mine {
+        return REFUSED;
+    }
     if crate::thread::finished(thread) {
         return THREAD_GONE;
-    }
-    if crate::thread::process_of(thread) != mine {
-        return REFUSED;
     }
     let size = crate::context::SIZE as u64;
     if at % 16 != 0 || !crate::user::writable(at, size) {

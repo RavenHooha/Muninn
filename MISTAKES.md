@@ -3172,3 +3172,30 @@ continued past a fault that depended on either, so no check failed.
 There is now one CONTEXT layout and fill (`context.rs`), shared with
 `GetThreadContext`; the delivered context carries every part, and
 `RtlCaptureContext` and `RtlRestoreContext` handle all of them.
+
+## 2026-12-24 - a stopped thread's call still ran on the frame being rewritten
+
+The thread-context work made a thread asleep inside a system call count
+as stopped, and let `SetThreadContext` write its trap frame. The system
+call was still running on that same frame: `dispatch` handed it to
+`serve` as `&mut Regs`, and every call read its arguments out of it -
+some of them after a sleep. So a sibling thread could let a call check
+that its buffer was the program's (`SYS_ENTRY`: `writable(r.r10)`),
+wait for it to sleep on the disk or a lock, set R10 to a kernel address,
+and have the call write its record there when it woke: an arbitrary
+kernel write from ring 3, and undefined behaviour besides, since the
+frame was behind a mutable reference something else was writing. The
+same window let `SuspendThread` return while the call went on writing
+into the frame, and let the call's answer overwrite an `Rax` that
+`SetThreadContext` had just set. Found in review before the branch
+merged. The design had one owner for the frame on paper - whoever held
+the thread - and two in the code. Now the call runs on a copy taken
+before the frame is published, the frame is touched by its thread only
+after `leave_frame` has taken it back from every holder, and the answer
+goes in then, unless the program's own `SetThreadContext` wrote the
+registers. CTXTEST rewrites a sleeping call's arguments hundreds of
+times and checks the call never notices. Two smaller holes of the same
+family went with it: a thread whose process was ending left its frame
+while a holder could still be writing it, and a hold count could be
+raised on a slot that had just been given to another thread and stay
+raised for ever.

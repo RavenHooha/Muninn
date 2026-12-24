@@ -191,10 +191,16 @@ handshake, not a hope. A thread that comes into the kernel from ring 3
 by a way that checks for suspension on the way out (a call, the timer,
 the nudge) publishes its frame's address in `user_frame`; once it has
 also saved its vector registers (at a switch, a sleep, or parking) it is
-*stopped*. On the way out it clears `user_frame` and then reads its
-suspend count, while a suspender raises the count and then reads
-`user_frame`, both sequentially consistent — so a suspender never sees a
-thread as stopped while it can still reach ring 3. A thread running the
+*stopped*. From then until it takes the frame back, the frame is the
+holder's alone: a system call runs on a private copy of the registers,
+taken before the frame is published, and its answer is written in only
+after. On the way out the thread clears `user_frame` and then reads its
+hold counts, while a holder raises a count and then reads `user_frame`,
+both sequentially consistent — so a holder never sees a thread as
+stopped while it can touch its frame or reach ring 3. *Stopped* means
+the program's registers are frozen, not that the kernel is idle for the
+thread: a call it was inside may still finish its work and write the
+buffers it was given, as a suspended thread's I/O completes on Windows. A thread running the
 program on another core is brought in by the **nudge**, an IPI whose
 handler does nothing but arrive. `SuspendThread` on another thread
 returns once it is stopped; `GetThreadContext` and `SetThreadContext`

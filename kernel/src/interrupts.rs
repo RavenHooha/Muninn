@@ -192,9 +192,10 @@ extern "C" fn shootdown(_frame: *mut Frame) {
 ///
 /// `error` says which: the processor's error code (or a stub's zero) for
 /// an interrupt or a fault, `FROM_SYSCALL` for a system call, and
-/// `RESTORE_ALL` for a system call whose frame something has rewritten
-/// and which must therefore go back with `iretq`, every register, rather
-/// than `sysret`, which takes `rip` and `rflags` from `rcx` and `r11`.
+/// `RESTORE_ALL` or `REWRITTEN` for a system call whose frame something
+/// has rewritten and which must therefore go back with `iretq`, every
+/// register, rather than `sysret`, which takes `rip` and `rflags` from
+/// `rcx` and `r11`.
 #[repr(C)]
 pub struct Frame {
     pub r15: u64,
@@ -225,9 +226,14 @@ pub struct Frame {
 /// `error` in a frame the system call stub built. No error code the
 /// processor pushes is anywhere near this: they are thirty-two bits.
 pub const FROM_SYSCALL: u64 = u64::MAX;
-/// A system call's frame that has been rewritten, and goes back with
-/// `iretq`. See `Frame`.
+/// A system call's frame whose `rip`, `rsp` or flags `SetThreadContext`
+/// rewrote: it goes back with `iretq`, and the call's answer still goes
+/// in `rax`. See `Frame`.
 pub const RESTORE_ALL: u64 = u64::MAX - 1;
+/// A system call's frame whose general registers `SetThreadContext`
+/// rewrote: back with `iretq` too, and the registers as written - the
+/// call's answer is not put in `rax` over the program's choice.
+pub const REWRITTEN: u64 = u64::MAX - 2;
 
 /// How big the frame is, and so how far below the landing stack's top
 /// it starts.
@@ -238,7 +244,7 @@ const _: () = assert!(FRAME_SIZE == 21 * 8);
 impl Frame {
     /// Whether the system call stub built this one.
     pub fn from_syscall(&self) -> bool {
-        self.error == FROM_SYSCALL || self.error == RESTORE_ALL
+        self.error == FROM_SYSCALL || self.error == RESTORE_ALL || self.error == REWRITTEN
     }
 
     /// The sixteen general registers in the processor's own numbering -
