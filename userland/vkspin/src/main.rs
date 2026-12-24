@@ -477,7 +477,9 @@ pub extern "win64" fn start() -> ! {
             image_type: vk::ImageType::TYPE_2D, format: vk::Format::R8G8B8A8_UNORM,
             extent: vk::Extent3D { width: SIDE, height: SIDE, depth: 1 },
             mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::TYPE_1,
-            tiling: vk::ImageTiling::OPTIMAL,
+            // Linear: this program reads the texture's memory back to check the
+            // copy, and only a linear image's memory has a defined layout.
+            tiling: vk::ImageTiling::LINEAR,
             usage: vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
             sharing_mode: vk::SharingMode::EXCLUSIVE, initial_layout: vk::ImageLayout::UNDEFINED,
             ..Default::default() }, null, &mut texture), 40, b"vkCreateImage");
