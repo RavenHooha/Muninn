@@ -24,6 +24,9 @@
 //!   somewhere else entirely when the call returns;
 //! - suspend counts to Windows' limit and back, a thread suspending
 //!   itself, a context read from one's own thread;
+//! - a thread that registers itself as a collector's threads do - by
+//!   duplicating its own `GetCurrentThread()` and handing the duplicate
+//!   over - is the thread that handle suspends, not whoever uses it;
 //! - and eight threads, some on other cores, stopped together and their
 //!   stacks scanned a thousand times over, none of them ever moving
 //!   between the suspend and the resume.
@@ -63,6 +66,10 @@ unsafe extern "system" {
     ) -> i32;
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentThread() -> Handle;
+    fn DuplicateHandle(
+        source_process: Handle, source: Handle, target_process: Handle, target: *mut Handle,
+        access: u32, inherit: i32, options: u32,
+    ) -> i32;
     fn ResumeThread(thread: Handle) -> u32;
     fn SuspendThread(thread: Handle) -> u32;
     fn GetThreadContext(thread: Handle, context: *mut u8) -> i32;
@@ -245,7 +252,7 @@ impl Block {
 }
 
 const GC_THREADS: usize = 8;
-static mut BLOCKS: [Block; 5 + GC_THREADS] = [const { Block::empty() }; 5 + GC_THREADS];
+static mut BLOCKS: [Block; 6 + GC_THREADS] = [const { Block::empty() }; 6 + GC_THREADS];
 
 fn block(i: usize) -> *mut Block {
     unsafe { (&raw mut BLOCKS[i]) as *mut Block }
@@ -578,6 +585,45 @@ extern "win64" fn counter(b: u64) -> u32 {
         core::arch::asm!("mov {}, gs:[8]", out(reg) base);
         (*b).stack_base = base;
         count_body(b);
+    }
+    0
+}
+
+/// Registers itself the way Boehm's collector registers a thread -
+/// `DuplicateHandle` of its own pseudo-handle, left in the block for the
+/// thread that will stop the world - then counts like `counter`.
+extern "win64" fn registers(b: u64) -> u32 {
+    let b = b as *mut Block;
+    unsafe {
+        (*b).core = this_core() as u64;
+        let base: u64;
+        core::arch::asm!("mov {}, gs:[8]", out(reg) base);
+        (*b).stack_base = base;
+        let mut own: Handle = core::ptr::null_mut();
+        const DUPLICATE_SAME_ACCESS: u32 = 2;
+        if DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut own,
+                           0, 0, DUPLICATE_SAME_ACCESS) == 0 {
+            own = core::ptr::null_mut();
+        }
+        (&raw mut (*b).answer).write_volatile(own as u64);
+        count_body(b);
+    }
+    0
+}
+
+static WATCHED: AtomicU64 = AtomicU64::new(0);
+
+/// Ends the process with a code if the thread it watches does not come
+/// back from a call in ten seconds - which is how a thread that has
+/// suspended itself by mistake can still be reported, rather than
+/// leaving the program hung.
+extern "win64" fn watchdog(_: u64) -> u32 {
+    let began = unsafe { GetTickCount() };
+    while WATCHED.load(Ordering::Acquire) == 0 {
+        unsafe { Sleep(10) };
+        if unsafe { GetTickCount() }.wrapping_sub(began) > 10_000 {
+            fail(b"SuspendThread through another thread's own duplicated handle never came back - it suspended the caller", 130);
+        }
     }
     0
 }
@@ -1038,6 +1084,64 @@ unsafe extern "win64" fn own_context(_context: *mut u8, _after: *mut u64) {
         "ret",
         get = sym GetThreadContext,
     )
+}
+
+/// A collector's stop-the-world, on the handles the threads gave it: each
+/// a duplicate of the thread's own `GetCurrentThread()`. The duplicate
+/// must name the thread that made it. kernel32 handed the pseudo-handle
+/// back unchanged, so every registered thread's handle was -2, and
+/// IL2CPP's collector, suspending "another thread", suspended itself and
+/// never woke - Monsters & Memories' main thread, for good.
+fn a_collectors_own_handles() {
+    let b = block(5 + GC_THREADS);
+    let created = spawn(registers, b as u64, 0);
+    wait_for(unsafe { &raw const (*b).ready }, b"the registering thread never started", 131);
+    let own = read(unsafe { &raw const (*b).answer }) as Handle;
+    if own.is_null() || own as isize == -2 || own as isize == -1 {
+        hex(b"  handle ", own as u64);
+        fail(b"DuplicateHandle of GetCurrentThread() did not give a handle of its own", 132);
+    }
+    let dog = spawn(watchdog, 0, 0);
+    let was = unsafe { SuspendThread(own) };
+    WATCHED.store(1, Ordering::Release);
+    if was != 0 {
+        fail(b"SuspendThread through a duplicated handle did not report zero", 133);
+    }
+    let frozen = read(unsafe { &raw const (*b).counter });
+    unsafe { Sleep(20) };
+    if read(unsafe { &raw const (*b).counter }) != frozen {
+        fail(b"the thread a duplicated handle names kept running once suspended through it", 134);
+    }
+    let c = ctx();
+    get_context(own, c, CONTEXT_CONTROL | CONTEXT_INTEGER);
+    let (rsp, rip) = (get64(c, C_RSP), get64(c, C_RIP));
+    unsafe {
+        if rsp != (*b).rsp || rip < (*b).loop_start || rip >= (*b).loop_end {
+            hex(b"  rsp ", rsp);
+            hex(b"  rip ", rip);
+            fail(b"GetThreadContext through a duplicated handle did not read that thread", 135);
+        }
+    }
+    // One thread, two handles, one count.
+    unsafe {
+        if SuspendThread(created) != 1 || ResumeThread(own) != 2 || ResumeThread(created) != 1 {
+            fail(b"a thread's duplicated handle and CreateThread's did not share one suspend count", 136);
+        }
+    }
+    let began = unsafe { GetTickCount() };
+    while read(unsafe { &raw const (*b).counter }) == frozen {
+        unsafe { Sleep(1) };
+        if unsafe { GetTickCount() }.wrapping_sub(began) > 10_000 {
+            fail(b"the thread did not go on once resumed through its handles", 137);
+        }
+    }
+    unsafe {
+        WaitForSingleObject(dog, 5000);
+        CloseHandle(dog);
+        // Held to the end of the process, as the stop-the-world's are.
+        SuspendThread(created);
+    }
+    say(b"  a thread's own duplicated handle: suspends that thread, not the caller, on one count with CreateThread's\n");
 }
 
 fn own_thread() {
@@ -1626,6 +1730,7 @@ pub extern "win64" fn start() -> ! {
     asleep_in_a_call();
     counts();
     self_suspension();
+    a_collectors_own_handles();
     stop_the_world();
     arguments_are_the_calls_own();
     a_blocked_calls_registers();

@@ -292,4 +292,59 @@ mod tests {
         assert_eq!(st.next.rip, RET);
         assert_eq!(st.next.rsp, s.at(0x1000 / 8 + 1));
     }
+
+    /// The shim has no table, so a walk out of it reads up the stack.
+    /// The stack below a call into the shim held the program's earlier,
+    /// deeper calls, and their return addresses are still there, nearer
+    /// than the real one: the walk must take the word whose call went
+    /// into the shim - through an import slot, or a thunk - over a
+    /// nearer one whose call went somewhere else.
+    #[test]
+    fn a_scan_out_of_the_shim_takes_the_call_that_went_into_it() {
+        const SHIM: u64 = 0x8_0000_0000;
+        // One function, push rbx / sub rsp,0x20, long enough to hold
+        // the three calls below.
+        let mut im = Image::new();
+        im.info(0x400, 1, 0, 5, (0, 0), &[op(5, ALLOC_SMALL, 3), op(1, PUSH, RBX as u8)], None);
+        im.function(0x1000, 0x1100, 0x400);
+        im.code(0x1000, &[0x53, 0x48, 0x83, 0xEC, 0x20]);
+        // 0x1050: call 0x1200 (somewhere in the program) - returns to 0x1055.
+        im.code(0x1050, &[0xE8, 0xAB, 0x01, 0x00, 0x00]);
+        // 0x1080: call [rip+disp] through the slot at 0x3000 - returns to 0x1086.
+        let disp = (0x3000i32 - 0x1086).to_le_bytes();
+        im.code(0x1080, &[0xFF, 0x15, disp[0], disp[1], disp[2], disp[3]]);
+        im.code(0x3000, &(SHIM + 0x1234).to_le_bytes());
+        // 0x10A0: call 0x10C0, a thunk: jmp [rip+disp] through 0x3008.
+        im.code(0x10A0, &[0xE8, 0x1B, 0x00, 0x00, 0x00]);
+        let disp = (0x3008i32 - 0x10C6).to_le_bytes();
+        im.code(0x10C0, &[0xFF, 0x25, disp[0], disp[1], disp[2], disp[3]]);
+        im.code(0x3008, &(SHIM + 0x5678).to_le_bytes());
+
+        let walk = |words: &[u64]| {
+            // Zeros above, as far as a scan reads, so that it never runs
+            // on into whatever this process has next in memory.
+            let mut all = words.to_vec();
+            all.resize(1024, 0);
+            let s = Stack::new(&all);
+            let mut seen = Vec::new();
+            walk_images(
+                |at| (BASE..BASE + im.bytes.len() as u64).contains(&at)
+                    .then(|| (&im.bytes[..], im.table(), BASE)),
+                |at| (SHIM..SHIM + 0x10_0000).contains(&at),
+                Frame { rip: SHIM + 0x10, rsp: s.at(0), reg: [0; 16] },
+                1,
+                |n, f, how| if n == 1 { seen.push((f.rip, f.rsp - s.at(0), how)) },
+            );
+            seen
+        };
+        // Through the import slot, past a nearer stale return.
+        let got = walk(&[7, BASE + 0x1055, 9, BASE + 0x1086, 0, 0, 0, 0, 0, RET]);
+        assert_eq!(got, vec![(BASE + 0x1086, 4 * 8, Found::Crossed)]);
+        // Through the thunk.
+        let got = walk(&[BASE + 0x1055, BASE + 0x10A5, 0, 0, 0, 0, 0, RET]);
+        assert_eq!(got, vec![(BASE + 0x10A5, 2 * 8, Found::Crossed)]);
+        // Nothing went into the shim: the first plausible word, said so.
+        let got = walk(&[7, BASE + 0x1055, 0, 0, 0, 0, 0, RET]);
+        assert_eq!(got, vec![(BASE + 0x1055, 2 * 8, Found::Scanned)]);
+    }
 }

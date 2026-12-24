@@ -586,11 +586,19 @@ pub enum Found {
     /// return address on top of the stack. Exact, by the format's rule.
     Leaf,
     /// Found by reading up the stack from a frame that had no table at
-    /// all - the kernel32 shim's, which is compiled without one - for
-    /// the first word that returns into an image that has one, just
-    /// after a call instruction. Very likely right and not proven: the
-    /// registers the skipped frames saved are not restored, so frames
-    /// after this one that rely on a frame register may be off.
+    /// all - the kernel32 shim's, which is compiled without one - for a
+    /// word that returns into an image that has one, just after a call
+    /// that can be read as going into the stretch being crossed: through
+    /// an import slot that holds an address there, or to a thunk that
+    /// jumps through one. That is what a program's call into the shim
+    /// looks like, so this is very likely the caller; a stale return
+    /// address from an earlier call into the shim would look the same.
+    /// The registers the skipped frames saved are not restored.
+    Crossed,
+    /// The same, but no call before any word up the stack could be read
+    /// as going into the shim - a call through a register, say - so this
+    /// is merely the first word that returns just after a call. Not
+    /// proven.
     Scanned,
 }
 
@@ -611,8 +619,13 @@ const SCAN_WORDS: u64 = 512;
 /// scanning, once per stretch, and the frames that follow say so. A walk
 /// that stops is still a walk; this stops rather than invent a frame it
 /// cannot justify either way.
+///
+/// `crossing` says whether an address is in the table-less stretch - the
+/// shim - which is how a call found up the stack is confirmed as a call
+/// into it.
 pub fn walk_images<'a>(
     image_of: impl Fn(u64) -> Option<Image<'a>>,
+    crossing: impl Fn(u64) -> bool,
     start: Frame,
     limit: usize,
     mut visit: impl FnMut(usize, &Frame, Found),
@@ -638,7 +651,7 @@ pub fn walk_images<'a>(
                     None
                 }
             }
-            None => scan(&image_of, &frame).map(|f| (f, Found::Scanned)),
+            None => scan(&image_of, &crossing, &frame),
         };
         match next {
             Some((next, how)) => {
@@ -652,13 +665,24 @@ pub fn walk_images<'a>(
     depth
 }
 
-/// The first word up the stack from `frame` that is a return address
-/// into an image with a table: inside one of its functions, and just
-/// after something that decodes as a call.
-fn scan<'a>(image_of: &impl Fn(u64) -> Option<Image<'a>>, frame: &Frame) -> Option<Frame> {
+/// The first word up the stack from `frame` that returns into an image
+/// with a table just after a call into the stretch being crossed
+/// (`Found::Crossed`); failing that, the first that returns just after
+/// any call (`Found::Scanned`).
+///
+/// The confirmed kind is preferred because the unconfirmed kind is often
+/// wrong in a particular way: the stack below a program's call into the
+/// shim was used before by the program's own deeper calls, and their
+/// return addresses are still there, nearer than the real one.
+fn scan<'a>(
+    image_of: &impl Fn(u64) -> Option<Image<'a>>,
+    crossing: &impl Fn(u64) -> bool,
+    frame: &Frame,
+) -> Option<(Frame, Found)> {
+    let mut first: Option<Frame> = None;
     for i in 0..SCAN_WORDS {
-        let at = frame.rsp.checked_add(i * 8)?;
-        let Some(word) = read_user(at) else { return None };
+        let Some(at) = frame.rsp.checked_add(i * 8) else { break };
+        let Some(word) = read_user(at) else { break };
         let Some((image, table, base)) = image_of(word) else { continue };
         let rva = word.wrapping_sub(base) as u32;
         if function_for(image, table, rva).is_none() {
@@ -670,9 +694,56 @@ fn scan<'a>(image_of: &impl Fn(u64) -> Option<Image<'a>>, frame: &Frame) -> Opti
         let mut next = *frame;
         next.rip = word;
         next.rsp = at + 8;
-        return Some(next);
+        if calls_into(image, base, rva as usize, crossing) {
+            return Some((next, Found::Crossed));
+        }
+        first.get_or_insert(next);
     }
-    None
+    first.map(|f| (f, Found::Scanned))
+}
+
+/// Whether the call that returns to `rva` can be read as going into the
+/// stretch `crossing` describes: `call [rip+disp32]` through a slot that
+/// holds an address there, which is how a program calls an import, or a
+/// direct call to a `jmp [rip+disp32]` thunk through such a slot, or a
+/// direct call straight there. The slots are the image's own words, so
+/// this reads nothing but the image.
+fn calls_into(image: &[u8], base: u64, rva: usize, crossing: &impl Fn(u64) -> bool) -> bool {
+    let word = |i: usize| -> Option<u64> {
+        image.get(i..i.checked_add(8)?).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    let disp = |i: usize| -> Option<i64> {
+        image.get(i..i.checked_add(4)?).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as i64)
+    };
+    // The slot a rip-relative operand ending at `end` names, and what it holds.
+    let through = |disp_at: usize, end: usize| -> Option<u64> {
+        let slot = usize::try_from(end as i64 + disp(disp_at)?).ok()?;
+        word(slot)
+    };
+    // call [rip+disp32]: FF 15, then the displacement.
+    if rva >= 6 && image.get(rva - 6) == Some(&0xFF) && image.get(rva - 5) == Some(&0x15) {
+        if let Some(target) = through(rva - 4, rva) {
+            if crossing(target) {
+                return true;
+            }
+        }
+    }
+    // call rel32: E8, then the displacement - straight there, or to a
+    // thunk that jumps on through a slot (with or without a REX prefix).
+    if rva >= 5 && image.get(rva - 5) == Some(&0xE8) {
+        let Some(rel) = disp(rva - 4) else { return false };
+        let Ok(to) = usize::try_from(rva as i64 + rel) else { return false };
+        if crossing(base.wrapping_add(to as u64)) {
+            return true;
+        }
+        let op = if image.get(to) == Some(&0x48) { to + 1 } else { to };
+        if image.get(op) == Some(&0xFF) && image.get(op + 1) == Some(&0x25) {
+            if let Some(target) = through(op + 2, op + 6) {
+                return crossing(target);
+            }
+        }
+    }
+    false
 }
 
 /// Whether the bytes just before `rva` decode as a call that would

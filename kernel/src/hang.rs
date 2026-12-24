@@ -36,6 +36,8 @@ pub struct Found {
     pub walked: usize,
     /// Threads inside a system call.
     pub in_calls: usize,
+    /// Threads held by a suspend count.
+    pub suspended: usize,
 }
 
 /// Reports on every thread of `p`, which must be live - held so by
@@ -75,6 +77,15 @@ fn describe(p: &Process, g: &crate::thread::Glimpse, hz_ms: u64, found: &mut Fou
     crate::serial_println!("");
     crate::serial_println!("  thread {} \"{}\": {}; {} ms on a core in all",
                         g.handle, g.name, state, g.ran_cycles / hz_ms);
+    // Said outright: a suspended thread's wait is not what holds it.
+    // Monsters & Memories' main thread read "waiting for the clock,
+    // which passed 314 ms ago" - it had suspended itself, and the clock
+    // was the call's own way out, long since due.
+    if g.suspended > 0 {
+        found.suspended += 1;
+        crate::serial_println!("    suspended, count {}: held off ring 3 until SuspendThread is undone",
+                            g.suspended);
+    }
     if g.waiting.is_some() {
         found.waiting += 1;
     }

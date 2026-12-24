@@ -3884,9 +3884,6 @@ pub unsafe fn unmap_view(at: u64, pages: u64) {
 pub unsafe fn report_unhandled(record: u64, context: u64) {
     const REC_CODE: u64 = 0;
     const REC_ADDRESS: u64 = 16;
-    const CTX_RAX: u64 = 0x78;
-    const CTX_RSP: u64 = 0x98;
-    const CTX_RIP: u64 = 0xF8;
 
     if !readable(record, 152) || !readable(context, crate::seh::CONTEXT_SIZE as u64) {
         crate::serial_println!("  an exception nobody caught, and no record of it");
@@ -3902,18 +3899,63 @@ pub unsafe fn report_unhandled(record: u64, context: u64) {
     crate::serial_println!("  nothing caught {:#010x}, raised at {:#x}", code, at);
 
     let Some(process) = crate::process::current() else { return };
+    let start = unsafe { frame_of_context(context) };
+    crate::serial_println!("  call stack");
+    let depth = crate::interrupts::print_stack(process, start, 32);
+    crate::interrupts::LAST_DEPTH.store(depth, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The registers a CONTEXT holds, as the frame a walk starts from.
+///
+/// # Safety
+/// `context` must have been checked readable for a whole CONTEXT.
+unsafe fn frame_of_context(context: u64) -> crate::unwind::Frame {
+    const CTX_RAX: u64 = 0x78;
+    const CTX_RSP: u64 = 0x98;
+    const CTX_RIP: u64 = 0xF8;
     let mut reg = [0u64; 16];
     unsafe {
         for (i, v) in reg.iter_mut().enumerate() {
             *v = ((context + CTX_RAX + i as u64 * 8) as *const u64).read_unaligned();
         }
+        crate::unwind::Frame {
+            rip: ((context + CTX_RIP) as *const u64).read_unaligned(),
+            rsp: ((context + CTX_RSP) as *const u64).read_unaligned(),
+            reg,
+        }
     }
-    let start = crate::unwind::Frame {
-        rip: unsafe { ((context + CTX_RIP) as *const u64).read_unaligned() },
-        rsp: unsafe { ((context + CTX_RSP) as *const u64).read_unaligned() },
-        reg,
-    };
-    crate::serial_println!("  call stack");
-    let depth = crate::interrupts::print_stack(process, start, 32);
-    crate::interrupts::LAST_DEPTH.store(depth, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many frames a first-chance report shows: enough to say which
+/// function raised it and from where, few enough that a program which
+/// throws on purpose does not fill the log.
+const FIRST_CHANCE_FRAMES: usize = 5;
+
+/// Logs an exception on its way into the program's handlers - the first
+/// chance, which is what a debugger on Windows would have shown - with
+/// the line the program's dispatcher wrote about it and a short call
+/// stack from where it happened. Most of these are caught, and caught on
+/// purpose; this is for the ones that are caught and should not have
+/// been raised, which otherwise leave no trace at all.
+///
+/// The dispatcher decides which to report (it counts them, per process)
+/// and says what they were; the stack is the kernel's to walk, because
+/// the images' tables and names are.
+///
+/// # Safety
+/// Called from a system call, with the raising process's tables active.
+pub unsafe fn report_first_chance(text: u64, context: u64) {
+    const MOST: u64 = 300;
+    let mut n = 0u64;
+    while n < MOST && readable(text + n, 1) && unsafe { ((text + n) as *const u8).read() } != 0 {
+        n += 1;
+    }
+    let line = unsafe { core::slice::from_raw_parts(text as *const u8, n as usize) };
+    crate::serial_println!("  kernel32: {}", core::str::from_utf8(line).unwrap_or("(not text)"));
+    if context == 0 || !readable(context, crate::seh::CONTEXT_SIZE as u64) {
+        return;
+    }
+    let Some(process) = crate::process::current() else { return };
+    let start = unsafe { frame_of_context(context) };
+    crate::interrupts::print_stack(process, start, FIRST_CHANCE_FRAMES);
 }

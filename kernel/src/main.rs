@@ -550,6 +550,11 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     check::record("one namespace for files", mounted > 0,
                   if mounted > 0 { "every volume mounted and listed through one layer" }
                   else { "nothing mounted" });
+    // Two threads saving the log at once - a shell typed at on the
+    // desktop and the autorun's watchdog - take turns rather than one
+    // finding the disk "busy" with the other's save.
+    check::record("boot log saves take turns", serial::saves_take_turns(),
+                  "a save asked for during another is left to it, which writes again");
 
     println!("");
     // The checks, or not. Every boot used to run all of them, which on
@@ -6740,8 +6745,11 @@ fn input_reached_while_a_file_is_written() {
 /// A program that stops answering, reported and stopped; a process that
 /// ends with its threads still running; and the rest of a thread's life.
 ///
-/// `HANGTEST.EXE` parks four threads four ways - an event nobody sets, a
-/// condition variable nobody wakes, a spin, a join - which is the shape
+/// `HANGTEST.EXE` parks five threads five ways - an event nobody sets, a
+/// condition variable nobody wakes, a spin, a spin it suspends, a join -
+/// the suspended one because a suspended thread looks asleep on whatever
+/// it last waited for, and Monsters & Memories' main thread, suspended
+/// by itself, was reported as waiting for the clock. That is the shape
 /// Direct3D's test program had on the laptop the boot it hung inside its
 /// libraries and left nothing to say where. The report has to find every
 /// thread, name what each is waiting for, and walk their stacks up out
@@ -6797,7 +6805,7 @@ fn stuck_programs(program: &str, reported: &'static str, stopped: &'static str,
             check::record(stopped, false, "it would not start");
         }
         Some(slot) => {
-            // Settled: four threads, three of them seen waiting.
+            // Settled: five threads, three of them seen waiting, one held.
             let began = time::cycles();
             let settled = loop {
                 let seen = crate::process::with_running(slot, |p| {
@@ -6805,9 +6813,10 @@ fn stuck_programs(program: &str, reported: &'static str, stopped: &'static str,
                     let waiting = threads.iter()
                         .filter(|g| g.waiting.is_some() || g.last_wait.is_some())
                         .count();
-                    (threads.len(), waiting)
+                    let held = threads.iter().any(|g| g.suspended > 0);
+                    (threads.len(), waiting, held)
                 });
-                if matches!(seen, Some((t, w)) if t >= 4 && w >= 3) {
+                if matches!(seen, Some((t, w, true)) if t >= 5 && w >= 3) {
                     break true;
                 }
                 if time::ms_since(began) > 10_000 {
@@ -6820,10 +6829,10 @@ fn stuck_programs(program: &str, reported: &'static str, stopped: &'static str,
             let found = crate::process::with_running(slot, crate::hang::report);
             serial_println!("  report: {:?}", found);
             match found {
-                Some(f) if settled && f.threads >= 4 && f.waiting >= 3 && f.in_calls >= 3
-                    && f.walked >= 3 =>
+                Some(f) if settled && f.threads >= 5 && f.waiting >= 3 && f.in_calls >= 3
+                    && f.walked >= 3 && f.suspended >= 1 =>
                     check::record(reported, true,
-                        "four threads, each wait named, each stack walked out of the shim"),
+                        "five threads, each wait named, each stack walked out of the shim, the suspended one said so"),
                 Some(_) if !settled =>
                     check::record(reported, false, "its threads never all started and waited"),
                 Some(_) => check::record(reported, false,

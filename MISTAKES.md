@@ -3283,3 +3283,51 @@ pattern is the verifier that shares the author's head, again: VKTEX now
 samples a cube with a direction that lands on a different texel unless
 it is divided, and the one-aspect copies are refused by name until they
 are done with the copy engine's remapping.
+
+## 2026-12-24 - a duplicate that meant "whoever asks", and a current directory with no drive
+
+Monsters & Memories hung for good with nothing on screen, and its log
+ended in a TypeInitializationException for System.Console. Both were
+answers the shim gave that no Windows gives.
+
+`DuplicateHandle` handed back every handle it did not recognise
+unchanged - right for nothing in particular, written when pipes and
+files were the only handles with anything to count. One of the things
+it passed through was -2, the pseudo-handle for "this thread". Its
+duplicate is meant to be a real handle to the thread that made it;
+-2 means whichever thread uses it. IL2CPP's Boehm collector registers
+every thread by duplicating its own pseudo-handle, and stops the world
+by suspending each registered thread through that handle. Every one
+was -2, so the main thread's first collection - an allocation inside
+`il2cpp_type_get_object`, called from UnityPlayer - suspended the main
+thread itself, inside `GC_stop_world`, and nothing would ever resume
+it. The hang report showed exactly that (a `suspend` call with "which"
+= me), and it took naming GameAssembly's frames against the libil2cpp
+and bdwgc sources to read it. The pattern is class 2's: a function that
+answers "same as before" for inputs it was never designed around is a
+contract silently broken for each of them.
+
+`GetCurrentDirectoryW` said `\`. Windows always names a current
+directory with its drive, and Mono's `Path.GetFullPath` reads the
+second character of it to see whether that is a drive letter; on a
+one-character string that is an IndexOutOfRangeException, thrown out of
+`File.Exists("/system/lib/liblog.so")`, which System.Console's static
+constructor calls to see whether it is on Android - and `File.Exists`
+catches IOException and its kin, not that. The code pages, which looked
+like the suspect, were fine: the narrow calls really do convert through
+437. The shim already called the volume `C:` in `GetFullPathName` and
+`GetLogicalDrives`; only this answer disagreed. The lesson: when one call
+spells a thing one way, every call that names the same thing must spell
+it the same way, or the program's own code finds the seam.
+
+Two smaller ones from the same boot. The hang report labelled every
+frame past the shim "after a scan", though they were unwound by their
+own tables; and the scan out of the shim took the first plausible
+return address, which can be a stale one from the program's earlier
+calls. It now prefers a word whose call goes into the shim, and says
+which it found. And forty "boot log could not be saved - the disk was
+busy" lines were true: a `poweroff` typed at another session was
+writing the 813 KB log at the same moment, and the save path had been
+written as though one thread saved at a time. Saves now take turns, the
+one under way writing again for any asked for meanwhile.
+

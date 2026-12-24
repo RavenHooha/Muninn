@@ -68,20 +68,128 @@ pub fn uptime_tenths() -> u64 {
     crate::time::cycles() / crate::time::ms(100).max(1)
 }
 
+/// Whether some thread is writing BOOT.LOG at this moment, and whether
+/// a save was asked for that the write under way does not cover.
+///
+/// Saves are made by more than one thread - the autorun's shell, a
+/// session typed at on the desktop, the desktop's own watchdog - and a
+/// save is the whole log, which on the stick is seconds of writing with
+/// the volume table held. A second save asked for meanwhile used to try
+/// for the lock and fail: in the boot of 2026-12-24 a `poweroff` typed
+/// at a desktop session began writing the 813 KB log just before the
+/// autorun's two-minute limit ran out on Monsters & Memories, and the
+/// autorun's saves of the hang report that followed - forty of them,
+/// twenty before the program was stopped and twenty after - all found
+/// the disk "busy". It was: with this log. Nothing was lost only because
+/// a later save happened to come along.
+///
+/// So a save asked for while one is under way is left to that one,
+/// which writes again, from a fresh copy of the log, when it finishes.
+/// One writer at a time, the latest log always last, and nobody waits.
+static SAVING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static AGAIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Asks for a save. True if this thread is now the one to write it;
+/// false if a write is under way and will do another pass for this.
+fn ask_to_save() -> bool {
+    use core::sync::atomic::Ordering;
+    AGAIN.store(true, Ordering::Release);
+    SAVING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+/// The writer's question after a pass: whether to make another. If not,
+/// it stops being the writer - and then looks once more, because a save
+/// asked for between the two found a writer that was about to leave.
+fn save_again() -> bool {
+    use core::sync::atomic::Ordering;
+    loop {
+        if AGAIN.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        SAVING.store(false, Ordering::Release);
+        if !AGAIN.load(Ordering::Acquire)
+            || SAVING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+        {
+            return false;
+        }
+    }
+}
+
 /// The transcript written to BOOT.LOG now, rather than at the end. For
 /// the moments after which the machine may not get to the end: a boot
 /// that froze with a GUI program on screen left a log that stopped at
 /// the checks, with the very part worth reading - what was typed, and
 /// what happened - never written.
+///
+/// If another thread is writing the log already, that thread writes it
+/// again when it is done, and this returns at once.
 pub fn save_now(why: &str) {
-    let text = log_text();
-    if text.is_empty() {
+    if !ask_to_save() {
+        crate::log_println!("  boot log save ({}) left to the save under way, which writes again after it", why);
         return;
     }
-    match crate::vfs::write("BOOT.LOG", text.as_bytes()) {
-        Some(_) => crate::log_println!("  boot log saved ({}): {} bytes", why, text.len()),
-        None => crate::log_println!("  boot log could not be saved ({})", why),
+    while save_again() {
+        let text = log_text();
+        if text.is_empty() {
+            continue;
+        }
+        match crate::vfs::write("BOOT.LOG", text.as_bytes()) {
+            Some(_) => crate::log_println!("  boot log saved ({}): {} bytes", why, text.len()),
+            None => crate::log_println!("  boot log could not be saved ({})", why),
+        }
     }
+}
+
+/// The log to BOOT.LOG now, through free locks only, said by a watchdog
+/// rather than a dying core - so it may be said again. Returns whether
+/// it was written, or left to a save already under way, which will
+/// write it: a watchdog that cannot wait on a lock a stuck program may
+/// hold can at least try again in a moment.
+pub fn last_words_now(why: &str) -> bool {
+    use core::sync::atomic::Ordering;
+    if !ask_to_save() {
+        crate::log_println!("  boot log save ({}) left to the save under way, which writes again after it", why);
+        return true;
+    }
+    while save_again() {
+        let text = match LOG.try_lock() {
+            Some(held) => held.clone().unwrap_or_default(),
+            None => {
+                // Still wanted: the next save writes it.
+                AGAIN.store(true, Ordering::Release);
+                SAVING.store(false, Ordering::Release);
+                return false;
+            }
+        };
+        match crate::vfs::write_if_free("BOOT.LOG", text.as_bytes()) {
+            Some(_) => crate::log_println!("  boot log saved ({}): {} bytes", why, text.len()),
+            None => {
+                crate::log_println!("  boot log could not be saved ({}) - the disk was busy", why);
+                AGAIN.store(true, Ordering::Release);
+                SAVING.store(false, Ordering::Release);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The turn-taking between savers, checked without a disk: with a save
+/// pretended to be under way, a watchdog's save must be left to it
+/// rather than tried, and the writer must then make exactly one more
+/// pass and stop being the writer.
+pub fn saves_take_turns() -> bool {
+    use core::sync::atomic::Ordering;
+    if SAVING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    AGAIN.store(false, Ordering::Release);
+    let left = last_words_now("a check that saves take turns - nothing is written");
+    let queued = left && AGAIN.load(Ordering::Acquire) && SAVING.load(Ordering::Acquire);
+    let one_more = save_again();
+    let then_none = !save_again();
+    let idle = !SAVING.load(Ordering::Acquire) && !AGAIN.load(Ordering::Acquire);
+    queued && one_more && then_none && idle
 }
 
 /// The log written to BOOT.LOG by a machine that is stopping - a panic or
@@ -91,27 +199,6 @@ pub fn save_now(why: &str) {
 /// ended before the freeze each time: the message saying why went to a
 /// console nobody could see, and nothing wrote it down. Once, and only
 /// through locks that are free; a failure here costs nothing more.
-/// The log to BOOT.LOG now, through free locks only, said by a watchdog
-/// rather than a dying core - so it may be said again. Returns whether
-/// it was written: a watchdog that cannot wait on a lock a stuck
-/// program may hold can at least try again in a moment.
-pub fn last_words_now(why: &str) -> bool {
-    let text = match LOG.try_lock() {
-        Some(held) => held.clone().unwrap_or_default(),
-        None => return false,
-    };
-    match crate::vfs::write_if_free("BOOT.LOG", text.as_bytes()) {
-        Some(_) => {
-            crate::log_println!("  boot log saved ({}): {} bytes", why, text.len());
-            true
-        }
-        None => {
-            crate::log_println!("  boot log could not be saved ({}) - the disk was busy", why);
-            false
-        }
-    }
-}
-
 pub fn last_words() {
     use core::sync::atomic::{AtomicBool, Ordering};
     static SAID: AtomicBool = AtomicBool::new(false);

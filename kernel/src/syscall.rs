@@ -1101,6 +1101,12 @@ fn serve(r: &mut Regs) {
                     unsafe { crate::user::report_unhandled(r.rsi, r.rdx) };
                     0
                 }
+                // A first chance the dispatcher chose to report: its line
+                // about it, and the context to walk the stack from.
+                3 => {
+                    unsafe { crate::user::report_first_chance(r.rsi, r.rdx) };
+                    0
+                }
                 _ => REFUSED,
             },
             None => REFUSED,

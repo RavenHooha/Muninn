@@ -1308,15 +1308,20 @@ pub unsafe extern "win64" fn GetEnvironmentVariableW(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetCurrentDirectoryW(size: u32, buffer: *mut u16) -> u32 {
-    // The root, which is the only current directory there is - see
-    // GetCurrentDirectoryA.
+    // The root, which is the only current directory there is, with its
+    // drive - see GetCurrentDirectoryA. It said `\` alone, which no
+    // Windows says.
+    let text = wanted_by_putty::CURRENT_DIRECTORY;
+    let n = text.len() as u32;
     unsafe {
-        if buffer.is_null() || size < 2 {
-            return 2;
+        if buffer.is_null() || size <= n {
+            return n + 1;
         }
-        buffer.write_unaligned(b'\\' as u16);
-        buffer.add(1).write_unaligned(0);
-        1
+        for (i, &b) in text.iter().enumerate() {
+            buffer.add(i).write_unaligned(b as u16);
+        }
+        buffer.add(n as usize).write_unaligned(0);
+        n
     }
 }
 
@@ -3102,6 +3107,25 @@ pub unsafe extern "win64" fn DuplicateHandle(
         if target.is_null() {
             return 0;
         }
+        // The pseudo-handle for "this thread" means whichever thread is
+        // asking; its duplicate is a real handle to the thread that made
+        // it, which another thread can then suspend, read or wait on.
+        // That is the whole reason a program duplicates it: a garbage
+        // collector registering a thread keeps the duplicate, and its
+        // stop-the-world later suspends each registered thread through
+        // it. Handed back unchanged, every thread's "own handle" was -2,
+        // and the collector's SuspendThread on another thread suspended
+        // the collector itself - IL2CPP's Boehm collector did exactly
+        // that in Monsters & Memories and never woke.
+        //
+        // The pseudo-handle for this process stays as it is: it means
+        // this process to every call that takes one, which is what a
+        // duplicate of it means too, and a process handle cannot leave
+        // the process here.
+        if source as isize == -2 {
+            *target = thread_handle(GetCurrentThreadId() as u64 - 1);
+            return 1;
+        }
         // An open file: a second entry in this process's table for the
         // same open, or ERROR_INVALID_HANDLE for a number this process
         // does not hold.
@@ -4344,6 +4368,221 @@ pub unsafe extern "win64" fn __C_specific_handler(
     }
 }
 
+// ---- first chances ----------------------------------------------------------
+
+/// How many exceptions this process has raised. The first
+/// `FIRST_CHANCES_LOGGED` are each logged with a short stack; after
+/// that, only the count, at each power of two.
+static FIRST_CHANCES: AtomicU32 = AtomicU32::new(0);
+const FIRST_CHANCES_LOGGED: u32 = 32;
+
+/// A line being written, cut short rather than overrun.
+struct Text {
+    buf: [u8; 300],
+    n: usize,
+}
+
+impl core::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &b in s.as_bytes() {
+            if self.n + 1 < self.buf.len() {
+                self.buf[self.n] = b;
+                self.n += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `len` bytes at `at` can be read without faulting: both ends
+/// committed and neither no-access nor a guard page. The dispatcher must
+/// not fault while describing a fault.
+fn can_read(at: u64, len: u64) -> bool {
+    if at < 0x1_0000 || len == 0 {
+        return false;
+    }
+    let Some(last) = at.checked_add(len - 1) else { return false };
+    for probe in [at, last] {
+        let mut info = [0u64; 6];
+        if unsafe { mem::VirtualQuery(probe as *const c_void, info.as_mut_ptr() as *mut c_void, 48) } == 0 {
+            return false;
+        }
+        // State at 32, Protect at 36.
+        let (state, protect) = (info[4] as u32, (info[4] >> 32) as u32);
+        const MEM_COMMIT: u32 = 0x1000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_GUARD: u32 = 0x100;
+        if state != MEM_COMMIT || protect == 0 || protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn peek_u64(at: u64) -> Option<u64> {
+    can_read(at, 8).then(|| unsafe { (at as *const u64).read_unaligned() })
+}
+
+fn peek_i32(at: u64) -> Option<i32> {
+    can_read(at, 4).then(|| unsafe { (at as *const i32).read_unaligned() })
+}
+
+/// A NUL-terminated name in memory, if every byte up to the NUL is
+/// printable and readable; at most `most` bytes of it.
+fn peek_name(at: u64, out: &mut Text, most: usize) -> bool {
+    use core::fmt::Write;
+    for i in 0..most as u64 {
+        if !can_read(at + i, 1) {
+            return false;
+        }
+        let b = unsafe { ((at + i) as *const u8).read() };
+        if b == 0 {
+            return i > 0;
+        }
+        if !(0x20..0x7F).contains(&b) {
+            return false;
+        }
+        let _ = out.write_char(b as char);
+    }
+    true
+}
+
+/// The thrown C++ type's decorated name, `.?AVname@scope@@`, as
+/// `scope::name`; anything else as it is.
+fn undecorated(name: &[u8], out: &mut Text) {
+    use core::fmt::Write;
+    let plain = (name.starts_with(b".?AV") || name.starts_with(b".?AU")) && name.ends_with(b"@@");
+    if !plain {
+        let _ = out.write_str(core::str::from_utf8(name).unwrap_or("?"));
+        return;
+    }
+    let inner = &name[4..name.len() - 2];
+    let mut first = true;
+    for part in inner.rsplit(|&b| b == b'@') {
+        if !first {
+            let _ = out.write_str("::");
+        }
+        let _ = out.write_str(core::str::from_utf8(part).unwrap_or("?"));
+        first = false;
+    }
+}
+
+/// What a C++ exception (0xE06D7363) threw: the first entry of its
+/// ThrowInfo's catchable-type array, which is the type as thrown. On
+/// x64 the record's four parameters are the magic number, the thrown
+/// object, the ThrowInfo and the image base its offsets are from. For
+/// IL2CPP's wrapper the managed exception inside it is named too, with
+/// its message - which is what the C++ type alone hides.
+fn describe_cxx(record: *const u8, out: &mut Text) {
+    use core::fmt::Write;
+    let param = |i: usize| unsafe { (record.add(REC_PARAMS + 8 * i) as *const u64).read_unaligned() };
+    let count = unsafe { (record.add(REC_COUNT) as *const u32).read_unaligned() };
+    if count < 4 {
+        return;
+    }
+    let (object, throw_info, mut base) = (param(1), param(2), param(3));
+    if base == 0 {
+        base = unsafe { call(SYS_MODULE, throw_info, 0, 0) };
+    }
+    if base == 0 || throw_info == 0 {
+        return;
+    }
+    let at = |rva: i32| base.wrapping_add(rva as i64 as u64);
+    let Some(types) = peek_i32(throw_info + 12).map(at) else { return };
+    if peek_i32(types).unwrap_or(0) < 1 {
+        return;
+    }
+    let Some(first) = peek_i32(types + 4).map(at) else { return };
+    let Some(descriptor) = peek_i32(first + 4).map(at) else { return };
+    let mut raw = Text { buf: [0; 300], n: 0 };
+    if !peek_name(descriptor + 16, &mut raw, 120) {
+        return;
+    }
+    let name = &raw.buf[..raw.n];
+    let _ = out.write_str(", thrown as ");
+    undecorated(name, out);
+    if name != b".?AUIl2CppExceptionWrapper@@" && name != b".?AVIl2CppExceptionWrapper@@" {
+        return;
+    }
+    // Il2CppExceptionWrapper { Il2CppException* ex }; the exception's
+    // class at its start, the class's name and namespace at 16 and 24;
+    // the message, a string, at 24 into the exception.
+    let Some(exception) = peek_u64(object) else { return };
+    let Some(class) = peek_u64(exception) else { return };
+    let (Some(name), Some(space)) = (peek_u64(class + 16), peek_u64(class + 24)) else { return };
+    let _ = out.write_str(": ");
+    let mut managed = Text { buf: [0; 300], n: 0 };
+    if peek_name(space, &mut managed, 100) {
+        let _ = managed.write_char('.');
+    }
+    if !peek_name(name, &mut managed, 100) {
+        return;
+    }
+    let _ = out.write_str(core::str::from_utf8(&managed.buf[..managed.n]).unwrap_or("?"));
+    // System.String: its length at 16, its UTF-16 at 20.
+    let Some(message) = peek_u64(exception + 24) else { return };
+    let Some(length) = peek_i32(message + 16) else { return };
+    if message == 0 || length <= 0 || !can_read(message + 20, length as u64 * 2) {
+        return;
+    }
+    let _ = out.write_str(" \"");
+    for i in 0..(length as u64).min(100) {
+        let u = unsafe { ((message + 20 + 2 * i) as *const u16).read_unaligned() };
+        let _ = out.write_char(char::from_u32(u as u32).filter(|c| !c.is_control()).unwrap_or('?'));
+    }
+    if length > 100 {
+        let _ = out.write_str("...");
+    }
+    let _ = out.write_char('"');
+}
+
+/// Logs an exception on its way to the program's handlers, as a debugger
+/// on Windows would show it: the first `FIRST_CHANCES_LOGGED` of a
+/// process with a short call stack, then a running count. Most are
+/// caught - many on purpose - and that is the point: an exception that
+/// is caught and turned into a failure somewhere else (a type
+/// initializer, say) otherwise leaves no trace of where it began.
+///
+/// Leaves the last error as it found it: the program's handlers may
+/// read it.
+unsafe fn first_chance(record: *const u8, context: *const u8) {
+    use core::fmt::Write;
+    let k = FIRST_CHANCES.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut line = Text { buf: [0; 300], n: 0 };
+    if k > FIRST_CHANCES_LOGGED {
+        if k.is_power_of_two() {
+            let _ = write!(line, "{} first-chance exceptions so far", k);
+            unsafe { call(SYS_HANDLER, 3, line.buf.as_ptr() as u64, 0) };
+        }
+        return;
+    }
+    let error = GetLastError();
+    let (code, address) = unsafe {
+        (
+            (record.add(REC_CODE) as *const u32).read_unaligned(),
+            (record.add(REC_ADDRESS) as *const u64).read_unaligned(),
+        )
+    };
+    let _ = write!(line, "first-chance exception {} of {}: {:#010x} at {:#x}", k, FIRST_CHANCES_LOGGED, code, address);
+    const CXX: u32 = 0xE06D_7363;
+    const ACCESS_VIOLATION: u32 = 0xC000_0005;
+    if code == CXX {
+        describe_cxx(record, &mut line);
+    } else if code == ACCESS_VIOLATION {
+        let count = unsafe { (record.add(REC_COUNT) as *const u32).read_unaligned() };
+        if count >= 2 {
+            let p = |i: usize| unsafe { (record.add(REC_PARAMS + 8 * i) as *const u64).read_unaligned() };
+            let how = match p(0) { 0 => "reading", 1 => "writing", 8 => "executing", _ => "touching" };
+            let _ = write!(line, ", {} {:#x}", how, p(1));
+        }
+    }
+    if k == FIRST_CHANCES_LOGGED {
+        let _ = line.write_str(" - later ones are counted, not logged");
+    }
+    unsafe { call(SYS_HANDLER, 3, line.buf.as_ptr() as u64, context as u64) };
+    set_error(error);
+}
+
 /// Where the kernel sends a program that has faulted.
 ///
 /// Walks the program's own frames looking for something that wants the
@@ -4362,6 +4601,9 @@ pub unsafe extern "win64" fn __C_specific_handler(
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn muninn_dispatch(record: *mut u8, context: *mut u8) -> ! {
     unsafe {
+        // Said in the log first, as a debugger would be told before any
+        // handler runs.
+        first_chance(record, context);
         // The vectored handlers first, as on Windows: before any frame.
         if vectored(record, context) {
             call(SYS_HANDLER, 1, 0, 0);

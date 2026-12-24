@@ -49,6 +49,11 @@ unsafe extern "system" {
     fn GetTempPathW(room: u32, into: *mut u16) -> u32;
     fn GetWindowsDirectoryA(into: *mut u8, room: u32) -> u32;
     fn GetWindowsDirectoryW(into: *mut u16, room: u32) -> u32;
+    fn GetCurrentDirectoryA(room: u32, into: *mut u8) -> u32;
+    fn GetCurrentDirectoryW(room: u32, into: *mut u16) -> u32;
+    fn GetFullPathNameW(name: *const u16, room: u32, into: *mut u16, part: *mut *mut u16) -> u32;
+    fn DuplicateHandle(source_process: Handle, source: Handle, target_process: Handle,
+                       target: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
     fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32;
     fn ExpandEnvironmentStringsW(src: *const u16, dst: *mut u16, room: u32) -> u32;
     fn GetComputerNameW(into: *mut u16, size: *mut u32) -> i32;
@@ -462,6 +467,33 @@ fn small_things() {
         let m = GetWindowsDirectoryW(t.as_mut_ptr(), 128);
         check(n == m && n > 0 && (0..n as usize).all(|i| t[i] == narrow[i] as u16),
               b"GetWindowsDirectoryW says what GetWindowsDirectoryA says");
+
+        // Windows always names the current directory with its drive, and
+        // Mono's Path.GetFullPath reads its second character to see
+        // whether that is a drive letter: `\` alone threw
+        // IndexOutOfRangeException out of System.Console's constructor.
+        let n = GetCurrentDirectoryW(128, t.as_mut_ptr());
+        check_val(n == 3 && wide_eq(t.as_ptr(), "C:\\"),
+                  b"GetCurrentDirectoryW is the root with its drive, C:\\", n as u64);
+        check(GetCurrentDirectoryW(3, other.as_mut_ptr()) == 4,
+              b"  too little room says how much it takes, the NUL included");
+        let m = GetFullPathNameW(w!(".").as_ptr(), 16, other.as_mut_ptr(), core::ptr::null_mut());
+        check(m == n && other[..4] == t[..4], b"  and is what GetFullPathNameW says \".\" is");
+        let mut narrow = [0u8; 16];
+        check(GetCurrentDirectoryA(16, narrow.as_mut_ptr()) == 3 && narrow[..4] == *b"C:\\\0",
+              b"GetCurrentDirectoryA says the same");
+
+        // The duplicate of "this thread" is a handle to the thread that
+        // made it - not the pseudo-handle again, which would mean
+        // whichever thread later used it.
+        let mut mine: Handle = core::ptr::null_mut();
+        let made = DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                                   &mut mine, 0, 0, 2);
+        let mut code = 0u32;
+        check_val(made == 1 && mine as isize != -2 && !mine.is_null()
+                      && GetExitCodeThread(mine, &mut code) == 1 && code == 259,
+                  b"DuplicateHandle of GetCurrentThread() is a real handle to this running thread",
+                  mine as u64);
 
         SetEnvironmentVariableW(w!("MUNINNTEST").as_ptr(), w!("abc").as_ptr());
         let n = ExpandEnvironmentStringsW(w!("<%MUNINNTEST%|%NOSUCHVARIABLE%>").as_ptr(), t.as_mut_ptr(), 128);

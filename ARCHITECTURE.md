@@ -516,7 +516,11 @@ Three things about it are not obvious:
   program - Microsoft's or GCC's - works against them unchanged
   (`EHTEST.EXE`, `GCCTEST.EXE`). The shim has no function table of its
   own; a walk that meets its frames goes on from where the program
-  called in (`InFlight` in `main.rs`).
+  called in (`InFlight` in `main.rs`). Every exception is logged on its
+  way in - the first chance, as a debugger would see it - with a short
+  stack: the first 32 of a process, then a count. A C++ exception says
+  the type it threw, and IL2CPP's wrapper the managed exception and its
+  message inside it.
 
 ### The libraries
 
@@ -558,7 +562,10 @@ the kernel takes: UTF-8, rooted, `\` between the parts, nothing left to
 interpret. A `\\?\` path is taken as written and may run to 32 767
 UTF-16 units; any other is rewritten the way Windows rewrites it (`/`,
 `.`, `..`, the drive letter, trailing dots and spaces) and held to
-MAX_PATH. Names run to 255 units, in any script, stored by the FAT
+MAX_PATH. The current directory is the root, said as `C:\`, the
+drive `GetLogicalDrives` reports: Windows never names one without its
+drive, and code that takes it apart (Mono's `Path`) relies on that.
+Names run to 255 units, in any script, stored by the FAT
 driver as the UTF-16 a long-name record holds. The narrow calls widen
 through code page 437, which is what `GetACP` says, and are then the
 wide ones. A change to the Windows drive fails `ERROR_WRITE_PROTECT`.
@@ -735,7 +742,11 @@ its headline is how a gap survives.
 - **The shim's own frames are not described.** A walk from outside -
   a crash handler's - crosses them by the dispatcher's notes, or by
   scanning for a return address when there is no note, which recovers
-  no callee-saved registers. Windows' system libraries have tables.
+  no callee-saved registers. The kernel's walks (fault, hang and
+  first-chance reports) prefer a word whose call can be read as going
+  into the shim - through an import slot or a thunk - over a nearer one
+  left behind by the program's earlier calls, and say which they found.
+  Windows' system libraries have tables.
 - **`StretchDIBits` does not stretch.** It copies the overlapping part. A
   program scaling a small buffer up to a window gets a small picture.
 - **No mouse at all**, and no focus: every key goes to the first window

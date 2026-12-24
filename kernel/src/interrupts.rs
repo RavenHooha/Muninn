@@ -1073,16 +1073,22 @@ pub fn print_stack(process: &crate::process::Process, start: crate::unwind::Fram
     let mut scanned = false;
     crate::unwind::walk_images(
         |at| process.image_for(at),
+        |at| (crate::user::PE_SHIM..crate::user::HEAP).contains(&at),
         start,
         limit,
         |n, frame, how| {
+            // Every frame is undone by its function's own table except
+            // the one that steps over the shim, which has none; frames
+            // after that one are still undone by their tables, from a
+            // stack pointer the step found.
             let note = match how {
                 Found::Leaf => "  (a leaf)",
-                Found::Scanned => "  (found by scanning past the shim)",
-                _ if scanned => "  (after a scan)",
+                Found::Crossed => "  (the shim's caller: found up the stack, after a call into the shim)",
+                Found::Scanned => "  (found by scanning past the shim; no call into it seen there)",
+                _ if scanned => "  (unwound, past the shim)",
                 _ => "",
             };
-            scanned |= how == Found::Scanned;
+            scanned |= matches!(how, Found::Crossed | Found::Scanned);
             // Past the first frame every address is a return address.
             let place = if n == 0 {
                 process.place(frame.rip)

@@ -409,13 +409,22 @@ pub extern "win64" fn GlobalUnlock(_mem: Handle) -> i32 { 1 }
 
 // ---- places ----------------------------------------------------------
 //
-// One drive, rooted at `\`. There is no per-process current directory:
-// every path is resolved from the root, so the current directory is
-// the root and cannot be anything else yet.
+// One drive, rooted at `\` and called C:. There is no per-process
+// current directory: every path is resolved from the root, so the
+// current directory is the root and cannot be anything else yet.
+
+/// The root, spelled in full: `C:\`, the drive `GetLogicalDrives`
+/// reports and `GetFullPathName` puts in front of every path. Windows
+/// never answers a current directory without its drive, and code that
+/// takes one apart relies on that: Mono's `Path.GetFullPath` reads the
+/// second character of it to see whether it is a drive letter, and on
+/// `\`, one character long, threw IndexOutOfRangeException - out of
+/// `File.Exists`, which System.Console's static constructor calls.
+pub const CURRENT_DIRECTORY: &[u8] = b"C:\\";
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetCurrentDirectoryA(room: u32, into: *mut u8) -> u32 {
-    unsafe { answer_narrow(b"\\", into, room) }
+    unsafe { answer_narrow(CURRENT_DIRECTORY, into, room) }
 }
 
 unsafe fn is_root_narrow(path: *const u8) -> bool {

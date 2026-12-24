@@ -1,10 +1,11 @@
 //! A program that stops answering on purpose, and the lifecycle of
 //! threads and processes around it.
 //!
-//! `HANGTEST.EXE` (no argument, or `hang`) parks four threads in four
+//! `HANGTEST.EXE` (no argument, or `hang`) parks five threads in five
 //! different ways and never ends: one waiting for an event nobody will
 //! set, one asleep on a condition variable nobody will wake, one spinning
-//! in the program, and the main thread joining the first. That is the
+//! in the program, one spinning until the main thread suspends it, and
+//! the main thread joining the first. That is the
 //! shape of a program stuck inside a library, and it gives the kernel's
 //! hang report something with a known answer to describe - and the
 //! kernel's way of stopping a process something it has to stop whole.
@@ -181,7 +182,11 @@ fn hang() -> ! {
     let first = spawn(waits_for_an_event, 0);
     spawn(sleeps_on_a_condition, 0);
     spawn(spins, 0);
-    say(b"hangtest: an event, a condition variable, a spin, and a join - none will end\n");
+    let held = spawn(spins, 0);
+    if unsafe { SuspendThread(held) } != 0 {
+        fail(b"suspending a spinning thread did not report zero", 43);
+    }
+    say(b"hangtest: an event, a condition variable, a spin, a suspended spin and a join - none will end\n");
     unsafe { WaitForSingleObject(first, INFINITE) };
     fail(b"the join came back", 42);
 }
