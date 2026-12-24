@@ -95,6 +95,35 @@ pub fn ours() -> [u8; 4] {
     *OURS.lock()
 }
 
+/// What `SYS_NETINFO` answers: one fact about this machine's network as
+/// one word, for a program that wants to report it - Winsock's
+/// `getsockname`, the IP helper's adapter list.
+///
+/// 0 to 3 are the four addresses DHCP gave (ours, the gateway, the mask,
+/// the resolver), most significant byte first, as they have always been.
+/// 4 is the card's hardware address in the low six bytes, first byte
+/// most significant. 5 is the card itself: bit 0 when there is one, bit
+/// 1 when its link is up, and the MTU this stack uses in bits 16-31. A
+/// question this does not know is zero - nothing - rather than one of
+/// the answers it does know, which is what any number past 3 used to get.
+pub fn info(which: u64) -> u64 {
+    let word = |four: [u8; 4]| u32::from_be_bytes(four) as u64;
+    match which {
+        0 => word(ours()),
+        1 => word(*GATEWAY.lock()),
+        2 => word(*NETMASK.lock()),
+        3 => word(*RESOLVER.lock()),
+        4 => mac().iter().fold(0u64, |v, &b| v << 8 | b as u64),
+        5 => {
+            if !present() {
+                return 0;
+            }
+            1 | (link_up() as u64) << 1 | (MTU as u64) << 16
+        }
+        _ => 0,
+    }
+}
+
 /// Which hardware addresses we have seen, by protocol address.
 ///
 /// Small and fixed: this is a machine on one network talking to a
@@ -556,6 +585,17 @@ pub fn take_udp(port: u16, into: &mut [u8]) -> Option<([u8; 4], u16, usize)> {
     into[..n].copy_from_slice(&m.data[..n]);
     m.ready = false;
     Some((m.from, m.from_port, n))
+}
+
+/// How long the datagram waiting for a port is, without taking it - or
+/// None when nothing is waiting. A program asking whether a datagram
+/// socket is readable (`WSAPoll`, `FIONREAD`, a non-blocking `recv`)
+/// needs this, and before it there was no way to ask: a datagram socket
+/// always looked empty until something received from it.
+pub fn udp_waiting(port: u16) -> Option<usize> {
+    pump();
+    let mail = MAIL.lock();
+    mail.iter().find(|m| m.port == port && m.ready).map(|m| m.length)
 }
 
 fn handle_udp(from: [u8; 4], body: &[u8]) {

@@ -366,6 +366,77 @@ pub extern "system" fn RoSetErrorReportingFlags(_flags: u32) -> i32 {
     S_OK
 }
 
+// ---- the COM set, the WinRT buffer set, originating errors ----------
+//
+// Windows' API set schema sends `api-ms-win-core-com-l1-1-*` here, so a
+// library that imports COM through the set (DirectStorage does, for
+// `CoCreateGuid` and `CoCreateFreeThreadedMarshaler`) finds this library
+// rather than ole32. On Windows the implementations are combase's and
+// ole32 forwards; here they have always been ole32's, so these hand the
+// call to ole32 and the two libraries give one answer.
+
+#[link(name = "ole32", kind = "raw-dylib")]
+unsafe extern "system" {
+    #[link_name = "CoCreateGuid"]
+    fn ole32_CoCreateGuid(out: *mut c_void) -> i32;
+    #[link_name = "CoCreateFreeThreadedMarshaler"]
+    fn ole32_CoCreateFreeThreadedMarshaler(outer: *mut c_void, out: *mut *mut c_void) -> i32;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CoCreateGuid(out: *mut c_void) -> i32 {
+    unsafe { ole32_CoCreateGuid(out) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CoCreateFreeThreadedMarshaler(outer: *mut c_void, out: *mut *mut c_void) -> i32 {
+    unsafe { ole32_CoCreateFreeThreadedMarshaler(outer, out) }
+}
+
+const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+
+/// `RoGetBufferMarshaler`: the marshaler for the Windows Runtime's
+/// `IBuffer`, which moves a buffer's bytes between apartments and
+/// processes. There is no marshalling here - one apartment, no other
+/// process to talk to - so there is no marshaler to hand out: E_NOTIMPL
+/// with the out-pointer cleared. (On Windows this set is wintypes.dll's;
+/// there is no wintypes here, and kernel/src/apiset.rs sends it to this
+/// library with the rest of the Windows Runtime's core.)
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RoGetBufferMarshaler(out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { out.write_unaligned(core::ptr::null_mut()) };
+    E_NOTIMPL
+}
+
+/// `RoOriginateLanguageException` and its plainer neighbours: record an
+/// error so a debugger or `GetRestrictedErrorInfo` can find it, and say
+/// whether it was recorded. Nothing here keeps restricted error
+/// information - `GetRestrictedErrorInfo` always has none - so nothing
+/// was recorded and the answer is FALSE, which callers treat as "carry
+/// on with the plain HRESULT".
+#[unsafe(no_mangle)]
+pub extern "system" fn RoOriginateLanguageException(_error: i32, _message: Hstring, _exception: *mut c_void) -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn RoOriginateError(_error: i32, _message: Hstring) -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn RoOriginateErrorW(_error: i32, _length: u32, _message: *const u16) -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn RoTransformError(_old: i32, _new: i32, _message: Hstring) -> i32 {
+    0
+}
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {

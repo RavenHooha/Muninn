@@ -18,6 +18,15 @@ use core::ffi::c_void;
 
 mod textaddr;
 mod database;
+mod poll;
+mod scatter;
+
+// The shim names nothing in an import library, so its own calls are
+// bound by name.
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn muninn_iocp_forget(handle: *mut c_void);
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -99,6 +108,29 @@ fn nonblocking(s: usize) -> bool {
 
 fn set_nonblocking(s: usize, on: bool) {
     unsafe { (&raw mut NONBLOCKING as *mut bool).add(s & 0xFF).write(on) }
+}
+
+/// What each socket is, by slot as above: the kernel's readiness word
+/// says how many bytes wait and whether a connection is up, but not
+/// whether the socket is a stream, a datagram socket or a listener - and
+/// those answer "readable" and "writable" differently. Set where the
+/// socket is made or changes role, cleared when it is closed.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Unknown,
+    Stream,
+    Datagram,
+    Listening,
+}
+
+static mut KINDS: [Kind; 256] = [Kind::Unknown; 256];
+
+fn kind(s: usize) -> Kind {
+    unsafe { (&raw const KINDS as *const Kind).add(s & 0xFF).read() }
+}
+
+fn set_kind(s: usize, k: Kind) {
+    unsafe { (&raw mut KINDS as *mut Kind).add(s & 0xFF).write(k) }
 }
 
 // The calls this library is made of.
@@ -232,7 +264,13 @@ pub extern "win64" fn socket(family: i32, kind: i32, _protocol: i32) -> usize {
             failed(WSAENETDOWN);
             INVALID_SOCKET
         }
-        handle => handle as usize,
+        handle => {
+            // A slot is reused once its socket is closed, and a new
+            // socket starts blocking whatever the last one was.
+            set_nonblocking(handle as usize, false);
+            set_kind(handle as usize, if stream == 1 { Kind::Stream } else { Kind::Datagram });
+            handle as usize
+        }
     }
 }
 
@@ -285,7 +323,10 @@ pub unsafe extern "win64" fn bind(s: usize, name: *const c_void, length: i32) ->
 pub extern "win64" fn listen(s: usize, _backlog: i32) -> i32 {
     match unsafe { call(SYS_LISTEN, s as u64, 0, 0) } {
         REFUSED => failed(WSAEINVAL),
-        _ => 0,
+        _ => {
+            set_kind(s, Kind::Listening);
+            0
+        }
     }
 }
 
@@ -299,6 +340,10 @@ pub unsafe extern "win64" fn accept(
             INVALID_SOCKET
         }
         handle => {
+            // The new socket has the listening one's properties, as on
+            // Windows - its blocking mode among them.
+            set_nonblocking(handle as usize, nonblocking(s));
+            set_kind(handle as usize, Kind::Stream);
             // Who arrived, if they asked.
             if !address.is_null() && !length.is_null() && unsafe { *length } >= 16 {
                 unsafe {
@@ -372,6 +417,10 @@ pub extern "win64" fn recvfrom(
 #[unsafe(no_mangle)]
 pub extern "win64" fn closesocket(s: usize) -> i32 {
     unsafe { call(SYS_SHUT, s as u64, 0, 0) };
+    set_kind(s, Kind::Unknown);
+    // The slot's number will be another socket's; its association with
+    // a completion port, if it had one, ends here (kernel32's iocp.rs).
+    unsafe { muninn_iocp_forget(s as *mut c_void) };
     0
 }
 

@@ -677,9 +677,12 @@ unsafe fn seed_env() {
         if ENV_SEEDED.swap(1, Ordering::Relaxed) != 0 {
             return;
         }
-        let defaults: [&[u8]; 8] = [
+        // USERNAME is the name advapi32's GetUserName gives: the one
+        // user there is.
+        let defaults: [&[u8]; 9] = [
             b"SystemRoot=\\", b"windir=\\", b"TEMP=\\", b"TMP=\\",
             b"USERPROFILE=\\", b"HOMEDRIVE=C:", b"HOMEPATH=\\", b"PATH=\\",
+            b"USERNAME=muninn",
         ];
         for (i, text) in defaults.iter().enumerate() {
             put_env_ascii(i, text);
@@ -1299,16 +1302,18 @@ unsafe fn means_the_shim(name: *const u8) -> bool {
             lower[i] = name.add(bare_start + i).read().to_ascii_lowercase();
         }
         let bare = &lower[..m];
-        // The Windows Runtime's API sets are combase.dll's, not the
-        // shim's (the kernel's `stand_in_for` sends them there), so a
-        // name of one is a library like any other.
-        let winrt = bare.starts_with(b"api-ms-win-core-winrt-");
-        // The application model's runtime set is kernel32's on Windows
-        // too (appmodel.rs) - the C runtime loads it by this name to ask
-        // how `exit` should end the process.
-        bare.starts_with(b"kernel32") || bare.starts_with(b"ntdll")
-            || (bare.starts_with(b"api-ms-win-core") && !winrt) || bare.starts_with(b"kernelbase")
-            || bare.starts_with(b"api-ms-win-appmodel-runtime-")
+        // An API set is the shim's when the kernel's table says so - the
+        // same table the loader binds imports by (kernel/src/apiset.rs),
+        // so LoadLibrary and GetModuleHandle of a set name agree with
+        // where its imports went: the registry set is advapi32.dll, the
+        // COM set combase.dll, the thread-pool set this.
+        if bare.starts_with(b"api-") || bare.starts_with(b"ext-") {
+            let mut library = [0u8; 64];
+            let answer = call_four(SYS_LIBRARY, 8, name.add(bare_start) as u64, (n - bare_start) as u64,
+                                   library.as_mut_ptr() as u64);
+            return answer & 0xFF == 1;
+        }
+        bare.starts_with(b"kernel32") || bare.starts_with(b"ntdll") || bare.starts_with(b"kernelbase")
     }
 }
 

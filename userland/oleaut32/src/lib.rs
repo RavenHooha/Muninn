@@ -1042,6 +1042,88 @@ pub unsafe extern "system" fn SafeArrayCopy(sa: *mut SafeArray, out: *mut *mut S
     S_OK
 }
 
+// ---- error information -------------------------------------------------
+//
+// Each thread has one slot for the last error object a COM call left
+// behind (`IErrorInfo`): `SetErrorInfo` puts one there - taking a
+// reference, and dropping the one it replaces - and `GetErrorInfo` takes
+// it out, handing the reference to the caller and leaving the slot
+// empty, which is how Windows documents the pair. The slot is a TLS
+// index of this library's own, made the first time either is called.
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn TlsAlloc() -> u32;
+    fn TlsGetValue(slot: u32) -> *mut c_void;
+    fn TlsSetValue(slot: u32, value: *mut c_void) -> i32;
+}
+
+static ERROR_SLOT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
+fn error_slot() -> Option<u32> {
+    use core::sync::atomic::Ordering;
+    let s = ERROR_SLOT.load(Ordering::Acquire);
+    if s != u32::MAX {
+        return Some(s);
+    }
+    let fresh = unsafe { TlsAlloc() };
+    if fresh == u32::MAX {
+        return None;
+    }
+    // Two threads racing here keep whichever slot landed first; the
+    // loser's index is simply never used.
+    match ERROR_SLOT.compare_exchange(u32::MAX, fresh, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(fresh),
+        Err(won) => Some(won),
+    }
+}
+
+// `add_ref` and `release` are the VARIANT code's, above.
+
+/// `GetErrorInfo` (#200): the thread's error object, or S_FALSE and
+/// NULL when there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetErrorInfo(reserved: u32, out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out.write_unaligned(core::ptr::null_mut()) };
+    if reserved != 0 {
+        return E_INVALIDARG;
+    }
+    let Some(slot) = error_slot() else { return E_OUTOFMEMORY };
+    let held = unsafe { TlsGetValue(slot) };
+    if held.is_null() {
+        return 1; // S_FALSE
+    }
+    unsafe {
+        TlsSetValue(slot, core::ptr::null_mut());
+        out.write_unaligned(held);
+    }
+    S_OK
+}
+
+/// `SetErrorInfo` (#201): replaces the thread's error object; NULL
+/// clears it.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SetErrorInfo(reserved: u32, info: *mut c_void) -> i32 {
+    if reserved != 0 {
+        return E_INVALIDARG;
+    }
+    let Some(slot) = error_slot() else { return E_OUTOFMEMORY };
+    unsafe {
+        if !info.is_null() {
+            add_ref(info);
+        }
+        let old = TlsGetValue(slot);
+        TlsSetValue(slot, info);
+        if !old.is_null() {
+            release(old);
+        }
+    }
+    S_OK
+}
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {

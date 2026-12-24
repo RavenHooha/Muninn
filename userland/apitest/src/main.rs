@@ -23,8 +23,11 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod appmodel;
+mod game;
+mod dbghelp;
 mod k32;
 mod libs;
+mod net;
 mod nls;
 mod user32;
 mod winsock_db;
@@ -187,6 +190,9 @@ pub extern "win64" fn start() -> ! {
     nls::run();
     appmodel::run();
     winsock_db::run();
+    game::run();
+    dbghelp::run();
+    net::run();
     let passed = PASSED.load(Ordering::Relaxed);
     let failed = FAILED.load(Ordering::Relaxed);
     if failed == 0 {

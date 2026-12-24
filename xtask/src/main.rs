@@ -284,6 +284,8 @@ fn build_programs(root: &Path) {
         ("shcore.dll", "userland/shcore"),
         ("secur32.dll", "userland/secur32"),
         ("combase.dll", "userland/combase"),
+        ("dbghelp.dll", "userland/dbghelp"),
+        ("psapi.dll", "userland/psapi"),
 
         ("dlluser.exe", "userland/dlluser"),
         ("threads.exe", "userland/threads"),
@@ -454,6 +456,8 @@ fn report_artifacts(root: &Path) {
         ("SHCORE.DLL", root.join("userland/shcore/target/x86_64-pc-windows-msvc/release/shcore.dll")),
         ("SECUR32.DLL", root.join("userland/secur32/target/x86_64-pc-windows-msvc/release/secur32.dll")),
         ("COMBASE.DLL", root.join("userland/combase/target/x86_64-pc-windows-msvc/release/combase.dll")),
+        ("DBGHELP.DLL", root.join("userland/dbghelp/target/x86_64-pc-windows-msvc/release/dbghelp.dll")),
+        ("PSAPI.DLL", root.join("userland/psapi/target/x86_64-pc-windows-msvc/release/psapi.dll")),
 
         ("CRTTEST.EXE", root.join("userland/crttest/target/x86_64-pc-windows-msvc/release/crttest.exe")),
         ("DLLUSER.EXE", root.join("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe")),

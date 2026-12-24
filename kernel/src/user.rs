@@ -2231,8 +2231,8 @@ impl Library {
 /// `time` under another name - and where that matters it is a bug to be
 /// found rather than a reason to refuse to load.
 ///
-/// `api-ms-win-core-*` is the kernel32 split and is skipped entirely,
-/// the same way kernel32 is: those resolve against the shim.
+/// API sets whose functions are the shim's are skipped entirely, the
+/// same way kernel32 is (`is_the_shims`): those resolve against it.
 fn stand_in_for(lower: &str) -> Option<alloc::string::String> {
     let crt = lower.starts_with("ucrtbase")
         || lower.starts_with("api-ms-win-crt")
@@ -2248,23 +2248,25 @@ fn stand_in_for(lower: &str) -> Option<alloc::string::String> {
     if crt && !lower.starts_with("msvcrt") {
         return Some(alloc::string::String::from("msvcrt.dll"));
     }
-    // API sets that are not the kernel32 split, sent where Windows' own
-    // API set schema sends them. The Windows Runtime's core, string and
-    // error sets are combase.dll's (Unity imports HSTRINGs and
-    // `RoInitialize` through them), and shcore's scaling set is
-    // shcore.dll's. Checked before the `api-ms-win-core` rule in
-    // `gather_libraries_with` would hand them to the shim, which has
-    // none of these functions.
-    if lower.starts_with("api-ms-win-core-winrt-l1-")
-        || lower.starts_with("api-ms-win-core-winrt-string-l1-")
-        || lower.starts_with("api-ms-win-core-winrt-error-l1-")
-    {
-        return Some(alloc::string::String::from("combase.dll"));
-    }
-    if lower.starts_with("api-ms-win-shcore-scaling-l1-") {
-        return Some(alloc::string::String::from("shcore.dll"));
+    // An API set the shim does not answer for: the library that does,
+    // from Windows' own schema translated to this system's libraries
+    // (apiset.rs). The COM set is combase's, the registry set advapi32's,
+    // the WinRT sets combase's, shcore's scaling set shcore's.
+    if let Some(crate::apiset::Host::Library(name)) = crate::apiset::host(lower) {
+        return Some(alloc::string::String::from(name));
     }
     None
+}
+
+/// Whether a library name is answered by the shim rather than loaded:
+/// kernel32, kernelbase and ntdll themselves, and every API set whose
+/// functions are theirs (apiset.rs).
+pub fn is_the_shims(lower: &str) -> bool {
+    let bare = lower.rsplit(['\\', '/']).next().unwrap_or(lower);
+    bare.starts_with("kernel32")
+        || bare.starts_with("kernelbase")
+        || bare.starts_with("ntdll")
+        || crate::apiset::host(bare) == Some(crate::apiset::Host::Shim)
 }
 
 pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Library> {
@@ -2313,16 +2315,11 @@ pub fn gather_libraries_with(
         // `RtlNtStatusToDosError` have been in there from the start.
         // `__C_specific_handler` is the one that made it matter: the
         // compiler names ntdll for it in every `__try` it emits.
-        // Except the `api-ms-win-core` sets that belong to a library of
-        // their own (the WinRT ones, combase's): `stand_in_for` names it.
-        // And the application model's runtime set, which Windows' own
-        // kernel32 exports (the shim's appmodel.rs).
-        if (lower.starts_with("kernel32")
-            || lower.starts_with("ntdll")
-            || lower.starts_with("api-ms-win-core")
-            || lower.starts_with("api-ms-win-appmodel-runtime-"))
-            && stand_in_for(&lower).is_none()
-        {
+        // And every API set whose functions are the shim's - most of the
+        // `api-ms-win-core` sets, and the application model's runtime set
+        // (appmodel.rs). The ones that belong to another library are
+        // loaded by that library's name: `stand_in_for` names it.
+        if is_the_shims(&lower) {
             continue;
         }
         // Which file to actually open, which is not always the name the

@@ -15,6 +15,8 @@
 #![allow(non_snake_case)]
 
 mod hash;
+mod etw;
+mod more;
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};

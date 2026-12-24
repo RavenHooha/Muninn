@@ -60,6 +60,7 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentThread() -> Handle;
     fn GetCurrentThreadId() -> u32;
+    fn SleepEx(ms: u32, alertable: i32) -> u32;
     fn SetThreadAffinityMask(thread: Handle, mask: usize) -> usize;
     fn OpenThread(access: u32, inherit: i32, id: u32) -> Handle;
     fn Thread32First(snapshot: Handle, entry: *mut c_void) -> i32;
@@ -420,6 +421,14 @@ fn once() {
 
 static mut BYTES: [u8; 256] = [0; 256];
 
+static TIMER_ROUTINE_ARG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static TIMER_ROUTINE_THREAD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+extern "system" fn timer_routine(argument: usize, _low: u32, _high: u32) {
+    TIMER_ROUTINE_ARG.store(argument, core::sync::atomic::Ordering::SeqCst);
+    TIMER_ROUTINE_THREAD.store(unsafe { GetCurrentThreadId() }, core::sync::atomic::Ordering::SeqCst);
+}
+
 extern "system" fn ends_itself(_param: *mut c_void) -> u32 {
     unsafe { FreeLibraryAndExitThread(GetModuleHandleA(b"kernel32.dll\0".as_ptr()), 7) }
 }
@@ -639,10 +648,19 @@ fn timers() {
         check(WaitForSingleObject(m, 2000) == 0 && WaitForSingleObject(m, 0) == 0,
               b"a manual-reset periodic timer fires and stays signalled");
         check(CancelWaitableTimer(m) == 1, b"CancelWaitableTimer");
-        set_last_error(0);
-        check(SetWaitableTimer(m, &due, 0, ends_itself as *const () as usize as *mut c_void, null, 0) == 0
-                  && last_error() == ERROR_NOT_SUPPORTED,
-              b"  a completion routine is refused: there are no APCs to run it, ERROR_NOT_SUPPORTED");
+        // A completion routine: queued to this thread when the timer
+        // fires, run at its next alertable wait with the argument.
+        TIMER_ROUTINE_ARG.store(0, core::sync::atomic::Ordering::SeqCst);
+        let soon = -100_000i64;
+        check(SetWaitableTimer(m, &soon, 0, timer_routine as *const () as usize as *mut c_void,
+                               0x77 as *mut c_void, 0) == 1,
+              b"SetWaitableTimer with a completion routine");
+        check(TIMER_ROUTINE_ARG.load(core::sync::atomic::Ordering::SeqCst) == 0,
+              b"  the routine has not run before the thread waits alertably");
+        let r = SleepEx(2000, 1);
+        check(r == 0xC0 && TIMER_ROUTINE_ARG.load(core::sync::atomic::Ordering::SeqCst) == 0x77
+                  && TIMER_ROUTINE_THREAD.load(core::sync::atomic::Ordering::SeqCst) == GetCurrentThreadId(),
+              b"  an alertable SleepEx runs it on this thread with its argument: WAIT_IO_COMPLETION");
         CloseHandle(t);
         CloseHandle(m);
     }

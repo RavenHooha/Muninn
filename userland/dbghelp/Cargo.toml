@@ -1,0 +1,15 @@
+[package]
+name = "dbghelplib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "dbghelp"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

@@ -47,6 +47,10 @@ mod nls;
 mod appmodel;
 mod heap;
 mod mem;
+mod apc;
+mod iocp;
+mod threadpool;
+mod wanted_by_game;
 use mem::heap_os;
 use mem::{heap_alloc, heap_free, HeapFree};
 use sync::*;
@@ -680,7 +684,9 @@ pub extern "win64" fn ReadFile(
             set_error(38);
             return 0;
         }
-        unsafe { wanted_by_unity::complete(ov, 0, n) };
+        // Through the completion-port hook: a handle associated with a
+        // port gets its packet (iocp.rs).
+        unsafe { iocp::complete(handle, ov, 0, n) };
     }
     1
 }
@@ -789,6 +795,13 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     if thread_of(handle).is_some() || h == u64::MAX || h == u64::MAX - 1 {
         return 1;
     }
+    // A completion port is closed here; anything else stops being
+    // associated with one, so a later handle with the same number does
+    // not inherit its port (iocp.rs).
+    if let Some(done) = iocp::close(handle) {
+        return done;
+    }
+    iocp::forget(handle);
     // A handle here is a small number with a mark in its high byte
     // saying what kind of thing it refers to, because there is no handle
     // table to look one up in. A mapping closed as though it were a file
@@ -2399,7 +2412,7 @@ pub unsafe extern "win64" fn WriteFile(
         // OVERLAPPED says so and its event is set.
         if ok != 0 && !ov.is_null() {
             let n = if written.is_null() { to_write } else { *written };
-            wanted_by_unity::complete(ov, 0, n as u64);
+            iocp::complete(handle, ov, 0, n as u64);
         }
         ok
     }
@@ -3049,11 +3062,6 @@ pub unsafe extern "win64" fn DuplicateHandle(
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetHandleInformation(_handle: Handle, _mask: u32, _flags: u32) -> i32 { 1 }
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn SleepEx(millis: u32, _alertable: i32) -> u32 {
-    Sleep(millis);
-    0
-}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn FormatMessageA(

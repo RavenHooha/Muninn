@@ -15,6 +15,8 @@ pub mod acpi;
 pub mod asn1;
 pub mod asus;
 pub mod aperture;
+pub mod apiset;
+mod apiset_table;
 pub mod apic;
 pub mod amd;
 pub mod aml;
@@ -7741,6 +7743,13 @@ fn what_a_unity_player_imports() {
     serial_println!("  ---- what a Unity player imports ----");
     const PROGRAM: &str = "APITEST.EXE";
     const NAME: &str = "what a Unity player imports answers as Windows does";
+    // The API set substitutions the game's libraries depend on, from the
+    // table the loader uses (apiset.rs) - checked here as well as through
+    // GetModuleHandle in the program, so a wrong table says so even when
+    // the program cannot start.
+    check::record("API set names go where Windows' schema sends them, translated to this system's libraries",
+                  crate::apiset::self_check(),
+                  "registry and eventing to advapi32, COM and WinRT to combase, threadpool and I/O to the shim, version to version.dll");
     if crate::vfs::read(PROGRAM).is_none() {
         check::absent(NAME, "APITEST.EXE is not on this disk");
         return;

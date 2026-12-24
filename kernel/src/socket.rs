@@ -308,19 +308,28 @@ pub fn recv(which: usize, into: &mut [u8], ms: u64) -> Option<usize> {
 /// What a socket has for its owner right now: bytes waiting, whether it
 /// is connected, whether the other end has finished. None for a handle
 /// that is not a live socket of this process.
+///
+/// For a datagram socket the bytes waiting are the length of the
+/// datagram its port is holding, which is what `FIONREAD` means there;
+/// it is never connected or finished in this sense, because a datagram
+/// socket has no connection to have.
 pub fn ready(which: usize) -> Option<(usize, bool, bool)> {
-    let (stream, link, owner) = {
+    let (stream, link, owner, port) = {
         let table = TABLE.lock();
         let s = table.get(which)?;
         if !s.used {
             return None;
         }
-        (s.stream, s.link, s.owner)
+        (s.stream, s.link, s.owner, s.port)
     };
     if owner != whose() {
         return None;
     }
-    if !stream || link == usize::MAX {
+    if !stream {
+        let waiting = if port == 0 { None } else { crate::net::udp_waiting(port) };
+        return Some((waiting.unwrap_or(0), false, false));
+    }
+    if link == usize::MAX {
         return Some((0, false, false));
     }
     Some(crate::net::tcp_ready(link))
