@@ -660,6 +660,33 @@ impl Xhci {
         while time::cycles() < until {
             core::hint::spin_loop();
         }
+        // Then for any USB 3 link still training. A port in Polling has
+        // found something on its wires and is negotiating with it; until
+        // that ends it reports nothing connected, so the scan that
+        // follows would pass it by and nothing looks again. The spec
+        // gives Polling 360 ms before it times out, and a stick that
+        // takes longer than the settle above was skipped this way on the
+        // laptop (2026-12-24): booted from, connected at SuperSpeed a
+        // moment later, never enumerated - so nothing mounted and the
+        // AUTORUN never ran. The wait ends as soon as no port is in
+        // Polling, so a machine with nothing training pays nothing.
+        let deadline = time::cycles() + time::ms(POLLING_WAIT_MS);
+        let mut waited = false;
+        while (1..=self.ports).any(|p| link_state(self.port_status(p)) == PLS_POLLING) {
+            if time::cycles() >= deadline {
+                let still: Vec<u8> = (1..=self.ports)
+                    .filter(|&p| link_state(self.port_status(p)) == PLS_POLLING)
+                    .collect();
+                crate::serial_println!("xhci: port(s) {:?} still training after {} ms - passed over for now",
+                             still, 220 + POLLING_WAIT_MS);
+                break;
+            }
+            waited = true;
+            core::hint::spin_loop();
+        }
+        if waited {
+            crate::serial_println!("xhci: waited for a USB 3 link to finish training");
+        }
     }
 
     /// Whether this controller switches port power at all.
@@ -1417,3 +1444,17 @@ const TRB_NORMAL: u32 = 1;
 const TRB_SETUP: u32 = 2;
 const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
+
+/// PORTSC's port link state, bits 8:5.
+fn link_state(portsc: u32) -> u32 {
+    (portsc >> 5) & 0xF
+}
+
+/// The link state of a USB 3 port that is training with a device it has
+/// detected (xHCI 1.2, table 5-27: PLS 7, Polling).
+const PLS_POLLING: u32 = 7;
+
+/// How much longer than the settle a training link is waited for: the
+/// Polling timeout (360 ms) and some room past it, since a link may go
+/// round once more before it lands.
+const POLLING_WAIT_MS: u64 = 800;
