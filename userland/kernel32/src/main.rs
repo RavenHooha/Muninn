@@ -1871,17 +1871,22 @@ pub unsafe extern "win64" fn CreateProcessA(
     // arranged. A shell pipeline is exactly this record: the first
     // program's output set to a pipe the second reads.
     //
-    // STARTUPINFOA puts the three handles at 56, 64 and 72, after a size,
-    // six pointers-and-numbers and the window fields. The flag at offset
-    // 44 says whether they mean anything; without it they are whatever
-    // the caller left on its stack.
+    // STARTUPINFOA on x64: cb at 0 (padded to 8), three pointers at 8, 16
+    // and 24, seven DWORDs from 32 (dwX .. dwFillAttribute), dwFlags at
+    // 60, two WORDs at 64 and 66, lpReserved2 at 72, then the three
+    // handles at 80, 88 and 96 - 104 bytes, the layout GetStartupInfoW
+    // writes. The flag says whether the handles mean anything; without it
+    // they are whatever the caller left on its stack. (This read 44 and
+    // 56/64/72 - a 32-bit-style layout - until 2026-12-23; nothing in
+    // the repository passes a STARTUPINFO, so only a third-party program
+    // asking for its handles would have seen it.)
     let mut standard = [0u64; 3];
     if !startup.is_null() {
         unsafe {
             const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
-            let flags = (startup as *const u8).add(44) as *const u32;
+            let flags = (startup as *const u8).add(60) as *const u32;
             if flags.read_unaligned() & STARTF_USESTDHANDLES != 0 {
-                for (i, at) in [56usize, 64, 72].into_iter().enumerate() {
+                for (i, at) in [80usize, 88, 96].into_iter().enumerate() {
                     let h = ((startup as *const u8).add(at) as *const u64).read_unaligned();
                     // Only a pipe travels. A file handle is this
                     // process's and means nothing in the child, and

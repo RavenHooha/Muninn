@@ -3004,3 +3004,12 @@ APITEST's `FreeLibraryAndExitThread(module, 7)` did, so it hid for as
 long as there were threads. `SYS_LEAVE` now takes the code and stores it
 where `SYS_STATUS` reads it. A value passed down to be recorded needs a
 check that reads it back, or nobody notices it never arrived.
+
+## 2026-12-23 - CreateProcessA read STARTUPINFO at 32-bit offsets
+
+The flag that says the standard handles are given was read at offset
+44 (dwYSize on x64) and the handles at 56, 64 and 72; on x64 they are
+at 60 and 80, 88, 96 - the layout GetStartupInfoW in the same file
+already wrote. No program in the repository passes a STARTUPINFO, so
+no test could see it; a third-party program that hands its child pipes
+through it got none. Found by the agent filling in Unity's imports.
