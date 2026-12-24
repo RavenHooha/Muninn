@@ -4742,6 +4742,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     catching_an_exception();
     catching_a_throw();
     catching_a_gcc_throw();
+    catching_with_microsoft_s_runtime();
     the_screen_shows_what_was_printed();
     the_boot_volume_takes_a_file();
     the_standard_library();
@@ -8111,6 +8112,71 @@ fn catching_a_gcc_throw() {
                                      "it faulted, which is what a wrong landing pad or register looks like"),
         other if (50..=59).contains(&other) => {
             serial_println!("  {} of the ten behaved", other - 50);
+            check::record(TITLE, false, "some of it was caught and some of it was not");
+        }
+        other => {
+            serial_println!("  it exited with {:#x}", other);
+            check::record(TITLE, false, "it ended in a way that says the throw went somewhere unexpected");
+        }
+    }
+}
+
+/// A C++ throw whose runtime is Microsoft's own, linked into a library.
+///
+/// The other Microsoft-compiler checks import `_CxxThrowException` and
+/// the frame handlers from the shim, whose versions run a catch block
+/// from inside the handler. A program built /MT carries Microsoft's: its
+/// `_CxxThrowException` asks `RtlPcToFileHeader` which image the thrown
+/// type is in, its `__CxxFrameHandler4` finds the catch and asks
+/// `RtlUnwindEx` for a consolidating unwind, and the catch block runs
+/// from inside `RtlRestoreContext` through `__CxxCallCatchBlock`. That is
+/// GameAssembly.dll, and its first managed exception went uncaught
+/// because `RtlPcToFileHeader` answered only for the program - so the
+/// runtime marked the throw as one it could not describe and passed over
+/// its own `catch (Il2CppExceptionWrapper&)`.
+///
+/// `EHTEST.EXE` and `EHDLL.DLL`, both /MT, run thirteen things, each of
+/// which also passes on Windows: by type past destructors, by base
+/// class, `catch (...)`, `throw;` to a frame further out, a throw inside
+/// a catch, callee-saved registers (XMM6 to XMM15 too) and a frame
+/// register kept across a catch, a catch behind a stack cookie, a fault
+/// and a `__finally` through the library's own `__C_specific_handler`,
+/// `longjmp`, a stack walk from inside a filter back to the raiser,
+/// `RtlPcToFileHeader` for a library, a back trace to the program, and a
+/// throw from the library caught by the program's own runtime.
+fn catching_with_microsoft_s_runtime() {
+    serial_println!("");
+    serial_println!("  ---- a C++ throw through Microsoft's own runtime ----");
+
+    const PROGRAM: &str = "EHTEST.EXE";
+    const TITLE: &str = "a statically linked C++ runtime catches its own throw";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(TITLE, "EHTEST.EXE is not on this disk");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(TITLE, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 10_000 {
+            check::record(TITLE, false, "it did not finish within ten seconds");
+            return;
+        }
+    }
+    match thread::status(slot) {
+        7 => check::record(TITLE, true,
+                           "thirteen of thirteen: by type, by base, catch (...), throw;, a throw in a catch, registers kept, a stack cookie, SEH, longjmp, a walk from a filter, RtlPcToFileHeader, a back trace, across the DLL"),
+        0xE06D_7363 => check::record(TITLE, false,
+                                     "the throw went all the way out - nothing caught it"),
+        0xC000_0409 => check::record(TITLE, false,
+                                     "the runtime gave up (a fast fail) - a stack cookie, or terminate()"),
+        0xC000_0005 => check::record(TITLE, false,
+                                     "it faulted, which is what a wrong frame or continuation looks like"),
+        other if (50..=62).contains(&other) => {
+            serial_println!("  {} of the thirteen behaved", other - 50);
             check::record(TITLE, false, "some of it was caught and some of it was not");
         }
         other => {

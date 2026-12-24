@@ -1680,9 +1680,9 @@ const CONTEXT_RSP: usize = 0x98;
 const CONTEXT_RIP: usize = 0xF8;
 
 /// Records up to `count` return addresses after skipping `skip`, from a
-/// context that starts at the caller's. Stops at the first frame the
-/// kernel cannot unwind - one in no image, which is the bottom - or one
-/// whose stack pointer does not move up. The hash is the sum of the
+/// context that starts at the caller's. Stops at the first frame that
+/// cannot be unwound - one in no image, or the bottom of the thread - or
+/// one whose stack pointer does not move up. The hash is the sum of the
 /// addresses, which is what Windows documents it as being for: telling
 /// equal traces apart quickly.
 unsafe extern "win64" fn back_trace(
@@ -1709,9 +1709,19 @@ unsafe extern "win64" fn back_trace(
                 got += 1;
             }
             walked += 1;
-            let mut out = [0u64; 5];
+            // What the kernel writes back (`Unwound`: seven words, the
+            // last of them read as an input and zero here).
+            let mut out = [0u64; 7];
             if call(SYS_UNWIND, context as u64, out.as_mut_ptr() as u64, 0) == REFUSED {
-                break;
+                // This library's own frames - a callback it made, the
+                // dispatcher - have no table, and are crossed the way
+                // `RtlVirtualUnwind` crosses them.
+                if !super::in_this_library(rip) || !super::step_through_shim(context) {
+                    break;
+                }
+                if (context.add(CONTEXT_RIP) as *const u64).read_unaligned() == 0 {
+                    break;
+                }
             }
             if (context.add(CONTEXT_RSP) as *const u64).read_unaligned() <= rsp {
                 break;

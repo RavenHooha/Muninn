@@ -379,6 +379,10 @@ fn build_programs(root: &Path) {
         "stltest.exe",
         Command::new("sh").arg(root.join("userland/stltest/build.sh")).current_dir(root),
     );
+    step(
+        "ehtest.exe",
+        Command::new("sh").arg(root.join("userland/ehtest/build.sh")).current_dir(root),
+    );
     // Rebuilt only where MinGW-w64 GCC is found; otherwise the committed
     // binaries in userland/gcctest/out stand.
     step(
@@ -519,6 +523,8 @@ fn report_artifacts(root: &Path) {
         ("THROWTST.EXE", root.join("userland/throwtest/out/throwtest.exe")),
         ("THROW4.EXE", root.join("userland/throwtest/out/throw4test.exe")),
         ("STLTEST.EXE", root.join("userland/stltest/out/stltest.exe")),
+        ("EHTEST.EXE", root.join("userland/ehtest/out/ehtest.exe")),
+        ("EHDLL.DLL", root.join("userland/ehtest/out/ehdll.dll")),
         ("GCCTEST.EXE", root.join("userland/gcctest/out/gcctest.exe")),
         ("GCCTHROW.DLL", root.join("userland/gcctest/out/gccthrow.dll")),
         ("D3DTEST.EXE", root.join("userland/d3dtest/out/d3dtest.exe")),

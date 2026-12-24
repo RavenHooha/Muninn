@@ -189,23 +189,27 @@ pub extern "win64" fn SetStdHandle(_which: u32, _handle: Handle) -> i32 {
 
 // ---- exceptions, the parts the CRT's startup links against --------
 
-/// The module a code address belongs to. There is one program image
-/// and the libraries beside it; only the program's own is answered
-/// here, which is what the CRT asks when deciding whether a fault was
-/// its own.
+/// The image an address belongs to: its base, which is also its module
+/// handle, or zero for an address in none.
+///
+/// Any image - the program, a library placed with it, one loaded later,
+/// and this library itself, which stands for kernel32. It used to answer
+/// for the program alone, which is what the C runtime's startup asks
+/// about; but the Microsoft C++ runtime asks it at every `throw`, about
+/// the thrown type's tables, and puts the answer in the exception as the
+/// base those tables are offsets from. A library that links its C++
+/// runtime statically - GameAssembly.dll does - got zero, its
+/// `_CxxThrowException` marked the exception as one it could not
+/// describe (the "pure" magic number, 0x01994000), and its own
+/// `__CxxFrameHandler4` passed over every `catch` for it as foreign.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn RtlPcToFileHeader(pc: u64, base_out: *mut u64) -> u64 {
     unsafe {
-        let base = IMAGE_BASE.load(Ordering::Relaxed) as u64;
-        let mut found = 0u64;
-        if base != 0 && pc >= base {
-            let b = base as *const u8;
-            let pe = (b.add(0x3C) as *const u32).read_unaligned() as usize;
-            let size = (b.add(pe + 24 + 56) as *const u32).read_unaligned() as u64;
-            if pc < base + size {
-                found = base;
-            }
-        }
+        let found = if in_this_library(pc) {
+            SHIM_HANDLE as u64
+        } else {
+            call(SYS_MODULE, pc, 0, 0)
+        };
         if !base_out.is_null() {
             base_out.write_unaligned(found);
         }

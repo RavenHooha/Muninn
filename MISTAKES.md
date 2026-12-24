@@ -3199,3 +3199,36 @@ family went with it: a thread whose process was ending left its frame
 while a holder could still be writing it, and a hold count could be
 raised on a slot that had just been given to another thread and stay
 raised for ever.
+
+## 2026-12-24 - a library's throw that its own runtime could not catch
+
+Monsters & Memories' GameAssembly.dll raised its first managed exception
+and Muninn reported 0xE06D7363 as caught by nobody, though the frame
+seven calls out had `catch (Il2CppExceptionWrapper&)` covering the call
+(read out of its FH4 tables). The library links Microsoft's C++ runtime
+statically, so its own `_CxxThrowException` asks `RtlPcToFileHeader`
+which image the thrown type's tables are in - and ours answered for the
+program alone, a decision written for the C runtime's startup and never
+revisited. Given zero, the runtime marks the throw with the "pure" magic
+number, and its own `__CxxFrameHandler4` treats that as a foreign
+exception and passes over every typed catch. Behind it were five more
+gaps that only a runtime brought by the program could reach, because
+every Microsoft-compiler test here imported its exception functions
+from the shim, whose handlers run catch blocks their own way: no
+consolidating unwinds (STATUS_UNWIND_CONSOLIDATE, which is how
+Microsoft's runtime runs every catch block) and no STATUS_LONGJUMP in
+`RtlRestoreContext`; the establisher frame reported as `rsp` for
+functions with a frame register, which is wrong after `alloca` and
+which the stack-cookie handler checks against; XMM6 to XMM15 never
+restored by an unwind, so a catching function's caller got the
+thrower's values; a chained entry lying before its parent unwound as if
+inside the parent's prologue (47 such in GameAssembly), and version-2
+epilogue codes counted as three slots; and handlers called in both
+passes whatever their function's flags said. The new test found one
+more on its first run: `GetModuleHandleExW` ignored
+GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS and read the address as a name,
+though its `A` twin had been fixed for DXVK. The 2026-12-22 lesson
+again, one level further: a runtime the program links in is a foreign
+caller even when the compiler is one we already test - EHTEST.EXE is
+built /MT for that reason, and it was run on Windows first to be sure
+every check it makes is one Windows passes.
