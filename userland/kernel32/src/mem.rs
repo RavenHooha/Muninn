@@ -72,6 +72,12 @@ impl Stats {
     fn processors(&self) -> u64 { self.0[14].max(1) }
 }
 
+/// How many processors a program's threads may run on, as `GetSystemInfo`
+/// reports it - for the calls that describe them another way.
+pub fn processor_count() -> u64 {
+    Stats::get().processors()
+}
+
 // ---- what the heap asks of the system ---------------------------------
 
 pub mod heap_os {

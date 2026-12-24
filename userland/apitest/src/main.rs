@@ -197,6 +197,40 @@ pub extern "win64" fn start() -> ! {
     unsafe { ExitProcess(1) }
 }
 
+/// What the compiler calls for a slice comparison, a copy or a clear,
+/// and there is no C runtime here to provide. Written as plain loops of
+/// volatile accesses so the compiler cannot turn them back into calls
+/// to themselves.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+    let (a, b) = (a as *const u8, b as *const u8);
+    for i in 0..n {
+        let (x, y) = unsafe { (a.add(i).read_volatile(), b.add(i).read_volatile()) };
+        if x != y {
+            return x as i32 - y as i32;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
+    let (d, s) = (dst as *mut u8, src as *const u8);
+    for i in 0..n {
+        unsafe { d.add(i).write_volatile(s.add(i).read_volatile()) };
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(dst: *mut c_void, value: i32, n: usize) -> *mut c_void {
+    let d = dst as *mut u8;
+    for i in 0..n {
+        unsafe { d.add(i).write_volatile(value as u8) };
+    }
+    dst
+}
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     say(b"apitest: panicked\n");

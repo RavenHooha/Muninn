@@ -30,9 +30,11 @@
 //! all one locked instruction anyway, and the orderings document which
 //! side of the lock each access belongs to.
 //!
-//! What is not here: named objects shared between processes (a name is
-//! accepted and ignored, so two processes opening "the same" event get
-//! two events), and alertable waits (there are no APCs to deliver).
+//! Named objects are names within the process: a second `Create` of a
+//! name hands back the first object with ERROR_ALREADY_EXISTS and `Open`
+//! finds it. What is not here: names shared between processes (two
+//! processes making "the same" event get two events), and alertable
+//! waits (there are no APCs to deliver).
 
 use super::*;
 use core::sync::atomic::{AtomicU64, AtomicI32};
@@ -627,6 +629,11 @@ const KIND_MUTEX: u32 = 4;
 /// Claimed and not yet filled in: no other creator can take it, and no
 /// waiter treats it as an object yet.
 const KIND_CLAIMED: u32 = 5;
+/// Waitable timers: signalled when their due time passes, which is
+/// noticed by whoever looks - a wait, or the next look after a nap -
+/// rather than by a clock interrupt of their own.
+const KIND_TIMER_MANUAL: u32 = 6;
+const KIND_TIMER_AUTO: u32 = 7;
 
 struct Object {
     kind: AtomicU32,
@@ -635,6 +642,13 @@ struct Object {
     extra: AtomicU32,
     /// The thread holding a mutex.
     owner: AtomicU32,
+    /// Handles open on it: a name opened twice is one object with two
+    /// handles, and it ends when the last is closed.
+    refs: AtomicU32,
+    /// A timer's due time in the processor's clock, 0 when it is not
+    /// set, and the period that moves it on each time it fires.
+    due: AtomicU64,
+    period: AtomicU64,
 }
 
 static OBJECTS: [Object; SYNC_SLOTS] = [const {
@@ -643,6 +657,9 @@ static OBJECTS: [Object; SYNC_SLOTS] = [const {
         state: AtomicU32::new(0),
         extra: AtomicU32::new(0),
         owner: AtomicU32::new(0),
+        refs: AtomicU32::new(0),
+        due: AtomicU64::new(0),
+        period: AtomicU64::new(0),
     }
 }; SYNC_SLOTS];
 
@@ -671,6 +688,9 @@ fn make(kind: u32, state: u32, extra: u32, owner: u32) -> Handle {
             o.state.store(state, Ordering::Relaxed);
             o.extra.store(extra, Ordering::Relaxed);
             o.owner.store(owner, Ordering::Relaxed);
+            o.refs.store(1, Ordering::Relaxed);
+            o.due.store(0, Ordering::Relaxed);
+            o.period.store(0, Ordering::Relaxed);
             o.kind.store(kind, Ordering::Release);
             return (SYNC_MARK | i) as Handle;
         }
@@ -686,7 +706,10 @@ fn make(kind: u32, state: u32, extra: u32, owner: u32) -> Handle {
 pub fn close(handle: Handle) -> i32 {
     match object(handle) {
         Some(o) => {
-            o.kind.store(KIND_FREE, Ordering::Release);
+            if o.refs.fetch_sub(1, Ordering::AcqRel) <= 1 {
+                forget_name((handle as usize) & 0x00FF_FFFF);
+                o.kind.store(KIND_FREE, Ordering::Release);
+            }
             1
         }
         None => {
@@ -701,6 +724,14 @@ pub fn close(handle: Handle) -> i32 {
 /// a wait on it would be satisfied now.
 fn try_take(o: &Object, me: u32) -> bool {
     match o.kind.load(Ordering::Acquire) {
+        KIND_TIMER_MANUAL => {
+            fire_if_due(o);
+            o.state.load(Ordering::Acquire) != 0
+        }
+        KIND_TIMER_AUTO => {
+            fire_if_due(o);
+            o.state.compare_exchange(1, 0, Ordering::Acquire, Ordering::Relaxed).is_ok()
+        }
         KIND_EVENT_MANUAL => o.state.load(Ordering::Acquire) != 0,
         KIND_EVENT_AUTO => o
             .state
@@ -736,7 +767,7 @@ fn try_take(o: &Object, me: u32) -> bool {
 /// its objects and not the rest.
 fn give_back(o: &Object) {
     match o.kind.load(Ordering::Acquire) {
-        KIND_EVENT_AUTO => {
+        KIND_EVENT_AUTO | KIND_TIMER_AUTO => {
             o.state.store(1, Ordering::Release);
             wake(o.state.as_ptr() as *const c_void);
         }
@@ -909,17 +940,22 @@ pub extern "win64" fn CreateEventA(
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateEventW(
-    security: *mut c_void, manual: i32, initial: i32, _name: *const u16,
+    security: *mut c_void, manual: i32, initial: i32, name: *const u16,
 ) -> Handle {
-    CreateEventA(security, manual, initial, core::ptr::null())
+    named(name, is_event, || CreateEventA(security, manual, initial, core::ptr::null()))
 }
 
 /// CREATE_EVENT_MANUAL_RESET is 1 and CREATE_EVENT_INITIAL_SET is 2.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateEventExW(
-    security: *mut c_void, _name: *const u16, flags: u32, _access: u32,
+    security: *mut c_void, name: *const u16, flags: u32, _access: u32,
 ) -> Handle {
-    CreateEventA(security, (flags & 1) as i32, (flags & 2) as i32, core::ptr::null())
+    CreateEventW(security, (flags & 1) as i32, (flags & 2) as i32, name)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn OpenEventW(_access: u32, _inherit: i32, name: *const u16) -> Handle {
+    open_named(name, is_event)
 }
 
 #[unsafe(no_mangle)]
@@ -966,17 +1002,22 @@ pub extern "win64" fn CreateSemaphoreA(
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateSemaphoreW(
-    security: *mut c_void, initial: i32, maximum: i32, _name: *const u16,
+    security: *mut c_void, initial: i32, maximum: i32, name: *const u16,
 ) -> Handle {
-    CreateSemaphoreA(security, initial, maximum, core::ptr::null())
+    named(name, is_semaphore, || CreateSemaphoreA(security, initial, maximum, core::ptr::null()))
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateSemaphoreExW(
-    security: *mut c_void, initial: i32, maximum: i32, _name: *const u16,
+    security: *mut c_void, initial: i32, maximum: i32, name: *const u16,
     _flags: u32, _access: u32,
 ) -> Handle {
-    CreateSemaphoreA(security, initial, maximum, core::ptr::null())
+    CreateSemaphoreW(security, initial, maximum, name)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn OpenSemaphoreW(_access: u32, _inherit: i32, name: *const u16) -> Handle {
+    open_named(name, is_semaphore)
 }
 
 /// Adds to the count, all or nothing: a release that would pass the
@@ -1022,8 +1063,23 @@ pub extern "win64" fn CreateMutexA(_security: *mut c_void, owned: i32, _name: *c
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn CreateMutexW(security: *mut c_void, owned: i32, _name: *const u16) -> Handle {
-    CreateMutexA(security, owned, core::ptr::null())
+pub extern "win64" fn CreateMutexW(security: *mut c_void, owned: i32, name: *const u16) -> Handle {
+    // An existing mutex opened by name is not taken by asking for it
+    // owned, as on Windows: the caller has to wait for it.
+    named(name, is_mutex, || CreateMutexA(security, owned, core::ptr::null()))
+}
+
+/// CREATE_MUTEX_INITIAL_OWNER is 1.
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateMutexExW(
+    security: *mut c_void, name: *const u16, flags: u32, _access: u32,
+) -> Handle {
+    CreateMutexW(security, (flags & 1) as i32, name)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn OpenMutexW(_access: u32, _inherit: i32, name: *const u16) -> Handle {
+    open_named(name, is_mutex)
 }
 
 #[unsafe(no_mangle)]
@@ -1037,5 +1093,295 @@ pub extern "win64" fn ReleaseMutex(handle: Handle) -> i32 {
         return 0;
     }
     release_mutex(o);
+    1
+}
+
+// ---- names --------------------------------------------------------------
+//
+// A short table of names and the slot each names, behind a spin lock -
+// creating a named object is rare and quick, and the lock is never held
+// across anything that waits. Names are compared exactly, as Windows
+// compares them, with the `Local\` prefix meaning the same as none: this
+// process's session is the only one.
+
+const NAMES: usize = 64;
+const NAME_MAX: usize = 260;
+
+struct Name {
+    /// The slot it names, plus one; 0 for an unused entry.
+    slot: AtomicU32,
+    text: core::cell::UnsafeCell<[u16; NAME_MAX]>,
+    len: AtomicU32,
+}
+
+unsafe impl Sync for Name {}
+
+static NAME_TABLE: [Name; NAMES] = [const {
+    Name { slot: AtomicU32::new(0), text: core::cell::UnsafeCell::new([0; NAME_MAX]), len: AtomicU32::new(0) }
+}; NAMES];
+static NAME_LOCK: AtomicU32 = AtomicU32::new(0);
+
+fn lock_names() {
+    while NAME_LOCK.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        unsafe { call(SYS_YIELD, 0, 0, 0) };
+    }
+}
+
+fn unlock_names() {
+    NAME_LOCK.store(0, Ordering::Release);
+}
+
+/// A name as the slice that identifies it, `Local\` taken off. None for
+/// no name at all (null or empty), which makes an unnamed object.
+unsafe fn name_key<'a>(name: *const u16, buf: &'a mut [u16; NAME_MAX]) -> Option<Result<&'a [u16], ()>> {
+    if name.is_null() || unsafe { name.read_unaligned() } == 0 {
+        return None;
+    }
+    let mut n = 0;
+    unsafe {
+        while n < NAME_MAX && name.add(n).read_unaligned() != 0 {
+            buf[n] = name.add(n).read_unaligned();
+            n += 1;
+        }
+        if n == NAME_MAX {
+            return Some(Err(()));
+        }
+    }
+    let local: [u16; 6] = [b'L' as u16, b'o' as u16, b'c' as u16, b'a' as u16, b'l' as u16, b'\\' as u16];
+    let start = if n > 6 && buf[..6] == local { 6 } else { 0 };
+    Some(Ok(&buf[start..n]))
+}
+
+/// The entry holding a name, with the table locked.
+fn find_name(key: &[u16]) -> Option<usize> {
+    NAME_TABLE.iter().position(|e| {
+        e.slot.load(Ordering::Relaxed) != 0
+            && e.len.load(Ordering::Relaxed) as usize == key.len()
+            && unsafe { &(&*e.text.get())[..key.len()] } == key
+    })
+}
+
+fn forget_name(slot: usize) {
+    lock_names();
+    for e in &NAME_TABLE {
+        if e.slot.load(Ordering::Relaxed) == slot as u32 + 1 {
+            e.slot.store(0, Ordering::Relaxed);
+        }
+    }
+    unlock_names();
+}
+
+fn is_event(kind: u32) -> bool { matches!(kind, KIND_EVENT_MANUAL | KIND_EVENT_AUTO) }
+fn is_semaphore(kind: u32) -> bool { kind == KIND_SEMAPHORE }
+fn is_mutex(kind: u32) -> bool { kind == KIND_MUTEX }
+fn is_timer(kind: u32) -> bool { matches!(kind, KIND_TIMER_MANUAL | KIND_TIMER_AUTO) }
+
+/// Another handle to an existing object: one more reference.
+fn reopen(slot: usize) -> Handle {
+    OBJECTS[slot].refs.fetch_add(1, Ordering::AcqRel);
+    (SYNC_MARK | slot) as Handle
+}
+
+/// Makes an object, or with a name already in use hands back the one
+/// that has it - ERROR_ALREADY_EXISTS for the same kind,
+/// ERROR_INVALID_HANDLE for a name taken by another kind, as Windows
+/// answers. A new object leaves the last error 0, which is how a caller
+/// tells the two apart.
+fn named(name: *const u16, kind_ok: fn(u32) -> bool, make_one: impl FnOnce() -> Handle) -> Handle {
+    let mut buf = [0u16; NAME_MAX];
+    let key = match unsafe { name_key(name, &mut buf) } {
+        None => return make_one(),
+        Some(Err(())) => {
+            set_error(206); // ERROR_FILENAME_EXCED_RANGE
+            return core::ptr::null_mut();
+        }
+        Some(Ok(k)) => k,
+    };
+    lock_names();
+    if let Some(i) = find_name(key) {
+        let slot = NAME_TABLE[i].slot.load(Ordering::Relaxed) as usize - 1;
+        let kind = OBJECTS[slot].kind.load(Ordering::Acquire);
+        let h = if kind_ok(kind) { reopen(slot) } else { core::ptr::null_mut() };
+        unlock_names();
+        set_error(if h.is_null() { ERROR_INVALID_HANDLE } else { ERROR_ALREADY_EXISTS });
+        return h;
+    }
+    let h = make_one();
+    if !h.is_null() {
+        match NAME_TABLE.iter().position(|e| e.slot.load(Ordering::Relaxed) == 0) {
+            Some(i) => {
+                let e = &NAME_TABLE[i];
+                unsafe { (&mut *e.text.get())[..key.len()].copy_from_slice(key) };
+                e.len.store(key.len() as u32, Ordering::Relaxed);
+                e.slot.store(((h as usize) & 0x00FF_FFFF) as u32 + 1, Ordering::Relaxed);
+            }
+            None => {
+                // No room for the name: the object would exist without
+                // the name it was asked to have, so it is not made.
+                unlock_names();
+                close(h);
+                set_error(ERROR_NOT_ENOUGH_MEMORY);
+                return core::ptr::null_mut();
+            }
+        }
+        set_error(ERROR_SUCCESS);
+    }
+    unlock_names();
+    h
+}
+
+/// An existing object by name: ERROR_FILE_NOT_FOUND when nothing has the
+/// name, ERROR_INVALID_HANDLE when something of another kind does.
+fn open_named(name: *const u16, kind_ok: fn(u32) -> bool) -> Handle {
+    let mut buf = [0u16; NAME_MAX];
+    let key = match unsafe { name_key(name, &mut buf) } {
+        Some(Ok(k)) => k,
+        _ => {
+            set_error(ERROR_INVALID_PARAMETER);
+            return core::ptr::null_mut();
+        }
+    };
+    lock_names();
+    let found = find_name(key).map(|i| NAME_TABLE[i].slot.load(Ordering::Relaxed) as usize - 1);
+    let h = match found {
+        Some(slot) if kind_ok(OBJECTS[slot].kind.load(Ordering::Acquire)) => reopen(slot),
+        Some(_) => {
+            set_error(ERROR_INVALID_HANDLE);
+            core::ptr::null_mut()
+        }
+        None => {
+            set_error(ERROR_FILE_NOT_FOUND);
+            core::ptr::null_mut()
+        }
+    };
+    unlock_names();
+    h
+}
+
+// ---- waitable timers ----------------------------------------------------------
+//
+// A due time in the processor's clock (the one `QueryPerformanceCounter`
+// reads), checked by whoever waits: a wait on a timer naps on its state
+// word, and the kernel's one-millisecond backstop wakes it to look again,
+// so a timer fires within a millisecond of its time. That is the
+// resolution Windows promises an ordinary timer, and what
+// CREATE_WAITABLE_TIMER_HIGH_RESOLUTION asks for is accepted with it.
+
+/// Fires a timer whose time has come: signalled, and moved on by its
+/// period (past now, so a late look does not fire it a dozen times) or
+/// unset if it has none.
+fn fire_if_due(o: &Object) {
+    loop {
+        let due = o.due.load(Ordering::Acquire);
+        if due == 0 {
+            return;
+        }
+        let now = unsafe { call(SYS_UPTIME, 0, 0, 0) };
+        if now < due {
+            return;
+        }
+        let period = o.period.load(Ordering::Relaxed);
+        let next = if period == 0 { 0 } else { due + period * ((now - due) / period + 1) };
+        if o.due.compare_exchange(due, next, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            o.state.store(1, Ordering::Release);
+            wake(o.state.as_ptr() as *const c_void);
+            return;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateWaitableTimerExW(
+    _security: *mut c_void, name: *const u16, flags: u32, _access: u32,
+) -> Handle {
+    const MANUAL_RESET: u32 = 1;
+    const HIGH_RESOLUTION: u32 = 2;
+    if flags & !(MANUAL_RESET | HIGH_RESOLUTION) != 0 {
+        set_error(ERROR_INVALID_PARAMETER);
+        return core::ptr::null_mut();
+    }
+    let kind = if flags & MANUAL_RESET != 0 { KIND_TIMER_MANUAL } else { KIND_TIMER_AUTO };
+    named(name, is_timer, || make(kind, 0, 0, 0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateWaitableTimerW(security: *mut c_void, manual: i32, name: *const u16) -> Handle {
+    CreateWaitableTimerExW(security, name, (manual != 0) as u32, 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateWaitableTimerA(security: *mut c_void, manual: i32, name: *const u8) -> Handle {
+    let mut wide = [0u16; NAME_MAX];
+    let mut p: *const u16 = core::ptr::null();
+    if !name.is_null() {
+        let mut n = 0;
+        unsafe {
+            while n < NAME_MAX - 1 && name.add(n).read() != 0 {
+                wide[n] = name.add(n).read() as u16;
+                n += 1;
+            }
+        }
+        p = wide.as_ptr();
+    }
+    CreateWaitableTimerW(security, manual, p)
+}
+
+/// Sets a timer: a negative due time is that many hundred-nanoseconds
+/// from now, a positive one an absolute FILETIME, and the period in
+/// milliseconds repeats it. Setting makes it unsignalled until it fires.
+///
+/// A completion routine is refused: it would be queued as an APC, there
+/// are no APCs here, and accepting one would be promising a call that
+/// never comes. Asking to wake a sleeping system succeeds with
+/// ERROR_NOT_SUPPORTED left behind, which is how Windows says the
+/// machine cannot do that part.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetWaitableTimer(
+    timer: Handle, due: *const i64, period: i32, routine: *mut c_void, _argument: *mut c_void,
+    resume: i32,
+) -> i32 {
+    let Some(o) = object(timer).filter(|o| is_timer(o.kind.load(Ordering::Relaxed))) else {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if due.is_null() || period < 0 {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if !routine.is_null() {
+        set_error(ERROR_NOT_SUPPORTED);
+        return 0;
+    }
+    let hz = clock_hz() as u128;
+    let now = unsafe { call(SYS_UPTIME, 0, 0, 0) };
+    let when = unsafe { due.read_unaligned() };
+    let from_now_100ns: u128 = if when < 0 {
+        (when as i128).unsigned_abs()
+    } else {
+        let mut wall = 0u64;
+        GetSystemTimeAsFileTime(&mut wall);
+        (when as u64).saturating_sub(wall) as u128
+    };
+    let cycles = (from_now_100ns * hz / 10_000_000) as u64;
+    o.state.store(0, Ordering::Release);
+    o.period.store((period as u128 * hz / 1000) as u64, Ordering::Relaxed);
+    o.due.store((now + cycles).max(1), Ordering::Release);
+    if resume != 0 {
+        set_error(ERROR_NOT_SUPPORTED);
+    } else {
+        set_error(ERROR_SUCCESS);
+    }
+    1
+}
+
+/// Stops a timer from firing; whether it is signalled now is left as it
+/// is, as Windows leaves it.
+#[unsafe(no_mangle)]
+pub extern "win64" fn CancelWaitableTimer(timer: Handle) -> i32 {
+    let Some(o) = object(timer).filter(|o| is_timer(o.kind.load(Ordering::Relaxed))) else {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    o.due.store(0, Ordering::Release);
     1
 }

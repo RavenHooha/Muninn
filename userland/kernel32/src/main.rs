@@ -42,6 +42,7 @@ mod sync;
 mod wanted_by_dxvk;
 mod winpath;
 mod files;
+mod wanted_by_unity;
 mod heap;
 mod mem;
 use mem::heap_os;
@@ -597,8 +598,21 @@ pub extern "win64" fn ReadFile(
     buffer: *mut u8,
     to_read: u32,
     read: *mut u32,
-    _overlapped: *mut c_void,
+    overlapped: *mut c_void,
 ) -> i32 {
+    // With an OVERLAPPED the read is at the offset it names, not at the
+    // file pointer - a Unity player reads its asset bundles this way, a
+    // block from here and a block from there, and reading them all from
+    // wherever the file happened to be returned the wrong bytes. The read
+    // finishes before the call returns, so the OVERLAPPED is filled in
+    // and its event set on the way out, and `GetOverlappedResult` finds
+    // it done. A pipe or the console has no offsets and ignores them, as
+    // on Windows.
+    let ov = overlapped as *mut usize;
+    if !ov.is_null() && !is_pipe(handle) && handle as u64 > HANDLE_STDERR {
+        let at = unsafe { wanted_by_unity::offset_of(ov) };
+        unsafe { call(SYS_SEEK, handle as u64, at, 0) };
+    }
     let n = read_all(handle, buffer, to_read as u64);
     if n == REFUSED {
         if !read.is_null() {
@@ -609,6 +623,17 @@ pub extern "win64" fn ReadFile(
     }
     if !read.is_null() {
         unsafe { *read = n as u32 };
+    }
+    if !ov.is_null() {
+        // Reading at or past the end with an OVERLAPPED is
+        // ERROR_HANDLE_EOF, where a plain read past the end is a
+        // successful read of nothing.
+        if n == 0 && to_read > 0 {
+            unsafe { wanted_by_unity::complete(ov, wanted_by_unity::STATUS_END_OF_FILE, 0) };
+            set_error(38);
+            return 0;
+        }
+        unsafe { wanted_by_unity::complete(ov, 0, n) };
     }
     1
 }
@@ -2206,7 +2231,27 @@ pub unsafe extern "win64" fn WriteFile(
     buffer: *const u8,
     to_write: u32,
     written: *mut u32,
-    _overlapped: *mut c_void,
+    overlapped: *mut c_void,
+) -> i32 {
+    unsafe {
+        let ov = overlapped as *mut usize;
+        let ok = write_file(handle, buffer, to_write, written, ov);
+        // Finished before returning, like every write here: the
+        // OVERLAPPED says so and its event is set.
+        if ok != 0 && !ov.is_null() {
+            let n = if written.is_null() { to_write } else { *written };
+            wanted_by_unity::complete(ov, 0, n as u64);
+        }
+        ok
+    }
+}
+
+unsafe fn write_file(
+    handle: Handle,
+    buffer: *const u8,
+    to_write: u32,
+    written: *mut u32,
+    ov: *mut usize,
 ) -> i32 {
     unsafe {
         // The console, by handle. A program writing to standard output
@@ -2248,6 +2293,17 @@ pub unsafe extern "win64" fn WriteFile(
             set_error(ERROR_INVALID_HANDLE);
             return 0;
         };
+        // A file is written by appending, so the one offset an
+        // OVERLAPPED can name and have honoured is the end (or the
+        // all-ones "end of file" spelling). Any other would put the bytes
+        // somewhere the caller did not ask for, and is refused instead.
+        if !ov.is_null() {
+            let at = wanted_by_unity::offset_of(ov);
+            if at != u64::MAX && Some(at) != size_of_named(handle) {
+                set_error(ERROR_NOT_SUPPORTED);
+                return 0;
+            }
+        }
         let result = call_four(
             SYS_APPEND,
             name.as_ptr() as u64,
@@ -2638,12 +2694,11 @@ pub unsafe extern "win64" fn SetFilePointer(
     }
 }
 
-/// Attributes cannot be changed because there are none to change, and a
-/// program setting read-only should know it did not take.
+/// What `SetFileAttributesW` does - see there: the attributes a file
+/// already has can be "set", a change to them cannot yet be made.
 #[unsafe(no_mangle)]
-pub extern "win64" fn SetFileAttributesA(_name: *const u8, _attributes: u32) -> i32 {
-    set_error(ERROR_NOT_SUPPORTED);
-    0
+pub unsafe extern "win64" fn SetFileAttributesA(name: *const u8, attributes: u32) -> i32 {
+    wanted_by_unity::set_attributes(unsafe { GetFileAttributesA(name) }, attributes)
 }
 
 #[unsafe(no_mangle)]
@@ -2774,9 +2829,6 @@ pub unsafe extern "win64" fn DuplicateHandle(
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetHandleInformation(_handle: Handle, _mask: u32, _flags: u32) -> i32 { 1 }
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetErrorMode(_mode: u32) -> u32 { 0 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn SleepEx(millis: u32, _alertable: i32) -> u32 {

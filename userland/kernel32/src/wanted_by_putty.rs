@@ -1407,10 +1407,6 @@ pub extern "win64" fn SetCommState(_port: Handle, _dcb: *const c_void) -> i32 { 
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetCommTimeouts(_port: Handle, _timeouts: *const c_void) -> i32 { set_error(ENOTSUP); 0 }
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetOverlappedResult(
-    _file: Handle, _overlapped: *mut c_void, _transferred: *mut u32, _wait: i32,
-) -> i32 { set_error(ENOTSUP); 0 }
-#[unsafe(no_mangle)]
 pub extern "win64" fn ConnectNamedPipe(_pipe: Handle, _overlapped: *mut c_void) -> i32 { set_error(ENOTSUP); 0 }
 #[unsafe(no_mangle)]
 pub extern "win64" fn WaitNamedPipeA(_name: *const u8, _timeout: u32) -> i32 { set_error(ENOENT); 0 }

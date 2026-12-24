@@ -69,11 +69,11 @@ pub fn parse(bytes: Vec<u8>) -> Option<Shim> {
     }
     let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     // As many as the table the shim's linker script reserves can hold:
-    // 0x8000 bytes, the same number as TABLE_SIZE in tools/mkshim.py
-    // and `. += 0x8000` in userland/kernel32/link.ld. It was a bare 256
+    // 0x10000 bytes, the same number as TABLE_SIZE in tools/mkshim.py
+    // and `. += 0x10000` in userland/kernel32/link.ld. It was a bare 256
     // here, which the shim passed the day it learned what PuTTY asks
     // for, and the only symptom was "no kernel32 shim".
-    const TABLE_SIZE: usize = 0x8000;
+    const TABLE_SIZE: usize = 0x10000;
     if count == 0 || HEADER + count * ENTRY > TABLE_SIZE || bytes.len() < HEADER + count * ENTRY {
         return None;
     }
