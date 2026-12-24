@@ -999,8 +999,20 @@ fn missing(path: &str) -> Error {
 /// Muninn's own volumes first, in mount order, then the Windows volume:
 /// the same order every other lookup here uses, so that a name opens the
 /// file `stat` described.
+///
+/// The handle belongs to the kernel, not to whatever process happens to
+/// be running: the loader opens a program's image while its parent runs,
+/// and closing it when the parent ended would pull the file out from
+/// under the child - and leave the loader closing a number since given
+/// to somebody else.
 pub fn open(name: &str) -> Option<u64> {
-    open_inner(name, READ, SHARE_ALL, OPEN_EXISTING, 0, true).ok().map(|(h, _)| h)
+    open_inner(name, READ, SHARE_ALL, OPEN_EXISTING, 0, true, 0).ok().map(|(h, _)| h)
+}
+
+/// `open`, for a process's own `SYS_OPEN`: the handle is the process's,
+/// and goes when it does.
+pub fn open_for_process(name: &str) -> Option<u64> {
+    open_inner(name, READ, SHARE_ALL, OPEN_EXISTING, 0, true, owner()).ok().map(|(h, _)| h)
 }
 
 /// Opens a file the way `CreateFile` does: with the access asked for,
@@ -1011,11 +1023,11 @@ pub fn open_ex(name: &str, access: u32, share: u32, disposition: u32, flags: u32
     if !(CREATE_NEW..=TRUNCATE_EXISTING).contains(&disposition) {
         return Err(Error::Invalid);
     }
-    open_inner(name, access, share, disposition, flags, false)
+    open_inner(name, access, share, disposition, flags, false, owner())
 }
 
 fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
-              internal: bool) -> Result<(u64, bool), Error> {
+              internal: bool, owner: u64) -> Result<(u64, bool), Error> {
     let writes = access & (WRITE | APPEND) != 0;
     let empties = matches!(disposition, CREATE_ALWAYS | TRUNCATE_EXISTING);
     if let Some(found) = find_fat(name) {
@@ -1044,7 +1056,7 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
                                         flags: AtomicU32::new(flags), internal });
             // Claimed while the table is held, so the next open's check
             // sees this one.
-            (claim_slot(&mut open, obj.clone(), owner()), obj)
+            (claim_slot(&mut open, obj.clone(), owner), obj)
         };
         let (h, obj) = obj;
         if empties {
@@ -1071,7 +1083,7 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
         let file = open_windows(name).ok_or(Error::Denied)?;
         let obj = Arc::new(Object { file: Arc::new(file), at: AtomicU64::new(0), access, share,
                                     flags: AtomicU32::new(flags), internal });
-        return Ok((new_handle(obj, owner()), true));
+        return Ok((new_handle(obj, owner), true));
     }
     // Nowhere: made, if that was asked for, on the first of Muninn's
     // volumes that will take it (`write`'s order), and then opened.
@@ -1089,7 +1101,7 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
         // reserves, or a full disk.
         return Err(Error::Denied);
     }
-    match open_inner(name, access, share, OPEN_EXISTING, flags, internal) {
+    match open_inner(name, access, share, OPEN_EXISTING, flags, internal, owner) {
         Ok((h, _)) => Ok((h, false)),
         Err(e) => Err(e),
     }
@@ -1531,6 +1543,19 @@ pub fn close(handle: u64) -> bool {
         }
     }
     true
+}
+
+/// `close`, for a process's own `SYS_CLOSE`: only a handle that process
+/// holds. Handle numbers are one table for the whole machine, and a
+/// program closing a number it was never given would close the loader's
+/// open of some image, or another program's file.
+pub fn close_by(handle: u64) -> bool {
+    let me = owner();
+    let mine = {
+        let open = OPEN.lock();
+        slot_of(handle).and_then(|i| open.get(i)).and_then(|s| s.as_ref()).is_some_and(|s| s.owner == me)
+    };
+    mine && close(handle)
 }
 
 /// Closes every handle a process still holds - it has ended, and a

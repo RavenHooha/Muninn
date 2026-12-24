@@ -745,7 +745,7 @@ fn serve(r: &mut Regs) {
                 // process made every honest version of it wrong.
                 crate::pipe::close_handle(h);
                 return_zero()
-            } else if crate::vfs::close(r.rdi) {
+            } else if crate::vfs::close_by(r.rdi) {
                 0
             } else {
                 REFUSED
@@ -2067,7 +2067,7 @@ fn open(ptr: u64, len: u64) -> u64 {
                 0
             }
         }
-        Some(name) => crate::vfs::open(&name).unwrap_or(0),
+        Some(name) => crate::vfs::open_for_process(&name).unwrap_or(0),
         None => 0,
     }
 }
@@ -2621,7 +2621,7 @@ fn linux(r: &mut Regs) -> u64 {
                 crate::socket::close(which);
                 return 0;
             }
-            if crate::vfs::close(r.rdi) { 0 } else { errno::EBADF }
+            if crate::vfs::close_by(r.rdi) { 0 } else { errno::EBADF }
         }
 
         nr::LSEEK => crate::vfs::seek(r.rdi, r.rsi as i64, r.rdx as u32)

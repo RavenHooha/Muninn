@@ -670,8 +670,12 @@ its headline is how a gap survives.
   with it, so anything underneath shows through. Windows do not outlive
   their programs, which is the right end of that trade and is why a check
   that reads the screen has to do it while the program is still running.
-- **No truncation to a length other than zero.** `"w"` empties a file now,
-  and `SetEndOfFile` part way through one refuses.
+- **Files are written in place, on Muninn's own volumes only.** A handle
+  reads, writes at offsets, sets its end and flushes, with Windows' share
+  modes between handles (`vfs.rs`, `fat.rs` `write_at`/`set_len`). Not
+  yet: times and attributes, moving a file between directories, filling
+  a file mapping lazily, and handle numbers per process rather than one
+  table for the machine.
 - **No registry, no `msvcp140`, no structured exception handling.** A C++
   program that throws will be stopped by the kernel, and `vcruntime`
   resolving to the C runtime makes that worse rather than better - it
