@@ -454,8 +454,17 @@ impl Recorder<'_> {
 
         // ---- what a draw call adds: compared every time ----------------
         s.emitting = CALL;
+        // The vertex ID the shader reads is SET_VERTEX_ID_BASE plus the
+        // vertex's place in the draw counted from zero - the first vertex
+        // of a vertex array is not in it, as the card showed (2026-12-24:
+        // VKSYNC's draws with a first vertex of 8 to 56 all landed in
+        // column 0). So a vertex array's base is its first vertex; an
+        // indexed draw's, its vertex offset, which also offsets the
+        // fetch through SET_GLOBAL_BASE_VERTEX_INDEX - an array's fetch
+        // already starts at its first vertex, so that one stays 0.
         let base = t.index.map(|i| i.base_vertex as u32).unwrap_or(0);
-        s.set(out, SET_VERTEX_ID_BASE, &[base]);
+        let id_base = t.index.map(|i| i.base_vertex as u32).unwrap_or(t.first_vertex);
+        s.set(out, SET_VERTEX_ID_BASE, &[id_base]);
         s.set(out, SET_GLOBAL_BASE_VERTEX_INDEX, &[base, t.instances.1]);
         let all_ones = match t.index.map(|i| i.size) {
             Some(INDEX_SIZE_ONE_BYTE) => 0xff,
@@ -556,11 +565,18 @@ impl Recorder<'_> {
     }
 
     /// The 3D engine idle before what follows - a copy engine reading
-    /// what the draws above wrote.
+    /// what the draws above wrote. Both halves: the engine's own wait,
+    /// and the host held until that engine is idle, since the copy
+    /// engine takes its methods from the host and not from the 3D
+    /// engine. With the first alone a copy could read memory a grid or
+    /// a draw before it had not finished writing - which is how
+    /// VKSYNC's indirect draw whose arguments a compute shader wrote
+    /// drew nothing on the card (2026-12-24).
     pub fn wait_for_idle(&mut self, class_engine: u32) {
         let (s, out) = (&mut *self.shadow, &mut *self.out);
         s.object(out, class_engine);
         s.always(out, draw::WAIT_FOR_IDLE, &[0]);
+        out.extend_from_slice(&crate::gpfifo::wait_for_engine(GR_SUBCHANNEL));
     }
 
     /// `draw::push_constants` through the shadow: the selector compared,

@@ -343,12 +343,12 @@ pub fn indirect_fragment(indexed: bool, control: u32, params: Option<u64>) -> Fr
         index_word = Some(w.len());
         w.push(0);
     }
-    // SET_VERTEX_ID_BASE: zero for a vertex array (draw_call_state's
-    // choice), vertexOffset for indices.
+    // SET_VERTEX_ID_BASE: firstVertex (8) for a vertex array,
+    // vertexOffset (12) for indices - the vertex ID counts from it, and
+    // a vertex array's first vertex is not otherwise in it (see
+    // draw_call_state).
     w.push(header(SET_VERTEX_ID_BASE, 1, GR_SUBCHANNEL));
-    if indexed {
-        patches.push((12, 4, w.len()));
-    }
+    patches.push((if indexed { 12 } else { 8 }, 4, w.len()));
     w.push(0);
     // SET_GLOBAL_BASE_VERTEX_INDEX, then the base instance after it.
     w.push(header(SET_GLOBAL_BASE_VERTEX_INDEX, 2, GR_SUBCHANNEL));
@@ -611,7 +611,9 @@ mod tests {
         std::assert_eq!(m[&(DRAW_VERTEX_ARRAY_BEGIN_END_A + 4)], [36]);
         std::assert_eq!(m[&SET_GLOBAL_BASE_VERTEX_INDEX], [0]);
         std::assert_eq!(m[&(SET_GLOBAL_BASE_VERTEX_INDEX + 4)], [3]);
-        std::assert_eq!(m[&SET_VERTEX_ID_BASE], [0]);
+        // The vertex ID counts from its base, which for a vertex array
+        // is the first vertex (draw_call_state).
+        std::assert_eq!(m[&SET_VERTEX_ID_BASE], [7]);
         // Draw parameters: offset 0, then base vertex 7, base instance 3
         // and the index (0 in the template) to LOAD_CONSTANT_BUFFER.
         std::assert_eq!(m[&LOAD_CONSTANT_BUFFER_OFFSET], [0]);

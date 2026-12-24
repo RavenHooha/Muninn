@@ -62,6 +62,18 @@ pub mod gpfifo {
     pub const SEM_PAYLOAD_LO: u32 = 0x64;
     pub const SEM_PAYLOAD_HI: u32 = 0x68;
     pub const SEM_EXECUTE: u32 = 0x6c;
+    /// `SET_REFERENCE`, a host method: the host does not take it, nor
+    /// anything after it, until the engine on its subchannel is idle.
+    /// That is the one thing an engine's own WAIT_FOR_IDLE does not do -
+    /// that stalls the engine, while the host goes on handing methods to
+    /// the other engines - and NVK sends it on the 3D subchannel for its
+    /// host wait before Hopper (`NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM`).
+    pub const SET_REFERENCE: u32 = 0x50;
+
+    /// The host held until the engine on `subchannel` is idle.
+    pub fn wait_for_engine(subchannel: u32) -> [u32; 2] {
+        [header(SET_REFERENCE, 1, subchannel), 0]
+    }
 
     /// `SEM_EXECUTE` for a plain 32-bit release: OPERATION_RELEASE is
     /// **0x1** in bits 2:0 (not the 0x2 of the other family), WFI
@@ -1415,8 +1427,13 @@ t.blend.emit(&mut m);
                 w.push(header(method, data.len() as u32, GR_SUBCHANNEL));
                 w.extend_from_slice(data);
             };
+            // The vertex ID is SET_VERTEX_ID_BASE plus the vertex's place
+            // in the draw from zero: a vertex array's base is its first
+            // vertex, an indexed draw's its vertex offset (state.rs says
+            // how the card showed it).
             let base = t.index.map(|i| i.base_vertex as u32).unwrap_or(0);
-            m(SET_VERTEX_ID_BASE, &[base]);
+            let id_base = t.index.map(|i| i.base_vertex as u32).unwrap_or(t.first_vertex);
+            m(SET_VERTEX_ID_BASE, &[id_base]);
             m(SET_GLOBAL_BASE_VERTEX_INDEX, &[base, t.instances.1]);
             let all_ones = match t.index.map(|i| i.size) {
                 Some(INDEX_SIZE_ONE_BYTE) => 0xff,

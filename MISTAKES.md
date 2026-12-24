@@ -3561,3 +3561,29 @@ The kernel makes the shim's checks now. And under WHPX,
 CPUID.0xD.0:EBX reports 576 with AVX enabled - the size for x87 and SSE
 alone - so a save area sized from it would have been too small; nothing
 here sizes anything by it.
+
+## 2026-12-24: the vertex ID's base, and an engine's wait taken for the host's
+
+Two wrong beliefs about the card, both in the driver since it first drew,
+both shown by VKSYNC on the laptop.
+
+The shader compiler said the vertex ID attribute "already includes the
+draw's first vertex", and the driver set SET_VERTEX_ID_BASE to 0 for a
+vertex array. It does not include it: the ID is the base plus the vertex's
+place in the draw from zero. Every non-indexed draw with a first vertex
+past 0 - direct or indirect - read the wrong gl_VertexIndex; VKSYNC's
+cells all landed in column 0, in their own draw-index colours, which is
+what settled it. Nothing before had a first vertex other than 0, so every
+test passed over it, and DXVK's ordinary Draw(count, startVertex) has had
+it the whole time. The indexed path was right only because its base is the
+vertex offset. The base is now the first vertex for an array.
+
+And `wait_for_idle` sent the 3D engine's WAIT_FOR_IDLE before every copy
+engine operation, on the belief that it ordered the copy after the draws
+and grids before it. It stalls the 3D engine; the host goes on handing the
+copy engine its methods. An indirect draw whose arguments a compute shader
+had just written was patched from memory the grid had not finished
+writing, and drew nothing. The host's own wait - SET_REFERENCE on the 3D
+subchannel, NVK's pre-Hopper host WFI - follows it now. Every copy after a
+draw had the same race; the texture and storage tests passed because their
+copies were far enough behind.

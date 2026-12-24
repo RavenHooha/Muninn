@@ -908,7 +908,11 @@ fn a_repeated_draw_recomputes_nothing() {
         let mut shadow = Shadow::boxed();
         shadow.forget();
         shadow.check = true;
-        let draw = Op::Draw { first: 0, count: 6, instances: (1, 0) };
+        // The program's own last draw again: its first vertex is part of
+        // the call's state (the vertex ID's base), so a draw at another
+        // first vertex is not a repeat and rightly sends it.
+        let draw = ops.iter().rev().find(|o| matches!(o, Op::Draw { .. })).cloned()
+            .unwrap_or(Op::Draw { first: 0, count: 6, instances: (1, 0) });
         ops.push(draw.clone());
         let r = record(&world, &ops, true);
         let last = r.each.last().unwrap().1;

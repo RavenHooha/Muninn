@@ -506,8 +506,9 @@ fn wait_for_idle(b: &mut CommandBuffer) {
         b.recorder().wait_for_idle(gr);
         b.mark();
     } else {
-        use nvpush::gpfifo::{header, GR_SUBCHANNEL, SET_OBJECT};
+        use nvpush::gpfifo::{header, wait_for_engine, GR_SUBCHANNEL, SET_OBJECT};
         b.emit(&[header(SET_OBJECT, 1, GR_SUBCHANNEL), gr, header(draw::WAIT_FOR_IDLE, 1, GR_SUBCHANNEL), 0]);
+        b.emit(&wait_for_engine(GR_SUBCHANNEL));
     }
 }
 

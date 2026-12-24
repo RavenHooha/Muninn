@@ -506,9 +506,11 @@ impl Lower<'_> {
             (spirv::STORAGE_OUTPUT, Some(spirv::BUILTIN_POSITION), _) => {
                 Ok(Place::Output { addr: POSITION, comps: 4 })
             }
-            // The vertex's index, which on this hardware already
-            // includes the draw's first vertex or vertex offset - what
-            // Vulkan's VertexIndex is (NAK: load_vertex_id at 0x2fc).
+            // The vertex's index: the vertex ID attribute (NAK:
+            // load_vertex_id at 0x2fc), which counts from
+            // SET_VERTEX_ID_BASE - the driver sets that to the first
+            // vertex or the vertex offset, so this is what Vulkan's
+            // VertexIndex is.
             (spirv::STORAGE_INPUT, Some(42), _) if self.stage == Stage::Vertex => {
                 Ok(Place::Input { addr: VERTEX_ID, comps: 1, flat: false, linear: false })
             }
