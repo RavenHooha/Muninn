@@ -2130,6 +2130,38 @@ pub unsafe extern "win64" fn CreateProcessA(
     if len == 0 {
         return 0;
     }
+    // The program, as the kernel spells a path: the application name
+    // whole, or the first word of the command line - quoted, or up to
+    // the first space - and then through the same conversion every file
+    // call uses, so `C:\BUSYBOX6.EXE` (which is what GetModuleFileName
+    // says, and what a program re-launching itself passes) names the
+    // same file `BUSYBOX6.EXE` does. Handed over raw, the drive letter
+    // reached the kernel, which takes none, and busybox could not start
+    // its own shell.
+    let word: &[u8] = unsafe {
+        let all = core::slice::from_raw_parts(name, len);
+        if !application.is_null() {
+            all
+        } else if all[0] == b'"' {
+            let end = all[1..].iter().position(|&c| c == b'"').map_or(all.len(), |p| p + 1);
+            &all[1..end]
+        } else {
+            let end = all.iter().position(|&c| c == b' ' || c == b'\t').unwrap_or(all.len());
+            &all[..end]
+        }
+    };
+    let mut wide = [0u16; 256];
+    for (w, &b) in wide.iter_mut().zip(word) {
+        *w = winpath::wide_from_ansi(b);
+    }
+    let mut program = [0u8; 1024];
+    let program_len = match winpath::to_kernel(&wide[..word.len()], winpath::OPEN, &mut program) {
+        Ok(n) => n,
+        Err(code) => {
+            set_error(code);
+            return 0;
+        }
+    };
     // The command line goes across as well as the name, because they are
     // different things: a program can be told it was invoked as
     // something other than the file it was loaded from, and a runtime
@@ -2172,7 +2204,7 @@ pub unsafe extern "win64" fn CreateProcessA(
     }
 
     let which = unsafe {
-        call_five(SYS_RUN, name as u64, len as u64, line as u64,
+        call_five(SYS_RUN, program.as_ptr() as u64, program_len as u64, line as u64,
                   standard.as_ptr() as u64, startup as u64)
     };
     if which == REFUSED {
