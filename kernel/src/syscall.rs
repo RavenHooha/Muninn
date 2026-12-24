@@ -242,7 +242,9 @@ pub const SYS_LISTEN: u64 = 46;
 /// `accept(handle)` - waits, and hands back a socket for whoever came.
 pub const SYS_ACCEPT: u64 = 47;
 /// `netinfo(which)` - this machine's address, its gateway, its mask or
-/// its resolver, as one word. For a program that wants to report them.
+/// its resolver, its card's hardware address or the card's state, as
+/// one word (`net::info` says which is which). For a program that wants
+/// to report them.
 pub const SYS_NETINFO: u64 = 48;
 
 /// `registry(operation, request)` - the whole of it through one call.
@@ -1127,15 +1129,7 @@ fn serve(r: &mut Regs) {
         },
         SYS_REGISTRY => registry_call(r.rdi, r.rsi),
 
-        SYS_NETINFO => {
-            let four = match r.rdi {
-                0 => crate::net::ours(),
-                1 => *crate::net::GATEWAY.lock(),
-                2 => *crate::net::NETMASK.lock(),
-                _ => *crate::net::RESOLVER.lock(),
-            };
-            u32::from_be_bytes(four) as u64
-        }
+        SYS_NETINFO => crate::net::info(r.rdi),
         SYS_CLONE => match pipe_slot(r.rdi) {
             Some(h) => match crate::pipe::duplicate(h) {
                 Some(made) => PIPE_MARK | made as u64,
@@ -1869,6 +1863,45 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
         6 => match crate::dllpath::directory() {
             Some(dir) if dir.len() as u64 <= b && crate::vm::copy_to_user(a, dir.as_bytes()) => dir.len() as u64,
             _ => 0,
+        },
+        // The process's libraries one at a time, for the module lists
+        // (`K32EnumProcessModules` and its neighbours): the `a`th one's
+        // base, with its file name written NUL-terminated into `b` (room
+        // `c`, cut short to fit). Zero past the last. The program itself
+        // is not in the list - the shim knows its own base and name.
+        7 => {
+            let Some(process) = crate::process::current() else { return 0 };
+            let held = process.libraries.lock();
+            let Some(lib) = held.get(a as usize) else { return 0 };
+            if b != 0 && c > 0 {
+                let n = lib.name.len().min(c as usize - 1);
+                let mut bytes = alloc::vec::Vec::with_capacity(n + 1);
+                bytes.extend_from_slice(&lib.name.as_bytes()[..n]);
+                bytes.push(0);
+                if !crate::vm::copy_to_user(b, &bytes) {
+                    return 0;
+                }
+            }
+            lib.base
+        }
+        // What an API set name is to the loader (apiset.rs, `query`):
+        // the name at `a` (length `b`); the library's file name, if it is
+        // one, written NUL-terminated into the 64 bytes at `c`.
+        8 => match user_text(a, b) {
+            Some(name) => {
+                let lower = name.to_ascii_lowercase();
+                let mut lib = alloc::string::String::new();
+                let answer = crate::apiset::query(&lower, &mut lib);
+                if c != 0 && !lib.is_empty() {
+                    let mut bytes = alloc::vec::Vec::from(&lib.as_bytes()[..lib.len().min(63)]);
+                    bytes.push(0);
+                    if !crate::vm::copy_to_user(c, &bytes) {
+                        return 0;
+                    }
+                }
+                answer
+            }
+            None => 0,
         },
         _ => 0,
     }
