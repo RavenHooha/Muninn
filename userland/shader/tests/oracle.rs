@@ -3,7 +3,7 @@
 //! to exactly NAK's headers. Every number here is copied from
 //! tools/tridump/capture-2026-12-21/tridump.stderr.log.
 
-use shader::encode::{encode, encode_all, Deps, Freq, Instr, MuFu, Op, Round, Src, TexDim};
+use shader::encode::{encode, encode_all, Deps, Freq, Instr, MuFu, Op, Round, Src, TexDim, TexOp};
 use shader::sph::{Header, PixelImap, Stage};
 
 fn d(delay: u8, wr: Option<u8>, rd: Option<u8>, wait: u8) -> Deps {
@@ -175,11 +175,29 @@ fn a_negative_immediate_stays_negative() {
 fn quad_frag_tex() {
     let i = Instr {
         op: Op::Tex {
-            dst0: 4, dst1: 2, src0: 1, src1: 0, cb: 1, offset: 0,
-            dim: TexDim::D2, mask: 0xf, scalar: true, nodep: true, bindless: false, fetch: false, query: false,
-            lod_mode: 0, src1_pair: false,
+            op: TexOp::Tex, dst0: 4, dst1: 2, src0: 1, src1: 0, n0: 1, n1: 1, cb: 1, offset: 0,
+            dim: TexDim::D2, mask: 0xf, scalar: true, nodep: true, bindless: false, lod_mode: 0, dc: false,
+            aoffi: false,
         },
         deps: Deps { delay: 2, yld: false, wr: Some(0), rd: None, wait: 0, reuse: 0 },
     };
     assert_eq!(encode(&i), [0x01047b60, 0x30400000, 0x041e0f02, 0x000e0400]);
+}
+
+/// A TLD NVK compiled for one of its own copy shaders, captured on this
+/// card (tools/tridump/capture-2026-12-21/tridump.stderr.log, the compute
+/// shader with `tld.a2d.lz.scr.rgba c[0x1][0x0] r12..14 r2`, its encoded
+/// words): a fetch from a 2D array at level zero, the handle a constant
+/// buffer word, the scalar form - src0 the pair [layer, x], src1 [y].
+#[test]
+fn nvk_copy_shader_tld() {
+    let i = Instr {
+        op: Op::Tex {
+            op: TexOp::Tld, dst0: 10, dst1: 8, src0: 12, src1: 2, n0: 2, n1: 1, cb: 1, offset: 0,
+            dim: TexDim::Array2, mask: 0xf, scalar: true, nodep: false, bindless: false, lod_mode: 1, dc: false,
+            aoffi: false,
+        },
+        deps: Deps { delay: 2, yld: false, wr: Some(0), rd: None, wait: 0, reuse: 0 },
+    };
+    assert_eq!(encode(&i), [0x0c0a7b66, 0xb0400002, 0x009e0f08, 0x000e0400]);
 }

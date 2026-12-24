@@ -5,7 +5,7 @@
 //! our own `alu` helper. No NAK capture contains these instructions, so
 //! this is the check that the encoder writes what NAK writes.
 
-use shader::encode::{encode, Deps, Instr, Op, Src, TexDim};
+use shader::encode::{encode, Deps, Instr, Op, Src, TexDim, TexOp};
 
 /// 128 bits from (low bit, width, value) fields, plus the scheduling
 /// every test here leaves empty: no stall, no scoreboards (7 = none).
@@ -130,9 +130,9 @@ fn tex_with_an_explicit_level() {
     // 75:72, fault predicate PT, eviction 86:84 = 1, LOD mode 89:87 = 3.
     assert_eq!(
         op(Op::Tex {
-            dst0: 8, dst1: 10, src0: 2, src1: 6, cb: 1, offset: 0x10, dim: TexDim::D2, mask: 0xf,
-            scalar: false, nodep: false, bindless: false, fetch: false, query: false,
-            lod_mode: 3, src1_pair: false,
+            op: TexOp::Tex, dst0: 8, dst1: 10, src0: 2, src1: 6, n0: 2, n1: 1, cb: 1, offset: 0x10,
+            dim: TexDim::D2, mask: 0xf, scalar: false, nodep: false, bindless: false, lod_mode: 3, dc: false,
+            aoffi: false,
         }),
         word(&[(0, 12, 0xb60), (12, 3, PT), (16, 8, 8), (24, 8, 2), (32, 8, 6), (40, 14, 4), (54, 5, 1), (61, 3, TexDim::D2 as u64),
                (64, 8, 10), (72, 4, 0xf), (81, 3, PT), (84, 3, 1), (87, 3, 3)]),
@@ -140,9 +140,9 @@ fn tex_with_an_explicit_level() {
     // TEX.B at level zero (mode 1): no level source, the handle in src1.
     assert_eq!(
         op(Op::Tex {
-            dst0: 4, dst1: 6, src0: 2, src1: 1, cb: 0, offset: 0, dim: TexDim::D2, mask: 0xf,
-            scalar: false, nodep: true, bindless: true, fetch: false, query: false,
-            lod_mode: 1, src1_pair: false,
+            op: TexOp::Tex, dst0: 4, dst1: 6, src0: 2, src1: 1, n0: 2, n1: 1, cb: 0, offset: 0,
+            dim: TexDim::D2, mask: 0xf, scalar: false, nodep: true, bindless: true, lod_mode: 1, dc: false,
+            aoffi: false,
         }),
         word(&[(0, 12, 0x361), (12, 3, PT), (16, 8, 4), (24, 8, 2), (32, 8, 1), (59, 1, 1), (61, 3, TexDim::D2 as u64),
                (64, 8, 6), (72, 4, 0xf), (81, 3, PT), (84, 3, 1), (87, 3, 1), (90, 1, 1)]),
@@ -164,4 +164,45 @@ fn imad_wide_with_an_immediate() {
         op(Op::IMadWide { dst: 6, a: Src::R(1), b: Src::R(3), c: 255, signed: true }),
         word(&[(0, 9, 0x025), (9, 3, 1), (12, 3, PT), (16, 8, 6), (24, 8, 1), (32, 8, 3), (64, 8, 255), (73, 1, 1), (81, 3, PT)]),
     );
+}
+
+/// The rest of the texture family, each field where NAK's sm70_encode.rs
+/// puts it (OpTex, OpTld4, OpTxd, OpTmml, OpTxq; bindless forms with .B
+/// at 59): results 23:16 and 71:64, sources 31:24 and 39:32, dim 63:61,
+/// mask 75:72, fault predicate 83:81 PT and eviction 86:84 Normal (1)
+/// except on TMML and TXQ, which have neither.
+#[test]
+fn the_texture_family() {
+    let t = |op: TexOp, dim: TexDim, mask: u8, lod_mode: u8, dc: bool, aoffi: bool| Op::Tex {
+        op, dst0: 4, dst1: 6, src0: 8, src1: 12, n0: 4, n1: 4, cb: 0, offset: 0, dim, mask, scalar: false,
+        nodep: true, bindless: true, lod_mode, dc, aoffi,
+    };
+    let common = |opcode: u64, dim: TexDim, mask: u64| vec![(0usize, 12usize, opcode), (12, 3, PT), (16, 8, 4),
+        (24, 8, 8), (32, 8, 12), (59, 1, 1), (61, 3, dim as u64), (64, 8, 6), (72, 4, mask), (90, 1, 1)];
+    // TEX.B on a cube array, with a bias (LOD mode 2), offsets (76) and a
+    // depth comparison (78).
+    let mut f = common(0x361, TexDim::ArrayCube, 0x1);
+    f.extend([(76, 1, 1), (78, 1, 1), (81, 3, PT), (84, 3, 1), (87, 3, 2)]);
+    assert_eq!(op(t(TexOp::Tex, TexDim::ArrayCube, 0x1, 2, true, true)), word(&f));
+    // TLD4.B, component 2 at 88:87, the offset mode at 77:76 (AOFFI 1),
+    // a comparison at 78.
+    let mut f = common(0x364, TexDim::D2, 0xf);
+    f.extend([(76, 2, 1), (78, 1, 1), (81, 3, PT), (84, 3, 1), (87, 2, 2)]);
+    assert_eq!(op(t(TexOp::Tld4(2), TexDim::D2, 0xf, 0, true, true)), word(&f));
+    // TXD.B on a 3D texture: no LOD mode, no comparison, offsets at 76.
+    let mut f = common(0x36d, TexDim::D3, 0xf);
+    f.extend([(76, 1, 1), (81, 3, PT), (84, 3, 1)]);
+    assert_eq!(op(t(TexOp::Txd, TexDim::D3, 0xf, 0, false, true)), word(&f));
+    // TMML.B: two components, nothing past the mask but nodep.
+    let f = common(0x36a, TexDim::Array2, 0x3);
+    assert_eq!(op(t(TexOp::Tmml, TexDim::Array2, 0x3, 0, false, false)), word(&f));
+    // TLD.B at a level (LOD mode 3) with offsets.
+    let mut f = common(0x367, TexDim::D3, 0xf);
+    f.extend([(76, 1, 1), (81, 3, PT), (84, 3, 1), (87, 3, 3)]);
+    assert_eq!(op(t(TexOp::Tld, TexDim::D3, 0xf, 3, false, true)), word(&f));
+    // TXQ.B, the texture-type query (1 at 63:62): only src0, the result
+    // registers, the mask and nodep.
+    let f = [(0, 12, 0x370), (12, 3, PT), (16, 8, 4), (24, 8, 8), (59, 1, 1), (62, 2, 1), (64, 8, 6),
+             (72, 4, 0xf), (90, 1, 1)];
+    assert_eq!(op(t(TexOp::Txq(1), TexDim::D2, 0xf, 0, false, false)), word(&f));
 }

@@ -367,8 +367,7 @@ impl Recorder<'_> {
             use crate::gpfifo::*;
             s.set(out, SET_BLEND, &[0]);
             s.set(out, GR_SET_SURFACE_CLIP, &[t.width << 16, t.height << 16]);
-            let targets = depth::Targets { color: t.target, format: t.target_format,
-                                           memory: t.target_memory, zeta: t.zeta };
+            let targets = depth::Targets::new(t.target, t.target_format, t.target_memory, t.zeta);
             targets.emit(&mut |m, d| { s.set(out, m, d); });
         });
 

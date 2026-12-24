@@ -1,51 +1,62 @@
 //! Images, their views, and samplers.
 //!
-//! Every colour image is pitch-linear: rows one after another at a pitch
-//! the copy engine, the sampler and the 3D engine's colour target all
-//! take. Tiling is the next step for speed; nothing above this file
-//! would change for it.
+//! An image of optimal tiling is block-linear - every level, layer and
+//! slice where nil puts it (nvpush's `image::Layout`), which is where the
+//! texture units, the copy engine and the 3D engine's targets all look
+//! for it. 1D, 2D and 3D, any number of levels, array layers, cube
+//! compatible, 2D-array compatible 3D images, and block-compressed
+//! formats, whose element is a 4x4 block.
 //!
-//! Depth images are the exception, because the hardware has no linear
-//! depth target: block-linear, laid out as nil lays them out, their
-//! pages seen by the card with their format's PTE kind through an alias
-//! the kernel makes when memory is bound (nvpush's `depth` says why).
-//! And a colour image drawn beside one is drawn through a block-linear
-//! shadow of itself, made the first time it is needed and copied in and
-//! out around the pass - NVK's tiled shadow. A view that can be sampled holds an entry in the
-//! device's texture header pool (TIC), a sampler one in the sampler
-//! pool (TSC); a descriptor names the pair by index.
+//! An image of linear tiling is one 2D level of one layer, pitch-linear:
+//! the only linear shape the hardware samples or draws into. A
+//! swapchain's images are linear too, at an address and pitch the kernel
+//! gives.
+//!
+//! Depth images are block-linear, their pages seen by the card with
+//! their format's PTE kind through an alias the kernel makes when memory
+//! is bound (nvpush's `depth` says why). A linear colour image drawn
+//! beside one is drawn through a block-linear shadow of itself, made the
+//! first time it is needed and copied in and out around the pass - NVK's
+//! tiled shadow - since a zeta target and a pitch colour target do not
+//! go together. A tiled colour image needs none.
+//!
+//! A view that can be sampled holds an entry in the device's texture
+//! header pool (TIC), a sampler one in the sampler pool (TSC); a
+//! descriptor names the pair by index.
 
 use crate::device::{card_alias, card_memory, device, requirements2, Device, Memory, ZERO_AT};
 use crate::instance::Callbacks;
 use crate::{format, handle, log, muninn_gpu, object, op, release};
 use ash::vk;
-use nvpush::depth::{BlockLinear, ZetaFormat, KIND_GENERIC};
+use nvpush::depth::{BlockLinear, KIND_GENERIC};
 use nvpush::gpfifo::tex;
+use nvpush::image::{Dim, Layout, TicFormat, View, ViewType, MAX_LEVELS};
 
-/// Row alignment: a multiple of the 32 the sampler and copy engine
-/// need, wide enough for a colour target too.
+/// Row alignment of a linear image: a multiple of the 32 the sampler
+/// and copy engine need, wide enough for a colour target too.
 const PITCH_ALIGN: u32 = 256;
 
+/// The largest extents images are made in, as the device's limits say.
+pub const MAX_2D: u32 = 16384;
+pub const MAX_3D: u32 = 2048;
+pub const MAX_LAYERS: u32 = 2048;
+
 pub struct Image {
-    /// Where the card draws and copies it: for a depth image whose
-    /// format has a kind of its own, the alias's address.
+    /// Where the card draws, samples and copies it: for a depth image
+    /// whose format has a kind of its own, the alias's address.
     pub gpu: u64,
-    /// Bytes a row: a depth image's row stride.
-    pub pitch: u32,
-    pub width: u32,
-    pub height: u32,
     pub format: vk::Format,
-    /// A depth image's format to the zeta target, and its block-linear
-    /// layout.
-    pub zeta: Option<(ZetaFormat, BlockLinear)>,
+    pub info: format::Info,
+    /// Where every level, layer and slice is.
+    pub layout: Layout,
     /// The alias this image's binding made, taken back when it goes.
     pub alias: Option<u64>,
-    /// A colour image's tiled shadow, once it has been drawn beside a
-    /// depth image.
+    /// A linear colour image's tiled shadow, once it has been drawn
+    /// beside a depth image.
     pub shadow: Option<Shadow>,
 }
 
-/// A block-linear copy of a colour image, drawn into when a depth
+/// A block-linear copy of a linear colour image, drawn into when a depth
 /// target is bound beside it: its card address and layout, and the
 /// program address the kernel gave, which frees it.
 #[derive(Clone, Copy)]
@@ -57,83 +68,131 @@ pub struct Shadow {
 
 impl Image {
     /// A pitch-linear colour image at a card address already known - a
-    /// swapchain's.
-    pub fn linear(gpu: u64, pitch: u32, width: u32, height: u32, format: vk::Format) -> Image {
-        Image { gpu, pitch, width, height, format, zeta: None, alias: None, shadow: None }
+    /// swapchain's, at the kernel's pitch.
+    pub fn linear(gpu: u64, pitch: u32, width: u32, height: u32, format: vk::Format) -> Option<Image> {
+        let info = format::info(format)?;
+        let mut layout = Layout::linear(info.el, width, height, PITCH_ALIGN);
+        layout.level[0].row_stride = pitch;
+        layout.size = pitch as u64 * height as u64;
+        layout.array_stride = layout.size;
+        Some(Image { gpu, format, info, layout, alias: None, shadow: None })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.layout.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.layout.height
+    }
+
+    /// A linear image's row pitch.
+    pub fn pitch(&self) -> u32 {
+        self.layout.level[0].row_stride
+    }
+
+    pub fn is_depth(&self) -> bool {
+        self.info.zeta.is_some()
     }
 
     /// The image's tiled shadow, made the first time it is asked for:
     /// card memory of its own, block-aligned. None if there is no
-    /// memory for it.
+    /// memory for it, or the image is not a linear one.
     pub fn shadow(&mut self, dev: &Device) -> Option<Shadow> {
+        if !self.layout.linear {
+            return None;
+        }
         let _held = dev.lock.hold();
         if self.shadow.is_none() {
-            let layout = BlockLinear::new(self.width, self.height, texel_bytes(self.format)?);
+            let layout = BlockLinear::new(self.width(), self.height(), self.info.el.bytes);
             let (cpu, gpu) = card_memory(layout.size + layout.align as u64)?;
             let gpu = gpu.next_multiple_of(layout.align as u64);
-            log!("vulkan: a {}x{} image of format {} drawn beside a depth image - through a tiled \
-                  shadow at {:#x}, {} bytes", self.width, self.height, self.format.as_raw(), gpu, layout.size);
+            log!("vulkan: a linear {}x{} image of format {} drawn beside a depth image - through a tiled \
+                  shadow at {:#x}, {} bytes", self.width(), self.height(), self.format.as_raw(), gpu, layout.size);
             self.shadow = Some(Shadow { gpu, layout, given: cpu });
         }
         self.shadow
     }
 }
 
-/// Bytes a texel of a format, for the formats images are made of here.
-pub fn texel_bytes(format: vk::Format) -> Option<u32> {
-    format::info(format).map(|i| i.texel)
-}
-
-/// The image a create info describes - its pitch, extent and format -
-/// or why not, said in the log: one 2D level and layer, one sample, of
-/// a format in the table (`format`).
-fn shape(info: &vk::ImageCreateInfo<'_>) -> Option<Image> {
-    let Some(bytes) = texel_bytes(info.format) else {
-        log!("vulkan: an image of format {} - not made here yet", info.format.as_raw());
-        return None;
+/// The image a create info describes, or why not.
+fn shape(info: &vk::ImageCreateInfo<'_>) -> Result<Image, &'static str> {
+    let f = format::info(info.format).ok_or("its format is not one made here")?;
+    if info.samples != vk::SampleCountFlags::TYPE_1 {
+        return Err("multisampled images are not made here");
+    }
+    if info.flags.intersects(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY
+                                 | vk::ImageCreateFlags::SPARSE_ALIASED) {
+        return Err("sparse images are not made here");
+    }
+    let vk::Extent3D { width, height, depth } = info.extent;
+    let (levels, layers) = (info.mip_levels, info.array_layers);
+    if width == 0 || height == 0 || depth == 0 || levels == 0 || layers == 0 {
+        return Err("an extent, level count or layer count of zero");
+    }
+    let dim = match info.image_type {
+        vk::ImageType::TYPE_1D if height == 1 && depth == 1 => Dim::One,
+        vk::ImageType::TYPE_2D if depth == 1 => Dim::Two,
+        vk::ImageType::TYPE_3D if layers == 1 => Dim::Three,
+        _ => return Err("an image type and extent that disagree"),
     };
-    if info.image_type != vk::ImageType::TYPE_2D || info.mip_levels != 1 || info.array_layers != 1
-        || info.samples != vk::SampleCountFlags::TYPE_1
+    let max = if dim == Dim::Three { MAX_3D } else { MAX_2D };
+    let longest = width.max(height).max(depth);
+    if width > max || height > max || depth > max || layers > MAX_LAYERS
+        || levels > 32 - longest.leading_zeros() || levels as usize > MAX_LEVELS
     {
-        log!("vulkan: an image of {} levels, {} layers, {} samples, type {} - one 2D level, \
-              layer and sample are made here yet", info.mip_levels, info.array_layers,
-             info.samples.as_raw(), info.image_type.as_raw());
-        return None;
+        return Err("an extent, level count or layer count past the limits");
     }
-    let (width, height) = (info.extent.width, info.extent.height);
-    if let Some(z) = format::info(info.format).and_then(|i| i.zeta) {
-        if info.tiling == vk::ImageTiling::LINEAR {
-            log!("vulkan: a linear image of depth format {} - depth is block-linear only",
-                 info.format.as_raw());
-            return None;
+    if info.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) && (dim != Dim::Two || layers % 6 != 0) {
+        return Err("a cube-compatible image that is not 2D with a multiple of six layers");
+    }
+    let layout = if info.tiling == vk::ImageTiling::LINEAR {
+        if f.zeta.is_some() {
+            return Err("depth is block-linear only");
         }
-        let layout = BlockLinear::new(width, height, z.texel);
-        return Some(Image { gpu: 0, pitch: layout.row_stride, width, height, format: info.format,
-                            zeta: Some((z, layout)), alias: None, shadow: None });
-    }
-    let pitch = (width * bytes).next_multiple_of(PITCH_ALIGN);
-    Some(Image::linear(0, pitch, width, height, info.format))
+        if f.compressed() {
+            return Err("a compressed format is not sampled from linear memory here");
+        }
+        if dim != Dim::Two || levels != 1 || layers != 1 {
+            return Err("a linear image is one 2D level of one layer");
+        }
+        Layout::linear(f.el, width, height, PITCH_ALIGN)
+    } else {
+        if !f.tileable() {
+            return Err("a format whose element is not a power of two cannot be tiled");
+        }
+        // Slices of a 3D image viewed or drawn as 2D get tiles one slice
+        // deep (nil's IMAGE_USAGE_2D_VIEW_BIT).
+        let view_2d = info.flags.intersects(vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE
+                                                | vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT);
+        Layout::tiled(dim, f.el, width, height, depth, layers, levels, view_2d)
+    };
+    Ok(Image { gpu: 0, format: info.format, info: f, layout, alias: None, shadow: None })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCreateImage(
     _d: vk::Device, info: *const vk::ImageCreateInfo<'_>, _: *const Callbacks, out: *mut vk::Image,
 ) -> vk::Result {
-    match shape(unsafe { &*info }) {
-        Some(image) => {
+    let info = unsafe { &*info };
+    match shape(info) {
+        Ok(image) => {
             unsafe { *out = handle(image) };
             vk::Result::SUCCESS
         }
-        None => vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
+        Err(why) => {
+            log!("vulkan: an image of format {}, type {}, {}x{}x{}, {} levels, {} layers, tiling {}, flags {:#x} \
+                  - not made: {why}", info.format.as_raw(), info.image_type.as_raw(), info.extent.width,
+                 info.extent.height, info.extent.depth, info.mip_levels, info.array_layers, info.tiling.as_raw(),
+                 info.flags.as_raw());
+            vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+        }
     }
 }
 
 fn image_requirements(image: &Image) -> vk::MemoryRequirements {
-    if let Some((_, layout)) = image.zeta {
-        return vk::MemoryRequirements { size: layout.size, alignment: layout.align as u64, memory_type_bits: 1 };
-    }
-    let size = image.pitch as u64 * image.height as u64;
-    vk::MemoryRequirements { size: size.next_multiple_of(256), alignment: 256, memory_type_bits: 1 }
+    let l = &image.layout;
+    vk::MemoryRequirements { size: l.size.max(1), alignment: l.align as u64, memory_type_bits: 1 }
 }
 
 /// An image goes: its alias and its shadow with it - each waits, in the
@@ -185,9 +244,9 @@ pub unsafe extern "system" fn vkGetDeviceImageMemoryRequirements(
     out: *mut vk::MemoryRequirements2<'_>,
 ) {
     unsafe {
-        let r = match (*info).p_create_info.as_ref().and_then(shape) {
-            Some(image) => image_requirements(&image),
-            None => vk::MemoryRequirements::default(),
+        let r = match (*info).p_create_info.as_ref().map(shape) {
+            Some(Ok(image)) => image_requirements(&image),
+            _ => vk::MemoryRequirements::default(),
         };
         requirements2(r, out);
     }
@@ -215,13 +274,14 @@ pub unsafe extern "system" fn vkBindImageMemory(
         match (object::<_, Image>(i), object::<_, Memory>(m)) {
             (Some(image), Some(mem)) => {
                 image.gpu = mem.gpu + offset;
-                // A depth format with a kind of its own is drawn through
-                // the same pages seen with that kind, as NVK binds it.
-                if let Some((z, layout)) = image.zeta.filter(|(z, _)| z.kind != KIND_GENERIC) {
+                // A depth format with a kind of its own is drawn and
+                // sampled through the same pages seen with that kind, as
+                // NVK binds it.
+                if let Some(z) = image.info.zeta.filter(|z| z.kind != KIND_GENERIC) {
                     if let Some(old) = image.alias.take() {
                         muninn_gpu(op::UNALIAS, old, 0);
                     }
-                    match card_alias(mem.cpu + offset, layout.size, z.kind) {
+                    match card_alias(mem.cpu + offset, image.layout.size, z.kind) {
                         Some(at) => {
                             image.gpu = at;
                             image.alias = Some(at);
@@ -240,37 +300,44 @@ pub unsafe extern "system" fn vkBindImageMemory(
     }
 }
 
-fn layout(image: &Image) -> vk::SubresourceLayout {
-    let size = match image.zeta {
-        Some((_, layout)) => layout.size,
-        None => image.pitch as u64 * image.height as u64,
-    };
-    vk::SubresourceLayout { offset: 0, size, row_pitch: image.pitch as u64, array_pitch: size, depth_pitch: size }
+/// Where a subresource is. For a linear image the layout a program
+/// writes through a mapping; for a tiled one the level and layer's
+/// offset and extent in bytes, the row stride of its tiles, the layer
+/// stride and a 3D level's slice stride - which Vulkan leaves undefined
+/// for optimal tiling, and which say nothing a program could use to
+/// address texels.
+fn subresource_layout(image: &Image, sub: &vk::ImageSubresource) -> vk::SubresourceLayout {
+    let l = &image.layout;
+    let level = sub.mip_level.min(l.levels - 1);
+    let layer = sub.array_layer.min(l.layers - 1);
+    let offset = l.level_layer_offset(level, layer);
+    let size = l.level_layer_size(level);
+    let depth_pitch = if l.linear { size } else { l.depth_stride(level) };
+    vk::SubresourceLayout {
+        offset, size, row_pitch: l.level[level as usize].row_stride as u64, array_pitch: l.array_stride,
+        depth_pitch,
+    }
 }
 
-/// Every colour image here is linear, so its layout is known whatever
-/// tiling was asked for. A depth image is block-linear: its row pitch
-/// is the row stride of its blocks, which says nothing a program could
-/// use - Vulkan defines this only for linear tiling.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkGetImageSubresourceLayout(
-    _d: vk::Device, i: vk::Image, _sub: *const vk::ImageSubresource, out: *mut vk::SubresourceLayout,
+    _d: vk::Device, i: vk::Image, sub: *const vk::ImageSubresource, out: *mut vk::SubresourceLayout,
 ) {
     unsafe {
-        if let Some(image) = object::<_, Image>(i) {
-            *out = layout(image);
+        if let (Some(image), Some(sub)) = (object::<_, Image>(i), sub.as_ref()) {
+            *out = subresource_layout(image, sub);
         }
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkGetImageSubresourceLayout2KHR(
-    _d: vk::Device, i: vk::Image, _sub: *const vk::ImageSubresource2KHR<'_>,
+    _d: vk::Device, i: vk::Image, sub: *const vk::ImageSubresource2KHR<'_>,
     out: *mut vk::SubresourceLayout2KHR<'_>,
 ) {
     unsafe {
-        if let Some(image) = object::<_, Image>(i) {
-            (*out).subresource_layout = layout(image);
+        if let (Some(image), Some(sub)) = (object::<_, Image>(i), sub.as_ref()) {
+            (*out).subresource_layout = subresource_layout(image, &sub.image_subresource);
         }
     }
 }
@@ -281,8 +348,9 @@ pub unsafe extern "system" fn vkGetDeviceImageSubresourceLayoutKHR(
     out: *mut vk::SubresourceLayout2KHR<'_>,
 ) {
     unsafe {
-        if let Some(image) = (*info).p_create_info.as_ref().and_then(shape) {
-            (*out).subresource_layout = layout(&image);
+        let i = &*info;
+        if let (Some(Ok(image)), Some(sub)) = (i.p_create_info.as_ref().map(shape), i.p_subresource.as_ref()) {
+            (*out).subresource_layout = subresource_layout(&image, &sub.image_subresource);
         }
     }
 }
@@ -339,27 +407,76 @@ pub(crate) fn put_null_descriptors(dev: &mut Device) {
 
 // ---- views ----------------------------------------------------------------
 
-/// A view of an image: the image, and the texture header entry it is
-/// sampled through, when its format can be.
+/// A view of an image: the image, the part of it the view sees, and the
+/// texture header entry it is sampled through, when it can be.
 pub struct ImageView {
     pub image: *mut Image,
     pub tic: Option<u32>,
     device: *mut Device,
+    /// The view's format - an image made MUTABLE_FORMAT may be seen as
+    /// another of the same element size (sRGB and UNORM of one image).
+    pub format: vk::Format,
+    /// Its first level, and its first layer - for a 2D view of a 3D
+    /// image, its first slice: where an attachment of it is drawn.
+    pub level: u32,
+    pub layer: u32,
 }
 
-/// A view's component mapping applied over the format's memory order.
-fn sources(format: vk::Format, c: &vk::ComponentMapping) -> Option<[u32; 4]> {
-    let base = format::info(format)?.sampled?;
+/// A view's component mapping applied over its format's own sources:
+/// IDENTITY keeps the format's, R/G/B/A take the format's source for
+/// that component, ZERO is IN_ZERO and ONE the format's kind of one.
+fn swizzled(f: &TicFormat, integer: bool, c: &vk::ComponentMapping) -> TicFormat {
+    let one = if integer { 6 } else { 7 };
     let pick = |s: vk::ComponentSwizzle, own: usize| match s {
-        vk::ComponentSwizzle::IDENTITY => base[own],
+        vk::ComponentSwizzle::IDENTITY => f.sources[own],
         vk::ComponentSwizzle::ZERO => 0,
-        vk::ComponentSwizzle::ONE => 7,
-        vk::ComponentSwizzle::R => base[0],
-        vk::ComponentSwizzle::G => base[1],
-        vk::ComponentSwizzle::B => base[2],
-        _ => base[3],
+        vk::ComponentSwizzle::ONE => one,
+        vk::ComponentSwizzle::R => f.sources[0],
+        vk::ComponentSwizzle::G => f.sources[1],
+        vk::ComponentSwizzle::B => f.sources[2],
+        _ => f.sources[3],
     };
-    Some([pick(c.r, 0), pick(c.g, 1), pick(c.b, 2), pick(c.a, 3)])
+    TicFormat { sources: [pick(c.r, 0), pick(c.g, 1), pick(c.b, 2), pick(c.a, 3)], ..*f }
+}
+
+/// The texture header for a view, or why there is none.
+fn view_header(img: &Image, info: &vk::ImageViewCreateInfo<'_>, level: u32, levels: u32, layer: u32,
+               layers: u32) -> Result<[u32; 8], &'static str> {
+    let vf = format::info(info.format).ok_or("its format is not one sampled here")?;
+    if vf.el != img.info.el {
+        return Err("its format's element differs from the image's");
+    }
+    let aspect = info.subresource_range.aspect_mask;
+    let stencil = img.is_depth() && aspect == vk::ImageAspectFlags::STENCIL;
+    let base = if stencil {
+        img.info.stencil_tic.ok_or("the image has no stencil")?
+    } else if img.is_depth() {
+        img.info.tic.ok_or("the image's depth cannot be sampled")?
+    } else {
+        vf.tic.ok_or("its format cannot be sampled")?
+    };
+    let f = swizzled(&base, vf.integer || stencil, &info.components);
+    let ty = match info.view_type {
+        vk::ImageViewType::TYPE_1D => ViewType::One,
+        vk::ImageViewType::TYPE_2D => ViewType::Two,
+        vk::ImageViewType::TYPE_3D => ViewType::Three,
+        vk::ImageViewType::CUBE => ViewType::Cube,
+        vk::ImageViewType::TYPE_1D_ARRAY => ViewType::OneArray,
+        vk::ImageViewType::TYPE_2D_ARRAY => ViewType::TwoArray,
+        vk::ImageViewType::CUBE_ARRAY => ViewType::CubeArray,
+        _ => return Err("its view type is not one there is"),
+    };
+    let l = &img.layout;
+    // A 2D view of a 3D image: one level of it as a 2D array of its
+    // slices (nil's image_3d_view_as_2d_array).
+    if l.dim == Dim::Three && ty != ViewType::Three {
+        let (array, offset) = l.level_as_2d_array(level)
+            .ok_or("a 2D view of a 3D image made without 2D_ARRAY_COMPATIBLE")?;
+        let v = View { ty, base_level: 0, levels: 1, base_layer: layer, layers, min_lod: 0.0 };
+        return nvpush::image::tic(&array, img.gpu + offset, &f, &v).ok_or("the header cannot say it");
+    }
+    let v = View { ty, base_level: level, levels, base_layer: layer, layers, min_lod: level as f32 };
+    nvpush::image::tic(l, img.gpu, &f, &v).ok_or("the header cannot say it")
 }
 
 #[unsafe(no_mangle)]
@@ -371,9 +488,6 @@ pub unsafe extern "system" fn vkCreateImageView(
     let Some(dev) = (unsafe { device(d) }) else { return vk::Result::ERROR_DEVICE_LOST };
     let image = vk::Handle::as_raw(info.image) as *mut Image;
     let Some(img) = (unsafe { image.as_ref() }) else { return vk::Result::ERROR_INITIALIZATION_FAILED };
-    let mut tic = None;
-    // A view that may be sampled but whose format the sampler does not
-    // speak would read as the null descriptor - zeros - so it says so.
     let mut usage = vk::ImageUsageFlags::SAMPLED;
     let mut next = info.p_next as *const vk::BaseInStructure<'_>;
     while !next.is_null() {
@@ -384,34 +498,43 @@ pub unsafe extern "system" fn vkCreateImageView(
             next = (*next).p_next;
         }
     }
-    let depth = img.zeta.is_some();
-    if usage.contains(vk::ImageUsageFlags::SAMPLED) && depth {
-        crate::once(crate::Once::DepthSampling,
-                    "vulkan: a view of a depth image that may be sampled - sampling depth is not done \
-                     yet, it reads as zeros");
-    }
-    if usage.contains(vk::ImageUsageFlags::SAMPLED) && sources(info.format, &info.components).is_none()
-        && info.view_type == vk::ImageViewType::TYPE_2D && !depth
-    {
-        log!("vulkan: a view of format {} cannot be sampled here yet - it reads as zeros",
-             info.format.as_raw());
-    }
-    if usage.contains(vk::ImageUsageFlags::SAMPLED) && info.view_type != vk::ImageViewType::TYPE_2D {
-        log!("vulkan: a view of type {} - 2D views are sampled here yet, this one reads as zeros",
-             info.view_type.as_raw());
-    }
-    if let Some(src) = sources(info.format, &info.components).filter(|_| info.view_type == vk::ImageViewType::TYPE_2D) {
-        if img.gpu % 32 == 0 {
-            let words = tex::tic_2d_sources(img.gpu, img.width, img.height, img.pitch, src);
-            let _held = dev.lock.hold();
-            tic = dev.tic.put(&words);
-            if tic.is_none() {
-                log!("vulkan: the texture header pool is full ({POOL_ENTRIES})");
-                return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    let r = &info.subresource_range;
+    let l = &img.layout;
+    let level = r.base_mip_level.min(l.levels - 1);
+    let levels = if r.level_count == vk::REMAINING_MIP_LEVELS { l.levels - level } else { r.level_count };
+    // A 2D view of a 3D image counts slices of its level as layers.
+    let available = if l.dim == Dim::Three && info.view_type != vk::ImageViewType::TYPE_3D {
+        l.level_extent(level).2
+    } else {
+        l.layers
+    };
+    let layer = r.base_array_layer;
+    let layers = if r.layer_count == vk::REMAINING_ARRAY_LAYERS {
+        available.saturating_sub(layer)
+    } else {
+        r.layer_count
+    };
+    let mut tic = None;
+    if usage.intersects(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::INPUT_ATTACHMENT) {
+        match view_header(img, info, level, levels, layer, layers) {
+            Ok(words) => {
+                let _held = dev.lock.hold();
+                tic = dev.tic.put(&words);
+                if tic.is_none() {
+                    log!("vulkan: the texture header pool is full ({POOL_ENTRIES})");
+                    return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+                }
+            }
+            Err(why) => {
+                log!("vulkan: a view of type {} and format {} of an image of format {} cannot be sampled - {why}",
+                     info.view_type.as_raw(), info.format.as_raw(), img.format.as_raw());
+                return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
             }
         }
     }
-    unsafe { *out = handle(ImageView { image, tic, device: dev }) };
+    unsafe {
+        *out = handle(ImageView { image, tic, device: dev, format: info.format, level, layer });
+    }
     vk::Result::SUCCESS
 }
 
@@ -457,16 +580,16 @@ fn border(c: vk::BorderColor) -> [u32; 4] {
     }
 }
 
+/// A sampler: filters, mip filter, LOD bias and clamps, address modes,
+/// anisotropy, depth comparison, unnormalized coordinates and the
+/// standard border colours - every field of the sampler header NVK sets
+/// (nvpush's `tex::tsc`).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCreateSampler(
     d: vk::Device, info: *const vk::SamplerCreateInfo<'_>, _: *const Callbacks, out: *mut vk::Sampler,
 ) -> vk::Result {
     let info = unsafe { &*info };
     let Some(dev) = (unsafe { device(d) }) else { return vk::Result::ERROR_DEVICE_LOST };
-    if info.anisotropy_enable == vk::TRUE {
-        crate::once(crate::Once::Anisotropy,
-                    "vulkan: anisotropic filtering is not done yet - such samplers filter linearly");
-    }
     let words = tex::tsc(&tex::Sampler {
         mag_linear: info.mag_filter == vk::Filter::LINEAR,
         min_linear: info.min_filter == vk::Filter::LINEAR,
@@ -476,6 +599,10 @@ pub unsafe extern "system" fn vkCreateSampler(
         min_lod: info.min_lod,
         max_lod: info.max_lod,
         border: border(info.border_color),
+        compare: (info.compare_enable == vk::TRUE).then_some(info.compare_op.as_raw() as u32),
+        anisotropy: (info.anisotropy_enable == vk::TRUE).then_some(info.max_anisotropy),
+        unnormalized: info.unnormalized_coordinates == vk::TRUE,
+        seamless: true,
     });
     let held = dev.lock.hold();
     let tsc = dev.tsc.put(&words);

@@ -3232,3 +3232,54 @@ again, one level further: a runtime the program links in is a foreign
 caller even when the compiler is one we already test - EHTEST.EXE is
 built /MT for that reason, and it was run on Windows first to be sure
 every check it makes is one Windows passes.
+
+## 2026-12-24 - capabilities reported for images the driver could not make
+
+The Vulkan driver reported imageCubeArray, textureCompressionBC and
+samplerAnisotropy, and its format query answered every image shape with
+"one 2D level, one layer". The two disagreed with each other in a way
+nothing on the driver's side noticed: DXVK reads the features, believes
+them, and then asks for Unity's default textures - a 4x4 RGBA8 with
+three levels, a cube, a 3D texture, a cube array - and was refused all
+of them at `CheckImageSupport`. Unity crashed on its first frame. The
+feature list said "refused at creation, and says so", which was true and
+was the bug: a capability is a promise to the program, and a refusal
+logged after the promise is not honesty, it is the crash moved later.
+Building the real thing (`nvpush::image`, block-linear levels, layers
+and slices as nil lays them out; texture headers and samplers decoded
+back by field name against the class headers; the compiler's TEX, TLD,
+TLD4, TXD, TMML and TXQ forms) turned up a second, quieter version of
+the same mistake: five test programs (VKQUAD, VKHEAP, VKLIT, VKDEPTH,
+VKCOMPUT) read the memory of images they had made with optimal tiling,
+which Vulkan does not define, because "every image is linear here" had
+been true. The day images became tiled, every one of those checks would
+have read swizzled memory and failed - against a driver doing nothing
+wrong. They now ask for linear tiling, which is what they were relying
+on. Two small ones on the way, both caught before they cost anything:
+an expected value in a header test that was itself wrong (65535 has no
+bit 16; the test meant a height above 65536), and a test helper that
+counted any earlier move into a register as part of a source vector.
+The pattern: a shortcut in a driver leaks into everything that runs on
+it; a test that depends on behaviour the API leaves undefined is a test
+of the shortcut, and the capability list has to be checked against what
+the creation paths actually accept, not against a comment that says the
+gap is logged.
+
+## 2026-12-24 - three texture miscompiles a test could not see
+
+An independent review of the image work, before any boot, found what
+the host tests and VKTEX would both have passed: cube directions went to
+the sampler as the shader gave them, where NAK and nouveau's GL compiler
+both divide by the largest magnitude first (VKTEX's cube cases were all
+unit axis vectors, which are already divided); a 1D array's layer count
+was taken from TXQ's third component when both reference compilers take
+the second (VKTEX queried only a 2D array); and textureQueryLod refused
+every arrayed image, because SPIR-V's coordinate for it has no layer and
+the code popped one anyway. And a copy of one aspect of a depth-stencil
+image was carried out as a copy of both. The tests I wrote checked the
+cases I had thought of - each was chosen so that the thing I had built
+gave a clean answer - and so they shared the blind spot of the code. The
+pattern is the verifier that shares the author's head, again: VKTEX now
+samples a cube with a direction that lands on a different texel unless
+it is divided, and the one-aspect copies are refused by name until they
+are done with the copy engine's remapping.

@@ -131,10 +131,15 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
     let image0 = shape[0] as u64 | (shape[1] as u64) << 32;
     let (pitch, width, height, count) = (shape[2], shape[3], shape[4], shape[5]);
     let stride = shape[6] as u64 | (shape[7] as u64) << 32;
-    let images = (0..count as u64)
-        .map(|j| handle(Image::linear(image0 + j * stride, pitch, width, height,
-                                         vk::Format::B8G8R8A8_UNORM)))
-        .collect();
+    let mut images = Vec::new();
+    for j in 0..count as u64 {
+        // B8G8R8A8_UNORM is in the format table: this cannot be refused.
+        let Some(image) = Image::linear(image0 + j * stride, pitch, width, height, vk::Format::B8G8R8A8_UNORM)
+        else {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        };
+        images.push(handle(image));
+    }
     let fifo = info.present_mode != vk::PresentModeKHR::MAILBOX;
     log!("vulkan: a swapchain of {} images, {}x{}, {}", count, width, height,
          if fifo { "FIFO" } else { "mailbox" });

@@ -599,7 +599,7 @@ pub extern "win64" fn start() -> ! {
             image_type: vk::ImageType::TYPE_2D, format: COLOUR,
             extent: vk::Extent3D { width: SIDE, height: SIDE, depth: 1 },
             mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::TYPE_1,
-            tiling: vk::ImageTiling::OPTIMAL, usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            tiling: vk::ImageTiling::LINEAR, usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
             ..Default::default() }, null, &mut colour), 21, b"vkCreateImage (colour)");
         vkGetImageMemoryRequirements(device, colour, &mut req);
         let cmem = memory_for(device, &req, 22);

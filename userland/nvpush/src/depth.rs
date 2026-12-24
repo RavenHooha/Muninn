@@ -19,7 +19,9 @@
 //! and NVK, given a linear colour attachment beside a depth attachment,
 //! renders into a block-linear "tiled shadow" of the colour image and
 //! copies it in and out around the pass (`linear_tiled_shadow`). This
-//! driver's images are all linear, so it does what NVK does.
+//! driver does the same for its linear colour images (a swapchain's, or
+//! one made with linear tiling); an optimal one is block-linear already
+//! (`image`) and binds beside a zeta target as it is.
 //!
 //! ## The layout
 //!
@@ -56,6 +58,9 @@ pub struct BlockLinear {
     /// Block height in GOBs, log 2 - the `HEIGHT` of every BLOCK_SIZE
     /// field (0 one GOB .. 5 thirty-two).
     pub y_log2: u32,
+    /// Block depth in GOBs, log 2 - a 3D level's; zero for every 2D
+    /// surface and every depth target.
+    pub z_log2: u32,
     /// Bytes from one row of blocks' first row to the next row's - a
     /// whole number of GOBs across. The depth and colour targets take
     /// it divided by the texel size as their width.
@@ -94,13 +99,26 @@ impl BlockLinear {
         let block = GOB_BYTES * block_rows;
         let align = block.max(4096);
         let size = (row_stride as u64 * rows as u64).next_multiple_of(align as u64);
-        BlockLinear { y_log2, row_stride, rows, size, align }
+        BlockLinear { y_log2, z_log2: 0, row_stride, rows, size, align }
+    }
+
+    /// Level `l` of a block-linear image as one surface: its tiling,
+    /// row stride and padded rows, with the image's layer stride as its
+    /// size - what the zeta target's ARRAY_PITCH takes.
+    pub fn of_level(layout: &crate::image::Layout, l: u32) -> BlockLinear {
+        let lv = layout.level[l as usize];
+        let (_, rows, _) = layout.level_extent_bytes(l);
+        let (_, th, _) = lv.tiling.extent();
+        BlockLinear {
+            y_log2: lv.tiling.y_log2, z_log2: lv.tiling.z_log2, row_stride: lv.row_stride,
+            rows: rows.next_multiple_of(th), size: layout.array_stride, align: layout.align,
+        }
     }
 
     /// The BLOCK_SIZE word every method family shares: width one GOB
-    /// (3:0 = 0), height (7:4), depth one GOB (11:8 = 0).
+    /// (3:0 = 0), height (7:4), depth (11:8).
     pub fn block_size(&self) -> u32 {
-        self.y_log2 << 4
+        (self.y_log2 << 4) | (self.z_log2 << 8)
     }
 }
 
@@ -250,18 +268,22 @@ pub struct Zeta {
     /// Bytes a texel, for the width in texels.
     pub texel: u32,
     pub height: u32,
+    /// The layer drawn into (SET_ZT_LAYER), counted in the layout's
+    /// size from `va`; SIZE_C's third dimension is one past it, as NVK
+    /// binds a one-layer view of a layered image.
+    pub layer: u32,
 }
 
 impl Zeta {
     /// Every word that binds it, in a fixed order: the target, the
-    /// count, the size, layer zero, writable, uncompressed, not sparse,
+    /// count, the size, the layer, writable, uncompressed, not sparse,
     /// and no zcull.
     pub fn emit(&self, m: &mut dyn FnMut(u32, &[u32])) {
         m(SET_ZT_A, &[(self.va >> 32) as u32 & 0xff, self.va as u32, self.format,
                       self.layout.block_size(), (self.layout.size >> 2) as u32]);
         m(SET_ZT_SELECT, &[1]);
-        m(SET_ZT_SIZE_A, &[self.layout.row_stride / self.texel, self.height, 1]);
-        m(SET_ZT_LAYER, &[0]);
+        m(SET_ZT_SIZE_A, &[self.layout.row_stride / self.texel, self.height, self.layer + 1]);
+        m(SET_ZT_LAYER, &[self.layer]);
         m(SET_ZT_READ_ONLY, &[0]);
         m(SET_Z_COMPRESSION, &[0]);
         m(SET_STENCIL_COMPRESSION, &[0]);
@@ -294,9 +316,19 @@ pub struct Targets {
     /// SET_COLOR_TARGET_MEMORY, as `Draw::target_memory`.
     pub memory: u32,
     pub zeta: Option<Zeta>,
+    /// SET_COLOR_TARGET_THIRD_DIMENSION - layers, or a 3D level's depth
+    /// when MEMORY's bit 16 says so - and ARRAY_PITCH in bytes: one and
+    /// zero for a single surface.
+    pub third: u32,
+    pub array_pitch: u32,
 }
 
 impl Targets {
+    /// One surface's targets: a single layer.
+    pub fn new(color: crate::gpfifo::ClearTarget, format: u32, memory: u32, zeta: Option<Zeta>) -> Targets {
+        Targets { color, format, memory, zeta, third: 1, array_pitch: 0 }
+    }
+
     /// The words binding them, as a draw binds them: one colour target,
     /// then the zeta target or none.
     pub fn emit(&self, m: &mut dyn FnMut(u32, &[u32])) {
@@ -304,7 +336,7 @@ impl Targets {
         let c = &self.color;
         m(GR_SET_CT_SELECT, &[1]);
         m(GR_SET_COLOR_TARGET, &[(c.va >> 32) as u32 & 0xff, c.va as u32, c.pitch, c.height, self.format,
-                                 self.memory, 1, 0, 0]);
+                                 self.memory, self.third, self.array_pitch >> 2, 0]);
         // A block-linear target uncompressed, as NVK says per image: its
         // pages are generic memory, which has no compression tags.
         if self.memory & crate::gpfifo::GR_LAYOUT_PITCH == 0 && self.format != 0 {
@@ -324,6 +356,9 @@ pub struct Clear {
     pub rgba: Option<[u32; 4]>,
     pub depth: Option<f32>,
     pub stencil: Option<u32>,
+    /// CLEAR_SURFACE's RT_ARRAY_INDEX (25:10): the layer, or slice of a
+    /// 3D target, cleared.
+    pub layer: u32,
 }
 
 impl Clear {
@@ -340,7 +375,7 @@ impl Clear {
         if self.rgba.is_some() {
             w |= crate::gpfifo::GR_CLEAR_RGBA;
         }
-        w
+        w | ((self.layer & 0xffff) << 10)
     }
 
     /// The state a clear of `clip` (x, y, width, height) sets before its
@@ -502,9 +537,10 @@ pub const CE_DST_PITCH: u32 = 1 << 8;
 pub enum Side {
     /// The address of the rectangle's first byte, and the row pitch.
     Pitch { va: u64, pitch: u32 },
-    /// The surface's base, its layout and height, and where in it the
-    /// rectangle starts - x in bytes.
-    Block { va: u64, layout: BlockLinear, height: u32, x_bytes: u32, y: u32 },
+    /// The surface's base, its layout, height and depth (a 3D level's
+    /// slices, else one), and where in it the rectangle starts - x in
+    /// bytes, and z the slice.
+    Block { va: u64, layout: BlockLinear, height: u32, depth: u32, x_bytes: u32, y: u32, z: u32 },
 }
 
 /// A rectangle of `line_bytes` by `lines` from one surface to another by
@@ -534,18 +570,97 @@ pub fn ce_copy(class_engine: u32, src: Side, dst: Side, line_bytes: u32, lines: 
     m(CE_OFFSET_IN_UPPER, &[(src_va >> 32) as u32 & 0xff, src_va as u32, (dst_va >> 32) as u32 & 0xff,
                             dst_va as u32, src_pitch, dst_pitch, line_bytes, lines]);
     let mut launch = CE_LAUNCH_BLIT;
-    if let Side::Block { layout, height, x_bytes, y, .. } = src {
-        m(CE_SET_SRC_BLOCK_SIZE, &[layout.block_size() | CE_GOB_HEIGHT_8, layout.row_stride, height, 1, 0]);
+    if let Side::Block { layout, height, depth, x_bytes, y, z, .. } = src {
+        m(CE_SET_SRC_BLOCK_SIZE, &[layout.block_size() | CE_GOB_HEIGHT_8, layout.row_stride, height, depth, z]);
         m(CE_SRC_ORIGIN_X, &[x_bytes, y]);
         launch &= !CE_SRC_PITCH;
     }
-    if let Side::Block { layout, height, x_bytes, y, .. } = dst {
-        m(CE_SET_DST_BLOCK_SIZE, &[layout.block_size() | CE_GOB_HEIGHT_8, layout.row_stride, height, 1, 0]);
+    if let Side::Block { layout, height, depth, x_bytes, y, z, .. } = dst {
+        m(CE_SET_DST_BLOCK_SIZE, &[layout.block_size() | CE_GOB_HEIGHT_8, layout.row_stride, height, depth, z]);
         m(CE_DST_ORIGIN_X, &[x_bytes, y]);
         launch &= !CE_DST_PITCH;
     }
     m(CE_SEMAPHORE_A, &[((semaphore_va >> 32) & 0x1_ffff) as u32, semaphore_va as u32, payload]);
     m(CE_LAUNCH, &[launch]);
+    w
+}
+
+/// `SET_REMAP_COMPONENTS` choices for a destination component: from
+/// CONST_A (4) or CONST_B (5), or left as it is (NO_WRITE, 6).
+const REMAP_CONST_A: u32 = 4;
+const REMAP_CONST_B: u32 = 5;
+const REMAP_NO_WRITE: u32 = 6;
+
+/// Every element of a rectangle set to `value`'s first `el_bytes` bytes,
+/// by the copy engine writing its two remap constants - the source is
+/// never read. Elements of up to eight bytes take one launch (one or two
+/// components of up to four bytes); twelve and sixteen take two, the
+/// second writing only the components the first left alone. `dst`'s
+/// x origin and `elements` count elements, as remapping counts them.
+/// Only the last launch releases the semaphore, so a wait for it is a
+/// wait for both.
+#[allow(clippy::too_many_arguments)]
+pub fn ce_fill(class_engine: u32, dst: Side, elements: u32, lines: u32, el_bytes: u32, value: &[u32; 4],
+               semaphore_va: u64, payload: u32) -> alloc::vec::Vec<u32> {
+    use crate::gpfifo::{CE_LAUNCH, CE_LAUNCH_BLIT, CE_LAUNCH_REMAP, CE_OFFSET_IN_UPPER, CE_SEMAPHORE_A,
+                        CE_SET_REMAP_CONST_A, COPY_SUBCHANNEL, SET_OBJECT};
+    // Component size and count: 1, 2, 4 bytes as one component; 8 as two
+    // words; 12 and 16 as three or four words.
+    let (size, comps) = match el_bytes {
+        1 | 2 | 4 => (el_bytes, 1),
+        8 | 12 | 16 => (4, el_bytes / 4),
+        _ => (4, 1),
+    };
+    let mask = if size == 4 { u32::MAX } else { (1u32 << (8 * size)) - 1 };
+    // Passes: (CONST_A, CONST_B, the four choices).
+    let mut passes: alloc::vec::Vec<(u32, u32, [u32; 4])> = alloc::vec::Vec::new();
+    let n = REMAP_NO_WRITE;
+    match comps {
+        1 => passes.push((value[0] & mask, 0, [REMAP_CONST_A, n, n, n])),
+        2 => passes.push((value[0], value[1], [REMAP_CONST_A, REMAP_CONST_B, n, n])),
+        3 => {
+            passes.push((value[0], value[1], [REMAP_CONST_A, REMAP_CONST_B, n, n]));
+            passes.push((value[2], 0, [n, n, REMAP_CONST_A, n]));
+        }
+        _ => {
+            passes.push((value[0], value[1], [REMAP_CONST_A, REMAP_CONST_B, n, n]));
+            passes.push((value[2], value[3], [n, n, REMAP_CONST_A, REMAP_CONST_B]));
+        }
+    }
+    let (va, pitch) = match dst {
+        Side::Pitch { va, pitch } => (va, pitch),
+        Side::Block { va, layout, .. } => (va, layout.row_stride),
+    };
+    let mut w = alloc::vec::Vec::with_capacity(64);
+    let mut m = |method: u32, data: &[u32]| {
+        w.push(header(method, data.len() as u32, COPY_SUBCHANNEL));
+        w.extend_from_slice(data);
+    };
+    m(SET_OBJECT, &[class_engine]);
+    let count = passes.len();
+    for (k, (a, b, dsts)) in passes.into_iter().enumerate() {
+        let components = dsts[0] | (dsts[1] << 4) | (dsts[2] << 8) | (dsts[3] << 12) | ((size - 1) << 16)
+            | ((comps - 1) << 20) | ((comps - 1) << 24);
+        m(CE_SET_REMAP_CONST_A, &[a, b, components]);
+        m(CE_OFFSET_IN_UPPER, &[(va >> 32) as u32 & 0xff, va as u32, (va >> 32) as u32 & 0xff, va as u32,
+                                pitch, pitch, elements, lines]);
+        let mut launch = CE_LAUNCH_BLIT | CE_LAUNCH_REMAP;
+        if let Side::Block { layout, height, depth, x_bytes, y, z, .. } = dst {
+            // In elements: remapping counts them, the width included.
+            let el = el_bytes.max(1);
+            m(CE_SET_DST_BLOCK_SIZE, &[layout.block_size() | CE_GOB_HEIGHT_8, layout.row_stride / el, height,
+                                       depth, z]);
+            m(CE_DST_ORIGIN_X, &[x_bytes / el, y]);
+            launch &= !CE_DST_PITCH;
+        }
+        if k + 1 == count {
+            m(CE_SEMAPHORE_A, &[((semaphore_va >> 32) & 0x1_ffff) as u32, semaphore_va as u32, payload]);
+        } else {
+            // SEMAPHORE_TYPE (4:3) none: only the last launch releases.
+            launch &= !(3 << 3);
+        }
+        m(CE_LAUNCH, &[launch]);
+    }
     w
 }
 
@@ -564,23 +679,23 @@ mod tests {
         // 64x64, four bytes: 64 >= 43 chooses 3; 8 GOBs tall, ceil log2
         // 3; blocks 64 rows; 256 bytes a row; 64*256; a block is 4 KiB.
         std::assert_eq!(BlockLinear::new(64, 64, 4),
-                        BlockLinear { y_log2: 3, row_stride: 256, rows: 64, size: 16384, align: 4096 });
+                        BlockLinear { y_log2: 3, z_log2: 0, row_stride: 256, rows: 64, size: 16384, align: 4096 });
         // 640x480: 480 chooses 4; 60 GOBs, log2 ceil 6, so 4 stands;
         // 128-row blocks, 480 -> 512 rows; 2560 * 512 = 1310720, a
         // multiple of the 8 KiB block.
         std::assert_eq!(BlockLinear::new(640, 480, 4),
-                        BlockLinear { y_log2: 4, row_stride: 2560, rows: 512, size: 1_310_720, align: 8192 });
+                        BlockLinear { y_log2: 4, z_log2: 0, row_stride: 2560, rows: 512, size: 1_310_720, align: 8192 });
         // 100x20, two bytes: 20 chooses 1; 3 GOBs, log2 ceil 2; 16-row
         // blocks, 32 rows; 200 bytes -> 256; 8192, 4 KiB aligned.
         std::assert_eq!(BlockLinear::new(100, 20, 2),
-                        BlockLinear { y_log2: 1, row_stride: 256, rows: 32, size: 8192, align: 4096 });
+                        BlockLinear { y_log2: 1, z_log2: 0, row_stride: 256, rows: 32, size: 8192, align: 4096 });
         // 8x5, eight bytes: one GOB of everything, a page.
         std::assert_eq!(BlockLinear::new(8, 5, 8),
-                        BlockLinear { y_log2: 0, row_stride: 64, rows: 8, size: 4096, align: 4096 });
+                        BlockLinear { y_log2: 0, z_log2: 0, row_stride: 64, rows: 8, size: 4096, align: 4096 });
         // 1280x800, eight bytes (D32S8 at the laptop panel's size): 800
         // chooses 4, 100 GOBs keeps it; 10240 a row, 800 -> 896 rows.
         std::assert_eq!(BlockLinear::new(1280, 800, 8),
-                        BlockLinear { y_log2: 4, row_stride: 10240, rows: 896, size: 9_175_040, align: 8192 });
+                        BlockLinear { y_log2: 4, z_log2: 0, row_stride: 10240, rows: 896, size: 9_175_040, align: 8192 });
         // 12 rows: 11.. chooses 1, but 2 GOBs tall clamps to... 1 (log2
         // ceil of 2 is 1): 16-row blocks.
         std::assert_eq!(BlockLinear::new(16, 12, 4).y_log2, 1);
@@ -622,7 +737,7 @@ mod tests {
     #[test]
     fn a_zeta_target_binds_in_nvks_words() {
         let layout = BlockLinear::new(640, 480, 8);
-        let z = Zeta { va: 0x12_3456_8000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 480 };
+        let z = Zeta { va: 0x12_3456_8000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 480, layer: 0 };
         let w = words(|m| z.emit(m));
         std::assert_eq!(&w[..6], &[header(SET_ZT_A, 5, 0), 0x12, 0x3456_8000, 0x19, 4 << 4,
                                    (layout.size / 4) as u32]);
@@ -676,9 +791,9 @@ mod tests {
     fn a_colour_clear_is_the_old_clear() {
         use crate::gpfifo::{gr_clear_as, ClearTarget, GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH};
         let target = ClearTarget { va: 0x40_0000_1000, pitch: 2560, height: 480 };
-        let t = Targets { color: target, format: GR_FORMAT_A8B8G8R8, memory: GR_LAYOUT_PITCH, zeta: None };
+        let t = Targets::new(target, GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH, None);
         let rgba = [1, 2, 3, 4];
-        let c = Clear { rgba: Some(rgba), depth: None, stencil: None };
+        let c = Clear { rgba: Some(rgba), depth: None, stencil: None, layer: 0 };
         std::assert_eq!(gr_clear_targets(0xc797, &t, (8, 16, 100, 50), &c, 0x20_0000_0100, 9),
                         gr_clear_as(0xc797, &target, GR_FORMAT_A8B8G8R8, (8, 16, 100, 50), rgba,
                                     0x20_0000_0100, 9).to_vec());
@@ -690,11 +805,10 @@ mod tests {
     fn a_depth_clear_names_the_zeta_target() {
         use crate::gpfifo::{ClearTarget, GR_CLEAR_SURFACE, GR_FORMAT_A8B8G8R8};
         let layout = BlockLinear::new(64, 64, 8);
-        let z = Zeta { va: 0x10_0000_0000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 64 };
-        let t = Targets { color: ClearTarget { va: 0x10_0100_0000, pitch: 64, height: 64 },
-                          format: GR_FORMAT_A8B8G8R8, memory: block_linear_memory(&BlockLinear::new(64, 64, 4)),
-                          zeta: Some(z) };
-        let c = Clear { rgba: None, depth: Some(0.25), stencil: Some(0x15a) };
+        let z = Zeta { va: 0x10_0000_0000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 64, layer: 0 };
+        let t = Targets::new(ClearTarget { va: 0x10_0100_0000, pitch: 64, height: 64 },
+                             GR_FORMAT_A8B8G8R8, block_linear_memory(&BlockLinear::new(64, 64, 4)), Some(z));
+        let c = Clear { rgba: None, depth: Some(0.25), stencil: Some(0x15a), layer: 0 };
         let w = gr_clear_targets(0xc797, &t, (0, 0, 64, 64), &c, 0x20_0000_0100, 1);
         let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
         std::assert_eq!(w[at(SET_Z_CLEAR_VALUE, 1)], 0.25f32.to_bits());
@@ -714,7 +828,7 @@ mod tests {
     fn a_copy_into_a_block_linear_surface() {
         let layout = BlockLinear::new(640, 480, 4);
         let w = ce_copy(0xc7b5, Side::Pitch { va: 0x40_0000_0000 + 16 * 2560 + 32, pitch: 2560 },
-                        Side::Block { va: 0x10_0010_0000, layout, height: 480, x_bytes: 32, y: 16 },
+                        Side::Block { va: 0x10_0010_0000, layout, height: 480, depth: 1, x_bytes: 32, y: 16, z: 0 },
                         400, 100, 0x20_0000_0200, 1);
         let h = |m: u32, n: u32| header(m, n, COPY_SUBCHANNEL);
         let i = w.iter().position(|x| *x == h(CE_SET_DST_BLOCK_SIZE, 5)).unwrap();
@@ -729,11 +843,128 @@ mod tests {
         std::assert_eq!(&w[i + 7..i + 9], &[400, 100]);
     }
 
+    /// The class headers, as published (MIT), for the method addresses
+    /// and fields below.
+    const CLC7B5: &str = include_str!("../tests/nvidia/clc7b5.h");
+    const CLC797: &str = include_str!("../tests/nvidia/clc797.h");
+
+    fn define(header: &str, name: &str) -> &'static str {
+        for line in header.lines() {
+            let mut it = line.split_whitespace();
+            if it.next() == Some("#define") && it.next() == Some(name) {
+                let v = it.next().unwrap();
+                return std::boxed::Box::leak(v.trim_start_matches('(').trim_end_matches(')').into());
+            }
+        }
+        std::panic!("{name} is not in the header");
+    }
+
+    fn number(header: &str, name: &str) -> u32 {
+        u32::from_str_radix(define(header, name).trim_start_matches("0x").trim_start_matches("0X"), 16).unwrap()
+    }
+
+    fn lo(header: &str, name: &str) -> u32 {
+        define(header, name).split_once(':').unwrap().1.parse().unwrap()
+    }
+
+    /// A slice of a 3D level, block-linear both sides: each side's
+    /// depth and layer (the slice) at SET_*_DEPTH and SET_*_LAYER, its
+    /// block depth in BLOCK_SIZE's DEPTH field - every method address and
+    /// field position from clc7b5.h.
+    #[test]
+    fn a_copy_of_a_3d_slice_names_depth_and_layer() {
+        let mut layout = BlockLinear::new(64, 64, 4);
+        layout.z_log2 = 2;
+        let src = Side::Block { va: 0x10_0000_0000, layout, height: 64, depth: 16, x_bytes: 8, y: 4, z: 9 };
+        let dst = Side::Block { va: 0x10_0100_0000, layout, height: 64, depth: 16, x_bytes: 0, y: 0, z: 3 };
+        let w = ce_copy(0xc7b5, src, dst, 64, 8, 0x20_0000_0200, 1);
+        let h = |m: u32, n: u32| header(m, n, COPY_SUBCHANNEL);
+        std::assert_eq!(CE_SET_SRC_BLOCK_SIZE, number(CLC7B5, "NVC7B5_SET_SRC_BLOCK_SIZE"));
+        std::assert_eq!(CE_SET_DST_BLOCK_SIZE, number(CLC7B5, "NVC7B5_SET_DST_BLOCK_SIZE"));
+        std::assert_eq!(CE_SRC_ORIGIN_X, number(CLC7B5, "NVC7B5_SRC_ORIGIN_X"));
+        std::assert_eq!(CE_DST_ORIGIN_X, number(CLC7B5, "NVC7B5_DST_ORIGIN_X"));
+        // The four words after BLOCK_SIZE are WIDTH, HEIGHT, DEPTH, LAYER.
+        std::assert_eq!(number(CLC7B5, "NVC7B5_SET_SRC_LAYER") - CE_SET_SRC_BLOCK_SIZE, 16);
+        std::assert_eq!(number(CLC7B5, "NVC7B5_SET_SRC_DEPTH") - CE_SET_SRC_BLOCK_SIZE, 12);
+        std::assert_eq!(number(CLC7B5, "NVC7B5_SET_DST_LAYER") - CE_SET_DST_BLOCK_SIZE, 16);
+        let i = w.iter().position(|x| *x == h(CE_SET_SRC_BLOCK_SIZE, 5)).unwrap();
+        let block = w[i + 1];
+        std::assert_eq!((block >> lo(CLC7B5, "NVC7B5_SET_SRC_BLOCK_SIZE_DEPTH")) & 0xf, 2);
+        std::assert_eq!((block >> lo(CLC7B5, "NVC7B5_SET_SRC_BLOCK_SIZE_HEIGHT")) & 0xf, 3);
+        std::assert_eq!((block >> lo(CLC7B5, "NVC7B5_SET_SRC_BLOCK_SIZE_GOB_HEIGHT")) & 0xf,
+                        number(CLC7B5, "NVC7B5_SET_SRC_BLOCK_SIZE_GOB_HEIGHT_GOB_HEIGHT_FERMI_8"));
+        std::assert_eq!(&w[i + 2..i + 6], &[256, 64, 16, 9]);
+        let i = w.iter().position(|x| *x == h(CE_SET_DST_BLOCK_SIZE, 5)).unwrap();
+        std::assert_eq!(&w[i + 2..i + 6], &[256, 64, 16, 3]);
+        std::assert_eq!(*w.last().unwrap(), CE_LAUNCH_BLIT & !CE_SRC_PITCH & !CE_DST_PITCH);
+    }
+
+    /// A clear of layer 5: RT_ARRAY_INDEX, where clc797.h puts it; a
+    /// layered colour target's THIRD_DIMENSION and ARRAY_PITCH (in
+    /// words) after MEMORY; a zeta target's layer and third dimension.
+    #[test]
+    fn a_layered_clear_names_its_layer() {
+        use crate::gpfifo::{ClearTarget, GR_CLEAR_SURFACE, GR_SET_COLOR_TARGET};
+        std::assert_eq!(GR_CLEAR_SURFACE, number(CLC797, "NVC797_CLEAR_SURFACE"));
+        std::assert_eq!(lo(CLC797, "NVC797_CLEAR_SURFACE_RT_ARRAY_INDEX"), 10);
+        let c = Clear { rgba: Some([0; 4]), depth: None, stencil: None, layer: 5 };
+        std::assert_eq!(c.word() >> 10, 5);
+        let t = Targets { third: 6, array_pitch: 0x4000,
+                          ..Targets::new(ClearTarget { va: 0x10_0000_0000, pitch: 64, height: 64 }, 0xd5, 0, None) };
+        let w = words(|m| t.emit(m));
+        let i = w.iter().position(|x| *x == header(GR_SET_COLOR_TARGET, 9, 0)).unwrap();
+        // Target 0's method of an indexed family: `(0x0818+(j)*64)`.
+        let at = |name: &str| {
+            let v = define(CLC797, name).split('+').next().unwrap();
+            u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap()
+        };
+        let word = |name: &str| i + 1 + ((at(name) - at("NVC797_SET_COLOR_TARGET_A(j)")) / 4) as usize;
+        std::assert_eq!(w[word("NVC797_SET_COLOR_TARGET_THIRD_DIMENSION(j)")], 6);
+        std::assert_eq!(w[word("NVC797_SET_COLOR_TARGET_ARRAY_PITCH(j)")], 0x1000);
+        std::assert_eq!(w[word("NVC797_SET_COLOR_TARGET_LAYER(j)")], 0);
+        let z = Zeta { va: 0, format: ZT_ZF32, layout: BlockLinear::new(64, 64, 4), texel: 4, height: 64, layer: 3 };
+        let w = words(|m| z.emit(m));
+        let i = w.iter().position(|x| *x == header(SET_ZT_SIZE_A, 3, 0)).unwrap();
+        std::assert_eq!(w[i + 3], 4);
+        let i = w.iter().position(|x| *x == header(SET_ZT_LAYER, 1, 0)).unwrap();
+        std::assert_eq!(w[i + 1], 3);
+    }
+
+    /// A fill of twelve-byte elements is two launches: X and Y from
+    /// the constants with Z left, then Z alone - only the second
+    /// releasing; a block-linear destination counted in elements.
+    #[test]
+    fn a_twelve_byte_fill_is_two_launches() {
+        use crate::gpfifo::{CE_LAUNCH, CE_SET_REMAP_CONST_A};
+        let layout = BlockLinear::new(64, 64, 12);
+        let dst = Side::Block { va: 0x10_0000_0000, layout, height: 64, depth: 1, x_bytes: 24, y: 2, z: 0 };
+        let w = ce_fill(0xc7b5, dst, 10, 4, 12, &[1, 2, 3, 4], 0x20_0000_0200, 1);
+        let h = |m: u32, n: u32| header(m, n, COPY_SUBCHANNEL);
+        let remaps: std::vec::Vec<usize> = (0..w.len()).filter(|i| w[*i] == h(CE_SET_REMAP_CONST_A, 3)).collect();
+        std::assert_eq!(remaps.len(), 2);
+        // COMPONENT_SIZE four (3), three source and destination components (2).
+        std::assert_eq!(&w[remaps[0] + 1..remaps[0] + 4], &[1, 2, 4 | (5 << 4) | (6 << 8) | (6 << 12) | (3 << 16) | (2 << 20) | (2 << 24)]);
+        std::assert_eq!(&w[remaps[1] + 1..remaps[1] + 4], &[3, 0, 6 | (6 << 4) | (4 << 8) | (6 << 12) | (3 << 16) | (2 << 20) | (2 << 24)]);
+        let launches: std::vec::Vec<u32> = (0..w.len()).filter(|i| w[*i] == h(CE_LAUNCH, 1)).map(|i| w[i + 1]).collect();
+        std::assert_eq!(launches.len(), 2);
+        std::assert_eq!(launches[0] & (3 << 3), 0);
+        std::assert_eq!(launches[1] & (3 << 3), 1 << 3);
+        let i = w.iter().position(|x| *x == h(CE_SET_DST_BLOCK_SIZE, 5)).unwrap();
+        std::assert_eq!(w[i + 2], layout.row_stride / 12);
+        let i = w.iter().position(|x| *x == h(CE_DST_ORIGIN_X, 2)).unwrap();
+        std::assert_eq!(&w[i + 1..i + 3], &[2, 2]);
+        // And the old one-word fill is a one-launch fill of 4-byte elements.
+        let old = crate::gpfifo::ce_fill_rect(0xc7b5, 0x40_0000_0000, 1024, 256, 8, 0xdead, 0x20_0000_0200, 1);
+        let new = ce_fill(0xc7b5, Side::Pitch { va: 0x40_0000_0000, pitch: 1024 }, 256, 8, 4, &[0xdead, 0, 0, 0],
+                          0x20_0000_0200, 1);
+        std::assert_eq!(old.to_vec(), new);
+    }
+
     /// And back: SRC_MEMORY_LAYOUT cleared, the source's block words.
     #[test]
     fn a_copy_out_of_a_block_linear_surface() {
         let layout = BlockLinear::new(64, 64, 4);
-        let w = ce_copy(0xc7b5, Side::Block { va: 0x10_0000_0000, layout, height: 64, x_bytes: 0, y: 0 },
+        let w = ce_copy(0xc7b5, Side::Block { va: 0x10_0000_0000, layout, height: 64, depth: 1, x_bytes: 0, y: 0, z: 0 },
                         Side::Pitch { va: 0x40_0000_0000, pitch: 256 }, 256, 64, 0x20_0000_0200, 1);
         let h = |m: u32, n: u32| header(m, n, COPY_SUBCHANNEL);
         let i = w.iter().position(|x| *x == h(CE_SET_SRC_BLOCK_SIZE, 5)).unwrap();
