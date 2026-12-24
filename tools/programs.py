@@ -135,6 +135,9 @@ PROGRAMS = [
     # checks each answer against one worked out by hand, or that the
     # refusal is the documented one.
     ("apitest", "x86_64-pc-windows-msvc", "apitest.exe", "APITEST.EXE"),
+    # And one that loads each of those libraries and calls every function
+    # in them, checking what comes back.
+    ("dlltest", "x86_64-pc-windows-msvc", "dlltest.exe", "DLLTEST.EXE"),
     # And one that reads the Windows drive through Win32: a large file at
     # an offset, every change refused write-protected, a library found
     # beside the program and one loaded by full path.
@@ -196,6 +199,27 @@ LIBRARIES = [
     # library: an empty device class, and version resources refused.
     ("setupapi", "x86_64-pc-windows-msvc", "setupapi.dll", "SETUPAPI.DLL"),
     ("version", "x86_64-pc-windows-msvc", "version.dll", "VERSION.DLL"),
+    # What Unity's player imports from libraries this system did not have
+    # (2026-12-23): the multimedia timer, HID, UI Automation, OLE
+    # Automation, certificates, WGL, WinHTTP, the IP helper, DWM, the
+    # shell's helpers, random bytes, scaling, SSPI, and the Windows
+    # Runtime's strings and activation. Each answers with what is true
+    # here - see the files themselves. UIAutomationCore.dll is the one
+    # name that is not 8.3; tools/mkfat32.py gives it a long name.
+    ("winmm", "x86_64-pc-windows-msvc", "winmm.dll", "WINMM.DLL"),
+    ("hid", "x86_64-pc-windows-msvc", "hid.dll", "HID.DLL"),
+    ("uiautomationcore", "x86_64-pc-windows-msvc", "uiautomationcore.dll", "UIAutomationCore.dll"),
+    ("oleaut32", "x86_64-pc-windows-msvc", "oleaut32.dll", "OLEAUT32.DLL"),
+    ("crypt32", "x86_64-pc-windows-msvc", "crypt32.dll", "CRYPT32.DLL"),
+    ("opengl32", "x86_64-pc-windows-msvc", "opengl32.dll", "OPENGL32.DLL"),
+    ("winhttp", "x86_64-pc-windows-msvc", "winhttp.dll", "WINHTTP.DLL"),
+    ("iphlpapi", "x86_64-pc-windows-msvc", "iphlpapi.dll", "IPHLPAPI.DLL"),
+    ("dwmapi", "x86_64-pc-windows-msvc", "dwmapi.dll", "DWMAPI.DLL"),
+    ("shlwapi", "x86_64-pc-windows-msvc", "shlwapi.dll", "SHLWAPI.DLL"),
+    ("bcrypt", "x86_64-pc-windows-msvc", "bcrypt.dll", "BCRYPT.DLL"),
+    ("shcore", "x86_64-pc-windows-msvc", "shcore.dll", "SHCORE.DLL"),
+    ("secur32", "x86_64-pc-windows-msvc", "secur32.dll", "SECUR32.DLL"),
+    ("combase", "x86_64-pc-windows-msvc", "combase.dll", "COMBASE.DLL"),
 ]
 
 

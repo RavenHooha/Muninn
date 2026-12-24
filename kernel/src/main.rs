@@ -4726,6 +4726,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     waiting_gives_up_the_core();
     a_stack_walk();
     imports_by_number_and_imports_nobody_has();
+    the_libraries_unity_asked_for();
     long_paths_through_win32();
     what_a_unity_player_imports();
     virtual_memory_through_win32();
@@ -7411,6 +7412,60 @@ fn imports_by_number_and_imports_nobody_has() {
     } else {
         check::record(NAME, false,
                       "it did not end at the trap");
+    }
+}
+
+/// The fourteen libraries Unity's player imports from that Muninn did not
+/// have: winmm, hid, UIAutomationCore, oleaut32, crypt32, opengl32,
+/// winhttp, iphlpapi, dwmapi, shlwapi, bcrypt, secur32, and shcore and
+/// combase reached through the API sets Unity names them by.
+///
+/// `DLLTEST.EXE` imports every function in them the way Unity does -
+/// oleaut32 by ordinal, the WinRT and scaling functions through their
+/// API sets - so one the loader cannot bind stops it at a trap, named.
+/// It checks the real parts round-trip (BSTRs, VARIANTs, SAFEARRAYs,
+/// HSTRINGs, apartments, paths, a registry tree deleted, the timer
+/// against the performance counter, random bytes that are not constant)
+/// and that every refusal carries the error Windows documents. A line
+/// per check; 0 when every one passed, 100 and up for the first that
+/// did not.
+fn the_libraries_unity_asked_for() {
+    serial_println!("");
+    serial_println!("  ---- the libraries Unity's player imports ----");
+    const PROGRAM: &str = "DLLTEST.EXE";
+    const NAME: &str = "winmm, hid, oleaut32, crypt32, bcrypt, WinRT and nine more: real where Unity needs it, refusals Windows gives";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "DLLTEST.EXE is not on this disk");
+        return;
+    }
+    user::LAST_TRAP.lock().clear();
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 30_000 {
+            check::record(NAME, false, "it did not finish within thirty seconds");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    let trap = user::LAST_TRAP.lock().clone();
+    let said = serial::log_text().contains("dlltest: all ") && serial::log_text().contains(" checks passed");
+    serial_println!("  it ended with {:#x}", status);
+    if status == 0 && said {
+        check::record(NAME, true,
+                      "every function called; BSTR, VARIANT, SAFEARRAY and HSTRING round trips, \
+                       the timer, random bytes; every refusal the documented error");
+    } else if status == user::UNRESOLVED_IMPORT {
+        serial_println!("  the import it stopped on: {}", trap);
+        check::record(NAME, false, "an import did not bind - the line above names it");
+    } else if (100..=250).contains(&status) {
+        check::record(NAME, false, "a check did not pass - the program's FAIL line says which");
+    } else {
+        check::record(NAME, false, "it did not finish its checks");
     }
 }
 
