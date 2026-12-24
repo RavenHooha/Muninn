@@ -149,6 +149,7 @@ WANTED = [
     "SetThreadPriority", "ResumeThread", "SuspendThread",
     "GetThreadContext", "SetThreadContext", "SetProcessAffinityMask",
     "InitializeContext", "InitializeContext2", "CopyContext", "GetEnabledXStateFeatures",
+    "RtlGetEnabledExtendedFeatures",
     "LocateXStateFeature", "GetXStateFeaturesMask", "SetXStateFeaturesMask", "CreateRemoteThreadEx",
     "ProcessIdToSessionId", "OutputDebugStringA", "CreateDirectoryW",
     "DeleteFileW", "GetTempPathW", "GetTempFileNameW",

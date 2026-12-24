@@ -8,13 +8,22 @@
 //! they are in the processor, so they are taken here, at the call, the
 //! way `RtlCaptureContext` takes them.
 //!
-//! Extended state is the x87 and SSE state and nothing more. The kernel
-//! does not turn on XSAVE or AVX, so `GetEnabledXStateFeatures` answers
-//! the two legacy features, and a CONTEXT asking for XSTATE is refused
-//! by `InitializeContext` the way Windows refuses it on a processor
-//! without any - ERROR_NOT_SUPPORTED.
+//! Extended state is whatever the kernel enabled: x87 and SSE always,
+//! and AVX's upper YMM halves on a processor with AVX, which Windows
+//! enables whenever it can. `GetEnabledXStateFeatures` answers XCR0 as
+//! the processor reports it. A CONTEXT asked for with XSTATE is laid
+//! out the way Windows lays one out: the CONTEXT, a `CONTEXT_EX` after
+//! it, and then, on a 64-byte boundary, an XSAVE header (its first word
+//! the mask of components the CONTEXT carries) followed by each
+//! component at its standard-layout offset less the 512 bytes the FXSAVE
+//! region takes - so AVX is at header + 64. The kernel reads and writes
+//! the same layout (its `context.rs`). On a processor without AVX there
+//! is nothing beyond the legacy two, and a CONTEXT asking for XSTATE is
+//! refused by `InitializeContext` as Windows refuses it there -
+//! ERROR_NOT_SUPPORTED.
 
 use super::*;
+use core::sync::atomic::AtomicU64;
 
 const ERROR_NOACCESS: u32 = 998;
 const ERROR_SIGNAL_REFUSED: u32 = 156;
@@ -50,11 +59,147 @@ const XMM0: usize = 0x1A0;
 /// `CONTEXT_EX`, which `InitializeContext` puts straight after the
 /// CONTEXT: three (offset, length) pairs, offsets counted from the
 /// CONTEXT_EX itself - the whole thing, the legacy CONTEXT, and the
-/// extended state, which here is always empty.
+/// extended state.
 const CONTEXT_EX_SIZE: usize = 24;
 
-/// The two features the processor's state has here: x87 (0) and SSE (1).
+/// The two features every x64 processor's state has: x87 (0) and SSE
+/// (1). Both live in the CONTEXT's `FltSave`.
 const XSTATE_MASK_LEGACY: u64 = 3;
+/// AVX (2): the upper halves of YMM0-15.
+const XSTATE_MASK_AVX: u64 = 4;
+const XSTATE_AVX: u32 = 2;
+/// The extended state's length: the XSAVE header and AVX's 256 bytes,
+/// AVX being the only component beyond the legacy two this kernel ever
+/// enables.
+const XSTATE_HEADER: usize = 64;
+const YMM_LEN: usize = 256;
+const CHUNK_LEN: usize = XSTATE_HEADER + YMM_LEN;
+
+/// What XCR0 says is enabled, read once: CPUID's OSXSAVE bit is the
+/// processor's copy of the kernel's CR4.OSXSAVE, and only when it is set
+/// may XGETBV be asked. Without it, the legacy two.
+pub fn enabled_features() -> u64 {
+    static ENABLED: AtomicU64 = AtomicU64::new(0);
+    let known = ENABLED.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let osxsave = core::arch::x86_64::__cpuid_count(1, 0).ecx & (1 << 27) != 0;
+    let mask = if osxsave {
+        let (lo, hi): (u32, u32);
+        unsafe {
+            core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi,
+                             options(nostack, preserves_flags, nomem));
+        }
+        (hi as u64) << 32 | lo as u64
+    } else {
+        XSTATE_MASK_LEGACY
+    };
+    ENABLED.store(mask, Ordering::Relaxed);
+    mask
+}
+
+/// The enabled features a CONTEXT carries in its extended part rather
+/// than in `FltSave`: AVX, or nothing. Anything else the processor might
+/// have enabled is masked off: this library does not lay it out.
+fn extended() -> u64 {
+    enabled_features() & XSTATE_MASK_AVX
+}
+
+/// A 64-byte-aligned XSAVE image, for loading or saving the YMM upper
+/// halves of the calling thread.
+#[repr(C, align(64))]
+struct Image([u8; 1024]);
+
+/// Where a CONTEXT's extended state is, if it has some this library can
+/// use: XSTATE in its flags, a CONTEXT_EX after it that points back at
+/// the CONTEXT, and room for every extended component.
+///
+/// Read past the CONTEXT only when the flags say XSTATE, as Windows does:
+/// a CONTEXT that says so was laid out with its extension.
+pub unsafe fn ext_chunk(context: *const u8) -> Option<*mut u8> {
+    if extended() == 0 || context.is_null() {
+        return None;
+    }
+    unsafe {
+        let flags = (context.add(FLAGS) as *const u32).read_unaligned();
+        if !wants(flags, XSTATE) {
+            return None;
+        }
+        let ex = context.add(crate::CONTEXT_SIZE);
+        let word = |at: usize| (ex.add(at) as *const u32).read_unaligned();
+        let back = (-(crate::CONTEXT_SIZE as i32)) as u32;
+        let offset = word(16) as i32;
+        if word(0) != back || word(8) != back || word(12) != crate::CONTEXT_SIZE as u32
+            || (word(20) as usize) < CHUNK_LEN || (offset as isize) < CONTEXT_EX_SIZE as isize
+        {
+            return None;
+        }
+        Some(ex.offset(offset as isize) as *mut u8)
+    }
+}
+
+/// The calling thread's YMM upper halves into a CONTEXT's extended
+/// state: the components its header asks for, those in their initial
+/// state written as zeros and left out of the mask that comes back - the
+/// kernel's `read_ext`, for this thread.
+///
+/// Correct only while nothing since the moment being described has
+/// touched a YMM register - true in this library, which is built without
+/// vector instructions, and at its entry points, which save the general
+/// registers and FltSave without touching anything wider.
+unsafe fn capture_ext(chunk: *mut u8) {
+    unsafe {
+        let asked = (chunk as *const u64).read_unaligned() & extended();
+        let mut image = Image([0u8; 1024]);
+        let mut have = 0;
+        if asked & XSTATE_MASK_AVX != 0 {
+            core::arch::asm!(
+                "xsave [{at}]",
+                at = in(reg) image.0.as_mut_ptr(),
+                in("eax") XSTATE_MASK_AVX as u32,
+                in("edx") 0u32,
+                options(nostack, preserves_flags),
+            );
+            have = (image.0.as_ptr().add(512) as *const u64).read_unaligned() & asked;
+            if have & XSTATE_MASK_AVX != 0 {
+                core::ptr::copy_nonoverlapping(image.0.as_ptr().add(576), chunk.add(XSTATE_HEADER), YMM_LEN);
+            } else {
+                core::ptr::write_bytes(chunk.add(XSTATE_HEADER), 0, YMM_LEN);
+            }
+        }
+        (chunk as *mut u64).write_unaligned(have);
+        core::ptr::write_bytes(chunk.add(8), 0, XSTATE_HEADER - 8);
+    }
+}
+
+/// The calling thread's YMM upper halves from a CONTEXT that carries
+/// extended state, if it does: AVX from the CONTEXT where its header says
+/// the CONTEXT carries it, its initial state where not - what XRSTOR
+/// does with that header. MXCSR, which XRSTOR loads along with AVX, is
+/// given its current value, so this changes nothing but the upper
+/// halves. `RtlRestoreContext` calls it just before the jump, after
+/// which nothing touches them.
+pub unsafe fn restore_ext(context: *const u8) {
+    unsafe {
+        let Some(chunk) = ext_chunk(context) else { return };
+        let carried = (chunk as *const u64).read_unaligned() & extended();
+        let mut image = Image([0u8; 1024]);
+        let p = image.0.as_mut_ptr();
+        core::arch::asm!("stmxcsr [{at}]", at = in(reg) p.add(24), options(nostack, preserves_flags));
+        (p.add(512) as *mut u64).write_unaligned(carried);
+        if carried & XSTATE_MASK_AVX != 0 {
+            core::ptr::copy_nonoverlapping(chunk.add(XSTATE_HEADER), p.add(576), YMM_LEN);
+        }
+        core::arch::asm!(
+            "xrstor [{at}]",
+            at = in(reg) p,
+            in("eax") XSTATE_MASK_AVX as u32,
+            in("edx") 0u32,
+            options(nostack, preserves_flags),
+        );
+    }
+}
 
 /// Whether `flags` asks for `part` (the AMD64 bit included).
 fn wants(flags: u32, part: u32) -> bool {
@@ -178,6 +323,12 @@ unsafe extern "win64" fn context_body(thread: Handle, context: *mut u8, captured
         unsafe {
             if write == 0 {
                 copy_parts(context, captured, flags);
+                // The YMM upper halves are still the caller's: nothing
+                // between the call and here is wider than a general
+                // register.
+                if let Some(chunk) = ext_chunk(context) {
+                    capture_ext(chunk);
+                }
                 if flags & EXCEPTION_REQUEST != 0 {
                     // Not inside a system call, not in an exception.
                     (context.add(FLAGS) as *mut u32).write(flags | EXCEPTION_REPORTING);
@@ -186,12 +337,16 @@ unsafe extern "win64" fn context_body(thread: Handle, context: *mut u8, captured
             }
             // Setting one's own registers is going there - with what was
             // not named carried over from the call, and TRUE in rax as
-            // the call's answer unless rax was one of those named.
+            // the call's answer unless rax was one of those named. The
+            // YMM upper halves, if the CONTEXT carries them, are loaded
+            // here and left alone by the jump, which only reloads the
+            // low halves.
             copy_parts(captured, context, flags);
             if !wants(flags, INTEGER) {
                 (captured.add(RAX) as *mut u64).write(1);
             }
             (captured.add(FLAGS) as *mut u32).write(CONTROL | INTEGER | SEGMENTS | FLOATING_POINT);
+            restore_ext(context);
             crate::RtlRestoreContext(captured, core::ptr::null_mut())
         }
     }
@@ -251,13 +406,22 @@ pub fn suspend_call(thread: Handle, more: bool) -> u32 {
 // ---- sizing and picking apart a CONTEXT ---------------------------------------
 
 /// How much a CONTEXT with these flags needs, aligned anywhere in the
-/// buffer: the CONTEXT, its CONTEXT_EX, and room to align to sixteen.
-fn context_length() -> usize {
-    crate::CONTEXT_SIZE + CONTEXT_EX_SIZE + 15
+/// buffer: the CONTEXT, its CONTEXT_EX, room to align the CONTEXT to
+/// sixteen, and with XSTATE room to align the extended state to
+/// sixty-four and the state itself.
+fn context_length(xstate: bool) -> usize {
+    let legacy = crate::CONTEXT_SIZE + CONTEXT_EX_SIZE + 15;
+    if xstate { legacy + 63 + CHUNK_LEN } else { legacy }
 }
 
 /// `InitializeContext2`: lays a CONTEXT out in a buffer of the caller's,
 /// aligned, with the flags set, or says how big the buffer must be.
+///
+/// With XSTATE the extended state follows on a 64-byte boundary, its
+/// header zeroed: it carries nothing until `SetXStateFeaturesMask` says
+/// which features to read or write. The compaction mask is not used:
+/// every extended state here is in the standard layout, as Windows' are
+/// unless the system runs XSAVEC compaction.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn InitializeContext2(
     buffer: *mut c_void,
@@ -274,12 +438,13 @@ pub unsafe extern "win64" fn InitializeContext2(
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if wants(flags, XSTATE) {
+    let xstate = wants(flags, XSTATE);
+    if xstate && extended() == 0 {
         // No extended state is enabled, as on a processor with none.
         set_error(ERROR_NOT_SUPPORTED);
         return 0;
     }
-    let need = context_length();
+    let need = context_length(xstate);
     unsafe {
         if buffer.is_null() || (*length as usize) < need {
             *length = need as u32;
@@ -290,15 +455,28 @@ pub unsafe extern "win64" fn InitializeContext2(
         core::ptr::write_bytes(at, 0, crate::CONTEXT_SIZE);
         (at.add(FLAGS) as *mut u32).write(flags);
         // CONTEXT_EX: All, Legacy, XState - offsets back to the CONTEXT
-        // for the first two, nothing for the third.
+        // for the first two; the third forward to the extended state,
+        // or nothing.
         let ex = at.add(crate::CONTEXT_SIZE);
         let back = -(crate::CONTEXT_SIZE as i32);
+        let (x_offset, x_length) = if xstate {
+            let chunk = (ex as usize + CONTEXT_EX_SIZE + 63) & !63;
+            core::ptr::write_bytes(chunk as *mut u8, 0, CHUNK_LEN);
+            ((chunk - ex as usize) as i32, CHUNK_LEN as u32)
+        } else {
+            (0, 0)
+        };
+        let all = if xstate {
+            crate::CONTEXT_SIZE as u32 + x_offset as u32 + x_length
+        } else {
+            (crate::CONTEXT_SIZE + CONTEXT_EX_SIZE) as u32
+        };
         (ex as *mut i32).write_unaligned(back);
-        (ex.add(4) as *mut u32).write_unaligned((crate::CONTEXT_SIZE + CONTEXT_EX_SIZE) as u32);
+        (ex.add(4) as *mut u32).write_unaligned(all);
         (ex.add(8) as *mut i32).write_unaligned(back);
         (ex.add(12) as *mut u32).write_unaligned(crate::CONTEXT_SIZE as u32);
-        (ex.add(16) as *mut i32).write_unaligned(0);
-        (ex.add(20) as *mut u32).write_unaligned(0);
+        (ex.add(16) as *mut i32).write_unaligned(x_offset);
+        (ex.add(20) as *mut u32).write_unaligned(x_length);
         if !context.is_null() {
             *context = at;
         }
@@ -319,6 +497,8 @@ pub unsafe extern "win64" fn InitializeContext(
 
 /// `CopyContext`: the parts `flags` names, from one CONTEXT to another.
 /// A part the source does not have is refused, as Windows refuses it.
+/// XSTATE copies the extended features the source carries, which both
+/// CONTEXTs must have room for.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CopyContext(destination: *mut u8, flags: u32, source: *const u8) -> i32 {
     if destination.is_null() || source.is_null() || flags & AMD64 == 0 {
@@ -327,47 +507,79 @@ pub unsafe extern "win64" fn CopyContext(destination: *mut u8, flags: u32, sourc
     }
     unsafe {
         let has = (source.add(FLAGS) as *const u32).read_unaligned();
-        let parts = flags & 0x5F & !0x40;
-        if has & parts != parts || wants(flags, XSTATE) {
+        let parts = flags & 0x5F;
+        if has & parts != parts {
             set_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
+        let chunks = if wants(flags, XSTATE) {
+            match (ext_chunk(source), ext_chunk(destination)) {
+                (Some(from), Some(to)) => Some((from, to)),
+                _ => {
+                    set_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                }
+            }
+        } else {
+            None
+        };
         copy_parts(destination, source, flags);
+        if let Some((from, to)) = chunks {
+            let carried = (from as *const u64).read_unaligned() & extended();
+            if carried & XSTATE_MASK_AVX != 0 {
+                core::ptr::copy(from.add(XSTATE_HEADER), to.add(XSTATE_HEADER), YMM_LEN);
+            }
+            (to as *mut u64).write_unaligned(carried);
+            core::ptr::write_bytes(to.add(8), 0, XSTATE_HEADER - 8);
+        }
         let mine = (destination.add(FLAGS) as *const u32).read_unaligned();
         (destination.add(FLAGS) as *mut u32).write_unaligned(mine | AMD64 | parts);
     }
     1
 }
 
-/// x87 and SSE, and nothing else: see the top of this file.
+/// XCR0: the features the kernel enabled - see the top of this file.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetEnabledXStateFeatures() -> u64 {
-    XSTATE_MASK_LEGACY
+    enabled_features()
+}
+
+/// ntdll's name for the same question, asked about a mask.
+#[unsafe(no_mangle)]
+pub extern "win64" fn RtlGetEnabledExtendedFeatures(mask: u64) -> u64 {
+    enabled_features() & mask
 }
 
 /// Where a feature's state is in a CONTEXT. The two legacy features live
 /// in `FltSave`: the x87 part is its first 160 bytes, the SSE part its
-/// sixteen XMM registers. Any other feature is not enabled, so NULL.
+/// sixteen XMM registers. AVX is in the extended state, for a CONTEXT
+/// that has one. Any other feature is not enabled, so NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn LocateXStateFeature(context: *mut u8, feature: u32, length: *mut u32) -> *mut u8 {
     if context.is_null() {
         return core::ptr::null_mut();
     }
     let (at, len) = match feature {
-        0 => (FLT_SAVE, 160),
-        1 => (XMM0, 256),
+        0 => (unsafe { context.add(FLT_SAVE) }, 160),
+        1 => (unsafe { context.add(XMM0) }, 256),
+        XSTATE_AVX => match unsafe { ext_chunk(context) } {
+            Some(chunk) => (unsafe { chunk.add(XSTATE_HEADER) }, YMM_LEN as u32),
+            None => return core::ptr::null_mut(),
+        },
         _ => return core::ptr::null_mut(),
     };
     unsafe {
         if !length.is_null() {
             *length = len;
         }
-        context.add(at)
     }
+    at
 }
 
 /// Which features a CONTEXT carries: the legacy two when it carries its
-/// floating-point part.
+/// floating-point part, and the extended features its header names -
+/// which after `GetThreadContext` leaves out any that were in their
+/// initial state, as Windows' does.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetXStateFeaturesMask(context: *const u8, mask: *mut u64) -> i32 {
     if context.is_null() || mask.is_null() {
@@ -376,22 +588,42 @@ pub unsafe extern "win64" fn GetXStateFeaturesMask(context: *const u8, mask: *mu
     }
     unsafe {
         let flags = (context.add(FLAGS) as *const u32).read_unaligned();
-        *mask = if wants(flags, FLOATING_POINT) { XSTATE_MASK_LEGACY } else { 0 };
+        let mut m = if wants(flags, FLOATING_POINT) { XSTATE_MASK_LEGACY } else { 0 };
+        if let Some(chunk) = ext_chunk(context) {
+            m |= (chunk as *const u64).read_unaligned() & extended();
+        }
+        *mask = m;
     }
     1
 }
 
-/// Says which features a CONTEXT should carry. Only the legacy two
-/// exist, and asking for them is asking for the floating-point part.
+/// Says which features a CONTEXT should carry. The legacy two are its
+/// floating-point part; the extended ones are its header's mask, for a
+/// CONTEXT laid out with extended state. A feature that is not enabled,
+/// or an extended one asked of a CONTEXT with no room for it, is refused.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn SetXStateFeaturesMask(context: *mut u8, mask: u64) -> i32 {
-    if context.is_null() || mask & !XSTATE_MASK_LEGACY != 0 {
+    if context.is_null() || mask & !(XSTATE_MASK_LEGACY | extended()) != 0 {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     unsafe {
+        let ext = mask & extended();
+        let chunk = ext_chunk(context);
+        match chunk {
+            Some(chunk) => (chunk as *mut u64).write_unaligned(ext),
+            None if ext != 0 => {
+                set_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            None => {}
+        }
         let flags = (context.add(FLAGS) as *const u32).read_unaligned();
-        let flags = if mask != 0 { flags | FLOATING_POINT } else { flags & !(FLOATING_POINT & !AMD64) };
+        let flags = if mask & XSTATE_MASK_LEGACY != 0 {
+            flags | FLOATING_POINT
+        } else {
+            flags & !(FLOATING_POINT & !AMD64)
+        };
         (context.add(FLAGS) as *mut u32).write_unaligned(flags);
     }
     1

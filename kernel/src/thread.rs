@@ -92,18 +92,20 @@ fn landing_stack() -> (Box<[u8]>, u64) {
     (stack, (top & !0xF) as u64)
 }
 
-/// Where a thread's vector registers live while it is not running.
+/// Where a thread's vector registers live while it is not running: one
+/// save image in the layout `xstate.rs` describes - the FXSAVE region,
+/// then the XSAVE header and the upper halves of the YMM registers.
 ///
-/// `fxsave` writes five hundred and twelve bytes and faults unless the
-/// address is sixteen-byte aligned, which a `Box<[u8; 512]>` does not
-/// promise. Saying so in the type is the only way to be sure.
-#[repr(C, align(16))]
-pub struct VectorState([u8; 512]);
+/// XSAVE and XRSTOR fault unless the address is 64-byte aligned, which a
+/// `Box<[u8; N]>` does not promise. Saying so in the type is the only
+/// way to be sure.
+#[repr(C, align(64))]
+pub struct VectorState(pub [u8; crate::xstate::AREA]);
 
 impl VectorState {
     /// Not zeroed. A zeroed save area is not a blank one.
     ///
-    /// `fxrstor` reads the control words out of this image, and in a
+    /// The restore reads the control words out of this image, and in a
     /// zeroed image MXCSR is zero - which does not mean "no settings",
     /// it means every SSE exception unmasked. A thread restored from
     /// one raises an exception on the first inexact result, which on
@@ -111,9 +113,10 @@ impl VectorState {
     /// with nothing printed.
     ///
     /// So a thread starts with what the processor starts with: all
-    /// exceptions masked, round to nearest, extended precision.
+    /// exceptions masked, round to nearest, extended precision
+    /// (`xstate::initial`).
     fn new() -> Box<Self> {
-        let mut v = Box::new(VectorState([0u8; 512]));
+        let mut v = Box::new(VectorState([0u8; crate::xstate::AREA]));
         v.reset();
         v
     }
@@ -122,19 +125,7 @@ impl VectorState {
     /// this held before - for a slot whose thread finished and which is
     /// being given to a new one.
     fn reset(&mut self) {
-        let v = self;
-        v.0 = [0u8; 512];
-        // x87 control word: mask everything, 64-bit precision.
-        v.0[0] = 0x7F;
-        v.0[1] = 0x03;
-        // MXCSR at offset 24: all six exception masks set.
-        v.0[24] = 0x80;
-        v.0[25] = 0x1F;
-        // And the mask of which MXCSR bits are writable. Zero here
-        // means "assume 0xFFBF", which is what every processor this
-        // runs on supports anyway.
-        v.0[28] = 0xBF;
-        v.0[29] = 0xFF;
+        crate::xstate::initial(&mut self.0);
     }
 }
 
@@ -253,7 +244,8 @@ pub struct Thread {
     /// trust: a thread with this set and a suspension pending cannot get
     /// back to ring 3 without seeing the suspension first.
     pub user_frame: core::sync::atomic::AtomicU64,
-    /// Whether `vectors` holds the program's x87 and SSE state as it was
+    /// Whether `vectors` holds the program's vector state (x87, SSE, and
+    /// AVX where enabled) as it was
     /// when this thread left ring 3. True once the thread has saved them
     /// since coming in - at a switch away, a sleep, or parking - and
     /// cleared on every way in. The kernel never touches a vector
@@ -364,7 +356,7 @@ impl Thread {
             user_frame: core::sync::atomic::AtomicU64::new(0),
             fx_held: core::sync::atomic::AtomicBool::new(false),
             fx_pending: core::sync::atomic::AtomicBool::new(false),
-            fx_new: Box::new(core::cell::UnsafeCell::new(VectorState([0u8; 512]))),
+            fx_new: Box::new(core::cell::UnsafeCell::new(VectorState([0u8; crate::xstate::AREA]))),
             status: core::sync::atomic::AtomicU64::new(0),
             weight: core::sync::atomic::AtomicU32::new(1),
             slice_left: 0,
@@ -407,7 +399,7 @@ impl Thread {
             user_frame: core::sync::atomic::AtomicU64::new(0),
             fx_held: core::sync::atomic::AtomicBool::new(false),
             fx_pending: core::sync::atomic::AtomicBool::new(false),
-            fx_new: Box::new(core::cell::UnsafeCell::new(VectorState([0u8; 512]))),
+            fx_new: Box::new(core::cell::UnsafeCell::new(VectorState([0u8; crate::xstate::AREA]))),
             status: core::sync::atomic::AtomicU64::new(0),
             weight: core::sync::atomic::AtomicU32::new(1),
             slice_left: 0,
@@ -1168,11 +1160,9 @@ pub fn park_while_suspended() {
     leave_frame(me, false);
     unsafe {
         if (*me).fx_pending.swap(false, Ordering::Acquire) {
-            core::arch::asm!(
-                "fxrstor [{at}]",
-                at = in(reg) (*me).fx_new.get() as *const VectorState,
-                options(nostack, preserves_flags),
-            );
+            // Sanitized when it was written (`with_stopped`), so the
+            // restore cannot fault here in ring 0.
+            crate::xstate::restore((*me).fx_new.get() as *const u8);
         }
     }
 }
@@ -1296,7 +1286,7 @@ pub fn wait_until_stopped(handle: Handle) {
 /// the slot cannot be given to another thread under it.
 pub fn with_stopped(
     handle: Handle,
-    f: impl FnOnce(&mut crate::interrupts::Frame, &mut [u8; 512]) -> bool,
+    f: impl FnOnce(&mut crate::interrupts::Frame, &mut [u8; crate::xstate::AREA]) -> bool,
 ) -> Option<()> {
     use core::sync::atomic::Ordering;
     match with_thread(handle, |th| th.inspecting.change(handle.generation, |n| n.checked_add(1)))? {
@@ -1314,16 +1304,22 @@ pub fn with_stopped(
         }
         with_thread(handle, |th| {
             let frame = th.user_frame.load(Ordering::SeqCst) as *mut crate::interrupts::Frame;
-            let mut fx = [0u8; 512];
+            let mut fx = [0u8; crate::xstate::AREA];
             let from: *const VectorState = if th.fx_pending.load(Ordering::Acquire) {
                 th.fx_new.get()
             } else {
                 &*th.vectors
             };
             unsafe {
-                core::ptr::copy_nonoverlapping(from as *const u8, fx.as_mut_ptr(), 512);
+                core::ptr::copy_nonoverlapping(from as *const u8, fx.as_mut_ptr(), crate::xstate::AREA);
                 if f(&mut *frame, &mut fx) {
-                    core::ptr::copy_nonoverlapping(fx.as_ptr(), th.fx_new.get() as *mut u8, 512);
+                    // Whatever `f` wrote, it is made loadable here, the
+                    // one door into `fx_new`: the thread restores it in
+                    // ring 0 on its way out (`park_while_suspended`),
+                    // and a reserved MXCSR bit or a header XRSTOR
+                    // refuses would be a fault there.
+                    crate::xstate::sanitize(&mut fx);
+                    core::ptr::copy_nonoverlapping(fx.as_ptr(), th.fx_new.get() as *mut u8, crate::xstate::AREA);
                     th.fx_pending.store(true, Ordering::Release);
                 }
             }
@@ -1975,13 +1971,7 @@ pub fn landing_stack_top() -> u64 {
 
 /// Writes this thread's vector registers somewhere they will survive.
 fn save_vectors(t: &mut Thread) {
-    unsafe {
-        core::arch::asm!(
-            "fxsave [{at}]",
-            at = in(reg) &mut *t.vectors as *mut VectorState,
-            options(nostack, preserves_flags),
-        );
-    }
+    unsafe { crate::xstate::save(&mut *t.vectors as *mut VectorState as *mut u8) };
 }
 
 /// Hands the processor everything that belongs to the thread about to
@@ -2001,13 +1991,8 @@ fn save_vectors(t: &mut Thread) {
 /// - and the GS base, which is the thread block a Windows program
 ///   finds everything else through.
 fn install(t: &Thread) {
-    unsafe {
-        core::arch::asm!(
-            "fxrstor [{at}]",
-            at = in(reg) &*t.vectors as *const VectorState,
-            options(nostack, preserves_flags),
-        );
-    }
+    // Only ever written by `save_vectors` and `reset`, so loadable.
+    unsafe { crate::xstate::restore(&*t.vectors as *const VectorState as *const u8) };
 
     if t.kernel_stack != 0 {
         crate::gdt::set_privilege_stack(t.kernel_stack);

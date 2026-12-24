@@ -407,6 +407,7 @@ rustflags = [
     "-C", "link-arg=--undefined=InitializeContext2",
     "-C", "link-arg=--undefined=CopyContext",
     "-C", "link-arg=--undefined=GetEnabledXStateFeatures",
+    "-C", "link-arg=--undefined=RtlGetEnabledExtendedFeatures",
     "-C", "link-arg=--undefined=LocateXStateFeature",
     "-C", "link-arg=--undefined=GetXStateFeaturesMask",
     "-C", "link-arg=--undefined=SetXStateFeaturesMask",

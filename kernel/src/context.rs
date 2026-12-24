@@ -18,10 +18,17 @@
 //!   `Xmm15` overlay), and `MxCsr` beside it;
 //! - DEBUG_REGISTERS: zeros - no thread here has a breakpoint register
 //!   set, and a write is ignored;
-//! - XSTATE: nothing beyond the legacy two. The kernel does not turn on
-//!   XSAVE or AVX (`percpu::enable_vector_instructions`), so there is no
-//!   extended state for any thread to have, and kernel32 reports exactly
-//!   that (`GetEnabledXStateFeatures` answers 3).
+//! - XSTATE: the components beyond those two that the kernel enabled
+//!   (`xstate.rs`) - AVX's upper halves of YMM0-15, or nothing on a
+//!   processor without AVX. They are not in the CONTEXT proper but in
+//!   the extension `InitializeContext` lays out after it: a 24-byte
+//!   `CONTEXT_EX` (three offset/length pairs - the whole thing, the
+//!   legacy CONTEXT, the extended state) and then the extended state
+//!   itself, which is an XSAVE header (its first word the mask of
+//!   components carried, the rest zero) followed by each component at
+//!   its standard-layout offset less the 512 bytes the FXSAVE region
+//!   would have taken - AVX at +64. `read_ext` and `write_ext` are the
+//!   two directions; a delivered exception carries one (`seh.rs`).
 
 use crate::interrupts::Frame;
 
@@ -33,6 +40,19 @@ pub const INTEGER: u32 = AMD64 | 0x02;
 pub const SEGMENTS: u32 = AMD64 | 0x04;
 pub const FLOATING_POINT: u32 = AMD64 | 0x08;
 pub const DEBUG_REGISTERS: u32 = AMD64 | 0x10;
+pub const XSTATE: u32 = AMD64 | 0x40;
+
+/// `CONTEXT_EX`, straight after the CONTEXT.
+pub const CONTEXT_EX_SIZE: usize = 24;
+/// Where the extended state starts, counted from the CONTEXT_EX, in
+/// every extended context this kernel lays out: the first 64-byte
+/// boundary after it, for a CONTEXT that starts on one. 0x4D0 + 0x30 =
+/// 0x500.
+pub const XSTATE_FROM_EX: usize = 0x30;
+/// The extended state's length: the header and AVX's 256 bytes.
+pub const CHUNK_LEN: usize = 64 + crate::xstate::YMM_LEN;
+/// Where AVX is in it.
+const CHUNK_YMM: usize = 64;
 /// What the kernel hands an exception dispatcher: everything a handler
 /// could want to look at or resume with.
 pub const DELIVERED: u32 = CONTROL | INTEGER | SEGMENTS | FLOATING_POINT;
@@ -132,8 +152,9 @@ pub struct State<'a> {
     pub reg: [u64; 16],
     pub rip: u64,
     pub rflags: u64,
-    /// The FXSAVE image of its x87 and SSE state.
-    pub fx: &'a [u8; 512],
+    /// Its vector registers, as one save image (`xstate.rs`): the FXSAVE
+    /// region first, then the XSAVE header and the YMM upper halves.
+    pub fx: &'a [u8; crate::xstate::AREA],
     /// Inside a system call - in which case `rcx` and `r11` hold its
     /// return address and flags, because `syscall` put them there, and
     /// that is also what Windows reports for them.
@@ -141,7 +162,7 @@ pub struct State<'a> {
 }
 
 impl<'a> State<'a> {
-    pub fn of(frame: &Frame, fx: &'a [u8; 512]) -> State<'a> {
+    pub fn of(frame: &Frame, fx: &'a [u8; crate::xstate::AREA]) -> State<'a> {
         State {
             reg: frame.numbered(),
             rip: frame.rip,
@@ -209,7 +230,7 @@ pub fn fill(ctx: &mut [u8; SIZE], flags: u32, s: &State) {
         put16(ctx, SEG_GS, WIN_DATA);
     }
     if wants(flags, FLOATING_POINT) {
-        ctx[FLT_SAVE..FLT_SAVE + 512].copy_from_slice(s.fx);
+        ctx[FLT_SAVE..FLT_SAVE + 512].copy_from_slice(&s.fx[..512]);
         put32(ctx, MXCSR, get32(s.fx, FX_MXCSR));
     }
     if wants(flags, DEBUG_REGISTERS) {
@@ -229,11 +250,73 @@ pub fn fill(ctx: &mut [u8; SIZE], flags: u32, s: &State) {
 }
 
 /// The whole CONTEXT an exception dispatcher is handed: zeroed, then
-/// every part filled.
+/// every part filled. Its flags say XSTATE too when there is extended
+/// state, which the caller lays out after it (`seh.rs`) - as Windows'
+/// exception contexts do on a processor with AVX.
 pub fn delivered(s: &State) -> [u8; SIZE] {
     let mut ctx = [0u8; SIZE];
-    fill(&mut ctx, DELIVERED, s);
+    let flags = if crate::xstate::extended() != 0 { DELIVERED | XSTATE } else { DELIVERED };
+    fill(&mut ctx, flags, s);
     ctx
+}
+
+/// The CONTEXT_EX for an extended context laid out this kernel's way:
+/// the extended state `XSTATE_FROM_EX` past it and `CHUNK_LEN` long.
+pub fn context_ex() -> [u8; CONTEXT_EX_SIZE] {
+    let mut ex = [0u8; CONTEXT_EX_SIZE];
+    let back = -(SIZE as i32);
+    let all = (SIZE + XSTATE_FROM_EX + CHUNK_LEN) as u32;
+    ex[0..4].copy_from_slice(&back.to_le_bytes());
+    ex[4..8].copy_from_slice(&all.to_le_bytes());
+    ex[8..12].copy_from_slice(&back.to_le_bytes());
+    ex[12..16].copy_from_slice(&(SIZE as u32).to_le_bytes());
+    ex[16..20].copy_from_slice(&(XSTATE_FROM_EX as i32).to_le_bytes());
+    ex[20..24].copy_from_slice(&(CHUNK_LEN as u32).to_le_bytes());
+    ex
+}
+
+/// Fills a CONTEXT's extended state from a thread's save image: the
+/// enabled components among those its header's mask asks for. A
+/// component in its initial state is written as zeros and left out of
+/// the mask that comes back, which is how Windows says "not in use";
+/// one not asked for is not written at all.
+pub fn read_ext(chunk: &mut [u8; CHUNK_LEN], fx: &[u8; crate::xstate::AREA]) {
+    use crate::xstate::{AVX, YMM_HI, YMM_LEN};
+    let asked = get64(chunk, 0) & crate::xstate::extended();
+    let have = asked & crate::xstate::components(fx);
+    if asked & AVX != 0 {
+        let to = &mut chunk[CHUNK_YMM..CHUNK_YMM + YMM_LEN];
+        if have & AVX != 0 {
+            to.copy_from_slice(&fx[YMM_HI..YMM_HI + YMM_LEN]);
+        } else {
+            to.fill(0);
+        }
+    }
+    chunk[0..8].copy_from_slice(&have.to_le_bytes());
+    // The rest of the header: zero, the standard form.
+    chunk[8..64].fill(0);
+}
+
+/// Writes a CONTEXT's extended state into a thread's save image. Every
+/// enabled extended component is set: from the CONTEXT where its mask
+/// bit says the CONTEXT carries it, to its initial state where not -
+/// what XRSTOR does with the same header. Bits for components that are
+/// not enabled are ignored, never passed on.
+pub fn write_ext(chunk: &[u8; CHUNK_LEN], fx: &mut [u8; crate::xstate::AREA]) {
+    use crate::xstate::{AVX, YMM_HI, YMM_LEN};
+    let ext = crate::xstate::extended();
+    let carried = get64(chunk, 0) & ext;
+    let mut bv = crate::xstate::components(fx) & !ext;
+    if ext & AVX != 0 {
+        let to = &mut fx[YMM_HI..YMM_HI + YMM_LEN];
+        if carried & AVX != 0 {
+            to.copy_from_slice(&chunk[CHUNK_YMM..CHUNK_YMM + YMM_LEN]);
+            bv |= AVX;
+        } else {
+            to.fill(0);
+        }
+    }
+    crate::xstate::set_components(fx, bv);
 }
 
 /// Writes the parts of `ctx` its flags name into a stopped thread's
@@ -258,7 +341,7 @@ pub fn delivered(s: &State) -> [u8; SIZE] {
 /// that the call's answer does not replace the `rax` written here
 /// (`syscall::dispatch`). The call itself still acts on the arguments
 /// it was made with: it runs on a copy taken before anyone could write.
-pub fn apply(ctx: &[u8; SIZE], frame: &mut Frame, fx: &mut [u8; 512]) -> Option<bool> {
+pub fn apply(ctx: &[u8; SIZE], frame: &mut Frame, fx: &mut [u8; crate::xstate::AREA]) -> Option<bool> {
     let flags = flags_of(ctx);
     if wants(flags, CONTROL) && (get64(ctx, RIP) >= USER_END || get64(ctx, RSP) >= USER_END) {
         return None;
@@ -293,12 +376,18 @@ pub fn apply(ctx: &[u8; SIZE], frame: &mut Frame, fx: &mut [u8; 512]) -> Option<
         let writable = mxcsr_writable();
         // The mask field is the processor's, not the program's: kept.
         let mask_bytes: [u8; 4] = fx[FX_MXCSR_MASK..FX_MXCSR_MASK + 4].try_into().unwrap();
-        fx.copy_from_slice(&ctx[FLT_SAVE..FLT_SAVE + 512]);
+        fx[..512].copy_from_slice(&ctx[FLT_SAVE..FLT_SAVE + 512]);
         fx[FX_MXCSR_MASK..FX_MXCSR_MASK + 4].copy_from_slice(&mask_bytes);
         // `MxCsr` at 0x34 is the one a program edits; FltSave carries a
         // copy, and the two only disagree when a program changed one.
         let mxcsr = get32(ctx, MXCSR) & writable;
         fx[FX_MXCSR..FX_MXCSR + 4].copy_from_slice(&mxcsr.to_le_bytes());
+        // And the header told the x87 and SSE parts are in the image
+        // now. A thread whose XMM registers were all zero when it was
+        // saved may have had SSE's bit clear, and XRSTOR would then put
+        // the registers back to zero rather than read what was written.
+        let bv = crate::xstate::components(fx) | crate::xstate::X87 | crate::xstate::SSE;
+        crate::xstate::set_components(fx, bv);
         return Some(true);
     }
     Some(false)

@@ -155,7 +155,8 @@ pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
 ///
 /// # Safety
 /// `block` must have come from `alloc` and belong to the calling core.
-/// Lets this core execute SSE instructions.
+/// Lets this core execute SSE instructions, and AVX ones where the
+/// processor has them.
 ///
 /// Not needed by the kernel, which is built soft-float and never
 /// touches a vector register. Needed by everything else: SSE2 is part
@@ -188,6 +189,10 @@ pub fn enable_vector_instructions() {
             f.insert(Cr4Flags::OSXMMEXCPT_ENABLE);
         });
     }
+    // And XSAVE with AVX where the processor has them, because a
+    // processor whose CPUID advertises AVX runs Windows with it on, and
+    // every program built for Windows may use it (`xstate.rs`).
+    crate::xstate::enable_here();
 }
 
 pub unsafe fn install(block: *mut CpuLocal) {

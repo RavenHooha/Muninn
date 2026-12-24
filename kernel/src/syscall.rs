@@ -2245,13 +2245,67 @@ fn context_call(which: u64, write: bool, at: u64) -> u64 {
     if !crate::vm::copy_from_user(&mut ctx, at) {
         return BAD_CONTEXT;
     }
+    // The extended state, when the CONTEXT asks for it and there is any
+    // (`context.rs`): found through the CONTEXT_EX after the CONTEXT, as
+    // `LocateXStateFeature` finds it, and copied in whole too - its
+    // header's mask says which components the caller wants read, or is
+    // giving. Only a CONTEXT_EX that is one - pointing back at this
+    // CONTEXT, its extended state after it and long enough - the same
+    // test the shim makes (its `ext_chunk`). Anything else is a CONTEXT
+    // that says XSTATE without the extension behind it - a copy of an
+    // exception's, taken by `*ContextRecord` - and is treated as the
+    // legacy CONTEXT it is, as `RtlRestoreContext` treats it, rather
+    // than having 24 stray bytes taken for an address to write to. On a
+    // processor with nothing beyond x87 and SSE the flag asks for
+    // nothing and is let through, as before.
+    let flags = crate::context::flags_of(&ctx);
+    let mut ext_at = None;
+    if flags & crate::context::XSTATE == crate::context::XSTATE && crate::xstate::extended() != 0 {
+        let ex_at = at + size;
+        let mut ex = [0u8; crate::context::CONTEXT_EX_SIZE];
+        if crate::vm::copy_from_user(&mut ex, ex_at) {
+            let word = |i: usize| u32::from_le_bytes(ex[i..i + 4].try_into().unwrap());
+            let back = (-(crate::context::SIZE as i32)) as u32;
+            let offset = word(16) as i32 as i64;
+            let length = word(20) as usize;
+            let chunk_at = (ex_at as i64).wrapping_add(offset) as u64;
+            let well_formed = word(0) == back && word(8) == back
+                && word(12) == crate::context::SIZE as u32
+                && offset >= crate::context::CONTEXT_EX_SIZE as i64
+                && length >= crate::context::CHUNK_LEN;
+            let reachable = if write {
+                crate::user::readable(chunk_at, crate::context::CHUNK_LEN as u64)
+            } else {
+                crate::user::writable(chunk_at, crate::context::CHUNK_LEN as u64)
+            };
+            if well_formed {
+                if !reachable {
+                    return BAD_CONTEXT;
+                }
+                ext_at = Some(chunk_at);
+            }
+        }
+    }
+    let mut chunk = [0u8; crate::context::CHUNK_LEN];
+    if let Some(chunk_at) = ext_at {
+        if !crate::vm::copy_from_user(&mut chunk, chunk_at) {
+            return BAD_CONTEXT;
+        }
+    }
     // The closure says whether it changed the vector registers, so that
     // only a write that did pays for handing them back.
     let mut refused = false;
     let done = crate::thread::with_stopped(thread, |frame, fx| {
         if write {
             match crate::context::apply(&ctx, frame, fx) {
-                Some(changed) => changed,
+                Some(changed) => {
+                    if ext_at.is_some() {
+                        crate::context::write_ext(&chunk, fx);
+                        true
+                    } else {
+                        changed
+                    }
+                }
                 None => {
                     refused = true;
                     false
@@ -2259,8 +2313,10 @@ fn context_call(which: u64, write: bool, at: u64) -> u64 {
             }
         } else {
             let state = crate::context::State::of(frame, fx);
-            let flags = crate::context::flags_of(&ctx);
             crate::context::fill(&mut ctx, flags, &state);
+            if ext_at.is_some() {
+                crate::context::read_ext(&mut chunk, fx);
+            }
             false
         }
     });
@@ -2270,8 +2326,15 @@ fn context_call(which: u64, write: bool, at: u64) -> u64 {
     if refused {
         return BAD_VALUES;
     }
-    if !write && !crate::vm::copy_to_user(at, &ctx) {
-        return BAD_CONTEXT;
+    if !write {
+        if !crate::vm::copy_to_user(at, &ctx) {
+            return BAD_CONTEXT;
+        }
+        if let Some(chunk_at) = ext_at {
+            if !crate::vm::copy_to_user(chunk_at, &chunk) {
+                return BAD_CONTEXT;
+            }
+        }
     }
     0
 }

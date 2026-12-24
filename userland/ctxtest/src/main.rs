@@ -1166,11 +1166,31 @@ fn own_thread() {
     say(b"  this thread: registers as at the call\n");
 }
 
+/// XCR0 as ring 3 can read it: XGETBV, which is only allowed when
+/// CPUID's OSXSAVE bit says the kernel turned XSAVE on.
+fn xcr0() -> u64 {
+    let osxsave = core::arch::x86_64::__cpuid_count(1, 0).ecx & (1 << 27) != 0;
+    if !osxsave {
+        return 3;
+    }
+    let (lo, hi): (u32, u32);
+    unsafe {
+        core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi,
+                         options(nostack, preserves_flags, nomem));
+    }
+    (hi as u64) << 32 | lo as u64
+}
+
 /// The extended-context calls, and the refusals.
 fn the_calls_around_it() {
     unsafe {
-        if GetEnabledXStateFeatures() != 3 {
-            fail(b"GetEnabledXStateFeatures did not say x87 and SSE only", 90);
+        // What the processor says is enabled: XCR0, when CPUID's OSXSAVE
+        // says XGETBV may be asked; the legacy two when not. AVX is the
+        // only feature the kernel adds (AVXTEST.EXE checks it whole).
+        let enabled = xcr0();
+        let avx = enabled & 4 != 0;
+        if GetEnabledXStateFeatures() != enabled || enabled & !7 != 0 || enabled & 3 != 3 {
+            fail(b"GetEnabledXStateFeatures did not say what XGETBV says", 90);
         }
         let mut length = 0u32;
         if InitializeContext(core::ptr::null_mut(), CONTEXT_ALL_WE_CHECK, core::ptr::null_mut(), &mut length) != 0
@@ -1185,8 +1205,15 @@ fn the_calls_around_it() {
             fail(b"InitializeContext did not lay out an aligned CONTEXT", 92);
         }
         let mut xsize = 1400u32;
-        if InitializeContext((&raw mut BUFFER) as *mut c_void, CONTEXT_ALL_WE_CHECK | CONTEXT_XSTATE,
-                             &mut at, &mut xsize) != 0 || GetLastError() != 50 {
+        let laid = InitializeContext((&raw mut BUFFER) as *mut c_void, CONTEXT_ALL_WE_CHECK | CONTEXT_XSTATE,
+                                     &mut at, &mut xsize);
+        let error = GetLastError();
+        if avx {
+            // Room for the extended state too, which 1400 bytes is not.
+            if laid != 0 || error != 122 || (xsize as usize) < CONTEXT_SIZE + 24 + 64 + 256 {
+                fail(b"InitializeContext with XSTATE did not ask for room for the extended state", 93);
+            }
+        } else if laid != 0 || error != 50 {
             fail(b"InitializeContext with XSTATE was not refused as unsupported", 93);
         }
         let mut len = 0u32;
