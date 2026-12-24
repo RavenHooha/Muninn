@@ -229,6 +229,11 @@ LIBRARIES = [
     ("shcore", "x86_64-pc-windows-msvc", "shcore.dll", "SHCORE.DLL"),
     ("secur32", "x86_64-pc-windows-msvc", "secur32.dll", "SECUR32.DLL"),
     ("combase", "x86_64-pc-windows-msvc", "combase.dll", "COMBASE.DLL"),
+    # Symbols from export tables and stack walks for IL2CPP's and the
+    # player's crash traces, and the process-status names that on Windows
+    # forward to kernel32's K32 functions.
+    ("dbghelp", "x86_64-pc-windows-msvc", "dbghelp.dll", "DBGHELP.DLL"),
+    ("psapi", "x86_64-pc-windows-msvc", "psapi.dll", "PSAPI.DLL"),
 ]
 
 
