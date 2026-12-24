@@ -54,6 +54,8 @@ pub struct Device {
     pub draws: AtomicU64,
     pub draw_words: AtomicU64,
     pub violations: AtomicU64,
+    /// Card memory events live in, under `lock`.
+    pub events: crate::query::Slab,
 }
 
 /// `MUNINN_VK_STATE`: how draws send the 3D engine's state.
@@ -179,6 +181,7 @@ pub unsafe extern "system" fn vkCreateDevice(
         code, code_used: 0, tic: Pool::new(tic, POOL_ENTRIES), tsc: Pool::new(tsc, SAMPLER_ENTRIES), lock: Lock::new(),
         queue: Queue { device: core::ptr::null_mut() }, last: 0, state: State::from_environment(),
         draws: AtomicU64::new(0), draw_words: AtomicU64::new(0), violations: AtomicU64::new(0),
+        events: crate::query::Slab::default(),
     }));
     unsafe { crate::image::put_null_descriptors(&mut *device) };
     unsafe {
@@ -828,14 +831,30 @@ fn submit_slot(dev: &mut Device, words: &[u32]) -> Option<u32> {
     Some(seq as u32)
 }
 
+/// What a submission is made of: words the driver copies into a
+/// pushbuffer slot, or a segment of card memory the card fetches as it
+/// stands - an indirect draw's fragment, which the copy engine patches
+/// with the draw's arguments just before (`cmd::draw_indirect`), and
+/// which is therefore fetched only once everything before it has been
+/// processed (the kernel's segment `wait`).
+#[derive(Clone, Copy)]
+pub(crate) enum Piece<'a> {
+    Words(&'a [u32]),
+    Fetch(u64, u32),
+}
+
 /// Pieces of words, each never cut, packed into as few slots as they
 /// fit in and submitted in order; the queue runs them in order, so the
 /// last fence is the fence of them all.
-pub(crate) fn submit_pieces(dev: &mut Device, pieces: &[&[u32]]) -> Option<u32> {
+pub(crate) fn submit_pieces(dev: &mut Device, pieces: &[Piece<'_>]) -> Option<u32> {
+    if pieces.iter().any(|p| matches!(p, Piece::Fetch(..))) {
+        return submit_segments(dev, pieces);
+    }
     let room = (SLOT_BYTES / 4) as usize;
     let mut words: Vec<u32> = Vec::new();
     let mut seq = None;
     for piece in pieces {
+        let Piece::Words(piece) = piece else { continue };
         if piece.len() > room {
             log!("vulkan: one command of {} words is larger than a pushbuffer slot", piece.len());
             return None;
@@ -852,8 +871,109 @@ pub(crate) fn submit_pieces(dev: &mut Device, pieces: &[&[u32]]) -> Option<u32> 
     seq
 }
 
+/// The kernel's answer to a segment submission that found the ring full
+/// and submitted nothing.
+const RING_FULL: u64 = REFUSED - 1;
+
+/// The segments of one kernel submission at most (the kernel's
+/// MAX_SEGMENTS).
+const MAX_SEGMENTS: usize = 24;
+
+/// A submission with fragments in it: the words packed into slots as
+/// before, each run of them between fragments a segment of its own, each
+/// fragment a segment fetched with SYNC_WAIT - submitted to the kernel
+/// MAX_SEGMENTS at a time (a submission's fence between two groups is a
+/// wait for idle, which changes nothing but time). A slot's fence is that
+/// of the last submission naming any of it. The layout is `plan::plan`'s.
+fn submit_segments(dev: &mut Device, pieces: &[Piece<'_>]) -> Option<u32> {
+    use crate::plan::{plan, Part, Step};
+    let parts: Vec<Part> = pieces.iter().map(|p| match *p {
+        Piece::Words(w) => Part::Words(w.len() as u64),
+        Piece::Fetch(gpu, n) => Part::Fetch(gpu, n),
+    }).collect();
+    let Some(steps) = plan(&parts, SLOT_BYTES / 4, MAX_SEGMENTS) else {
+        log!("vulkan: one command is larger than a pushbuffer slot");
+        return None;
+    };
+    let mut slot = None;
+    let mut segments: Vec<[u64; 2]> = Vec::new();
+    let mut seq = None;
+    for step in steps {
+        match step {
+            Step::Slot => {
+                let s = dev.next_slot;
+                dev.next_slot = (s + 1) % SLOTS;
+                if wait_for(dev.ring_fences[s], u64::MAX) != Waited::Reached {
+                    return None;
+                }
+                slot = Some(s);
+            }
+            Step::Write(n, at) => {
+                let (Piece::Words(w), Some(s)) = (pieces[n], slot) else { return None };
+                let cpu = dev.ring.0 + s as u64 * SLOT_BYTES + at * 4;
+                for (i, x) in w.iter().enumerate() {
+                    unsafe { core::ptr::write_volatile((cpu as *mut u32).add(i), *x) };
+                }
+            }
+            Step::Segment(at, words) => {
+                let s = slot?;
+                segments.push([dev.ring.1 + s as u64 * SLOT_BYTES + at * 4, words]);
+            }
+            Step::Fetch(gpu, words) => segments.push([gpu, words as u64 | (1 << 63)]),
+            Step::Send => {
+                // A full ring is the card busy, not a refusal: a group
+                // of fetches waits for everything before it, and the
+                // card may be parked on an event the program will set
+                // from another thread. Asked again until there is room
+                // or the device is lost.
+                let mut r;
+                loop {
+                    r = unsafe { muninn_gpu(op::SUBMIT_LIST, segments.as_ptr() as u64, segments.len() as u64) };
+                    if r != RING_FULL || lost() {
+                        break;
+                    }
+                    unsafe { Sleep(1) };
+                }
+                segments.clear();
+                if r == REFUSED || r == RING_FULL {
+                    lost();
+                    return None;
+                }
+                if let Some(s) = slot {
+                    dev.ring_fences[s] = r as u32;
+                }
+                dev.last = r as u32;
+                seq = Some(r as u32);
+            }
+        }
+    }
+    match seq {
+        Some(s) => Some(s),
+        None => submit_slot(dev, &[]),
+    }
+}
+
 pub(crate) fn submit_words(dev: &mut Device, words: &[u32]) -> Option<u32> {
-    submit_pieces(dev, &[words])
+    submit_pieces(dev, &[Piece::Words(words)])
+}
+
+/// Poll `ready` until it says so (Some(true)), `ms` milliseconds pass
+/// (Some(false)) or the device is lost (None): a host wait on a word the
+/// card writes, a millisecond at a time.
+pub(crate) fn wait_lost(ms: u32, mut ready: impl FnMut() -> bool) -> Option<bool> {
+    let start = unsafe { GetTickCount() };
+    loop {
+        if ready() {
+            return Some(true);
+        }
+        if lost() {
+            return None;
+        }
+        if unsafe { GetTickCount() }.wrapping_sub(start) >= ms {
+            return Some(false);
+        }
+        unsafe { Sleep(1) };
+    }
 }
 
 /// One submission's work, however the program described it.
@@ -888,8 +1008,8 @@ fn submit(dev: &mut Device, work: Vec<Work<'_>>, fence: vk::Fence) -> vk::Result
                 return vk::Result::ERROR_DEVICE_LOST;
             }
         }
-        let mut pieces: Vec<&[u32]> = Vec::new();
-        pieces.push(&head);
+        let mut pieces: Vec<Piece<'_>> = Vec::new();
+        pieces.push(Piece::Words(&head));
         for b in &w.buffers {
             b.pieces(&mut pieces);
         }
@@ -985,4 +1105,15 @@ pub unsafe extern "system" fn vkQueueSubmit2(
         work.push(w);
     }
     submit(dev, work, fence)
+}
+
+/// No memory type here is lazily allocated, so nothing is ever committed
+/// lazily: zero, as Vulkan defines it for such memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetDeviceMemoryCommitment(_d: vk::Device, _m: vk::DeviceMemory, out: *mut u64) {
+    unsafe {
+        if !out.is_null() {
+            *out = 0;
+        }
+    }
 }

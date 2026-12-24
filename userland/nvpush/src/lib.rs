@@ -19,6 +19,7 @@ extern crate alloc;
 
 pub mod depth;
 pub mod image;
+pub mod report;
 pub mod shaders;
 pub mod state;
 
@@ -92,6 +93,19 @@ pub mod gpfifo {
     pub fn entry(pushbuffer_va: u64, words: u32) -> (u32, u32) {
         ((pushbuffer_va & 0xffff_fffc) as u32,
          (((pushbuffer_va >> 32) & 0xff) as u32) | (words << 10))
+    }
+
+    /// `GP_ENTRY1_SYNC` (31:31) = WAIT: the PBDMA fetches this segment
+    /// only once it has finished processing every method before it -
+    /// what nouveau calls NO_PREFETCH and NVK sets on a push that reads
+    /// words the work before it wrote (an indirect draw's arguments).
+    pub const GP_ENTRY1_SYNC_WAIT: u32 = 1 << 31;
+
+    /// The same entry with SYNC_WAIT: words in this segment may have
+    /// been written by the methods before it.
+    pub fn entry_wait(pushbuffer_va: u64, words: u32) -> (u32, u32) {
+        let (lo, hi) = entry(pushbuffer_va, words);
+        (lo, hi | GP_ENTRY1_SYNC_WAIT)
     }
 
     /// The graphics engine's proof of life: `SET_OBJECT` on
@@ -348,6 +362,20 @@ pub mod gpfifo {
             0,
             EXECUTE_ACQUIRE,
         ]
+    }
+
+    /// `SEM_EXECUTE_ACQUIRE_SWITCH_TSG` (12:12) = EN: while the acquire
+    /// is not met the channel may be switched out, so a long wait does
+    /// not hold the engine from everyone else (NVK's event wait sets
+    /// the same in the older SEMAPHORED family).
+    pub const EXECUTE_ACQUIRE_SWITCH_TSG: u32 = 1 << 12;
+
+    /// An acquire that lets the channel be switched out while it waits:
+    /// a VkEvent's wait, which may be for a set the host makes later.
+    pub fn acquire_switch(semaphore_va: u64, payload: u32) -> [u32; 6] {
+        let mut w = acquire(semaphore_va, payload);
+        w[5] |= EXECUTE_ACQUIRE_SWITCH_TSG;
+        w
     }
 
     /// The copy engine's real work: a pitch-linear surface copied to
@@ -1326,7 +1354,7 @@ t.blend.emit(&mut m);
         pub const TOPOLOGY_TRIANGLE_STRIP: (u32, u32) = (5, 5);
         pub const TOPOLOGY_TRIANGLE_FAN: (u32, u32) = (6, 6);
         /// SET_DRAW_CONTROL_A's INSTANCE_ITERATE, bit 9.
-        pub(crate) const INSTANCE_ITERATE: u32 = 1 << 9;
+        pub const INSTANCE_ITERATE: u32 = 1 << 9;
         /// SET_VERTEX_STREAM_A_FORMAT's ENABLE, bit 12, beside the
         /// stride in 11:0.
         pub(crate) const STREAM_ENABLE: u32 = 1 << 12;
@@ -1373,7 +1401,7 @@ t.blend.emit(&mut m);
                 semaphore_va: t.semaphore_va,
                 payload: t.payload,
                 textures: None,
-            }, false)
+            }, false, true)
         }
 
         /// The state a draw call sets beyond the pipeline's: the vertex
@@ -1417,7 +1445,14 @@ t.blend.emit(&mut m);
         /// state, target, viewport, shaders and vertices, then the draw
         /// and the semaphore ordered behind it.
         pub fn draw_stream(t: &Draw) -> ::alloc::vec::Vec<u32> {
-            words(t, true)
+            words(t, true, true)
+        }
+
+        /// The stream without its trigger and the semaphore behind it:
+        /// what an indirect draw sends before the fragment that carries
+        /// its arguments (`report::indirect_fragment`).
+        pub fn draw_stream_state(t: &Draw) -> ::alloc::vec::Vec<u32> {
+            words(t, true, false)
         }
 
         /// The stream, with or without the draw call's state block. The
@@ -1426,7 +1461,7 @@ t.blend.emit(&mut m);
         /// zero, one instance, no restart, no culling - which is what the
         /// block would write, and the kernel's own check of that stream
         /// counts its words.
-        fn words(t: &Draw, call_state: bool) -> ::alloc::vec::Vec<u32> {
+        fn words(t: &Draw, call_state: bool, trigger: bool) -> ::alloc::vec::Vec<u32> {
             let mut w: ::alloc::vec::Vec<u32> =
                 ::alloc::vec::Vec::with_capacity(256);
             let mut m = |method: u32, data: &[u32]| {
@@ -1562,6 +1597,10 @@ t.blend.emit(&mut m);
             }
 
             // ---- the draw, and the word that proves it retired -------
+            if !trigger {
+                w.extend_from_slice(&[header(SET_PRIMITIVE_TOPOLOGY, 1, GR_SUBCHANNEL), t.topology]);
+                return w;
+            }
             let mut m = |method: u32, data: &[u32]| {
                 w.push(header(method, data.len() as u32, GR_SUBCHANNEL));
                 w.extend_from_slice(data);
@@ -1727,7 +1766,7 @@ t.blend.emit(&mut m);
                 ];
                 want.extend(crate::depth::words(|m| crate::depth::Depth::OFF.emit(m)));
                 std::assert_eq!(block, want);
-                let mut without = words(&d, false);
+                let mut without = words(&d, false, true);
                 let at = without.iter()
                     .position(|x| *x == header(SET_PRIMITIVE_TOPOLOGY, 1, GR_SUBCHANNEL))
                     .unwrap();

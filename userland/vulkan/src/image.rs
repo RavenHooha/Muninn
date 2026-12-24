@@ -834,3 +834,28 @@ pub unsafe extern "system" fn vkDestroyBufferView(_d: vk::Device, v: vk::BufferV
         release::<_, BufferView>(v);
     }
 }
+
+/// No image here is sparse (none can be made so), and a non-sparse
+/// image has no sparse requirements.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetImageSparseMemoryRequirements(
+    _d: vk::Device, _i: vk::Image, count: *mut u32, _out: *mut vk::SparseImageMemoryRequirements,
+) {
+    unsafe {
+        if !count.is_null() {
+            *count = 0;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetImageSparseMemoryRequirements2(
+    _d: vk::Device, _info: *const vk::ImageSparseMemoryRequirementsInfo2<'_>, count: *mut u32,
+    _out: *mut vk::SparseImageMemoryRequirements2<'_>,
+) {
+    unsafe {
+        if !count.is_null() {
+            *count = 0;
+        }
+    }
+}
