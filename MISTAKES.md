@@ -3137,3 +3137,38 @@ keep the files open after the parent exits. FILETEST's isolation run
 checks each call from a second process. The lesson: when what a handle
 can do grows, every call that takes one is a new door, not only the one
 being worked on.
+
+## 2026-12-23 - four exceptions a program could raise stopped the machine
+
+The interrupt table had gates for the faults the kernel had met - divide,
+invalid opcode, general protection, page fault, double fault - and none
+for four a program can raise on purpose or by accident: the debug trap
+(the trap flag set with `popfq`, or the one-byte `int1`), an unmasked
+x87 exception, an alignment check, and an unmasked SIMD floating-point
+exception (one `ldmxcsr` away). Each arrived at a gate that was not
+there, which is a double fault, and the double fault halts. So any
+program could stop the machine in two instructions, which is the one
+thing phase 4 says a program cannot do. Found while making
+`SetThreadContext` and `RtlRestoreContext` refuse the trap flag and
+reserved MXCSR bits - refusing them there closed nothing, because ring
+3 can set both itself. The four now go through the fault stubs and on
+to the program as SINGLE_STEP, FLOAT_INVALID_OPERATION, DATATYPE_
+MISALIGNMENT and FLOAT_MULTIPLE_TRAPS, or end it. The lesson is the
+`readable`/`writable` one in another shape: the faults the kernel has
+seen are not the faults a program can make.
+
+## 2026-12-23 - the exception CONTEXT carried half the registers
+
+`seh.rs` filled a delivered CONTEXT with the sixteen general registers
+and `rip`, under flags named CONTEXT_FULL with the value 0x100007 -
+which is CONTROL | INTEGER | SEGMENTS; x64's CONTEXT_FULL is 0x10000B,
+with FLOATING_POINT and without SEGMENTS. EFlags, the selectors, MXCSR
+and the vector state were left zero, and `RtlRestoreContext` restored
+neither the flags nor any vector register, so a handler that answered
+EXCEPTION_CONTINUE_EXECUTION resumed the program with the dispatcher's
+flags and XMM registers rather than its own, and a handler reading an
+XMM register out of the CONTEXT read zero. Nothing in the repository
+continued past a fault that depended on either, so no check failed.
+There is now one CONTEXT layout and fill (`context.rs`), shared with
+`GetThreadContext`; the delivered context carries every part, and
+`RtlCaptureContext` and `RtlRestoreContext` handle all of them.

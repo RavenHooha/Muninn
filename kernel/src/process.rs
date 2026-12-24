@@ -444,12 +444,18 @@ impl Process {
     /// Threads leave on their own way back to ring 3 - a system call
     /// returning, a timer tick that interrupted the program - because
     /// that is the one point where a thread holds nothing of the
-    /// kernel's. Ones asleep are woken so that they get there.
+    /// kernel's. Ones asleep are woken so that they get there. Ones
+    /// running the program on another core are nudged there - only the
+    /// cores that hold one, so a leased core is not disturbed - since a core
+    /// whose timer is disarmed would otherwise leave a spinning thread
+    /// spinning for ever, and a program can put a thread on any core
+    /// (`PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR`).
     pub fn end(&self, status: u64) {
         let _ = self.exited.compare_exchange(u64::MAX, status, Ordering::AcqRel,
                                              Ordering::Acquire);
         self.ending.store(true, Ordering::Release);
         crate::thread::rouse(self);
+        crate::thread::nudge_cores_of(self);
     }
 
     /// What the program was started as: the first word of its command

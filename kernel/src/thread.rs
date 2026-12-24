@@ -2233,6 +2233,38 @@ pub fn rouse(process: *const crate::process::Process) {
     }
 }
 
+/// Nudges every core other than this one that holds a thread of
+/// `process`, once each, so that a thread of it running the program
+/// there comes into the kernel and finds out whatever the process now
+/// wants of it. No allocation and no lock: `Process::end` calls this,
+/// and it can be reached from a fault.
+pub fn nudge_cores_of(process: *const crate::process::Process) {
+    use core::sync::atomic::Ordering;
+    let here = which_core();
+    for cpu in 0..crate::percpu::MAX_CPUS {
+        if cpu == here {
+            continue;
+        }
+        let at = unsafe { (*(&raw const THREADS))[cpu] };
+        if at.is_null() {
+            continue;
+        }
+        let t = unsafe { &*at };
+        let used = t.used.load(Ordering::Acquire).min(PER_CORE);
+        let holds = (0..used).any(|slot| {
+            t.list[slot].as_ref().is_some_and(|th| {
+                !th.done.load(Ordering::Acquire)
+                    && unsafe { core::ptr::read_volatile(&raw const th.process) } as *const _ == process
+            })
+        });
+        if holds {
+            if let Some(block) = crate::percpu::get(cpu) {
+                crate::apic::ipi_fixed(block.apic_id, crate::interrupts::NUDGE_VECTOR);
+            }
+        }
+    }
+}
+
 /// Weights every live thread whose name contains `word`, any case.
 /// An empty word matches everything, which is how `focus` with no
 /// name makes the system even-handed again. Returns how many threads
