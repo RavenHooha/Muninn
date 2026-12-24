@@ -4729,6 +4729,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     imports_by_number_and_imports_nobody_has();
     the_libraries_unity_asked_for();
     long_paths_through_win32();
+    files_changed_through_win32();
     what_a_unity_player_imports();
     virtual_memory_through_win32();
     catching_an_exception();
@@ -7582,6 +7583,67 @@ fn long_paths_through_win32() {
         check::record(NAME, true,
                       "made, written, listed, found by pattern, read in another case, renamed and deleted; \
                        every error what Windows gives");
+    } else if (100..=250).contains(&status) {
+        check::record(NAME, false, "a check did not pass - the program's MISMATCH line says which");
+    } else {
+        check::record(NAME, false, "it did not finish its checks");
+    }
+}
+
+/// Files changed the ways a Windows program changes them.
+///
+/// `FILETEST.EXE` opens one handle that reads and writes and writes at
+/// its position, past the end and at overlapped offsets, cuts and grows
+/// the file with `SetEndOfFile` and flushes it; checks the share modes
+/// (a second writer refused, a delete and a rename refused while a
+/// handle does not share delete, a delete while it does that waits for
+/// the last close), every disposition, delete-on-close both ways, an
+/// append-only handle, a settings file saved by renaming a new copy over
+/// it and by `ReplaceFileW`, a mapping whose view writes back; writes a
+/// fifty-megabyte file in 64 KiB pieces at shuffled offsets and checks
+/// its hash; and opens a log the way a Unity player's C runtime does,
+/// appends four hundred lines through two handles with flushes, opens it
+/// again and appends - under every spelling of `-logFile` and down a new
+/// AppData tree. Exact bytes and exact errors throughout; 0 when every
+/// check passed.
+///
+/// Only where the internal volume is ours - in the emulator - for the
+/// reason `long_names` gives. On the laptop the AUTORUN runs it with
+/// `stick`, which makes the large file four megabytes.
+fn files_changed_through_win32() {
+    serial_println!("");
+    serial_println!("  ---- files changed through Win32 ----");
+    const PROGRAM: &str = "FILETEST.EXE";
+    const NAME: &str = "files read and written through one handle, shared, renamed over, mapped and flushed";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "FILETEST.EXE is not on this disk");
+        return;
+    }
+    if vfs::on_internal(|_, _| ()).is_none() {
+        check::absent(NAME, "no volume of ours on the internal disk - the AUTORUN runs it on the stick instead");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 300_000 {
+            check::record(NAME, false, "it did not finish within five minutes");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    let said = serial::log_text().contains("filetest: all ") && serial::log_text().contains(" checks passed");
+    serial_println!("  it ended with {}", status);
+    if status == 0 && said {
+        check::record(NAME, true,
+                      "offsets, SetEndOfFile, share violations, dispositions, rename over, a mapping \
+                       written back, 50 MB at shuffled offsets hashed, a Unity log; every error Windows'");
+    } else if status == user::UNRESOLVED_IMPORT {
+        check::record(NAME, false, "it called an import nothing provides - the trap line says which");
     } else if (100..=250).contains(&status) {
         check::record(NAME, false, "a check did not pass - the program's MISMATCH line says which");
     } else {

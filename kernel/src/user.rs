@@ -1786,6 +1786,9 @@ pub unsafe fn release(
     crate::gpu::close_all(process.id);
     crate::window::close_all(process.id);
     crate::socket::close_all(process.id);
+    // Its files: a handle left open for writing and sharing nothing
+    // would otherwise keep the file from being opened by anybody again.
+    crate::vfs::close_all(process.id);
     let standard = [process.std_in, process.std_out, process.std_err];
     for handle in crate::process::pipes_held(&process.descriptors.lock(), &standard) {
         if let Some(h) = crate::syscall::pipe_slot(handle) {

@@ -18,7 +18,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::fat::Fat;
@@ -58,10 +58,24 @@ const WINDOWS_VOLUME: usize = usize::MAX;
 /// for its own copy. Now opening costs a path walk (and for FAT, one walk
 /// of the cluster chain), and a read at offset N reads the blocks around
 /// N through the block cache below.
+///
+/// One per file, however many handles are open on it: every open of a
+/// FAT file finds the `File` already there by where its record is
+/// (`fat::Place`), so a write through one handle is seen at once by a
+/// read through another, and the share modes the handles were opened
+/// with can be weighed against each other.
 pub struct File {
     volume: usize,
-    name: String,
+    /// The path it was opened by, or renamed to since. Used to find it
+    /// again after something else changed its volume by name.
+    name: Mutex<String>,
+    /// Where its record is, for a FAT file; None for a directory and for
+    /// the Windows volume's files, which nothing here can change.
+    place: Mutex<Option<crate::fat::Place>>,
     inner: Mutex<FileInner>,
+    /// Deleted while open, with every handle sharing delete: it goes when
+    /// the last of them closes, as on Windows.
+    delete_pending: AtomicBool,
 }
 
 struct FileInner {
@@ -73,19 +87,106 @@ enum Backing {
     /// A directory: opens, holds no bytes (see `open`).
     Nothing,
     /// A FAT file: its first cluster and the runs its chain makes. `gen`
-    /// is `FAT_GEN` when the runs were made; a write to any FAT volume
-    /// since then means the file may have been rewritten somewhere else,
-    /// so the runs are made again from the name before the next read.
+    /// is `FAT_GEN` when the runs were made; a change to any FAT volume
+    /// by name since then (a whole file rewritten, removed, renamed)
+    /// means the file may be somewhere else now, so the runs are made
+    /// again from the name before the next read or write. Changes made
+    /// through a handle keep these up to date themselves and do not
+    /// count.
     Fat { first: u32, runs: Vec<(u32, u32)>, gen: u64 },
     /// A file on the Windows volume, which nothing can change while
     /// Muninn runs.
     Ntfs { file: u64, stream: crate::ntfs::Stream },
 }
 
-/// An open handle: the file, and where this handle reads next.
-struct Open {
+/// What a handle may do with its file, as `open_ex` is asked for it.
+pub const READ: u32 = 1;
+pub const WRITE: u32 = 2;
+/// Write, but only ever at the end: `FILE_APPEND_DATA` without
+/// `FILE_WRITE_DATA`.
+pub const APPEND: u32 = 4;
+pub const DELETE: u32 = 8;
+
+/// What a handle lets others do while it is open: Windows' FILE_SHARE_*
+/// bits, with Windows' values.
+pub const SHARE_READ: u32 = 1;
+pub const SHARE_WRITE: u32 = 2;
+pub const SHARE_DELETE: u32 = 4;
+pub const SHARE_ALL: u32 = 7;
+
+/// How a handle behaves.
+pub const DELETE_ON_CLOSE: u32 = 1;
+/// Opened for overlapped I/O: a read or write at a stated offset leaves
+/// the handle's position alone.
+pub const OVERLAPPED: u32 = 2;
+/// Every write reaches the medium before it returns.
+pub const WRITE_THROUGH: u32 = 4;
+
+/// Windows' dispositions, by their values.
+pub const CREATE_NEW: u32 = 1;
+pub const CREATE_ALWAYS: u32 = 2;
+pub const OPEN_EXISTING: u32 = 3;
+#[allow(dead_code)]
+pub const OPEN_ALWAYS: u32 = 4;
+pub const TRUNCATE_EXISTING: u32 = 5;
+
+/// Why a file operation was refused, as the Win32 error a program will
+/// be given for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Error {
+    NotFound,
+    PathNotFound,
+    Denied,
+    BadHandle,
+    WriteProtect,
+    Sharing,
+    Exists,
+    Invalid,
+    Full,
+    NegativeSeek,
+    TooLarge,
+    Device,
+}
+
+impl Error {
+    pub fn win32(self) -> u32 {
+        match self {
+            Error::NotFound => 2,      // ERROR_FILE_NOT_FOUND
+            Error::PathNotFound => 3,  // ERROR_PATH_NOT_FOUND
+            Error::Denied => 5,        // ERROR_ACCESS_DENIED
+            Error::BadHandle => 6,     // ERROR_INVALID_HANDLE
+            Error::WriteProtect => 19, // ERROR_WRITE_PROTECT
+            Error::Sharing => 32,      // ERROR_SHARING_VIOLATION
+            Error::Exists => 80,       // ERROR_FILE_EXISTS
+            Error::Invalid => 87,      // ERROR_INVALID_PARAMETER
+            Error::Full => 112,        // ERROR_DISK_FULL
+            Error::NegativeSeek => 131, // ERROR_NEGATIVE_SEEK
+            Error::TooLarge => 223,    // ERROR_FILE_TOO_LARGE
+            Error::Device => 1117,     // ERROR_IO_DEVICE
+        }
+    }
+}
+
+/// One open of a file: what `CreateFile` made. Duplicating a handle
+/// gives a second number for the same object - the same position, the
+/// same access - which is what Windows does too.
+struct Object {
     file: Arc<File>,
-    at: u64,
+    /// Where this open reads and writes next.
+    at: AtomicU64,
+    access: u32,
+    share: u32,
+    flags: AtomicU32,
+    /// The kernel's own reads, the old `open` call, and a mapping's own
+    /// handle: never weighed against share modes, in either direction.
+    internal: bool,
+}
+
+/// A handle number: which object, and the process that holds it, so the
+/// handles a process leaves open go when it does.
+struct Open {
+    obj: Arc<Object>,
+    owner: u64,
 }
 
 static OPEN: Mutex<Vec<Option<Open>>> = Mutex::new(Vec::new());
@@ -166,6 +267,16 @@ impl Cache {
         if let Some(oldest) = self.blocks.iter_mut().min_by_key(|b| b.used) {
             *oldest = Cached { volume, file, index, gen, used, data };
         }
+    }
+}
+
+impl Cache {
+    /// Drops a file's blocks from `from` to `to` (block numbers, `to`
+    /// not included): what a write through a handle changed. Only those,
+    /// and only that file's - a write in place moves nothing else, so
+    /// nothing else is stale.
+    fn forget(&mut self, volume: usize, file: u64, from: u64, to: u64) {
+        self.blocks.retain(|b| !(b.volume == volume && b.file == file && b.index >= from && b.index < to));
     }
 }
 
@@ -481,6 +592,27 @@ impl crate::fat::Blocks for OneBlockAtATime {
         true
     }
 
+    /// Sixty-four kilobytes per hold, as `read_many`.
+    fn write_many(&mut self, lba: u64, from: &[u8]) -> bool {
+        let bs = self.block_size().max(512) as usize;
+        let piece = (64 * 1024 / bs).max(1) * bs;
+        let mut lba = lba;
+        for chunk in from.chunks(piece) {
+            if !self.with(|d| d.write_many(lba, chunk)).unwrap_or(false) {
+                return false;
+            }
+            lba += (chunk.len().div_ceil(bs)) as u64;
+        }
+        true
+    }
+
+    /// Passed on to the stick. It was not: the trait's default answered
+    /// "done" for every flush, so `durable` told the device nothing and
+    /// a file "saved" to the stick could still be in its cache.
+    fn flush(&mut self) -> bool {
+        self.with(|d| d.flush()).unwrap_or(false)
+    }
+
     fn block_size(&self) -> u32 {
         let stacks = crate::usb::STACK.lock();
         stacks.get(self.stick)
@@ -729,8 +861,137 @@ pub fn write(name: &str, data: &[u8]) -> Option<String> {
 }
 
 // ---- handles --------------------------------------------------------
+//
+// A handle is a number standing for an `Object`, and an object is one
+// open of a `File`. A FAT file opened twice is one `File` with two
+// objects: one size, one set of runs, one place in the block cache, so
+// what one handle writes the other reads; and two sets of access and
+// share bits, so the second open can be refused when the first said no
+// to what it asks (ERROR_SHARING_VIOLATION).
+//
+// Writes go where they are aimed - at the handle's position, at an
+// offset, or at the end - and touch only the clusters they land in
+// (`fat::write_at`). They used to be appends by name: the file read
+// whole, the bytes added, the whole file written back, and nothing could
+// be written anywhere but the end.
 
-/// Opens a file and returns a number to refer to it by.
+/// The process asking, or zero for the kernel itself.
+fn owner() -> u64 {
+    crate::process::current().map_or(0, |p| p.id)
+}
+
+/// The number the first slot of the table is given. Not zero, so zero
+/// is always "no file"; and not one or two either, which kernel32 and the
+/// Linux personality both read as standard output and standard error -
+/// a file given handle 1 was written to the console. (Handles started at
+/// 1, which was harmless while no handle could be written.)
+const FIRST_HANDLE: u64 = 3;
+
+fn slot_of(h: u64) -> Option<usize> {
+    h.checked_sub(FIRST_HANDLE).map(|i| i as usize)
+}
+
+fn claim_slot(open: &mut Vec<Option<Open>>, obj: Arc<Object>, owner: u64) -> u64 {
+    let slot = open.iter().position(|s| s.is_none()).unwrap_or_else(|| {
+        open.push(None);
+        open.len() - 1
+    });
+    open[slot] = Some(Open { obj, owner });
+    slot as u64 + FIRST_HANDLE
+}
+
+fn new_handle(obj: Arc<Object>, owner: u64) -> u64 {
+    claim_slot(&mut OPEN.lock(), obj, owner)
+}
+
+/// The object behind a handle.
+fn object(h: u64) -> Option<Arc<Object>> {
+    let open = OPEN.lock();
+    let slot = open.get(slot_of(h)?)?.as_ref()?;
+    Some(slot.obj.clone())
+}
+
+/// The `File` already open at a place, if any handle has it open. The
+/// table is the registry: a file nobody has open is in no list.
+fn registered(open: &[Option<Open>], volume: usize, place: &crate::fat::Place) -> Option<Arc<File>> {
+    open.iter().flatten().map(|s| &s.obj.file).find(|f| {
+        f.volume == volume && f.place.lock().as_ref().is_some_and(|p| p.same(place))
+    }).cloned()
+}
+
+/// Whether two opens of one file may stand together: neither asks for
+/// what the other did not share. Opens that ask for no data access at
+/// all (attributes only) never conflict, as on Windows.
+fn compatible(a_access: u32, a_share: u32, b_access: u32, b_share: u32) -> bool {
+    let refused = |access: u32, share: u32| {
+        (access & READ != 0 && share & SHARE_READ == 0)
+            || (access & (WRITE | APPEND) != 0 && share & SHARE_WRITE == 0)
+            || (access & DELETE != 0 && share & SHARE_DELETE == 0)
+    };
+    !refused(a_access, b_share) && !refused(b_access, a_share)
+}
+
+/// A FAT file or directory found by name: which volume, its record, and
+/// for a file where the record is and the runs its chain makes.
+struct Found {
+    volume: usize,
+    entry: crate::fat::Entry,
+    place: Option<crate::fat::Place>,
+    body: crate::fat::Body,
+}
+
+fn find_fat(name: &str) -> Option<Found> {
+    let mounts = crate::thread::hold(&MOUNTS);
+    for (i, m) in mounts.iter().enumerate() {
+        let Some(entry) = with_disk(m.disk, |b| m.fs.walk(b, name)).flatten() else { continue };
+        if entry.directory {
+            return Some(Found { volume: i, entry, place: None, body: Default::default() });
+        }
+        let (place, body) = with_disk(m.disk, |b| {
+            let place = m.fs.locate(b, name).map(|(p, _)| p);
+            (place, crate::fat::Body::of(&m.fs, b, &entry))
+        })?;
+        return Some(Found { volume: i, entry, place, body });
+    }
+    None
+}
+
+/// The `File` for something `find_fat` found: the one already open
+/// there, or a new one. Called with the handle table held, so that two
+/// opens of one file at the same moment cannot make two.
+fn file_for(open: &[Option<Open>], found: Found, name: &str) -> Arc<File> {
+    if let Some(place) = &found.place {
+        if let Some(f) = registered(open, found.volume, place) {
+            return f;
+        }
+    }
+    let backing = if found.entry.directory {
+        Backing::Nothing
+    } else {
+        Backing::Fat { first: found.body.first, runs: found.body.runs, gen: FAT_GEN.load(Ordering::Acquire) }
+    };
+    Arc::new(File {
+        volume: found.volume,
+        name: Mutex::new(String::from(name)),
+        place: Mutex::new(found.place),
+        inner: Mutex::new(FileInner { size: found.body.size, backing }),
+        delete_pending: AtomicBool::new(false),
+    })
+}
+
+/// Which of Windows' two "not there" errors a missing path gets: the
+/// file, if its directory is there, and the path if not.
+fn missing(path: &str) -> Error {
+    let parent = parent_of(path);
+    if is_root(parent) || matches!(stat(parent), Some(true)) {
+        Error::NotFound
+    } else {
+        Error::PathNotFound
+    }
+}
+
+/// Opens a file for reading, the kernel's own way: no share modes, no
+/// creating. Returns a number to refer to it by.
 ///
 /// Numbers start at 1 so that zero is always "no file", which saves
 /// every caller from inventing its own sentinel.
@@ -739,57 +1000,117 @@ pub fn write(name: &str, data: &[u8]) -> Option<String> {
 /// the same order every other lookup here uses, so that a name opens the
 /// file `stat` described.
 pub fn open(name: &str) -> Option<u64> {
-    let file = open_fat(name).or_else(|| open_windows(name))?;
-    let mut open = OPEN.lock();
-    let slot = open.iter().position(|s| s.is_none()).unwrap_or_else(|| {
-        open.push(None);
-        open.len() - 1
-    });
-    open[slot] = Some(Open { file: Arc::new(file), at: 0 });
-    Some(slot as u64 + 1)
+    open_inner(name, READ, SHARE_ALL, OPEN_EXISTING, 0, true).ok().map(|(h, _)| h)
 }
 
-fn open_fat(name: &str) -> Option<File> {
-    let mounts = crate::thread::hold(&MOUNTS);
-    for (i, m) in mounts.iter().enumerate() {
-        let Some(e) = with_disk(m.disk, |b| m.fs.walk(b, name)).flatten() else { continue };
-        // A directory opens, and holds no bytes.
-        //
-        // A program asks for a handle on a directory to keep a reference
-        // to it - a shell opens `.` at startup so it can come back to it
-        // - and refusing meant `busybox ash` exited before running
-        // anything. Reading one gives zero bytes, which is the one honest
-        // answer: a FAT directory's cluster holds records, not contents.
-        if e.directory {
-            return Some(File { volume: i, name: String::from(name),
-                               inner: Mutex::new(FileInner { size: 0, backing: Backing::Nothing }) });
-        }
-        let gen = FAT_GEN.load(Ordering::Acquire);
-        let size = e.size as u64;
-        let runs = with_disk(m.disk, |b| m.fs.extents(b, e.cluster, size)).unwrap_or_default();
-        return Some(File {
-            volume: i,
-            name: String::from(name),
-            inner: Mutex::new(FileInner { size, backing: Backing::Fat { first: e.cluster, runs, gen } }),
-        });
+/// Opens a file the way `CreateFile` does: with the access asked for,
+/// the sharing allowed to others, a disposition saying whether to make
+/// it, empty it or insist it exists, and flags. Returns the handle and
+/// whether the file was already there.
+pub fn open_ex(name: &str, access: u32, share: u32, disposition: u32, flags: u32) -> Result<(u64, bool), Error> {
+    if !(CREATE_NEW..=TRUNCATE_EXISTING).contains(&disposition) {
+        return Err(Error::Invalid);
     }
-    None
+    open_inner(name, access, share, disposition, flags, false)
+}
+
+fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
+              internal: bool) -> Result<(u64, bool), Error> {
+    let writes = access & (WRITE | APPEND) != 0;
+    let empties = matches!(disposition, CREATE_ALWAYS | TRUNCATE_EXISTING);
+    if let Some(found) = find_fat(name) {
+        if disposition == CREATE_NEW {
+            return Err(Error::Exists);
+        }
+        if found.entry.directory && (writes || empties) {
+            return Err(Error::Denied);
+        }
+        let obj = {
+            let mut open = OPEN.lock();
+            let file = file_for(&open, found, name);
+            if file.delete_pending.load(Ordering::Acquire) {
+                return Err(Error::Denied);
+            }
+            if !internal {
+                let clash = open.iter().flatten().any(|s| {
+                    Arc::ptr_eq(&s.obj.file, &file) && !s.obj.internal
+                        && !compatible(access, share, s.obj.access, s.obj.share)
+                });
+                if clash {
+                    return Err(Error::Sharing);
+                }
+            }
+            let obj = Arc::new(Object { file, at: AtomicU64::new(0), access, share,
+                                        flags: AtomicU32::new(flags), internal });
+            // Claimed while the table is held, so the next open's check
+            // sees this one.
+            (claim_slot(&mut open, obj.clone(), owner()), obj)
+        };
+        let (h, obj) = obj;
+        if empties {
+            let emptied = {
+                let mut inner = crate::thread::hold(&obj.file.inner);
+                refresh(&obj.file, &mut inner).ok_or(Error::NotFound)
+                    .and_then(|_| change_length(&obj.file, &mut inner, 0))
+            };
+            if let Err(e) = emptied {
+                close(h);
+                return Err(e);
+            }
+        }
+        return Ok((h, true));
+    }
+    // The Windows volume's, read and nothing else.
+    if let Some((_, _)) = windows_stat(name) {
+        if disposition == CREATE_NEW {
+            return Err(Error::Exists);
+        }
+        if writes || empties || access & DELETE != 0 {
+            return Err(Error::WriteProtect);
+        }
+        let file = open_windows(name).ok_or(Error::Denied)?;
+        let obj = Arc::new(Object { file: Arc::new(file), at: AtomicU64::new(0), access, share,
+                                    flags: AtomicU32::new(flags), internal });
+        return Ok((new_handle(obj, owner()), true));
+    }
+    // Nowhere: made, if that was asked for, on the first of Muninn's
+    // volumes that will take it (`write`'s order), and then opened.
+    if matches!(disposition, OPEN_EXISTING | TRUNCATE_EXISTING) {
+        return Err(missing(name));
+    }
+    if protected(name) {
+        return Err(Error::WriteProtect);
+    }
+    if missing(name) == Error::PathNotFound {
+        return Err(Error::PathNotFound);
+    }
+    if write(name, &[]).is_none() {
+        // The name was checked and its directory is there: a name FAT
+        // reserves, or a full disk.
+        return Err(Error::Denied);
+    }
+    match open_inner(name, access, share, OPEN_EXISTING, flags, internal) {
+        Ok((h, _)) => Ok((h, false)),
+        Err(e) => Err(e),
+    }
 }
 
 fn open_windows(name: &str) -> Option<File> {
+    let made = |size: u64, backing: Backing| File {
+        volume: WINDOWS_VOLUME,
+        name: Mutex::new(String::from(name)),
+        place: Mutex::new(None),
+        inner: Mutex::new(FileInner { size, backing }),
+        delete_pending: AtomicBool::new(false),
+    };
     with_windows(|fs, dev| {
         let f = fs.walk(dev, name).ok()?;
         let a = fs.stat(dev, f).ok()?;
         if a.directory {
-            return Some(File { volume: WINDOWS_VOLUME, name: String::from(name),
-                               inner: Mutex::new(FileInner { size: 0, backing: Backing::Nothing }) });
+            return Some(made(0, Backing::Nothing));
         }
         match fs.open(dev, f) {
-            Ok(stream) => Some(File {
-                volume: WINDOWS_VOLUME,
-                name: String::from(name),
-                inner: Mutex::new(FileInner { size: stream.size(), backing: Backing::Ntfs { file: f, stream } }),
-            }),
+            Ok(stream) => Some(made(stream.size(), Backing::Ntfs { file: f, stream })),
             Err(why) => {
                 // Said once per open, with the reason, because the program
                 // only sees "access denied" and that alone explains nothing.
@@ -801,11 +1122,22 @@ fn open_windows(name: &str) -> Option<File> {
     .flatten()
 }
 
-/// The open file behind a handle, and where the handle reads next.
-fn handle(handle: u64) -> Option<(Arc<File>, u64)> {
-    let open = OPEN.lock();
-    let slot = open.get((handle.checked_sub(1)?) as usize)?.as_ref()?;
-    Some((slot.file.clone(), slot.at))
+/// Another number for the same open: same position, same access, as
+/// `DuplicateHandle` gives on Windows. Held by the caller's process.
+pub fn duplicate(h: u64) -> Option<u64> {
+    let obj = object(h)?;
+    Some(new_handle(obj, owner()))
+}
+
+/// A second, private open of the file behind a handle, with the same
+/// access but a position of its own that nothing moves, outside the
+/// share modes: for a file mapping, which reads and writes its file at
+/// offsets after the program may have closed every handle it had.
+pub fn reopen(h: u64) -> Option<u64> {
+    let obj = object(h)?;
+    let own = Arc::new(Object { file: obj.file.clone(), at: AtomicU64::new(0), access: obj.access,
+                                share: SHARE_ALL, flags: AtomicU32::new(OVERLAPPED), internal: true });
+    Some(new_handle(own, owner()))
 }
 
 /// Copies the next `into.len()` bytes out of an open file. Returns how
@@ -814,22 +1146,216 @@ fn handle(handle: u64) -> Option<(Arc<File>, u64)> {
 /// The position is read, the bytes are read with no table lock held -
 /// a read can sleep on the disk - and the position is moved after.
 pub fn read_handle(h: u64, into: &mut [u8]) -> Option<usize> {
-    let (file, at) = handle(h)?;
-    let n = read_file_at(&file, at, into)?;
-    let mut open = OPEN.lock();
-    if let Some(Some(slot)) = open.get_mut((h - 1) as usize) {
-        if Arc::ptr_eq(&slot.file, &file) {
-            slot.at = at + n as u64;
-        }
+    read_ex(h, None, into).ok()
+}
+
+/// Reads at the handle's position (`None`) or at an offset. A read at an
+/// offset moves the position past what it read unless the handle was
+/// opened for overlapped I/O - which is what Windows does with an
+/// OVERLAPPED on each kind of handle.
+pub fn read_ex(h: u64, offset: Option<u64>, into: &mut [u8]) -> Result<usize, Error> {
+    let obj = object(h).ok_or(Error::BadHandle)?;
+    if obj.access & READ == 0 {
+        return Err(Error::Denied);
     }
-    Some(n)
+    let at = offset.unwrap_or_else(|| obj.at.load(Ordering::Acquire));
+    let n = read_file_at(&obj.file, at, into).ok_or(Error::Device)?;
+    if offset.is_none() || obj.flags.load(Ordering::Relaxed) & OVERLAPPED == 0 {
+        obj.at.store(at + n as u64, Ordering::Release);
+    }
+    Ok(n)
 }
 
 /// Reads at a stated offset without moving the handle's position.
 #[allow(dead_code)]
 pub fn read_at(h: u64, offset: u64, into: &mut [u8]) -> Option<usize> {
-    let (file, _) = handle(h)?;
-    read_file_at(&file, offset, into)
+    let obj = object(h)?;
+    read_file_at(&obj.file, offset, into)
+}
+
+/// Where a write goes.
+#[derive(Clone, Copy)]
+pub enum Where {
+    /// The handle's position, which moves past what was written.
+    Position,
+    /// The end of the file, whatever it is when the write happens.
+    End,
+    /// A stated offset.
+    At(u64),
+}
+
+/// Writes through a handle. Returns how many bytes were written, which
+/// is all of them or an error: a short write on a disk file would mean a
+/// full disk, and that is said as ERROR_DISK_FULL.
+pub fn write_ex(h: u64, at: Where, data: &[u8]) -> Result<usize, Error> {
+    let obj = object(h).ok_or(Error::BadHandle)?;
+    if obj.access & (WRITE | APPEND) == 0 {
+        return Err(Error::Denied);
+    }
+    if obj.file.volume == WINDOWS_VOLUME {
+        return Err(Error::WriteProtect);
+    }
+    // A handle that may only append writes at the end whatever it is
+    // aimed at, as on Windows.
+    let at = if obj.access & WRITE == 0 { Where::End } else { at };
+    let flags = obj.flags.load(Ordering::Relaxed);
+    let mut inner = crate::thread::hold(&obj.file.inner);
+    refresh(&obj.file, &mut inner).ok_or(Error::NotFound)?;
+    let offset = match at {
+        Where::Position => obj.at.load(Ordering::Acquire),
+        Where::End => inner.size,
+        Where::At(o) => o,
+    };
+    write_file_at(&obj.file, &mut inner, offset, data)?;
+    drop(inner);
+    let moves = matches!(at, Where::Position) || flags & OVERLAPPED == 0;
+    if moves {
+        obj.at.store(offset + data.len() as u64, Ordering::Release);
+    }
+    if flags & WRITE_THROUGH != 0 {
+        flush_volume(obj.file.volume)?;
+    }
+    Ok(data.len())
+}
+
+/// Makes the file behind a handle `len` bytes long - `SetEndOfFile`.
+/// The position is left where it was, past the end or not.
+pub fn set_len(h: u64, len: u64) -> Result<(), Error> {
+    let obj = object(h).ok_or(Error::BadHandle)?;
+    if obj.access & WRITE == 0 {
+        return Err(Error::Denied);
+    }
+    if obj.file.volume == WINDOWS_VOLUME {
+        return Err(Error::WriteProtect);
+    }
+    let mut inner = crate::thread::hold(&obj.file.inner);
+    refresh(&obj.file, &mut inner).ok_or(Error::NotFound)?;
+    change_length(&obj.file, &mut inner, len)
+}
+
+/// Puts everything written through a handle on the medium before it
+/// returns - `FlushFileBuffers`. Nothing is held back in memory here, so
+/// it is the device's own cache that is flushed.
+pub fn flush(h: u64) -> Result<(), Error> {
+    let obj = object(h).ok_or(Error::BadHandle)?;
+    if obj.access & (WRITE | APPEND) == 0 {
+        return Err(Error::Denied);
+    }
+    flush_volume(obj.file.volume)
+}
+
+fn flush_volume(volume: usize) -> Result<(), Error> {
+    if volume == WINDOWS_VOLUME {
+        return Ok(());
+    }
+    let mounts = crate::thread::hold(&MOUNTS);
+    let m = mounts.get(volume).ok_or(Error::Device)?;
+    match with_disk(m.disk, |b| b.flush()) {
+        Some(true) => Ok(()),
+        _ => {
+            crate::serial_println!("  vfs: the device refused a cache flush - the write may not survive a power cut");
+            Err(Error::Device)
+        }
+    }
+}
+
+/// Marks an open to delete its file when it closes, or unmarks it -
+/// `FileDispositionInfo`. Only an open that asked for DELETE may.
+pub fn set_delete_on_close(h: u64, on: bool) -> Result<(), Error> {
+    let obj = object(h).ok_or(Error::BadHandle)?;
+    if obj.access & DELETE == 0 {
+        return Err(Error::Denied);
+    }
+    if obj.file.volume == WINDOWS_VOLUME {
+        return Err(Error::WriteProtect);
+    }
+    if on {
+        obj.flags.fetch_or(DELETE_ON_CLOSE, Ordering::AcqRel);
+    } else {
+        obj.flags.fetch_and(!DELETE_ON_CLOSE, Ordering::AcqRel);
+    }
+    Ok(())
+}
+
+/// Writes `data` at `offset` into a FAT file, `inner` already current.
+fn write_file_at(file: &File, inner: &mut FileInner, offset: u64, data: &[u8]) -> Result<(), Error> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if offset.saturating_add(data.len() as u64) > crate::fat::MOST_BYTES {
+        return Err(Error::TooLarge);
+    }
+    let old_size = inner.size;
+    let grows = (offset + data.len() as u64).saturating_sub(old_size);
+    in_place(file, inner, grows, |fs, b, place, body| fs.write_at(b, place, body, offset, data))?;
+    // The blocks the bytes fell in, and the zeroes before them if the
+    // write began past the old end.
+    let from = offset.min(old_size) / BLOCK as u64;
+    let to = (offset + data.len() as u64).div_ceil(BLOCK as u64);
+    forget_blocks(file, inner, from, to);
+    Ok(())
+}
+
+/// Makes a FAT file `len` bytes long, `inner` already current.
+fn change_length(file: &File, inner: &mut FileInner, len: u64) -> Result<(), Error> {
+    if matches!(inner.backing, Backing::Nothing) {
+        return Err(Error::Denied);
+    }
+    if len > crate::fat::MOST_BYTES {
+        return Err(Error::TooLarge);
+    }
+    let old_size = inner.size;
+    if len == old_size {
+        return Ok(());
+    }
+    in_place(file, inner, len.saturating_sub(old_size), |fs, b, place, body| fs.set_len(b, place, body, len))?;
+    forget_blocks(file, inner, len.min(old_size) / BLOCK as u64, u64::MAX);
+    Ok(())
+}
+
+/// Drops cached blocks of a file that a change made stale.
+fn forget_blocks(file: &File, inner: &FileInner, from: u64, to: u64) {
+    if let Backing::Fat { first, .. } = &inner.backing {
+        CACHE.lock().forget(file.volume, *first as u64, from, to);
+    }
+}
+
+/// Runs a change on a FAT file in place, with the volume held, and keeps
+/// `inner` and the file's place in step with what it did. If the first
+/// cluster changed - a file emptied, or an empty one written - every
+/// block cached under the old one is dropped, because the cache knows a
+/// file by its first cluster and that one may soon be somebody else's.
+fn in_place(file: &File, inner: &mut FileInner, grows: u64,
+            change: impl FnOnce(&Fat, &mut dyn crate::fat::Blocks, &mut crate::fat::Place,
+                                &mut crate::fat::Body) -> bool) -> Result<(), Error> {
+    let Backing::Fat { first, runs, gen } = &mut inner.backing else { return Err(Error::Denied) };
+    let mut place = file.place.lock().ok_or(Error::Denied)?;
+    let mut body = crate::fat::Body { first: *first, size: inner.size, runs: core::mem::take(runs) };
+    let old_first = body.first;
+    let mounts = crate::thread::hold(&MOUNTS);
+    let m = mounts.get(file.volume).ok_or(Error::Device)?;
+    let done = with_disk(m.disk, |b| change(&m.fs, b, &mut place, &mut body)).unwrap_or(false);
+    // Refused for want of room, as far as the free count can say: what
+    // the change needed is more than the volume had.
+    let full = !done && grows > 0 && m.fs.free_clusters().is_some_and(|free| {
+        (free as u64 + 1) * (m.fs.cluster_bytes() as u64) <= grows
+    });
+    drop(mounts);
+    if old_first != body.first && old_first >= 2 {
+        CACHE.lock().forget(file.volume, old_first as u64, 0, u64::MAX);
+    }
+    *first = body.first;
+    *runs = body.runs;
+    let _ = gen; // unchanged: a change through a handle moves nothing else
+    inner.size = body.size;
+    *file.place.lock() = Some(place);
+    if done {
+        Ok(())
+    } else if full {
+        Err(Error::Full)
+    } else {
+        Err(Error::Device)
+    }
 }
 
 /// The bytes of a file from `offset`, through the block cache.
@@ -885,24 +1411,28 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
-/// A FAT file's runs made again if any FAT volume has changed since they
-/// were made - it may have been rewritten elsewhere on its volume, or
-/// removed. None if it no longer exists.
+/// A FAT file's runs made again if a FAT volume has been changed by name
+/// since they were made - it may have been rewritten elsewhere on its
+/// volume, or removed. None if it no longer exists.
 fn refresh(file: &File, inner: &mut FileInner) -> Option<()> {
     let Backing::Fat { gen, .. } = &inner.backing else { return Some(()) };
     let now = FAT_GEN.load(Ordering::Acquire);
     if *gen == now {
         return Some(());
     }
+    let name = file.name.lock().clone();
     let mounts = crate::thread::hold(&MOUNTS);
     let m = mounts.get(file.volume)?;
-    let e = with_disk(m.disk, |b| m.fs.walk(b, &file.name)).flatten()?;
-    if e.directory {
-        return None;
-    }
-    let runs = with_disk(m.disk, |b| m.fs.extents(b, e.cluster, e.size as u64)).unwrap_or_default();
-    inner.size = e.size as u64;
-    inner.backing = Backing::Fat { first: e.cluster, runs, gen: now };
+    let (place, body) = with_disk(m.disk, |b| {
+        let (place, e) = m.fs.locate(b, &name)?;
+        if e.directory {
+            return None;
+        }
+        Some((place, crate::fat::Body::of(&m.fs, b, &e)))
+    })??;
+    inner.size = body.size;
+    inner.backing = Backing::Fat { first: body.first, runs: body.runs, gen: now };
+    *file.place.lock() = Some(place);
     Some(())
 }
 
@@ -922,103 +1452,243 @@ fn fill(volume: usize, backing: &Backing, start: u64, into: &mut [u8]) -> bool {
     }
 }
 
-/// Moves the read position. `from` is 0 for the start of the file, 1
-/// for the current position and 2 for the end, which is what every
-/// caller of this has meant by those numbers since the 1970s.
+/// Moves the position. `from` is 0 for the start of the file, 1 for the
+/// current position and 2 for the end, which is what every caller of
+/// this has meant by those numbers since the 1970s.
 ///
 /// Returns the new position. A seek past the end is allowed and reads
-/// nothing, which is what a file system is supposed to do; a seek
-/// before the start is refused.
+/// nothing - a write there fills the gap with zeroes - which is what a
+/// file system is supposed to do; a seek before the start is refused.
 pub fn seek(h: u64, offset: i64, from: u32) -> Option<u64> {
-    let size = size(h)?;
-    let mut open = OPEN.lock();
-    let slot = open.get_mut((h.checked_sub(1)?) as usize)?.as_mut()?;
-    let base = match from {
-        0 => 0i128,
-        1 => slot.at as i128,
-        2 => size as i128,
-        _ => return None,
-    };
-    let want = base + offset as i128;
-    if want < 0 || want > i64::MAX as i128 {
-        return None;
-    }
-    slot.at = want as u64;
-    Some(slot.at)
+    seek_ex(h, offset, from).ok()
 }
 
-/// How long an open file is. For a FAT file, what the directory says now,
-/// not when it was opened - the same file can grow under a handle.
+/// `seek` with the reason when it is refused: ERROR_NEGATIVE_SEEK for a
+/// position before the start, which a C runtime opening a file checks
+/// for by name.
+pub fn seek_ex(h: u64, offset: i64, from: u32) -> Result<u64, Error> {
+    let obj = object(h).ok_or(Error::BadHandle)?;
+    let base = match from {
+        0 => 0i128,
+        1 => obj.at.load(Ordering::Acquire) as i128,
+        2 => size(h).ok_or(Error::BadHandle)? as i128,
+        _ => return Err(Error::Invalid),
+    };
+    let want = base + offset as i128;
+    if want < 0 {
+        return Err(Error::NegativeSeek);
+    }
+    if want > i64::MAX as i128 {
+        return Err(Error::Invalid);
+    }
+    obj.at.store(want as u64, Ordering::Release);
+    Ok(want as u64)
+}
+
+/// How long an open file is. For a FAT file, what it is now, not when it
+/// was opened - the same file can grow under a handle.
 pub fn size(h: u64) -> Option<u64> {
-    let (file, _) = handle(h)?;
-    let mut inner = crate::thread::hold(&file.inner);
-    refresh(&file, &mut inner)?;
+    let obj = object(h)?;
+    let mut inner = crate::thread::hold(&obj.file.inner);
+    refresh(&obj.file, &mut inner)?;
     Some(inner.size)
 }
 
+/// What a handle is: its access bits, its flags, and whether it is on a
+/// volume that cannot be written.
+pub fn handle_info(h: u64) -> Option<(u32, u32, bool)> {
+    let obj = object(h)?;
+    Some((obj.access, obj.flags.load(Ordering::Relaxed), obj.file.volume == WINDOWS_VOLUME))
+}
+
+/// Gives a handle number back. When it was the last number for its open,
+/// the open ends - and a file deleted while open, or opened to be
+/// deleted on close, goes when the last open of it does.
 pub fn close(handle: u64) -> bool {
-    let Some(index) = handle.checked_sub(1) else { return false };
-    let mut open = OPEN.lock();
-    match open.get_mut(index as usize) {
-        Some(slot @ Some(_)) => {
-            *slot = None;
-            true
+    let Some(index) = slot_of(handle) else { return false };
+    let doomed = {
+        let mut open = OPEN.lock();
+        let Some(slot) = open.get_mut(index) else { return false };
+        let Some(gone) = slot.take() else { return false };
+        let obj = gone.obj;
+        if open.iter().flatten().any(|s| Arc::ptr_eq(&s.obj, &obj)) {
+            None
+        } else {
+            if obj.flags.load(Ordering::Acquire) & DELETE_ON_CLOSE != 0 {
+                obj.file.delete_pending.store(true, Ordering::Release);
+            }
+            let last = !open.iter().flatten().any(|s| Arc::ptr_eq(&s.obj.file, &obj.file));
+            (last && obj.file.delete_pending.load(Ordering::Acquire)).then(|| obj.file.clone())
         }
-        _ => false,
+    };
+    if let Some(file) = doomed {
+        let name = file.name.lock().clone();
+        let mounts = crate::thread::hold(&MOUNTS);
+        if let Some(m) = mounts.get(file.volume) {
+            if durable(m.disk, |b| m.fs.remove(b, &name)) != Some(true) {
+                crate::serial_println!("  vfs: {} was deleted while open and could not be removed at its last close", name);
+            }
+        }
+    }
+    true
+}
+
+/// Closes every handle a process still holds - it has ended, and a
+/// program that exits without closing is the normal case. Without this a
+/// file it held open for writing, sharing nothing, could never be opened
+/// again until the machine restarted.
+pub fn close_all(owner: u64) {
+    let held: Vec<u64> = OPEN.lock().iter().enumerate()
+        .filter(|(_, s)| s.as_ref().is_some_and(|s| s.owner == owner))
+        .map(|(i, _)| i as u64 + FIRST_HANDLE)
+        .collect();
+    for h in held {
+        close(h);
     }
 }
 
 /// For the places that want to say which volume a handle came from.
 pub fn describe(h: u64) -> Option<(String, String)> {
-    let (file, _) = handle(h)?;
-    if file.volume == WINDOWS_VOLUME {
+    let obj = object(h)?;
+    let name = obj.file.name.lock().clone();
+    if obj.file.volume == WINDOWS_VOLUME {
         let label = windows_info().map(|(i, _)| i.label).unwrap_or_default();
-        return Some((label, file.name.clone()));
+        return Some((label, name));
     }
     let mounts = crate::thread::hold(&MOUNTS);
-    let label = mounts.get(file.volume)?.label.clone();
-    Some((label, file.name.clone()))
+    let label = mounts.get(obj.file.volume)?.label.clone();
+    Some((label, name))
+}
+
+/// The open `File` for a path, if any handle has it open, and what the
+/// opens of it allow.
+fn opened(found: &Found) -> Option<Arc<File>> {
+    let place = found.place.as_ref()?;
+    registered(&OPEN.lock(), found.volume, place)
+}
+
+/// Whether every open of a file that counts shares delete - which is
+/// what deleting or renaming it while it is open needs.
+fn all_share_delete(file: &Arc<File>) -> bool {
+    OPEN.lock().iter().flatten()
+        .filter(|s| Arc::ptr_eq(&s.obj.file, file) && !s.obj.internal)
+        .all(|s| s.obj.share & SHARE_DELETE != 0)
+}
+
+/// Whether anything but the kernel's own reads has a file open.
+fn held_open(file: &Arc<File>) -> bool {
+    OPEN.lock().iter().flatten().any(|s| Arc::ptr_eq(&s.obj.file, file) && !s.obj.internal)
 }
 
 /// Deletes a file or an empty directory, on whichever volume has it.
-///
-/// Every volume is tried rather than the first that mounts, because a
-/// name that exists on two disks has to be deleted from the one it was
-/// read from - and `read` searches in the same order, so they agree.
 pub fn remove(path: &str) -> Option<String> {
+    remove_ex(path).ok()
+}
+
+/// `remove`, with the reason when it is refused.
+///
+/// A file somebody has open is deleted as Windows deletes it: refused
+/// with ERROR_SHARING_VIOLATION if any open of it did not share delete,
+/// and otherwise marked, so it goes when the last handle closes - until
+/// then it is still there and can no longer be opened.
+pub fn remove_ex(path: &str) -> Result<String, Error> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
     if protected(path) {
-        return None;
+        return Err(Error::WriteProtect);
+    }
+    if let Some(found) = find_fat(path) {
+        if let Some(file) = opened(&found) {
+            if held_open(&file) {
+                if !all_share_delete(&file) {
+                    return Err(Error::Sharing);
+                }
+                file.delete_pending.store(true, Ordering::Release);
+                let mounts = crate::thread::hold(&MOUNTS);
+                return Ok(mounts.get(found.volume).map(|m| m.label.clone()).unwrap_or_default());
+            }
+        }
     }
     let mounts = crate::thread::hold(&MOUNTS);
     for m in mounts.iter() {
         if durable(m.disk, |b| m.fs.remove(b, path)).unwrap_or(false) {
-            return Some(m.label.clone());
+            return Ok(m.label.clone());
         }
     }
-    None
+    Err(Error::Denied)
 }
 
 /// Renames within a directory.
 pub fn rename(from: &str, to: &str) -> Option<String> {
-    if protected(from) || protected(to) {
-        return None;
-    }
-    let mounts = crate::thread::hold(&MOUNTS);
-    for m in mounts.iter() {
-        if durable(m.disk, |b| m.fs.rename(b, from, to)).unwrap_or(false) {
-            return Some(m.label.clone());
-        }
-    }
-    None
+    rename_ex(from, to, false).ok()
 }
 
-/// Adds to the end of a file, creating it if there is none.
+/// `rename`, with the reason when refused, and optionally over a file
+/// that is already there.
 ///
-/// Removable first, the same order `write` uses, so that a file appended
-/// to repeatedly stays on one disk instead of being created on the stick
-/// and extended on the internal one.
+/// A file somebody has open can be renamed when every open of it shares
+/// delete, as on Windows, and its handles follow it to the new name. A
+/// file in the way can be replaced only when nothing has it open -
+/// ERROR_ACCESS_DENIED otherwise, which is what NTFS answers too - and
+/// is removed and the rename made with the volume held throughout, so
+/// nothing sees the moment between.
+pub fn rename_ex(from: &str, to: &str, replace: bool) -> Result<String, Error> {
+    if protected(from) || protected(to) {
+        return Err(Error::WriteProtect);
+    }
+    let source = find_fat(from).ok_or_else(|| missing(from))?;
+    let moving = opened(&source);
+    if let Some(file) = &moving {
+        if !all_share_delete(file) {
+            return Err(Error::Sharing);
+        }
+    }
+    // The new name, in the old one's directory: `to` is the name alone.
+    let dir = parent_of(from);
+    let target = if is_root(dir) { String::from(to) } else { alloc::format!("{}\\{}", dir, to) };
+    let mut doomed = None;
+    if let Some(there) = find_fat(&target) {
+        let itself = there.volume == source.volume
+            && match (&there.place, &source.place) {
+                (Some(a), Some(b)) => a.same(b),
+                _ => false,
+            };
+        if !itself {
+            if !replace {
+                return Err(Error::Exists);
+            }
+            if there.entry.directory || source.entry.directory {
+                return Err(Error::Denied);
+            }
+            if opened(&there).is_some_and(|f| held_open(&f)) {
+                return Err(Error::Denied);
+            }
+            doomed = Some(there.volume);
+        }
+    }
+    let mounts = crate::thread::hold(&MOUNTS);
+    let m = mounts.get(source.volume).ok_or(Error::Device)?;
+    let done = durable(m.disk, |b| {
+        if doomed == Some(source.volume) && !m.fs.remove(b, &target) {
+            return None;
+        }
+        if !m.fs.rename(b, from, to) {
+            return None;
+        }
+        // Where its record is now, for the handles that follow it.
+        m.fs.locate(b, &target).map(|(p, _)| p)
+    })
+    .flatten();
+    let label = m.label.clone();
+    drop(mounts);
+    let Some(place) = done else { return Err(Error::Denied) };
+    if let Some(file) = moving {
+        *file.name.lock() = target;
+        *file.place.lock() = Some(place);
+    }
+    Ok(label)
+}
+
 /// Empties a file, or makes an empty one.
 ///
 /// What `"w"` means and what this filesystem could not do: a program
@@ -1026,39 +1696,64 @@ pub fn rename(from: &str, to: &str) -> Option<String> {
 /// the same config twice produced it twice. Nothing said so at the time
 /// - the writes succeeded and the file was simply wrong.
 ///
-/// It is `write` with nothing, which already releases whatever the old
-/// copy used. The subtlety is that it must also work for a file that
-/// is not there, because `CREATE_ALWAYS` means "make it, or empty it".
+/// A file somebody has open is emptied through its open `File`, so the
+/// handles see it at once; anything else is `write` with nothing, which
+/// releases whatever the old copy used. It must also work for a file
+/// that is not there, because `CREATE_ALWAYS` means "make it, or empty
+/// it".
 pub fn truncate(path: &str) -> Option<String> {
+    if protected(path) {
+        return None;
+    }
+    if let Some(found) = find_fat(path) {
+        if let Some(file) = opened(&found) {
+            let mut inner = crate::thread::hold(&file.inner);
+            refresh(&file, &mut inner)?;
+            change_length(&file, &mut inner, 0).ok()?;
+            drop(inner);
+            flush_volume(file.volume).ok();
+            let mounts = crate::thread::hold(&MOUNTS);
+            return mounts.get(file.volume).map(|m| m.label.clone());
+        }
+    }
     write(path, &[])
 }
 
+/// Adds to the end of a file, creating it if there is none.
+///
+/// In place: the end of the file is extended where it lies and nothing
+/// else is written, so an append costs the bytes appended and not the
+/// whole file - it read and rewrote all of it, and a log appended to a
+/// line at a time grew slower with every line. Through the open `File`
+/// when a handle has it open, so the handles see the new bytes.
+///
+/// Removable first for a new file, the same order `write` uses; an
+/// existing file is extended wherever it already is.
 pub fn append(path: &str, data: &[u8]) -> Option<String> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
     if protected(path) {
         return None;
     }
-    let mounts = crate::thread::hold(&MOUNTS);
-    // An existing file is extended where it already is, wherever that
-    // is - otherwise the first append would move it.
-    for m in mounts.iter() {
-        let there = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten().is_some();
-        if there && durable(m.disk, |b| m.fs.append(b, path, data)).unwrap_or(false) {
-            return Some(m.label.clone());
+    match find_fat(path) {
+        Some(found) if found.entry.directory => None,
+        Some(found) => {
+            let volume = found.volume;
+            let file = {
+                let open = OPEN.lock();
+                file_for(&open, found, path)
+            };
+            let mut inner = crate::thread::hold(&file.inner);
+            refresh(&file, &mut inner)?;
+            let end = inner.size;
+            write_file_at(&file, &mut inner, end, data).ok()?;
+            drop(inner);
+            flush_volume(volume).ok();
+            let mounts = crate::thread::hold(&MOUNTS);
+            mounts.get(volume).map(|m| m.label.clone())
         }
+        None => write(path, data),
     }
-    for removable in [true, false] {
-        for m in mounts.iter() {
-            if (m.disk != Disk::Internal) != removable {
-                continue;
-            }
-            if durable(m.disk, |b| m.fs.append(b, path, data)).unwrap_or(false) {
-                return Some(m.label.clone());
-            }
-        }
-    }
-    None
 }
 
 /// Whether something is there, and whether it is a directory.

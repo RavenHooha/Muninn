@@ -321,6 +321,12 @@ impl Fat {
         self.data_start + self.clusters as u64 * self.sectors_per_cluster as u64
     }
 
+    /// How many clusters are free, if the volume's count is known.
+    pub fn free_clusters(&self) -> Option<u32> {
+        let f = self.free.load(Ordering::Relaxed);
+        (f != u32::MAX).then_some(f)
+    }
+
     pub fn cluster_bytes(&self) -> usize {
         (self.bytes_per_sector * self.sectors_per_cluster) as usize
     }
@@ -1862,6 +1868,9 @@ impl Fat {
     /// was simple and quadratic - every line a program appended to a log
     /// cost the whole log, read and written, and on the stick that was
     /// seconds a line by the time the log was a few hundred kilobytes.
+    /// (The kernel appends through `write_at` itself; this is the same
+    /// for the host-side tests.)
+    #[allow(dead_code)]
     pub fn append(&self, dev: &mut (impl Blocks + ?Sized), path: &str, data: &[u8]) -> bool {
         match self.locate(dev, path) {
             Some((_, e)) if e.directory => false,

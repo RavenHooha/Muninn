@@ -325,6 +325,49 @@ pub const SYS_SUSPEND: u64 = 61;
 /// clear of 70, which the address-space work took for `SYS_VM` on another
 /// branch at the same time.
 pub const SYS_FILEINFO: u64 = 74;
+/// `fopen(path, len, args)` - a file opened the way `CreateFile` opens
+/// one. `args` points at four u32s: the access (`vfs::READ`, `WRITE`,
+/// `APPEND`, `DELETE`), the sharing allowed to others (FILE_SHARE_*),
+/// the disposition (CREATE_NEW .. TRUNCATE_EXISTING, Windows' values)
+/// and flags (`vfs::DELETE_ON_CLOSE`, `OVERLAPPED`, `WRITE_THROUGH`).
+/// The handle, with bit 40 set if the file was already there; or an
+/// error (`file_error`).
+///
+/// The file calls from 80 up answer a refusal with the Win32 error code
+/// itself, as `u64::MAX - code`, so kernel32 can give a program the
+/// reason Windows would - a sharing violation, a full disk - rather
+/// than guessing one from REFUSED. Numbered clear of the others so a
+/// call added on another branch does not collide.
+pub const SYS_FOPEN: u64 = 80;
+/// `write_at(handle, offset, data, len)` - bytes written at `offset`,
+/// at the end if `offset` is `AT_END`, or at the handle's position
+/// (which then moves past them) if it is `AT_POSITION`. How many were
+/// written - all of them - or an error. A write at a stated offset also
+/// moves the position, unless the handle was opened OVERLAPPED.
+pub const SYS_WRITE_AT: u64 = 81;
+/// `read_at(handle, offset, into, len)` - as `read`, at `offset` or, for
+/// `AT_POSITION`, where the handle is.
+pub const SYS_READ_AT: u64 = 82;
+/// `set_len(handle, len)` - `SetEndOfFile`. 0 or an error.
+pub const SYS_SET_LEN: u64 = 83;
+/// `flush(handle)` - `FlushFileBuffers`: everything written is on the
+/// medium when this returns. 0 or an error.
+pub const SYS_FLUSH: u64 = 84;
+/// `fctl(handle, what, arg)`: `what` 0 marks the open to delete its file
+/// when it closes (arg 1) or unmarks it (arg 0); 1 opens the same file
+/// again privately for a mapping and returns that handle; 2 returns the
+/// handle's access bits, its flags shifted left 8, and bit 16 if its
+/// volume cannot be written; 3 duplicates the handle.
+pub const SYS_FCTL: u64 = 85;
+/// `write_at`'s and `read_at`'s offsets that are not offsets.
+pub const AT_END: u64 = u64::MAX;
+pub const AT_POSITION: u64 = u64::MAX - 1;
+
+/// A refused file call's answer: the Win32 error under `u64::MAX`.
+fn file_error(e: crate::vfs::Error) -> u64 {
+    u64::MAX - e.win32() as u64
+}
+
 /// What a non-blocking receive returns when there is nothing yet.
 pub const WOULD_BLOCK: u64 = u64::MAX - 1;
 
@@ -503,6 +546,8 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_LIBRARY => "library", SYS_LOG => "log", SYS_SOCKREADY => "sockready",
         SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_ADDRESS => "address",
         SYS_SUSPEND => "suspend", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
+        SYS_FOPEN => "fopen", SYS_WRITE_AT => "write_at", SYS_READ_AT => "read_at",
+        SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl",
         _ => "an unknown call",
     }
 }
@@ -707,8 +752,28 @@ fn serve(r: &mut Regs) {
             }
         }
         SYS_SIZE => crate::vfs::size(r.rdi).map_or(REFUSED, |n| n as u64),
-        SYS_SEEK => crate::vfs::seek(r.rdi, r.rsi as i64, r.rdx as u32)
-            .map_or(REFUSED, |n| n as u64),
+        // A refusal is the reason, under u64::MAX (see SYS_FOPEN): a C
+        // runtime opening a file seeks to one byte before the end and
+        // needs ERROR_NEGATIVE_SEEK, by name, when the file is empty.
+        SYS_SEEK => crate::vfs::seek_ex(r.rdi, r.rsi as i64, r.rdx as u32)
+            .unwrap_or_else(file_error),
+        SYS_FOPEN => fopen(r.rdi, r.rsi, r.rdx),
+        SYS_WRITE_AT => write_at(r.rdi, r.rsi, r.rdx, r.r10),
+        SYS_READ_AT => read_at(r.rdi, r.rsi, r.rdx, r.r10),
+        SYS_SET_LEN => crate::vfs::set_len(r.rdi, r.rsi).map_or_else(file_error, |_| 0),
+        SYS_FLUSH => crate::vfs::flush(r.rdi).map_or_else(file_error, |_| 0),
+        SYS_FCTL => match r.rsi {
+            0 => crate::vfs::set_delete_on_close(r.rdi, r.rdx != 0).map_or_else(file_error, |_| 0),
+            1 => crate::vfs::reopen(r.rdi).unwrap_or_else(|| file_error(crate::vfs::Error::BadHandle)),
+            2 => match crate::vfs::handle_info(r.rdi) {
+                Some((access, flags, read_only)) => {
+                    access as u64 | (flags as u64) << 8 | (read_only as u64) << 16
+                }
+                None => file_error(crate::vfs::Error::BadHandle),
+            },
+            3 => crate::vfs::duplicate(r.rdi).unwrap_or_else(|| file_error(crate::vfs::Error::BadHandle)),
+            _ => file_error(crate::vfs::Error::Invalid),
+        },
         // `run(name, len, line)` - the third argument is the command
         // line, which is a separate string from the file to load because
         // Windows treats them separately: a program can be told it was
@@ -752,10 +817,10 @@ fn serve(r: &mut Regs) {
             },
             None => REFUSED,
         },
+        // A refusal is the reason (see SYS_FOPEN): a file open without
+        // FILE_SHARE_DELETE is a sharing violation, not "access denied".
         SYS_REMOVE => match name_from_user(r.rdi, r.rsi) {
-            Some(name) => {
-                if crate::vfs::remove(&name).is_some() { 0 } else { REFUSED }
-            }
+            Some(name) => crate::vfs::remove_ex(&name).map_or_else(file_error, |_| 0),
             None => REFUSED,
         },
         SYS_MKDIR => match name_from_user(r.rdi, r.rsi) {
@@ -764,13 +829,15 @@ fn serve(r: &mut Regs) {
             }
             None => REFUSED,
         },
+        // The fourth argument's lowest bit replaces a file already
+        // there, in the same hold of the volume as the rename. A refusal
+        // is the reason (see SYS_FOPEN).
         SYS_RENAME => {
             let from = name_from_user(r.rdi, r.rsi);
             let to = name_from_user(r.rdx, name_length(r.rdx));
             match (from, to) {
-                (Some(a), Some(b)) => {
-                    if crate::vfs::rename(&a, &b).is_some() { 0 } else { REFUSED }
-                }
+                (Some(a), Some(b)) => crate::vfs::rename_ex(&a, &b, r.r10 & 1 != 0)
+                    .map_or_else(file_error, |_| 0),
                 _ => REFUSED,
             }
         }
@@ -1074,7 +1141,10 @@ fn serve(r: &mut Regs) {
                 Some(made) => PIPE_MARK | made as u64,
                 None => REFUSED,
             },
-            None => r.rdi,
+            // An open file gets a second number for the same open, as
+            // `DuplicateHandle` gives on Windows - a C runtime's `_dup2`
+            // pointing standard output at a log file is this.
+            None => crate::vfs::duplicate(r.rdi).unwrap_or(r.rdi),
         },
         SYS_REST => match r.rdi {
             0 => {
@@ -2002,6 +2072,59 @@ fn open(ptr: u64, len: u64) -> u64 {
     }
 }
 
+/// `SYS_FOPEN`.
+fn fopen(path: u64, len: u64, args: u64) -> u64 {
+    let Some(name) = name_from_user(path, len) else { return REFUSED };
+    if !crate::user::readable(args, 16) {
+        return REFUSED;
+    }
+    let mut a = [0u32; 4];
+    unsafe { core::ptr::copy_nonoverlapping(args as *const u32, a.as_mut_ptr(), 4) };
+    match crate::vfs::open_ex(&name, a[0], a[1], a[2], a[3]) {
+        Ok((h, existed)) => h | (existed as u64) << 40,
+        Err(e) => file_error(e),
+    }
+}
+
+/// The most one `write_at` or `read_at` moves: what `read` takes.
+const FILE_CALL_MOST: u64 = 4 * 1024 * 1024;
+
+/// `SYS_WRITE_AT`.
+fn write_at(handle: u64, offset: u64, from: u64, len: u64) -> u64 {
+    if len > FILE_CALL_MOST || (len > 0 && !crate::user::readable(from, len)) {
+        return file_error(crate::vfs::Error::Invalid);
+    }
+    // Copied in first: writing the disk waits for it, and the program's
+    // buffer may be gone by then.
+    let mut data = alloc::vec![0u8; len as usize];
+    if len > 0 && !crate::vm::copy_from_user(&mut data, from) {
+        return file_error(crate::vfs::Error::Invalid);
+    }
+    let at = match offset {
+        AT_END => crate::vfs::Where::End,
+        AT_POSITION => crate::vfs::Where::Position,
+        o => crate::vfs::Where::At(o),
+    };
+    crate::vfs::write_ex(handle, at, &data).map_or_else(file_error, |n| n as u64)
+}
+
+/// `SYS_READ_AT`.
+fn read_at(handle: u64, offset: u64, into: u64, len: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    if len > FILE_CALL_MOST || !crate::user::writable(into, len) {
+        return file_error(crate::vfs::Error::Invalid);
+    }
+    let mut buf = alloc::vec![0u8; len as usize];
+    let at = if offset == AT_POSITION { None } else { Some(offset) };
+    match crate::vfs::read_ex(handle, at, &mut buf) {
+        Ok(n) if crate::vm::copy_to_user(into, &buf[..n]) => n as u64,
+        Ok(_) => file_error(crate::vfs::Error::Invalid),
+        Err(e) => file_error(e),
+    }
+}
+
 /// `read(handle, into, len)` - how many bytes, or REFUSED.
 ///
 /// Zero means the end of the file and not a failure, which is why the
@@ -2025,8 +2148,11 @@ fn read(handle: u64, into: u64, len: u64) -> u64 {
     // Into the kernel, then out: reading the disk waits for it, and the
     // program's buffer may be gone by then (`vm::copy_to_user`).
     let mut buf = alloc::vec![0u8; len as usize];
-    match crate::vfs::read_handle(handle, &mut buf) {
-        Some(n) if crate::vm::copy_to_user(into, &buf[..n]) => n as u64,
+    match crate::vfs::read_ex(handle, None, &mut buf) {
+        Ok(n) if crate::vm::copy_to_user(into, &buf[..n]) => n as u64,
+        // Opened without read access: the reason, as the calls from 80
+        // give it, so ReadFile can say ERROR_ACCESS_DENIED.
+        Err(crate::vfs::Error::Denied) => file_error(crate::vfs::Error::Denied),
         _ => REFUSED,
     }
 }

@@ -139,6 +139,11 @@ PROGRAMS = [
     # checks each answer against one worked out by hand, or that the
     # refusal is the documented one.
     ("apitest", "x86_64-pc-windows-msvc", "apitest.exe", "APITEST.EXE"),
+    # And one that changes files the ways a Windows program does - one
+    # handle reading and writing, offsets, SetEndOfFile, share modes,
+    # rename over, a mapping that writes back, a large file at random
+    # offsets, and a Unity player's log opened as its runtime opens it.
+    ("filetest", "x86_64-pc-windows-msvc", "filetest.exe", "FILETEST.EXE"),
     # And one that loads each of those libraries and calls every function
     # in them, checking what comes back.
     ("dlltest", "x86_64-pc-windows-msvc", "dlltest.exe", "DLLTEST.EXE"),

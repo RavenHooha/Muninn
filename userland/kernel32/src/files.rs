@@ -18,14 +18,14 @@
 //! given here.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::winpath::{self, Rules, LONGEST_PATH};
 use crate::{
     call, call_four, heap_alloc, heap_free, set_error, Handle, ERROR_INVALID_HANDLE,
     ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ERROR_SUCCESS,
-    GENERIC_WRITE, HANDLE_INVALID, REFUSED, SYS_ENTRY, SYS_MKDIR, SYS_OPEN, SYS_REMOVE,
-    SYS_FILEINFO, SYS_RENAME, SYS_STAT, SYS_TRUNCATE,
+    HANDLE_INVALID, REFUSED, SYS_ENTRY, SYS_MKDIR, SYS_OPEN, SYS_REMOVE,
+    SYS_FILEINFO, SYS_RENAME, SYS_STAT,
 };
 
 pub use crate::winpath::ERROR_PATH_NOT_FOUND;
@@ -223,6 +223,288 @@ fn fail<T>(code: u32, value: T) -> T {
     value
 }
 
+// ---- what failed, said in the log ------------------------------------
+//
+// Every file call that fails says so in the boot log, once: the call,
+// the name the program gave, what it asked for decoded, and the error it
+// was given. A program that stops because a file would not open - a
+// Unity player exits 127 when its log file will not open, saying only
+// that - leaves the reason on the stick rather than nowhere. Bounded, so
+// a program probing in a loop cannot fill the log: the first 200
+// failures, and separately the first 100 of the calls programs use to
+// ask whether something is there (`GetFileAttributes`, `FindFirstFile`),
+// which fail as a matter of course.
+
+const SYS_LOG: u64 = 52;
+static FAILURES: AtomicU32 = AtomicU32::new(0);
+static PROBES: AtomicU32 = AtomicU32::new(0);
+const MOST_FAILURES: u32 = 200;
+const MOST_PROBES: u32 = 100;
+
+/// One line of the log being put together, cut short rather than split
+/// inside a character.
+pub struct Line {
+    buf: [u8; 1000],
+    n: usize,
+}
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for c in s.chars() {
+            let mut b = [0u8; 4];
+            let e = c.encode_utf8(&mut b);
+            if self.n + e.len() > self.buf.len() {
+                break;
+            }
+            self.buf[self.n..self.n + e.len()].copy_from_slice(e.as_bytes());
+            self.n += e.len();
+        }
+        Ok(())
+    }
+}
+
+impl Line {
+    /// Plain text.
+    pub fn text(&mut self, s: &str) {
+        use core::fmt::Write;
+        let _ = self.write_str(s);
+    }
+
+    /// A name the program gave in UTF-16, as text.
+    pub fn wide(&mut self, name: *const u16) {
+        use core::fmt::Write;
+        if name.is_null() {
+            let _ = self.write_str("(null)");
+            return;
+        }
+        let n = wide_len(name, 400);
+        let units = unsafe { core::slice::from_raw_parts(name, n) };
+        let _ = self.write_char('"');
+        for c in char::decode_utf16(units.iter().copied()) {
+            let _ = self.write_char(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        let _ = self.write_char('"');
+    }
+
+    /// A name in the kernel's spelling, as text.
+    pub fn path(&mut self, bytes: &[u8]) {
+        use core::fmt::Write;
+        let _ = self.write_char('"');
+        let _ = self.write_str(core::str::from_utf8(bytes).unwrap_or("(not UTF-8)"));
+        let _ = self.write_char('"');
+    }
+
+    /// A handle, and the name it was opened by if kernel32 knows it.
+    pub fn handle(&mut self, h: Handle) {
+        use core::fmt::Write;
+        let _ = write!(self, "handle {:#x}", h as usize);
+        if let Some(name) = handle_name(h) {
+            let _ = self.write_char(' ');
+            self.path(name);
+        }
+    }
+
+    /// The error, by number and by name.
+    pub fn error(&mut self, code: u32) {
+        use core::fmt::Write;
+        let _ = write!(self, " -> {} {}", code, error_name(code));
+    }
+}
+
+fn error_name(code: u32) -> &'static str {
+    match code {
+        0 => "ERROR_SUCCESS",
+        2 => "ERROR_FILE_NOT_FOUND",
+        3 => "ERROR_PATH_NOT_FOUND",
+        5 => "ERROR_ACCESS_DENIED",
+        6 => "ERROR_INVALID_HANDLE",
+        8 => "ERROR_NOT_ENOUGH_MEMORY",
+        17 => "ERROR_NOT_SAME_DEVICE",
+        18 => "ERROR_NO_MORE_FILES",
+        19 => "ERROR_WRITE_PROTECT",
+        32 => "ERROR_SHARING_VIOLATION",
+        38 => "ERROR_HANDLE_EOF",
+        50 => "ERROR_NOT_SUPPORTED",
+        53 => "ERROR_BAD_NETPATH",
+        80 => "ERROR_FILE_EXISTS",
+        87 => "ERROR_INVALID_PARAMETER",
+        112 => "ERROR_DISK_FULL",
+        122 => "ERROR_INSUFFICIENT_BUFFER",
+        123 => "ERROR_INVALID_NAME",
+        131 => "ERROR_NEGATIVE_SEEK",
+        145 => "ERROR_DIR_NOT_EMPTY",
+        183 => "ERROR_ALREADY_EXISTS",
+        206 => "ERROR_FILENAME_EXCED_RANGE",
+        223 => "ERROR_FILE_TOO_LARGE",
+        267 => "ERROR_DIRECTORY",
+        1117 => "ERROR_IO_DEVICE",
+        1175 => "ERROR_UNABLE_TO_REMOVE_REPLACED",
+        1176 => "ERROR_UNABLE_TO_MOVE_REPLACEMENT",
+        1177 => "ERROR_UNABLE_TO_MOVE_REPLACEMENT_2",
+        _ => "",
+    }
+}
+
+/// Writes one failure to the log if the budget for its kind allows.
+/// `probe` is for the calls that ask whether something exists.
+pub fn report(probe: bool, describe: impl FnOnce(&mut Line)) {
+    use core::fmt::Write;
+    let (count, most) = if probe { (&PROBES, MOST_PROBES) } else { (&FAILURES, MOST_FAILURES) };
+    let k = count.fetch_add(1, Ordering::Relaxed);
+    if k > most {
+        return;
+    }
+    let mut line = Line { buf: [0; 1000], n: 0 };
+    let _ = line.write_str("kernel32: ");
+    if k == most {
+        let _ = line.write_str(if probe {
+            "further failed existence checks are not logged"
+        } else {
+            "further failed file calls are not logged"
+        });
+    } else {
+        describe(&mut line);
+    }
+    unsafe { call(SYS_LOG, line.buf.as_ptr() as u64, line.n as u64, 0) };
+}
+
+/// What `CreateFile` was asked for, decoded.
+fn describe_open(l: &mut Line, access: u32, share: u32, disposition: u32, flags: u32) {
+    use core::fmt::Write;
+    let named = |l: &mut Line, value: u32, names: &[(u32, &str)]| {
+        let mut first = true;
+        for &(bit, name) in names {
+            if value & bit == bit && bit != 0 {
+                let _ = l.write_str(if first { " " } else { "|" });
+                let _ = l.write_str(name);
+                first = false;
+            }
+        }
+    };
+    let _ = write!(l, " access={:#x}", access);
+    named(l, access, &[(0x8000_0000, "GENERIC_READ"), (0x4000_0000, "GENERIC_WRITE"),
+                       (0x2000_0000, "GENERIC_EXECUTE"), (0x1000_0000, "GENERIC_ALL"),
+                       (0x0200_0000, "MAXIMUM_ALLOWED"), (0x1, "READ_DATA"), (0x2, "WRITE_DATA"),
+                       (0x4, "APPEND_DATA"), (0x20, "EXECUTE"), (0x80, "READ_ATTRIBUTES"),
+                       (0x100, "WRITE_ATTRIBUTES"), (0x1_0000, "DELETE"), (0x10_0000, "SYNCHRONIZE")]);
+    let _ = write!(l, " share={:#x}", share);
+    named(l, share, &[(1, "READ"), (2, "WRITE"), (4, "DELETE")]);
+    let _ = write!(l, " disposition={}", match disposition {
+        CREATE_NEW => "CREATE_NEW",
+        CREATE_ALWAYS => "CREATE_ALWAYS",
+        OPEN_EXISTING => "OPEN_EXISTING",
+        OPEN_ALWAYS => "OPEN_ALWAYS",
+        TRUNCATE_EXISTING => "TRUNCATE_EXISTING",
+        _ => "(invalid)",
+    });
+    let _ = write!(l, " flags={:#x}", flags);
+    named(l, flags, &[(0x1, "READONLY"), (0x2, "HIDDEN"), (0x4, "SYSTEM"), (0x20, "ARCHIVE"),
+                      (0x80, "NORMAL"), (0x100, "TEMPORARY"), (0x8000_0000, "WRITE_THROUGH"),
+                      (0x4000_0000, "OVERLAPPED"), (0x2000_0000, "NO_BUFFERING"),
+                      (0x1000_0000, "RANDOM_ACCESS"), (0x0800_0000, "SEQUENTIAL_SCAN"),
+                      (0x0400_0000, "DELETE_ON_CLOSE"), (0x0200_0000, "BACKUP_SEMANTICS"),
+                      (0x0100_0000, "POSIX_SEMANTICS")]);
+}
+
+// ---- handles on files -------------------------------------------------
+//
+// A file handle is the kernel's own number for an open of the file, and
+// every operation on it is the kernel's: reading and writing at the
+// position or at an offset, seeking past the end, the size, setting the
+// end, flushing, sharing. It used to be two kinds: a kernel handle that
+// could only read, and for writing a name kept here, under a mark, that
+// each write appended to - so nothing could be written anywhere but the
+// end, no handle could both read and write, and `SetEndOfFile` failed.
+
+const SYS_FOPEN: u64 = 80;
+pub const SYS_WRITE_AT: u64 = 81;
+pub const SYS_READ_AT: u64 = 82;
+pub const SYS_SET_LEN: u64 = 83;
+pub const SYS_FLUSH: u64 = 84;
+pub const SYS_FCTL: u64 = 85;
+/// `SYS_WRITE_AT`'s and `SYS_READ_AT`'s offsets that are not offsets.
+pub const AT_END: u64 = u64::MAX;
+pub const AT_POSITION: u64 = u64::MAX - 1;
+
+/// The kernel's access bits (`vfs::READ` and the rest).
+const K_READ: u32 = 1;
+const K_WRITE: u32 = 2;
+const K_APPEND: u32 = 4;
+const K_DELETE: u32 = 8;
+/// And its flags.
+const K_DELETE_ON_CLOSE: u32 = 1;
+const K_OVERLAPPED: u32 = 2;
+const K_WRITE_THROUGH: u32 = 4;
+
+/// The Win32 error behind a refused file call: the kernel answers the
+/// calls from 80 up, and `SYS_SEEK`, `SYS_REMOVE` and `SYS_RENAME`, with
+/// `u64::MAX - code`. Plain REFUSED is code 0, for which the caller has
+/// its own best guess.
+pub fn refusal(answer: u64) -> Option<u32> {
+    (answer >= u64::MAX - 0xFFFF).then(|| (u64::MAX - answer) as u32)
+}
+
+/// Whether a handle is a number the kernel gave for an open file: small,
+/// with no mark in its high byte, and not one of the standard three.
+pub fn is_file(h: Handle) -> bool {
+    let v = h as u64;
+    (3..0x0100_0000).contains(&v)
+}
+
+/// The names files were opened by, by handle number, for the log: a
+/// failure on a handle says which file it was. Only for the first few
+/// hundred numbers, which is every handle a program has in practice.
+const NAMED: usize = 512;
+static NAMES: [AtomicUsize; NAMED] = [const { AtomicUsize::new(0) }; NAMED];
+
+fn remember_name(h: Handle, path: &[u8]) {
+    let Some(slot) = NAMES.get(h as usize) else { return };
+    let block = heap_alloc(8 + path.len());
+    if block.is_null() {
+        return;
+    }
+    unsafe {
+        (block as *mut usize).write_unaligned(path.len());
+        core::ptr::copy_nonoverlapping(path.as_ptr(), block.add(8), path.len());
+    }
+    let old = slot.swap(block as usize, Ordering::AcqRel);
+    if old != 0 {
+        heap_free(old as *mut u8);
+    }
+}
+
+/// The name a file handle was opened by, if it is known.
+pub fn handle_name(h: Handle) -> Option<&'static [u8]> {
+    let block = NAMES.get(h as usize)?.load(Ordering::Acquire) as *const u8;
+    if block.is_null() {
+        return None;
+    }
+    unsafe { Some(core::slice::from_raw_parts(block.add(8), (block as *const usize).read_unaligned())) }
+}
+
+/// Forgets a closed handle's name.
+pub fn forget_handle_name(h: Handle) {
+    if let Some(slot) = NAMES.get(h as usize) {
+        let old = slot.swap(0, Ordering::AcqRel);
+        if old != 0 {
+            heap_free(old as *mut u8);
+        }
+    }
+}
+
+/// What a handle is, from the kernel: its access bits and flags. None
+/// for anything that is not an open file.
+pub fn file_access(h: Handle) -> Option<(u32, u32)> {
+    if !is_file(h) {
+        return None;
+    }
+    let a = unsafe { call(SYS_FCTL, h as u64, 2, 0) };
+    if refusal(a).is_some() {
+        return None;
+    }
+    Some(((a & 0xFF) as u32, ((a >> 8) & 0xFF) as u32))
+}
+
 // ---- opening ---------------------------------------------------------
 
 const CREATE_NEW: u32 = 1;
@@ -230,6 +512,44 @@ const CREATE_ALWAYS: u32 = 2;
 const OPEN_EXISTING: u32 = 3;
 const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
+const GENERIC_EXECUTE: u32 = 0x2000_0000;
+const GENERIC_ALL: u32 = 0x1000_0000;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const FILE_READ_DATA: u32 = 0x1;
+const FILE_WRITE_DATA: u32 = 0x2;
+const FILE_APPEND_DATA: u32 = 0x4;
+const FILE_EXECUTE: u32 = 0x20;
+const DELETE_ACCESS: u32 = 0x1_0000;
+
+const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+/// The kernel's access bits for what a program asked `CreateFile` for.
+/// A generic right means what Windows maps it to for a file; reading
+/// data and executing count as reading, writing data as writing, and
+/// appending alone - FILE_APPEND_DATA without FILE_WRITE_DATA - is the
+/// kernel's own kind of handle, whose every write lands at the end.
+fn kernel_access(access: u32, read_only: bool) -> u32 {
+    let mut k = 0;
+    if access & (GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL | MAXIMUM_ALLOWED | FILE_READ_DATA | FILE_EXECUTE) != 0 {
+        k |= K_READ;
+    }
+    if access & (GENERIC_WRITE_ACCESS | GENERIC_ALL | FILE_WRITE_DATA) != 0
+        || (access & MAXIMUM_ALLOWED != 0 && !read_only)
+    {
+        k |= K_WRITE;
+    } else if access & FILE_APPEND_DATA != 0 {
+        k |= K_APPEND;
+    }
+    if access & (DELETE_ACCESS | GENERIC_ALL) != 0 || (access & MAXIMUM_ALLOWED != 0 && !read_only) {
+        k |= K_DELETE;
+    }
+    k
+}
 
 /// A name that asks for a device rather than a file, as written - the
 /// spelling `\\.\audio` is not a path and must not be rewritten as one.
@@ -254,99 +574,83 @@ fn device(name: *const u16) -> Option<([u8; 16], usize)> {
 pub extern "win64" fn CreateFileW(
     name: *const u16,
     access: u32,
-    _share: u32,
+    share: u32,
     _security: *mut c_void,
     disposition: u32,
-    _flags: u32,
+    flags: u32,
     _template: Handle,
 ) -> Handle {
+    let refused = |code: u32| -> Handle {
+        report(false, |l| {
+            use core::fmt::Write;
+            let _ = l.write_str("CreateFileW ");
+            l.wide(name);
+            describe_open(l, access, share, disposition, flags);
+            l.error(code);
+        });
+        fail(code, invalid())
+    };
     if name.is_null() {
-        return fail(ERROR_INVALID_PARAMETER, invalid());
+        return refused(ERROR_INVALID_PARAMETER);
     }
     if !(CREATE_NEW..=TRUNCATE_EXISTING).contains(&disposition) {
-        return fail(ERROR_INVALID_PARAMETER, invalid());
+        return refused(ERROR_INVALID_PARAMETER);
     }
-    // A device is opened, not created. The write path below makes the
-    // file if there is none, which is right for a file and wrong for a
-    // thing that already exists and is not a file - so this comes first.
+    // A device is opened, not created - so this comes before anything
+    // that might make a file of that name.
     if let Some((narrow, n)) = device(name) {
         let h = unsafe { call(SYS_OPEN, narrow.as_ptr() as u64, n as u64, 0) };
         if h == 0 || h == REFUSED {
-            return fail(winpath::ERROR_FILE_NOT_FOUND, invalid());
+            return refused(winpath::ERROR_FILE_NOT_FOUND);
         }
         set_error(ERROR_SUCCESS);
         return h as Handle;
     }
     match from_wide(name, winpath::OPEN) {
-        Ok(path) => open(path, access, disposition),
-        Err(e) => fail(e, invalid()),
+        Ok(path) => match open(&path, access, share, disposition, flags) {
+            Ok(h) => h,
+            Err(code) => refused(code),
+        },
+        Err(e) => refused(e),
     }
 }
 
-/// `CreateFileW` once the name is a path.
-///
-/// The dispositions are honoured as far as the filesystem lets them be
-/// told apart. A file that is to be created is created when the handle
-/// is opened, empty, as on Windows; it used to appear only at the first
-/// write, so a file opened and closed with nothing written was never
-/// there, and `CREATE_NEW` could not refuse a name that was taken.
-fn open(path: KernelPath, access: u32, disposition: u32) -> Handle {
-    let there = stat(path.bytes());
-    let for_writing = access & GENERIC_WRITE != 0;
-    // Anything that would change the file - writing it, creating it,
-    // emptying it - on a volume that cannot be changed.
-    let changes = for_writing
-        || matches!((there, disposition), (None, CREATE_NEW | CREATE_ALWAYS | OPEN_ALWAYS))
-        || matches!((there, disposition), (Some(_), CREATE_ALWAYS | TRUNCATE_EXISTING));
-    if changes && read_only(&path) {
-        return fail(ERROR_WRITE_PROTECT, invalid());
+/// `CreateFileW` once the name is a path: the kernel opens it, with the
+/// access, sharing, disposition and flags asked for, and says why if it
+/// will not - the Windows error, sharing violations and all.
+fn open(path: &KernelPath, access: u32, share: u32, disposition: u32, flags: u32) -> Result<Handle, u32> {
+    // "The calling process must open the file with the GENERIC_WRITE bit
+    // set as part of the dwDesiredAccess parameter" - Windows refuses
+    // TRUNCATE_EXISTING without it, with this.
+    if disposition == TRUNCATE_EXISTING && kernel_access(access, false) & K_WRITE == 0 {
+        return Err(ERROR_INVALID_PARAMETER);
     }
-    match (there, disposition) {
-        (Some(_), CREATE_NEW) => return fail(ERROR_FILE_EXISTS, invalid()),
-        (None, OPEN_EXISTING | TRUNCATE_EXISTING) => return fail(missing(&path), invalid()),
-        (None, _) => {
-            let why = missing(&path);
-            if why == ERROR_PATH_NOT_FOUND {
-                return fail(why, invalid());
-            }
-            if unsafe { call(SYS_TRUNCATE, path.at(), path.n(), 0) } == REFUSED {
-                return fail(ERROR_ACCESS_DENIED, invalid());
-            }
-        }
-        // `CREATE_ALWAYS` and `TRUNCATE_EXISTING` both mean the file
-        // starts empty, which is what `"w"` means to a C program.
-        (Some((false, _)), CREATE_ALWAYS | TRUNCATE_EXISTING) => {
-            if unsafe { call(SYS_TRUNCATE, path.at(), path.n(), 0) } == REFUSED {
-                return fail(ERROR_ACCESS_DENIED, invalid());
-            }
-        }
-        (Some((true, _)), CREATE_ALWAYS | TRUNCATE_EXISTING) => {
-            return fail(ERROR_ACCESS_DENIED, invalid());
-        }
-        _ => {}
+    let read_only = access & MAXIMUM_ALLOWED != 0 && read_only(path);
+    let mut k_access = kernel_access(access, read_only);
+    let mut k_flags = 0;
+    if flags & FILE_FLAG_DELETE_ON_CLOSE != 0 {
+        // CreateFile asks for DELETE itself when this is set.
+        k_flags |= K_DELETE_ON_CLOSE;
+        k_access |= K_DELETE;
     }
+    if flags & FILE_FLAG_OVERLAPPED != 0 {
+        k_flags |= K_OVERLAPPED;
+    }
+    if flags & FILE_FLAG_WRITE_THROUGH != 0 {
+        k_flags |= K_WRITE_THROUGH;
+    }
+    let args = [k_access, share & 7, disposition, k_flags];
+    let answer = unsafe { call(SYS_FOPEN, path.at(), path.n(), args.as_ptr() as u64) };
+    if let Some(code) = refusal(answer) {
+        return Err(if code == 0 { ERROR_ACCESS_DENIED } else { code });
+    }
+    let h = (answer & 0xFF_FFFF_FFFF) as Handle;
+    let existed = answer & 1 << 40 != 0;
+    remember_name(h, path.bytes());
     // Success that found the file already there says so, for the two
     // dispositions where that is news.
-    let existed = there.is_some() && matches!(disposition, CREATE_ALWAYS | OPEN_ALWAYS);
-    let done = if existed { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS };
-
-    // A handle opened for writing is a name: the filesystem appends to a
-    // name, so the name is what has to be kept. One opened for reading
-    // is the kernel's own.
-    if for_writing {
-        if matches!(there, Some((true, _))) {
-            return fail(ERROR_ACCESS_DENIED, invalid());
-        }
-        return match remember_name(path) {
-            Some(h) => fail(done, h),
-            None => fail(ERROR_NOT_ENOUGH_MEMORY, invalid()),
-        };
-    }
-    let h = unsafe { call(SYS_OPEN, path.at(), path.n(), 0) };
-    if h == 0 || h == REFUSED {
-        return fail(if stat(path.bytes()).is_some() { ERROR_ACCESS_DENIED } else { missing(&path) }, invalid());
-    }
-    fail(done, h as Handle)
+    let done = if existed && matches!(disposition, CREATE_ALWAYS | OPEN_ALWAYS) { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS };
+    Ok(fail(done, h))
 }
 
 #[unsafe(no_mangle)]
@@ -362,84 +666,16 @@ pub unsafe extern "win64" fn CreateFileA(
     match widen_ansi(name) {
         Ok((_, 0)) => fail(ERROR_PATH_NOT_FOUND, invalid()),
         Ok((wide, _)) => CreateFileW(wide.get().as_ptr(), access, share, security, disposition, flags, template),
-        Err(e) => fail(e, invalid()),
-    }
-}
-
-// ---- handles that are names ------------------------------------------
-
-/// Names of files open for writing, and the handles that stand for them.
-///
-/// A handle for writing is not the kernel's: the filesystem can append
-/// to a *name*, so the name is what has to be kept, and the handle is an
-/// index into this table marked so it cannot be mistaken for a kernel
-/// one. Each slot holds the heap block of a `KernelPath`'s bytes, its
-/// length in the word in front, claimed and released atomically because
-/// a program's threads open files at the same time.
-///
-/// There were eight slots of 64 bytes, and nothing ever gave one back:
-/// `CloseHandle` passed the handle to the kernel, which had never heard
-/// of it. A program's ninth file opened for writing failed for want of
-/// memory, however many it had closed.
-pub const WRITE_HANDLE_MARK: usize = 0x7700_0000;
-const MAX_WRITABLE: usize = 256;
-static WRITABLE: [AtomicUsize; MAX_WRITABLE] = [const { AtomicUsize::new(0) }; MAX_WRITABLE];
-
-fn remember_name(path: KernelPath) -> Option<Handle> {
-    let len = path.len;
-    let block = heap_alloc(8 + len + 1);
-    if block.is_null() {
-        return None;
-    }
-    unsafe {
-        (block as *mut usize).write_unaligned(len);
-        core::ptr::copy_nonoverlapping(path.bytes().as_ptr(), block.add(8), len);
-        block.add(8 + len).write(0);
-    }
-    for (i, slot) in WRITABLE.iter().enumerate() {
-        if slot.compare_exchange(0, block as usize, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            return Some((WRITE_HANDLE_MARK | i) as Handle);
+        Err(e) => {
+            report(false, |l| {
+                use core::fmt::Write;
+                let _ = write!(l, "CreateFileA (a name that would not convert)");
+                describe_open(l, access, share, disposition, flags);
+                l.error(e);
+            });
+            fail(e, invalid())
         }
     }
-    heap_free(block);
-    None
-}
-
-/// The name behind a writing handle, or `None` if this is not one.
-pub fn name_of_handle(handle: Handle) -> Option<&'static [u8]> {
-    let h = handle as usize;
-    if h & 0xFF00_0000 != WRITE_HANDLE_MARK {
-        return None;
-    }
-    let block = WRITABLE.get(h & 0x00FF_FFFF)?.load(Ordering::Acquire) as *const u8;
-    if block.is_null() {
-        return None;
-    }
-    unsafe {
-        let len = (block as *const usize).read_unaligned();
-        Some(core::slice::from_raw_parts(block.add(8), len))
-    }
-}
-
-/// Gives a writing handle's slot back. False if it was not one.
-pub fn forget_name(handle: Handle) -> bool {
-    let h = handle as usize;
-    if h & 0xFF00_0000 != WRITE_HANDLE_MARK {
-        return false;
-    }
-    let Some(slot) = WRITABLE.get(h & 0x00FF_FFFF) else { return false };
-    let block = slot.swap(0, Ordering::AcqRel);
-    if block == 0 {
-        return false;
-    }
-    heap_free(block as *mut u8);
-    true
-}
-
-/// The size of the file a writing handle names, which the kernel cannot
-/// say from the handle because it has never seen it.
-pub fn size_of_named(handle: Handle) -> Option<u64> {
-    stat(name_of_handle(handle)?).map(|(_, size)| size)
 }
 
 // ---- what is there ---------------------------------------------------
@@ -447,7 +683,16 @@ pub fn size_of_named(handle: Handle) -> Option<u64> {
 fn attributes(path: &KernelPath) -> u32 {
     match file_info(path.bytes()) {
         Some((attributes, _, _, _)) => attributes,
-        None => fail(missing(path), INVALID_FILE_ATTRIBUTES),
+        None => {
+            let why = missing(path);
+            report(true, |l| {
+                use core::fmt::Write;
+                let _ = l.write_str("GetFileAttributes ");
+                l.path(path.bytes());
+                l.error(why);
+            });
+            fail(why, INVALID_FILE_ATTRIBUTES)
+        }
     }
 }
 
@@ -479,7 +724,14 @@ fn attribute_data(path: &KernelPath, level: u32, into: *mut c_void) -> i32 {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let Some((attributes, _, size, times)) = file_info(path.bytes()) else {
-        return fail(missing(path), 0);
+        let why = missing(path);
+        report(true, |l| {
+            use core::fmt::Write;
+            let _ = l.write_str("GetFileAttributesEx ");
+            l.path(path.bytes());
+            l.error(why);
+        });
+        return fail(why, 0);
     };
     if !into.is_null() {
         let p = into as *mut u8;
@@ -517,29 +769,53 @@ pub unsafe extern "win64" fn GetFileAttributesExA(name: *const u8, level: u32, i
 
 // ---- making and unmaking ---------------------------------------------
 
+/// A failed call on a path, logged, and the error set.
+fn path_failed(call: &str, path: &KernelPath, code: u32) -> i32 {
+    report(false, |l| {
+        use core::fmt::Write;
+        let _ = l.write_str(call);
+        let _ = l.write_char(' ');
+        l.path(path.bytes());
+        l.error(code);
+    });
+    fail(code, 0)
+}
+
+/// The kernel's answer to a change by name: 0, or the reason - a file
+/// open without FILE_SHARE_DELETE is a sharing violation - with
+/// `otherwise` for a plain refusal.
+fn changed(answer: u64, otherwise: u32) -> Result<(), u32> {
+    match refusal(answer) {
+        None => Ok(()),
+        Some(0) => Err(otherwise),
+        Some(code) => Err(code),
+    }
+}
+
 fn delete(path: &KernelPath) -> i32 {
-    match stat(path.bytes()) {
-        None => fail(missing(path), 0),
+    let code = match stat(path.bytes()) {
+        None => missing(path),
         // A directory is RemoveDirectory's to delete.
-        Some((true, _)) => fail(ERROR_ACCESS_DENIED, 0),
+        Some((true, _)) => ERROR_ACCESS_DENIED,
         Some((false, _)) => {
             if read_only(path) {
-                return fail(ERROR_WRITE_PROTECT, 0);
-            }
-            if unsafe { call(SYS_REMOVE, path.at(), path.n(), 0) } == 0 {
-                fail(ERROR_SUCCESS, 1)
+                ERROR_WRITE_PROTECT
             } else {
-                fail(ERROR_ACCESS_DENIED, 0)
+                match changed(unsafe { call(SYS_REMOVE, path.at(), path.n(), 0) }, ERROR_ACCESS_DENIED) {
+                    Ok(()) => return fail(ERROR_SUCCESS, 1),
+                    Err(code) => code,
+                }
             }
         }
-    }
+    };
+    path_failed("DeleteFile", path, code)
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn DeleteFileW(name: *const u16) -> i32 {
     match from_wide(name, winpath::OPEN) {
         Ok(p) => delete(&p),
-        Err(e) => fail(e, 0),
+        Err(e) => name_failed("DeleteFileW", name, e),
     }
 }
 
@@ -552,25 +828,20 @@ pub unsafe extern "win64" fn DeleteFileA(name: *const u8) -> i32 {
 }
 
 fn remove_directory(path: &KernelPath) -> i32 {
-    match stat(path.bytes()) {
-        None => fail(missing(path), 0),
-        Some((false, _)) => fail(ERROR_DIRECTORY, 0),
-        Some((true, _)) => {
-            if path.bytes() == b"\\" {
-                return fail(ERROR_ACCESS_DENIED, 0);
-            }
-            if read_only(path) {
-                return fail(ERROR_WRITE_PROTECT, 0);
-            }
-            // The filesystem refuses a directory with anything in it,
-            // which is the one reason left for this to fail.
-            if unsafe { call(SYS_REMOVE, path.at(), path.n(), 0) } == 0 {
-                fail(ERROR_SUCCESS, 1)
-            } else {
-                fail(ERROR_DIR_NOT_EMPTY, 0)
-            }
-        }
-    }
+    let code = match stat(path.bytes()) {
+        None => missing(path),
+        Some((false, _)) => ERROR_DIRECTORY,
+        Some((true, _)) if path.bytes() == b"\\" => ERROR_ACCESS_DENIED,
+        Some((true, _)) if read_only(path) => ERROR_WRITE_PROTECT,
+        // The filesystem refuses a directory with anything in it, which
+        // is the one reason left for this to fail.
+        Some((true, _)) => match changed(unsafe { call(SYS_REMOVE, path.at(), path.n(), 0) }, ERROR_DIR_NOT_EMPTY) {
+            Ok(()) => return fail(ERROR_SUCCESS, 1),
+            Err(ERROR_ACCESS_DENIED) => ERROR_DIR_NOT_EMPTY,
+            Err(code) => code,
+        },
+    };
+    path_failed("RemoveDirectory", path, code)
 }
 
 #[unsafe(no_mangle)]
@@ -590,29 +861,41 @@ pub unsafe extern "win64" fn RemoveDirectoryA(name: *const u8) -> i32 {
 }
 
 fn make_directory(path: &KernelPath) -> i32 {
-    if stat(path.bytes()).is_some() {
+    let code = if stat(path.bytes()).is_some() {
+        // Not logged: asking for a directory that is already there is
+        // how a program makes sure of a whole tree, a level at a time.
         return fail(ERROR_ALREADY_EXISTS, 0);
-    }
-    if missing(path) == ERROR_PATH_NOT_FOUND {
-        return fail(ERROR_PATH_NOT_FOUND, 0);
-    }
-    if read_only(path) {
-        return fail(ERROR_WRITE_PROTECT, 0);
-    }
-    if unsafe { call(SYS_MKDIR, path.at(), path.n(), 0) } == 0 {
-        fail(ERROR_SUCCESS, 1)
+    } else if missing(path) == ERROR_PATH_NOT_FOUND {
+        ERROR_PATH_NOT_FOUND
+    } else if read_only(path) {
+        ERROR_WRITE_PROTECT
+    } else if unsafe { call(SYS_MKDIR, path.at(), path.n(), 0) } == 0 {
+        return fail(ERROR_SUCCESS, 1);
     } else {
         // The name has been checked and the parent is there, so what is
         // left is a name FAT reserves (`CON`) or a full disk.
-        fail(ERROR_ACCESS_DENIED, 0)
-    }
+        ERROR_ACCESS_DENIED
+    };
+    path_failed("CreateDirectory", path, code)
+}
+
+/// A call that failed before its name was a path, logged.
+fn name_failed(call: &str, name: *const u16, code: u32) -> i32 {
+    report(false, |l| {
+        use core::fmt::Write;
+        let _ = l.write_str(call);
+        let _ = l.write_char(' ');
+        l.wide(name);
+        l.error(code);
+    });
+    fail(code, 0)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CreateDirectoryW(name: *const u16, _security: *mut c_void) -> i32 {
     match from_wide(name, winpath::MAKE_DIRECTORY) {
         Ok(p) => make_directory(&p),
-        Err(e) => fail(e, 0),
+        Err(e) => name_failed("CreateDirectoryW", name, e),
     }
 }
 
@@ -628,54 +911,74 @@ const MOVEFILE_REPLACE_EXISTING: u32 = 1;
 
 /// Renaming, which the filesystem does within a directory.
 ///
-/// Both names are whole paths, as Windows takes them. The new one used
-/// to go to the kernel as it was, and the filesystem refuses a new name
-/// with a separator in it - so `MoveFileEx("dir\\a", "dir\\b")`, which
-/// is how every program spells a rename, failed. A move to another
-/// directory still does: it needs a record written in one directory and
+/// Both names are whole paths, as Windows takes them. A move to another
+/// directory is refused: it needs a record written in one directory and
 /// removed from another, which the filesystem does not do yet, and
 /// refusing is better than half of it.
+///
+/// Onto a file that is there, with MOVEFILE_REPLACE_EXISTING: the kernel
+/// removes it and renames in one hold of the volume, refusing if
+/// anything has the old file open (ERROR_ACCESS_DENIED, as NTFS does).
+/// A source that is open without FILE_SHARE_DELETE is a sharing
+/// violation.
 fn rename(from: &KernelPath, to: &KernelPath, flags: u32) -> i32 {
+    let code = rename_inner(from, to, flags);
+    if code == ERROR_SUCCESS {
+        return fail(ERROR_SUCCESS, 1);
+    }
+    report(false, |l| {
+        use core::fmt::Write;
+        let _ = l.write_str("MoveFileEx ");
+        l.path(from.bytes());
+        let _ = l.write_str(" to ");
+        l.path(to.bytes());
+        let _ = write!(l, " flags={:#x}", flags);
+        l.error(code);
+    });
+    fail(code, 0)
+}
+
+fn rename_inner(from: &KernelPath, to: &KernelPath, flags: u32) -> u32 {
     let Some(source) = stat(from.bytes()) else {
-        return fail(missing(from), 0);
+        return missing(from);
     };
     if read_only(from) || read_only(to) {
-        return fail(ERROR_WRITE_PROTECT, 0);
+        return ERROR_WRITE_PROTECT;
     }
     let (from_dir, _) = winpath::split_last(from.bytes());
     let (to_dir, leaf) = winpath::split_last(to.bytes());
     if leaf.is_empty() {
-        return fail(ERROR_ACCESS_DENIED, 0);
+        return ERROR_ACCESS_DENIED;
     }
     if !winpath::same_path(from_dir, to_dir) {
-        return fail(if matches!(stat(to_dir), Some((true, _))) { ERROR_NOT_SUPPORTED } else { ERROR_PATH_NOT_FOUND }, 0);
+        return if matches!(stat(to_dir), Some((true, _))) { ERROR_NOT_SUPPORTED } else { ERROR_PATH_NOT_FOUND };
     }
     // Onto something else that is there: refused, or replaced if asked
     // and it is a file. Onto itself under another case is a rename.
+    let mut replace = 0;
     if !winpath::same_path(from.bytes(), to.bytes()) {
         if let Some((directory, _)) = stat(to.bytes()) {
             if flags & MOVEFILE_REPLACE_EXISTING == 0 {
-                return fail(ERROR_ALREADY_EXISTS, 0);
+                return ERROR_ALREADY_EXISTS;
             }
             if directory || source.0 {
-                return fail(ERROR_ACCESS_DENIED, 0);
+                return ERROR_ACCESS_DENIED;
             }
-            if unsafe { call(SYS_REMOVE, to.at(), to.n(), 0) } != 0 {
-                return fail(ERROR_ACCESS_DENIED, 0);
-            }
+            replace = 1;
         }
     }
     // The kernel measures the new name to its NUL, and takes only the
     // name: the directory is the old one's.
     let mut leaf_z = match Scratch::<u8>::new(leaf.len() + 1) {
         Some(s) => s,
-        None => return fail(ERROR_NOT_ENOUGH_MEMORY, 0),
+        None => return ERROR_NOT_ENOUGH_MEMORY,
     };
     leaf_z.get_mut()[..leaf.len()].copy_from_slice(leaf);
-    if unsafe { call(SYS_RENAME, from.at(), from.n(), leaf_z.at as u64) } == 0 {
-        fail(ERROR_SUCCESS, 1)
-    } else {
-        fail(ERROR_ACCESS_DENIED, 0)
+    let answer = unsafe { call_four(SYS_RENAME, from.at(), from.n(), leaf_z.at as u64, replace) };
+    match changed(answer, ERROR_ACCESS_DENIED) {
+        Ok(()) => ERROR_SUCCESS,
+        Err(ERROR_FILE_EXISTS) => ERROR_ALREADY_EXISTS,
+        Err(code) => code,
     }
 }
 
@@ -683,11 +986,11 @@ fn rename(from: &KernelPath, to: &KernelPath, flags: u32) -> i32 {
 pub extern "win64" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
     let a = match from_wide(from, winpath::OPEN) {
         Ok(p) => p,
-        Err(e) => return fail(e, 0),
+        Err(e) => return name_failed("MoveFileExW", from, e),
     };
     let b = match from_wide(to, winpath::OPEN) {
         Ok(p) => p,
-        Err(e) => return fail(e, 0),
+        Err(e) => return name_failed("MoveFileExW (new name)", to, e),
     };
     rename(&a, &b, flags)
 }
@@ -1056,6 +1359,12 @@ fn find_first(path: KernelPath, into: &mut FindDataW) -> Handle {
     let s = unsafe { &mut *s };
     if !next_match(s, into) {
         let why = if matches!(stat(s.dir()), Some((true, _))) { winpath::ERROR_FILE_NOT_FOUND } else { ERROR_PATH_NOT_FOUND };
+        report(true, |l| {
+            use core::fmt::Write;
+            let _ = l.write_str("FindFirstFile ");
+            l.path(path.bytes());
+            l.error(why);
+        });
         heap_free(block);
         return fail(why, invalid());
     }
