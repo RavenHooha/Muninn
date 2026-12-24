@@ -95,6 +95,17 @@ fn main() {
         // every working set size until this was turned on.
         let accel = if std::env::args().any(|a| a == "tcg") { "tcg" } else { "whpx" };
         println!("accel:      {}", accel);
+        // The processor model. QEMU's default, qemu64, has no XSAVE and
+        // no AVX, so the kernel's XSAVE path and every AVX check would
+        // never run here - while the laptop has both, and a Windows game
+        // uses both. So the host's own processor under WHPX (same speed:
+        // it is the real CPU either way), and `max` under TCG, which
+        // emulates AVX2. `cpu=qemu64` runs the fallback, where the
+        // kernel saves with FXSAVE and CPUID says no OSXSAVE.
+        let cpu = std::env::args()
+            .find_map(|a| a.strip_prefix("cpu=").map(str::to_string))
+            .unwrap_or_else(|| if accel == "whpx" { "host".into() } else { "max".into() });
+        println!("cpu:        {}", cpu);
         // Kept, rather than scrolling past in a terminal. Hardware runs
         // leave no trace at all — no disk driver, no network — so the
         // emulated ones are the only history there is, and a run you
@@ -154,6 +165,7 @@ fn main() {
 
         let mut child = Command::new(&qemu)
             .args(&monitor_args)
+            .args(["-cpu", &cpu])
             .args([
                 "-accel",
                 accel,
@@ -347,6 +359,7 @@ fn build_programs(root: &Path) {
         ("synctest.exe", "userland/synctest"),
         ("hangtest.exe", "userland/hangtest"),
         ("ctxtest.exe", "userland/ctxtest"),
+        ("avxtest.exe", "userland/avxtest"),
     ] {
         // "cargo" off PATH rather than $CARGO: the latter is the real
         // binary, which rejects `+nightly` because toolchain selection is
@@ -503,6 +516,7 @@ fn report_artifacts(root: &Path) {
         ("SYNCTEST.EXE", root.join("userland/synctest/target/x86_64-pc-windows-msvc/release/synctest.exe")),
         ("HANGTEST.EXE", root.join("userland/hangtest/target/x86_64-pc-windows-msvc/release/hangtest.exe")),
         ("CTXTEST.EXE", root.join("userland/ctxtest/target/x86_64-pc-windows-msvc/release/ctxtest.exe")),
+        ("AVXTEST.EXE", root.join("userland/avxtest/target/x86_64-pc-windows-msvc/release/avxtest.exe")),
         ("WINDOWT.EXE", root.join("userland/windowtest/target/x86_64-pc-windows-msvc/release/windowtest.exe")),
         ("GDITEST.EXE", root.join("userland/gditest/target/x86_64-pc-windows-msvc/release/gditest.exe")),
         ("DLGTEST.EXE", root.join("userland/dlgtest/target/x86_64-pc-windows-msvc/release/dlgtest.exe")),

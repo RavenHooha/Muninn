@@ -82,17 +82,79 @@ unsafe fn answer_narrow(text: &[u8], into: *mut u8, room: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "win64" fn IsDebuggerPresent() -> i32 { 0 }
 
-/// SSE through SSE3 and the 16-byte compare-exchange, which every
-/// x86-64 has. Not the fast-fail instruction: a runtime that finds it
-/// uses `int 0x29` to die, and the kernel reports a fault with no
-/// exception record far less usefully than it reports the
-/// `RaiseException` path the runtime takes otherwise.
+/// What the processor has, from CPUID - the same place a program that
+/// asks CPUID itself looks, so the two answers cannot disagree.
+///
+/// The AVX family is AVX in CPUID *and* enabled by the kernel: CPUID's
+/// OSXSAVE (the processor's copy of CR4.OSXSAVE) and XCR0 holding the
+/// SSE and AVX state, the test Windows and every compiler's runtime
+/// make. AVX-512 is never enabled here, so XCR0 never has its state and
+/// it answers no. XSAVE_ENABLED is OSXSAVE.
+///
+/// Not the fast-fail instruction: a runtime that finds it uses `int
+/// 0x29` to die, and the kernel reports a fault with no exception record
+/// far less usefully than it reports the `RaiseException` path the
+/// runtime takes otherwise. Not FS/GS-base instructions, which need a
+/// CR4 bit this kernel does not set.
+///
+/// Worked out once and kept as a bit per feature: CPUID is a VM exit
+/// under a hypervisor, and runtimes ask this in loops.
 #[unsafe(no_mangle)]
 pub extern "win64" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
-    match feature {
-        6 | 10 | 13 | 14 => 1,
-        _ => 0,
+    use core::sync::atomic::{AtomicU64, Ordering};
+    // Bit 63 says the rest has been worked out; no feature asked about
+    // here is numbered that high.
+    static FEATURES: AtomicU64 = AtomicU64::new(0);
+    let mut known = FEATURES.load(Ordering::Relaxed);
+    if known == 0 {
+        known = 1 << 63;
+        for n in 0..63 {
+            if processor_feature(n) {
+                known |= 1 << n;
+            }
+        }
+        FEATURES.store(known, Ordering::Relaxed);
     }
+    (feature < 63 && known & (1 << feature) != 0) as i32
+}
+
+fn processor_feature(feature: u32) -> bool {
+    use core::arch::x86_64::__cpuid_count;
+    let max = __cpuid_count(0, 0).eax;
+    let one = __cpuid_count(1, 0);
+    let seven = if max >= 7 { __cpuid_count(7, 0) } else { __cpuid_count(0, 0) };
+    let seven_ok = max >= 7;
+    let ext_max = __cpuid_count(0x8000_0000, 0).eax;
+    let ext = if ext_max >= 0x8000_0001 { __cpuid_count(0x8000_0001, 0).edx } else { 0 };
+    let osxsave = one.ecx & (1 << 27) != 0;
+    let xcr0 = crate::context::enabled_features();
+    let avx = osxsave && one.ecx & (1 << 28) != 0 && xcr0 & 6 == 6;
+    let bit = |word: u32, n: u32| word & (1 << n) != 0;
+    let yes = match feature {
+        2 => bit(one.edx, 8),                        // COMPARE_EXCHANGE_DOUBLE (cmpxchg8b)
+        3 => bit(one.edx, 23),                       // MMX
+        6 => bit(one.edx, 25),                       // XMMI (SSE)
+        8 => bit(one.edx, 4),                        // RDTSC
+        9 => bit(one.edx, 6),                        // PAE
+        10 => bit(one.edx, 26),                      // XMMI64 (SSE2)
+        11 => bit(one.edx, 25) && crate::mxcsr_writable() & 0x40 != 0, // SSE_DAZ_MODE
+        12 => bit(ext, 20),                          // NX
+        13 => bit(one.ecx, 0),                       // SSE3
+        14 => bit(one.ecx, 13),                      // COMPARE_EXCHANGE128 (cmpxchg16b)
+        17 => osxsave,                               // XSAVE_ENABLED
+        28 => bit(one.ecx, 30),                      // RDRAND
+        32 => bit(ext, 27),                          // RDTSCP
+        33 => seven_ok && bit(seven.ecx, 22),        // RDPID
+        36 => bit(one.ecx, 9),                       // SSSE3
+        37 => bit(one.ecx, 19),                      // SSE4_1
+        38 => bit(one.ecx, 20),                      // SSE4_2
+        39 => avx,                                   // AVX
+        40 => avx && seven_ok && bit(seven.ebx, 5),  // AVX2
+        41 => avx && seven_ok && bit(seven.ebx, 16) && xcr0 & 0xE6 == 0xE6, // AVX512F
+        42 => seven_ok && bit(seven.ebx, 9),         // ERMS
+        _ => false,
+    };
+    yes
 }
 
 /// Windows mixes a per-process secret into the pointer so that an

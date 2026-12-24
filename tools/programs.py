@@ -95,6 +95,11 @@ PROGRAMS = [
     # thousand times - and checks every value exactly, because a garbage
     # collector scanning from a wrong stack pointer frees live objects.
     ("ctxtest", "x86_64-pc-windows-msvc", "ctxtest.exe", "CTXTEST.EXE"),
+    # And one that fills every thread's YMM registers and checks every
+    # byte through switches, GetThreadContext/SetThreadContext with
+    # XSTATE, an exception handler and RtlRestoreContext - the state the
+    # kernel saves now that it enables AVX.
+    ("avxtest", "x86_64-pc-windows-msvc", "avxtest.exe", "AVXTEST.EXE"),
     # And one that puts a window on the screen with a pattern in it a
     # check can read back - the first program here to draw anything.
     ("windowtest", "x86_64-pc-windows-msvc", "windowtest.exe", "WINDOWT.EXE"),

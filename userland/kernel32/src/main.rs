@@ -3664,6 +3664,13 @@ pub unsafe extern "win64" fn RtlCaptureContext(_context: *mut u8) {
 ///   pointer and the two floating-point control words come from it.
 ///
 /// Every other record changes nothing.
+///
+/// A CONTEXT with XSTATE in its flags and the extension laid out after
+/// it (`context.rs`) has its extended features loaded too - the upper
+/// halves of the YMM registers - so resuming from an exception's
+/// context puts back every bit the fault interrupted. A CONTEXT that
+/// says XSTATE without a well-formed extension behind it - a copy of
+/// one, taken without it - gets the legacy state only.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn RtlRestoreContext(context: *mut u8, record: *mut u8) -> ! {
     unsafe {
@@ -3683,6 +3690,11 @@ pub unsafe extern "win64" fn RtlRestoreContext(context: *mut u8, record: *mut u8
             }
         }
         in_flight_leave((context.add(CTX_RSP) as *const u64).read_unaligned());
+        // The YMM upper halves, for a CONTEXT that carries them - an
+        // exception's does on a processor with AVX. Last before the
+        // jump, which reloads only the low halves; nothing in between is
+        // wider than a general register.
+        context::restore_ext(context);
         restore_registers(context, record, mxcsr_writable())
     }
 }

@@ -113,6 +113,7 @@ pub mod socket;
 pub mod smp;
 pub mod syscall;
 pub mod tls;
+pub mod xstate;
 pub mod trace;
 pub mod trial;
 mod terminal;
@@ -274,6 +275,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
     gdt::init();
     percpu::enable_vector_instructions();
+    println!("  vector state  {}", xstate::Describe);
     // Before anything switches away from them, so there is something
     // to put back.
     process::remember_kernel_tables();
@@ -666,6 +668,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // After the other cores are up, because two of its cases are a
     // thread on another core being stopped from this one.
     another_threads_registers();
+    // The same machinery for the upper halves of the YMM registers,
+    // which exist for a thread now that the kernel enables AVX.
+    ymm_registers();
     input_reached_while_a_file_is_written();
 
     diag::report();
@@ -6539,6 +6544,54 @@ fn another_threads_registers() {
         other => {
             serial_println!("  it exited with {}", other);
             check::record(CHECK, false, "a register, a count or a stop was wrong");
+        }
+    }
+}
+
+/// Every thread's YMM registers, kept exactly.
+///
+/// The kernel enables XSAVE and AVX where the processor has them
+/// (`xstate.rs`), as Windows does - and a Windows program that sees AVX
+/// in CPUID uses it, Wwise from a function's prologue. AVXTEST.EXE checks
+/// that CPUID, XGETBV and every shim answer agree; that six threads on
+/// several cores keep all sixteen YMM registers through hundreds of
+/// spins, yields and sleeps; that GetThreadContext and SetThreadContext
+/// with XSTATE read and write them exactly on a suspended thread here,
+/// on another core and asleep in a call; that an exception handler is
+/// handed them and resumes the program with what it wrote; and that a
+/// thread's own GetThreadContext and RtlRestoreContext carry them. Its
+/// exit code says which case failed (10-20 what the processor says, 30-32
+/// switching, 40-45 the extended CONTEXT, 80-85 the handler, 90-95 this
+/// thread, 100-159 another thread: spinning here, on another core, asleep). 200 means the processor has no AVX: only
+/// the agreement and the legacy registers' survival could be checked.
+fn ymm_registers() {
+    serial_println!("");
+    serial_println!("  ---- the YMM registers ----");
+
+    const PROGRAM: &str = "AVXTEST.EXE";
+    const CHECK: &str = "every thread's YMM registers kept and read exactly";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(CHECK, "AVXTEST.EXE is not on this disk");
+        return;
+    }
+    // As for CTXTEST: this core's timer on, so a spinning thread put
+    // here is taken off the core.
+    apic::rearm();
+    x86_64::instructions::interrupts::enable();
+    let finished = registers_of_another_thread(PROGRAM, CHECK);
+    x86_64::instructions::interrupts::disable();
+    apic::disarm();
+    let Some(status) = finished else { return };
+    match status {
+        0 => check::record(CHECK, true,
+                           "CPUID, XGETBV and the shim agree; YMM0-15 exact through switches on four \
+                            cores, GetThreadContext/SetThreadContext with XSTATE, an exception \
+                            handler and RtlRestoreContext"),
+        200 => check::absent(CHECK, "this processor has no AVX - the agreement and the legacy \
+                                     registers were checked, the YMM cases cannot run"),
+        other => {
+            serial_println!("  it exited with {}", other);
+            check::record(CHECK, false, "a YMM register, or an answer about AVX, was wrong");
         }
     }
 }

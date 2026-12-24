@@ -26,9 +26,10 @@
 /// one place that lays one out - for an exception here and for
 /// `GetThreadContext` alike. An exception's carries every part: the
 /// general registers, the flags, the selectors, and the x87 and SSE
-/// state as the processor held it at the fault, so a handler that looks
-/// at an XMM register sees the program's and a dispatcher that resumes
-/// with the context resumes with all of it.
+/// state as the processor held it at the fault - and on a processor with
+/// AVX the YMM upper halves in the extension after it - so a handler
+/// that looks at a vector register sees the program's and a dispatcher
+/// that resumes with the context resumes with all of it.
 pub const CONTEXT_SIZE: usize = crate::context::SIZE;
 
 /// `EXCEPTION_RECORD`. 152 bytes, same reasoning.
@@ -97,10 +98,25 @@ pub unsafe fn deliver(
     // Room for both structures and a little slack, below whatever the
     // program was using. Windows has no red zone, so the words just
     // below the stack pointer are free.
-    const NEEDED: u64 = (CONTEXT_SIZE + RECORD_SIZE) as u64 + 128;
+    //
+    // With extended state (AVX) the context is an extended one, laid out
+    // as `InitializeContext` lays one out: the CONTEXT on a 64-byte
+    // boundary, its CONTEXT_EX straight after, and the XSAVE header and
+    // the YMM upper halves on the next 64-byte boundary. Its flags say
+    // XSTATE, so a handler that resumes with it (`RtlRestoreContext`)
+    // gets back every register the fault interrupted, not just the low
+    // halves, and a handler that looks finds them with
+    // `LocateXStateFeature`.
+    let extended = crate::xstate::extended() != 0;
+    let context_len = if extended {
+        CONTEXT_SIZE + crate::context::XSTATE_FROM_EX + crate::context::CHUNK_LEN
+    } else {
+        CONTEXT_SIZE
+    };
+    let needed = (context_len + RECORD_SIZE) as u64 + 128;
     let rsp = regs.reg[4];
-    let area = rsp.checked_sub(NEEDED)? & !0xF;
-    if !crate::user::writable(area, NEEDED) {
+    let area = rsp.checked_sub(needed)? & !0x3F;
+    if !crate::user::writable(area, needed) {
         return None;
     }
 
@@ -108,10 +124,25 @@ pub unsafe fn deliver(
         let context = area as *mut u8;
         let whole = crate::context::delivered(regs);
         core::ptr::copy_nonoverlapping(whole.as_ptr(), context, CONTEXT_SIZE);
+        if extended {
+            let ex = context.add(CONTEXT_SIZE);
+            let ex_bytes = crate::context::context_ex();
+            core::ptr::copy_nonoverlapping(ex_bytes.as_ptr(), ex, ex_bytes.len());
+            // Every enabled extended component asked for, so the chunk
+            // comes back with what is in use.
+            let mut chunk = [0u8; crate::context::CHUNK_LEN];
+            chunk[0..8].copy_from_slice(&crate::xstate::extended().to_le_bytes());
+            crate::context::read_ext(&mut chunk, regs.fx);
+            let at = ex.add(crate::context::XSTATE_FROM_EX);
+            // The gap between the CONTEXT_EX and the 64-byte boundary.
+            core::ptr::write_bytes(ex.add(ex_bytes.len()), 0,
+                                   crate::context::XSTATE_FROM_EX - ex_bytes.len());
+            core::ptr::copy_nonoverlapping(chunk.as_ptr(), at, chunk.len());
+        }
 
         // The record goes above the context, which is 16-byte aligned
         // and a multiple of 16 long - so the record is aligned too.
-        let record = context.add(CONTEXT_SIZE);
+        let record = context.add(context_len);
         core::ptr::write_bytes(record, 0, RECORD_SIZE);
         (record as *mut u32).write_unaligned(code);
         // Flags zero: this is a first chance at a continuable

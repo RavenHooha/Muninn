@@ -149,7 +149,8 @@ the screen and the serial port raise it while they hold theirs.
 **Five things move with a thread on every switch**, and every one of them
 is a silent wrong answer rather than a fault if left behind:
 
-- its **vector registers** (`fxsave`/`fxrstor`), which the kernel never
+- its **vector registers** (`xsave`/`xrstor`, or `fxsave`/`fxrstor` on a
+  processor without XSAVE - `xstate.rs`), which the kernel never
   touches and a user program uses constantly;
 - its **landing stack** — the stack the processor lands on when it leaves
   ring 3. The task state segment holds one pointer for the whole
@@ -163,7 +164,7 @@ is a silent wrong answer rather than a fault if left behind:
   else through.
 
 A fresh thread's vector save area is **not zeroed**. In an `FXSAVE`
-image, `MXCSR = 0` means every SSE exception unmasked, and the first
+(or XSAVE) image, `MXCSR = 0` means every SSE exception unmasked, and the first
 inexact result raises a vector with no handler.
 
 **Leases** are the distinctive part. A lease hands one or more cores to a
@@ -208,14 +209,32 @@ hold the thread by a count of their own for the length of the call, so
 they work on a thread nobody suspended without changing what the next
 `SuspendThread` returns.
 
-The frame and the saved `FXSAVE` image are what `context.rs` turns into
+The frame and the saved vector image are what `context.rs` turns into
 Windows' `CONTEXT` and back: one layout and one fill, which the
 exception path (`seh.rs`) uses too. Writes are checked — user addresses
 for `rip` and `rsp`, only arithmetic flags and DF, the user selectors
 whatever was asked, MXCSR masked to its writable bits — because a bad
-value would make the way back fault in ring 0. There is no XSAVE and no
-AVX: the kernel does not enable them, so a thread has only x87 and SSE
-state and kernel32 says so.
+value would make the way back fault in ring 0.
+
+**AVX is on wherever the processor has it**, because Windows turns it on
+and a program that sees AVX in CPUID uses it - Wwise did, from a
+function's prologue, and died on the first VEX instruction while the
+kernel had only OSFXSR set. Every core gets CR4.OSXSAVE and XCR0 = x87 |
+SSE | AVX (only components the processor reports, and nothing the kernel
+does not save - never AVX-512 or AMX); a processor or emulator model
+without XSAVE gets FXSAVE, and CPUID then truthfully says no OSXSAVE.
+A thread's image is 1024 bytes, 64-byte aligned, in the standard XSAVE
+layout: the FXSAVE region (which is `FltSave`), the header, the YMM upper
+halves. Plain `xsave`, never the optimised forms, so every byte is the
+register's when `GetThreadContext` reads it. The upper halves travel in
+an extended CONTEXT - CONTEXT, `CONTEXT_EX`, then an XSAVE header and
+AVX's 256 bytes on a 64-byte boundary - for `GetThreadContext` and
+`SetThreadContext` with CONTEXT_XSTATE and for every exception delivered
+(`seh.rs`), and `RtlRestoreContext` loads them back. Anything a program
+wrote that will be `xrstor`ed in ring 0 goes through one door,
+`xstate::sanitize` in `with_stopped`: header in standard form, only
+enabled components, MXCSR masked. QEMU runs with `-cpu host` so the suite
+exercises all of it; `cpu=qemu64` runs the fallback.
 
 ---
 

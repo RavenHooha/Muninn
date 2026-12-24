@@ -3524,3 +3524,40 @@ caught it before the program was built, which is the reason that test
 exists. The pattern for the first: a size that grows with an argument
 has to be checked against the fixed sizes it lands in, not only the
 common case.
+
+## 2026-12-24 - an instruction set advertised and never enabled
+
+The game died in Wwise on `vmovaps [rsp+0xb0], xmm6`, a VEX instruction
+in a function's prologue, with 0xC000001D. The processor's CPUID said
+AVX and AVX2; the kernel had set OSFXSR and nothing else, so every AVX
+instruction was an invalid opcode. A program decides whether it may use
+AVX from CPUID's AVX bit, OSXSAVE and XCR0 - it never asks the operating
+system in any other way - and Windows always turns AVX on where the
+processor has it. ARCHITECTURE.md said "there is no XSAVE and no AVX",
+and the shim's `GetEnabledXStateFeatures` said 3, both truthfully; what
+nobody had asked was what a compiler sitting on an AVX machine emits.
+It is the morning's capabilities mistake from the other side: there a
+feature was reported and not implemented, here the hardware reported it
+and the kernel was the stub. `ctxtest` even asserted the 3, so the suite
+defended the gap. The emulator could not have caught it either: QEMU's
+default CPU model has no XSAVE, so the suite ran on a processor unlike
+the laptop in exactly this respect. It now runs with `-cpu host`, and
+`cpu=qemu64` runs the fallback.
+
+Three smaller ones in the fix, all found by the independent review
+before a boot. The boot processor published "XSAVE mode" before it had
+set CR4.OSXSAVE, a window in which any save would have been an invalid
+opcode in ring 0 - nothing ran there, but nothing stopped it. Every core
+re-read CPUID.0xD and could narrow the global mask after earlier cores
+had loaded the wider one, which would lose upper halves on some cores
+and fault restoring on others; only the boot processor decides now, and
+a core that does not end up with its XCR0 stops the boot. And the
+kernel took any 24 bytes after a CONTEXT flagged XSTATE as a CONTEXT_EX
+- an address to write 320 bytes to - while the shim checked the same
+structure properly: two readers of one format, one strict and one not,
+in the same change that made every exception's CONTEXT say XSTATE -
+which programs copy with `*ContextRecord`, extension left behind.
+The kernel makes the shim's checks now. And under WHPX,
+CPUID.0xD.0:EBX reports 576 with AVX enabled - the size for x87 and SSE
+alone - so a save area sized from it would have been too small; nothing
+here sizes anything by it.

@@ -751,13 +751,10 @@ fn offer_code(vector: u8, code: Option<u32>, f: *mut Frame) {
     let writing = vector == 14 && frame.error & 2 != 0;
     // The program's vector registers are still the processor's: the
     // kernel never touches them, so the fault left them as they were.
-    #[repr(C, align(16))]
-    struct Fx([u8; 512]);
-    let mut fx = Fx([0u8; 512]);
-    unsafe {
-        core::arch::asm!("fxsave [{at}]", at = in(reg) fx.0.as_mut_ptr(),
-                         options(nostack, preserves_flags));
-    }
+    // Saved whole - the upper halves of the YMM registers too, which an
+    // extended CONTEXT carries to the handler and back (`seh.rs`).
+    let mut fx = crate::xstate::Image::zeroed();
+    unsafe { crate::xstate::save(fx.0.as_mut_ptr()) };
     let regs = crate::context::State::of(frame, &fx.0);
     let delivery = unsafe {
         crate::seh::deliver(
