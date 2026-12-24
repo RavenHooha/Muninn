@@ -758,6 +758,63 @@ pub struct Process {
     pub stack: u64,
     /// The top-level page table it ran under, for saying so afterwards.
     pub cr3: u64,
+    /// Whether this program is kept off the network: it can make no
+    /// socket and resolve no name, and is told so the way a machine
+    /// with no network tells it. Set when it is created - by the shell
+    /// for an AUTORUN line marked `offline`, or by inheritance from the
+    /// process that started it - and never changed after, so there is
+    /// no moment at which it could have reached anything.
+    ///
+    /// For a game whose servers' owners have not yet been asked whether
+    /// a client on this system may connect (Monsters & Memories,
+    /// 2026-12-24): its requests fail as they would on a machine with
+    /// no network, rather than reaching servers nobody agreed to.
+    pub offline: bool,
+    /// Whether the first refusal has been said in the log.
+    pub offline_noted: core::sync::atomic::AtomicBool,
+}
+
+/// Set by the shell for exactly as long as it is starting a program
+/// from an AUTORUN line marked `offline` (`OfflineSpawn`). Read only
+/// when a process is created with no process behind it - the shell's
+/// own starts; one program starting another passes its own flag on.
+static SHELL_OFFLINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Every network call refused to an offline program, for the boot check
+/// to tell a refusal from a network that simply failed.
+pub static NETWORK_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// The shell's `offline` for the program it is about to start, for as
+/// long as this lives.
+pub struct OfflineSpawn;
+
+impl OfflineSpawn {
+    pub fn begin() -> Self {
+        SHELL_OFFLINE.store(true, Ordering::SeqCst);
+        OfflineSpawn
+    }
+}
+
+impl Drop for OfflineSpawn {
+    fn drop(&mut self) {
+        SHELL_OFFLINE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Whether the program making this call is kept off the network - and,
+/// the first time it is refused, a line in the log saying so, so a
+/// program's network errors are not mistaken for the network's.
+pub fn refuse_network(what: &str) -> bool {
+    let Some(p) = current() else { return false };
+    if !p.offline {
+        return false;
+    }
+    NETWORK_REFUSALS.fetch_add(1, Ordering::Relaxed);
+    if !p.offline_noted.swap(true, Ordering::AcqRel) {
+        crate::serial_println!("  network refused ({}): this program runs offline - every socket and name \
+                                lookup it asks for fails as on a machine with no network", what);
+    }
+    true
 }
 
 impl Process {
@@ -799,6 +856,13 @@ impl Process {
             entry: 0,
             stack: 0,
             cr3: 0,
+            // A process started by another is offline if that one is;
+            // one the shell starts, if its AUTORUN line said so.
+            offline: match current() {
+                Some(creator) => creator.offline,
+                None => SHELL_OFFLINE.load(Ordering::SeqCst),
+            },
+            offline_noted: core::sync::atomic::AtomicBool::new(false),
         }
     }
 }

@@ -176,6 +176,27 @@ def main():
                 f.write(chunk)
         f.seek(layout[3][2] * BLOCK)
         f.write(manifest_blob)
+    # Read back and compared before it is used. A copy of the volume that
+    # is not the volume tests the copy, not the reader: on 2026-12-24 one
+    # bit of a cluster flipped somewhere on the host while this file was
+    # written (0x95 became 0x9d, bit 3), and the boot check read that bit
+    # faithfully and failed the NTFS reader for it. The manifest is
+    # ntfs-3g's reading of the volume, so the volume is the truth here.
+    with open(tmp, "rb") as f, open(VOLUME, "rb") as v:
+        f.seek(layout[2][2] * BLOCK)
+        at = 0
+        while True:
+            want = v.read(8 * MIB)
+            if not want:
+                break
+            got = f.read(len(want))
+            if got != want:
+                bad = next(i for i in range(len(want)) if i >= len(got) or got[i] != want[i])
+                f.close()
+                os.remove(tmp)
+                sys.exit(f"mkntfsdisk: the disk image's copy of the volume differs at byte {at + bad} - "
+                         f"not written; run again, and if it repeats, suspect this machine's memory or disk")
+            at += len(want)
     os.replace(tmp, OUT)
     print(f"  ntfs disk     {OUT} ({total * BLOCK // MIB} MiB)")
     return 0

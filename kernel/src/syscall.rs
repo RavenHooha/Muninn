@@ -1134,6 +1134,9 @@ fn serve(r: &mut Regs) {
             None => 0,
         },
 
+        // A program kept off the network makes no socket, and so sends
+        // and hears nothing: every other network call takes a socket.
+        SYS_SOCKET if crate::process::refuse_network("socket") => REFUSED,
         SYS_SOCKET => match crate::socket::open(r.rdi != 0) {
             Some(which) => crate::socket::handle_of(which),
             None => REFUSED,
@@ -1200,6 +1203,8 @@ fn serve(r: &mut Regs) {
             Some(false) => 1,
             None => REFUSED,
         },
+        // Nor does it look up a name - that is a packet too.
+        SYS_RESOLVE if crate::process::refuse_network("resolve") => REFUSED,
         SYS_RESOLVE => {
             if !crate::user::readable(r.rdi, r.rsi) || !crate::user::writable(r.rdx, 4) {
                 REFUSED

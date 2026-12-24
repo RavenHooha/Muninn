@@ -68,6 +68,41 @@ fn stream(path: &str, piece: usize) -> Option<(u64, [u8; 32], usize)> {
     ok.then(|| (total, sha.finish(), least))
 }
 
+/// A file that hashed wrong, told apart: read again whole (the same
+/// wrong answer, or another - whether it is the bytes on the way in or
+/// the way they are put together), then each megabyte's hash on its own,
+/// for comparing with what ntfs-3g reads of the same image
+/// (`ntfscat IMG PATH | split -b 1M` and a hash of each piece).
+fn localize(path: &str) {
+    if let Some((n, h, _)) = stream(path, 1024 * 1024 + 7) {
+        say!("    read again: {} bytes, sha256 {}", n, hex(&h));
+    }
+    let Some(h) = crate::vfs::open(path) else { return };
+    let mut buf = alloc::vec![0u8; 1024 * 1024];
+    let mut index = 0u64;
+    loop {
+        let mut got = 0usize;
+        while got < buf.len() {
+            match crate::vfs::read_handle(h, &mut buf[got..]) {
+                Some(0) | None => break,
+                Some(n) => got += n,
+            }
+        }
+        if got == 0 {
+            break;
+        }
+        let mut sha = Sha256::new();
+        sha.update(&buf[..got]);
+        let d = sha.finish();
+        say!("    MiB {:4}: {}", index, hex(&d[..8]));
+        index += 1;
+        if got < buf.len() {
+            break;
+        }
+    }
+    crate::vfs::close(h);
+}
+
 /// `len` bytes at `offset` through a handle: seek, read.
 fn chunk(path: &str, offset: u64, len: usize) -> Option<[u8; 32]> {
     let h = crate::vfs::open(path)?;
@@ -342,6 +377,7 @@ fn against_the_manifest(text: &str) {
                     files.0 += 1;
                 } else {
                     note(&mut bad, alloc::format!("{}: {} bytes {}", p, n, hex(&h)));
+                    localize(&rooted(p));
                 }
                 bounded &= spent < 32 * 1024 * 1024;
             }
