@@ -17,3 +17,9 @@ firmware/
 # The raw mmiotrace is kept gzipped; 45 MB of text expands from the 6 MB
 # that is committed. tools/mmiotrace.py reads the uncompressed file.
 trace-*/gsp-trace.txt
+
+# MSVC intermediates carry the absolute build path; only the linked outputs are kept.
+userland/*/out/*.obj
+userland/*/out/*.cod
+userland/*/*.obj
+userland/*/*.cod
