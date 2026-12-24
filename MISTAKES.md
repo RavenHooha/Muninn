@@ -3231,3 +3231,22 @@ it; a test that depends on behaviour the API leaves undefined is a test
 of the shortcut, and the capability list has to be checked against what
 the creation paths actually accept, not against a comment that says the
 gap is logged.
+
+## 2026-12-24 - three texture miscompiles a test could not see
+
+An independent review of the image work, before any boot, found what
+the host tests and VKTEX would both have passed: cube directions went to
+the sampler as the shader gave them, where NAK and nouveau's GL compiler
+both divide by the largest magnitude first (VKTEX's cube cases were all
+unit axis vectors, which are already divided); a 1D array's layer count
+was taken from TXQ's third component when both reference compilers take
+the second (VKTEX queried only a 2D array); and textureQueryLod refused
+every arrayed image, because SPIR-V's coordinate for it has no layer and
+the code popped one anyway. And a copy of one aspect of a depth-stencil
+image was carried out as a copy of both. The tests I wrote checked the
+cases I had thought of - each was chosen so that the thing I had built
+gave a clean answer - and so they shared the blind spot of the code. The
+pattern is the verifier that shares the author's head, again: VKTEX now
+samples a cube with a direction that lands on a different texel unless
+it is divided, and the one-aspect copies are refused by name until they
+are done with the copy engine's remapping.

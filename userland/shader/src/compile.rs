@@ -3020,20 +3020,42 @@ impl Lower<'_> {
         if gather && (o.lod.is_some() || o.bias.is_some() || o.grad.is_some()) {
             return Err("a gather with a level, bias or gradients".into());
         }
-        let n = coordinates(dim);
+        // OpImageQueryLod's coordinate has no array layer (SPIR-V); the
+        // hardware still wants one, and takes zero (NAK: "The HW wants an
+        // array index").
+        let n = coordinates(dim) - (query_lod && is_array(dim)) as usize;
         let all = self.get(w[4])?;
         if all.len() < n {
             return Err("a texture coordinate with too few components".into());
         }
         let mut coords: Vec<Val> = all[..n].iter().map(|c| self.plain(*c)).collect();
-        // The array layer is pulled off and made an integer; the level
-        // query takes zero (NAK: "The HW wants an array index").
-        let layer = if is_array(dim) {
-            let a = coords.pop().unwrap();
-            Some(if query_lod { Val::Imm(0) } else { self.array_layer(a, true) })
-        } else {
+        // The array layer is pulled off and made an integer.
+        let layer = if !is_array(dim) {
             None
+        } else if query_lod {
+            Some(Val::Imm(0))
+        } else {
+            let a = coords.pop().unwrap();
+            Some(self.array_layer(a, true))
         };
+        if matches!(dim, TexDim::Cube | TexDim::ArrayCube) {
+            if o.grad.is_some() {
+                // NAK lowers these (lower_txd_cube_map); TXD has no cube form.
+                return Err("explicit gradients on a cube are not compiled yet".into());
+            }
+            // A cube direction divided by its largest magnitude, as NAK
+            // does before every cube sample (nir_normalize_cubemap_coords)
+            // and nouveau's GL compiler likewise.
+            let abs: Vec<Val> = coords.iter().map(|c| self.min_max(*c, neg(*c), true)).collect();
+            let m = self.min_max(abs[0], abs[1], true);
+            let m = self.min_max(m, abs[2], true);
+            let r = self.mufu(MuFu::Rcp, m);
+            for c in coords.iter_mut() {
+                let d = self.value();
+                self.ir.push(Ir::FMul { dst: d, a: *c, b: r, rnd: Round::NearestEven, ftz: false });
+                *c = Val::V(d);
+            }
+        }
         let (cb, handle) = self.handle_of(src)?;
         let offset = o.offset.as_ref().map(|v| pack_offsets(v, if gather { 8 } else { 4 }));
         let dref = match dref {
@@ -3174,8 +3196,7 @@ impl Lower<'_> {
     /// dimension query at a level, the image's descriptor word (its TIC
     /// index) the handle, handle and level together in one register pair
     /// (NAK's build_txq). Width, height, depth, levels come back; the
-    /// size is the components the shape has - a 1D array's layers are
-    /// its third, which SPIR-V wants second.
+    /// size is the first components, as many as the shape has.
     fn query(&mut self, opcode: u16, w: &[u32]) -> Result<(), String> {
         let (image, dim) = *self.parts.get(&w[3]).ok_or("a query of an image that was not loaded")?;
         let dim = dim.ok_or("a query of a sampler")?;
@@ -3186,7 +3207,9 @@ impl Lower<'_> {
         let pick: &[usize] = match (opcode, dim) {
             (106, _) => &[3],
             (_, TexDim::D1) => &[0],
-            (_, TexDim::Array1) => &[0, 2],
+            // A 1D array's layers come back second (NAK takes the first
+            // components as they are: nir_trim_vector in build_txq_size).
+            (_, TexDim::Array1) => &[0, 1],
             (_, TexDim::D2 | TexDim::Cube) => &[0, 1],
             _ => &[0, 1, 2],
         };

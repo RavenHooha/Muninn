@@ -592,6 +592,10 @@ unsafe fn sampling(g: &Gpu) -> bool {
         for face in 0..6 {
             fill(sp.add((o + face * 64) as usize), 16, pal(10 + face as u32));
         }
+        // One texel of +Z its own: (3, 1), where the direction (3, 1, 4)
+        // lands once divided by its largest component - and (3, 0) if it
+        // were not.
+        put(sp.add((o + 4 * 64 + (4 + 3) * 4) as usize), &pal(16));
         regions.push((cube, alloc::vec![region(o, COLOR, 0, (0, 6), (0, 0, 0), (4, 4, 1))]));
         // The cube array: two cubes of 2x2, layer L colour 40 + L.
         let cubes = image(g, T::TYPE_2D, RGBA8, (2, 2, 1), 1, 12, vk::ImageCreateFlags::CUBE_COMPATIBLE, SAMPLED, &[]);
@@ -717,6 +721,8 @@ unsafe fn sampling(g: &Gpu) -> bool {
             c(b"cube -Y", CUBE, v_cube, nearest, p([0.0, -1.0, 0.0, 0.0]), pal(13)),
             c(b"cube +Z", CUBE, v_cube, nearest, p([0.0, 0.0, 1.0, 0.0]), pal(14)),
             c(b"cube -Z", CUBE, v_cube, nearest, p([0.0, 0.0, -1.0, 0.0]), pal(15)),
+            c(b"cube +Z direction (3, 1, 4), not unit: texel (3, 1)", CUBE, v_cube, nearest, p([3.0, 1.0, 4.0, 0.0]),
+              pal(16)),
             c(b"cube array, cube 1 -Y (layer 9)", CUBEARR, v_cubes, nearest,
               [0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], pal(49)),
             c(b"3D slice 0", TEX3D, v_vol, nearest, p([0.5, 0.5, 0.125, 0.0]), pal(20)),

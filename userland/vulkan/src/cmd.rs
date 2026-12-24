@@ -678,11 +678,13 @@ pub unsafe extern "system" fn vkCmdClearColorImage(
             let surface = ClearTarget { va: image.gpu + lv.offset, pitch: lv.row_stride / l.el.bytes, height: h };
             // The level as a layered target: its layers at the layer
             // stride, or a 3D level's slices as its depth.
-            let (memory, third, pitch, slices) = if l.dim == Dim::Three {
-                (lv.tiling.block_size() | TARGET_3D, d, 0, 0..d)
+            // ARRAY_PITCH the layer stride either way, as NVK binds it.
+            let (memory, third, slices) = if l.dim == Dim::Three {
+                (lv.tiling.block_size() | TARGET_3D, d, 0..d)
             } else {
-                (lv.tiling.block_size(), l.layers, l.array_stride as u32, layers.clone())
+                (lv.tiling.block_size(), l.layers, layers.clone())
             };
+            let pitch = l.array_stride as u32;
             let targets = Targets { third, array_pitch: pitch, ..Targets::new(surface, format, memory, None) };
             for layer in slices {
                 let c = zdepth::Clear { rgba: Some(rgba), layer, ..Default::default() };
@@ -1652,16 +1654,19 @@ fn image_side(image: &Image, level: u32, layer: u32, x: u32, y: u32, z: u32) -> 
 /// The bytes an element of `aspect` of an image takes in a buffer, when
 /// a copy of it is a plain copy of the image's elements: colour (a
 /// compressed format's blocks), any aspect of a depth format with one,
-/// and the depth of D24S8 - whose buffer texel is the image's four
-/// bytes, the stencil byte above the depth being undefined there. The
-/// stencil of a depth-stencil format, and the depth of D32S8 (four of
-/// its eight bytes), need the copy engine's component remapping, which
-/// is not done yet.
-fn buffer_texel(image: &Image, aspect: vk::ImageAspectFlags) -> Option<u32> {
+/// and the depth of D24S8 read out - whose buffer texel is the image's
+/// four bytes, the stencil byte above the depth being undefined there.
+/// Written in, that byte would land on the stencil, so D24S8's depth
+/// copied into the image, the stencil of a depth-stencil format, and the
+/// depth of D32S8 (four of its eight bytes) all need the copy engine's
+/// component remapping (NVK's nvk_remap_insert_aspect), which is not
+/// done yet.
+fn buffer_texel(image: &Image, aspect: vk::ImageAspectFlags, to_image: bool) -> Option<u32> {
     match image.info.zeta {
-        Some(z) if aspect.contains(vk::ImageAspectFlags::STENCIL) || (z.stencil && z.texel == 8) => {
-            once(Once::DepthCopy, "vulkan: a copy of a stencil aspect, or of D32S8's depth, between an \
-                                   image and a buffer - not done yet, nothing is copied");
+        Some(z) if aspect.contains(vk::ImageAspectFlags::STENCIL) || (z.stencil && (z.texel == 8 || to_image)) => {
+            once(Once::DepthCopy, "vulkan: a copy of one aspect of a depth-stencil image (a stencil, \
+                                   D32S8's depth, or D24S8's depth into the image) - not done yet, nothing \
+                                   is copied");
             None
         }
         _ => Some(image.layout.el.bytes),
@@ -1768,7 +1773,7 @@ fn region1(r: &vk::BufferImageCopy2<'_>) -> vk::BufferImageCopy {
 /// Vulkan's buffer addressing defines them.
 fn buffer_image(b: &mut CommandBuffer, buf: &Buffer, image: &Image, r: &vk::BufferImageCopy, to_image: bool) {
     let sub = &r.image_subresource;
-    let Some(el) = buffer_texel(image, sub.aspect_mask) else { return };
+    let Some(el) = buffer_texel(image, sub.aspect_mask, to_image) else { return };
     let l = &image.layout;
     if sub.mip_level >= l.levels {
         return;
@@ -1877,6 +1882,17 @@ fn copy_image(b: &mut CommandBuffer, src: &Image, dst: &Image, r: &vk::ImageCopy
     }
     let (s, d) = (&r.src_subresource, &r.dst_subresource);
     if s.mip_level >= src.layout.levels || d.mip_level >= dst.layout.levels {
+        return;
+    }
+    // One aspect of a depth-stencil image is part of each element: a
+    // plain copy would carry the other aspect with it.
+    let both = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+    if src.info.zeta.is_some_and(|z| z.stencil) && !s.aspect_mask.contains(both)
+        || dst.info.zeta.is_some_and(|z| z.stencil) && !d.aspect_mask.contains(both)
+    {
+        once(Once::DepthCopy, "vulkan: a copy of one aspect of a depth-stencil image (a stencil, \
+                               D32S8's depth, or D24S8's depth into the image) - not done yet, nothing \
+                               is copied");
         return;
     }
     let (sbw, sbh) = (src.layout.el.block_w, src.layout.el.block_h);

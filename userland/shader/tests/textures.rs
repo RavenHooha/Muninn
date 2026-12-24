@@ -245,3 +245,21 @@ fn a_level_query_is_tmml() {
     assert_eq!((tex.opcode, tex.mask, tex.dim), (0x36a, 0x3, 1), "{tex:?}");
     assert_eq!((bits(i, 81, 3), bits(i, 84, 3)), (0, 0));
 }
+
+/// A cube direction is divided by its largest magnitude before the
+/// sample (NAK: nir_normalize_cubemap_coords): two FMNMX for the
+/// largest of |x|, |y|, |z| (|v| is FMNMX of v and -v, three more), a
+/// reciprocal (MUFU.RCP, 0x308 with function 4 at 77:74), and a multiply
+/// for each component, all before the TEX.
+#[test]
+fn a_cube_direction_is_normalized() {
+    for (name, spv) in [shader!("cube.frag"), shader!("cubearr.frag")] {
+        let (code, t) = compile(name, spv);
+        let at = position(&code, &t[0].1);
+        let ops: Vec<&[u32]> = code[..4 * at].chunks(4).collect();
+        let rcp = ops.iter().filter(|i| i[0] & 0xfff == 0x308 && bits(i, 74, 4) == 4).count();
+        let fmnmx = ops.iter().filter(|i| i[0] & 0x1ff == 0x009).count();
+        assert_eq!(rcp, 1, "{name}: one reciprocal");
+        assert!(fmnmx >= 5, "{name}: {fmnmx} FMNMX");
+    }
+}
