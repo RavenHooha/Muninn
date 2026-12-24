@@ -1689,17 +1689,9 @@ pub unsafe fn borrow_space<T>(process: *mut crate::process::Process, f: impl FnO
     unsafe {
         AddressSpace::restore(before);
         crate::process::become_current(was_current);
+        // Which also parks this thread's own GS base again: a switch in
+        // the middle parked the borrowed program's.
         crate::thread::swap_process(was_attached);
-        if was_attached.is_null() {
-            // A switch in the middle would have parked the program's
-            // thread block here, as `install` does for any thread with
-            // a process. Harmless while this thread stays in the
-            // kernel, and tidied anyway: a stale block in this register
-            // is how an earlier bug read.
-            x86_64::registers::model_specific::KernelGsBase::write(
-                VirtAddr::new(crate::percpu::block_address()),
-            );
-        }
     }
     answer
 }

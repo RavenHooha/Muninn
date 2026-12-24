@@ -1072,6 +1072,27 @@ impl Wait {
 }
 
 impl Thread {
+    /// The GS base this thread's ring 3 runs with, which is what sits
+    /// parked in KERNEL_GS_BASE while the thread is in the kernel.
+    ///
+    /// Its own thread block if it has one, its process's otherwise -
+    /// the main thread's. With neither - a kernel thread, a Linux
+    /// program, or a process laid out so far that it has no block yet -
+    /// this core's own block: never a value left over from whichever
+    /// thread ran before, which is what parking nothing meant. A
+    /// program's block left behind gives the next ring 3 entry
+    /// another program's GS, or, through the system call stub's
+    /// `swapgs`, makes the kernel read a program's block as its own.
+    fn parked_block(&self) -> u64 {
+        if self.teb != 0 {
+            return self.teb;
+        }
+        match unsafe { self.process.as_ref() } {
+            Some(p) if p.teb != 0 => p.teb,
+            _ => crate::percpu::block_address(),
+        }
+    }
+
     /// Whether this thread can be given a core.
     fn runnable(&self) -> bool {
         use core::sync::atomic::Ordering;
@@ -1434,6 +1455,23 @@ pub unsafe fn swap_process(p: *mut crate::process::Process) -> *mut crate::proce
         };
         let was = th.process;
         th.process = p;
+        // And the parked GS base along with it, so that it names the
+        // block of whatever is attached now. `install` parks one on every
+        // switch, chosen by the attachment at that moment - and in the
+        // middle of a borrow that is the borrowed process, not this
+        // thread's own. A program's CreateProcess lays its child out on
+        // the program's thread; a switch during the layout, before the
+        // child had a thread block, left this core's own block parked,
+        // the borrow ended without putting the program's back, and the
+        // system call returned to ring 3 with the kernel's block as GS.
+        // The program's next `gs:[0x30]` faulted, and so did its
+        // exception dispatcher, which reads the same field (2026-12-23).
+        // The thread is in the kernel here, with this core's block
+        // active, so the register written is the parked one.
+        let restored = Thread::parked_block(th);
+        x86_64::registers::model_specific::KernelGsBase::write(
+            x86_64::VirtAddr::new(restored),
+        );
         was
     }
 }
@@ -1517,12 +1555,9 @@ fn install(t: &Thread) {
             // otherwise - which is the main thread's. Two threads
             // sharing one block would each read the other's stack
             // bounds and thread id.
-            let block = if t.teb != 0 { t.teb } else { p.teb };
-            if block != 0 {
-                x86_64::registers::model_specific::KernelGsBase::write(
-                    x86_64::VirtAddr::new(block),
-                );
-            }
+            x86_64::registers::model_specific::KernelGsBase::write(
+                x86_64::VirtAddr::new(Thread::parked_block(t)),
+            );
             // And FS, which is where a Linux program keeps its
             // thread-local storage. Written directly rather than parked,
             // because unlike GS there is no second register holding the
@@ -1542,7 +1577,7 @@ fn install(t: &Thread) {
             // and leaving a dead program's where the next `swapgs` will
             // find it is how an earlier bug here read.
             x86_64::registers::model_specific::KernelGsBase::write(
-                x86_64::VirtAddr::new(crate::percpu::block_address()),
+                x86_64::VirtAddr::new(Thread::parked_block(t)),
             );
         },
     }
