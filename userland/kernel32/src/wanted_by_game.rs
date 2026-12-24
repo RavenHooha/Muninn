@@ -186,8 +186,18 @@ pub unsafe extern "win64" fn K32GetModuleInformation(
 /// program if the file is there, which is where the kernel looks first,
 /// otherwise the system directory - and its name.
 fn module_text(module: Handle, full: bool, out: &mut [u16; 520]) -> Option<usize> {
+    // The full name is GetModuleFileName's, the one the loader recorded,
+    // so the two calls name a module the same way. It was rebuilt here -
+    // beside the program if a file of that name was there, otherwise a
+    // `C:\Windows\System32` this system does not have.
+    if full {
+        let (path, n) = crate::files::module_file(module).ok()?;
+        let n = n.min(out.len());
+        out[..n].copy_from_slice(&path.get()[..n]);
+        return Some(n);
+    }
     if module == wanted_by_putty::SHIM_HANDLE {
-        let name: &[u8] = if full { b"C:\\Windows\\System32\\kernel32.dll" } else { b"kernel32.dll" };
+        let name: &[u8] = b"kernel32.dll";
         for (i, &b) in name.iter().enumerate() {
             out[i] = b as u16;
         }
@@ -197,41 +207,14 @@ fn module_text(module: Handle, full: bool, out: &mut [u16; 520]) -> Option<usize
     if base == IMAGE_BASE.load(Ordering::Relaxed) as u64 {
         let mut wide = [0u16; 520];
         let n = unsafe { GetModuleFileNameW(core::ptr::null_mut(), wide.as_mut_ptr(), 520) } as usize;
-        let start = if full {
-            0
-        } else {
-            wide[..n].iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16).map_or(0, |k| k + 1)
-        };
+        let start = wide[..n].iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16).map_or(0, |k| k + 1);
         out[..n - start].copy_from_slice(&wide[start..n]);
         return Some(n - start);
     }
-    let mut at = 0usize;
-    if full {
-        // Beside the program first.
-        let mut wide = [0u16; 520];
-        let n = unsafe { GetModuleFileNameW(core::ptr::null_mut(), wide.as_mut_ptr(), 520) } as usize;
-        let dir = wide[..n].iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16).map_or(0, |k| k + 1);
-        let mut candidate = [0u16; 520];
-        candidate[..dir].copy_from_slice(&wide[..dir]);
-        for (i, &b) in name[..len].iter().enumerate() {
-            candidate[dir + i] = b as u16;
-        }
-        candidate[dir + len] = 0;
-        if GetFileAttributesW(candidate.as_ptr()) != u32::MAX {
-            out[..dir].copy_from_slice(&wide[..dir]);
-            at = dir;
-        } else {
-            for &b in b"C:\\Windows\\System32\\" {
-                out[at] = b as u16;
-                at += 1;
-            }
-        }
+    for (i, &b) in name[..len].iter().enumerate() {
+        out[i] = b as u16;
     }
-    for &b in &name[..len] {
-        out[at] = b as u16;
-        at += 1;
-    }
-    Some(at)
+    Some(len)
 }
 
 /// psapi's convention: as much as fits, NUL-terminated; the count copied.

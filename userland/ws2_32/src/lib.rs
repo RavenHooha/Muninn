@@ -151,6 +151,7 @@ const REFUSED: u64 = u64::MAX;
 const WSAENETDOWN: u32 = 10050;
 const WSAECONNREFUSED: u32 = 10061;
 const WSAEINVAL: u32 = 10022;
+const WSAENOTSOCK: u32 = 10038;
 const WSAHOST_NOT_FOUND: u32 = 11001;
 
 const SOCKET_ERROR: i32 = -1;
@@ -416,10 +417,19 @@ pub extern "win64" fn recvfrom(
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn closesocket(s: usize) -> i32 {
-    unsafe { call(SYS_SHUT, s as u64, 0, 0) };
-    set_kind(s, Kind::Unknown);
-    // The slot's number will be another socket's; its association with
-    // a completion port, if it had one, ends here (kernel32's iocp.rs).
+    // One handle on the socket. A duplicate (kernel32's DuplicateHandle)
+    // is another handle on the same socket and keeps it open; what is
+    // kept here by slot is the socket's, and goes only with the socket.
+    let answer = unsafe { call(SYS_SHUT, s as u64, 0, 0) };
+    if answer == REFUSED {
+        failed(WSAENOTSOCK);
+        return SOCKET_ERROR;
+    }
+    if answer == 0 {
+        set_kind(s, Kind::Unknown);
+    }
+    // This number will be another handle's; its association with a
+    // completion port, if it had one, ends here (kernel32's iocp.rs).
     unsafe { muninn_iocp_forget(s as *mut c_void) };
     0
 }

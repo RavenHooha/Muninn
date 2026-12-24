@@ -169,12 +169,17 @@ pub const SYS_GLYPH: u64 = 32;
 /// whether a thread was done in a loop, and `Sleep` watched the clock -
 /// so a program that waited held the processor for as long as it waited.
 pub const SYS_REST: u64 = 33;
-/// `clone(handle)` - a second handle on the same thing.
+/// `clone(handle, what)` - a second handle on the same thing, closed
+/// independently of the first.
 ///
 /// What `DuplicateHandle` is, and what `dup2` needs: two descriptors
 /// naming one pipe end must hold two handles, or closing either closes
-/// both. Only a pipe handle can be cloned; anything else comes back
-/// unchanged, which is what every other handle here already behaved as.
+/// both. `what` 0 is a pipe end, a socket or an open file, told apart by
+/// the number; 1 is a file mapping's handle (`SYS_SHARE`), whose numbers
+/// overlap files'; 2 asks only whether a mapping's handle is open (0) or
+/// not, and makes nothing. REFUSED for a number that names none of the caller's
+/// - anything else used to come back unchanged, which is a "duplicate"
+/// whose close closes the original.
 pub const SYS_CLONE: u64 = 34;
 /// `handler(what, address)` - the program's own exception dispatcher.
 ///
@@ -231,7 +236,8 @@ pub const SYS_SEND: u64 = 41;
 /// `recv(handle, into, length)`. Waits. Zero means the other end
 /// finished, which is why it waits rather than saying zero for both.
 pub const SYS_RECV: u64 = 42;
-/// `shut(handle)`.
+/// `shut(handle)` - closes one handle on a socket: 0 when the socket
+/// closed with it, 1 when a duplicate still holds it open.
 pub const SYS_SHUT: u64 = 43;
 /// `resolve(name, length, into)` - a name to four bytes.
 pub const SYS_RESOLVE: u64 = 44;
@@ -433,7 +439,11 @@ pub const PIPE_MARK: u64 = 0x5000_0000;
 /// - duplication, independent closing, per-process ownership - is
 /// deliberately absent until something needs it, and naming that here
 /// is better than discovering it later.
-pub const AUDIO_MARK: u64 = 0x6000_0000;
+///
+/// It was 0x6000_0000 - the socket mark, and exactly the handle of the
+/// first socket - so a `CloseHandle` of that socket drained and released
+/// the sound card, and a `WriteFile` to it went to the loudspeaker.
+pub const AUDIO_MARK: u64 = 0x6800_0000;
 
 /// Whether a handle names the sound device.
 pub fn is_audio(handle: u64) -> bool {
@@ -1183,11 +1193,11 @@ fn serve(r: &mut Regs) {
             }
             _ => REFUSED,
         },
-        SYS_SHUT => match crate::socket::slot(r.rdi) {
-            Some(which) => {
-                crate::socket::close(which);
-                0
-            }
+        // One handle on the socket: 0 when the socket itself closed with
+        // it, 1 when another handle (a duplicate) still holds it open.
+        SYS_SHUT => match crate::socket::close_handle(r.rdi) {
+            Some(true) => 0,
+            Some(false) => 1,
             None => REFUSED,
         },
         SYS_RESOLVE => {
@@ -1227,15 +1237,30 @@ fn serve(r: &mut Regs) {
         SYS_REGISTRY => registry_call(r.rdi, r.rsi),
 
         SYS_NETINFO => crate::net::info(r.rdi),
+        // A mapping's handle is a number in the process's own table of
+        // them, a namespace apart from files', so it is asked for by
+        // name (`rsi` = 1) rather than told apart by its value.
+        SYS_CLONE if r.rsi == 1 => crate::process::current()
+            .and_then(|p| p.duplicate_mapping(r.rdi))
+            .unwrap_or(REFUSED),
+        // Whether a mapping's handle is open, making nothing.
+        SYS_CLONE if r.rsi == 2 => crate::process::current()
+            .and_then(|p| p.mapping(r.rdi))
+            .map_or(REFUSED, |_| 0),
         SYS_CLONE => match pipe_slot(r.rdi) {
             Some(h) => match crate::pipe::duplicate(h) {
                 Some(made) => PIPE_MARK | made as u64,
                 None => REFUSED,
             },
+            None if crate::socket::slot(r.rdi).is_some() => {
+                crate::socket::duplicate(r.rdi).unwrap_or(REFUSED)
+            }
             // An open file gets a second number for the same open, as
             // `DuplicateHandle` gives on Windows - a C runtime's `_dup2`
-            // pointing standard output at a log file is this.
-            None => crate::vfs::duplicate(r.rdi).unwrap_or(r.rdi),
+            // pointing standard output at a log file is this. Anything
+            // else is refused: it used to come back unchanged, a
+            // "duplicate" that closed the original with it.
+            None => crate::vfs::duplicate(r.rdi).unwrap_or(REFUSED),
         },
         SYS_REST => match r.rdi {
             0 => {
@@ -2077,6 +2102,36 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             }
             lib.base
         }
+        // The file a module was read from, for `GetModuleFileName`: the
+        // module whose base is `a` - the program, the shim, or a library -
+        // as a rooted kernel path, written NUL-terminated into `b` (room
+        // `c`) when it fits. Its length in bytes either way; zero for an
+        // address that is no module's base. kernel32 puts the drive on.
+        9 => {
+            let Some(process) = crate::process::current() else { return 0 };
+            let path = if a == crate::user::PE_BASE {
+                process.image_path.clone()
+            } else if a == crate::user::PE_SHIM {
+                alloc::string::String::from("\\KERNEL32.SHM")
+            } else {
+                match process.libraries.lock().iter().find(|l| l.base == a) {
+                    Some(lib) => lib.path.clone(),
+                    None => return 0,
+                }
+            };
+            if path.is_empty() {
+                return 0;
+            }
+            if b != 0 && (path.len() as u64) < c {
+                let mut bytes = alloc::vec::Vec::with_capacity(path.len() + 1);
+                bytes.extend_from_slice(path.as_bytes());
+                bytes.push(0);
+                if !crate::vm::copy_to_user(b, &bytes) {
+                    return 0;
+                }
+            }
+            path.len() as u64
+        }
         // What an API set name is to the loader (apiset.rs, `query`):
         // the name at `a` (length `b`); the library's file name, if it is
         // one, written NUL-terminated into the 64 bytes at `c`.
@@ -2913,8 +2968,7 @@ fn linux(r: &mut Regs) -> u64 {
         },
 
         nr::CLOSE => {
-            if let Some(which) = crate::socket::slot(r.rdi) {
-                crate::socket::close(which);
+            if crate::socket::close_handle(r.rdi).is_some() {
                 return 0;
             }
             if crate::vfs::close_by(r.rdi) { 0 } else { errno::EBADF }

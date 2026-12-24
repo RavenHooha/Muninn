@@ -289,6 +289,10 @@ pub struct Module {
 /// `GetProcAddress` are.
 pub struct Loaded {
     pub name: alloc::string::String,
+    /// Where it was read from, as a rooted kernel path (`\msvcrt.dll`,
+    /// `\Games\MnM\UnityPlayer.dll`) - what `GetModuleFileName`
+    /// reports for it, with the drive in front.
+    pub path: alloc::string::String,
     pub base: u64,
     pub exports: alloc::vec::Vec<crate::pe::Export>,
 }
@@ -359,6 +363,30 @@ impl Process {
         let region = table.get(i).copied().filter(|r| *r != 0)?;
         let frames = crate::shm::frames_and_hold(region)?;
         Some((region, frames))
+    }
+
+    /// A second handle on the region one of this process's handles names,
+    /// for `DuplicateHandle`: one more holder on the region, under the
+    /// table's lock so a close racing on another thread cannot let the
+    /// region go between the lookup and the hold. The new handle, or None
+    /// for a handle that names nothing here.
+    pub fn duplicate_mapping(&self, handle: u64) -> Option<u64> {
+        let i = handle.checked_sub(1)? as usize;
+        let mut table = self.mappings.lock();
+        let region = table.get(i).copied().filter(|r| *r != 0)?;
+        if !crate::shm::hold(region) {
+            return None;
+        }
+        Some(match table.iter().position(|h| *h == 0) {
+            Some(free) => {
+                table[free] = region;
+                free as u64 + 1
+            }
+            None => {
+                table.push(region);
+                table.len() as u64
+            }
+        })
     }
 
     /// Takes a handle out of the table, giving back the region it named -
@@ -538,6 +566,11 @@ pub struct Process {
     /// What it was started with, written into its own memory once its
     /// tables are active. Empty for a program the kernel started itself.
     pub command_line: alloc::string::String,
+    /// The file its image was read from, as a rooted kernel path - what
+    /// `GetModuleFileName(NULL)` reports, with the drive in front. Not
+    /// the command line's first word, which is whatever the parent said
+    /// and may be relative or have no extension.
+    pub image_path: alloc::string::String,
     /// Its own page tables. The kernel's slots are shared; this slot
     /// is the process, and it goes back to the frame pool when the
     /// process does.
@@ -734,6 +767,7 @@ impl Process {
             space,
             abi: Abi::Native,
             command_line: alloc::string::String::new(),
+            image_path: alloc::string::String::new(),
             fs_base: AtomicU64::new(0),
             entry_arg: 0,
             heap_used: AtomicU64::new(0),

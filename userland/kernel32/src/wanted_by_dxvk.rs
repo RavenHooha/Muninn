@@ -312,29 +312,7 @@ pub unsafe extern "win64" fn __wine_dbg_output(text: *const u8) -> i32 {
 // and version, which used to be answered here by name, are libraries of
 // their own now (userland/setupapi, userland/version).
 
-const HANDLE_FLAG_INHERIT: u32 = 0x1;
-const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x2;
-
-/// The flags `SetHandleInformation` sets: inheritance and protection
-/// from `CloseHandle`. No handle here is inherited by a child - a
-/// program started by another gets none of its parent's handles - and
-/// none is protected, so both bits are clear, which is also what
-/// `SetHandleInformation` (which accepts and keeps nothing) leaves them
-/// as. A null handle is refused with ERROR_INVALID_HANDLE.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32 {
-    let _ = (HANDLE_FLAG_INHERIT, HANDLE_FLAG_PROTECT_FROM_CLOSE);
-    if handle.is_null() {
-        set_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    if flags.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    unsafe { flags.write_unaligned(0) };
-    1
-}
+// GetHandleInformation and SetHandleInformation are in handles.rs.
 
 /// The system time at the best precision there is. Microsoft documents
 /// the difference from `GetSystemTimeAsFileTime` as precision only (the

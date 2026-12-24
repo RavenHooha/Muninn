@@ -3331,3 +3331,41 @@ writing the 813 KB log at the same moment, and the save path had been
 written as though one thread saved at a time. Saves now take turns, the
 one under way writing again for any asked for meanwhile.
 
+## 2026-12-24 - a handle that was its object's name
+
+`DuplicateHandle` gave a real second handle for files and pipe ends and
+handed every other handle back as the same number - events, mutexes,
+semaphores, timers, threads, processes, completion ports, mappings,
+sockets, the console. So "close the duplicate" closed the original, which
+IL2CPP, Unity and DXVK all do. It was not one function's bug: for every
+kind but files and pipes the handle *was* the object - its slot with a
+mark on it - so there was nothing a second handle could be. A name opened
+twice gave the same number twice; a closed thread handle went on working,
+and a wait on it said the thread had finished; `SetHandleInformation`
+said yes and kept nothing; the process options and DUPLICATE_CLOSE_SOURCE
+were never read. The same number-is-the-object shortcut had already cost
+the file and mapping handles their isolation (above); this is its other
+half - not who may use a number, but how many numbers one object may
+have. Each kind now has a table of handles that name objects, and each
+object counts its handles.
+
+Three more answers with the same root came out of the audit. The sound
+device's handle was 0x6000_0000 - the socket mark, and exactly the first
+socket's handle - so `CloseHandle` on that socket released the sound card
+and `WriteFile` to any socket played it. `GetConsoleMode` said yes for any
+handle, so a runtime that asks it whether it is writing to a console
+(Rust's does) put a pipe's or a file's bytes on the screen; and
+`NtWriteFile` sent everything that was not a file to the console.
+`GetCurrentProcessId` was 1 in every process, so a handle to "this
+process" named whatever kernel thread had that number.
+
+`CreateFile("CONOUT$")` made a file of that name (53 bytes on the stick,
+left there): the console's names were never looked for, so they were
+taken as file names. And `GetModuleFileName` answered the command line's
+first word for every module - no drive, sometimes no directory, never a
+library's own file - because the loader kept no paths; psapi's version
+rebuilt one by guessing (`C:\Windows\System32`, which is not here). The
+kernel keeps each module's path now. The pattern under all of these is
+class 2's: an answer that is right for the cases somebody was looking at
+- one handle per object, standard output that is the console, a program
+started from the root - written as though it were the whole contract.

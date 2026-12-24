@@ -2212,6 +2212,8 @@ unsafe fn build_initial_stack(entry: u64, phdr: u64, phent: u64, phnum: u64) -> 
 /// into a process - that happens once the process's tables are active.
 pub struct Library {
     pub name: alloc::string::String,
+    /// Where it was found, as a rooted kernel path (`rooted`).
+    pub path: alloc::string::String,
     /// The file, kept open: sections are read from it straight into the
     /// process when the library is placed, never held whole here.
     pub source: crate::image::Source,
@@ -2410,6 +2412,7 @@ pub fn gather_libraries_with(
         }
         out.push(Library {
             name: imp.library.clone(),
+            path: rooted(&from),
             source,
             image,
             base,
@@ -2426,6 +2429,22 @@ pub fn gather_libraries_with(
                 .count();
             crate::log_println!("      {:<16} {} function(s)", name, wanted);
         }
+    }
+    out
+}
+
+/// A path the loader opened, as the one spelling a module's file name is
+/// given in: rooted, with `\` between the parts. The loader opens names
+/// relative to the volume roots - a library found in the system directory
+/// is opened as its bare name - and `GetModuleFileName` must not hand a
+/// program a name without its directory.
+pub fn rooted(path: &str) -> alloc::string::String {
+    let mut out = alloc::string::String::with_capacity(path.len() + 1);
+    if !path.starts_with(['\\', '/']) {
+        out.push('\\');
+    }
+    for c in path.chars() {
+        out.push(if c == '/' { '\\' } else { c });
     }
     out
 }
@@ -2467,6 +2486,7 @@ pub unsafe fn place_libraries(libs: &[Library]) {
         for lib in libs.iter() {
             libraries.push(crate::process::Loaded {
                 name: lib.name.clone(),
+                path: lib.path.clone(),
                 base: lib.base,
                 exports: lib.image.exports.iter().map(|e| crate::pe::Export {
                     name: e.name.clone(),
@@ -3552,6 +3572,7 @@ unsafe fn spawn_process_on(
     unsafe {
         let p = process as *mut crate::process::Process;
         crate::dllpath::adopt((*p).id, name);
+        (*p).image_path = rooted(name);
         (*p).command_line = alloc::string::String::from(command_line);
         (*p).std_in = standard[0];
         (*p).std_out = standard[1];

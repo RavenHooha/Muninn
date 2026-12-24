@@ -52,6 +52,7 @@ mod iocp;
 mod threadpool;
 mod wanted_by_game;
 mod context;
+mod handles;
 use mem::heap_os;
 use mem::{heap_alloc, heap_free, HeapFree};
 use sync::*;
@@ -266,7 +267,7 @@ pub extern "win64" fn WriteConsoleA(
     let n = if is_pipe(handle) {
         unsafe { call(SYS_WRITE_TO, handle as u64, buffer as u64, to_write as u64) }
     } else {
-        unsafe { call(SYS_WRITE, buffer as u64, to_write as u64, 0) }
+        console_write(buffer, to_write as usize)
     };
     if !written.is_null() {
         unsafe { *written = if n == REFUSED { 0 } else { n as u32 } };
@@ -277,6 +278,50 @@ pub extern "win64" fn WriteConsoleA(
     } else {
         1
     }
+}
+
+/// Bytes to the console, however many: the kernel's write takes at most
+/// 4096 bytes of UTF-8 at a time and refuses anything else, so a longer
+/// write is given to it in pieces cut between characters, and a piece
+/// that is not UTF-8 - code page 437's upper half - goes with its bytes
+/// past ASCII as question marks rather than not at all. How many bytes
+/// were written, which is all of them, or REFUSED.
+fn console_write(buffer: *const u8, len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    if buffer.is_null() {
+        return REFUSED;
+    }
+    let all = unsafe { core::slice::from_raw_parts(buffer, len) };
+    let mut done = 0;
+    while done < len {
+        let mut end = (done + 4096).min(len);
+        // Back to the start of a character if the cut is inside one.
+        if end < len {
+            let mut k = end;
+            while k > done && k > end.saturating_sub(3) && all[k] & 0xC0 == 0x80 {
+                k -= 1;
+            }
+            if k > done && all[k] & 0xC0 != 0x80 {
+                end = k;
+            }
+        }
+        let piece = &all[done..end];
+        if core::str::from_utf8(piece).is_ok() {
+            unsafe { call(SYS_WRITE, piece.as_ptr() as u64, piece.len() as u64, 0) };
+        } else {
+            let mut plain = [0u8; 256];
+            for chunk in piece.chunks(256) {
+                for (i, &b) in chunk.iter().enumerate() {
+                    plain[i] = if b < 0x80 { b } else { b'?' };
+                }
+                unsafe { call(SYS_WRITE, plain.as_ptr() as u64, chunk.len() as u64, 0) };
+            }
+        }
+        done = end;
+    }
+    len as u64
 }
 
 /// Narrowed a character at a time. Anything outside ASCII becomes a
@@ -353,7 +398,22 @@ pub extern "win64" fn NtWriteFile(
         }
         return status as i32;
     }
-    let n = unsafe { call(SYS_WRITE, buffer as u64, length as u64, 0) };
+    // A pipe is written as a pipe, and the console as the console - it
+    // used to be the console for anything that was not a file, so a
+    // program whose output was a pipe printed on the screen instead.
+    let n = if is_pipe(file) {
+        unsafe { call(SYS_WRITE_TO, file as u64, buffer as u64, length as u64) }
+    } else if handles::console_of(file) == Some(handles::CONSOLE_OUTPUT) {
+        console_write(buffer, length as usize)
+    } else {
+        if !status_block.is_null() {
+            unsafe {
+                *status_block = 0xC000_0008; // STATUS_INVALID_HANDLE
+                *status_block.add(1) = 0;
+            }
+        }
+        return 0xC000_0008u32 as i32;
+    };
     if !status_block.is_null() {
         unsafe {
             // IO_STATUS_BLOCK is a status and an "information" count.
@@ -641,6 +701,16 @@ pub extern "win64" fn ReadFile(
     // and its event set on the way out, and `GetOverlappedResult` finds
     // it done. A pipe or the console has no offsets and ignores them, as
     // on Windows.
+    // The console's input, by any of its handles, is read as the
+    // standard input is; its output cannot be read.
+    let handle = match handles::console_of(handle) {
+        Some(handles::CONSOLE_INPUT) => HANDLE_STDIN as Handle,
+        Some(_) if handle as isize != 1 && handle as isize != 2 => {
+            set_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        _ => handle,
+    };
     let ov = overlapped as *mut usize;
     let n = if !ov.is_null() && is_file(handle) {
         // At the offset, through the kernel's positional read, which
@@ -756,45 +826,53 @@ pub extern "win64" fn GetFileSize(handle: Handle, high: *mut u32) -> u32 {
     n as u32
 }
 
-/// A thread, or a process - which here is its first thread: the
-/// kernel's handle for it, which fits in twenty-four bits, under a mark
-/// of its own.
-///
-/// They were the kernel's handle plus one, with no mark - the same small
-/// numbers the kernel uses for open files. So `CloseHandle` on a thread,
-/// which every program that starts one does, fell through to closing a
-/// file: whichever file had that number, in whichever program had opened
-/// it. Marked, a thread is never mistaken for anything else.
-///
-/// Ids are not handles and stay the kernel's handle plus one, so that no
-/// thread is id zero.
-const THREAD_MARK: usize = 0x5400_0000;
-
-/// The handle a program is given for a kernel thread.
-fn thread_handle(which: u64) -> Handle {
-    (THREAD_MARK | (which as usize & 0x00FF_FFFF)) as Handle
-}
-
-/// The kernel thread behind a thread or process handle, or `None` if it
-/// is not one. The pseudo-handles for this thread and this process are
-/// not: they mean "me", and the callers that accept them say so.
-pub fn thread_of(handle: Handle) -> Option<u64> {
-    let h = handle as usize;
-    (h & 0xFF00_0000 == THREAD_MARK).then_some((h & 0x00FF_FFFF) as u64)
-}
+// Threads and processes, the console's own handles, and what every
+// handle is: handles.rs.
+pub use handles::{process_handle, process_of, thread_handle, thread_of};
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
+    let done = close_handle(handle);
+    if done != 0 {
+        // Its flags go with it, so a later handle with the same number
+        // starts clean.
+        handles::forget_flags(handle);
+    }
+    done
+}
+
+/// Closes one handle - the handle, not the object: an object with other
+/// handles open on it (a duplicate, a second open of a name) lives until
+/// the last of them is closed. A handle that is not open is
+/// ERROR_INVALID_HANDLE, whatever its kind.
+fn close_handle(handle: Handle) -> i32 {
     let h = handle as u64;
+    // The pseudo-handles for this thread and this process are not closed
+    // on Windows either, and closing one succeeds.
+    if h == u64::MAX || h == u64::MAX - 1 {
+        return 1;
+    }
+    // SetHandleInformation's HANDLE_FLAG_PROTECT_FROM_CLOSE: Windows'
+    // close answers STATUS_HANDLE_NOT_CLOSABLE, which is this.
+    if handles::protected(handle) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    // Standard output and error stand for the console, which is not
+    // closed by closing them.
     if h == HANDLE_STDOUT || h == HANDLE_STDERR {
         return 1;
     }
-    // A thread or a process holds nothing a handle could release - the
-    // kernel recycles a finished thread's slot itself - and the
-    // pseudo-handles for this thread and this process are not closed on
-    // Windows either.
-    if thread_of(handle).is_some() || h == u64::MAX || h == u64::MAX - 1 {
-        return 1;
+    // Threads, processes and the console's own handles: a place in a
+    // table of this library's. A thread holds nothing the handle could
+    // release - the kernel recycles a finished thread's slot itself - but
+    // the handle is closed, and using it afterwards is refused.
+    if let Some(open) = handles::close_own(handle) {
+        if open {
+            return 1;
+        }
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
     }
     // A completion port is closed here; anything else stops being
     // associated with one, so a later handle with the same number does
@@ -804,9 +882,8 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     }
     iocp::forget(handle);
     // A handle here is a small number with a mark in its high byte
-    // saying what kind of thing it refers to, because there is no handle
-    // table to look one up in. A mapping closed as though it were a file
-    // would close whichever file has that number.
+    // saying what kind of thing it refers to. A mapping closed as though
+    // it were a file would close whichever file has that number.
     if let Some(done) = mem::close_mapping(handle) {
         return done;
     }
@@ -815,6 +892,15 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     }
     if sync::is_sync_handle(handle) {
         return sync::close(handle);
+    }
+    // A socket closes through CloseHandle on Windows as well as through
+    // closesocket; one handle on it, the socket with the last.
+    if handles::is_socket(handle) {
+        if unsafe { call(SYS_SHUT, h, 0, 0) } == REFUSED {
+            set_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        return 1;
     }
     if unsafe { call(SYS_CLOSE, h, 0, 0) } == REFUSED {
         // Not a handle this process holds: Windows says so by name.
@@ -1110,6 +1196,9 @@ pub static DLL_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// wrong about it later.
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn muninn_start(program_entry: u64) -> ! {
+    // The process's id is its first thread's, which is what the parent's
+    // CreateProcess was told it was (PROCESS_INFORMATION.dwProcessId).
+    MAIN_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
     // Where the kernel should send a fault instead of ending the
     // program. Registered before any of the program's own code runs,
     // including a library's `DllMain` - a fault in one of those is as
@@ -1182,9 +1271,21 @@ pub extern "win64" fn GetCurrentThread() -> Handle {
     (-2i64) as u64 as Handle
 }
 
+/// The id of the thread the process began on (see `muninn_start`).
+static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// The process's id: its first thread's id, which is the id its parent
+/// was given for it, so a handle opened on it (`OpenProcess`, or a
+/// duplicate of `GetCurrentProcess()`) names this process's first thread
+/// to the kernel. It answered 1 for every process, which named no
+/// process in particular - a process handle made from it asked the
+/// kernel about whatever thread had that number.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetCurrentProcessId() -> u32 {
-    1
+    match MAIN_THREAD.load(Ordering::Relaxed) {
+        0 => 1,
+        id => id,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2079,7 +2180,10 @@ pub unsafe extern "win64" fn CreateProcessA(
     }
     if !info.is_null() {
         unsafe {
-            (*info).process = thread_handle(which);
+            // Two handles, closed separately, as Windows gives: a program
+            // closes the thread's at once and keeps the process's to
+            // wait on.
+            (*info).process = process_handle(which);
             (*info).thread = thread_handle(which);
             (*info).process_id = which as u32 + 1;
             (*info).thread_id = which as u32 + 1;
@@ -2223,8 +2327,11 @@ const FILE_TYPE_DISK: u32 = 1;
 /// possible, and both answers here are true.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetFileType(handle: Handle) -> u32 {
-    let h = handle as isize;
-    if (-12..=-10).contains(&h) { FILE_TYPE_CHAR } else { FILE_TYPE_DISK }
+    // Every console handle is a character device: the standard three as
+    // this library numbers them (0, 1, 2), the STD_*_HANDLE values, and
+    // CONIN$ and CONOUT$. Standard output said "disk" until CONOUT$ had
+    // to agree with it.
+    if handles::console_of(handle).is_some() { FILE_TYPE_CHAR } else { FILE_TYPE_DISK }
 }
 
 #[unsafe(no_mangle)]
@@ -2290,7 +2397,7 @@ pub extern "win64" fn OpenProcess(_access: u32, _inherit: i32, id: u32) -> Handl
         set_error(ERROR_INVALID_PARAMETER);
         return core::ptr::null_mut();
     }
-    thread_handle(id as u64 - 1)
+    process_handle(id as u64 - 1)
 }
 
 #[unsafe(no_mangle)]
@@ -2421,7 +2528,15 @@ pub extern "win64" fn GenerateConsoleCtrlEvent(_event: u32, _group: u32) -> i32 
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetConsoleMode(_handle: Handle, mode: *mut u32) -> i32 {
+pub extern "win64" fn GetConsoleMode(handle: Handle, mode: *mut u32) -> i32 {
+    // Only a console handle has a console mode. This said yes for any
+    // handle, so a runtime that asks it to decide whether it is writing
+    // to the console (Rust's does) wrote a pipe's or a file's bytes to
+    // the screen with WriteConsoleW.
+    if handles::console_of(handle).is_none() {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     if !mode.is_null() {
         // Line input, echo, and processed output - which is what the
         // console actually does.
@@ -2431,7 +2546,13 @@ pub extern "win64" fn GetConsoleMode(_handle: Handle, mode: *mut u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn SetConsoleMode(_handle: Handle, _mode: u32) -> i32 { 1 }
+pub extern "win64" fn SetConsoleMode(handle: Handle, _mode: u32) -> i32 {
+    if handles::console_of(handle).is_none() {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    1
+}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetNumberOfConsoleInputEvents(_handle: Handle, count: *mut u32) -> i32 {
@@ -2500,7 +2621,13 @@ unsafe fn write_file(
         // through WriteFile rather than WriteConsoleA is doing a normal
         // thing and must not end up creating a file.
         let h = handle as isize;
-        if (-12..=-10).contains(&h) || is_pipe(handle) || h == 1 || h == 2 {
+        let console = handles::console_of(handle);
+        if console == Some(handles::CONSOLE_INPUT) && h != 0 {
+            // The console's input cannot be written to.
+            set_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if (-12..=-10).contains(&h) || is_pipe(handle) || console == Some(handles::CONSOLE_OUTPUT) {
             let mut put = 0u32;
             let ok = WriteConsoleA(handle, buffer, to_write, &mut put, core::ptr::null_mut());
             if !written.is_null() {
@@ -2634,6 +2761,7 @@ const SYS_SOCKREADY: u64 = 53;
 const SYS_GLYPH: u64 = 32;
 const SYS_REST: u64 = 33;
 const SYS_CLONE: u64 = 34;
+const SYS_SHUT: u64 = 43;
 const SYS_HANDLER: u64 = 35;
 const SYS_UNWIND: u64 = 36;
 const SYS_SELF: u64 = 37;
@@ -2650,11 +2778,11 @@ fn is_pipe(handle: Handle) -> bool {
     (handle as usize) & 0xFF00_0000 == PIPE_MARK
 }
 
-/// The sound device's mark, matching the kernel's.
-const AUDIO_MARK: usize = 0x6000_0000;
-
+/// The sound device's handle, matching the kernel's. It was 0x6000_0000
+/// under a top-byte test, which every socket handle also passed - so a
+/// WriteFile to a socket went to the loudspeaker.
 fn is_audio(handle: Handle) -> bool {
-    (handle as usize) & 0xFF00_0000 == AUDIO_MARK
+    handle as usize == handles::AUDIO_MARK
 }
 
 /// Whether a name asks for a device rather than a file.
@@ -3097,60 +3225,6 @@ pub extern "win64" fn TerminateProcess(handle: Handle, code: u32) -> i32 {
     set_error(ERROR_NOT_SUPPORTED);
     0
 }
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn DuplicateHandle(
-    _source_process: Handle, source: Handle, _target_process: Handle,
-    target: *mut Handle, _access: u32, _inherit: i32, _options: u32,
-) -> i32 {
-    unsafe {
-        if target.is_null() {
-            return 0;
-        }
-        // The pseudo-handle for "this thread" means whichever thread is
-        // asking; its duplicate is a real handle to the thread that made
-        // it, which another thread can then suspend, read or wait on.
-        // That is the whole reason a program duplicates it: a garbage
-        // collector registering a thread keeps the duplicate, and its
-        // stop-the-world later suspends each registered thread through
-        // it. Handed back unchanged, every thread's "own handle" was -2,
-        // and the collector's SuspendThread on another thread suspended
-        // the collector itself - IL2CPP's Boehm collector did exactly
-        // that in Monsters & Memories and never woke.
-        //
-        // The pseudo-handle for this process stays as it is: it means
-        // this process to every call that takes one, which is what a
-        // duplicate of it means too, and a process handle cannot leave
-        // the process here.
-        if source as isize == -2 {
-            *target = thread_handle(GetCurrentThreadId() as u64 - 1);
-            return 1;
-        }
-        // An open file: a second entry in this process's table for the
-        // same open, or ERROR_INVALID_HANDLE for a number this process
-        // does not hold.
-        if is_file(source) {
-            let made = call(SYS_FCTL, source as u64, 3, 0);
-            if refusal(made).is_some() {
-                set_error(ERROR_INVALID_HANDLE);
-                return 0;
-            }
-            *target = made as usize as Handle;
-            return 1;
-        }
-        // A real second handle for a pipe end, because that is the one
-        // kind of handle here with something to count. Everything else
-        // comes back unchanged, which is what this did for everything
-        // before - and was wrong for pipes in a way that took two
-        // attempts at the arithmetic to see.
-        *target = call(SYS_CLONE, source as u64, 0, 0) as usize as Handle;
-    }
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetHandleInformation(_handle: Handle, _mask: u32, _flags: u32) -> i32 { 1 }
-
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn FormatMessageA(

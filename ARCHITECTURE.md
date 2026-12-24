@@ -577,6 +577,29 @@ Windows' answer to a bad name was in doubt,
 `userland/pathtest` was run on Windows 11 and its answers are the ones
 given; `tools/pathcheck` tests the rules on the host as built.
 
+### Handles
+
+A handle is a number with a mark in its high byte saying what kind of
+thing it names, and each kind keeps a table of handles that name
+objects (`userland/kernel32/src/handles.rs` says which is where). The
+point of the table is that two handles can name one object and be
+closed independently: `DuplicateHandle`, a second `CreateEvent` or
+`OpenEvent` of a name, `CONOUT$` opened twice. Files, pipe ends, sockets
+and file mappings are in the kernel's tables (`SYS_FCTL` 3,
+`SYS_CLONE`); events, mutexes, semaphores, waitable timers, completion
+ports, threads, processes and console handles are in the shim's, each
+object counting its handles. A closed handle is refused everywhere,
+waits included. Another process's handles are not reachable, and
+`DuplicateHandle` says so (ERROR_NOT_SUPPORTED) rather than pretending.
+`HANDLE_FLAG_INHERIT` and `HANDLE_FLAG_PROTECT_FROM_CLOSE` are kept per
+handle; a child is still given only its standard handles.
+
+`CONIN$`, `CONOUT$` and `CON` open the console, not a file, whatever
+standard output points at. A module's file name is the path the loader
+read it from (the kernel keeps it per module, `SYS_LIBRARY` 9), with the
+drive: `C:\APITEST.EXE`, `C:\ws2_32.dll`, and `C:\KERNEL32.SHM` for the
+names the shim answers to.
+
 ### What runs
 
 An ordinary Rust program built for Windows: full C runtime, 90 imports

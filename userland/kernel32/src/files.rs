@@ -484,6 +484,14 @@ pub fn handle_name(h: Handle) -> Option<&'static [u8]> {
     unsafe { Some(core::slice::from_raw_parts(block.add(8), (block as *const usize).read_unaligned())) }
 }
 
+/// A duplicate's name is its original's, so a failure on either says
+/// which file it was.
+pub fn copy_handle_name(from: Handle, to: Handle) {
+    if let Some(name) = handle_name(from) {
+        remember_name(to, name);
+    }
+}
+
 /// Forgets a closed handle's name.
 pub fn forget_handle_name(h: Handle) {
     if let Some(slot) = NAMES.get(h as usize) {
@@ -572,6 +580,42 @@ fn device(name: *const u16) -> Option<([u8; 16], usize)> {
     crate::device_name(&narrow, n).then_some((narrow, n))
 }
 
+/// Whether a name is the console's: `CONIN$` its input, `CONOUT$` its
+/// output, and `CON` either, by the access asked for - read for input,
+/// write for output, and both refused with ERROR_FILE_NOT_FOUND, as
+/// Microsoft documents. Also with the device prefix `\\.\`, and in any
+/// case. None for any other name.
+fn console_name(name: *const u16, access: u32) -> Option<Result<u32, u32>> {
+    let mut narrow = [0u8; 12];
+    let mut n = 0;
+    loop {
+        let u = unsafe { name.add(n).read_unaligned() };
+        if u == 0 {
+            break;
+        }
+        if u >= 0x80 || n == narrow.len() {
+            return None;
+        }
+        narrow[n] = (u as u8).to_ascii_uppercase();
+        n += 1;
+    }
+    let bare = narrow[..n].strip_prefix(b"\\\\.\\").unwrap_or(&narrow[..n]);
+    match bare {
+        b"CONIN$" => Some(Ok(crate::handles::CONSOLE_INPUT)),
+        b"CONOUT$" => Some(Ok(crate::handles::CONSOLE_OUTPUT)),
+        b"CON" => {
+            const READS: u32 = 0x8000_0000 | 0x0001;
+            const WRITES: u32 = 0x4000_0000 | 0x0002 | 0x0004;
+            match (access & READS != 0, access & WRITES != 0) {
+                (true, false) => Some(Ok(crate::handles::CONSOLE_INPUT)),
+                (false, true) => Some(Ok(crate::handles::CONSOLE_OUTPUT)),
+                _ => Some(Err(winpath::ERROR_FILE_NOT_FOUND)),
+            }
+        }
+        _ => None,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateFileW(
     name: *const u16,
@@ -597,6 +641,21 @@ pub extern "win64" fn CreateFileW(
     }
     if !(CREATE_NEW..=TRUNCATE_EXISTING).contains(&disposition) {
         return refused(ERROR_INVALID_PARAMETER);
+    }
+    // The console is opened, not created - CONOUT$ made a 53-byte file
+    // of that name on the stick - and is the console whatever standard
+    // output has been pointed at.
+    match console_name(name, access) {
+        Some(Ok(which)) => {
+            let h = crate::handles::console_handle(which);
+            if h.is_null() {
+                return refused(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            set_error(ERROR_SUCCESS);
+            return h;
+        }
+        Some(Err(code)) => return refused(code),
+        None => {}
     }
     // A device is opened, not created - so this comes before anything
     // that might make a file of that name.
@@ -1176,24 +1235,70 @@ fn module_answer(units: &[u16], room: u32, mut put: impl FnMut(usize, u16)) -> u
     fail(ERROR_SUCCESS, n as u32)
 }
 
-/// Every module is answered with the program's path: the loader keeps
-/// no record of where a library was read from yet.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetModuleFileNameW(_module: Handle, into: *mut u16, room: u32) -> u32 {
-    if into.is_null() {
-        return fail(ERROR_INVALID_PARAMETER, 0);
+const SYS_LIBRARY: u64 = 51;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+
+/// A module's file, as Windows names it: the full path with the drive -
+/// `C:\Games\MnM\mnm.exe` for the program (a null module), the
+/// library's own file for a library, wherever it was found, and
+/// `C:\KERNEL32.SHM` for kernel32, ntdll and the other names this library
+/// answers to, since that is the file it was read from. The loader keeps
+/// each path (SYS_LIBRARY 9). It answered the command line's first word
+/// for every module, which may have no drive, no directory or no
+/// extension - whatever the program's parent typed.
+pub fn module_file(module: Handle) -> Result<(Scratch<u16>, usize), u32> {
+    let base = if module.is_null() {
+        crate::IMAGE_BASE.load(Ordering::Relaxed) as u64
+    } else {
+        module as u64
+    };
+    let n = unsafe { call_four(SYS_LIBRARY, 9, base, 0, 0) } as usize;
+    if n == 0 {
+        if module.is_null() {
+            // A program the kernel's own startup began, with no file
+            // recorded: the command line's word, made whole the way any
+            // name is.
+            return full_path(own_path());
+        }
+        return Err(ERROR_MOD_NOT_FOUND);
     }
-    module_answer(own_path(), room, |i, u| unsafe { into.add(i).write_unaligned(u) })
+    let mut bytes = Scratch::<u8>::new(n + 1).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+    let got = unsafe { call_four(SYS_LIBRARY, 9, base, bytes.get_mut().as_mut_ptr() as u64, n as u64 + 1) } as usize;
+    if got != n {
+        return Err(ERROR_MOD_NOT_FOUND);
+    }
+    let path = &bytes.get()[..n];
+    let units = winpath::utf16_len(path);
+    let mut out = Scratch::<u16>::new(units + 2).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+    let o = out.get_mut();
+    o[0] = b'C' as u16;
+    o[1] = b':' as u16;
+    let wrote = winpath::utf16_from_utf8(path, &mut o[2..]);
+    Ok((out, wrote + 2))
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetModuleFileNameA(_module: Handle, into: *mut u8, room: u32) -> u32 {
+pub unsafe extern "win64" fn GetModuleFileNameW(module: Handle, into: *mut u16, room: u32) -> u32 {
     if into.is_null() {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    module_answer(own_path(), room, |i, u| unsafe {
-        into.add(i).write(if u == 0 { 0 } else { winpath::ansi_from_wide(u).unwrap_or(b'?') })
-    })
+    match module_file(module) {
+        Ok((path, n)) => module_answer(&path.get()[..n], room, |i, u| unsafe { into.add(i).write_unaligned(u) }),
+        Err(e) => fail(e, 0),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetModuleFileNameA(module: Handle, into: *mut u8, room: u32) -> u32 {
+    if into.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    match module_file(module) {
+        Ok((path, n)) => module_answer(&path.get()[..n], room, |i, u| unsafe {
+            into.add(i).write(if u == 0 { 0 } else { winpath::ansi_from_wide(u).unwrap_or(b'?') })
+        }),
+        Err(e) => fail(e, 0),
+    }
 }
 
 // ---- finding files ---------------------------------------------------

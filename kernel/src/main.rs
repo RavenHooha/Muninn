@@ -7836,6 +7836,11 @@ fn what_a_unity_player_imports() {
         return;
     }
     let line = if vfs::on_internal(|_, _| ()).is_some() { "APITEST.EXE" } else { "APITEST.EXE nowrite" };
+    // What a file named CONOUT$ holds, if there is one - a stick that ran
+    // the game before the console was opened by name has a 53-byte one,
+    // which is left alone. The program's write through CONOUT$ must
+    // neither make one nor add to it.
+    let conout_before = vfs::read("CONOUT$").map(|b| b.len());
     let Some(slot) = (unsafe { user::spawn_process(PROGRAM, line) }) else {
         check::record(NAME, false, "it would not start");
         return;
@@ -7851,6 +7856,13 @@ fn what_a_unity_player_imports() {
     let status = thread::status(slot);
     let said = serial::log_text().contains("apitest: all ") && serial::log_text().contains(" checks passed");
     serial_println!("  it ended with {:#x}", status);
+    // CONOUT$ is the console: the line written through it is on the
+    // console, and no file of that name was made or grown.
+    let conout_after = vfs::read("CONOUT$").map(|b| b.len());
+    check::record("CreateFile(\"CONOUT$\") opens the console, not a file of that name",
+                  serial::log_text().contains("handles: this line was written through CONOUT$")
+                      && conout_after == conout_before,
+                  "the line written through it reached the console, and the volume has no new or longer CONOUT$");
     if status == 0 && said {
         check::record(NAME, true,
                       "times, versions, locale, lists, once, timers, windows, DPI and keys answered; \

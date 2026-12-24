@@ -29,8 +29,10 @@
 //! the value is accepted and kept, and every waiting thread may take a
 //! packet.
 //!
-//! Handles are the slot with a mark in the high byte and a generation
-//! beside it, like the other objects this library keeps for itself.
+//! A handle is a place in a table of handles, under a mark, naming a
+//! port's slot; a port counts its handles and closes with the last of
+//! them, so a duplicate closed leaves the original working. (The handle
+//! was the slot and a generation, one number per port.)
 
 use super::*;
 use core::sync::atomic::AtomicU64;
@@ -59,7 +61,6 @@ struct Packet {
 struct Port {
     /// 0 free, 1 open, 2 closed and waiting for its waiters to leave.
     state: AtomicU32,
-    generation: AtomicU32,
     lock: AtomicU32,
     /// Bumped on every post and on close; waiters sleep on it.
     posted: AtomicU32,
@@ -72,12 +73,13 @@ struct Port {
     capacity: AtomicU32,
     head: AtomicU32,
     count: AtomicU32,
+    /// Handles open on it.
+    refs: AtomicU32,
 }
 
 static PORT_TABLE: [Port; PORTS] = [const {
     Port {
         state: AtomicU32::new(0),
-        generation: AtomicU32::new(0),
         lock: AtomicU32::new(0),
         posted: AtomicU32::new(0),
         waiters: AtomicU32::new(0),
@@ -86,8 +88,24 @@ static PORT_TABLE: [Port; PORTS] = [const {
         capacity: AtomicU32::new(0),
         head: AtomicU32::new(0),
         count: AtomicU32::new(0),
+        refs: AtomicU32::new(0),
     }
 }; PORTS];
+
+/// Handles open on ports at once.
+const PORT_HANDLES: usize = 256;
+
+/// By handle: the port's slot plus one, 0 for a free place.
+static PORT_HANDLE_TABLE: [AtomicU32; PORT_HANDLES] = [const { AtomicU32::new(0) }; PORT_HANDLES];
+
+fn new_port_handle(slot: usize) -> Handle {
+    for (i, h) in PORT_HANDLE_TABLE.iter().enumerate() {
+        if h.compare_exchange(0, slot as u32 + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            return (PORT_MARK | i) as Handle;
+        }
+    }
+    core::ptr::null_mut()
+}
 
 /// A handle's association: which port and key, its completion modes, or
 /// a thread-pool I/O object it completes to instead (threadpool.rs).
@@ -130,27 +148,41 @@ fn now_ms() -> u64 {
     (unsafe { call(SYS_UPTIME, 0, 0, 0) }) / (clock_hz() / 1000).max(1)
 }
 
-/// The slot a port handle names, if it is a live one.
+/// The slot a port handle names, if it is an open handle on a live port.
 fn port_of(handle: Handle) -> Option<(usize, &'static Port)> {
     let h = handle as usize;
     if h & 0xFF00_0000 != PORT_MARK {
         return None;
     }
-    let i = h & 0xFF;
-    let generation = ((h >> 8) & 0xFFFF) as u32;
+    let i = PORT_HANDLE_TABLE.get(h & 0x00FF_FFFF)?.load(Ordering::Acquire).checked_sub(1)? as usize;
     let p = PORT_TABLE.get(i)?;
-    (p.state.load(Ordering::Acquire) == 1 && p.generation.load(Ordering::Acquire) & 0xFFFF == generation)
-        .then_some((i, p))
+    (p.state.load(Ordering::Acquire) == 1).then_some((i, p))
 }
 
 pub fn is_port(handle: Handle) -> bool {
     (handle as usize) & 0xFF00_0000 == PORT_MARK
 }
 
+/// Whether a handle is an open one on a port.
+pub fn is_open(handle: Handle) -> bool {
+    port_of(handle).is_some()
+}
+
+/// `DuplicateHandle` for a port: one more handle on it.
+pub fn duplicate(handle: Handle) -> Result<Handle, u32> {
+    let (i, p) = port_of(handle).ok_or(ERROR_INVALID_HANDLE)?;
+    p.refs.fetch_add(1, Ordering::AcqRel);
+    let h = new_port_handle(i);
+    if h.is_null() {
+        p.refs.fetch_sub(1, Ordering::AcqRel);
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    Ok(h)
+}
+
 fn new_port(concurrency: u32) -> Handle {
     for (i, p) in PORT_TABLE.iter().enumerate() {
         if p.state.compare_exchange(0, 3, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            let generation = p.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
             p.head.store(0, Ordering::Relaxed);
             p.count.store(0, Ordering::Relaxed);
             p.capacity.store(0, Ordering::Relaxed);
@@ -160,8 +192,14 @@ fn new_port(concurrency: u32) -> Handle {
             // number is kept and reported, not enforced (see the top).
             let n = if concurrency == 0 { processors() } else { concurrency };
             p.concurrency.store(n, Ordering::Relaxed);
+            p.refs.store(1, Ordering::Relaxed);
+            let h = new_port_handle(i);
+            if h.is_null() {
+                p.state.store(0, Ordering::Release);
+                break;
+            }
             p.state.store(1, Ordering::Release);
-            return (PORT_MARK | ((generation as usize & 0xFFFF) << 8) | i) as Handle;
+            return h;
         }
     }
     set_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -280,10 +318,19 @@ pub fn close(handle: Handle) -> Option<i32> {
     if !is_port(handle) {
         return None;
     }
-    let Some((i, p)) = port_of(handle) else {
-        set_error(ERROR_INVALID_HANDLE);
-        return Some(0);
+    let place = PORT_HANDLE_TABLE.get((handle as usize) & 0x00FF_FFFF);
+    let i = match place.map(|p| p.swap(0, Ordering::AcqRel)) {
+        Some(s) if s != 0 => s as usize - 1,
+        _ => {
+            set_error(ERROR_INVALID_HANDLE);
+            return Some(0);
+        }
     };
+    let p = &PORT_TABLE[i];
+    // Another handle still open on it: only this one goes.
+    if p.refs.fetch_sub(1, Ordering::AcqRel) > 1 {
+        return Some(1);
+    }
     take(&p.lock);
     p.state.store(2, Ordering::Release);
     p.posted.fetch_add(1, Ordering::AcqRel);
@@ -335,6 +382,7 @@ pub fn forget(handle: Handle) {
 #[unsafe(no_mangle)]
 pub extern "win64" fn muninn_iocp_forget(handle: Handle) {
     forget(handle);
+    crate::handles::forget_flags(handle);
 }
 
 /// The link for a handle, made if `make`. Called with `LINK_LOCK` held.
@@ -352,6 +400,29 @@ fn link(handle: Handle, make: bool) -> Option<&'static Link> {
     l.pool_io.store(0, Ordering::Relaxed);
     l.handle.store(handle as u64, Ordering::Release);
     Some(l)
+}
+
+/// A duplicate's association is its original's: the port and key, the
+/// completion modes, a thread-pool I/O object. Windows keeps them on the
+/// file, which both handles name; here they are kept by handle, so the
+/// duplicate is given a copy.
+pub fn copy_link(from: Handle, to: Handle) {
+    take(&LINK_LOCK);
+    if let Some(l) = link(from, false) {
+        let (port, modes, key, pool) = (
+            l.port.load(Ordering::Relaxed),
+            l.modes.load(Ordering::Relaxed),
+            l.key.load(Ordering::Relaxed),
+            l.pool_io.load(Ordering::Relaxed),
+        );
+        if let Some(n) = link(to, true) {
+            n.key.store(key, Ordering::Relaxed);
+            n.modes.store(modes, Ordering::Relaxed);
+            n.pool_io.store(pool, Ordering::Relaxed);
+            n.port.store(port, Ordering::Release);
+        }
+    }
+    give(&LINK_LOCK);
 }
 
 /// Binds a handle to a thread-pool I/O object, for `CreateThreadpoolIo`.

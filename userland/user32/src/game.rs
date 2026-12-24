@@ -14,6 +14,7 @@ unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
     fn OpenThread(access: u32, inherit: i32, id: u32) -> Handle;
     fn GetExitCodeThread(thread: Handle, code: *mut u32) -> i32;
+    fn CloseHandle(handle: Handle) -> i32;
     fn WaitForMultipleObjectsEx(count: u32, handles: *const Handle, all: i32, ms: u32, alertable: i32) -> u32;
     fn SleepEx(ms: u32, alertable: i32) -> u32;
     fn GetTickCount() -> u32;
@@ -133,7 +134,13 @@ pub unsafe extern "win64" fn PostThreadMessageW(thread: u32, message: u32, wpara
         }
         let h = OpenThread(0x0040, 0, thread);
         let mut code = 0u32;
-        if thread == 0 || h.is_null() || GetExitCodeThread(h, &mut code) == 0 || code != STILL_ACTIVE {
+        let alive = thread != 0 && !h.is_null() && GetExitCodeThread(h, &mut code) != 0 && code == STILL_ACTIVE;
+        // A handle is a place in kernel32's table now, not the thread's
+        // number, and one opened only to ask is closed again.
+        if !h.is_null() {
+            CloseHandle(h);
+        }
+        if !alive {
             fail(ERROR_INVALID_THREAD_ID);
             return 0;
         }

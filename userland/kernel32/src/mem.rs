@@ -767,6 +767,43 @@ pub fn close_mapping(handle: Handle) -> Option<i32> {
     Some(1)
 }
 
+const SYS_CLONE: u64 = 34;
+
+/// Whether a mapping's handle is open in this process - made here, or
+/// inherited from the parent, which only the kernel's table knows.
+pub fn mapping_open(handle: Handle) -> bool {
+    let h = handle as usize;
+    h & 0xFF00_0000 == MAPPING_MARK && unsafe { call(SYS_CLONE, (h & 0x00FF_FFFF) as u64, 2, 0) } == 0
+}
+
+/// `DuplicateHandle` for a mapping: a second handle in the kernel's table
+/// on the same region, with what this library knows of the first - and
+/// a writable file mapping's way back to its file of its own, so closing
+/// either handle leaves the other able to write back.
+pub fn duplicate_mapping(handle: Handle) -> Result<Handle, u32> {
+    let index = (handle as usize) & 0x00FF_FFFF;
+    let made = unsafe { call(SYS_CLONE, index as u64, 1, 0) };
+    if made == REFUSED {
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    let made = made as usize;
+    if made == 0 || made >= MAX_MAPPINGS {
+        unsafe { call(SYS_UNSHARE, made as u64, 0, 0) };
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    let mut m = if index < MAX_MAPPINGS { with_mappings(|t| t[index]) } else { NO_MAPPING };
+    if m.handle != 0 {
+        let own = unsafe { call(crate::files::SYS_FCTL, m.handle, 3, 0) };
+        if crate::files::refusal(own).is_some() {
+            unsafe { call(SYS_UNSHARE, made as u64, 0, 0) };
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        m.handle = own;
+    }
+    with_mappings(|t| t[made] = m);
+    Ok((MAPPING_MARK | made) as Handle)
+}
+
 const FILE_MAP_COPY: u32 = 0x01;
 const FILE_MAP_WRITE: u32 = 0x02;
 const FILE_MAP_READ: u32 = 0x04;

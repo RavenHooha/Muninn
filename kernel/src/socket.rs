@@ -30,6 +30,11 @@ pub struct Socket {
     pub peer: [u8; 4],
     pub peer_port: u16,
     pub connected: bool,
+    /// Which of its handle numbers are open, one bit each: bit 0 is the
+    /// number it was made with, and `DuplicateHandle` adds others. The
+    /// socket closes with the last of them, not the first - a duplicate
+    /// closed independently of its original is what makes it one.
+    pub handles: [u64; 4],
 }
 
 impl Socket {
@@ -43,6 +48,7 @@ impl Socket {
             peer: [0; 4],
             peer_port: 0,
             connected: false,
+            handles: [0; 4],
         }
     }
 }
@@ -56,14 +62,20 @@ fn whose() -> u64 {
 }
 
 /// Whether a handle names a socket, and which.
+///
+/// A handle is the mark, which of the socket's handle numbers it is in
+/// bits 8-15, and the slot in the low byte - so every handle on one
+/// socket shares its low byte, which is what ws2_32 keeps its own state
+/// for a socket by.
 pub fn slot(handle: u64) -> Option<usize> {
     if handle & 0xFFFF_0000 != SOCKET_MARK {
         return None;
     }
-    let which = (handle & 0xFFFF) as usize;
+    let which = (handle & 0xFF) as usize;
+    let number = ((handle >> 8) & 0xFF) as usize;
     let table = TABLE.lock();
     let s = table.get(which)?;
-    if s.used && s.owner == whose() {
+    if s.used && s.owner == whose() && s.handles[number / 64] & 1 << (number % 64) != 0 {
         Some(which)
     } else {
         None
@@ -74,6 +86,36 @@ pub fn handle_of(which: usize) -> u64 {
     SOCKET_MARK | which as u64
 }
 
+/// Another handle on the socket a handle names, closed independently of
+/// it. None for a handle that names none of the caller's sockets, or a
+/// socket with all 256 of its numbers open.
+pub fn duplicate(handle: u64) -> Option<u64> {
+    let which = slot(handle)?;
+    let mut table = TABLE.lock();
+    let s = table.get_mut(which)?;
+    let number = (0..256).find(|n| s.handles[n / 64] & 1 << (n % 64) == 0)?;
+    s.handles[number / 64] |= 1 << (number % 64);
+    Some(SOCKET_MARK | (number as u64) << 8 | which as u64)
+}
+
+/// Closes one handle on a socket, and the socket with the last of them.
+/// None for a handle that names none of the caller's sockets; otherwise
+/// whether the socket itself closed.
+pub fn close_handle(handle: u64) -> Option<bool> {
+    let which = slot(handle)?;
+    let number = ((handle >> 8) & 0xFF) as usize;
+    let last = {
+        let mut table = TABLE.lock();
+        let s = table.get_mut(which)?;
+        s.handles[number / 64] &= !(1 << (number % 64));
+        s.handles == [0; 4]
+    };
+    if last {
+        close(which);
+    }
+    Some(last)
+}
+
 /// A new socket, of one kind or the other.
 pub fn open(stream: bool) -> Option<usize> {
     let mut table = TABLE.lock();
@@ -82,6 +124,7 @@ pub fn open(stream: bool) -> Option<usize> {
         used: true,
         owner: whose(),
         stream,
+        handles: [1, 0, 0, 0],
         ..Socket::empty()
     };
     Some(which)

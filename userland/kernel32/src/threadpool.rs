@@ -227,6 +227,9 @@ fn start_worker(p: *mut Pool) -> bool {
         pool_release(p);
         return false;
     }
+    // Nothing waits on a worker by its handle, which is a place in a
+    // table and would otherwise be held for good.
+    crate::CloseHandle(h);
     true
 }
 
@@ -989,6 +992,8 @@ fn ensure_watcher() {
         };
         if h.is_null() {
             WATCHER.store(0, Ordering::Release);
+        } else {
+            crate::CloseHandle(h);
         }
     }
 }

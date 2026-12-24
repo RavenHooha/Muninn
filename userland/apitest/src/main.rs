@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 mod appmodel;
 mod game;
 mod dbghelp;
+mod handles;
 mod k32;
 mod libs;
 mod net;
@@ -185,6 +186,7 @@ macro_rules! w {
 pub extern "win64" fn start() -> ! {
     say(b"apitest: what a Unity player imports\n");
     k32::run();
+    handles::run();
     libs::run();
     user32::run();
     nls::run();

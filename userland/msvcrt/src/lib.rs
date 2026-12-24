@@ -4127,9 +4127,12 @@ pub unsafe extern "C" fn _spawnve(
             return -1;
         }
 
+        // The thread's handle is nobody's to keep; kernel32's handles are
+        // places in a table now, and one left open is held for good.
+        CloseHandle(info.thread);
         // P_WAIT is zero and means "wait and give me the exit code".
-        // Everything else means "do not wait and give me a handle",
-        // which is the same number here because a handle is the slot.
+        // Everything else means "do not wait and give me a handle" - the
+        // process's, which the caller closes (or `_cwait`s on).
         const P_WAIT: i32 = 0;
         if mode != P_WAIT {
             return info.process as isize;
@@ -4137,6 +4140,7 @@ pub unsafe extern "C" fn _spawnve(
         WaitForSingleObject(info.process, 0xFFFF_FFFF);
         let mut code = 0u32;
         GetExitCodeProcess(info.process, &mut code);
+        CloseHandle(info.process);
         code as isize
     }
 }

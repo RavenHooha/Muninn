@@ -610,8 +610,14 @@ pub unsafe extern "win64" fn WakeAllConditionVariable(cv: *mut u64) {
 // `WaitForSingleObject`. There is no handle table in the kernel for
 // them, and none is needed: they are words of this process's memory and
 // nothing outside the process can name them. So they live in a fixed
-// table here, and the handle is the slot with a mark in its high byte -
-// the same scheme the file mappings and directory searches use.
+// table here, and a handle is a place in a second table, of handles,
+// which names a slot in the first - with a mark in its high byte.
+//
+// The handle was the slot itself, so a name opened twice gave the same
+// number twice and a duplicate was the original: closing either took
+// the other's handle with it (MISTAKES.md, 2026-12-24). Now each handle
+// is its own place, and an object counts its handles and goes with the
+// last.
 //
 // Each slot's `state` is the word waiters sleep on:
 //   an event      - 1 set, 0 not;
@@ -671,20 +677,55 @@ static OBJECTS: [Object; SYNC_SLOTS] = [const {
     }
 }; SYNC_SLOTS];
 
-/// Whether a handle names one of these, for `CloseHandle` and the waits.
+/// Handles open at once, on any of the objects.
+const SYNC_HANDLES: usize = 4096;
+
+/// By handle: the object's slot plus one, 0 for a free place.
+static HANDLES: [AtomicU32; SYNC_HANDLES] = [const { AtomicU32::new(0) }; SYNC_HANDLES];
+
+/// Whether a handle has this mark, for `CloseHandle` and the waits.
 pub fn is_sync_handle(handle: Handle) -> bool {
     (handle as usize) & 0xFF00_0000 == SYNC_MARK
 }
 
-fn object(handle: Handle) -> Option<&'static Object> {
+/// The slot an open handle names.
+fn slot_of(handle: Handle) -> Option<usize> {
     if !is_sync_handle(handle) {
         return None;
     }
-    let o = OBJECTS.get((handle as usize) & 0x00FF_FFFF)?;
+    let slot = HANDLES.get((handle as usize) & 0x00FF_FFFF)?.load(Ordering::Acquire);
+    (slot != 0).then(|| slot as usize - 1)
+}
+
+fn object(handle: Handle) -> Option<&'static Object> {
+    let o = OBJECTS.get(slot_of(handle)?)?;
     match o.kind.load(Ordering::Acquire) {
         KIND_FREE | KIND_CLAIMED => None,
         _ => Some(o),
     }
+}
+
+/// Whether a handle is an open one on one of these.
+pub fn is_open(handle: Handle) -> bool {
+    object(handle).is_some()
+}
+
+/// A new handle on a slot whose count already includes it. Null when
+/// every place is taken.
+fn new_handle(slot: usize) -> Handle {
+    for (i, h) in HANDLES.iter().enumerate() {
+        if h.compare_exchange(0, slot as u32 + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            return (SYNC_MARK | i) as Handle;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// `DuplicateHandle` for one of these: one more handle on the object.
+pub fn duplicate(handle: Handle) -> Result<Handle, u32> {
+    let slot = slot_of(handle).filter(|_| object(handle).is_some()).ok_or(ERROR_INVALID_HANDLE)?;
+    let h = reopen(slot);
+    if h.is_null() { Err(ERROR_NOT_ENOUGH_MEMORY) } else { Ok(h) }
 }
 
 fn make(kind: u32, state: u32, extra: u32, owner: u32) -> Handle {
@@ -702,33 +743,40 @@ fn make(kind: u32, state: u32, extra: u32, owner: u32) -> Handle {
             o.apc_routine.store(0, Ordering::Relaxed);
             o.apc_thread.store(0, Ordering::Relaxed);
             o.kind.store(kind, Ordering::Release);
-            return (SYNC_MARK | i) as Handle;
+            let h = new_handle(i);
+            if h.is_null() {
+                o.kind.store(KIND_FREE, Ordering::Release);
+                break;
+            }
+            return h;
         }
     }
     set_error(ERROR_NOT_ENOUGH_MEMORY);
     core::ptr::null_mut()
 }
 
-/// `CloseHandle` for one of these. A thread still waiting on it keeps
-/// waiting on a slot that may be reused - which on Windows is equally
-/// the program's bug, since closing a handle another thread is waiting
-/// on is undefined there too.
+/// `CloseHandle` for one of these: the handle goes, and the object with
+/// its last handle. A thread still waiting on an object whose last handle
+/// is closed keeps waiting on a slot that may be reused - which on
+/// Windows is equally the program's bug, since closing a handle another
+/// thread is waiting on is undefined there too.
 pub fn close(handle: Handle) -> i32 {
-    match object(handle) {
-        Some(o) => {
-            if o.refs.fetch_sub(1, Ordering::AcqRel) <= 1 {
-                // A closed timer fires no more routines.
-                set_timer_routine(o, 0, 0);
-                forget_name((handle as usize) & 0x00FF_FFFF);
-                o.kind.store(KIND_FREE, Ordering::Release);
-            }
-            1
-        }
-        None => {
+    let place = HANDLES.get((handle as usize) & 0x00FF_FFFF).filter(|_| is_sync_handle(handle));
+    let slot = match place.map(|p| p.swap(0, Ordering::AcqRel)) {
+        Some(s) if s != 0 => s as usize - 1,
+        _ => {
             set_error(ERROR_INVALID_HANDLE);
-            0
+            return 0;
         }
+    };
+    let o = &OBJECTS[slot];
+    if o.refs.fetch_sub(1, Ordering::AcqRel) <= 1 {
+        // A closed timer fires no more routines.
+        set_timer_routine(o, 0, 0);
+        forget_name(slot);
+        o.kind.store(KIND_FREE, Ordering::Release);
     }
+    1
 }
 
 /// Tries to take one object without waiting: consumes an auto-reset
@@ -801,12 +849,29 @@ fn release_mutex(o: &Object) {
     wake(o.state.as_ptr() as *const c_void);
 }
 
-/// Whether a thread or process handle has finished. Anything that is
-/// neither - null, a file - counts as signalled, as it always did here.
+/// Whether a thread or process handle has finished. The pseudo-handles
+/// for this thread and this process never have - the caller is running -
+/// so a wait on one is a wait for its timeout, as on Windows; it returned
+/// at once. Anything else a wait was allowed (`waitable`) - a file, a
+/// pipe, the console, null as this library's standard input - counts as
+/// signalled, as it always did here.
 fn thread_finished(handle: Handle) -> bool {
     match crate::thread_of(handle) {
         Some(which) => (unsafe { call(SYS_JOINED, which, 0, 0) }) != 0,
-        None => true,
+        None => !matches!(handle as isize, -1 | -2),
+    }
+}
+
+/// Whether a wait may be given a handle: one that is open, of any kind,
+/// or a pseudo-handle, or null (this library's number for standard
+/// input). A closed handle, or a number that was never one, is
+/// WAIT_FAILED with ERROR_INVALID_HANDLE - a closed thread handle used to
+/// count as a finished thread, and a closed event as nothing at all.
+fn waitable(handle: Handle) -> bool {
+    match handle as isize {
+        -1 | -2 | 0 => true,
+        _ if is_sync_handle(handle) => object(handle).is_some(),
+        _ => crate::handles::kind_of(handle).is_some(),
     }
 }
 
@@ -861,6 +926,11 @@ fn nap_on(handle: Handle, alertable: bool) {
         None if is_sync_handle(handle) => unsafe {
             call(SYS_YIELD, 0, 0, 0);
         },
+        // "Me", which will not finish while it waits: a millisecond's
+        // sleep rather than a spin until the timeout.
+        None if matches!(handle as isize, -1 | -2) => unsafe {
+            call(SYS_REST, 1, 1, 0);
+        },
         None => match crate::thread_of(handle) {
             Some(which) => unsafe {
                 call(SYS_REST, 0, which, 0);
@@ -907,7 +977,7 @@ pub unsafe fn wait_for(
     }
     let list = unsafe { core::slice::from_raw_parts(handles, count as usize) };
     for &h in list {
-        if is_sync_handle(h) && object(h).is_none() {
+        if !waitable(h) {
             set_error(ERROR_INVALID_HANDLE);
             return WAIT_FAILED;
         }
@@ -1255,10 +1325,16 @@ fn is_semaphore(kind: u32) -> bool { kind == KIND_SEMAPHORE }
 fn is_mutex(kind: u32) -> bool { kind == KIND_MUTEX }
 fn is_timer(kind: u32) -> bool { matches!(kind, KIND_TIMER_MANUAL | KIND_TIMER_AUTO) }
 
-/// Another handle to an existing object: one more reference.
+/// Another handle to an existing object, of its own: one more reference.
+/// Null, with ERROR_NOT_ENOUGH_MEMORY, when no place is free.
 fn reopen(slot: usize) -> Handle {
     OBJECTS[slot].refs.fetch_add(1, Ordering::AcqRel);
-    (SYNC_MARK | slot) as Handle
+    let h = new_handle(slot);
+    if h.is_null() {
+        OBJECTS[slot].refs.fetch_sub(1, Ordering::AcqRel);
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    h
 }
 
 /// Makes an object, or with a name already in use hands back the one
@@ -1280,9 +1356,16 @@ fn named(name: *const u16, kind_ok: fn(u32) -> bool, make_one: impl FnOnce() -> 
     if let Some(i) = find_name(key) {
         let slot = NAME_TABLE[i].slot.load(Ordering::Relaxed) as usize - 1;
         let kind = OBJECTS[slot].kind.load(Ordering::Acquire);
-        let h = if kind_ok(kind) { reopen(slot) } else { core::ptr::null_mut() };
+        if !kind_ok(kind) {
+            unlock_names();
+            set_error(ERROR_INVALID_HANDLE);
+            return core::ptr::null_mut();
+        }
+        let h = reopen(slot);
         unlock_names();
-        set_error(if h.is_null() { ERROR_INVALID_HANDLE } else { ERROR_ALREADY_EXISTS });
+        if !h.is_null() {
+            set_error(ERROR_ALREADY_EXISTS);
+        }
         return h;
     }
     let h = make_one();
@@ -1292,7 +1375,7 @@ fn named(name: *const u16, kind_ok: fn(u32) -> bool, make_one: impl FnOnce() -> 
                 let e = &NAME_TABLE[i];
                 unsafe { (&mut *e.text.get())[..key.len()].copy_from_slice(key) };
                 e.len.store(key.len() as u32, Ordering::Relaxed);
-                e.slot.store(((h as usize) & 0x00FF_FFFF) as u32 + 1, Ordering::Relaxed);
+                e.slot.store(slot_of(h).map_or(0, |s| s as u32 + 1), Ordering::Relaxed);
             }
             None => {
                 // No room for the name: the object would exist without
