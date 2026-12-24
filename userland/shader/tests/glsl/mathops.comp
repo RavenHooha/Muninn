@@ -1,0 +1,23 @@
+#version 450
+// The GLSL.std.450 functions and the bit op Monsters & Memories' shaders
+// reached first (2026-12-24): sin, cos, tan, exp, log, radians, degrees,
+// and bitfieldReverse. The workgroup size comes by specialization id, so
+// the module carries OpExecutionModeId LocalSizeId.
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer Io {
+    float x[8];
+    uint u;
+    float f[8];
+    uint r;
+} io;
+void main() {
+    float a = io.x[gl_LocalInvocationID.x & 7u];
+    io.f[0] = sin(a);
+    io.f[1] = cos(a);
+    io.f[2] = tan(a);
+    io.f[3] = exp(a);
+    io.f[4] = log(a);
+    io.f[5] = radians(a);
+    io.f[6] = degrees(a);
+    io.r = bitfieldReverse(io.u);
+}

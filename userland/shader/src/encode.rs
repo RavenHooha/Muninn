@@ -344,6 +344,8 @@ pub enum Op {
     MemBar { scope: Scope },
     /// POPC: the set bits of `src`.
     PopC { dst: u8, src: Src },
+    /// The bits of a register in reverse order.
+    BRev { dst: u8, src: Src },
     /// CCTL on every global line the SM caches: `op` 4 IVALL (drop
     /// them, to see other threads' stores) or 7 WBALL (write them back).
     CCtl { op: u8 },
@@ -1005,6 +1007,10 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
         Op::PopC { dst, src } => {
             alu(&mut e, 0x109, Some(dst), None, Some(src), None);
             e.bit(63, false);
+        }
+        // NAK OpBRev: 0x101, the source in the second slot as POPC's is.
+        Op::BRev { dst, src } => {
+            alu(&mut e, 0x101, Some(dst), None, Some(src), None);
         }
         // NAK OpCCtl, global: 0x98f, the address RZ at 31:24 with no
         // offset (63:32), the op at 90:87 (IVALL 4, WBALL 7).

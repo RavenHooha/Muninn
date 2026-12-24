@@ -107,6 +107,7 @@ pub mod op {
     pub const MEMORY_MODEL: u16 = 14;
     pub const ENTRY_POINT: u16 = 15;
     pub const EXECUTION_MODE: u16 = 16;
+    pub const EXECUTION_MODE_ID: u16 = 331;
     pub const CAPABILITY: u16 = 17;
     pub const TYPE_VOID: u16 = 19;
     pub const TYPE_BOOL: u16 = 20;
@@ -235,6 +236,14 @@ const DECORATION_BLOCK: u32 = 2;
 const DECORATION_BUFFER_BLOCK: u32 = 3;
 const MODE_LOCAL_SIZE: u32 = 17;
 const MODE_LOCAL_SIZE_ID: u32 = 38;
+const MODE_SUBGROUPS_PER_WORKGROUP_ID: u32 = 37;
+const MODE_LOCAL_SIZE_HINT_ID: u32 = 39;
+/// SPV_KHR_float_controls2: the fast-math flags a type's operations get
+/// when they carry none of their own - `(target type, flags constant)`.
+const MODE_FP_FAST_MATH_DEFAULT: u32 = 6028;
+/// The three relaxations "exact" here means not taking: NotNaN, NotInf,
+/// NSZ (FPFastMathMode bits 0, 1, 2).
+const FAST_MATH_RELAXED: u32 = 0x7;
 const BUILTIN_WORKGROUP_SIZE: u32 = 25;
 const DECORATION_ROW_MAJOR: u32 = 4;
 const DECORATION_ARRAY_STRIDE: u32 = 6;
@@ -298,6 +307,7 @@ pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, S
         local_size: [1, 1, 1],
     };
     let mut local_size_id: Option<[Id; 3]> = None;
+    let mut fast_math_defaults: Vec<Id> = Vec::new();
     // Constants the reader makes itself (the zero parts of a null
     // composite, the parts of a folded vector) take ids past the
     // module's bound, where no id of its own can be.
@@ -345,6 +355,18 @@ pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, S
                     local_size_id = Some([w[3], w[4], w[5]]);
                 }
             }
+            // The same, with operands that are ids. The workgroup size
+            // by id is the one LocalSizeId above already takes; a
+            // fast-math default is settled once its constant is known;
+            // the hints change nothing compiled here. Any other mode is
+            // refused by name rather than passed over, since a mode can
+            // change what the code means.
+            op::EXECUTION_MODE_ID => match w.get(2).copied() {
+                Some(MODE_LOCAL_SIZE_ID) if w.len() >= 6 => local_size_id = Some([w[3], w[4], w[5]]),
+                Some(MODE_FP_FAST_MATH_DEFAULT) if w.len() >= 5 => fast_math_defaults.push(w[4]),
+                Some(MODE_LOCAL_SIZE_HINT_ID) | Some(MODE_SUBGROUPS_PER_WORKGROUP_ID) => {}
+                other => return Err(format!("execution mode {:?} by id is not read yet", other)),
+            },
             op::TYPE_ARRAY => { m.types.insert(w[1], Type::Array { element: w[2], length: w[3] }); }
             op::TYPE_RUNTIME_ARRAY => { m.types.insert(w[1], Type::RuntimeArray { element: w[2] }); }
             op::TYPE_STRUCT => { m.types.insert(w[1], Type::Struct { members: w[2..].to_vec() }); }
@@ -438,6 +460,15 @@ pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, S
     m.body = m.functions.get(&m.entry).cloned().ok_or("no body for the entry point")?;
     // The workgroup size by id is known once every constant is (and
     // specialized); a WorkgroupSize constant wins over either mode.
+    // A fast-math default that does not allow all three of NotNaN,
+    // NotInf and NSZ asks for what SignedZeroInfNanPreserve does: the
+    // compiler is to keep signed zeros, infinities and NaNs. Unknown
+    // (not a constant) is taken the careful way.
+    for id in &fast_math_defaults {
+        if m.constants.get(id).map_or(true, |f| f & FAST_MATH_RELAXED != FAST_MATH_RELAXED) {
+            m.exact = true;
+        }
+    }
     if let Some(ids) = local_size_id {
         for (k, id) in ids.iter().enumerate() {
             m.local_size[k] = *m.constants.get(id).ok_or("a LocalSizeId that is not a constant")?;

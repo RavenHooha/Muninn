@@ -171,6 +171,7 @@ enum Ir {
     IMadWide { dst: [V; 2], a: V, b: Val, c: [V; 2] },
     /// The set bits of a value (POPC).
     PopC { dst: V, src: V },
+    BRev { dst: V, src: V },
     /// A surface instruction (compile/image.rs): a load, store or atomic
     /// on the texel at `coord` of the surface whose header index is
     /// `handle` - results into `dst`, data from `data` (CAS: comparand,
@@ -1063,6 +1064,13 @@ impl Lower<'_> {
     /// component by component.
     fn ext_inst(&mut self, inst: u32, args: &[Vec<Val>]) -> Result<Vec<Val>, String> {
         const FABS: u32 = 4;
+        const RADIANS: u32 = 11;
+        const DEGREES: u32 = 12;
+        const SIN: u32 = 13;
+        const COS: u32 = 14;
+        const TAN: u32 = 15;
+        const EXP: u32 = 27;
+        const LOG: u32 = 28;
         const EXP2: u32 = 29;
         const LOG2: u32 = 30;
         const SQRT: u32 = 31;
@@ -1150,6 +1158,34 @@ impl Lower<'_> {
                 SQRT => self.mufu(MuFu::Sqrt, x),
                 EXP2 => self.mufu(MuFu::Exp2, x),
                 LOG2 => self.mufu(MuFu::Log2, x),
+                // MUFU.SIN and MUFU.COS take the angle in turns, not
+                // radians: since Volta they compute sin(2 pi x), and the
+                // range reduction older parts did with RRO is the
+                // multiply by 1/(2 pi) here (NIR's fsin_normalized_2_pi,
+                // which NAK lowers sin and cos to on SM70 and later).
+                SIN | COS => {
+                    let turns = self.mul(x, Val::Imm((0.5 * core::f32::consts::FRAC_1_PI).to_bits()));
+                    self.mufu(if inst == SIN { MuFu::Sin } else { MuFu::Cos }, turns)
+                }
+                // sin over cos, as GLSL defines it.
+                TAN => {
+                    let turns = self.mul(x, Val::Imm((0.5 * core::f32::consts::FRAC_1_PI).to_bits()));
+                    let s = self.mufu(MuFu::Sin, turns);
+                    let c = self.mufu(MuFu::Cos, turns);
+                    let r = self.mufu(MuFu::Rcp, c);
+                    self.mul(s, r)
+                }
+                // e^x as 2^(x log2 e), and ln x as log2(x) ln 2.
+                EXP => {
+                    let t = self.mul(x, Val::Imm(core::f32::consts::LOG2_E.to_bits()));
+                    self.mufu(MuFu::Exp2, t)
+                }
+                LOG => {
+                    let l = self.mufu(MuFu::Log2, x);
+                    self.mul(l, Val::Imm(core::f32::consts::LN_2.to_bits()))
+                }
+                RADIANS => self.mul(x, Val::Imm((core::f32::consts::PI / 180.0).to_bits())),
+                DEGREES => self.mul(x, Val::Imm((180.0 / core::f32::consts::PI).to_bits())),
                 FABS => match x {
                     Val::Imm(bits) => Val::Imm(bits & 0x7fff_ffff),
                     x => self.min_max(x, neg(x), true),
@@ -2089,6 +2125,23 @@ impl Lower<'_> {
                     let terms: Vec<(Val, Val)> = a.iter().copied().zip(b.iter().copied()).collect();
                     let r = self.sum_of_products(&terms)?;
                     self.set_values(w[2], vec![r]);
+                }
+                // Each component's bits in the other order: BREV.
+                204 => {
+                    let a = self.get(w[3])?;
+                    let mut out = Vec::new();
+                    for x in a {
+                        out.push(match x {
+                            Val::Imm(k) => Val::Imm(k.reverse_bits()),
+                            x => {
+                                let src = self.int_reg(x);
+                                let d = self.value();
+                                self.ir.push(Ir::BRev { dst: d, src });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.set_values(w[2], out);
                 }
                 // The set bits of each component: POPC.
                 205 => {
@@ -3630,7 +3683,7 @@ fn uses(ir: &Ir) -> Vec<V> {
             v.extend(c.iter().copied());
             v
         }
-        Ir::PopC { src, .. } => vec![*src],
+        Ir::PopC { src, .. } | Ir::BRev { src, .. } => vec![*src],
         Ir::Su { coord, data, handle, .. } => {
             let mut v = vals(coord);
             v.extend(vals(data));
@@ -3654,7 +3707,7 @@ fn defs(ir: &Ir) -> Vec<V> {
         Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
         | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
         Ir::Ldg { dst, .. } | Ir::Lds { dst, .. } => dst.clone(),
-        Ir::AtomG { dst, .. } | Ir::AtomS { dst, .. } | Ir::S2R { dst, .. } | Ir::PopC { dst, .. } => vec![*dst],
+        Ir::AtomG { dst, .. } | Ir::AtomS { dst, .. } | Ir::S2R { dst, .. } | Ir::PopC { dst, .. } | Ir::BRev { dst, .. } => vec![*dst],
         Ir::Su { dst, .. } => dst.clone(),
         Ir::IMadWide { dst, .. } => dst.to_vec(),
         Ir::Stg { .. } | Ir::Sts { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. } => vec![],
@@ -3870,7 +3923,7 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
             val(b);
             for x in c.iter_mut() { *x = f(*x) }
         }
-        Ir::PopC { src, .. } => *src = f(*src),
+        Ir::PopC { src, .. } | Ir::BRev { src, .. } => *src = f(*src),
         Ir::Su { coord, data, handle, .. } => {
             for c in coord { val(c) }
             for d in data { val(d) }
@@ -4566,6 +4619,13 @@ impl Alloc {
                     self.reg.insert(*dst, r);
                     self.out.push(Op::PopC { dst: r, src: s });
                 }
+                Ir::BRev { dst, src } => {
+                    let s = Src::R(self.reg[src]);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::BRev { dst: r, src: s });
+                }
                 Ir::Out { vals } => {
                     // A parallel copy into the output registers.
                     let targets: Vec<u8> = vals.iter().map(|x| x.0).collect();
@@ -4630,7 +4690,7 @@ fn class(op: &Op) -> Class {
         | Op::AtomS { .. } | Op::Bar | Op::CCtl { .. } => Class::Agu,
         Op::S2R { .. } | Op::MemBar { .. } => Class::Decoupled,
         // POPC: variable latency (NAK: BRev, Flo, PopC are not fixed).
-        Op::PopC { .. } => Class::Decoupled,
+        Op::PopC { .. } | Op::BRev { .. } => Class::Decoupled,
         // NAK's sm80 table: SuLd, SuSt and SuAtom are Decoupled, as
         // the texture instructions are.
         Op::Su { .. } => Class::Decoupled,
@@ -4734,7 +4794,7 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             (one(*dst), s)
         }
         Op::S2R { dst, .. } => (vec![*dst], vec![]),
-        Op::PopC { dst, src } => (vec![*dst], r(src)),
+        Op::PopC { dst, src } | Op::BRev { dst, src } => (vec![*dst], r(src)),
         Op::Bar | Op::MemBar { .. } | Op::CCtl { .. } => (vec![], vec![]),
         Op::Su { op, dst, coord, data, handle, dim } => {
             let mut s: Vec<u8> = (*coord..*coord + dim.coords()).collect();

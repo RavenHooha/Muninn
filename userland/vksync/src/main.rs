@@ -996,6 +996,12 @@ unsafe fn indirect_draws(g: &Gpu, t: &Target) -> bool {
         vkCmdDrawIndexedIndirect(cmd, args, 192, 1, 20);
         vkCmdDrawIndirect(cmd, args, 256, 1, 16);
         vkCmdDrawIndirect(cmd, args, 512, 1, 16);
+        // A direct draw with a first vertex and a first instance -
+        // column 6 (first vertex 48), row 5 - which no other case here
+        // has: on the card (2026-12-24) every non-indexed indirect draw,
+        // each with a first vertex past 0, drew nothing where it should,
+        // while the indexed one (a vertex offset, no first vertex) did.
+        vkCmdDraw(cmd, 6, 1, 48, 5);
         vkCmdEndRendering(cmd);
         right &= g.run(cmd);
         right &= want(b"the arguments the compute shader wrote (first vertex 56)", 56, a.add(130).read_volatile() as u64);
@@ -1010,7 +1016,21 @@ unsafe fn indirect_draws(g: &Gpu, t: &Target) -> bool {
         right &= want_cell(b"indexed, first index 3, vertex offset 40:", t, 5, 3, Some(0));
         right &= want_cell(b"zero instances:", t, 6, 4, None);
         right &= want_cell(b"arguments written by the card:", t, 7, 6, Some(0));
+        right &= want_cell(b"a direct draw, first vertex 48, first instance 5:", t, 6, 5, Some(0));
         right &= want_cell(b"nothing drew here:", t, 0, 7, None);
+        // Column 0 is where each of the draws above would land if the
+        // card's vertex ID did not count the first vertex: reported, not
+        // judged, so a wrong answer above says where it went.
+        for row in 0..7u32 {
+            let (r, g) = cell(t, 0, row);
+            say(b"    column 0, row ");
+            number(row as u64);
+            say(b" (where a draw lands if its first vertex is not counted): red ");
+            number(r as u64);
+            say(b" green ");
+            number(g as u64);
+            say(b"\n");
+        }
     }
     right
 }
