@@ -321,6 +321,22 @@ impl Recorder<'_> {
     /// texture caches dropped once per command buffer (see the top).
     pub fn draw(&mut self, t: &Draw<'_>) {
         use draw::*;
+        self.draw_state(t);
+        let (s, out) = (&mut *self.shadow, &mut *self.out);
+        let control = t.draw_topology | INSTANCE_ITERATE;
+        match &t.index {
+            Some(ix) => s.always(out, SET_DRAW_CONTROL_A, &[control, t.instances.0, ix.first, ix.count]),
+            None => {
+                s.always(out, SET_DRAW_CONTROL_A, &[control, t.instances.0]);
+                s.always(out, DRAW_VERTEX_ARRAY_BEGIN_END_A, &[t.first_vertex, t.vertex_count]);
+            }
+        }
+    }
+
+    /// Everything a draw sends but its trigger: what an indirect draw
+    /// sends before the fragment that carries its arguments.
+    pub fn draw_state(&mut self, t: &Draw<'_>) {
+        use draw::*;
         let s = &mut *self.shadow;
         let out = &mut *self.out;
         s.object(out, t.class_engine);
@@ -465,15 +481,39 @@ impl Recorder<'_> {
         }
         s.set(out, SET_PRIMITIVE_TOPOLOGY, &[t.topology]);
         s.emitting = 0;
+    }
 
-        // ---- the draw --------------------------------------------------
-        let control = t.draw_topology | INSTANCE_ITERATE;
-        match &t.index {
-            Some(ix) => s.always(out, SET_DRAW_CONTROL_A, &[control, t.instances.0, ix.first, ix.count]),
-            None => {
-                s.always(out, SET_DRAW_CONTROL_A, &[control, t.instances.0]);
-                s.always(out, DRAW_VERTEX_ARRAY_BEGIN_END_A, &[t.first_vertex, t.vertex_count]);
+    /// Words for subchannel 0 that are not state the shadow can track -
+    /// reports, counters, an event's release - sent as they are: a
+    /// SET_OBJECT through the shadow's own, every other method marked
+    /// unknown (a report's address or a counter's enable is no longer
+    /// what the shadow held). Headers must be incrementing (SEC_OP 1) or
+    /// increment-once (5), all on subchannel 0.
+    pub fn raw(&mut self, words: &[u32]) {
+        let (s, out) = (&mut *self.shadow, &mut *self.out);
+        let mut i = 0;
+        while i < words.len() {
+            let h = words[i];
+            let (op, count, sub, method) = (h >> 29, ((h >> 16) & 0x1fff) as usize, (h >> 13) & 7, (h & 0xfff) << 2);
+            assert!(sub == GR_SUBCHANNEL && (op == 1 || op == 5) && i + count < words.len() + 1);
+            let data = &words[i + 1..i + 1 + count];
+            if method == SET_OBJECT && op == 1 && count == 1 {
+                s.object(out, data[0]);
+            } else if op == 1 {
+                s.always(out, method, data);
+            } else {
+                s.always_once(out, method, data);
             }
+            i += 1 + count;
+        }
+    }
+
+    /// Methods something outside the shadow has written - an indirect
+    /// draw's fragment, fetched from memory the copy engine patched: their
+    /// values are no longer known.
+    pub fn forget(&mut self, methods: &[(u32, usize)]) {
+        for &(m, n) in methods {
+            self.shadow.unknown(m, n);
         }
     }
 
@@ -539,6 +579,13 @@ impl Recorder<'_> {
     /// draw has its own), the binding only when it changed.
     pub fn draw_params(&mut self, class_engine: u32, va: u64, data: &[u32; 3]) {
         self.push_constants(class_engine, va, 0, data);
+        let (s, out) = (&mut *self.shadow, &mut *self.out);
+        s.bind_cbuf(out, draw::VERTEX_BINDING, draw::DRAW_PARAMS_SLOT, Some((va, 256)));
+    }
+
+    /// The draw parameters' constant buffer bound for the vertex stage,
+    /// without loading it: an indirect draw's fragment loads it.
+    pub fn bind_draw_params(&mut self, va: u64) {
         let (s, out) = (&mut *self.shadow, &mut *self.out);
         s.bind_cbuf(out, draw::VERTEX_BINDING, draw::DRAW_PARAMS_SLOT, Some((va, 256)));
     }

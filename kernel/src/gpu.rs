@@ -622,26 +622,19 @@ fn firmware_down(fw: &mut crate::commands::Firmware, slot: usize, reached: u8, c
 /// Put entries on the ring - an optional pushbuffer, then the kernel's
 /// fence release into the channel's fence page - and ring the doorbell.
 /// The caller has checked there is room. Returns the fence.
-fn ring(ch: &mut Channel, card: &crate::nvidia::Card, user: Option<(u64, u32)>) -> u32 {
+fn ring(ch: &mut Channel, card: &crate::nvidia::Card, user: &[Segment]) -> u32 {
     let seq = ch.submitted.wrapping_add(1);
     let slot_at = KPUSH_AT + (seq % KPUSH_SLOTS) as usize * KPUSH_SLOT;
     let slot_va = CHANNEL_VA + slot_at as u64;
-    let mut entries: [(u64, u32); 2] = [(0, 0); 2];
-    let mut n = 0;
     unsafe {
-        if let Some(e) = user {
-            entries[n] = e;
-            n += 1;
-        }
         let mut release = gpfifo::release(FENCE_VA, seq);
         release[5] |= RELEASE_WFI;
         for (i, w) in release.iter().enumerate() {
             core::ptr::write_volatile(ch.word(slot_at + i * 4), *w);
         }
-        entries[n] = (slot_va, release.len() as u32);
-        n += 1;
-        for &(va, count) in &entries[..n] {
-            let (lo, hi) = gpfifo::entry(va, count);
+        let fence_entry = Segment { gpu: slot_va, words: release.len() as u32, wait: false };
+        for e in user.iter().chain(core::iter::once(&fence_entry)) {
+            let (lo, hi) = if e.wait { gpfifo::entry_wait(e.gpu, e.words) } else { gpfifo::entry(e.gpu, e.words) };
             let at = RING_AT + ch.put as usize * 8;
             core::ptr::write_volatile(ch.word(at), lo);
             core::ptr::write_volatile(ch.word(at + 4), hi);
@@ -657,8 +650,25 @@ fn ring(ch: &mut Channel, card: &crate::nvidia::Card, user: Option<(u64, u32)>) 
     seq
 }
 
-fn room(ch: &Channel) -> bool {
-    (ch.put + RING_ENTRIES - ch.gp_get()) % RING_ENTRIES + 3 < RING_ENTRIES
+/// One pushbuffer segment of a submission: where, how many words, and
+/// whether the card may fetch it only once everything before it has
+/// been processed (GP_ENTRY1_SYNC_WAIT) - for words the work before it
+/// writes, such as the arguments of an indirect draw.
+#[derive(Clone, Copy)]
+pub struct Segment {
+    pub gpu: u64,
+    pub words: u32,
+    pub wait: bool,
+}
+
+/// The most segments one submission may name: the ring's 32 entries,
+/// less the fence's and room to tell full from empty, with a margin.
+pub const MAX_SEGMENTS: usize = 24;
+
+/// Whether `entries` more fit on the ring with one to spare: a ring
+/// whose put reached its get would read as empty.
+fn room(ch: &Channel, entries: u32) -> bool {
+    (ch.put + RING_ENTRIES - ch.gp_get()) % RING_ENTRIES + entries + 1 < RING_ENTRIES
 }
 
 /// The channel's TLB told its tables changed, through the kernel's own
@@ -1609,16 +1619,34 @@ pub fn unalias(owner: u64, gpu: u64) -> Result<(), Refusal> {
 /// with the kernel's fence after it. No pushbuffer (`words` 0) is just
 /// the fence. Returns the fence's number.
 pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
+    if words == 0 {
+        return submit_segments(owner, &[]);
+    }
+    submit_segments(owner, &[Segment { gpu, words, wait: false }])
+}
+
+/// Several segments of pushbuffer on `owner`'s ring, in order, then the
+/// kernel's fence: one submission, one fence number. Each segment must
+/// lie inside memory the channel has - the same check a single segment
+/// always had, so a segment that points into a buffer rather than a
+/// pushbuffer gives the program nothing it could not already write into
+/// a pushbuffer of its own. A segment's `wait` asks the card to fetch it
+/// only after everything before it has been processed.
+pub fn submit_segments(owner: u64, segments: &[Segment]) -> Result<u32, Refusal> {
+    if segments.len() > MAX_SEGMENTS {
+        return Err(Refusal::Range);
+    }
     let card = crate::commands::desktop_card().ok_or(Refusal::NoCard)?;
     let began = crate::time::cycles();
     crate::commands::listen();
+    let entries = segments.len() as u32 + 1;
     let mut all = loop {
         let mut all = crate::thread::hold(&CHANNELS);
         let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
         if let Some(lost) = notice_loss(ch) {
             return Err(Refusal::Lost(lost.exception));
         }
-        if room(ch) {
+        if room(ch, entries) {
             break all;
         }
         drop(all);
@@ -1633,15 +1661,15 @@ pub fn submit(owner: u64, gpu: u64, words: u32) -> Result<u32, Refusal> {
     if let Some(lost) = notice_loss(ch) {
         return Err(Refusal::Lost(lost.exception));
     }
-    if words != 0 {
-        let end = gpu.checked_add(words as u64 * 4).ok_or(Refusal::Range)?;
-        if words >= 1 << 21
-            || !ch.memory.iter().any(|m| gpu >= m.gpu && end <= m.gpu + m.bytes())
+    for s in segments {
+        let end = s.gpu.checked_add(s.words as u64 * 4).ok_or(Refusal::Range)?;
+        if s.words == 0 || s.words >= 1 << 21
+            || !ch.memory.iter().any(|m| s.gpu >= m.gpu && end <= m.gpu + m.bytes())
         {
             return Err(Refusal::Range);
         }
     }
-    Ok(ring(ch, &card, (words != 0).then_some((gpu, words))))
+    Ok(ring(ch, &card, segments))
 }
 
 /// A window's swapchain into `owner`'s channel: (card address of image

@@ -41,7 +41,8 @@
 //! writing the packed value.
 
 use crate::descriptor::{uniform_buffer, DescriptorSet};
-use crate::device::{card_memory, Buffer, Device, State, COPY_AT, DRAW_AT, PUSH_AT, REPORT_AT, ZERO_AT};
+use crate::device::{card_memory, Buffer, Device, Piece, State, COPY_AT, DRAW_AT, PUSH_AT, REPORT_AT, ZERO_AT};
+use crate::query::{Event, QueryPool, QueryType, EVENT_RESET, EVENT_SET};
 use crate::image::{Image, ImageView, POOL_ENTRIES, SAMPLER_ENTRIES};
 use crate::instance::Callbacks;
 use crate::pipeline::{AnyPipeline, ComputePipeline, DepthStencil, Pipeline, PipelineLayout, COMPUTE_SLOTS};
@@ -54,6 +55,7 @@ use core::sync::atomic::Ordering::Relaxed;
 use nvpush::depth::{self as zdepth, Side, Targets, Zeta};
 use nvpush::image::Dim;
 use nvpush::gpfifo::{draw, ClearTarget};
+use nvpush::report;
 use nvpush::state::{Recorder, Shadow};
 
 pub struct CommandPool {
@@ -157,6 +159,13 @@ pub struct CommandBuffer {
     /// use, kept (and forgotten) across vkBeginCommandBuffer for its room.
     shadow: Option<Box<Shadow>>,
     state: State,
+    /// Segments of card memory the card fetches between the words, as
+    /// (word index, card address, words): indirect draws' fragments
+    /// (see `draw_indirect`). The index is always at a mark.
+    inserts: Vec<(usize, u64, u32)>,
+    /// The 64-bit count of compute invocations of the pipeline
+    /// statistics query active now, if it asks for that statistic.
+    stats_cs: Option<u64>,
 }
 
 /// What a pass renders into.
@@ -192,6 +201,7 @@ impl CommandBuffer {
             },
             uploads: Uploads::default(), dispatched: false,
             shadow: None, state: unsafe { (*device).state },
+            inserts: Vec::new(), stats_cs: None,
         }
     }
 
@@ -226,17 +236,37 @@ impl CommandBuffer {
         self.marks.push(self.words.len());
     }
 
-    /// The recorded words, command by command: the pieces a submission
-    /// may be cut between.
-    pub fn pieces<'a>(&'a self, out: &mut Vec<&'a [u32]>) {
+    /// A segment the card fetches here, after the words so far.
+    fn fetch(&mut self, gpu: u64, words: u32) {
+        self.mark();
+        self.inserts.push((self.words.len(), gpu, words));
+    }
+
+    /// The recorded words, command by command - the pieces a submission
+    /// may be cut between - with each fetched segment where it was
+    /// recorded.
+    pub fn pieces<'a>(&'a self, out: &mut Vec<Piece<'a>>) {
+        let mut next = 0;
+        let mut inserts = |at: usize, out: &mut Vec<Piece<'a>>| {
+            while let Some(&(w, gpu, n)) = self.inserts.get(next) {
+                if w > at {
+                    break;
+                }
+                out.push(Piece::Fetch(gpu, n));
+                next += 1;
+            }
+        };
         let mut at = 0;
+        inserts(0, out);
         for &m in &self.marks {
-            out.push(&self.words[at..m]);
+            out.push(Piece::Words(&self.words[at..m]));
             at = m;
+            inserts(at, out);
         }
         if at < self.words.len() {
-            out.push(&self.words[at..]);
+            out.push(Piece::Words(&self.words[at..]));
         }
+        inserts(usize::MAX, out);
     }
 }
 
@@ -300,15 +330,17 @@ pub unsafe extern "system" fn vkBeginCommandBuffer(
             // between this command buffer and the last.
             let mut words = core::mem::take(&mut b.words);
             let mut marks = core::mem::take(&mut b.marks);
+            let mut inserts = core::mem::take(&mut b.inserts);
             let mut shadow = b.shadow.take();
             let mut uploads = core::mem::take(&mut b.uploads);
             words.clear();
             marks.clear();
+            inserts.clear();
             uploads.rewind();
             if let Some(s) = &mut shadow {
                 s.forget();
             }
-            *b = CommandBuffer { words, marks, shadow, uploads, ..CommandBuffer::new(b.device) };
+            *b = CommandBuffer { words, marks, inserts, shadow, uploads, ..CommandBuffer::new(b.device) };
             vk::Result::SUCCESS
         }
         None => vk::Result::ERROR_INITIALIZATION_FAILED,
@@ -335,6 +367,8 @@ pub unsafe extern "system" fn vkResetCommandBuffer(
     if let Some(b) = unsafe { buffer(cb) } {
         b.words.clear();
         b.marks.clear();
+        b.inserts.clear();
+        b.stats_cs = None;
         b.uploads.rewind();
         if let Some(s) = &mut b.shadow {
             s.forget();
@@ -1098,10 +1132,20 @@ pub unsafe extern "system" fn vkCmdSetStencilReference(cb: vk::CommandBuffer, wh
 
 // ---- drawing ---------------------------------------------------------------
 
+/// An indirect draw's arguments: the card address of the first
+/// Vk*IndirectCommand, how many draws, the bytes from one to the next.
+#[derive(Clone, Copy)]
+struct Indirect {
+    va: u64,
+    count: u32,
+    stride: u32,
+}
+
 /// One draw, everything it needs from the pipeline and the command
-/// buffer written out with it.
+/// buffer written out with it - or, with `indirect`, everything but the
+/// arguments, which the card reads from the program's buffer.
 fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, instances: (u32, u32),
-               index: Option<(u32, u32, i32)>) {
+               index: Option<(u32, u32, i32)>, indirect: Option<Indirect>) {
     let (Some(pass), Some(pipeline)) = (b.pass, unsafe { b.pipeline.as_ref() }) else {
         log!("vulkan: a draw outside rendering, or with no pipeline bound");
         return;
@@ -1212,10 +1256,15 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
             null_buffers: b.null_buffers,
         }),
     };
+    if let Some(ind) = indirect {
+        draw_indirect(b, &d, pipeline.draw_params, ind);
+        dev.draws.fetch_add(ind.count as u64, Relaxed);
+        return;
+    }
     // The draw parameters, for a vertex shader that reads them: the
     // base vertex (the first vertex, or the indexed draw's vertex
-    // offset), the base instance, and the draw index (0: no draw here
-    // is one of several from an indirect buffer).
+    // offset), the base instance, and the draw index (0: a direct draw
+    // is never one of several).
     if pipeline.draw_params {
         let base_vertex = match &d.index { Some(i) => i.base_vertex as u32, None => first_vertex };
         let data = [base_vertex, instances.1, 0];
@@ -1314,7 +1363,7 @@ pub unsafe extern "system" fn vkCmdDraw(
 ) {
     if let Some(b) = unsafe { buffer(cb) } {
         if vertex_count > 0 && instances > 0 {
-            record_draw(b, first_vertex, vertex_count, (instances, first_instance), None);
+            record_draw(b, first_vertex, vertex_count, (instances, first_instance), None, None);
         }
     }
 }
@@ -1326,8 +1375,107 @@ pub unsafe extern "system" fn vkCmdDrawIndexed(
 ) {
     if let Some(b) = unsafe { buffer(cb) } {
         if index_count > 0 && instances > 0 {
-            record_draw(b, 0, 0, (instances, first_instance), Some((first_index, index_count, vertex_offset)));
+            record_draw(b, 0, 0, (instances, first_instance), Some((first_index, index_count, vertex_offset)), None);
         }
+    }
+}
+
+/// The draws of an indirect draw, after the state they share: each a copy
+/// of `report::indirect_fragment` in the command buffer's upload memory,
+/// whose argument words the copy engine fills from the program's buffer -
+/// one copy per run of arguments for all the draws at once, a line a
+/// draw - and which the card then fetches as a segment of its own, with
+/// SYNC_WAIT, so only after the copies are done. The 3D engine is idle
+/// before the copies (as before any copy here), so arguments written by
+/// draws before - behind the barrier Vulkan asks for - are there to read.
+/// It is NVK's indirect draw with the copy engine and the method
+/// processor where NVK has its MME: the arguments become methods by being
+/// fetched as a pushbuffer.
+fn draw_indirect(b: &mut CommandBuffer, d: &draw::Draw<'_>, params: bool, ind: Indirect) {
+    let dev = unsafe { &*b.device };
+    let (ce, word) = (dev.ce, dev.scratch.1 + COPY_AT);
+    let params_va = params.then_some(dev.scratch.1 + DRAW_AT);
+    if b.shadowed() {
+        let mut r = b.recorder();
+        r.draw_state(d);
+        if let Some(va) = params_va {
+            r.bind_draw_params(va);
+        }
+        let missed = core::mem::take(&mut r.shadow.violations);
+        if missed > 0 {
+            log!("vulkan: STATE CHECK - a skipped state group would have sent {missed} runs at an indirect draw");
+            dev.violations.fetch_add(missed as u64, Relaxed);
+        }
+        b.mark();
+    } else {
+        let mut w = draw::draw_stream_state(d);
+        if let Some(va) = params_va {
+            use nvpush::gpfifo::{header, GR_SUBCHANNEL};
+            w.extend_from_slice(&[header(draw::SET_CONSTANT_BUFFER_SELECTOR_A, 3, GR_SUBCHANNEL), 256,
+                                  (va >> 32) as u32, va as u32,
+                                  header(draw::BIND_GROUP_CONSTANT_BUFFER + draw::VERTEX_BINDING * draw::BIND_GROUP_STRIDE,
+                                         1, GR_SUBCHANNEL),
+                                  1 | (draw::DRAW_PARAMS_SLOT << 4)]);
+        }
+        b.emit(&w);
+    }
+    let control = d.draw_topology | draw::INSTANCE_ITERATE;
+    let frag = report::indirect_fragment(d.index.is_some(), control, params_va);
+    let per = frag.words.len();
+    // As many draws a fragment as fit in an upload chunk.
+    let batch = ((Uploads::CHUNK as usize / 4) / per).max(1) as u32;
+    let mut first = 0u32;
+    while first < ind.count {
+        let n = batch.min(ind.count - first);
+        let Some((cpu, gpu)) = b.uploads.take(n as u64 * per as u64 * 4) else {
+            log!("vulkan: no card memory for an indirect draw's fragment - {} draws dropped", ind.count - first);
+            break;
+        };
+        for i in 0..n {
+            let at = cpu + i as u64 * per as u64 * 4;
+            for (k, w) in frag.words.iter().enumerate() {
+                let w = if Some(k) == frag.index_word { first + i } else { *w };
+                unsafe { core::ptr::write_volatile((at as *mut u32).add(k), w) };
+            }
+        }
+        wait_for_idle(b);
+        let src = ind.va + first as u64 * ind.stride as u64;
+        let mut w = Vec::with_capacity(8 + 17 * frag.patches.len());
+        w.extend_from_slice(&nvpush::gpfifo::release(word, 0));
+        for (k, &(offset, bytes, at)) in frag.patches.iter().enumerate() {
+            w.extend_from_slice(&nvpush::gpfifo::ce_copy_rect(
+                ce, src + offset as u64, ind.stride.max(bytes), gpu + at as u64 * 4, per as u32 * 4, bytes, n,
+                word, k as u32 + 1));
+        }
+        w.extend_from_slice(&nvpush::gpfifo::acquire(word, frag.patches.len() as u32));
+        b.emit(&w);
+        b.fetch(gpu, n * per as u32);
+        first += n;
+    }
+    if b.shadowed() {
+        b.recorder().forget(&report::fragment_methods(params));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdDrawIndirect(
+    cb: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count: u32, stride: u32,
+) {
+    let (Some(b), Some(buf)) = (unsafe { buffer(cb) }, unsafe { object::<_, Buffer>(buf) }) else { return };
+    if count > 0 && buf.gpu != 0 {
+        let stride = if count > 1 { stride } else { 16 };
+        record_draw(b, 0, 0, (1, 0), None, Some(Indirect { va: buf.gpu + offset, count, stride }));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdDrawIndexedIndirect(
+    cb: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count: u32, stride: u32,
+) {
+    let (Some(b), Some(buf)) = (unsafe { buffer(cb) }, unsafe { object::<_, Buffer>(buf) }) else { return };
+    if count > 0 && buf.gpu != 0 {
+        let stride = if count > 1 { stride } else { 20 };
+        record_draw(b, 0, 0, (1, 0), Some((0, 0, 0)), Some(Indirect { va: buf.gpu + offset, count, stride }));
     }
 }
 
@@ -1528,7 +1676,18 @@ pub unsafe extern "system" fn vkCmdBindDescriptorSets2KHR(
 /// written into the command buffer's upload memory, and the launch.
 /// Slot 0 is that buffer, 1-4 the sets, 5-7 the first three uniform
 /// buffers; a null uniform buffer is bound to zeros.
-fn record_dispatch(b: &mut CommandBuffer, groups: [u32; 3]) {
+///
+/// `indirect`: the card address of a VkDispatchIndirectCommand. The
+/// group counts are then the copy engine's to write, from that buffer,
+/// into the QMD's CTA_RASTER_WIDTH, HEIGHT and DEPTH (words 12 to 14,
+/// each its own word; Vulkan's maxComputeWorkGroupCount of 65535 keeps a
+/// count inside the 16 bits HEIGHT and DEPTH have, so a whole word copied
+/// writes the zeros above them the QMD already holds) and into the
+/// constant buffer's group counts, before the launch: the compute engine
+/// reads the QMD when the launch reaches it, which is after the copies
+/// (the queue waits for them), as NVK's indirect dispatch writes the same
+/// words with an inline transfer from the buffer.
+fn record_dispatch(b: &mut CommandBuffer, groups: [u32; 3], indirect: Option<u64>) {
     let Some(p) = (unsafe { b.compute.pipeline.as_ref() }) else {
         log!("vulkan: a dispatch with no compute pipeline bound");
         return;
@@ -1569,6 +1728,29 @@ fn record_dispatch(b: &mut CommandBuffer, groups: [u32; 3]) {
     for (k, w) in qmd.iter().enumerate() {
         unsafe { core::ptr::write_volatile((qmd_at.0 as *mut u32).add(k), *w) };
     }
+    if let Some(va) = indirect {
+        wait_for_idle(b);
+        let word = dev.scratch.1 + COPY_AT;
+        let mut w = Vec::with_capacity(48);
+        w.extend_from_slice(&nvpush::gpfifo::release(word, 0));
+        w.extend_from_slice(&nvpush::gpfifo::ce_copy_rect(dev.ce, va, 12, qmd_at.1 + 48, 12, 12, 1, word, 1));
+        w.extend_from_slice(&nvpush::gpfifo::ce_copy_rect(dev.ce, va, 12, root.1 + 256, 12, 12, 1, word, 2));
+        w.extend_from_slice(&nvpush::gpfifo::acquire(word, 2));
+        b.emit(&w);
+    }
+    // Compute invocations for a pipeline statistics query: the groups
+    // times the workgroup, added on the card in stream order. An
+    // indirect dispatch's groups are not known here.
+    if let Some(at) = b.stats_cs {
+        if indirect.is_some() {
+            once(Once::IndirectInvocations, "vulkan: an indirect dispatch inside a pipeline statistics query - \
+                                             its compute invocations are not counted");
+        } else {
+            let n = groups.iter().map(|g| *g as u64).product::<u64>()
+                * p.info.local_size.iter().map(|l| *l as u64).product::<u64>();
+            b.emit(&report::host_add_u64(at, n));
+        }
+    }
     let pools = Some((dev.tic.mem.1, POOL_ENTRIES - 1, dev.tsc.mem.1, SAMPLER_ENTRIES - 1));
     b.emit(&nvpush::gpfifo::compute::launch(dev.compute, qmd_at.1, pools));
     b.dispatched = true;
@@ -1577,7 +1759,15 @@ fn record_dispatch(b: &mut CommandBuffer, groups: [u32; 3]) {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdDispatch(cb: vk::CommandBuffer, x: u32, y: u32, z: u32) {
     if let Some(b) = unsafe { buffer(cb) } {
-        record_dispatch(b, [x, y, z]);
+        record_dispatch(b, [x, y, z], None);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdDispatchIndirect(cb: vk::CommandBuffer, buf: vk::Buffer, offset: u64) {
+    let (Some(b), Some(buf)) = (unsafe { buffer(cb) }, unsafe { object::<_, Buffer>(buf) }) else { return };
+    if buf.gpu != 0 {
+        record_dispatch(b, [1, 1, 1], Some(buf.gpu + offset));
     }
 }
 
@@ -1592,7 +1782,7 @@ pub unsafe extern "system" fn vkCmdDispatchBase(
         return;
     }
     if let Some(b) = unsafe { buffer(cb) } {
-        record_dispatch(b, [x, y, z]);
+        record_dispatch(b, [x, y, z], None);
     }
 }
 
@@ -1742,21 +1932,7 @@ pub unsafe extern "system" fn vkCmdFillBuffer(
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let Some(buf) = (unsafe { object::<_, Buffer>(dst) }) else { return };
     let size = if size == vk::WHOLE_SIZE { buf.size.saturating_sub(offset) & !3 } else { size };
-    let at = buf.gpu + offset;
-    let dev = unsafe { &*b.device };
-    let (ce, word) = (dev.ce, dev.scratch.1 + COPY_AT);
-    let (rows, rest) = (size / ROW, size % ROW);
-    for (start, words, lines) in [(0, (ROW / 4) as u32, rows as u32), (rows * ROW, (rest / 4) as u32, 1)] {
-        if words == 0 || lines == 0 {
-            continue;
-        }
-        let mut w = Vec::with_capacity(36);
-        w.extend_from_slice(&nvpush::gpfifo::release(word, 0));
-        w.extend_from_slice(&nvpush::gpfifo::ce_fill_rect(ce, at + start, ROW as u32, words, lines,
-                                                          data, word, 1));
-        w.extend_from_slice(&nvpush::gpfifo::acquire(word, 1));
-        b.emit(&w);
-    }
+    fill_words(b, buf.gpu + offset, size, data);
 }
 
 fn region1(r: &vk::BufferImageCopy2<'_>) -> vk::BufferImageCopy {
@@ -1994,4 +2170,374 @@ pub unsafe extern "system" fn vkCmdPipelineBarrier(
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdPipelineBarrier2(cb: vk::CommandBuffer, _info: *const vk::DependencyInfo<'_>) {
     barrier(cb);
+}
+
+// ---- events --------------------------------------------------------------------
+
+/// The pipeline location a release for `stages` waits for (`plan`).
+fn location(stages: vk::PipelineStageFlags2) -> u32 {
+    crate::plan::location(stages)
+}
+
+/// Whether grids this command buffer launched must be done before a
+/// release for `stages`: copies need nothing - every copy here is waited
+/// for where it is recorded.
+fn compute_first(b: &CommandBuffer, stages: vk::PipelineStageFlags2) -> bool {
+    b.dispatched && crate::plan::compute_first(stages)
+}
+
+/// Words for subchannel 0 that the shadow does not track (reports,
+/// counters), through it when it is in use.
+fn gr_words(b: &mut CommandBuffer, words: &[u32]) {
+    if b.shadowed() {
+        b.recorder().raw(words);
+        b.mark();
+    } else {
+        b.emit(words);
+    }
+}
+
+/// An event set or reset by the card: once the work before it has got
+/// past the stages named, `value` is released at the event's word by
+/// the 3D engine - after the grids before it are done too, when compute
+/// is among the stages - with the shader stores flushed first when the
+/// barriers say what was written is to be seen (`flush`), as NVK's
+/// vkCmdSetEvent2 does with nvk_cmd_flush_wait_dep.
+fn event_release(b: &mut CommandBuffer, e: vk::Event, value: u32, stages: vk::PipelineStageFlags2, flush: bool) {
+    let Some(event) = (unsafe { object::<_, Event>(e) }) else { return };
+    let dev = unsafe { &*b.device };
+    if compute_first(b, stages) {
+        b.emit(&nvpush::gpfifo::compute::barrier(dev.compute));
+    }
+    if flush {
+        use nvpush::gpfifo::{header, GR_SUBCHANNEL, SET_OBJECT};
+        gr_words(b, &[header(SET_OBJECT, 1, GR_SUBCHANNEL), dev.gr,
+                      header(draw::INVALIDATE_SHADER_CACHES, 1, GR_SUBCHANNEL), draw::FLUSH_SHADER_DATA]);
+    }
+    gr_words(b, &report::release_at(dev.gr, event.gpu, value, location(stages)));
+}
+
+/// Whether an access mask names writes the SMs may hold: NVK flushes
+/// shader data for storage and transfer writes (nvk_barrier_flushes_waits).
+fn writes_to_flush(access: vk::AccessFlags2) -> bool {
+    use vk::AccessFlags2 as A;
+    access.intersects(A::SHADER_WRITE | A::SHADER_STORAGE_WRITE | A::MEMORY_WRITE | A::TRANSFER_WRITE)
+}
+
+/// Every source stage and whether any source access needs a flush, over
+/// a dependency's barriers.
+fn sources(dep: &vk::DependencyInfo<'_>) -> (vk::PipelineStageFlags2, bool) {
+    let mut stages = vk::PipelineStageFlags2::empty();
+    let mut flush = false;
+    for m in unsafe { slice(dep.p_memory_barriers, dep.memory_barrier_count) } {
+        stages |= m.src_stage_mask;
+        flush |= writes_to_flush(m.src_access_mask);
+    }
+    for m in unsafe { slice(dep.p_buffer_memory_barriers, dep.buffer_memory_barrier_count) } {
+        stages |= m.src_stage_mask;
+        flush |= writes_to_flush(m.src_access_mask);
+    }
+    for m in unsafe { slice(dep.p_image_memory_barriers, dep.image_memory_barrier_count) } {
+        stages |= m.src_stage_mask;
+        flush |= writes_to_flush(m.src_access_mask);
+    }
+    (stages, flush)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdSetEvent(cb: vk::CommandBuffer, e: vk::Event, stages: vk::PipelineStageFlags) {
+    if let Some(b) = unsafe { buffer(cb) } {
+        event_release(b, e, EVENT_SET, vk::PipelineStageFlags2::from_raw(stages.as_raw() as u64), false);
+    }
+}
+
+/// Synchronization 2's set - DXVK's, for Direct3D's EVENT query: a
+/// memory barrier from ALL_COMMANDS with no access, so the release waits
+/// for everything and flushes nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdSetEvent2(cb: vk::CommandBuffer, e: vk::Event, dep: *const vk::DependencyInfo<'_>) {
+    let (Some(b), Some(dep)) = (unsafe { buffer(cb) }, unsafe { dep.as_ref() }) else { return };
+    let (stages, flush) = sources(dep);
+    event_release(b, e, EVENT_SET, stages, flush);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdResetEvent(cb: vk::CommandBuffer, e: vk::Event, stages: vk::PipelineStageFlags) {
+    if let Some(b) = unsafe { buffer(cb) } {
+        event_release(b, e, EVENT_RESET, vk::PipelineStageFlags2::from_raw(stages.as_raw() as u64), false);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdResetEvent2(cb: vk::CommandBuffer, e: vk::Event, stages: vk::PipelineStageFlags2) {
+    if let Some(b) = unsafe { buffer(cb) } {
+        event_release(b, e, EVENT_RESET, stages, false);
+    }
+}
+
+/// A wait on the card: for each event, the channel's method processor
+/// stops at a semaphore acquire until the event's word holds SET -
+/// nothing after it is sent to any engine before then, whoever sets it,
+/// the card or the host - and the channel may be switched out while it
+/// waits. Then the barrier every vkCmdPipelineBarrier is here (`barrier`:
+/// the grids and the 3D engine's stores flushed, every cache dropped),
+/// which is stronger than any destination scope a wait can name.
+fn wait_events(b: &mut CommandBuffer, events: &[vk::Event]) {
+    for e in events {
+        if let Some(event) = unsafe { object::<_, Event>(*e) } {
+            b.emit(&nvpush::gpfifo::acquire_switch(event.gpu, EVENT_SET));
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdWaitEvents(
+    cb: vk::CommandBuffer, count: u32, events: *const vk::Event, _src: vk::PipelineStageFlags,
+    _dst: vk::PipelineStageFlags, _m: u32, _mb: *const vk::MemoryBarrier<'_>, _b: u32,
+    _bb: *const vk::BufferMemoryBarrier<'_>, _i: u32, _ib: *const vk::ImageMemoryBarrier<'_>,
+) {
+    if let Some(b) = unsafe { buffer(cb) } {
+        wait_events(b, unsafe { slice(events, count) });
+    }
+    barrier(cb);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdWaitEvents2(
+    cb: vk::CommandBuffer, count: u32, events: *const vk::Event, _deps: *const vk::DependencyInfo<'_>,
+) {
+    if let Some(b) = unsafe { buffer(cb) } {
+        wait_events(b, unsafe { slice(events, count) });
+    }
+    barrier(cb);
+}
+
+// ---- queries -------------------------------------------------------------------
+
+/// The copy engine writing `value` over `bytes` (a multiple of four) from
+/// `va`, held like a copy: rows of 128 KiB, then the rest.
+fn fill_words(b: &mut CommandBuffer, va: u64, bytes: u64, value: u32) {
+    let dev = unsafe { &*b.device };
+    let (ce, word) = (dev.ce, dev.scratch.1 + COPY_AT);
+    let (rows, rest) = (bytes / ROW, bytes % ROW);
+    for (start, words, lines) in [(0, (ROW / 4) as u32, rows as u32), (rows * ROW, (rest / 4) as u32, 1)] {
+        if words == 0 || lines == 0 {
+            continue;
+        }
+        let mut w = Vec::with_capacity(36);
+        w.extend_from_slice(&nvpush::gpfifo::release(word, 0));
+        w.extend_from_slice(&nvpush::gpfifo::ce_fill_rect(ce, va + start, ROW as u32, words, lines, value, word, 1));
+        w.extend_from_slice(&nvpush::gpfifo::acquire(word, 1));
+        b.emit(&w);
+    }
+}
+
+/// Queries back to unavailable with zero results, in stream order: the
+/// 3D engine idle first, so a query ended before is not written after,
+/// then the copy engine's fill, which the queue waits for, so a query
+/// begun after is not cleared after either.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdResetQueryPool(cb: vk::CommandBuffer, p: vk::QueryPool, first: u32, count: u32) {
+    let (Some(b), Some(pool)) = (unsafe { buffer(cb) }, unsafe { object::<_, QueryPool>(p) }) else { return };
+    let first = first.min(pool.count);
+    let count = count.min(pool.count - first);
+    if count == 0 {
+        return;
+    }
+    wait_for_idle(b);
+    fill_words(b, pool.gpu_of(first), count as u64 * pool.stride, 0);
+}
+
+/// A query begins (`report::begin`): the 3D engine's counter cleared and
+/// switched on. A statistics query counting compute invocations zeroes
+/// its count as well, which dispatches until its end add to.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdBeginQuery(
+    cb: vk::CommandBuffer, p: vk::QueryPool, q: u32, _flags: vk::QueryControlFlags,
+) {
+    let (Some(b), Some(pool)) = (unsafe { buffer(cb) }, unsafe { object::<_, QueryPool>(p) }) else { return };
+    if q >= pool.count {
+        return;
+    }
+    let gr = unsafe { (*b.device).gr };
+    match pool.ty {
+        QueryType::Occlusion => gr_words(b, &report::begin(gr, report::Kind::Occlusion)),
+        QueryType::Statistics(bits) => {
+            gr_words(b, &report::begin(gr, report::Kind::Statistics(bits & 0x3ff)));
+            if let Some(k) = pool.compute_invocations() {
+                let at = pool.gpu_of(q) + pool.result_at(k);
+                b.emit(&report::host_set_u64(at, 0));
+                b.stats_cs = Some(at);
+            }
+        }
+        QueryType::Timestamp => log!("vulkan: vkCmdBeginQuery on a timestamp pool - ignored"),
+    }
+}
+
+/// A query ends (`report::end`): its counters reported into its reports,
+/// then its availability released behind them.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdEndQuery(cb: vk::CommandBuffer, p: vk::QueryPool, q: u32) {
+    let (Some(b), Some(pool)) = (unsafe { buffer(cb) }, unsafe { object::<_, QueryPool>(p) }) else { return };
+    if q >= pool.count {
+        return;
+    }
+    let gr = unsafe { (*b.device).gr };
+    let at = pool.gpu_of(q);
+    match pool.ty {
+        QueryType::Occlusion => gr_words(b, &report::end(gr, report::Kind::Occlusion, at + crate::query::REPORTS_AT, at)),
+        QueryType::Statistics(bits) => {
+            b.stats_cs = None;
+            gr_words(b, &report::end(gr, report::Kind::Statistics(bits & 0x3ff), at + crate::query::REPORTS_AT, at));
+        }
+        QueryType::Timestamp => {}
+    }
+}
+
+/// A timestamp once the work before it has got past `stage`: the 3D
+/// engine's four-word release, whose payload is the query's availability
+/// and whose second half is the time in nanoseconds (timestampPeriod 1).
+fn write_timestamp(b: &mut CommandBuffer, stage: vk::PipelineStageFlags2, p: vk::QueryPool, q: u32) {
+    let Some(pool) = (unsafe { object::<_, QueryPool>(p) }) else { return };
+    if q >= pool.count || pool.ty != QueryType::Timestamp {
+        return;
+    }
+    let dev = unsafe { &*b.device };
+    if compute_first(b, stage) {
+        b.emit(&nvpush::gpfifo::compute::barrier(dev.compute));
+    }
+    gr_words(b, &report::timestamp(dev.gr, pool.gpu_of(q), location(stage)));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdWriteTimestamp(
+    cb: vk::CommandBuffer, stage: vk::PipelineStageFlags, p: vk::QueryPool, q: u32,
+) {
+    if let Some(b) = unsafe { buffer(cb) } {
+        write_timestamp(b, vk::PipelineStageFlags2::from_raw(stage.as_raw() as u64), p, q);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdWriteTimestamp2(
+    cb: vk::CommandBuffer, stage: vk::PipelineStageFlags2, p: vk::QueryPool, q: u32,
+) {
+    if let Some(b) = unsafe { buffer(cb) } {
+        write_timestamp(b, stage, p, q);
+    }
+}
+
+/// Results into a buffer, by the copy engine, after the 3D engine has
+/// gone idle - so every query ended before this command has landed. With
+/// WAIT that is the whole of the wait (an in-order queue cannot wait for
+/// a query ended after), and the results are copied; with PARTIAL they
+/// are copied whatever the availability (zero or final, see `query`);
+/// with neither, each query's results are copied only if it is available,
+/// by the copy engine's render enable on its availability block. The
+/// availability, when asked for, is always written: the word, and for 64
+/// bits a zero from the block above it. 32-bit results are the low half.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdCopyQueryPoolResults(
+    cb: vk::CommandBuffer, p: vk::QueryPool, first: u32, count: u32, dst: vk::Buffer, offset: u64, stride: u64,
+    flags: vk::QueryResultFlags,
+) {
+    use vk::QueryResultFlags as F;
+    let (Some(b), Some(pool), Some(buf)) =
+        (unsafe { buffer(cb) }, unsafe { object::<_, QueryPool>(p) }, unsafe { object::<_, Buffer>(dst) }) else { return };
+    let first = first.min(pool.count);
+    let count = count.min(pool.count - first);
+    if count == 0 || buf.gpu == 0 {
+        return;
+    }
+    let dev = unsafe { &*b.device };
+    let (ce, word) = (dev.ce, dev.scratch.1 + COPY_AT);
+    let size = if flags.contains(F::TYPE_64) { 8u32 } else { 4 };
+    let n = pool.results();
+    let out = buf.gpu + offset;
+    // A line a query: source pitch the pool's stride, destination the
+    // caller's (any, for one query).
+    let (src_pitch, dst_pitch) = (pool.stride as u32, (stride as u32).max(size));
+    let conditional = !flags.intersects(F::WAIT | F::PARTIAL);
+    wait_for_idle(b);
+    let mut w: Vec<u32> = Vec::with_capacity(64);
+    w.extend_from_slice(&nvpush::gpfifo::release(word, 0));
+    if conditional {
+        // A command each query, so a copy of thousands is cut between
+        // queries rather than being one piece larger than a slot: the
+        // copy engine's render enable carries from one to the next, and
+        // the queue runs them in order whatever slot they land in.
+        b.emit(&w);
+        w.clear();
+        for i in 0..count {
+            let q = pool.gpu_of(first + i);
+            let mut one: Vec<u32> = Vec::with_capacity(6 + 17 * n as usize);
+            one.extend_from_slice(&report::ce_render_enable(ce, q, report::CE_RENDER_IF_NOT_EQUAL));
+            for k in 0..n {
+                one.extend_from_slice(&nvpush::gpfifo::ce_copy_rect(
+                    ce, q + pool.result_at(k), size, out + i as u64 * stride + (k * size) as u64, size, size, 1, word, 1));
+            }
+            b.emit(&one);
+        }
+        w.extend_from_slice(&report::ce_render_enable(ce, 0, report::CE_RENDER_TRUE));
+    } else {
+        for k in 0..n {
+            w.extend_from_slice(&nvpush::gpfifo::ce_copy_rect(
+                ce, pool.gpu_of(first) + pool.result_at(k), src_pitch, out + (k * size) as u64, dst_pitch, size, count,
+                word, 1));
+        }
+    }
+    if flags.contains(F::WITH_AVAILABILITY) {
+        let at = out + (n * size) as u64;
+        w.extend_from_slice(&nvpush::gpfifo::ce_copy_rect(ce, pool.gpu_of(first), src_pitch, at, dst_pitch, 4, count,
+                                                          word, 1));
+        if size == 8 {
+            w.extend_from_slice(&nvpush::gpfifo::ce_copy_rect(ce, pool.gpu_of(first) + 16, src_pitch, at + 4,
+                                                              dst_pitch, 4, count, word, 1));
+        }
+    }
+    // The last word released unconditionally: a launch the render enable
+    // skipped releases nothing, and launches run in order, so this one
+    // landing means every copy before it has.
+    w.extend_from_slice(&nvpush::gpfifo::engine_release(ce, word, 2));
+    w.extend_from_slice(&nvpush::gpfifo::acquire(word, 2));
+    b.emit(&w);
+}
+
+// ---- resolves ------------------------------------------------------------------
+
+/// A resolve. Every image here has one sample (the formats report no
+/// other count, and an image asking for more is refused), and a resolve
+/// of one sample is that sample: a copy, region by region.
+fn resolve(b: &mut CommandBuffer, src: vk::Image, dst: vk::Image, regions: &[vk::ImageResolve]) {
+    let (Some(src), Some(dst)) = (unsafe { object::<_, Image>(src) }, unsafe { object::<_, Image>(dst) }) else {
+        return;
+    };
+    for r in regions {
+        let c = vk::ImageCopy {
+            src_subresource: r.src_subresource, src_offset: r.src_offset,
+            dst_subresource: r.dst_subresource, dst_offset: r.dst_offset, extent: r.extent,
+        };
+        copy_image(b, src, dst, &c);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdResolveImage(
+    cb: vk::CommandBuffer, src: vk::Image, _sl: vk::ImageLayout, dst: vk::Image, _dl: vk::ImageLayout,
+    count: u32, regions: *const vk::ImageResolve,
+) {
+    if let Some(b) = unsafe { buffer(cb) } {
+        resolve(b, src, dst, unsafe { slice(regions, count) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdResolveImage2(cb: vk::CommandBuffer, info: *const vk::ResolveImageInfo2<'_>) {
+    let Some(b) = (unsafe { buffer(cb) }) else { return };
+    let i = unsafe { &*info };
+    let regions: Vec<vk::ImageResolve> = unsafe { slice(i.p_regions, i.region_count) }.iter().map(|r| vk::ImageResolve {
+        src_subresource: r.src_subresource, src_offset: r.src_offset,
+        dst_subresource: r.dst_subresource, dst_offset: r.dst_offset, extent: r.extent,
+    }).collect();
+    resolve(b, i.src_image, i.dst_image, &regions);
 }

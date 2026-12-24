@@ -1,0 +1,17 @@
+#version 450
+// Indirect arguments written by the card: eight words from the push
+// constants at word `at` of the buffer.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer A { uint w[]; } a;
+layout(push_constant) uniform P { uvec4 x; uvec4 y; uint at; } p;
+void main() {
+    uint at = p.at;
+    a.w[at + 0u] = p.x.x;
+    a.w[at + 1u] = p.x.y;
+    a.w[at + 2u] = p.x.z;
+    a.w[at + 3u] = p.x.w;
+    a.w[at + 4u] = p.y.x;
+    a.w[at + 5u] = p.y.y;
+    a.w[at + 6u] = p.y.z;
+    a.w[at + 7u] = p.y.w;
+}

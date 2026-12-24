@@ -36,6 +36,8 @@ mod image;
 mod instance;
 mod mem;
 mod pipeline;
+mod plan;
+mod query;
 mod wsi;
 
 use ash::vk;
@@ -72,6 +74,7 @@ pub(crate) mod op {
     pub const ALIAS: u64 = 10;
     pub const UNALIAS: u64 = 11;
     pub const STATUS: u64 = 12;
+    pub const SUBMIT_LIST: u64 = 13;
 }
 
 /// Set once the kernel has said this program's channel is lost.
@@ -197,6 +200,7 @@ pub(crate) enum Once {
     SampleShading,
     LogicOp,
     InputAttachments,
+    IndirectInvocations,
 }
 
 static SAID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -356,6 +360,12 @@ table! {
     vkCmdCopyImage => cmd, vkCmdCopyImageToBuffer => cmd,
     vkCmdDrawIndexed => cmd, vkCmdUpdateBuffer => cmd, vkCmdClearAttachments => cmd,
     vkCmdClearDepthStencilImage => cmd,
+    vkCreateEvent => query, vkDestroyEvent => query, vkGetEventStatus => query, vkSetEvent => query, vkResetEvent => query, vkCreateQueryPool => query, vkDestroyQueryPool => query, vkGetQueryPoolResults => query, vkResetQueryPool => query,
+    vkCmdDrawIndirect => cmd, vkCmdDrawIndexedIndirect => cmd, vkCmdDispatchIndirect => cmd, vkCmdResolveImage => cmd, vkCmdResolveImage2 => cmd, vkCmdSetEvent => cmd,
+    vkCmdSetEvent2 => cmd, vkCmdResetEvent => cmd, vkCmdResetEvent2 => cmd, vkCmdWaitEvents => cmd, vkCmdWaitEvents2 => cmd, vkCmdBeginQuery => cmd,
+    vkCmdEndQuery => cmd, vkCmdResetQueryPool => cmd, vkCmdWriteTimestamp => cmd, vkCmdWriteTimestamp2 => cmd, vkCmdCopyQueryPoolResults => cmd,
+    vkGetPhysicalDeviceExternalSemaphoreProperties => instance, vkGetPhysicalDeviceSparseImageFormatProperties => instance, vkGetPhysicalDeviceSparseImageFormatProperties2 => instance,
+    vkGetImageSparseMemoryRequirements => image, vkGetImageSparseMemoryRequirements2 => image, vkGetDeviceMemoryCommitment => device,
     vkGetInstanceProcAddr => self_, vkGetDeviceProcAddr => self_,
 }
 
@@ -403,9 +413,6 @@ fn not_implemented(name: &str) -> ! {
 }
 
 missing! {
-    vkGetPhysicalDeviceExternalSemaphoreProperties,
-    vkGetPhysicalDeviceSparseImageFormatProperties,
-    vkGetPhysicalDeviceSparseImageFormatProperties2,
     vkGetPhysicalDeviceCalibrateableTimeDomainsKHR, vkGetPhysicalDeviceSurfaceCapabilities2KHR,
     vkGetPhysicalDeviceSurfaceFormats2KHR, vkCreateXcbSurfaceKHR,
     vkGetPhysicalDeviceXcbPresentationSupportKHR, vkCreateXlibSurfaceKHR,
@@ -415,21 +422,13 @@ missing! {
     vkDestroyDebugUtilsMessengerEXT, vkSubmitDebugUtilsMessageEXT,
     vkGetPhysicalDeviceDescriptorSizeEXT, vkGetPhysicalDeviceSurfacePresentModes2EXT,
     vkReleaseSwapchainImagesEXT, vkGetPhysicalDeviceMultisamplePropertiesEXT,
-    vkGetDeviceMemoryCommitment, vkGetImageSparseMemoryRequirements,
-    vkGetImageSparseMemoryRequirements2, vkQueueBindSparse, vkCreateEvent, vkDestroyEvent,
-    vkGetEventStatus, vkSetEvent, vkResetEvent, vkCreateQueryPool, vkDestroyQueryPool,
-    vkGetQueryPoolResults, vkCreatePipelineCache,
+    vkQueueBindSparse, vkCreatePipelineCache,
     vkDestroyPipelineCache, vkGetPipelineCacheData, vkMergePipelineCaches,
     vkCreateFramebuffer, vkDestroyFramebuffer, vkCreateRenderPass,
-    vkCreateRenderPass2, vkDestroyRenderPass, vkGetRenderAreaGranularity, vkResetQueryPool,
-    vkCmdSetLineWidth, vkCmdSetDepthBias2EXT, vkCmdSetPrimitiveTopology,
-    vkCmdSetRasterizerDiscardEnable, vkCmdSetPrimitiveRestartEnable, vkCmdDrawIndirect,
-    vkCmdDrawIndirectCount, vkCmdDrawIndexedIndirect, vkCmdDrawIndexedIndirectCount,
-    vkCmdDispatchIndirect, vkCmdBlitImage, vkCmdBlitImage2,
-    vkCmdResolveImage, vkCmdResolveImage2,
-    vkCmdSetEvent, vkCmdSetEvent2, vkCmdResetEvent, vkCmdResetEvent2, vkCmdWaitEvents,
-    vkCmdWaitEvents2, vkCmdBeginQuery, vkCmdEndQuery, vkCmdResetQueryPool, vkCmdWriteTimestamp,
-    vkCmdWriteTimestamp2, vkCmdCopyQueryPoolResults, vkCmdBeginRenderPass,
+    vkCreateRenderPass2, vkDestroyRenderPass, vkGetRenderAreaGranularity, vkCmdSetLineWidth, vkCmdSetDepthBias2EXT, vkCmdSetPrimitiveTopology,
+    vkCmdSetRasterizerDiscardEnable, vkCmdSetPrimitiveRestartEnable, vkCmdDrawIndirectCount, vkCmdDrawIndexedIndirectCount,
+    vkCmdBlitImage, vkCmdBlitImage2,
+    vkCmdBeginRenderPass,
     vkCmdBeginRenderPass2, vkCmdNextSubpass, vkCmdNextSubpass2, vkCmdEndRenderPass,
     vkCmdEndRenderPass2, vkCmdExecuteCommands, vkCmdBeginConditionalRenderingEXT,
     vkCmdEndConditionalRenderingEXT, vkGetDescriptorSetLayoutSizeEXT,

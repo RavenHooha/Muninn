@@ -132,7 +132,9 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.sub_texel_precision_bits = 8;
     l.mipmap_precision_bits = 8;
     l.max_draw_indexed_index_value = u32::MAX;
-    l.max_draw_indirect_count = 1;
+    // Indirect draws are copied into a fragment a batch at a time
+    // (`cmd::draw_indirect`): no count is too many.
+    l.max_draw_indirect_count = u32::MAX;
     l.max_sampler_lod_bias = 15.0;
     l.max_sampler_anisotropy = 16.0;
     l.max_viewports = 16;
@@ -164,7 +166,10 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.sampled_image_stencil_sample_counts = vk::SampleCountFlags::TYPE_1;
     l.storage_image_sample_counts = vk::SampleCountFlags::TYPE_1;
     l.max_sample_mask_words = 1;
-    l.timestamp_compute_and_graphics = vk::FALSE;
+    // Timestamps are the 3D engine's four-word release, which carries
+    // the GPU's clock in nanoseconds; written on the one queue for
+    // graphics and compute work alike.
+    l.timestamp_compute_and_graphics = vk::TRUE;
     l.timestamp_period = 1.0;
     l.max_clip_distances = 8;
     l.max_cull_distances = 8;
@@ -352,14 +357,15 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 ///   says so.
 /// - fillModeNonSolid, sampleRateShading: a pipeline asking says so.
 /// - geometryShader, tessellationShader: such a pipeline is refused.
-/// - multiDrawIndirect, drawIndirectFirstInstance, occlusionQueryPrecise:
-///   indirect draws and query pools are stubs that stop the program.
 /// - multiViewport: viewports and scissors past the first are refused
 ///   with a line in the log.
 /// - shaderClipDistance, shaderCullDistance, shaderImageGatherExtended,
 ///   shaderInt64: the compiler refuses a shader using them, by name.
 ///
-/// Done, and no longer on this list: imageCubeArray, textureCompressionBC
+/// Done, and no longer on this list: multiDrawIndirect and
+/// drawIndirectFirstInstance (`cmd::draw_indirect`), occlusionQueryPrecise
+/// (occlusion queries count every sample that passes, precise or not -
+/// `query`); imageCubeArray, textureCompressionBC
 /// and samplerAnisotropy (`image`, `format`, nvpush's `image` and `tex`);
 /// fragmentStoresAndAtomics (storage buffers, storage images and texel
 /// buffers written from a pixel shader); shaderStorageImageReadWithoutFormat
@@ -412,7 +418,11 @@ fn features() -> vk::PhysicalDeviceFeatures {
 /// - computeFullSubgroups, subgroupSizeControl,
 ///   shaderZeroInitializeWorkgroupMemory: compute pipelines are a stub
 ///   that stops the program.
-/// - hostQueryReset: query pools are a stub that stops the program.
+/// - hostQueryReset is done (`query::vkResetQueryPool`); timeline
+///   semaphores and synchronization 2's events and barriers too.
+/// - pipelineStatisticsQuery is not advertised: the statistics are
+///   counted (`query`), but an indirect dispatch's compute invocations
+///   are not. DXVK makes such pools for Direct3D whatever it says.
 /// - bufferDeviceAddress: the address is the buffer's card address;
 ///   a shader reading through one is refused by the compiler.
 ///
@@ -520,7 +530,7 @@ fn family() -> vk::QueueFamilyProperties {
     vk::QueueFamilyProperties {
         queue_flags: vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
         queue_count: 1,
-        timestamp_valid_bits: 0,
+        timestamp_valid_bits: 64,
         min_image_transfer_granularity: vk::Extent3D { width: 1, height: 1, depth: 1 },
     }
 }
@@ -753,4 +763,46 @@ pub unsafe extern "system" fn vkEnumerateDeviceLayerProperties(
     _p: vk::PhysicalDevice, count: *mut u32, out: *mut vk::LayerProperties,
 ) -> vk::Result {
     unsafe { enumerate::<vk::LayerProperties>(&[], count, out) }
+}
+
+/// External semaphores: none. No handle type can be exported or
+/// imported - DXVK asks for a Direct3D 11 fence made SHARED, is told
+/// so, and makes the fence for this process alone (dxvk_fence.cpp says
+/// "not supported by device" and drops the shared type).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetPhysicalDeviceExternalSemaphoreProperties(
+    _p: vk::PhysicalDevice, _info: *const vk::PhysicalDeviceExternalSemaphoreInfo<'_>,
+    out: *mut vk::ExternalSemaphoreProperties<'_>,
+) {
+    unsafe {
+        (*out).export_from_imported_handle_types = vk::ExternalSemaphoreHandleTypeFlags::empty();
+        (*out).compatible_handle_types = vk::ExternalSemaphoreHandleTypeFlags::empty();
+        (*out).external_semaphore_features = vk::ExternalSemaphoreFeatureFlags::empty();
+    }
+}
+
+/// Sparse images: none (sparseBinding is not offered), so no format has
+/// sparse properties.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetPhysicalDeviceSparseImageFormatProperties(
+    _p: vk::PhysicalDevice, _format: vk::Format, _ty: vk::ImageType, _samples: vk::SampleCountFlags,
+    _usage: vk::ImageUsageFlags, _tiling: vk::ImageTiling, count: *mut u32, _out: *mut vk::SparseImageFormatProperties,
+) {
+    unsafe {
+        if !count.is_null() {
+            *count = 0;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetPhysicalDeviceSparseImageFormatProperties2(
+    _p: vk::PhysicalDevice, _info: *const vk::PhysicalDeviceSparseImageFormatInfo2<'_>, count: *mut u32,
+    _out: *mut vk::SparseImageFormatProperties2<'_>,
+) {
+    unsafe {
+        if !count.is_null() {
+            *count = 0;
+        }
+    }
 }

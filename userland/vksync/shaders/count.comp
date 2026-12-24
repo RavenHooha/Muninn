@@ -1,0 +1,13 @@
+#version 450
+// Four threads a workgroup each add one to the count; thread 0 of
+// workgroup (0, 0, 0) writes the group counts it was launched with.
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 0, std430) buffer B { uint count; uint groups[3]; } b;
+void main() {
+    atomicAdd(b.count, 1u);
+    if (gl_LocalInvocationIndex == 0u && gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u && gl_WorkGroupID.z == 0u) {
+        b.groups[0] = gl_NumWorkGroups.x;
+        b.groups[1] = gl_NumWorkGroups.y;
+        b.groups[2] = gl_NumWorkGroups.z;
+    }
+}

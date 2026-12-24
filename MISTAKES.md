@@ -3497,3 +3497,30 @@ readback path, was checked and was sound; the cause came from reading
 the caller's arithmetic in the binary (`cmovl` against the metric, then
 a floor of 1, at 0x180ef22e4), not from guessing which of a dozen calls
 could produce a 1.
+
+## 2026-12-24 - features promised over stubs, again; and one command too big for a slot
+
+Monsters & Memories stopped at `vkCreateEvent`, a stub. The driver had
+advertised synchronization2, hostQueryReset, occlusionQueryPrecise,
+multiDrawIndirect and drawIndirectFirstInstance while every event, query
+and indirect entry point stopped the program - and maxDrawIndirectCount
+was 1, below what multiDrawIndirect itself requires. It is the
+capabilities mistake of the same morning in another place: DXVK requires
+those features, so they were reported to get a device, and the stub list
+was where the debt was kept. A required feature is a promise the next
+program collects on; the audit of every stub against what DXVK can reach
+is now in the commit that implements them, and the stubs left are behind
+extensions or features not reported.
+
+Two smaller ones in the new code, both caught before a boot. The
+independent review found that vkCmdCopyQueryPoolResults without WAIT or
+PARTIAL built every query's render-enable and copies into one recorded
+command, which a submission never cuts: past about 2,800 queries it would
+have been larger than a pushbuffer slot and the submit would have
+reported the device lost. Each query is now its own command. And a test
+shader indexed push constants with a loop variable, which the compiler
+refuses; compiling VKSYNC's shaders on the host (shader/tests/sync.rs)
+caught it before the program was built, which is the reason that test
+exists. The pattern for the first: a size that grows with an argument
+has to be checked against the fixed sizes it lands in, not only the
+common case.

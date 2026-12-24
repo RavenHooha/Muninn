@@ -1934,6 +1934,29 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         // program's own fence. Safe either way - see `gpu::free`.
         2 => gpu::free(me, a, b & 1 == 0).map(|_| 0),
         3 => gpu::submit(me, a, b as u32).map(|seq| seq as u64),
+        // Several segments as one submission: `a` the records, `b` how
+        // many (1 to MAX_SEGMENTS); REFUSED - 1 when the ring stayed full
+        // and nothing was submitted. A record is two u64s: the segment's
+        // card address, and its length in words with bit 63 set when the
+        // card is to fetch it only after everything before it is done.
+        13 => {
+            let n = b as usize;
+            if n == 0 || n > gpu::MAX_SEGMENTS || a == 0 || !crate::user::readable(a, 16 * n as u64) {
+                Err(Refusal::Range)
+            } else {
+                let mut segments = [gpu::Segment { gpu: 0, words: 0, wait: false }; gpu::MAX_SEGMENTS];
+                for (i, s) in segments.iter_mut().take(n).enumerate() {
+                    let (va, len) = unsafe { (((a + 16 * i as u64) as *const u64).read_unaligned(),
+                                              ((a + 16 * i as u64 + 8) as *const u64).read_unaligned()) };
+                    let words = len & !(1 << 63);
+                    *s = gpu::Segment { gpu: va, words: words.min(u32::MAX as u64) as u32, wait: len >> 63 != 0 };
+                    if words > u32::MAX as u64 {
+                        s.words = 0;
+                    }
+                }
+                gpu::submit_segments(me, &segments[..n]).map(|seq| seq as u64)
+            }
+        }
         4 => gpu::wait(me, a as u32, b).map(|_| 0),
         5 => gpu::close(me).map(|_| 0),
         // A window's swapchain into the channel, written at `b`: image
@@ -2026,6 +2049,13 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         _ => Err(Refusal::Range),
     };
     answer.unwrap_or_else(|why| {
+        // A segment submission that found the ring full for a second is
+        // told so apart (REFUSED - 1), not logged: the card is busy - its
+        // method processor may be parked on an event the program has
+        // still to set - and the driver asks again.
+        if op == 13 && matches!(why, Refusal::Full) {
+            return REFUSED - 1;
+        }
         // A poll's "not yet" is an answer, not a refusal worth a line;
         // and a lost channel was said once, when it was noticed, so its
         // every refusal after that is not said again.
