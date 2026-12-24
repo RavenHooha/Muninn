@@ -651,8 +651,13 @@ pub extern "win64" fn ReadFile(
             unsafe { *read = 0 };
         }
         // Opened without read access is said as such; anything else is a
-        // handle that is not an open file.
-        let code = if code == 0 { ERROR_INVALID_HANDLE } else { code };
+        // handle that is not an open file - or, for a pipe or the console,
+        // the answer this has always given.
+        let code = match code {
+            0 if is_file(handle) => ERROR_INVALID_HANDLE,
+            0 => ERROR_INVALID_PARAMETER,
+            c => c,
+        };
         report(false, |l| {
             use core::fmt::Write;
             let _ = l.write_str("ReadFile ");

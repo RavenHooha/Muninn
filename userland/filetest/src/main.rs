@@ -957,7 +957,7 @@ fn copying(c: &mut Checks) {
     c.check("the copy holds the same bytes", sum_ok, 0, 1);
     let mut s = seen(0, false);
     let again = unsafe { CopyFileExW(a.z(), d.z(), Some(progress), &mut s as *mut Seen as *mut c_void, &s.cancel, 1) } != 0;
-    c.refused("COPY_FILE_FAIL_IF_EXISTS onto the copy", !again, ERROR_FILE_EXISTS);
+    c.refused("copying onto the copy, asked to fail if it exists", !again, ERROR_FILE_EXISTS);
     delete(dest);
     let mut s = seen(1, false);
     let r = unsafe { CopyFileExW(a.z(), d.z(), Some(progress), &mut s as *mut Seen as *mut c_void, &s.cancel, 0) } != 0;
@@ -987,7 +987,7 @@ fn copying(c: &mut Checks) {
             total as u64);
     let params = Copy2Params { size: 32, flags: 1, cancel: core::ptr::null(), routine: None, context: core::ptr::null_mut() };
     let hr = unsafe { CopyFile2(a.z(), d.z(), &params) };
-    c.equal("CopyFile2 with COPY_FILE_FAIL_IF_EXISTS onto the copy", hr as u32 as u64, 0x8007_0050);
+    c.equal("CopyFile2 onto the copy, asked to fail if it exists", hr as u32 as u64, 0x8007_0050);
     // Onto the read-only Windows volume, where there is one.
     let w = W::of("\\data\\small.txt");
     if unsafe { GetFileAttributesW(w.z()) } != INVALID_ATTRIBUTES {

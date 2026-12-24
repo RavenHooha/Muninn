@@ -341,6 +341,8 @@ fn error_name(code: u32) -> &'static str {
         1175 => "ERROR_UNABLE_TO_REMOVE_REPLACED",
         1176 => "ERROR_UNABLE_TO_MOVE_REPLACEMENT",
         1177 => "ERROR_UNABLE_TO_MOVE_REPLACEMENT_2",
+        1235 => "ERROR_REQUEST_ABORTED",
+        4390 => "ERROR_NOT_A_REPARSE_POINT",
         _ => "",
     }
 }

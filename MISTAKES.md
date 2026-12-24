@@ -3076,3 +3076,40 @@ while adding the `Ex` forms Unity looks up: the new functions refuse a
 locale this system has no data for, and the old ones now share their
 engine (nls.rs) and refuse the same way. An answer that cannot be wrong
 because it ignores the question is wrong for every question but one.
+
+## 2026-12-23 - "saved" on the stick told the stick nothing
+
+`durable()` was the one place that promised a write would survive a
+power cut: after each filesystem change it called the device's `flush`.
+On the stick the device is `OneBlockAtATime`, which wraps the USB disk
+to give the mouse its turn between blocks - and which implemented
+`read`, `write` and `read_many` and nothing else. `flush` fell through
+to the trait's default, `true`, so every durable write to the stick
+returned "flushed" without a command being sent; the USB disk had no
+`flush` of its own either, so wrapping it properly would have changed
+nothing. The NVMe disk, which does flush, is the one the boot checks
+exercise, and the check for the flush is against NVMe - so the path that
+mattered for the machine's own boot volume was never looked at. A
+reviewer reading the wrapper found it. Both are fixed: the wrapper
+forwards `flush` and `write_many`, and the USB disk sends SYNCHRONIZE
+CACHE (a stick that answers "illegal request" has no cache to lose and
+is said so once in the log). The lesson is class 2's: a default method
+on a trait is a contract every wrapper silently signs; a wrapper that
+forwards some methods and not others needs every one of them checked.
+
+## 2026-12-23 - Unity's log would not open because seeking failed
+
+Monsters & Memories' player exited 127, "Unable to open log file", with
+nothing else said. Its C runtime (statically linked into UnityPlayer)
+opens the log with `_wfsopen(path, L"w+", _SH_DENYNO)`, and in text mode
+with read access it looks for a trailing Ctrl+Z by seeking to one byte
+before the end - on an empty file that has to fail with
+ERROR_NEGATIVE_SEEK, which it checks for by number. Here a file opened
+for writing was a name kernel32 kept for appending to, the kernel had
+never seen its handle, and the seek failed with ERROR_INVALID_PARAMETER;
+the runtime took that as a real failure and gave up. Nothing logged a
+failed file call, so the reason was found by disassembling UnityPlayer
+around the message. Handles are now the kernel's and seek properly, and
+every failed file call says what it was asked and what it answered in
+the boot log - the next one like this will be one line to read rather
+than an afternoon in a disassembler.
