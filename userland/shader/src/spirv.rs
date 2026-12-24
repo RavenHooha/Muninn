@@ -31,7 +31,10 @@ pub enum Type {
     Function,
     /// An image: its dimensionality (SPIR-V's Dim: 0 1D, 1 2D, 2 3D,
     /// 3 cube), and whether it is arrayed, multisampled or a depth image.
-    Image { dim: u32, depth: bool, arrayed: bool, ms: bool },
+    /// An image type: Dim (0 1D, 1 2D, 2 3D, 3 Cube, 5 Buffer), depth,
+    /// arrayed, multisampled, Sampled (1 with a sampler, 2 storage), the
+    /// image format (0 Unknown) and the sampled component type.
+    Image { dim: u32, depth: bool, arrayed: bool, ms: bool, sampled: u32, format: u32, component: Id },
     Sampler,
     SampledImage { image: Id },
 }
@@ -350,6 +353,7 @@ pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, S
             op::TYPE_IMAGE => {
                 m.types.insert(w[1], Type::Image {
                     dim: w[3], depth: w[4] == 1, arrayed: w[5] != 0, ms: w[6] != 0,
+                    sampled: w.get(7).copied().unwrap_or(0), format: w.get(8).copied().unwrap_or(0), component: w[2],
                 });
             }
             op::TYPE_SAMPLER => { m.types.insert(w[1], Type::Sampler); }

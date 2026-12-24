@@ -323,13 +323,32 @@ pub fn vertex(format: vk::Format) -> Option<(u32, u32)> {
 ///   power of two cannot be tiled, so has no optimal features.
 /// - Linear tiling is one pitched 2D level: the same, but never depth and
 ///   never compressed - neither is sampled from pitch memory here.
+/// - Texel buffers: every colour format the sampler reads that is not
+///   block-compressed can be a uniform texel buffer (nil's B column);
+///   the `storage` ones a storage texel buffer, read and written with or
+///   without a format in the shader, and R32_UINT and R32_SINT with
+///   atomics. One texture header serves both (nvpush's `buffer_tic`).
+/// - Storage images: the `storage` formats, optimal tiling only (a
+///   storage view of a pitch image is not made here), with the same
+///   without-format reads and writes and the same atomics.
 /// - Not reported, because not done: blending (COLOR_ATTACHMENT_BLEND),
-///   storage images, texel buffers, and blits - DXVK draws its blits and
-///   its mip generation instead when BLIT_SRC and BLIT_DST are absent.
+///   storage on linear images, and blits - DXVK draws its blits and its
+///   mip generation instead when BLIT_SRC and BLIT_DST are absent.
 pub fn features(format: vk::Format) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
     use vk::FormatFeatureFlags2 as F;
-    let buffer = if vertex(format).is_some() { F::VERTEX_BUFFER } else { F::empty() };
+    let mut buffer = if vertex(format).is_some() { F::VERTEX_BUFFER } else { F::empty() };
     let Some(i) = info(format) else { return (F::empty(), F::empty(), buffer) };
+    let (store, atomic) = (storage(format), atomics(format));
+    let store_flags = F::STORAGE_READ_WITHOUT_FORMAT | F::STORAGE_WRITE_WITHOUT_FORMAT;
+    if i.tic.is_some() && !i.compressed() && i.zeta.is_none() {
+        buffer |= F::UNIFORM_TEXEL_BUFFER;
+        if store {
+            buffer |= F::STORAGE_TEXEL_BUFFER | store_flags;
+        }
+        if atomic {
+            buffer |= F::STORAGE_TEXEL_BUFFER_ATOMIC;
+        }
+    }
     let mut common = F::TRANSFER_SRC | F::TRANSFER_DST;
     if i.tic.is_some() {
         common |= F::SAMPLED_IMAGE;
@@ -344,9 +363,43 @@ pub fn features(format: vk::Format) -> (vk::FormatFeatureFlags2, vk::FormatFeatu
         let optimal = common | F::DEPTH_STENCIL_ATTACHMENT | F::SAMPLED_IMAGE_DEPTH_COMPARISON;
         return (F::empty(), optimal, buffer);
     }
-    let optimal = if i.tileable() { common } else { F::empty() };
+    let mut optimal = if i.tileable() { common } else { F::empty() };
+    if store && i.tileable() {
+        optimal |= F::STORAGE_IMAGE | store_flags;
+        if atomic {
+            optimal |= F::STORAGE_IMAGE_ATOMIC;
+        }
+    }
     let linear = if i.compressed() { F::empty() } else { common };
     (linear, optimal, buffer)
+}
+
+/// The formats a shader may read and write as a storage image or a
+/// storage texel buffer: nil's S column for the rows above, less two
+/// whose texture header carries sources the surface unit is not known to
+/// apply - B8G8R8A8_UNORM (BGRA) and A8_UNORM (000R). No sRGB format is
+/// marked S by nil, nor here.
+pub fn storage(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(format,
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SNORM | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT
+        | F::A2B10G10R10_UNORM_PACK32 | F::A2B10G10R10_UINT_PACK32 | F::B10G11R11_UFLOAT_PACK32
+        | F::R16G16B16A16_SFLOAT | F::R16G16B16A16_UNORM | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT
+        | F::R16G16B16A16_SINT
+        | F::R16G16_SFLOAT | F::R16G16_UNORM | F::R16G16_SNORM | F::R16G16_UINT | F::R16G16_SINT
+        | F::R16_SFLOAT | F::R16_UNORM | F::R16_SNORM | F::R16_UINT | F::R16_SINT
+        | F::R32G32B32A32_SFLOAT | F::R32G32B32A32_UINT | F::R32G32B32A32_SINT
+        | F::R32G32_SFLOAT | F::R32G32_UINT | F::R32G32_SINT
+        | F::R32_SFLOAT | F::R32_UINT | F::R32_SINT
+        | F::R8G8_UNORM | F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT
+        | F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT)
+}
+
+/// The formats image and texel buffer atomics work on: 32-bit integers
+/// (SUATOM's U32 and S32; nvk_format_supports_atomics also has R32_FLOAT,
+/// for which no float atomic is offered here).
+pub fn atomics(format: vk::Format) -> bool {
+    matches!(format, vk::Format::R32_UINT | vk::Format::R32_SINT)
 }
 
 /// The same in VkFormatProperties' 32-bit flags: the bits below 32 are
@@ -405,6 +458,39 @@ mod tests {
         assert!(l.is_empty() && o.contains(F::DEPTH_STENCIL_ATTACHMENT | F::SAMPLED_IMAGE_DEPTH_COMPARISON));
         let (_, o, _) = features(vk::Format::R32_UINT);
         assert!(!o.contains(F::SAMPLED_IMAGE_FILTER_LINEAR));
-        assert!(!o.contains(F::COLOR_ATTACHMENT_BLEND) && !o.contains(F::STORAGE_IMAGE) && !o.contains(F::BLIT_SRC));
+        assert!(!o.contains(F::COLOR_ATTACHMENT_BLEND) && !o.contains(F::BLIT_SRC));
+    }
+
+    /// Storage and texel buffers by nil's columns: R32_UINT everything,
+    /// with atomics; RGBA8 storage but no atomics; BGRA8, sRGB, BC and
+    /// depth no storage; twelve-byte formats uniform texel buffers only;
+    /// no storage on linear images.
+    #[test]
+    fn storage_and_texel_buffers_follow_nil() {
+        use vk::FormatFeatureFlags2 as F;
+        let all = F::STORAGE_IMAGE | F::STORAGE_IMAGE_ATOMIC | F::STORAGE_READ_WITHOUT_FORMAT
+            | F::STORAGE_WRITE_WITHOUT_FORMAT;
+        let (l, o, b) = features(vk::Format::R32_UINT);
+        assert!(o.contains(all) && !l.contains(F::STORAGE_IMAGE));
+        assert!(b.contains(F::UNIFORM_TEXEL_BUFFER | F::STORAGE_TEXEL_BUFFER | F::STORAGE_TEXEL_BUFFER_ATOMIC));
+        let (_, o, b) = features(vk::Format::R8G8B8A8_UNORM);
+        assert!(o.contains(F::STORAGE_IMAGE) && !o.contains(F::STORAGE_IMAGE_ATOMIC));
+        assert!(b.contains(F::STORAGE_TEXEL_BUFFER) && !b.contains(F::STORAGE_TEXEL_BUFFER_ATOMIC));
+        for f in [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_SRGB, vk::Format::BC1_RGB_UNORM_BLOCK,
+                  vk::Format::D32_SFLOAT] {
+            let (_, o, b) = features(f);
+            assert!(!o.contains(F::STORAGE_IMAGE) && !b.contains(F::STORAGE_TEXEL_BUFFER), "{}", f.as_raw());
+        }
+        let (_, _, b) = features(vk::Format::R32G32B32_SFLOAT);
+        assert!(b.contains(F::UNIFORM_TEXEL_BUFFER) && !b.contains(F::STORAGE_TEXEL_BUFFER));
+        let (_, _, b) = features(vk::Format::BC7_UNORM_BLOCK);
+        assert!(!b.contains(F::UNIFORM_TEXEL_BUFFER));
+        let (_, _, b) = features(vk::Format::D24_UNORM_S8_UINT);
+        assert!(!b.contains(F::UNIFORM_TEXEL_BUFFER));
+        // Every storage format is in the table and can be tiled.
+        for f in [vk::Format::R8_SINT, vk::Format::R16G16B16A16_SFLOAT, vk::Format::B10G11R11_UFLOAT_PACK32,
+                  vk::Format::A2B10G10R10_UNORM_PACK32] {
+            assert!(storage(f) && info(f).unwrap().tileable());
+        }
     }
 }

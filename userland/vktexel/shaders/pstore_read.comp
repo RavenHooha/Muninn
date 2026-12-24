@@ -1,0 +1,12 @@
+#version 450
+// Cases 9 and 9b: after a barrier from the pixel shader, a compute
+// shader loads the 16 texels the pixel shader stored and the counter.
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(set = 0, binding = 0, r32ui) uniform readonly uimage2D im;
+layout(set = 0, binding = 1, r32ui) uniform readonly uimageBuffer counter;
+layout(set = 0, binding = 2, std430) buffer Out { uint w[16]; uint count; } o;
+void main() {
+    ivec2 p = ivec2(gl_LocalInvocationID.xy);
+    o.w[p.y * 4 + p.x] = imageLoad(im, p).x;
+    o.count = imageLoad(counter, 0).x;
+}

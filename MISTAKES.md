@@ -3408,3 +3408,54 @@ NtQueryInformationProcess checks class, length and handle in, and every
 XInput answer for an absent controller. The reasoning was careful and
 still mostly wrong; the measurement took ten minutes. When the machine
 the contract comes from is on the desk, ask it first.
+
+## 2026-12-24 - texel buffers and storage images: what the old code assumed, and what review caught
+
+DXVK refused Unity's buffer views because the driver had no texel buffers
+or storage images. Building them turned up four things the existing code
+had wrong, each invisible until something wrote memory from a shader:
+
+- **The null descriptor was a real texture.** Header 0 was a 1x1 image
+  over the driver's zero page - fine while descriptors were only read. A
+  store through an unwritten storage descriptor would have written the
+  page every null read depends on. It is now nil's null header: no level
+  in view, so loads read zeros and stores and atomics land nowhere.
+- **A barrier never flushed what pixel shaders stored.**
+  fragmentStoresAndAtomics was reported, but the 3D engine's barrier only
+  dropped texture and constant caches; only a dispatch was followed by
+  INVALIDATE_SHADER_CACHES with DATA and FLUSH_DATA. Every barrier now
+  sends it (NVK's FLUSH_SHADER_DATA).
+- **The program header never said a shader touches memory.** Graphics
+  shaders using storage buffers ran without DOES_LOAD_OR_STORE and
+  DOES_GLOBAL_STORE. Setting them, as NAK does, makes the hardware run a
+  storing pixel shader before the depth test - so the shader's
+  EarlyFragmentTests, which the driver had never read, now has to be sent
+  (SET_API_MANDATED_EARLY_Z), or a D3D [earlydepthstencil] UAV shader
+  would write for fragments the depth test kills.
+- **A view without its own usage list was assumed to be SAMPLED**, not
+  given the image's usage - wrong for a storage-only image.
+
+And mine, in the new code, found before any boot - three by the
+independent review, not by my tests:
+
+- OpImageWrite has no result, but the compiler recorded "word 1 is the
+  type of word 2" for every instruction of three words or more not named
+  as an exception - so after a store the coordinate (often a shared
+  constant) carried the image's type, and any later extract or fold of it
+  failed. The same was already true of the barriers. Every shader in the
+  test program used its coordinate once, so nothing saw it; the test that
+  catches it rewrites a shader to reuse the coordinate, and fails without
+  the fix with the error the reviewer predicted.
+- R10G10B10A2_UNORM was left out of storage on a misreading of nil's caps
+  column (TCBASD has the S), though D3D needs it for typed UAVs.
+- The limits said texel buffer offsets need 16-byte alignment while the
+  views were made at any offset DXVK asked for (which is element-aligned,
+  as NVK reports). Now single-texel alignment is reported and checked.
+- Near miss: raising the header pool for DXVK's texel buffer views, the
+  sampler pool was about to grow with it - but a sampler index has twelve
+  bits in a combined handle. The pools now have separate sizes.
+
+The pattern is the old one in a new place: a path that was only ever
+read (the null header, the barrier, the header bits) looked complete
+because nothing wrote through it; and tests chosen to exercise the new
+instruction share the author's idea of how it is used.

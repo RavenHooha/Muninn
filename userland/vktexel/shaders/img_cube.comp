@@ -1,0 +1,18 @@
+#version 450
+// Case 10: storage views that need care. imageSize of a cube view (8, 8)
+// and a cube-array view of two cubes (8, 8, 2) of one 12-layer R32_UINT
+// image, and of a 1D-array view of a 16-wide, 3-layer image (16, 3); a
+// store through the cube view at (1, 2) of face 4, and through the
+// 1D-array view at texel 5 of layer 2.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, r32ui) uniform uimageCube c;
+layout(set = 0, binding = 1, r32ui) uniform uimageCubeArray ca;
+layout(set = 0, binding = 2, r32ui) uniform uimage1DArray la;
+layout(set = 0, binding = 3, std430) buffer Out { ivec4 a; ivec4 b; ivec4 d; } o;
+void main() {
+    o.a = ivec4(imageSize(c), 0, 0);
+    o.b = ivec4(imageSize(ca), 0);
+    o.d = ivec4(imageSize(la), 0, 0);
+    imageStore(c, ivec3(1, 2, 4), uvec4(0x4444u));
+    imageStore(la, ivec2(5, 2), uvec4(0x5252u));
+}

@@ -1,0 +1,13 @@
+#version 450
+// Case 7: compute writes a storage texel buffer (R32_UINT, texel i =
+// 5000 + 3i) and a 4x4 RGBA8 storage image ((50x + 30, 40y + 60,
+// 90 + x + y, 255) / 255) for a pixel shader to read after a barrier.
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(set = 0, binding = 0, r32ui) uniform writeonly uimageBuffer tb;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D im;
+void main() {
+    ivec2 p = ivec2(gl_LocalInvocationID.xy);
+    int i = p.y * 4 + p.x;
+    imageStore(tb, i, uvec4(uint(5000 + 3 * i)));
+    imageStore(im, p, vec4(float(p.x * 50 + 30), float(p.y * 40 + 60), float(90 + p.x + p.y), 255.0) / 255.0);
+}

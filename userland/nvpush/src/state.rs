@@ -447,6 +447,7 @@ impl Recorder<'_> {
             _ => u32::MAX,
         };
         s.set(out, SET_DA_PRIMITIVE_RESTART, &[t.restart as u32, all_ones]);
+        s.set(out, SET_API_MANDATED_EARLY_Z, &[t.early_z as u32]);
         s.set(out, OGL_SET_CULL, &[t.cull.is_some() as u32, t.front_face, t.cull.unwrap_or(CULL_BACK)]);
         match t.scissor {
             Some([x, y, sw, sh]) => {
@@ -562,6 +563,7 @@ impl Recorder<'_> {
     pub fn barrier(&mut self, class_engine: u32) {
         let (s, out) = (&mut *self.shadow, &mut *self.out);
         s.object(out, class_engine);
+        s.always(out, draw::INVALIDATE_SHADER_CACHES, &[draw::FLUSH_SHADER_DATA]);
         s.always(out, draw::INVALIDATE_TEXTURE_DATA_CACHE, &[0]);
         s.always(out, draw::INVALIDATE_SHADER_CACHES_NO_WFI, &[draw::INVALIDATE_INSTRUCTION_AND_CONSTANT]);
     }

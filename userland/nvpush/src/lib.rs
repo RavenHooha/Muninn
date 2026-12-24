@@ -655,6 +655,8 @@ pub mod gpfifo {
         /// here, NVK passes Vulkan's front face straight through
         /// (vk_to_nv9097_front_face).
         pub const OGL_SET_CULL: u32 = 0x1918;
+        /// `SET_API_MANDATED_EARLY_Z` (clc797.h): bit 0 ENABLE.
+        pub const SET_API_MANDATED_EARLY_Z: u32 = 0x0210;
         pub const FRONT_FACE_CW: u32 = 0x900;
         pub const FRONT_FACE_CCW: u32 = 0x901;
         pub const CULL_FRONT: u32 = 0x404;
@@ -686,6 +688,14 @@ pub mod gpfifo {
         /// cache - only a QMD did. Now each command buffer starts by
         /// dropping it.
         pub const INVALIDATE_INSTRUCTION_AND_CONSTANT: u32 = 1 | (1 << 12);
+        /// `INVALIDATE_SHADER_CACHES` (0x021c, clc797.h), which waits for
+        /// the engine to idle first, with DATA (4) and FLUSH_DATA (2):
+        /// what the shaders stored - storage buffers, storage images,
+        /// texel buffers - written out of the SMs' L1 and the lines
+        /// dropped, so a later draw or grid reads it (NVK's
+        /// NVK_BARRIER_FLUSH_SHADER_DATA, for SHADER_STORAGE_WRITE).
+        pub const INVALIDATE_SHADER_CACHES: u32 = 0x021c;
+        pub const FLUSH_SHADER_DATA: u32 = (1 << 4) | (1 << 2);
         pub const SET_SAMPLER_BINDING: u32 = 0x1234;
         pub const SET_CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380;
         /// Words written into the selected constant buffer from the
@@ -1130,6 +1140,12 @@ t.blend.emit(&mut m);
             /// Primitive restart: an all-ones index of the index size
             /// starts a new strip.
             pub restart: bool,
+            /// The pixel shader runs after the depth and stencil tests,
+            /// whatever it does (SPIR-V's EarlyFragmentTests, D3D's
+            /// [earlydepthstencil]): SET_API_MANDATED_EARLY_Z, which NVK
+            /// sets from the shader per pipeline. Without it a pixel
+            /// shader that stores to memory is run before the tests.
+            pub early_z: bool,
             /// Culling: which faces (CULL_*, None for none) and which
             /// winding is the front (FRONT_FACE_*).
             pub cull: Option<u32>,
@@ -1229,10 +1245,15 @@ t.blend.emit(&mut m);
             ]
         }
 
-        pub fn invalidate_texture_data(class_engine: u32) -> [u32; 6] {
+        /// A barrier on the 3D engine: shader stores flushed and their
+        /// lines dropped (waiting for idle), then cached texels dropped,
+        /// then the instruction and constant caches.
+        pub fn invalidate_texture_data(class_engine: u32) -> [u32; 8] {
             [
                 header(SET_OBJECT, 1, GR_SUBCHANNEL),
                 class_engine,
+                header(INVALIDATE_SHADER_CACHES, 1, GR_SUBCHANNEL),
+                FLUSH_SHADER_DATA,
                 header(INVALIDATE_TEXTURE_DATA_CACHE, 1, GR_SUBCHANNEL),
                 0,
                 header(INVALIDATE_SHADER_CACHES_NO_WFI, 1, GR_SUBCHANNEL),
@@ -1346,6 +1367,7 @@ t.blend.emit(&mut m);
                 instances: (1, 0),
                 index: None,
                 restart: false,
+                early_z: false,
                 cull: None,
                 front_face: FRONT_FACE_CCW,
                 semaphore_va: t.semaphore_va,
@@ -1374,6 +1396,7 @@ t.blend.emit(&mut m);
                 _ => u32::MAX,
             };
             m(SET_DA_PRIMITIVE_RESTART, &[t.restart as u32, all_ones]);
+            m(SET_API_MANDATED_EARLY_Z, &[t.early_z as u32]);
             m(OGL_SET_CULL, &[t.cull.is_some() as u32, t.front_face, t.cull.unwrap_or(CULL_BACK)]);
             if let Some([x, y, sw, sh]) = t.scissor {
                 m(SET_SCISSOR_ENABLE,
@@ -1691,7 +1714,7 @@ t.blend.emit(&mut m);
                     fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1,
                     topology: TRIANGLELIST, draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
                     first_vertex: 0, vertex_count: 3, instances: (1, 0), index: None,
-                    restart: false, cull: None, front_face: FRONT_FACE_CCW,
+                    restart: false, early_z: false, cull: None, front_face: FRONT_FACE_CCW,
                     semaphore_va: 0x20_0000_0850, payload: 7, textures: None,
                 };
                 let block = draw_call_state(&d);
@@ -1699,6 +1722,7 @@ t.blend.emit(&mut m);
                     header(SET_VERTEX_ID_BASE, 1, GR_SUBCHANNEL), 0,
                     header(SET_GLOBAL_BASE_VERTEX_INDEX, 2, GR_SUBCHANNEL), 0, 0,
                     header(SET_DA_PRIMITIVE_RESTART, 2, GR_SUBCHANNEL), 0, u32::MAX,
+                    header(SET_API_MANDATED_EARLY_Z, 1, GR_SUBCHANNEL), 0,
                     header(OGL_SET_CULL, 3, GR_SUBCHANNEL), 0, FRONT_FACE_CCW, CULL_BACK,
                 ];
                 want.extend(crate::depth::words(|m| crate::depth::Depth::OFF.emit(m)));
@@ -1729,7 +1753,7 @@ t.blend.emit(&mut m);
                     vertex_count: 0, instances: (3, 2),
                     index: Some(Index { va: 0x12_3456_7800, bytes: 600, size: INDEX_SIZE_TWO_BYTES,
                                         first: 5, count: 30, base_vertex: -4 }),
-                    restart: true, cull: Some(CULL_BACK), front_face: FRONT_FACE_CW,
+                    restart: true, early_z: true, cull: Some(CULL_BACK), front_face: FRONT_FACE_CW,
                     semaphore_va: 0, payload: 0, textures: None,
                 };
                 let s = draw_stream(&d);
@@ -1745,6 +1769,8 @@ t.blend.emit(&mut m);
                 std::assert_eq!(s[i], INDEX_SIZE_TWO_BYTES);
                 let i = at(SET_DA_PRIMITIVE_RESTART, 2);
                 std::assert_eq!(&s[i..i + 2], &[1, 0xffff]);
+                let i = at(SET_API_MANDATED_EARLY_Z, 1);
+                std::assert_eq!(s[i], 1);
                 let i = at(SET_GLOBAL_BASE_VERTEX_INDEX, 2);
                 std::assert_eq!(&s[i..i + 2], &[(-4i32) as u32, 2]);
                 let i = at(SET_SCISSOR_ENABLE, 3);

@@ -1,0 +1,28 @@
+#version 450
+// Case 2: uniform texel buffers in a compute shader - the R32_UINT view
+// at byte 16 again, an R32G32B32A32_SFLOAT view (16-byte texels) and an
+// R32G32B32_SFLOAT view (12-byte texels, alpha 1), and their sizes.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform usamplerBuffer u;
+layout(set = 0, binding = 1) uniform samplerBuffer f4;
+layout(set = 0, binding = 2) uniform samplerBuffer f3;
+layout(set = 0, binding = 3, std430) buffer Out { uint w[16]; } o;
+void main() {
+    o.w[0] = texelFetch(u, 0).x;
+    o.w[1] = texelFetch(u, 5).x;
+    o.w[2] = texelFetch(u, 59).x;
+    o.w[3] = texelFetch(u, 60).x;
+    o.w[4] = uint(textureSize(u));
+    vec4 a = texelFetch(f4, 2);
+    o.w[5] = floatBitsToUint(a.x);
+    o.w[6] = floatBitsToUint(a.y);
+    o.w[7] = floatBitsToUint(a.z);
+    o.w[8] = floatBitsToUint(a.w);
+    vec4 b = texelFetch(f3, 3);
+    o.w[9] = floatBitsToUint(b.x);
+    o.w[10] = floatBitsToUint(b.y);
+    o.w[11] = floatBitsToUint(b.z);
+    o.w[12] = floatBitsToUint(b.w);
+    o.w[13] = uint(textureSize(f4));
+    o.w[14] = uint(textureSize(f3));
+}

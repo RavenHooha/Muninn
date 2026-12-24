@@ -20,7 +20,7 @@
 //!    sets a scoreboard the next one waits on stalls two.
 //! 4. **Header**: what the shader reads and writes, for the hardware.
 
-use crate::encode::{Atom, AtomTy, Deps, FCmp, Freq, ICmp, Instr, Mem, MuFu, Op, Round, Scope, Src, TexDim, TexOp};
+use crate::encode::{Atom, AtomTy, Deps, FCmp, Freq, ICmp, Instr, Mem, MuFu, Op, Round, Scope, Src, SuDim, SuOp, TexDim, TexOp};
 use crate::spirv::{self, op, Id, Inst, Module, Type};
 use crate::sph::{Header, PixelImap, Stage};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -29,7 +29,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod image;
 mod memory;
+use image::{Comp, ImageKind};
 pub use memory::NUM_WORKGROUPS_AT;
 
 /// What the card runs: the program header, the code, and how many
@@ -169,6 +171,11 @@ enum Ir {
     IMadWide { dst: [V; 2], a: V, b: Val, c: [V; 2] },
     /// The set bits of a value (POPC).
     PopC { dst: V, src: V },
+    /// A surface instruction (compile/image.rs): a load, store or atomic
+    /// on the texel at `coord` of the surface whose header index is
+    /// `handle` - results into `dst`, data from `data` (CAS: comparand,
+    /// then the new value).
+    Su { op: SuOp, dst: Vec<V>, coord: Vec<Val>, data: Vec<Val>, handle: V, dim: SuDim },
 }
 
 /// What a SPIR-V boolean is at a branch: known when the compiler made
@@ -294,9 +301,13 @@ enum Place {
     Texture { set: u32, binding: u32, dim: TexDim },
     /// An image or a sampler alone (dim None), perhaps one element of
     /// an array of them.
-    Part { set: u32, binding: u32, dim: Option<TexDim>, index: Option<Val> },
+    Part { set: u32, binding: u32, dim: Option<ImageKind>, index: Option<Val> },
     /// An array of images or samplers, before an element is chosen.
-    PartArray { set: u32, binding: u32, dim: Option<TexDim> },
+    PartArray { set: u32, binding: u32, dim: Option<ImageKind> },
+    /// One texel of a storage image (OpImageTexelPointer), for an atomic:
+    /// its descriptor word, shape, coordinates (as many as the shape
+    /// takes) and component type (compile/image.rs).
+    Texel { word: Word, dim: SuDim, coord: [Val; 3], ty: Comp },
     /// A place in a uniform buffer: its constant buffer, the byte
     /// offset, the type there, the stride and order of a matrix met on
     /// the way, and the stride between a vector's components (four,
@@ -329,8 +340,8 @@ struct Lower<'a> {
     bind: Bindings<'a>,
     /// What each loaded or combined texture value samples through.
     textures: BTreeMap<Id, (TexSrc, TexDim)>,
-    /// Loaded images (with their shape) and samplers, not yet combined.
-    parts: BTreeMap<Id, (Word, Option<TexDim>)>,
+    /// Loaded images (with their kind) and samplers, not yet combined.
+    parts: BTreeMap<Id, (Word, Option<ImageKind>)>,
     stage: Stage,
     ir: Vec<Ir>,
     next: V,
@@ -475,7 +486,7 @@ impl Lower<'_> {
                 Some(Type::SampledImage { image }) if !array => {
                     return Ok(Place::Texture { set, binding, dim: self.image_dim(*image)? });
                 }
-                Some(Type::Image { .. }) => Some(self.image_dim(element)?),
+                Some(Type::Image { .. }) => Some(self.image_kind(element)?),
                 Some(Type::Sampler) => None,
                 _ => return Err("a uniform-constant variable of a type not carried yet".into()),
             };
@@ -1222,8 +1233,19 @@ impl Lower<'_> {
     fn inst(&mut self, inst: &Inst) -> Result<(), String> {
         {
             let w = &inst.words;
-            // Every instruction with a result says its type first.
-            if w.len() >= 3 && !matches!(inst.opcode, op::STORE | op::LABEL | op::RETURN) {
+            // Every instruction with a result says its type first. The
+            // ones with none are kept out by name: an OpImageWrite's
+            // words 1 and 2 are its image and coordinate, and recording
+            // the image's type against the coordinate (a shared constant,
+            // often) broke every later extract or fold of it - found by
+            // review before it ran (2026-12-24). OpLine 8, OpStore 62,
+            // OpCopyMemory 63, OpImageWrite 99, the barriers 224 and 225,
+            // OpAtomicStore 228, the merges 246 and 247, OpBranch 249,
+            // OpBranchConditional 250, OpSwitch 251, OpReturnValue 254.
+            const NO_RESULT: [u16; 12] = [8, 62, 63, 99, 224, 225, 228, 246, 247, 249, 250, 251];
+            if w.len() >= 3 && !matches!(inst.opcode, op::STORE | op::LABEL | op::RETURN | 254)
+                && !NO_RESULT.contains(&inst.opcode)
+            {
                 self.types.insert(w[2], w[1]);
             }
             // What specialization (or the shader) made constant is
@@ -1445,11 +1467,16 @@ impl Lower<'_> {
                         TexSrc::Bound(cb, offset) => Word { cb, offset, index: None },
                         TexSrc::Pair(image, _) => image,
                     };
-                    self.parts.insert(w[2], (word, Some(dim)));
+                    self.parts.insert(w[2], (word, Some(ImageKind::Sampled(dim))));
                 }
                 // textureSize (with a level, or of a level-less image)
                 // and textureQueryLevels: TXQ (`query`).
                 103 | 104 | 106 => self.query(inst.opcode, w)?,
+                // Storage images and storage texel buffers: SULD, SUST,
+                // and the texel an atomic names (compile/image.rs).
+                98 => self.storage_read(w)?,
+                99 => self.storage_write(w)?,
+                60 => self.texel_pointer(w)?,
                 op::STORE => {
                     let p = self.place(w[1])?;
                     // A boolean into a local: its predicates remembered,
@@ -1920,7 +1947,9 @@ impl Lower<'_> {
                 op::SAMPLED_IMAGE => {
                     let (image, dim) = *self.parts.get(&w[3]).ok_or("an image that was not loaded")?;
                     let (sampler, _) = *self.parts.get(&w[4]).ok_or("a sampler that was not loaded")?;
-                    let dim = dim.ok_or("a sampled image made from a sampler and a sampler")?;
+                    let Some(ImageKind::Sampled(dim)) = dim else {
+                        return Err("a sampled image made from something not a sampled image".into());
+                    };
                     self.textures.insert(w[2], (TexSrc::Pair(image, sampler), dim));
                 }
                 // Integers live in 32-bit registers, a 16-bit one
@@ -3154,8 +3183,13 @@ impl Lower<'_> {
     /// word (its TIC index) the handle - level zero needs no source,
     /// any other level an integer after it; offsets packed after that.
     fn fetch(&mut self, w: &[u32]) -> Result<(), String> {
-        let (image, dim) = *self.parts.get(&w[3]).ok_or("a fetch from an image that was not loaded")?;
-        let dim = dim.ok_or("a fetch from a sampler")?;
+        let (image, kind) = *self.parts.get(&w[3]).ok_or("a fetch from an image that was not loaded")?;
+        let dim = match kind {
+            Some(ImageKind::Sampled(dim)) => dim,
+            Some(ImageKind::TexelBuffer) => return self.buffer_fetch(w, image),
+            Some(ImageKind::Storage { .. }) => return Err("a fetch from a storage image (OpImageRead reads one)".into()),
+            None => return Err("a fetch from a sampler".into()),
+        };
         if matches!(dim, TexDim::Cube | TexDim::ArrayCube) {
             return Err("a texel fetch from a cube".into());
         }
@@ -3198,8 +3232,13 @@ impl Lower<'_> {
     /// (NAK's build_txq). Width, height, depth, levels come back; the
     /// size is the first components, as many as the shape has.
     fn query(&mut self, opcode: u16, w: &[u32]) -> Result<(), String> {
-        let (image, dim) = *self.parts.get(&w[3]).ok_or("a query of an image that was not loaded")?;
-        let dim = dim.ok_or("a query of a sampler")?;
+        let (image, kind) = *self.parts.get(&w[3]).ok_or("a query of an image that was not loaded")?;
+        let dim = match kind {
+            Some(ImageKind::Sampled(dim)) => dim,
+            Some(k) if opcode == 104 => return self.surface_query(w, image, k),
+            Some(_) => return Err("a level query of a texel buffer or storage image".into()),
+            None => return Err("a query of a sampler".into()),
+        };
         let t = self.word(image)?;
         let h = self.int_reg(t);
         let lod = if opcode == 103 { self.get(w[4])?[0] } else { Val::Imm(0) };
@@ -3592,6 +3631,12 @@ fn uses(ir: &Ir) -> Vec<V> {
             v
         }
         Ir::PopC { src, .. } => vec![*src],
+        Ir::Su { coord, data, handle, .. } => {
+            let mut v = vals(coord);
+            v.extend(vals(data));
+            v.push(*handle);
+            v
+        }
     }
 }
 
@@ -3610,6 +3655,7 @@ fn defs(ir: &Ir) -> Vec<V> {
         | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
         Ir::Ldg { dst, .. } | Ir::Lds { dst, .. } => dst.clone(),
         Ir::AtomG { dst, .. } | Ir::AtomS { dst, .. } | Ir::S2R { dst, .. } | Ir::PopC { dst, .. } => vec![*dst],
+        Ir::Su { dst, .. } => dst.clone(),
         Ir::IMadWide { dst, .. } => dst.to_vec(),
         Ir::Stg { .. } | Ir::Sts { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. } => vec![],
     }
@@ -3753,6 +3799,7 @@ fn drop_dead(ir: &mut Vec<Ir>) {
             // their result is read.
             Ir::Stg { .. } | Ir::Sts { .. } | Ir::AtomG { .. } | Ir::AtomS { .. } | Ir::Bar
             | Ir::MemBar { .. } | Ir::CCtl { .. } => true,
+            Ir::Su { op: SuOp::St { .. } | SuOp::Atom { .. }, .. } => true,
             other => defs(other).iter().any(|v| read.contains(v)),
         });
         if ir.len() == before && !moves_dropped {
@@ -3824,6 +3871,11 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
             for x in c.iter_mut() { *x = f(*x) }
         }
         Ir::PopC { src, .. } => *src = f(*src),
+        Ir::Su { coord, data, handle, .. } => {
+            for c in coord { val(c) }
+            for d in data { val(d) }
+            *handle = f(*handle);
+        }
     }
 }
 
@@ -4506,6 +4558,7 @@ impl Alloc {
                 Ir::Ldg { .. } | Ir::Stg { .. } | Ir::AtomG { .. } | Ir::Lds { .. } | Ir::Sts { .. }
                 | Ir::AtomS { .. } | Ir::S2R { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. }
                 | Ir::IMadWide { .. } => self.memory(at, i)?,
+                Ir::Su { .. } => self.surface(i)?,
                 Ir::PopC { dst, src } => {
                     let s = Src::R(self.reg[src]);
                     self.release_dead(at, &read);
@@ -4578,6 +4631,9 @@ fn class(op: &Op) -> Class {
         Op::S2R { .. } | Op::MemBar { .. } => Class::Decoupled,
         // POPC: variable latency (NAK: BRev, Flo, PopC are not fixed).
         Op::PopC { .. } => Class::Decoupled,
+        // NAK's sm80 table: SuLd, SuSt and SuAtom are Decoupled, as
+        // the texture instructions are.
+        Op::Su { .. } => Class::Decoupled,
     }
 }
 
@@ -4680,6 +4736,15 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
         Op::S2R { dst, .. } => (vec![*dst], vec![]),
         Op::PopC { dst, src } => (vec![*dst], r(src)),
         Op::Bar | Op::MemBar { .. } | Op::CCtl { .. } => (vec![], vec![]),
+        Op::Su { op, dst, coord, data, handle, dim } => {
+            let mut s: Vec<u8> = (*coord..*coord + dim.coords()).collect();
+            if *data != 255 {
+                s.extend(*data..*data + op.data_regs());
+            }
+            s.push(*handle);
+            let d = if *dst != 255 { (*dst..*dst + op.dst_regs()).collect() } else { vec![] };
+            (d, s)
+        }
         Op::Tex { dst0, dst1, src0, src1, n0, n1, mask, .. } => {
             // The components the mask names, two to a pair.
             let n = mask.count_ones() as u8;
@@ -4995,6 +5060,12 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
     let instrs = schedule(&a.out)?;
 
     let mut h = Header::new(stage);
+    if stage != Stage::Compute {
+        let any = a.out.iter().any(|o| matches!(o, Op::Ldg { .. } | Op::Stg { .. } | Op::AtomG { .. } | Op::Su { .. }));
+        let stores = a.out.iter().any(|o| matches!(o, Op::Stg { .. } | Op::AtomG { .. }
+            | Op::Su { op: SuOp::St { .. } | SuOp::Atom { .. }, .. }));
+        h.set_memory(any, stores);
+    }
     match stage {
         Stage::Vertex => {
             let mut mask: u128 = 0;

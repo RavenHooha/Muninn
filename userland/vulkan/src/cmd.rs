@@ -42,7 +42,7 @@
 
 use crate::descriptor::{uniform_buffer, DescriptorSet};
 use crate::device::{card_memory, Buffer, Device, State, COPY_AT, DRAW_AT, PUSH_AT, REPORT_AT, ZERO_AT};
-use crate::image::{Image, ImageView, POOL_ENTRIES};
+use crate::image::{Image, ImageView, POOL_ENTRIES, SAMPLER_ENTRIES};
 use crate::instance::Callbacks;
 use crate::pipeline::{AnyPipeline, ComputePipeline, DepthStencil, Pipeline, PipelineLayout, COMPUTE_SLOTS};
 use crate::{format, handle, log, muninn_gpu, object, once, op, release, Once};
@@ -1198,13 +1198,14 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
         instances,
         index,
         restart: pipeline.restart,
+        early_z: pipeline.early_z,
         cull,
         front_face: if front == vk::FrontFace::CLOCKWISE { draw::FRONT_FACE_CW } else { draw::FRONT_FACE_CCW },
         semaphore_va: dev.scratch.1 + REPORT_AT + 16,
         payload: 0,
         textures: textures.then(|| draw::Textures {
             tic_va: dev.tic.mem.1, tic_limit: POOL_ENTRIES - 1,
-            tsc_va: dev.tsc.mem.1, tsc_limit: POOL_ENTRIES - 1,
+            tsc_va: dev.tsc.mem.1, tsc_limit: SAMPLER_ENTRIES - 1,
             sets: b.sets,
             buffers: b.buffers,
             push: if b.pushed { dev.scratch.1 + PUSH_AT } else { 0 },
@@ -1568,7 +1569,7 @@ fn record_dispatch(b: &mut CommandBuffer, groups: [u32; 3]) {
     for (k, w) in qmd.iter().enumerate() {
         unsafe { core::ptr::write_volatile((qmd_at.0 as *mut u32).add(k), *w) };
     }
-    let pools = Some((dev.tic.mem.1, POOL_ENTRIES - 1, dev.tsc.mem.1, POOL_ENTRIES - 1));
+    let pools = Some((dev.tic.mem.1, POOL_ENTRIES - 1, dev.tsc.mem.1, SAMPLER_ENTRIES - 1));
     b.emit(&nvpush::gpfifo::compute::launch(dev.compute, qmd_at.1, pools));
     b.dispatched = true;
 }
@@ -1952,9 +1953,16 @@ pub unsafe extern "system" fn vkCmdCopyImage2(cb: vk::CommandBuffer, info: *cons
 // ---- barriers ----------------------------------------------------------------
 
 /// The queue runs in order, and every copy is waited for where it was
-/// recorded; what a barrier adds is that the 3D engine forgets texels
-/// it cached before the barrier, so a sample after it reads what was
-/// written.
+/// recorded; what a barrier adds is that what the shaders stored before
+/// it is flushed out of the SMs' L1 and their lines dropped (after a
+/// dispatch on the compute engine, always on the 3D engine - each waits
+/// for its engine to idle first), and that the 3D engine forgets the
+/// texels, constants and code it cached, so a draw, sample, fetch or
+/// surface load after it reads what was written. A grid drops every
+/// cache it reads as it starts (its QMD's invalidate bits). The masks are
+/// not read: every barrier does all of it, which is NVK's work for the
+/// widest one (SHADER_STORAGE_WRITE to SHADER_SAMPLED_READ, UNIFORM_READ,
+/// SHADER_STORAGE_READ).
 fn barrier(cb: vk::CommandBuffer) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let (gr, compute) = unsafe { ((*b.device).gr, (*b.device).compute) };

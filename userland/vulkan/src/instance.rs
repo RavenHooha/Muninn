@@ -1,6 +1,5 @@
 //! The instance and the one physical device: what the card says it is.
 
-use crate::image::POOL_ENTRIES;
 use crate::{enumerate, format, handle, log, name, release};
 use nvpush::gpfifo::draw;
 use ash::vk;
@@ -89,12 +88,12 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.max_image_dimension3_d = 2048;
     l.max_image_dimension_cube = 16384;
     l.max_image_array_layers = 2048;
-    l.max_texel_buffer_elements = 1 << 27;
+    l.max_texel_buffer_elements = crate::image::MAX_TEXEL_ELEMENTS as u32;
     l.max_uniform_buffer_range = 65536;
     l.max_storage_buffer_range = u32::MAX;
     l.max_push_constants_size = 256;
     l.max_memory_allocation_count = 4096;
-    l.max_sampler_allocation_count = POOL_ENTRIES - 1;
+    l.max_sampler_allocation_count = crate::image::SAMPLER_ENTRIES - 1;
     l.buffer_image_granularity = 4096;
     l.max_bound_descriptor_sets = draw::SETS as u32;
     // A sampler or an image is a word of a set, so 16384 fit in one;
@@ -121,7 +120,10 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.max_vertex_output_components = 128;
     l.max_fragment_input_components = 128;
     l.max_fragment_output_attachments = 1;
-    l.max_fragment_combined_output_resources = 1;
+    // Storage buffers, storage images and texel buffers a pixel shader
+    // writes, and its colour output: descriptors are words in memory,
+    // so the descriptor limits are the bound.
+    l.max_fragment_combined_output_resources = 4096;
     l.max_compute_shared_memory_size = 49152;
     l.max_compute_work_group_count = [65535; 3];
     l.max_compute_work_group_invocations = 1024;
@@ -281,9 +283,9 @@ unsafe fn fill_properties(mut next: *mut vk::BaseOutStructure<'_>) {
                     max_descriptor_set_update_after_bind_inline_uniform_blocks: 4,
                     max_inline_uniform_total_size: 1024,
                     storage_texel_buffer_offset_alignment_bytes: 16,
-                    storage_texel_buffer_offset_single_texel_alignment: vk::FALSE,
+                    storage_texel_buffer_offset_single_texel_alignment: vk::TRUE,
                     uniform_texel_buffer_offset_alignment_bytes: 16,
-                    uniform_texel_buffer_offset_single_texel_alignment: vk::FALSE,
+                    uniform_texel_buffer_offset_single_texel_alignment: vk::TRUE,
                     max_buffer_size: 1 << 30,
                     ..Default::default()
                 }),
@@ -354,12 +356,16 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 ///   indirect draws and query pools are stubs that stop the program.
 /// - multiViewport: viewports and scissors past the first are refused
 ///   with a line in the log.
-/// - fragmentStoresAndAtomics, shaderClipDistance, shaderCullDistance,
-///   shaderImageGatherExtended, shaderInt64: the compiler refuses a
-///   shader using them, by name.
+/// - shaderClipDistance, shaderCullDistance, shaderImageGatherExtended,
+///   shaderInt64: the compiler refuses a shader using them, by name.
 ///
 /// Done, and no longer on this list: imageCubeArray, textureCompressionBC
-/// and samplerAnisotropy (`image`, `format`, nvpush's `image` and `tex`).
+/// and samplerAnisotropy (`image`, `format`, nvpush's `image` and `tex`);
+/// fragmentStoresAndAtomics (storage buffers, storage images and texel
+/// buffers written from a pixel shader); shaderStorageImageReadWithoutFormat
+/// and shaderStorageImageWriteWithoutFormat - the surface instructions
+/// convert by the view's texture header, so a shader needs no format
+/// (NVK on Maxwell and later, likewise).
 ///
 /// robustBufferAccess is the hardware's: constant buffers and vertex
 /// streams are bound with their sizes and read zeros past them.
@@ -384,6 +390,8 @@ fn features() -> vk::PhysicalDeviceFeatures {
         texture_compression_bc: t,
         occlusion_query_precise: t,
         fragment_stores_and_atomics: t,
+        shader_storage_image_read_without_format: t,
+        shader_storage_image_write_without_format: t,
         shader_image_gather_extended: t,
         shader_sampled_image_array_dynamic_indexing: t,
         shader_clip_distance: t,
@@ -653,9 +661,9 @@ fn image_format(format: vk::Format, ty: vk::ImageType, tiling: vk::ImageTiling, 
             }
         }
     }
-    // Storage images are not done for any format, so a view in another
-    // format cannot carry that use either.
-    if usage.contains(U::STORAGE) {
+    // Storage is made on optimal images only (`format::features`); a
+    // linear one refuses it even through a view in another format.
+    if usage.contains(U::STORAGE) && linear_tiling {
         return None;
     }
     let (extent, layers) = match ty {

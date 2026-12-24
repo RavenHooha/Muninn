@@ -166,7 +166,9 @@ impl Machine {
             draw::INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI => self.tic += 1,
             draw::INVALIDATE_SAMPLER_CACHE_NO_WFI => self.tsc += 1,
             draw::INVALIDATE_TEXTURE_DATA_CACHE | draw::INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI
-            | draw::INVALIDATE_SHADER_CACHES_NO_WFI | draw::WAIT_FOR_IDLE => self.event(m as u64, v as u64),
+            | draw::INVALIDATE_SHADER_CACHES_NO_WFI | draw::INVALIDATE_SHADER_CACHES | draw::WAIT_FOR_IDLE => {
+                self.event(m as u64, v as u64)
+            }
             0x1b0c => {
                 let at = (self.reg(0x1b00) as u64 & 0xff) << 32 | self.reg(0x1b04) as u64;
                 if at != self.skip_report {
@@ -254,6 +256,7 @@ pub struct Pipe {
     attributes: [u32; draw::ATTRIBUTES],
     topology: (u32, u32),
     restart: bool,
+    early_z: bool,
     /// (stride, divisor) for each stream it reads, by binding.
     streams: Vec<(u32, u32)>,
 }
@@ -418,7 +421,7 @@ pub fn record(world: &World, ops: &[Op], check: bool) -> Recorded {
                     attributes: pipe.attributes, vs_va: pipe.vs.0, vs_registers: pipe.vs.1,
                     vs_prefetch: pipe.vs.2, fs_va: pipe.fs.0, fs_registers: pipe.fs.1,
                     fs_prefetch: pipe.fs.2, topology: pipe.topology.0, draw_topology: pipe.topology.1,
-                    first_vertex, vertex_count, instances, index, restart: pipe.restart,
+                    first_vertex, vertex_count, instances, index, restart: pipe.restart, early_z: pipe.early_z,
                     cull: b.cull.0, front_face: b.cull.1, semaphore_va: DRAW_SEM, payload: 0,
                     textures: samples.then_some(Textures {
                         tic_va: TIC, tic_limit: 4095, tsc_va: TSC, tsc_limit: 4095,
@@ -564,6 +567,7 @@ fn world(rng: &mut Rng) -> World {
             attributes,
             topology: rng.pick(&[draw::TOPOLOGY_TRIANGLES, draw::TOPOLOGY_TRIANGLE_STRIP, draw::TOPOLOGY_LINES]),
             restart: rng.chance(30),
+            early_z: rng.chance(30),
             streams: (0..n).map(|_| (rng.pick(&[12, 16, 32]), rng.pick(&[0, 0, 0, 1, 3]))).collect(),
         });
     }
@@ -737,7 +741,7 @@ fn a_stale_shadow_is_caught() {
         vs_prefetch: w.pipes[0].vs.2, fs_va: w.pipes[0].fs.0, fs_registers: w.pipes[0].fs.1,
         fs_prefetch: w.pipes[0].fs.2, topology: w.pipes[0].topology.0,
         draw_topology: w.pipes[0].topology.1, first_vertex: 0, vertex_count: 3, instances: (1, 0),
-        index: None, restart: w.pipes[0].restart, cull: None, front_face: draw::FRONT_FACE_CCW,
+        index: None, restart: w.pipes[0].restart, early_z: w.pipes[0].early_z, cull: None, front_face: draw::FRONT_FACE_CCW,
         semaphore_va: DRAW_SEM, payload: 0, textures: None,
     };
     Recorder { shadow: &mut shadow, out: &mut scratch }.draw(&d);
@@ -766,7 +770,7 @@ fn the_self_check_catches_a_stale_memo() {
         depth: crate::depth::Depth::OFF, scissor: None, zero_va: ZERO, streams: &streams,
         attributes: [draw::ATTRIBUTE_INACTIVE; draw::ATTRIBUTES], vs_va: 0, vs_registers: 16,
         vs_prefetch: 1, fs_va: 0, fs_registers: 16, fs_prefetch: 1, topology: 4, draw_topology: 4,
-        first_vertex: 0, vertex_count: 3, instances: (1, 0), index: None, restart: false, cull: None,
+        first_vertex: 0, vertex_count: 3, instances: (1, 0), index: None, restart: false, early_z: false, cull: None,
         front_face: draw::FRONT_FACE_CCW, semaphore_va: DRAW_SEM, payload: 0, textures: None,
     };
     Recorder { shadow: &mut shadow, out: &mut out }.draw(&d);
@@ -791,7 +795,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
         let mut attributes = [ATTRIBUTE_INACTIVE; draw::ATTRIBUTES];
         attributes[..attrs.len()].copy_from_slice(attrs);
         Pipe { vs: (0x60_0000_0000, 24, 1), fs: (0x60_0000_0800, 24, 1), attributes,
-               topology: draw::TOPOLOGY_TRIANGLES, restart: false, streams: vec![(stride, 0)] }
+               topology: draw::TOPOLOGY_TRIANGLES, restart: false, early_z: false, streams: vec![(stride, 0)] }
     };
     let (w, h) = (1280u32, 800u32);
     let begin = |v: &mut Vec<Op>| {
@@ -924,7 +928,8 @@ fn a_repeated_draw_recomputes_nothing() {
             attributes: p.attributes, vs_va: p.vs.0, vs_registers: p.vs.1, vs_prefetch: p.vs.2,
             fs_va: p.fs.0, fs_registers: p.fs.1, fs_prefetch: p.fs.2, topology: p.topology.0,
             draw_topology: p.topology.1, first_vertex: 0, vertex_count: 6, instances: (1, 0), index: None,
-            restart: false, cull: None, front_face: draw::FRONT_FACE_CCW, semaphore_va: DRAW_SEM, payload: 0,
+            restart: false, early_z: false, cull: None, front_face: draw::FRONT_FACE_CCW, semaphore_va: DRAW_SEM,
+            payload: 0,
             textures: Some(Textures { tic_va: TIC, tic_limit: 4095, tsc_va: TSC, tsc_limit: 4095,
                                       sets: [(0x70_0000_0000, 256), (0, 0), (0, 0), (0, 0)],
                                       buffers: [(0, 0); draw::BUFFERS], push: PUSH, null_buffers: 0 }),

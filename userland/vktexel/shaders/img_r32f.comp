@@ -1,0 +1,12 @@
+#version 450
+// Case 5b: imageLoad, formatted r32f, from a 2D view of level 1 of a
+// mipped 8x8 R32_SFLOAT image a buffer copy filled: 100 + x + y/4 at
+// level 1, 7777 at level 0. imageSize (4, 4).
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(set = 0, binding = 0, r32f) uniform readonly image2D im;
+layout(set = 0, binding = 1, std430) buffer Out { float v[16]; ivec2 size; } o;
+void main() {
+    ivec2 p = ivec2(gl_LocalInvocationID.xy);
+    o.v[p.y * 4 + p.x] = imageLoad(im, p).x;
+    o.size = imageSize(im);
+}

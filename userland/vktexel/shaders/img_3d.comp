@@ -1,0 +1,11 @@
+#version 450
+// Case 5c: a 3D storage view of level 1 (4x4x4) of an 8x8x8 R32_UINT
+// image, each texel stored as x + 10y + 100z; imageSize (4, 4, 4).
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0, r32ui) uniform writeonly uimage3D im;
+layout(set = 0, binding = 1, std430) buffer Out { ivec4 size; } o;
+void main() {
+    ivec3 p = ivec3(gl_LocalInvocationID);
+    imageStore(im, p, uvec4(uint(p.x + 10 * p.y + 100 * p.z)));
+    o.size = ivec4(imageSize(im), 0);
+}

@@ -1,0 +1,16 @@
+#version 450
+// Case 6: image atomics, 256 threads. `u`: an R32_UINT 8x8 image of three
+// layers cleared to 0 - imageAtomicAdd 1 at (3, 4) of layer 1 -> 256.
+// `s`: an R32_SINT 4x4 image cleared to -500 - imageAtomicMax i - 200 at
+// (1, 2) -> 55; imageAtomicCompSwap(-2i - 300, 4000 + i) at (3, 0): only
+// thread 100's compare (-500) matches -> 4100.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, r32ui) uniform uimage2DArray u;
+layout(set = 0, binding = 1, r32i) uniform iimage2D s;
+layout(set = 0, binding = 2, std430) buffer Out { int cas_old[256]; } o;
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    imageAtomicAdd(u, ivec3(3, 4, 1), 1u);
+    imageAtomicMax(s, ivec2(1, 2), i - 200);
+    o.cas_old[i] = imageAtomicCompSwap(s, ivec2(3, 0), -2 * i - 300, 4000 + i);
+}

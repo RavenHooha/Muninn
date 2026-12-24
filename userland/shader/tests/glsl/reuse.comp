@@ -1,0 +1,14 @@
+#version 450
+// A coordinate used again after the store that took it, and a constant
+// coordinate whose constant is used again: OpImageWrite has no result,
+// and its words must not be read as a type and a result (texels.rs).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, r32ui) uniform writeonly uimage2D im;
+layout(set = 0, binding = 1, r32ui) uniform writeonly uimageBuffer tb;
+layout(set = 0, binding = 2, std430) buffer Out { uint v[]; } o;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    imageStore(im, p, uvec4(7u));
+    imageStore(tb, 3, uvec4(9u));
+    o.v[p.x + 8 * p.y] = uint(p.x * 3 + p.y) + uint(3 * 5);
+}

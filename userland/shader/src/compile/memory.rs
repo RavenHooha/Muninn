@@ -676,6 +676,16 @@ impl Lower<'_> {
             }
             // OpAtomicLoad and OpAtomicStore: plain accesses - every
             // memory access here is already strong at GPU scope.
+            // Any of them on a texel of a storage image: the surface
+            // instructions (compile/image.rs).
+            227 | 229 | 230 | 232..=242 | 6035 if matches!(self.place(w[3]), Ok(Place::Texel { .. })) => {
+                let p = self.place(w[3])?;
+                self.texel_atomic(inst, p)?;
+            }
+            228 if matches!(self.place(w[1]), Ok(Place::Texel { .. })) => {
+                let p = self.place(w[1])?;
+                self.texel_atomic(inst, p)?;
+            }
             227 => {
                 let p = self.place(w[3])?;
                 let v = self.load(p)?;
@@ -759,7 +769,7 @@ impl Alloc {
     /// Values in a run of consecutive registers aligned as a vector
     /// operand must be - where they already sit if they do, else moved
     /// into fresh ones, returned to be given back after.
-    fn run_of(&mut self, vals: &[Val]) -> Result<(u8, Vec<u8>), String> {
+    pub(super) fn run_of(&mut self, vals: &[Val]) -> Result<(u8, Vec<u8>), String> {
         let n = vals.len();
         if let Val::V(x) = vals[0] {
             let b = self.reg[&x];
@@ -794,7 +804,7 @@ impl Alloc {
     }
 
     /// Registers given back, and results nothing reads freed at once.
-    fn done(&mut self, temps: Vec<u8>, dst: &[V]) {
+    pub(super) fn done(&mut self, temps: Vec<u8>, dst: &[V]) {
         for r in temps {
             self.used[r as usize] = false;
         }

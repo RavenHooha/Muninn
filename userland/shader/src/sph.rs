@@ -130,6 +130,16 @@ impl Header {
         self.set(15, 1, 1);
     }
 
+    /// A shader that reads or writes memory by address or by surface -
+    /// storage buffers, storage images, texel buffers' surface access
+    /// (DOES_LOAD_OR_STORE, word 0 bit 26), and one that writes it
+    /// (DOES_GLOBAL_STORE, bit 16): cla097sph.h's SPHV3T1 fields, which
+    /// NAK sets from the same facts (uses_global_mem, writes_global_mem).
+    pub fn set_memory(&mut self, loads_or_stores: bool, stores: bool) {
+        self.set(26, 1, loads_or_stores as u32);
+        self.set(16, 1, stores as u32);
+    }
+
     /// Colour components a pixel shader writes, four bits a target
     /// (OMAP_TARGET, bits 607:576).
     pub fn set_pixel_outputs(&mut self, mask: u32) {

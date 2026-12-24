@@ -1,0 +1,8 @@
+#version 450
+// Case 3: an R8G8B8A8_UNORM storage texel buffer: texel 1 stored as
+// (0.25, 0.5, 0.75, 1.0) - bytes 64 128 191 255.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, rgba8) uniform writeonly imageBuffer img;
+void main() {
+    imageStore(img, 1, vec4(0.25, 0.5, 0.75, 1.0));
+}

@@ -168,6 +168,64 @@ pub enum TexDim {
     ArrayCube = 7,
 }
 
+/// A surface's shape as the surface instructions take it, in the
+/// encoding's numbering (NAK's set_image_dim): there is no cube - a cube
+/// is the 2D array of its faces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuDim {
+    D1 = 0,
+    Buffer = 1,
+    Array1 = 2,
+    D2 = 3,
+    Array2 = 4,
+    D3 = 5,
+}
+
+impl SuDim {
+    /// The coordinate registers it takes, the layer last (NAK's
+    /// ImageDim::coord_comps).
+    pub fn coords(self) -> u8 {
+        match self {
+            SuDim::D1 | SuDim::Buffer => 1,
+            SuDim::Array1 | SuDim::D2 => 2,
+            SuDim::Array2 | SuDim::D3 => 3,
+        }
+    }
+}
+
+/// Which surface instruction: a formatted load (SULD.D) or store (SUST.D)
+/// of the components `mask` names (1, 3 or 15 - one, two or four
+/// registers), converted by the surface's texture header; or an atomic
+/// (SUATOM) on one 32-bit texel, compare-and-swap taking the comparand
+/// and the new value as a register pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuOp {
+    Ld { mask: u8 },
+    St { mask: u8 },
+    Atom { op: Atom, ty: AtomTy },
+}
+
+impl SuOp {
+    /// Registers its result takes.
+    pub fn dst_regs(self) -> u8 {
+        match self {
+            SuOp::Ld { mask } => mask.count_ones() as u8,
+            SuOp::St { .. } => 0,
+            SuOp::Atom { .. } => 1,
+        }
+    }
+
+    /// Registers its data source takes.
+    pub fn data_regs(self) -> u8 {
+        match self {
+            SuOp::Ld { .. } => 0,
+            SuOp::St { mask } => mask.count_ones() as u8,
+            SuOp::Atom { op: Atom::CmpExch, .. } => 2,
+            SuOp::Atom { .. } => 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     /// `dst = src`, a GPR destination.
@@ -289,6 +347,11 @@ pub enum Op {
     /// CCTL on every global line the SM caches: `op` 4 IVALL (drop
     /// them, to see other threads' stores) or 7 WBALL (write them back).
     CCtl { op: u8 },
+    /// A surface instruction on the texel at the coordinates in the
+    /// vector from `coord` (`dim.coords()` registers) of the surface
+    /// whose texture header index is in `handle`: results from `dst`
+    /// (RZ for none), data from `data` (RZ for none) - as `op` says.
+    Su { op: SuOp, dst: u8, coord: u8, data: u8, handle: u8, dim: SuDim },
 }
 
 /// FSETP comparisons, NAK's set_float_cmp_op numbering.
@@ -949,6 +1012,51 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(0, 12, 0x98f);
             e.set(24, 8, RZ as u64);
             e.set(87, 4, op as u64);
+        }
+        // NAK OpSuLd, OpSuSt and OpSuAtom for SM70-SM90 (sm70_encode.rs):
+        // the coordinates at 31:24, the data at 39:32, the handle - a
+        // register, the header index - at 71:64, the shape at 63:61,
+        // order 80:77 strong GPU (7 on SM80+, NAK's choice for every
+        // image access it does not know to be read-only), eviction 86:84
+        // normal (1). SULD.D 0x998 and SUST.D 0x99c carry the channel
+        // mask at 75:72; SULD and SUATOM no fault predicate (PT at
+        // 83:81). SUATOM with a result 0x394, its op at 90:87 (NAK's
+        // set_atom_op), CAS 0x396 with no op field; .BA (72) clear and
+        // the type at 75:73 (U32 0, S32 1, F32 3 - set_atom_type, su).
+        Op::Su { op, dst, coord, data, handle, dim } => {
+            match op {
+                SuOp::Ld { mask } => {
+                    debug_assert!(matches!(mask, 1 | 3 | 15));
+                    e.set(0, 12, 0x998);
+                    e.set(72, 4, mask as u64);
+                    e.set(16, 8, dst as u64);
+                    e.set(81, 3, PT as u64);
+                }
+                SuOp::St { mask } => {
+                    debug_assert!(matches!(mask, 1 | 3 | 15));
+                    e.set(0, 12, 0x99c);
+                    e.set(72, 4, mask as u64);
+                    e.set(32, 8, data as u64);
+                }
+                SuOp::Atom { op, ty } => {
+                    if op == Atom::CmpExch {
+                        e.set(0, 12, 0x396);
+                    } else {
+                        e.set(0, 12, 0x394);
+                        e.set(87, 4, op as u64);
+                    }
+                    e.set(16, 8, dst as u64);
+                    e.set(32, 8, data as u64);
+                    e.set(81, 3, PT as u64);
+                    e.bit(72, false);
+                    e.set(73, 3, ty as u64);
+                }
+            }
+            e.set(24, 8, coord as u64);
+            e.set(64, 8, handle as u64);
+            e.set(61, 3, dim as u64);
+            e.set(77, 4, 0x7);
+            e.set(84, 3, 1);
         }
         Op::Exit => {
             e.set(0, 12, 0x94d);
