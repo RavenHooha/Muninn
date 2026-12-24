@@ -22,9 +22,12 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+mod appmodel;
 mod k32;
 mod libs;
+mod nls;
 mod user32;
+mod winsock_db;
 
 pub type Handle = *mut c_void;
 
@@ -181,6 +184,9 @@ pub extern "win64" fn start() -> ! {
     k32::run();
     libs::run();
     user32::run();
+    nls::run();
+    appmodel::run();
+    winsock_db::run();
     let passed = PASSED.load(Ordering::Relaxed);
     let failed = FAILED.load(Ordering::Relaxed);
     if failed == 0 {

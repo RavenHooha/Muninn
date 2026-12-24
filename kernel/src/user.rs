@@ -2312,9 +2312,12 @@ pub fn gather_libraries_with(
         // compiler names ntdll for it in every `__try` it emits.
         // Except the `api-ms-win-core` sets that belong to a library of
         // their own (the WinRT ones, combase's): `stand_in_for` names it.
+        // And the application model's runtime set, which Windows' own
+        // kernel32 exports (the shim's appmodel.rs).
         if (lower.starts_with("kernel32")
             || lower.starts_with("ntdll")
-            || lower.starts_with("api-ms-win-core"))
+            || lower.starts_with("api-ms-win-core")
+            || lower.starts_with("api-ms-win-appmodel-runtime-"))
             && stand_in_for(&lower).is_none()
         {
             continue;
