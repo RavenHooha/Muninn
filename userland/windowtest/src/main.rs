@@ -135,6 +135,9 @@ unsafe extern "system" {
     fn DispatchMessageA(msg: *const Msg) -> isize;
     fn DefWindowProcA(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
     fn PostQuitMessage(code: i32);
+    fn SetWindowsHookExA(kind: i32, proc_: usize, module: Handle, thread: u32) -> Handle;
+    fn CallNextHookEx(hook: Handle, code: i32, wparam: usize, lparam: isize) -> isize;
+    fn UnhookWindowsHookEx(hook: Handle) -> i32;
 }
 
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
@@ -193,6 +196,48 @@ fn colour(x: usize, y: usize, w: usize, h: usize) -> [u8; 4] {
         return [0x11, 0x22, 0x33, 0];
     }
     [(x * 255 / w) as u8, (y * 255 / h) as u8, 0x80, 0]
+}
+
+// ---- a low-level keyboard hook -----------------------------------------
+//
+// Installed before the loop. The `q` that ends the program must reach it
+// as the Q key going down and then up - KBDLLHOOKSTRUCT's vkCode 0x51,
+// LLKHF_UP (0x80) only on the second - before WM_CHAR brings the
+// character, and never marked LLKHF_INJECTED (0x10): it came from the
+// keyboard (or the kernel standing in for one in a check), not from a
+// program's SendInput. Anything else and the program says so by its exit
+// code, 45.
+
+const WH_KEYBOARD_LL: i32 = 13;
+const VK_Q: u32 = 0x51;
+const LLKHF_INJECTED: u32 = 0x10;
+const LLKHF_UP: u32 = 0x80;
+
+static mut HOOK: Handle = core::ptr::null_mut();
+/// Bit 0: Q went down; bit 1: Q came up after that; bit 2: something was
+/// marked injected or came in the wrong order; bit 3: WM_CHAR's q came
+/// before the hook had seen Q go down and up.
+static mut HOOK_SAW: u32 = 0;
+
+extern "win64" fn keyboard_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+    unsafe {
+        if code == 0 && lparam != 0 {
+            let k = lparam as *const u32;
+            let (vk, flags) = (k.read_unaligned(), k.add(2).read_unaligned());
+            if flags & LLKHF_INJECTED != 0 {
+                HOOK_SAW |= 4;
+            }
+            if vk == VK_Q {
+                let up = flags & LLKHF_UP != 0;
+                match (up, wparam) {
+                    (false, 0x0100) => HOOK_SAW |= 1,
+                    (true, 0x0101) if HOOK_SAW & 1 != 0 => HOOK_SAW |= 2,
+                    _ => HOOK_SAW |= 4,
+                }
+            }
+        }
+        CallNextHookEx(HOOK, code, wparam, lparam)
+    }
 }
 
 static mut PAINTED: bool = false;
@@ -295,6 +340,9 @@ extern "win64" fn window_proc(
                 // window. That happened, and read as the window never
                 // being drawn.
                 if wparam == b'q' as usize || wparam == b'Q' as usize {
+                    if HOOK_SAW & 3 != 3 {
+                        HOOK_SAW |= 8;
+                    }
                     PostQuitMessage(0);
                 }
                 0
@@ -341,6 +389,14 @@ pub extern "win64" fn start() -> ! {
     if rect.right != WINDOW_W || rect.bottom != WINDOW_H {
         say(out, b"  the window is not the size that was asked for\n");
         unsafe { ExitProcess(42) }
+    }
+
+    unsafe {
+        HOOK = SetWindowsHookExA(WH_KEYBOARD_LL, keyboard_hook as usize, core::ptr::null_mut(), 0);
+        if HOOK.is_null() {
+            say(out, b"  the low-level keyboard hook would not install\n");
+            ExitProcess(45);
+        }
     }
 
     unsafe { ShowWindow(window, SW_SHOW) };
@@ -401,6 +457,9 @@ pub extern "win64" fn start() -> ! {
     // out and whatever is on screen is not what this drew.
     if unsafe { TEXT_WIDTH } <= 0 {
         unsafe { ExitProcess(44) }
+    }
+    if unsafe { UnhookWindowsHookEx(HOOK) } == 0 || unsafe { HOOK_SAW } != 3 {
+        unsafe { ExitProcess(45) }
     }
     unsafe { ExitProcess(7) }
 }

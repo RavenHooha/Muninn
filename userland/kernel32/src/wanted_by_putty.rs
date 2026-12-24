@@ -475,17 +475,56 @@ pub unsafe extern "win64" fn GetTempPathA(room: u32, into: *mut u8) -> u32 {
     unsafe { answer_narrow(SYSTEM_ROOT, into, room) }
 }
 
-/// The root of drive C:, which is the Windows directory, the system
-/// directory and the temporary directory here - where Muninn's own system
-/// libraries are, and where a temporary file lands on a volume that can
-/// be written. Spelled with its drive, as Windows always spells these and
-/// as `GetCurrentDirectory` spells the root; a bare `\` made
+/// The root of drive C:, which is the system directory and the
+/// temporary directory here - where Muninn's own system libraries are,
+/// and where a temporary file lands on a volume that can be written.
+/// Spelled with its drive, as Windows always spells these and as
+/// `GetCurrentDirectory` spells the root; a bare `\` made
 /// `GetSystemDirectory() + "\x.dll"` a UNC path.
 pub(crate) const SYSTEM_ROOT: &[u8] = b"C:\\";
 
+/// The laptop's own Windows directory, read-only through the NTFS
+/// reader, when its Windows partition is there.
+const WINDOWS_TREE: &[u8] = b"C:\\Windows";
+
+/// The Windows directory: where Windows is.
+///
+/// Three places are named separately, and each answer is the true one:
+///
+/// - The **Windows directory** (`GetWindowsDirectory`, `%windir%`,
+///   `%SystemRoot%`, FOLDERID_Windows) is `C:\Windows` when the laptop's
+///   Windows installation is visible - it is a real Windows tree, read
+///   through the NTFS reader and never written - and the root otherwise.
+///   What a program looks for there is Windows' own: its fonts above all
+///   (`C:\Windows\Fonts`, FOLDERID_Fonts), which Unity finds by
+///   appending `Fonts` to this answer. A write under it fails with
+///   ERROR_WRITE_PROTECT, as on a write-protected volume, which is what
+///   it is; nothing a program is told to write goes there (the profile,
+///   temporary files and AppData are on Muninn's own volumes).
+/// - The **system directory** (`GetSystemDirectory`, FOLDERID_System)
+///   stays the root, where Muninn's own system libraries are, and not
+///   `C:\Windows\System32`: a program that loads
+///   `GetSystemDirectory() + "\d3d11.dll"` must get Muninn's library,
+///   never Windows' real one, which cannot run here. Windows does not
+///   promise the system directory is under the Windows directory; a
+///   program that assumes it is gets a path that does not exist, which
+///   it is told.
+/// - The **temporary directory** stays the root, which can be written.
+pub(crate) fn windows_dir() -> &'static [u8] {
+    if crate::files::windows_tree() { WINDOWS_TREE } else { SYSTEM_ROOT }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetWindowsDirectoryA(into: *mut u8, room: u32) -> u32 {
-    unsafe { answer_narrow(SYSTEM_ROOT, into, room) }
+    unsafe { answer_narrow(windows_dir(), into, room) }
+}
+
+/// The shared Windows directory of a multi-user (Terminal Services)
+/// machine, which on one that is not - every machine here - is the
+/// Windows directory.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetSystemWindowsDirectoryA(into: *mut u8, room: u32) -> u32 {
+    unsafe { answer_narrow(windows_dir(), into, room) }
 }
 
 // ---- finding files, wide --------------------------------------------
@@ -703,9 +742,9 @@ unsafe fn put_env_ascii(i: usize, text: &[u8]) {
 /// it, and `LOCALAPPDATA` and `APPDATA` are the folders
 /// `SHGetKnownFolderPath` gives for FOLDERID_LocalAppData and
 /// FOLDERID_RoamingAppData - shell32 reads the profile from here, so the
-/// two cannot disagree. The temporary directory and the Windows and
-/// system directories are the root as well, where Muninn's own system
-/// libraries are. `COMPUTERNAME`, and `USERDOMAIN` on a machine in no
+/// two cannot disagree. The temporary directory and the system directory
+/// are the root as well, where Muninn's own system libraries are;
+/// `SystemRoot` and `windir` are the Windows directory (`windows_dir`). `COMPUTERNAME`, and `USERDOMAIN` on a machine in no
 /// domain, are the NetBIOS name, made from the one host name the
 /// registry keeps (machine.rs). USERNAME is the name advapi32's
 /// GetUserName gives: the one user there is.
@@ -714,8 +753,18 @@ unsafe fn seed_env() {
         if ENV_SEEDED.swap(1, Ordering::Relaxed) != 0 {
             return;
         }
+        // The Windows directory is named once (`windows_dir`) and the
+        // two variables are made from it.
+        let windir = windows_dir();
+        let mut root = [0u8; 32];
+        let mut win = [0u8; 32];
+        root[..11].copy_from_slice(b"SystemRoot=");
+        root[11..11 + windir.len()].copy_from_slice(windir);
+        win[..7].copy_from_slice(b"windir=");
+        win[7..7 + windir.len()].copy_from_slice(windir);
         let defaults: [&[u8]; 15] = [
-            b"SystemRoot=C:\\", b"windir=C:\\", b"SystemDrive=C:", b"TEMP=C:\\", b"TMP=C:\\",
+            &root[..11 + windir.len()], &win[..7 + windir.len()],
+            b"SystemDrive=C:", b"TEMP=C:\\", b"TMP=C:\\",
             b"USERPROFILE=C:\\", b"HOMEDRIVE=C:", b"HOMEPATH=\\", b"PATH=C:\\",
             b"LOCALAPPDATA=C:\\AppData\\Local", b"APPDATA=C:\\AppData\\Roaming",
             b"ProgramData=C:\\ProgramData", b"ALLUSERSPROFILE=C:\\ProgramData",

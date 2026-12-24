@@ -11282,6 +11282,30 @@ impl Rig {
                 core::hint::spin_loop();
             }
         }
+        // And how fast it is: twelve blanks timed from the edge just
+        // seen, which is the refresh rate a program asking about the
+        // display is told (EnumDisplaySettings, DXGI's modes). Measured
+        // because nothing else here knows it - the firmware's mode has
+        // no timing - and a guessed 60 is wrong for this laptop's
+        // panel. Left at zero, "not known", if a blank goes missing.
+        if let Some(h) = head {
+            const BLANKS: u64 = 12;
+            let began = crate::time::cycles();
+            let mut seen = 0;
+            while seen < BLANKS && crate::time::ms_since(began) < 500 {
+                if vblank::pulse(card, h) {
+                    seen += 1;
+                }
+                core::hint::spin_loop();
+            }
+            let us = crate::time::us_since(began).max(1);
+            if seen == BLANKS {
+                let mhz = (BLANKS * 1_000_000_000 / us) as u32;
+                crate::screen::REFRESH_MHZ.store(mhz, core::sync::atomic::Ordering::Release);
+                crate::println!("      head {}'s blank: {} in {} us, so the panel \
+                    refreshes at {}.{:03} Hz", h, BLANKS, us, mhz / 1000, mhz % 1000);
+            }
+        }
 
         let rig = Rig {
             card: crate::nvidia::Card { regs: card.regs,
@@ -11874,6 +11898,9 @@ const CHROME_ALPHA: f32 = 0.92;
 const CONTENT_ALPHA: f32 = 0.88;
 const PANE_MIN_W: i32 = 320;
 const PANE_MIN_H: i32 = 200;
+/// The smallest a pane may be dragged to, for programs asking the
+/// smallest size a user can give a window (user32's SM_CXMINTRACK).
+pub const PANE_MIN: (i32, i32) = (PANE_MIN_W, PANE_MIN_H);
 
 static PANES: spin::Mutex<Vec<Pane>> = spin::Mutex::new(Vec::new());
 /// Bumped on any pane change the shell makes, so the compositor

@@ -54,10 +54,16 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceWin32PresentationSupportKHR(
     vk::TRUE
 }
 
-fn extent(hwnd: isize) -> vk::Extent2D {
+/// The window's client area: what a Win32 surface's extent always is.
+/// None when user32 does not know the window - which is a lost surface,
+/// not a 1x1 one. This once turned a failed or empty answer into 1x1
+/// with `max(1)`, and a swapchain of one pixel looked like a working one.
+fn extent(hwnd: isize) -> Option<vk::Extent2D> {
     let mut r = [0i32; 4];
-    unsafe { GetClientRect(hwnd, &mut r) };
-    vk::Extent2D { width: (r[2] - r[0]).max(1) as u32, height: (r[3] - r[1]).max(1) as u32 }
+    if unsafe { GetClientRect(hwnd, &mut r) } == 0 {
+        return None;
+    }
+    Some(vk::Extent2D { width: (r[2] - r[0]).max(0) as u32, height: (r[3] - r[1]).max(0) as u32 })
 }
 
 #[unsafe(no_mangle)]
@@ -67,7 +73,9 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     let Some(surface) = (unsafe { object::<_, Surface>(s) }) else {
         return vk::Result::ERROR_SURFACE_LOST_KHR;
     };
-    let e = extent(surface.hwnd);
+    let Some(e) = extent(surface.hwnd) else {
+        return vk::Result::ERROR_SURFACE_LOST_KHR;
+    };
     unsafe {
         *out = vk::SurfaceCapabilitiesKHR {
             min_image_count: 2,
@@ -106,8 +114,26 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceSurfacePresentModesKHR(
 
 pub struct Swapchain {
     window: u64,
+    /// The window as user32 names it, and the size the images were made
+    /// at: a window that has since been made another size no longer
+    /// matches its swapchain, and acquire and present say so.
+    hwnd: isize,
+    extent: vk::Extent2D,
     fifo: bool,
     images: Vec<vk::Image>,
+}
+
+/// Whether a swapchain still matches its window. On Windows a Win32
+/// surface's extent is the window's client area, and a swapchain made at
+/// another size is out of date: acquire and present return
+/// VK_ERROR_OUT_OF_DATE_KHR and the program makes a new one at the new
+/// size - DXVK does exactly that. Without this a window made larger after
+/// its swapchain went on showing the old, smaller images in its corner.
+fn out_of_date(sc: &Swapchain) -> bool {
+    match extent(sc.hwnd) {
+        Some(e) => e.width != sc.extent.width || e.height != sc.extent.height,
+        None => true,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -143,7 +169,8 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
     let fifo = info.present_mode != vk::PresentModeKHR::MAILBOX;
     log!("vulkan: a swapchain of {} images, {}x{}, {}", count, width, height,
          if fifo { "FIFO" } else { "mailbox" });
-    unsafe { *out = handle(Swapchain { window, fifo, images }) };
+    let extent = vk::Extent2D { width, height };
+    unsafe { *out = handle(Swapchain { window, hwnd: surface.hwnd, extent, fifo, images }) };
     vk::Result::SUCCESS
 }
 
@@ -179,6 +206,9 @@ pub unsafe extern "system" fn vkAcquireNextImageKHR(
     let Some(sc) = (unsafe { object::<_, Swapchain>(s) }) else {
         return vk::Result::ERROR_SURFACE_LOST_KHR;
     };
+    if out_of_date(sc) {
+        return vk::Result::ERROR_OUT_OF_DATE_KHR;
+    }
     let ms = if timeout == u64::MAX { 1000 } else { (timeout / 1_000_000).max(1) };
     let j = unsafe { muninn_gpu(op::ACQUIRE, sc.window, ms) };
     if j == REFUSED {
@@ -207,6 +237,7 @@ pub unsafe extern "system" fn vkQueuePresentKHR(
         let s = unsafe { *info.p_swapchains.add(i) };
         let image = unsafe { *info.p_image_indices.add(i) } as u64;
         let r = match unsafe { object::<_, Swapchain>(s) } {
+            Some(sc) if out_of_date(sc) => vk::Result::ERROR_OUT_OF_DATE_KHR,
             Some(sc) => {
                 // The fence of the last submission: the kernel waits for
                 // it before the image is shown.

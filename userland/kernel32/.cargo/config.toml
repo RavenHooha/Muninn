@@ -498,6 +498,8 @@ rustflags = [
     "-C", "link-arg=--undefined=FlsGetValue2",
     "-C", "link-arg=--undefined=GetTempPath2W",
     "-C", "link-arg=--undefined=GetWindowsDirectoryW",
+    "-C", "link-arg=--undefined=GetSystemWindowsDirectoryA",
+    "-C", "link-arg=--undefined=GetSystemWindowsDirectoryW",
     "-C", "link-arg=--undefined=ExpandEnvironmentStringsW",
     "-C", "link-arg=--undefined=GetComputerNameW",
     "-C", "link-arg=--undefined=GetComputerNameA",

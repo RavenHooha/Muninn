@@ -1443,9 +1443,31 @@ pub fn console_surface() -> Option<(usize, u32, u32, u32)> {
 static AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static LEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The panel's mode as the firmware set it, packed width << 32 | height:
+/// what the glass shows, whatever size the console is later made. Zero
+/// before there is a screen.
+static PANEL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The panel's refresh rate in millihertz, measured by the desktop from
+/// the head's own vertical blank (commands.rs, when the desktop comes up).
+/// Zero until something has measured it: the firmware's framebuffer
+/// carries no timing, and a rate nobody measured is not reported.
+pub static REFRESH_MHZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The panel's width and height in pixels, and its refresh rate in
+/// millihertz (zero when not measured). For programs asking what the
+/// display is: the mode the panel runs in, not the console's pane.
+pub fn panel() -> (usize, usize, u32) {
+    use core::sync::atomic::Ordering;
+    let p = PANEL.load(Ordering::Acquire);
+    ((p >> 32) as usize, (p & 0xFFFF_FFFF) as usize, REFRESH_MHZ.load(Ordering::Acquire))
+}
+
 pub fn init(buf: &'static mut [u8], info: FrameBufferInfo) {
     AT.store(buf.as_ptr() as u64, core::sync::atomic::Ordering::Release);
     LEN.store(buf.len() as u64, core::sync::atomic::Ordering::Release);
+    PANEL.store((info.width as u64) << 32 | info.height as u64,
+                core::sync::atomic::Ordering::Release);
     *SCREEN.lock() = Some(Screen::new(buf, info));
 }
 

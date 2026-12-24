@@ -2341,7 +2341,9 @@ pub extern "win64" fn MoveWindow(
         // Where it is on the screen is the desktop's to say.
         let _ = (x, y);
         return match crate::window_index(control) {
-            Some(wi) => (unsafe { crate::resize_window(wi, w, h) }) as i32,
+            Some(wi) => (unsafe {
+                crate::set_window_pos(wi, x, y, w, h, crate::SWP_NOZORDER | crate::SWP_NOACTIVATE)
+            }) as i32,
             None => 0,
         };
     };
@@ -2688,13 +2690,21 @@ pub extern "win64" fn SetWindowPos(
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOSIZE: u32 = 0x0001;
     let Some(i) = control_index(h) else {
-        // A window of its own: the size, when one is given.
-        if flags & SWP_NOSIZE == 0 {
-            if let Some(wi) = crate::window_index(h) {
-                unsafe { crate::resize_window(wi, w, h_) };
+        // A window of its own: Windows' order of messages, the size,
+        // and showing or hiding (lib.rs). A dialog's window is sized as
+        // before; a handle that is no window is refused.
+        if let Some(wi) = crate::window_index(h) {
+            if dialog_of_window(h).is_some() {
+                // A dialog's window takes the size, as it always has.
+                if flags & SWP_NOSIZE == 0 {
+                    unsafe { crate::resize_window(wi, w, h_) };
+                }
+                return 1;
             }
+            return unsafe { crate::set_window_pos(wi, x, y, w, h_, flags) } as i32;
         }
-        return 1;
+        crate::fail(crate::ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
     };
     let d = with_control(i, |c| {
         if flags & SWP_NOMOVE == 0 {

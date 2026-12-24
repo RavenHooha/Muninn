@@ -5,24 +5,25 @@
 //! monitors, asks each for its rectangle and its GDI device name, and
 //! then lists that device's display modes to pick a resolution and a
 //! refresh rate. Every one of those questions has a true answer here,
-//! and it is a short one: there is one monitor, it is the screen, and
+//! and it is a short one: there is one monitor, it is the panel, and
 //! it runs in the one mode it booted in.
 //!
-//! The screen's size comes from `GetSystemMetrics(SM_CXSCREEN /
-//! SM_CYSCREEN)`, the same place `GetClientRect` and `GetWindowRect`
-//! answer for the desktop window from, so the monitor, the desktop and
-//! the metrics cannot disagree with each other. The refresh rate is not
-//! something the kernel hands to a program, so it is the 60 Hz the
-//! panel and every display a program expects run at; it is written in
-//! one place below.
+//! All of it comes from the kernel's description of the display
+//! (`crate::screen`): the panel's width and height as the firmware set
+//! its mode, and its refresh rate as the desktop measured it from the
+//! head's own vertical blank (165 Hz on this laptop's panel, which is
+//! why it is measured rather than assumed to be 60). `GetSystemMetrics`,
+//! `GetClientRect`/`GetWindowRect` of the desktop window and every
+//! monitor answer are made from that one question, so they cannot
+//! disagree. Where the rate has not been measured - no desktop, as in
+//! the emulator - a mode's frequency is 1, which DEVMODE documents as
+//! "the display hardware's default"; zero would say the same, but is a
+//! divisor in more than one program.
 //!
 //! What is refused, and why that is right: changing the mode (there is
 //! one, so asking for it succeeds and asking for any other fails the
 //! way Windows fails a mode the display cannot do), and the newer
-//! `QueryDisplayConfig` family, which describes paths through adapters,
-//! targets and sources. A program that gets "not supported" there falls
-//! back to the monitor calls - DXVK does exactly that - and an invented
-//! topology would be something it trusted and acted on.
+//! `QueryDisplayConfig` family - see the end of this file.
 
 use crate::{extras, muninn_window, Handle, Rect, REFUSED};
 
@@ -37,8 +38,15 @@ const MONITOR: Handle = 0x4D4F_4E31 as Handle;
 const DEVICE_NAME: &[u8] = b"\\\\.\\DISPLAY1";
 
 const BITS_PER_PIXEL: u32 = 32;
-/// Not reported by the kernel to programs. See the top of the file.
-const REFRESH_HZ: u32 = 60;
+
+/// The refresh rate a mode reports, in whole hertz: the measured rate,
+/// rounded, or 1 - "the hardware's default" - when nothing measured it.
+fn refresh_hz() -> u32 {
+    match crate::screen().millihertz {
+        0 => 1,
+        m => (m + 500) / 1000,
+    }
+}
 
 const MONITOR_DEFAULTTONULL: u32 = 0;
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -357,7 +365,7 @@ unsafe fn fill_mode(mode: *mut u8, l: &DevModeLayout) -> i32 {
         put(l.width_at, s[2] as u32);
         put(l.height_at, s[3] as u32);
         put(l.flags_at, 0);  // not interlaced
-        put(l.frequency_at, REFRESH_HZ);
+        put(l.frequency_at, refresh_hz());
         1
     }
 }
@@ -441,7 +449,8 @@ unsafe fn change_settings(wide: *const u16, narrow: *const u8, mode: *const u8,
             || (fields & DM_PELSHEIGHT != 0 && get(l.height_at) != s[3] as u32)
             || (fields & DM_BITSPERPEL != 0 && get(l.bits_at) != BITS_PER_PIXEL)
             || (fields & DM_DISPLAYFREQUENCY != 0
-                && !matches!(get(l.frequency_at), 0 | 1 | REFRESH_HZ))
+                && !matches!(get(l.frequency_at), 0 | 1)
+                && get(l.frequency_at) != refresh_hz())
             || (fields & DM_POSITION != 0
                 && (get(l.position_at) != 0 || get(l.position_at + 4) != 0));
         if wrong { DISP_CHANGE_BADMODE } else { DISP_CHANGE_SUCCESSFUL }
@@ -559,32 +568,61 @@ pub unsafe extern "win64" fn EnumDisplayDevicesW(
 
 // ---- display configuration -------------------------------------------
 //
-// The CCD calls describe a display as paths from adapter sources to
-// monitor targets, with modes on each end, and they are how a program
-// reads a monitor's friendly name, HDR state or SDR white level. DXVK
-// asks them for exactly that and, told they are not supported, falls
-// back to the monitor and GDI names above - which carry everything it
-// needs to make an output. All three return a Win32 error code as a
-// `LONG`.
+// The CCD calls describe a display as paths from an adapter's sources to
+// monitor targets, with a mode at each end, and Windows answers them
+// from the WDDM display driver. Muninn could describe the source end of
+// its one path truly - \\.\DISPLAY1, the panel's size at the origin,
+// 32 bits a pixel - but not the target end: a target mode is the video
+// signal (pixel clock, horizontal rate, total size with blanking), and
+// nothing here reads that from the panel or the display engine. Every
+// active path Windows reports carries a target mode, and Unity reads
+// `modes[targetInfo.modeInfoIdx]` without checking the index - so a path
+// with no target mode would send it off the end of the array, and a
+// made-up signal would be a lie it acted on. So these give Windows'
+// answer for a system without a WDDM driver, which is the truth here:
+// ERROR_NOT_SUPPORTED. Unity and DXVK both fall back to the monitor and
+// GDI calls above, which carry everything either needs; DXVK says so in
+// its log ("Found monitors not associated with any adapter, using
+// fallback" - its adapter has no LUID a path could name). A flag word
+// that is none of the documented ones, or a missing out-pointer, is
+// ERROR_INVALID_PARAMETER first, as documented. Each returns a Win32
+// error code as a `LONG`.
 
 const ERROR_NOT_SUPPORTED: i32 = 50;
+const ERROR_INVALID_PARAMETER: i32 = 87;
+
+/// QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS or QDC_DATABASE_CURRENT, with
+/// any of QDC_VIRTUAL_MODE_AWARE, QDC_INCLUDE_HMD and
+/// QDC_VIRTUAL_REFRESH_RATE_AWARE.
+fn query_flags_ok(flags: u32) -> bool {
+    matches!(flags & 0x7, 1 | 2 | 4) && flags & !0x77 == 0
+}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetDisplayConfigBufferSizes(
-    _flags: u32, _paths: *mut u32, _modes: *mut u32,
+    flags: u32, paths: *mut u32, modes: *mut u32,
 ) -> i32 {
+    if !query_flags_ok(flags) || paths.is_null() || modes.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
     ERROR_NOT_SUPPORTED
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn QueryDisplayConfig(
-    _flags: u32, _path_count: *mut u32, _paths: *mut u8, _mode_count: *mut u32,
+    flags: u32, path_count: *mut u32, _paths: *mut u8, mode_count: *mut u32,
     _modes: *mut u8, _topology: *mut u32,
 ) -> i32 {
+    if !query_flags_ok(flags) || path_count.is_null() || mode_count.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
     ERROR_NOT_SUPPORTED
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn DisplayConfigGetDeviceInfo(_header: *mut u8) -> i32 {
+pub extern "win64" fn DisplayConfigGetDeviceInfo(header: *mut u8) -> i32 {
+    if header.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
     ERROR_NOT_SUPPORTED
 }

@@ -635,9 +635,13 @@ fn folders() {
               b"GetTempPathW and TEMP: C:\\, with its drive");
         let mut a = [0u8; 16];
         let mut b = [0u8; 16];
+        // The Windows directory is C:\Windows where the laptop's Windows
+        // tree is visible and the root otherwise (screen.rs checks which);
+        // either way it has its drive.
+        let nw = GetWindowsDirectoryA(b.as_mut_ptr(), 16);
         check(GetSystemDirectoryA(a.as_mut_ptr(), 16) == 3 && bytes_eq(a.as_ptr(), b"C:\\")
-                  && GetWindowsDirectoryA(b.as_mut_ptr(), 16) == 3 && bytes_eq(b.as_ptr(), b"C:\\"),
-              b"GetSystemDirectoryA and GetWindowsDirectoryA: C:\\, so a name added to them is not a UNC path");
+                  && nw >= 3 && b[0] == b'C' && b[1] == b':' && b[2] == b'\\',
+              b"GetSystemDirectoryA is C:\\, and GetWindowsDirectoryA starts C:\\, so a name added to them is not a UNC path");
         check(GetSystemDirectoryA(a.as_mut_ptr(), 3) == 4, b"  too small: the room it takes, NUL included");
         let n = GetEnvironmentVariableW(w!("HOMEDRIVE").as_ptr(), t.as_mut_ptr(), 64);
         let m = GetEnvironmentVariableW(w!("HOMEPATH").as_ptr(), e.as_mut_ptr(), 64);

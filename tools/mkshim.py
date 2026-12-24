@@ -189,7 +189,7 @@ WANTED = [
     "SystemTimeToFileTime", "GetSystemTime", "SystemTimeToTzSpecificLocalTime", "GetVersionExW", "RtlGetVersion", "RtlGetDeviceFamilyInfoEnum",
     "VerSetConditionMask", "VerifyVersionInfoW", "RtlVerifyVersionInfo", "GetLocaleInfoEx", "GetUserDefaultLocaleName", "CompareStringEx",
     "InterlockedPushEntrySList", "InterlockedPopEntrySList", "InterlockedFlushSList", "QueryDepthSList", "InitOnceBeginInitialize", "InitOnceComplete",
-    "InitOnceExecuteOnce", "FlsGetValue2", "GetTempPath2W", "GetWindowsDirectoryW", "ExpandEnvironmentStringsW", "GetComputerNameW",
+    "InitOnceExecuteOnce", "FlsGetValue2", "GetTempPath2W", "GetWindowsDirectoryW", "GetSystemWindowsDirectoryA", "GetSystemWindowsDirectoryW", "ExpandEnvironmentStringsW", "GetComputerNameW",
     "GetComputerNameA", "GetComputerNameExW", "GetComputerNameExA", "ReadFileEx", "WriteFileEx",
     "NtQueryInformationProcess", "ZwQueryInformationProcess", "NtQueryInformationThread", "ZwQueryInformationThread",
     "NtQuerySystemInformation", "ZwQuerySystemInformation",

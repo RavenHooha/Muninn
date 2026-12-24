@@ -582,8 +582,19 @@ Windows' answer to a bad name was in doubt,
 given; `tools/pathcheck` tests the rules on the host as built.
 
 Every place the shim names is spelled with its drive, as Windows
-spells them: the current directory, `GetTempPath`, `GetWindowsDirectory`
-and `GetSystemDirectory` are all `C:\`. The user's profile is the root
+spells them: the current directory, `GetTempPath` and
+`GetSystemDirectory` are `C:\`. The **Windows directory** is the
+laptop's own `C:\Windows` when its Windows partition is visible (a
+`\Windows` directory on the read-only volume), and `C:\` otherwise;
+`%windir%`, `%SystemRoot%`, `GetSystemWindowsDirectory`,
+FOLDERID_Windows and FOLDERID_Fonts (`<windir>\Fonts`) are made from that
+one answer (`windows_dir` in kernel32). That is how a program finds
+Windows' real fonts, read-only - Unity appends `Fonts` to it. The
+**system directory** stays the root, where Muninn's own libraries are,
+and FOLDERID_System with it: `GetSystemDirectory() + "\d3d11.dll"` must
+load Muninn's library, never Windows' own. Nothing a program is told to
+write lands under the Windows directory, and a write there fails
+`ERROR_WRITE_PROTECT`. The user's profile is the root
 of C: too (`USERPROFILE=C:\`; shell32's `folders.rs` says why), so
 `LOCALAPPDATA`, `APPDATA` and the known folders are under `C:\AppData`,
 which no Windows partition has and so lands on Muninn's own writable
@@ -700,6 +711,34 @@ handle.** Unusual, stated rather than hidden, and it has a cost:
 `SelectObject` cannot attach a bitmap to a context, so a program that
 creates a memory context and selects a bitmap into it draws into the
 context instead.
+
+**Sizes, showing and the display are Windows' contract, in Windows'
+order.** `SetWindowPos`, `MoveWindow` and a user's drag of a pane send
+WM_WINDOWPOSCHANGING (DefWindowProc holds the size within the track
+sizes WM_GETMINMAXINFO settles on), make the change, and send
+WM_WINDOWPOSCHANGED, which DefWindowProc turns into WM_SIZE and WM_MOVE
+when the client area changed. `ShowWindow` answers whether the window
+was visible, sends WM_SHOWWINDOW and the position change only when the
+state changes, and keeps WS_VISIBLE in the style, which is what
+`IsWindowVisible` reads; a window's first showing brings its first
+WM_SIZE. A window has no frame, so window and client rectangles are one
+(`AdjustWindowRectEx` agrees), and its place on the glass is the
+desktop's: a program's window is at the origin of its own coordinates.
+Every monitor, metric and mode answer comes from one kernel question
+(`SYS_WINDOW` 7): the panel's mode as the firmware set it, its refresh
+rate as the desktop measured it from the head's vertical blank, and the
+smallest pane. The virtual screen is the one monitor; the CCD calls
+(`QueryDisplayConfig` and its kin) say ERROR_NOT_SUPPORTED, because a
+target mode is a video signal nothing here reads. A Vulkan swapchain
+whose window has since changed size is out of date, as on Windows.
+
+**Low-level keyboard and mouse hooks are real** (`user32/src/hooks.rs`):
+called newest first, on the installing thread as it retrieves messages,
+ahead of the window, with `CallNextHookEx` passing the event on and a
+nonzero answer stopping it. They are told what the input path knows -
+a character turned back into its key going down and up, the pointer
+over this program's windows - and LLKHF_INJECTED / LLMHF_INJECTED are
+never set, because nothing here injects input: there is no `SendInput`.
 
 **The compositor is one function: redraw every visible window after any
 change.** The console and the windows share one buffer, so a line of text

@@ -30,6 +30,7 @@ mod k32;
 mod libs;
 mod net;
 mod nls;
+mod screen;
 mod user32;
 mod winsock_db;
 mod wwise;
@@ -191,6 +192,7 @@ pub extern "win64" fn start() -> ! {
     handles::run();
     libs::run();
     user32::run();
+    screen::run();
     nls::run();
     appmodel::run();
     winsock_db::run();

@@ -207,6 +207,24 @@ fn file_info(path: &[u8]) -> Option<(u32, u32, u64, [u64; 4])> {
     Some((u32_at(0), u32_at(4), u64_at(8), [u64_at(16), u64_at(24), u64_at(32), u64_at(40)]))
 }
 
+/// Whether the laptop's Windows installation is visible: a `\Windows`
+/// directory on a volume that cannot be written, which is how the
+/// Windows partition is mounted (read-only, three times over - see
+/// ARCHITECTURE.md). A `Windows` directory somebody put on the stick is
+/// not it. Asked once a process; the volumes do not change under it.
+pub(crate) fn windows_tree() -> bool {
+    static KNOWN: AtomicU32 = AtomicU32::new(0);
+    match KNOWN.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let yes = matches!(file_info(b"\\Windows"), Some((_, flags, _, _)) if flags & 3 == 3);
+            KNOWN.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+            yes
+        }
+    }
+}
+
 /// Which of Windows' two "not there" errors a missing path gets: the
 /// file is missing if its directory is there, and the path is if not.
 fn missing(path: &KernelPath) -> u32 {

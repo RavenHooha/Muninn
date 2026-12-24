@@ -12,10 +12,14 @@
 //! and paint requests, `DispatchMessage` calling the class's own window
 //! procedure, and `PostQuitMessage`.
 //!
-//! What is not, said plainly rather than discovered: no decoration, no
-//! title bar, no moving or resizing, no mouse at all, no overlap
-//! management - a window that covers another covers it - and no child
-//! windows or controls. A program that needs a button has to draw one.
+//! Sizing and showing follow Windows' order of messages (`set_window_pos`
+//! below); the mouse is the pointer the kernel reports (input.rs); the
+//! low-level hooks are hooks.rs's. What is not, said plainly rather than
+//! discovered: no frame or title bar of a window's own (the desktop draws
+//! the pane around it), no position a program can set - the desktop
+//! places panes - no overlap management, and no child windows or
+//! controls outside a dialog. A program that needs a button has to draw
+//! one.
 //!
 //! The device context a program is handed is not a drawing interface:
 //! it is the address of the window's own pixels, four bytes each in
@@ -34,6 +38,7 @@ mod display;
 mod dpi;
 mod extras;
 mod game;
+mod hooks;
 mod input;
 mod keyboard;
 mod resource;
@@ -145,33 +150,212 @@ pub(crate) const WM_SIZE: u32 = 0x0005;
 /// match RESIZE_FLAG in kernel/src/window.rs.
 pub(crate) const RESIZE_FLAG: u32 = 0x4000_0000;
 
-/// A top-level window made a new size, and its procedure told with
-/// WM_SIZE, as SetWindowPos tells it on Windows. Nothing happens for the
-/// size it already has - which is what ends the loop when a program
-/// answers WM_SIZE by asking for the size it was just given.
-pub(crate) unsafe fn resize_window(i: usize, w: i32, h: i32) -> bool {
+/// The display as the kernel describes it: the panel's mode (width and
+/// height in pixels), its refresh rate in millihertz - zero when nothing
+/// has measured it - and the smallest pane the desktop lets the user drag
+/// a window to. Every monitor, metric and mode answer in this library is
+/// made from this one question, so none can disagree with another or
+/// with the glass. Zeros when there is no screen at all.
+#[derive(Clone, Copy)]
+pub(crate) struct Screen {
+    pub w: i32,
+    pub h: i32,
+    pub millihertz: u32,
+    pub min_w: i32,
+    pub min_h: i32,
+}
+
+/// The kernel's "what is the display" (SYS_WINDOW 7).
+const DISPLAY: u64 = 7;
+
+pub(crate) fn screen() -> Screen {
+    let mut v = [0u32; 5];
+    if unsafe { muninn_window(DISPLAY, v.as_mut_ptr() as u64, 0, 0) } == REFUSED {
+        return Screen { w: 0, h: 0, millihertz: 0, min_w: 0, min_h: 0 };
+    }
+    Screen { w: v[0] as i32, h: v[1] as i32, millihertz: v[2], min_w: v[3] as i32, min_h: v[4] as i32 }
+}
+
+pub(crate) const WM_MOVE: u32 = 0x0003;
+pub(crate) const WM_SHOWWINDOW: u32 = 0x0018;
+pub(crate) const WM_GETMINMAXINFO: u32 = 0x0024;
+pub(crate) const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+pub(crate) const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+
+pub(crate) const SWP_NOSIZE: u32 = 0x0001;
+pub(crate) const SWP_NOMOVE: u32 = 0x0002;
+pub(crate) const SWP_NOZORDER: u32 = 0x0004;
+pub(crate) const SWP_NOACTIVATE: u32 = 0x0010;
+pub(crate) const SWP_SHOWWINDOW: u32 = 0x0040;
+pub(crate) const SWP_HIDEWINDOW: u32 = 0x0080;
+pub(crate) const SWP_NOSENDCHANGING: u32 = 0x0400;
+/// Set by the system, never by a caller, in the WINDOWPOS of
+/// WM_WINDOWPOSCHANGED: the client area kept its size, or its place.
+/// DefWindowProc sends WM_SIZE and WM_MOVE only when they are clear.
+pub(crate) const SWP_NOCLIENTSIZE: u32 = 0x0800;
+pub(crate) const SWP_NOCLIENTMOVE: u32 = 0x1000;
+const SWP_STATECHANGED: u32 = 0x8000;
+
+/// `WINDOWPOS`, as a program compiles against it: two handles, then x,
+/// y, cx, cy and the flags - forty bytes on x64.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WindowPos {
+    pub window: Handle,
+    pub after: Handle,
+    pub x: i32,
+    pub y: i32,
+    pub cx: i32,
+    pub cy: i32,
+    pub flags: u32,
+}
+
+/// Calls a window's procedure now, as SendMessage does: the window is
+/// this process's and its procedure runs on the calling thread.
+pub(crate) unsafe fn send_to(i: usize, message: u32, wparam: usize, lparam: isize) -> isize {
     unsafe {
-        if w <= 0 || h <= 0 || w > 4095 || h > 4095 {
-            return false;
-        }
-        let mut size = [0u32; 2];
-        if muninn_window(LOCATE, i as u64, size.as_mut_ptr() as u64, 0) != REFUSED
-            && size[0] as i32 == w && size[1] as i32 == h
-        {
-            return true;
-        }
-        if muninn_window(RESIZE, i as u64, (w as u64 & 0xFFFF) | ((h as u64 & 0xFFFF) << 16), 0) == REFUSED {
-            return false;
-        }
-        (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(true);
         let proc_ = (&raw const WINDOW_PROCS as *const usize).add(i).read();
-        if proc_ != 0 {
-            let f: extern "win64" fn(Handle, u32, usize, isize) -> isize = core::mem::transmute(proc_);
-            f((WINDOW_MARK | i) as Handle, WM_SIZE, 0, ((h as isize) << 16) | (w as isize & 0xFFFF));
+        if proc_ == 0 {
+            return DefWindowProcA((WINDOW_MARK | i) as Handle, message, wparam, lparam);
+        }
+        let f: extern "win64" fn(Handle, u32, usize, isize) -> isize = core::mem::transmute(proc_);
+        f((WINDOW_MARK | i) as Handle, message, wparam, lparam)
+    }
+}
+
+/// Whether each window has been put on the glass by the kernel - what a
+/// SHOW last told it - so that showing a shown window, or hiding a
+/// hidden one, asks the kernel nothing. Windows does nothing visible for
+/// either, and Unity shows its window more than once.
+static mut WINDOW_SHOWN: [bool; MAX_WINDOWS] = [false; MAX_WINDOWS];
+
+/// Whether each window has been told its size at least once: Windows
+/// sends the first WM_SIZE and WM_MOVE when a window is first shown,
+/// sized or not.
+static mut WINDOW_SIZED: [bool; MAX_WINDOWS] = [false; MAX_WINDOWS];
+
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_THICKFRAME: u32 = 0x0004_0000;
+
+/// Puts a window on the glass or takes it off, telling the kernel only
+/// when that changes, and keeps WS_VISIBLE in its style in step - the
+/// style bit is what IsWindowVisible and GetWindowLong report.
+unsafe fn set_shown(i: usize, show: bool) -> bool {
+    unsafe {
+        let style = extras::GetWindowLongPtrA((WINDOW_MARK | i) as Handle, -16) as u32;
+        let style = if show { style | WS_VISIBLE } else { style & !WS_VISIBLE };
+        extras::set_style_word(i, style);
+        let was = (&raw const WINDOW_SHOWN as *const bool).add(i).read();
+        if was == show {
+            return false;
+        }
+        (&raw mut WINDOW_SHOWN as *mut bool).add(i).write(show);
+        muninn_window(SHOW, i as u64, show as u64, 0);
+        if show {
+            muninn_window(PRESENT, i as u64, 0, 0);
         }
         true
     }
 }
+
+/// `SetWindowPos` for a top-level window, in the order Windows does it:
+///
+/// 1. WM_WINDOWPOSCHANGING with the request, which the procedure may
+///    change (unless SWP_NOSENDCHANGING). DefWindowProc's part is to hold
+///    the size within WM_GETMINMAXINFO's track sizes.
+/// 2. The change: the kernel makes the window the new size, and shows or
+///    hides it for SWP_SHOWWINDOW and SWP_HIDEWINDOW.
+/// 3. WM_WINDOWPOSCHANGED with what happened. DefWindowProc turns that
+///    into WM_SIZE when the client area changed size, and WM_MOVE when
+///    it moved - so a program that answers WM_WINDOWPOSCHANGED itself
+///    without passing it on hears no WM_SIZE, as on Windows.
+///
+/// A window here has no frame, so the window and its client area are the
+/// same rectangle (AdjustWindowRectEx says so too). Where the window is
+/// on the screen belongs to the desktop, which places and moves its
+/// pane: a program's window is at the origin of its own coordinates, so a
+/// requested position is offered to the procedure and then not taken,
+/// and the change reports no move. Nothing happens to the size a window
+/// already has - which is what ends the loop when a program answers
+/// WM_SIZE by asking for the size it was just given.
+pub(crate) unsafe fn set_window_pos(i: usize, x: i32, y: i32, w: i32, h: i32, flags: u32) -> bool {
+    unsafe {
+        let window = (WINDOW_MARK | i) as Handle;
+        let mut size = [0u32; 2];
+        if muninn_window(LOCATE, i as u64, size.as_mut_ptr() as u64, 0) == REFUSED {
+            return false;
+        }
+        let mut pos = WindowPos {
+            window, after: core::ptr::null_mut(),
+            x: if flags & SWP_NOMOVE != 0 { 0 } else { x },
+            y: if flags & SWP_NOMOVE != 0 { 0 } else { y },
+            cx: if flags & SWP_NOSIZE != 0 { size[0] as i32 } else { w },
+            cy: if flags & SWP_NOSIZE != 0 { size[1] as i32 } else { h },
+            flags: flags & 0x7FF,
+        };
+        if flags & SWP_NOSENDCHANGING == 0 {
+            send_to(i, WM_WINDOWPOSCHANGING, 0, &raw mut pos as isize);
+        }
+        let mut changed = SWP_NOMOVE | SWP_NOCLIENTMOVE | (pos.flags & (SWP_NOZORDER | SWP_NOACTIVATE));
+        if pos.flags & SWP_NOSIZE == 0
+            && (pos.cx != size[0] as i32 || pos.cy != size[1] as i32)
+        {
+            if pos.cx <= 0 || pos.cy <= 0 || pos.cx > 4095 || pos.cy > 4095
+                || muninn_window(RESIZE, i as u64,
+                                 (pos.cx as u64 & 0xFFFF) | ((pos.cy as u64 & 0xFFFF) << 16), 0) == REFUSED
+            {
+                fail(ERROR_INVALID_PARAMETER);
+                return false;
+            }
+            (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(true);
+        } else {
+            changed |= SWP_NOSIZE | SWP_NOCLIENTSIZE;
+        }
+        if pos.flags & SWP_SHOWWINDOW != 0 && set_shown(i, true) {
+            changed |= SWP_SHOWWINDOW;
+            set_active(i);
+        } else if pos.flags & SWP_HIDEWINDOW != 0 && set_shown(i, false) {
+            changed |= SWP_HIDEWINDOW;
+            clear_active(i);
+        }
+        let sized = (&raw const WINDOW_SIZED as *const bool).add(i).read();
+        if !sized && (&raw const WINDOW_SHOWN as *const bool).add(i).read() {
+            // The first time a shown window is told where it is.
+            changed &= !(SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE);
+            changed |= SWP_STATECHANGED;
+            (&raw mut WINDOW_SIZED as *mut bool).add(i).write(true);
+        } else if changed & SWP_NOCLIENTSIZE == 0 {
+            (&raw mut WINDOW_SIZED as *mut bool).add(i).write(true);
+        }
+        muninn_window(LOCATE, i as u64, size.as_mut_ptr() as u64, 0);
+        let mut done = WindowPos {
+            window, after: core::ptr::null_mut(), x: 0, y: 0,
+            cx: size[0] as i32, cy: size[1] as i32, flags: changed,
+        };
+        send_to(i, WM_WINDOWPOSCHANGED, 0, &raw mut done as isize);
+        true
+    }
+}
+
+/// A top-level window made a new size, as `MoveWindow` and a user's drag
+/// of its pane do: `SetWindowPos` with the size alone.
+pub(crate) unsafe fn resize_window(i: usize, w: i32, h: i32) -> bool {
+    unsafe { set_window_pos(i, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }
+}
+
+/// `MINMAXINFO`'s defaults, as DefWindowProc fills it before sending
+/// WM_GETMINMAXINFO: the maximized size and place (the whole screen - a
+/// window here has no frame to hang off its edges), and the smallest and
+/// largest sizes a window may be dragged to - the desktop's smallest pane
+/// and the screen. Five POINTs: reserved, max size, max position, min
+/// track, max track.
+pub(crate) fn min_max_defaults() -> [i32; 10] {
+    let s = screen();
+    [0, 0, s.w, s.h, 0, 0, s.min_w, s.min_h, s.w, s.h]
+}
+
 /// The desktop window: the value Windows has always given it, and a
 /// rectangle the size of the screen.
 pub(crate) const DESKTOP: Handle = 0x0001_0010 as Handle;
@@ -566,8 +750,12 @@ pub unsafe extern "win64" fn CreateWindowExA(
         (&raw mut WINDOW_DIRTY as *mut bool)
             .add(handle as usize)
             .write(true);
-        extras::window_words_made(handle as usize, _style, _extended,
+        // Made hidden, whatever the style asks: WS_VISIBLE is the state
+        // ShowWindow sets below, not a wish kept in the style.
+        extras::window_words_made(handle as usize, _style & !WS_VISIBLE, _extended,
                                   _menu as usize, _instance as usize);
+        (&raw mut WINDOW_SHOWN as *mut bool).add(handle as usize).write(false);
+        (&raw mut WINDOW_SIZED as *mut bool).add(handle as usize).write(false);
         let window = (WINDOW_MARK | handle as usize) as Handle;
         // WS_VISIBLE: shown at once, as on Windows - a program that
         // creates its window visible never calls ShowWindow, and a
@@ -577,8 +765,6 @@ pub unsafe extern "win64" fn CreateWindowExA(
         // A child that reached here (one whose parent is not a dialog
         // this library manages) is not shown and activated as if it were
         // a top-level window: that would take the keyboard from its parent.
-        const WS_VISIBLE: u32 = 0x1000_0000;
-        const WS_CHILD: u32 = 0x4000_0000;
         if _style & WS_VISIBLE != 0 && _style & WS_CHILD == 0 {
             ShowWindow(window, 1);
         }
@@ -712,6 +898,17 @@ pub(crate) fn window_index(window: Handle) -> Option<usize> {
     if i < MAX_WINDOWS { Some(i) } else { None }
 }
 
+/// Shows or hides a window, and answers whether it was visible before -
+/// nonzero if it was, zero if it was hidden - as Windows does.
+///
+/// Every showing command is the same showing here: there is no
+/// minimised or maximised state, so SW_MINIMIZE and SW_MAXIMIZE show
+/// the window at its size like SW_SHOWNORMAL. A window that changes
+/// state hears WM_SHOWWINDOW first and then, through `SetWindowPos`,
+/// WM_WINDOWPOSCHANGING and WM_WINDOWPOSCHANGED - which a window shown
+/// for the first time turns into its first WM_SIZE and WM_MOVE. Showing
+/// a shown window (or hiding a hidden one) sends nothing and asks the
+/// kernel nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn ShowWindow(window: Handle, how: i32) -> i32 {
     unsafe {
@@ -719,13 +916,27 @@ pub unsafe extern "win64" fn ShowWindow(window: Handle, how: i32) -> i32 {
             return 1;
         }
         let Some(i) = window_index(window) else { return 0 };
-        if how != 0 { set_active(i) } else { clear_active(i) }
-        // SW_HIDE is zero; everything else is a kind of showing, and the
-        // kinds - minimised, maximised, restored - are distinctions this
-        // system does not have.
-        muninn_window(SHOW, i as u64, (how != 0) as u64, 0);
-        muninn_window(PRESENT, i as u64, 0, 0);
-        1
+        if dialog::dialog_of_window(window).is_some() {
+            // A dialog's window is the dialog manager's; it is shown and
+            // hidden as before.
+            if how != 0 { set_active(i) } else { clear_active(i) }
+            muninn_window(SHOW, i as u64, (how != 0) as u64, 0);
+            muninn_window(PRESENT, i as u64, 0, 0);
+            return 1;
+        }
+        let was = (extras::GetWindowLongPtrA(window, -16) as u32 & WS_VISIBLE != 0) as i32;
+        let show = how != 0;
+        let shown = (&raw const WINDOW_SHOWN as *const bool).add(i).read();
+        if show == shown && (was != 0) == show {
+            return was;
+        }
+        send_to(i, WM_SHOWWINDOW, show as usize, 0);
+        let flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER
+            | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }
+            | if how == 4 || how == 8 || how == 7 { SWP_NOACTIVATE } else { 0 };
+        set_window_pos(i, 0, 0, 0, 0, flags);
+        if show && flags & SWP_NOACTIVATE == 0 { set_active(i) }
+        was
     }
 }
 
@@ -760,6 +971,8 @@ pub unsafe extern "win64" fn DestroyWindow(window: Handle) -> i32 {
         (&raw mut WINDOW_PROCS as *mut usize).add(i).write(0);
         (&raw mut WINDOW_CLASS as *mut usize).add(i).write(0);
         (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(false);
+        (&raw mut WINDOW_SHOWN as *mut bool).add(i).write(false);
+        (&raw mut WINDOW_SIZED as *mut bool).add(i).write(false);
         clear_active(i);
         input::window_gone(window);
         if proc_ != 0 {
@@ -772,9 +985,17 @@ pub unsafe extern "win64" fn DestroyWindow(window: Handle) -> i32 {
     1
 }
 
+/// Whether a window is visible: WS_VISIBLE in its style, which
+/// `ShowWindow`, `SetWindowPos` and a style a program sets itself all
+/// change. A dialog's window is shown by the dialog manager for as long
+/// as the dialog runs.
 #[unsafe(no_mangle)]
 pub extern "win64" fn IsWindowVisible(window: Handle) -> i32 {
-    window_index(window).is_some() as i32
+    let Some(_) = window_index(window) else { return 0 };
+    if dialog::dialog_of_window(window).is_some() {
+        return 1;
+    }
+    (extras::GetWindowLongPtrA(window, -16) as u32 & WS_VISIBLE != 0) as i32
 }
 
 #[unsafe(no_mangle)]
@@ -1086,6 +1307,10 @@ pub(crate) unsafe fn mouse_message(msg: *mut Msg) -> bool {
         } else {
             return false;
         };
+        // A low-level mouse hook sees it first, and may stop it.
+        if hooks::mouse(message, x, y) {
+            return false;
+        }
         // A program that registered the mouse with RIDEV_NOLEGACY hears
         // it only as raw input, which `pointer_changed` has queued.
         if input::mouse_without_legacy() {
@@ -1205,6 +1430,10 @@ pub(crate) unsafe fn next_message(msg: *mut Msg) -> bool {
         }
         core::ptr::write_bytes(msg as *mut u8, 0, core::mem::size_of::<Msg>());
 
+        // Low-level hooks this thread installed that are owed events
+        // another thread took in: run now, as this thread retrieves.
+        hooks::run_pending();
+
         if QUITTING.load(Ordering::Relaxed) {
             (*msg).message = WM_QUIT;
             (*msg).wparam = QUIT_CODE.load(Ordering::Relaxed) as usize;
@@ -1233,6 +1462,11 @@ pub(crate) unsafe fn next_message(msg: *mut Msg) -> bool {
             if code == CLOSE_CODE {
                 (*msg).message = WM_CLOSE;
                 return true;
+            }
+            // The key's low-level hooks first; one that stops the key
+            // going down stops the character.
+            if hooks::keyboard(code) {
+                return false;
             }
             (*msg).message = WM_CHAR;
             (*msg).wparam = code as usize;
@@ -1438,6 +1672,48 @@ pub unsafe extern "win64" fn DispatchMessageW(msg: *const Msg) -> isize {
 pub extern "win64" fn DefWindowProcA(
     window: Handle, message: u32, _wparam: usize, _lparam: isize,
 ) -> isize {
+    // The size a window is being given is held within the track sizes
+    // WM_GETMINMAXINFO settles on, for a window the user could size -
+    // an overlapped one, or any with a sizing border - as Windows'
+    // default does. The procedure has had its say in WM_GETMINMAXINFO.
+    if message == WM_WINDOWPOSCHANGING && _lparam != 0 {
+        if let Some(i) = window_index(window) {
+            let style = extras::GetWindowLongPtrA(window, -16) as u32;
+            let pos = _lparam as *mut WindowPos;
+            unsafe {
+                // A dialog's window is the size its template gives it.
+                if (*pos).flags & SWP_NOSIZE == 0
+                    && dialog::dialog_of_window(window).is_none()
+                    && (style & WS_THICKFRAME != 0 || style & (WS_POPUP | WS_CHILD) == 0)
+                {
+                    let mut mm = min_max_defaults();
+                    send_to(i, WM_GETMINMAXINFO, 0, mm.as_mut_ptr() as isize);
+                    let (lo_w, lo_h, hi_w, hi_h) = (mm[6], mm[7], mm[8], mm[9]);
+                    if hi_w >= lo_w && hi_h >= lo_h {
+                        (*pos).cx = (*pos).cx.clamp(lo_w, hi_w);
+                        (*pos).cy = (*pos).cy.clamp(lo_h, hi_h);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    // The change made: WM_MOVE if the client area moved, WM_SIZE if it
+    // changed size, each with the client area's new place or size - the
+    // messages a program usually lays itself out on.
+    if message == WM_WINDOWPOSCHANGED && _lparam != 0 {
+        if let Some(i) = window_index(window) {
+            let pos = unsafe { (_lparam as *const WindowPos).read() };
+            if pos.flags & SWP_NOCLIENTMOVE == 0 {
+                unsafe { send_to(i, WM_MOVE, 0, 0) };
+            }
+            if pos.flags & SWP_NOCLIENTSIZE == 0 {
+                let lp = ((pos.cy as isize & 0xFFFF) << 16) | (pos.cx as isize & 0xFFFF);
+                unsafe { send_to(i, WM_SIZE, 0, lp) };
+            }
+        }
+        return 0;
+    }
     // Closing a window that does not handle WM_CLOSE itself destroys
     // it, which is what the default does on Windows.
     if message == WM_CLOSE {

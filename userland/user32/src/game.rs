@@ -1,8 +1,6 @@
 //! What IL2CPP's runtime (GameAssembly.dll) looks up from user32 by name
 //! at run time, 2026-12-23: strings from a module's string table, thread
-//! messages, hooks, and the alertable message wait.
-
-use core::ffi::c_void;
+//! messages, and the alertable message wait. Hooks are in hooks.rs.
 
 use crate::{fail, Handle, Msg, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
 
@@ -27,7 +25,6 @@ unsafe extern "system" {
 const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
 const ERROR_INVALID_THREAD_ID: u32 = 1444;
 const ERROR_NOT_ENOUGH_QUOTA: u32 = 1816;
-const ERROR_INVALID_HOOK_HANDLE: u32 = 1404;
 const RT_STRING: usize = 6;
 const STILL_ACTIVE: u32 = 259;
 
@@ -152,36 +149,6 @@ pub unsafe extern "win64" fn PostThreadMessageW(thread: u32, message: u32, wpara
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn PostThreadMessageA(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32 {
     unsafe { PostThreadMessageW(thread, message, wparam, lparam) }
-}
-
-/// `SetWindowsHookExW`. No hook of any kind is installed: the low-level
-/// keyboard and mouse hooks would have to see input before the program's
-/// queue does, which this library's input path does not offer, and the
-/// rest reach into other threads and processes. NULL with
-/// ERROR_NOT_SUPPORTED - a program that installs one to swallow the
-/// Windows key carries on without it.
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetWindowsHookExW(_kind: i32, _proc: *const c_void, _module: Handle, _thread: u32) -> Handle {
-    fail(ERROR_NOT_SUPPORTED);
-    core::ptr::null_mut()
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetWindowsHookExA(kind: i32, proc: *const c_void, module: Handle, thread: u32) -> Handle {
-    SetWindowsHookExW(kind, proc, module, thread)
-}
-
-/// Only ever given a handle `SetWindowsHookEx` did not make.
-#[unsafe(no_mangle)]
-pub extern "win64" fn UnhookWindowsHookEx(_hook: Handle) -> i32 {
-    fail(ERROR_INVALID_HOOK_HANDLE);
-    0
-}
-
-/// There is no next hook: zero, which is what the end of a chain gives.
-#[unsafe(no_mangle)]
-pub extern "win64" fn CallNextHookEx(_hook: Handle, _code: i32, _wparam: usize, _lparam: isize) -> isize {
-    0
 }
 
 /// `MsgWaitForMultipleObjectsEx`: waits for one of the handles (or all,

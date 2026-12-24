@@ -7231,6 +7231,26 @@ fn a_window() {
         thread::yield_now();
     }
 
+    // The program installed a low-level keyboard hook before its loop,
+    // and says by its exit code whether that `q` reached the hook as the
+    // Q key going down and up - not marked injected - before WM_CHAR
+    // brought the character: 7 if so, 45 if not.
+    const HOOKED: &str = "a low-level keyboard hook sees a key before the window does";
+    if thread::finished(slot) {
+        match thread::status(slot) {
+            7 => check::record(HOOKED, true,
+                "Q down then Q up (LLKHF_UP), neither LLKHF_INJECTED, ahead of the WM_CHAR, and CallNextHookEx and UnhookWindowsHookEx answered"),
+            45 => check::record(HOOKED, false,
+                "the hook would not install, missed the key, saw it out of order or marked injected, or came after WM_CHAR"),
+            other => {
+                serial_println!("  it ended with {}", other);
+                check::absent(HOOKED, "the program ended before the key, for its own reason");
+            }
+        }
+    } else {
+        check::absent(HOOKED, "the program did not finish, so it could not say");
+    }
+
     if !readable {
         check::absent("a program draws a window",
                       "this screen cannot be read back - no shadow, or under three bytes a pixel");

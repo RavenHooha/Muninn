@@ -596,17 +596,42 @@ pub extern "win64" fn ReleaseCapture() -> i32 {
 
 /// The screen's real numbers where there are any, and the classic
 /// defaults where the idea does not exist here.
+///
+/// Everything about the display comes from the kernel's description of
+/// it (`crate::screen`): the panel's width and height, and the desktop's
+/// smallest pane. There is one monitor and it is the panel, so the
+/// virtual screen - the rectangle holding every monitor - is the panel at
+/// the origin, and the monitor count is one. A window has no frame here
+/// (see `AdjustWindowRectEx`), so a maximized window, the largest a
+/// window may be dragged to and the client area of a full-screen window
+/// are all the whole screen. These were zero once, and Unity holds the
+/// resolution it asks for within the virtual screen: Monsters & Memories
+/// asked for 1280x720, was clamped to 0x0 and then to its floor of one
+/// pixel, and drew a 1x1 swapchain into a window the size of the panel.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
     match index {
-        0 => 2560,  // SM_CXSCREEN - asked of the compositor below
-        1 => 1440,  // SM_CYSCREEN
+        // SM_CXSCREEN, SM_CYSCREEN; SM_CXFULLSCREEN, SM_CYFULLSCREEN;
+        // SM_CXMAXTRACK, SM_CYMAXTRACK; SM_CXMAXIMIZED, SM_CYMAXIMIZED;
+        // SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN.
+        0 | 16 | 59 | 61 | 78 => crate::screen().w,
+        1 | 17 | 60 | 62 | 79 => crate::screen().h,
+        // SM_CXMINTRACK, SM_CYMINTRACK: the smallest pane the desktop
+        // lets a window be dragged to, which WM_GETMINMAXINFO also
+        // starts from.
+        34 => crate::screen().min_w,
+        35 => crate::screen().min_h,
         2 | 3 => 16,  // scrollbar thickness
         4 => 24,    // SM_CYCAPTION
         5 | 6 => 1, // border width and height
         32 | 33 => 4,  // SM_CXFRAME, SM_CYFRAME
         45 | 46 => 32, // icon size
         49 | 50 => 16, // small icon
+        // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN: the one monitor is at
+        // the origin.
+        76 | 77 => 0,
+        // SM_CMONITORS; SM_SAMEDISPLAYFORMAT (one monitor has one format).
+        80 | 81 => 1,
         _ => 0,
     }
 }
@@ -709,18 +734,60 @@ pub extern "win64" fn IsZoomed(_window: Handle) -> i32 {
     0
 }
 
+/// `WINDOWPLACEMENT`: length, flags, showCmd, then the minimized and
+/// maximized positions and the normal rectangle - 44 bytes. A window
+/// here is never minimized or maximized, so its show state is
+/// SW_SHOWNORMAL, the two positions are -1,-1 (never set, as Windows
+/// reports them for a window that has not been either), and its normal
+/// rectangle is the window's own: at the origin, its size, as
+/// `GetWindowRect` says. Unity reads this before it sizes its window and
+/// restores a maximized one first.
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetWindowPlacement(
-    _window: Handle, _placement: *mut u8,
-) -> i32 {
-    0
+pub unsafe extern "win64" fn GetWindowPlacement(window: Handle, placement: *mut u8) -> i32 {
+    unsafe {
+        if window_index(window).is_none() {
+            crate::fail(crate::ERROR_INVALID_WINDOW_HANDLE);
+            return 0;
+        }
+        if placement.is_null() {
+            crate::fail(crate::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let mut r = crate::Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        crate::GetWindowRect(window, &mut r);
+        let v: [i32; 11] = [44, 0, 1, -1, -1, -1, -1, r.left, r.top, r.right, r.bottom];
+        for (n, x) in v.iter().enumerate() {
+            (placement.add(4 * n) as *mut i32).write_unaligned(*x);
+        }
+        1
+    }
 }
 
+/// Sets a window's show state and normal rectangle. The length must be
+/// the structure's, as Windows requires of this call. The rectangle's
+/// size is the window's new size (its place is the desktop's); SW_HIDE
+/// hides it and every other state shows it, there being no minimized or
+/// maximized state to put it in.
 #[unsafe(no_mangle)]
-pub extern "win64" fn SetWindowPlacement(
-    _window: Handle, _placement: *const u8,
-) -> i32 {
-    0
+pub unsafe extern "win64" fn SetWindowPlacement(window: Handle, placement: *const u8) -> i32 {
+    unsafe {
+        let Some(i) = window_index(window) else {
+            crate::fail(crate::ERROR_INVALID_WINDOW_HANDLE);
+            return 0;
+        };
+        if placement.is_null() || (placement as *const u32).read_unaligned() != 44 {
+            crate::fail(crate::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let get = |n: usize| (placement.add(4 * n) as *const i32).read_unaligned();
+        let (show, l, t, r, b) = (get(2), get(7), get(8), get(9), get(10));
+        if r > l && b > t {
+            crate::set_window_pos(i, l, t, r - l, b - t,
+                                  crate::SWP_NOMOVE | crate::SWP_NOZORDER | crate::SWP_NOACTIVATE);
+        }
+        crate::ShowWindow(window, show);
+        1
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -833,6 +900,14 @@ pub(crate) fn window_words_made(i: usize, style: u32, extended: u32, id: usize, 
     WINDOW_WORDS[i][2].store(extended as i32 as isize, Ordering::Relaxed);
     WINDOW_WORDS[i][3].store(id as isize, Ordering::Relaxed);
     WINDOW_WORDS[i][4].store(instance as isize, Ordering::Relaxed);
+}
+
+/// A window's style word, set by the window system itself: WS_VISIBLE
+/// follows the window onto and off the glass.
+pub(crate) fn set_style_word(i: usize, style: u32) {
+    if i < crate::MAX_WINDOWS {
+        WINDOW_WORDS[i][1].store(style as i32 as isize, Ordering::Relaxed);
+    }
 }
 
 #[unsafe(no_mangle)]

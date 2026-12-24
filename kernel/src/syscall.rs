@@ -2382,6 +2382,24 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             crate::window::release(a as usize);
             0
         }
+        // The display: the panel's width and height as the firmware set
+        // its mode, its refresh rate in millihertz - zero when nothing
+        // has measured it - and the smallest pane the desktop lets a
+        // window be dragged to, written as five u32s at `a`. What user32
+        // answers every monitor and display question from, so they agree
+        // with each other and with the glass.
+        7 => {
+            let (w, h, mhz) = crate::screen::panel();
+            if w == 0 || h == 0 || !crate::user::writable(a, 20) {
+                return REFUSED;
+            }
+            let (min_w, min_h) = crate::commands::PANE_MIN;
+            let v = [w as u32, h as u32, mhz, min_w as u32, min_h as u32];
+            for (n, x) in v.iter().enumerate() {
+                unsafe { ((a + 4 * n as u64) as *mut u32).write_unaligned(*x) };
+            }
+            0
+        }
         // A new size, `b` packing width and height. The window's buffer
         // moves if it has to; the program asks where with op 1.
         6 => {

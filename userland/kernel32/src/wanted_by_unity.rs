@@ -959,6 +959,13 @@ pub unsafe extern "win64" fn GetWindowsDirectoryW(into: *mut u16, room: u32) -> 
     unsafe { give_wide(&wide[..n as usize], into, room) }
 }
 
+/// The wide form of the shared Windows directory: the Windows directory,
+/// on a machine that is not a terminal server.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetSystemWindowsDirectoryW(into: *mut u16, room: u32) -> u32 {
+    unsafe { GetWindowsDirectoryW(into, room) }
+}
+
 /// `%NAME%` replaced by the variable's value, a name that is not set
 /// left as it was written, as Windows leaves it. Returns the characters
 /// the whole result needs, terminator included, whether or not they

@@ -3459,3 +3459,41 @@ The pattern is the old one in a new place: a path that was only ever
 read (the null header, the barrier, the header bits) looked complete
 because nothing wrote through it; and tests chosen to exercise the new
 instruction share the author's idea of how it is used.
+
+## 2026-12-24 - a metric that was zero by default, and a 1x1 that looked like a window
+
+Monsters & Memories opened a large black window and drew into a 1x1
+swapchain. The readback was faithful - the kernel's window really was
+1x1 when DXVK made its swapchain, and the GPU log said so - so the fault
+was in what was asked. Read off UnityPlayer.dll: Unity holds the
+resolution it wants within the virtual screen (`min(want,
+GetSystemMetrics(SM_CXVIRTUALSCREEN))`, then at least 1), and
+`GetSystemMetrics` answered 0 for every index it did not list. 1280x720
+became 0x0 became 1x1. The display file promised that "the monitor, the
+desktop and the metrics cannot disagree", and for the metrics it named
+they could not; the virtual screen, the monitor count and the maximized
+and track sizes disagreed by omission. It is class 2 again: a catch-all
+`_ => 0` is an answer, given for every input nobody looked at, and zero
+is a plausible-looking size. The screen's size there was also two
+literals (2560x1440, and 60 Hz) - right for the laptop's resolution by
+coincidence, wrong for its 165 Hz panel and wrong in the emulator, whose
+screen is 1280x720. Everything now comes from one kernel question.
+
+Three more answers hid it or made it worse. The Vulkan surface turned a
+failed or empty `GetClientRect` into 1x1 with `max(1)`, so a lost window
+would have looked like a tiny working one. A swapchain never went out of
+date: the window was later sized to what was asked (most likely by the
+second Unity path that sizes windows from the monitor's rectangle), and
+the 1x1 images went on being shown in its corner, which is the black
+window. And `ShowWindow` told the kernel to show an already-shown window
+(the log's two "window 0 shown") and always returned 1, while
+`IsWindowVisible` was true for any window at all. In the same boot the
+Windows directory was `C:\` although the laptop's real Windows tree was
+readable, so Unity's `GetWindowsDirectory() + "Fonts"` found nothing and
+its legacy UI font had no face.
+
+How it was found matters more than the fix: the first lead, the
+readback path, was checked and was sound; the cause came from reading
+the caller's arithmetic in the binary (`cmovl` against the metric, then
+a floor of 1, at 0x180ef22e4), not from guessing which of a dozen calls
+could produce a 1.

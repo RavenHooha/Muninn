@@ -24,7 +24,10 @@
 //! written. The machine-wide folders (`ProgramData`, `Program Files`,
 //! the Windows directory) are where Windows puts them; on a machine with
 //! a Windows partition those exist and are read-only, which is the truth
-//! about them.
+//! about them. The Windows directory is the laptop's own `C:\Windows`
+//! when its partition is there, so FOLDERID_Fonts is its real fonts
+//! folder; the system directory (FOLDERID_System) is the root, where
+//! Muninn's own libraries are (kernel32's `windows_dir` says why).
 //!
 //! A path is only handed back if the folder is there, unless the caller
 //! says not to check (KF_FLAG_DONT_VERIFY, CSIDL_FLAG_DONT_VERIFY) or
@@ -111,7 +114,7 @@ struct Folder {
     with_profile: bool,
 }
 
-const FOLDERS: [Folder; 14] = [
+const FOLDERS: [Folder; 16] = [
     Folder { id: guid(0x5E6C858F, 0x0E22, 0x4760, 0x9AFE, 0xEA3317B67173), csidl: [0x28, -1],
              base: Base::Profile, under: "", with_profile: true },
     Folder { id: guid(0xF1B32785, 0x6FBA, 0x4FCF, 0x9D55, 0x7B8E7F157091), csidl: [0x1C, -1],
@@ -142,6 +145,17 @@ const FOLDERS: [Folder; 14] = [
              base: Base::System, under: "Program Files", with_profile: false },
     Folder { id: guid(0xF38BF404, 0x1D43, 0x42F2, 0x9305, 0x67DE0B28FC23), csidl: [0x24, -1],
              base: Base::Windows, under: "", with_profile: false },
+    // FOLDERID_Fonts, CSIDL_FONTS: Windows' own fonts, in the Windows
+    // directory - the laptop's real ones, read-only, when its Windows
+    // partition is there (kernel32's `windows_dir`), and not there
+    // otherwise, which is what the check below says.
+    Folder { id: guid(0xFD228CB7, 0xAE11, 0x4AE3, 0x864C, 0x16F3910AB8FE), csidl: [0x14, -1],
+             base: Base::Windows, under: "Fonts", with_profile: false },
+    // FOLDERID_System, CSIDL_SYSTEM: the system directory, which is
+    // where Muninn's own system libraries are - the root, as
+    // GetSystemDirectory says - and not Windows' System32.
+    Folder { id: guid(0x1AC14E77, 0x02E7, 0x4E5D, 0xB744, 0x2EB1AE5198B7), csidl: [0x25, -1],
+             base: Base::System, under: "", with_profile: false },
 ];
 
 /// A path being built, NUL-terminated as it goes.

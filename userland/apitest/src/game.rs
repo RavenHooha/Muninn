@@ -659,9 +659,9 @@ fn odds_and_ends() {
         }
         check(found, b"and PeekMessageW finds it with no window");
         set_last_error(0);
-        check(SetWindowsHookExW(13, fake_query as *const c_void, core::ptr::null_mut(), 0).is_null()
+        check(SetWindowsHookExW(3, fake_query as *const c_void, core::ptr::null_mut(), me_id).is_null()
                   && last_error() == 50,
-              b"SetWindowsHookExW refuses with ERROR_NOT_SUPPORTED");
+              b"SetWindowsHookExW(WH_GETMESSAGE) refuses with ERROR_NOT_SUPPORTED (the low-level hooks are screen.rs's)");
         let mut text = [0u16; 16];
         set_last_error(0);
         check(LoadStringW(core::ptr::null_mut(), 1, text.as_mut_ptr(), 16) == 0 && last_error() == 1814,
