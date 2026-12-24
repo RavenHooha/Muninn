@@ -8698,6 +8698,52 @@ fn both_socket_personalities() {
                              "WSAStartup, getaddrinfo, socket, connect, send and recv");
     a_program_on_the_network("LINUXNET.ELF", "a program talks over the Linux socket calls",
                              "socket 41, connect 42, write, read and close");
+    a_program_kept_offline();
+}
+
+/// The same Winsock program, started as an AUTORUN line marked `offline`
+/// starts one: on a machine whose network just worked for it, it must
+/// now fail where a machine with no network fails it - at the name -
+/// and the kernel must have been the one to refuse it.
+///
+/// What this guards is a promise to other people: a game whose servers'
+/// owners have not agreed to a client on this system is run offline, and
+/// its requests must not leave the machine.
+fn a_program_kept_offline() {
+    const TITLE: &str = "a program kept offline reaches nothing";
+    if crate::vfs::read("NETTEST.EXE").is_none() {
+        check::absent(TITLE, "NETTEST.EXE is not on this disk");
+        return;
+    }
+    let refused_before = crate::process::NETWORK_REFUSALS.load(core::sync::atomic::Ordering::Relaxed);
+    let slot = {
+        let _offline = crate::process::OfflineSpawn::begin();
+        unsafe { user::spawn_process("NETTEST.EXE", "NETTEST.EXE") }
+    };
+    let Some(slot) = slot else {
+        check::record(TITLE, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 30_000 {
+            check::record(TITLE, false, "it did not finish within thirty seconds");
+            return;
+        }
+    }
+    let refused = crate::process::NETWORK_REFUSALS.load(core::sync::atomic::Ordering::Relaxed) - refused_before;
+    match thread::status(slot) {
+        // getaddrinfo found nothing: step 2 of NETTEST, as with no network.
+        51 if refused > 0 => check::record(TITLE, true,
+            "the name lookup was refused by the kernel, and nothing was sent"),
+        51 => check::record(TITLE, false, "the lookup failed, but not because the kernel refused it"),
+        7 => check::record(TITLE, false, "it fetched a page - the program was not kept offline"),
+        other => {
+            serial_println!("  it exited with {:#x}, {} refusal(s)", other, refused);
+            check::record(TITLE, false, "it ended somewhere other than the name lookup");
+        }
+    }
 }
 
 fn a_program_on_the_network(program: &str, title: &'static str, which: &str) {

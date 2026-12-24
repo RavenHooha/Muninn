@@ -470,12 +470,15 @@ fn list(img: &str, path: &str) {
     }
 }
 
-fn cat(img: &str, path: &str) {
+/// Writes a file to standard output, read in pieces of `piece` bytes
+/// (1 MiB unless given) - 131072 reads it as the kernel's block cache
+/// does, one aligned 128 KiB block at a time.
+fn cat(img: &str, path: &str, piece: usize) {
     use std::io::Write;
     let (mut dev, mut fs) = mount(img);
     let f = fs.walk(&mut dev, path).expect("walk");
     let s = fs.open(&mut dev, f).expect("open");
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; piece.max(1)];
     let mut off = 0;
     let out = std::io::stdout();
     let mut out = out.lock();
@@ -701,7 +704,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         (Some("cat"), Some(img), Some(p)) => {
-            cat(img, p);
+            let piece = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(1 << 20);
+            cat(img, p, piece);
             ExitCode::SUCCESS
         }
         (Some("stat"), Some(img), Some(p)) => {

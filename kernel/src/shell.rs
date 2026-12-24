@@ -249,6 +249,7 @@ impl Shell {
             crate::serial_println!("{}", line);
             crate::screen::_print(format_args!("\n{}{}\n", PROMPT, line));
             self.history.push(String::from(line));
+            let (offline_first, line) = take_offline(line);
             let (limit, line) = match take_limit(line) {
                 Ok(split) => split,
                 Err(why) => {
@@ -256,9 +257,16 @@ impl Shell {
                     continue;
                 }
             };
+            let (offline_after, line) = take_offline(line);
+            let offline = offline_first || offline_after;
+            if offline {
+                crate::serial_println!("  offline: no socket or name lookup for this program or any it starts");
+            }
             let began = crate::serial::uptime_tenths();
             self.limit = Some(limit);
+            let spawn = offline.then(crate::process::OfflineSpawn::begin);
             let stop = self.dispatch(line, table, ctx);
+            drop(spawn);
             self.limit = None;
             if stop {
                 return true;
@@ -273,6 +281,20 @@ impl Shell {
         // everything the boot did on the stick.
         crate::serial::save_now("after AUTORUN");
         false
+    }
+}
+
+/// Whether an autorun line begins with `offline`, and the rest of it.
+/// `offline` may come before or after a `limit`.
+///
+/// A program on such a line, and every program it starts, can make no
+/// socket and resolve no name: its network calls fail the way they do
+/// on a machine with no network. For a program whose servers' owners
+/// have not agreed to a client on this system talking to them.
+fn take_offline(line: &str) -> (bool, &str) {
+    match line.strip_prefix("offline ") {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, line),
     }
 }
 
