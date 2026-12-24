@@ -34,6 +34,14 @@ echo "== written by fat.rs on its own volume"
 "$FC" scenario ours.img
 check ours.img
 
+echo "== changed in place by fat.rs: written at offsets, grown, cut"
+"$FC" format inplace.img 40 1
+"$FC" inplace inplace.img
+check inplace.img
+mkfs.fat -C -F 32 -S 512 -s 8 -n INPLACE inplace-$$.img 65536 > /dev/null
+"$FC" inplace inplace-$$.img
+check inplace-$$.img
+
 echo "== written by fat.rs on a volume mkfs.fat made"
 mkfs.fat -C -F 32 -S 512 -s 1 -n MKFS mkfs-$$.img 65536 > /dev/null
 "$FC" scenario mkfs-$$.img
