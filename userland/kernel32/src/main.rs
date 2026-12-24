@@ -51,6 +51,7 @@ mod apc;
 mod iocp;
 mod threadpool;
 mod wanted_by_game;
+mod context;
 use mem::heap_os;
 use mem::{heap_alloc, heap_free, HeapFree};
 use sync::*;
@@ -1872,6 +1873,19 @@ pub unsafe extern "win64" fn CreateThread(
     flags: u32,
     thread_id: *mut u32,
 ) -> Handle {
+    unsafe { create_thread(stack_size, routine, parameter, flags, thread_id, None) }
+}
+
+/// `CreateThread`, and `CreateRemoteThreadEx` on this process with the
+/// core it would like the thread on (`core`, counting from zero).
+unsafe fn create_thread(
+    stack_size: u64,
+    routine: *mut c_void,
+    parameter: *mut c_void,
+    flags: u32,
+    thread_id: *mut u32,
+    core: Option<u8>,
+) -> Handle {
     if routine.is_null() {
         return core::ptr::null_mut();
     }
@@ -1905,12 +1919,15 @@ pub unsafe extern "win64" fn CreateThread(
     // read it half written.
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     let suspended = (flags & CREATE_SUSPENDED != 0) as u64;
+    // And where: bits 8-15, one more than the core, zero for the
+    // creator's (the kernel's `SYS_SPAWN`).
+    let placed = suspended | core.map_or(0, |c| (c as u64 + 1) << 8);
 
     // The kernel starts it at `muninn_thread` with the slot, not at the
     // program's routine with its parameter, because of the argument
     // register mismatch described above.
     let which = unsafe {
-        call_four(SYS_SPAWN, muninn_thread as usize as u64, slot as u64, stack, suspended)
+        call_four(SYS_SPAWN, muninn_thread as usize as u64, slot as u64, stack, placed)
     };
     if which == REFUSED {
         // Nothing will ever read that slot, so nothing else would ever
@@ -2277,13 +2294,53 @@ pub extern "win64" fn ReadProcessMemory(
     0
 }
 
+/// A thread in another process is not something one program may make
+/// here; in its own process - the pseudo-handle - it is `CreateThread`.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateRemoteThread(
-    _handle: Handle, _security: *mut c_void, _stack: usize, _start: *mut c_void,
-    _param: *mut c_void, _flags: u32, _id: *mut u32,
+    handle: Handle, security: *mut c_void, stack: usize, start: *mut c_void,
+    param: *mut c_void, flags: u32, id: *mut u32,
 ) -> Handle {
-    set_error(ERROR_NOT_SUPPORTED);
-    core::ptr::null_mut()
+    CreateRemoteThreadEx(handle, security, stack, start, param, flags, core::ptr::null_mut(), id)
+}
+
+/// `PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR`: a PROCESSOR_NUMBER - group
+/// (16 bits), number (8), reserved (8) - naming the core the thread
+/// would best run on. Honoured by starting it there: a thread lives on
+/// the core it starts on.
+const ATTRIBUTE_IDEAL_PROCESSOR: usize = 0x0003_0003;
+
+/// The same, with an attribute list. The one attribute that means
+/// anything for a thread here is the ideal processor; others are
+/// accepted and have no effect, as they had none before this read them.
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateRemoteThreadEx(
+    handle: Handle, _security: *mut c_void, stack: usize, start: *mut c_void,
+    param: *mut c_void, flags: u32, attributes: *mut u8, id: *mut u32,
+) -> Handle {
+    if handle as isize != -1 {
+        set_error(ERROR_NOT_SUPPORTED);
+        return core::ptr::null_mut();
+    }
+    let mut core = None;
+    if !attributes.is_null() {
+        unsafe {
+            let used = (attributes.add(4) as *const u32).read_unaligned() as usize;
+            for i in 0..used {
+                let slot = attributes.add(8 + 24 * i);
+                let attribute = (slot as *const usize).read_unaligned();
+                let value = (slot.add(8) as *const usize).read_unaligned() as *const u8;
+                let size = (slot.add(16) as *const usize).read_unaligned();
+                if attribute == ATTRIBUTE_IDEAL_PROCESSOR && size >= 4 && !value.is_null() {
+                    let group = (value as *const u16).read_unaligned();
+                    if group == 0 {
+                        core = Some(value.add(2).read());
+                    }
+                }
+            }
+        }
+    }
+    unsafe { create_thread(stack as u64, start, param, flags, id, core) }
 }
 
 #[unsafe(no_mangle)]
@@ -3314,6 +3371,14 @@ type Finally = extern "win64" fn(u8, u64);
 /// pointer will be once it has returned, because that is what the caller
 /// means by "where I am" - a context describing the inside of this
 /// function would unwind to itself.
+///
+/// Every part, as Windows' does: the general registers, the flags, the
+/// selectors (Windows' numbers - see the kernel's `context.rs`), MXCSR,
+/// and the x87 and SSE state in `FltSave`. That last is an `fxsave`,
+/// which needs the sixteen-byte alignment a CONTEXT is declared with;
+/// a buffer without it (this library's own are byte arrays) gets the
+/// sixteen XMM registers and the two control words stored one by one,
+/// which is everything a program reads back out of them.
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "win64" fn RtlCaptureContext(_context: *mut u8) {
@@ -3333,17 +3398,52 @@ pub unsafe extern "win64" fn RtlCaptureContext(_context: *mut u8) {
         "mov [rcx + 0xe0], r13",
         "mov [rcx + 0xe8], r14",
         "mov [rcx + 0xf0], r15",
+        "pushfq",
+        "pop rax",
+        "mov [rcx + 0x44], eax",
         // The caller's instruction pointer and stack pointer, which are
         // the return address and whatever is above it.
         "mov rax, [rsp]",
         "mov [rcx + 0xf8], rax",
         "lea rax, [rsp + 8]",
         "mov [rcx + 0x98], rax",
-        "pushfq",
-        "pop rax",
-        "mov [rcx + 0x44], eax",
-        // CONTEXT_FULL, so a handler knows which half is meaningful.
-        "mov dword ptr [rcx + 0x30], 0x100007",
+        "mov word ptr [rcx + 0x38], 0x33",
+        "mov word ptr [rcx + 0x3a], 0x2b",
+        "mov word ptr [rcx + 0x3c], 0x2b",
+        "mov word ptr [rcx + 0x3e], 0x53",
+        "mov word ptr [rcx + 0x40], 0x2b",
+        "mov word ptr [rcx + 0x42], 0x2b",
+        "stmxcsr [rcx + 0x34]",
+        "test cl, 15",
+        "jnz 2f",
+        "fxsave [rcx + 0x100]",
+        "jmp 3f",
+        "2:",
+        "fnstcw [rcx + 0x100]",
+        "fnstsw [rcx + 0x102]",
+        "mov byte ptr [rcx + 0x104], 0",
+        "mov eax, [rcx + 0x34]",
+        "mov [rcx + 0x118], eax",
+        "mov dword ptr [rcx + 0x11c], 0xffbf",
+        "movdqu [rcx + 0x1a0], xmm0",
+        "movdqu [rcx + 0x1b0], xmm1",
+        "movdqu [rcx + 0x1c0], xmm2",
+        "movdqu [rcx + 0x1d0], xmm3",
+        "movdqu [rcx + 0x1e0], xmm4",
+        "movdqu [rcx + 0x1f0], xmm5",
+        "movdqu [rcx + 0x200], xmm6",
+        "movdqu [rcx + 0x210], xmm7",
+        "movdqu [rcx + 0x220], xmm8",
+        "movdqu [rcx + 0x230], xmm9",
+        "movdqu [rcx + 0x240], xmm10",
+        "movdqu [rcx + 0x250], xmm11",
+        "movdqu [rcx + 0x260], xmm12",
+        "movdqu [rcx + 0x270], xmm13",
+        "movdqu [rcx + 0x280], xmm14",
+        "movdqu [rcx + 0x290], xmm15",
+        "3:",
+        // CONTEXT_FULL | CONTEXT_SEGMENTS, which is what Windows' says.
+        "mov dword ptr [rcx + 0x30], 0x10000f",
         "ret",
     )
 }
@@ -3365,16 +3465,62 @@ pub unsafe extern "win64" fn RtlRestoreContext(context: *mut u8, record: *mut u8
 /// The jump itself. Written as a `ret` into a pushed address because
 /// that is the only way to set the stack pointer and the instruction
 /// pointer in the same breath.
+///
+/// The x87 and SSE state first, when the CONTEXT carries it
+/// (CONTEXT_FLOATING_POINT): `fxrstor` from `FltSave` when it is aligned,
+/// the XMM registers one by one when it is not, and MXCSR from `MxCsr`
+/// with the bits no processor lets a program set masked off - a
+/// CONTEXT written by hand must not be able to fault the restore. Then
+/// the flags, from `EFlags`, last of all, through `popfq` on the target
+/// stack: only the arithmetic flags and the direction flag, never the
+/// trap flag, whose single-step trap has nowhere to go here.
 #[unsafe(naked)]
 unsafe extern "win64" fn restore_registers(_context: *mut u8, _record: *mut u8) -> ! {
     core::arch::naked_asm!(
         "mov r11, rcx",
+        "mov eax, [r11 + 0x30]",
+        "and eax, 0x100008",
+        "cmp eax, 0x100008",
+        "jne 5f",
+        "test r11b, 15",
+        "jnz 2f",
+        "fxrstor [r11 + 0x100]",
+        "jmp 3f",
+        "2:",
+        "movdqu xmm0, [r11 + 0x1a0]",
+        "movdqu xmm1, [r11 + 0x1b0]",
+        "movdqu xmm2, [r11 + 0x1c0]",
+        "movdqu xmm3, [r11 + 0x1d0]",
+        "movdqu xmm4, [r11 + 0x1e0]",
+        "movdqu xmm5, [r11 + 0x1f0]",
+        "movdqu xmm6, [r11 + 0x200]",
+        "movdqu xmm7, [r11 + 0x210]",
+        "movdqu xmm8, [r11 + 0x220]",
+        "movdqu xmm9, [r11 + 0x230]",
+        "movdqu xmm10, [r11 + 0x240]",
+        "movdqu xmm11, [r11 + 0x250]",
+        "movdqu xmm12, [r11 + 0x260]",
+        "movdqu xmm13, [r11 + 0x270]",
+        "movdqu xmm14, [r11 + 0x280]",
+        "movdqu xmm15, [r11 + 0x290]",
+        "3:",
+        "mov eax, [r11 + 0x34]",
+        "and eax, 0xffbf",
+        "push rax",
+        "ldmxcsr [rsp]",
+        "add rsp, 8",
+        "5:",
         // The target stack, with the target instruction pointer pushed
-        // on it so a `ret` goes there.
+        // on it so a `ret` goes there, and the flags below it for the
+        // `popfq` just before.
         "mov rax, [r11 + 0xf8]",
         "mov rsp, [r11 + 0x98]",
         "sub rsp, 8",
         "mov [rsp], rax",
+        "mov eax, [r11 + 0x44]",
+        "and eax, 0xcd5",
+        "or eax, 0x202",
+        "push rax",
         "mov rax, [r11 + 0x78]",
         "mov rbx, [r11 + 0x90]",
         "mov rbp, [r11 + 0xa0]",
@@ -3391,6 +3537,7 @@ unsafe extern "win64" fn restore_registers(_context: *mut u8, _record: *mut u8) 
         "mov rdx, [r11 + 0x88]",
         // Last, because it is where everything else came from.
         "mov r11, [r11 + 0xd0]",
+        "popfq",
         "ret",
     )
 }

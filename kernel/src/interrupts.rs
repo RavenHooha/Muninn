@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Lazy;
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::structures::idt::{InterruptDescriptorTable, PageFaultErrorCode};
 
 use crate::{apic, gdt, serial_println};
 
@@ -15,6 +15,11 @@ use crate::{apic, gdt, serial_println};
 pub const TIMER_VECTOR: u8 = 0x40;
 /// One core telling the others to drop cached translations.
 pub const SHOOTDOWN_VECTOR: u8 = 0x41;
+/// One core asking another to bring its ring 3 thread into the kernel -
+/// so that a thread being suspended stops now rather than at its next
+/// timer tick. The handler does nothing but arrive: arriving from ring 3
+/// is what builds the trap frame and passes the suspension check.
+pub const NUDGE_VECTOR: u8 = 0x42;
 
 /// Where device interrupts live.
 ///
@@ -93,7 +98,7 @@ fn arrived(index: usize) {
 /// tell a handler which vector it was entered for - the only way to know
 /// is to have been entered somewhere that already knows. A const
 /// parameter makes sixteen of them out of one body.
-extern "x86-interrupt" fn device<const N: usize>(_frame: InterruptStackFrame) {
+extern "C" fn device<const N: usize>(_frame: *mut Frame) {
     arrived(N);
     apic::eoi();
 }
@@ -118,21 +123,31 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
         idt.double_fault
             .set_handler_addr(stub_addr(stub_double_fault))
             .set_stack_index(gdt::DOUBLE_FAULT_IST);
+        // Four a program can raise on purpose or by accident, which had
+        // no entry: a single step or `int1`, an unmasked x87 or SIMD
+        // floating-point exception, an alignment check. Each arrived at
+        // a gate that was not there, which is a double fault, which
+        // stopped the machine. A program now gets them as exceptions,
+        // or is ended; the kernel never raises them.
+        idt.debug.set_handler_addr(stub_addr(stub_debug));
+        idt.x87_floating_point.set_handler_addr(stub_addr(stub_x87));
+        idt.alignment_check.set_handler_addr(stub_addr(stub_alignment));
+        idt.simd_floating_point.set_handler_addr(stub_addr(stub_simd));
     }
-    // These three return, and the compiler's own interrupt ABI does
-    // that correctly. Nothing here needs a register dump.
-    idt.breakpoint.set_handler_fn(breakpoint);
-    idt[TIMER_VECTOR].set_handler_fn(timer);
-    idt[SHOOTDOWN_VECTOR].set_handler_fn(shootdown);
-    // Written out by a macro rather than by hand, so that raising the
-    // count is one number and not sixteen more lines.
-    macro_rules! device_vectors {
-        ($($n:literal),*) => {
-            $( idt[DEVICE_FIRST + $n].set_handler_fn(device::<$n>); )*
-        };
+    // Everything else that can arrive while ring 3 runs goes through
+    // `trap_stub!` below, which saves every register into the trap frame
+    // before calling in - so whichever way a thread left ring 3, its
+    // registers are at the top of its landing stack in one layout.
+    unsafe {
+        idt.breakpoint.set_handler_addr(stub_addr(stub_breakpoint));
+        idt[TIMER_VECTOR].set_handler_addr(stub_addr(stub_timer));
+        idt[SHOOTDOWN_VECTOR].set_handler_addr(stub_addr(stub_shootdown));
+        idt[NUDGE_VECTOR].set_handler_addr(stub_addr(stub_nudge));
+        idt[SPURIOUS_VECTOR].set_handler_addr(stub_addr(stub_spurious));
     }
-    device_vectors!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    idt[SPURIOUS_VECTOR].set_handler_fn(spurious);
+    for (n, stub) in DEVICE_STUBS.iter().enumerate() {
+        unsafe { idt[DEVICE_FIRST + n as u8].set_handler_addr(stub_addr(*stub)); }
+    }
     idt
 });
 
@@ -148,20 +163,38 @@ pub fn init() {
 /// any critical section in the kernel, and waiting for a lock that the
 /// core which sent the interrupt is holding is a deadlock that would
 /// look like a hang with no cause.
-extern "x86-interrupt" fn shootdown(_frame: InterruptStackFrame) {
+extern "C" fn shootdown(_frame: *mut Frame) {
     crate::tlb::answer();
     apic::eoi();
 }
 
-// ---- the register frame ---------------------------------------------
+// ---- the register frame ----------------------------------------------
 
-/// Everything the processor and the stub between them know about the
-/// moment a fault happened.
+/// The trap frame: everything the processor and a stub between them
+/// know about the moment a thread came into the kernel.
 ///
-/// Laid out so that the stub can build it with nothing but pushes: the
+/// Laid out so that a stub can build it with nothing but pushes: the
 /// first field sits at the lowest address, which is where `rsp` points
-/// once the last push has landed. The CPU's own five words are already
-/// above that, in the order it put them.
+/// once the last push has landed. The processor's own five words are
+/// already above that, in the order it put them.
+///
+/// It is the one layout for every way out of ring 3. An interrupt or a
+/// fault from ring 3 has the processor switch to the thread's landing
+/// stack (the task state segment's RSP0, which `install` keeps pointed
+/// there) and push its five words at the very top; the stub pushes the
+/// rest. The system call stub switches to the same stack and pushes the
+/// same twenty-one words itself, `rcx` and `r11` standing in for the
+/// processor's `rip` and `rflags` because that is where `syscall` put
+/// them. So a thread that is in the kernel from ring 3 always has its
+/// program's registers at `frame_on(landing top)`, whichever way it
+/// came - which is what `GetThreadContext` reads and `SetThreadContext`
+/// writes (`context.rs`), and what a hang report walks a stack from.
+///
+/// `error` says which: the processor's error code (or a stub's zero) for
+/// an interrupt or a fault, `FROM_SYSCALL` for a system call, and
+/// `RESTORE_ALL` for a system call whose frame something has rewritten
+/// and which must therefore go back with `iretq`, every register, rather
+/// than `sysret`, which takes `rip` and `rflags` from `rcx` and `r11`.
 #[repr(C)]
 pub struct Frame {
     pub r15: u64,
@@ -189,6 +222,62 @@ pub struct Frame {
     pub ss: u64,
 }
 
+/// `error` in a frame the system call stub built. No error code the
+/// processor pushes is anywhere near this: they are thirty-two bits.
+pub const FROM_SYSCALL: u64 = u64::MAX;
+/// A system call's frame that has been rewritten, and goes back with
+/// `iretq`. See `Frame`.
+pub const RESTORE_ALL: u64 = u64::MAX - 1;
+
+/// How big the frame is, and so how far below the landing stack's top
+/// it starts.
+pub const FRAME_SIZE: u64 = core::mem::size_of::<Frame>() as u64;
+
+const _: () = assert!(FRAME_SIZE == 21 * 8);
+
+impl Frame {
+    /// Whether the system call stub built this one.
+    pub fn from_syscall(&self) -> bool {
+        self.error == FROM_SYSCALL || self.error == RESTORE_ALL
+    }
+
+    /// The sixteen general registers in the processor's own numbering -
+    /// rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15 - which is also
+    /// the order a CONTEXT and the unwind codes number them in.
+    pub fn numbered(&self) -> [u64; 16] {
+        [
+            self.rax, self.rcx, self.rdx, self.rbx, self.rsp, self.rbp, self.rsi, self.rdi,
+            self.r8, self.r9, self.r10, self.r11, self.r12, self.r13, self.r14, self.r15,
+        ]
+    }
+
+    /// The same, written back. `rsp` included.
+    pub fn set_numbered(&mut self, r: &[u64; 16]) {
+        self.rax = r[0];
+        self.rcx = r[1];
+        self.rdx = r[2];
+        self.rbx = r[3];
+        self.rsp = r[4];
+        self.rbp = r[5];
+        self.rsi = r[6];
+        self.rdi = r[7];
+        self.r8 = r[8];
+        self.r9 = r[9];
+        self.r10 = r[10];
+        self.r11 = r[11];
+        self.r12 = r[12];
+        self.r13 = r[13];
+        self.r14 = r[14];
+        self.r15 = r[15];
+    }
+}
+
+/// Where the trap frame of a thread whose landing stack ends at `top`
+/// is - whether or not one is there now.
+pub fn frame_on(top: u64) -> *mut Frame {
+    (top - FRAME_SIZE) as *mut Frame
+}
+
 fn stub_addr(f: unsafe extern "C" fn()) -> x86_64::VirtAddr {
     x86_64::VirtAddr::new(f as usize as u64)
 }
@@ -205,6 +294,7 @@ macro_rules! fault_stub {
                 "push rsi", "push rdi", "push rbp",
                 "push r8", "push r9", "push r10", "push r11",
                 "push r12", "push r13", "push r14", "push r15",
+                "cld",
                 "mov rdi, rsp",
                 // Align for the call. We never come back, so losing the
                 // old rsp costs nothing and rdi already holds the frame.
@@ -223,6 +313,7 @@ macro_rules! fault_stub {
                 "push rsi", "push rdi", "push rbp",
                 "push r8", "push r9", "push r10", "push r11",
                 "push r12", "push r13", "push r14", "push r15",
+                "cld",
                 "mov rdi, rsp",
                 "and rsp, -16",
                 "call {h}",
@@ -233,11 +324,108 @@ macro_rules! fault_stub {
     };
 }
 
+/// A stub for every vector that returns: the timer, the device vectors,
+/// the nudge, a shootdown, a breakpoint.
+///
+/// Every register goes into the trap frame first, in `Frame`'s layout -
+/// not wherever a compiler-generated interrupt handler would have put
+/// them, which is what the timer used to be and why a thread interrupted
+/// in ring 3 could only ever be described by its instruction and stack
+/// pointers.
+///
+/// `swapgs` when the frame says ring 3, on the way in and again on the
+/// way out, so that kernel code never runs with a program's block in GS
+/// (see `timer_entry`). Decided by the saved code segment both times,
+/// which the frame holds and nothing below can change to a ring 0 one -
+/// `context::apply` forces the user selectors.
+///
+/// `cld` because ring 3 may have left the direction flag set and the
+/// compiler assumes it is clear on every call.
+///
+/// Alignment: the processor aligns the stack to sixteen before pushing
+/// its five words, and sixteen more (the error slot and fifteen
+/// registers) leave it eight off; the `sub` puts the call on a boundary.
+macro_rules! trap_stub {
+    ($stub:ident -> $body:path) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $stub() {
+            core::arch::naked_asm!(
+                "test byte ptr [rsp + 8], 3",
+                "jz 2f",
+                "swapgs",
+                "2:",
+                "push 0",
+                "push rax", "push rbx", "push rcx", "push rdx",
+                "push rsi", "push rdi", "push rbp",
+                "push r8", "push r9", "push r10", "push r11",
+                "push r12", "push r13", "push r14", "push r15",
+                "cld",
+                "mov rdi, rsp",
+                "sub rsp, 8",
+                "call {body}",
+                "add rsp, 8",
+                "pop r15", "pop r14", "pop r13", "pop r12",
+                "pop r11", "pop r10", "pop r9", "pop r8",
+                "pop rbp", "pop rdi", "pop rsi", "pop rdx",
+                "pop rcx", "pop rbx", "pop rax",
+                "add rsp, 8",
+                "test byte ptr [rsp + 8], 3",
+                "jz 3f",
+                "swapgs",
+                "3:",
+                "iretq",
+                body = sym $body,
+            )
+        }
+    };
+}
+
+trap_stub!(stub_timer -> timer_entry);
+trap_stub!(stub_nudge -> nudge_entry);
+trap_stub!(stub_shootdown -> shootdown);
+trap_stub!(stub_spurious -> spurious);
+trap_stub!(stub_breakpoint -> breakpoint);
+
+// One stub per device vector, written out by a macro rather than by
+// hand, so that raising the count is one line here and not sixteen.
+macro_rules! device_stubs {
+    ($($n:literal => $stub:ident),*) => {
+        $( trap_stub!($stub -> device::<$n>); )*
+        static DEVICE_STUBS: [unsafe extern "C" fn(); DEVICE_COUNT] = [$($stub),*];
+    };
+}
+device_stubs!(0 => stub_device0, 1 => stub_device1, 2 => stub_device2,
+              3 => stub_device3, 4 => stub_device4, 5 => stub_device5,
+              6 => stub_device6, 7 => stub_device7, 8 => stub_device8,
+              9 => stub_device9, 10 => stub_device10, 11 => stub_device11,
+              12 => stub_device12, 13 => stub_device13, 14 => stub_device14,
+              15 => stub_device15);
+
 fault_stub!(stub_divide_error -> on_divide_error, no_error);
 fault_stub!(stub_invalid_opcode -> on_invalid_opcode, no_error);
 fault_stub!(stub_general_protection -> on_general_protection, error);
 fault_stub!(stub_page_fault -> on_page_fault, error);
 fault_stub!(stub_double_fault -> on_double_fault, error);
+fault_stub!(stub_debug -> on_debug, no_error);
+fault_stub!(stub_x87 -> on_x87, no_error);
+fault_stub!(stub_alignment -> on_alignment, error);
+fault_stub!(stub_simd -> on_simd, no_error);
+
+extern "C" fn on_debug(f: *mut Frame) -> ! {
+    fault("debug trap", 1, f, false)
+}
+
+extern "C" fn on_x87(f: *mut Frame) -> ! {
+    fault("x87 floating-point exception", 16, f, false)
+}
+
+extern "C" fn on_alignment(f: *mut Frame) -> ! {
+    fault("alignment check", 17, f, true)
+}
+
+extern "C" fn on_simd(f: *mut Frame) -> ! {
+    fault("SIMD floating-point exception", 19, f, false)
+}
 
 extern "C" fn on_divide_error(f: *mut Frame) -> ! {
     let frame = unsafe { &*f };
@@ -379,11 +567,11 @@ extern "C" fn on_page_fault(f: *mut Frame) -> ! {
 
 // ---- handlers -------------------------------------------------------
 
-extern "x86-interrupt" fn breakpoint(f: InterruptStackFrame) {
+extern "C" fn breakpoint(f: *mut Frame) {
     if EXPECT_BREAKPOINT.swap(0, Ordering::SeqCst) != 0 {
         return;
     }
-    serial_println!("  int3 at {:?}", f.instruction_pointer);
+    serial_println!("  int3 at {:#x}", unsafe { (*f).rip });
 }
 
 /// The invariant this keeps, and why it is worth a `swapgs`.
@@ -405,32 +593,45 @@ extern "x86-interrupt" fn breakpoint(f: InterruptStackFrame) {
 /// So: this swaps when it came from ring 3, kernel code is then entitled
 /// to assume GS holds this core's block however it got here, and
 /// `install` writes KERNEL_GS_BASE and nothing else.
-extern "x86-interrupt" fn timer(f: InterruptStackFrame) {
-    let from_ring3 = f.code_segment.0 & 3 != 0;
+///
+/// The swaps themselves are now the stub's (`trap_stub!`), on both
+/// sides, decided by the saved code segment.
+extern "C" fn timer_entry(f: *mut Frame) {
+    let from_ring3 = unsafe { (*f).cs } & 3 != 0;
     if from_ring3 {
-        // No kernel code below this line may run with a program's block
-        // in GS.
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
+        // The program's registers are in `f` from here until the way
+        // out below, and anyone suspending this thread may read them.
+        crate::thread::came_from_user(f);
     }
     timer_body();
-    // A program told to end while it was running in ring 3 - spinning,
-    // say, which never makes a system call to find out - finds out
-    // here. The same way out as a system call's: nothing of the
-    // kernel's is held at this point, and the frame this handler was
-    // given is simply abandoned.
-    // And a thread suspended while it ran parks here, the same as one
-    // suspended in a system call parks on that call's way out.
     if from_ring3 {
-        crate::thread::park_while_suspended();
+        back_to_user();
     }
-    if from_ring3 && crate::process::ending() {
+}
+
+/// Another core wants this thread in the kernel - it is being suspended
+/// or its registers are wanted (`thread::hold_still`). Arriving was the
+/// whole job; the way back out does the rest.
+extern "C" fn nudge_entry(f: *mut Frame) {
+    apic::eoi();
+    if unsafe { (*f).cs } & 3 != 0 {
+        crate::thread::came_from_user(f);
+        back_to_user();
+    }
+}
+
+/// The way back to ring 3 from an interrupt that arrived from it.
+///
+/// A thread suspended while it ran parks here, the same as one suspended
+/// in a system call parks on that call's way out. And a program told to
+/// end while it was running in ring 3 - spinning, say, which never makes
+/// a system call to find out - finds out here. The same way out as a
+/// system call's: nothing of the kernel's is held at this point, and the
+/// frame is simply abandoned.
+fn back_to_user() {
+    crate::thread::park_while_suspended();
+    if crate::process::ending() {
         unsafe { crate::syscall::end_here() }
-    }
-    if from_ring3 {
-        // And back, so the return to ring 3 carries the block of
-        // whichever thread is now current - `install` left it in
-        // KERNEL_GS_BASE for exactly this.
-        unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
     }
 }
 
@@ -448,7 +649,7 @@ fn timer_body() {
     crate::thread::preempt();
 }
 
-extern "x86-interrupt" fn spurious(_f: InterruptStackFrame) {
+extern "C" fn spurious(_f: *mut Frame) {
     apic::eoi();
 }
 
@@ -542,19 +743,16 @@ fn offer_code(vector: u8, code: Option<u32>, f: *mut Frame) {
 
     let faulting = x86_64::registers::control::Cr2::read_raw();
     let writing = vector == 14 && frame.error & 2 != 0;
-    let regs = crate::seh::Registers {
-        rip: frame.rip,
-        rsp: frame.rsp,
-        rflags: frame.rflags,
-        cs: frame.cs,
-        ss: frame.ss,
-        reg: [
-            frame.rax, frame.rcx, frame.rdx, frame.rbx,
-            frame.rsp, frame.rbp, frame.rsi, frame.rdi,
-            frame.r8, frame.r9, frame.r10, frame.r11,
-            frame.r12, frame.r13, frame.r14, frame.r15,
-        ],
-    };
+    // The program's vector registers are still the processor's: the
+    // kernel never touches them, so the fault left them as they were.
+    #[repr(C, align(16))]
+    struct Fx([u8; 512]);
+    let mut fx = Fx([0u8; 512]);
+    unsafe {
+        core::arch::asm!("fxsave [{at}]", at = in(reg) fx.0.as_mut_ptr(),
+                         options(nostack, preserves_flags));
+    }
+    let regs = crate::context::State::of(frame, &fx.0);
     let delivery = unsafe {
         crate::seh::deliver(
             dispatcher,

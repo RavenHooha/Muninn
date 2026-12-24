@@ -5,9 +5,9 @@
 
 #![no_std]
 #![no_main]
-// Interrupt handlers need a calling convention that preserves every
-// register and returns with iretq. There is no stable way to write one.
-#![feature(abi_x86_interrupt)]
+// Interrupt handlers are naked stubs that build the trap frame
+// themselves (`interrupts::trap_stub!`), so the compiler's interrupt
+// calling convention is no longer used.
 
 extern crate alloc;
 
@@ -33,6 +33,7 @@ static SHARED_4M: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 pub mod bmof;
 pub mod check;
 pub mod commands;
+pub mod context;
 
 /// The latency sweep's endpoints, so other output can be stated against
 /// what this machine actually does rather than a remembered number.
@@ -657,6 +658,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     if full {
     contention(percpu::installed() as u32);
     a_lock_held_on_another_core();
+    // After the other cores are up, because two of its cases are a
+    // thread on another core being stopped from this one.
+    another_threads_registers();
     input_reached_while_a_file_is_written();
 
     diag::report();
@@ -6481,6 +6485,70 @@ fn locks_and_waits() {
             check::record(CHECK, false, "a lock, a wait or a DXVK import answered wrongly");
         }
     }
+}
+
+/// Another thread's registers, read and written exactly.
+///
+/// What a garbage collector of the Boehm kind does on Windows, and what
+/// Unity's IL2CPP does on every collection: `SuspendThread` each thread,
+/// `GetThreadContext` for its stack pointer and registers, scan, resume.
+/// CTXTEST.EXE checks every value exactly - a spinning thread's sixteen
+/// general registers, flags, sixteen XMM registers and MXCSR, the same
+/// on another core, a thread asleep in a system call, `SetThreadContext`
+/// taking effect, the suspend counts, a thread suspending itself - and
+/// then stops eight threads together a thousand times, scanning each
+/// stack from the pointer it was given, with none of them ever moving
+/// between its suspend and its resume. The program prints which case
+/// failed; its exit code says which too (10-30 spinning, 40-55 in a
+/// call, 60-65 counts, 70-76 itself, 80-82 its own thread, 90-98 the
+/// calls around it, 100-107 the stop-the-world).
+fn another_threads_registers() {
+    serial_println!("");
+    serial_println!("  ---- another thread's registers ----");
+
+    const PROGRAM: &str = "CTXTEST.EXE";
+    const CHECK: &str = "a suspended thread's registers read and written exactly";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(CHECK, "CTXTEST.EXE is not on this disk");
+        return;
+    }
+    // This core's timer, which the boot keeps disarmed except where a
+    // check needs it, as `a_program_that_stops_answering` does: the
+    // threads this one stops spin in ring 3, some of them may be put on
+    // this core, and only a tick takes a core back from them. The other
+    // cores keep their own timers running.
+    apic::rearm();
+    x86_64::instructions::interrupts::enable();
+    let finished = registers_of_another_thread(PROGRAM, CHECK);
+    x86_64::instructions::interrupts::disable();
+    apic::disarm();
+    let Some(status) = finished else { return };
+    match status {
+        0 => check::record(CHECK, true,
+                           "every register exact spinning, on another core and asleep in a call; \
+                            SetThreadContext took; counts to 127; a thousand stop-the-worlds"),
+        other => {
+            serial_println!("  it exited with {}", other);
+            check::record(CHECK, false, "a register, a count or a stop was wrong");
+        }
+    }
+}
+
+/// Runs CTXTEST.EXE and says what it exited with, or records why not.
+fn registers_of_another_thread(program: &str, check_name: &'static str) -> Option<u64> {
+    let Some(slot) = (unsafe { user::spawn_process(program, program) }) else {
+        check::record(check_name, false, "it would not start");
+        return None;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 120_000 {
+            check::record(check_name, false, "it did not finish within two minutes");
+            return None;
+        }
+    }
+    Some(thread::status(slot))
 }
 
 /// A core waiting for a lock without being preemptible must not stop

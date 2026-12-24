@@ -27,10 +27,10 @@ use x86_64::VirtAddr;
 /// How many calls have come across the boundary.
 pub static CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// What ring 3 pushes before the jump, as the stub leaves it.
-///
-/// Same shape and order as the fault frame, minus the words the
-/// processor pushes for an interrupt - `syscall` pushes nothing.
+/// The program's general registers, as the stub leaves them: the first
+/// fifteen words of the trap frame it builds (`interrupts::Frame`), in
+/// the same order. The rest of that frame - the mark, `rip`, the
+/// selectors, `rflags` and `rsp` - sits just above.
 #[repr(C)]
 pub struct Regs {
     pub r15: u64,
@@ -310,7 +310,33 @@ pub const SYS_ADDRESS: u64 = 60;
 /// suspend count, and return the count before - `SuspendThread` and
 /// `ResumeThread`. `u64::MAX` names the calling thread. Only a thread of
 /// the caller's own process; anything else is refused.
+///
+/// Raising another thread's count does not return until that thread has
+/// stopped: off the processor, in the kernel, with its registers in its
+/// trap frame and its vector registers saved (`thread::hold_still`). A
+/// count past 127 is `TOO_SUSPENDED`, Windows' limit.
 pub const SYS_SUSPEND: u64 = 61;
+/// What `suspend` answers for a count already at the limit, which
+/// kernel32 reports as ERROR_SIGNAL_REFUSED.
+pub const TOO_SUSPENDED: u64 = u64::MAX - 1;
+/// `context(thread, write, at)`: another thread's registers, as the
+/// Windows CONTEXT at `at` (1232 bytes, sixteen-byte aligned) asks for
+/// them by its ContextFlags - read into it (`write = 0`) or written from
+/// it (`write = 1`). The thread is held still for the length of the call
+/// whether or not it was suspended, the way Windows' own call is. Only a
+/// thread of the caller's process, and not the caller itself, which
+/// kernel32 answers in ring 3 (it is `RtlCaptureContext`). 0 when done;
+/// REFUSED for a handle that names none of the caller's threads,
+/// `BAD_CONTEXT` for a CONTEXT that is not readable and writable or not
+/// aligned, `THREAD_GONE` for a thread that has finished, and
+/// `BAD_VALUES` for a write whose `Rip` or `Rsp` is not a user address.
+///
+/// Numbered far from the rest so a call added on another branch does
+/// not land on it.
+pub const SYS_CONTEXT: u64 = 92;
+pub const BAD_CONTEXT: u64 = u64::MAX - 1;
+pub const THREAD_GONE: u64 = u64::MAX - 2;
+pub const BAD_VALUES: u64 = u64::MAX - 3;
 /// `fileinfo(what, path, len, into)`, about a path:
 ///
 /// - `what = 0`: 48 bytes into `into` - FILE_ATTRIBUTE_* bits at 0, flags
@@ -480,6 +506,24 @@ fn record_exit(status: u64) {
     }
 }
 
+/// The way in.
+///
+/// It builds the same trap frame an interrupt from ring 3 leaves
+/// (`interrupts::Frame`), at the same place - the top of this thread's
+/// landing stack - so that a thread asleep in a system call can be
+/// described and changed exactly like one preempted in the program:
+/// `rcx` stands in the frame's `rip` slot and `r11` in its `rflags` slot,
+/// because that is where `syscall` left them, and the user selectors
+/// stand where the processor would have pushed them. `Regs` is the
+/// frame's first fifteen words, which is what `dispatch` has always been
+/// handed.
+///
+/// Two ways out. A frame nobody rewrote goes back with `sysret`, which
+/// takes the return address and flags from `rcx` and `r11` - the same
+/// values, still in their slots. A frame `SetThreadContext` rewrote is
+/// marked `RESTORE_ALL` and goes back with `iretq`, every register as
+/// written, `rcx` and `r11` included; the frame's selectors and flags
+/// were checked when it was written (`context::apply`).
 #[unsafe(naked)]
 unsafe extern "C" fn entry() {
     core::arch::naked_asm!(
@@ -489,10 +533,11 @@ unsafe extern "C" fn entry() {
         // parked in KERNEL_GS_BASE, which ring 3 cannot reach at all.
         "swapgs",
         // The user's stack is not to be trusted and not to be used.
-        // Park it and move to this core's before touching memory.
+        // Park it and move to this thread's landing stack before
+        // touching memory.
         "mov gs:[{user_rsp}], rsp",
         "mov rsp, gs:[{kernel_rsp}]",
-        // And immediately onto the kernel stack, where it belongs.
+        // And immediately into the frame, where it belongs.
         //
         // The slot in the per-core block is one word for the whole
         // processor. That is correct while one thread at a time can be
@@ -501,25 +546,46 @@ unsafe extern "C" fn entry() {
         // sharing a virtual layout makes the wrong value look like a
         // plausible one. A stack pointer belongs to the call that
         // owns it.
+        "push {uss}",
         "push qword ptr gs:[{user_rsp}]",
+        "push r11",
+        "push {ucs}",
+        "push rcx",
+        "push -1",
         "push rax", "push rbx", "push rcx", "push rdx",
         "push rsi", "push rdi", "push rbp",
         "push r8", "push r9", "push r10", "push r11",
         "push r12", "push r13", "push r14", "push r15",
         "mov rdi, rsp",
-        // Sixteen pushes off a 16-aligned top lands back on a
-        // boundary, which is where the ABI wants the call made from.
+        // Twenty-one pushes off a 16-aligned top leave it eight off; the
+        // ABI wants the call made from a boundary.
+        "sub rsp, 8",
         "call {dispatch}",
+        "add rsp, 8",
+        "cmp qword ptr [rsp + 15 * 8], -1",
+        "jne 2f",
         "pop r15", "pop r14", "pop r13", "pop r12",
         "pop r11", "pop r10", "pop r9", "pop r8",
         "pop rbp", "pop rdi", "pop rsi", "pop rdx",
         "pop rcx", "pop rbx", "pop rax",
-        // Back off this call's own stack, not out of a shared slot.
-        "pop rsp",
+        // Past the mark to the processor-shaped words, and back onto the
+        // program's stack from this call's own frame, not a shared slot.
+        "add rsp, 8",
+        "mov rsp, [rsp + 24]",
         "swapgs",
         "sysretq",
+        "2:",
+        "pop r15", "pop r14", "pop r13", "pop r12",
+        "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rbp", "pop rdi", "pop rsi", "pop rdx",
+        "pop rcx", "pop rbx", "pop rax",
+        "add rsp, 8",
+        "swapgs",
+        "iretq",
         user_rsp = const crate::percpu::OFF_USER_RSP,
         kernel_rsp = const crate::percpu::OFF_KERNEL_RSP,
+        uss = const crate::user::USER_SS,
+        ucs = const crate::user::USER_CS,
         dispatch = sym dispatch,
     )
 }
@@ -547,7 +613,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_NETINFO => "netinfo", SYS_REGISTRY => "registry", SYS_MOUSE => "mouse",
         SYS_LIBRARY => "library", SYS_LOG => "log", SYS_SOCKREADY => "sockready",
         SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_ADDRESS => "address",
-        SYS_SUSPEND => "suspend", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
+        SYS_SUSPEND => "suspend", SYS_CONTEXT => "context", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
         SYS_FOPEN => "fopen", SYS_WRITE_AT => "write_at", SYS_READ_AT => "read_at",
         SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl",
         _ => "an unknown call",
@@ -557,27 +623,24 @@ pub fn call_name(n: u64) -> &'static str {
 /// How a thread that is not running last came into the kernel from
 /// ring 3, read off the top of its landing stack.
 ///
-/// Both ways in leave the program's registers there, and leave them at
-/// the very top: the system call stub switches to the landing stack and
-/// pushes, and an interrupt or fault from ring 3 has the processor
-/// switch to the same stack (the task state segment's, which `install`
-/// keeps pointed at it) and push its frame. Anything the kernel does
-/// after that is further down. So the top always holds the outermost
-/// entry - for a thread asleep in a system call, that call.
+/// Every way in leaves the program's registers there, at the very top,
+/// in one layout (`interrupts::Frame`): the system call stub switches to
+/// the landing stack and builds it, and an interrupt or fault from ring
+/// 3 has the processor switch to the same stack (the task state
+/// segment's, which `install` keeps pointed at it) and push its five
+/// words, the stub the rest. Anything the kernel does after that is
+/// further down. So the top always holds the outermost entry - for a
+/// thread asleep in a system call, that call.
 ///
-/// Which of the two it was is told by the words themselves. The
-/// processor's frame has the user code selector where the stub's has
-/// the saved `rcx`, which is the program's return address and never a
-/// number that small; and the stack selector where the stub has the
-/// program's stack pointer.
+/// Which it was is the frame's `error` slot: the system call stub marks
+/// its own.
 pub enum Entered {
     /// Inside a system call: which, its first three arguments, and every
     /// register the program had, which is enough to walk its stack
     /// exactly.
     Call { number: u64, args: [u64; 3], frame: crate::unwind::Frame },
-    /// Interrupted while running in ring 3 - by the timer, almost always.
-    /// Only the instruction and stack pointers are known; the rest of
-    /// the registers went wherever the handler's compiler put them.
+    /// Interrupted while running in ring 3 - by the timer, almost always
+    /// - with every register, now that the timer's stub saves them all.
     Interrupted { frame: crate::unwind::Frame },
 }
 
@@ -586,30 +649,17 @@ pub fn entered(landing_top: u64) -> Option<Entered> {
         return None;
     }
     // Kernel memory, the thread's own landing stack: always mapped.
-    let word = |back: u64| unsafe { ((landing_top - back * 8) as *const u64).read_volatile() };
-    let (ss, cs) = (word(1), word(4));
-    if cs == crate::user::USER_CS && ss == crate::user::USER_SS {
-        let (rip, rsp) = (word(5), word(2));
-        let mut reg = [0u64; 16];
-        reg[4] = rsp;
-        return Some(Entered::Interrupted { frame: crate::unwind::Frame { rip, rsp, reg } });
-    }
-    // The stub's sixteen words: the program's rsp on top, then `Regs`.
-    let regs = unsafe { &*((landing_top - 16 * 8) as *const Regs) };
-    let rsp = word(1);
-    if regs.rcx == 0 || rsp == 0 {
+    let f = unsafe { core::ptr::read_volatile(crate::interrupts::frame_on(landing_top)) };
+    if f.cs != crate::user::USER_CS || f.ss != crate::user::USER_SS || f.rip == 0 {
         // Nothing has entered from ring 3 on this stack yet.
         return None;
     }
-    let reg = [
-        regs.rax, regs.rcx, regs.rdx, regs.rbx, rsp, regs.rbp, regs.rsi, regs.rdi,
-        regs.r8, regs.r9, regs.r10, regs.r11, regs.r12, regs.r13, regs.r14, regs.r15,
-    ];
-    Some(Entered::Call {
-        number: regs.rax,
-        args: [regs.rdi, regs.rsi, regs.rdx],
-        frame: crate::unwind::Frame { rip: regs.rcx, rsp, reg },
-    })
+    let reg = f.numbered();
+    let frame = crate::unwind::Frame { rip: f.rip, rsp: f.rsp, reg };
+    if f.from_syscall() {
+        return Some(Entered::Call { number: f.rax, args: [f.rdi, f.rsi, f.rdx], frame });
+    }
+    Some(Entered::Interrupted { frame })
 }
 
 /// Every system call, and then the question every call has to ask on
@@ -622,6 +672,10 @@ pub fn entered(landing_top: u64) -> Option<Entered> {
 /// and half-written state, and leaving partway would leave those behind.
 /// Out here it holds nothing, so leaving is the same act `exit` is.
 extern "C" fn dispatch(r: &mut Regs) {
+    // `r` is the start of the whole trap frame (see `entry`), and from
+    // here until the way out below another thread may read it as this
+    // one's registers - `GetThreadContext` on a thread inside a call.
+    crate::thread::came_from_user(r as *mut Regs as *mut crate::interrupts::Frame);
     serve(r);
     // And whether it is wanted back yet: a thread suspended - by another
     // thread, or by itself in this very call - waits here, holding
@@ -907,10 +961,18 @@ fn serve(r: &mut Regs) {
         // The fourth argument's lowest bit starts the thread suspended,
         // which is `CREATE_SUSPENDED`.
         SYS_SPAWN => unsafe {
-            crate::user::spawn_thread(r.rdi, r.rsi, r.rdx, r.r10 & 1 != 0)
+            // Bit 0 of the fourth: created suspended. Bits 8-15: one more
+            // than the core the program would like it on, or zero for
+            // this one - `PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR`.
+            let core = match (r.r10 >> 8) & 0xFF {
+                0 => None,
+                n => Some(n as usize - 1),
+            };
+            crate::user::spawn_thread(r.rdi, r.rsi, r.rdx, r.r10 & 1 != 0, core)
                 .map_or(REFUSED, |h| h.as_u64())
         },
         SYS_SUSPEND => suspend_call(r.rdi, r.rsi != 0),
+        SYS_CONTEXT => context_call(r.rdi, r.rsi != 0, r.rdx),
         SYS_FILEINFO => file_info(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_JOINED => {
             if crate::thread::finished(crate::thread::Handle::from_u64(r.rdi)) { 1 } else { 0 }
@@ -1911,11 +1973,8 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
 /// that could hold another program's threads off their cores could stop
 /// any program on the machine.
 fn suspend_call(which: u64, more: bool) -> u64 {
-    let thread = if which == u64::MAX {
-        crate::thread::current_handle()
-    } else {
-        crate::thread::Handle::from_u64(which)
-    };
+    let me = crate::thread::current_handle();
+    let thread = if which == u64::MAX { me } else { crate::thread::Handle::from_u64(which) };
     // A thread that has finished has no count to change, and Windows
     // answers zero for one rather than failing - the handle is still
     // good. Asked first, because a finished thread belongs to no process
@@ -1927,7 +1986,73 @@ fn suspend_call(which: u64, more: bool) -> u64 {
     if mine.is_null() || crate::thread::process_of(thread) != mine {
         return REFUSED;
     }
-    crate::thread::suspend(thread, more).map_or(REFUSED, |was| was as u64)
+    match crate::thread::suspend(thread, more) {
+        None => REFUSED,
+        Some(crate::thread::Suspended::TooMany) => TOO_SUSPENDED,
+        Some(crate::thread::Suspended::Was(was)) => {
+            // Not back until it has stopped - unless it is this thread,
+            // which stops on this call's own way out.
+            if more && thread != me {
+                crate::thread::wait_until_stopped(thread);
+            }
+            was as u64
+        }
+    }
+}
+
+/// `SYS_CONTEXT`. Same ownership rule as `suspend`, for the same reason
+/// and more: these are the registers.
+fn context_call(which: u64, write: bool, at: u64) -> u64 {
+    let thread = crate::thread::Handle::from_u64(which);
+    let mine = crate::process::current_ptr();
+    if thread == crate::thread::current_handle() || mine.is_null() {
+        return REFUSED;
+    }
+    if crate::thread::finished(thread) {
+        return THREAD_GONE;
+    }
+    if crate::thread::process_of(thread) != mine {
+        return REFUSED;
+    }
+    let size = crate::context::SIZE as u64;
+    if at % 16 != 0 || !crate::user::writable(at, size) {
+        return BAD_CONTEXT;
+    }
+    // Copied in whole first: the parts the flags do not name go back
+    // out as they came, which is what Windows does with them.
+    let mut ctx = [0u8; crate::context::SIZE];
+    if !crate::vm::copy_from_user(&mut ctx, at) {
+        return BAD_CONTEXT;
+    }
+    // The closure says whether it changed the vector registers, so that
+    // only a write that did pays for handing them back.
+    let mut refused = false;
+    let done = crate::thread::with_stopped(thread, |frame, fx| {
+        if write {
+            match crate::context::apply(&ctx, frame, fx) {
+                Some(changed) => changed,
+                None => {
+                    refused = true;
+                    false
+                }
+            }
+        } else {
+            let state = crate::context::State::of(frame, fx);
+            let flags = crate::context::flags_of(&ctx);
+            crate::context::fill(&mut ctx, flags, &state);
+            false
+        }
+    });
+    if done.is_none() {
+        return THREAD_GONE;
+    }
+    if refused {
+        return BAD_VALUES;
+    }
+    if !write && !crate::vm::copy_to_user(at, &ctx) {
+        return BAD_CONTEXT;
+    }
+    0
 }
 
 /// `SYS_ADDRESS`: sleep while a word holds a value, or wake whoever is.
@@ -2281,6 +2406,8 @@ pub fn return_slot() -> u64 {
 /// it. Not a return from anything - the ring 3 stack is dropped where
 /// it lies, because nothing on it is ours and nothing on it matters.
 pub unsafe fn leave_user() -> ! {
+    // Whatever frame it came in with is not one it will go back by.
+    crate::thread::left_user();
     let rsp = match crate::process::current() {
         Some(_) => crate::thread::return_point(),
         None => 0,

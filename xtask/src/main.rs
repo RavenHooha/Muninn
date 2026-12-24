@@ -141,7 +141,19 @@ fn main() {
             vec!["-drive".into(), drive.clone(), "-device".into(), "nvme,serial=muninn0,drive=nvm".into()]
         };
 
+        // The emulator's monitor on a local port, when asked for with
+        // MUNINN_MONITOR=<port>: `info registers -a` on a machine that has
+        // stopped answering says where every core is, which is worth more
+        // than any number of boots spent guessing (MISTAKES.md).
+        let monitor_args: Vec<String> = match std::env::var("MUNINN_MONITOR") {
+            Ok(port) if !port.is_empty() => {
+                vec!["-monitor".into(), format!("tcp:127.0.0.1:{port},server,nowait")]
+            }
+            _ => Vec::new(),
+        };
+
         let mut child = Command::new(&qemu)
+            .args(&monitor_args)
             .args([
                 "-accel",
                 accel,
@@ -328,6 +340,7 @@ fn build_programs(root: &Path) {
         ("crttest.exe", "userland/crttest"),
         ("synctest.exe", "userland/synctest"),
         ("hangtest.exe", "userland/hangtest"),
+        ("ctxtest.exe", "userland/ctxtest"),
     ] {
         // "cargo" off PATH rather than $CARGO: the latter is the real
         // binary, which rejects `+nightly` because toolchain selection is
@@ -476,6 +489,7 @@ fn report_artifacts(root: &Path) {
         ("MODERN.EXE", root.join("userland/modern/target/x86_64-pc-windows-msvc/release/modern.exe")),
         ("SYNCTEST.EXE", root.join("userland/synctest/target/x86_64-pc-windows-msvc/release/synctest.exe")),
         ("HANGTEST.EXE", root.join("userland/hangtest/target/x86_64-pc-windows-msvc/release/hangtest.exe")),
+        ("CTXTEST.EXE", root.join("userland/ctxtest/target/x86_64-pc-windows-msvc/release/ctxtest.exe")),
         ("WINDOWT.EXE", root.join("userland/windowtest/target/x86_64-pc-windows-msvc/release/windowtest.exe")),
         ("GDITEST.EXE", root.join("userland/gditest/target/x86_64-pc-windows-msvc/release/gditest.exe")),
         ("DLGTEST.EXE", root.join("userland/dlgtest/target/x86_64-pc-windows-msvc/release/dlgtest.exe")),

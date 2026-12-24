@@ -90,6 +90,11 @@ PROGRAMS = [
     # a process has every kind of thread to end; and the rest of a
     # thread's life: created suspended, suspended, closed, refused.
     ("hangtest", "x86_64-pc-windows-msvc", "hangtest.exe", "HANGTEST.EXE"),
+    # And one that suspends threads and reads and writes their registers
+    # - spinning, asleep in a call, on another core, eight at once a
+    # thousand times - and checks every value exactly, because a garbage
+    # collector scanning from a wrong stack pointer frees live objects.
+    ("ctxtest", "x86_64-pc-windows-msvc", "ctxtest.exe", "CTXTEST.EXE"),
     # And one that puts a window on the screen with a pattern in it a
     # check can read back - the first program here to draw anything.
     ("windowtest", "x86_64-pc-windows-msvc", "windowtest.exe", "WINDOWT.EXE"),

@@ -105,8 +105,7 @@ fn describe(p: &Process, g: &crate::thread::Glimpse, hz_ms: u64, found: &mut Fou
             frame
         }
         Some(crate::syscall::Entered::Interrupted { frame }) => {
-            crate::serial_println!("    {} in ring 3 - only the instruction and stack \
-                                 pointers are known, so a frame register is not",
+            crate::serial_println!("    {} in ring 3",
                                 if g.on_core { "last interrupted" } else { "interrupted" });
             frame
         }

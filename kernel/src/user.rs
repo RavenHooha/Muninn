@@ -1894,6 +1894,45 @@ unsafe extern "C" fn enter(rip: u64, rsp: u64, arg: u64, ret_slot: u64) {
     )
 }
 
+/// Drops to ring 3 from a trap frame, and is returned to by
+/// `syscall::leave_user`, the same as `enter`.
+///
+/// For a thread whose first registers were laid out as a frame so they
+/// could be read and changed before it ran. Every register comes from
+/// the frame - nothing the kernel was holding goes down - and `iretq`
+/// takes the rest.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_frame(frame: *const crate::interrupts::Frame, ret_slot: u64) {
+    core::arch::naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "lea rax, [rip + 2f]",
+        "push rax",
+        "mov [rsi], rsp",
+
+        "mov rsp, rdi",
+        "pop r15", "pop r14", "pop r13", "pop r12",
+        "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rbp", "pop rdi", "pop rsi", "pop rdx",
+        "pop rcx", "pop rbx", "pop rax",
+        "add rsp, 8",
+        "iretq",
+
+        "2:",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+    )
+}
+
 // ---- Linux programs --------------------------------------------------
 
 /// Where a Linux program's thread-local block goes.
@@ -2816,6 +2855,25 @@ extern "C" fn user_thread_start() -> ! {
         // program's block there instead, the next of them to ask for
         // its system call stack got the program's stack, and the kernel
         // went on running on it under its own page tables.
+        //
+        // Its first registers go into a trap frame at the top of its
+        // landing stack, the one every later way into the kernel builds
+        // (`interrupts::Frame`), and it descends from that frame. So a
+        // thread held here before its first instruction is a stopped
+        // thread like any other: `GetThreadContext` reads where it will
+        // start, and `SetThreadContext` changes it.
+        let frame = crate::interrupts::frame_on(crate::thread::landing_stack_top());
+        frame.write(crate::interrupts::Frame {
+            r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
+            rbp: 0, rdi: arg, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0,
+            error: 0,
+            rip: entry,
+            cs: USER_CS,
+            rflags: 0x202,
+            rsp: stack_top,
+            ss: USER_SS,
+        });
+        crate::thread::came_from_user(frame);
         crate::thread::park_while_suspended();
         if !crate::process::ending() {
             // Interrupts off until the descent, for the reason given in
@@ -2825,8 +2883,8 @@ extern "C" fn user_thread_start() -> ! {
             x86_64::registers::model_specific::KernelGsBase::write(
                 VirtAddr::new(crate::percpu::block_address()),
             );
-            crate::trace!(Enter, entry, stack_top, (*process).id);
-            enter(entry, stack_top, arg, crate::syscall::return_slot());
+            crate::trace!(Enter, (*frame).rip, (*frame).rsp, (*process).id);
+            enter_frame(frame, crate::syscall::return_slot());
         }
     }
 
@@ -2874,7 +2932,8 @@ extern "C" fn user_thread_start() -> ! {
 ///
 /// # Safety
 /// Called from a system call, with a process current.
-pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool)
+pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool,
+                           core: Option<usize>)
     -> Option<crate::thread::Handle>
 {
     let process = crate::process::current_ptr();
@@ -2938,30 +2997,39 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool)
         teb,
     }));
 
-    let which = crate::thread::spawn_with(
+    // On the core the program asked for, if it asked and that core can
+    // take a thread; on this one otherwise, beside the rest of the
+    // process. A thread lives where it starts - nothing migrates - so
+    // the asking is all the say a program has.
+    let cpu = match core {
+        Some(cpu) if cpu < crate::percpu::MAX_CPUS && crate::thread::has_list(cpu) => cpu,
+        _ => crate::percpu::core_index(),
+    };
+    let which = crate::thread::spawn_held_on(
+        cpu,
         "program thread",
         user_thread_start,
         start as *mut ThreadStart as u64,
+        suspended,
     );
     if which.is_none() {
         // Every slot on this core holds a live thread. Nothing will ever
         // run the description or give the slot back, so both go now,
         // and the caller is told no - not handed a thread that never
         // runs, which a waiter would take for one that had finished.
-        crate::serial_println!("  no room for another thread on this core - {} at once",
+        crate::serial_println!("  no room for another thread on core {} - {} at once", cpu,
                                crate::thread::PER_CORE);
         drop(unsafe { alloc::boxed::Box::from_raw(start) });
         p.threads_used
             .fetch_and(!(1u64 << slot), core::sync::atomic::Ordering::Release);
         return None;
     }
-    if suspended {
-        // Before it can run: it was placed on this core, and this core is
-        // inside a system call with interrupts off, so it has not had a
-        // chance to - and a resume cannot arrive before the program has
-        // the handle this call returns.
-        crate::thread::suspend(which, true);
-    }
+    // Its process, now: the program has its handle as soon as this call
+    // returns, and may suspend it before it has ever run.
+    crate::thread::set_process(which, process);
+    // Created suspended, it was placed with its count already at one -
+    // before any core could schedule it, which on another core a suspend
+    // from here afterwards could not promise.
     crate::serial_println!("  thread {} starts at {:#x} in slot {} ({} KiB of stack)",
                            which, entry, slot,
                            (top - (teb_read(teb, teb::STACK_LIMIT))) / 1024);

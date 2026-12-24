@@ -22,20 +22,14 @@
 //! it for fault reports and because a program whose tables are corrupt
 //! should get a refusal rather than a kernel that followed them.
 
-/// `CONTEXT`, as x86-64 Windows defines it. 1232 bytes, and the offsets
-/// matter because a program allocates one and passes a pointer - this is
-/// not a structure this system is free to lay out.
-///
-/// Only the general registers and the instruction pointer are read or
-/// written. The vector state is part of the structure and is carried
-/// rather than interpreted: a handler that inspects it sees whatever the
-/// program had there, which is honest and is not the same as correct.
-pub const CONTEXT_SIZE: usize = 1232;
-const CONTEXT_RAX: usize = 0x78;
-const CONTEXT_RIP: usize = 0xF8;
-const CONTEXT_FLAGS: usize = 0x30;
-/// `CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS`.
-const CONTEXT_FULL: u32 = 0x0010_0007;
+/// `CONTEXT`, as x86-64 Windows defines it: `context.rs`, which is the
+/// one place that lays one out - for an exception here and for
+/// `GetThreadContext` alike. An exception's carries every part: the
+/// general registers, the flags, the selectors, and the x87 and SSE
+/// state as the processor held it at the fault, so a handler that looks
+/// at an XMM register sees the program's and a dispatcher that resumes
+/// with the context resumes with all of it.
+pub const CONTEXT_SIZE: usize = crate::context::SIZE;
 
 /// `EXCEPTION_RECORD`. 152 bytes, same reasoning.
 pub const RECORD_SIZE: usize = 152;
@@ -52,6 +46,10 @@ pub const PRIVILEGED_INSTRUCTION: u32 = 0xC000_0096;
 pub const BREAKPOINT: u32 = 0x8000_0003;
 pub const STACK_OVERFLOW: u32 = 0xC000_00FD;
 pub const IN_PAGE_ERROR: u32 = 0xC000_0006;
+pub const SINGLE_STEP: u32 = 0x8000_0004;
+pub const DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+pub const FLOAT_INVALID_OPERATION: u32 = 0xC000_0090;
+pub const FLOAT_MULTIPLE_TRAPS: u32 = 0xC000_02B5;
 
 /// Which fault became which code.
 pub fn code_for(vector: u8, error: u64) -> u32 {
@@ -69,20 +67,12 @@ pub fn code_for(vector: u8, error: u64) -> u32 {
             PRIVILEGED_INSTRUCTION
         }
         14 => ACCESS_VIOLATION,
+        1 => SINGLE_STEP,
+        16 => FLOAT_INVALID_OPERATION,
+        17 => DATATYPE_MISALIGNMENT,
+        19 => FLOAT_MULTIPLE_TRAPS,
         _ => ILLEGAL_INSTRUCTION,
     }
-}
-
-/// What the program's registers were, in the order `Frame` holds them.
-pub struct Registers {
-    pub rip: u64,
-    pub rsp: u64,
-    pub rflags: u64,
-    pub cs: u64,
-    pub ss: u64,
-    /// rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15 - the processor's
-    /// own numbering, which is also the numbering the unwind codes use.
-    pub reg: [u64; 16],
 }
 
 /// Puts an exception on a program's stack and says where to resume.
@@ -102,25 +92,22 @@ pub unsafe fn deliver(
     code: u32,
     faulting_address: Option<u64>,
     writing: bool,
-    regs: &Registers,
+    regs: &crate::context::State,
 ) -> Option<Delivery> {
     // Room for both structures and a little slack, below whatever the
     // program was using. Windows has no red zone, so the words just
     // below the stack pointer are free.
     const NEEDED: u64 = (CONTEXT_SIZE + RECORD_SIZE) as u64 + 128;
-    let area = regs.rsp.checked_sub(NEEDED)? & !0xF;
+    let rsp = regs.reg[4];
+    let area = rsp.checked_sub(NEEDED)? & !0xF;
     if !crate::user::writable(area, NEEDED) {
         return None;
     }
 
     unsafe {
         let context = area as *mut u8;
-        core::ptr::write_bytes(context, 0, CONTEXT_SIZE);
-        (context.add(CONTEXT_FLAGS) as *mut u32).write_unaligned(CONTEXT_FULL);
-        for (i, v) in regs.reg.iter().enumerate() {
-            (context.add(CONTEXT_RAX + i * 8) as *mut u64).write_unaligned(*v);
-        }
-        (context.add(CONTEXT_RIP) as *mut u64).write_unaligned(regs.rip);
+        let whole = crate::context::delivered(regs);
+        core::ptr::copy_nonoverlapping(whole.as_ptr(), context, CONTEXT_SIZE);
 
         // The record goes above the context, which is 16-byte aligned
         // and a multiple of 16 long - so the record is aligned too.

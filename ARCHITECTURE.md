@@ -172,6 +172,45 @@ housekeeping. Work stealing respects a lease — a leased queue is not
 yours to touch — and `lease delivers the machine` is a check that a full
 lease returns the undisturbed number.
 
+### A thread's registers (`interrupts::Frame`, `context.rs`)
+
+Every way out of ring 3 leaves the program's registers in one place and
+one shape: a **trap frame** of twenty-one words at the top of the
+thread's landing stack — fifteen general registers, a slot that says
+how it got there, then `rip`, `cs`, `rflags`, `rsp`, `ss`. An interrupt
+or fault has the processor push the last five; the stub (`trap_stub!`,
+the fault stubs) pushes the rest. The system call stub builds all
+twenty-one itself, with `rcx` and `r11` in the `rip` and `rflags` slots
+because that is where `syscall` put them, and goes back with `sysret`
+unless something rewrote the frame, in which case `iretq`. No interrupt
+handler is compiler-generated any more, so nothing about a thread
+interrupted in ring 3 is "wherever the compiler put it".
+
+**Stopping a thread** for `SuspendThread` or `GetThreadContext` is a
+handshake, not a hope. A thread that comes into the kernel from ring 3
+by a way that checks for suspension on the way out (a call, the timer,
+the nudge) publishes its frame's address in `user_frame`; once it has
+also saved its vector registers (at a switch, a sleep, or parking) it is
+*stopped*. On the way out it clears `user_frame` and then reads its
+suspend count, while a suspender raises the count and then reads
+`user_frame`, both sequentially consistent — so a suspender never sees a
+thread as stopped while it can still reach ring 3. A thread running the
+program on another core is brought in by the **nudge**, an IPI whose
+handler does nothing but arrive. `SuspendThread` on another thread
+returns once it is stopped; `GetThreadContext` and `SetThreadContext`
+hold the thread by a count of their own for the length of the call, so
+they work on a thread nobody suspended without changing what the next
+`SuspendThread` returns.
+
+The frame and the saved `FXSAVE` image are what `context.rs` turns into
+Windows' `CONTEXT` and back: one layout and one fill, which the
+exception path (`seh.rs`) uses too. Writes are checked — user addresses
+for `rip` and `rsp`, only arithmetic flags and DF, the user selectors
+whatever was asked, MXCSR masked to its writable bits — because a bad
+value would make the way back fault in ring 0. There is no XSAVE and no
+AVX: the kernel does not enable them, so a thread has only x87 and SSE
+state and kernel32 says so.
+
 ---
 
 ## Devices

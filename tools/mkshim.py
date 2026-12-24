@@ -148,6 +148,8 @@ WANTED = [
     "GetModuleHandleExA", "GetTickCount64", "GetThreadPriority",
     "SetThreadPriority", "ResumeThread", "SuspendThread",
     "GetThreadContext", "SetThreadContext", "SetProcessAffinityMask",
+    "InitializeContext", "InitializeContext2", "CopyContext", "GetEnabledXStateFeatures",
+    "LocateXStateFeature", "GetXStateFeaturesMask", "SetXStateFeaturesMask", "CreateRemoteThreadEx",
     "ProcessIdToSessionId", "OutputDebugStringA", "CreateDirectoryW",
     "DeleteFileW", "GetTempPathW", "GetTempFileNameW",
     "RtlDllShutdownInProgress",

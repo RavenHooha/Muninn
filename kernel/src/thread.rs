@@ -226,6 +226,33 @@ pub struct Thread {
     /// nothing of the kernel's. Suspending it anywhere deeper would stop
     /// it holding whatever lock it had.
     pub suspended: core::sync::atomic::AtomicU32,
+    /// How many threads are reading or writing this one's registers
+    /// right now (`with_stopped`). Holds it still exactly as a suspend
+    /// does, without touching the count a program can see - Windows'
+    /// `GetThreadContext` works on a thread nobody suspended, and must
+    /// not change what the next `SuspendThread` returns.
+    pub inspecting: core::sync::atomic::AtomicU32,
+    /// The program's registers, while this thread is in the kernel from
+    /// ring 3 by a way that checks for suspension before going back: the
+    /// address of its trap frame (`interrupts::Frame`), or zero.
+    ///
+    /// Written only by this thread - set on the way in (`came_from_user`)
+    /// and cleared on the way out, in the handshake in
+    /// `park_while_suspended` that makes it safe for another core to
+    /// trust: a thread with this set and a suspension pending cannot get
+    /// back to ring 3 without seeing the suspension first.
+    pub user_frame: core::sync::atomic::AtomicU64,
+    /// Whether `vectors` holds the program's x87 and SSE state as it was
+    /// when this thread left ring 3. True once the thread has saved them
+    /// since coming in - at a switch away, a sleep, or parking - and
+    /// cleared on every way in. The kernel never touches a vector
+    /// register, so a save made anywhere in between is the program's.
+    pub fx_held: core::sync::atomic::AtomicBool,
+    /// A replacement for those, written by `SetThreadContext` while the
+    /// thread was stopped, and loaded on its way back to ring 3. Not
+    /// written into `vectors`, which the thread's own switches overwrite.
+    pub fx_pending: core::sync::atomic::AtomicBool,
+    fx_new: Box<core::cell::UnsafeCell<VectorState>>,
     /// What the program this thread was running exited with, once it
     /// has. A shell needs this: `$?` is the whole point of running a
     /// command, and "it finished" without "it finished with what" is
@@ -320,6 +347,11 @@ impl Thread {
             last_armed: core::sync::atomic::AtomicU64::new(0),
             last_until: core::sync::atomic::AtomicU64::new(0),
             suspended: core::sync::atomic::AtomicU32::new(0),
+            inspecting: core::sync::atomic::AtomicU32::new(0),
+            user_frame: core::sync::atomic::AtomicU64::new(0),
+            fx_held: core::sync::atomic::AtomicBool::new(false),
+            fx_pending: core::sync::atomic::AtomicBool::new(false),
+            fx_new: Box::new(core::cell::UnsafeCell::new(VectorState([0u8; 512]))),
             status: core::sync::atomic::AtomicU64::new(0),
             weight: core::sync::atomic::AtomicU32::new(1),
             slice_left: 0,
@@ -356,6 +388,11 @@ impl Thread {
             last_armed: core::sync::atomic::AtomicU64::new(0),
             last_until: core::sync::atomic::AtomicU64::new(0),
             suspended: core::sync::atomic::AtomicU32::new(0),
+            inspecting: core::sync::atomic::AtomicU32::new(0),
+            user_frame: core::sync::atomic::AtomicU64::new(0),
+            fx_held: core::sync::atomic::AtomicBool::new(false),
+            fx_pending: core::sync::atomic::AtomicBool::new(false),
+            fx_new: Box::new(core::cell::UnsafeCell::new(VectorState([0u8; 512]))),
             status: core::sync::atomic::AtomicU64::new(0),
             weight: core::sync::atomic::AtomicU32::new(1),
             slice_left: 0,
@@ -394,7 +431,8 @@ impl Thread {
     ///
     /// # Safety
     /// The slot must be `free`, claimed by the caller.
-    unsafe fn renew(&mut self, name: &'static str, entry: extern "C" fn() -> !, arg: u64) -> u32 {
+    unsafe fn renew(&mut self, name: &'static str, entry: extern "C" fn() -> !, arg: u64,
+                    suspended: u32) -> u32 {
         use core::sync::atomic::Ordering;
         let generation = self.generation.load(Ordering::Relaxed).wrapping_add(1);
         self.generation.store(generation, Ordering::Release);
@@ -411,7 +449,11 @@ impl Thread {
         self.last_wait.store(0, Ordering::Relaxed);
         self.last_armed.store(0, Ordering::Relaxed);
         self.last_until.store(0, Ordering::Relaxed);
-        self.suspended.store(0, Ordering::Relaxed);
+        self.suspended.store(suspended, Ordering::Relaxed);
+        self.inspecting.store(0, Ordering::Relaxed);
+        self.user_frame.store(0, Ordering::Relaxed);
+        self.fx_held.store(false, Ordering::Relaxed);
+        self.fx_pending.store(false, Ordering::Relaxed);
         self.status.store(0, Ordering::Relaxed);
         self.weight.store(1, Ordering::Relaxed);
         self.slice_left = 0;
@@ -639,6 +681,7 @@ fn place_on(
     name: &'static str,
     entry: extern "C" fn() -> !,
     arg: u64,
+    suspended: u32,
 ) -> Option<(usize, u32)> {
     use core::sync::atomic::Ordering;
     let _filling = FILLING.lock();
@@ -651,6 +694,7 @@ fn place_on(
     if used < PER_CORE {
         let mut th = Thread::new(name, entry);
         th.start_arg = arg;
+        th.suspended.store(suspended, Ordering::Relaxed);
         t.list[used] = Some(th);
         t.used.store(used + 1, Ordering::Release);
         return Some((used, 0));
@@ -666,7 +710,7 @@ fn place_on(
             .compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            let generation = unsafe { th.renew(name, entry, arg) };
+            let generation = unsafe { th.renew(name, entry, arg, suspended) };
             return Some((slot, generation));
         }
     }
@@ -680,7 +724,12 @@ fn place_on(
 /// to - which is the simple half of the design and the half that needs
 /// no lock on the scheduling path.
 pub fn spawn_on(cpu: usize, name: &'static str, entry: extern "C" fn() -> !) -> Option<Handle> {
-    place_on(cpu, name, entry, 0).map(|(slot, generation)| Handle::new(cpu, slot, generation))
+    place_on(cpu, name, entry, 0, 0).map(|(slot, generation)| Handle::new(cpu, slot, generation))
+}
+
+/// Whether a core has a thread list, and so could be given a thread.
+pub fn has_list(cpu: usize) -> bool {
+    cpu < crate::percpu::MAX_CPUS && !unsafe { (*(&raw const THREADS))[cpu] }.is_null()
 }
 
 /// How many cores have a list, and so could be given a thread.
@@ -703,7 +752,7 @@ pub fn on_core(cpu: usize) -> (usize, u64) {
 }
 
 pub fn spawn(name: &'static str, entry: extern "C" fn() -> !) {
-    place_on(which_core(), name, entry, 0);
+    place_on(which_core(), name, entry, 0, 0);
 }
 
 /// Spawns a thread with something to start from.
@@ -732,7 +781,20 @@ pub fn spawn_with_on(
     entry: extern "C" fn() -> !,
     arg: u64,
 ) -> Handle {
-    match place_on(cpu, name, entry, arg) {
+    spawn_held_on(cpu, name, entry, arg, false)
+}
+
+/// The same, suspended once before it can first be scheduled if `held`
+/// - which on another core is the only way to be sure it has not
+/// already started by the time the creator could suspend it.
+pub fn spawn_held_on(
+    cpu: usize,
+    name: &'static str,
+    entry: extern "C" fn() -> !,
+    arg: u64,
+    held: bool,
+) -> Handle {
+    match place_on(cpu, name, entry, arg, held as u32) {
         Some((slot, generation)) => Handle::new(cpu, slot, generation),
         None => Handle::NONE,
     }
@@ -832,52 +894,310 @@ pub fn process_of(handle: Handle) -> *mut crate::process::Process {
     .unwrap_or(core::ptr::null_mut())
 }
 
+/// Says which process a thread just created belongs to, before it has
+/// run a single instruction - which is when its creator first holds its
+/// handle and may suspend it or ask for its registers, and those calls
+/// go by the thread's process. The thread attaches the same process
+/// itself when it starts (`user_thread_start`); this only closes the gap
+/// before that.
+pub fn set_process(handle: Handle, p: *mut crate::process::Process) {
+    with_thread(handle, |th| unsafe {
+        (&raw const th.process as *mut *mut crate::process::Process).write_volatile(p);
+    });
+}
+
 /// The most a thread can be suspended, which is Windows' own limit; a
 /// suspend past it is refused rather than wrapped.
 pub const MOST_SUSPENDED: u32 = 127;
+
+/// What raising or lowering a suspend count came to.
+pub enum Suspended {
+    /// The count before.
+    Was(u32),
+    /// Already at `MOST_SUSPENDED`; nothing changed.
+    TooMany,
+}
 
 /// Raises or lowers a thread's suspend count and says what it was -
 /// `SuspendThread` and `ResumeThread`, which both answer with the count
 /// before. Lowering a count of zero leaves it zero, as resuming a
 /// thread that is not suspended does on Windows. None for a handle that
-/// names no thread, or a suspend past the limit.
+/// names no thread.
 ///
 /// Only the count changes here. The thread itself notices on its next
-/// way back to ring 3, parks there for as long as the count stays up,
-/// and goes on when it falls to zero.
-pub fn suspend(handle: Handle, more: bool) -> Option<u32> {
+/// way back to ring 3 and parks there for as long as the count stays up
+/// (`park_while_suspended`); `wait_until_stopped` is how a suspender
+/// waits for that. A count that falls to zero wakes the thread, so a
+/// resume costs it no more than its core's next decision.
+pub fn suspend(handle: Handle, more: bool) -> Option<Suspended> {
     use core::sync::atomic::Ordering;
     with_thread(handle, |th| {
-        th.suspended.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        let changed = th.suspended.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
             if more {
                 (n < MOST_SUSPENDED).then_some(n + 1)
             } else {
                 Some(n.saturating_sub(1))
             }
-        })
-        .ok()
+        });
+        match changed {
+            Ok(was) => {
+                if !more && was <= 1 {
+                    let_go(th);
+                }
+                Suspended::Was(was)
+            }
+            Err(_) => Suspended::TooMany,
+        }
     })
-    .flatten()
+}
+
+/// Whatever is holding a thread still - a suspension, or somebody
+/// reading its registers. Read with the strongest ordering, because it
+/// is one half of the handshake in `park_while_suspended`.
+fn held(th: &Thread) -> bool {
+    use core::sync::atomic::Ordering;
+    th.suspended.load(Ordering::SeqCst) > 0 || th.inspecting.load(Ordering::SeqCst) > 0
+}
+
+/// Cancels a parked thread's sleep so it sees at once that it may go.
+/// A wake that lands on a thread waiting for something else is only a
+/// spurious wake, which every wait here already treats as "look again".
+fn let_go(th: &Thread) {
+    use core::sync::atomic::Ordering;
+    if !held(th) {
+        th.waiting.store(0, Ordering::Release);
+        th.asleep.store(false, Ordering::Release);
+    }
+}
+
+/// Says the current thread has just come into the kernel from ring 3,
+/// with its program's registers in `frame`, by a way that will call
+/// `park_while_suspended` before going back: a system call, the timer,
+/// the nudge.
+///
+/// Cleared vector flag first and frame second, so that a reader who sees
+/// the new frame never pairs it with the previous entry's vector flag.
+pub fn came_from_user(frame: *mut crate::interrupts::Frame) {
+    use core::sync::atomic::Ordering;
+    unsafe {
+        let t = threads();
+        if let Some(th) = t.list[t.current].as_ref() {
+            th.fx_held.store(false, Ordering::Relaxed);
+            th.user_frame.store(frame as u64, Ordering::Release);
+        }
+    }
+}
+
+/// The current thread will not go back to ring 3 by the frame it came
+/// in with - it is leaving the program for good (`syscall::leave_user`).
+pub fn left_user() {
+    use core::sync::atomic::Ordering;
+    unsafe {
+        let t = threads();
+        if let Some(th) = t.list[t.current].as_ref() {
+            th.user_frame.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Saves the current thread's vector registers, if it is in the kernel
+/// from ring 3 and has not saved them since, and says they are held -
+/// the last thing a thread does before it can be read as stopped.
+fn hold_vectors(th: &mut Thread) {
+    use core::sync::atomic::Ordering;
+    if th.user_frame.load(Ordering::Relaxed) != 0 && !th.fx_held.load(Ordering::Relaxed) {
+        save_vectors(th);
+        th.fx_held.store(true, Ordering::Release);
+    }
 }
 
 /// Holds the current thread here for as long as it is suspended, unless
 /// its process is ending - a process that ends takes its suspended
 /// threads with it, which is what Windows does too.
 ///
-/// Called on the way back to ring 3 and nowhere else. A resume costs the
-/// thread up to a millisecond to notice, which is the same bargain every
-/// wait here makes with its backstop.
+/// Called on the way back to ring 3 and nowhere else.
+///
+/// The way out is a handshake with whoever is suspending this thread,
+/// from any core, and it is what lets `wait_until_stopped` trust what it
+/// sees. Each side writes its own word and then reads the other's, both
+/// sequentially consistent: this thread clears `user_frame`, then reads
+/// the counts; a suspender raises a count, then reads `user_frame`. One
+/// of the two reads must see the other's write. If the suspender saw
+/// the frame still set, this thread then sees the count and goes back
+/// to parking, never having reached ring 3; if this thread saw no
+/// count, the suspender sees no frame and knows to wait. There is no
+/// order in which a suspender believes a thread stopped while it runs
+/// the program.
+///
+/// And on the way out, vector registers `SetThreadContext` wrote while
+/// this thread was stopped, loaded into the processor here because the
+/// next thing to run is the program.
 pub fn park_while_suspended() {
     use core::sync::atomic::Ordering;
-    let held = || unsafe {
+    let me: *mut Thread = unsafe {
         let t = threads();
-        t.list[t.current].as_ref().is_some_and(|th| th.suspended.load(Ordering::Acquire) > 0)
+        match t.list[t.current].as_mut() {
+            Some(th) => th,
+            None => return,
+        }
     };
-    while held() && !crate::process::ending() {
-        arm(Wait::Until(crate::time::cycles() + crate::time::ms(1).max(1)));
+    // This thread's own slot, which does not move while it runs.
+    let frame = unsafe { (*me).user_frame.load(Ordering::Relaxed) };
+    loop {
+        if unsafe { held(&*me) } && !crate::process::ending() {
+            unsafe { hold_vectors(&mut *me) };
+            arm(Wait::Until(crate::time::cycles() + crate::time::ms(1).max(1)));
+            sleep();
+            disarm();
+            continue;
+        }
+        if frame == 0 {
+            break;
+        }
+        unsafe { (*me).user_frame.store(0, Ordering::SeqCst) };
+        if unsafe { held(&*me) } && !crate::process::ending() {
+            // A suspension landed in between. Back to being stopped,
+            // with the same frame.
+            unsafe { (*me).user_frame.store(frame, Ordering::SeqCst) };
+            continue;
+        }
+        break;
+    }
+    unsafe {
+        if (*me).fx_pending.swap(false, Ordering::Acquire) {
+            core::arch::asm!(
+                "fxrstor [{at}]",
+                at = in(reg) (*me).fx_new.get() as *const VectorState,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+}
+
+/// Whether a thread is stopped in the sense `GetThreadContext` needs: in
+/// the kernel from ring 3 with its registers in its trap frame, its
+/// vector registers saved, and unable to go back while it is held.
+fn stopped(th: &Thread) -> bool {
+    use core::sync::atomic::Ordering;
+    th.user_frame.load(Ordering::SeqCst) != 0 && th.fx_held.load(Ordering::Acquire)
+}
+
+/// Asks the core a thread lives on to bring it into the kernel, if that
+/// is another core. A thread running the program there arrives through
+/// the nudge's stub, which builds its trap frame, and parks on the way
+/// back out; a thread already in the kernel loses nothing.
+fn nudge(handle: Handle) {
+    let cpu = handle.core as usize;
+    if cpu == which_core() || cpu >= crate::percpu::MAX_CPUS {
+        return;
+    }
+    if let Some(block) = crate::percpu::get(cpu) {
+        crate::apic::ipi_fixed(block.apic_id, crate::interrupts::NUDGE_VECTOR);
+    }
+}
+
+/// Waits until a held thread has stopped, nudging its core while it has
+/// not. Returns false if it finished instead, or the caller's own
+/// process is ending.
+///
+/// The caller has already raised a count on it. A thread on this core
+/// is not running - this one is - so it is either stopped already or
+/// stops the next time it is given the core, which the sleep below
+/// gives it. One on another core may be running the program, and the
+/// nudge interrupts it; the nudge is sent again every so often, for a
+/// thread that was in the kernel the first time and has since gone back.
+fn wait_for_stop(handle: Handle) -> bool {
+    let mut nudged = 0u64;
+    let began = crate::time::cycles();
+    let mut said = false;
+    loop {
+        // A thread that will not stop is a bug somewhere in this file or
+        // on the thread's way back to ring 3, and the one report worth
+        // having is what it looked like: said once, after two seconds.
+        if !said && crate::time::ms_since(began) > 2000 {
+            said = true;
+            with_thread(handle, |th| {
+                use core::sync::atomic::Ordering::Relaxed;
+                crate::serial_println!(
+                    "  thread {} has not stopped in 2 s: frame {:#x}, vectors held {}, \
+suspended {}, inspected {}, waiting {:#x}, asleep {}",
+                    handle, th.user_frame.load(Relaxed), th.fx_held.load(Relaxed),
+                    th.suspended.load(Relaxed), th.inspecting.load(Relaxed),
+                    th.waiting.load(Relaxed), th.asleep.load(Relaxed));
+            });
+        }
+        match with_thread(handle, |th| {
+            (th.done.load(core::sync::atomic::Ordering::Acquire), stopped(th))
+        }) {
+            None | Some((true, _)) => return false,
+            Some((false, true)) => return true,
+            Some((false, false)) => {}
+        }
+        if crate::process::ending() {
+            return false;
+        }
+        let now = crate::time::cycles();
+        if nudged == 0 || now.saturating_sub(nudged) > crate::time::us(200).max(1) {
+            nudge(handle);
+            nudged = now.max(1);
+        }
+        arm(Wait::Until(now + crate::time::us(20).max(1)));
         sleep();
         disarm();
     }
+}
+
+/// `SuspendThread`'s second half: not back until the thread it raised the
+/// count on has actually stopped, so that a program which suspends a
+/// thread and then reads memory that thread writes reads it at rest.
+pub fn wait_until_stopped(handle: Handle) {
+    wait_for_stop(handle);
+}
+
+/// Runs `f` on a thread's trap frame and its vector registers, with the
+/// thread held still for the length of it - `GetThreadContext` and
+/// `SetThreadContext`. None if the thread finished first.
+///
+/// `f` is given a copy of the vector image and says whether it changed
+/// it; a changed one goes to `fx_new`, which the thread loads on its way
+/// back to ring 3, and the copy handed to the next reader starts from
+/// that rather than from `vectors`, so a read after a write sees the
+/// write.
+///
+/// The thread is held by `inspecting`, not by its suspend count, and let
+/// go afterwards whether or not anybody had suspended it - its own
+/// count decides whether it then runs.
+pub fn with_stopped(
+    handle: Handle,
+    f: impl FnOnce(&mut crate::interrupts::Frame, &mut [u8; 512]) -> bool,
+) -> Option<()> {
+    use core::sync::atomic::Ordering;
+    with_thread(handle, |th| th.inspecting.fetch_add(1, Ordering::SeqCst))?;
+    let answer = if wait_for_stop(handle) {
+        with_thread(handle, |th| {
+            let frame = th.user_frame.load(Ordering::SeqCst) as *mut crate::interrupts::Frame;
+            let mut fx = [0u8; 512];
+            let from: *const VectorState = if th.fx_pending.load(Ordering::Acquire) {
+                th.fx_new.get()
+            } else {
+                &*th.vectors
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping(from as *const u8, fx.as_mut_ptr(), 512);
+                if f(&mut *frame, &mut fx) {
+                    core::ptr::copy_nonoverlapping(fx.as_ptr(), th.fx_new.get() as *mut u8, 512);
+                    th.fx_pending.store(true, Ordering::Release);
+                }
+            }
+        })
+    } else {
+        None
+    };
+    with_thread(handle, |th| {
+        let _ = th.inspecting.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        let_go(th);
+    });
+    answer
 }
 
 /// Gives this thread a thread block of its own.
@@ -1171,6 +1491,10 @@ pub fn sleep() {
                         th.waiting_until = crate::time::cycles() + bound;
                     }
                     th.asleep.store(true, Ordering::Release);
+                    // Asleep inside a system call is stopped, for anyone
+                    // asking (`stopped`) - even if nothing else wants
+                    // this core and the switch below never happens.
+                    hold_vectors(th);
                     true
                 } else {
                     false
@@ -1401,6 +1725,11 @@ pub fn yield_now() {
         let save: *mut Context = match t.list[from].as_mut() {
             Some(th) => {
                 save_vectors(th);
+                // The program's, if this thread came in from ring 3:
+                // nothing since has touched them.
+                if th.user_frame.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                    th.fx_held.store(true, core::sync::atomic::Ordering::Release);
+                }
                 &mut th.ctx
             }
             None => return,
