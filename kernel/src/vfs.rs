@@ -15,6 +15,7 @@
 //! said "a virtual filesystem layer so the ugly part is replaceable
 //! later" since before there was a disk driver.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -182,14 +183,69 @@ struct Object {
     internal: bool,
 }
 
-/// A handle number: which object, and the process that holds it, so the
-/// handles a process leaves open go when it does.
-struct Open {
-    obj: Arc<Object>,
-    owner: u64,
+/// Every holder's table of handles, by process id - zero for the
+/// kernel's own. A handle is an index into its holder's table (plus
+/// `FIRST_HANDLE`), and the object behind it is reached only through
+/// that table: the same number in another process is another entry, or
+/// nothing.
+///
+/// It was one table for the machine, numbered from 3 up in order, and
+/// every file call took the bare number - so any program could read,
+/// overwrite, cut or mark for deletion another program's open file, or
+/// the loader's open of an image, by counting (MISTAKES.md, 2026-12-23).
+struct Tables(BTreeMap<u64, Vec<Option<Arc<Object>>>>);
+
+impl Tables {
+    /// Every open in every table: for the questions about a file rather
+    /// than a handle - is it open already, does every open share delete.
+    fn objects(&self) -> impl Iterator<Item = &Arc<Object>> {
+        self.0.values().flat_map(|t| t.iter().flatten())
+    }
+
+    fn get(&self, who: u64, h: u64) -> Option<Arc<Object>> {
+        self.0.get(&who)?.get(slot_of(h)?)?.clone()
+    }
+
+    fn claim(&mut self, who: u64, obj: Arc<Object>) -> u64 {
+        let table = self.0.entry(who).or_default();
+        let slot = table.iter().position(|s| s.is_none()).unwrap_or_else(|| {
+            table.push(None);
+            table.len() - 1
+        });
+        table[slot] = Some(obj);
+        slot as u64 + FIRST_HANDLE
+    }
+
+    /// The same object at the same number in another table - for a child
+    /// inheriting the handles it was handed. False if the number is taken
+    /// there.
+    fn claim_at(&mut self, who: u64, h: u64, obj: Arc<Object>) -> bool {
+        let Some(slot) = slot_of(h) else { return false };
+        let table = self.0.entry(who).or_default();
+        if table.len() <= slot {
+            table.resize(slot + 1, None);
+        }
+        if table[slot].is_some() {
+            return false;
+        }
+        table[slot] = Some(obj);
+        true
+    }
+
+    fn take(&mut self, who: u64, h: u64) -> Option<Arc<Object>> {
+        let table = self.0.get_mut(&who)?;
+        let gone = table.get_mut(slot_of(h)?)?.take();
+        if table.iter().all(|s| s.is_none()) {
+            self.0.remove(&who);
+        }
+        gone
+    }
 }
 
-static OPEN: Mutex<Vec<Option<Open>>> = Mutex::new(Vec::new());
+static OPEN: Mutex<Tables> = Mutex::new(Tables(BTreeMap::new()));
+
+/// The kernel's own table, for the opens it makes for itself.
+const KERNEL: u64 = 0;
 
 /// Bumped by every operation that changes a FAT volume. Cached blocks
 /// and open files' cluster runs carry the value they were made under,
@@ -891,30 +947,21 @@ fn slot_of(h: u64) -> Option<usize> {
     h.checked_sub(FIRST_HANDLE).map(|i| i as usize)
 }
 
-fn claim_slot(open: &mut Vec<Option<Open>>, obj: Arc<Object>, owner: u64) -> u64 {
-    let slot = open.iter().position(|s| s.is_none()).unwrap_or_else(|| {
-        open.push(None);
-        open.len() - 1
-    });
-    open[slot] = Some(Open { obj, owner });
-    slot as u64 + FIRST_HANDLE
+fn new_handle(obj: Arc<Object>, who: u64) -> u64 {
+    OPEN.lock().claim(who, obj)
 }
 
-fn new_handle(obj: Arc<Object>, owner: u64) -> u64 {
-    claim_slot(&mut OPEN.lock(), obj, owner)
-}
-
-/// The object behind a handle.
-fn object(h: u64) -> Option<Arc<Object>> {
-    let open = OPEN.lock();
-    let slot = open.get(slot_of(h)?)?.as_ref()?;
-    Some(slot.obj.clone())
+/// The object behind one of `who`'s handles - taken out under the
+/// table's lock, so a close racing on another thread cannot free it in
+/// between; the reference keeps it whole for as long as the call uses it.
+fn object(who: u64, h: u64) -> Option<Arc<Object>> {
+    OPEN.lock().get(who, h)
 }
 
 /// The `File` already open at a place, if any handle has it open. The
-/// table is the registry: a file nobody has open is in no list.
-fn registered(open: &[Option<Open>], volume: usize, place: &crate::fat::Place) -> Option<Arc<File>> {
-    open.iter().flatten().map(|s| &s.obj.file).find(|f| {
+/// tables are the registry: a file nobody has open is in no list.
+fn registered(open: &Tables, volume: usize, place: &crate::fat::Place) -> Option<Arc<File>> {
+    open.objects().map(|o| &o.file).find(|f| {
         f.volume == volume && f.place.lock().as_ref().is_some_and(|p| p.same(place))
     }).cloned()
 }
@@ -959,7 +1006,7 @@ fn find_fat(name: &str) -> Option<Found> {
 /// The `File` for something `find_fat` found: the one already open
 /// there, or a new one. Called with the handle table held, so that two
 /// opens of one file at the same moment cannot make two.
-fn file_for(open: &[Option<Open>], found: Found, name: &str) -> Arc<File> {
+fn file_for(open: &Tables, found: Found, name: &str) -> Arc<File> {
     if let Some(place) = &found.place {
         if let Some(f) = registered(open, found.volume, place) {
             return f;
@@ -1006,7 +1053,7 @@ fn missing(path: &str) -> Error {
 /// under the child - and leave the loader closing a number since given
 /// to somebody else.
 pub fn open(name: &str) -> Option<u64> {
-    open_inner(name, READ, SHARE_ALL, OPEN_EXISTING, 0, true, 0).ok().map(|(h, _)| h)
+    open_inner(name, READ, SHARE_ALL, OPEN_EXISTING, 0, true, KERNEL).ok().map(|(h, _)| h)
 }
 
 /// `open`, for a process's own `SYS_OPEN`: the handle is the process's,
@@ -1044,9 +1091,9 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
                 return Err(Error::Denied);
             }
             if !internal {
-                let clash = open.iter().flatten().any(|s| {
-                    Arc::ptr_eq(&s.obj.file, &file) && !s.obj.internal
-                        && !compatible(access, share, s.obj.access, s.obj.share)
+                let clash = open.objects().any(|o| {
+                    Arc::ptr_eq(&o.file, &file) && !o.internal
+                        && !compatible(access, share, o.access, o.share)
                 });
                 if clash {
                     return Err(Error::Sharing);
@@ -1056,7 +1103,7 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
                                         flags: AtomicU32::new(flags), internal });
             // Claimed while the table is held, so the next open's check
             // sees this one.
-            (claim_slot(&mut open, obj.clone(), owner), obj)
+            (open.claim(owner, obj.clone()), obj)
         };
         let (h, obj) = obj;
         if empties {
@@ -1066,7 +1113,7 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
                     .and_then(|_| change_length(&obj.file, &mut inner, 0))
             };
             if let Err(e) = emptied {
-                close(h);
+                close_in(owner, h);
                 return Err(e);
             }
         }
@@ -1137,8 +1184,9 @@ fn open_windows(name: &str) -> Option<File> {
 /// Another number for the same open: same position, same access, as
 /// `DuplicateHandle` gives on Windows. Held by the caller's process.
 pub fn duplicate(h: u64) -> Option<u64> {
-    let obj = object(h)?;
-    Some(new_handle(obj, owner()))
+    let me = owner();
+    let obj = object(me, h)?;
+    Some(new_handle(obj, me))
 }
 
 /// A second, private open of the file behind a handle, with the same
@@ -1146,7 +1194,7 @@ pub fn duplicate(h: u64) -> Option<u64> {
 /// share modes: for a file mapping, which reads and writes its file at
 /// offsets after the program may have closed every handle it had.
 pub fn reopen(h: u64) -> Option<u64> {
-    let obj = object(h)?;
+    let obj = object(owner(), h)?;
     let own = Arc::new(Object { file: obj.file.clone(), at: AtomicU64::new(0), access: obj.access,
                                 share: SHARE_ALL, flags: AtomicU32::new(OVERLAPPED), internal: true });
     Some(new_handle(own, owner()))
@@ -1158,7 +1206,7 @@ pub fn reopen(h: u64) -> Option<u64> {
 /// The position is read, the bytes are read with no table lock held -
 /// a read can sleep on the disk - and the position is moved after.
 pub fn read_handle(h: u64, into: &mut [u8]) -> Option<usize> {
-    read_ex(h, None, into).ok()
+    read_in(KERNEL, h, None, into).ok()
 }
 
 /// Reads at the handle's position (`None`) or at an offset. A read at an
@@ -1166,7 +1214,11 @@ pub fn read_handle(h: u64, into: &mut [u8]) -> Option<usize> {
 /// opened for overlapped I/O - which is what Windows does with an
 /// OVERLAPPED on each kind of handle.
 pub fn read_ex(h: u64, offset: Option<u64>, into: &mut [u8]) -> Result<usize, Error> {
-    let obj = object(h).ok_or(Error::BadHandle)?;
+    read_in(owner(), h, offset, into)
+}
+
+fn read_in(who: u64, h: u64, offset: Option<u64>, into: &mut [u8]) -> Result<usize, Error> {
+    let obj = object(who, h).ok_or(Error::BadHandle)?;
     if obj.access & READ == 0 {
         return Err(Error::Denied);
     }
@@ -1181,7 +1233,7 @@ pub fn read_ex(h: u64, offset: Option<u64>, into: &mut [u8]) -> Result<usize, Er
 /// Reads at a stated offset without moving the handle's position.
 #[allow(dead_code)]
 pub fn read_at(h: u64, offset: u64, into: &mut [u8]) -> Option<usize> {
-    let obj = object(h)?;
+    let obj = object(KERNEL, h)?;
     read_file_at(&obj.file, offset, into)
 }
 
@@ -1200,7 +1252,7 @@ pub enum Where {
 /// is all of them or an error: a short write on a disk file would mean a
 /// full disk, and that is said as ERROR_DISK_FULL.
 pub fn write_ex(h: u64, at: Where, data: &[u8]) -> Result<usize, Error> {
-    let obj = object(h).ok_or(Error::BadHandle)?;
+    let obj = object(owner(), h).ok_or(Error::BadHandle)?;
     if obj.access & (WRITE | APPEND) == 0 {
         return Err(Error::Denied);
     }
@@ -1233,7 +1285,7 @@ pub fn write_ex(h: u64, at: Where, data: &[u8]) -> Result<usize, Error> {
 /// Makes the file behind a handle `len` bytes long - `SetEndOfFile`.
 /// The position is left where it was, past the end or not.
 pub fn set_len(h: u64, len: u64) -> Result<(), Error> {
-    let obj = object(h).ok_or(Error::BadHandle)?;
+    let obj = object(owner(), h).ok_or(Error::BadHandle)?;
     if obj.access & WRITE == 0 {
         return Err(Error::Denied);
     }
@@ -1249,7 +1301,7 @@ pub fn set_len(h: u64, len: u64) -> Result<(), Error> {
 /// returns - `FlushFileBuffers`. Nothing is held back in memory here, so
 /// it is the device's own cache that is flushed.
 pub fn flush(h: u64) -> Result<(), Error> {
-    let obj = object(h).ok_or(Error::BadHandle)?;
+    let obj = object(owner(), h).ok_or(Error::BadHandle)?;
     if obj.access & (WRITE | APPEND) == 0 {
         return Err(Error::Denied);
     }
@@ -1274,7 +1326,7 @@ fn flush_volume(volume: usize) -> Result<(), Error> {
 /// Marks an open to delete its file when it closes, or unmarks it -
 /// `FileDispositionInfo`. Only an open that asked for DELETE may.
 pub fn set_delete_on_close(h: u64, on: bool) -> Result<(), Error> {
-    let obj = object(h).ok_or(Error::BadHandle)?;
+    let obj = object(owner(), h).ok_or(Error::BadHandle)?;
     if obj.access & DELETE == 0 {
         return Err(Error::Denied);
     }
@@ -1472,18 +1524,22 @@ fn fill(volume: usize, backing: &Backing, start: u64, into: &mut [u8]) -> bool {
 /// nothing - a write there fills the gap with zeroes - which is what a
 /// file system is supposed to do; a seek before the start is refused.
 pub fn seek(h: u64, offset: i64, from: u32) -> Option<u64> {
-    seek_ex(h, offset, from).ok()
+    seek_in(KERNEL, h, offset, from).ok()
 }
 
 /// `seek` with the reason when it is refused: ERROR_NEGATIVE_SEEK for a
 /// position before the start, which a C runtime opening a file checks
 /// for by name.
 pub fn seek_ex(h: u64, offset: i64, from: u32) -> Result<u64, Error> {
-    let obj = object(h).ok_or(Error::BadHandle)?;
+    seek_in(owner(), h, offset, from)
+}
+
+fn seek_in(who: u64, h: u64, offset: i64, from: u32) -> Result<u64, Error> {
+    let obj = object(who, h).ok_or(Error::BadHandle)?;
     let base = match from {
         0 => 0i128,
         1 => obj.at.load(Ordering::Acquire) as i128,
-        2 => size(h).ok_or(Error::BadHandle)? as i128,
+        2 => size_in(who, h).ok_or(Error::BadHandle)? as i128,
         _ => return Err(Error::Invalid),
     };
     let want = base + offset as i128;
@@ -1500,7 +1556,16 @@ pub fn seek_ex(h: u64, offset: i64, from: u32) -> Result<u64, Error> {
 /// How long an open file is. For a FAT file, what it is now, not when it
 /// was opened - the same file can grow under a handle.
 pub fn size(h: u64) -> Option<u64> {
-    let obj = object(h)?;
+    size_in(KERNEL, h)
+}
+
+/// `size`, for a process's own `SYS_SIZE`.
+pub fn size_ex(h: u64) -> Option<u64> {
+    size_in(owner(), h)
+}
+
+fn size_in(who: u64, h: u64) -> Option<u64> {
+    let obj = object(who, h)?;
     let mut inner = crate::thread::hold(&obj.file.inner);
     refresh(&obj.file, &mut inner)?;
     Some(inner.size)
@@ -1509,27 +1574,34 @@ pub fn size(h: u64) -> Option<u64> {
 /// What a handle is: its access bits, its flags, and whether it is on a
 /// volume that cannot be written.
 pub fn handle_info(h: u64) -> Option<(u32, u32, bool)> {
-    let obj = object(h)?;
+    let obj = object(owner(), h)?;
     Some((obj.access, obj.flags.load(Ordering::Relaxed), obj.file.volume == WINDOWS_VOLUME))
 }
 
-/// Gives a handle number back. When it was the last number for its open,
-/// the open ends - and a file deleted while open, or opened to be
-/// deleted on close, goes when the last open of it does.
+/// Gives one of the kernel's own handle numbers back.
 pub fn close(handle: u64) -> bool {
-    let Some(index) = slot_of(handle) else { return false };
+    close_in(KERNEL, handle)
+}
+
+/// `close`, for a process's own `SYS_CLOSE`: one of its own handles.
+pub fn close_by(handle: u64) -> bool {
+    close_in(owner(), handle)
+}
+
+/// Gives a handle number back. When it was the last number for its open,
+/// in any table, the open ends - and a file deleted while open, or opened
+/// to be deleted on close, goes when the last open of it does.
+fn close_in(who: u64, handle: u64) -> bool {
     let doomed = {
         let mut open = OPEN.lock();
-        let Some(slot) = open.get_mut(index) else { return false };
-        let Some(gone) = slot.take() else { return false };
-        let obj = gone.obj;
-        if open.iter().flatten().any(|s| Arc::ptr_eq(&s.obj, &obj)) {
+        let Some(obj) = open.take(who, handle) else { return false };
+        if open.objects().any(|o| Arc::ptr_eq(o, &obj)) {
             None
         } else {
             if obj.flags.load(Ordering::Acquire) & DELETE_ON_CLOSE != 0 {
                 obj.file.delete_pending.store(true, Ordering::Release);
             }
-            let last = !open.iter().flatten().any(|s| Arc::ptr_eq(&s.obj.file, &obj.file));
+            let last = !open.objects().any(|o| Arc::ptr_eq(&o.file, &obj.file));
             (last && obj.file.delete_pending.load(Ordering::Acquire)).then(|| obj.file.clone())
         }
     };
@@ -1545,36 +1617,43 @@ pub fn close(handle: u64) -> bool {
     true
 }
 
-/// `close`, for a process's own `SYS_CLOSE`: only a handle that process
-/// holds. Handle numbers are one table for the whole machine, and a
-/// program closing a number it was never given would close the loader's
-/// open of some image, or another program's file.
-pub fn close_by(handle: u64) -> bool {
-    let me = owner();
-    let mine = {
-        let open = OPEN.lock();
-        slot_of(handle).and_then(|i| open.get(i)).and_then(|s| s.as_ref()).is_some_and(|s| s.owner == me)
-    };
-    mine && close(handle)
-}
-
 /// Closes every handle a process still holds - it has ended, and a
 /// program that exits without closing is the normal case. Without this a
 /// file it held open for writing, sharing nothing, could never be opened
 /// again until the machine restarted.
 pub fn close_all(owner: u64) {
-    let held: Vec<u64> = OPEN.lock().iter().enumerate()
-        .filter(|(_, s)| s.as_ref().is_some_and(|s| s.owner == owner))
-        .map(|(i, _)| i as u64 + FIRST_HANDLE)
-        .collect();
+    if owner == KERNEL {
+        return;
+    }
+    let held: Vec<u64> = OPEN.lock().0.get(&owner).map(|t| {
+        t.iter().enumerate().filter(|(_, s)| s.is_some()).map(|(i, _)| i as u64 + FIRST_HANDLE).collect()
+    }).unwrap_or_default();
     for h in held {
-        close(h);
+        close_in(owner, h);
+    }
+}
+
+/// A child given handles by its parent - as its standard three, or in
+/// its descriptor table - holds them itself, at the same numbers, so
+/// what it was told still names the same files, and they stay open for
+/// it after the parent ends. Only the handles named: a child is not
+/// given every file its parent has open. Numbers that are not file
+/// handles of the parent's are passed over.
+pub fn inherit(parent: u64, child: u64, handles: &[u64]) {
+    let mut open = OPEN.lock();
+    for &h in handles {
+        if h == 0 {
+            continue;
+        }
+        if let Some(obj) = open.get(parent, h) {
+            open.claim_at(child, h, obj);
+        }
     }
 }
 
 /// For the places that want to say which volume a handle came from.
 pub fn describe(h: u64) -> Option<(String, String)> {
-    let obj = object(h)?;
+    let obj = object(KERNEL, h)?;
     let name = obj.file.name.lock().clone();
     if obj.file.volume == WINDOWS_VOLUME {
         let label = windows_info().map(|(i, _)| i.label).unwrap_or_default();
@@ -1595,14 +1674,14 @@ fn opened(found: &Found) -> Option<Arc<File>> {
 /// Whether every open of a file that counts shares delete - which is
 /// what deleting or renaming it while it is open needs.
 fn all_share_delete(file: &Arc<File>) -> bool {
-    OPEN.lock().iter().flatten()
-        .filter(|s| Arc::ptr_eq(&s.obj.file, file) && !s.obj.internal)
-        .all(|s| s.obj.share & SHARE_DELETE != 0)
+    OPEN.lock().objects()
+        .filter(|o| Arc::ptr_eq(&o.file, file) && !o.internal)
+        .all(|o| o.share & SHARE_DELETE != 0)
 }
 
 /// Whether anything but the kernel's own reads has a file open.
 fn held_open(file: &Arc<File>) -> bool {
-    OPEN.lock().iter().flatten().any(|s| Arc::ptr_eq(&s.obj.file, file) && !s.obj.internal)
+    OPEN.lock().objects().any(|o| Arc::ptr_eq(&o.file, file) && !o.internal)
 }
 
 /// Deletes a file or an empty directory, on whichever volume has it.

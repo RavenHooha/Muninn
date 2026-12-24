@@ -84,6 +84,13 @@ unsafe extern "system" {
     fn CopyFile2(from: *const u16, to: *const u16, params: *const Copy2Params) -> i32;
     fn GetLongPathNameW(short: *const u16, long: *mut u16, room: u32) -> u32;
     fn DeleteVolumeMountPointW(point: *const u16) -> i32;
+    fn OutputDebugStringA(text: *const u8);
+    fn Sleep(ms: u32);
+    fn CreateProcessA(name: *const u8, line: *mut u8, process_security: *mut c_void, thread_security: *mut c_void,
+                      inherit: i32, flags: u32, environment: *mut c_void, directory: *const u8,
+                      startup: *mut u8, info: *mut Handle) -> i32;
+    fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn CreateDirectoryW(name: *const u16, security: *mut c_void) -> i32;
     fn RemoveDirectoryW(name: *const u16) -> i32;
     fn GetFileAttributesW(name: *const u16) -> u32;
@@ -228,11 +235,38 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { ExitProcess(99) }
 }
 
+/// Who is speaking: the main run, or one of the processes the isolation
+/// check starts, so the boot log says which.
+static mut WHO: &[u8] = b"filetest";
+/// Whether to speak through the debug log rather than standard output -
+/// for the child whose standard output is the file it was handed.
+static mut TO_LOG: bool = false;
+static mut LINE: [u8; 600] = [0; 600];
+static mut LINE_AT: usize = 0;
+
 fn say(text: &[u8]) {
-    let mut written = 0u32;
     unsafe {
+        if TO_LOG {
+            let line = &mut *(&raw mut LINE);
+            for &b in text {
+                if b == b'\n' || LINE_AT == line.len() - 1 {
+                    line[LINE_AT] = 0;
+                    OutputDebugStringA(line.as_ptr());
+                    LINE_AT = 0;
+                } else {
+                    line[LINE_AT] = b;
+                    LINE_AT += 1;
+                }
+            }
+            return;
+        }
+        let mut written = 0u32;
         WriteFile(GetStdHandle(-11i32 as u32), text.as_ptr(), text.len() as u32, &mut written, core::ptr::null_mut());
     }
+}
+
+fn who() -> &'static [u8] {
+    unsafe { WHO }
 }
 
 fn number(mut v: u64) {
@@ -278,14 +312,16 @@ impl Checks {
     fn check(&mut self, what: &str, ok: bool, got: u64, expected: u64) {
         self.count += 1;
         if ok {
-            say(b"filetest: ok ");
+            say(who());
+            say(b": ok ");
             say(what.as_bytes());
             say(b"\n");
         } else {
             if self.first_bad == 0 {
                 self.first_bad = self.count;
             }
-            say(b"filetest: MISMATCH #");
+            say(who());
+            say(b": MISMATCH #");
             number(self.count as u64);
             say(b" ");
             say(what.as_bytes());
@@ -492,6 +528,25 @@ fn at<'a>(buf: &'a mut [u8; 96], name: &str) -> &'a str {
 #[unsafe(no_mangle)]
 pub extern "win64" fn start() -> ! {
     let mut c = Checks { count: 0, first_bad: 0 };
+    // The isolation check's three processes, by what they were told.
+    if command_line_has(b" probe ") {
+        unsafe { WHO = b"filetest-probe" };
+        probe(&mut c);
+        finish(&c);
+    }
+    if command_line_has(b" inherited") {
+        unsafe {
+            WHO = b"filetest-inherited";
+            TO_LOG = true;
+        }
+        inherited(&mut c);
+        finish(&c);
+    }
+    if command_line_has(b" isolation") {
+        unsafe { WHO = b"filetest-isolation" };
+        isolation(&mut c);
+        finish(&c);
+    }
     let stick = command_line_has(b"stick");
 
     tidy();
@@ -515,19 +570,166 @@ pub extern "win64" fn start() -> ! {
 
     tidy();
     c.check("the test directory is gone", !exists(DIR), 1, 0);
+    finish(&c)
+}
 
+fn finish(c: &Checks) -> ! {
     if c.first_bad == 0 {
-        say(b"filetest: all ");
+        say(who());
+        say(b": all ");
         number(c.count as u64);
         say(b" checks passed\n");
         unsafe { ExitProcess(0) }
     }
-    say(b"filetest: ");
+    say(who());
+    say(b": ");
     number(c.count as u64);
     say(b" checks, the first not to pass was #");
     number(c.first_bad as u64);
     say(b"\n");
     unsafe { ExitProcess(100 + c.first_bad.min(150)) }
+}
+
+// ---- one process's handles are its own ----------------------------------------
+//
+// Started by the boot check as `FILETEST.EXE isolation`. It opens a file
+// and starts `FILETEST.EXE probe N` with N the number of its handle: the
+// probe tries every file call on that number and must be refused each
+// time with ERROR_INVALID_HANDLE, because the number names nothing in
+// the probe's own table - and the file must be as it was afterwards.
+// Then it opens another file, hands it to `FILETEST.EXE inherited` as
+// standard output, and exits at once; the child waits until it has
+// gone, writes through the handle it was given, and checks the file.
+
+const ISO_DIR: &str = "\\FTISO";
+
+fn number_in_line() -> u64 {
+    let line = unsafe { GetCommandLineA() };
+    let mut n = 0;
+    while unsafe { *line.add(n) } != 0 && n < 1024 {
+        n += 1;
+    }
+    let all = unsafe { core::slice::from_raw_parts(line, n) };
+    let mut v = 0u64;
+    let mut end = all.len();
+    while end > 0 && all[end - 1] == b' ' {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && all[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    for &d in &all[start..end] {
+        v = v * 10 + (d - b'0') as u64;
+    }
+    v
+}
+
+/// Starts this program again with `tail` on its command line, with `out`
+/// as its standard output and error if it is given. The process handle,
+/// or null.
+fn start_again(tail: &[u8], out: Handle) -> Handle {
+    let mut line = [0u8; 96];
+    let head = b"FILETEST.EXE ";
+    line[..head.len()].copy_from_slice(head);
+    line[head.len()..head.len() + tail.len()].copy_from_slice(tail);
+    let mut startup = [0u8; 104];
+    startup[0..4].copy_from_slice(&104u32.to_le_bytes());
+    if !out.is_null() {
+        startup[60..64].copy_from_slice(&0x100u32.to_le_bytes()); // STARTF_USESTDHANDLES
+        startup[88..96].copy_from_slice(&(out as u64).to_le_bytes());
+        startup[96..104].copy_from_slice(&(out as u64).to_le_bytes());
+    }
+    let mut info: [Handle; 3] = [core::ptr::null_mut(); 3];
+    let ok = unsafe {
+        CreateProcessA(b"FILETEST.EXE\0".as_ptr(), line.as_mut_ptr(), core::ptr::null_mut(), core::ptr::null_mut(),
+                       1, 0, core::ptr::null_mut(), core::ptr::null(), startup.as_mut_ptr(), info.as_mut_ptr())
+    } != 0;
+    if ok { info[0] } else { core::ptr::null_mut() }
+}
+
+fn isolation(c: &mut Checks) {
+    mkdir(ISO_DIR);
+    let secret = "\\FTISO\\secret.bin";
+    c.worked("a file only this process has open", make(secret, b"secret data\n"));
+    let h = open(secret, GENERIC_READ | GENERIC_WRITE, SHARE_READ | SHARE_WRITE, OPEN_EXISTING, 0);
+    c.worked("opened to read and write", !invalid(h));
+    // The number, on the probe's command line.
+    let mut tail = [0u8; 32];
+    let p = b"probe ";
+    tail[..p.len()].copy_from_slice(p);
+    let mut k = p.len();
+    let mut digits = [0u8; 20];
+    let mut d = digits.len();
+    let mut v = h as u64;
+    loop {
+        d -= 1;
+        digits[d] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for &b in &digits[d..] {
+        tail[k] = b;
+        k += 1;
+    }
+    let child = start_again(&tail[..k], core::ptr::null_mut());
+    c.worked("the probe started", !child.is_null());
+    let waited = unsafe { WaitForSingleObject(child, 60_000) } == 0;
+    let mut code = u32::MAX;
+    unsafe { GetExitCodeProcess(child, &mut code) };
+    c.check("every call on this process's number was refused in the probe", waited && code == 0, code as u64, 0);
+    close(child);
+    c.equal("the file is the size it was", size(h), 12);
+    c.equal("this handle's position did not move", seek(h, 0, CURRENT).unwrap_or(-1) as u64, 0);
+    let mut b = [0u8; 32];
+    let n = read(h, &mut b).unwrap_or(0);
+    c.check("and it holds what it held", same(&b[..n], b"secret data\n"), n as u64, 12);
+    c.worked("the handle still works here", write(h, b"x"));
+    close(h);
+    delete(secret);
+    // Handed to a child, which outlives this process.
+    let given = "\\FTISO\\inherit.bin";
+    let g = open(given, GENERIC_READ | GENERIC_WRITE, SHARE_READ | SHARE_WRITE, CREATE_ALWAYS, NORMAL);
+    c.worked("a file to hand to a child", !invalid(g) && write(g, b"parent\r\n"));
+    let child = start_again(b"inherited", g);
+    c.worked("the child started with it as standard output", !child.is_null());
+    say(b"filetest-isolation: leaving before the child writes\n");
+}
+
+fn probe(c: &mut Checks) {
+    let h = number_in_line() as usize as Handle;
+    let mut b = [0u8; 16];
+    c.refused("ReadFile on another process's handle number", read(h, &mut b).is_none(), 6);
+    c.refused("WriteFile on it", !write(h, b"overwritten"), 6);
+    c.refused("SetFilePointerEx on it", seek(h, 0, END).is_none(), 6);
+    c.refused("SetEndOfFile on it", unsafe { SetEndOfFile(h) } == 0, 6);
+    c.refused("FlushFileBuffers on it", unsafe { FlushFileBuffers(h) } == 0, 6);
+    let mut n = 0i64;
+    c.refused("GetFileSizeEx on it", unsafe { GetFileSizeEx(h, &mut n) } == 0, 6);
+    let yes: u8 = 1;
+    c.refused("delete-on-close set on it",
+              unsafe { SetFileInformationByHandle(h, 4, &yes as *const u8 as *const c_void, 1) } == 0, 6);
+    let mut dup: Handle = core::ptr::null_mut();
+    c.refused("DuplicateHandle of it",
+              unsafe { DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &mut dup, 0, 0, 2) } == 0, 6);
+    c.refused("CloseHandle of it", unsafe { CloseHandle(h) } == 0, 6);
+}
+
+fn inherited(c: &mut Checks) {
+    // Long enough for the parent to have exited and closed everything
+    // it held.
+    unsafe { Sleep(2000) };
+    let out = unsafe { GetStdHandle(-11i32 as u32) };
+    c.worked("written through the handle the parent handed over, after it exited",
+             write(out, b"child, after the parent exited\r\n"));
+    close(out);
+    let mut b = [0u8; 64];
+    let n = slurp("\\FTISO\\inherit.bin", &mut b).unwrap_or(0);
+    c.check("the file holds both", same(&b[..n], b"parent\r\nchild, after the parent exited\r\n"), n as u64, 40);
+    delete("\\FTISO\\inherit.bin");
+    c.worked("cleaned up", rmdir(ISO_DIR));
 }
 
 fn command_line_has(word: &[u8]) -> bool {

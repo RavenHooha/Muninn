@@ -3113,3 +3113,27 @@ around the message. Handles are now the kernel's and seek properly, and
 every failed file call says what it was asked and what it answered in
 the boot log - the next one like this will be one line to read rather
 than an afternoon in a disassembler.
+
+## 2026-12-23 - any program could write any other's files by number
+
+The writable-file work kept the kernel's file handles as one table for
+the whole machine, numbered from 3 upwards in order, and every file call
+took the bare number. `close` alone was made to check who held the
+handle; read, write, seek, set-length, flush, delete-on-close, duplicate
+and the mapping reopen did not. So a program could read, overwrite, cut
+or mark for deletion another program's open file - or the loader's open
+of a program image - by trying 3, 4, 5. It was the hole the shared-memory
+handles had had the same day and had just been closed for, and the
+review that caught it was the coordinator's, before the branch merged.
+The table was a leftover from when a handle could only read and only
+the kernel's own code used most of them; making the handles writable
+changed what a guessed number was worth, and the check that was added
+was the one for the call that had been thought about. Each process now
+has its own table, a handle is an index into it, and every file call
+from a process looks the number up there and nowhere else (ERROR_INVALID_
+HANDLE otherwise); the kernel's opens are in a table of their own; a
+child is given entries of its own for the handles it is handed, which
+keep the files open after the parent exits. FILETEST's isolation run
+checks each call from a second process. The lesson: when what a handle
+can do grows, every call that takes one is a new door, not only the one
+being worked on.

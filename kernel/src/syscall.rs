@@ -751,7 +751,7 @@ fn serve(r: &mut Regs) {
                 REFUSED
             }
         }
-        SYS_SIZE => crate::vfs::size(r.rdi).map_or(REFUSED, |n| n as u64),
+        SYS_SIZE => crate::vfs::size_ex(r.rdi).map_or(REFUSED, |n| n as u64),
         // A refusal is the reason, under u64::MAX (see SYS_FOPEN): a C
         // runtime opening a file seeks to one byte before the end and
         // needs ERROR_NEGATIVE_SEEK, by name, when the file is empty.
@@ -2624,7 +2624,7 @@ fn linux(r: &mut Regs) -> u64 {
             if crate::vfs::close_by(r.rdi) { 0 } else { errno::EBADF }
         }
 
-        nr::LSEEK => crate::vfs::seek(r.rdi, r.rsi as i64, r.rdx as u32)
+        nr::LSEEK => crate::vfs::seek_ex(r.rdi, r.rsi as i64, r.rdx as u32)
             .map_or(errno::EINVAL, |n| n as u64),
 
         // Anonymous memory only, and served out of the same bump heap

@@ -3475,6 +3475,14 @@ unsafe fn spawn_process_on(
     for region in inherited.iter().filter(|r| **r != 0) {
         crate::shm::hold(*region);
     }
+    // And the files among them: a file handle is an entry in its
+    // holder's own table, so the child is given entries of its own at
+    // the same numbers, which hold the files open for it after the
+    // parent has gone.
+    if let Some(parent) = crate::process::current() {
+        let named: alloc::vec::Vec<u64> = descriptors.iter().chain(standard.iter()).copied().collect();
+        crate::vfs::inherit(parent.id, unsafe { (*(process as *mut crate::process::Process)).id }, &named);
+    }
 
     unsafe {
         let p = process as *mut crate::process::Process;

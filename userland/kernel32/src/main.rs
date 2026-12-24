@@ -802,10 +802,15 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     if sync::is_sync_handle(handle) {
         return sync::close(handle);
     }
+    if unsafe { call(SYS_CLOSE, h, 0, 0) } == REFUSED {
+        // Not a handle this process holds: Windows says so by name.
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     if is_file(handle) {
         forget_handle_name(handle);
     }
-    if unsafe { call(SYS_CLOSE, h, 0, 0) } == REFUSED { 0 } else { 1 }
+    1
 }
 
 /// Rust's standard library reads through this rather than ReadFile,
@@ -3018,6 +3023,18 @@ pub unsafe extern "win64" fn DuplicateHandle(
     unsafe {
         if target.is_null() {
             return 0;
+        }
+        // An open file: a second entry in this process's table for the
+        // same open, or ERROR_INVALID_HANDLE for a number this process
+        // does not hold.
+        if is_file(source) {
+            let made = call(SYS_FCTL, source as u64, 3, 0);
+            if refusal(made).is_some() {
+                set_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            *target = made as usize as Handle;
+            return 1;
         }
         // A real second handle for a pipe end, because that is the one
         // kind of handle here with something to count. Everything else

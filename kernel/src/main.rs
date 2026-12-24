@@ -4730,6 +4730,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     the_libraries_unity_asked_for();
     long_paths_through_win32();
     files_changed_through_win32();
+    a_process_files_are_its_own();
     what_a_unity_player_imports();
     virtual_memory_through_win32();
     catching_an_exception();
@@ -7648,6 +7649,78 @@ fn files_changed_through_win32() {
         check::record(NAME, false, "a check did not pass - the program's MISMATCH line says which");
     } else {
         check::record(NAME, false, "it did not finish its checks");
+    }
+}
+
+/// One process's file handles are its own, and a child keeps what it was
+/// handed.
+///
+/// `FILETEST.EXE isolation` opens a file and starts `FILETEST.EXE probe N`
+/// with N its handle's number; the probe reads, writes, seeks, cuts,
+/// flushes, sizes, marks for deletion, duplicates and closes N, and each
+/// must be refused with ERROR_INVALID_HANDLE - N names nothing in the
+/// probe's own table - and the file must be unchanged afterwards. Then it
+/// hands another file to `FILETEST.EXE inherited` as standard output and
+/// exits; the child, two seconds later, writes through it and reads the
+/// file back. Handle numbers were one table for the machine, and any
+/// program could do all of that to any other's files by counting.
+fn a_process_files_are_its_own() {
+    serial_println!("");
+    serial_println!("  ---- a process's files are its own ----");
+    const PROGRAM: &str = "FILETEST.EXE";
+    const ISOLATED: &str = "another process's file handle numbers name nothing";
+    const INHERITED: &str = "a handle handed to a child works after its parent exits";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(ISOLATED, "FILETEST.EXE is not on this disk");
+        check::absent(INHERITED, "FILETEST.EXE is not on this disk");
+        return;
+    }
+    if vfs::on_internal(|_, _| ()).is_none() {
+        check::absent(ISOLATED, "no volume of ours on the internal disk - not writing to the boot stick");
+        check::absent(INHERITED, "no volume of ours on the internal disk - not writing to the boot stick");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, "FILETEST.EXE isolation") }) else {
+        check::record(ISOLATED, false, "it would not start");
+        check::record(INHERITED, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 120_000 {
+            check::record(ISOLATED, false, "it did not finish within two minutes");
+            check::record(INHERITED, false, "the parent did not finish");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    serial_println!("  it ended with {}", status);
+    let log = serial::log_text();
+    if status == 0 && log.contains("filetest-isolation: all ") && log.contains("filetest-probe: all ") {
+        check::record(ISOLATED, true,
+                      "read, write, seek, cut, flush, size, delete-on-close, duplicate and close of the \
+                       first's number each ERROR_INVALID_HANDLE in the second; the file untouched");
+    } else {
+        check::record(ISOLATED, false, "a check did not pass - the MISMATCH line says which");
+    }
+    // The child outlives its parent: wait for what it says.
+    let began = time::cycles();
+    loop {
+        let log = serial::log_text();
+        if log.contains("filetest-inherited: all ") {
+            check::record(INHERITED, true, "written through and read back two seconds after the parent exited");
+            break;
+        }
+        if log.contains("filetest-inherited: MISMATCH") || log.contains("filetest-inherited: panicked") {
+            check::record(INHERITED, false, "a check did not pass - the child's MISMATCH line says which");
+            break;
+        }
+        if time::ms_since(began) > 30_000 {
+            check::record(INHERITED, false, "the child said nothing within thirty seconds");
+            break;
+        }
+        thread::yield_now();
     }
 }
 
