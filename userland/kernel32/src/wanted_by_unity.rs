@@ -33,7 +33,6 @@ const ERROR_UNABLE_TO_REMOVE_REPLACED: u32 = 1175;
 const ERROR_UNABLE_TO_MOVE_REPLACEMENT: u32 = 1176;
 const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: u32 = 1177;
 const ERROR_ACCESS_DENIED: u32 = 5;
-const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// How long a NUL-terminated wide string is, bounded so a missing
@@ -1475,70 +1474,15 @@ pub unsafe extern "win64" fn CreateProcessW(
 
 // ---- files --------------------------------------------------------------------
 
-const GENERIC_READ: u32 = 0x8000_0000;
-const CREATE_NEW: u32 = 1;
-const CREATE_ALWAYS: u32 = 2;
-const OPEN_EXISTING: u32 = 3;
 const INVALID_HANDLE: Handle = usize::MAX as Handle;
 
-/// The bytes of one file into a new one. The attributes and times are
-/// not carried across: there is no call here to set them.
+/// The bytes of one file into a new one, through `files::copy_file`
+/// (where `CopyFileExW` and `CopyFile2` go too). The attributes and times
+/// are not carried across: there is no call here to set them.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: i32) -> i32 {
-    unsafe {
-        let source = CreateFileW(from, GENERIC_READ, 1, core::ptr::null_mut(), OPEN_EXISTING, 0,
-                                 core::ptr::null_mut());
-        if source == INVALID_HANDLE {
-            return 0;
-        }
-        if fail_if_exists != 0 && GetFileAttributesW(to) != u32::MAX {
-            CloseHandle(source);
-            set_error(ERROR_FILE_EXISTS);
-            return 0;
-        }
-        let disposition = if fail_if_exists != 0 { CREATE_NEW } else { CREATE_ALWAYS };
-        let dest = CreateFileW(to, GENERIC_WRITE, 0, core::ptr::null_mut(), disposition, 0x80,
-                               core::ptr::null_mut());
-        if dest == INVALID_HANDLE {
-            let e = GetLastError();
-            CloseHandle(source);
-            set_error(e);
-            return 0;
-        }
-        const CHUNK: usize = 64 * 1024;
-        let buffer = heap_alloc(CHUNK);
-        if buffer.is_null() {
-            CloseHandle(source);
-            CloseHandle(dest);
-            set_error(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
-        }
-        let mut ok = 1;
-        loop {
-            let mut got = 0u32;
-            if ReadFile(source, buffer, CHUNK as u32, &mut got, core::ptr::null_mut()) == 0 {
-                ok = 0;
-                break;
-            }
-            if got == 0 {
-                break;
-            }
-            let mut put = 0u32;
-            if WriteFile(dest, buffer, got, &mut put, core::ptr::null_mut()) == 0 || put != got {
-                ok = 0;
-                break;
-            }
-        }
-        let e = GetLastError();
-        heap_free(buffer);
-        CloseHandle(source);
-        CloseHandle(dest);
-        if ok == 0 {
-            DeleteFileW(to);
-            set_error(e);
-        }
-        ok
-    }
+    unsafe { files::CopyFileExW(from, to, None, core::ptr::null_mut(), core::ptr::null(),
+                                if fail_if_exists != 0 { 1 } else { 0 }) }
 }
 
 /// One file put in another's place, the old one kept under a third name

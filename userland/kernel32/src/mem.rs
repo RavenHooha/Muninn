@@ -35,6 +35,7 @@ const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_DISK_FULL: u32 = 112;
 const ERROR_BAD_LENGTH: u32 = 24;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 const ERROR_FILE_INVALID: u32 = 1006;
@@ -478,15 +479,18 @@ pub fn heap_free(mem: *mut u8) -> bool {
 // IL2CPP does, cannot leave a view reading zeroes or some other file that
 // was given the same number.
 //
-// What is not here is writing a mapping back to its file. The filesystem
-// can append to a file and cannot yet write at an offset, so a view that
-// could change the file would have its changes silently lost. A view
-// asked for with FILE_MAP_WRITE on a file's mapping is refused
-// (ERROR_NOT_SUPPORTED) instead; read-only and copy-on-write views, which
-// never write back, are what programs map files with. Lifting this needs
-// a kernel file handle that can write at an offset; filling mappings
-// lazily rather than at creation needs one the region can own and read at
-// an offset when a page is first touched.
+// A writable view of a file's mapping writes back to the file: when it is
+// flushed (`FlushViewOfFile`), when it is unmapped, and when the process
+// exits with it still mapped. Through a handle of the mapping's own - the
+// kernel's `SYS_FCTL` reopen, a private open of the same file that reads
+// and writes at offsets without moving anybody's position - and the
+// kernel's positional write, `SYS_WRITE_AT`. Only the 64 KiB pieces that
+// differ from the file are written. A mapping made larger than its file
+// with PAGE_READWRITE makes the file that large, as on Windows.
+//
+// Still not here: filling a mapping lazily, a page at a time as it is
+// first touched, rather than whole at creation. The mapping's own handle
+// is what that would read through.
 
 /// A mapping's handle: the kernel's number for it in this process under a
 /// mark, so `CloseHandle` can tell it from a file's.
@@ -496,14 +500,21 @@ pub const MAPPING_MARK: usize = 0x1200_0000;
 struct Mapping {
     /// The protection it was made with, which bounds what a view may be.
     protect: u32,
-    /// Filled from a file: views that could write are refused.
+    /// Filled from a file.
     file: bool,
+    /// For a file's mapping that can be written: the kernel handle it
+    /// writes back through (zero if none), and how much of the file it
+    /// covers.
+    handle: u64,
+    size: u64,
 }
+
+const NO_MAPPING: Mapping = Mapping { protect: 0, file: false, handle: 0, size: 0 };
 
 /// By the kernel's number (this process's own; small, and reused).
 const MAX_MAPPINGS: usize = 1024;
 
-static mut MAPPINGS: [Mapping; MAX_MAPPINGS] = [Mapping { protect: 0, file: false }; MAX_MAPPINGS];
+static mut MAPPINGS: [Mapping; MAX_MAPPINGS] = [NO_MAPPING; MAX_MAPPINGS];
 static MAPPINGS_LOCK: AtomicU32 = AtomicU32::new(0);
 
 fn with_mappings<T>(f: impl FnOnce(&mut [Mapping; MAX_MAPPINGS]) -> T) -> T {
@@ -537,7 +548,7 @@ unsafe fn share(name: *const u8, bytes: u64, create: u64, protect: u32, file: bo
             call(SYS_UNSHARE, handle as u64, 0, 0);
             return fail(ERROR_NOT_ENOUGH_MEMORY, None);
         }
-        with_mappings(|t| t[handle] = Mapping { protect, file });
+        with_mappings(|t| t[handle] = Mapping { protect, file, handle: 0, size });
         set_error(if existed && create != 0 { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS });
         Some((handle, size))
     }
@@ -569,10 +580,7 @@ fn mapping_protect_ok(p: u32) -> bool {
 
 /// A file's whole length - all sixty-four bits.
 fn file_length(file: Handle) -> Option<u64> {
-    let n = match crate::files::size_of_named(file) {
-        Some(n) => n,
-        None => unsafe { call(SYS_SIZE, file as u64, 0, 0) },
-    };
+    let n = unsafe { call(SYS_SIZE, file as u64, 0, 0) };
     if n == REFUSED { None } else { Some(n) }
 }
 
@@ -618,30 +626,59 @@ unsafe fn create_mapping(file: Handle, protect: u32, high: u32, low: u32, name: 
         if size == 0 {
             return fail(ERROR_FILE_INVALID, core::ptr::null_mut());
         }
-        if size > length && !matches!(base_protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE) {
+        let writable = matches!(base_protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+        if size > length && !writable {
             return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
         }
+        // A mapping that can write needs a handle that can: Windows
+        // refuses PAGE_READWRITE on a file opened only for reading.
+        if writable && !crate::files::file_access(file).is_some_and(|(access, _)| access & 2 != 0) {
+            return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
+        }
+        // The mapping's own open of the file, which no close of the
+        // program's handle ends and no read here moves.
+        let own = call(crate::files::SYS_FCTL, file as u64, 1, 0);
+        if crate::files::refusal(own).is_some() {
+            return fail(ERROR_INVALID_HANDLE, core::ptr::null_mut());
+        }
+        // Larger than the file: the file is made that large, zeroes on
+        // the end, as Windows does for a mapping that can write.
+        if size > length && crate::files::refusal(call(crate::files::SYS_SET_LEN, own, size, 0)).is_some() {
+            call(SYS_CLOSE, own, 0, 0);
+            return fail(ERROR_DISK_FULL, core::ptr::null_mut());
+        }
         let Some((h, real)) = share(name_at, size, 1, base_protect, true) else {
+            call(SYS_CLOSE, own, 0, 0);
             return core::ptr::null_mut();
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Somebody made it already, from this file or another: it is
             // theirs as it is, as on Windows.
+            call(SYS_CLOSE, own, 0, 0);
             return (MAPPING_MARK | h) as Handle;
         }
         // Filled now, through a view of its own that goes when it is done.
         let args = ViewArgs { at: 0, size: real, protect: PAGE_READWRITE, pad: 0, section: h as u64, offset: 0 };
         let filled = match vm(OP_VIEW, &args as *const ViewArgs as u64, 0, 0, 0) {
             Ok(base) => {
-                let ok = read_into(file, 0, base as *mut u8, length.min(size));
+                let ok = read_into(own, 0, base as *mut u8, length.min(size));
                 let _ = vm(OP_UNVIEW, base, 0, 0, 0);
                 ok
             }
             Err(_) => false,
         };
         if !filled {
+            call(SYS_CLOSE, own, 0, 0);
             close_mapping((MAPPING_MARK | h) as Handle);
             return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
+        }
+        if writable && h < MAX_MAPPINGS {
+            with_mappings(|t| {
+                t[h].handle = own;
+                t[h].size = size;
+            });
+        } else {
+            call(SYS_CLOSE, own, 0, 0);
         }
         set_error(ERROR_SUCCESS);
         (MAPPING_MARK | h) as Handle
@@ -722,7 +759,10 @@ pub fn close_mapping(handle: Handle) -> Option<i32> {
         return Some(fail(ERROR_INVALID_HANDLE, 0));
     }
     if index < MAX_MAPPINGS {
-        with_mappings(|t| t[index] = Mapping { protect: 0, file: false });
+        let own = with_mappings(|t| core::mem::replace(&mut t[index], NO_MAPPING)).handle;
+        if own != 0 {
+            unsafe { call(SYS_CLOSE, own, 0, 0) };
+        }
     }
     Some(1)
 }
@@ -769,48 +809,95 @@ struct ViewArgs {
     offset: u64,
 }
 
-/// The file's bytes from `offset`, into memory, as far as the file goes.
-/// The program's own position in the file is put back afterwards.
-unsafe fn read_into(file: Handle, offset: u64, at: *mut u8, bytes: u64) -> bool {
-    unsafe {
-        // A handle opened for writing is a name kernel32 keeps; reading
-        // goes through a handle of the kernel's own on the same file.
-        let (handle, opened) = match crate::files::name_of_handle(file) {
-            Some(name) => {
-                let h = call(SYS_OPEN, name.as_ptr() as u64, name.len() as u64, 0);
-                if h == 0 || h == REFUSED {
-                    return false;
-                }
-                (h as Handle, true)
-            }
-            None => (file, false),
-        };
-        let mut was = 0i64;
-        if !opened {
-            SetFilePointerEx(handle, 0, &mut was, 1);
+/// The file's bytes from `offset`, into memory, as far as the file goes,
+/// through a handle of the mapping's own: positional reads, so nobody's
+/// position moves.
+unsafe fn read_into(handle: u64, offset: u64, at: *mut u8, bytes: u64) -> bool {
+    let mut done = 0u64;
+    while done < bytes {
+        let want = (bytes - done).min(4 << 20);
+        let got = unsafe { call_four(crate::files::SYS_READ_AT, handle, offset + done, at as u64 + done, want) };
+        if crate::files::refusal(got).is_some() {
+            return false;
         }
-        let mut ok = SetFilePointerEx(handle, offset as i64, core::ptr::null_mut(), 0) != 0;
-        let mut done = 0u64;
-        // Sixty-four kilobytes a call, which is the most the kernel's
-        // read takes at once.
-        while ok && done < bytes {
-            let want = (bytes - done).min(64 << 10) as u32;
-            let mut got = 0u32;
-            if ReadFile(handle, at.add(done as usize), want, &mut got, core::ptr::null_mut()) == 0 {
+        if got == 0 {
+            break;
+        }
+        done += got;
+    }
+    true
+}
+
+// ---- views that write back ---------------------------------------------
+
+/// A writable view of a file's mapping: where it is, which part of the
+/// file it shows, and a handle of its own to write back through - its
+/// own, so closing the mapping first, which Windows allows, leaves the
+/// view able to write.
+#[derive(Clone, Copy)]
+struct View {
+    base: u64,
+    size: u64,
+    handle: u64,
+    offset: u64,
+    /// How far the file goes, as far as the mapping is concerned.
+    limit: u64,
+}
+
+const MAX_VIEWS: usize = 256;
+const NO_VIEW: View = View { base: 0, size: 0, handle: 0, offset: 0, limit: 0 };
+static mut VIEWS: [View; MAX_VIEWS] = [NO_VIEW; MAX_VIEWS];
+static VIEWS_LOCK: AtomicU32 = AtomicU32::new(0);
+
+fn with_views<T>(f: impl FnOnce(&mut [View; MAX_VIEWS]) -> T) -> T {
+    crate::sync::mutex_lock(&VIEWS_LOCK, None);
+    let r = f(unsafe { &mut *(&raw mut VIEWS) });
+    crate::sync::mutex_unlock(&VIEWS_LOCK);
+    r
+}
+
+/// Writes bytes `from..from + len` of a view back to its file, a 64 KiB
+/// piece at a time, and only the pieces that differ from what the file
+/// holds: a view of a large file flushed after one change writes one
+/// piece. False if a write was refused.
+fn write_back(v: &View, from: u64, len: u64) -> bool {
+    const PIECE: u64 = 64 * 1024;
+    let end = (from + len).min(v.size).min(v.limit.saturating_sub(v.offset));
+    if from >= end {
+        return true;
+    }
+    let scratch = heap_alloc(PIECE as usize);
+    if scratch.is_null() {
+        return false;
+    }
+    let mut ok = true;
+    let mut at = from;
+    while at < end {
+        let n = (end - at).min(PIECE);
+        let mem = (v.base + at) as *const u8;
+        let got = unsafe { call_four(crate::files::SYS_READ_AT, v.handle, v.offset + at, scratch as u64, n) };
+        let same = crate::files::refusal(got).is_none() && got == n
+            && unsafe { core::slice::from_raw_parts(mem, n as usize) == core::slice::from_raw_parts(scratch, n as usize) };
+        if !same {
+            let put = unsafe { call_four(crate::files::SYS_WRITE_AT, v.handle, v.offset + at, mem as u64, n) };
+            if crate::files::refusal(put).is_some() {
                 ok = false;
                 break;
             }
-            if got == 0 {
-                break;
-            }
-            done += got as u64;
         }
-        if opened {
-            call(SYS_CLOSE, handle as u64, 0, 0);
-        } else {
-            SetFilePointerEx(handle, was, core::ptr::null_mut(), 0);
-        }
-        ok
+        at += n;
+    }
+    heap_free(scratch);
+    ok
+}
+
+/// Every view still mapped, written back: the process is ending, and on
+/// Windows what a program wrote into a view of a file reaches the file
+/// whether or not it unmapped first.
+pub fn write_back_all() {
+    let views = with_views(|t| *t);
+    for v in views.iter().filter(|v| v.base != 0) {
+        write_back(v, 0, v.size);
     }
 }
 
@@ -836,22 +923,45 @@ pub unsafe extern "win64" fn MapViewOfFileEx(
             // handle means the same region here. What it was made with is
             // the parent's to know; the kernel refuses a handle that names
             // nothing.
-            m = Mapping { protect: PAGE_EXECUTE_READWRITE, file: false };
+            m = Mapping { protect: PAGE_EXECUTE_READWRITE, ..NO_MAPPING };
         }
         let Some(protect) = view_protect(access, m.protect) else {
             return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
         };
-        if m.file && matches!(protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE) {
-            // Its changes could never reach the file (see above).
+        let writes_file = m.file && matches!(protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+        if writes_file && m.handle == 0 {
+            // A file's mapping with nothing to write back through: its
+            // changes could never reach the file.
             return fail(ERROR_NOT_SUPPORTED, core::ptr::null_mut());
         }
         // Zero is the rest of the region from the offset, which the
         // kernel works out from the region itself.
         let args = ViewArgs { at: at as u64, size: bytes as u64, protect, pad: 0, section: index as u64, offset };
-        match vm(OP_VIEW, &args as *const ViewArgs as u64, 0, 0, 0) {
-            Ok(a) => a as *mut c_void,
-            Err(e) => fail(e, core::ptr::null_mut()),
+        let base = match vm(OP_VIEW, &args as *const ViewArgs as u64, 0, 0, 0) {
+            Ok(a) => a,
+            Err(e) => return fail(e, core::ptr::null_mut()),
+        };
+        if writes_file {
+            let size = if bytes == 0 { m.size.saturating_sub(offset) } else { bytes as u64 };
+            let own = call(crate::files::SYS_FCTL, m.handle, 3, 0);
+            let placed = crate::files::refusal(own).is_none() && with_views(|t| {
+                match t.iter_mut().find(|v| v.base == 0) {
+                    Some(v) => {
+                        *v = View { base, size, handle: own, offset, limit: m.size };
+                        true
+                    }
+                    None => false,
+                }
+            });
+            if !placed {
+                if crate::files::refusal(own).is_none() {
+                    call(SYS_CLOSE, own, 0, 0);
+                }
+                let _ = vm(OP_UNVIEW, base, 0, 0, 0);
+                return fail(ERROR_NOT_ENOUGH_MEMORY, core::ptr::null_mut());
+            }
         }
+        base as *mut c_void
     }
 }
 
@@ -862,19 +972,34 @@ pub unsafe extern "win64" fn MapViewOfFile(
     unsafe { MapViewOfFileEx(mapping, access, high, low, bytes, core::ptr::null_mut()) }
 }
 
+/// A writable view of a file is written back before it goes.
 #[unsafe(no_mangle)]
 pub extern "win64" fn UnmapViewOfFile(at: *mut c_void) -> i32 {
+    let view = with_views(|t| t.iter_mut().find(|v| v.base != 0 && v.base == at as u64)
+        .map(|v| core::mem::replace(v, NO_VIEW)));
+    if let Some(v) = view {
+        write_back(&v, 0, v.size);
+        unsafe { call(SYS_CLOSE, v.handle, 0, 0) };
+    }
     match vm(OP_UNVIEW, at as u64, 0, 0, 0) {
         Ok(_) => 1,
         Err(e) => fail(e, 0),
     }
 }
 
-/// Nothing to write: a view of a file's mapping never holds changes for
-/// the file (writable ones are refused), and a view of the paging file's
-/// has nowhere to go. An address in no view is an error.
+/// What a writable view of a file holds from `at`, `bytes` long (zero:
+/// to the end of the view), written to the file. A view of the paging
+/// file's mapping, or a read-only one, has nothing to write. An address
+/// in no view is an error.
 #[unsafe(no_mangle)]
-pub extern "win64" fn FlushViewOfFile(at: *const c_void, _bytes: usize) -> i32 {
+pub extern "win64" fn FlushViewOfFile(at: *const c_void, bytes: usize) -> i32 {
+    let a = at as u64;
+    let view = with_views(|t| t.iter().find(|v| v.base != 0 && a >= v.base && a < v.base + v.size).copied());
+    if let Some(v) = view {
+        let from = a - v.base;
+        let len = if bytes == 0 { v.size - from } else { bytes as u64 };
+        return if write_back(&v, from, len) { 1 } else { fail(ERROR_ACCESS_DENIED, 0) };
+    }
     let mut info = [0u64; 6];
     match vm(OP_QUERY, at as u64, info.as_mut_ptr() as u64, 0, 0) {
         Ok(_) if (info[5] & 0xFFFF_FFFF) as u32 == 0x4_0000 => 1,

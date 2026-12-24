@@ -321,6 +321,12 @@ impl Fat {
         self.data_start + self.clusters as u64 * self.sectors_per_cluster as u64
     }
 
+    /// How many clusters are free, if the volume's count is known.
+    pub fn free_clusters(&self) -> Option<u32> {
+        let f = self.free.load(Ordering::Relaxed);
+        (f != u32::MAX).then_some(f)
+    }
+
     pub fn cluster_bytes(&self) -> usize {
         (self.bytes_per_sector * self.sectors_per_cluster) as usize
     }
@@ -1854,27 +1860,474 @@ impl Fat {
         self.store(dev, &d, slots.start() * 32, slots.end() * 32 + 32)
     }
 
-    /// Adds to the end of a file.
+    /// Adds to the end of a file, creating it if there is none.
     ///
-    /// Reads what is there, joins the new bytes, writes it back. That is
-    /// honest rather than clever: appending in place means finding the
-    /// last cluster, filling the unused tail of it, and extending the
-    /// chain - which is three partial writes that each have to survive
-    /// being interrupted. Rewriting the whole file is one `create`, and
-    /// `create` already releases what the old copy used.
-    ///
-    /// The cost is real and worth stating: appending to a large file
-    /// reads and writes all of it. A program doing that in a loop is
-    /// quadratic. It is correct, and the faster version is a later
-    /// problem.
+    /// In place: the tail of the last cluster is filled and the chain
+    /// grows by what the rest needs (`write_at`). It read the whole file,
+    /// joined the new bytes and wrote all of it back as a new file, which
+    /// was simple and quadratic - every line a program appended to a log
+    /// cost the whole log, read and written, and on the stick that was
+    /// seconds a line by the time the log was a few hundred kilobytes.
+    /// (The kernel appends through `write_at` itself; this is the same
+    /// for the host-side tests.)
+    #[allow(dead_code)]
     pub fn append(&self, dev: &mut (impl Blocks + ?Sized), path: &str, data: &[u8]) -> bool {
-        let mut all = match self.walk(dev, path) {
-            Some(e) if !e.directory => self.read_file(dev, &e),
-            Some(_) => return false,
-            None => Vec::new(),
-        };
-        all.extend_from_slice(data);
-        self.create(dev, path, &all).is_some()
+        match self.locate(dev, path) {
+            Some((_, e)) if e.directory => false,
+            Some((mut place, e)) => {
+                let mut body = Body::of(self, dev, &e);
+                let at = body.size;
+                self.write_at(dev, &mut place, &mut body, at, data)
+            }
+            None => self.create(dev, path, data).is_some(),
+        }
+    }
+}
+
+// ---- writing in place --------------------------------------------------
+//
+// A file changed where it lies rather than rewritten: bytes written at an
+// offset into the clusters already there, the chain grown or cut at its
+// end, and the record's size and first cluster brought up to date last.
+// The order is the same one `create` keeps, for the same reason - the
+// record is what makes the change visible, so it never describes clusters
+// that are not yet in the chain or still describes ones being let go:
+//
+// - growing: clusters claimed and linked, the gap zeroed, the data
+//   written, then the record;
+// - shrinking: the record first, then the clusters past the new end freed.
+//
+// A power cut in the middle leaves either the old file or the new one,
+// plus at worst clusters marked used that nothing owns - which fsck.fat
+// reports and frees - never a record pointing at somebody else's bytes.
+
+/// Where a file's record is: the first cluster of the directory it is in
+/// and its short name, which no other record in that directory shares.
+/// Two opens of one file reach the same place however they spelled the
+/// name - long, short, either case, either separator - so this is also
+/// how the layer above tells that two handles are on one file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place {
+    pub dir: u32,
+    pub short: [u8; 11],
+    /// The slot the record was last seen in. Checked before it is
+    /// trusted: a rename puts the name in a new slot.
+    pub slot: usize,
+}
+
+impl Place {
+    /// The same file, whatever slot either was last seen in.
+    pub fn same(&self, other: &Place) -> bool {
+        self.dir == other.dir && self.short == other.short
+    }
+}
+
+/// A file being written in place: where its chain starts, how long it
+/// is, and the runs of consecutive clusters the chain makes.
+#[derive(Clone, Default)]
+pub struct Body {
+    pub first: u32,
+    pub size: u64,
+    pub runs: Vec<(u32, u32)>,
+}
+
+impl Body {
+    pub fn of(fs: &Fat, dev: &mut (impl Blocks + ?Sized), e: &Entry) -> Body {
+        let size = e.size as u64;
+        Body { first: e.cluster, size, runs: fs.extents(dev, e.cluster, size) }
+    }
+
+    /// How many clusters the runs hold.
+    pub fn clusters(&self) -> u64 {
+        self.runs.iter().map(|&(_, n)| n as u64).sum()
+    }
+
+    /// The `index`th cluster of the chain, counted from zero.
+    fn cluster(&self, index: u64) -> Option<u32> {
+        let mut left = index;
+        for &(first, n) in &self.runs {
+            if left < n as u64 {
+                return Some(first + left as u32);
+            }
+            left -= n as u64;
+        }
+        None
+    }
+
+    fn last(&self) -> Option<u32> {
+        self.runs.last().map(|&(first, n)| first + n - 1)
+    }
+
+    fn push(&mut self, c: u32) {
+        match self.runs.last_mut() {
+            Some((first, n)) if *first as u64 + *n as u64 == c as u64 => *n += 1,
+            _ => self.runs.push((c, 1)),
+        }
+    }
+
+    /// Keeps the first `keep` clusters of the runs.
+    fn cut(&mut self, keep: u64) {
+        let mut left = keep;
+        let mut out = Vec::new();
+        for &(first, n) in &self.runs {
+            if left == 0 {
+                break;
+            }
+            let take = (n as u64).min(left);
+            out.push((first, take as u32));
+            left -= take;
+        }
+        self.runs = out;
+    }
+}
+
+/// The largest file FAT32 can describe: the record's size is 32 bits.
+pub const MOST_BYTES: u64 = u32::MAX as u64;
+
+impl Fat {
+    /// The record a path names, and where it is. None for the root,
+    /// which has no record, and for `.` and `..`, which are records of
+    /// the directory they sit in rather than of a file.
+    pub fn locate(&self, dev: &mut (impl Blocks + ?Sized), path: &str) -> Option<(Place, Entry)> {
+        let (dir, leaf) = self.split_parent(dev, path)?;
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return None;
+        }
+        let d = self.load(dev, dir, false)?;
+        let recs = records(&d);
+        let r = find(&recs, leaf)?;
+        Some((Place { dir, short: r.short, slot: r.at }, self.entry(r)))
+    }
+
+    /// The disk sector holding the record in `slot` of a directory, and
+    /// the record's offset in it, if that record carries this short name.
+    fn record_in(&self, dev: &mut (impl Blocks + ?Sized), dir: u32, slot: usize,
+                 short: &[u8; 11]) -> Option<(u64, usize, [u8; 512])> {
+        let cb = self.cluster_bytes();
+        let byte = slot.checked_mul(32)?;
+        let mut c = dir;
+        for _ in 0..byte / cb {
+            c = self.next(dev, c)?;
+        }
+        if !self.valid(c) {
+            return None;
+        }
+        let within = byte % cb;
+        let per = self.bytes_per_sector as usize;
+        let lba = self.cluster_lba(c) + (within / per) as u64;
+        let mut s = [0u8; 512];
+        if !dev.read(lba, &mut s) {
+            return None;
+        }
+        let at = within % per;
+        let live = s[at] != 0 && s[at] != 0xE5 && s[at + 11] & 0x3F != LONG && s[at + 11] & 0x18 == 0;
+        (live && s[at..at + 11] == short[..]).then_some((lba, at, s))
+    }
+
+    /// The record for a place: where it was last seen, or found again by
+    /// its short name if a rename has moved it since.
+    fn record(&self, dev: &mut (impl Blocks + ?Sized), place: &mut Place) -> Option<(u64, usize, [u8; 512])> {
+        if let Some(found) = self.record_in(dev, place.dir, place.slot, &place.short) {
+            return Some(found);
+        }
+        let d = self.load(dev, place.dir, false)?;
+        let r = records(&d).into_iter().find(|r| r.short == place.short && !r.directory())?;
+        place.slot = r.at;
+        self.record_in(dev, place.dir, r.at, &place.short)
+    }
+
+    /// Points a file's record at a chain and gives it a size: one sector
+    /// read and written, wherever in its directory the record is.
+    fn set_record(&self, dev: &mut (impl Blocks + ?Sized), place: &mut Place, first: u32, size: u64) -> bool {
+        let Some((lba, at, mut s)) = self.record(dev, place) else { return false };
+        s[at + 11] |= 0x20; // changed since the last backup
+        s[at + 20..at + 22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+        s[at + 26..at + 28].copy_from_slice(&(first as u16).to_le_bytes());
+        s[at + 28..at + 32].copy_from_slice(&(size as u32).to_le_bytes());
+        dev.write(lba, &s)
+    }
+
+    /// Claims `n` free clusters and chains them to one another, the last
+    /// marked as the end. The table is read a sector at a time while
+    /// looking, and each sector of it that changes is written once per
+    /// copy rather than once per cluster: for a fifty-megabyte file of
+    /// 4 KiB clusters that is about two hundred sector writes instead of
+    /// fifty thousand.
+    fn claim_many(&self, dev: &mut (impl Blocks + ?Sized), n: usize) -> Option<Vec<u32>> {
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        let per = self.bytes_per_sector / 4;
+        let start = self.free_hint();
+        let mut got: Vec<u32> = Vec::with_capacity(n);
+        let mut b = [0u8; 512];
+        let mut held = u64::MAX;
+        // From the hint to the end, then from the start to the hint.
+        for (from, to) in [(start, self.clusters + 2), (2, start)] {
+            let mut c = from;
+            while c < to && got.len() < n {
+                let sector = self.table() + (c / per) as u64;
+                if sector != held {
+                    if !dev.read(sector, &mut b) {
+                        return None;
+                    }
+                    held = sector;
+                }
+                if le32(&b, ((c % per) * 4) as usize) & 0x0FFF_FFFF == 0 {
+                    got.push(c);
+                }
+                c += 1;
+            }
+        }
+        if got.len() < n {
+            return None;
+        }
+        // Each entry to the next, a sector's worth of entries at a time.
+        let mut i = 0;
+        while i < got.len() {
+            let sector = got[i] / per;
+            let mut j = i;
+            while j < got.len() && got[j] / per == sector {
+                j += 1;
+            }
+            for copy in 0..self.copies {
+                if !self.mirrored && copy != self.active {
+                    continue;
+                }
+                let lba = self.fat_start + copy as u64 * self.fat_sectors as u64 + sector as u64;
+                let mut s = [0u8; 512];
+                if !dev.read(lba, &mut s) {
+                    if i > 0 {
+                        self.release(dev, got[0]);
+                    }
+                    return None;
+                }
+                for k in i..j {
+                    let at = ((got[k] % per) * 4) as usize;
+                    let next = if k + 1 < got.len() { got[k + 1] } else { END };
+                    let raw = le32(&s, at);
+                    s[at..at + 4].copy_from_slice(&((raw & 0xF000_0000) | (next & 0x0FFF_FFFF)).to_le_bytes());
+                }
+                if !dev.write(lba, &s) {
+                    if i > 0 {
+                        self.release(dev, got[0]);
+                    }
+                    return None;
+                }
+            }
+            for _ in i..j {
+                self.count(true, false);
+            }
+            i = j;
+        }
+        self.hint.store(*got.last().unwrap_or(&2), Ordering::Relaxed);
+        self.fsinfo_stale.store(true, Ordering::Relaxed);
+        Some(got)
+    }
+
+    /// Makes the chain at least `want` clusters long.
+    fn grow_chain(&self, dev: &mut (impl Blocks + ?Sized), body: &mut Body, want: u64) -> bool {
+        let have = body.clusters();
+        if want <= have {
+            return true;
+        }
+        let Some(more) = self.claim_many(dev, (want - have) as usize) else { return false };
+        match body.last() {
+            Some(last) => {
+                if !self.set_entry(dev, last, more[0]) {
+                    self.release(dev, more[0]);
+                    return false;
+                }
+            }
+            None => body.first = more[0],
+        }
+        for c in more {
+            body.push(c);
+        }
+        true
+    }
+
+    /// Cuts the chain to its first `keep` clusters and frees the rest -
+    /// the record must already say no more than `keep` clusters' worth.
+    fn cut_chain(&self, dev: &mut (impl Blocks + ?Sized), body: &mut Body, keep: u64) -> bool {
+        if keep >= body.clusters() {
+            return true;
+        }
+        let Some(after) = body.cluster(keep) else { return true };
+        if keep == 0 {
+            body.first = 0;
+        } else {
+            let Some(last) = body.cluster(keep - 1) else { return false };
+            if !self.set_entry(dev, last, END) {
+                return false;
+            }
+        }
+        self.release(dev, after);
+        body.cut(keep);
+        true
+    }
+
+    /// Writes `data` at byte `offset` of a file through its runs, which
+    /// must already reach that far. A sector only partly covered is read
+    /// first if any of it is still the file's (`valid` is how much of the
+    /// file holds real bytes), so what is around the new bytes survives;
+    /// sectors covered whole go out as one command per run.
+    fn write_range(&self, dev: &mut (impl Blocks + ?Sized), runs: &[(u32, u32)], offset: u64,
+                   data: &[u8], valid: u64) -> bool {
+        let cluster = self.cluster_bytes() as u64;
+        let per = self.bytes_per_sector as u64;
+        let mut done = 0usize;
+        let mut run_start = 0u64;
+        for &(first, count) in runs {
+            if done == data.len() {
+                break;
+            }
+            let run_len = count as u64 * cluster;
+            let at = offset + done as u64;
+            if at >= run_start + run_len {
+                run_start += run_len;
+                continue;
+            }
+            let within = at - run_start;
+            let n = ((run_len - within) as usize).min(data.len() - done);
+            let mut lba = self.cluster_lba(first) + within / per;
+            let mut piece = &data[done..done + n];
+            // Where in the file the sector at `lba` begins.
+            let mut sector_at = at - within % per;
+            let mut skip = (within % per) as usize;
+            while !piece.is_empty() {
+                if skip == 0 && piece.len() >= per as usize {
+                    // Whole sectors, as many as there are in one go.
+                    let whole = piece.len() / per as usize * per as usize;
+                    if !dev.write_many(lba, &piece[..whole]) {
+                        return false;
+                    }
+                    lba += (whole as u64) / per;
+                    sector_at += whole as u64;
+                    piece = &piece[whole..];
+                    continue;
+                }
+                // Part of one sector.
+                let take = (per as usize - skip).min(piece.len());
+                let mut s = [0u8; 512];
+                if sector_at < valid && !dev.read(lba, &mut s) {
+                    return false;
+                }
+                s[skip..skip + take].copy_from_slice(&piece[..take]);
+                if !dev.write(lba, &s) {
+                    return false;
+                }
+                piece = &piece[take..];
+                lba += 1;
+                sector_at += per;
+                skip = 0;
+            }
+            done += n;
+            run_start += run_len;
+        }
+        done == data.len()
+    }
+
+    /// Zeroes bytes `from..to` of a file. The clusters a file grows into
+    /// hold whatever was there before, and the gap between the old end
+    /// and a write past it must read as zeroes - on Windows it does.
+    fn zero_range(&self, dev: &mut (impl Blocks + ?Sized), runs: &[(u32, u32)], from: u64, to: u64,
+                  valid: u64) -> bool {
+        const PIECE: usize = 64 * 1024;
+        let zeroes = alloc::vec![0u8; PIECE.min((to - from) as usize)];
+        let mut at = from;
+        while at < to {
+            let n = ((to - at) as usize).min(PIECE);
+            if !self.write_range(dev, runs, at, &zeroes[..n], valid) {
+                return false;
+            }
+            at += n as u64;
+        }
+        true
+    }
+
+    /// Writes `data` at `offset` in the file at `place`, growing it if
+    /// the write ends past its end, and zero-filling between the old end
+    /// and `offset` if it starts past it. Only the clusters the bytes
+    /// land in are written, plus the record when the size or the first
+    /// cluster changed. `body` is the caller's picture of the file and is
+    /// kept up to date.
+    pub fn write_at(&self, dev: &mut (impl Blocks + ?Sized), place: &mut Place, body: &mut Body,
+                    offset: u64, data: &[u8]) -> bool {
+        let done = self.write_at_inner(dev, place, body, offset, data);
+        self.sync_fsinfo(dev);
+        done
+    }
+
+    fn write_at_inner(&self, dev: &mut (impl Blocks + ?Sized), place: &mut Place, body: &mut Body,
+                      offset: u64, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let Some(end) = offset.checked_add(data.len() as u64) else { return false };
+        if end > MOST_BYTES {
+            return false;
+        }
+        let cluster = self.cluster_bytes() as u64;
+        let (old_first, old_size, old_clusters) = (body.first, body.size, body.clusters());
+        let new_size = end.max(old_size);
+        if !self.grow_chain(dev, body, new_size.div_ceil(cluster)) {
+            return false;
+        }
+        let written = (offset <= old_size || self.zero_range(dev, &body.runs, old_size, offset, old_size))
+            && self.write_range(dev, &body.runs, offset, data, old_size.max(offset))
+            && ((new_size == old_size && body.first == old_first)
+                || self.set_record(dev, place, body.first, new_size));
+        if !written {
+            // Whatever was claimed for this write goes back; the record
+            // never learned of it.
+            self.cut_chain(dev, body, old_clusters);
+            body.first = old_first;
+            return false;
+        }
+        body.size = new_size;
+        true
+    }
+
+    /// Makes a file `len` bytes long: zeroes on the end if it grows,
+    /// clusters freed if it shrinks. What `SetEndOfFile` asks for.
+    pub fn set_len(&self, dev: &mut (impl Blocks + ?Sized), place: &mut Place, body: &mut Body, len: u64) -> bool {
+        let done = self.set_len_inner(dev, place, body, len);
+        self.sync_fsinfo(dev);
+        done
+    }
+
+    fn set_len_inner(&self, dev: &mut (impl Blocks + ?Sized), place: &mut Place, body: &mut Body, len: u64) -> bool {
+        if len > MOST_BYTES {
+            return false;
+        }
+        let cluster = self.cluster_bytes() as u64;
+        let keep = len.div_ceil(cluster);
+        if len == body.size {
+            return true;
+        }
+        if len > body.size {
+            let (old_first, old_clusters) = (body.first, body.clusters());
+            if !self.grow_chain(dev, body, keep)
+                || !self.zero_range(dev, &body.runs, body.size, len, body.size)
+                || !self.set_record(dev, place, body.first, len)
+            {
+                self.cut_chain(dev, body, old_clusters);
+                body.first = old_first;
+                return false;
+            }
+            body.size = len;
+            return true;
+        }
+        // Shorter: the record first, then the clusters it no longer
+        // claims. An empty file has no chain at all, as `create` makes
+        // one: first cluster zero.
+        let first = if keep == 0 { 0 } else { body.first };
+        if !self.set_record(dev, place, first, len) {
+            return false;
+        }
+        body.size = len;
+        self.cut_chain(dev, body, keep)
     }
 }
 

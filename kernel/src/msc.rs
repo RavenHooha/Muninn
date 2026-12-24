@@ -30,6 +30,10 @@ const SCSI_INQUIRY: u8 = 0x12;
 const SCSI_READ_CAPACITY_10: u8 = 0x25;
 const SCSI_READ_10: u8 = 0x28;
 const SCSI_WRITE_10: u8 = 0x2A;
+/// Puts whatever the device holds in its write cache onto the medium.
+const SCSI_SYNCHRONIZE_CACHE_10: u8 = 0x35;
+/// The sense key a device answers a command it does not have with.
+const SENSE_ILLEGAL_REQUEST: u8 = 0x05;
 
 /// A disk on the USB bus.
 pub struct Storage {
@@ -52,6 +56,9 @@ pub struct Storage {
     pub block_size: u32,
     pub vendor: [u8; 8],
     pub product: [u8; 16],
+    /// Whether the device has said it has no SYNCHRONIZE CACHE, so it is
+    /// not asked again on every flush.
+    no_sync: bool,
 }
 
 impl Storage {
@@ -95,6 +102,7 @@ impl Storage {
             block_size: 0,
             vendor: [b' '; 8],
             product: [b' '; 16],
+            no_sync: false,
         };
 
         // Which logical unit. A stick has one; a card reader has four
@@ -269,6 +277,42 @@ impl Storage {
         }
     }
 
+    /// The sense key of the last command that failed - asking is also
+    /// what lets the device move on - or None if it would not say.
+    fn sense_key(&mut self, c: &mut Xhci) -> Option<u8> {
+        let cmd = [SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0];
+        let n = self.transact(c, &cmd, 18, true)?;
+        if n < 3 {
+            return None;
+        }
+        Some(unsafe { core::ptr::read_volatile(self.data.as_ptr::<u8>().add(2)) } & 0x0F)
+    }
+
+    /// Tells the device to put everything written so far on the medium,
+    /// all of it (block zero, count zero, is the whole device).
+    ///
+    /// A device that answers "illegal request" has no such command, and
+    /// in SCSI terms that means no volatile cache to lose: many sticks
+    /// write straight through, and refusing the command is how they say
+    /// so. That is taken as done, once, and said in the log. Any other
+    /// failure is a flush that did not happen and is reported as one.
+    pub fn synchronize(&mut self, c: &mut Xhci) -> bool {
+        if self.no_sync {
+            return true;
+        }
+        let cmd = [SCSI_SYNCHRONIZE_CACHE_10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        if self.transact(c, &cmd, 0, true).is_some() {
+            return true;
+        }
+        if self.sense_key(c) == Some(SENSE_ILLEGAL_REQUEST) {
+            self.no_sync = true;
+            crate::serial_println!("  usb disk {}: no SYNCHRONIZE CACHE - it writes through, nothing to flush",
+                                   self.name());
+            return true;
+        }
+        false
+    }
+
     /// How many blocks fit in the data page.
     pub fn per_transfer(&self) -> u16 {
         (self.data_len / self.block_size.max(512)) as u16
@@ -355,6 +399,37 @@ impl crate::fat::Blocks for UsbDisk<'_> {
 
     fn block_size(&self) -> u32 {
         self.s.block_size.max(512)
+    }
+
+    /// As many blocks as the transfer buffer holds, per command. It was
+    /// a command per block, by way of the trait's default - sixteen
+    /// commands for each 8 KiB a program wrote.
+    fn write_many(&mut self, lba: u64, from: &[u8]) -> bool {
+        let bs = self.s.block_size.max(512) as usize;
+        if from.len() % bs != 0 {
+            // Not whole blocks of this device: a block at a time, each
+            // read, changed and written by `write`.
+            for (i, chunk) in from.chunks(512).enumerate() {
+                if !self.write(lba + i as u64, chunk) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let per = self.s.per_transfer().max(1) as usize * bs;
+        let mut lba = lba;
+        for chunk in from.chunks(per) {
+            if !self.s.write_blocks(self.c, lba, chunk) {
+                return false;
+            }
+            lba += (chunk.len() / bs) as u64;
+        }
+        true
+    }
+
+    /// The device's write cache, onto the medium.
+    fn flush(&mut self) -> bool {
+        self.s.synchronize(self.c)
     }
 
     /// As many blocks as the transfer buffer holds, per command.

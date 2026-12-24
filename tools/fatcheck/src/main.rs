@@ -8,6 +8,7 @@
 //!     cargo test -p fatcheck                       the unit tests and the scenario, in memory
 //!     cargo run -p fatcheck -- format IMG [MiB] [sectors-per-cluster]
 //!     cargo run -p fatcheck -- scenario IMG        long names made, renamed and deleted on IMG
+//!     cargo run -p fatcheck -- inplace IMG         files written at offsets, grown and cut where they lie
 //!     cargo run -p fatcheck -- poke IMG            changes inside an image mtools made (see below)
 //!     cargo run -p fatcheck -- list IMG            every file, recursively: long name, alias, size
 //!
@@ -422,6 +423,141 @@ fn scenario(fs: &Fat, dev: &mut Image) -> Result<(), String> {
     Ok(())
 }
 
+/// A small xorshift, so a run is the same every time.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+}
+
+/// Files changed where they lie - written at offsets inside and past
+/// their ends, grown and cut with `set_len`, appended to - with every
+/// file read back after every change and compared with a copy kept in
+/// memory. Three files are changed in turn so their chains interleave,
+/// which is what puts a write across a break in a chain. Afterwards the
+/// free count must agree with the table, and removing everything must
+/// give back every cluster that was taken.
+fn inplace(fs: &Fat, dev: &mut Image) -> Result<(), String> {
+    let free0 = free_by_table(fs, dev);
+    let cb = fs.cluster_bytes() as u64;
+    let names = ["In place one.bin", "IN2.BIN", "a third, in place.log"];
+    let mut model: Vec<Vec<u8>> = vec![Vec::new(); names.len()];
+    for n in names {
+        ensure!(fs.create(dev, n, b"").is_some(), "create {n}");
+    }
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut fill = 1u8;
+    for step in 0..400 {
+        let i = rng.below(names.len() as u64) as usize;
+        let (mut place, e) = fs.locate(dev, names[i]).ok_or(format!("step {step}: locate {}", names[i]))?;
+        let mut body = fat::Body::of(fs, dev, &e);
+        ensure!(body.size == model[i].len() as u64, "step {step}: size {} vs {}", body.size, model[i].len());
+        let size = model[i].len() as u64;
+        match rng.below(10) {
+            // A write somewhere in or just past the file, of any length
+            // from a byte to a few clusters.
+            0..=4 => {
+                let at = rng.below(size + 3 * cb);
+                let len = 1 + rng.below(4 * cb) as usize;
+                fill = fill.wrapping_add(1).max(1);
+                let data: Vec<u8> = (0..len).map(|k| fill ^ (k as u8)).collect();
+                ensure!(fs.write_at(dev, &mut place, &mut body, at, &data), "step {step}: write {len} at {at}");
+                let end = at as usize + len;
+                if model[i].len() < end {
+                    model[i].resize(end, 0);
+                }
+                model[i][at as usize..end].copy_from_slice(&data);
+            }
+            // Appended to, the way a log is.
+            5 | 6 => {
+                let len = 1 + rng.below(300) as usize;
+                let data: Vec<u8> = (0..len).map(|k| b'a' + (k % 26) as u8).collect();
+                ensure!(fs.write_at(dev, &mut place, &mut body, size, &data), "step {step}: append");
+                model[i].extend_from_slice(&data);
+            }
+            // Cut: to nothing now and then, otherwise anywhere.
+            7 => {
+                let len = if rng.below(4) == 0 { 0 } else { rng.below(size + 1) };
+                ensure!(fs.set_len(dev, &mut place, &mut body, len), "step {step}: shrink to {len}");
+                model[i].truncate(len as usize);
+            }
+            // Grown with zeroes.
+            _ => {
+                let len = size + rng.below(5 * cb);
+                ensure!(fs.set_len(dev, &mut place, &mut body, len), "step {step}: grow to {len}");
+                model[i].resize(len as usize, 0);
+            }
+        }
+        ensure!(body.size == model[i].len() as u64, "step {step}: the body says {} bytes, the model {}",
+                body.size, model[i].len());
+        let e = fs.walk(dev, names[i]).ok_or("walk")?;
+        ensure!(e.size as usize == model[i].len(), "step {step}: the record says {}, the model {}",
+                e.size, model[i].len());
+        ensure!(e.size != 0 || e.cluster == 0, "step {step}: an empty file kept a chain");
+        let got = fs.read_file(dev, &e);
+        ensure!(got == model[i], "step {step}: {} differs from the model", names[i]);
+        // The chain is exactly as long as the size needs: fsck.fat calls
+        // anything else an error.
+        let runs = fs.extents(dev, e.cluster, u64::MAX);
+        let chain: u64 = runs.iter().map(|&(_, n)| n as u64).sum();
+        ensure!(chain == (e.size as u64).div_ceil(cb), "step {step}: a chain of {chain} clusters for {} bytes",
+                e.size);
+    }
+    // A short append through the old entry point lands in place too.
+    ensure!(fs.append(dev, names[2], b"one more line\n"), "append");
+    model[2].extend_from_slice(b"one more line\n");
+    let e = fs.walk(dev, names[2]).ok_or("walk")?;
+    ensure!(fs.read_file(dev, &e) == model[2], "append contents");
+    ensure!(free_by_fsinfo(fs, dev) == free_by_table(fs, dev), "FSInfo says {} free, the table {}",
+            free_by_fsinfo(fs, dev), free_by_table(fs, dev));
+    // A file grown to ten megabytes and written in 64 KiB pieces at
+    // shuffled offsets, then cut and read back.
+    let big = "Written at random offsets.bin";
+    ensure!(fs.create(dev, big, b"").is_some(), "create big");
+    let (mut place, e) = fs.locate(dev, big).ok_or("locate big")?;
+    let mut body = fat::Body::of(fs, dev, &e);
+    const PIECE: usize = 64 * 1024;
+    const PIECES: usize = 160;
+    ensure!(fs.set_len(dev, &mut place, &mut body, (PIECE * PIECES) as u64), "grow big");
+    let mut order: Vec<usize> = (0..PIECES).collect();
+    for k in (1..PIECES).rev() {
+        order.swap(k, rng.below(k as u64 + 1) as usize);
+    }
+    let mut want = vec![0u8; PIECE * PIECES];
+    for &k in &order {
+        let piece: Vec<u8> = (0..PIECE).map(|j| (rng.next() as u8) ^ (j as u8)).collect();
+        ensure!(fs.write_at(dev, &mut place, &mut body, (k * PIECE) as u64, &piece), "big piece {k}");
+        want[k * PIECE..(k + 1) * PIECE].copy_from_slice(&piece);
+    }
+    let e = fs.walk(dev, big).ok_or("walk big")?;
+    ensure!(fs.read_file(dev, &e) == want, "big contents");
+    ensure!(fs.set_len(dev, &mut place, &mut body, 3 * PIECE as u64 + 5), "cut big");
+    let e = fs.walk(dev, big).ok_or("walk big")?;
+    ensure!(fs.read_file(dev, &e) == want[..3 * PIECE + 5], "big after the cut");
+    // Everything left in place for fsck.fat to look at, apart from a
+    // count: remove copies of it all and every cluster comes back.
+    let free1 = free_by_table(fs, dev);
+    ensure!(free_by_fsinfo(fs, dev) == free1, "FSInfo agrees after the big file");
+    for n in names.iter().chain([big].iter()) {
+        let e = fs.walk(dev, n).ok_or("walk")?;
+        let bytes = fs.read_file(dev, &e);
+        let copy = format!("copy of {n}");
+        ensure!(fs.create(dev, &copy, &bytes).is_some(), "copy {n}");
+        ensure!(fs.remove(dev, &copy), "remove copy {n}");
+    }
+    ensure!(free_by_table(fs, dev) == free1, "copies made and removed leaked clusters");
+    ensure!(free1 < free0, "the files should still be there");
+    Ok(())
+}
+
 /// Changes made inside a directory somebody else's tools made: the
 /// image `tools/fatcheck` is pointed at with `poke` is one mtools wrote.
 fn poke(fs: &Fat, dev: &mut Image) -> Result<(), String> {
@@ -473,7 +609,7 @@ fn list_all(fs: &Fat, dev: &mut Image, path: &str, out: &mut Vec<String>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "fatcheck format IMG [MiB] [spc] | scenario IMG | poke IMG | list IMG";
+    let usage = "fatcheck format IMG [MiB] [spc] | scenario IMG | inplace IMG | poke IMG | list IMG";
     let mode = args.get(1).map(String::as_str).unwrap_or("");
     let path = args.get(2).expect(usage);
     match mode {
@@ -482,11 +618,15 @@ fn main() {
             let spc = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
             std::fs::write(path, format(mib, spc, "MUNINN")).expect("write image");
         }
-        "scenario" | "poke" | "list" => {
+        "scenario" | "inplace" | "poke" | "list" => {
             let mut dev = Image { bytes: std::fs::read(path).expect("read image"), writes: 0 };
             let fs = Fat::mount(&mut dev).expect("not a FAT32 volume this driver mounts");
             if mode != "list" {
-                let run = if mode == "scenario" { scenario(&fs, &mut dev) } else { poke(&fs, &mut dev) };
+                let run = match mode {
+                    "scenario" => scenario(&fs, &mut dev),
+                    "inplace" => inplace(&fs, &mut dev),
+                    _ => poke(&fs, &mut dev),
+                };
                 match run {
                     Ok(()) => println!("{mode}: ok ({} sector writes)", dev.writes),
                     Err(why) => {
@@ -579,6 +719,18 @@ mod tests {
     fn scenario_small_clusters() {
         let (fs, mut dev) = fresh(1);
         scenario(&fs, &mut dev).unwrap();
+    }
+
+    #[test]
+    fn in_place_small_clusters() {
+        let (fs, mut dev) = fresh(1);
+        inplace(&fs, &mut dev).unwrap();
+    }
+
+    #[test]
+    fn in_place_4k_clusters() {
+        let (fs, mut dev) = fresh(8);
+        inplace(&fs, &mut dev).unwrap();
     }
 
     #[test]

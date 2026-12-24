@@ -2348,6 +2348,8 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn ExitProcess(code: u32) -> !;
+    fn GetLastError() -> u32;
+    fn OutputDebugStringA(text: *const u8);
 }
 
 const STD_INPUT: u32 = -10i32 as u32;
@@ -2577,6 +2579,63 @@ unsafe fn widen_name(name: *const u8, into: &mut [u16; 260]) -> bool {
     }
 }
 
+/// The C error for a Win32 one, for the opens: the reasons a program
+/// reports differently.
+fn errno_for(win32: u32) -> i32 {
+    const EACCES: i32 = 13;
+    const EEXIST: i32 = 17;
+    const ENOSPC: i32 = 28;
+    const EROFS: i32 = 30;
+    const EINVAL: i32 = 22;
+    match win32 {
+        5 | 32 => EACCES,
+        19 => EROFS,
+        80 | 183 => EEXIST,
+        87 | 123 => EINVAL,
+        112 => ENOSPC,
+        _ => ENOENT,
+    }
+}
+
+/// One line in the boot log for an open that failed: which call, the
+/// mode, and the Win32 error underneath - kernel32 has already logged
+/// the name and what was asked of the file.
+unsafe fn say_failed(call: &[u8], mode: *const u8, why: u32) {
+    let mut line = [0u8; 96];
+    let mut n = 0;
+    let mut put = |b: &[u8], n: &mut usize| {
+        for &c in b {
+            if *n < line.len() - 1 {
+                line[*n] = c;
+                *n += 1;
+            }
+        }
+    };
+    put(b"msvcrt: ", &mut n);
+    put(call, &mut n);
+    put(b" mode \"", &mut n);
+    let mut m = 0;
+    while m < 8 && unsafe { *mode.add(m) } != 0 {
+        put(&[unsafe { *mode.add(m) }], &mut n);
+        m += 1;
+    }
+    put(b"\" failed, error ", &mut n);
+    let mut digits = [0u8; 10];
+    let mut k = digits.len();
+    let mut v = why;
+    loop {
+        k -= 1;
+        digits[k] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    put(&digits[k..], &mut n);
+    line[n] = 0;
+    unsafe { OutputDebugStringA(line.as_ptr()) };
+}
+
 /// `fopen` once the name is wide, which is where `_wfopen` joins it -
 /// a wide name goes to `CreateFileW` as it is rather than being narrowed
 /// only to be widened again.
@@ -2584,33 +2643,42 @@ unsafe fn open_stream(wide: *const u16, mode: *const u8) -> *mut FileHandle {
     unsafe {
         let wants_write = !strpbrk(mode, b"wa+\0".as_ptr()).is_null();
         let appending = !strchr(mode, b'a' as i32).is_null();
+        let truncating = !strchr(mode, b'w' as i32).is_null();
+        let plus = !strchr(mode, b'+' as i32).is_null();
         let Some(f) = free_slot() else {
             return failed(ENOMEM, core::ptr::null_mut());
         };
         const GENERIC_READ: u32 = 0x8000_0000;
         const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_APPEND_DATA: u32 = 0x4;
         const CREATE_ALWAYS: u32 = 2;
         const OPEN_EXISTING: u32 = 3;
         const OPEN_ALWAYS: u32 = 4;
-        let handle = CreateFileW(
-            wide,
-            if wants_write { GENERIC_READ | GENERIC_WRITE } else { GENERIC_READ },
-            1,
-            core::ptr::null_mut(),
-            if appending {
-                OPEN_ALWAYS
-            } else if wants_write {
-                CREATE_ALWAYS
-            } else {
-                OPEN_EXISTING
-            },
-            0,
-            core::ptr::null_mut(),
-        );
+        // `"a"` writes only ever at the end, wherever the stream has been
+        // moved to: a handle that may only append, which the kernel keeps
+        // at the end on every write. `"r+"` reads and writes a file that
+        // must be there - it used to empty it, as `"w"` does.
+        let access = if appending {
+            FILE_APPEND_DATA | if plus { GENERIC_READ } else { 0 }
+        } else if wants_write {
+            GENERIC_READ | GENERIC_WRITE
+        } else {
+            GENERIC_READ
+        };
+        let disposition = if appending {
+            OPEN_ALWAYS
+        } else if truncating {
+            CREATE_ALWAYS
+        } else {
+            OPEN_EXISTING
+        };
+        // Shared for reading and writing, which is what the Microsoft
+        // runtime's `fopen` asks for (_SH_DENYNO).
+        let handle = CreateFileW(wide, access, 3, core::ptr::null_mut(), disposition, 0, core::ptr::null_mut());
         if handle as isize == -1 || handle.is_null() {
-            // The only reason a file does not open here, and the one a
-            // program reports.
-            return failed(ENOENT, core::ptr::null_mut());
+            let why = GetLastError();
+            say_failed(b"fopen", mode, why);
+            return failed(errno_for(why), core::ptr::null_mut());
         }
         let d = descriptor_for(handle);
         if d < 0 {
@@ -2693,8 +2761,21 @@ pub unsafe extern "C" fn fwrite(from: *const u8, size: usize, count: usize, f: *
         // Locked for the whole call, so one `fwrite` is not interleaved
         // byte by byte with another thread's.
         ucrt::_lock_file(f);
-        for i in 0..size * count {
-            file_write_byte(f, *from.add(i));
+        let total = size * count;
+        if (*f).flag & (FLAG_CONSOLE | FLAG_WRITE) == FLAG_WRITE && total <= u32::MAX as usize {
+            // A file in one write rather than a write a byte: each write
+            // is a trip to the disk now that a write lands where it is
+            // aimed, and a byte at a time was one per byte.
+            let mut written = 0u32;
+            if WriteFile(stream_handle(f), from, total as u32, &mut written, core::ptr::null_mut()) == 0
+                || written as usize != total
+            {
+                (*f).flag |= FLAG_ERROR;
+            }
+        } else {
+            for i in 0..total {
+                file_write_byte(f, *from.add(i));
+            }
         }
         ucrt::_unlock_file(f);
         if (*f).flag & FLAG_ERROR != 0 { 0 } else { count }
@@ -3174,9 +3255,13 @@ pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
         const OPEN_EXISTING: u32 = 3;
         const OPEN_ALWAYS: u32 = 4;
 
+        // With O_APPEND every write goes to the end: a handle that may
+        // only append, which the kernel keeps at the end on each write.
+        const FILE_APPEND_DATA: u32 = 0x4;
+        let write_access = if flags & O_APPEND != 0 { FILE_APPEND_DATA } else { GENERIC_WRITE };
         let access = match flags & 3 {
-            O_WRONLY => GENERIC_WRITE,
-            O_RDWR => GENERIC_READ | GENERIC_WRITE,
+            O_WRONLY => write_access,
+            O_RDWR => GENERIC_READ | write_access,
             _ => GENERIC_READ,
         };
         let disposition = if flags & O_CREAT != 0 {
@@ -3189,17 +3274,18 @@ pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
             return failed(ENAMETOOLONG, -1);
         }
         let handle = CreateFileW(
-            wide.as_ptr(), access, 1, core::ptr::null_mut(),
+            wide.as_ptr(), access, 3, core::ptr::null_mut(),
             disposition, 0, core::ptr::null_mut(),
         );
         if handle.is_null() || handle as isize == -1 {
-            return failed(ENOENT, -1);
+            let why = GetLastError();
+            say_failed(b"_open", b"\0".as_ptr(), why);
+            return failed(errno_for(why), -1);
         }
         let d = descriptor_for(handle);
         if d >= 0 && flags & O_APPEND != 0 {
-            // Positioned at the end, which is what the flag means on
-            // open; keeping it there on every write needs a per-write
-            // seek this does not do.
+            // Positioned at the end too, which is what the flag means on
+            // open.
             const FILE_END: u32 = 2;
             SetFilePointerEx(handle, 0, core::ptr::null_mut(), FILE_END);
         }

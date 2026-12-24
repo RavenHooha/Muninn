@@ -1786,6 +1786,9 @@ pub unsafe fn release(
     crate::gpu::close_all(process.id);
     crate::window::close_all(process.id);
     crate::socket::close_all(process.id);
+    // Its files: a handle left open for writing and sharing nothing
+    // would otherwise keep the file from being opened by anybody again.
+    crate::vfs::close_all(process.id);
     let standard = [process.std_in, process.std_out, process.std_err];
     for handle in crate::process::pipes_held(&process.descriptors.lock(), &standard) {
         if let Some(h) = crate::syscall::pipe_slot(handle) {
@@ -3471,6 +3474,14 @@ unsafe fn spawn_process_on(
     }
     for region in inherited.iter().filter(|r| **r != 0) {
         crate::shm::hold(*region);
+    }
+    // And the files among them: a file handle is an entry in its
+    // holder's own table, so the child is given entries of its own at
+    // the same numbers, which hold the files open for it after the
+    // parent has gone.
+    if let Some(parent) = crate::process::current() {
+        let named: alloc::vec::Vec<u64> = descriptors.iter().chain(standard.iter()).copied().collect();
+        crate::vfs::inherit(parent.id, unsafe { (*(process as *mut crate::process::Process)).id }, &named);
     }
 
     unsafe {

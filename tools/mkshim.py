@@ -192,6 +192,8 @@ WANTED = [
     "Thread32Next", "AttachConsole", "DebugBreak", "DecodePointer", "GetErrorMode", "GetStartupInfoA",
     "FreeLibraryAndExitThread", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList", "CreateProcessW", "CopyFileW",
     "ReplaceFileW", "SetFileAttributesW", "CancelIo", "CancelIoEx", "RtlCaptureStackBackTrace", "OpenEventW",
+    # What GameAssembly.dll asks of the file layer.
+    "CopyFileExW", "CopyFile2", "GetLongPathNameW", "DeleteVolumeMountPointW",
     "OpenSemaphoreW", "CreateMutexExW", "OpenMutexW", "CreateWaitableTimerExW", "CreateWaitableTimerW", "CreateWaitableTimerA",
     "SetWaitableTimer", "CancelWaitableTimer",
 ]

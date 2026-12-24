@@ -978,16 +978,28 @@ unsafe fn written_file(c: &mut Checks) {
         }
         c.that("a 3 MiB file to map", wrote, seen().d(TEST_SIZE).s(" bytes written"));
 
-        // Read-write, then the file closed before anything is mapped -
-        // which Windows allows: the mapping holds what it shows.
+        // A mapping that could write, of a file opened only to read:
+        // Windows refuses it with ERROR_ACCESS_DENIED.
         let f = CreateFileA(TEST_FILE.as_ptr(), GENERIC_READ, 1, core::ptr::null_mut(), OPEN_EXISTING, 0,
                             core::ptr::null_mut());
+        let refused_rw = CreateFileMappingA(f, core::ptr::null_mut(), PAGE_READWRITE, 0, 0, core::ptr::null());
+        let refused = GetLastError();
+        CloseHandle(f);
+        c.that("a writable mapping of a file opened to read is refused", refused_rw.is_null() && refused == 5,
+               seen().x(refused_rw as u64).s(", error ").d(refused as u64));
+        // Read-write, then the file closed before anything is mapped -
+        // which Windows allows: the mapping holds what it shows, and a
+        // writable view of it writes back (FILETEST checks the bytes).
+        let f = CreateFileA(TEST_FILE.as_ptr(), GENERIC_READ | GENERIC_WRITE, 1, core::ptr::null_mut(),
+                            OPEN_EXISTING, 0, core::ptr::null_mut());
         let rw = CreateFileMappingA(f, core::ptr::null_mut(), PAGE_READWRITE, 0, 0, core::ptr::null());
         CloseHandle(f);
         let writing = MapViewOfFile(rw, FILE_MAP_WRITE, 0, 0, 0);
-        let refused = GetLastError();
-        c.that("a writable view of a file is refused, not silently lost", writing.is_null() && refused == 50,
-               seen().x(writing as u64).s(", error ").d(refused as u64));
+        c.that("a writable view of a file whose handle was closed", !writing.is_null(),
+               seen().x(writing as u64).s(", error ").d(GetLastError() as u64));
+        if !writing.is_null() {
+            UnmapViewOfFile(writing as *const c_void);
+        }
         let after_close = MapViewOfFile(rw, FILE_MAP_READ, 0, 0, 0) as *const u8;
         let mut h = FNV;
         if !after_close.is_null() {

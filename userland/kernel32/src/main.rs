@@ -92,7 +92,6 @@ const SYS_STAT: u64 = 14;
 const SYS_REMOVE: u64 = 15;
 const SYS_MKDIR: u64 = 16;
 const SYS_RENAME: u64 = 17;
-const SYS_APPEND: u64 = 18;
 /// About a path: attributes, size and times, or whether it can be
 /// changed. See the kernel's `SYS_FILEINFO`.
 pub const SYS_FILEINFO: u64 = 74;
@@ -312,16 +311,43 @@ pub extern "win64" fn WriteConsoleW(
 /// WriteFile. The status is NTSTATUS, where zero is success.
 #[unsafe(no_mangle)]
 pub extern "win64" fn NtWriteFile(
-    _file: Handle,
+    file: Handle,
     _event: Handle,
     _apc: *mut c_void,
     _apc_context: *mut c_void,
     status_block: *mut u64,
     buffer: *const u8,
     length: u32,
-    _offset: *mut u64,
+    offset: *mut u64,
     _key: *mut u32,
 ) -> i32 {
+    // A file is written as a file - it went to the console, whatever the
+    // handle - at the offset if one is given: all ones is the end of the
+    // file (FILE_WRITE_TO_END_OF_FILE), all ones but one the handle's
+    // position (FILE_USE_FILE_POINTER_POSITION).
+    if is_file(file) {
+        let at = if offset.is_null() { AT_POSITION } else { unsafe { *offset } };
+        let at = match at {
+            u64::MAX => AT_END,
+            v if v == u64::MAX - 1 => AT_POSITION,
+            v => v,
+        };
+        let n = write_all(file, buffer, length as u64, at);
+        let status: u32 = match refusal(n) {
+            None => 0,
+            Some(5) => 0xC000_0022,   // STATUS_ACCESS_DENIED
+            Some(112) => 0xC000_007F, // STATUS_DISK_FULL
+            Some(19) => 0xC000_00A2,  // STATUS_MEDIA_WRITE_PROTECTED
+            Some(_) => 0xC000_0008,   // STATUS_INVALID_HANDLE
+        };
+        if !status_block.is_null() {
+            unsafe {
+                *status_block = status as u64;
+                *status_block.add(1) = if status == 0 { n } else { 0 };
+            }
+        }
+        return status as i32;
+    }
     let n = unsafe { call(SYS_WRITE, buffer as u64, length as u64, 0) };
     if !status_block.is_null() {
         unsafe {
@@ -611,16 +637,35 @@ pub extern "win64" fn ReadFile(
     // it done. A pipe or the console has no offsets and ignores them, as
     // on Windows.
     let ov = overlapped as *mut usize;
-    if !ov.is_null() && !is_pipe(handle) && handle as u64 > HANDLE_STDERR {
-        let at = unsafe { wanted_by_unity::offset_of(ov) };
-        unsafe { call(SYS_SEEK, handle as u64, at, 0) };
-    }
-    let n = read_all(handle, buffer, to_read as u64);
-    if n == REFUSED {
+    let n = if !ov.is_null() && is_file(handle) {
+        // At the offset, through the kernel's positional read, which
+        // moves the handle's position past what it read unless the
+        // handle was opened FILE_FLAG_OVERLAPPED - Windows' rule both
+        // ways.
+        read_at_offset(handle, buffer, to_read as u64, unsafe { wanted_by_unity::offset_of(ov) })
+    } else {
+        read_all(handle, buffer, to_read as u64)
+    };
+    if let Some(code) = refusal(n) {
         if !read.is_null() {
             unsafe { *read = 0 };
         }
-        set_error(ERROR_INVALID_PARAMETER);
+        // Opened without read access is said as such; anything else is a
+        // handle that is not an open file - or, for a pipe or the console,
+        // the answer this has always given.
+        let code = match code {
+            0 if is_file(handle) => ERROR_INVALID_HANDLE,
+            0 => ERROR_INVALID_PARAMETER,
+            c => c,
+        };
+        report(false, |l| {
+            use core::fmt::Write;
+            let _ = l.write_str("ReadFile ");
+            l.handle(handle);
+            let _ = write!(l, " ({} bytes{})", to_read, if ov.is_null() { "" } else { ", overlapped" });
+            l.error(code);
+        });
+        set_error(code);
         return 0;
     }
     if !read.is_null() {
@@ -640,6 +685,24 @@ pub extern "win64" fn ReadFile(
     1
 }
 
+/// Reads up to `len` bytes at `offset`, in calls of the kernel's most.
+fn read_at_offset(handle: Handle, buffer: *mut u8, len: u64, offset: u64) -> u64 {
+    const MOST: u64 = 4 * 1024 * 1024;
+    let mut done = 0u64;
+    while done < len {
+        let ask = (len - done).min(MOST);
+        let n = unsafe { call_four(SYS_READ_AT, handle as u64, offset + done, buffer as u64 + done, ask) };
+        if refusal(n).is_some() {
+            return if done == 0 { n } else { done };
+        }
+        done += n;
+        if n < ask {
+            break;
+        }
+    }
+    done
+}
+
 /// Reads up to `len` bytes, in as many calls as the kernel's limit per
 /// call makes it - Windows reads what was asked for unless the file ends
 /// first, and a program asking for eight megabytes and getting four
@@ -654,8 +717,8 @@ fn read_all(handle: Handle, buffer: *mut u8, len: u64) -> u64 {
     while done < len {
         let ask = (len - done).min(MOST);
         let n = unsafe { call(SYS_READ, handle as u64, buffer as u64 + done, ask) };
-        if n == REFUSED {
-            return if done == 0 { REFUSED } else { done };
+        if refusal(n).is_some() {
+            return if done == 0 { n } else { done };
         }
         done += n;
         if n < ask {
@@ -670,13 +733,14 @@ pub extern "win64" fn GetFileSize(handle: Handle, high: *mut u32) -> u32 {
     if !high.is_null() {
         unsafe { *high = 0 };
     }
-    // A file open for writing is a name, and its size is what the
-    // directory says.
-    let n = match size_of_named(handle) {
-        Some(size) => size,
-        None => unsafe { call(SYS_SIZE, handle as u64, 0, 0) },
-    };
+    let n = unsafe { call(SYS_SIZE, handle as u64, 0, 0) };
     if n == REFUSED {
+        report(false, |l| {
+            l.text("GetFileSize ");
+            l.handle(handle);
+            l.error(ERROR_INVALID_HANDLE);
+        });
+        set_error(ERROR_INVALID_HANDLE);
         return u32::MAX;
     }
     if !high.is_null() {
@@ -735,15 +799,18 @@ pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
     if (h as usize) & 0xFF00_0000 == SEARCH_MARK {
         return unsafe { FindClose(handle) };
     }
-    // A file open for writing is a name kernel32 keeps, and the kernel
-    // has never seen its handle - closing it is giving the slot back.
-    if (h as usize) & 0xFF00_0000 == WRITE_HANDLE_MARK {
-        return if forget_name(handle) { 1 } else { 0 };
-    }
     if sync::is_sync_handle(handle) {
         return sync::close(handle);
     }
-    if unsafe { call(SYS_CLOSE, h, 0, 0) } == REFUSED { 0 } else { 1 }
+    if unsafe { call(SYS_CLOSE, h, 0, 0) } == REFUSED {
+        // Not a handle this process holds: Windows says so by name.
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if is_file(handle) {
+        forget_handle_name(handle);
+    }
+    1
 }
 
 /// Rust's standard library reads through this rather than ReadFile,
@@ -799,8 +866,22 @@ pub extern "win64" fn SetFilePointerEx(
     method: u32,
 ) -> i32 {
     let at = unsafe { call(SYS_SEEK, file as u64, distance as u64, method as u64) };
-    if at == REFUSED {
-        set_error(ERROR_INVALID_PARAMETER);
+    if let Some(code) = refusal(at) {
+        // Before the start is ERROR_NEGATIVE_SEEK, which a C runtime
+        // opening a file in text mode counts on: it seeks to one byte
+        // before the end to look for a Ctrl+Z, and an empty file must
+        // answer exactly that or the open fails.
+        let code = if code == 0 { ERROR_INVALID_HANDLE } else { code };
+        if code != 131 {
+            report(false, |l| {
+                use core::fmt::Write;
+                let _ = l.write_str("SetFilePointerEx ");
+                l.handle(file);
+                let _ = write!(l, " distance {} method {}", distance, method);
+                l.error(code);
+            });
+        }
+        set_error(code);
         return 0;
     }
     if !new_position.is_null() {
@@ -886,16 +967,58 @@ pub extern "win64" fn GetFileInformationByHandleEx(
     }
 }
 
-/// Nothing here is writable, and saying so is the point.
+/// The classes that change a file through its handle: deleting it when
+/// the handle closes (FILE_DISPOSITION_INFO, and the Ex form's DELETE
+/// flag), and where it ends (FILE_END_OF_FILE_INFO). How much is
+/// allocated for it is a hint the filesystem has no use for, and is
+/// accepted. Anything else is refused by name - times and attributes
+/// are not kept here yet.
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetFileInformationByHandle(
-    _file: Handle,
-    _class: u32,
-    _info: *mut u8,
-    _length: u32,
+    file: Handle,
+    class: u32,
+    info: *mut u8,
+    length: u32,
 ) -> i32 {
-    set_error(ERROR_NOT_SUPPORTED);
-    0
+    const FILE_DISPOSITION_INFO: u32 = 4;
+    const FILE_ALLOCATION_INFO: u32 = 5;
+    const FILE_END_OF_FILE_INFO: u32 = 6;
+    const FILE_DISPOSITION_INFO_EX: u32 = 21;
+    if info.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let answer = unsafe {
+        match class {
+            FILE_DISPOSITION_INFO if length >= 1 => call(SYS_FCTL, file as u64, 0, (*info != 0) as u64),
+            FILE_DISPOSITION_INFO_EX if length >= 4 => {
+                call(SYS_FCTL, file as u64, 0, ((info as *const u32).read_unaligned() & 1) as u64)
+            }
+            FILE_END_OF_FILE_INFO if length >= 8 => {
+                call(SYS_SET_LEN, file as u64, (info as *const u64).read_unaligned(), 0)
+            }
+            FILE_ALLOCATION_INFO if length >= 8 => 0,
+            _ => {
+                set_error(ERROR_NOT_SUPPORTED);
+                return 0;
+            }
+        }
+    };
+    match refusal(answer) {
+        None => 1,
+        Some(code) => {
+            let code = if code == 0 { ERROR_INVALID_HANDLE } else { code };
+            report(false, |l| {
+                use core::fmt::Write;
+                let _ = l.write_str("SetFileInformationByHandle ");
+                l.handle(file);
+                let _ = write!(l, " class {}", class);
+                l.error(code);
+            });
+            set_error(code);
+            0
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -994,6 +1117,8 @@ pub unsafe extern "sysv64" fn muninn_start(program_entry: u64) -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn ExitProcess(code: u32) -> ! {
+    // What the program wrote into views of files reaches the files.
+    mem::write_back_all();
     unsafe { call(SYS_EXIT, code as u64, 0, 0) };
     loop {
         core::hint::spin_loop();
@@ -1849,7 +1974,7 @@ pub unsafe extern "win64" fn CreateProcessA(
     command_line: *const u8,
     _process_attributes: *mut c_void,
     _thread_attributes: *mut c_void,
-    _inherit_handles: i32,
+    inherit_handles: i32,
     _flags: u32,
     _environment: *mut c_void,
     _directory: *const u8,
@@ -1890,11 +2015,11 @@ pub unsafe extern "win64" fn CreateProcessA(
             if flags.read_unaligned() & STARTF_USESTDHANDLES != 0 {
                 for (i, at) in [80usize, 88, 96].into_iter().enumerate() {
                     let h = ((startup as *const u8).add(at) as *const u64).read_unaligned();
-                    // Only a pipe travels. A file handle is this
-                    // process's and means nothing in the child, and
-                    // passing one would have the child read or write
-                    // whichever of its own files had that number.
-                    if (h as usize) & 0xFF00_0000 == PIPE_MARK {
+                    // A pipe travels. So does an open file when handles
+                    // are inherited: the kernel gives the child an entry
+                    // of its own at the same number, for the same open,
+                    // so the number means the same file there.
+                    if (h as usize) & 0xFF00_0000 == PIPE_MARK || (inherit_handles != 0 && is_file(h as Handle)) {
                         standard[i] = h;
                     }
                 }
@@ -2018,11 +2143,34 @@ pub unsafe extern "win64" fn GetCPInfo(cp: u32, into: *mut CpInfo) -> i32 {
 
 // ---- files, the narrow spellings -------------------------------------
 
-/// Nothing is buffered on the way to a disk - a write goes through the
-/// filesystem as it is made - so there is nothing to flush and reporting
-/// failure would be wrong.
+/// Everything written through the handle onto the medium before this
+/// returns. Nothing is held back in memory on the way to a disk, so
+/// what is flushed is the device's own write cache - on the stick, a
+/// SCSI SYNCHRONIZE CACHE. It answered "done" without doing anything,
+/// which was true of kernel32 and not of the stick.
+///
+/// The console and pipes have nothing to flush; a handle opened only for
+/// reading is refused with ERROR_ACCESS_DENIED, as on Windows.
 #[unsafe(no_mangle)]
-pub extern "win64" fn FlushFileBuffers(_handle: Handle) -> i32 { 1 }
+pub extern "win64" fn FlushFileBuffers(handle: Handle) -> i32 {
+    if !is_file(handle) {
+        return 1;
+    }
+    let answer = unsafe { call(SYS_FLUSH, handle as u64, 0, 0) };
+    match refusal(answer) {
+        None => 1,
+        Some(code) => {
+            let code = if code == 0 { ERROR_INVALID_HANDLE } else { code };
+            report(false, |l| {
+                l.text("FlushFileBuffers ");
+                l.handle(handle);
+                l.error(code);
+            });
+            set_error(code);
+            0
+        }
+    }
+}
 
 const FILE_TYPE_CHAR: u32 = 2;
 const FILE_TYPE_DISK: u32 = 1;
@@ -2044,11 +2192,13 @@ pub unsafe extern "win64" fn GetFileSizeEx(handle: Handle, into: *mut i64) -> i3
         }
         // The whole size, not the low half of it: a file over 4 GB
         // has a size whose low word can be anything, u32::MAX included.
-        let n = match size_of_named(handle) {
-            Some(size) => size,
-            None => call(SYS_SIZE, handle as u64, 0, 0),
-        };
+        let n = call(SYS_SIZE, handle as u64, 0, 0);
         if n == REFUSED {
+            report(false, |l| {
+                l.text("GetFileSizeEx ");
+                l.handle(handle);
+                l.error(ERROR_INVALID_HANDLE);
+            });
             set_error(ERROR_INVALID_HANDLE);
             return 0;
         }
@@ -2298,38 +2448,69 @@ unsafe fn write_file(
             return 1;
         }
 
-        let Some(name) = name_of_handle(handle) else {
-            set_error(ERROR_INVALID_HANDLE);
-            return 0;
-        };
-        // A file is written by appending, so the one offset an
-        // OVERLAPPED can name and have honoured is the end (or the
-        // all-ones "end of file" spelling). Any other would put the bytes
-        // somewhere the caller did not ask for, and is refused instead.
-        if !ov.is_null() {
-            let at = wanted_by_unity::offset_of(ov);
-            if at != u64::MAX && Some(at) != size_of_named(handle) {
-                set_error(ERROR_NOT_SUPPORTED);
-                return 0;
-            }
+        if !written.is_null() {
+            *written = 0;
         }
-        let result = call_four(
-            SYS_APPEND,
-            name.as_ptr() as u64,
-            name.len() as u64,
-            buffer as u64,
-            to_write as u64,
-        );
-        if result != 0 {
-            set_error(ERROR_NOT_SUPPORTED);
+        // A file: at the handle's position, or at the offset an
+        // OVERLAPPED names - all ones meaning the end of the file - and
+        // only the clusters the bytes land in are written.
+        let at = if ov.is_null() { AT_POSITION } else { wanted_by_unity::offset_of(ov) };
+        let put = write_all(handle, buffer, to_write as u64, at);
+        if let Some(code) = refusal(put) {
+            let code = if code == 0 { ERROR_INVALID_HANDLE } else { code };
+            report(false, |l| {
+                use core::fmt::Write;
+                let _ = l.write_str("WriteFile ");
+                l.handle(handle);
+                let _ = write!(l, " ({} bytes", to_write);
+                match at {
+                    AT_POSITION => {}
+                    AT_END => { let _ = l.write_str(", at the end"); }
+                    o => { let _ = write!(l, ", at {}", o); }
+                }
+                let _ = l.write_str(")");
+                l.error(code);
+            });
+            set_error(code);
             return 0;
         }
         if !written.is_null() {
-            *written = to_write;
+            *written = put as u32;
         }
         1
     }
 }
+
+/// Writes `len` bytes at `at` (an offset, `AT_END` or `AT_POSITION`) in
+/// calls of the kernel's most. All of them, or the refusal.
+fn write_all(handle: Handle, buffer: *const u8, len: u64, at: u64) -> u64 {
+    const MOST: u64 = 4 * 1024 * 1024;
+    if len == 0 {
+        // Zero bytes is a successful write of nothing, and moves nothing -
+        // but the handle must still be one that can be written.
+        return match file_access(handle) {
+            Some((access, _)) if access & 6 != 0 => 0,
+            Some(_) => u64::MAX - ERROR_ACCESS_DENIED_CODE as u64,
+            None => REFUSED,
+        };
+    }
+    let mut done = 0u64;
+    while done < len {
+        let ask = (len - done).min(MOST);
+        let offset = match at {
+            AT_POSITION | AT_END => at,
+            o => o + done,
+        };
+        let n = unsafe { call_four(SYS_WRITE_AT, handle as u64, offset, buffer as u64 + done, ask) };
+        if refusal(n).is_some() {
+            return n;
+        }
+        done += n;
+    }
+    done
+}
+
+const ERROR_ACCESS_DENIED_CODE: u32 = 5;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetEnvironmentVariableA(
@@ -2367,7 +2548,6 @@ const SYS_MOUSE: u64 = 50;
 const SYS_LIBRARY: u64 = 51;
 const SYS_LOG: u64 = 52;
 const SYS_SOCKREADY: u64 = 53;
-const SYS_TRUNCATE: u64 = 31;
 const SYS_GLYPH: u64 = 32;
 const SYS_REST: u64 = 33;
 const SYS_CLONE: u64 = 34;
@@ -2674,13 +2854,31 @@ pub extern "win64" fn GetVolumePathNamesForVolumeNameA(
     0
 }
 
-/// Truncation, which the filesystem cannot do - a file is written whole
-/// or appended to. A program told this failed can write the file out
-/// again instead.
+/// The file ends at the handle's position: shorter, with what was past
+/// it gone, or longer, with zeroes. The handle must have been opened for
+/// writing.
 #[unsafe(no_mangle)]
-pub extern "win64" fn SetEndOfFile(_handle: Handle) -> i32 {
-    set_error(ERROR_NOT_SUPPORTED);
-    0
+pub extern "win64" fn SetEndOfFile(handle: Handle) -> i32 {
+    let at = unsafe { call(SYS_SEEK, handle as u64, 0, 1) };
+    let answer = match refusal(at) {
+        Some(code) => u64::MAX - code as u64,
+        None => unsafe { call(SYS_SET_LEN, handle as u64, at, 0) },
+    };
+    match refusal(answer) {
+        None => 1,
+        Some(code) => {
+            let code = if code == 0 { ERROR_INVALID_HANDLE } else { code };
+            report(false, |l| {
+                use core::fmt::Write;
+                let _ = l.write_str("SetEndOfFile ");
+                l.handle(handle);
+                let _ = write!(l, " at {}", at);
+                l.error(code);
+            });
+            set_error(code);
+            0
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2825,6 +3023,18 @@ pub unsafe extern "win64" fn DuplicateHandle(
     unsafe {
         if target.is_null() {
             return 0;
+        }
+        // An open file: a second entry in this process's table for the
+        // same open, or ERROR_INVALID_HANDLE for a number this process
+        // does not hold.
+        if is_file(source) {
+            let made = call(SYS_FCTL, source as u64, 3, 0);
+            if refusal(made).is_some() {
+                set_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            *target = made as usize as Handle;
+            return 1;
         }
         // A real second handle for a pipe end, because that is the one
         // kind of handle here with something to count. Everything else

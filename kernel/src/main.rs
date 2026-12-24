@@ -4729,6 +4729,8 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     imports_by_number_and_imports_nobody_has();
     the_libraries_unity_asked_for();
     long_paths_through_win32();
+    files_changed_through_win32();
+    a_process_files_are_its_own();
     what_a_unity_player_imports();
     virtual_memory_through_win32();
     catching_an_exception();
@@ -7586,6 +7588,139 @@ fn long_paths_through_win32() {
         check::record(NAME, false, "a check did not pass - the program's MISMATCH line says which");
     } else {
         check::record(NAME, false, "it did not finish its checks");
+    }
+}
+
+/// Files changed the ways a Windows program changes them.
+///
+/// `FILETEST.EXE` opens one handle that reads and writes and writes at
+/// its position, past the end and at overlapped offsets, cuts and grows
+/// the file with `SetEndOfFile` and flushes it; checks the share modes
+/// (a second writer refused, a delete and a rename refused while a
+/// handle does not share delete, a delete while it does that waits for
+/// the last close), every disposition, delete-on-close both ways, an
+/// append-only handle, a settings file saved by renaming a new copy over
+/// it and by `ReplaceFileW`, a mapping whose view writes back; writes a
+/// fifty-megabyte file in 64 KiB pieces at shuffled offsets and checks
+/// its hash; and opens a log the way a Unity player's C runtime does,
+/// appends four hundred lines through two handles with flushes, opens it
+/// again and appends - under every spelling of `-logFile` and down a new
+/// AppData tree. Exact bytes and exact errors throughout; 0 when every
+/// check passed.
+///
+/// Only where the internal volume is ours - in the emulator - for the
+/// reason `long_names` gives. On the laptop the AUTORUN runs it with
+/// `stick`, which makes the large file four megabytes.
+fn files_changed_through_win32() {
+    serial_println!("");
+    serial_println!("  ---- files changed through Win32 ----");
+    const PROGRAM: &str = "FILETEST.EXE";
+    const NAME: &str = "files read and written through one handle, shared, renamed over, mapped and flushed";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "FILETEST.EXE is not on this disk");
+        return;
+    }
+    if vfs::on_internal(|_, _| ()).is_none() {
+        check::absent(NAME, "no volume of ours on the internal disk - the AUTORUN runs it on the stick instead");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 300_000 {
+            check::record(NAME, false, "it did not finish within five minutes");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    let said = serial::log_text().contains("filetest: all ") && serial::log_text().contains(" checks passed");
+    serial_println!("  it ended with {}", status);
+    if status == 0 && said {
+        check::record(NAME, true,
+                      "offsets, SetEndOfFile, share violations, dispositions, rename over, a mapping \
+                       written back, 50 MB at shuffled offsets hashed, a Unity log; every error Windows'");
+    } else if status == user::UNRESOLVED_IMPORT {
+        check::record(NAME, false, "it called an import nothing provides - the trap line says which");
+    } else if (100..=250).contains(&status) {
+        check::record(NAME, false, "a check did not pass - the program's MISMATCH line says which");
+    } else {
+        check::record(NAME, false, "it did not finish its checks");
+    }
+}
+
+/// One process's file handles are its own, and a child keeps what it was
+/// handed.
+///
+/// `FILETEST.EXE isolation` opens a file and starts `FILETEST.EXE probe N`
+/// with N its handle's number; the probe reads, writes, seeks, cuts,
+/// flushes, sizes, marks for deletion, duplicates and closes N, and each
+/// must be refused with ERROR_INVALID_HANDLE - N names nothing in the
+/// probe's own table - and the file must be unchanged afterwards. Then it
+/// hands another file to `FILETEST.EXE inherited` as standard output and
+/// exits; the child, two seconds later, writes through it and reads the
+/// file back. Handle numbers were one table for the machine, and any
+/// program could do all of that to any other's files by counting.
+fn a_process_files_are_its_own() {
+    serial_println!("");
+    serial_println!("  ---- a process's files are its own ----");
+    const PROGRAM: &str = "FILETEST.EXE";
+    const ISOLATED: &str = "another process's file handle numbers name nothing";
+    const INHERITED: &str = "a handle handed to a child works after its parent exits";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(ISOLATED, "FILETEST.EXE is not on this disk");
+        check::absent(INHERITED, "FILETEST.EXE is not on this disk");
+        return;
+    }
+    if vfs::on_internal(|_, _| ()).is_none() {
+        check::absent(ISOLATED, "no volume of ours on the internal disk - not writing to the boot stick");
+        check::absent(INHERITED, "no volume of ours on the internal disk - not writing to the boot stick");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, "FILETEST.EXE isolation") }) else {
+        check::record(ISOLATED, false, "it would not start");
+        check::record(INHERITED, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 120_000 {
+            check::record(ISOLATED, false, "it did not finish within two minutes");
+            check::record(INHERITED, false, "the parent did not finish");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    serial_println!("  it ended with {}", status);
+    let log = serial::log_text();
+    if status == 0 && log.contains("filetest-isolation: all ") && log.contains("filetest-probe: all ") {
+        check::record(ISOLATED, true,
+                      "read, write, seek, cut, flush, size, delete-on-close, duplicate and close of the \
+                       first's number each ERROR_INVALID_HANDLE in the second; the file untouched");
+    } else {
+        check::record(ISOLATED, false, "a check did not pass - the MISMATCH line says which");
+    }
+    // The child outlives its parent: wait for what it says.
+    let began = time::cycles();
+    loop {
+        let log = serial::log_text();
+        if log.contains("filetest-inherited: all ") {
+            check::record(INHERITED, true, "written through and read back two seconds after the parent exited");
+            break;
+        }
+        if log.contains("filetest-inherited: MISMATCH") || log.contains("filetest-inherited: panicked") {
+            check::record(INHERITED, false, "a check did not pass - the child's MISMATCH line says which");
+            break;
+        }
+        if time::ms_since(began) > 30_000 {
+            check::record(INHERITED, false, "the child said nothing within thirty seconds");
+            break;
+        }
+        thread::yield_now();
     }
 }
 
