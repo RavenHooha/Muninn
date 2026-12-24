@@ -649,6 +649,11 @@ struct Object {
     /// set, and the period that moves it on each time it fires.
     due: AtomicU64,
     period: AtomicU64,
+    /// A timer's completion routine and its argument, and the thread
+    /// that set it - the one the routine is queued to as an APC.
+    apc_routine: AtomicU64,
+    apc_argument: AtomicU64,
+    apc_thread: AtomicU32,
 }
 
 static OBJECTS: [Object; SYNC_SLOTS] = [const {
@@ -660,6 +665,9 @@ static OBJECTS: [Object; SYNC_SLOTS] = [const {
         refs: AtomicU32::new(0),
         due: AtomicU64::new(0),
         period: AtomicU64::new(0),
+        apc_routine: AtomicU64::new(0),
+        apc_argument: AtomicU64::new(0),
+        apc_thread: AtomicU32::new(0),
     }
 }; SYNC_SLOTS];
 
@@ -691,6 +699,8 @@ fn make(kind: u32, state: u32, extra: u32, owner: u32) -> Handle {
             o.refs.store(1, Ordering::Relaxed);
             o.due.store(0, Ordering::Relaxed);
             o.period.store(0, Ordering::Relaxed);
+            o.apc_routine.store(0, Ordering::Relaxed);
+            o.apc_thread.store(0, Ordering::Relaxed);
             o.kind.store(kind, Ordering::Release);
             return (SYNC_MARK | i) as Handle;
         }
@@ -707,6 +717,8 @@ pub fn close(handle: Handle) -> i32 {
     match object(handle) {
         Some(o) => {
             if o.refs.fetch_sub(1, Ordering::AcqRel) <= 1 {
+                // A closed timer fires no more routines.
+                set_timer_routine(o, 0, 0);
                 forget_name((handle as usize) & 0x00FF_FFFF);
                 o.kind.store(KIND_FREE, Ordering::Release);
             }
@@ -1352,8 +1364,82 @@ fn fire_if_due(o: &Object) {
         if o.due.compare_exchange(due, next, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
             o.state.store(1, Ordering::Release);
             wake(o.state.as_ptr() as *const c_void);
+            queue_timer_apc(o);
             return;
         }
+    }
+}
+
+/// How many timers have a completion routine, so the alertable waits
+/// only look for due ones when there are any.
+static APC_TIMERS: AtomicU32 = AtomicU32::new(0);
+
+/// What a timer's APC needs: `PTIMERAPCROUTINE` takes three arguments
+/// and an APC one, so they travel in a record from the heap.
+#[repr(C)]
+struct TimerApc {
+    routine: u64,
+    argument: u64,
+    when: u64,
+}
+
+unsafe extern "win64" fn run_timer_apc(record: usize) {
+    let r = record as *mut TimerApc;
+    let (routine, argument, when) = unsafe { ((*r).routine, (*r).argument, (*r).when) };
+    crate::heap_free(r as *mut u8);
+    let f: unsafe extern "win64" fn(u64, u32, u32) = unsafe { core::mem::transmute(routine) };
+    unsafe { f(argument, when as u32, (when >> 32) as u32) };
+}
+
+/// A timer with a completion routine has fired: the routine goes to the
+/// thread that set the timer, with the time it fired as a FILETIME.
+fn queue_timer_apc(o: &Object) {
+    let routine = o.apc_routine.load(Ordering::Acquire);
+    if routine == 0 {
+        return;
+    }
+    let r = crate::heap_alloc(core::mem::size_of::<TimerApc>()) as *mut TimerApc;
+    if r.is_null() {
+        return;
+    }
+    let mut when = 0u64;
+    GetSystemTimeAsFileTime(&mut when);
+    unsafe {
+        r.write(TimerApc { routine, argument: o.apc_argument.load(Ordering::Relaxed), when });
+    }
+    if !crate::apc::queue(o.apc_thread.load(Ordering::Relaxed), run_timer_apc as *const () as usize, r as usize) {
+        crate::heap_free(r as *mut u8);
+    }
+}
+
+/// For an alertable wait: fires this thread's timers that have come due
+/// and have completion routines, which queues the routines. A timer is
+/// otherwise noticed only by a wait on it, and a thread waiting for its
+/// timer's routine is usually waiting on nothing but its APCs.
+pub fn fire_my_apc_timers() {
+    if APC_TIMERS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let me = GetCurrentThreadId();
+    for o in OBJECTS.iter() {
+        if o.apc_thread.load(Ordering::Acquire) == me && is_timer(o.kind.load(Ordering::Acquire)) {
+            fire_if_due(o);
+        }
+    }
+}
+
+fn set_timer_routine(o: &Object, routine: u64, argument: u64) {
+    let had = o.apc_routine.swap(routine, Ordering::AcqRel) != 0;
+    o.apc_argument.store(argument, Ordering::Relaxed);
+    o.apc_thread.store(if routine == 0 { 0 } else { GetCurrentThreadId() }, Ordering::Release);
+    match (had, routine != 0) {
+        (false, true) => {
+            APC_TIMERS.fetch_add(1, Ordering::AcqRel);
+        }
+        (true, false) => {
+            APC_TIMERS.fetch_sub(1, Ordering::AcqRel);
+        }
+        _ => {}
     }
 }
 
@@ -1397,14 +1483,14 @@ pub unsafe extern "win64" fn CreateWaitableTimerA(security: *mut c_void, manual:
 /// from now, a positive one an absolute FILETIME, and the period in
 /// milliseconds repeats it. Setting makes it unsignalled until it fires.
 ///
-/// A completion routine is refused: it would be queued as an APC, there
-/// are no APCs here, and accepting one would be promising a call that
-/// never comes. Asking to wake a sleeping system succeeds with
+/// A completion routine is queued as an APC to the thread that set the
+/// timer each time it fires, and runs at that thread's next alertable
+/// wait (apc.rs). Asking to wake a sleeping system succeeds with
 /// ERROR_NOT_SUPPORTED left behind, which is how Windows says the
 /// machine cannot do that part.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn SetWaitableTimer(
-    timer: Handle, due: *const i64, period: i32, routine: *mut c_void, _argument: *mut c_void,
+    timer: Handle, due: *const i64, period: i32, routine: *mut c_void, argument: *mut c_void,
     resume: i32,
 ) -> i32 {
     let Some(o) = object(timer).filter(|o| is_timer(o.kind.load(Ordering::Relaxed))) else {
@@ -1415,10 +1501,7 @@ pub unsafe extern "win64" fn SetWaitableTimer(
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if !routine.is_null() {
-        set_error(ERROR_NOT_SUPPORTED);
-        return 0;
-    }
+    set_timer_routine(o, routine as u64, argument as u64);
     let hz = clock_hz() as u128;
     let now = unsafe { call(SYS_UPTIME, 0, 0, 0) };
     let when = unsafe { due.read_unaligned() };
@@ -1450,5 +1533,6 @@ pub extern "win64" fn CancelWaitableTimer(timer: Handle) -> i32 {
         return 0;
     };
     o.due.store(0, Ordering::Release);
+    set_timer_routine(o, 0, 0);
     1
 }

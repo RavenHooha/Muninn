@@ -484,7 +484,7 @@ fn tracing() {
         } else {
             let mut a = [0u8; 16];
             check(EventActivityIdControl(3, a.as_mut_ptr()) == 31,
-                  b"CREATE_ID refuses without a hardware random source (ERROR_GEN_FAILURE)");
+                  b"CREATE_ID refuses without a hardware random source (error 31)");
         }
         EventActivityIdControl(2, [0u8; 16].as_mut_ptr());
         check(EventUnregister(h) == 0, b"EventUnregister succeeds");

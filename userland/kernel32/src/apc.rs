@@ -132,6 +132,9 @@ fn mine() -> Option<&'static Queue> {
 /// another thread, or by one of these - are run too, which is what
 /// Windows does: the wait returns once the queue is empty.
 pub fn deliver() -> bool {
+    // A timer of this thread's with a completion routine that has come
+    // due queues the routine now (sync.rs).
+    crate::sync::fire_my_apc_timers();
     let Some(q) = mine() else { return false };
     let mut ran = false;
     loop {
