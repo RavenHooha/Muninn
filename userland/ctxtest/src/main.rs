@@ -1381,9 +1381,142 @@ fn arguments_are_the_calls_own() {
     }
     number(b"  a call's arguments are its own - stopped inside the call and rewritten, times: ", caught);
     number(b"    calls made: ", ARGS_CALLS.load(Ordering::Acquire));
+    // Under QEMU the volume is slow enough that the lister gives up its
+    // core inside the call hundreds of times a run. On real hardware the
+    // root is in the cache and the call may never wait at all - so there
+    // a catch is not owed, and `a_blocked_calls_registers` below makes
+    // the same point with a call that always waits.
     if caught == 0 {
-        fail(b"the lister was never caught inside its call, so nothing was tested", 117);
+        if virtualised() {
+            fail(b"the lister was never caught inside its call, so nothing was tested", 117);
+        }
+        say(b"    never caught inside the call here - the listing came from the cache; the pipe case covers it\n");
     }
+}
+
+/// Whether this runs under a hypervisor: CPUID leaf 1, ECX bit 31.
+fn virtualised() -> bool {
+    unsafe { core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0 }
+}
+
+// ---- a call that always waits -----------------------------------------------------
+
+const SYS_READ: u64 = 6;
+const SYS_PIPE: u64 = 24;
+const SYS_WRITE_TO: u64 = 25;
+
+#[unsafe(naked)]
+unsafe extern "win64" fn raw3(_n: u64, _a: u64, _b: u64, _c: u64) -> u64 {
+    naked_asm!(
+        "push rdi",
+        "push rsi",
+        "mov eax, ecx",
+        "mov rdi, rdx",
+        "mov rsi, r8",
+        "mov rdx, r9",
+        "syscall",
+        "pop rsi",
+        "pop rdi",
+        "ret",
+    )
+}
+
+static mut PIPE_INTO: Record = Record([0; RECORD]);
+static mut PIPE_DECOY: Record = Record([0; RECORD]);
+static PIPE_READ_END: AtomicU64 = AtomicU64::new(0);
+static PIPE_ANSWER: AtomicU64 = AtomicU64::new(0);
+static PIPE_DONE: AtomicU64 = AtomicU64::new(0);
+const PIPE_MESSAGE: &[u8; 16] = b"muninn-pipe-case";
+const PIPE_MARKER: u64 = 0x5EED_0F_C0FFEE;
+
+/// Reads 64 bytes from an empty pipe with a raw call, and keeps what the
+/// call came back with in `rax`.
+extern "win64" fn reads_the_pipe(_: u64) -> u32 {
+    unsafe {
+        let into = (&raw mut PIPE_INTO.0) as *mut u8 as u64;
+        let answer = raw3(SYS_READ, PIPE_READ_END.load(Ordering::Acquire), into, 64);
+        PIPE_ANSWER.store(answer, Ordering::Release);
+    }
+    PIPE_DONE.store(1, Ordering::Release);
+    0
+}
+
+/// The same point as `arguments_are_the_calls_own`, made with a call
+/// that is certain to wait: a read from an empty pipe sleeps inside the
+/// kernel after its buffer has been checked, until somebody writes.
+///
+/// While it sleeps its general registers are rewritten - the buffer
+/// moved to a decoy, the length to 1, `rax` to a marker. When the write
+/// comes, the call must copy into the buffer it was given, all 16 bytes,
+/// and the program must come back with the marker in `rax`: the
+/// registers a `SetThreadContext` wrote are the program's from then on,
+/// and the call's own answer does not overwrite them. A kernel that runs
+/// calls on the live frame fails the last check whatever it reads.
+fn a_blocked_calls_registers() {
+    let pair = unsafe { raw3(SYS_PIPE, 0, 0, 0) };
+    let (read_end, write_end) = (pair & 0xFFFF_FFFF, pair >> 32);
+    if pair == u64::MAX || read_end == 0 || write_end == 0 {
+        fail(b"a pipe could not be made", 120);
+    }
+    PIPE_READ_END.store(read_end, Ordering::Release);
+    let reader = spawn(reads_the_pipe, 0, 0);
+    let c = ctx();
+    let decoy = unsafe { (&raw mut PIPE_DECOY.0) as *mut u8 as u64 };
+    let began = unsafe { GetTickCount() };
+    loop {
+        if unsafe { GetTickCount() }.wrapping_sub(began) > 5_000 {
+            fail(b"the pipe reader was never seen inside its read", 121);
+        }
+        unsafe {
+            if SuspendThread(reader) == u32::MAX {
+                fail(b"SuspendThread on the pipe reader refused", 122);
+            }
+            get_context(reader, c, CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_EXCEPTION_REQUEST);
+            let inside = get32(c, C_FLAGS) & CONTEXT_SERVICE_ACTIVE != 0 && get64(c, C_RAX) == SYS_READ;
+            if inside {
+                put64(c, C_RAX, PIPE_MARKER);
+                put64(c, C_RAX + 2 * 8, 1);
+                put64(c, C_RAX + 6 * 8, decoy);
+                put32(c, C_FLAGS, CONTEXT_INTEGER);
+                if SetThreadContext(reader, c) == 0 {
+                    fail(b"SetThreadContext refused the pipe reader inside its read", 123);
+                }
+            }
+            if ResumeThread(reader) != 1 {
+                fail(b"ResumeThread on the pipe reader did not report one", 124);
+            }
+            if inside {
+                break;
+            }
+            Sleep(1);
+        }
+    }
+    let wrote = unsafe { raw3(SYS_WRITE_TO, write_end, PIPE_MESSAGE.as_ptr() as u64, PIPE_MESSAGE.len() as u64) };
+    if wrote != PIPE_MESSAGE.len() as u64 {
+        number(b"  the write answered: ", wrote);
+        fail(b"the pipe write did not take all 16 bytes", 125);
+    }
+    unsafe {
+        WaitForSingleObject(reader, 5_000);
+        CloseHandle(reader);
+    }
+    if PIPE_DONE.load(Ordering::Acquire) == 0 {
+        fail(b"the pipe reader never came back from its read", 126);
+    }
+    let d = unsafe { core::slice::from_raw_parts((&raw const PIPE_DECOY.0) as *const u8, RECORD) };
+    if d.iter().any(|&b| b != 0) {
+        fail(b"the pipe read wrote to the decoy SetThreadContext named while it waited", 127);
+    }
+    let got = unsafe { core::slice::from_raw_parts((&raw const PIPE_INTO.0) as *const u8, 16) };
+    if got != &PIPE_MESSAGE[..] {
+        fail(b"the pipe read did not put all 16 bytes in the buffer it was given", 128);
+    }
+    let answer = PIPE_ANSWER.load(Ordering::Acquire);
+    if answer != PIPE_MARKER {
+        hex(b"  rax came back as ", answer);
+        fail(b"the call's answer overwrote the rax SetThreadContext wrote", 129);
+    }
+    say(b"  a call that waits: rewritten while asleep in a pipe read, it filled its own buffer, all 16 bytes, and rax stayed as written\n");
 }
 
 // ---- reads and writes from two cores at once ------------------------------------
@@ -1495,6 +1628,7 @@ pub extern "win64" fn start() -> ! {
     self_suspension();
     stop_the_world();
     arguments_are_the_calls_own();
+    a_blocked_calls_registers();
     reads_and_writes_at_once();
     say(b"  every answer was right\n");
     unsafe { ExitProcess(0) }
