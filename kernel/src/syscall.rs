@@ -1197,6 +1197,11 @@ fn serve(r: &mut Regs) {
         // leaving here lands back in the kernel where *this* thread went
         // into ring 3 rather than where some other one did.
         SYS_LEAVE => {
+            // The thread's exit code, which `GetExitCodeThread` reads
+            // back through SYS_STATUS. It was dropped: every thread ended
+            // with 0, whatever its routine returned or `ExitThread` was
+            // given.
+            crate::thread::set_status(crate::thread::current_handle(), r.rdi);
             unsafe {
                 x86_64::registers::model_specific::KernelGsBase::write(
                     x86_64::VirtAddr::new(crate::percpu::block_address()),

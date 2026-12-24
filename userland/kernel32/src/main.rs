@@ -1705,14 +1705,16 @@ pub unsafe extern "sysv64" fn muninn_thread(which: u64) -> ! {
     // after - which is when DXVK's runtime and winpthreads set up and
     // tear down what they keep per thread.
     unsafe { loader::thread_attach() };
+    let mut code = 0u64;
     if start.routine != 0 {
         let f: ThreadProc = unsafe { core::mem::transmute(start.routine) };
-        let _ = unsafe { f(start.parameter) };
+        code = unsafe { f(start.parameter) } as u32 as u64;
     }
     unsafe { loader::thread_detach() };
     // The thread is finished; the program is not. `exit` would end the
-    // whole process, which is the distinction this call exists for.
-    unsafe { call(SYS_LEAVE, 0, 0, 0) };
+    // whole process, which is the distinction this call exists for. What
+    // the routine returned is its exit code.
+    unsafe { call(SYS_LEAVE, code, 0, 0) };
     // Not reached. The kernel does not come back from `leave`.
     loop {
         core::hint::spin_loop();
@@ -1785,11 +1787,11 @@ pub unsafe extern "win64" fn CreateThread(
 
 /// `ExitThread`. Ends this thread and nothing else.
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn ExitThread(_code: u32) -> ! {
+pub unsafe extern "win64" fn ExitThread(code: u32) -> ! {
     // The libraries hear about it the same way as for a thread whose
     // routine returned: ending early is still ending.
     unsafe { loader::thread_detach() };
-    unsafe { call(SYS_LEAVE, 0, 0, 0) };
+    unsafe { call(SYS_LEAVE, code as u64, 0, 0) };
     loop {
         core::hint::spin_loop();
     }

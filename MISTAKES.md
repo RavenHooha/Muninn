@@ -2993,3 +2993,14 @@ buffer. APITEST checks both cases - real bytes where the processor has a
 generator, a refusal with zeros where it has none. The lesson: a
 fallback for a security property is a second implementation of it, and
 "weaker but documented" is not an answer the caller ever sees.
+
+## 2026-12-23 - every thread ended with 0
+
+`ExitThread(code)` took the code and dropped it, and a thread whose
+routine returned had its return value discarded the same way: both
+ended with `SYS_LEAVE` and no argument, so `GetExitCodeThread` read 0
+for every finished thread. Nothing checked a thread's code until
+APITEST's `FreeLibraryAndExitThread(module, 7)` did, so it hid for as
+long as there were threads. `SYS_LEAVE` now takes the code and stores it
+where `SYS_STATUS` reads it. A value passed down to be recorded needs a
+check that reads it back, or nobody notices it never arrived.

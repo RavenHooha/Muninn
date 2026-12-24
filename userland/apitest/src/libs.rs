@@ -366,7 +366,7 @@ fn randomness() {
             check(a[37..].iter().all(|&x| x == 0x55), b"  and nothing past the length is written");
         } else {
             check(got_a == 0 && got_b == 0, b"no hardware generator: RtlGenRandom and CryptGenRandom refuse");
-            check_val(error == 0x8009_0020, b"  CryptGenRandom's error is NTE_FAIL", error as u64);
+            check_val(error == 0x8009_0020, b"  CryptGenRandom's error is 0x80090020 (the provider could not)", error as u64);
             check(a[..37].iter().all(|&x| x == 0) && b[..37].iter().all(|&x| x == 0),
                   b"  and both buffers are zeroed, not filled with guessable bytes");
         }
@@ -498,7 +498,7 @@ fn ole32() {
         } else {
             // No RDRAND or RDSEED (QEMU's default processor): a GUID from
             // a guessable source is not handed out.
-            check_val(ra == 0x8007_001Fu32 as i32 && rb == ra, b"CoCreateGuid with no hardware generator: HRESULT_FROM_WIN32(ERROR_GEN_FAILURE)", ra as u32 as u64);
+            check_val(ra == 0x8007_001Fu32 as i32 && rb == ra, b"CoCreateGuid with no hardware generator: 0x8007001F, a general failure", ra as u32 as u64);
         }
         check(CoCreateGuid(core::ptr::null_mut()) == E_INVALIDARG, b"CoCreateGuid(null) is E_INVALIDARG");
 
@@ -772,7 +772,7 @@ fn ws2_32() {
                   b"  waiting for both while one is unset times out");
             set_last_error(0);
             check(WSAWaitForMultipleEvents(0, both.as_ptr(), 0, 0, 0) == WSA_WAIT_FAILED && last_error() == 87,
-                  b"no events: WSA_WAIT_FAILED and WSA_INVALID_PARAMETER");
+                  b"no events: the failed wait value and WSA_INVALID_PARAMETER");
             check(WSACloseEvent(one) == 1 && WSACloseEvent(two) == 1, b"WSACloseEvent");
         }
 

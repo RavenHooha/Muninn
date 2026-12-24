@@ -384,7 +384,7 @@ fn once() {
 
         let mut f = 0usize;
         InitOnceBeginInitialize(&mut f, 0, &mut pending, &mut ctx);
-        check(InitOnceComplete(&mut f, 4, core::ptr::null_mut()) == 1, b"InitOnceComplete with INIT_ONCE_INIT_FAILED");
+        check(InitOnceComplete(&mut f, 4, core::ptr::null_mut()) == 1, b"InitOnceComplete with the init-failed flag (4)");
         check(InitOnceBeginInitialize(&mut f, 0, &mut pending, &mut ctx) == 1 && pending == 1,
               b"  and the next caller is told to try again");
         InitOnceComplete(&mut f, 0, core::ptr::null_mut());
@@ -392,7 +392,7 @@ fn once() {
         let mut fresh = 0usize;
         set_last_error(0);
         check(InitOnceBeginInitialize(&mut fresh, 1, &mut pending, &mut ctx) == 0 && last_error() == ERROR_GEN_FAILURE,
-              b"INIT_ONCE_CHECK_ONLY before it is done: FALSE, ERROR_GEN_FAILURE");
+              b"INIT_ONCE_CHECK_ONLY before it is done: FALSE, error 31 (general failure)");
         InitOnceBeginInitialize(&mut fresh, 0, &mut pending, &mut ctx);
         set_last_error(0);
         check(InitOnceComplete(&mut fresh, 0, 3 as *mut c_void) == 0 && last_error() == ERROR_INVALID_PARAMETER,
@@ -845,7 +845,11 @@ fn back_traces() {
               b"RtlCaptureStackBackTrace: at least three frames, each in this program", n as u64);
     let sum = frames[..n as usize].iter().fold(0u32, |s, &f| s.wrapping_add(f as u32));
     check(hash == sum, b"  its hash is the sum of the addresses");
-    check((m + 1 == n || m == 8) && skipped[0] == frames[1] && skipped[1] == frames[2],
+    // Above the first two frames the second walk came from another call
+    // site in this function, and above that the same callers again.
+    let above = n.min(m + 1) as usize;
+    check((m + 1 == n || m == 8) && m >= 2 && skipped[0] == frames[1] && inside(skipped[1])
+              && skipped[2..above - 1] == frames[3..above],
           b"  and skipping one starts a frame further up");
     let mut frames2 = [0usize; 8];
     let mut h3 = 0u32;
