@@ -962,8 +962,19 @@ pub fn fs_base() -> u64 {
 /// handle under two numbers happens only when a program asks for that,
 /// and then it genuinely is one reference.
 pub fn pipe_handles(table: &[u64; MAX_DESCRIPTORS]) -> alloc::vec::Vec<u64> {
+    pipes_held(table, &[0; 3])
+}
+
+/// Every pipe handle a process holds, each once: its descriptor table's
+/// and its standard handles'. A pipe handed to a child as standard input
+/// or output is held exactly as one in its descriptor table is - counted
+/// in when the child starts and out when it ends. Only the table's were,
+/// and when CreateProcessA began passing a caller's STARTUPINFO handles
+/// (2026-12-23), a parent closing its copy of a pipe it had given a child
+/// as standard output closed the pipe under the child.
+pub fn pipes_held(table: &[u64; MAX_DESCRIPTORS], standard: &[u64; 3]) -> alloc::vec::Vec<u64> {
     let mut out: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    for handle in table.iter() {
+    for handle in table.iter().chain(standard.iter()) {
         if *handle != 0 && crate::syscall::is_pipe(*handle) && !out.contains(handle) {
             out.push(*handle);
         }

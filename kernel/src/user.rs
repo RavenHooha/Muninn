@@ -1769,7 +1769,8 @@ pub unsafe fn release(
     crate::gpu::close_all(process.id);
     crate::window::close_all(process.id);
     crate::socket::close_all(process.id);
-    for handle in crate::process::pipe_handles(&process.descriptors.lock()) {
+    let standard = [process.std_in, process.std_out, process.std_err];
+    for handle in crate::process::pipes_held(&process.descriptors.lock(), &standard) {
         if let Some(h) = crate::syscall::pipe_slot(handle) {
             crate::pipe::close_handle(h);
         }
@@ -3443,7 +3444,7 @@ unsafe fn spawn_process_on(
     // here - unlike Windows, where the same number in a child is a
     // different entry in that process's own table - so inheriting is
     // counting, not copying.
-    for handle in crate::process::pipe_handles(&descriptors) {
+    for handle in crate::process::pipes_held(&descriptors, &standard) {
         if let Some(h) = crate::syscall::pipe_slot(handle) {
             crate::pipe::inherit(h);
         }
