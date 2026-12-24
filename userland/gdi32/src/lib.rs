@@ -1541,3 +1541,46 @@ not_supported! {
     D3DKMTQueryResourceInfoFromNtHandle
     D3DKMTShareObjects
 }
+
+// ---- OpenGL's pixel formats --------------------------------------------
+//
+// The three calls GDI makes on OpenGL's behalf: pick a pixel format for
+// a device context, set it, and present the back buffer. On Windows they
+// reach the OpenGL driver (the ICD) a graphics card installs. There is
+// no OpenGL here at all - the GPU is driven through Vulkan, which is
+// what DXVK turns Direct3D into - so there is no pixel format to choose
+// and none can be set or presented. A program that asks is one trying
+// OpenGL, and refusing at the first call sends it to its other renderer
+// (for a Unity player, Direct3D 11) before it has built anything on top.
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn SetLastError(code: u32);
+}
+
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_INVALID_PIXEL_FORMAT: u32 = 2000;
+
+/// 0, the "no format matched" answer, with ERROR_NOT_SUPPORTED: there
+/// are no formats to match against.
+#[unsafe(no_mangle)]
+pub extern "win64" fn ChoosePixelFormat(_dc: Handle, _wanted: *const c_void) -> i32 {
+    unsafe { SetLastError(ERROR_NOT_SUPPORTED) };
+    0
+}
+
+/// FALSE with ERROR_INVALID_PIXEL_FORMAT: whatever number was passed,
+/// ChoosePixelFormat never gave it out, so it names no format.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetPixelFormat(_dc: Handle, _format: i32, _wanted: *const c_void) -> i32 {
+    unsafe { SetLastError(ERROR_INVALID_PIXEL_FORMAT) };
+    0
+}
+
+/// FALSE with ERROR_INVALID_PIXEL_FORMAT: no device context here has a
+/// pixel format, so none has a back buffer to swap.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SwapBuffers(_dc: Handle) -> i32 {
+    unsafe { SetLastError(ERROR_INVALID_PIXEL_FORMAT) };
+    0
+}

@@ -16,6 +16,8 @@
 
 use core::ffi::c_void;
 
+mod textaddr;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn SetLastError(code: u32);
@@ -946,4 +948,433 @@ pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, n: usize) -> *mut u8 {
         }
     }
     dst
+}
+
+// ---- addresses from text, strictly ------------------------------------
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CreateEventW(security: *mut c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
+    fn SetEvent(event: *mut c_void) -> i32;
+    fn ResetEvent(event: *mut c_void) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn WaitForMultipleObjectsEx(
+        count: u32, handles: *const *mut c_void, all: i32, ms: u32, alertable: i32,
+    ) -> u32;
+    fn GetProcessHeap() -> *mut c_void;
+    fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
+    fn HeapFree(heap: *mut c_void, flags: u32, mem: *mut c_void) -> i32;
+}
+
+const AF_INET: i32 = 2;
+const AF_INET6: i32 = 23;
+
+/// `inet_pton` and `InetPtonW` together: 1 and the address written, 0
+/// for text that is not an address of that family, or -1 with the
+/// reason set - WSAEAFNOSUPPORT for a family that is neither, WSAEFAULT
+/// for a null pointer.
+unsafe fn presentation_to_network(family: i32, text: &[u16], into: *mut u8) -> i32 {
+    match family {
+        AF_INET => match textaddr::ipv4(text) {
+            Some(a) => {
+                unsafe { core::ptr::copy_nonoverlapping(a.as_ptr(), into, 4) };
+                1
+            }
+            None => 0,
+        },
+        AF_INET6 => match textaddr::ipv6(text) {
+            Some(a) => {
+                unsafe { core::ptr::copy_nonoverlapping(a.as_ptr(), into, 16) };
+                1
+            }
+            None => 0,
+        },
+        _ => {
+            WSASetLastError(WSAEAFNOSUPPORT);
+            -1
+        }
+    }
+}
+
+/// The longest address text worth reading: an IPv6 address with an IPv4
+/// tail is 45 characters. Anything longer is not an address.
+const LONGEST_ADDRESS: usize = 64;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn inet_pton(family: i32, text: *const u8, into: *mut u8) -> i32 {
+    if text.is_null() || into.is_null() {
+        WSASetLastError(WSAEFAULT);
+        return -1;
+    }
+    let mut wide = [0u16; LONGEST_ADDRESS];
+    let mut n = 0;
+    loop {
+        let c = unsafe { text.add(n).read() };
+        if c == 0 {
+            break;
+        }
+        if n == LONGEST_ADDRESS {
+            return if family == AF_INET || family == AF_INET6 {
+                0
+            } else {
+                unsafe { presentation_to_network(family, &[], into) }
+            };
+        }
+        wide[n] = c as u16;
+        n += 1;
+    }
+    unsafe { presentation_to_network(family, &wide[..n], into) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn InetPtonW(family: i32, text: *const u16, into: *mut u8) -> i32 {
+    if text.is_null() || into.is_null() {
+        WSASetLastError(WSAEFAULT);
+        return -1;
+    }
+    let mut n = 0;
+    while unsafe { text.add(n).read_unaligned() } != 0 {
+        if n == LONGEST_ADDRESS {
+            return if family == AF_INET || family == AF_INET6 {
+                0
+            } else {
+                unsafe { presentation_to_network(family, &[], into) }
+            };
+        }
+        n += 1;
+    }
+    let mut wide = [0u16; LONGEST_ADDRESS];
+    for (i, u) in wide.iter_mut().take(n).enumerate() {
+        *u = unsafe { text.add(i).read_unaligned() };
+    }
+    unsafe { presentation_to_network(family, &wide[..n], into) }
+}
+
+// ---- event objects -----------------------------------------------------
+//
+// A Winsock event is a Win32 event and nothing more: WSACreateEvent is a
+// manual-reset event that starts unset, and waiting on several is
+// WaitForMultipleObjectsEx with Winsock's names for the same numbers
+// (WSA_WAIT_EVENT_0 is WAIT_OBJECT_0, WSA_WAIT_TIMEOUT is WAIT_TIMEOUT,
+// WSA_INVALID_HANDLE is ERROR_INVALID_HANDLE). What is still missing is
+// the other half - WSAEventSelect setting one when a socket becomes
+// ready - which these do not change.
+
+const WSA_WAIT_FAILED: u32 = u32::MAX;
+const WSA_MAXIMUM_WAIT_EVENTS: u32 = 64;
+const WSA_INVALID_PARAMETER: u32 = 87;
+
+/// A manual-reset event, unset. Null (WSA_INVALID_EVENT) if one cannot
+/// be made, with the reason already set by kernel32.
+#[unsafe(no_mangle)]
+pub extern "win64" fn WSACreateEvent() -> *mut c_void {
+    unsafe { CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null()) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WSACloseEvent(event: *mut c_void) -> i32 {
+    unsafe { CloseHandle(event) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WSASetEvent(event: *mut c_void) -> i32 {
+    unsafe { SetEvent(event) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn WSAResetEvent(event: *mut c_void) -> i32 {
+    unsafe { ResetEvent(event) }
+}
+
+/// Between one and sixty-four events, as Winsock allows; any other count
+/// is WSA_WAIT_FAILED with WSA_INVALID_PARAMETER.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn WSAWaitForMultipleEvents(
+    count: u32, events: *const *mut c_void, all: i32, ms: u32, alertable: i32,
+) -> u32 {
+    if count == 0 || count > WSA_MAXIMUM_WAIT_EVENTS || events.is_null() {
+        WSASetLastError(WSA_INVALID_PARAMETER);
+        return WSA_WAIT_FAILED;
+    }
+    unsafe { WaitForMultipleObjectsEx(count, events, all, ms, alertable) }
+}
+
+// ---- disconnecting -----------------------------------------------------
+
+/// The end of sending, with optional "disconnect data" for protocols
+/// that carry it. TCP does not, so data offered is refused with
+/// WSAENOPROTOOPT, as documented for a provider without it.
+///
+/// Without data it is `shutdown(s, SD_SEND)`, through the same call -
+/// and so it has the same limit: the kernel's sockets have no half-close,
+/// so this ends both directions, and a program that meant to keep
+/// reading until the peer closes reads nothing more. Said here rather
+/// than hidden behind a success that implied otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn WSASendDisconnect(s: usize, data: *const WsaBuf) -> i32 {
+    const WSAENOPROTOOPT: u32 = 10042;
+    if !data.is_null() && unsafe { (*data).length } != 0 {
+        return failed(WSAENOPROTOOPT);
+    }
+    shutdown(s, 1)
+}
+
+#[repr(C)]
+pub struct WsaBuf {
+    length: u32,
+    buffer: *mut u8,
+}
+
+// ---- GetAddrInfoExW ------------------------------------------------------
+//
+// baselib's resolver. Built on what `getaddrinfo` uses - the kernel's
+// resolver for names, the strict parser above for numbers - but with
+// Windows' allocation rules rather than a shared static: every answer is
+// its own block on the process heap (the ADDRINFOEXW, its socket
+// address and its canonical name together), freed by FreeAddrInfoExW.
+//
+// One address comes back per name, IPv4 for names because the kernel's
+// resolver and sockets are IPv4; a numeric IPv6 address is handed back
+// as the address it is. The hint's socket type and protocol are copied
+// into the answer as Windows does, with the protocol filled in for a
+// stream or datagram socket.
+//
+// Asynchronous use - an OVERLAPPED, a completion routine - is completed
+// synchronously, which is the case Microsoft's own sample handles: when
+// the call returns anything but WSA_IO_PENDING, the answer is already in
+// *ppResult and the caller completes the request itself. So the event is
+// not set and the routine is not called, and there is never a handle for
+// GetAddrInfoExCancel to cancel.
+
+/// ADDRINFOEXW (seventy-two bytes) and room after it for the fields an
+/// ADDRINFOEX2 and later add, which a caller asking with AI_EXTENDED
+/// reads; they are zero, except the version.
+const ENTRY: usize = 160;
+const SOCKADDR_ROOM: usize = 28;
+
+const AI_PASSIVE: i32 = 0x1;
+const AI_CANONNAME: i32 = 0x2;
+const AI_NUMERICHOST: i32 = 0x4;
+const AI_NUMERICSERV: i32 = 0x8;
+const AI_FQDN: i32 = 0x0002_0000;
+const AI_EXTENDED: i32 = 0x8000_0000u32 as i32;
+
+const WSANO_DATA: u32 = 11004;
+const WSATYPE_NOT_FOUND: u32 = 10109;
+const WSASERVICE_NOT_FOUND: u32 = 10108;
+const WSAESOCKTNOSUPPORT: u32 = 10044;
+const WSA_NOT_ENOUGH_MEMORY: u32 = 8;
+const WSA_INVALID_HANDLE: i32 = 6;
+
+#[derive(Clone, Copy)]
+enum Found {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+fn gai_fail(code: u32) -> i32 {
+    WSASetLastError(code);
+    code as i32
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn GetAddrInfoExW(
+    name: *const u16, service: *const u16, namespace: u32, _provider: *const u8,
+    hints: *const u8, out: *mut *mut u8, _timeout: *const c_void, _overlapped: *mut c_void,
+    _routine: *const c_void, handle: *mut *mut c_void,
+) -> i32 {
+    const NS_ALL: u32 = 0;
+    const NS_DNS: u32 = 12;
+    unsafe {
+        if !handle.is_null() {
+            *handle = core::ptr::null_mut();
+        }
+        if out.is_null() {
+            return gai_fail(WSAEINVAL);
+        }
+        *out = core::ptr::null_mut();
+        let (flags, family, socktype, protocol, version) = if hints.is_null() {
+            (0, 0, 0, 0, 0)
+        } else {
+            let at = |o: usize| (hints.add(o) as *const i32).read_unaligned();
+            let flags = at(0);
+            (flags, at(4), at(8), at(12), if flags & AI_EXTENDED != 0 { at(72) } else { 0 })
+        };
+        if namespace != NS_ALL && namespace != NS_DNS {
+            return gai_fail(WSASERVICE_NOT_FOUND);
+        }
+        if family != 0 && family != AF_INET && family != AF_INET6 {
+            return gai_fail(WSAEAFNOSUPPORT);
+        }
+        if socktype != 0 && socktype != 1 && socktype != 2 {
+            return gai_fail(WSAESOCKTNOSUPPORT);
+        }
+        if name.is_null() && service.is_null() {
+            return gai_fail(WSAHOST_NOT_FOUND);
+        }
+        if (flags & AI_CANONNAME != 0 && name.is_null())
+            || (flags & AI_CANONNAME != 0 && flags & AI_FQDN != 0)
+        {
+            return gai_fail(WSAEINVAL);
+        }
+
+        // The port, which must be a number: there is no services file.
+        let mut port = 0u32;
+        if !service.is_null() {
+            let mut n = 0;
+            loop {
+                let c = service.add(n).read_unaligned();
+                if c == 0 {
+                    break;
+                }
+                if !(b'0' as u16..=b'9' as u16).contains(&c) || n >= 5 {
+                    return gai_fail(if flags & AI_NUMERICSERV != 0 { WSAHOST_NOT_FOUND } else { WSATYPE_NOT_FOUND });
+                }
+                port = port * 10 + (c - b'0' as u16) as u32;
+                n += 1;
+            }
+            if n == 0 || port > 65535 {
+                return gai_fail(WSATYPE_NOT_FOUND);
+            }
+        }
+
+        // The name: none means this machine, the wildcard address for a
+        // server and loopback for a client.
+        let mut wide = [0u16; 256];
+        let mut length = 0usize;
+        let found = if name.is_null() {
+            let passive = flags & AI_PASSIVE != 0;
+            if family == AF_INET6 {
+                let mut a = [0u8; 16];
+                if !passive {
+                    a[15] = 1;
+                }
+                Found::V6(a)
+            } else {
+                Found::V4(if passive { [0, 0, 0, 0] } else { [127, 0, 0, 1] })
+            }
+        } else {
+            loop {
+                let c = name.add(length).read_unaligned();
+                if c == 0 {
+                    break;
+                }
+                if length == 255 {
+                    return gai_fail(WSAHOST_NOT_FOUND);
+                }
+                wide[length] = c;
+                length += 1;
+            }
+            let text = &wide[..length];
+            if let Some(a) = textaddr::ipv4(text) {
+                if family == AF_INET6 {
+                    return gai_fail(WSAHOST_NOT_FOUND);
+                }
+                Found::V4(a)
+            } else if let Some(a) = textaddr::ipv6(text) {
+                if family == AF_INET {
+                    return gai_fail(WSAHOST_NOT_FOUND);
+                }
+                Found::V6(a)
+            } else if flags & AI_NUMERICHOST != 0 || length == 0 {
+                return gai_fail(WSAHOST_NOT_FOUND);
+            } else {
+                // A host name, which goes to the resolver as ASCII. A
+                // name outside ASCII would need IDN encoding, which is
+                // not done here, and is not found rather than mangled.
+                let mut narrow = [0u8; 256];
+                for (i, &u) in text.iter().enumerate() {
+                    if u == 0 || u > 0x7F {
+                        return gai_fail(WSAHOST_NOT_FOUND);
+                    }
+                    narrow[i] = u as u8;
+                }
+                let local = &narrow[..length];
+                let address = if local.eq_ignore_ascii_case(b"localhost") {
+                    [127, 0, 0, 1]
+                } else {
+                    let mut a = [0u8; 4];
+                    let answered = call(SYS_RESOLVE, narrow.as_ptr() as u64, length as u64,
+                                        &raw mut a as u64);
+                    if answered == REFUSED {
+                        return gai_fail(WSAHOST_NOT_FOUND);
+                    }
+                    a
+                };
+                if family == AF_INET6 {
+                    return gai_fail(WSANO_DATA);
+                }
+                Found::V4(address)
+            }
+        };
+
+        let canonical = flags & AI_CANONNAME != 0;
+        let canon_bytes = if canonical { (length + 1) * 2 } else { 0 };
+        let entry = HeapAlloc(GetProcessHeap(), 0x08, ENTRY + SOCKADDR_ROOM + canon_bytes) as *mut u8;
+        if entry.is_null() {
+            return gai_fail(WSA_NOT_ENOUGH_MEMORY);
+        }
+        let put32 = |o: usize, v: i32| (entry.add(o) as *mut i32).write_unaligned(v);
+        let put_ptr = |o: usize, v: *mut u8| (entry.add(o) as *mut *mut u8).write_unaligned(v);
+        let address = entry.add(ENTRY);
+        let (family_found, address_length) = match found {
+            Found::V4(a) => {
+                (address as *mut u16).write_unaligned(AF_INET as u16);
+                (address.add(2) as *mut u16).write_unaligned((port as u16).to_be());
+                core::ptr::copy_nonoverlapping(a.as_ptr(), address.add(4), 4);
+                (AF_INET, 16usize)
+            }
+            Found::V6(a) => {
+                (address as *mut u16).write_unaligned(AF_INET6 as u16);
+                (address.add(2) as *mut u16).write_unaligned((port as u16).to_be());
+                core::ptr::copy_nonoverlapping(a.as_ptr(), address.add(8), 16);
+                (AF_INET6, 28usize)
+            }
+        };
+        put32(0, flags & AI_EXTENDED);
+        put32(4, family_found);
+        put32(8, socktype);
+        put32(12, match (protocol, socktype) {
+            (0, 1) => 6,
+            (0, 2) => 17,
+            (p, _) => p,
+        });
+        (entry.add(16) as *mut usize).write_unaligned(address_length);
+        if canonical {
+            let canon = entry.add(ENTRY + SOCKADDR_ROOM) as *mut u16;
+            core::ptr::copy_nonoverlapping(wide.as_ptr(), canon, length);
+            canon.add(length).write_unaligned(0);
+            put_ptr(24, canon as *mut u8);
+        }
+        put_ptr(32, address);
+        if flags & AI_EXTENDED != 0 {
+            // ADDRINFOEX2's ai_version; ai_fqdn after it stays null.
+            put32(72, version.clamp(1, 2));
+        }
+        *out = entry;
+    }
+    0
+}
+
+/// Frees a list GetAddrInfoExW made, following `ai_next`. Each entry is
+/// one block, so its address and name go with it.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FreeAddrInfoExW(list: *mut u8) {
+    let mut at = list;
+    while !at.is_null() {
+        unsafe {
+            let next = (at.add(64) as *const *mut u8).read_unaligned();
+            HeapFree(GetProcessHeap(), 0, at as *mut c_void);
+            at = next;
+        }
+    }
+}
+
+/// Cancels an asynchronous GetAddrInfoExW. None is ever outstanding -
+/// every call completes before it returns - so every handle is not one:
+/// WSA_INVALID_HANDLE, returned as the documentation says.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetAddrInfoExCancel(_handle: *mut *mut c_void) -> i32 {
+    WSA_INVALID_HANDLE
 }

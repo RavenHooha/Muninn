@@ -2971,3 +2971,36 @@ the buffer of a pipe read asleep in another thread, and the read fails
 and the program goes on. The pattern: a check made before a wait is
 about the moment before the wait. When a feature makes a thing
 revocable, every place that checked it once has to be looked at again.
+
+## 2026-12-23 - a weak generator under a cryptographic name
+
+`advapi32`'s `RtlGenRandom` (exported as `SystemFunction036`) and
+`CryptGenRandom` were a splitmix64 seeded from the clock and the
+performance counter, and the C runtime's `rand_s` the same seeded from
+the timestamp counter. All three are documented as the secure source -
+the one a program makes keys, nonces and session tokens from - and
+anyone who knows roughly when a program started can replay a
+clock-seeded sequence. The comments said "weak, and not claimed to be
+more", but the name claimed it, and the name is what callers read. A
+later change put RDRAND in front of the mix and kept the mix as the
+fallback, which made the weakness conditional rather than gone: on a
+processor without RDRAND (QEMU's default model is one) every caller got
+guessable bytes reported as success. `CoCreateGuid` was written the same
+way. Now all of them, and `bcrypt`'s `BCryptGenRandom`, draw from one
+file (`userland/common/hwrandom.rs`): RDRAND, then RDSEED, all-ones
+words refused, and with neither a documented failure and a zeroed
+buffer. APITEST checks both cases - real bytes where the processor has a
+generator, a refusal with zeros where it has none. The lesson: a
+fallback for a security property is a second implementation of it, and
+"weaker but documented" is not an answer the caller ever sees.
+
+## 2026-12-23 - every thread ended with 0
+
+`ExitThread(code)` took the code and dropped it, and a thread whose
+routine returned had its return value discarded the same way: both
+ended with `SYS_LEAVE` and no argument, so `GetExitCodeThread` read 0
+for every finished thread. Nothing checked a thread's code until
+APITEST's `FreeLibraryAndExitThread(module, 7)` did, so it hid for as
+long as there were threads. `SYS_LEAVE` now takes the code and stores it
+where `SYS_STATUS` reads it. A value passed down to be recorded needs a
+check that reads it back, or nobody notices it never arrived.

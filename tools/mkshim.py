@@ -161,10 +161,22 @@ WANTED = [
     # The wide file calls a Unity player makes (files.rs), 2026-12-23.
     "GetFileAttributesW", "GetFileAttributesExW", "RemoveDirectoryW",
     "MoveFileExW", "MoveFileW",
+    # What a Unity player imports from kernel32 and looks up at start
+    # (wanted_by_unity.rs; timers and named objects in sync.rs), 2026-12-23.
+    "SystemTimeToFileTime", "GetSystemTime", "SystemTimeToTzSpecificLocalTime", "GetVersionExW", "RtlGetVersion", "RtlGetDeviceFamilyInfoEnum",
+    "VerSetConditionMask", "VerifyVersionInfoW", "RtlVerifyVersionInfo", "GetLocaleInfoEx", "GetUserDefaultLocaleName", "CompareStringEx",
+    "InterlockedPushEntrySList", "InterlockedPopEntrySList", "InterlockedFlushSList", "QueryDepthSList", "InitOnceBeginInitialize", "InitOnceComplete",
+    "InitOnceExecuteOnce", "FlsGetValue2", "GetTempPath2W", "GetWindowsDirectoryW", "ExpandEnvironmentStringsW", "GetComputerNameW",
+    "GetDriveTypeW", "GetSystemPowerStatus", "GetLogicalProcessorInformationEx", "SetThreadAffinityMask", "OpenThread", "Thread32First",
+    "Thread32Next", "AttachConsole", "DebugBreak", "DecodePointer", "GetErrorMode", "GetStartupInfoA",
+    "FreeLibraryAndExitThread", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList", "CreateProcessW", "CopyFileW",
+    "ReplaceFileW", "SetFileAttributesW", "CancelIo", "CancelIoEx", "RtlCaptureStackBackTrace", "OpenEventW",
+    "OpenSemaphoreW", "CreateMutexExW", "OpenMutexW", "CreateWaitableTimerExW", "CreateWaitableTimerW", "CreateWaitableTimerA",
+    "SetWaitableTimer", "CancelWaitableTimer",
 ]
 
 TABLE_AT = 0
-TABLE_SIZE = 0x8000  # must match link.ld
+TABLE_SIZE = 0x10000  # must match link.ld
 HEADER = struct.Struct("<4sI")
 ENTRY = struct.Struct("<64sQ")
 

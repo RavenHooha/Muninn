@@ -1375,56 +1375,36 @@ pub unsafe extern "C" fn wcstombs(into: *mut u8, s: *const u16, room: usize) -> 
 
 // ---- randomness ------------------------------------------------------------
 
-/// The processor's own generator, where it has one. A separate function
-/// because the instruction may only be emitted where the feature is
-/// enabled, and it is enabled only for this one.
-#[target_feature(enable = "rdrand")]
-unsafe fn hardware_random() -> Option<u32> {
-    let mut v = 0u32;
-    // The instruction may report it has nothing ready; the documented
-    // advice is to retry a few times before giving up.
-    for _ in 0..10 {
-        if core::arch::x86_64::_rdrand32_step(&mut v) == 1 {
-            return Some(v);
-        }
-    }
-    None
-}
-
-static RAND_STATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[path = "../../common/hwrandom.rs"]
+mod hwrandom;
 
 /// `rand_s`: a random `unsigned int` and no seed.
 ///
-/// RDRAND when the processor has it (CPUID leaf 1, ECX bit 30). Without
-/// it, splitmix64 over a state seeded from the timestamp counter, and
-/// the counter mixed in again on every call. That fallback is not
-/// cryptographic - this library imports no source of real entropy, and
-/// says so rather than pretending - but successive values do not repeat
-/// and do not visibly correlate, which is what the callers that matter
-/// (hash seeds, temporary names) need.
+/// Documented as the cryptographically secure one - Windows' draws on
+/// `RtlGenRandom` - so it draws on the same hardware generator every
+/// other secure source here uses (see `common/hwrandom.rs`). Without
+/// one it fails with ENOMEM, as the C runtime's does when its generator
+/// does, and leaves zero.
+///
+/// It used to fall back to splitmix64 seeded from the timestamp
+/// counter, which is a guessable sequence under a name that promises an
+/// unguessable one.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rand_s(out: *mut u32) -> i32 {
     unsafe {
         if out.is_null() {
             return failed(EINVAL, EINVAL);
         }
-        let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
-        if has_rdrand {
-            if let Some(v) = hardware_random() {
-                *out = v;
-                return 0;
+        match hwrandom::word() {
+            Some(v) => {
+                *out = v as u32;
+                0
+            }
+            None => {
+                *out = 0;
+                failed(ENOMEM, ENOMEM)
             }
         }
-        use core::sync::atomic::Ordering::Relaxed;
-        let tsc = core::arch::x86_64::_rdtsc();
-        let state = RAND_STATE
-            .fetch_add(0x9E37_79B9_7F4A_7C15 ^ tsc.rotate_left(29), Relaxed)
-            .wrapping_add(0x9E37_79B9_7F4A_7C15 ^ tsc.rotate_left(29));
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        *out = (z ^ (z >> 31)) as u32;
-        0
     }
 }
 

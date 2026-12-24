@@ -130,6 +130,11 @@ PROGRAMS = [
     # 200-character name four directories down a `\\?\` path over 400
     # characters long, through names in three alphabets.
     ("pathtest", "x86_64-pc-windows-msvc", "pathtest.exe", "PATHTEST.EXE"),
+    # And one that calls what a Unity player imports and Muninn lacked -
+    # time, versions, locale, lists, timers, windows, DPI, keys - and
+    # checks each answer against one worked out by hand, or that the
+    # refusal is the documented one.
+    ("apitest", "x86_64-pc-windows-msvc", "apitest.exe", "APITEST.EXE"),
     # And one that loads each of those libraries and calls every function
     # in them, checking what comes back.
     ("dlltest", "x86_64-pc-windows-msvc", "dlltest.exe", "DLLTEST.EXE"),

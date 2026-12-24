@@ -472,6 +472,91 @@ pub unsafe extern "win64" fn ChangeDisplaySettingsA(mode: *const u8, _flags: u32
     unsafe { change_settings(core::ptr::null(), core::ptr::null(), mode, &NARROW) }
 }
 
+// ---- display devices -------------------------------------------------
+//
+// `EnumDisplayDevices` lists the display adapters' outputs, and - given
+// one of their names - the monitors on it. There is one of each: the
+// output is the GDI device every other call here names, and the
+// monitor is the screen. Their descriptions say what they are on this
+// system rather than borrow a vendor's name; the hardware ID and
+// registry key, which name a driver's records, are empty because there
+// is no driver and no registry entry behind either.
+//
+// `DISPLAY_DEVICEW`: cb at 0, DeviceName WCHAR[32] at 4, DeviceString
+// WCHAR[128] at 68, StateFlags at 324, DeviceID WCHAR[128] at 328,
+// DeviceKey WCHAR[128] at 584 - 840 bytes. `DISPLAY_DEVICEA` is the
+// same with one-byte characters: 4, 36, 164, 168, 296 - 424 bytes.
+
+const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
+const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x0000_0004;
+/// For a monitor the same two bits read differently: active, attached.
+const DISPLAY_DEVICE_ACTIVE: u32 = 0x0000_0001;
+const DISPLAY_DEVICE_ATTACHED: u32 = 0x0000_0002;
+
+const MONITOR_NAME: &[u8] = b"\\\\.\\DISPLAY1\\Monitor0";
+
+unsafe fn display_device(wide_name: *const u16, narrow_name: *const u8, index: u32,
+                         into: *mut u8, wide: bool) -> i32 {
+    unsafe {
+        // DeviceID and DeviceKey are left as the zeroing leaves them.
+        let (full, name_at, string_at, flags_at) = if wide {
+            (840u32, 4usize, 68usize, 324usize)
+        } else {
+            (424, 4, 36, 164)
+        };
+        if into.is_null() || (into as *const u32).read_unaligned() != full || index != 0 {
+            return 0;
+        }
+        let adapter = wide_name.is_null() && narrow_name.is_null();
+        if !adapter && !names_display(wide_name, narrow_name) {
+            return 0;
+        }
+        for i in 4..full as usize {
+            into.add(i).write(0);
+        }
+        let put = |at: usize, text: &[u8]| {
+            for (i, &c) in text.iter().enumerate() {
+                if wide {
+                    (into.add(at + 2 * i) as *mut u16).write_unaligned(c as u16);
+                } else {
+                    into.add(at + i).write(c);
+                }
+            }
+        };
+        if adapter {
+            put(name_at, DEVICE_NAME);
+            put(string_at, b"Muninn framebuffer");
+            (into.add(flags_at) as *mut u32).write_unaligned(
+                DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
+        } else {
+            put(name_at, MONITOR_NAME);
+            put(string_at, b"Muninn screen");
+            (into.add(flags_at) as *mut u32).write_unaligned(
+                DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED);
+        }
+        1
+    }
+}
+
+/// The display devices, by index. With no device named: the adapter's
+/// outputs, of which there is the one. With an output named: its
+/// monitors, of which there is the one. Index 1 onwards is the end of
+/// the list, which is how a program enumerating them stops. `cb` must
+/// be the structure's size.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn EnumDisplayDevicesA(
+    device: *const u8, index: u32, into: *mut u8, _flags: u32,
+) -> i32 {
+    unsafe { display_device(core::ptr::null(), device, index, into, false) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn EnumDisplayDevicesW(
+    device: *const u16, index: u32, into: *mut u8, _flags: u32,
+) -> i32 {
+    unsafe { display_device(device, core::ptr::null(), index, into, true) }
+}
+
 // ---- display configuration -------------------------------------------
 //
 // The CCD calls describe a display as paths from adapter sources to

@@ -8,10 +8,13 @@
 //! wrote. A program told it is an administrator, because that was the
 //! convenient constant to return, takes a path nobody tested.
 //!
-//! The exception is randomness, which the kernel can actually provide.
+//! The exceptions are what the machine can actually do: randomness,
+//! the registry, and the digests a program uses as fingerprints.
 
 #![no_std]
 #![allow(non_snake_case)]
+
+mod hash;
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -19,10 +22,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn SetLastError(code: u32);
-    fn QueryPerformanceCounter(out: *mut u64) -> i32;
-    fn GetSystemTimeAsFileTime(out: *mut u64);
     fn GetProcessHeap() -> *mut c_void;
     fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
+    fn HeapFree(heap: *mut c_void, flags: u32, mem: *mut c_void) -> i32;
 }
 
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -82,73 +84,73 @@ pub unsafe extern "win64" fn GetUserNameA(into: *mut u8, size: *mut u32) -> i32 
 
 // ---- randomness ------------------------------------------------------
 //
-// The one thing here the machine can actually do. Mixed from the
-// timestamp counter and the clock, which is weak - an attacker who knows
-// roughly when a program started has narrowed it a great deal - and is
-// not claimed to be more. A program needing real entropy on this system
-// does not have it, and the honest place to say so is here rather than
-// by handing back zeros.
+// The processor's own generator, the same code `bcrypt.dll`'s
+// `BCryptGenRandom` is built from: RDRAND, then RDSEED, words of all
+// ones refused, and
+// on a machine with neither a failure - the buffer zeroed and FALSE -
+// rather than bytes that only look random. One source for every
+// "cryptographic" generator a program can call here (`ole32`'s
+// `CoCreateGuid` draws on the same one), so there is one place to get it
+// right.
+//
+// These two used to be a splitmix64 seeded from the clock and the
+// performance counter, which anyone who knows roughly when a program
+// started can reproduce - a weak generator under a name that promises a
+// strong one. See MISTAKES.md.
 
-static mut STATE: u64 = 0;
+#[path = "../../common/hwrandom.rs"]
+mod hwrandom;
 
-unsafe fn next() -> u64 {
-    unsafe {
-        let p = &raw mut STATE;
-        if *p == 0 {
-            let mut now = 0u64;
-            GetSystemTimeAsFileTime(&mut now);
-            let mut counter = 0u64;
-            QueryPerformanceCounter(&mut counter);
-            *p = now ^ counter.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
-        }
-        // splitmix64, which is small and mixes well enough that
-        // consecutive values do not look consecutive.
-        *p = (*p).wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = *p;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+/// NTE_FAIL: the provider could not do what was asked.
+const NTE_FAIL: u32 = 0x8009_0020;
+/// ERROR_GEN_FAILURE, which is what STATUS_UNSUCCESSFUL becomes.
+const ERROR_GEN_FAILURE: u32 = 31;
+
+/// True if every byte came from the hardware. On false the buffer is all
+/// zeros and nothing was handed out.
+unsafe fn fill(into: *mut u8, n: u32) -> bool {
+    if n == 0 {
+        return true;
     }
+    if into.is_null() {
+        return false;
+    }
+    unsafe { hwrandom::fill(into, n as usize) }
 }
 
-unsafe fn fill(into: *mut u8, n: u32) -> i32 {
-    unsafe {
-        if into.is_null() {
-            return 0;
-        }
-        let mut i = 0u32;
-        while i < n {
-            let word = next().to_le_bytes();
-            let take = (n - i).min(8) as usize;
-            for k in 0..take {
-                // Volatile, so the compiler leaves it a loop. An
-                // ordinary copy here becomes a call to `memcpy`, and
-                // there is no C runtime linked into this library to
-                // provide one.
-                into.add((i as usize) + k).write_volatile(word[k]);
-            }
-            i += take as u32;
-        }
-        1
-    }
-}
-
+/// A provider context. Any non-zero value: nothing is kept behind it,
+/// because the only things a context is good for here - random bytes
+/// and the digests below - need no state of the provider's. No key is
+/// ever stored, and the calls that would make or fetch one are not
+/// exported.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CryptAcquireContextA(
     provider: *mut usize, _container: *const u8, _name: *const u8, _kind: u32, _flags: u32,
 ) -> i32 {
     unsafe {
         if !provider.is_null() {
-            // Any non-zero value: nothing is kept behind it.
             *provider = 1;
         }
     }
     1
 }
 
+/// The wide spelling. The container and provider names are not read,
+/// so there is nothing to convert.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CryptAcquireContextW(
+    provider: *mut usize, _container: *const u16, _name: *const u16, kind: u32, flags: u32,
+) -> i32 {
+    unsafe { CryptAcquireContextA(provider, core::ptr::null(), core::ptr::null(), kind, flags) }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CryptGenRandom(_provider: usize, len: u32, into: *mut u8) -> i32 {
-    unsafe { fill(into, len) }
+    if unsafe { fill(into, len) } {
+        return 1;
+    }
+    unsafe { SetLastError(NTE_FAIL) };
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -158,7 +160,11 @@ pub extern "win64" fn CryptReleaseContext(_provider: usize, _flags: u32) -> i32 
 /// programs import. The name is not a mistake in the import table.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn SystemFunction036(into: *mut u8, len: u32) -> u8 {
-    unsafe { if fill(into, len) != 0 { 1 } else { 0 } }
+    if unsafe { fill(into, len) } {
+        return 1;
+    }
+    unsafe { SetLastError(ERROR_GEN_FAILURE) };
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -971,4 +977,277 @@ pub unsafe extern "win64" fn RegEnumKeyA(
                       core::ptr::null_mut(), core::ptr::null_mut(),
                       core::ptr::null_mut())
     }
+}
+
+/// The older form of key creation: no class, no options, no security,
+/// and no disposition - `RegCreateKeyExA` with all of those left out.
+///
+/// With no subkey named, Windows hands back the very handle it was
+/// given rather than a second one, and so does this; closing either
+/// closes both, as there.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegCreateKeyA(
+    key: usize, subkey: *const u8, out: *mut usize,
+) -> i32 {
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const KEY_ALL_ACCESS: u32 = 0xF003F;
+    if out.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if subkey.is_null() || unsafe { *subkey } == 0 {
+        let mut path = [0u8; PATH_MAX];
+        if unsafe { joined(key, core::ptr::null(), &mut path) }.is_none() {
+            return ERROR_INVALID_HANDLE;
+        }
+        unsafe { *out = key };
+        return ERROR_SUCCESS;
+    }
+    unsafe {
+        RegCreateKeyExA(key, subkey, 0, core::ptr::null_mut(), 0, KEY_ALL_ACCESS,
+                        core::ptr::null_mut(), out, core::ptr::null_mut())
+    }
+}
+
+/// What Unity's PlayerPrefs open their key with.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegCreateKeyW(
+    key: usize, subkey: *const u16, out: *mut usize,
+) -> i32 {
+    let mut narrow = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { narrowed(subkey, &mut narrow) }) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    unsafe { RegCreateKeyA(key, narrow.as_ptr(), out) }
+}
+
+// ---- inside a SID --------------------------------------------------------
+
+const ERROR_INVALID_SID: u32 = 1337;
+
+/// Whether a SID has the shape every one has: revision 1 and no more
+/// sub-authorities than the format allows.
+unsafe fn plausible_sid(sid: *const u8) -> bool {
+    !sid.is_null() && unsafe { sid.read() == 1 && sid.add(1).read() <= 15 }
+}
+
+/// Where the count of sub-authorities is: the second byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetSidSubAuthorityCount(sid: *mut u8) -> *mut u8 {
+    unsafe {
+        if !plausible_sid(sid) {
+            SetLastError(ERROR_INVALID_SID);
+            return core::ptr::null_mut();
+        }
+        SetLastError(0);
+        sid.add(1)
+    }
+}
+
+/// Where sub-authority `n` is, after the eight-byte header. Windows
+/// calls the answer undefined for a SID that is not one or an index past
+/// its count; here it is null with ERROR_INVALID_SID, which is at least
+/// an answer a program can test rather than an address past the record.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetSidSubAuthority(sid: *mut u8, n: u32) -> *mut u32 {
+    unsafe {
+        if !plausible_sid(sid) || n >= sid.add(1).read() as u32 {
+            SetLastError(ERROR_INVALID_SID);
+            return core::ptr::null_mut();
+        }
+        SetLastError(0);
+        sid.add(8 + 4 * n as usize) as *mut u32
+    }
+}
+
+// ---- digests ------------------------------------------------------------
+//
+// `CryptCreateHash`, `CryptHashData`, `CryptGetHashParam` and
+// `CryptDestroyHash`: the CryptoAPI way of asking for a digest. MD5,
+// SHA-1 and SHA-256 are computed for real, in `hash.rs`; any other
+// algorithm - the keyed ones (HMAC, MAC) included, since this provider
+// holds no keys - is NTE_BAD_ALGID, which is what a provider that lacks
+// the algorithm says. The three are offered whatever provider type was
+// asked for; a real PROV_RSA_FULL provider would refuse SHA-256, and
+// this one is simply more capable than that, not differently so.
+//
+// A hash handle is the address of a block on the process heap whose
+// first word is a tag, so that a handle that is not one - zero, or one
+// already destroyed - is refused rather than followed.
+
+const CALG_MD5: u32 = 0x8003;
+const CALG_SHA1: u32 = 0x8004;
+const CALG_SHA_256: u32 = 0x800c;
+
+const HP_ALGID: u32 = 1;
+const HP_HASHVAL: u32 = 2;
+const HP_HASHSIZE: u32 = 4;
+
+const NTE_BAD_UID: u32 = 0x8009_0001;
+const NTE_BAD_HASH: u32 = 0x8009_0002;
+const NTE_BAD_KEY: u32 = 0x8009_0003;
+const NTE_BAD_ALGID: u32 = 0x8009_0008;
+const NTE_BAD_FLAGS: u32 = 0x8009_0009;
+const NTE_BAD_TYPE: u32 = 0x8009_000A;
+const NTE_BAD_HASH_STATE: u32 = 0x8009_000C;
+const NTE_NO_MEMORY: u32 = 0x8009_000E;
+
+/// "HASH", and a version: what the first word of a live hash holds.
+const HASH_TAG: u64 = 0x4853_4148_0000_0001;
+
+struct HashObject {
+    tag: u64,
+    algorithm: u32,
+    /// Set once the value has been read. The state is spent then, and
+    /// Windows refuses more data with NTE_BAD_HASH_STATE.
+    finished: bool,
+    value: [u8; 32],
+    digest: hash::Digest,
+}
+
+fn crypt_fail(code: u32) -> i32 {
+    unsafe { SetLastError(code) };
+    0
+}
+
+/// The object behind a handle, if it is one.
+unsafe fn hash_object(handle: usize) -> Option<&'static mut HashObject> {
+    if handle == 0 || handle % 8 != 0 {
+        return None;
+    }
+    let object = handle as *mut HashObject;
+    unsafe { ((*object).tag == HASH_TAG).then(|| &mut *object) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CryptCreateHash(
+    provider: usize, algorithm: u32, key: usize, flags: u32, out: *mut usize,
+) -> i32 {
+    if provider == 0 {
+        return crypt_fail(NTE_BAD_UID);
+    }
+    if out.is_null() {
+        return crypt_fail(87);
+    }
+    let kind = match algorithm {
+        CALG_MD5 => hash::Kind::Md5,
+        CALG_SHA1 => hash::Kind::Sha1,
+        CALG_SHA_256 => hash::Kind::Sha256,
+        _ => return crypt_fail(NTE_BAD_ALGID),
+    };
+    // A key is for the keyed algorithms, none of which are here.
+    if key != 0 {
+        return crypt_fail(NTE_BAD_KEY);
+    }
+    if flags != 0 {
+        return crypt_fail(NTE_BAD_FLAGS);
+    }
+    unsafe {
+        let object = HeapAlloc(GetProcessHeap(), 0, core::mem::size_of::<HashObject>())
+            as *mut HashObject;
+        if object.is_null() {
+            return crypt_fail(NTE_NO_MEMORY);
+        }
+        object.write(HashObject {
+            tag: HASH_TAG,
+            algorithm,
+            finished: false,
+            value: [0; 32],
+            digest: hash::Digest::new(kind),
+        });
+        *out = object as usize;
+    }
+    1
+}
+
+/// CRYPT_USERDATA (1) is the one flag allowed, and it changes nothing
+/// for a provider that never asks the user for anything.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CryptHashData(
+    handle: usize, data: *const u8, length: u32, flags: u32,
+) -> i32 {
+    let Some(object) = (unsafe { hash_object(handle) }) else {
+        return crypt_fail(NTE_BAD_HASH);
+    };
+    if flags & !1 != 0 {
+        return crypt_fail(NTE_BAD_FLAGS);
+    }
+    if object.finished {
+        return crypt_fail(NTE_BAD_HASH_STATE);
+    }
+    if length > 0 {
+        if data.is_null() {
+            return crypt_fail(87);
+        }
+        object.digest.update(unsafe { core::slice::from_raw_parts(data, length as usize) });
+    }
+    1
+}
+
+/// HP_ALGID, HP_HASHSIZE and HP_HASHVAL. Asking with no buffer is how
+/// a program finds out how big an answer is, and gets the size and
+/// success; asking with too small a buffer gets the size and
+/// ERROR_MORE_DATA. Reading the value finishes the hash: the same value
+/// can be read again, but no more data can be added.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CryptGetHashParam(
+    handle: usize, which: u32, data: *mut u8, length: *mut u32, flags: u32,
+) -> i32 {
+    let Some(object) = (unsafe { hash_object(handle) }) else {
+        return crypt_fail(NTE_BAD_HASH);
+    };
+    if flags != 0 {
+        return crypt_fail(NTE_BAD_FLAGS);
+    }
+    if length.is_null() {
+        return crypt_fail(87);
+    }
+    let size = match object.algorithm {
+        CALG_MD5 => 16u32,
+        CALG_SHA1 => 20,
+        _ => 32,
+    };
+    let mut answer = [0u8; 32];
+    let needed = match which {
+        HP_ALGID => {
+            answer[..4].copy_from_slice(&object.algorithm.to_le_bytes());
+            4
+        }
+        HP_HASHSIZE => {
+            answer[..4].copy_from_slice(&size.to_le_bytes());
+            4
+        }
+        HP_HASHVAL => size,
+        _ => return crypt_fail(NTE_BAD_TYPE),
+    };
+    let room = unsafe { *length };
+    unsafe { *length = needed };
+    if data.is_null() {
+        return 1;
+    }
+    if room < needed {
+        return crypt_fail(ERROR_MORE_DATA as u32);
+    }
+    if which == HP_HASHVAL {
+        if !object.finished {
+            let mut value = [0u8; 32];
+            object.digest.finish(&mut value);
+            object.value = value;
+            object.finished = true;
+        }
+        answer = object.value;
+    }
+    for (i, b) in answer.iter().take(needed as usize).enumerate() {
+        unsafe { data.add(i).write(*b) };
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CryptDestroyHash(handle: usize) -> i32 {
+    let Some(object) = (unsafe { hash_object(handle) }) else {
+        return crypt_fail(NTE_BAD_HASH);
+    };
+    object.tag = 0;
+    unsafe { HeapFree(GetProcessHeap(), 0, handle as *mut c_void) };
+    1
 }
