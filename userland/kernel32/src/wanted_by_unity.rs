@@ -517,15 +517,19 @@ pub unsafe extern "win64" fn RtlVerifyVersionInfo(info: *const u8, type_mask: u3
 // and the invariant one, which a program asks for by the empty name when
 // it wants culture-independent formatting.
 
-enum Locale {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Locale {
     UnitedStates,
     Invariant,
 }
 
 /// Which locale a name means: null and the two "default" spellings are
 /// the user's (en-US), the empty string the invariant one. Anything else
-/// is a locale this system has no data for.
-unsafe fn locale_named(name: *const u16) -> Option<Locale> {
+/// is a locale this system has no data for. Case does not matter, and
+/// neither does an underscore for the hyphen - Windows takes "en_US"
+/// for "en-US" (checked on Windows 11, where `IsValidLocaleName` and
+/// `LocaleNameToLCID` both accept it).
+pub(super) unsafe fn locale_named(name: *const u16) -> Option<Locale> {
     if name.is_null() {
         return Some(Locale::UnitedStates);
     }
@@ -539,7 +543,10 @@ unsafe fn locale_named(name: *const u16) -> Option<Locale> {
         if c > 0x7F {
             return None;
         }
-        lower[i] = (c as u8).to_ascii_lowercase();
+        lower[i] = match c as u8 {
+            b'_' => b'-',
+            b => b.to_ascii_lowercase(),
+        };
     }
     match &lower[..n] {
         b"en-us" | b"!x-sys-default-locale" => Some(Locale::UnitedStates),

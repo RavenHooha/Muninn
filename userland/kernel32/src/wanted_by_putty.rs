@@ -914,7 +914,8 @@ pub extern "win64" fn GetUserDefaultLCID() -> u32 { LCID_US }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn IsValidLocale(lcid: u32, _flags: u32) -> i32 {
-    matches!(lcid, 0x0400 | 0x0409 | 0x0800 | 0x0C00) as i32
+    // The invariant locale (0x007F) is valid too, as it is on Windows.
+    matches!(lcid, 0x0400 | 0x0409 | 0x0800 | 0x0C00 | 0x007F) as i32
 }
 
 #[unsafe(no_mangle)]
@@ -930,9 +931,9 @@ pub unsafe extern "win64" fn EnumSystemLocalesW(callback: usize, _flags: u32) ->
     1
 }
 
-const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday",
+pub(super) const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday",
                               "Thursday", "Friday", "Saturday"];
-const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May",
+pub(super) const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May",
                                  "June", "July", "August", "September", "October",
                                  "November", "December"];
 
@@ -1217,177 +1218,9 @@ pub unsafe extern "win64" fn CompareStringW(
 }
 
 // ---- dates and times as text -----------------------------------------
-
-/// Decimal digits of a value, at least `width` wide, appended to a
-/// buffer of UTF-16.
-fn put_digits(out: &mut [u16; 128], n: &mut usize, v: u32, width: usize) {
-    let mut buf = [b'0'; 10];
-    let mut k = buf.len();
-    let mut v = v;
-    loop {
-        k -= 1;
-        buf[k] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    while buf.len() - k < width && k > 0 {
-        k -= 1;
-    }
-    put_text(out, n, &buf[k..]);
-}
-
-fn put_text(out: &mut [u16; 128], n: &mut usize, s: &[u8]) {
-    for &b in s {
-        if *n < out.len() - 1 {
-            out[*n] = b as u16;
-            *n += 1;
-        }
-    }
-}
-
-/// A picture string - `d`, `MM`, `yyyy`, `h`, `mm`, `ss`, `tt` and the
-/// rest, with quoted text passed through - rendered for a time.
-/// Returns the characters written, NUL included, or the room needed
-/// when there is none.
-unsafe fn render(time: &Civil, picture: &[u16], into: *mut u16, room: i32) -> i32 {
-    unsafe {
-        let mut out = [0u16; 128];
-        let mut n = 0usize;
-        let weekday = time.weekday as usize % 7;
-        let month = (time.month as usize + 11) % 12;
-        let hour12 = if time.hour % 12 == 0 { 12 } else { time.hour % 12 } as u32;
-        let mut i = 0;
-        while i < picture.len() {
-            let c = picture[i];
-            if c == b'\'' as u16 {
-                i += 1;
-                while i < picture.len() && picture[i] != b'\'' as u16 {
-                    if n < out.len() - 1 {
-                        out[n] = picture[i];
-                        n += 1;
-                    }
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            let mut run = 1;
-            while i + run < picture.len() && picture[i + run] == c {
-                run += 1;
-            }
-            match c {
-                0x64 => match run { // d
-                    1 | 2 => put_digits(&mut out, &mut n, time.day as u32, run),
-                    3 => put_text(&mut out, &mut n, &DAY_NAMES[weekday].as_bytes()[..3]),
-                    _ => put_text(&mut out, &mut n, DAY_NAMES[weekday].as_bytes()),
-                },
-                0x4D => match run { // M
-                    1 | 2 => put_digits(&mut out, &mut n, time.month as u32, run),
-                    3 => put_text(&mut out, &mut n, &MONTH_NAMES[month].as_bytes()[..3]),
-                    _ => put_text(&mut out, &mut n, MONTH_NAMES[month].as_bytes()),
-                },
-                0x79 => match run { // y
-                    1 | 2 => put_digits(&mut out, &mut n, (time.year % 100) as u32, 2),
-                    _ => put_digits(&mut out, &mut n, time.year as u32, 4),
-                },
-                0x67 => put_text(&mut out, &mut n, b"A.D."),                       // g
-                0x68 => put_digits(&mut out, &mut n, hour12, run.min(2)),            // h
-                0x48 => put_digits(&mut out, &mut n, time.hour as u32, run.min(2)),  // H
-                0x6D => put_digits(&mut out, &mut n, time.minute as u32, run.min(2)), // m
-                0x73 => put_digits(&mut out, &mut n, time.second as u32, run.min(2)), // s
-                0x74 => { // t
-                    let mark: &[u8] = if time.hour < 12 { b"AM" } else { b"PM" };
-                    put_text(&mut out, &mut n, if run == 1 { &mark[..1] } else { mark });
-                }
-                _ => {
-                    for _ in 0..run {
-                        if n < out.len() - 1 {
-                            out[n] = c;
-                            n += 1;
-                        }
-                    }
-                }
-            }
-            i += run;
-        }
-        let needed = n as i32 + 1;
-        if room == 0 {
-            return needed;
-        }
-        if into.is_null() || room < needed {
-            set_error(EBUFFER);
-            return 0;
-        }
-        core::ptr::copy_nonoverlapping(out.as_ptr(), into, n);
-        into.add(n).write_unaligned(0);
-        needed
-    }
-}
-
-unsafe fn picture_of(format: *const u16, default: &str, into: &mut [u16; 128]) -> usize {
-    unsafe {
-        if format.is_null() {
-            for (i, b) in default.bytes().enumerate() {
-                into[i] = b as u16;
-            }
-            default.len()
-        } else {
-            let n = wide_len(format).min(127);
-            for i in 0..n {
-                into[i] = format.add(i).read_unaligned();
-            }
-            n
-        }
-    }
-}
-
-unsafe fn time_or_now(time: *const Civil) -> Civil {
-    unsafe {
-        if time.is_null() {
-            let mut now = 0u64;
-            GetSystemTimeAsFileTime(&mut now);
-            civil_of(now)
-        } else {
-            time.read_unaligned()
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetDateFormatW(
-    _lcid: u32, flags: u32, time: *const Civil, format: *const u16, into: *mut u16, room: i32,
-) -> i32 {
-    unsafe {
-        const DATE_LONGDATE: u32 = 2;
-        let t = time_or_now(time);
-        let mut picture = [0u16; 128];
-        let default = if flags & DATE_LONGDATE != 0 { "dddd, MMMM d, yyyy" } else { "M/d/yyyy" };
-        let n = picture_of(format, default, &mut picture);
-        render(&t, &picture[..n], into, room)
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetTimeFormatW(
-    _lcid: u32, flags: u32, time: *const Civil, format: *const u16, into: *mut u16, room: i32,
-) -> i32 {
-    unsafe {
-        const TIME_NOSECONDS: u32 = 2;
-        const TIME_FORCE24HOURFORMAT: u32 = 8;
-        let t = time_or_now(time);
-        let mut picture = [0u16; 128];
-        let default = match (flags & TIME_FORCE24HOURFORMAT != 0, flags & TIME_NOSECONDS != 0) {
-            (true, true) => "HH:mm",
-            (true, false) => "HH:mm:ss",
-            (false, true) => "h:mm tt",
-            (false, false) => "h:mm:ss tt",
-        };
-        let n = picture_of(format, default, &mut picture);
-        render(&t, &picture[..n], into, room)
-    }
-}
+//
+// GetDateFormatW and GetTimeFormatW are in nls.rs, with the locale-named
+// forms Unity asks for: one picture engine for all four.
 
 // ---- what is not here --------------------------------------------------
 //
@@ -1470,8 +1303,12 @@ unsafe fn means_the_shim(name: *const u8) -> bool {
         // shim's (the kernel's `stand_in_for` sends them there), so a
         // name of one is a library like any other.
         let winrt = bare.starts_with(b"api-ms-win-core-winrt-");
+        // The application model's runtime set is kernel32's on Windows
+        // too (appmodel.rs) - the C runtime loads it by this name to ask
+        // how `exit` should end the process.
         bare.starts_with(b"kernel32") || bare.starts_with(b"ntdll")
             || (bare.starts_with(b"api-ms-win-core") && !winrt) || bare.starts_with(b"kernelbase")
+            || bare.starts_with(b"api-ms-win-appmodel-runtime-")
     }
 }
 
@@ -1704,10 +1541,6 @@ pub unsafe extern "win64" fn LCMapStringEx(
     unsafe { LCMapStringW(0, flags, src, src_len, into, room) }
 }
 
-/// Any name is the one locale, which has one number.
-#[unsafe(no_mangle)]
-pub extern "win64" fn LocaleNameToLCID(_name: *const u16, _flags: u32) -> u32 { LCID_US }
-
 /// Where libraries are searched for is not a program's to say here:
 /// they come off the one volume by name. Agreeing is harmless, since
 /// the program is narrowing the search, never widening it.
@@ -1797,11 +1630,112 @@ pub unsafe extern "win64" fn muninn_net_rearm(socket: u64) {
     }
 }
 
-/// The next socket event, as the window, message, wParam (the socket)
-/// and lParam (the event, no error) to post. Zero when there is none.
+// Winsock's other window messages: the answers to WSAAsyncGetHostByName
+// and its kind, each a single message naming the task's handle. ws2_32
+// does the work and leaves the message here; user32's message loop
+// posts it like a socket event; WSACancelAsyncRequest takes back one
+// that has not been posted yet, which is what cancelling a task that
+// has finished but not been told means.
+
+#[derive(Clone, Copy)]
+struct Reply {
+    window: u64,
+    message: u32,
+    handle: u64,
+    lparam: u64,
+}
+
+const MAX_REPLIES: usize = 16;
+static mut REPLIES: [Option<Reply>; MAX_REPLIES] = [None; MAX_REPLIES];
+/// Held while the table changes: ws2_32 adds from whichever thread
+/// asked, user32 takes from whichever thread pumps messages.
+static REPLIES_HELD: AtomicU32 = AtomicU32::new(0);
+
+fn hold_replies() {
+    while REPLIES_HELD.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+}
+
+fn release_replies() {
+    REPLIES_HELD.store(0, Ordering::Release);
+}
+
+/// Leaves a message to be posted. 1 when it was taken, 0 when the table
+/// is full - which ws2_32 reports as WSAEWOULDBLOCK, Winsock's "cannot
+/// be scheduled now".
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn muninn_net_reply(window: u64, message: u32, handle: u64, lparam: u64) -> u64 {
+    hold_replies();
+    let mut taken = 0;
+    unsafe {
+        let table = &raw mut REPLIES as *mut Option<Reply>;
+        for i in 0..MAX_REPLIES {
+            if (*table.add(i)).is_none() {
+                *table.add(i) = Some(Reply { window, message, handle, lparam });
+                taken = 1;
+                break;
+            }
+        }
+    }
+    release_replies();
+    taken
+}
+
+/// Takes back a message not yet posted. 1 when there was one.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn muninn_net_cancel(handle: u64) -> u64 {
+    hold_replies();
+    let mut found = 0;
+    unsafe {
+        let table = &raw mut REPLIES as *mut Option<Reply>;
+        for i in 0..MAX_REPLIES {
+            if matches!(*table.add(i), Some(r) if r.handle == handle) {
+                *table.add(i) = None;
+                found = 1;
+            }
+        }
+    }
+    release_replies();
+    found
+}
+
+/// The oldest reply waiting - handles count up, so the lowest.
+unsafe fn next_reply() -> Option<Reply> {
+    hold_replies();
+    let mut best: Option<usize> = None;
+    let mut taken = None;
+    unsafe {
+        let table = &raw mut REPLIES as *mut Option<Reply>;
+        for i in 0..MAX_REPLIES {
+            if let Some(r) = *table.add(i) {
+                if best.is_none_or(|b| matches!(*table.add(b), Some(o) if r.handle < o.handle)) {
+                    best = Some(i);
+                }
+            }
+        }
+        if let Some(i) = best {
+            taken = *table.add(i);
+            *table.add(i) = None;
+        }
+    }
+    release_replies();
+    taken
+}
+
+/// The next socket event, as the window, message, wParam (the socket,
+/// or an asynchronous task's handle) and lParam (the event, or the
+/// task's length and error) to post. Zero when there is none.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn muninn_net_event(out: *mut u64) -> u64 {
     unsafe {
+        if let Some(r) = next_reply() {
+            out.write(r.window);
+            out.add(1).write(r.message as u64);
+            out.add(2).write(r.handle);
+            out.add(3).write(r.lparam);
+            return 1;
+        }
         let table = &raw mut WATCHES as *mut Option<Watch>;
         for i in 0..MAX_WATCHES {
             let Some(w) = &mut *table.add(i) else { continue };

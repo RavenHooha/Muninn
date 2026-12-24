@@ -13,6 +13,12 @@
 //! export table of `C:\Windows\System32\ws2_32.dll` on Windows 11
 //! (build 26300): every number below is the one it carries.
 //!
+//! UnityPlayer.dll also imports #53 (getprotobyname), #103
+//! (WSAAsyncGetHostByName) and #108 (WSACancelAsyncRequest), read off
+//! that same export table on 2026-12-23: 102-108 are the WSAAsyncGet*
+//! calls in their 1.1 order (102 ByAddr, 103 ByName, 104 ProtoByNumber,
+//! 105 ProtoByName, 106 ServByPort, 107 ServByName) and 108 cancels one.
+//!
 //! Only those. Windows numbers the rest of its exports alphabetically,
 //! so they move between releases and nothing imports them by number;
 //! pinning them to one release's values would be a promise this file
@@ -44,10 +50,16 @@ const CLASSIC: &[(&str, u16)] = &[
     ("socket", 23),
     ("gethostbyaddr", 51),
     ("gethostbyname", 52),
+    ("getprotobyname", 53),
+    ("getprotobynumber", 54),
     ("getservbyname", 55),
     ("getservbyport", 56),
     ("gethostname", 57),
     ("WSAAsyncSelect", 101),
+    ("WSAAsyncGetHostByName", 103),
+    ("WSAAsyncGetProtoByNumber", 104),
+    ("WSAAsyncGetProtoByName", 105),
+    ("WSACancelAsyncRequest", 108),
     ("WSAGetLastError", 111),
     ("WSASetLastError", 112),
     ("WSAStartup", 115),
