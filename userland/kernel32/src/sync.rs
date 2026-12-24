@@ -33,8 +33,8 @@
 //! Named objects are names within the process: a second `Create` of a
 //! name hands back the first object with ERROR_ALREADY_EXISTS and `Open`
 //! finds it. What is not here: names shared between processes (two
-//! processes making "the same" event get two events), and alertable
-//! waits (there are no APCs to deliver).
+//! processes making "the same" event get two events). Alertable waits
+//! run the calling thread's APCs (apc.rs) and return WAIT_IO_COMPLETION.
 
 use super::*;
 use core::sync::atomic::{AtomicU64, AtomicI32};
@@ -813,7 +813,7 @@ fn take(handle: Handle, me: u32) -> bool {
 /// wake the sleeper early; the others are noticed within the kernel's
 /// one-millisecond backstop, which is the price of not registering a
 /// sleeper on several words at once.
-fn nap_on(handle: Handle) {
+fn nap_on(handle: Handle, alertable: bool) {
     match object(handle) {
         Some(o) => {
             let seen = o.state.load(Ordering::Acquire);
@@ -824,8 +824,26 @@ fn nap_on(handle: Handle) {
                 KIND_MUTEX => seen != 0,
                 _ => seen == 0,
             };
-            if blocked {
-                unsafe { call(SYS_ADDRESS, 4, o.state.as_ptr() as u64, seen as u64) };
+            // Alertable, the word is recorded first so that an APC
+            // queued meanwhile wakes this sleep (apc.rs) - and if one is
+            // already waiting, there is no sleep at all.
+            let at = o.state.as_ptr() as u64;
+            if blocked && (!alertable || crate::apc::about_to_nap(at)) {
+                unsafe { call(SYS_ADDRESS, 4, at, seen as u64) };
+            }
+            if alertable {
+                crate::apc::about_to_nap(0);
+            }
+        }
+        // A thread's end cannot wake an APC's sleep and an APC cannot
+        // wake a thread's, so an alertable wait on a thread sleeps on
+        // its own APC word and looks at the thread again within the
+        // kernel's millisecond backstop.
+        None if alertable && crate::thread_of(handle).is_some() => {
+            if let Some(word) = crate::apc::my_word() {
+                if word.load(Ordering::Acquire) == 0 {
+                    unsafe { call(SYS_ADDRESS, 4, word.as_ptr() as u64, 0) };
+                }
             }
         }
         None if is_sync_handle(handle) => unsafe {
@@ -857,6 +875,20 @@ pub unsafe extern "win64" fn WaitForMultipleObjects(
     all: i32,
     ms: u32,
 ) -> u32 {
+    unsafe { wait_for(count, handles, all, ms, false) }
+}
+
+/// The wait itself, alertable or not. Alertable, the objects are looked
+/// at first - one that is already signalled satisfies the wait, as on
+/// Windows - and then the APC queue: anything in it is run and the wait
+/// returns WAIT_IO_COMPLETION without having taken an object.
+pub unsafe fn wait_for(
+    count: u32,
+    handles: *const Handle,
+    all: i32,
+    ms: u32,
+    alertable: bool,
+) -> u32 {
     if count == 0 || count > 64 || handles.is_null() {
         set_error(ERROR_INVALID_PARAMETER);
         return WAIT_FAILED;
@@ -884,20 +916,26 @@ pub unsafe extern "win64" fn WaitForMultipleObjects(
                     give_back(o);
                 }
             }
+            if alertable && crate::apc::deliver() {
+                return crate::apc::WAIT_IO_COMPLETION;
+            }
             if expired(until) {
                 return WAIT_TIMEOUT;
             }
-            nap_on(list[got]);
+            nap_on(list[got], alertable);
         } else {
             for (i, &h) in list.iter().enumerate() {
                 if take(h, me) {
                     return i as u32;
                 }
             }
+            if alertable && crate::apc::deliver() {
+                return crate::apc::WAIT_IO_COMPLETION;
+            }
             if expired(until) {
                 return WAIT_TIMEOUT;
             }
-            nap_on(list[0]);
+            nap_on(list[0], alertable);
         }
     }
 }
@@ -911,10 +949,10 @@ pub extern "win64" fn WaitForSingleObject(handle: Handle, ms: u32) -> u32 {
 
 /// The same wait. It returned 0 without waiting, which DXVK's
 /// `thread::join` took for "the thread has finished" while it was still
-/// running. Alertable makes no difference: there are no APCs to deliver.
+/// running. Alertable, it also runs this thread's APCs (apc.rs).
 #[unsafe(no_mangle)]
-pub extern "win64" fn WaitForSingleObjectEx(handle: Handle, ms: u32, _alertable: i32) -> u32 {
-    WaitForSingleObject(handle, ms)
+pub extern "win64" fn WaitForSingleObjectEx(handle: Handle, ms: u32, alertable: i32) -> u32 {
+    unsafe { wait_for(1, &handle, 0, ms, alertable != 0) }
 }
 
 #[unsafe(no_mangle)]
@@ -923,9 +961,38 @@ pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
     handles: *const Handle,
     all: i32,
     ms: u32,
-    _alertable: i32,
+    alertable: i32,
 ) -> u32 {
-    unsafe { WaitForMultipleObjects(count, handles, all, ms) }
+    unsafe { wait_for(count, handles, all, ms, alertable != 0) }
+}
+
+/// `SignalObjectAndWait`: signals one object - sets an event, releases
+/// a semaphore by one or a mutex this thread holds - then waits on
+/// another, alertably if asked. Windows does the two as one step so no
+/// other thread can see the signal before the wait has begun; here a
+/// thread woken by the signal may run before this one sleeps, which a
+/// waiter cannot tell apart from being slow to look.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SignalObjectAndWait(signal: Handle, wait: Handle, ms: u32, alertable: i32) -> u32 {
+    let Some(o) = object(signal) else {
+        set_error(ERROR_INVALID_HANDLE);
+        return WAIT_FAILED;
+    };
+    let kind = o.kind.load(Ordering::Acquire);
+    let ok = if is_event(kind) {
+        SetEvent(signal)
+    } else if is_semaphore(kind) {
+        unsafe { ReleaseSemaphore(signal, 1, core::ptr::null_mut()) }
+    } else if is_mutex(kind) {
+        ReleaseMutex(signal)
+    } else {
+        set_error(ERROR_INVALID_HANDLE);
+        0
+    };
+    if ok == 0 {
+        return WAIT_FAILED;
+    }
+    unsafe { wait_for(1, &wait, 0, ms, alertable != 0) }
 }
 
 // Events.

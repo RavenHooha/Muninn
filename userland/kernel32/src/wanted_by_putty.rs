@@ -677,9 +677,12 @@ unsafe fn seed_env() {
         if ENV_SEEDED.swap(1, Ordering::Relaxed) != 0 {
             return;
         }
-        let defaults: [&[u8]; 8] = [
+        // USERNAME is the name advapi32's GetUserName gives: the one
+        // user there is.
+        let defaults: [&[u8]; 9] = [
             b"SystemRoot=\\", b"windir=\\", b"TEMP=\\", b"TMP=\\",
             b"USERPROFILE=\\", b"HOMEDRIVE=C:", b"HOMEPATH=\\", b"PATH=\\",
+            b"USERNAME=muninn",
         ];
         for (i, text) in defaults.iter().enumerate() {
             put_env_ascii(i, text);

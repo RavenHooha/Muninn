@@ -33,6 +33,7 @@ mod dialog;
 mod display;
 mod dpi;
 mod extras;
+mod game;
 mod input;
 mod keyboard;
 mod resource;
@@ -1186,7 +1187,16 @@ unsafe fn take_queued(msg: *mut Msg) -> bool {
     }
 }
 
-unsafe fn next_message(msg: *mut Msg) -> bool {
+/// Keeps a message a wait found for the `PeekMessage`/`GetMessage` that
+/// follows, since a wait only looks.
+pub(crate) unsafe fn keep_for_peek(msg: Msg) {
+    unsafe {
+        PENDING_IS = true;
+        PENDING = msg;
+    }
+}
+
+pub(crate) unsafe fn next_message(msg: *mut Msg) -> bool {
     unsafe {
         if PENDING_IS {
             PENDING_IS = false;

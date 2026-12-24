@@ -196,6 +196,39 @@ WANTED = [
     "CopyFileExW", "CopyFile2", "GetLongPathNameW", "DeleteVolumeMountPointW",
     "OpenSemaphoreW", "CreateMutexExW", "OpenMutexW", "CreateWaitableTimerExW", "CreateWaitableTimerW", "CreateWaitableTimerA",
     "SetWaitableTimer", "CancelWaitableTimer",
+    # APCs and alertable waits (apc.rs), completion ports and the IoRing refusal
+    # (iocp.rs), the thread pool (threadpool.rs), and what GameAssembly.dll and
+    # dstoragecore.dll import or look up (wanted_by_game.rs), 2026-12-23.
+    "QueueUserAPC", "QueueUserAPC2", "SignalObjectAndWait", "muninn_iocp_complete",
+    "CreateIoCompletionPort", "PostQueuedCompletionStatus", "GetQueuedCompletionStatus",
+    "GetQueuedCompletionStatusEx", "SetFileCompletionNotificationModes",
+    "QueryIoRingCapabilities", "IsIoRingOpSupported", "CreateIoRing", "GetIoRingInfo",
+    "SubmitIoRing", "CloseIoRing", "PopIoRingCompletion", "SetIoRingCompletionEvent",
+    "BuildIoRingCancelRequest", "BuildIoRingReadFile", "BuildIoRingRegisterFileHandles",
+    "BuildIoRingRegisterBuffers", "CreateThreadpoolCleanupGroup",
+    "CloseThreadpoolCleanupGroupMembers", "CloseThreadpoolCleanupGroup", "CreateThreadpool",
+    "CloseThreadpool", "SetThreadpoolThreadMaximum", "SetThreadpoolThreadMinimum",
+    "SetThreadpoolStackInformation", "CreateThreadpoolWork", "SubmitThreadpoolWork",
+    "WaitForThreadpoolWorkCallbacks", "CloseThreadpoolWork", "TrySubmitThreadpoolCallback",
+    "QueueUserWorkItem", "SetEventWhenCallbackReturns", "ReleaseSemaphoreWhenCallbackReturns",
+    "ReleaseMutexWhenCallbackReturns", "LeaveCriticalSectionWhenCallbackReturns",
+    "FreeLibraryWhenCallbackReturns", "CallbackMayRunLong",
+    "DisassociateCurrentThreadFromCallback", "CreateThreadpoolTimer", "SetThreadpoolTimerEx",
+    "SetThreadpoolTimer", "IsThreadpoolTimerSet", "WaitForThreadpoolTimerCallbacks",
+    "CloseThreadpoolTimer", "CreateThreadpoolWait", "SetThreadpoolWaitEx", "SetThreadpoolWait",
+    "WaitForThreadpoolWaitCallbacks", "CloseThreadpoolWait", "CreateThreadpoolIo",
+    "StartThreadpoolIo", "CancelThreadpoolIo", "WaitForThreadpoolIoCallbacks",
+    "CloseThreadpoolIo", "K32EnumProcessModules", "K32EnumProcessModulesEx",
+    "K32GetModuleInformation", "K32GetModuleBaseNameW", "K32GetModuleBaseNameA",
+    "K32GetModuleFileNameExW", "K32GetModuleFileNameExA", "QueryFullProcessImageNameW",
+    "QueryFullProcessImageNameA", "GetFileMUIPath", "SetThreadErrorMode", "GetThreadErrorMode",
+    "LocalReAlloc", "GlobalReAlloc", "RaiseFailFastException", "GetThreadLocale",
+    "SetThreadLocale", "GetVersion", "GetSystemTimes", "GetDynamicTimeZoneInformation",
+    "GetTimeZoneInformationForYear", "RtlInitAnsiString", "RtlInitUnicodeString",
+    "RtlAnsiStringToUnicodeString", "RtlUnicodeStringToAnsiString", "RtlFreeUnicodeString",
+    "RtlFreeAnsiString", "ApiSetQueryApiSetPresence", "ApiSetQueryApiSetPresenceEx",
+    # A socket's completion-port association ends with it (ws2_32's closesocket).
+    "muninn_iocp_forget",
 ]
 
 TABLE_AT = 0
