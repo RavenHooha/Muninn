@@ -21,7 +21,22 @@ const ERROR_BUFFER_OVERFLOW: u32 = 111;
 
 /// GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: `name` is an address inside
 /// the module wanted, not its name.
-const FROM_ADDRESS: u32 = 4;
+pub(super) const FROM_ADDRESS: u32 = 4;
+
+/// The module an address is in, as its handle: any image, or this
+/// library, which stands for kernel32. Null, with the error set, for an
+/// address in none.
+pub(super) unsafe fn module_from_address(at: u64) -> Handle {
+    let base = if in_this_library(at) {
+        wanted_by_putty::SHIM_HANDLE as u64
+    } else {
+        unsafe { call(SYS_MODULE, at, 0, 0) }
+    };
+    if base == 0 {
+        set_error(ERROR_MOD_NOT_FOUND);
+    }
+    base as Handle
+}
 
 /// DXVK asks this for libraries it might cooperate with if they were
 /// loaded - "libxess" among them - and for the module containing one of
@@ -36,11 +51,7 @@ pub unsafe extern "win64" fn GetModuleHandleExA(
     out: *mut Handle,
 ) -> i32 {
     let h = if flags & FROM_ADDRESS != 0 {
-        let base = unsafe { call(SYS_MODULE, name as u64, 0, 0) };
-        if base == 0 {
-            set_error(ERROR_MOD_NOT_FOUND);
-        }
-        base as Handle
+        unsafe { module_from_address(name as u64) }
     } else {
         unsafe { GetModuleHandleA(name) }
     };

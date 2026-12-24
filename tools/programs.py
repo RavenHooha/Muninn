@@ -178,6 +178,11 @@ C_PROGRAMS = [
     # not every machine has MinGW-w64 - see userland/gcctest/build.sh.
     ("gcctest", "gcctest.exe", "GCCTEST.EXE"),
     ("gcctest", "gccthrow.dll", "GCCTHROW.DLL"),
+    # The Microsoft C++ runtime linked statically (/MT) into a DLL and a
+    # program, so its own _CxxThrowException, __CxxFrameHandler4 and
+    # longjmp run against the shim - GameAssembly.dll's arrangement.
+    ("ehtest", "ehtest.exe", "EHTEST.EXE"),
+    ("ehtest", "ehdll.dll", "EHDLL.DLL"),
     # Direct3D 11 through DXVK (tools/dxvk/fetch.py puts DXVK's
     # D3D11.DLL and DXGI.DLL beside it) onto VULKAN-1.DLL.
     ("d3dtest", "d3dtest.exe", "D3DTEST.EXE"),

@@ -1486,7 +1486,16 @@ struct Unwound {
     /// `DISPATCHER_CONTEXT` and was zero until a handler needed it. The
     /// compressed C++ tables write addresses relative to the start of
     /// the function, and this is the only thing that says where that is.
+    /// Zero for a leaf, which has none.
     function_entry: u64,
+    /// Which passes the handler is for: `UNW_FLAG_EHANDLER` (1) for the
+    /// search, `UNW_FLAG_UHANDLER` (2) for the unwind. Zero when there is
+    /// no handler, or the address is in a prologue or an epilogue, where
+    /// none applies.
+    handler_kind: u64,
+    /// In, not out: where to write `KNONVOLATILE_CONTEXT_POINTERS`, or
+    /// zero. Left as it was on the way back.
+    pointers: u64,
 }
 
 /// The image an address is in, as the three things a walk needs of it.
@@ -1534,11 +1543,20 @@ fn entry_for(image: &[u8], table: core::ops::Range<usize>, base: u64, pc: u64) -
 /// Takes one frame off a `CONTEXT` the program owns.
 ///
 /// The context is updated in place, which is what the real call does -
-/// a caller walks by handing the same structure back repeatedly.
+/// a caller walks by handing the same structure back repeatedly: the
+/// general registers, `rip` and `rsp`, and the XMM registers a frame
+/// saved with `UWOP_SAVE_XMM128` - XMM6 to XMM15 belong to the caller,
+/// and a catch that resumed a function with the thrower's values in them
+/// would hand it somebody else's floating-point variables.
+///
+/// An address in an image with a function table but no entry for it is a
+/// leaf, as the x64 rules say: it moved nothing, and its return address
+/// is the word the stack pointer points at.
 fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
     const CONTEXT_RAX: u64 = 0x78;
     const CONTEXT_RSP: u64 = 0x98;
     const CONTEXT_RIP: u64 = 0xF8;
+    const CONTEXT_XMM0: u64 = 0x1A0;
 
     let looking_up = context == 0;
     if !looking_up && !crate::user::writable(context, crate::seh::CONTEXT_SIZE as u64) {
@@ -1550,6 +1568,13 @@ fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
     if crate::process::current().is_none() {
         return REFUSED;
     }
+    // Where the caller wants its context pointers, read before `out` is
+    // written over.
+    let pointers = if out == 0 {
+        0
+    } else {
+        unsafe { (*(out as *const Unwound)).pointers }
+    };
 
     // A lookup, not a step: which entry covers an address, which is what
     // `RtlLookupFunctionEntry` is for. The entry's address is reported
@@ -1562,15 +1587,17 @@ fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
         let Some(entry) = entry_for(image, table.clone(), base, pc) else {
             return REFUSED;
         };
-        let handler = crate::unwind::handler_for(image, table, base, pc);
+        let handler = crate::unwind::handler_and_kind(image, table, base, pc);
         if out != 0 {
             unsafe {
                 (out as *mut Unwound).write_unaligned(Unwound {
                     establisher_frame: entry,
-                    handler: handler.map_or(0, |(h, _)| h),
-                    handler_data: handler.map_or(0, |(_, d)| d),
+                    handler: handler.map_or(0, |(h, _, _)| h),
+                    handler_data: handler.map_or(0, |(_, d, _)| d),
                     image_base: base,
                     function_entry: entry,
+                    handler_kind: handler.map_or(0, |(_, _, k)| k as u64),
+                    pointers,
                 });
             }
         }
@@ -1596,28 +1623,97 @@ fn unwind_one(context: u64, out: u64, pc: u64) -> u64 {
         return REFUSED;
     };
 
-    // The frame being left, which is what a handler is told about - and
-    // which is the stack pointer *before* this frame is undone.
-    let establisher = frame.rsp;
-    let entry = entry_for(image, table.clone(), base, frame.rip).unwrap_or(0);
-    let handler = crate::unwind::handler_for(image, table.clone(), base, frame.rip);
-    let Some(next) = crate::unwind::step(image, table, base, &frame) else {
-        return REFUSED;
+    let entry = entry_for(image, table.clone(), base, frame.rip);
+    let (step, handler) = match entry {
+        Some(_) => {
+            let Some(step) = crate::unwind::step_detail(image, table.clone(), base, &frame) else {
+                return REFUSED;
+            };
+            // A handler applies only in the body: not in the prologue,
+            // which has not finished entering the function, and not in
+            // an epilogue, which has started leaving it.
+            let handler = if step.in_body {
+                crate::unwind::handler_and_kind(image, table, base, frame.rip)
+            } else {
+                None
+            };
+            (step, handler)
+        }
+        None => {
+            // A leaf.
+            if !crate::user::readable(frame.rsp, 8) {
+                return REFUSED;
+            }
+            let mut next = frame;
+            next.rip = unsafe { (frame.rsp as *const u64).read_unaligned() };
+            next.rsp = frame.rsp + 8;
+            if next.rip == 0 {
+                return REFUSED;
+            }
+            let step = crate::unwind::Step {
+                next,
+                establisher: frame.rsp,
+                saved: [0; 16],
+                xmm: [0; 16],
+                in_body: true,
+            };
+            (step, None)
+        }
     };
 
+    // The XMM registers the frame saved, copied out before anything is
+    // written - each of them is a read of the program's stack, and a
+    // context half updated is worse than one refused.
+    let mut xmm = [[0u64; 2]; 16];
+    for (n, &at) in step.xmm.iter().enumerate() {
+        if at == 0 {
+            continue;
+        }
+        if !crate::user::readable(at, 16) {
+            return REFUSED;
+        }
+        unsafe {
+            xmm[n] = [(at as *const u64).read_unaligned(), ((at + 8) as *const u64).read_unaligned()];
+        }
+    }
+
+    let next = step.next;
     unsafe {
         for (i, v) in next.reg.iter().enumerate() {
             ((context + CONTEXT_RAX + i as u64 * 8) as *mut u64).write_unaligned(*v);
         }
         ((context + CONTEXT_RIP) as *mut u64).write_unaligned(next.rip);
         ((context + CONTEXT_RSP) as *mut u64).write_unaligned(next.rsp);
+        for (n, &at) in step.xmm.iter().enumerate() {
+            if at != 0 {
+                let to = context + CONTEXT_XMM0 + n as u64 * 16;
+                (to as *mut u64).write_unaligned(xmm[n][0]);
+                ((to + 8) as *mut u64).write_unaligned(xmm[n][1]);
+            }
+        }
+        // KNONVOLATILE_CONTEXT_POINTERS: sixteen pointers to where the
+        // XMM registers were, then sixteen to where the general ones
+        // were. Only the ones this frame restored are written, as the
+        // real call leaves the rest as the caller set them.
+        if pointers != 0 && crate::user::writable(pointers, 256) {
+            for n in 0..16 {
+                if step.xmm[n] != 0 {
+                    ((pointers + n as u64 * 8) as *mut u64).write_unaligned(step.xmm[n]);
+                }
+                if step.saved[n] != 0 {
+                    ((pointers + 128 + n as u64 * 8) as *mut u64).write_unaligned(step.saved[n]);
+                }
+            }
+        }
         if out != 0 {
             (out as *mut Unwound).write_unaligned(Unwound {
-                establisher_frame: establisher,
-                handler: handler.map_or(0, |(h, _)| h),
-                handler_data: handler.map_or(0, |(_, d)| d),
+                establisher_frame: step.establisher,
+                handler: handler.map_or(0, |(h, _, _)| h),
+                handler_data: handler.map_or(0, |(_, d, _)| d),
                 image_base: base,
-                function_entry: entry,
+                function_entry: entry.unwrap_or(0),
+                handler_kind: handler.map_or(0, |(_, _, k)| k as u64),
+                pointers,
             });
         }
     }

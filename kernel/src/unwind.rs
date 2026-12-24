@@ -134,72 +134,179 @@ pub fn step(
     base: u64,
     frame: &Frame,
 ) -> Option<Frame> {
-    let rva = frame.rip.checked_sub(base)? as u32;
-    let mut function = function_for(image, table.clone(), rva)?;
+    step_detail(image, table, base, frame).map(|s| s.next)
+}
+
+/// Everything one step learns, for the callers that need more than the
+/// caller's registers: `RtlVirtualUnwind` and the exception dispatcher.
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub next: Frame,
+    /// The frame's establisher frame, which is what a language handler
+    /// is told its frame is and what a funclet is handed in `rdx`. The
+    /// stack pointer of the function's body for one that keeps its
+    /// frame in `rsp`; for one with a frame register, that register less
+    /// the offset its unwind information names - which differs from
+    /// `rsp` as soon as the function has called `alloca`.
+    pub establisher: u64,
+    /// Where each general register was read back from, in the
+    /// processor's numbering, or zero if this frame did not save it.
+    /// `RtlVirtualUnwind` hands these back as its context pointers.
+    pub saved: [u64; 16],
+    /// Where each XMM register was read back from, or zero. XMM6 to
+    /// XMM15 belong to the caller, and a function that uses one saves it
+    /// in its prologue with `UWOP_SAVE_XMM128`.
+    pub xmm: [u64; 16],
+    /// The address was in the function's body: past its prologue and not
+    /// in an epilogue. Only then has the function a handler that applies
+    /// (the x64 unwind procedure: in a prologue control "has not entered
+    /// the function", in an epilogue it "is leaving" it).
+    pub in_body: bool,
+}
+
+/// How many slots an unwind code takes, needed whether or not it is
+/// applied. Version 2 information starts its list with `UWOP_EPILOG`
+/// entries of one slot each; version 1 never uses that number, and the
+/// earliest documents gave it and 7 to two- and three-slot XMM saves.
+fn slots_of(op: u8, op_info: usize, version: u8) -> usize {
+    match op {
+        UWOP_ALLOC_LARGE => {
+            if op_info == 0 {
+                2
+            } else {
+                3
+            }
+        }
+        UWOP_SAVE_NONVOL | UWOP_SAVE_XMM128 => 2,
+        UWOP_SAVE_NONVOL_FAR | UWOP_SAVE_XMM128_FAR => 3,
+        UWOP_EPILOG => {
+            if version == 2 {
+                1
+            } else {
+                2
+            }
+        }
+        UWOP_SPARE => 3,
+        _ => 1,
+    }
+}
+
+/// Whether the prologue's `UWOP_SET_FPREG` has run by `into` bytes into
+/// the function - which decides whether the frame register means
+/// anything yet.
+fn frame_register_set(image: &[u8], info_at: usize, count: usize, version: u8, into: u32) -> Option<bool> {
+    let mut i = 0usize;
+    while i < count {
+        let at = info_at + 4 + i * 2;
+        let code_offset = read_u8(image, at)? as u32;
+        let packed = read_u8(image, at + 1)?;
+        let (op, op_info) = (packed & 0xF, (packed >> 4) as usize);
+        if op == UWOP_SET_FPREG && code_offset <= into {
+            return Some(true);
+        }
+        i += slots_of(op, op_info, version);
+    }
+    Some(false)
+}
+
+pub fn step_detail(
+    image: &[u8],
+    table: core::ops::Range<usize>,
+    base: u64,
+    frame: &Frame,
+) -> Option<Step> {
+    let rva = u32::try_from(frame.rip.checked_sub(base)?).ok()?;
+    let first = function_for(image, table.clone(), rva)?;
+
+    // The first entry - the one covering the address - decides where in
+    // the function the address is, and so what the frame register means.
+    let info_at = first.info as usize;
+    let version_flags = read_u8(image, info_at)?;
+    let version = version_flags & 0x7;
+    if version != 1 && version != 2 {
+        // A version this does not understand. Stopping is better than
+        // applying codes whose meaning may have changed.
+        return None;
+    }
+    let prolog = read_u8(image, info_at + 1)? as u32;
+    let count = read_u8(image, info_at + 2)? as usize;
+    let frame_info = read_u8(image, info_at + 3)?;
+    let frame_register = (frame_info & 0xF) as usize;
+    let frame_offset = (frame_info >> 4) as u64 * 16;
+    let into = rva - first.begin;
+    let in_prologue = into < prolog;
+
+    let establisher = if frame_register == 0 {
+        frame.rsp
+    } else if !in_prologue || frame_register_set(image, info_at, count, version, into)? {
+        frame.reg[frame_register].checked_sub(frame_offset)?
+    } else {
+        frame.rsp
+    };
+
+    if !in_prologue {
+        if let Some(step) = epilogue(image, base, first, frame, frame_register, establisher) {
+            return Some(step);
+        }
+    }
+
     let mut next = *frame;
+    let mut saved = [0u64; 16];
+    let mut xmm = [0u64; 16];
+    // What a save's offset is from. Before anything has moved the stack
+    // pointer back up, that is the frame's base - the establisher frame,
+    // which for a function with a frame register is not `rsp` once it
+    // has called `alloca`. After, it is wherever the codes have put the
+    // stack pointer, which is the base of the part of the prologue they
+    // have reached.
+    let mut save_base = establisher;
 
     // A chained entry says "this part of the function unwinds like that
     // other part, after you have done these codes". Following the chain
     // is not optional: a function whose body was moved away from its
     // prologue - which the optimiser does - has its real prologue in the
     // entry at the end of the chain.
+    let mut function = first;
     let mut hops = 0;
     loop {
         let info_at = function.info as usize;
         let version_flags = read_u8(image, info_at)?;
-        if version_flags & 0x7 != 1 && version_flags & 0x7 != 2 {
-            // A version this does not understand. Stopping is better
-            // than applying codes whose meaning may have changed.
+        let version = version_flags & 0x7;
+        if version != 1 && version != 2 {
             return None;
         }
-        let prolog = read_u8(image, info_at + 1)?;
         let count = read_u8(image, info_at + 2)? as usize;
         let frame_info = read_u8(image, info_at + 3)?;
         let frame_register = (frame_info & 0xF) as usize;
         let frame_offset = (frame_info >> 4) as u64 * 16;
 
-        // How far into the function the fault happened. Codes whose
-        // offset is beyond that have not run yet, so undoing them would
-        // undo something that never happened - which is the difference
-        // between a correct walk and one that is wrong only for a fault
-        // inside a prologue.
-        let into = rva.saturating_sub(function.begin);
-        let in_prologue = into < prolog as u32;
-
         let mut i = 0usize;
         while i < count {
             let at = info_at + 4 + i * 2;
-            let code_offset = read_u8(image, at)?;
+            let code_offset = read_u8(image, at)? as u32;
             let packed = read_u8(image, at + 1)?;
             let op = packed & 0xF;
             let op_info = (packed >> 4) as usize;
-
-            // How many slots this operation occupies, needed whether or
-            // not it is applied.
-            let slots = match op {
-                UWOP_ALLOC_LARGE => {
-                    if op_info == 0 {
-                        2
-                    } else {
-                        3
-                    }
-                }
-                UWOP_SAVE_NONVOL | UWOP_SAVE_XMM128 => 2,
-                UWOP_SAVE_NONVOL_FAR | UWOP_SAVE_XMM128_FAR | UWOP_EPILOG | UWOP_SPARE => 3,
-                _ => 1,
-            };
+            let slots = slots_of(op, op_info, version);
 
             // Skipped if the processor had not reached that part of the
-            // prologue yet.
-            if in_prologue && into < code_offset as u32 {
+            // prologue yet. Only the first entry's prologue can be part
+            // way through: an address covered by a chained entry is past
+            // the prologue of every entry the chain leads to, wherever
+            // in the image that entry happens to lie - and treating it
+            // as in that prologue, because it lay before it, undid none
+            // of the pushes.
+            if hops == 0 && in_prologue && into < code_offset {
                 i += slots;
                 continue;
             }
 
             match op {
                 UWOP_PUSH_NONVOL => {
+                    saved[op_info] = next.rsp;
                     next.reg[op_info] = read_user(next.rsp)?;
                     next.rsp = next.rsp.checked_add(8)?;
+                    save_base = next.rsp;
                 }
                 UWOP_ALLOC_LARGE => {
                     let size = if op_info == 0 {
@@ -208,9 +315,11 @@ pub fn step(
                         read_u32(image, at + 2)? as u64
                     };
                     next.rsp = next.rsp.checked_add(size)?;
+                    save_base = next.rsp;
                 }
                 UWOP_ALLOC_SMALL => {
                     next.rsp = next.rsp.checked_add((op_info as u64 + 1) * 8)?;
+                    save_base = next.rsp;
                 }
                 UWOP_SET_FPREG => {
                     // The frame register holds where the stack pointer
@@ -218,19 +327,31 @@ pub fn step(
                     // function that moves `rsp` around inside itself is
                     // walked at all.
                     next.rsp = next.reg[frame_register].checked_sub(frame_offset)?;
+                    save_base = next.rsp;
                 }
                 UWOP_SAVE_NONVOL => {
-                    let offset = read_u16(image, at + 2)? as u64 * 8;
-                    next.reg[op_info] = read_user(next.rsp.checked_add(offset)?)?;
+                    let at = save_base.checked_add(read_u16(image, at + 2)? as u64 * 8)?;
+                    saved[op_info] = at;
+                    next.reg[op_info] = read_user(at)?;
                 }
                 UWOP_SAVE_NONVOL_FAR => {
-                    let offset = read_u32(image, at + 2)? as u64;
-                    next.reg[op_info] = read_user(next.rsp.checked_add(offset)?)?;
+                    let at = save_base.checked_add(read_u32(image, at + 2)? as u64)?;
+                    saved[op_info] = at;
+                    next.reg[op_info] = read_user(at)?;
                 }
-                // The vector registers are saved and restored and
-                // nothing here reads them, so their offsets are stepped
-                // over rather than applied.
-                UWOP_SAVE_XMM128 | UWOP_SAVE_XMM128_FAR | UWOP_EPILOG | UWOP_SPARE => {}
+                UWOP_SAVE_XMM128 => {
+                    let at = save_base.checked_add(read_u16(image, at + 2)? as u64 * 16)?;
+                    read_user(at)?;
+                    xmm[op_info] = at;
+                }
+                UWOP_SAVE_XMM128_FAR => {
+                    let at = save_base.checked_add(read_u32(image, at + 2)? as u64)?;
+                    read_user(at)?;
+                    xmm[op_info] = at;
+                }
+                // Where the epilogues are, which the code stream says as
+                // well; and the two retired numbers.
+                UWOP_EPILOG | UWOP_SPARE => {}
                 UWOP_PUSH_MACHFRAME => {
                     // An interrupt or exception frame the processor
                     // pushed: error code (sometimes), rip, cs, rflags,
@@ -241,7 +362,7 @@ pub fn step(
                     let at = next.rsp + if op_info != 0 { 8 } else { 0 };
                     next.rip = read_user(at)?;
                     next.rsp = read_user(at + 24)?;
-                    return Some(next);
+                    return Some(Step { next, establisher, saved, xmm, in_body: !in_prologue });
                 }
                 _ => return None,
             }
@@ -279,7 +400,143 @@ pub fn step(
     if next.rip == 0 || next.rsp <= frame.rsp {
         return None;
     }
-    Some(next)
+    Some(Step { next, establisher, saved, xmm, in_body: !in_prologue })
+}
+
+/// An address in an epilogue, unwound by finishing the epilogue.
+///
+/// The x64 unwind procedure: if the code from the address on matches the
+/// trailing part of a legitimate epilogue, control is leaving the
+/// function, no handler applies, and the rest of the epilogue is
+/// simulated instead of the unwind codes - which describe the prologue,
+/// and part of what they undo has already been undone. The forms are the
+/// documented ones: optionally `add rsp, constant` or `lea rsp,
+/// constant[frame register]`, then pops, then a `ret` or a `jmp` (one
+/// leaving the function, or through memory addressed with ModRM mod 00;
+/// also through a register, which tail calls compile to).
+///
+/// Nothing if the code is not an epilogue, or the stack cannot be read.
+fn epilogue(
+    image: &[u8],
+    base: u64,
+    first: Function,
+    frame: &Frame,
+    frame_register: usize,
+    establisher: u64,
+) -> Option<Step> {
+    let start = u32::try_from(frame.rip - base).ok()? as usize;
+    let byte = |at: usize| read_u8(image, at);
+    let mut at = start;
+    let mut rsp = frame.rsp;
+
+    // The stack adjustment, if the address is before it.
+    match (byte(at)?, byte(at + 1)?, byte(at + 2)?) {
+        (0x48, 0x83, 0xC4) => {
+            rsp = rsp.wrapping_add(byte(at + 3)? as i8 as i64 as u64);
+            at += 4;
+        }
+        (0x48, 0x81, 0xC4) => {
+            rsp = rsp.wrapping_add(read_u32(image, at + 3)? as i32 as i64 as u64);
+            at += 7;
+        }
+        (rex @ (0x48 | 0x49), 0x8D, modrm) if modrm & 0x38 == 0x20 && modrm & 7 != 4 => {
+            let register = (modrm & 7) as usize + if rex == 0x49 { 8 } else { 0 };
+            if frame_register == 0 || register != frame_register {
+                return None;
+            }
+            let (displacement, length) = match modrm >> 6 {
+                1 => (byte(at + 3)? as i8 as i64, 4),
+                2 => (read_u32(image, at + 3)? as i32 as i64, 7),
+                _ => return None,
+            };
+            rsp = frame.reg[register].wrapping_add(displacement as u64);
+            at += length;
+        }
+        _ => {}
+    }
+
+    // The pops, which are where the callee-saved registers come back.
+    let mut pops = [0usize; 16];
+    let mut count = 0;
+    loop {
+        let (register, length) = match (byte(at)?, byte(at + 1)?) {
+            (b @ 0x58..=0x5F, _) => ((b - 0x58) as usize, 1),
+            (0x41, b @ 0x58..=0x5F) => ((b - 0x58) as usize + 8, 2),
+            _ => break,
+        };
+        if register == 4 || count == pops.len() {
+            return None;
+        }
+        pops[count] = register;
+        count += 1;
+        at += length;
+    }
+
+    // And the way out.
+    let leaves = |target: i64| -> bool {
+        // A jump is an epilogue's only if it leaves the function - every
+        // part of it, so a split function's jump from one part to
+        // another is not taken for a tail call.
+        let Ok(target) = u32::try_from(target) else { return true };
+        let mut part = Some(first);
+        for _ in 0..8 {
+            let Some(f) = part else { break };
+            if (f.begin..f.end).contains(&target) {
+                return false;
+            }
+            part = chained(image, f);
+        }
+        true
+    };
+    let ends = match byte(at)? {
+        0xC3 => true,
+        0xF3 => byte(at + 1)? == 0xC3,
+        0xE9 => leaves(at as i64 + 5 + read_u32(image, at + 1)? as i32 as i64),
+        0xEB => leaves(at as i64 + 2 + byte(at + 1)? as i8 as i64),
+        b => {
+            // `jmp` through memory or a register, with or without a REX
+            // prefix.
+            let (opcode, modrm) = if (0x40..=0x4F).contains(&b) {
+                (byte(at + 1)?, byte(at + 2)?)
+            } else {
+                (b, byte(at + 1)?)
+            };
+            opcode == 0xFF && modrm & 0x38 == 0x20 && matches!(modrm >> 6, 0 | 3)
+        }
+    };
+    if !ends {
+        return None;
+    }
+
+    let mut next = *frame;
+    let mut saved = [0u64; 16];
+    for &register in &pops[..count] {
+        saved[register] = rsp;
+        next.reg[register] = read_user(rsp)?;
+        rsp = rsp.checked_add(8)?;
+    }
+    next.rip = read_user(rsp)?;
+    next.rsp = rsp.checked_add(8)?;
+    if next.rip == 0 || next.rsp <= frame.rsp {
+        return None;
+    }
+    Some(Step { next, establisher, saved, xmm: [0; 16], in_body: false })
+}
+
+/// The entry a chained entry leads to, if it is one.
+fn chained(image: &[u8], function: Function) -> Option<Function> {
+    let info_at = function.info as usize;
+    let version_flags = read_u8(image, info_at)?;
+    if version_flags >> 3 & UNW_FLAG_CHAININFO == 0 {
+        return None;
+    }
+    let count = read_u8(image, info_at + 2)? as usize;
+    let after = info_at + 4 + (count + 1) / 2 * 4;
+    Some(Function {
+        begin: read_u32(image, after)?,
+        end: read_u32(image, after + 4)?,
+        info: read_u32(image, after + 8)?,
+    })
 }
 
 /// Walks as far as it can and hands each return address to a visitor.
@@ -477,10 +734,25 @@ pub fn handler_for(
     base: u64,
     rip: u64,
 ) -> Option<(u64, u64)> {
-    const UNW_FLAG_EHANDLER: u8 = 0x1;
-    const UNW_FLAG_UHANDLER: u8 = 0x2;
+    handler_and_kind(image, table, base, rip).map(|(h, d, _)| (h, d))
+}
 
-    let rva = rip.checked_sub(base)? as u32;
+/// The handler bit for the search pass (`UNW_FLAG_EHANDLER`)...
+pub const UNW_FLAG_EHANDLER: u8 = 0x1;
+/// ...and for the unwind pass (`UNW_FLAG_UHANDLER`). A function may have
+/// either or both, and a handler is asked only in the passes its
+/// function said it wants - `RtlVirtualUnwind` returns it only for the
+/// kind it is asked for.
+pub const UNW_FLAG_UHANDLER: u8 = 0x2;
+
+/// `handler_for`, with which passes the handler is for.
+pub fn handler_and_kind(
+    image: &[u8],
+    table: core::ops::Range<usize>,
+    base: u64,
+    rip: u64,
+) -> Option<(u64, u64, u8)> {
+    let rva = u32::try_from(rip.checked_sub(base)?).ok()?;
     let mut function = function_for(image, table, rva)?;
     // Down the chain, because a chained entry has no handler of its own:
     // the flags that matter are the ones on the entry at the end.
@@ -498,13 +770,14 @@ pub fn handler_for(
             };
             continue;
         }
-        if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) == 0 {
+        let kind = flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER);
+        if kind == 0 {
             return None;
         }
         // The handler's address, then the bytes it owns.
         let at = info_at + 4 + (count + 1) / 2 * 4;
         let handler_rva = read_u32(image, at)?;
-        return Some((base + handler_rva as u64, base + (at + 4) as u64));
+        return Some((base + handler_rva as u64, base + (at + 4) as u64, kind));
     }
     None
 }

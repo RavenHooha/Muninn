@@ -503,10 +503,20 @@ Three things about it are not obvious:
 - Three kinds of function live there and the difference matters: real
   implementations, honest answers (`GetEnvironmentVariableW` returns zero
   because there is no environment, not because it failed), and stubs that
-  are only correct while nothing exercises them (the structured-exception
-  functions are there so the runtime can take their addresses during
-  startup; if anything throws they will not save it). Each says which it
-  is.
+  are only correct while nothing exercises them. Each says which it is.
+- **Exceptions are Windows' x64 model, done in ring 3.** The kernel
+  turns a fault into an `EXCEPTION_RECORD` and `CONTEXT` on the
+  program's stack and resumes it at the shim's dispatcher; the kernel
+  keeps only the unwinder (`unwind.rs`: every unwind code, chained
+  entries, epilogues, the establisher frame, XMM6 to XMM15), reached
+  through one call that does what `RtlVirtualUnwind` does. The
+  dispatcher, `RtlUnwindEx` (consolidating unwinds included, which is
+  how Microsoft's C++ runtime runs a catch block) and `RtlRestoreContext`
+  are the shim's, and are exact enough that a C++ runtime linked into a
+  program - Microsoft's or GCC's - works against them unchanged
+  (`EHTEST.EXE`, `GCCTEST.EXE`). The shim has no function table of its
+  own; a walk that meets its frames goes on from where the program
+  called in (`InFlight` in `main.rs`).
 
 ### The libraries
 
@@ -721,10 +731,11 @@ its headline is how a gap survives.
   yet: times and attributes, moving a file between directories, filling
   a file mapping lazily, and handle numbers per process rather than one
   table for the machine.
-- **No registry, no `msvcp140`, no structured exception handling.** A C++
-  program that throws will be stopped by the kernel, and `vcruntime`
-  resolving to the C runtime makes that worse rather than better - it
-  loads and then cannot unwind.
+- **No registry, no `msvcp140`.**
+- **The shim's own frames are not described.** A walk from outside -
+  a crash handler's - crosses them by the dispatcher's notes, or by
+  scanning for a return address when there is no note, which recovers
+  no callee-saved registers. Windows' system libraries have tables.
 - **`StretchDIBits` does not stretch.** It copies the overlapping part. A
   program scaling a small buffer up to a window gets a small picture.
 - **No mouse at all**, and no focus: every key goes to the first window
