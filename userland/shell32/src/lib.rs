@@ -9,11 +9,21 @@
 //!
 //! Drag-and-drop is the other half of this library's usual job, and a
 //! window that never accepts a drop never asks.
+//!
+//! Two jobs here are real, because a program cannot start without them:
+//! splitting a command line into arguments (`CommandLineToArgvW`, which
+//! a Unity player calls before anything else), and saying where the
+//! user's folders are (`SHGetKnownFolderPath`, `SHGetFolderPathW`) -
+//! which is where a game writes its log and its settings. See `folders`
+//! for where those are on this machine and why.
 
 #![no_std]
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
+
+mod arguments;
+mod folders;
 
 type Handle = *mut c_void;
 
@@ -56,3 +66,21 @@ pub extern "win64" fn DragFinish(_drop: Handle) {}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn DragAcceptFiles(_window: Handle, _accept: i32) {}
+
+/// Copying, moving, renaming and deleting whole sets of files, with the
+/// shell's progress window and its recycle bin. Refused: ERROR_NOT_SUPPORTED,
+/// returned and set as the last error. None of it is here - there is no
+/// recycle bin to move to, and a partial version that deleted where the
+/// program asked for "undoable" would be worse than a refusal - and a
+/// program uses it for housekeeping it can live without. Nothing is
+/// reported as aborted by the user, because no user was asked.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SHFileOperationW(operation: *mut u8) -> i32 {
+    const ERROR_NOT_SUPPORTED: u32 = 50;
+    if !operation.is_null() {
+        // fAnyOperationsAborted, after hwnd, wFunc, pFrom, pTo and fFlags.
+        unsafe { (operation.add(36) as *mut i32).write_unaligned(0) };
+    }
+    unsafe { folders::SetLastError(ERROR_NOT_SUPPORTED) };
+    ERROR_NOT_SUPPORTED as i32
+}

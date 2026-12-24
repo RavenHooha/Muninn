@@ -49,7 +49,6 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU8, Ordering};
 
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32 as i32;
@@ -64,82 +63,10 @@ pub extern "system" fn DllMain(_module: *mut c_void, _reason: u32, _reserved: *m
     1
 }
 
-/// What the processor has: 0 not yet asked, 1 neither, then bit 1 for
-/// RDRAND and bit 2 for RDSEED.
-static HAVE: AtomicU8 = AtomicU8::new(0);
-const RDRAND: u8 = 2;
-const RDSEED: u8 = 4;
-
-fn have() -> u8 {
-    let known = HAVE.load(Ordering::Relaxed);
-    if known != 0 {
-        return known;
-    }
-    let one = core::arch::x86_64::__cpuid_count(1, 0);
-    let seven = core::arch::x86_64::__cpuid_count(7, 0);
-    let mut answer = 1;
-    if one.ecx & (1 << 30) != 0 {
-        answer |= RDRAND;
-    }
-    if seven.ebx & (1 << 18) != 0 {
-        answer |= RDSEED;
-    }
-    HAVE.store(answer, Ordering::Relaxed);
-    answer
-}
-
-fn rdrand() -> Option<u64> {
-    let value: u64;
-    let ok: u8;
-    unsafe {
-        core::arch::asm!(
-            "rdrand {v}",
-            "setc {c}",
-            v = out(reg) value,
-            c = out(reg_byte) ok,
-            options(nomem, nostack),
-        );
-    }
-    (ok != 0 && value != u64::MAX).then_some(value)
-}
-
-fn rdseed() -> Option<u64> {
-    let value: u64;
-    let ok: u8;
-    unsafe {
-        core::arch::asm!(
-            "rdseed {v}",
-            "setc {c}",
-            v = out(reg) value,
-            c = out(reg_byte) ok,
-            options(nomem, nostack),
-        );
-    }
-    (ok != 0 && value != u64::MAX).then_some(value)
-}
-
-/// One word from the hardware, or nothing if it would not give one.
-/// Ten tries of each is Intel's guidance; past that something is wrong
-/// and saying so beats spinning.
-fn word() -> Option<u64> {
-    let what = have();
-    if what & RDRAND != 0 {
-        for _ in 0..10 {
-            if let Some(v) = rdrand() {
-                return Some(v);
-            }
-        }
-    }
-    if what & RDSEED != 0 {
-        for _ in 0..10 {
-            if let Some(v) = rdseed() {
-                return Some(v);
-            }
-            core::hint::spin_loop();
-        }
-    }
-    None
-}
+/// The generator itself, shared with every other library that hands
+/// out random bytes - see that file.
+#[path = "../../common/hwrandom.rs"]
+mod hwrandom;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn BCryptGenRandom(
@@ -161,25 +88,10 @@ pub unsafe extern "system" fn BCryptGenRandom(
     if buffer.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let n = length as usize;
-    let mut at = 0usize;
-    while at < n {
-        let Some(w) = word() else {
-            // All of it to zeros: nothing that looks like random bytes
-            // and is only partly so, and nothing left over from before.
-            for i in 0..n {
-                unsafe { buffer.add(i).write_volatile(0) };
-            }
-            return STATUS_UNSUCCESSFUL;
-        };
-        let bytes = w.to_le_bytes();
-        let take = (n - at).min(8);
-        for (k, b) in bytes.iter().take(take).enumerate() {
-            // Volatile so the compiler leaves it a loop rather than a
-            // call to `memcpy`, which nothing here provides.
-            unsafe { buffer.add(at + k).write_volatile(*b) };
-        }
-        at += take;
+    // On failure all of it is zeros: nothing that looks like random
+    // bytes and is only partly so, and nothing left over from before.
+    if !unsafe { hwrandom::fill(buffer, length as usize) } {
+        return STATUS_UNSUCCESSFUL;
     }
     STATUS_SUCCESS
 }

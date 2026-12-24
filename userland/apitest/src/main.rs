@@ -145,6 +145,15 @@ pub fn wide_eq(p: *const u16, s: &str) -> bool {
     }
 }
 
+/// Whether the processor has a random generator (RDRAND or RDSEED) -
+/// QEMU's default model has neither, and every secure source here then
+/// refuses rather than handing out guessable bytes.
+pub fn hardware_random() -> bool {
+    let one = core::arch::x86_64::__cpuid_count(1, 0);
+    let seven = core::arch::x86_64::__cpuid_count(7, 0);
+    one.ecx & (1 << 30) != 0 || seven.ebx & (1 << 18) != 0
+}
+
 /// An ASCII literal as a NUL-terminated UTF-16 array, made at compile
 /// time: `w!("en-US")` is `&[u16; 6]`.
 #[macro_export]
