@@ -1,0 +1,11 @@
+#version 450
+// Case 8: a sampled image whose descriptor is null, in a later dispatch:
+// texelFetch reads (0, 0, 0, 0); then a marker.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 3) uniform texture2D t;
+layout(set = 0, binding = 4) uniform sampler s;
+layout(set = 0, binding = 2, std430) buffer Out { uint w[8]; vec4 c; } o;
+void main() {
+    o.c = texelFetch(sampler2D(t, s), ivec2(0, 0), 0);
+    o.w[5] = 0xbeefu;
+}

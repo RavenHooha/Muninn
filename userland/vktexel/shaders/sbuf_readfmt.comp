@@ -1,0 +1,16 @@
+#version 450
+#extension GL_EXT_shader_image_load_formatted : require
+// Case 3: a storage texel buffer read with no format in the shader
+// (StorageImageReadWithoutFormat): the view is R16G16_SFLOAT, texel 3 is
+// (4.5, -6.25) and loads as (4.5, -6.25, 0, 1); imageSize 8.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform readonly imageBuffer img;
+layout(set = 0, binding = 1, std430) buffer Out { uint w[8]; } o;
+void main() {
+    vec4 t = imageLoad(img, 3);
+    o.w[0] = floatBitsToUint(t.x);
+    o.w[1] = floatBitsToUint(t.y);
+    o.w[2] = floatBitsToUint(t.z);
+    o.w[3] = floatBitsToUint(t.w);
+    o.w[4] = uint(imageSize(img));
+}

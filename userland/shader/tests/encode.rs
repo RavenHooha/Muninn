@@ -5,7 +5,7 @@
 //! our own `alu` helper. No NAK capture contains these instructions, so
 //! this is the check that the encoder writes what NAK writes.
 
-use shader::encode::{encode, Deps, Instr, Op, Src, TexDim, TexOp};
+use shader::encode::{encode, Atom, AtomTy, Deps, Instr, Op, Src, SuDim, SuOp, TexDim, TexOp};
 
 /// 128 bits from (low bit, width, value) fields, plus the scheduling
 /// every test here leaves empty: no stall, no scoreboards (7 = none).
@@ -205,4 +205,89 @@ fn the_texture_family() {
     let f = [(0, 12, 0x370), (12, 3, PT), (16, 8, 4), (24, 8, 8), (59, 1, 1), (62, 2, 1), (64, 8, 6),
              (72, 4, 0xf), (90, 1, 1)];
     assert_eq!(op(t(TexOp::Txq(1), TexDim::D2, 0xf, 0, false, false)), word(&f));
+}
+
+// ---- the surface instructions -----------------------------------------------
+//
+// SULD, SUST and SUATOM, each expected word built from where nouveau's
+// GL compiler puts the fields for Volta and later - a second encoder,
+// written apart from NAK (src/gallium/drivers/nouveau/codegen/
+// nv50_ir_emit_gv100.cpp: emitSULD, emitSUST, emitSUATOM, emitSUTarget,
+// emitSUHandle, emitLDSTc, emitPRED; Mesa, MIT) - plus the eviction
+// priority (86:84 = 1, normal), which only NAK sets (set_eviction_priority).
+// Both put the order at 80:77 on SM80 and later, 0x7 being .STRONG.GPU
+// (emitLDSTc's CACHE_CG); NAK's choice for image accesses.
+
+const STRONG_GPU: (usize, usize, u64) = (77, 4, 0x7);
+const EVICT_NORMAL: (usize, usize, u64) = (84, 3, 1);
+
+#[test]
+fn suld_formatted_of_a_2d_array_and_a_buffer() {
+    // SULD.D.2DARRAY RGBA R8, [R4], R12: 0x998, target 63:61 = 4 (2D
+    // array, cube and cube array alike), the channel mask 75:72 = 0xf,
+    // no fault predicate (PT at 83:81), dst 23:16, coordinates 31:24,
+    // the handle register 71:64.
+    assert_eq!(
+        op(Op::Su { op: SuOp::Ld { mask: 0xf }, dst: 8, coord: 4, data: 255, handle: 12, dim: SuDim::Array2 }),
+        word(&[(0, 12, 0x998), (12, 3, PT), (16, 8, 8), (24, 8, 4), (61, 3, 4), (64, 8, 12), (72, 4, 0xf),
+               STRONG_GPU, (81, 3, PT), EVICT_NORMAL]),
+    );
+    // A buffer is target 1; one channel is mask 1.
+    assert_eq!(
+        op(Op::Su { op: SuOp::Ld { mask: 1 }, dst: 2, coord: 3, data: 255, handle: 5, dim: SuDim::Buffer }),
+        word(&[(0, 12, 0x998), (12, 3, PT), (16, 8, 2), (24, 8, 3), (61, 3, 1), (64, 8, 5), (72, 4, 1),
+               STRONG_GPU, (81, 3, PT), EVICT_NORMAL]),
+    );
+}
+
+#[test]
+fn sust_formatted_of_a_3d_image_and_a_1d_array() {
+    // SUST.D.3D RGBA [R4], R8, R1: 0x99c, target 5, mask 0xf, the data
+    // at 39:32, no destination (23:16 zero) and no fault field.
+    assert_eq!(
+        op(Op::Su { op: SuOp::St { mask: 0xf }, dst: 255, coord: 4, data: 8, handle: 1, dim: SuDim::D3 }),
+        word(&[(0, 12, 0x99c), (12, 3, PT), (24, 8, 4), (32, 8, 8), (61, 3, 5), (64, 8, 1), (72, 4, 0xf),
+               STRONG_GPU, EVICT_NORMAL]),
+    );
+    // Two channels, a 1D array (target 2), a 2D image is 3, a 1D one 0.
+    assert_eq!(
+        op(Op::Su { op: SuOp::St { mask: 3 }, dst: 255, coord: 6, data: 10, handle: 0, dim: SuDim::Array1 }),
+        word(&[(0, 12, 0x99c), (12, 3, PT), (24, 8, 6), (32, 8, 10), (61, 3, 2), (64, 8, 0), (72, 4, 3),
+               STRONG_GPU, EVICT_NORMAL]),
+    );
+    let d2 = op(Op::Su { op: SuOp::St { mask: 1 }, dst: 255, coord: 0, data: 1, handle: 2, dim: SuDim::D2 });
+    assert_eq!((d2[1] >> 29) & 7, 3);
+    let d1 = op(Op::Su { op: SuOp::St { mask: 1 }, dst: 255, coord: 0, data: 1, handle: 2, dim: SuDim::D1 });
+    assert_eq!((d1[1] >> 29) & 7, 0);
+}
+
+#[test]
+fn suatom_add_signed_max_and_cas() {
+    // SUATOM.D.ADD.U32 R9, [R4], R6, R12 on a buffer: 0x394, the op at
+    // 90:87 (ADD 0), the type 75:73 (U32 0), .BA (72) clear, PT at
+    // 83:81, dst 23:16, coordinates 31:24, data 39:32, handle 71:64.
+    assert_eq!(
+        op(Op::Su { op: SuOp::Atom { op: Atom::Add, ty: AtomTy::U32 }, dst: 9, coord: 4, data: 6, handle: 12,
+                    dim: SuDim::Buffer }),
+        word(&[(0, 12, 0x394), (12, 3, PT), (16, 8, 9), (24, 8, 4), (32, 8, 6), (61, 3, 1), (64, 8, 12),
+               STRONG_GPU, (81, 3, PT), EVICT_NORMAL]),
+    );
+    // MAX (2) on S32 (type 1), a 2D array.
+    assert_eq!(
+        op(Op::Su { op: SuOp::Atom { op: Atom::Max, ty: AtomTy::I32 }, dst: 1, coord: 8, data: 3, handle: 2,
+                    dim: SuDim::Array2 }),
+        word(&[(0, 12, 0x394), (12, 3, PT), (16, 8, 1), (24, 8, 8), (32, 8, 3), (61, 3, 4), (64, 8, 2),
+               (73, 3, 1), STRONG_GPU, (81, 3, PT), EVICT_NORMAL, (87, 4, 2)]),
+    );
+    // EXCH is 8 (emitSUATOM's NV50_IR_SUBOP_ATOM_EXCH).
+    let x = op(Op::Su { op: SuOp::Atom { op: Atom::Exch, ty: AtomTy::U32 }, dst: 1, coord: 8, data: 3, handle: 2,
+                        dim: SuDim::D2 });
+    assert_eq!((x[2] >> (87 - 64)) & 0xf, 8);
+    // CAS: 0x396 with nothing in the op field; the data a register pair.
+    assert_eq!(
+        op(Op::Su { op: SuOp::Atom { op: Atom::CmpExch, ty: AtomTy::U32 }, dst: 0, coord: 2, data: 4, handle: 6,
+                    dim: SuDim::D2 }),
+        word(&[(0, 12, 0x396), (12, 3, PT), (16, 8, 0), (24, 8, 2), (32, 8, 4), (61, 3, 3), (64, 8, 6),
+               STRONG_GPU, (81, 3, PT), EVICT_NORMAL]),
+    );
 }

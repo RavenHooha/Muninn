@@ -1,0 +1,8 @@
+#version 450
+// Case 3: a storage texel buffer, R32_UINT: 256 threads store i*i + 3.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, r32ui) uniform writeonly uimageBuffer img;
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    imageStore(img, i, uvec4(uint(i * i + 3)));
+}

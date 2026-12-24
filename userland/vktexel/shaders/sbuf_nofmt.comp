@@ -1,0 +1,9 @@
+#version 450
+// Case 3: a write-only storage texel buffer with no format in the
+// shader (StorageImageWriteWithoutFormat): the view is R16G16B16A16_UINT,
+// texel 2 stored as (1111, 2222, 3333, 4444).
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform writeonly uimageBuffer img;
+void main() {
+    imageStore(img, 2, uvec4(1111u, 2222u, 3333u, 4444u));
+}

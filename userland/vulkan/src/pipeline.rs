@@ -259,6 +259,9 @@ pub struct Pipeline {
     pub attributes: [u32; draw::ATTRIBUTES],
     pub topology: (u32, u32),
     pub restart: bool,
+    /// The pixel shader asked for early depth and stencil tests
+    /// (`early_fragment_tests`): SET_API_MANDATED_EARLY_Z.
+    pub early_z: bool,
     /// The colour attachment's format, if it has one.
     pub color: Option<vk::Format>,
     pub viewport: Option<vk::Viewport>,
@@ -558,6 +561,25 @@ fn reads_draw_params(spirv: &[u32]) -> bool {
     false
 }
 
+/// Whether a module asks for the depth and stencil tests before its
+/// pixel shader runs: OpExecutionMode EarlyFragmentTests (9) - D3D's
+/// [earlydepthstencil], which a pixel shader writing UAVs relies on so
+/// that fragments the depth test kills write nothing.
+fn early_fragment_tests(spirv: &[u32]) -> bool {
+    let mut i = 5;
+    while i < spirv.len() {
+        let (op, n) = (spirv[i] & 0xffff, (spirv[i] >> 16) as usize);
+        if n == 0 {
+            break;
+        }
+        if op == 16 && n >= 3 && spirv[i + 2] == 9 {
+            return true;
+        }
+        i += n;
+    }
+    false
+}
+
 unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelineCreateInfo<'_>)
                      -> Result<Pipeline, vk::Result> {
     let empty = PipelineLayout { sets: Vec::new(), buffers: Vec::new(), dynamic_storage: Vec::new() };
@@ -568,6 +590,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     let mut vs = None;
     let mut fs = None;
     let mut draw_params = false;
+    let mut early_z = false;
     for s in 0..info.stage_count as usize {
         let stage = unsafe { &*info.p_stages.add(s) };
         if stage.stage != vk::ShaderStageFlags::VERTEX && stage.stage != vk::ShaderStageFlags::FRAGMENT {
@@ -588,6 +611,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
             draw_params = reads_draw_params(&module.spirv);
             vs = Some(shader);
         } else {
+            early_z = early_fragment_tests(&module.spirv);
             fs = Some(shader);
         }
     }
@@ -660,7 +684,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     };
     let (depth, depth_dynamic) = depth_stencil(info, &dynamic);
     let (clamp, clip) = clamp_and_clip(info);
-    Ok(Pipeline { vs, draw_params, fs, bindings, attributes, topology, restart, color, viewport, scissor, cull,
+    Ok(Pipeline { vs, draw_params, fs, bindings, attributes, topology, restart, early_z, color, viewport, scissor, cull,
                   depth, depth_dynamic, clamp, clip })
 }
 

@@ -54,6 +54,9 @@ pub struct Image {
     /// A linear colour image's tiled shadow, once it has been drawn
     /// beside a depth image.
     pub shadow: Option<Shadow>,
+    /// What it was made for: a view made without its own usage list has
+    /// this one (VkImageViewUsageCreateInfo absent).
+    pub usage: vk::ImageUsageFlags,
 }
 
 /// A block-linear copy of a linear colour image, drawn into when a depth
@@ -75,7 +78,9 @@ impl Image {
         layout.level[0].row_stride = pitch;
         layout.size = pitch as u64 * height as u64;
         layout.array_stride = layout.size;
-        Some(Image { gpu, format, info, layout, alias: None, shadow: None })
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        Some(Image { gpu, format, info, layout, alias: None, shadow: None, usage })
     }
 
     pub fn width(&self) -> u32 {
@@ -143,6 +148,9 @@ fn shape(info: &vk::ImageCreateInfo<'_>) -> Result<Image, &'static str> {
     {
         return Err("an extent, level count or layer count past the limits");
     }
+    if info.usage.contains(vk::ImageUsageFlags::STORAGE) && info.tiling == vk::ImageTiling::LINEAR {
+        return Err("a storage image is block-linear only here");
+    }
     if info.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) && (dim != Dim::Two || layers % 6 != 0) {
         return Err("a cube-compatible image that is not 2D with a multiple of six layers");
     }
@@ -167,7 +175,7 @@ fn shape(info: &vk::ImageCreateInfo<'_>) -> Result<Image, &'static str> {
                                                 | vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT);
         Layout::tiled(dim, f.el, width, height, depth, layers, levels, view_2d)
     };
-    Ok(Image { gpu: 0, format: info.format, info: f, layout, alias: None, shadow: None })
+    Ok(Image { gpu: 0, format: info.format, info: f, layout, alias: None, shadow: None, usage: info.usage })
 }
 
 #[unsafe(no_mangle)]
@@ -357,8 +365,16 @@ pub unsafe extern "system" fn vkGetDeviceImageSubresourceLayoutKHR(
 
 // ---- the pools ------------------------------------------------------------
 
-/// Entries in each pool: 32 bytes each.
-pub const POOL_ENTRIES: u32 = 4096;
+/// Entries in the texture header pool, 32 bytes each: sixteen thousand,
+/// since sampled views, storage views (a view both sampled and storage
+/// takes two) and every texel buffer view share it, and DXVK makes a
+/// texel buffer view for every structured buffer view
+/// (useTypedForStructured, with minStorageBufferOffsetAlignment 16). A
+/// header index has twenty bits in a handle.
+pub const POOL_ENTRIES: u32 = 16384;
+/// Entries in the sampler pool: a sampler's index has twelve bits in a
+/// combined handle (`tic | tsc << 20`), so 4096.
+pub const SAMPLER_ENTRIES: u32 = 4096;
 
 /// One pool's memory and which entries are taken.
 pub struct Pool {
@@ -367,13 +383,19 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn new(mem: (u64, u64)) -> Pool {
-        Pool { mem, taken: alloc::vec![0; POOL_ENTRIES as usize / 64] }
+    pub fn new(mem: (u64, u64), entries: u32) -> Pool {
+        Pool { mem, taken: alloc::vec![0; entries as usize / 64] }
+    }
+
+    /// Entries it holds.
+    pub fn entries(&self) -> u32 {
+        self.taken.len() as u32 * 64
     }
 
     /// An entry, written: its index. The device's lock must be held.
     pub fn put(&mut self, words: &[u32; 8]) -> Option<u32> {
-        let i = (0..POOL_ENTRIES).find(|i| self.taken[*i as usize / 64] & (1 << (i % 64)) == 0)?;
+        let k = self.taken.iter().position(|w| *w != u64::MAX)?;
+        let i = k as u32 * 64 + self.taken[k].trailing_ones();
         self.taken[i as usize / 64] |= 1 << (i % 64);
         let at = self.mem.0 + i as u64 * 32;
         for (k, w) in words.iter().enumerate() {
@@ -383,7 +405,7 @@ impl Pool {
     }
 
     pub fn free(&mut self, i: u32) {
-        if i < POOL_ENTRIES {
+        if i < self.entries() {
             self.taken[i as usize / 64] &= !(1 << (i % 64));
         }
     }
@@ -391,16 +413,24 @@ impl Pool {
 
 /// Entry 0 of both pools is the null descriptor: a descriptor word of
 /// zero - a set's memory as allocated, or a binding written with no
-/// view - names a 1x1 texture whose every source is ZERO (0 in the
-/// header's source fields) over the driver's zero page, through a
-/// nearest sampler. So reading a null descriptor gives zeros, as
-/// robustness 2's nullDescriptor asks. Put first, at device creation.
+/// view, image or buffer view - names nil's null header (nvpush's
+/// `null_tic`): every source ZERO and no level in view, so a sample, a
+/// fetch or a surface load reads zeros and a surface store or atomic
+/// writes nothing, as robustness 2's nullDescriptor asks - through a
+/// nearest sampler. Put first, at device creation. (Before storage
+/// images it was a 1x1 texture over the zero page, which a store through
+/// a null storage descriptor would have written.)
 pub const NULL: u32 = 0;
 
 pub(crate) fn put_null_descriptors(dev: &mut Device) {
     let _held = dev.lock.hold();
     let zero = dev.scratch.1 + ZERO_AT;
-    let tic = dev.tic.put(&tex::tic_2d_sources(zero, 1, 1, 32, [0; 4]));
+    let header = nvpush::image::null_tic(zero).unwrap_or_else(|| {
+        log!("vulkan: the zero page at {zero:#x} is off a 512-byte boundary - the null descriptor is a 1x1 \
+              texture there, which a store through a null storage descriptor would write");
+        tex::tic_2d_sources(zero, 1, 1, 32, [0; 4])
+    });
+    let tic = dev.tic.put(&header);
     let tsc = dev.tsc.put(&tex::tsc_nearest_clamp());
     debug_assert!(tic == Some(NULL) && tsc == Some(NULL));
 }
@@ -412,6 +442,9 @@ pub(crate) fn put_null_descriptors(dev: &mut Device) {
 pub struct ImageView {
     pub image: *mut Image,
     pub tic: Option<u32>,
+    /// The texture header a storage descriptor names, for a view made
+    /// with STORAGE use (`storage_header`).
+    pub storage: Option<u32>,
     device: *mut Device,
     /// The view's format - an image made MUTABLE_FORMAT may be seen as
     /// another of the same element size (sRGB and UNORM of one image).
@@ -479,6 +512,60 @@ fn view_header(img: &Image, info: &vk::ImageViewCreateInfo<'_>, level: u32, leve
     nvpush::image::tic(l, img.gpu, &f, &v).ok_or("the header cannot say it")
 }
 
+/// The texture header the surface instructions (SULD, SUST, SUATOM)
+/// read and write a storage view through - the view's own format with
+/// its own sources (a storage view's swizzle must be identity), as NVK's
+/// nvk_image_view_init makes it for NIL_VIEW_ACCESS_STORAGE:
+///
+/// - a cube or cube array is the 2D array of its faces (the surface
+///   instructions have no cube shape; SPIR-V's face index is the layer);
+/// - a 3D view is its one level alone, as an image of one level
+///   (`Layout::single_level`) - the level the surface unit addresses;
+/// - a 2D view of a 3D image is that level's slices as a 2D array, as
+///   for sampling;
+/// - anything else is the sampled header's shape: the image's whole mip
+///   chain with the view's levels as RES_VIEW_MIN/MAX, which the surface
+///   unit honours (nil fills it the same for both), so the array stride
+///   stays the image's.
+fn storage_header(img: &Image, info: &vk::ImageViewCreateInfo<'_>, level: u32, layer: u32,
+                  layers: u32) -> Result<[u32; 8], &'static str> {
+    if !format::storage(info.format) {
+        return Err("its format is not one written as a storage image here");
+    }
+    let vf = format::info(info.format).ok_or("its format is not one made here")?;
+    if vf.el != img.info.el {
+        return Err("its format's element differs from the image's");
+    }
+    if img.layout.linear {
+        return Err("a storage view of a linear image is not made here");
+    }
+    let f = vf.tic.ok_or("its format has no texture header")?;
+    let l = &img.layout;
+    let ty = match info.view_type {
+        vk::ImageViewType::TYPE_1D => ViewType::One,
+        vk::ImageViewType::TYPE_2D => ViewType::Two,
+        vk::ImageViewType::TYPE_3D => ViewType::Three,
+        vk::ImageViewType::TYPE_1D_ARRAY => ViewType::OneArray,
+        vk::ImageViewType::TYPE_2D_ARRAY | vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY => ViewType::TwoArray,
+        _ => return Err("its view type is not one there is"),
+    };
+    if l.dim == Dim::Three && ty == ViewType::Three {
+        let (one, offset) = l.single_level(level).ok_or("a 3D level that cannot stand alone")?;
+        let v = View { ty, base_level: 0, levels: 1, base_layer: 0, layers: 1, min_lod: 0.0 };
+        return nvpush::image::tic(&one, img.gpu + offset, &f, &v).ok_or("the header cannot say it");
+    }
+    if l.dim == Dim::Three {
+        let (array, offset) = l.level_as_2d_array(level)
+            .ok_or("a 2D view of a 3D image made without 2D_ARRAY_COMPATIBLE")?;
+        let v = View { ty, base_level: 0, levels: 1, base_layer: layer, layers, min_lod: 0.0 };
+        return nvpush::image::tic(&array, img.gpu + offset, &f, &v).ok_or("the header cannot say it");
+    }
+    // One level: the surface instructions take no level, and Vulkan's
+    // storage views have one.
+    let v = View { ty, base_level: level, levels: 1, base_layer: layer, layers, min_lod: level as f32 };
+    nvpush::image::tic(l, img.gpu, &f, &v).ok_or("the header cannot say it")
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCreateImageView(
     d: vk::Device, info: *const vk::ImageViewCreateInfo<'_>, _: *const Callbacks,
@@ -488,12 +575,14 @@ pub unsafe extern "system" fn vkCreateImageView(
     let Some(dev) = (unsafe { device(d) }) else { return vk::Result::ERROR_DEVICE_LOST };
     let image = vk::Handle::as_raw(info.image) as *mut Image;
     let Some(img) = (unsafe { image.as_ref() }) else { return vk::Result::ERROR_INITIALIZATION_FAILED };
-    let mut usage = vk::ImageUsageFlags::SAMPLED;
+    let mut usage = img.usage;
+    let mut explicit = false;
     let mut next = info.p_next as *const vk::BaseInStructure<'_>;
     while !next.is_null() {
         unsafe {
             if (*next).s_type == vk::StructureType::IMAGE_VIEW_USAGE_CREATE_INFO {
                 usage = (*(next as *const vk::ImageViewUsageCreateInfo<'_>)).usage;
+                explicit = true;
             }
             next = (*next).p_next;
         }
@@ -532,8 +621,38 @@ pub unsafe extern "system" fn vkCreateImageView(
             }
         }
     }
+    let mut storage = None;
+    if usage.contains(vk::ImageUsageFlags::STORAGE) {
+        let words = match storage_header(img, info, level, layer, layers) {
+            Ok(words) => Some(words),
+            // A use inherited from the image - an image made for storage
+            // in one format and viewed for sampling in another (MUTABLE,
+            // EXTENDED_USAGE) - is not one the view was asked for: it
+            // gets no storage header, and a storage descriptor of it
+            // would be the null one.
+            Err(_) if !explicit => None,
+            Err(why) => {
+                log!("vulkan: a view of type {} and format {} of an image of format {} cannot be a storage image \
+                      - {why}", info.view_type.as_raw(), info.format.as_raw(), img.format.as_raw());
+                let _held = dev.lock.hold();
+                if let Some(i) = tic {
+                    dev.tic.free(i);
+                }
+                return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+            }
+        };
+        let _held = dev.lock.hold();
+        storage = words.and_then(|w| dev.tic.put(&w));
+        if words.is_some() && storage.is_none() {
+            if let Some(i) = tic {
+                dev.tic.free(i);
+            }
+            log!("vulkan: the texture header pool is full ({POOL_ENTRIES})");
+            return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
     unsafe {
-        *out = handle(ImageView { image, tic, device: dev, format: info.format, level, layer });
+        *out = handle(ImageView { image, tic, storage, device: dev, format: info.format, level, layer });
     }
     vk::Result::SUCCESS
 }
@@ -542,9 +661,11 @@ pub unsafe extern "system" fn vkCreateImageView(
 pub unsafe extern "system" fn vkDestroyImageView(_d: vk::Device, v: vk::ImageView, _: *const Callbacks) {
     unsafe {
         if let Some(view) = object::<_, ImageView>(v) {
-            if let (Some(i), Some(dev)) = (view.tic, view.device.as_mut()) {
+            if let Some(dev) = view.device.as_mut() {
                 let _held = dev.lock.hold();
-                dev.tic.free(i);
+                for i in [view.tic, view.storage].into_iter().flatten() {
+                    dev.tic.free(i);
+                }
             }
         }
         release::<_, ImageView>(v);
@@ -608,7 +729,7 @@ pub unsafe extern "system" fn vkCreateSampler(
     let tsc = dev.tsc.put(&words);
     drop(held);
     let Some(tsc) = tsc else {
-        log!("vulkan: the sampler pool is full ({POOL_ENTRIES})");
+        log!("vulkan: the sampler pool is full ({SAMPLER_ENTRIES})");
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     };
     unsafe { *out = handle(Sampler { tsc, device: dev }) };
@@ -625,5 +746,91 @@ pub unsafe extern "system" fn vkDestroySampler(_d: vk::Device, s: vk::Sampler, _
             }
         }
         release::<_, Sampler>(s);
+    }
+}
+
+// ---- buffer views -------------------------------------------------------------
+
+/// A texel buffer view: the texture header that names its elements
+/// (nvpush's `buffer_tic`), which a uniform texel buffer descriptor and a
+/// storage texel buffer descriptor both hold the index of - TLD reads it,
+/// the surface instructions read, write and do atomics through it. One
+/// header for both uses, as NVK makes it on Maxwell and later.
+pub struct BufferView {
+    pub tic: u32,
+    device: *mut Device,
+}
+
+/// The header for a view of `info`, or why there is none: its format a
+/// texel buffer format (`format::features`' buffer column), the range in
+/// whole elements, at most maxTexelBufferElements of them.
+fn buffer_view_header(info: &vk::BufferViewCreateInfo<'_>) -> Result<[u32; 8], &'static str> {
+    use vk::FormatFeatureFlags2 as F;
+    let (_, _, features) = format::features(info.format);
+    if !features.intersects(F::UNIFORM_TEXEL_BUFFER | F::STORAGE_TEXEL_BUFFER) {
+        return Err("its format is not a texel buffer format here");
+    }
+    let f = format::info(info.format).and_then(|i| i.tic.map(|t| (i.el.bytes, t)));
+    let (bytes, tic) = f.ok_or("its format has no texture header")?;
+    let buf = unsafe { object::<_, crate::device::Buffer>(info.buffer) }.ok_or("no buffer")?;
+    if buf.gpu == 0 {
+        return Err("its buffer has no memory bound");
+    }
+    if info.offset >= buf.size {
+        return Err("its offset is past the buffer");
+    }
+    // Single-texel alignment (the device reports it): the element's
+    // size, a three-component format's component, at most sixteen.
+    let align = if bytes % 3 == 0 { bytes / 3 } else { bytes.min(16) };
+    if (buf.gpu + info.offset) % align as u64 != 0 {
+        return Err("its offset is not a multiple of its element's alignment");
+    }
+    let range = if info.range == vk::WHOLE_SIZE { buf.size - info.offset } else { info.range };
+    let elements = range / bytes as u64;
+    if elements == 0 || elements > MAX_TEXEL_ELEMENTS || info.offset + range > buf.size {
+        return Err("its range is empty, past the buffer, or more elements than the limit");
+    }
+    nvpush::image::buffer_tic(buf.gpu + info.offset, &tic, elements).ok_or("the header cannot say it")
+}
+
+/// maxTexelBufferElements, as the device reports it.
+pub const MAX_TEXEL_ELEMENTS: u64 = 1 << 27;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCreateBufferView(
+    d: vk::Device, info: *const vk::BufferViewCreateInfo<'_>, _: *const Callbacks, out: *mut vk::BufferView,
+) -> vk::Result {
+    let info = unsafe { &*info };
+    let Some(dev) = (unsafe { device(d) }) else { return vk::Result::ERROR_DEVICE_LOST };
+    // A VkBufferUsageFlags2CreateInfoKHR in the chain (DXVK sends one)
+    // narrows the uses; the header is the same for both, so it changes
+    // nothing here.
+    let words = match buffer_view_header(info) {
+        Ok(words) => words,
+        Err(why) => {
+            log!("vulkan: a buffer view of format {} at {} for {} bytes - not made: {why}",
+                 info.format.as_raw(), info.offset, info.range);
+            return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    };
+    let _held = dev.lock.hold();
+    let Some(tic) = dev.tic.put(&words) else {
+        log!("vulkan: the texture header pool is full ({POOL_ENTRIES})");
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+    unsafe { *out = handle(BufferView { tic, device: dev }) };
+    vk::Result::SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkDestroyBufferView(_d: vk::Device, v: vk::BufferView, _: *const Callbacks) {
+    unsafe {
+        if let Some(view) = object::<_, BufferView>(v) {
+            if let Some(dev) = view.device.as_mut() {
+                let _held = dev.lock.hold();
+                dev.tic.free(view.tic);
+            }
+        }
+        release::<_, BufferView>(v);
     }
 }

@@ -1,0 +1,17 @@
+#version 450
+// Case 8: a storage image and a storage texel buffer whose descriptors
+// are null: loads read 0 (before and after a store, which goes nowhere),
+// and the shader carries on to write its marker.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, r32ui) uniform uimage2D im;
+layout(set = 0, binding = 1, r32ui) uniform uimageBuffer tb;
+layout(set = 0, binding = 2, std430) buffer Out { uint w[8]; vec4 c; } o;
+void main() {
+    o.w[0] = imageLoad(im, ivec2(1, 1)).x + 5u;
+    o.w[1] = imageLoad(tb, 3).x + 7u;
+    imageStore(im, ivec2(1, 1), uvec4(99u));
+    imageStore(tb, 3, uvec4(99u));
+    o.w[2] = imageLoad(im, ivec2(1, 1)).x + 11u;
+    o.w[3] = imageLoad(tb, 3).x + 13u;
+    o.w[4] = 0xc0ffeeu;
+}

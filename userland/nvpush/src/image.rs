@@ -297,6 +297,27 @@ impl Layout {
             level, array_stride: stride, size: stride * d as u64, align: lv.tiling.bytes(),
         }, lv.offset))
     }
+
+    /// Level `l` alone, as an image of one level of its own extent and
+    /// tiling: the layout, and where the level starts (nil's
+    /// `image_level_as_single_level` as NVK's `image_single_level_view`
+    /// uses it - for a storage view of a 3D image, whose header cannot
+    /// name a base level the surface unit honours). Only for an image of
+    /// one layer: the header's layer stride would be the one level's.
+    pub fn single_level(&self, l: u32) -> Option<(Layout, u64)> {
+        if l >= self.levels || self.layers != 1 || self.linear {
+            return None;
+        }
+        let lv = self.level[l as usize];
+        let (w, h, d) = self.level_extent(l);
+        let mut level = [Level::default(); MAX_LEVELS];
+        level[0] = Level { offset: 0, ..lv };
+        let size = self.level_layer_size(l);
+        Some((Layout {
+            dim: self.dim, el: self.el, width: w, height: h, depth: d, layers: 1, levels: 1, linear: false,
+            level, array_stride: size, size, align: lv.tiling.bytes(),
+        }, lv.offset))
+    }
 }
 
 // ---- the texture header -----------------------------------------------------
@@ -432,6 +453,67 @@ pub fn tic(layout: &Layout, va: u64, format: &TicFormat, view: &View) -> Option<
     let max_view = view.base_level + view.levels - 1;
     w[7] = view.base_level | (max_view << 4)
         | (ufixed(view.min_lod - view.base_level as f32, 12) << 12);
+    Some(w)
+}
+
+/// HEADER_VERSION SELECT_ONE_D_BUFFER and TEXTURE_TYPE ONE_D_BUFFER
+/// (clb097tex.h, TEXHEAD_1D).
+const SELECT_ONE_D_BUFFER: u32 = 0;
+const ONE_D_BUFFER: u32 = 6;
+
+/// The texture header for a texel buffer: `elements` elements of
+/// `format` from card address `va` - the one header both a uniform and
+/// a storage texel buffer are read and written through (TLD for the
+/// first, the surface instructions for the second), as nil's
+/// `nvb097_nil_fill_buffer_desc` fills it: the format and identity
+/// sources, the 48-bit address, ONE_D_BUFFER, the width minus one in
+/// two halves, sRGB, no sector promotion. None for no elements or more
+/// than the 32-bit width holds.
+pub fn buffer_tic(va: u64, format: &TicFormat, elements: u64) -> Option<[u32; 8]> {
+    if elements == 0 || elements > 1 << 32 || va >> 48 != 0 {
+        return None;
+    }
+    let n = (elements - 1) as u32;
+    let mut w = [0u32; 8];
+    w[0] = format.comps | (format.types[0] << 7) | (format.types[1] << 10) | (format.types[2] << 13)
+        | (format.types[3] << 16) | (format.sources[0] << 19) | (format.sources[1] << 22)
+        | (format.sources[2] << 25) | (format.sources[3] << 28);
+    // ADDRESS_BITS31TO0 (63:32), ADDRESS_BITS47TO32 (79:64),
+    // HEADER_VERSION (87:85).
+    w[1] = va as u32;
+    w[2] = ((va >> 32) as u32 & 0xffff) | (SELECT_ONE_D_BUFFER << 21);
+    // WIDTH_MINUS_ONE_BITS31TO16 (111:96).
+    w[3] = n >> 16;
+    // WIDTH_MINUS_ONE_BITS15TO0 (143:128), S_R_G_B_CONVERSION (150),
+    // TEXTURE_TYPE (154:151), SECTOR_PROMOTION NO_PROMOTION (0).
+    w[4] = (n & 0xffff) | ((format.srgb as u32) << 22) | (ONE_D_BUFFER << 23);
+    Some(w)
+}
+
+/// The null descriptor, nil's `nvb097_fill_null_desc`: an R8_UNORM
+/// block-linear 2D array whose sources are all ZERO, over the page at
+/// `zero_va`, with RES_VIEW_MIN_MIP_LEVEL 1 above RES_VIEW_MAX_MIP_LEVEL
+/// 0 - no level in view, so a sample or a surface load reads zeros and a
+/// surface store or atomic lands nowhere, whatever shape the instruction
+/// names. RESERVED4A = 4 and RESERVED7Y = 0x80 as nil sets them ("copied
+/// from the D3D12 driver"). None for a page off a 512-byte boundary.
+pub fn null_tic(zero_va: u64) -> Option<[u32; 8]> {
+    if zero_va % 512 != 0 || zero_va >> 48 != 0 {
+        return None;
+    }
+    // COMPONENTS R8 (0x1d), the four types UNORM (2), sources IN_ZERO.
+    let mut w = [0u32; 8];
+    w[0] = 0x1d | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16);
+    w[1] = zero_va as u32 & 0xffff_fe00;
+    w[2] = ((zero_va >> 32) as u32 & 0xffff) | (SELECT_BLOCKLINEAR << 21);
+    // TEXTURE_TYPE TWO_D_ARRAY (154:151), BORDER_SIZE sampler colour
+    // (159:157), RESERVED4A (146:144) = 4.
+    w[4] = ((ViewType::TwoArray as u32) << 23) | (BORDER_SAMPLER_COLOR << 29) | (4 << 16);
+    // NORMALIZED_COORDS (191).
+    w[5] = 1 << 31;
+    // RES_VIEW_MIN_MIP_LEVEL (227:224) 1, MAX (231:228) 0, RESERVED7Y
+    // (255:248) 0x80.
+    w[7] = 1 | (0x80 << 24);
     Some(w)
 }
 
@@ -764,5 +846,106 @@ mod tests {
         let l = Layout::linear(RGBA8, 100, 10, 256);
         std::assert_eq!((l.level[0].row_stride, l.size), (512, 5120));
         std::assert_eq!(l.level_layer_size(0), 512 * 9 + 400);
+    }
+
+    // ---- texel buffers, the null descriptor, single-level views ----
+
+    fn one_d(name: &str) -> (u32, u32) {
+        field(CLB097TEX, &std::format!("NVB097_TEXHEAD_1D_{name}"))
+    }
+
+    fn one_d_value(name: &str) -> u32 {
+        value(CLB097TEX, &std::format!("NVB097_TEXHEAD_1D_{name}"))
+    }
+
+    /// A texel buffer's header, every field nil's nvb097 buffer fill
+    /// sets, read back by TEXHEAD_1D's names: an R32_UINT view of 70000
+    /// elements (wider than 16 bits, so both halves of the width are
+    /// used) at an address with bits set in both address words and not
+    /// on any boundary but the element's.
+    #[test]
+    fn a_buffer_header_reads_back_by_field_name() {
+        let r32ui = TicFormat { comps: 0x0f, types: [4; 4], sources: [2, 0, 0, 6], srgb: false };
+        let va = 0x7f_8765_4324u64;
+        let w = buffer_tic(va, &r32ui, 70000).unwrap();
+        std::assert_eq!(get(&w, one_d("COMPONENTS")), one_d_value("COMPONENTS_SIZES_R32"));
+        for n in ["R", "G", "B", "A"] {
+            std::assert_eq!(get(&w, one_d(&std::format!("{n}_DATA_TYPE"))), one_d_value("R_DATA_TYPE_NUM_UINT"));
+        }
+        std::assert_eq!(get(&w, one_d("X_SOURCE")), one_d_value("X_SOURCE_IN_R"));
+        std::assert_eq!(get(&w, one_d("Y_SOURCE")), one_d_value("Y_SOURCE_IN_ZERO"));
+        std::assert_eq!(get(&w, one_d("Z_SOURCE")), one_d_value("Z_SOURCE_IN_ZERO"));
+        std::assert_eq!(get(&w, one_d("W_SOURCE")), one_d_value("W_SOURCE_IN_ONE_INT"));
+        std::assert_eq!(get(&w, one_d("PACK_COMPONENTS")), 0);
+        std::assert_eq!(get(&w, one_d("ADDRESS_BITS31TO0")), va as u32);
+        std::assert_eq!(get(&w, one_d("ADDRESS_BITS47TO32")), (va >> 32) as u32);
+        std::assert_eq!(get(&w, one_d("HEADER_VERSION")), one_d_value("HEADER_VERSION_SELECT_ONE_D_BUFFER"));
+        let width = get(&w, one_d("WIDTH_MINUS_ONE_BITS15TO0")) | get(&w, one_d("WIDTH_MINUS_ONE_BITS31TO16")) << 16;
+        std::assert_eq!(width, 69999);
+        std::assert_eq!(get(&w, one_d("TEXTURE_TYPE")), one_d_value("TEXTURE_TYPE_ONE_D_BUFFER"));
+        std::assert_eq!(get(&w, one_d("SECTOR_PROMOTION")), one_d_value("SECTOR_PROMOTION_NO_PROMOTION"));
+        std::assert_eq!(get(&w, one_d("S_R_G_B_CONVERSION")), 0);
+        // Nothing else: every reserved field zero.
+        for r in ["RESERVED_ADDRESS", "RESERVED_HEADER_VERSION", "RESOURCE_VIEW_COHERENCY_HASH", "RESERVED2A",
+                  "RESERVED3X", "RESERVED4A", "RESERVED4X", "RESERVED4Y", "RESERVED5X", "RESERVED5A",
+                  "RESERVED5Y", "RESERVED6X", "RESERVED7X"] {
+            std::assert_eq!(get(&w, one_d(r)), 0, "{r}");
+        }
+        // The largest width the two halves hold, and what they cannot.
+        let w = buffer_tic(0x1000, &r32ui, 1 << 32).unwrap();
+        std::assert_eq!(get(&w, one_d("WIDTH_MINUS_ONE_BITS31TO16")), 0xffff);
+        std::assert!(buffer_tic(0x1000, &r32ui, 0).is_none());
+        std::assert!(buffer_tic(0x1000, &r32ui, (1 << 32) + 1).is_none());
+    }
+
+    /// The null descriptor, by TEXHEAD_BL's names, as nil fills it: no
+    /// level in view (min 1, max 0), every source ZERO, a 2D array.
+    #[test]
+    fn the_null_header_has_no_level_in_view() {
+        let va = 0x12_0000_0200u64;
+        let w = null_tic(va).unwrap();
+        std::assert_eq!(get(&w, bl("COMPONENTS")), bl_value("COMPONENTS_SIZES_R8"));
+        for n in ["R", "G", "B", "A"] {
+            std::assert_eq!(get(&w, bl(&std::format!("{n}_DATA_TYPE"))), bl_value("R_DATA_TYPE_NUM_UNORM"));
+        }
+        for n in ["X", "Y", "Z", "W"] {
+            std::assert_eq!(get(&w, bl(&std::format!("{n}_SOURCE"))), bl_value("X_SOURCE_IN_ZERO"), "{n}");
+        }
+        std::assert_eq!(get(&w, bl("HEADER_VERSION")), bl_value("HEADER_VERSION_SELECT_BLOCKLINEAR"));
+        std::assert_eq!(get(&w, bl("ADDRESS_BITS31TO9")), (va as u32) >> 9);
+        std::assert_eq!(get(&w, bl("ADDRESS_BITS47TO32")), (va >> 32) as u32);
+        std::assert_eq!(get(&w, bl("TEXTURE_TYPE")), bl_value("TEXTURE_TYPE_TWO_D_ARRAY"));
+        std::assert_eq!(get(&w, bl("BORDER_SIZE")), bl_value("BORDER_SIZE_BORDER_SAMPLER_COLOR"));
+        std::assert_eq!(get(&w, bl("NORMALIZED_COORDS")), 1);
+        std::assert_eq!(get(&w, bl("RES_VIEW_MIN_MIP_LEVEL")), 1);
+        std::assert_eq!(get(&w, bl("RES_VIEW_MAX_MIP_LEVEL")), 0);
+        std::assert_eq!(get(&w, bl("RESERVED4A")), 4);
+        std::assert_eq!(get(&w, bl("RESERVED7Y")), 0x80);
+        std::assert_eq!((get(&w, bl("WIDTH_MINUS_ONE")), get(&w, bl("HEIGHT_MINUS_ONE")), get(&w, bl("DEPTH_MINUS_ONE"))),
+                        (0, 0, 0));
+        std::assert!(null_tic(0x1100).is_none());
+    }
+
+    /// Level 1 of an 8x8x8 3D R32 image alone: 4x4x4 at the level's
+    /// offset, with the level's own (clamped) tiling, as one level - and
+    /// its header names that level's address and depth tiling, level 0
+    /// of a 4x4x4 3D texture.
+    #[test]
+    fn a_single_level_of_a_3d_image() {
+        let l = Layout::tiled(Dim::Three, Element::texel(4), 8, 8, 8, 1, 2, false);
+        let (one, offset) = l.single_level(1).unwrap();
+        std::assert_eq!(offset, l.level[1].offset);
+        std::assert_eq!((one.width, one.height, one.depth, one.levels), (4, 4, 4, 1));
+        std::assert_eq!(one.level[0].tiling, l.level[1].tiling);
+        std::assert_eq!(one.level[0].row_stride, l.level[1].row_stride);
+        let view = View { ty: ViewType::Three, base_level: 0, levels: 1, base_layer: 0, layers: 1, min_lod: 0.0 };
+        let va = 0x4000_0000 + offset;
+        let w = tic(&one, va, &rgba8(), &view).unwrap();
+        std::assert_eq!(get(&w, bl("ADDRESS_BITS31TO9")) << 9, va as u32);
+        std::assert_eq!(get(&w, bl("GOBS_PER_BLOCK_DEPTH")), l.level[1].tiling.z_log2);
+        std::assert_eq!(get(&w, bl("DEPTH_MINUS_ONE")), 3);
+        std::assert_eq!(get(&w, bl("MAX_MIP_LEVEL")), 0);
+        // An arrayed image's layer stride is not one level's: refused.
+        std::assert!(Layout::tiled(Dim::Two, RGBA8, 8, 8, 1, 2, 2, false).single_level(1).is_none());
     }
 }

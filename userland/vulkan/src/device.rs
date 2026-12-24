@@ -1,7 +1,7 @@
 //! The device: a channel of the program's own with the 3D engine on it.
 //! Memory, buffers, the one queue, its submissions and their fences.
 
-use crate::image::{Pool, POOL_ENTRIES};
+use crate::image::{Pool, POOL_ENTRIES, SAMPLER_ENTRIES};
 use crate::instance::Callbacks;
 use crate::{handle, known_lost, log, lost, muninn_gpu, object, op, release, Lock, REFUSED};
 use alloc::vec::Vec;
@@ -167,16 +167,16 @@ pub unsafe extern "system" fn vkCreateDevice(
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
     }
-    let pool = POOL_ENTRIES as u64 * 32;
+    let (pool, samplers) = (POOL_ENTRIES as u64 * 32, SAMPLER_ENTRIES as u64 * 32);
     let (Some(scratch), Some(ring), Some(code), Some(tic), Some(tsc)) =
         (card_memory(4096), card_memory(SLOTS as u64 * SLOT_BYTES), card_memory(CODE_BYTES),
-         card_memory(pool), card_memory(pool))
+         card_memory(pool), card_memory(samplers))
     else {
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     };
     let device = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Device {
         gr: ids[0], ce: ids[1], compute: ids[2], scratch, ring, ring_fences: [0; SLOTS], next_slot: 0,
-        code, code_used: 0, tic: Pool::new(tic), tsc: Pool::new(tsc), lock: Lock::new(),
+        code, code_used: 0, tic: Pool::new(tic, POOL_ENTRIES), tsc: Pool::new(tsc, SAMPLER_ENTRIES), lock: Lock::new(),
         queue: Queue { device: core::ptr::null_mut() }, last: 0, state: State::from_environment(),
         draws: AtomicU64::new(0), draw_words: AtomicU64::new(0), violations: AtomicU64::new(0),
     }));

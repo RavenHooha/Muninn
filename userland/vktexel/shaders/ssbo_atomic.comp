@@ -1,0 +1,11 @@
+#version 450
+// Case 4a: a raw/structured UAV as DXVK maps it - a storage buffer. 128
+// threads atomicAdd 1 to a counter and keep what it returned, and store
+// 3i + 1 plainly.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer B { uint counter; uint old[128]; uint plain[128]; } b;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    b.old[i] = atomicAdd(b.counter, 1u);
+    b.plain[i] = i * 3u + 1u;
+}

@@ -8,11 +8,17 @@
 //! hardware's TEX takes. A uniform buffer's element is sixteen bytes -
 //! its card address, low and high, and its range - which the command
 //! buffer reads when the set is bound and binds as a constant buffer
-//! of its own. The other kinds have room set aside, sixteen bytes each,
-//! for when the compiler reads them.
+//! of its own. A storage buffer's element is the same sixteen bytes,
+//! which the shader reads itself. A storage image's element and a
+//! texel buffer's (uniform or storage) is one word, like a sampled
+//! image's: the index of the texture header the shader's surface
+//! instructions or TLD name - the view's storage header
+//! (`image::storage_header`), or the buffer view's (`image::BufferView`).
+//! Input attachments are not done (maxPerStageDescriptorInputAttachments
+//! is 0).
 
 use crate::device::{card_memory, Buffer};
-use crate::image::{ImageView, Sampler};
+use crate::image::{BufferView, ImageView, Sampler};
 use crate::instance::Callbacks;
 use crate::{handle, log, muninn_gpu, object, op, release};
 use alloc::vec::Vec;
@@ -47,11 +53,17 @@ fn element_bytes(kind: vk::DescriptorType) -> u32 {
 
 /// The kinds held as one word a shader reads to name a texture: a
 /// combined image-sampler's handle, an image's header index, a
-/// sampler's index.
+/// sampler's index, a storage image's or a texel buffer's header index.
 pub fn is_texture_word(kind: vk::DescriptorType) -> bool {
     kind == vk::DescriptorType::COMBINED_IMAGE_SAMPLER
         || kind == vk::DescriptorType::SAMPLED_IMAGE
         || kind == vk::DescriptorType::SAMPLER
+        || kind == vk::DescriptorType::STORAGE_IMAGE
+        || is_texel_buffer(kind)
+}
+
+pub fn is_texel_buffer(kind: vk::DescriptorType) -> bool {
+    kind == vk::DescriptorType::UNIFORM_TEXEL_BUFFER || kind == vk::DescriptorType::STORAGE_TEXEL_BUFFER
 }
 
 /// Constant buffers are bound in 256-byte steps, and a set's memory
@@ -249,16 +261,30 @@ fn texture_word(kind: vk::DescriptorType, info: &vk::DescriptorImageInfo) -> Opt
     let sampler = || unsafe { object::<_, Sampler>(info.sampler) }.map(|s| s.tsc);
     match kind {
         vk::DescriptorType::SAMPLED_IMAGE => view(),
+        // A view made without STORAGE use has no storage header: the
+        // null one, which reads zeros and drops writes.
+        vk::DescriptorType::STORAGE_IMAGE => {
+            unsafe { object::<_, ImageView>(info.image_view) }.map(|v| v.storage.unwrap_or(null))
+        }
         vk::DescriptorType::SAMPLER => sampler(),
         _ => Some(view().unwrap_or(null) | (sampler().unwrap_or(null) << 20)),
     }
 }
 
 /// One descriptor written: element `element` of `slot` in `set`, from
-/// an image info or a buffer info as its kind takes.
+/// an image info, a buffer info or a texel buffer view as its kind takes.
 unsafe fn write_one(set: &DescriptorSet, slot: &Slot, element: u32, kind: vk::DescriptorType,
-                    image: *const vk::DescriptorImageInfo, buffer: *const vk::DescriptorBufferInfo) {
+                    image: *const vk::DescriptorImageInfo, buffer: *const vk::DescriptorBufferInfo,
+                    texel: *const vk::BufferView) {
     if element >= slot.count {
+        return;
+    }
+    if is_texel_buffer(kind) {
+        // A null view (robustness 2) is the null descriptor.
+        let Some(view) = (unsafe { texel.as_ref() }) else { return };
+        let word = unsafe { object::<_, BufferView>(*view) }.map(|v| v.tic).unwrap_or(crate::image::NULL);
+        let at = set.cpu + slot.offset as u64 + 4 * element as u64;
+        unsafe { core::ptr::write_volatile(at as *mut u32, word) };
         return;
     }
     if is_uniform_buffer(kind) || kind == vk::DescriptorType::STORAGE_BUFFER
@@ -281,8 +307,7 @@ unsafe fn write_one(set: &DescriptorSet, slot: &Slot, element: u32, kind: vk::De
         return;
     }
     if !is_texture_word(kind) {
-        crate::once(crate::Once::TexelBuffers,
-                    "vulkan: storage images, texel buffers and input attachments are not written yet");
+        crate::once(crate::Once::InputAttachments, "vulkan: input attachments are not written - not done");
         return;
     }
     let Some(info) = (unsafe { image.as_ref() }) else { return };
@@ -304,7 +329,14 @@ pub unsafe extern "system" fn vkUpdateDescriptorSets(
         for k in 0..write.descriptor_count as usize {
             let image = if write.p_image_info.is_null() { core::ptr::null() } else { unsafe { write.p_image_info.add(k) } };
             let buffer = if write.p_buffer_info.is_null() { core::ptr::null() } else { unsafe { write.p_buffer_info.add(k) } };
-            unsafe { write_one(set, &slot, write.dst_array_element + k as u32, write.descriptor_type, image, buffer) };
+            let texel = if write.p_texel_buffer_view.is_null() {
+                core::ptr::null()
+            } else {
+                unsafe { write.p_texel_buffer_view.add(k) }
+            };
+            unsafe {
+                write_one(set, &slot, write.dst_array_element + k as u32, write.descriptor_type, image, buffer, texel)
+            };
         }
     }
     for i in 0..copies as usize {
@@ -361,9 +393,9 @@ pub unsafe extern "system" fn vkDestroyDescriptorUpdateTemplate(
 }
 
 /// A set written from the program's data by a template: each entry's
-/// descriptors at its offset and stride, an image info or a buffer info
-/// each, as the kind takes - the same writes vkUpdateDescriptorSets
-/// makes.
+/// descriptors at its offset and stride, an image info, a buffer info or
+/// a VkBufferView each, as the kind takes - the same writes
+/// vkUpdateDescriptorSets makes.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkUpdateDescriptorSetWithTemplate(
     _d: vk::Device, s: vk::DescriptorSet, t: vk::DescriptorUpdateTemplate, data: *const core::ffi::c_void,
@@ -376,7 +408,8 @@ pub unsafe extern "system" fn vkUpdateDescriptorSetWithTemplate(
             let at = unsafe { (data as *const u8).add(e.offset + k * e.stride) };
             unsafe {
                 write_one(set, &slot, e.dst_array_element + k as u32, e.descriptor_type,
-                          at as *const vk::DescriptorImageInfo, at as *const vk::DescriptorBufferInfo);
+                          at as *const vk::DescriptorImageInfo, at as *const vk::DescriptorBufferInfo,
+                          at as *const vk::BufferView);
             }
         }
     }

@@ -196,7 +196,7 @@ pub(crate) enum Once {
     PolygonMode,
     SampleShading,
     LogicOp,
-    TexelBuffers,
+    InputAttachments,
 }
 
 static SAID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -318,6 +318,7 @@ table! {
     vkBindImageMemory2 => image,
     vkGetImageSubresourceLayout2KHR => image, vkGetDeviceImageSubresourceLayoutKHR => image,
     vkCreateImageView => image, vkDestroyImageView => image,
+    vkCreateBufferView => image, vkDestroyBufferView => image,
     vkCreateSampler => image, vkDestroySampler => image,
     vkCreateDescriptorSetLayout => descriptor, vkDestroyDescriptorSetLayout => descriptor,
     vkGetDescriptorSetLayoutSupport => descriptor,
@@ -417,7 +418,7 @@ missing! {
     vkGetDeviceMemoryCommitment, vkGetImageSparseMemoryRequirements,
     vkGetImageSparseMemoryRequirements2, vkQueueBindSparse, vkCreateEvent, vkDestroyEvent,
     vkGetEventStatus, vkSetEvent, vkResetEvent, vkCreateQueryPool, vkDestroyQueryPool,
-    vkGetQueryPoolResults, vkCreateBufferView, vkDestroyBufferView, vkCreatePipelineCache,
+    vkGetQueryPoolResults, vkCreatePipelineCache,
     vkDestroyPipelineCache, vkGetPipelineCacheData, vkMergePipelineCaches,
     vkCreateFramebuffer, vkDestroyFramebuffer, vkCreateRenderPass,
     vkCreateRenderPass2, vkDestroyRenderPass, vkGetRenderAreaGranularity, vkResetQueryPool,

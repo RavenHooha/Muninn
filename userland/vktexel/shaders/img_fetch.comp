@@ -1,0 +1,10 @@
+#version 450
+// Case 5a: after a barrier, the same image through a sampled 2D-array
+// view of all of it: texelFetch of level 1, layer 2 at (3, 5) and (7, 0).
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 3) uniform sampler2DArray t;
+layout(set = 0, binding = 2, std430) buffer Out { ivec4 a; ivec4 b; vec4 c; vec4 d; } o;
+void main() {
+    o.c = texelFetch(t, ivec3(3, 5, 2), 1);
+    o.d = texelFetch(t, ivec3(7, 0, 2), 1);
+}
