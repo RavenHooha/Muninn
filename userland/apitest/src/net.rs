@@ -330,8 +330,15 @@ unsafe fn scatter() {
 }
 
 /// The one send that needs a card: a datagram to the broadcast address's
-/// discard port, gathered from two buffers.
+/// discard port, gathered from two buffers - sent only under a hypervisor
+/// (CPUID leaf 1, ECX bit 31), where the network is the emulator's own.
+/// On real hardware the link is somebody's LAN, and a test has no
+/// business putting packets on it, so the send is skipped there.
 unsafe fn broadcast(event: Handle) {
+    let virtualised = unsafe { core::arch::x86_64::__cpuid(1).ecx } & (1 << 31) != 0;
+    if !virtualised {
+        return;
+    }
     unsafe {
         let card_up = {
             let row = &raw mut IFROW as *mut u8;
