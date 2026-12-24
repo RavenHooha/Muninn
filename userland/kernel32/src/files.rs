@@ -1488,3 +1488,418 @@ pub unsafe extern "win64" fn FindClose(handle: Handle) -> i32 {
     heap_free(block as *mut u8);
     1
 }
+
+// ---- copying -----------------------------------------------------------
+//
+// One copy, three ways in: `CopyFileW`, `CopyFileExW` with its progress
+// routine and cancel flag, and `CopyFile2` with its extended parameters
+// and messages. A copy is a read of the source and a write of a new
+// destination through the handles above, a chunk at a time; the progress
+// routine is told before the first chunk and after each, as Windows tells
+// it, and may cancel (the destination is removed), stop (it is kept), or
+// ask to be told no more. A destination on the read-only Windows volume
+// is refused with ERROR_WRITE_PROTECT, as write-protected media is.
+
+const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x1;
+const ERROR_REQUEST_ABORTED: u32 = 1235;
+const COPY_CHUNK: usize = 1024 * 1024;
+
+/// What a copy tells its caller about.
+pub enum CopyEvent {
+    /// The stream is starting: its size.
+    Started { total: u64 },
+    /// A chunk was written: how much so far, of how much.
+    Chunk { done: u64, total: u64, number: u64, size: u64 },
+    /// The stream is done.
+    Finished { total: u64 },
+    /// Reading (`writing` false) or writing failed with this error.
+    Failed { writing: bool, error: u32, done: u64, total: u64 },
+}
+
+/// What the caller answers.
+#[derive(Clone, Copy, PartialEq)]
+pub enum CopyAnswer {
+    Continue,
+    /// Stop and remove the destination.
+    Cancel,
+    /// Stop and keep what was written.
+    Stop,
+    /// Carry on, and ask no more.
+    Quiet,
+}
+
+/// Copies `from` to `to`. `tell` is called with the source and
+/// destination handles and each event; `cancelled` is checked between
+/// chunks. Ok, or the Win32 error the copy failed with.
+pub fn copy_file(from: *const u16, to: *const u16, flags: u32, cancelled: *const i32,
+                 mut tell: impl FnMut(Handle, Handle, CopyEvent) -> CopyAnswer) -> Result<(), u32> {
+    if from.is_null() || to.is_null() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    let source = CreateFileW(from, GENERIC_READ, 7, core::ptr::null_mut(), OPEN_EXISTING, 0x0800_0000,
+                             core::ptr::null_mut());
+    if source as u64 == HANDLE_INVALID {
+        return Err(crate::GetLastError());
+    }
+    let mut total = 0i64;
+    if unsafe { crate::GetFileSizeEx(source, &mut total) } == 0 {
+        let e = crate::GetLastError();
+        crate::CloseHandle(source);
+        return Err(e);
+    }
+    let total = total as u64;
+    let disposition = if flags & COPY_FILE_FAIL_IF_EXISTS != 0 { CREATE_NEW } else { CREATE_ALWAYS };
+    let dest = CreateFileW(to, GENERIC_WRITE, 0, core::ptr::null_mut(), disposition, 0x80, core::ptr::null_mut());
+    if dest as u64 == HANDLE_INVALID {
+        let e = crate::GetLastError();
+        crate::CloseHandle(source);
+        return Err(e);
+    }
+    let finish = |result: Result<(), u32>, keep: bool| -> Result<(), u32> {
+        crate::CloseHandle(source);
+        crate::CloseHandle(dest);
+        if result.is_err() && !keep {
+            DeleteFileW(to);
+        }
+        if let Err(e) = result {
+            set_error(e);
+        }
+        result
+    };
+    let buffer = match Scratch::<u8>::new(COPY_CHUNK) {
+        Some(b) => b,
+        None => return finish(Err(ERROR_NOT_ENOUGH_MEMORY), false),
+    };
+    let mut quiet = false;
+    let ask = |e: CopyEvent, quiet: &mut bool, tell: &mut dyn FnMut(Handle, Handle, CopyEvent) -> CopyAnswer| {
+        if *quiet {
+            return CopyAnswer::Continue;
+        }
+        let a = tell(source, dest, e);
+        if a == CopyAnswer::Quiet {
+            *quiet = true;
+            return CopyAnswer::Continue;
+        }
+        a
+    };
+    let stopped = |a: CopyAnswer| match a {
+        CopyAnswer::Cancel => Some(false),
+        CopyAnswer::Stop => Some(true),
+        _ => None,
+    };
+    let is_cancelled = || !cancelled.is_null() && unsafe { cancelled.read_volatile() } != 0;
+    if let Some(keep) = stopped(ask(CopyEvent::Started { total }, &mut quiet, &mut tell)) {
+        return finish(Err(ERROR_REQUEST_ABORTED), keep);
+    }
+    let mut done = 0u64;
+    let mut number = 0u64;
+    while done < total {
+        if is_cancelled() {
+            return finish(Err(ERROR_REQUEST_ABORTED), false);
+        }
+        let mut got = 0u32;
+        let want = (total - done).min(COPY_CHUNK as u64) as u32;
+        let p = buffer.get().as_ptr() as *mut u8;
+        if crate::ReadFile(source, p, want, &mut got, core::ptr::null_mut()) == 0 || got == 0 {
+            let error = if got == 0 && crate::GetLastError() == 0 { ERROR_INVALID_PARAMETER } else { crate::GetLastError() };
+            ask(CopyEvent::Failed { writing: false, error, done, total }, &mut quiet, &mut tell);
+            return finish(Err(error), false);
+        }
+        let mut put = 0u32;
+        if unsafe { crate::WriteFile(dest, p, got, &mut put, core::ptr::null_mut()) } == 0 || put != got {
+            let error = crate::GetLastError();
+            ask(CopyEvent::Failed { writing: true, error, done, total }, &mut quiet, &mut tell);
+            return finish(Err(error), false);
+        }
+        done += got as u64;
+        let answer = ask(CopyEvent::Chunk { done, total, number, size: got as u64 }, &mut quiet, &mut tell);
+        number += 1;
+        if let Some(keep) = stopped(answer) {
+            return finish(Err(ERROR_REQUEST_ABORTED), keep);
+        }
+    }
+    if is_cancelled() {
+        return finish(Err(ERROR_REQUEST_ABORTED), false);
+    }
+    ask(CopyEvent::Finished { total }, &mut quiet, &mut tell);
+    finish(Ok(()), true)
+}
+
+/// `LPPROGRESS_ROUTINE`.
+type ProgressRoutine = unsafe extern "win64" fn(total: i64, transferred: i64, stream_size: i64,
+                                                stream_transferred: i64, stream: u32, reason: u32,
+                                                source: Handle, dest: Handle, data: *mut c_void) -> u32;
+
+/// A copy with a progress routine and a cancel flag. The routine is
+/// called once with CALLBACK_STREAM_SWITCH before any bytes move and
+/// after each chunk with CALLBACK_CHUNK_FINISHED; its PROGRESS_CANCEL
+/// removes the destination, PROGRESS_STOP keeps it, both failing with
+/// ERROR_REQUEST_ABORTED, and PROGRESS_QUIET stops the calls. The flag
+/// set while the copy runs cancels it the same way.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CopyFileExW(from: *const u16, to: *const u16, progress: Option<ProgressRoutine>,
+                                         data: *mut c_void, cancel: *const i32, flags: u32) -> i32 {
+    let answer = |code: u32| match code {
+        0 => CopyAnswer::Continue,
+        1 => CopyAnswer::Cancel,
+        2 => CopyAnswer::Stop,
+        _ => CopyAnswer::Quiet,
+    };
+    let result = copy_file(from, to, flags, cancel, |source, dest, e| {
+        let Some(routine) = progress else { return CopyAnswer::Continue };
+        match e {
+            CopyEvent::Started { total } => answer(unsafe { routine(total as i64, 0, total as i64, 0, 1, 1, source, dest, data) }),
+            CopyEvent::Chunk { done, total, .. } => {
+                answer(unsafe { routine(total as i64, done as i64, total as i64, done as i64, 1, 0, source, dest, data) })
+            }
+            _ => CopyAnswer::Continue,
+        }
+    });
+    match result {
+        Ok(()) => fail(ERROR_SUCCESS, 1),
+        Err(e) => {
+            report(false, |l| {
+                use core::fmt::Write;
+                let _ = l.write_str("CopyFileExW ");
+                l.wide(from);
+                let _ = l.write_str(" to ");
+                l.wide(to);
+                let _ = write!(l, " flags={:#x}", flags);
+                l.error(e);
+            });
+            fail(e, 0)
+        }
+    }
+}
+
+/// `PCOPYFILE2_PROGRESS_ROUTINE`.
+type Copy2Routine = unsafe extern "win64" fn(message: *const u8, context: *mut c_void) -> u32;
+
+/// `CopyFile2`: the same copy, its options in COPYFILE2_EXTENDED_PARAMETERS
+/// (size, flags, cancel flag, routine, context) and its answer an
+/// HRESULT. The routine is sent COPYFILE2_MESSAGEs: STREAM_STARTED,
+/// CHUNK_FINISHED after each chunk, STREAM_FINISHED, and ERROR when a
+/// read or write fails.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CopyFile2(from: *const u16, to: *const u16, params: *const u8) -> i32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    let hresult = |e: u32| (0x8007_0000 | (e & 0xFFFF)) as i32;
+    let (flags, cancel, routine, context) = if params.is_null() {
+        (0, core::ptr::null(), None, core::ptr::null_mut())
+    } else {
+        unsafe {
+            let size = (params as *const u32).read_unaligned();
+            if size < 32 {
+                set_error(ERROR_INVALID_PARAMETER);
+                return E_INVALIDARG as i32;
+            }
+            let flags = (params.add(4) as *const u32).read_unaligned();
+            let cancel = (params.add(8) as *const *const i32).read_unaligned();
+            let routine = (params.add(16) as *const Option<Copy2Routine>).read_unaligned();
+            let context = (params.add(24) as *const *mut c_void).read_unaligned();
+            (flags, cancel, routine, context)
+        }
+    };
+    let result = copy_file(from, to, flags, cancel, |source, dest, e| {
+        let Some(routine) = routine else { return CopyAnswer::Continue };
+        // COPYFILE2_MESSAGE: the type, padding, then the union.
+        let mut m = [0u64; 11];
+        let put = |m: &mut [u64; 11], at: usize, v: u64| m[1 + at / 8] = v;
+        let words = |m: &mut [u64; 11], lo: u32, hi: u32| m[1] = lo as u64 | (hi as u64) << 32;
+        let kind: u64 = match e {
+            CopyEvent::Started { total } => {
+                words(&mut m, 1, 0);
+                put(&mut m, 8, source as u64);
+                put(&mut m, 16, dest as u64);
+                put(&mut m, 24, total);
+                put(&mut m, 32, total);
+                3
+            }
+            CopyEvent::Chunk { done, total, number, size } => {
+                words(&mut m, 1, 0);
+                put(&mut m, 8, source as u64);
+                put(&mut m, 16, dest as u64);
+                put(&mut m, 24, number);
+                put(&mut m, 32, size);
+                put(&mut m, 40, total);
+                put(&mut m, 48, done);
+                put(&mut m, 56, total);
+                put(&mut m, 64, done);
+                2
+            }
+            CopyEvent::Finished { total } => {
+                words(&mut m, 1, 0);
+                put(&mut m, 8, source as u64);
+                put(&mut m, 16, dest as u64);
+                put(&mut m, 24, total);
+                put(&mut m, 32, total);
+                put(&mut m, 40, total);
+                put(&mut m, 48, total);
+                4
+            }
+            CopyEvent::Failed { writing, error, done, total } => {
+                // COPYFILE2_PHASE_READ_SOURCE (4) or _WRITE_DESTINATION (5).
+                words(&mut m, if writing { 5 } else { 4 }, 1);
+                put(&mut m, 8, (0x8007_0000u32 | (error & 0xFFFF)) as u64);
+                put(&mut m, 24, total);
+                put(&mut m, 32, done);
+                put(&mut m, 40, total);
+                put(&mut m, 48, done);
+                6
+            }
+        };
+        m[0] = kind;
+        match unsafe { routine(m.as_ptr() as *const u8, context) } {
+            0 => CopyAnswer::Continue,
+            1 => CopyAnswer::Cancel,
+            2 => CopyAnswer::Stop,
+            3 => CopyAnswer::Quiet,
+            // COPYFILE2_PROGRESS_PAUSE has nothing to pause: stopped,
+            // with the destination kept for a restart, as it would be.
+            _ => CopyAnswer::Stop,
+        }
+    });
+    match result {
+        Ok(()) => {
+            set_error(ERROR_SUCCESS);
+            0
+        }
+        Err(e) => {
+            report(false, |l| {
+                use core::fmt::Write;
+                let _ = l.write_str("CopyFile2 ");
+                l.wide(from);
+                let _ = l.write_str(" to ");
+                l.wide(to);
+                let _ = write!(l, " flags={:#x}", flags);
+                l.error(e);
+            });
+            set_error(e);
+            hresult(e)
+        }
+    }
+}
+
+// ---- long names ----------------------------------------------------------
+
+/// A path with each part that is an 8.3 alias turned into the long name
+/// it stands for - each part looked up as `FindFirstFile` looks it up,
+/// and replaced by the name the directory has, case and all. The rest of
+/// the path - a `\\?\` prefix, a drive, the separators, `.` and `..` -
+/// is kept as it was given. The path must exist.
+///
+/// Windows' buffer contract: if the long path and its NUL fit, it is
+/// written and its length returned; if not, nothing is written and the
+/// room it needs, NUL included, is returned. The same buffer may be both.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetLongPathNameW(short: *const u16, long: *mut u16, room: u32) -> u32 {
+    if short.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let n = wide_len(short, LONGEST_PATH);
+    if n > LONGEST_PATH {
+        return fail(winpath::ERROR_FILENAME_EXCED_RANGE, 0);
+    }
+    if n == 0 {
+        return fail(ERROR_PATH_NOT_FOUND, 0);
+    }
+    let input = unsafe { core::slice::from_raw_parts(short, n) };
+    let Some(mut out) = Scratch::<u16>::new(n * 2 + 300) else {
+        return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    let Some(mut probe) = Scratch::<u16>::new(n * 2 + 300) else {
+        return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    let sep = |u: u16| u == b'\\' as u16 || u == b'/' as u16;
+    let mut o = 0usize;
+    let mut i = 0usize;
+    // The part of the path that is no name: `\\?\`, then a drive.
+    if winpath::verbatim(input) {
+        out.get_mut()[..4].copy_from_slice(&input[..4]);
+        o = 4;
+        i = 4;
+    }
+    if input.len() >= i + 2 && input[i + 1] == b':' as u16 && (input[i] as u8 as u16 == input[i])
+        && (input[i] as u8).is_ascii_alphabetic()
+    {
+        out.get_mut()[o..o + 2].copy_from_slice(&input[i..i + 2]);
+        o += 2;
+        i += 2;
+    }
+    while i < input.len() {
+        if sep(input[i]) {
+            out.get_mut()[o] = input[i];
+            o += 1;
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < input.len() && !sep(input[i]) {
+            i += 1;
+        }
+        let part = &input[start..i];
+        let dots = part == [b'.' as u16] || part == [b'.' as u16, b'.' as u16];
+        if dots {
+            out.get_mut()[o..o + part.len()].copy_from_slice(part);
+            o += part.len();
+            continue;
+        }
+        // Looked up as everything resolved so far plus this part, as it
+        // was given.
+        let p = probe.get_mut();
+        p[..o].copy_from_slice(&out.get()[..o]);
+        p[o..o + part.len()].copy_from_slice(part);
+        p[o + part.len()] = 0;
+        let mut found = zeroed_find();
+        let h = unsafe { FindFirstFileW(probe.get().as_ptr(), &mut found) };
+        if h as u64 == HANDLE_INVALID {
+            let e = crate::GetLastError();
+            report(false, |l| {
+                use core::fmt::Write;
+                let _ = l.write_str("GetLongPathNameW ");
+                l.wide(short);
+                l.error(e);
+            });
+            return fail(e, 0);
+        }
+        unsafe { FindClose(h) };
+        // A pattern in the name is no name: Windows refuses it.
+        if part.iter().any(|&u| u == b'*' as u16 || u == b'?' as u16) {
+            return fail(ERROR_INVALID_NAME, 0);
+        }
+        let name_len = found.name.iter().position(|&u| u == 0).unwrap_or(found.name.len());
+        if out.get().len() < o + name_len + (input.len() - i) + 1 {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
+        }
+        out.get_mut()[o..o + name_len].copy_from_slice(&found.name[..name_len]);
+        o += name_len;
+    }
+    let units = &out.get()[..o];
+    set_error(ERROR_SUCCESS);
+    answer(units, long, room)
+}
+
+/// There are no volume mount points here: every volume is reached by
+/// path from the one root. So there is none to delete. A path that is
+/// not there fails as a missing path does; the root, which is a
+/// volume's own, is refused as Windows refuses an unprivileged caller
+/// removing a drive letter; any other directory or file is not a mount
+/// point, and says so with ERROR_NOT_A_REPARSE_POINT, which is what
+/// Windows answers for a directory that is not one.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DeleteVolumeMountPointW(point: *const u16) -> i32 {
+    const ERROR_NOT_A_REPARSE_POINT: u32 = 4390;
+    if point.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let code = match from_wide(point, winpath::OPEN) {
+        Err(e) => e,
+        Ok(path) if path.bytes() == b"\\" => ERROR_ACCESS_DENIED,
+        Ok(path) => match stat(path.bytes()) {
+            None => missing(&path),
+            Some(_) => ERROR_NOT_A_REPARSE_POINT,
+        },
+    };
+    name_failed("DeleteVolumeMountPointW", point, code)
+}

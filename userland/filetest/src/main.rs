@@ -40,6 +40,21 @@ struct Overlapped {
     event: Handle,
 }
 
+type Progress = unsafe extern "system" fn(total: i64, transferred: i64, stream_size: i64, stream_done: i64,
+                                          stream: u32, reason: u32, source: Handle, dest: Handle,
+                                          data: *mut c_void) -> u32;
+type Copy2Routine = unsafe extern "system" fn(message: *const u8, context: *mut c_void) -> u32;
+
+/// COPYFILE2_EXTENDED_PARAMETERS.
+#[repr(C)]
+struct Copy2Params {
+    size: u32,
+    flags: u32,
+    cancel: *const i32,
+    routine: Option<Copy2Routine>,
+    context: *mut c_void,
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetStdHandle(which: u32) -> Handle;
@@ -64,6 +79,11 @@ unsafe extern "system" {
     fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32,
                     exclude: *mut c_void, reserved: *mut c_void) -> i32;
     fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: i32) -> i32;
+    fn CopyFileExW(from: *const u16, to: *const u16, progress: Option<Progress>, data: *mut c_void,
+                   cancel: *const i32, flags: u32) -> i32;
+    fn CopyFile2(from: *const u16, to: *const u16, params: *const Copy2Params) -> i32;
+    fn GetLongPathNameW(short: *const u16, long: *mut u16, room: u32) -> u32;
+    fn DeleteVolumeMountPointW(point: *const u16) -> i32;
     fn CreateDirectoryW(name: *const u16, security: *mut c_void) -> i32;
     fn RemoveDirectoryW(name: *const u16) -> i32;
     fn GetFileAttributesW(name: *const u16) -> u32;
@@ -439,7 +459,8 @@ fn want() -> &'static mut [u8; 64 * 1024] {
 fn tidy() {
     for f in ["a.bin", "share.bin", "disp.bin", "doc.bin", "doc2.bin", "append.bin", "settings.json",
               "settings.json.tmp", "settings.json.new", "settings.json.bak", "renamed.bin", "moving.bin",
-              "map.bin", "large.bin", "Player.log", "copy.bin", "ov.bin", "through.bin"] {
+              "map.bin", "large.bin", "Player.log", "copy.bin", "ov.bin", "through.bin",
+              "source.bin", "copied.bin", "Long file name for the alias test.txt"] {
         let mut path = [0u8; 64];
         let n = join(&mut path, DIR, f);
         delete(core::str::from_utf8(&path[..n]).unwrap_or(""));
@@ -484,6 +505,8 @@ pub extern "win64" fn start() -> ! {
     deleting(&mut c);
     appending(&mut c);
     saving_settings(&mut c);
+    copying(&mut c);
+    long_names(&mut c);
     mapping(&mut c);
     unity_log(&mut c);
     log_paths(&mut c);
@@ -843,6 +866,166 @@ fn saving_settings(c: &mut Checks) {
     delete(settings);
     delete(backup);
     delete(copy);
+}
+
+// ---- copying with progress -----------------------------------------------------
+
+/// What a progress routine saw, and what it is to answer.
+struct Seen {
+    calls: u32,
+    switches: u32,
+    last_done: i64,
+    total: i64,
+    /// Answer this on the first chunk.
+    first_chunk: u32,
+    /// Or set this flag on the first chunk.
+    cancel: i32,
+    set_flag: bool,
+    kinds: [u32; 16],
+}
+
+fn seen(first_chunk: u32, set_flag: bool) -> Seen {
+    Seen { calls: 0, switches: 0, last_done: 0, total: 0, first_chunk, cancel: 0, set_flag, kinds: [0; 16] }
+}
+
+unsafe extern "system" fn progress(total: i64, done: i64, _ss: i64, _sd: i64, _stream: u32, reason: u32,
+                                   _source: Handle, _dest: Handle, data: *mut c_void) -> u32 {
+    let s = unsafe { &mut *(data as *mut Seen) };
+    s.calls += 1;
+    s.total = total;
+    if reason == 1 {
+        s.switches += 1;
+        return 0;
+    }
+    s.last_done = done;
+    if s.calls == 2 {
+        if s.set_flag {
+            s.cancel = 1;
+        }
+        return s.first_chunk;
+    }
+    0
+}
+
+unsafe extern "system" fn copy2_progress(message: *const u8, context: *mut c_void) -> u32 {
+    let s = unsafe { &mut *(context as *mut Seen) };
+    let kind = unsafe { (message as *const u32).read_unaligned() };
+    if (s.calls as usize) < s.kinds.len() {
+        s.kinds[s.calls as usize] = kind;
+    }
+    s.calls += 1;
+    if kind == 2 {
+        // CHUNK_FINISHED: the total bytes moved so far, at 8 + 64.
+        s.last_done = unsafe { (message.add(72) as *const i64).read_unaligned() };
+        s.total = unsafe { (message.add(64) as *const i64).read_unaligned() };
+    }
+    0
+}
+
+fn copying(c: &mut Checks) {
+    let mut p = [0u8; 96];
+    let source = at(&mut p, "source.bin");
+    let mut q = [0u8; 96];
+    let dest = at(&mut q, "copied.bin");
+    // Two and a half megabytes: three chunks of the copy's megabyte.
+    let data = big();
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i * 7 % 253) as u8;
+    }
+    let h = open(source, GENERIC_WRITE, 0, CREATE_ALWAYS, NORMAL);
+    let mut ok = !invalid(h);
+    for _ in 0..10 {
+        ok &= write(h, &data[..]);
+    }
+    ok &= write(h, &data[..1000]);
+    close(h);
+    let total = 10 * data.len() as i64 + 1000;
+    c.worked("a 2.5 MB file to copy", ok);
+    let (a, d) = (W::of(source), W::of(dest));
+    let mut s = seen(0, false);
+    let done = unsafe { CopyFileExW(a.z(), d.z(), Some(progress), &mut s as *mut Seen as *mut c_void, &s.cancel, 0) } != 0;
+    c.worked("CopyFileExW with a progress routine", done);
+    c.equal("told of the stream once and of each of three chunks", s.calls as u64, 4);
+    c.equal("the stream switch came first", s.switches as u64, 1);
+    c.check("the last chunk says every byte moved", s.last_done == total && s.total == total, s.last_done as u64, total as u64);
+    let h = open(dest, GENERIC_READ, SHARE_READ, OPEN_EXISTING, 0);
+    let mut sum_ok = size(h) == total as u64;
+    seek(h, (5 * data.len()) as i64 + 1234, BEGIN);
+    let mut b = [0u8; 16];
+    sum_ok &= read(h, &mut b) == Some(16) && same(&b, &data[1234..1250]);
+    close(h);
+    c.check("the copy holds the same bytes", sum_ok, 0, 1);
+    let mut s = seen(0, false);
+    let again = unsafe { CopyFileExW(a.z(), d.z(), Some(progress), &mut s as *mut Seen as *mut c_void, &s.cancel, 1) } != 0;
+    c.refused("COPY_FILE_FAIL_IF_EXISTS onto the copy", !again, ERROR_FILE_EXISTS);
+    delete(dest);
+    let mut s = seen(1, false);
+    let r = unsafe { CopyFileExW(a.z(), d.z(), Some(progress), &mut s as *mut Seen as *mut c_void, &s.cancel, 0) } != 0;
+    c.refused("PROGRESS_CANCEL after the first chunk", !r, 1235);
+    c.check("and the destination is removed", !exists(dest), 1, 0);
+    let mut s = seen(2, false);
+    let r = unsafe { CopyFileExW(a.z(), d.z(), Some(progress), &mut s as *mut Seen as *mut c_void, &s.cancel, 0) } != 0;
+    c.refused("PROGRESS_STOP after the first chunk", !r, 1235);
+    let h = open(dest, GENERIC_READ, SHARE_READ, OPEN_EXISTING, 0);
+    c.check("and what was copied is kept", !invalid(h) && size(h) == 1024 * 1024, size(h), 1024 * 1024);
+    close(h);
+    delete(dest);
+    let mut s = seen(0, true);
+    let r = unsafe { CopyFileExW(a.z(), d.z(), Some(progress), &mut s as *mut Seen as *mut c_void, &s.cancel, 0) } != 0;
+    c.refused("the cancel flag set while it copies", !r, 1235);
+    c.check("and the destination is removed", !exists(dest), 1, 0);
+    // CopyFile2: its messages, and its HRESULT.
+    let mut s = seen(0, false);
+    let params = Copy2Params { size: 32, flags: 0, cancel: core::ptr::null(), routine: Some(copy2_progress),
+                               context: &mut s as *mut Seen as *mut c_void };
+    let hr = unsafe { CopyFile2(a.z(), d.z(), &params) };
+    c.equal("CopyFile2 says S_OK", hr as u32 as u64, 0);
+    c.check("stream started, three chunks, stream finished",
+            s.calls == 5 && s.kinds[0] == 3 && s.kinds[1] == 2 && s.kinds[3] == 2 && s.kinds[4] == 4,
+            s.calls as u64, 5);
+    c.check("its last chunk says every byte moved", s.last_done == total && s.total == total, s.last_done as u64,
+            total as u64);
+    let params = Copy2Params { size: 32, flags: 1, cancel: core::ptr::null(), routine: None, context: core::ptr::null_mut() };
+    let hr = unsafe { CopyFile2(a.z(), d.z(), &params) };
+    c.equal("CopyFile2 with COPY_FILE_FAIL_IF_EXISTS onto the copy", hr as u32 as u64, 0x8007_0050);
+    // Onto the read-only Windows volume, where there is one.
+    let w = W::of("\\data\\small.txt");
+    if unsafe { GetFileAttributesW(w.z()) } != INVALID_ATTRIBUTES {
+        let t = W::of("\\data\\copied here.bin");
+        let r = unsafe { CopyFileExW(a.z(), t.z(), None, core::ptr::null_mut(), core::ptr::null(), 0) } != 0;
+        c.refused("copied onto the Windows volume", !r, ERROR_WRITE_PROTECT);
+    }
+    delete(dest);
+    delete(source);
+}
+
+// ---- long names ---------------------------------------------------------------
+
+fn long_names(c: &mut Checks) {
+    let mut p = [0u8; 96];
+    let name = at(&mut p, "Long file name for the alias test.txt");
+    make(name, b"x");
+    let mut out = [0u16; 300];
+    let want = W::of("\\FILETEST\\Long file name for the alias test.txt");
+    let want_len = want.buf.iter().position(|&u| u == 0).unwrap_or(0);
+    let short = W::of("\\FILETEST\\LONGFI~1.TXT");
+    let n = unsafe { GetLongPathNameW(short.z(), out.as_mut_ptr(), 300) };
+    c.check("GetLongPathNameW turns an alias into its long name",
+            n as usize == want_len && out[..=want_len] == want.buf[..=want_len], n as u64, want_len as u64);
+    let short = W::of("C:\\filetest\\longfi~1.txt");
+    let want = W::of("C:\\FILETEST\\Long file name for the alias test.txt");
+    let n = unsafe { GetLongPathNameW(short.z(), out.as_mut_ptr(), 300) };
+    c.check("and with a drive, in any case: the directory's own spelling",
+            n as usize == want_len + 2 && out[..=want_len + 2] == want.buf[..=want_len + 2], n as u64, want_len as u64 + 2);
+    let n = unsafe { GetLongPathNameW(short.z(), out.as_mut_ptr(), 10) };
+    c.equal("too small a buffer: the room it needs, the NUL counted", n as u64, want_len as u64 + 3);
+    let missing = W::of("\\FILETEST\\NOSUCH~1.TXT");
+    let n = unsafe { GetLongPathNameW(missing.z(), out.as_mut_ptr(), 300) };
+    c.refused("GetLongPathNameW on nothing", n == 0, ERROR_FILE_NOT_FOUND);
+    delete(name);
+    let dir = W::of("\\FILETEST\\");
+    c.refused("DeleteVolumeMountPointW on a directory that is not one",
+              unsafe { DeleteVolumeMountPointW(dir.z()) } == 0, 4390);
 }
 
 // ---- a mapping that writes back -------------------------------------------------
