@@ -1200,6 +1200,21 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
         core::sync::atomic::Ordering::Release,
     );
 
+    // The core given away here, once, when the suite asks: the new
+    // process attached to this thread and its tables loaded, but no
+    // thread block made for it yet - where reading the image off a disk
+    // gives the core away on its own, and the switch that used to leave
+    // the kernel's own GS base parked for a program that called
+    // CreateProcess.
+    if LAYOUT_GIVES_WAY.swap(false, core::sync::atomic::Ordering::AcqRel)
+        && crate::thread::can_wait()
+    {
+        crate::thread::arm(crate::thread::Wait::Until(
+            crate::time::cycles() + crate::time::ms(2).max(1)));
+        crate::thread::sleep();
+        LAYOUT_GAVE_WAY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
     // Every page the process can see, before it can see any of it.
     //
     // The frame allocator hands out whatever was last in a frame, and
@@ -1551,6 +1566,16 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     crate::process::register(process);
     Some(process as u64)
 }
+
+/// Set by the suite to have the next `prepare_pe` give up the core
+/// partway, where a disk read or a held lock sometimes makes it give it
+/// up anyway - so that what follows such a switch is checked every run
+/// rather than on the runs that happen to hit it. Cleared by the layout
+/// that obeys it; `LAYOUT_GAVE_WAY` counts the times one did.
+pub static LAYOUT_GIVES_WAY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+pub static LAYOUT_GAVE_WAY: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// Runs a program that has already been laid out.
 ///
