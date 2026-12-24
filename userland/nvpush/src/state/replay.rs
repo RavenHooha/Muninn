@@ -330,7 +330,7 @@ impl World {
     fn targets_of(&self, t: usize) -> depth::Targets {
         let (color, _, _, format) = self.targets[t];
         let (memory, zeta) = self.zeta(t);
-        depth::Targets { color, format, memory, zeta }
+        depth::Targets::new(color, format, memory, zeta)
     }
 }
 
@@ -578,7 +578,7 @@ fn world(rng: &mut Rng) -> World {
             let colour = BlockLinear::new(w, h, 4);
             let z = rng.pick(&[depth::D16, depth::D24S8, depth::D32, depth::D32S8]);
             let zeta = Zeta { va: 0x48_0000_0000 + t * 0x100_0000, format: z.zt,
-                              layout: BlockLinear::new(w, h, z.texel), texel: z.texel, height: h };
+                              layout: BlockLinear::new(w, h, z.texel), texel: z.texel, height: h, layer: 0 };
             targets.push((ClearTarget { va: 0x44_0000_0000 + t * 0x100_0000, pitch: colour.row_stride / 4,
                                         height: h }, w, h, format));
             zetas.push((depth::block_linear_memory(&colour), Some(zeta)));
@@ -662,6 +662,7 @@ fn ops(rng: &mut Rng) -> Vec<Op> {
                                     depth::Clear {
                                         rgba: rng.pick(&[None, Some([0x3f80_0000; 4])]),
                                         depth: rng.pick(&[None, Some(1.0), Some(0.5)]),
+                                        layer: 0,
                                         stencil: rng.pick(&[None, Some(0), Some(0x5a)]),
                                     }),
             _ => Op::End,
@@ -852,9 +853,9 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
     // LESS with writes, two overlapping triangles.
     let colour = BlockLinear::new(w, h, 4);
     let z = Zeta { va: 0x48_0000_0000, format: depth::ZT_ZF32, layout: BlockLinear::new(w, h, 4), texel: 4,
-                   height: h };
+                   height: h, layer: 0 };
     let mut v = Vec::new();
-    v.push(Op::Clears(0, (0, 0, w, h), depth::Clear { rgba: Some([0; 4]), depth: Some(1.0), stencil: None }));
+    v.push(Op::Clears(0, (0, 0, w, h), depth::Clear { rgba: Some([0; 4]), depth: Some(1.0), stencil: None, layer: 0 }));
     v.push(Op::Viewport([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]));
     v.push(Op::Scissor(Some([0, 0, w, h])));
     v.push(Op::Stream(0, 0x50_0000_0000, 4096));
@@ -914,7 +915,7 @@ fn a_repeated_draw_recomputes_nothing() {
         let p = &world.pipes[0];
         let (target_memory, zeta) = world.zeta(0);
         let targets = world.targets_of(0);
-        let wipe = depth::Clear { rgba: Some([0; 4]), depth: zeta.map(|_| 1.0), stencil: None };
+        let wipe = depth::Clear { rgba: Some([0; 4]), depth: zeta.map(|_| 1.0), stencil: None, layer: 0 };
         let d = Draw {
             class_engine: GR, target, width, height, viewport: [0.0, 0.0, width as f32, height as f32, 0.0, 1.0],
             target_format: format, target_memory, zeta,

@@ -26,15 +26,23 @@
 //! subchannel 1 (nvpush's `compute`). A barrier waits for compute as
 //! well as for the 3D engine once the command buffer has dispatched.
 //!
-//! A pass with a depth attachment draws its colour attachment through
-//! the image's block-linear shadow (`image::Shadow`): copied in when the
-//! pass begins with LOAD, back out when it ends with STORE, by the copy
-//! engine - the hardware binds a depth target beside a block-linear
-//! colour target only (nvpush's `depth`).
+//! A pass draws into its attachments' views: the level and layer each
+//! view starts at, block-linear for an image of optimal tiling. A linear
+//! colour image drawn beside a depth attachment goes through its
+//! block-linear shadow (`image::Shadow`): copied in when the pass begins
+//! with LOAD, back out when it ends with STORE, by the copy engine - the
+//! hardware binds a depth target beside a block-linear colour target
+//! only (nvpush's `depth`).
+//!
+//! Copies are the copy engine's, a rectangle of elements per layer or
+//! slice (a compressed format's element is its block); clears are the 3D
+//! engine's, a level bound as a layered target and each layer or slice
+//! cleared by index, or for a format it cannot draw, the copy engine
+//! writing the packed value.
 
 use crate::descriptor::{uniform_buffer, DescriptorSet};
 use crate::device::{card_memory, Buffer, Device, State, COPY_AT, DRAW_AT, PUSH_AT, REPORT_AT, ZERO_AT};
-use crate::image::{texel_bytes, Image, ImageView, POOL_ENTRIES};
+use crate::image::{Image, ImageView, POOL_ENTRIES};
 use crate::instance::Callbacks;
 use crate::pipeline::{AnyPipeline, ComputePipeline, DepthStencil, Pipeline, PipelineLayout, COMPUTE_SLOTS};
 use crate::{format, handle, log, muninn_gpu, object, once, op, release, Once};
@@ -44,6 +52,7 @@ use core::ffi::c_void;
 use alloc::boxed::Box;
 use core::sync::atomic::Ordering::Relaxed;
 use nvpush::depth::{self as zdepth, Side, Targets, Zeta};
+use nvpush::image::Dim;
 use nvpush::gpfifo::{draw, ClearTarget};
 use nvpush::state::{Recorder, Shadow};
 
@@ -153,16 +162,16 @@ pub struct CommandBuffer {
 /// What a pass renders into.
 #[derive(Clone, Copy)]
 struct Pass {
-    /// The colour attachment's image, and whether it is drawn through
-    /// its tiled shadow (there is a depth image beside it).
-    color: Option<*mut Image>,
+    /// The colour attachment, and whether it is drawn through its tiled
+    /// shadow (a linear image with a depth image beside it).
+    color: Option<Attach>,
     shadowed: bool,
     /// Whether the shadow is copied back when the pass ends: the colour
     /// attachment's store op is STORE.
     store: bool,
-    /// The depth or stencil attachment's image, and which of the two
-    /// aspects are attached.
-    depth: Option<*mut Image>,
+    /// The depth or stencil attachment, and which of the two aspects
+    /// are attached.
+    depth: Option<Attach>,
     has_depth: bool,
     has_stencil: bool,
     area: vk::Rect2D,
@@ -336,67 +345,98 @@ pub unsafe extern "system" fn vkResetCommandBuffer(
 
 // ---- rendering --------------------------------------------------------------
 
-/// A clear of a rectangle of a colour target by the 3D engine's own
-/// clear.
-fn clear(b: &mut CommandBuffer, image: &Image, area: vk::Rect2D, c: [f32; 4]) {
-    let Some(target) = format::info(image.format).and_then(|i| i.target) else {
-        log!("vulkan: a clear of format {} - not a colour target here yet", image.format.as_raw());
-        return;
-    };
-    let dev = unsafe { &*b.device };
-    let x = area.offset.x.max(0) as u32;
-    let y = area.offset.y.max(0) as u32;
-    let surface = ClearTarget { va: image.gpu, pitch: image.pitch, height: image.height };
-    let clip = (x, y, area.extent.width.min(image.width.saturating_sub(x)),
-                area.extent.height.min(image.height.saturating_sub(y)));
-    let rgba = [c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), c[3].to_bits()];
-    let (gr, report) = (dev.gr, dev.scratch.1 + REPORT_AT);
-    if b.shadowed() {
-        b.recorder().clear(gr, &surface, target, clip, rgba, report, 0);
-        b.mark();
-    } else {
-        b.emit(&nvpush::gpfifo::gr_clear_as(gr, &surface, target, clip, rgba, report, 0));
+/// What a pass draws into, one attachment of it: the image, the format
+/// its view sees, and the level and layer the view starts at.
+#[derive(Clone, Copy)]
+struct Attach {
+    image: *mut Image,
+    format: vk::Format,
+    level: u32,
+    layer: u32,
+}
+
+impl Attach {
+    fn image(&self) -> &Image {
+        unsafe { &*self.image }
     }
 }
 
-/// A depth image as the zeta target.
-fn zeta_of(image: &Image) -> Option<Zeta> {
-    let (z, layout) = image.zeta?;
-    Some(Zeta { va: image.gpu, format: z.zt, layout, texel: z.texel, height: image.height })
+/// Where level `level`, layer `layer` of a block-linear image starts -
+/// for a 3D image, slice `layer` of the level, which is a plain 2D
+/// surface only when its tiles are one slice deep (`Layout::tiled`'s
+/// view_2d, which a 2D view of a 3D image requires).
+fn surface_va(image: &Image, level: u32, layer: u32) -> Option<u64> {
+    let l = &image.layout;
+    if l.dim == Dim::Three {
+        if l.level[level as usize].tiling.z_log2 != 0 {
+            return None;
+        }
+        return Some(image.gpu + l.level[level as usize].offset + layer as u64 * l.depth_stride(level));
+    }
+    Some(image.gpu + l.level_layer_offset(level, layer))
+}
+
+/// One level and layer of a colour image as the colour target, in
+/// `format` (a view's): a linear image pitched, a tiled one block-linear
+/// - width in elements, its row stride over the element size, since the
+/// target has no tile width (NVK). And its size in texels.
+fn color_target(image: &Image, format: vk::Format, level: u32, layer: u32) -> Option<(ClearTarget, u32, u32, u32, u32)> {
+    let target = format::info(format).and_then(|i| i.target)?;
+    let l = &image.layout;
+    let (w, h, _) = l.level_extent(level);
+    if l.linear {
+        let surface = ClearTarget { va: image.gpu, pitch: image.pitch(), height: h };
+        return Some((surface, target, nvpush::gpfifo::GR_LAYOUT_PITCH, w, h));
+    }
+    let lv = l.level[level as usize];
+    let surface = ClearTarget { va: surface_va(image, level, layer)?, pitch: lv.row_stride / l.el.bytes, height: h };
+    Some((surface, target, lv.tiling.block_size(), w, h))
+}
+
+/// One level and layer of a depth image as the zeta target: the layer
+/// is its address, as for colour.
+fn zeta_of(image: &Image, level: u32, layer: u32) -> Option<Zeta> {
+    let z = image.info.zeta?;
+    let (_, h, _) = image.layout.level_extent(level);
+    Some(Zeta {
+        va: image.gpu + image.layout.level_layer_offset(level, layer), format: z.zt,
+        layout: zdepth::BlockLinear::of_level(&image.layout, level), texel: z.texel, height: h, layer: 0,
+    })
 }
 
 /// The colour target a pass with no colour attachment binds: NVK's
 /// unused target - width 64, height 0, format DISABLED, block-linear.
 const NO_COLOUR: (ClearTarget, u32, u32) = (ClearTarget { va: 0, pitch: 64, height: 0 }, 0, 0);
 
-/// What a pass's draws and clears bind - its colour target (pitch, its
-/// shadow's block-linear surface, or none) and its zeta target - and the
-/// size they share.
+/// What a pass's draws and clears bind - its colour target (the view's
+/// level and layer, a linear image's shadow when it is drawn beside
+/// depth, or none) and its zeta target - and the size they share.
 fn pass_targets(pass: &Pass) -> Option<(Targets, u32, u32)> {
     let mut size = (u32::MAX, u32::MAX);
-    let (color, format, memory) = match pass.color.map(|c| unsafe { &*c }) {
-        Some(image) => {
-            size = (image.width, image.height);
-            let format = format::info(image.format).and_then(|i| i.target)?;
+    let (color, format, memory) = match pass.color {
+        Some(a) => {
+            let image = a.image();
+            let (surface, format, memory, w, h) = color_target(image, a.format, a.level, a.layer)?;
+            size = (w, h);
             match (pass.shadowed, image.shadow) {
-                (true, Some(s)) => (ClearTarget { va: s.gpu, pitch: s.layout.row_stride / texel_bytes(image.format)?,
-                                                  height: image.height },
+                (true, Some(s)) => (ClearTarget { va: s.gpu, pitch: s.layout.row_stride / image.info.el.bytes,
+                                                  height: image.height() },
                                     format, zdepth::block_linear_memory(&s.layout)),
                 (true, None) => return None,
-                _ => (ClearTarget { va: image.gpu, pitch: image.pitch, height: image.height }, format,
-                      nvpush::gpfifo::GR_LAYOUT_PITCH),
+                _ => (surface, format, memory),
             }
         }
         None => NO_COLOUR,
     };
-    let zeta = match pass.depth.map(|d| unsafe { &*d }) {
-        Some(image) => {
-            size = (size.0.min(image.width), size.1.min(image.height));
-            Some(zeta_of(image)?)
+    let zeta = match pass.depth {
+        Some(a) => {
+            let (w, h, _) = a.image().layout.level_extent(a.level);
+            size = (size.0.min(w), size.1.min(h));
+            Some(zeta_of(a.image(), a.level, a.layer)?)
         }
         None => None,
     };
-    Some((Targets { color, format, memory, zeta }, size.0, size.1))
+    Some((Targets::new(color, format, memory, zeta), size.0, size.1))
 }
 
 /// A rectangle, inside a surface `width` x `height`: x, y, width, height.
@@ -437,17 +477,19 @@ fn wait_for_idle(b: &mut CommandBuffer) {
     }
 }
 
-/// A colour image's render area between the image and its shadow: in
-/// when the pass begins, out when it ends.
+/// A linear colour image's render area between the image and its
+/// shadow: in when the pass begins, out when it ends.
 fn shadow_copy(b: &mut CommandBuffer, image: &Image, area: vk::Rect2D, into_shadow: bool) {
-    let (Some(s), Some(texel)) = (image.shadow, texel_bytes(image.format)) else { return };
-    let (x, y, w, h) = clip_of(area, image.width, image.height);
+    let Some(s) = image.shadow else { return };
+    let texel = image.info.el.bytes;
+    let (x, y, w, h) = clip_of(area, image.width(), image.height());
     if w == 0 || h == 0 {
         return;
     }
-    let linear = Side::Pitch { va: image.gpu + y as u64 * image.pitch as u64 + (x * texel) as u64,
-                               pitch: image.pitch };
-    let tiled = Side::Block { va: s.gpu, layout: s.layout, height: image.height, x_bytes: x * texel, y };
+    let linear = Side::Pitch { va: image.gpu + y as u64 * image.pitch() as u64 + (x * texel) as u64,
+                               pitch: image.pitch() };
+    let tiled = Side::Block { va: s.gpu, layout: s.layout, height: image.height(), depth: 1, x_bytes: x * texel,
+                              y, z: 0 };
     wait_for_idle(b);
     if into_shadow {
         copy_sides(b, linear, tiled, w * texel, h);
@@ -456,24 +498,27 @@ fn shadow_copy(b: &mut CommandBuffer, image: &Image, area: vk::Rect2D, into_shad
     }
 }
 
-/// The image behind an attachment, if it names a view.
-unsafe fn attached(a: Option<&vk::RenderingAttachmentInfo<'_>>) -> Option<(*mut Image, vk::AttachmentLoadOp)> {
+/// The attachment behind a rendering attachment, if it names a view.
+unsafe fn attached(a: Option<&vk::RenderingAttachmentInfo<'_>>) -> Option<(Attach, vk::AttachmentLoadOp)> {
     let a = a?;
     if a.image_view == vk::ImageView::null() {
         return None;
     }
     let view = unsafe { object::<_, ImageView>(a.image_view) }?;
-    (!view.image.is_null()).then_some((view.image, a.load_op))
+    if view.image.is_null() {
+        return None;
+    }
+    Some((Attach { image: view.image, format: view.format, level: view.level, layer: view.layer }, a.load_op))
 }
 
 /// Rendering begins. The first colour attachment and the depth and
-/// stencil attachments are the targets; a CLEAR load clears its
-/// attachment's part of the render area. LOAD, DONT_CARE and NONE load
-/// nothing - the target is the memory the draws write - except that a
-/// colour image drawn through its shadow is copied into it for LOAD and
-/// NONE (NONE keeps what is there, which is the image's). Every colour
-/// store op but DONT_CARE and NONE stores, as before; through a shadow,
-/// that is the copy back.
+/// stencil attachments are the targets, each at its view's level and
+/// layer; a CLEAR load clears its attachment's part of the render area.
+/// LOAD, DONT_CARE and NONE load nothing - the target is the memory the
+/// draws write - except that a linear colour image drawn through its
+/// shadow is copied into it for LOAD and NONE (NONE keeps what is there,
+/// which is the image's). Every colour store op but DONT_CARE and NONE
+/// stores; through a shadow, that is the copy back.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdBeginRendering(
     cb: vk::CommandBuffer, info: *const vk::RenderingInfo<'_>,
@@ -488,32 +533,39 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
         once(Once::Attachments, "vulkan: rendering into several colour attachments - the first is \
                                  drawn, the others are not yet");
     }
+    if info.layer_count > 1 {
+        once(Once::Layered, "vulkan: layered rendering - the first layer of each attachment is drawn, \
+                             the others are not yet");
+    }
     let mut color = unsafe { attached(attachments.first().copied()) };
-    if let Some((image, _)) = color {
-        let image = unsafe { &*image };
-        if format::info(image.format).and_then(|i| i.target).is_none() {
-            log!("vulkan: rendering into format {} - not a colour target here yet", image.format.as_raw());
+    if let Some((a, _)) = color {
+        if format::info(a.format).and_then(|i| i.target).is_none() {
+            log!("vulkan: rendering into format {} - not a colour target here", a.format.as_raw());
+            color = None;
+        } else if !a.image().layout.linear && surface_va(a.image(), a.level, a.layer).is_none() {
+            log!("vulkan: rendering into a slice of a 3D image made without 2D_ARRAY_COMPATIBLE");
             color = None;
         }
     }
     let depth_at = unsafe { attached(info.p_depth_attachment.as_ref()) };
     let stencil_at = unsafe { attached(info.p_stencil_attachment.as_ref()) };
     let mut depth = depth_at.or(stencil_at).map(|d| d.0);
-    if let Some(image) = depth {
-        if unsafe { (*image).zeta.is_none() } {
-            log!("vulkan: rendering with depth format {} - not a depth target here",
-                 unsafe { (*image).format.as_raw() });
+    if let Some(a) = depth {
+        if !a.image().is_depth() {
+            log!("vulkan: rendering with depth format {} - not a depth target here", a.image().format.as_raw());
             depth = None;
         }
     }
-    let has_stencil = stencil_at.is_some() && depth.is_some_and(|d| unsafe { (*d).zeta.is_some_and(|z| z.0.stencil) });
+    let has_stencil = stencil_at.is_some() && depth.is_some_and(|d| d.image().info.zeta.is_some_and(|z| z.stencil));
     if color.is_none() && depth.is_none() {
         return;
     }
     let dev = unsafe { &*b.device };
-    let shadowed = color.is_some() && depth.is_some();
+    // A linear colour image beside a depth image is drawn through its
+    // tiled shadow; a tiled one binds as it is.
+    let shadowed = depth.is_some() && color.is_some_and(|(a, _)| a.image().layout.linear);
     if shadowed {
-        let image = unsafe { &mut *color.unwrap().0 };
+        let image = unsafe { &mut *color.unwrap().0.image };
         if image.shadow(dev).is_none() {
             log!("vulkan: no memory for a colour image's tiled shadow - the pass draws without depth");
             depth = None;
@@ -533,15 +585,14 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
     };
     b.pass = Some(pass);
     if shadowed {
-        let (image, load) = color.unwrap();
+        let (a, load) = color.unwrap();
         if load == vk::AttachmentLoadOp::LOAD || load == vk::AttachmentLoadOp::NONE_EXT {
-            shadow_copy(b, unsafe { &*image }, info.render_area, true);
+            shadow_copy(b, a.image(), info.render_area, true);
         }
     }
     let mut c = zdepth::Clear::default();
     if let (Some((_, vk::AttachmentLoadOp::CLEAR)), Some(a)) = (color, color_info) {
-        let v = unsafe { a.clear_value.color.float32 };
-        c.rgba = Some(v.map(f32::to_bits));
+        c.rgba = Some(unsafe { a.clear_value.color.uint32 });
     }
     if let (Some((_, vk::AttachmentLoadOp::CLEAR)), Some(a), true) =
         (depth_at, unsafe { info.p_depth_attachment.as_ref() }, pass.has_depth)
@@ -564,48 +615,184 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
 pub unsafe extern "system" fn vkCmdEndRendering(cb: vk::CommandBuffer) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     if let Some(pass) = b.pass.take() {
-        if let (true, true, Some(image)) = (pass.shadowed, pass.store, pass.color) {
-            shadow_copy(b, unsafe { &*image }, pass.area, false);
+        if let (true, true, Some(a)) = (pass.shadowed, pass.store, pass.color) {
+            shadow_copy(b, a.image(), pass.area, false);
         }
     }
 }
 
+/// The levels and layers a range names, against an image's.
+fn range_of(image: &Image, r: &vk::ImageSubresourceRange) -> (core::ops::Range<u32>, core::ops::Range<u32>) {
+    let l = &image.layout;
+    let levels = if r.level_count == vk::REMAINING_MIP_LEVELS { l.levels.saturating_sub(r.base_mip_level) }
+                 else { r.level_count };
+    let layers = if r.layer_count == vk::REMAINING_ARRAY_LAYERS { l.layers.saturating_sub(r.base_array_layer) }
+                 else { r.layer_count };
+    (r.base_mip_level..(r.base_mip_level + levels).min(l.levels),
+     r.base_array_layer..(r.base_array_layer + layers).min(l.layers))
+}
+
+/// A colour image cleared outside rendering: every level and layer the
+/// ranges name, whole. A format the colour target speaks is cleared by
+/// the 3D engine, which converts the value - each level bound as the
+/// target, each layer of it (each slice of a 3D level, as the target's
+/// third dimension) cleared by RT_ARRAY_INDEX. A format it does not
+/// speak (twelve-byte RGB, shared-exponent, 4-bit) is written by the copy
+/// engine with the value packed here. A compressed format cannot be
+/// cleared (Vulkan forbids it).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdClearColorImage(
     cb: vk::CommandBuffer, image: vk::Image, _layout: vk::ImageLayout, color: *const vk::ClearColorValue,
-    _count: u32, _ranges: *const vk::ImageSubresourceRange,
+    count: u32, ranges: *const vk::ImageSubresourceRange,
 ) {
-    // Every image is one level and one layer: any range is all of it.
     let (Some(b), Some(image)) = (unsafe { buffer(cb) }, unsafe { object::<_, Image>(image) }) else { return };
-    let c = unsafe { (*color).float32 };
-    let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 },
-                            extent: vk::Extent2D { width: image.width, height: image.height } };
-    clear(b, image, area, c);
+    let value = unsafe { *color };
+    if image.info.target.is_none() {
+        let Some(packed) = pack_clear(image.format, &value) else {
+            log!("vulkan: a clear of format {} - neither a colour target nor packed here", image.format.as_raw());
+            return;
+        };
+        for r in unsafe { slice(ranges, count) } {
+            let (levels, layers) = range_of(image, r);
+            for level in levels {
+                fill_level(b, image, level, layers.clone(), &packed);
+            }
+        }
+        return;
+    }
+    let rgba = unsafe { value.uint32 };
+    let format = image.info.target.unwrap_or(0);
+    for r in unsafe { slice(ranges, count) } {
+        let (levels, layers) = range_of(image, r);
+        for level in levels {
+            let l = &image.layout;
+            let (w, h, d) = l.level_extent(level);
+            let lv = l.level[level as usize];
+            if l.linear {
+                let surface = ClearTarget { va: image.gpu, pitch: image.pitch(), height: h };
+                let targets = Targets::new(surface, format, nvpush::gpfifo::GR_LAYOUT_PITCH, None);
+                let c = zdepth::Clear { rgba: Some(rgba), ..Default::default() };
+                clear_targets(b, &targets, (0, 0, w, h), &c);
+                continue;
+            }
+            let surface = ClearTarget { va: image.gpu + lv.offset, pitch: lv.row_stride / l.el.bytes, height: h };
+            // The level as a layered target: its layers at the layer
+            // stride, or a 3D level's slices as its depth.
+            let (memory, third, pitch, slices) = if l.dim == Dim::Three {
+                (lv.tiling.block_size() | TARGET_3D, d, 0, 0..d)
+            } else {
+                (lv.tiling.block_size(), l.layers, l.array_stride as u32, layers.clone())
+            };
+            let targets = Targets { third, array_pitch: pitch, ..Targets::new(surface, format, memory, None) };
+            for layer in slices {
+                let c = zdepth::Clear { rgba: Some(rgba), layer, ..Default::default() };
+                clear_targets(b, &targets, (0, 0, w, h), &c);
+            }
+        }
+    }
 }
 
-/// A depth image cleared outside rendering: the zeta target alone, the
-/// aspects the ranges name.
+/// SET_COLOR_TARGET_MEMORY's THIRD_DIMENSION_CONTROL (bit 16): the third
+/// dimension is a 3D level's depth, not a layer count (clc797.h).
+const TARGET_3D: u32 = 1 << 16;
+
+/// A clear value as the bytes of an element, for the formats the colour
+/// target does not speak and so cannot convert: twelve-byte RGB (the
+/// value's words as they are), R9G9B9E5 (packed as the format defines
+/// it), and B4G4R4A4 (four-bit UNORMs).
+fn pack_clear(format: vk::Format, v: &vk::ClearColorValue) -> Option<[u32; 4]> {
+    let (f, u) = unsafe { (v.float32, v.uint32) };
+    Some(match format {
+        vk::Format::R32G32B32_SFLOAT | vk::Format::R32G32B32_UINT | vk::Format::R32G32B32_SINT => {
+            [u[0], u[1], u[2], 0]
+        }
+        vk::Format::E5B9G9R9_UFLOAT_PACK32 => [pack_rgb9e5(f[0], f[1], f[2]), 0, 0, 0],
+        vk::Format::A4R4G4B4_UNORM_PACK16 => {
+            let n = |x: f32| ((x.clamp(0.0, 1.0) * 15.0 + 0.5) as u32) & 0xf;
+            [n(f[2]) | (n(f[1]) << 4) | (n(f[0]) << 8) | (n(f[3]) << 12), 0, 0, 0]
+        }
+        _ => return None,
+    })
+}
+
+/// R9G9B9E5 as Vulkan's "Shared Exponent Format" section packs it: a
+/// shared exponent from the largest component, nine-bit mantissas.
+fn pack_rgb9e5(r: f32, g: f32, b: f32) -> u32 {
+    const MAX: f32 = 65408.0; // (2^9 - 1) / 2^9 * 2^(31 - 15)
+    let c = |x: f32| if x > 0.0 { x.min(MAX) } else { 0.0 };
+    let (r, g, b) = (c(r), c(g), c(b));
+    let max = r.max(g).max(b);
+    // floor(log2(max)), from the float's exponent: at least -16.
+    let exp_floor = if max > 0.0 { ((max.to_bits() >> 23) & 0xff) as i32 - 127 } else { -16 };
+    let mut e = exp_floor.max(-16) + 1 + 15;
+    let scale = |e: i32| f32::from_bits(((e - 15 - 9 + 127) as u32) << 23); // 2^(e - 24)
+    let m = |x: f32, e: i32| (x / scale(e) + 0.5) as u32;
+    if m(max, e) == 512 {
+        e += 1;
+    }
+    m(r, e) | (m(g, e) << 9) | (m(b, e) << 18) | ((e as u32) << 27)
+}
+
+/// Every element of one level's layers (or slices) set to `packed`, by
+/// the copy engine: the whole level a rectangle per layer.
+fn fill_level(b: &mut CommandBuffer, image: &Image, level: u32, layers: core::ops::Range<u32>, packed: &[u32; 4]) {
+    let l = &image.layout;
+    let (w, h, d) = l.level_extent_el(level);
+    let el = l.el.bytes;
+    let dev = unsafe { &*b.device };
+    let word = dev.scratch.1 + COPY_AT;
+    let slices: Vec<(Side, u32)> = if l.linear {
+        alloc::vec![(Side::Pitch { va: image.gpu, pitch: image.pitch() }, 0)]
+    } else {
+        let lv = zdepth::BlockLinear::of_level(l, level);
+        let base = image.gpu + l.level[level as usize].offset;
+        if l.dim == Dim::Three {
+            (0..d).map(|z| (Side::Block { va: base, layout: lv, height: h, depth: d, x_bytes: 0, y: 0, z }, z)).collect()
+        } else {
+            layers.map(|layer| (Side::Block { va: base + layer as u64 * l.array_stride, layout: lv, height: h,
+                                              depth: 1, x_bytes: 0, y: 0, z: 0 }, layer)).collect()
+        }
+    };
+    wait_for_idle(b);
+    for (side, _) in slices {
+        let mut words = Vec::with_capacity(64);
+        words.extend_from_slice(&nvpush::gpfifo::release(word, 0));
+        words.extend_from_slice(&zdepth::ce_fill(dev.ce, side, w, h, el, packed, word, 1));
+        words.extend_from_slice(&nvpush::gpfifo::acquire(word, 1));
+        b.emit(&words);
+    }
+}
+
+/// A depth image cleared outside rendering: each level and layer the
+/// ranges name as the zeta target alone, the aspects the ranges name.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdClearDepthStencilImage(
     cb: vk::CommandBuffer, image: vk::Image, _layout: vk::ImageLayout, value: *const vk::ClearDepthStencilValue,
     count: u32, ranges: *const vk::ImageSubresourceRange,
 ) {
     let (Some(b), Some(image)) = (unsafe { buffer(cb) }, unsafe { object::<_, Image>(image) }) else { return };
-    let Some(zeta) = zeta_of(image) else {
+    let Some(zf) = image.info.zeta else {
         log!("vulkan: a depth clear of format {} - not a depth image here", image.format.as_raw());
         return;
     };
-    let aspects = unsafe { slice(ranges, count) }.iter().fold(vk::ImageAspectFlags::empty(), |a, r| a | r.aspect_mask);
     let v = unsafe { *value };
-    let stencil = image.zeta.is_some_and(|z| z.0.stencil) && aspects.contains(vk::ImageAspectFlags::STENCIL);
-    let c = zdepth::Clear {
-        rgba: None,
-        depth: aspects.contains(vk::ImageAspectFlags::DEPTH).then_some(v.depth),
-        stencil: stencil.then_some(v.stencil),
-    };
-    let (color, format, memory) = NO_COLOUR;
-    let targets = Targets { color, format, memory, zeta: Some(zeta) };
-    clear_targets(b, &targets, (0, 0, image.width, image.height), &c);
+    for r in unsafe { slice(ranges, count) } {
+        let c = zdepth::Clear {
+            rgba: None,
+            depth: r.aspect_mask.contains(vk::ImageAspectFlags::DEPTH).then_some(v.depth),
+            stencil: (zf.stencil && r.aspect_mask.contains(vk::ImageAspectFlags::STENCIL)).then_some(v.stencil),
+            layer: 0,
+        };
+        let (levels, layers) = range_of(image, r);
+        for level in levels {
+            let (w, h, _) = image.layout.level_extent(level);
+            for layer in layers.clone() {
+                let Some(zeta) = zeta_of(image, level, layer) else { continue };
+                let (color, format, memory) = NO_COLOUR;
+                clear_targets(b, &Targets::new(color, format, memory, Some(zeta)), (0, 0, w, h), &c);
+            }
+        }
+    }
 }
 
 /// Clears inside rendering: each rectangle of the first colour
@@ -627,7 +814,7 @@ pub unsafe extern "system" fn vkCmdClearAttachments(
                 continue;
             }
             if pass.color.is_some() {
-                c.rgba = Some(unsafe { a.clear_value.color.float32 }.map(f32::to_bits));
+                c.rgba = Some(unsafe { a.clear_value.color.uint32 });
             }
         }
         if a.aspect_mask.contains(vk::ImageAspectFlags::DEPTH) && pass.has_depth {
@@ -641,6 +828,10 @@ pub unsafe extern "system" fn vkCmdClearAttachments(
         return;
     }
     for r in unsafe { slice(rect, rects) } {
+        if r.base_array_layer != 0 || r.layer_count > 1 {
+            once(Once::Layered, "vulkan: layered rendering - the first layer of each attachment is drawn, \
+                                 the others are not yet");
+        }
         clear_pass(b, r.rect, &c);
     }
 }
@@ -914,10 +1105,10 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
         return;
     };
     let Some((targets, width, height)) = pass_targets(&pass) else { return };
-    if let Some(image) = pass.color.map(|c| unsafe { &*c }) {
-        if pipeline.color.is_some_and(|f| f != image.format) {
+    if let Some(a) = pass.color {
+        if pipeline.color.is_some_and(|f| f != a.format) {
             log!("vulkan: a pipeline made for format {} drawing into {}",
-                 pipeline.color.map(|f| f.as_raw()).unwrap_or(0), image.format.as_raw());
+                 pipeline.color.map(|f| f.as_raw()).unwrap_or(0), a.format.as_raw());
         }
     }
     let dev = unsafe { &*b.device };
@@ -929,7 +1120,7 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
     // command buffer, and the tests only where their aspect is attached
     // (as NVK: a test with nothing to test against is off).
     let ds = pipeline.depth.with_dynamic(pipeline.depth_dynamic, &b.ds);
-    let zf = pass.depth.and_then(|d| unsafe { (*d).zeta }).map(|z| z.0);
+    let zf = pass.depth.and_then(|a| a.image().info.zeta);
     let depth = zdepth::Depth {
         test: ds.test && pass.has_depth,
         write: ds.write && pass.has_depth,
@@ -1434,33 +1625,46 @@ fn copy_sides(b: &mut CommandBuffer, src: Side, dst: Side, line_bytes: u32, line
     b.emit(&w);
 }
 
-/// Where texel (x, y) of an image starts, as one side of a copy: a
-/// linear image's byte, or a depth image's block-linear surface and the
-/// texel in it.
-fn side(image: &Image, x: u32, y: u32, texel: u32) -> Side {
-    match image.zeta {
-        Some((_, layout)) => Side::Block { va: image.gpu, layout, height: image.height, x_bytes: x * texel, y },
-        None => Side::Pitch { va: image.gpu + y as u64 * image.pitch as u64 + (x * texel) as u64,
-                              pitch: image.pitch },
+/// Where element (x, y) of level `level`, layer `layer` (or slice `z`
+/// of a 3D level) starts, as one side of a copy: a linear image's byte,
+/// or the block-linear level's base, its tiling and extent in elements,
+/// and the element - the copy engine's SET_*_BLOCK_SIZE, WIDTH, HEIGHT,
+/// DEPTH, LAYER and ORIGIN, as NVK's nouveau_copy_rect fills them: a 2D
+/// level's layer is its address, a 3D level's slice is its LAYER.
+fn image_side(image: &Image, level: u32, layer: u32, x: u32, y: u32, z: u32) -> Side {
+    let l = &image.layout;
+    let el = l.el.bytes;
+    if l.linear {
+        return Side::Pitch { va: image.gpu + y as u64 * image.pitch() as u64 + (x * el) as u64,
+                             pitch: image.pitch() };
+    }
+    let surface = zdepth::BlockLinear::of_level(l, level);
+    let (_, h, d) = l.level_extent_el(level);
+    let base = image.gpu + l.level[level as usize].offset;
+    if l.dim == Dim::Three {
+        Side::Block { va: base, layout: surface, height: h, depth: d, x_bytes: x * el, y, z }
+    } else {
+        Side::Block { va: base + layer as u64 * l.array_stride, layout: surface, height: h, depth: 1,
+                      x_bytes: x * el, y, z: 0 }
     }
 }
 
-/// The bytes a texel of `aspect` of an image takes in a buffer, when a
-/// copy of it is a plain copy of the image's texels: colour, any aspect
-/// of a format with one, and the depth of D24S8 - whose buffer texel is
-/// the image's four bytes, the stencil byte above the depth being
-/// undefined there. The stencil of a depth-stencil format, and the
-/// depth of D32S8 (four of its eight bytes), need the copy engine's
-/// component remapping, which is not done yet.
+/// The bytes an element of `aspect` of an image takes in a buffer, when
+/// a copy of it is a plain copy of the image's elements: colour (a
+/// compressed format's blocks), any aspect of a depth format with one,
+/// and the depth of D24S8 - whose buffer texel is the image's four
+/// bytes, the stencil byte above the depth being undefined there. The
+/// stencil of a depth-stencil format, and the depth of D32S8 (four of
+/// its eight bytes), need the copy engine's component remapping, which
+/// is not done yet.
 fn buffer_texel(image: &Image, aspect: vk::ImageAspectFlags) -> Option<u32> {
-    let texel = texel_bytes(image.format)?;
-    match image.zeta {
-        Some((z, _)) if aspect.contains(vk::ImageAspectFlags::STENCIL) || (z.stencil && z.texel == 8) => {
+    match image.info.zeta {
+        Some(z) if aspect.contains(vk::ImageAspectFlags::STENCIL) || (z.stencil && z.texel == 8) => {
             once(Once::DepthCopy, "vulkan: a copy of a stencil aspect, or of D32S8's depth, between an \
                                    image and a buffer - not done yet, nothing is copied");
             None
         }
-        _ => Some(texel),
+        _ => Some(image.layout.el.bytes),
     }
 }
 
@@ -1549,15 +1753,6 @@ pub unsafe extern "system" fn vkCmdFillBuffer(
     }
 }
 
-/// A buffer region to or from an image: (buffer address, buffer row
-/// pitch, image address, line bytes, lines).
-fn buffer_image(buf: &Buffer, image: &Image, texel: u32, r: &vk::BufferImageCopy) -> (u64, u32, u64, u32, u32) {
-    let row = if r.buffer_row_length == 0 { r.image_extent.width } else { r.buffer_row_length };
-    let (x, y) = (r.image_offset.x.max(0) as u64, r.image_offset.y.max(0) as u64);
-    (buf.gpu + r.buffer_offset, row * texel, image.gpu + y * image.pitch as u64 + x * texel as u64,
-     r.image_extent.width * texel, r.image_extent.height)
-}
-
 fn region1(r: &vk::BufferImageCopy2<'_>) -> vk::BufferImageCopy {
     vk::BufferImageCopy {
         buffer_offset: r.buffer_offset, buffer_row_length: r.buffer_row_length,
@@ -1566,19 +1761,64 @@ fn region1(r: &vk::BufferImageCopy2<'_>) -> vk::BufferImageCopy {
     }
 }
 
+/// One buffer region to or from an image: its level, and each of its
+/// layers - or each slice of a 3D level - as a rectangle of elements.
+/// The buffer's rows and images are its row length and image height in
+/// texels (zero: the extent's), in elements for a compressed format, as
+/// Vulkan's buffer addressing defines them.
+fn buffer_image(b: &mut CommandBuffer, buf: &Buffer, image: &Image, r: &vk::BufferImageCopy, to_image: bool) {
+    let sub = &r.image_subresource;
+    let Some(el) = buffer_texel(image, sub.aspect_mask) else { return };
+    let l = &image.layout;
+    if sub.mip_level >= l.levels {
+        return;
+    }
+    let (bw, bh) = (l.el.block_w, l.el.block_h);
+    let (x, y, z) = (r.image_offset.x.max(0) as u32 / bw, r.image_offset.y.max(0) as u32 / bh,
+                     r.image_offset.z.max(0) as u32);
+    let (w, h, d) = (r.image_extent.width.div_ceil(bw), r.image_extent.height.div_ceil(bh),
+                     r.image_extent.depth.max(1));
+    let row_texels = if r.buffer_row_length == 0 { r.image_extent.width } else { r.buffer_row_length };
+    let image_rows = if r.buffer_image_height == 0 { r.image_extent.height } else { r.buffer_image_height };
+    let row_pitch = row_texels.div_ceil(bw) * el;
+    let slice_pitch = image_rows.div_ceil(bh) as u64 * row_pitch as u64;
+    let layers = if sub.layer_count == vk::REMAINING_ARRAY_LAYERS { l.layers - sub.base_array_layer }
+                 else { sub.layer_count };
+    let three = l.dim == Dim::Three;
+    let count = if three { d } else { layers };
+    if w == 0 || h == 0 {
+        return;
+    }
+    // Whatever the 3D engine drew into the image lands first: the copy
+    // engine does not wait for it by itself.
+    wait_for_idle(b);
+    for k in 0..count {
+        let at = Side::Pitch { va: buf.gpu + r.buffer_offset + k as u64 * slice_pitch, pitch: row_pitch };
+        let side = if three { image_side(image, sub.mip_level, 0, x, y, z + k) }
+                   else { image_side(image, sub.mip_level, sub.base_array_layer + k, x, y, 0) };
+        if to_image {
+            copy_sides(b, at, side, w * el, h);
+        } else {
+            copy_sides(b, side, at, w * el, h);
+        }
+    }
+}
+
 fn buffer_to_image(b: &mut CommandBuffer, src: vk::Buffer, dst: vk::Image, regions: &[vk::BufferImageCopy]) {
     let (Some(buf), Some(image)) = (unsafe { object::<_, Buffer>(src) }, unsafe { object::<_, Image>(dst) }) else {
         return;
     };
     for r in regions {
-        let Some(texel) = buffer_texel(image, r.image_subresource.aspect_mask) else { continue };
-        let (from, pitch, to, line, lines) = buffer_image(buf, image, texel, r);
-        if image.zeta.is_some() {
-            let (x, y) = (r.image_offset.x.max(0) as u32, r.image_offset.y.max(0) as u32);
-            copy_sides(b, Side::Pitch { va: from, pitch }, side(image, x, y, texel), line, lines);
-        } else {
-            copy(b, from, pitch, to, image.pitch, line, lines);
-        }
+        buffer_image(b, buf, image, r, true);
+    }
+}
+
+fn image_to_buffer(b: &mut CommandBuffer, src: vk::Image, dst: vk::Buffer, regions: &[vk::BufferImageCopy]) {
+    let (Some(image), Some(buf)) = (unsafe { object::<_, Image>(src) }, unsafe { object::<_, Buffer>(dst) }) else {
+        return;
+    };
+    for r in regions {
+        buffer_image(b, buf, image, r, false);
     }
 }
 
@@ -1604,41 +1844,92 @@ pub unsafe extern "system" fn vkCmdCopyBufferToImage2(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdCopyImageToBuffer(
+    cb: vk::CommandBuffer, src: vk::Image, _layout: vk::ImageLayout, dst: vk::Buffer,
+    count: u32, regions: *const vk::BufferImageCopy,
+) {
+    if let Some(b) = unsafe { buffer(cb) } {
+        image_to_buffer(b, src, dst, unsafe { slice(regions, count) });
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdCopyImageToBuffer2(
     cb: vk::CommandBuffer, info: *const vk::CopyImageToBufferInfo2<'_>,
 ) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let i = unsafe { &*info };
-    let (Some(image), Some(buf)) = (unsafe { object::<_, Image>(i.src_image) },
-                                    unsafe { object::<_, Buffer>(i.dst_buffer) }) else { return };
-    for r in unsafe { slice(i.p_regions, i.region_count) } {
-        let Some(texel) = buffer_texel(image, r.image_subresource.aspect_mask) else { continue };
-        let (to, pitch, from, line, lines) = buffer_image(buf, image, texel, &region1(r));
-        if image.zeta.is_some() {
-            let (x, y) = (r.image_offset.x.max(0) as u32, r.image_offset.y.max(0) as u32);
-            copy_sides(b, side(image, x, y, texel), Side::Pitch { va: to, pitch }, line, lines);
-        } else {
-            copy(b, from, image.pitch, to, pitch, line, lines);
-        }
+    let regions: Vec<vk::BufferImageCopy> =
+        unsafe { slice(i.p_regions, i.region_count) }.iter().map(region1).collect();
+    image_to_buffer(b, i.src_image, i.dst_buffer, &regions);
+}
+
+/// Image to image: each layer (or slice) of a region as a rectangle of
+/// elements, between images whose elements are the same size - which
+/// includes a compressed image and an uncompressed one whose texel is
+/// its block, the extent counted in the source's texels (Vulkan's
+/// size-compatible copies).
+fn copy_image(b: &mut CommandBuffer, src: &Image, dst: &Image, r: &vk::ImageCopy) {
+    let el = src.layout.el.bytes;
+    if el != dst.layout.el.bytes {
+        log!("vulkan: an image copy between element sizes {el} and {}", dst.layout.el.bytes);
+        return;
+    }
+    let (s, d) = (&r.src_subresource, &r.dst_subresource);
+    if s.mip_level >= src.layout.levels || d.mip_level >= dst.layout.levels {
+        return;
+    }
+    let (sbw, sbh) = (src.layout.el.block_w, src.layout.el.block_h);
+    let (dbw, dbh) = (dst.layout.el.block_w, dst.layout.el.block_h);
+    let w = r.extent.width.div_ceil(sbw);
+    let h = r.extent.height.div_ceil(sbh);
+    let (s3, d3) = (src.layout.dim == Dim::Three, dst.layout.dim == Dim::Three);
+    let layers = if s.layer_count == vk::REMAINING_ARRAY_LAYERS { src.layout.layers - s.base_array_layer }
+                 else { s.layer_count };
+    // A 3D side counts slices; the other side's layers match them.
+    let count = if s3 || d3 { r.extent.depth.max(1).max(if s3 && d3 { 1 } else { layers }) } else { layers };
+    let (sx, sy) = (r.src_offset.x.max(0) as u32 / sbw, r.src_offset.y.max(0) as u32 / sbh);
+    let (dx, dy) = (r.dst_offset.x.max(0) as u32 / dbw, r.dst_offset.y.max(0) as u32 / dbh);
+    let (sz, dz) = (r.src_offset.z.max(0) as u32, r.dst_offset.z.max(0) as u32);
+    if w == 0 || h == 0 {
+        return;
+    }
+    wait_for_idle(b);
+    for k in 0..count {
+        let from = if s3 { image_side(src, s.mip_level, 0, sx, sy, sz + k) }
+                   else { image_side(src, s.mip_level, s.base_array_layer + k, sx, sy, 0) };
+        let to = if d3 { image_side(dst, d.mip_level, 0, dx, dy, dz + k) }
+                 else { image_side(dst, d.mip_level, d.base_array_layer + k, dx, dy, 0) };
+        copy_sides(b, from, to, w * el, h);
     }
 }
 
-/// Image to image: a rectangle of rows, for images of the same texel
-/// size - either side block-linear when it is a depth image.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkCmdCopyImage(
+    cb: vk::CommandBuffer, src: vk::Image, _sl: vk::ImageLayout, dst: vk::Image, _dl: vk::ImageLayout,
+    count: u32, regions: *const vk::ImageCopy,
+) {
+    let Some(b) = (unsafe { buffer(cb) }) else { return };
+    let (Some(src), Some(dst)) = (unsafe { object::<_, Image>(src) }, unsafe { object::<_, Image>(dst) }) else {
+        return;
+    };
+    for r in unsafe { slice(regions, count) } {
+        copy_image(b, src, dst, r);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdCopyImage2(cb: vk::CommandBuffer, info: *const vk::CopyImageInfo2<'_>) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let i = unsafe { &*info };
     let (Some(src), Some(dst)) = (unsafe { object::<_, Image>(i.src_image) },
                                   unsafe { object::<_, Image>(i.dst_image) }) else { return };
-    let (Some(texel), Some(dtexel)) = (texel_bytes(src.format), texel_bytes(dst.format)) else { return };
-    if texel != dtexel {
-        log!("vulkan: an image copy between texel sizes {texel} and {dtexel}");
-        return;
-    }
     for r in unsafe { slice(i.p_regions, i.region_count) } {
-        let at = |image: &Image, o: vk::Offset3D| side(image, o.x.max(0) as u32, o.y.max(0) as u32, texel);
-        copy_sides(b, at(src, r.src_offset), at(dst, r.dst_offset), r.extent.width * texel, r.extent.height);
+        let r1 = vk::ImageCopy {
+            src_subresource: r.src_subresource, src_offset: r.src_offset,
+            dst_subresource: r.dst_subresource, dst_offset: r.dst_offset, extent: r.extent,
+        };
+        copy_image(b, src, dst, &r1);
     }
 }
 
@@ -1674,8 +1965,8 @@ pub unsafe extern "system" fn vkCmdPipelineBarrier(
 }
 
 /// Synchronization 2's barrier: the same. Layout transitions change
-/// nothing - every image is memory in one layout, linear or (depth)
-/// block-linear, uncompressed.
+/// nothing - every image is memory in one layout, pitch-linear or
+/// block-linear, and never compressed by the hardware.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdPipelineBarrier2(cb: vk::CommandBuffer, _info: *const vk::DependencyInfo<'_>) {
     barrier(cb);

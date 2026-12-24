@@ -187,10 +187,9 @@ impl Drop for Held {
 /// every draw: each is said once, not ten thousand times.
 #[derive(Clone, Copy)]
 pub(crate) enum Once {
-    Anisotropy,
     Blend,
-    DepthSampling,
     DepthCopy,
+    Layered,
     Viewports,
     Scissors,
     Attachments,
@@ -353,6 +352,7 @@ table! {
     vkCmdSetStencilReference => cmd,
     vkCmdClearColorImage => cmd, vkCmdFillBuffer => cmd, vkCmdCopyBuffer2 => cmd,
     vkCmdCopyBufferToImage2 => cmd, vkCmdCopyImageToBuffer2 => cmd, vkCmdCopyImage2 => cmd,
+    vkCmdCopyImage => cmd, vkCmdCopyImageToBuffer => cmd,
     vkCmdDrawIndexed => cmd, vkCmdUpdateBuffer => cmd, vkCmdClearAttachments => cmd,
     vkCmdClearDepthStencilImage => cmd,
     vkGetInstanceProcAddr => self_, vkGetDeviceProcAddr => self_,
@@ -424,8 +424,8 @@ missing! {
     vkCmdSetLineWidth, vkCmdSetDepthBias2EXT, vkCmdSetPrimitiveTopology,
     vkCmdSetRasterizerDiscardEnable, vkCmdSetPrimitiveRestartEnable, vkCmdDrawIndirect,
     vkCmdDrawIndirectCount, vkCmdDrawIndexedIndirect, vkCmdDrawIndexedIndirectCount,
-    vkCmdDispatchIndirect, vkCmdCopyImage, vkCmdBlitImage, vkCmdBlitImage2,
-    vkCmdCopyImageToBuffer, vkCmdResolveImage, vkCmdResolveImage2,
+    vkCmdDispatchIndirect, vkCmdBlitImage, vkCmdBlitImage2,
+    vkCmdResolveImage, vkCmdResolveImage2,
     vkCmdSetEvent, vkCmdSetEvent2, vkCmdResetEvent, vkCmdResetEvent2, vkCmdWaitEvents,
     vkCmdWaitEvents2, vkCmdBeginQuery, vkCmdEndQuery, vkCmdResetQueryPool, vkCmdWriteTimestamp,
     vkCmdWriteTimestamp2, vkCmdCopyQueryPoolResults, vkCmdBeginRenderPass,

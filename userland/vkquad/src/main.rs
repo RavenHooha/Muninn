@@ -14,9 +14,10 @@
 //! samplers did what they were asked.
 //!
 //! Before drawing, it reads the image's memory back and checks the copy
-//! engine wrote every texel where it belongs. (Muninn's images are
-//! linear whatever tiling is asked for, so the layout the driver gives
-//! is the real one - a check this program can make on Muninn only.)
+//! engine wrote every texel where it belongs. The texture is made with
+//! linear tiling for that: Vulkan defines the subresource layout a
+//! program can read only for linear images (optimal ones are
+//! block-linear here, and VKTEX checks those through copies).
 //!
 //! Exit codes: 0 ran; 3 no card or no desktop; 4 the upload was wrong;
 //! 10 and up name the call that failed.
@@ -463,7 +464,7 @@ pub extern "win64" fn start() -> ! {
             image_type: vk::ImageType::TYPE_2D, format: vk::Format::R8G8B8A8_UNORM,
             extent: vk::Extent3D { width: SIDE, height: SIDE, depth: 1 },
             mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::TYPE_1,
-            tiling: vk::ImageTiling::OPTIMAL,
+            tiling: vk::ImageTiling::LINEAR,
             usage: vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
             sharing_mode: vk::SharingMode::EXCLUSIVE, initial_layout: vk::ImageLayout::UNDEFINED,
             ..Default::default() }, null, &mut texture), 40, b"vkCreateImage");

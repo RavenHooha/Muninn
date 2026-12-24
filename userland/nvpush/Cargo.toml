@@ -9,3 +9,9 @@ path = "src/lib.rs"
 # Its own, so the hook can build it alone; as a dependency of the kernel
 # or a program this table is ignored.
 [workspace]
+
+# For the tests only: the Vulkan driver's format table is compiled
+# against nvpush here (tests/vulkan_format.rs), where it can run on the
+# build machine - the driver itself is a no_std DLL with no test harness.
+[dev-dependencies]
+ash = { version = "=0.38.0", default-features = false }

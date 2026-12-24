@@ -485,7 +485,7 @@ pub extern "win64" fn start() -> ! {
             image_type: vk::ImageType::TYPE_2D, format: vk::Format::R8G8B8A8_UNORM,
             extent: vk::Extent3D { width: SIDE, height: SIDE, depth: 1 },
             mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::TYPE_1,
-            tiling: vk::ImageTiling::OPTIMAL,
+            tiling: vk::ImageTiling::LINEAR,
             usage: vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
             sharing_mode: vk::SharingMode::EXCLUSIVE, initial_layout: vk::ImageLayout::UNDEFINED,
             ..Default::default() }, null, &mut texture), 40, b"vkCreateImage");
@@ -762,7 +762,7 @@ pub extern "win64" fn start() -> ! {
                 image_type: vk::ImageType::TYPE_2D, format: vk::Format::B8G8R8A8_UNORM,
                 extent: vk::Extent3D { width: 64, height: 64, depth: 1 },
                 mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::TYPE_1,
-                tiling: vk::ImageTiling::OPTIMAL, usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                tiling: vk::ImageTiling::LINEAR, usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
                 ..Default::default() }, null, &mut target), 60, b"vkCreateImage (proof)");
             let mut treq = vk::MemoryRequirements::default();
             vkGetImageMemoryRequirements(device, target, &mut treq);

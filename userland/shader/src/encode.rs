@@ -141,6 +141,21 @@ pub mod sr {
     pub const CTAID_Z: u8 = 0x27;
 }
 
+/// Which texture instruction: a sample (TEX), a fetch at integer
+/// coordinates (TLD), a four-texel gather of one component (TLD4), a
+/// sample with explicit gradients (TXD), the level of detail a sample
+/// would take (TMML), or a query of the header (TXQ: 0 the dimensions
+/// and level count, 1 the texture type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexOp {
+    Tex,
+    Tld,
+    Tld4(u8),
+    Txd,
+    Tmml,
+    Txq(u8),
+}
+
 /// A texture's shape, in the encoding's numbering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TexDim {
@@ -172,25 +187,19 @@ pub enum Op {
     /// The smaller of a and b, or with `max` the larger.
     FMnMx { dst: u8, a: Src, b: Src, max: bool },
     FFma { dst: u8, a: Src, b: Src, c: Src, rnd: Round, ftz: bool },
-    /// Sample a texture whose handle (TIC index | TSC index << 20) is a
-    /// word of constant buffer `cb` at byte `offset`. Four results in
-    /// two register pairs (`dst1` RZ when two or fewer); the coordinates
-    /// in `src0`/`src1`, which `scalar` lets be single registers.
-    /// With `bindless`, the handle is a register instead - `src1` - and
-    /// the coordinates a vector from `src0`; `cb` and `offset` unused.
+    /// A texture instruction (`op`), the handle a word of constant
+    /// buffer `cb` at byte `offset` - or with `bindless`, a register in
+    /// one of the source vectors. Up to four results in two register
+    /// pairs (`dst1` RZ when two or fewer), `mask` saying which
+    /// components are written. The sources are two register vectors of
+    /// `n0` and `n1` registers (NAK's layout, nak_nir_lower_tex.c), or
+    /// with `scalar` the rebalanced form that takes them as pairs or
+    /// single registers. `lod_mode` (87:89): 0 implicit, 1 level zero,
+    /// 2 bias, 3 a level (NAK's TexLodMode); `dc` a depth comparison
+    /// (78); `aoffi` texel offsets from a source (76).
     Tex {
-        dst0: u8, dst1: u8, src0: u8, src1: u8, cb: u8, offset: u16,
-        dim: TexDim, mask: u8, scalar: bool, nodep: bool, bindless: bool,
-        /// TLD rather than TEX: a fetch at integer coordinates, level 0.
-        fetch: bool,
-        /// TXQ: the size query, `src0` the pair [handle, level].
-        query: bool,
-        /// The level of detail (87:89): 0 implicit, 1 level zero, 3 a
-        /// level from the sources (NAK's TexLodMode).
-        lod_mode: u8,
-        /// `src1` is a register pair (bindless with an explicit level:
-        /// [handle, level]), not one register.
-        src1_pair: bool,
+        op: TexOp, dst0: u8, dst1: u8, src0: u8, src1: u8, n0: u8, n1: u8, cb: u8, offset: u16,
+        dim: TexDim, mask: u8, scalar: bool, nodep: bool, bindless: bool, lod_mode: u8, dc: bool, aoffi: bool,
     },
     /// a * b + c on 32-bit integers.
     IMad { dst: u8, a: Src, b: Src, c: Src, signed: bool },
@@ -527,42 +536,82 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(78, 2, rnd as u64);
             e.bit(80, ftz);
         }
-        Op::Tex { dst0, dst1, src0, mask, nodep, query: true, .. } => {
-            // NAK OpTxq, bindless: 0x370 with .B, the pair in 31:24, the
-            // query (0, dimensions) in 63:62.
-            e.set(0, 12, 0x370);
-            e.bit(59, true);
+        // NAK OpTxq: 0x370 with .B for a bindless handle (the pair
+        // [handle, level] in src0), 0xb6f with the constant buffer word
+        // otherwise; the query at 63:62.
+        Op::Tex { op: TexOp::Txq(q), dst0, dst1, src0, cb, offset, mask, nodep, bindless, .. } => {
+            if bindless {
+                e.set(0, 12, 0x370);
+                e.bit(59, true);
+            } else {
+                e.set(0, 12, 0xb6f);
+                e.set(40, 14, (offset / 4) as u64);
+                e.set(54, 5, cb as u64);
+            }
             e.set(16, 8, dst0 as u64);
             e.set(64, 8, dst1 as u64);
             e.set(24, 8, src0 as u64);
-            e.set(62, 2, 0);
+            e.set(62, 2, q as u64);
             e.set(72, 4, mask as u64);
-            e.set(81, 3, PT as u64);
             e.bit(90, nodep);
         }
-        Op::Tex { dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep, bindless, fetch, lod_mode, .. } => {
+        // NAK OpTex, OpTld, OpTld4, OpTxd and OpTmml for SM70-SM90: the
+        // opcode by instruction and handle (TexRef::Bindless with .B at
+        // 59, or TexRef::CBuf at 58:40), results at 23:16 and 71:64,
+        // sources at 31:24 and 39:32, dim 63:61, mask 75:72, then each
+        // one's own fields as sm70_encode.rs sets them.
+        Op::Tex { op, dst0, dst1, src0, src1, cb, offset, dim, mask, scalar, nodep, bindless, lod_mode, dc, aoffi, .. } => {
+            let (bound, free) = match op {
+                TexOp::Tex => (0xb60, 0x361),
+                TexOp::Tld => (0xb66, 0x367),
+                TexOp::Tld4(_) => (0xb63, 0x364),
+                TexOp::Txd => (0xb6c, 0x36d),
+                TexOp::Tmml => (0xb69, 0x36a),
+                TexOp::Txq(_) => unreachable!(),
+            };
+            if bindless {
+                e.set(0, 12, free);
+                e.bit(59, true);
+            } else {
+                e.set(0, 12, bound);
+                e.set(40, 14, (offset / 4) as u64);
+                e.set(54, 5, cb as u64);
+            }
             e.set(16, 8, dst0 as u64);
             e.set(64, 8, dst1 as u64);
             e.set(24, 8, src0 as u64);
             e.set(32, 8, src1 as u64);
-            if bindless {
-                // TEX.B: the handle in a register (NAK's TexRef::Bindless).
-                e.set(0, 12, if fetch { 0x367 } else { 0x361 });
-                e.bit(59, true);
-            } else {
-                e.set(0, 12, if fetch { 0xb66 } else { 0xb60 });
-                e.set(40, 14, (offset / 4) as u64);
-                e.set(54, 5, cb as u64);
-            }
-            e.bit(60, scalar);
             e.set(61, 3, dim as u64);
             e.set(72, 4, mask as u64);
-            e.set(81, 3, PT as u64); // no fault predicate
-            e.set(84, 3, 1); // eviction priority: normal
-            // 76 offsets, 77 non-divergent, 78 depth compare (for a fetch,
-            // multisample) all off; 87:89 the LOD mode. A fetch (NAK
-            // OpTld) has to say its level: 1, level zero.
-            e.set(87, 3, if fetch { 1 } else { lod_mode } as u64);
+            // TMML has no fault predicate or eviction priority; the
+            // others take PT (no fault) and Normal (1).
+            if op != TexOp::Tmml {
+                e.set(81, 3, PT as u64);
+                e.set(84, 3, 1);
+            }
+            match op {
+                TexOp::Tex => {
+                    e.bit(60, scalar);
+                    e.bit(76, aoffi);
+                    e.bit(78, dc);
+                    e.set(87, 3, lod_mode as u64);
+                }
+                TexOp::Tld => {
+                    // A fetch's level is always explicit: 1, level zero,
+                    // or 3, a level from the sources.
+                    e.bit(60, scalar);
+                    e.bit(76, aoffi);
+                    e.set(87, 3, if lod_mode == 0 { 1 } else { lod_mode } as u64);
+                }
+                TexOp::Tld4(comp) => {
+                    e.bit(60, scalar);
+                    e.set(76, 2, aoffi as u64);
+                    e.bit(78, dc);
+                    e.set(87, 2, comp as u64);
+                }
+                TexOp::Txd => e.bit(76, aoffi),
+                TexOp::Tmml | TexOp::Txq(_) => {}
+            }
             e.bit(90, nodep);
         }
         Op::Shf { dst, x, by, right, signed } => {

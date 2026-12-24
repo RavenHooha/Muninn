@@ -20,7 +20,7 @@
 //!    sets a scoreboard the next one waits on stalls two.
 //! 4. **Header**: what the shader reads and writes, for the hardware.
 
-use crate::encode::{Atom, AtomTy, Deps, FCmp, Freq, ICmp, Instr, Mem, MuFu, Op, Round, Scope, Src, TexDim};
+use crate::encode::{Atom, AtomTy, Deps, FCmp, Freq, ICmp, Instr, Mem, MuFu, Op, Round, Scope, Src, TexDim, TexOp};
 use crate::spirv::{self, op, Id, Inst, Module, Type};
 use crate::sph::{Header, PixelImap, Stage};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -140,16 +140,18 @@ enum Ir {
     Ast { addr: u16, vals: Vec<Val> },
     /// The pixel shader's outputs, in the registers the header names.
     Out { vals: Vec<(u8, Val)> },
-    /// Sample the texture whose handle is constant buffer `cb`'s word
-    /// at `offset`, at `coords`, into four values. `nodep`: no helper
+    /// A texture instruction (`op`) into the components `mask` names,
+    /// one value each in `dst`, from two source vectors laid out as NAK
+    /// lays them for SM70 and later (nak_nir_lower_tex.c): for all but
+    /// TXD, `src0` the array index then the coordinates and `src1` the
+    /// handle, the level or bias, the packed offsets and the depth
+    /// reference, each when there is one; for TXD, `src0` the handle,
+    /// the coordinates and the array index (with the offsets in its high
+    /// half), `src1` the gradients, x then y per component; for TXQ,
+    /// `src0` [handle, level]. `cb`: the handle is that constant buffer
+    /// word instead, and in neither vector. `nodep`: no helper
     /// invocation needs the result (nothing takes a derivative of it).
-    /// With `handle`, the texture is named by that value (TIC index |
-    /// TSC index << 20) instead of by a constant buffer word.
-    /// With `fetch`, a texel fetch (TLD) at integer coordinates, level 0.
-    /// With `query`, TXQ: the image's size at a level, `coords` being
-    /// [handle, level] as one register pair.
-    /// With `lod`, an explicit level of detail (a float).
-    Tex { dst: [V; 4], coords: Vec<Val>, cb: u8, offset: u16, dim: TexDim, nodep: bool, handle: Option<V>, fetch: bool, query: bool, lod: Option<Val> },
+    Tex { op: TexOp, dst: Vec<V>, src0: Vec<Val>, src1: Vec<Val>, cb: Option<(u8, u16)>, dim: TexDim, lod_mode: u8, dc: bool, aoffi: bool, mask: u8, nodep: bool },
     /// Memory (compile/memory.rs): global loads, stores and atomics at
     /// an address pair, bounded by a predicate value; shared memory at an
     /// address value (or none) plus an offset; a system register;
@@ -218,6 +220,41 @@ struct Word {
 enum TexSrc {
     Bound(u8, u16),
     Pair(Word, Word),
+}
+
+/// A sample's image operands, as far as they are compiled: a bias, a
+/// level, gradients (x then y), constant texel offsets.
+#[derive(Default)]
+struct ImageOperands {
+    bias: Option<Val>,
+    lod: Option<Val>,
+    grad: Option<(Vec<Val>, Vec<Val>)>,
+    offset: Option<Vec<u32>>,
+}
+
+/// The coordinate components a shape takes, its array layer included.
+fn coordinates(dim: TexDim) -> usize {
+    match dim {
+        TexDim::D1 => 1,
+        TexDim::D2 | TexDim::Array1 => 2,
+        TexDim::D3 | TexDim::Cube | TexDim::Array2 => 3,
+        TexDim::ArrayCube => 4,
+    }
+}
+
+fn is_array(dim: TexDim) -> bool {
+    matches!(dim, TexDim::Array1 | TexDim::Array2 | TexDim::ArrayCube)
+}
+
+/// Texel offsets packed as the hardware takes them from a source: each
+/// component clamped to `bits` signed bits and packed from bit 0 - four
+/// bits a component for a sample or fetch, eight for a gather (NAK's
+/// nir_format_clamp_sint and nir_format_pack_uint).
+fn pack_offsets(v: &[u32], bits: u32) -> u32 {
+    let (lo, hi) = (-(1i32 << (bits - 1)), (1i32 << (bits - 1)) - 1);
+    let mask = (1u32 << bits) - 1;
+    v.iter().take(3).enumerate()
+        .fold(0, |acc, (k, c)| acc | (((*c as i32).clamp(lo, hi) as u32) & mask) << (bits * k as u32))
 }
 
 /// Where a pipeline's layout puts a descriptor (set, binding, kind):
@@ -1394,93 +1431,25 @@ impl Lower<'_> {
                     self.set_values(w[2], v);
                     self.types.insert(w[2], w[1]);
                 }
-                // A sample: implicit level of detail (pixel shaders only),
-                // or explicit - the Lod image operand (0x2) and nothing
-                // else, in any stage.
-                op::IMAGE_SAMPLE_IMPLICIT_LOD | 88 => {
-                    let explicit = inst.opcode == 88;
-                    let lod = if explicit {
-                        if w.len() != 7 || w[5] != 0x2 {
-                            return Err("an explicit-LOD sample with operands other than Lod is not compiled yet".into());
-                        }
-                        let l = self.get(w[6])?.first().copied().ok_or("a sample with no level")?;
-                        Some(self.plain(l))
-                    } else {
-                        if w.len() > 5 {
-                            return Err("image operands (bias, LOD, offsets) are not compiled yet".into());
-                        }
-                        if self.stage != Stage::Fragment {
-                            return Err("an implicit-LOD sample outside a pixel shader".into());
-                        }
-                        None
+                // Samples, gathers and the level-of-detail query: TEX,
+                // TLD4, TXD and TMML (`sample`).
+                op::IMAGE_SAMPLE_IMPLICIT_LOD | 88 | 89 | 90 | 96 | 97 | 105 => self.sample(inst.opcode, w)?,
+                // texelFetch: TLD at integer coordinates (`fetch`).
+                op::IMAGE_FETCH => self.fetch(w)?,
+                // OpImage: the image of a sampled image, for a query or a
+                // fetch - its own word, or a combined image-sampler's
+                // handle, whose low 20 bits are the image's header.
+                100 => {
+                    let (src, dim) = *self.textures.get(&w[3]).ok_or("OpImage of an image that is not loaded")?;
+                    let word = match src {
+                        TexSrc::Bound(cb, offset) => Word { cb, offset, index: None },
+                        TexSrc::Pair(image, _) => image,
                     };
-                    let (src, dim) = *self.textures.get(&w[3])
-                        .ok_or("a sample of an image that is not a loaded texture")?;
-                    let wanted = if dim == TexDim::D1 { 1 } else { 2 };
-                    let mut coords = self.get(w[4])?;
-                    if coords.len() < wanted {
-                        return Err("a texture coordinate with too few components".into());
-                    }
-                    coords.truncate(wanted);
-                    let coords: Vec<Val> = coords.into_iter().map(|c| self.plain(c)).collect();
-                    let dst = [self.value(), self.value(), self.value(), self.value()];
-                    let tex = match src {
-                        TexSrc::Bound(cb, offset) => Ir::Tex { dst, coords, cb, offset, dim, nodep: true, handle: None, fetch: false, query: false, lod },
-                        TexSrc::Pair(image, sampler) => {
-                            // The handle: the sampler's index above bit
-                            // 20, the image's below - one multiply-add.
-                            let t = self.word(image)?;
-                            let s = self.word(sampler)?;
-                            let h = self.value();
-                            self.ir.push(Ir::IMad { dst: h, a: s, b: Val::Imm(1 << 20), c: t });
-                            Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: false, query: false, lod }
-                        }
-                    };
-                    self.ir.push(tex);
-                    self.set_values(w[2], dst.iter().map(|v| Val::V(*v)).collect());
+                    self.parts.insert(w[2], (word, Some(dim)));
                 }
-                // texelFetch: integer coordinates, an image without a
-                // sampler, level 0. TLD with the level-zero mode, the
-                // image's descriptor word (its TIC index) as the handle.
-                op::IMAGE_FETCH => {
-                    if w.len() > 5 {
-                        let lod_zero = w[5] == 2 && w.len() == 7
-                            && matches!(self.get(w[6])?.as_slice(), [Val::Imm(0)]);
-                        if !lod_zero {
-                            return Err("a texel fetch with operands other than level 0 is not compiled yet".into());
-                        }
-                    }
-                    let (image, dim) = *self.parts.get(&w[3]).ok_or("a fetch from an image that was not loaded")?;
-                    let dim = dim.ok_or("a fetch from a sampler")?;
-                    let wanted = if dim == TexDim::D1 { 1 } else { 2 };
-                    let mut coords = self.get(w[4])?;
-                    if coords.len() < wanted {
-                        return Err("a texel coordinate with too few components".into());
-                    }
-                    coords.truncate(wanted);
-                    let t = self.word(image)?;
-                    let h = self.int_reg(t);
-                    let dst = [self.value(), self.value(), self.value(), self.value()];
-                    self.ir.push(Ir::Tex { dst, coords, cb: 0, offset: 0, dim, nodep: true, handle: Some(h), fetch: true, query: false, lod: None });
-                    self.set_values(w[2], dst.iter().map(|v| Val::V(*v)).collect());
-                }
-                // textureSize: TXQ's dimension query at a level, the
-                // image's descriptor word (its TIC index) as the handle,
-                // handle and level together in one register pair (NAK's
-                // build_txq). Width, height, depth, levels come back.
-                103 => {
-                    let (image, _) = *self.parts.get(&w[3]).ok_or("a size query of an image that was not loaded")?;
-                    let t = self.word(image)?;
-                    let h = self.int_reg(t);
-                    let lod = self.get(w[4])?[0];
-                    let wanted = self.m.components(w[1]).unwrap_or(1) as usize;
-                    let dst = [self.value(), self.value(), self.value(), self.value()];
-                    self.ir.push(Ir::Tex {
-                        dst, coords: vec![Val::V(h), lod], cb: 0, offset: 0, dim: TexDim::D2,
-                        nodep: true, handle: None, fetch: false, query: true, lod: None,
-                    });
-                    self.set_values(w[2], dst[..wanted.min(4)].iter().map(|v| Val::V(*v)).collect());
-                }
+                // textureSize (with a level, or of a level-less image)
+                // and textureQueryLevels: TXQ (`query`).
+                103 | 104 | 106 => self.query(inst.opcode, w)?,
                 op::STORE => {
                     let p = self.place(w[1])?;
                     // A boolean into a local: its predicates remembered,
@@ -2896,12 +2865,334 @@ impl Lower<'_> {
         }
     }
 
+    /// An image type's shape: 1D, 2D, 3D or cube, arrayed or not, with
+    /// or without a depth comparison (the opcode says which). Not
+    /// multisampled, rectangle, buffer or subpass images.
     fn image_dim(&self, image: Id) -> Result<TexDim, String> {
-        match self.m.types.get(&image) {
-            Some(Type::Image { dim: 1, depth: false, arrayed: false, ms: false }) => Ok(TexDim::D2),
-            Some(Type::Image { dim: 0, depth: false, arrayed: false, ms: false }) => Ok(TexDim::D1),
-            _ => Err("an image shape other than plain 1D or 2D is not compiled yet".into()),
+        let Some(Type::Image { dim, arrayed, ms, .. }) = self.m.types.get(&image) else {
+            return Err("an image of a type that is not an image".into());
+        };
+        if *ms {
+            return Err("a multisampled image is not compiled yet".into());
         }
+        Ok(match (dim, arrayed) {
+            (0, false) => TexDim::D1,
+            (0, true) => TexDim::Array1,
+            (1, false) => TexDim::D2,
+            (1, true) => TexDim::Array2,
+            (2, false) => TexDim::D3,
+            (3, false) => TexDim::Cube,
+            (3, true) => TexDim::ArrayCube,
+            _ => return Err(format!("an image of dimension {dim}{} is not compiled", if *arrayed { " arrayed" } else { "" })),
+        })
+    }
+
+    /// The image operands from word `at` of an instruction: the mask,
+    /// then its operands in bit order (SPIR-V's Image Operands).
+    fn image_operands(&mut self, w: &[u32], at: usize) -> Result<ImageOperands, String> {
+        let mut o = ImageOperands::default();
+        if w.len() <= at {
+            return Ok(o);
+        }
+        let mask = w[at];
+        let mut i = at + 1;
+        let mut next = |l: &mut Self| -> Result<Vec<Val>, String> {
+            let v = l.get(*w.get(i).ok_or("an image operand missing")?)?;
+            i += 1;
+            Ok(v)
+        };
+        if mask & 0x1 != 0 {
+            o.bias = Some(next(self)?[0]);
+        }
+        if mask & 0x2 != 0 {
+            o.lod = Some(next(self)?[0]);
+        }
+        if mask & 0x4 != 0 {
+            let dx = next(self)?;
+            let dy = next(self)?;
+            o.grad = Some((dx, dy));
+        }
+        for bit in [0x8, 0x10] {
+            if mask & bit != 0 {
+                let v = next(self)?;
+                let known: Option<Vec<u32>> = v.iter().map(|c| match c { Val::Imm(x) => Some(*x), _ => None }).collect();
+                o.offset = Some(known.ok_or("a texel offset not known when the shader is compiled is not compiled yet")?);
+            }
+        }
+        if mask & 0x20 != 0 {
+            return Err("four gather offsets (ConstOffsets) are not compiled yet".into());
+        }
+        if mask & 0x40 != 0 {
+            return Err("a multisample index is not compiled yet".into());
+        }
+        if mask & 0x80 != 0 {
+            return Err("MinLod is not compiled yet".into());
+        }
+        // MakeTexelAvailable and MakeTexelVisible carry a scope each; the
+        // other memory-model and extension bits carry nothing and change
+        // nothing a sample does here.
+        if mask & 0x10000 != 0 {
+            return Err("Offsets (a gather's four offsets) are not compiled yet".into());
+        }
+        Ok(o)
+    }
+
+    /// An array layer for a sample: the float coordinate rounded to the
+    /// nearest layer and clamped to 0..65535 (NAK's lowering: +0.5, a
+    /// conversion that saturates at zero, a minimum), or an integer
+    /// one only clamped.
+    fn array_layer(&mut self, a: Val, float: bool) -> Val {
+        if let Val::Imm(bits) = a {
+            let layer = if float {
+                let f = f32::from_bits(bits) + 0.5;
+                if f > 0.0 { f as u32 } else { 0 }
+            } else {
+                bits
+            };
+            return Val::Imm(layer.min(0xffff));
+        }
+        let a = if float {
+            let p = self.plain(a);
+            let h = self.value();
+            self.ir.push(Ir::FAdd { dst: h, a: p, b: Val::Imm(0.5f32.to_bits()), sat: false });
+            let i = self.value();
+            self.ir.push(Ir::Cvt { dst: i, src: h, to_float: false, signed: false, frnd: None });
+            Val::V(i)
+        } else {
+            a
+        };
+        let m = self.value();
+        self.ir.push(Ir::IMnMx { dst: m, a, b: Val::Imm(0xffff), max: false, signed: false });
+        Val::V(m)
+    }
+
+    /// A texture instruction into fresh values, one per component `mask`
+    /// names.
+    #[allow(clippy::too_many_arguments)]
+    fn tex(&mut self, op: TexOp, src0: Vec<Val>, src1: Vec<Val>, cb: Option<(u8, u16)>, dim: TexDim, lod_mode: u8,
+           dc: bool, aoffi: bool, mask: u8) -> Result<Vec<V>, String> {
+        if src0.len() > 4 || src1.len() > 4 {
+            return Err("a texture instruction needing more than four registers a source".into());
+        }
+        let dst: Vec<V> = (0..mask.count_ones()).map(|_| self.value()).collect();
+        self.ir.push(Ir::Tex { op, dst: dst.clone(), src0, src1, cb, dim, lod_mode, dc, aoffi, mask, nodep: true });
+        Ok(dst)
+    }
+
+    /// The handle of what is sampled: a combined image-sampler's word,
+    /// read by the instruction from its constant buffer, or an image's
+    /// and a sampler's words put together - the sampler's index above bit
+    /// 20, the image's below, one multiply-add (NAK: iand/ior of the two).
+    fn handle_of(&mut self, src: TexSrc) -> Result<(Option<(u8, u16)>, Option<Val>), String> {
+        Ok(match src {
+            TexSrc::Bound(cb, offset) => (Some((cb, offset)), None),
+            TexSrc::Pair(image, sampler) => {
+                let t = self.word(image)?;
+                let s = self.word(sampler)?;
+                let h = self.value();
+                self.ir.push(Ir::IMad { dst: h, a: s, b: Val::Imm(1 << 20), c: t });
+                (None, Some(Val::V(h)))
+            }
+        })
+    }
+
+    /// OpImageSample{Implicit,Explicit}Lod and their Dref forms (TEX, or
+    /// TXD with gradients), OpImageGather and OpImageDrefGather (TLD4),
+    /// OpImageQueryLod (TMML). Sources as NAK lays them (`Ir::Tex`).
+    fn sample(&mut self, opcode: u16, w: &[u32]) -> Result<(), String> {
+        let (src, dim) = *self.textures.get(&w[3]).ok_or("a sample of an image that is not a loaded texture")?;
+        let gather = opcode == 96 || opcode == 97;
+        let query_lod = opcode == 105;
+        let explicit = opcode == 88 || opcode == 90;
+        let (dref, comp, at) = match opcode {
+            89 | 90 | 97 => (Some(self.get(w[5])?.first().copied().ok_or("a comparison with no reference")?), 0, 6),
+            96 => match self.get(w[5])?.as_slice() {
+                [Val::Imm(c)] if *c < 4 => (None, *c as u8, 6),
+                _ => return Err("a gather of a component not known when the shader is compiled".into()),
+            },
+            _ => (None, 0, 5),
+        };
+        let o = if query_lod { ImageOperands::default() } else { self.image_operands(w, at)? };
+        let implicit = !explicit && !gather && o.grad.is_none();
+        if implicit && self.stage != Stage::Fragment {
+            return Err("an implicit-LOD sample outside a pixel shader".into());
+        }
+        if gather && (o.lod.is_some() || o.bias.is_some() || o.grad.is_some()) {
+            return Err("a gather with a level, bias or gradients".into());
+        }
+        let n = coordinates(dim);
+        let all = self.get(w[4])?;
+        if all.len() < n {
+            return Err("a texture coordinate with too few components".into());
+        }
+        let mut coords: Vec<Val> = all[..n].iter().map(|c| self.plain(*c)).collect();
+        // The array layer is pulled off and made an integer; the level
+        // query takes zero (NAK: "The HW wants an array index").
+        let layer = if is_array(dim) {
+            let a = coords.pop().unwrap();
+            Some(if query_lod { Val::Imm(0) } else { self.array_layer(a, true) })
+        } else {
+            None
+        };
+        let (cb, handle) = self.handle_of(src)?;
+        let offset = o.offset.as_ref().map(|v| pack_offsets(v, if gather { 8 } else { 4 }));
+        let dref = match dref {
+            Some(d) => Some(self.plain(d)),
+            None => None,
+        };
+        if let Some((dx, dy)) = o.grad {
+            // TXD: [handle] coordinates [layer, offsets above it];
+            // the gradients interleaved x, y per component.
+            if dref.is_some() {
+                return Err("a depth comparison with explicit gradients is not compiled yet".into());
+            }
+            if dx.len() < coords.len() || dy.len() < coords.len() {
+                return Err("gradients with too few components".into());
+            }
+            let mut src0: Vec<Val> = handle.into_iter().collect();
+            src0.extend(coords.iter().copied());
+            match (offset, layer) {
+                (Some(off), l) => {
+                    let off = off << 16;
+                    match l.unwrap_or(Val::Imm(0)) {
+                        Val::Imm(x) => src0.push(Val::Imm(x | off)),
+                        Val::V(x) => {
+                            let d = self.value();
+                            self.ir.push(Ir::Lop3 { dst: d, a: x, b: Val::Imm(off), c: Val::Imm(0), lut: 0xfc });
+                            src0.push(Val::V(d));
+                        }
+                        n @ Val::N(_) => src0.push(n),
+                    }
+                }
+                (None, Some(l)) => src0.push(l),
+                (None, None) => {}
+            }
+            let mut src1 = Vec::new();
+            for i in 0..coords.len() {
+                let (x, y) = (self.plain(dx[i]), self.plain(dy[i]));
+                src1.push(x);
+                src1.push(y);
+            }
+            let dst = self.tex(TexOp::Txd, src0, src1, cb, dim, 0, false, offset.is_some(), 0xf)?;
+            self.set_values(w[2], dst.iter().map(|v| Val::V(*v)).collect());
+            return Ok(());
+        }
+        // The level: zero needs no source (LOD mode 1), any other a
+        // float after the handle (3); a bias likewise (2).
+        let (lod_mode, level) = match (o.lod, o.bias) {
+            (Some(Val::Imm(0)), _) | (Some(Val::Imm(0x8000_0000)), _) => (1, None),
+            (Some(l), _) => (3, Some(self.plain(l))),
+            (None, Some(b)) => (2, Some(self.plain(b))),
+            (None, None) => (0, None),
+        };
+        let mut src0: Vec<Val> = layer.into_iter().collect();
+        src0.extend(coords.iter().copied());
+        let mut src1: Vec<Val> = handle.into_iter().collect();
+        src1.extend(level);
+        src1.extend(offset.map(Val::Imm));
+        src1.extend(dref);
+        let (op, mask) = if query_lod {
+            (TexOp::Tmml, 0x3)
+        } else if gather {
+            (TexOp::Tld4(comp), 0xf)
+        } else if dref.is_some() {
+            // A comparison's one result.
+            (TexOp::Tex, 0x1)
+        } else {
+            (TexOp::Tex, 0xf)
+        };
+        let dst = self.tex(op, src0, src1, cb, dim, lod_mode, dref.is_some(), offset.is_some(), mask)?;
+        if query_lod {
+            // TMML's two results, flipped from what SPIR-V wants and in
+            // fixed point (NAK's lowering): the level the sample would
+            // take is the second, unsigned 8.8 in its low half; the
+            // computed level the first, signed 8.8 in its low half.
+            let low = self.value();
+            self.ir.push(Ir::Lop3 { dst: low, a: dst[1], b: Val::Imm(0xffff), c: Val::Imm(0), lut: 0xc0 });
+            let abs = self.value();
+            self.ir.push(Ir::Cvt { dst: abs, src: low, to_float: true, signed: false, frnd: None });
+            let up = self.value();
+            self.ir.push(Ir::Shf { dst: up, x: dst[0], by: 16, right: false, signed: false });
+            let ext = self.value();
+            self.ir.push(Ir::Shf { dst: ext, x: up, by: 16, right: true, signed: true });
+            let rel = self.value();
+            self.ir.push(Ir::Cvt { dst: rel, src: ext, to_float: true, signed: true, frnd: None });
+            let scale = Val::Imm((1.0f32 / 256.0).to_bits());
+            let (a, r) = (self.value(), self.value());
+            self.ir.push(Ir::FMul { dst: a, a: Val::V(abs), b: scale, rnd: Round::NearestEven, ftz: false });
+            self.ir.push(Ir::FMul { dst: r, a: Val::V(rel), b: scale, rnd: Round::NearestEven, ftz: false });
+            self.set_values(w[2], vec![Val::V(a), Val::V(r)]);
+        } else {
+            self.set_values(w[2], dst.iter().map(|v| Val::V(*v)).collect());
+        }
+        Ok(())
+    }
+
+    /// OpImageFetch: TLD at integer coordinates, the image's descriptor
+    /// word (its TIC index) the handle - level zero needs no source,
+    /// any other level an integer after it; offsets packed after that.
+    fn fetch(&mut self, w: &[u32]) -> Result<(), String> {
+        let (image, dim) = *self.parts.get(&w[3]).ok_or("a fetch from an image that was not loaded")?;
+        let dim = dim.ok_or("a fetch from a sampler")?;
+        if matches!(dim, TexDim::Cube | TexDim::ArrayCube) {
+            return Err("a texel fetch from a cube".into());
+        }
+        let o = self.image_operands(w, 5)?;
+        if o.bias.is_some() || o.grad.is_some() {
+            return Err("a texel fetch with a bias or gradients".into());
+        }
+        let n = coordinates(dim);
+        let all = self.get(w[4])?;
+        if all.len() < n {
+            return Err("a texel coordinate with too few components".into());
+        }
+        let mut coords: Vec<Val> = all[..n].to_vec();
+        let layer = if is_array(dim) {
+            let a = coords.pop().unwrap();
+            Some(self.array_layer(a, false))
+        } else {
+            None
+        };
+        let t = self.word(image)?;
+        let h = self.int_reg(t);
+        let (lod_mode, level) = match o.lod {
+            None | Some(Val::Imm(0)) => (1, None),
+            Some(l) => (3, Some(l)),
+        };
+        let mut src0: Vec<Val> = layer.into_iter().collect();
+        src0.extend(coords);
+        let mut src1 = vec![Val::V(h)];
+        src1.extend(level);
+        let offset = o.offset.as_ref().map(|v| pack_offsets(v, 4));
+        src1.extend(offset.map(Val::Imm));
+        let dst = self.tex(TexOp::Tld, src0, src1, None, dim, lod_mode, false, offset.is_some(), 0xf)?;
+        self.set_values(w[2], dst.iter().map(|v| Val::V(*v)).collect());
+        Ok(())
+    }
+
+    /// OpImageQuerySizeLod, OpImageQuerySize and OpImageQueryLevels: TXQ's
+    /// dimension query at a level, the image's descriptor word (its TIC
+    /// index) the handle, handle and level together in one register pair
+    /// (NAK's build_txq). Width, height, depth, levels come back; the
+    /// size is the components the shape has - a 1D array's layers are
+    /// its third, which SPIR-V wants second.
+    fn query(&mut self, opcode: u16, w: &[u32]) -> Result<(), String> {
+        let (image, dim) = *self.parts.get(&w[3]).ok_or("a query of an image that was not loaded")?;
+        let dim = dim.ok_or("a query of a sampler")?;
+        let t = self.word(image)?;
+        let h = self.int_reg(t);
+        let lod = if opcode == 103 { self.get(w[4])?[0] } else { Val::Imm(0) };
+        let dst = self.tex(TexOp::Txq(0), vec![Val::V(h), lod], Vec::new(), None, TexDim::D2, 0, false, false, 0xf)?;
+        let pick: &[usize] = match (opcode, dim) {
+            (106, _) => &[3],
+            (_, TexDim::D1) => &[0],
+            (_, TexDim::Array1) => &[0, 2],
+            (_, TexDim::D2 | TexDim::Cube) => &[0, 1],
+            _ => &[0, 1, 2],
+        };
+        let wanted = self.m.components(w[1]).unwrap_or(1) as usize;
+        self.set_values(w[2], pick.iter().take(wanted).map(|k| Val::V(dst[*k])).collect());
+        Ok(())
     }
 
     /// A descriptor word into a value: a constant buffer load, at an
@@ -3224,12 +3515,9 @@ fn uses(ir: &Ir) -> Vec<V> {
         }
         Ir::Ast { vals: vs, .. } => vals(vs),
         Ir::Out { vals: vs } => vals(&vs.iter().map(|x| x.1).collect::<Vec<_>>()),
-        Ir::Tex { coords, handle, lod, .. } => {
-            let mut v = vals(coords);
-            v.extend(handle.iter().copied());
-            if let Some(l) = lod {
-                v.extend(vals(&[*l]));
-            }
+        Ir::Tex { src0, src1, .. } => {
+            let mut v = vals(src0);
+            v.extend(vals(src1));
             v
         }
         Ir::Bra { cond, .. } | Ir::Kill { cond } => cond.iter().map(|c| c.0).collect(),
@@ -3292,7 +3580,7 @@ fn defs(ir: &Ir) -> Vec<V> {
         | Ir::Shf { dst, .. } | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. }
         | Ir::Shfl { dst, .. } | Ir::FSwzAdd { dst, .. } | Ir::IMulHi { dst, .. } => vec![*dst],
         Ir::Ldc { dst, .. } => dst.clone(),
-        Ir::Tex { dst, .. } => dst.to_vec(),
+        Ir::Tex { dst, .. } => dst.clone(),
         Ir::SetP { dst, .. } | Ir::Sel { dst, .. } | Ir::IMnMx { dst, .. } | Ir::PLop3 { dst, .. } => vec![*dst],
         Ir::Copy { moves } => moves.iter().map(|m| m.0).collect(),
         Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
@@ -3473,10 +3761,9 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
         Ir::IMulHi { a, b, .. } => { *a = f(*a); val(b); }
         Ir::Ast { vals, .. } => { for v in vals { val(v) } }
         Ir::Out { vals } => { for (_, v) in vals { val(v) } }
-        Ir::Tex { coords, handle, lod, .. } => {
-            for c in coords { val(c) }
-            if let Some(h) = handle { *h = f(*h) }
-            if let Some(l) = lod { val(l) }
+        Ir::Tex { src0, src1, .. } => {
+            for c in src0 { val(c) }
+            for c in src1 { val(c) }
         }
         Ir::Bra { cond, .. } | Ir::Kill { cond } => { if let Some(c) = cond { c.0 = f(c.0) } }
         Ir::Sel { cond, a, b, .. } => { cond.0 = f(cond.0); val(a); val(b); }
@@ -3705,6 +3992,21 @@ fn mark_nodep(ir: &mut [Ir]) {
 impl Alloc {
     /// The lowest free run of `n` registers, aligned to `n` rounded up
     /// to a power of two - a vector operand of the hardware's must be.
+    /// Values moved into a fresh aligned run of registers - a texture
+    /// instruction's source vector - noted in `temps`; RZ for none.
+    fn vector(&mut self, v: &[Val], temps: &mut Vec<u8>) -> Result<u8, String> {
+        if v.is_empty() {
+            return Ok(255);
+        }
+        let base = self.take(v.len())?;
+        for (k, x) in v.iter().enumerate() {
+            let src = self.src(*x);
+            self.out.push(Op::Mov { dst: base + k as u8, src });
+            temps.push(base + k as u8);
+        }
+        Ok(base)
+    }
+
     fn take(&mut self, n: usize) -> Result<u8, String> {
         let align = n.next_power_of_two();
         'base: for base in (0..=(255 - n)).step_by(align) {
@@ -4134,93 +4436,42 @@ impl Alloc {
                         }
                     }
                 }
-                Ir::Tex { dst, coords, cb, offset, dim, nodep, handle, fetch, query, lod } => {
-                    // The level: level zero needs no source (LOD mode 1),
-                    // any other one is a source after the coordinates -
-                    // with the handle, the pair [handle, level] (NAK's
-                    // src1 order).
-                    let level = match lod {
-                        None => None,
-                        Some(Val::Imm(0)) | Some(Val::Imm(0x8000_0000)) => None,
-                        Some(l) => Some(*l),
-                    };
-                    let lod_mode = match lod { None => 0, Some(_) if level.is_none() => 1, Some(_) => 3 };
-                    // Coordinates in registers (a constant one moved into
-                    // one); the scalar form takes them one register each,
-                    // the others as one aligned vector.
-                    let mut src = Vec::new();
-                    let mut temps = Vec::new();
-                    let together = (handle.is_some() || *query || level.is_some()) && coords.len() > 1;
-                    let in_place = together && match (coords[0], coords[1]) {
-                        (Val::V(x), Val::V(y)) => self.reg[&x] % 2 == 0 && self.reg[&y] == self.reg[&x] + 1,
-                        _ => false,
-                    };
-                    if together && !in_place {
-                        let base = self.take(coords.len())?;
-                        for (k, c) in coords.iter().enumerate() {
-                            let s = self.src(*c);
-                            self.out.push(Op::Mov { dst: base + k as u8, src: s });
-                            temps.push(base + k as u8);
-                        }
-                        src.push(base);
+                Ir::Tex { op, dst, src0, src1, cb, dim, lod_mode, dc, aoffi, mask, nodep } => {
+                    // The scalar form: a constant-buffer handle and an
+                    // empty second vector, for a sample, fetch or gather -
+                    // NAK's try_scalarize_tex rebalances the first vector
+                    // over both, as pairs or single registers.
+                    let scalar = cb.is_some() && src1.is_empty()
+                        && matches!(op, TexOp::Tex | TexOp::Tld | TexOp::Tld4(_));
+                    let (a, b): (Vec<Val>, Vec<Val>) = if scalar {
+                        let k = match src0.len() { 3 | 4 => 2, 2 => 1, n => n };
+                        (src0[..k].to_vec(), src0[k..].to_vec())
                     } else {
-                        for c in coords {
-                            match c {
-                                Val::V(x) => src.push(self.reg[x]),
-                                imm => {
-                                    let r = self.take(1)?;
-                                    let s = self.src(*imm);
-                                    self.out.push(Op::Mov { dst: r, src: s });
-                                    src.push(r);
-                                    temps.push(r);
-                                }
-                            }
-                        }
-                        if together {
-                            src.truncate(1);
-                        }
-                    }
-                    let mut src1_pair = false;
-                    match (handle, level) {
-                        (Some(h), None) => {
-                            src.truncate(1);
-                            src.push(self.reg[h]);
-                        }
-                        (h, Some(l)) => {
-                            // One register for the level, or an aligned
-                            // pair [handle, level].
-                            src.truncate(1);
-                            let n = if h.is_some() { 2 } else { 1 };
-                            let base = self.take(n)?;
-                            if let Some(h) = h {
-                                self.out.push(Op::Mov { dst: base, src: Src::R(self.reg[h]) });
-                            }
-                            let s = self.src(l);
-                            self.out.push(Op::Mov { dst: base + n as u8 - 1, src: s });
-                            for k in 0..n {
-                                temps.push(base + k as u8);
-                            }
-                            src.push(base);
-                            src1_pair = h.is_some();
-                        }
-                        (None, None) => {}
-                    }
-                    // Results in two fresh pairs - not over the
-                    // coordinates, which the sampler reads late.
-                    let d0 = self.take(2)?;
-                    let d1 = self.take(2)?;
+                        (src0.clone(), src1.clone())
+                    };
+                    // Each vector in registers of its own, aligned as a
+                    // vector must be - every value moved in, constants
+                    // too.
+                    let mut temps = Vec::new();
+                    let ra = self.vector(&a, &mut temps)?;
+                    let rb = self.vector(&b, &mut temps)?;
+                    // Results in fresh registers - not over the sources,
+                    // which the texture unit reads late - two pairs at
+                    // most, as the components the mask names.
+                    let n = dst.len();
+                    let d0 = self.take(n.min(2))?;
+                    let d1 = if n > 2 { self.take(n - 2)? } else { 255 };
                     for (k, v) in dst.iter().enumerate() {
                         self.reg.insert(*v, if k < 2 { d0 + k as u8 } else { d1 + k as u8 - 2 });
                     }
                     for r in temps {
                         self.used[r as usize] = false;
                     }
+                    let (cbuf, offset) = cb.unwrap_or((0, 0));
                     self.out.push(Op::Tex {
-                        dst0: d0, dst1: d1, src0: src[0], src1: src.get(1).copied().unwrap_or(255),
-                        cb: *cb, offset: *offset, dim: *dim, mask: 0xf,
-                        scalar: handle.is_none() && !*query && level.is_none(),
-                        nodep: *nodep, bindless: handle.is_some() || *query, fetch: *fetch, query: *query,
-                        lod_mode, src1_pair,
+                        op: *op, dst0: d0, dst1: d1, src0: ra, src1: rb, n0: a.len() as u8, n1: b.len() as u8,
+                        cb: cbuf, offset, dim: *dim, mask: *mask, scalar, nodep: *nodep, bindless: cb.is_none(),
+                        lod_mode: *lod_mode, dc: *dc, aoffi: *aoffi,
                     });
                     // A result nothing reads is free again at once.
                     for v in dst {
@@ -4406,21 +4657,19 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
         Op::S2R { dst, .. } => (vec![*dst], vec![]),
         Op::PopC { dst, src } => (vec![*dst], r(src)),
         Op::Bar | Op::MemBar { .. } | Op::CCtl { .. } => (vec![], vec![]),
-        Op::Tex { dst0, dst1, src0, src1, scalar, dim, src1_pair, .. } => {
-            let mut d = vec![*dst0, *dst0 + 1];
+        Op::Tex { dst0, dst1, src0, src1, n0, n1, mask, .. } => {
+            // The components the mask names, two to a pair.
+            let n = mask.count_ones() as u8;
+            let mut d: Vec<u8> = (*dst0..*dst0 + n.min(2)).collect();
             if *dst1 != 255 {
-                d.extend([*dst1, *dst1 + 1]);
+                d.extend(*dst1..*dst1 + n.saturating_sub(2));
             }
-            // The non-scalar form reads its coordinates as one vector.
-            let mut s = vec![*src0];
-            if !*scalar && *dim != TexDim::D1 {
-                s.push(*src0 + 1);
+            let mut s = Vec::new();
+            if *src0 != 255 {
+                s.extend(*src0..*src0 + *n0);
             }
             if *src1 != 255 {
-                s.push(*src1);
-                if *src1_pair {
-                    s.push(*src1 + 1);
-                }
+                s.extend(*src1..*src1 + *n1);
             }
             (d, s)
         }

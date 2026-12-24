@@ -3199,3 +3199,35 @@ family went with it: a thread whose process was ending left its frame
 while a holder could still be writing it, and a hold count could be
 raised on a slot that had just been given to another thread and stay
 raised for ever.
+
+## 2026-12-24 - capabilities reported for images the driver could not make
+
+The Vulkan driver reported imageCubeArray, textureCompressionBC and
+samplerAnisotropy, and its format query answered every image shape with
+"one 2D level, one layer". The two disagreed with each other in a way
+nothing on the driver's side noticed: DXVK reads the features, believes
+them, and then asks for Unity's default textures - a 4x4 RGBA8 with
+three levels, a cube, a 3D texture, a cube array - and was refused all
+of them at `CheckImageSupport`. Unity crashed on its first frame. The
+feature list said "refused at creation, and says so", which was true and
+was the bug: a capability is a promise to the program, and a refusal
+logged after the promise is not honesty, it is the crash moved later.
+Building the real thing (`nvpush::image`, block-linear levels, layers
+and slices as nil lays them out; texture headers and samplers decoded
+back by field name against the class headers; the compiler's TEX, TLD,
+TLD4, TXD, TMML and TXQ forms) turned up a second, quieter version of
+the same mistake: five test programs (VKQUAD, VKHEAP, VKLIT, VKDEPTH,
+VKCOMPUT) read the memory of images they had made with optimal tiling,
+which Vulkan does not define, because "every image is linear here" had
+been true. The day images became tiled, every one of those checks would
+have read swizzled memory and failed - against a driver doing nothing
+wrong. They now ask for linear tiling, which is what they were relying
+on. Two small ones on the way, both caught before they cost anything:
+an expected value in a header test that was itself wrong (65535 has no
+bit 16; the test meant a height above 65536), and a test helper that
+counted any earlier move into a register as part of a source vector.
+The pattern: a shortcut in a driver leaks into everything that runs on
+it; a test that depends on behaviour the API leaves undefined is a test
+of the shortcut, and the capability list has to be checked against what
+the creation paths actually accept, not against a comment that says the
+gap is logged.

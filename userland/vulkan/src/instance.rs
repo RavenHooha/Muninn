@@ -350,8 +350,6 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 ///   says so.
 /// - fillModeNonSolid, sampleRateShading: a pipeline asking says so.
 /// - geometryShader, tessellationShader: such a pipeline is refused.
-/// - imageCubeArray, textureCompressionBC: such an image is refused at
-///   creation (and the formats report no features).
 /// - multiDrawIndirect, drawIndirectFirstInstance, occlusionQueryPrecise:
 ///   indirect draws and query pools are stubs that stop the program.
 /// - multiViewport: viewports and scissors past the first are refused
@@ -359,8 +357,9 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 /// - fragmentStoresAndAtomics, shaderClipDistance, shaderCullDistance,
 ///   shaderImageGatherExtended, shaderInt64: the compiler refuses a
 ///   shader using them, by name.
-/// - samplerAnisotropy: an anisotropic sampler filters linearly, and its
-///   creation says so.
+///
+/// Done, and no longer on this list: imageCubeArray, textureCompressionBC
+/// and samplerAnisotropy (`image`, `format`, nvpush's `image` and `tex`).
 ///
 /// robustBufferAccess is the hardware's: constant buffers and vertex
 /// streams are bound with their sizes and read zeros past them.
@@ -606,34 +605,72 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceFormatProperties2(
     }
 }
 
-/// What an image of a format can be: a 2D image of one level and one
-/// layer, one sample, for the uses its features allow - all an image
-/// is here (`image`).
+/// What an image of a format can be, as `image::shape` makes them and
+/// NVK's nvk_GetPhysicalDeviceImageFormatProperties2 bounds them:
+///
+/// - optimal tiling: 1D and 2D up to 16384 with 2048 layers, 3D up to
+///   2048 with one, a full mip chain, cube compatible for 2D, 2D-array
+///   compatible for 3D;
+/// - linear tiling: one 2D level of one layer;
+/// - one sample, no sparse residency;
+///
+/// and only for the uses the format's features for that tiling allow -
+/// unless EXTENDED_USAGE says a view in another format carries them.
 fn image_format(format: vk::Format, ty: vk::ImageType, tiling: vk::ImageTiling, usage: vk::ImageUsageFlags,
                 flags: vk::ImageCreateFlags) -> Option<vk::ImageFormatProperties> {
+    use crate::image::{MAX_2D, MAX_3D, MAX_LAYERS};
     use vk::FormatFeatureFlags2 as F;
     use vk::ImageUsageFlags as U;
     let (linear, optimal, _) = format::features(format);
     let features = if tiling == vk::ImageTiling::LINEAR { linear } else { optimal };
-    if features.is_empty() || ty != vk::ImageType::TYPE_2D
-        || flags.intersects(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::CUBE_COMPATIBLE)
+    if features.is_empty() || tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
+        return None;
+    }
+    if flags.intersects(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY
+                            | vk::ImageCreateFlags::SPARSE_ALIASED) {
+        return None;
+    }
+    let linear_tiling = tiling == vk::ImageTiling::LINEAR;
+    if linear_tiling && ty != vk::ImageType::TYPE_2D {
+        return None;
+    }
+    if flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) && ty != vk::ImageType::TYPE_2D {
+        return None;
+    }
+    if flags.intersects(vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE | vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT)
+        && ty != vk::ImageType::TYPE_3D
     {
         return None;
     }
-    let needs = [(U::TRANSFER_SRC, F::TRANSFER_SRC), (U::TRANSFER_DST, F::TRANSFER_DST),
-                 (U::SAMPLED, F::SAMPLED_IMAGE), (U::COLOR_ATTACHMENT, F::COLOR_ATTACHMENT),
-                 (U::STORAGE, F::STORAGE_IMAGE), (U::DEPTH_STENCIL_ATTACHMENT, F::DEPTH_STENCIL_ATTACHMENT),
-                 (U::INPUT_ATTACHMENT, F::COLOR_ATTACHMENT)];
-    for (u, f) in needs {
-        if usage.contains(u) && !features.contains(f) {
-            return None;
+    if !flags.contains(vk::ImageCreateFlags::EXTENDED_USAGE) {
+        let needs = [(U::TRANSFER_SRC, F::TRANSFER_SRC), (U::TRANSFER_DST, F::TRANSFER_DST),
+                     (U::SAMPLED, F::SAMPLED_IMAGE), (U::COLOR_ATTACHMENT, F::COLOR_ATTACHMENT),
+                     (U::STORAGE, F::STORAGE_IMAGE), (U::DEPTH_STENCIL_ATTACHMENT, F::DEPTH_STENCIL_ATTACHMENT),
+                     (U::INPUT_ATTACHMENT, F::COLOR_ATTACHMENT)];
+        for (u, f) in needs {
+            if usage.contains(u) && !features.contains(f) {
+                return None;
+            }
         }
     }
+    // Storage images are not done for any format, so a view in another
+    // format cannot carry that use either.
+    if usage.contains(U::STORAGE) {
+        return None;
+    }
+    let (extent, layers) = match ty {
+        vk::ImageType::TYPE_1D => (vk::Extent3D { width: MAX_2D, height: 1, depth: 1 }, MAX_LAYERS),
+        vk::ImageType::TYPE_2D => (vk::Extent3D { width: MAX_2D, height: MAX_2D, depth: 1 }, MAX_LAYERS),
+        vk::ImageType::TYPE_3D => (vk::Extent3D { width: MAX_3D, height: MAX_3D, depth: MAX_3D }, 1),
+        _ => return None,
+    };
+    let longest = extent.width.max(extent.height).max(extent.depth);
     Some(vk::ImageFormatProperties {
-        max_extent: vk::Extent3D { width: 16384, height: 16384, depth: 1 },
-        max_mip_levels: 1,
-        max_array_layers: 1,
+        max_extent: extent,
+        max_mip_levels: if linear_tiling { 1 } else { 32 - longest.leading_zeros() },
+        max_array_layers: if linear_tiling { 1 } else { layers },
         sample_counts: vk::SampleCountFlags::TYPE_1,
+        // The largest allocation (maxMemoryAllocationSize).
         max_resource_size: 1 << 30,
     })
 }

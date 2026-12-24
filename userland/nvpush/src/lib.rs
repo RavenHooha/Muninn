@@ -18,6 +18,7 @@
 extern crate alloc;
 
 pub mod depth;
+pub mod image;
 pub mod shaders;
 pub mod state;
 
@@ -1480,9 +1481,7 @@ t.blend.emit(&mut m);
               &[t.width << 16, t.height << 16]);
             // The colour target and the zeta target, the same words the
             // shadow's target group sends.
-            super::super::depth::Targets {
-                color: t.target, format: t.target_format, memory: t.target_memory, zeta: t.zeta,
-            }.emit(&mut m);
+            super::super::depth::Targets::new(t.target, t.target_format, t.target_memory, t.zeta).emit(&mut m);
 
             // ---- the viewport ----------------------------------------
             let [vx, vy, vw, vh, near, far] = t.viewport;
@@ -2235,9 +2234,8 @@ t.blend.emit(&mut m);
         /// Nearest-neighbour, clamp-to-edge, no mips.
         pub fn tsc_nearest_clamp() -> [u32; 8] {
             tsc(&Sampler {
-                mag_linear: false, min_linear: false, mip_linear: false,
                 address: [ADDRESS_CLAMP_TO_EDGE; 3],
-                lod_bias: 0.0, min_lod: 0.0, max_lod: 0.0, border: [0; 4],
+                ..Sampler::default()
             })
         }
 
@@ -2249,6 +2247,7 @@ t.blend.emit(&mut m);
         pub const ADDRESS_MIRROR_ONCE_CLAMP_TO_EDGE: u32 = 5;
 
         /// A way of sampling, in the terms a sampler is made of.
+        #[derive(Clone, Copy, PartialEq, Debug)]
         pub struct Sampler {
             pub mag_linear: bool,
             pub min_linear: bool,
@@ -2261,29 +2260,89 @@ t.blend.emit(&mut m);
             /// The border colour's R, G, B, A as the shader would read
             /// them: float bits, or integers for an integer format.
             pub border: [u32; 4],
+            /// A depth comparison: VkCompareOp, which is the hardware's
+            /// ZC_ numbering (NEVER 0 .. ALWAYS 7).
+            pub compare: Option<u32>,
+            /// Anisotropic filtering up to this ratio, when on.
+            pub anisotropy: Option<f32>,
+            /// Coordinates in texels rather than 0..1.
+            pub unnormalized: bool,
+            /// Cube maps filtered across their seams (Vulkan's default;
+            /// off only for VK_EXT_non_seamless_cube_map).
+            pub seamless: bool,
         }
 
-        /// A level of detail as the header's unsigned 4.8 fixed point.
+        impl Default for Sampler {
+            fn default() -> Sampler {
+                Sampler {
+                    mag_linear: false, min_linear: false, mip_linear: false,
+                    address: [ADDRESS_WRAP; 3], lod_bias: 0.0, min_lod: 0.0, max_lod: 0.0,
+                    border: [0; 4], compare: None, anisotropy: None, unnormalized: false,
+                    seamless: true,
+                }
+            }
+        }
+
+        /// A level of detail as the header's unsigned 4.8 fixed point,
+        /// rounded (NVK's util_bitpack_ufixed_clamp).
         fn lod(v: f32) -> u32 {
-            ((v.clamp(0.0, 15.996) * 256.0) as u32) & 0xfff
+            crate::image::ufixed(v, 12)
+        }
+
+        /// MAX_ANISOTROPY for a ratio: 16 and 12 by name, below that the
+        /// ratio halved (2 -> 1 ANISO_2_TO_1, 4 -> 2, 8 -> 4) - NVK's
+        /// vk_to_9097_max_anisotropy.
+        fn max_anisotropy(r: f32) -> u32 {
+            if r >= 16.0 {
+                7
+            } else if r >= 12.0 {
+                6
+            } else {
+                (r.max(0.0) as u32) >> 1
+            }
+        }
+
+        /// TRILIN_OPT for a ratio, as NVK (after nouveau) picks it.
+        fn trilin_opt(r: f32) -> u32 {
+            if r >= 12.0 { 0 } else if r >= 4.0 { 6 } else if r >= 2.0 { 4 } else { 0 }
         }
 
         /// The sampler's eight words, fields from clb097tex.h's
-        /// TEXSAMP0..3; the constants nothing here chooses - the sRGB
-        /// conversion bit and the font filter sizes in word 0, the
-        /// cube-map seam filtering in word 1 - are the reference
-        /// driver's.
+        /// TEXSAMP0..7, every one set the way NVK's
+        /// nvk_sampler_get_header sets it: sRGB conversion on and the
+        /// font filter sizes two (word 0), seamless cube filtering
+        /// AUTO_SPAN_SEAM (word 1), the border colour also as sRGB bytes
+        /// for an sRGB view to read.
         pub fn tsc(x: &Sampler) -> [u32; 8] {
             let filter = |linear: bool| if linear { 2 } else { 1 };
-            let bias = ((x.lod_bias.clamp(-16.0, 15.996) * 256.0) as i32 as u32) & 0x1fff;
+            // Signed 5.8 fixed point, rounded half away from zero.
+            let b = x.lod_bias.clamp(-16.0, 15.996) * 256.0;
+            let bias = ((if b < 0.0 { b - 0.5 } else { b + 0.5 }) as i32 as u32) & 0x1fff;
+            let mut w0 = x.address[0] | (x.address[1] << 3) | (x.address[2] << 6)
+                | (1 << 13) | (1 << 14) | (1 << 17);
+            if let Some(op) = x.compare {
+                w0 |= (1 << 9) | ((op & 7) << 10);
+            }
+            let min = match (x.min_linear, x.anisotropy) {
+                (true, Some(_)) => 3,
+                (linear, _) => filter(linear),
+            };
+            if let Some(r) = x.anisotropy {
+                w0 |= max_anisotropy(r) << 20;
+            }
+            let w1 = filter(x.mag_linear) | (min << 4)
+                | ((if x.mip_linear { 3 } else { 2 }) << 6)
+                | ((if x.seamless { 2 } else { 0 }) << 8)
+                | (bias << 12) | ((x.unnormalized as u32) << 25)
+                | (trilin_opt(x.anisotropy.unwrap_or(0.0)) << 26);
+            // The border as sRGB bytes: the standard colours are 0 or 1
+            // in every component, which are 0 and 255 either way.
+            let srgb = |c: u32| if f32::from_bits(c) >= 1.0 { 0xffu32 } else { 0 };
             [
-                x.address[0] | (x.address[1] << 3) | (x.address[2] << 6)
-                    | (1 << 13) | (1 << 14) | (1 << 17),
-                filter(x.mag_linear) | (filter(x.min_linear) << 4)
-                    | ((if x.mip_linear { 3 } else { 2 }) << 6) | (2 << 8)
-                    | (bias << 12),
-                lod(x.min_lod) | (lod(x.max_lod) << 12),
-                0,
+                w0,
+                w1,
+                lod(x.min_lod) | (lod(x.max_lod) << 12) | (srgb(x.border[0]) << 24),
+                (srgb(x.border[1]) << 12) | (srgb(x.border[2]) << 20),
                 x.border[0], x.border[1], x.border[2], x.border[3],
             ]
         }
