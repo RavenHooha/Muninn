@@ -1025,26 +1025,7 @@ pub unsafe extern "win64" fn ExpandEnvironmentStringsW(src: *const u16, dst: *mu
 
 // ---- the machine ------------------------------------------------------------
 
-/// The machine's name, the one `gethostname` gives, in the capitals a
-/// NetBIOS name is kept in.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetComputerNameW(into: *mut u16, size: *mut u32) -> i32 {
-    let name = ascii_wide(b"MUNINN");
-    unsafe {
-        if size.is_null() {
-            set_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        if into.is_null() || (*size as usize) <= name.len() {
-            *size = name.len() as u32 + 1;
-            set_error(ERROR_BUFFER_OVERFLOW);
-            return 0;
-        }
-        give_wide(&name, into, *size);
-        *size = name.len() as u32;
-    }
-    1
-}
+// GetComputerNameW is in machine.rs, with the rest of the machine's names.
 
 /// DRIVE_FIXED for a drive that is there, DRIVE_NO_ROOT_DIR (1) for a
 /// letter that is not or a name that is not a drive's root.

@@ -245,6 +245,13 @@ LIBRARIES = [
     # forward to kernel32's K32 functions.
     ("dbghelp", "x86_64-pc-windows-msvc", "dbghelp.dll", "DBGHELP.DLL"),
     ("psapi", "x86_64-pc-windows-msvc", "psapi.dll", "PSAPI.DLL"),
+    # XInput, under the three names a game looks for it by, each saying
+    # that no controller is connected (userland/xinput1_4/src/xinput.rs).
+    # Not 8.3 names; tools/mkfat32.py gives them long ones, spelled as
+    # Windows' System32 spells them.
+    ("xinput1_4", "x86_64-pc-windows-msvc", "xinput1_4.dll", "XInput1_4.dll"),
+    ("xinput1_3", "x86_64-pc-windows-msvc", "xinput1_3.dll", "xinput1_3.dll"),
+    ("xinput9_1_0", "x86_64-pc-windows-msvc", "xinput9_1_0.dll", "XInput9_1_0.dll"),
 ]
 
 

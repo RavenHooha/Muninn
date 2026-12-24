@@ -3369,3 +3369,42 @@ kernel keeps each module's path now. The pattern under all of these is
 class 2's: an answer that is right for the cases somebody was looking at
 - one handle per object, standard output that is the console, a program
 started from the root - written as though it were the whole contract.
+
+## 2026-12-24 - one place, three spellings; and a prediction checked before it shipped
+
+The Wwise sound engine stopped the game by asking for the computer's
+name, and the work around it turned up the same fault three times: one
+thing named in several places that did not agree. The machine's name
+was written out in kernel32 (`MUNINN`), in ws2_32 (`muninn`) and in the
+registry the kernel seeds (`MUNINN`), each a literal, agreeing only by
+coincidence; nothing but a comment tied gethostname to GetComputerName.
+The root of drive C: was `C:\` to `GetCurrentDirectory` and
+`GetFullPathName` but `\` to `GetTempPath`, `GetWindowsDirectory`,
+`GetSystemDirectory`, `USERPROFILE` and `TEMP` - and `\` plus a name is
+`\\name`, a UNC path, which the path layer rightly refuses as
+ERROR_BAD_NETPATH. So `GetSystemDirectory() + "\x.dll"` could never
+have opened anything. And the thread block's ClientId still said
+process 1 and thread 0, from before `GetCurrentProcessId` and
+`GetCurrentThreadId` were made true; code that reads those through GS
+rather than calling was told something no call said. The environment
+block that `USERPROFILE` lived in had room for sixteen variables and a
+Windows process starts with more than that. It is the rule from the
+"current directory with no drive" entry above, missed in the places
+nobody happened to be looking: when one call spells a thing one way,
+every call that names it must spell it the same way, and the cheapest
+way to make sure is to keep it in one place and make the rest from it.
+
+The other half went the right way, and is written down because of how
+close it came. `ReadFileEx`'s rules were reasoned out from its
+documentation and from memory of how the I/O manager completes a
+request, and then - before any of it was built - checked by calling
+Windows 11 on the build machine. Three of the four predictions were
+wrong: a read past the end is not a synchronous failure (the call
+returns TRUE and the routine runs with ERROR_HANDLE_EOF); a handle
+opened without FILE_FLAG_OVERLAPPED is not refused (the read happens and
+no routine is ever queued); success does not clear the last error. The
+same probe settled the computer-name buffer rules, the NTSTATUS order
+NtQueryInformationProcess checks class, length and handle in, and every
+XInput answer for an absent controller. The reasoning was careful and
+still mostly wrong; the measurement took ten minutes. When the machine
+the contract comes from is on the desk, ask it first.

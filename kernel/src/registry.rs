@@ -347,10 +347,29 @@ pub fn seed() {
         set(NT, "CurrentBuild", REG_SZ, b"1\0");
         set(NT, "BuildLab", REG_SZ, b"muninn\0");
     }
+    // The machine's name, in the one place it is kept: the DNS host name,
+    // where Windows keeps it. kernel32 makes every other form from this -
+    // GetComputerName and COMPUTERNAME are it in capitals (the NetBIOS
+    // name), gethostname is it as written (userland/kernel32/src/
+    // machine.rs). The ComputerName key below is Windows' copy of the
+    // NetBIOS name, for a program that reads the registry rather than
+    // asking; it is made from the host name and nothing here reads it.
+    const TCPIP: &str =
+        "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters";
+    if get(TCPIP, "Hostname").is_none() {
+        set(TCPIP, "Hostname", REG_SZ, b"muninn\0");
+    }
     const NAME: &str =
         "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName";
     if !exists(NAME) {
-        set(NAME, "ComputerName", REG_SZ, b"MUNINN\0");
+        if let Some((REG_SZ, host)) = get(TCPIP, "Hostname") {
+            // In capitals and at most fifteen characters, as a NetBIOS
+            // name is.
+            let name = host.split(|&b| b == 0).next().unwrap_or(&[]);
+            let mut netbios: Vec<u8> = name[..name.len().min(15)].to_ascii_uppercase();
+            netbios.push(0);
+            set(NAME, "ComputerName", REG_SZ, &netbios);
+        }
     }
     const ENVIRONMENT: &str =
         "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";

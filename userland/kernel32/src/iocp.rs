@@ -479,6 +479,15 @@ fn destination(handle: Handle) -> (Destination, u32) {
     found
 }
 
+/// Whether a finished operation on `handle` goes somewhere beyond its
+/// OVERLAPPED - a completion port, or a thread pool's I/O object, which
+/// on Windows is a completion port too. Such a handle cannot also take
+/// an APC completion routine (`ReadFileEx`): Windows refuses that with
+/// STATUS_INVALID_PARAMETER.
+pub fn bound(handle: Handle) -> bool {
+    !matches!(destination(handle).0, Destination::Nowhere)
+}
+
 /// Reports an overlapped operation on `handle` that has finished, the
 /// way Windows reports one: the OVERLAPPED's status and count, its event
 /// set (unless the handle skips that), and - for a success - a packet on
@@ -659,7 +668,7 @@ pub unsafe extern "win64" fn GetQueuedCompletionStatus(
 
 /// The error a failed operation's status means, for the ones the I/O
 /// here can end with.
-fn dos_error(status: u32) -> u32 {
+pub(crate) fn dos_error(status: u32) -> u32 {
     match status {
         0xC000_0011 => 38,  // STATUS_END_OF_FILE: ERROR_HANDLE_EOF
         0xC000_0120 => 995, // STATUS_CANCELLED: ERROR_OPERATION_ABORTED

@@ -32,6 +32,7 @@ mod net;
 mod nls;
 mod user32;
 mod winsock_db;
+mod wwise;
 
 pub type Handle = *mut c_void;
 
@@ -186,6 +187,7 @@ macro_rules! w {
 pub extern "win64" fn start() -> ! {
     say(b"apitest: what a Unity player imports\n");
     k32::run();
+    wwise::run();
     handles::run();
     libs::run();
     user32::run();

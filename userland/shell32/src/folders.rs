@@ -5,12 +5,14 @@
 //! the folders a program asks for are fixed places inside it -
 //! `AppData\Local`, `AppData\LocalLow`, `Documents` and the rest. Muninn
 //! has one user and no `Users` directory: kernel32 says the profile is
-//! the root, `USERPROFILE=\` with `HOMEDRIVE=C:`, and so do these. The
-//! profile is read from that environment rather than written down here
-//! a second time, so the two cannot disagree; a profile given without a
-//! drive gets `HOMEDRIVE`'s, because a folder path is always a full one.
-//! So FOLDERID_LocalAppDataLow - where a Unity player writes
-//! `Player.log` and its settings - is `C:\AppData\LocalLow`.
+//! the root, `USERPROFILE=C:\` (`HOMEDRIVE=C:`, `HOMEPATH=\`), and so do
+//! these. The profile is read from that environment rather than written
+//! down here a second time, so the two cannot disagree - kernel32's
+//! `LOCALAPPDATA` and `APPDATA` are the folders below - and a profile
+//! given without a drive gets `HOMEDRIVE`'s, because a folder path is
+//! always a full one. So FOLDERID_LocalAppDataLow - where a Unity player
+//! writes `Player.log`, its settings and Application.persistentDataPath
+//! (`<company>\<product>` below it) - is `C:\AppData\LocalLow`.
 //!
 //! Why not `C:\Users\muninn` like a real profile: drive C: is the union
 //! of Muninn's own volumes and, when the machine has one, its Windows

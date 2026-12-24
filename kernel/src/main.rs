@@ -9395,6 +9395,32 @@ fn the_registry() {
                   else if wrong == 0 { "spaces, a NUL in the middle, an empty name and a high byte all came back" }
                   else { "something did not come back the way it went in" });
 
+    // The machine's name, kept once: the host name where Windows keeps
+    // it, and Windows' copy of the NetBIOS name made from it. Every name
+    // a program is given - GetComputerName, COMPUTERNAME, gethostname -
+    // is made from the first (APITEST.EXE checks those).
+    const TCPIP: &str = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters";
+    const NETBIOS: &str = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName";
+    let host = registry::get(TCPIP, "Hostname");
+    let netbios = registry::get(NETBIOS, "ComputerName");
+    let named = match (&host, &netbios) {
+        (Some((registry::REG_SZ, h)), Some((registry::REG_SZ, n))) => {
+            let h = h.split(|&b| b == 0).next().unwrap_or(&[]);
+            let n = n.split(|&b| b == 0).next().unwrap_or(&[]);
+            !h.is_empty() && h.len() <= 63
+                && h.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+                && n == &h[..h.len().min(15)].to_ascii_uppercase()[..]
+        }
+        _ => false,
+    };
+    if let Some((_, h)) = &host {
+        serial_println!("  the machine is called {:?}", core::str::from_utf8(h).unwrap_or("?").trim_end_matches('\0'));
+    }
+    check::record("the machine's name is kept in one place",
+                  named,
+                  if named { "a host name in Tcpip\\Parameters, and the NetBIOS copy is it in capitals, at most fifteen" }
+                  else { "the host name is missing, is not a host name, or the NetBIOS copy disagrees" });
+
     const PROGRAM: &str = "REGTEST.EXE";
     if crate::vfs::read(PROGRAM).is_none() {
         check::absent("a program uses the registry", "REGTEST.EXE is not on this disk");

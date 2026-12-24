@@ -53,6 +53,8 @@ mod threadpool;
 mod wanted_by_game;
 mod context;
 mod handles;
+mod machine;
+mod io_ex;
 use mem::heap_os;
 use mem::{heap_alloc, heap_free, HeapFree};
 use sync::*;
@@ -2985,15 +2987,16 @@ pub unsafe extern "win64" fn GetVersionExA(into: *mut OsVersionInfoA) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetSystemDirectoryA(into: *mut u8, size: u32) -> u32 {
+    // The root of C:, where the system libraries are (wanted_by_putty.rs).
+    let path = wanted_by_putty::SYSTEM_ROOT;
     unsafe {
-        let path = b"\\\0";
-        if into.is_null() || size < 2 {
-            return 2;
+        if into.is_null() || (size as usize) <= path.len() {
+            return path.len() as u32 + 1;
         }
-        into.write(path[0]);
-        into.add(1).write(0);
-        1
+        core::ptr::copy_nonoverlapping(path.as_ptr(), into, path.len());
+        into.add(path.len()).write(0);
     }
+    path.len() as u32
 }
 
 /// One drive, fixed, and it is the one everything is on.
@@ -4625,21 +4628,64 @@ fn describe_cxx(record: *const u8, out: &mut Text) {
         return;
     }
     let _ = out.write_str(core::str::from_utf8(&managed.buf[..managed.n]).unwrap_or("?"));
-    // System.String: its length at 16, its UTF-16 at 20.
-    let Some(message) = peek_u64(exception + 24) else { return };
-    let Some(length) = peek_i32(message + 16) else { return };
-    if message == 0 || length <= 0 || !can_read(message + 20, length as u64 * 2) {
+    if put_managed_string(peek_u64(exception + 24).unwrap_or(0), " \"", out) {
         return;
     }
-    let _ = out.write_str(" \"");
+    // No message of its own. Some exceptions make theirs from a field
+    // only when asked - FileNotFoundException from the file's name - and
+    // keep that field after Exception's own, which end at 0x90
+    // (`Il2CppException`, IL2CPP's object-internals.h). The first
+    // System.String among the next six words is that field:
+    // IOException's path, then FileNotFoundException's file name. Only
+    // something that really is a System.String - its class's name and
+    // namespace say so - is printed, so a word past a smaller exception's
+    // end is not taken for one.
+    let file = managed.buf[..managed.n].ends_with(b"FileNotFoundException");
+    for offset in (0x90..0xC0).step_by(8) {
+        let field = peek_u64(exception + offset).unwrap_or(0);
+        let label = if file { " file \"" } else { " (a string in its fields) \"" };
+        if put_managed_string(field, label, out) {
+            return;
+        }
+    }
+}
+
+/// Whether `object` is a System.String: its class's name and namespace,
+/// at 16 and 24 into the class, say so.
+fn is_managed_string(object: u64) -> bool {
+    if object == 0 {
+        return false;
+    }
+    let Some(class) = peek_u64(object) else { return false };
+    let (Some(name), Some(space)) = (peek_u64(class + 16), peek_u64(class + 24)) else { return false };
+    let mut a = Text { buf: [0; 300], n: 0 };
+    let mut b = Text { buf: [0; 300], n: 0 };
+    peek_name(name, &mut a, 16) && peek_name(space, &mut b, 16)
+        && &a.buf[..a.n] == b"String" && &b.buf[..b.n] == b"System"
+}
+
+/// Writes `opening`, the first hundred characters of a managed string and
+/// a closing quote, if `string` is one with something in it.
+/// System.String: its length at 16, its UTF-16 at 20.
+fn put_managed_string(string: u64, opening: &str, out: &mut Text) -> bool {
+    use core::fmt::Write;
+    if !is_managed_string(string) {
+        return false;
+    }
+    let Some(length) = peek_i32(string + 16) else { return false };
+    if length <= 0 || !can_read(string + 20, length as u64 * 2) {
+        return false;
+    }
+    let _ = out.write_str(opening);
     for i in 0..(length as u64).min(100) {
-        let u = unsafe { ((message + 20 + 2 * i) as *const u16).read_unaligned() };
+        let u = unsafe { ((string + 20 + 2 * i) as *const u16).read_unaligned() };
         let _ = out.write_char(char::from_u32(u as u32).filter(|c| !c.is_control()).unwrap_or('?'));
     }
     if length > 100 {
         let _ = out.write_str("...");
     }
     let _ = out.write_char('"');
+    true
 }
 
 /// Logs an exception on its way to the program's handlers, as a debugger

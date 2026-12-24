@@ -472,12 +472,20 @@ pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetTempPathA(room: u32, into: *mut u8) -> u32 {
-    unsafe { answer_narrow(b"\\", into, room) }
+    unsafe { answer_narrow(SYSTEM_ROOT, into, room) }
 }
+
+/// The root of drive C:, which is the Windows directory, the system
+/// directory and the temporary directory here - where Muninn's own system
+/// libraries are, and where a temporary file lands on a volume that can
+/// be written. Spelled with its drive, as Windows always spells these and
+/// as `GetCurrentDirectory` spells the root; a bare `\` made
+/// `GetSystemDirectory() + "\x.dll"` a UNC path.
+pub(crate) const SYSTEM_ROOT: &[u8] = b"C:\\";
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetWindowsDirectoryA(into: *mut u8, room: u32) -> u32 {
-    unsafe { answer_narrow(b"\\", into, room) }
+    unsafe { answer_narrow(SYSTEM_ROOT, into, room) }
 }
 
 // ---- finding files, wide --------------------------------------------
@@ -665,7 +673,7 @@ pub unsafe extern "win64" fn SizeofResource(_module: Handle, resource: Handle) -
 // Wide, because that is how PuTTY asks. A handful of entries with a
 // few defaults a program expects to find, settable and removable.
 
-const ENV_ENTRIES: usize = 16;
+const ENV_ENTRIES: usize = 48;
 const ENV_ENTRY: usize = 256;
 static mut ENV: [[u16; ENV_ENTRY]; ENV_ENTRIES] = [[0; ENV_ENTRY]; ENV_ENTRIES];
 static mut ENV_BLOCK: [u16; ENV_ENTRIES * ENV_ENTRY + 2] = [0; ENV_ENTRIES * ENV_ENTRY + 2];
@@ -685,20 +693,49 @@ unsafe fn put_env_ascii(i: usize, text: &[u8]) {
     }
 }
 
+/// The variables a Windows process starts with, saying what is true
+/// here and spelling every place the way the calls that name it do:
+/// with its drive, as `GetCurrentDirectory`, `GetTempPath`,
+/// `GetWindowsDirectory` and `GetSystemDirectory` do.
+///
+/// The user's profile is the root of drive C: (shell32's folders.rs says
+/// why), so `USERPROFILE` is `C:\`, `HOMEDRIVE` and `HOMEPATH` add up to
+/// it, and `LOCALAPPDATA` and `APPDATA` are the folders
+/// `SHGetKnownFolderPath` gives for FOLDERID_LocalAppData and
+/// FOLDERID_RoamingAppData - shell32 reads the profile from here, so the
+/// two cannot disagree. The temporary directory and the Windows and
+/// system directories are the root as well, where Muninn's own system
+/// libraries are. `COMPUTERNAME`, and `USERDOMAIN` on a machine in no
+/// domain, are the NetBIOS name, made from the one host name the
+/// registry keeps (machine.rs). USERNAME is the name advapi32's
+/// GetUserName gives: the one user there is.
 unsafe fn seed_env() {
     unsafe {
         if ENV_SEEDED.swap(1, Ordering::Relaxed) != 0 {
             return;
         }
-        // USERNAME is the name advapi32's GetUserName gives: the one
-        // user there is.
-        let defaults: [&[u8]; 9] = [
-            b"SystemRoot=\\", b"windir=\\", b"TEMP=\\", b"TMP=\\",
-            b"USERPROFILE=\\", b"HOMEDRIVE=C:", b"HOMEPATH=\\", b"PATH=\\",
+        let defaults: [&[u8]; 15] = [
+            b"SystemRoot=C:\\", b"windir=C:\\", b"SystemDrive=C:", b"TEMP=C:\\", b"TMP=C:\\",
+            b"USERPROFILE=C:\\", b"HOMEDRIVE=C:", b"HOMEPATH=\\", b"PATH=C:\\",
+            b"LOCALAPPDATA=C:\\AppData\\Local", b"APPDATA=C:\\AppData\\Roaming",
+            b"ProgramData=C:\\ProgramData", b"ALLUSERSPROFILE=C:\\ProgramData",
+            b"ProgramFiles=C:\\Program Files",
             b"USERNAME=muninn",
         ];
-        for (i, text) in defaults.iter().enumerate() {
+        let mut i = 0;
+        for text in defaults.iter() {
             put_env_ascii(i, text);
+            i += 1;
+        }
+        let mut name = [0u8; 64];
+        if let Some(n) = crate::machine::netbios_name(&mut name) {
+            for head in [&b"COMPUTERNAME="[..], &b"USERDOMAIN="[..]] {
+                let mut line = [0u8; 96];
+                line[..head.len()].copy_from_slice(head);
+                line[head.len()..head.len() + n].copy_from_slice(&name[..n]);
+                put_env_ascii(i, &line[..head.len() + n]);
+                i += 1;
+            }
         }
     }
 }

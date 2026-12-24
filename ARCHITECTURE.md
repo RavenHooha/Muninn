@@ -553,6 +553,10 @@ ordinals), `crypt32` (no store, and a chain is never reported trusted),
 `shcore` (96 dpi), `secur32` (a table with no packages) and `combase`
 (real HSTRINGs and apartments; no classes to activate). Each says what is
 true here, in its own comments. `DLLTEST.EXE` calls every function.
+XInput is there under all three names a game probes for -
+`xinput1_4`, `xinput1_3`, `xinput9_1_0`, each with Windows' export
+numbers, the guide-button calls by number only - and says what is true:
+no controller is connected.
 
 ### Names
 
@@ -576,6 +580,17 @@ own directory, the directory of a library loaded by full path,
 Windows' answer to a bad name was in doubt,
 `userland/pathtest` was run on Windows 11 and its answers are the ones
 given; `tools/pathcheck` tests the rules on the host as built.
+
+Every place the shim names is spelled with its drive, as Windows
+spells them: the current directory, `GetTempPath`, `GetWindowsDirectory`
+and `GetSystemDirectory` are all `C:\`. The user's profile is the root
+of C: too (`USERPROFILE=C:\`; shell32's `folders.rs` says why), so
+`LOCALAPPDATA`, `APPDATA` and the known folders are under `C:\AppData`,
+which no Windows partition has and so lands on Muninn's own writable
+volume. The machine's name is kept once, in the registry, as the DNS
+host name (`Tcpip\Parameters\Hostname`, `muninn`);
+`GetComputerName`, `COMPUTERNAME` and `gethostname` are made from it
+(`machine.rs`).
 
 ### Handles
 
@@ -761,7 +776,8 @@ its headline is how a gap survives.
   yet: times and attributes, moving a file between directories, filling
   a file mapping lazily, and handle numbers per process rather than one
   table for the machine.
-- **No registry, no `msvcp140`.**
+- **No `msvcp140`.** The registry is the kernel's (`registry.rs`): one
+  flat tree for the machine, written to the stick as `REGISTRY.DAT`.
 - **The shim's own frames are not described.** A walk from outside -
   a crash handler's - crosses them by the dispatcher's notes, or by
   scanning for a return address when there is no note, which recovers

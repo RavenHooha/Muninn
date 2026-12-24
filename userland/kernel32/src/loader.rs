@@ -36,6 +36,8 @@ pub(crate) fn teb() -> *mut u8 {
 /// Fields of the block, by offset, as the x64 layout has them and as
 /// kernel/src/user.rs fills them in.
 const TEB_LAST_ERROR: usize = 0x68;
+const TEB_CLIENT_PROCESS: u64 = 0x40;
+const TEB_CLIENT_THREAD: u64 = 0x48;
 const TEB_TLS_SLOTS: usize = 0x1480;
 const TEB_TLS_EXPANSION: usize = 0x1780;
 const TEB_FLS_DATA: usize = 0x17C8;
@@ -64,6 +66,15 @@ static LIVE: [AtomicU64; MAX_LIVE] = [const { AtomicU64::new(0) }; MAX_LIVE];
 use core::sync::atomic::AtomicU64;
 
 fn register_thread(block: u64) {
+    // The thread block's ClientId - the process and thread ids compiled
+    // code can read through GS without a call. The kernel lays the block
+    // out before either number means anything here (the process's id is
+    // its first thread's, see `GetCurrentProcessId`), so the thread
+    // fills them in itself, before any of its own code runs.
+    unsafe {
+        ((block + TEB_CLIENT_PROCESS) as *mut u64).write_volatile(GetCurrentProcessId() as u64);
+        ((block + TEB_CLIENT_THREAD) as *mut u64).write_volatile(GetCurrentThreadId() as u64);
+    }
     for entry in LIVE.iter() {
         if entry
             .compare_exchange(0, block, Ordering::AcqRel, Ordering::Relaxed)
@@ -83,6 +94,11 @@ fn unregister_thread(block: u64) {
             return;
         }
     }
+}
+
+/// The thread block of a live thread of this process, by its id.
+pub(crate) fn teb_of_thread(id: u32) -> Option<u64> {
+    live_threads().find(|&b| unsafe { ((b + TEB_CLIENT_THREAD) as *const u64).read_volatile() } == id as u64)
 }
 
 fn live_threads() -> impl Iterator<Item = u64> {

@@ -59,8 +59,21 @@ struct Queue {
     waiting: AtomicU32,
     /// The word the thread is asleep on in an alertable wait, 0 if none.
     napping_on: AtomicU64,
+    /// Places promised to I/O completion routines that have not been
+    /// queued yet (`reserve`): `ReadFileEx` makes sure its routine will
+    /// fit before it moves any bytes, because a read that has happened
+    /// cannot be taken back when the queue turns out to be full.
+    reserved: AtomicU32,
     items: [(AtomicU64, AtomicU64); DEPTH],
 }
+
+/// The top bit of a queued function marks an I/O completion routine
+/// (`LPOVERLAPPED_COMPLETION_ROUTINE`), whose argument is the
+/// OVERLAPPED. No user address has it set.
+const IO_ROUTINE: u64 = 1 << 63;
+
+/// `LPOVERLAPPED_COMPLETION_ROUTINE`.
+type IoRoutine = unsafe extern "win64" fn(u32, u32, usize);
 
 static TABLE: [Queue; QUEUES] = [const {
     Queue {
@@ -70,6 +83,7 @@ static TABLE: [Queue; QUEUES] = [const {
         tail: AtomicU32::new(0),
         waiting: AtomicU32::new(0),
         napping_on: AtomicU64::new(0),
+        reserved: AtomicU32::new(0),
         items: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; DEPTH],
     }
 }; QUEUES];
@@ -114,6 +128,7 @@ fn claim(id: u32) -> Option<&'static Queue> {
                 q.tail.store(0, Ordering::Relaxed);
                 q.waiting.store(0, Ordering::Release);
                 q.napping_on.store(0, Ordering::Relaxed);
+                q.reserved.store(0, Ordering::Relaxed);
                 unlock(q);
                 return Some(q);
             }
@@ -151,8 +166,21 @@ pub fn deliver() -> bool {
         q.waiting.fetch_sub(1, Ordering::AcqRel);
         unlock(q);
         // Outside the lock: the call may queue another.
-        let f: ApcFunction = unsafe { core::mem::transmute(function as usize) };
-        unsafe { f(argument as usize) };
+        if function & IO_ROUTINE != 0 {
+            // What kernel32's own adapter does on Windows: the status
+            // and count are read out of the OVERLAPPED now, when the
+            // routine runs, and the status is handed over as the Win32
+            // error it means.
+            let overlapped = argument as *const usize;
+            let (status, bytes) = unsafe {
+                (overlapped.read_volatile() as u32, overlapped.add(1).read_volatile() as u32)
+            };
+            let f: IoRoutine = unsafe { core::mem::transmute((function & !IO_ROUTINE) as usize) };
+            unsafe { f(crate::iocp::dos_error(status), bytes, argument as usize) };
+        } else {
+            let f: ApcFunction = unsafe { core::mem::transmute(function as usize) };
+            unsafe { f(argument as usize) };
+        }
         ran = true;
     }
 }
@@ -190,14 +218,23 @@ pub fn queue(id: u32, function: usize, argument: usize) -> bool {
     lock(q);
     let head = q.head.load(Ordering::Relaxed);
     let tail = q.tail.load(Ordering::Relaxed);
-    if tail.wrapping_sub(head) as usize >= DEPTH {
+    let promised = q.reserved.load(Ordering::Relaxed) as usize;
+    if tail.wrapping_sub(head) as usize + promised >= DEPTH {
         unlock(q);
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
     }
+    push(q, function as u64, argument as u64);
+    true
+}
+
+/// Puts a call in a queue whose lock the caller holds and which has
+/// room, then wakes the thread wherever it sleeps.
+fn push(q: &Queue, function: u64, argument: u64) {
+    let tail = q.tail.load(Ordering::Relaxed);
     let slot = &q.items[tail as usize % DEPTH];
-    slot.0.store(function as u64, Ordering::Relaxed);
-    slot.1.store(argument as u64, Ordering::Relaxed);
+    slot.0.store(function, Ordering::Relaxed);
+    slot.1.store(argument, Ordering::Relaxed);
     q.tail.store(tail.wrapping_add(1), Ordering::Relaxed);
     q.waiting.fetch_add(1, Ordering::SeqCst);
     unlock(q);
@@ -210,7 +247,52 @@ pub fn queue(id: u32, function: usize, argument: usize) -> bool {
             call(SYS_ADDRESS, 0, at, 0);
         }
     }
-    true
+}
+
+/// Promises the calling thread one place in its queue for an I/O
+/// completion routine, to be filled by `queue_io` or handed back by
+/// `unreserve`. False, with ERROR_NOT_ENOUGH_MEMORY set - one of the two
+/// errors Windows documents for "too many outstanding asynchronous I/O
+/// requests" - when the queue is full.
+pub fn reserve() -> bool {
+    let Some(q) = claim(GetCurrentThreadId()) else {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    };
+    lock(q);
+    let used = q.tail.load(Ordering::Relaxed).wrapping_sub(q.head.load(Ordering::Relaxed)) as usize;
+    let promised = q.reserved.load(Ordering::Relaxed) as usize;
+    let ok = used + promised < DEPTH;
+    if ok {
+        q.reserved.store(promised as u32 + 1, Ordering::Relaxed);
+    } else {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    unlock(q);
+    ok
+}
+
+/// Gives back a place `reserve` promised, for an operation that failed
+/// before it was started and so has no routine to run.
+pub fn unreserve() {
+    if let Some(q) = mine() {
+        lock(q);
+        let promised = q.reserved.load(Ordering::Relaxed);
+        q.reserved.store(promised.saturating_sub(1), Ordering::Relaxed);
+        unlock(q);
+    }
+}
+
+/// Queues an I/O completion routine to the calling thread, in the place
+/// `reserve` promised: `routine(error, bytes, overlapped)` with the two
+/// numbers read from the OVERLAPPED when it runs, at this thread's next
+/// alertable wait.
+pub fn queue_io(routine: usize, overlapped: usize) {
+    let Some(q) = mine() else { return };
+    lock(q);
+    let promised = q.reserved.load(Ordering::Relaxed);
+    q.reserved.store(promised.saturating_sub(1), Ordering::Relaxed);
+    push(q, routine as u64 | IO_ROUTINE, overlapped as u64);
 }
 
 const SYS_ADDRESS: u64 = 60;

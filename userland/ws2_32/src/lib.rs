@@ -668,13 +668,28 @@ pub unsafe extern "win64" fn getaddrinfo(
 #[unsafe(no_mangle)]
 pub extern "win64" fn freeaddrinfo(_info: *mut c_void) {}
 
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetComputerNameExA(kind: u32, into: *mut u8, size: *mut u32) -> i32;
+}
+
+/// The machine's DNS host name - the name `GetComputerNameEx`
+/// (ComputerNameDnsHostname) gives, from the one place the registry keeps
+/// it (kernel32's machine.rs). A buffer too small for it, NUL included,
+/// is WSAEFAULT, as Windows says.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn gethostname(name: *mut u8, length: i32) -> i32 {
-    if name.is_null() || length < 7 {
-        return failed(WSAEINVAL);
+    const COMPUTER_NAME_DNS_HOSTNAME: u32 = 1;
+    let mut ours = [0u8; 64];
+    let mut size = ours.len() as u32;
+    if unsafe { GetComputerNameExA(COMPUTER_NAME_DNS_HOSTNAME, ours.as_mut_ptr(), &mut size) } == 0 {
+        return failed(WSAENETDOWN);
     }
-    let ours = b"muninn\0";
-    unsafe { core::ptr::copy_nonoverlapping(ours.as_ptr(), name, ours.len()) };
+    let n = size as usize;
+    if name.is_null() || length < 0 || (length as usize) <= n {
+        return failed(WSAEFAULT);
+    }
+    unsafe { core::ptr::copy_nonoverlapping(ours.as_ptr(), name, n + 1) };
     0
 }
 

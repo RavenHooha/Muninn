@@ -298,6 +298,9 @@ fn build_programs(root: &Path) {
         ("combase.dll", "userland/combase"),
         ("dbghelp.dll", "userland/dbghelp"),
         ("psapi.dll", "userland/psapi"),
+        ("xinput1_4.dll", "userland/xinput1_4"),
+        ("xinput1_3.dll", "userland/xinput1_3"),
+        ("xinput9_1_0.dll", "userland/xinput9_1_0"),
 
         ("dlluser.exe", "userland/dlluser"),
         ("threads.exe", "userland/threads"),
@@ -476,6 +479,9 @@ fn report_artifacts(root: &Path) {
         ("COMBASE.DLL", root.join("userland/combase/target/x86_64-pc-windows-msvc/release/combase.dll")),
         ("DBGHELP.DLL", root.join("userland/dbghelp/target/x86_64-pc-windows-msvc/release/dbghelp.dll")),
         ("PSAPI.DLL", root.join("userland/psapi/target/x86_64-pc-windows-msvc/release/psapi.dll")),
+        ("XINPUT1_4.DLL", root.join("userland/xinput1_4/target/x86_64-pc-windows-msvc/release/xinput1_4.dll")),
+        ("XINPUT1_3.DLL", root.join("userland/xinput1_3/target/x86_64-pc-windows-msvc/release/xinput1_3.dll")),
+        ("XINPUT9_1_0.DLL", root.join("userland/xinput9_1_0/target/x86_64-pc-windows-msvc/release/xinput9_1_0.dll")),
 
         ("CRTTEST.EXE", root.join("userland/crttest/target/x86_64-pc-windows-msvc/release/crttest.exe")),
         ("DLLUSER.EXE", root.join("userland/dlluser/target/x86_64-pc-windows-msvc/release/dlluser.exe")),

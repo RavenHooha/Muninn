@@ -435,7 +435,7 @@ const K_APPEND: u32 = 4;
 const K_DELETE: u32 = 8;
 /// And its flags.
 const K_DELETE_ON_CLOSE: u32 = 1;
-const K_OVERLAPPED: u32 = 2;
+pub(crate) const K_OVERLAPPED: u32 = 2;
 const K_WRITE_THROUGH: u32 = 4;
 
 /// The Win32 error behind a refused file call: the kernel answers the
