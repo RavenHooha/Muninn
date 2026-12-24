@@ -1974,7 +1974,7 @@ pub unsafe extern "win64" fn CreateProcessA(
     command_line: *const u8,
     _process_attributes: *mut c_void,
     _thread_attributes: *mut c_void,
-    _inherit_handles: i32,
+    inherit_handles: i32,
     _flags: u32,
     _environment: *mut c_void,
     _directory: *const u8,
@@ -2015,11 +2015,11 @@ pub unsafe extern "win64" fn CreateProcessA(
             if flags.read_unaligned() & STARTF_USESTDHANDLES != 0 {
                 for (i, at) in [80usize, 88, 96].into_iter().enumerate() {
                     let h = ((startup as *const u8).add(at) as *const u64).read_unaligned();
-                    // Only a pipe travels. A file handle is this
-                    // process's and means nothing in the child, and
-                    // passing one would have the child read or write
-                    // whichever of its own files had that number.
-                    if (h as usize) & 0xFF00_0000 == PIPE_MARK {
+                    // A pipe travels. So does an open file when handles
+                    // are inherited: the kernel gives the child an entry
+                    // of its own at the same number, for the same open,
+                    // so the number means the same file there.
+                    if (h as usize) & 0xFF00_0000 == PIPE_MARK || (inherit_handles != 0 && is_file(h as Handle)) {
                         standard[i] = h;
                     }
                 }
