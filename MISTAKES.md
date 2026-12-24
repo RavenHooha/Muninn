@@ -3046,3 +3046,33 @@ by `swap_process` whenever the attachment changes. GSPIPE.EXE checks
 it with the layout made to sleep at that moment every run. The lesson:
 state derived from "what is attached now" has to be derived again when
 the attachment is handed back, not only at the next switch.
+
+## 2026-12-23 - inet_addr answered in host order
+
+`inet_addr` is documented to return the address in network order: its
+bytes in memory are the octets in the order they are written, so a
+program can store it straight into `sin_addr`. Ours built the value with
+`u32::from_be_bytes`, which is the host-order number - 127.0.0.1 came
+back as 01 00 00 7F in memory - and `getaddrinfo`, its only caller in
+the library, turned it round again with `to_be_bytes`, so the one path
+that was exercised came out right. A program calling `inet_addr` itself
+and connecting to the result would have reached 1.0.0.127. It shipped
+with the first sockets (2026-12-15) and was found when
+WSAAsyncGetHostByName, the second caller, laid out a HOSTENT with the
+octets reversed and APITEST compared it with the address it was given.
+Two wrongs that cancel along the tested path are still two wrongs; an
+API that returns a value a program uses directly needs a check of the
+value, not only of something built from it.
+
+## 2026-12-23 - every locale name was en-US
+
+`LocaleNameToLCID` returned 0x0409 for any name at all, "fr-FR" and
+"no-such-locale" included, and `GetDateFormatW` and `GetTimeFormatW`
+ignored the LCID they were given, along with a date that did not exist
+and flags that contradicted each other. A runtime that asks "is this
+locale here?" by converting a name and checking for zero was told yes
+for everything, and then formatted French dates in American. Found
+while adding the `Ex` forms Unity looks up: the new functions refuse a
+locale this system has no data for, and the old ones now share their
+engine (nls.rs) and refuse the same way. An answer that cannot be wrong
+because it ignores the question is wrong for every question but one.

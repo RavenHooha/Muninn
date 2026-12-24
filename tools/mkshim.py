@@ -158,6 +158,27 @@ WANTED = [
     # finding (the hardware boot of 2026-12-22).
     "GetHandleInformation", "GetSystemTimePreciseAsFileTime",
     "SetThreadDescription", "GetThreadDescription",
+    # The locale by name and dates as text (nls.rs), the application
+    # model (appmodel.rs), and Winsock's asynchronous replies - what
+    # Unity's runtime looked up and did not find, 2026-12-23.
+    "GetDateFormatEx", "GetTimeFormatEx", "EnumSystemLocalesEx", "IsValidLocaleName",
+    "LCIDToLocaleName", "GetSystemDefaultLocaleName", "ResolveLocaleName", "GetNLSVersionEx",
+    "GetCurrentPackageFullName", "GetCurrentPackageFamilyName", "GetCurrentPackagePath",
+    "GetCurrentPackageId", "GetCurrentPackageInfo", "GetCurrentApplicationUserModelId",
+    "GetPackageFullName", "GetPackageFamilyName", "GetApplicationUserModelId",
+    "GetPackageFullNameFromToken", "GetPackageFamilyNameFromToken",
+    "GetApplicationUserModelIdFromToken", "AppPolicyGetLifecycleManagement",
+    "AppPolicyGetWindowingModel", "AppPolicyGetMediaFoundationCodecLoading",
+    "AppPolicyGetClrCompat", "AppPolicyGetThreadInitializationType",
+    "AppPolicyGetShowDeveloperDiagnostic", "AppPolicyGetProcessTerminationMethod",
+    "AppPolicyGetCreateFileAccess", "VerifyPackageFullName", "VerifyPackageFamilyName",
+    "VerifyApplicationUserModelId", "VerifyPackageRelativeApplicationId",
+    "PackageFamilyNameFromFullName", "PackageNameAndPublisherIdFromFamilyName",
+    "FormatApplicationUserModelId", "ParseApplicationUserModelId", "GetPackagePathByFullName",
+    "GetStagedPackagePathByFullName", "OpenPackageInfoByFullName",
+    "OpenPackageInfoByFullNameForUser", "ClosePackageInfo", "GetPackagesByPackageFamily",
+    "FindPackagesByPackageFamily",
+    "muninn_net_reply", "muninn_net_cancel",
     # The wide file calls a Unity player makes (files.rs), 2026-12-23.
     "GetFileAttributesW", "GetFileAttributesExW", "RemoveDirectoryW",
     "MoveFileExW", "MoveFileW",

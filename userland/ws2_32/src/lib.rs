@@ -17,6 +17,7 @@
 use core::ffi::c_void;
 
 mod textaddr;
+mod database;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -446,7 +447,10 @@ pub unsafe extern "win64" fn inet_addr(text: *const u8) -> u32 {
     if which != 3 {
         return u32::MAX;
     }
-    u32::from_be_bytes([parts[0] as u8, parts[1] as u8, parts[2] as u8, parts[3] as u8])
+    // Network order is the order of the bytes in memory, first octet
+    // first - so the value is built from them in the machine's own order,
+    // and a program storing it in `sin_addr` gets 127.0.0.1 as 7F 00 00 01.
+    u32::from_ne_bytes([parts[0] as u8, parts[1] as u8, parts[2] as u8, parts[3] as u8])
 }
 
 // ---- names ------------------------------------------------------------
@@ -553,7 +557,7 @@ pub unsafe extern "win64" fn getaddrinfo(
         // should not need a resolver to use it.
         let literal = unsafe { inet_addr(node) };
         if literal != u32::MAX {
-            found = literal.to_be_bytes();
+            found = literal.to_ne_bytes();
         } else {
             let mut length = 0usize;
             while unsafe { *node.add(length) } != 0 && length < 254 {

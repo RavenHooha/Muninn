@@ -43,6 +43,8 @@ mod wanted_by_dxvk;
 mod winpath;
 mod files;
 mod wanted_by_unity;
+mod nls;
+mod appmodel;
 mod heap;
 mod mem;
 use mem::heap_os;
