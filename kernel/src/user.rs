@@ -1200,6 +1200,21 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
         core::sync::atomic::Ordering::Release,
     );
 
+    // The core given away here, once, when the suite asks: the new
+    // process attached to this thread and its tables loaded, but no
+    // thread block made for it yet - where reading the image off a disk
+    // gives the core away on its own, and the switch that used to leave
+    // the kernel's own GS base parked for a program that called
+    // CreateProcess.
+    if LAYOUT_GIVES_WAY.swap(false, core::sync::atomic::Ordering::AcqRel)
+        && crate::thread::can_wait()
+    {
+        crate::thread::arm(crate::thread::Wait::Until(
+            crate::time::cycles() + crate::time::ms(2).max(1)));
+        crate::thread::sleep();
+        LAYOUT_GAVE_WAY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
     // Every page the process can see, before it can see any of it.
     //
     // The frame allocator hands out whatever was last in a frame, and
@@ -1552,6 +1567,16 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     Some(process as u64)
 }
 
+/// Set by the suite to have the next `prepare_pe` give up the core
+/// partway, where a disk read or a held lock sometimes makes it give it
+/// up anyway - so that what follows such a switch is checked every run
+/// rather than on the runs that happen to hit it. Cleared by the layout
+/// that obeys it; `LAYOUT_GAVE_WAY` counts the times one did.
+pub static LAYOUT_GIVES_WAY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+pub static LAYOUT_GAVE_WAY: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// Runs a program that has already been laid out.
 ///
 /// Nothing here needs the frame allocator or the image, which is what
@@ -1689,17 +1714,9 @@ pub unsafe fn borrow_space<T>(process: *mut crate::process::Process, f: impl FnO
     unsafe {
         AddressSpace::restore(before);
         crate::process::become_current(was_current);
+        // Which also parks this thread's own GS base again: a switch in
+        // the middle parked the borrowed program's.
         crate::thread::swap_process(was_attached);
-        if was_attached.is_null() {
-            // A switch in the middle would have parked the program's
-            // thread block here, as `install` does for any thread with
-            // a process. Harmless while this thread stays in the
-            // kernel, and tidied anyway: a stale block in this register
-            // is how an earlier bug read.
-            x86_64::registers::model_specific::KernelGsBase::write(
-                VirtAddr::new(crate::percpu::block_address()),
-            );
-        }
     }
     answer
 }
@@ -1769,7 +1786,8 @@ pub unsafe fn release(
     crate::gpu::close_all(process.id);
     crate::window::close_all(process.id);
     crate::socket::close_all(process.id);
-    for handle in crate::process::pipe_handles(&process.descriptors.lock()) {
+    let standard = [process.std_in, process.std_out, process.std_err];
+    for handle in crate::process::pipes_held(&process.descriptors.lock(), &standard) {
         if let Some(h) = crate::syscall::pipe_slot(handle) {
             crate::pipe::close_handle(h);
         }
@@ -3443,7 +3461,7 @@ unsafe fn spawn_process_on(
     // here - unlike Windows, where the same number in a child is a
     // different entry in that process's own table - so inheriting is
     // counting, not copying.
-    for handle in crate::process::pipe_handles(&descriptors) {
+    for handle in crate::process::pipes_held(&descriptors, &standard) {
         if let Some(h) = crate::syscall::pipe_slot(handle) {
             crate::pipe::inherit(h);
         }

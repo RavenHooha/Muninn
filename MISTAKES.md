@@ -3013,3 +3013,36 @@ at 60 and 80, 88, 96 - the layout GetStartupInfoW in the same file
 already wrote. No program in the repository passes a STARTUPINFO, so
 no test could see it; a third-party program that hands its child pipes
 through it got none. Found by the agent filling in Unity's imports.
+
+## 2026-12-23 - a borrowed thread parked the borrowed process's GS
+
+A program's `CreateProcess` lays the child out on the program's own
+thread: `prepare_pe` attaches the child to that thread with
+`swap_process`, writes into its address space, and swaps the program
+back at the end. `install` parks a GS base in KERNEL_GS_BASE on every
+switch, chosen from whatever process the thread has attached at that
+moment - and with the child attached and no thread block made for it
+yet, it parked nothing, leaving the block of the kernel thread that ran
+before: this core's own. `swap_process` put the program back as the
+thread's process but not its block, so when the layout had slept (a
+disk read, a held lock) and nothing switched again before the call
+returned, `swapgs` handed ring 3 the kernel's block as GS. The next
+`gs:[0x30]` faulted touching kernel heap, and so did the program's
+exception dispatcher, which reads the same field - "the handler itself
+faulted 4 deep", in kernel32's `in_flight_push`, nearest name
+`WriteFile`. The shell pipeline and the large-file check died this way
+the day `CreateProcessA` started passing STARTUPINFO's handles, which
+changed nothing about GS; what it changed (not confirmed) is that the
+child no longer wrote to the console, so the parent no longer met it on
+the serial lock after the layout - a switch that had been parking the
+right block back by accident. The fault report pointed at the child,
+the pipe and the new memory manager, and the audit that found it was a
+check at each way back to ring 3 that the GS base about to go live is
+not a kernel address: the first one to trip named the parent, leaving
+`SYS_RUN`. The block is now worked out in one place
+(`Thread::parked_block`), parked whatever it is - this core's block
+rather than nothing when there is no program block - and parked again
+by `swap_process` whenever the attachment changes. GSPIPE.EXE checks
+it with the layout made to sleep at that moment every run. The lesson:
+state derived from "what is attached now" has to be derived again when
+the attachment is handed back, not only at the next switch.

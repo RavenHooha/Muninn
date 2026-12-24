@@ -4719,6 +4719,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     shared_memory();
     pipes();
     shell_pipeline();
+    gs_after_starting_a_child();
     modern_imports();
     locks_and_waits();
     a_program_that_stops_answering();
@@ -6249,6 +6250,69 @@ fn pipes() {
             serial_println!("  it exited with {}", other);
             check::record("a pipe carries bytes between processes", false,
                           "the bytes did not arrive");
+        }
+    }
+}
+
+/// A program's GS base, still its own after it starts a child.
+///
+/// GSPIPE.EXE starts a copy of itself with a pipe as the copy's standard
+/// output; the copy pushes sixty-four kilobytes through the four-kilobyte
+/// pipe, waiting in the kernel for the parent to drain it each time, and
+/// both read their thread block through GS after every call that can
+/// give up the core. The layout of the copy is made to give up the core
+/// (`user::LAYOUT_GIVES_WAY`) at the moment the copy is attached to the
+/// parent's thread with no thread block of its own yet.
+///
+/// That switch parked this core's block where the parent's GS base
+/// belonged, and nothing put the parent's back when the borrow ended:
+/// CreateProcess returned to ring 3 with GS pointing at kernel memory and
+/// the program's next `gs:[0x30]` faulted - which is how a shell pipeline
+/// died once its children were really handed the pipe (2026-12-23). It
+/// happened then only when a disk read or a held lock made the layout
+/// sleep, which is why the core is given away on purpose here.
+fn gs_after_starting_a_child() {
+    serial_println!("");
+    serial_println!("  ---- GS after starting a child ----");
+
+    const NAME: &str = "GS stays a program's own across starting a child";
+    const PROGRAM: &str = "GSPIPE.EXE";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "GSPIPE.EXE is not on this disk");
+        return;
+    }
+
+    let gave_way = user::LAYOUT_GAVE_WAY.load(core::sync::atomic::Ordering::Relaxed);
+    // Not yet: the parent's own layout is not the one being tested. Set
+    // once the parent is running, so it is the child's layout - on the
+    // parent's thread, inside its CreateProcess - that obeys it.
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    user::LAYOUT_GIVES_WAY.store(true, core::sync::atomic::Ordering::Release);
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 20_000 {
+            user::LAYOUT_GIVES_WAY.store(false, core::sync::atomic::Ordering::Release);
+            check::record(NAME, false, "it did not finish within twenty seconds");
+            return;
+        }
+    }
+    // In case the program never got as far as starting its child.
+    user::LAYOUT_GIVES_WAY.store(false, core::sync::atomic::Ordering::Release);
+    let obeyed = user::LAYOUT_GAVE_WAY.load(core::sync::atomic::Ordering::Relaxed) > gave_way;
+
+    match thread::status(slot) {
+        7 if obeyed => check::record(NAME, true,
+            "a child laid out across a switch, a full pipe both ways, GS right throughout"),
+        7 => check::record(NAME, false,
+            "it passed, but the layout never gave up the core - the case was not reached"),
+        other => {
+            serial_println!("  it exited with {}", other);
+            check::record(NAME, false,
+                "a program's GS base was not its own thread block after starting a child");
         }
     }
 }

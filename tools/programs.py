@@ -73,6 +73,10 @@ PROGRAMS = [
     # And one that writes down a pipe in one process and reads it in
     # another.
     ("pipetest", "x86_64-pc-windows-msvc", "pipetest.exe", "PIPETEST.EXE"),
+    # And one whose parent starts a copy of itself with a pipe as the
+    # copy's standard output, and both check that GS still names their
+    # own thread block after every call that can give up the core.
+    ("gspipe", "x86_64-pc-windows-msvc", "gspipe.exe", "GSPIPE.EXE"),
     # And one that asks for its C runtime the way a binary built in the
     # last decade does - from ucrtbase and the api-ms-win-crt-* pieces
     # rather than from msvcrt by name.
