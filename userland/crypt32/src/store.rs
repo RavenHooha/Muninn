@@ -202,6 +202,13 @@ pub unsafe fn context(public: *const c_void) -> Option<&'static Ctx> {
     Some(unsafe { &*ctx })
 }
 
+/// Makes a context the root store keeps for the life of the process
+/// permanent: a caller that frees an element of a chain once too often
+/// - a common bug - must not free a root every later chain is built on.
+pub fn pin(ctx: *mut Ctx) {
+    unsafe { (*ctx).refs.store(usize::MAX / 2, Ordering::Release) };
+}
+
 pub fn add_ref(ctx: *const Ctx) -> *mut Ctx {
     unsafe { (*ctx).refs.fetch_add(1, Ordering::AcqRel) };
     ctx as *mut Ctx
@@ -227,6 +234,9 @@ pub struct Store {
     magic: u64,
     /// One for the open handle, one for each context that names it.
     refs: AtomicUsize,
+    /// Its handle has been closed; a second close is refused rather than
+    /// taking a reference the handle no longer holds.
+    closed: core::sync::atomic::AtomicBool,
     pub read_only: bool,
     pub certs: Lock<Vec<*mut Ctx>>,
 }
@@ -238,6 +248,7 @@ pub fn new_store(read_only: bool) -> *mut Store {
     Box::into_raw(Box::new(Store {
         magic: STORE_MAGIC,
         refs: AtomicUsize::new(1),
+        closed: core::sync::atomic::AtomicBool::new(false),
         read_only,
         certs: Lock::new(Vec::new()),
     }))
@@ -287,13 +298,17 @@ pub fn remove(store: &Store, ctx: *mut Ctx) {
 
 /// Closes the handle: the store drops its references on its contexts
 /// and the handle's reference on itself.
-pub fn close(store: &Store) {
+pub fn close(store: &Store) -> bool {
+    if store.closed.swap(true, Ordering::AcqRel) {
+        return false;
+    }
     let s = store as *const Store as *mut Store;
     let contexts: Vec<*mut Ctx> = core::mem::take(&mut *store.certs.lock());
     for ctx in contexts {
         release(ctx);
     }
     release_store(s);
+    true
 }
 
 /// The contexts in a store, each with a reference taken for the caller.

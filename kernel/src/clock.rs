@@ -196,6 +196,16 @@ pub fn start() {
     }
 }
 
+/// What `SYS_WALLCLOCK` hands a program: 0, the clock at boot (seconds
+/// since 1970, 0 for none); 1, the cycle counter when it was read.
+pub fn at_boot(which: u64) -> u64 {
+    match which {
+        0 => AT_BOOT.load(Ordering::SeqCst),
+        1 => CYCLES_AT_BOOT.load(Ordering::SeqCst),
+        _ => 0,
+    }
+}
+
 /// Seconds since 1970, or None if the clock could not be read at boot.
 pub fn now() -> Option<u64> {
     let base = AT_BOOT.load(Ordering::SeqCst);

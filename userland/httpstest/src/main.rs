@@ -219,7 +219,7 @@ certificates!(
     "sha1", "weak_key", "critical", "bad_signature", "not_ca", "under_not_ca", "deep_intermediate", "deep_leaf",
     "constrained", "constrained_ok", "constrained_bad", "refused_intermediate", "under_refused", "listed",
     "stored_intermediate", "under_stored", "client_root", "under_client_root", "dated_root", "under_dated_new",
-    "under_dated_old", "untrusted_root", "untrusted",
+    "under_dated_old", "untrusted_root", "untrusted", "forged_root", "sha1_forged",
 );
 
 const X509_ASN_ENCODING: u32 = 1;
@@ -489,6 +489,27 @@ fn the_chains() {
             None => {
                 check(false, &format!("{}: crypt32 would not take the chain", case.what));
             }
+        }
+    }
+    // A forgeable signature is never verified, so no flag makes it good:
+    // not even CERT_CHAIN_POLICY_IGNORE_WEAK_SIGNATURE_FLAG.
+    {
+        let store = memory_store();
+        let leaf = add(store, der("sha1_forged"), ADD_ALWAYS).unwrap_or(core::ptr::null());
+        add(store, der("intermediate"), ADD_ALWAYS);
+        let list = [USAGES[0].as_ptr(), USAGES[1].as_ptr(), USAGES[2].as_ptr()];
+        let para = chain_para(&list);
+        let mut context: *const c_void = core::ptr::null();
+        unsafe {
+            CertGetCertificateChain(core::ptr::null_mut(), leaf, core::ptr::null(), store, &para, 0,
+                                    core::ptr::null_mut(), &mut context);
+            check(!context.is_null() && policy(context, POLICY_SSL, 0x0800_0000, Some("sha1.muninn.test"), 0) == 0x8009_6004,
+                  "a rubbish SHA-1 signature, with the flag that ignores weak signatures: still refused");
+            if !context.is_null() {
+                CertFreeCertificateChain(context);
+            }
+            CertFreeCertificateContext(leaf);
+            CertCloseStore(store, 0);
         }
     }
     // Revocation, which nothing here can check: asked for, it is

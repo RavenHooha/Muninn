@@ -9,10 +9,12 @@
 //! Refused, and why:
 //!
 //! - SHA-1, MD5 and MD2 signatures: forgeable (SHA-1 collisions since
-//!   2017; MD5 was used to forge an authority in 2008). Reported weak,
-//!   which the chain engine turns into CERT_TRUST_HAS_WEAK_SIGNATURE,
-//!   as Windows does for them.
-//! - RSA keys under 2048 bits: weak, likewise. The CA/Browser Forum has
+//!   2017; MD5 was used to forge an authority in 2008). Not computed,
+//!   so not verified: IS_NOT_SIGNATURE_VALID with HAS_WEAK_SIGNATURE,
+//!   which no caller flag overrides. Stricter than Windows, which still
+//!   accepts them under a root outside Microsoft's program.
+//! - RSA keys under 2048 bits: verified, and reported weak
+//!   (HAS_WEAK_SIGNATURE) when good. The CA/Browser Forum has
 //!   required 2048 since 2014.
 //! - RSA keys over 4096 bits: unsupported (the arithmetic stops there),
 //!   so a signature by one does not verify.
@@ -29,8 +31,16 @@ pub enum Signed {
     Good,
     /// Did not verify.
     Bad,
-    /// Made with something forgeable: refused whatever the arithmetic says.
+    /// Verified, but with a key too small to be trusted: the signature
+    /// is good and the key is weak. Reported HAS_WEAK_SIGNATURE.
     Weak,
+    /// Over a forgeable hash (SHA-1, MD5, MD2), which is not computed
+    /// here: never verified, so never believed. Reported
+    /// IS_NOT_SIGNATURE_VALID and HAS_WEAK_SIGNATURE, and no caller flag
+    /// makes it good. (It used to be Weak alone, which the
+    /// IGNORE_WEAK_SIGNATURE flag let through unverified - found by the
+    /// review.)
+    Forgeable,
     /// An algorithm or key this cannot check.
     Unsupported,
 }
@@ -57,7 +67,7 @@ fn scheme(cert: &Cert) -> Result<Scheme, Signed> {
     let oid = cert.bytes(cert.signature_algorithm);
     let parameters = cert.signature_parameters.map(|p| cert.bytes(p));
     if weak_algorithm(oid) {
-        return Err(Signed::Weak);
+        return Err(Signed::Forgeable);
     }
     // PKCS#1 v1.5 names NULL parameters; RFC 4055 lets them be absent.
     let null_or_none = parameters.is_none() || parameters == Some(&[asn1::NULL, 0][..]);
@@ -121,9 +131,9 @@ fn pss(parameters: &[u8]) -> Result<Scheme, Signed> {
             None
         }
     };
-    let Some(hash_field) = fields.maybe(0xA0) else { return Err(Signed::Weak) };
+    let Some(hash_field) = fields.maybe(0xA0) else { return Err(Signed::Forgeable) };
     let hash = hash_oid(hash_field).ok_or(Signed::Unsupported)?;
-    let Some(mgf_field) = fields.maybe(0xA1) else { return Err(Signed::Weak) };
+    let Some(mgf_field) = fields.maybe(0xA1) else { return Err(Signed::Forgeable) };
     {
         let mut r = Reader::new(mgf_field);
         let mut mgf = r.sequence().ok_or(Signed::Unsupported)?;
@@ -196,14 +206,18 @@ pub fn signed_by(child: &Cert, issuer: &Cert) -> Signed {
     let tbs = child.bytes(child.tbs);
     let signature = child.bytes(child.signature);
     match (issuer.key, scheme) {
-        (Key::Rsa, Scheme::Pkcs1(_)) | (Key::Rsa, Scheme::Pss(_, _)) if weak_key(issuer) => Signed::Weak,
+        // An RSA key under 2048 bits: the arithmetic is still done, and
+        // a signature that verifies is reported weak, one that does not,
+        // bad. (Under 1024 bits the key does not load: unsupported.)
         (Key::Rsa, Scheme::Pkcs1(hash)) => {
             let Some(key) = rsa_key(issuer) else { return Signed::Unsupported };
-            if crate::rsa::verify_pkcs1(&key, hash, &[tbs], signature) { Signed::Good } else { Signed::Bad }
+            let good = crate::rsa::verify_pkcs1(&key, hash, &[tbs], signature);
+            if !good { Signed::Bad } else if weak_key(issuer) { Signed::Weak } else { Signed::Good }
         }
         (Key::Rsa, Scheme::Pss(hash, salt)) => {
             let Some(key) = rsa_key(issuer) else { return Signed::Unsupported };
-            if crate::rsa::verify_pss(&key, hash, &[tbs], signature, salt) { Signed::Good } else { Signed::Bad }
+            let good = crate::rsa::verify_pss(&key, hash, &[tbs], signature, salt);
+            if !good { Signed::Bad } else if weak_key(issuer) { Signed::Weak } else { Signed::Good }
         }
         (Key::P256, Scheme::Ecdsa(hash)) | (Key::P384, Scheme::Ecdsa(hash)) => {
             let curve = if issuer.key == Key::P256 { crate::ecdsa::Curve::P256 } else { crate::ecdsa::Curve::P384 };

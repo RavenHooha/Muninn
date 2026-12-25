@@ -215,11 +215,8 @@ pub unsafe extern "system" fn CertCloseStore(handle: *mut c_void, _flags: u32) -
         return 1;
     }
     match unsafe { store::store(handle) } {
-        Some(s) => {
-            store::close(s);
-            1
-        }
-        None => fail(E_INVALIDARG, 0),
+        Some(s) if store::close(s) => 1,
+        _ => fail(E_INVALIDARG, 0),
     }
 }
 
@@ -530,10 +527,12 @@ pub unsafe extern "system" fn CertGetCertificateChain(
         request.match_or = read_u32(8) == 1;
         let count = read_u32(16) as usize;
         let list = read_ptr(24) as *const *const u8;
-        if count > 0 && list.is_null() {
+        // More purposes than this is not a real request; refusing it is
+        // better than checking some of them.
+        if (count > 0 && list.is_null()) || count > 64 {
             return fail(E_INVALIDARG, 0);
         }
-        for i in 0..count.min(64) {
+        for i in 0..count {
             let text = unsafe { list.add(i).read_unaligned() };
             let oid = if text.is_null() { None } else { cert::oid_body(&unsafe { ascii_lower(text, 128) }) };
             // An identifier that is not an OID can match nothing.
@@ -627,15 +626,13 @@ unsafe fn write_status(status: *mut PolicyStatus, error: u32, chain: i32, elemen
     if status.is_null() {
         return;
     }
-    let size = unsafe { (&raw const (*status).size).read_unaligned() };
-    if size >= 8 {
-        unsafe { (&raw mut (*status).error).write_unaligned(error) };
-    }
-    if size >= 16 {
-        unsafe {
-            (&raw mut (*status).chain_index).write_unaligned(chain);
-            (&raw mut (*status).element_index).write_unaligned(element);
-        }
+    // Written whatever cbSize says: the structure is never shorter than
+    // these three fields, and a caller who forgot to set its size and
+    // reads only dwError must see the verdict, not the zero it left.
+    unsafe {
+        (&raw mut (*status).error).write_unaligned(error);
+        (&raw mut (*status).chain_index).write_unaligned(chain);
+        (&raw mut (*status).element_index).write_unaligned(element);
     }
 }
 

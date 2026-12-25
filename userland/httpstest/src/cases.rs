@@ -81,6 +81,8 @@ pub const CASES: &[Case] = &[
     Case { what: "outside an authority's name constraint", chain: &["constrained_bad", "constrained"], host: "evil.muninn.test", error: CERT_E_CN_NO_MATCH, unity: U_UNKNOWN | U_CN_MISMATCH },
     Case { what: "under a refused intermediate", chain: &["under_refused", "refused_intermediate"], host: "refused.muninn.test", error: TRUST_E_EXPLICIT_DISTRUST, unity: U_NOT_TRUSTED | U_UNKNOWN },
     Case { what: "on Windows' list of refused certificates", chain: &["listed", "intermediate"], host: "listed.muninn.test", error: TRUST_E_EXPLICIT_DISTRUST, unity: U_NOT_TRUSTED | U_UNKNOWN },
+    Case { what: "a root's name and key, signed by someone else", chain: &["forged_root"], host: "victim.muninn.test", error: TRUST_E_CERT_SIGNATURE, unity: U_NOT_TRUSTED },
+    Case { what: "SHA-1, and a signature that is rubbish", chain: &["sha1_forged", "intermediate"], host: "sha1.muninn.test", error: TRUST_E_CERT_SIGNATURE, unity: U_NOT_TRUSTED },
     Case { what: "under a root trusted for clients only", chain: &["under_client_root"], host: "usage.muninn.test", error: CERT_E_WRONG_USAGE, unity: U_NOT_TRUSTED },
     Case { what: "issued after a root's cut-off date", chain: &["under_dated_new"], host: "dated.muninn.test", error: CRYPT_E_REVOKED, unity: U_NOT_TRUSTED | U_REVOKED },
 ];

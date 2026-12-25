@@ -302,7 +302,7 @@ pub fn check(constraints: &Constraints, subject: &[u8], alt_names: Option<&[u8]>
         if !permitted.is_empty() && !permitted.iter().any(|base| within(tag, value, base)) {
             result |= NOT_PERMITTED_NAME_CONSTRAINT;
         }
-        if constraints.excluded.iter().any(|(t, base)| *t == tag && within(tag, value, base)) {
+        if constraints.excluded.iter().any(|(t, base)| *t == tag && excluded(tag, value, base)) {
             result |= EXCLUDED_NAME_CONSTRAINT;
         }
     };
@@ -335,6 +335,57 @@ pub fn check(constraints: &Constraints, subject: &[u8], alt_names: Option<&[u8]>
         }
     }
     result
+}
+
+/// Whether a name is caught by an excluded subtree. Wider than `within`
+/// in the two places where a name can stand for others: a wildcard
+/// dNSName `*.p` is excluded if the subtree is `p` or under it, since it
+/// would cover names inside the subtree (found by the review); and a
+/// directory name is excluded if it matches after ignoring string types
+/// and ASCII case, so spelling an excluded name in a different string
+/// type does not slip past it. Permitted subtrees keep the strict
+/// comparison: for them, strict is what refuses.
+fn excluded(tag: u8, name: &[u8], base: &[u8]) -> bool {
+    if within(tag, name, base) {
+        return true;
+    }
+    match tag {
+        DNS => match name.strip_prefix(b"*.") {
+            Some(parent) => {
+                let base = base.strip_prefix(b".").unwrap_or(base);
+                !base.is_empty() && within(DNS, base, parent)
+            }
+            None => false,
+        },
+        DIRECTORY => {
+            let mut names = Reader::new(name);
+            let mut bases = Reader::new(base);
+            while !bases.done() {
+                match (bases.expect(asn1::SET), names.expect(asn1::SET)) {
+                    (Some(b), Some(n)) if loose_rdn(b) == loose_rdn(n) => {}
+                    _ => return false,
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// An RDN's attributes as (type, value lower-cased and trimmed), sorted,
+/// with the value's string type dropped.
+fn loose_rdn(rdn: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut attributes = Reader::new(rdn);
+    while let Some(attribute) = attributes.expect(asn1::SEQUENCE) {
+        let mut fields = Reader::new(attribute);
+        let oid = fields.expect(asn1::OID).unwrap_or(&[]).to_vec();
+        let value = fields.element().map(|v| v.body).unwrap_or(&[]);
+        let trimmed: Vec<u8> = value.trim_ascii().to_ascii_lowercase();
+        out.push((oid, trimmed));
+    }
+    out.sort();
+    out
 }
 
 /// emailAddress attributes (1.2.840.113549.1.9.1) in a Name.
@@ -456,6 +507,9 @@ pub fn agree() -> bool {
         return false;
     }
     if within(DNS, b"evilmuninn.test", b"muninn.test") || within(DNS, b"muninn.test", b".muninn.test") {
+        return false;
+    }
+    if !excluded(DNS, b"*.example.com", b"evil.example.com") || excluded(DNS, b"*.example.org", b"evil.example.com") {
         return false;
     }
     if !within(IP, &[10, 0, 2, 2], &[10, 0, 0, 0, 255, 0, 0, 0]) || within(IP, &[11, 0, 2, 2], &[10, 0, 0, 0, 255, 0, 0, 0]) {

@@ -619,6 +619,16 @@ def main():
     certs["under_dated_new"] = certificate("dated.muninn.test", leaf_key, N, ca["dated-root"], dns=("dated.muninn.test",))
     certs["under_dated_old"] = certificate("dated.muninn.test", leaf_key, N, ca["dated-root"], dns=("dated.muninn.test",),
                                            not_before=NOW - 40 * DAY)
+    # The review's two forgeries. A certificate with the test root's name
+    # and public key, signed by some other key, naming a victim: it must
+    # not be taken for the root. And a SHA-1 certificate whose signature
+    # is rubbish: never verified, it must fail even for a caller that
+    # says to ignore weak signatures.
+    certs["forged_root"] = certificate(R, root_key, R, other_key, dns=("victim.muninn.test",))
+    forged = bytearray(certs["sha1"])
+    for i in range(1, 200):
+        forged[-i] = (forged[-i] * 7 + 13) & 0xFF
+    certs["sha1_forged"] = bytes(forged)
     # A root nothing trusts.
     X = "Muninn Untrusted Root"
     certs["untrusted_root"] = certificate(X, ca["untrusted-root"], X, ca["untrusted-root"], ca=True, eku=(), not_before=NOW - 400 * DAY)

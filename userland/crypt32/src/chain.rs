@@ -236,12 +236,17 @@ pub fn build(leaf: *mut Ctx, extra: &[*mut Ctx], request: &Request) -> Built {
 }
 
 /// The trusted root this certificate is, if it is one: the same
-/// certificate, or the same name and key (a re-issued or cross-signed
-/// copy of a root is that root).
+/// certificate, byte for byte. Not "the same name and key": a
+/// certificate claiming a root's name and key is only that root's if
+/// the root's key signed it, and that is found by the search (the root
+/// is a candidate issuer by name, and its key must verify the
+/// signature) - matching on name and key alone would take any
+/// certificate an attacker wrote with a root's name and public key as
+/// the root itself, unsigned. Found by the review; MISTAKES.md.
 fn anchor_for(roots: &RootStore, cert: &Cert) -> Option<usize> {
     roots.anchors.iter().position(|a| {
         let c = unsafe { &(*a.ctx).cert };
-        c.thumbprint == cert.thumbprint || c.same_authority(cert)
+        c.thumbprint == cert.thumbprint && c.der == cert.der
     })
 }
 
@@ -330,7 +335,13 @@ impl Search<'_> {
         let mut failed: Option<Node> = None;
         for (_, index) in anchors {
             let ctx = self.roots.anchors[index].ctx;
-            if in_path(path, unsafe { &(*ctx).cert }) {
+            // A root ends the chain, so it cannot start a cycle: only the
+            // same certificate already in the path is skipped. (A
+            // certificate with a root's name and key is not the root; the
+            // root must still be tried as its issuer, so that a forged one
+            // fails on its signature.)
+            let c = unsafe { &(*ctx).cert };
+            if path.iter().any(|n| cert_of(n).thumbprint == c.thumbprint) {
                 continue;
             }
             let s = self.signed(top.ctx, ctx);
@@ -459,6 +470,7 @@ fn judge(
             match signed(path[i].ctx, path[i + 1].ctx) {
                 Signed::Good => {}
                 Signed::Weak => errors[i] |= WEAK_SIGNATURE,
+                Signed::Forgeable => errors[i] |= WEAK_SIGNATURE | NOT_SIGNATURE_VALID,
                 Signed::Bad | Signed::Unsupported => errors[i] |= NOT_SIGNATURE_VALID,
             }
             infos[i] |= INFO_HAS_NAME_MATCH_ISSUER;

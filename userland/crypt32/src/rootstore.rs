@@ -219,6 +219,7 @@ fn load() -> RootStore {
     for (key_path, which) in anchor_paths {
         for (cert, properties) in read_certificates(&mut hive, key_path, &mut unreadable) {
             let ctx = store::new_context(cert);
+            store::pin(ctx);
             match which {
                 0 => out.stores.root.push(store::add_ref(ctx)),
                 1 => out.stores.auth_root.push(store::add_ref(ctx)),
@@ -227,8 +228,8 @@ fn load() -> RootStore {
             out.anchors.push(Anchor {
                 ctx,
                 allowed: properties.purposes(9),
-                not_before: properties.date(126).map(|d| (d, properties.purposes(127))),
-                disallowed: properties.date(104).map(|d| (d, properties.purposes(122))),
+                not_before: properties.date(126).map(|d| (d, properties.denied(127))),
+                disallowed: properties.date(104).map(|d| (d, properties.denied(122))),
             });
             counts[which] += 1;
         }
@@ -241,6 +242,7 @@ fn load() -> RootStore {
     for key_path in ca_paths {
         for (cert, _) in read_certificates(&mut hive, key_path, &mut unreadable) {
             let ctx = store::new_context(cert);
+            store::pin(ctx);
             out.stores.ca.push(store::add_ref(ctx));
             out.intermediates.push(ctx);
             counts[3] += 1;
@@ -255,7 +257,9 @@ fn load() -> RootStore {
         for (cert, _) in read_certificates(&mut hive, key_path, &mut unreadable) {
             out.refused_thumbprints.push(cert.thumbprint);
             out.refused_keys.push((cert.subject_bytes().to_vec(), cert.spki_bytes().to_vec()));
-            out.stores.disallowed.push(store::new_context(cert));
+            let ctx = store::new_context(cert);
+            store::pin(ctx);
+            out.stores.disallowed.push(ctx);
             counts[4] += 1;
         }
     }
@@ -321,11 +325,16 @@ impl Properties {
     }
 
     /// A FILETIME property as seconds since 1970. A zero-length one
-    /// carries no date.
+    /// carries no date and restricts nothing; one that is there but too
+    /// short to read is taken as the earliest date, so a restriction that
+    /// cannot be read applies rather than vanishing.
     fn date(&self, id: u32) -> Option<u64> {
         let v = self.get(id)?;
-        if v.len() < 8 {
+        if v.is_empty() {
             return None;
+        }
+        if v.len() < 8 {
+            return Some(0);
         }
         let ft = u64::from_le_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]);
         Some(crate::sys::filetime_to_unix(ft))
@@ -337,6 +346,13 @@ impl Properties {
     fn purposes(&self, id: u32) -> Purposes {
         let v = self.get(id)?;
         Some(decode_purposes(v).unwrap_or_default())
+    }
+
+    /// The purposes a cut-off applies to (127, 122): absent is every
+    /// purpose, and so is one that does not decode - for a list of what
+    /// is taken away, "all of it" is the reading that fails closed.
+    fn denied(&self, id: u32) -> Purposes {
+        decode_purposes(self.get(id)?)
     }
 }
 
