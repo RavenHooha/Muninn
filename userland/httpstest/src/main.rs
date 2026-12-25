@@ -608,7 +608,12 @@ fn the_test_servers() {
     check(fetch("nope.muninn.test", HOST, GOOD) == Err("refused"), "the right server under the wrong name: refused before anything is sent");
     check(fetch("expired.muninn.test", HOST, EXPIRED) == Err("refused"), "an expired certificate: refused");
     check(fetch("untrusted.muninn.test", HOST, UNTRUSTED) == Err("refused"), "a root this machine does not trust: refused");
-    check(fetch("good.muninn.test", HOST, TAMPER) == Err("a record did not verify"),
+    let tampered = fetch("good.muninn.test", HOST, TAMPER);
+    match &tampered {
+        Err(why) => say(&format!("httpstest:      the changed record: {why}")),
+        Ok(page) => say(&format!("httpstest:      the changed record: none refused, {} byte(s) came back", page.len())),
+    }
+    check(tampered == Err("a record did not verify"),
           "a record changed in flight after the handshake: refused when read");
 }
 

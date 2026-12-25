@@ -106,7 +106,8 @@ def serve_tamper(port, target):
                 except OSError:
                     pass
 
-            threading.Thread(target=upstream, daemon=True).start()
+            reader = threading.Thread(target=upstream, daemon=True)
+            reader.start()
             pending = b""
             while True:
                 data = server.recv(65536)
@@ -126,6 +127,14 @@ def serve_tamper(port, target):
                         log("tamper: %s changed a byte of a %d-byte record" % (peer, len(r)))
                     out.append(r)
                 client.sendall(b"".join(out))
+            # The server is done. Finish the client's side gracefully - FIN
+            # after everything already sent - and let the reader see the
+            # client hang up before the socket goes. Closing it under a
+            # thread still reading it can reset the connection, and a reset
+            # may discard records still on their way to the guest - the
+            # changed one among them, which is the record this test is about.
+            client.shutdown(socket.SHUT_WR)
+            reader.join(10)
         except Exception as e:
             log("tamper: %s ended: %s" % (peer, e))
         finally:
