@@ -48,6 +48,33 @@ pub struct Compiled {
     /// layer from it (SET_RT_LAYER's GEOMETRY_SHADER_SELECTS_LAYER, as
     /// NVK sets it from NAK's writes_layer).
     pub writes_layer: bool,
+    /// The colour components a pixel shader writes, four bits a target
+    /// (red lowest), as its header's OMAP_TARGET: what a draw may write
+    /// at all, and whether target 1 holds a dual-source blend's second
+    /// colour (location 0 index 1). Zero for any other stage.
+    pub color_outputs: u32,
+}
+
+/// The colour targets a pixel shader can write (SPHV3_T2's OMAP_TARGET
+/// has eight; NVK_MAX_RTS).
+pub const MAX_COLOR_TARGETS: u32 = 8;
+
+/// The register a pixel shader leaves output word `key` (4 * target +
+/// component) in, `keys` being every word it writes: each target with
+/// any component written takes the next four registers, in target order,
+/// and a target with none takes none - NAK's copy_fs_outputs_nv ("even
+/// though the mask is per-component, the actual output space is
+/// per-output vec4s"), whose registers the hardware reads by OMAP_TARGET.
+/// Location 2 alone is R0..R3, not R8..R11.
+pub fn output_register(keys: &[u16], key: u16) -> u8 {
+    let target = key / 4;
+    let mut below = 0u16;
+    for t in 0..target {
+        if keys.iter().any(|k| k / 4 == t) {
+            below += 1;
+        }
+    }
+    (4 * below + key % 4) as u8
 }
 
 /// A compute shader's facts for the QMD: the workgroup size, the bytes
@@ -619,6 +646,25 @@ impl Lower<'_> {
             (spirv::STORAGE_INPUT, None, Some(loc)) => Ok(Place::Input {
                 addr: addr(loc), comps, flat: d.flat, linear: d.no_perspective,
             }),
+            // A pixel shader's colour: target `location + index`, as NAK
+            // places it (nak_fs_out_addr: NAK_FS_OUT_COLOR(location +
+            // dual_source_blend_index)) - so location 0's second colour,
+            // Index 1, is target 1's output, which the blend unit reads
+            // as SRC1. Eight targets; Index 1 at location 0 only, since
+            // one attachment takes a dual-source blend
+            // (maxFragmentDualSrcAttachments).
+            (spirv::STORAGE_OUTPUT, None, Some(loc)) if self.stage == Stage::Fragment => {
+                let index = d.index.unwrap_or(0);
+                if index > 1 || (index == 1 && loc != 0) {
+                    return Err(format!("a pixel shader output at location {loc} index {index} - the second \
+                                        colour of a dual-source blend is location 0 index 1"));
+                }
+                if loc + index >= MAX_COLOR_TARGETS {
+                    return Err(format!("a pixel shader output at location {loc} - {MAX_COLOR_TARGETS} colour \
+                                        targets"));
+                }
+                Ok(Place::Output { addr: addr(loc + index), comps })
+            }
             (spirv::STORAGE_OUTPUT, None, Some(loc)) => Ok(Place::Output { addr: addr(loc), comps }),
             _ => Err(format!("an interface variable (storage {storage}, builtin {:?}) not carried yet", d.builtin)),
         }
@@ -3854,7 +3900,8 @@ impl Lower<'_> {
                 self.ir.push(Ir::OutFinal { handle });
             }
             Stage::Fragment => {
-                let vals = self.outputs.iter().map(|(r, v)| (*r as u8, *v)).collect();
+                let keys: Vec<u16> = self.outputs.keys().copied().collect();
+                let vals = self.outputs.iter().map(|(k, v)| (output_register(&keys, *k), *v)).collect();
                 self.ir.push(Ir::Out { vals });
             }
             Stage::Compute => {}
@@ -5478,6 +5525,21 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         spirv::MODEL_GEOMETRY => Stage::Geometry,
         other => return Err(format!("execution model {other} is not compiled yet")),
     };
+    // Location 0 index 1 and location 1 are both target 1: a shader with
+    // both is refused rather than one of them silently lost.
+    if stage == Stage::Fragment {
+        let (mut second, mut one) = (false, false);
+        for (var, (_, storage)) in &m.variables {
+            let d = m.decor.get(var).copied().unwrap_or_default();
+            if *storage == spirv::STORAGE_OUTPUT && d.builtin.is_none() {
+                second |= d.location == Some(0) && d.index == Some(1);
+                one |= d.location == Some(1);
+            }
+        }
+        if second && one {
+            return Err("a pixel shader writing both location 1 and location 0 index 1 - one target".into());
+        }
+    }
     // A geometry shader's shape, checked before anything is lowered.
     let topology = if stage == Stage::Geometry {
         let g = m.geometry;
@@ -5629,6 +5691,7 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         registers,
         compute,
         writes_layer: matches!(stage, Stage::Vertex | Stage::Geometry) && l.output_written(LAYER),
+        color_outputs: if stage == Stage::Fragment { l.outputs.keys().fold(0, |m, k| m | 1 << k) } else { 0 },
     })
 }
 

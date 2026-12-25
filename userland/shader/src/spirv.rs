@@ -44,6 +44,9 @@ pub enum Type {
 pub struct Decor {
     pub location: Option<u32>,
     pub component: Option<u32>,
+    /// A pixel shader output's Index: 1 is the second colour of
+    /// location 0, the source of a dual-source blend's SRC1 factors.
+    pub index: Option<u32>,
     pub builtin: Option<u32>,
     pub flat: bool,
     pub no_perspective: bool,
@@ -250,6 +253,7 @@ const DECORATION_SPEC_ID: u32 = 1;
 const DECORATION_BUILTIN: u32 = 11;
 const DECORATION_LOCATION: u32 = 30;
 const DECORATION_COMPONENT: u32 = 31;
+const DECORATION_INDEX: u32 = 32;
 const DECORATION_FLAT: u32 = 14;
 const DECORATION_NO_PERSPECTIVE: u32 = 13;
 const DECORATION_BLOCK: u32 = 2;
@@ -278,6 +282,7 @@ fn apply(d: &mut Decor, kind: u32, value: Option<u32>) {
     match kind {
         DECORATION_LOCATION => d.location = value,
         DECORATION_COMPONENT => d.component = value,
+        DECORATION_INDEX => d.index = value,
         DECORATION_BUILTIN => d.builtin = value,
         DECORATION_FLAT => d.flat = true,
         DECORATION_NO_PERSPECTIVE => d.no_perspective = true,
