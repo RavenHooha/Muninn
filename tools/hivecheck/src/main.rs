@@ -13,6 +13,10 @@
 
 extern crate alloc;
 
+#[path = "../../../kernel/src/tzrule.rs"]
+#[allow(dead_code)]
+mod tzrule;
+
 #[path = "../../../userland/crypt32/src/hive.rs"]
 mod hive;
 

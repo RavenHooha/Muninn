@@ -26,6 +26,8 @@ pub mod bigint;
 pub mod cat;
 pub mod chains;
 pub mod clock;
+pub mod tzrule;
+pub mod timezone;
 
 /// The 4 MiB result with the cache shared, so the partitioned run has
 /// something real to be compared against.
@@ -529,6 +531,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         nvme::install(d);
     }
     let mounted = vfs::mount_all() + ports_again();
+    // The hardware clock, made UTC by the Windows volume's own zone.
+    timezone::settle();
     println!("");
     println!("  ---- volumes ----");
     if mounted == 0 {

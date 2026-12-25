@@ -306,9 +306,16 @@ static LOG: spin::Mutex<Option<alloc::string::String>> = spin::Mutex::new(None);
 /// LOG_CUT bytes after the first LOG_HEAD goes, replaced by a line that
 /// says how much went: the beginning (memory, paging, the firmware's
 /// bring-up) and the latest lines always survive.
-const LOG_LIMIT: usize = 1024 * 1024;
-const LOG_HEAD: usize = 256 * 1024;
-const LOG_CUT: usize = 256 * 1024;
+///
+/// A megabyte was not enough once the game ran: the driver writes every
+/// shader it compiles into the log (its SPIR-V and its code, for taking
+/// apart afterwards), the game compiles hundreds, and the boot of
+/// 2026-12-24 dropped its own middle - VKLAYER's results and the start of
+/// the game's run among it. Eight megabytes holds a long game run with
+/// room; a save writes it to the stick in well under a second.
+const LOG_LIMIT: usize = 8 * 1024 * 1024;
+const LOG_HEAD: usize = 2 * 1024 * 1024;
+const LOG_CUT: usize = 1024 * 1024;
 
 /// Bytes dropped from the middle so far.
 static LOG_DROPPED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

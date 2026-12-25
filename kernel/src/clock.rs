@@ -27,6 +27,9 @@ use x86_64::instructions::port::Port;
 
 /// Seconds since 1970, as the clock read at boot.
 static AT_BOOT: AtomicU64 = AtomicU64::new(0);
+/// The same reading before a zone was applied, and whether one has been.
+static AT_BOOT_RAW: AtomicU64 = AtomicU64::new(0);
+static SHIFTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The cycle count when that reading was taken.
 static CYCLES_AT_BOOT: AtomicU64 = AtomicU64::new(0);
 
@@ -193,6 +196,7 @@ pub fn start() {
     if let Some(now) = read() {
         CYCLES_AT_BOOT.store(crate::time::cycles(), Ordering::SeqCst);
         AT_BOOT.store(now, Ordering::SeqCst);
+        AT_BOOT_RAW.store(now, Ordering::SeqCst);
     }
 }
 
@@ -204,6 +208,38 @@ pub fn at_boot(which: u64) -> u64 {
         1 => CYCLES_AT_BOOT.load(Ordering::SeqCst),
         _ => 0,
     }
+}
+
+/// The clock as read at boot, before any zone was applied: what the
+/// hardware holds, which on a machine Windows set up is local time.
+pub fn at_boot_raw() -> Option<u64> {
+    match AT_BOOT_RAW.load(Ordering::SeqCst) {
+        0 => None,
+        t => Some(t),
+    }
+}
+
+/// Moves the boot reading by `seconds` - the zone's offset to UTC, once,
+/// from `timezone::settle`. A second call changes nothing.
+pub fn shift(seconds: i64) {
+    let raw = AT_BOOT_RAW.load(Ordering::SeqCst);
+    if raw == 0 || SHIFTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    AT_BOOT.store((raw as i64 + seconds).max(1) as u64, Ordering::SeqCst);
+}
+
+/// The civil year of a count of seconds since 1970.
+pub fn year_of(seconds: i64) -> i64 {
+    let days = seconds.div_euclid(86400);
+    let mut year = 1970 + days / 366;
+    while days_from_civil(year + 1, 1, 1) <= days {
+        year += 1;
+    }
+    while days_from_civil(year, 1, 1) > days {
+        year -= 1;
+    }
+    year
 }
 
 /// Seconds since 1970, or None if the clock could not be read at boot.
@@ -225,7 +261,11 @@ pub fn stamp() -> alloc::string::String {
     let Some(now) = now() else {
         return alloc::string::String::from("unknown");
     };
-    alloc::format!("{} UTC-ish", text(now))
+    if SHIFTED.load(Ordering::SeqCst) {
+        alloc::format!("{} UTC", text(now))
+    } else {
+        alloc::format!("{} (the hardware clock; its zone unknown)", text(now))
+    }
 }
 
 /// A unix time as a date, to the second.
