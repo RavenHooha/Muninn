@@ -302,6 +302,8 @@ pub enum Op {
     /// BMOV.CLEAR empties the barrier first.
     BSsy { bar: u8, to: u32 },
     BSync { bar: u8 },
+    /// The active threads leave convergence barrier `bar`.
+    Break { bar: u8 },
     BClear { bar: u8 },
     /// Compare into a predicate.
     FSetP { dst: u8, a: Src, b: Src, cmp: FCmp },
@@ -795,6 +797,13 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
         }
         Op::BSync { bar } => {
             e.set(0, 12, 0x941);
+            e.set(16, 4, bar as u64);
+            e.set(87, 3, PT as u64);
+        }
+        // NAK OpBreak: 0x942, the barrier at 19:16 (in and out the same),
+        // the predicate at 89:87 (PT).
+        Op::Break { bar } => {
+            e.set(0, 12, 0x942);
             e.set(16, 4, bar as u64);
             e.set(87, 3, PT as u64);
         }

@@ -17,6 +17,7 @@ static PALETTE: &[u8] = include_bytes!("../../vkcompute/shaders/palette.comp.spv
 static PALETTE_FRAG: &[u8] = include_bytes!("../../vkcompute/shaders/palette.frag.spv");
 static QUAD_VERT: &[u8] = include_bytes!("../../vkcompute/shaders/quad.vert.spv");
 static CARRY: &[u8] = include_bytes!("glsl/carry.comp.spv");
+static LOOPRET: &[u8] = include_bytes!("glsl/loopret.comp.spv");
 
 /// With DUMP_DIR set, the code is written there too, for a disassembler.
 fn dump(name: &str, code: &[u32]) {
@@ -132,9 +133,9 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
                 }
                 continue;
             }
-            // Barriers for reconvergence, NOP, MEMBAR, CCTL: nothing to
-            // threads run one at a time.
-            0x945 | 0x941 | 0x355 | 0x918 | 0x992 | 0x98f => continue,
+            // Barriers for reconvergence (BSSY, BSYNC, BREAK, the clear),
+            // NOP, MEMBAR, CCTL: nothing to threads run one at a time.
+            0x945 | 0x941 | 0x942 | 0x355 | 0x918 | 0x992 | 0x98f => continue,
             0xb1d => return Stop::Bar,
             _ => {}
         }
@@ -432,4 +433,29 @@ fn carries_borrows_and_bit_counts() {
         let (diff, borrowed) = a.overflowing_sub(b);
         assert_eq!(got, [a, b, sum, carried as u32, diff, borrowed as u32, a.count_ones()], "a {a:#x} b {b:#x}");
     }
+}
+
+/// A return from inside a loop: each returning thread leaves the loop's
+/// convergence barrier (BREAK on it) before it branches away, so the
+/// threads still looping are not held at the loop's BSYNC for it - and the
+/// answers are the ones each thread's path gives.
+#[test]
+fn a_return_inside_a_loop() {
+    let c = compile_with(&words(LOOPRET), &bind).unwrap();
+    let ops: Vec<u32> = c.code.chunks(4).map(|i| i[0] & 0xfff).collect();
+    let (bssy, brk) = (ops.iter().filter(|&&o| o == 0x945).count(), ops.iter().filter(|&&o| o == 0x942).count());
+    assert!(bssy >= 1, "no loop barrier");
+    assert!(brk >= 1, "no BREAK before the return");
+    // BREAK names the loop's barrier: bits 19:16, as BSSY's do.
+    let bar_of = |op: u32| c.code.chunks(4).find(|i| i[0] & 0xfff == op).map(|i| (i[0] >> 16) & 0xf);
+    assert_eq!(bar_of(0x942), bar_of(0x945), "BREAK leaves a barrier other than the loop's");
+    let info = c.compute.as_ref().unwrap();
+    let set = le(&[DST as u32, (DST >> 32) as u32, 32, 0]);
+    let mut card = Card {
+        cbs: BTreeMap::from([(0, vec![0; 512]), (1, set)]),
+        memory: vec![(DST, le(&[0u32; 8]))],
+    };
+    dispatch(&mut card, &c.code, info.local_size, [1, 1, 1], 0);
+    let got: Vec<u32> = (0..8).map(|k| card.read(DST + 4 * k)).collect();
+    assert_eq!(got, [1, 31, 61, 91, 121, 999, 999, 999]);
 }

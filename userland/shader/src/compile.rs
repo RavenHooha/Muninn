@@ -123,6 +123,8 @@ enum Ir {
     Kill { cond: Option<(V, bool)> },
     BSsy { bar: u8, to: u32 },
     BSync { bar: u8 },
+    /// The threads here leave barrier `bar`: its BSYNC stops waiting for them.
+    Break { bar: u8 },
     BClear { bar: u8 },
     Nop,
     /// A comparison into a predicate value.
@@ -2409,11 +2411,9 @@ impl Lower<'_> {
             self.blocks_lowered += 1;
             self.block = self.blocks_lowered;
             if let Some(m) = merge_of(i, op::LOOP_MERGE) {
-                // Every loop gets a barrier, and a thread that returns
-                // from inside one would never reach it.
-                if (i..pos[&m]).any(|j| matches!(term(j).opcode, op::RETURN | op::RETURN_VALUE)) {
-                    return Err("a return inside a loop is not compiled yet".into());
-                }
+                // Every loop gets a barrier. A thread that returns from
+                // inside one never reaches its BSYNC, so it leaves the
+                // barrier first (BREAK, at the return below).
                 let bar = base as usize + stack.len();
                 if bar >= 16 {
                     return Err("control flow nested deeper than sixteen".into());
@@ -2509,9 +2509,19 @@ impl Lower<'_> {
             }
             let next = next_label(i, &skip, &reachable);
             if matches!(t.opcode, op::RETURN | op::RETURN_VALUE) {
-                // A return: the call's value copied out, then on to
-                // what follows the call - by falling into it when this
-                // is the last block lowered.
+                // A return from inside loops: the thread leaves each
+                // loop's barrier, innermost first, so the threads still
+                // looping do not wait at the loop's BSYNC for one that
+                // will never come (NAK's OpBreak; NIR gets the same from
+                // nir_lower_returns, a flag and a break). Only loops are
+                // open here: a selection gets a barrier only when no
+                // path in it returns (`contained`).
+                for &(_, bar, _) in stack.iter().rev() {
+                    self.ir.push(Ir::Break { bar });
+                }
+                // The call's value copied out, then on to what follows
+                // the call - by falling into it when this is the last
+                // block lowered.
                 if t.opcode == op::RETURN_VALUE {
                     let dst = ret.ok_or("a value returned where none is wanted")?;
                     let src = self.get(t.words[1])?;
@@ -3647,7 +3657,7 @@ fn uses(ir: &Ir) -> Vec<V> {
         Ir::IMnMx { a, b, .. } => vals(&[*a, *b]),
         Ir::PLop3 { a, b, .. } => vec![*a, *b],
         Ir::Copy { moves } => vals(&moves.iter().map(|m| m.1).collect::<Vec<_>>()),
-        Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
+        Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
         Ir::Ldg { addr, pred, .. } => {
             let mut v = addr.to_vec();
             v.extend(pred.iter().map(|p| p.0));
@@ -3707,7 +3717,7 @@ fn defs(ir: &Ir) -> Vec<V> {
         Ir::SetP { dst, .. } | Ir::Sel { dst, .. } | Ir::IMnMx { dst, .. } | Ir::PLop3 { dst, .. } => vec![*dst],
         Ir::Copy { moves } => moves.iter().map(|m| m.0).collect(),
         Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
-        | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
+        | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
         Ir::Ldg { dst, .. } | Ir::Lds { dst, .. } => dst.clone(),
         Ir::AtomG { dst, .. } | Ir::AtomS { dst, .. } | Ir::S2R { dst, .. } | Ir::PopC { dst, .. } | Ir::BRev { dst, .. } => vec![*dst],
         Ir::Su { dst, .. } => dst.clone(),
@@ -3849,7 +3859,7 @@ fn drop_dead(ir: &mut Vec<Ir>) {
         ir.retain(|i| match i {
             Ir::Copy { moves } => !moves.is_empty(),
             Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
-            | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::BClear { .. } | Ir::Nop => true,
+            | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => true,
             // Memory writes and barriers do something whether or not
             // their result is read.
             Ir::Stg { .. } | Ir::Sts { .. } | Ir::AtomG { .. } | Ir::AtomS { .. } | Ir::Bar
@@ -3870,7 +3880,7 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
         Val::Imm(_) => {}
     };
     match ir {
-        Ir::Ald { .. } | Ir::Ipa { .. } | Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. }
+        Ir::Ald { .. } | Ir::Ipa { .. } | Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. }
         | Ir::BClear { .. } | Ir::Nop => {}
         Ir::MuFu { src, .. } | Ir::Mov { src, .. } => val(src),
         Ir::FMul { a, b, .. } | Ir::FAdd { a, b, .. } | Ir::FMnMx { a, b, .. } | Ir::SetP { a, b, .. }
@@ -4270,6 +4280,7 @@ impl Alloc {
                 Ir::Nop => self.out.push(Op::Nop),
                 Ir::BSsy { bar, to } => self.out.push(Op::BSsy { bar: *bar, to: *to }),
                 Ir::BSync { bar } => self.out.push(Op::BSync { bar: *bar }),
+                Ir::Break { bar } => self.out.push(Op::Break { bar: *bar }),
                 Ir::BClear { bar } => self.out.push(Op::BClear { bar: *bar }),
                 Ir::Bra { to, cond } => {
                     let cond = cond.map(|(p, n)| (self.pred_reg(p), n));
@@ -4673,7 +4684,7 @@ fn class(op: &Op) -> Class {
         | Op::FSetP { .. } | Op::ISetP { .. }
         | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } => Class::Alu,
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
-        | Op::BClear { .. } => Class::Decoupled,
+        | Op::Break { .. } | Op::BClear { .. } => Class::Decoupled,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
         Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } | Op::Shfl { .. } => Class::Agu,
         Op::FSwzAdd { .. } => Class::Fma,
@@ -4726,7 +4737,7 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
     match op {
         Op::Mov { dst, src } => (vec![*dst], r(src)),
         Op::UMov { .. } | Op::Exit | Op::Nop | Op::Label(_) | Op::Bra { .. } | Op::Kill { .. }
-        | Op::BSsy { .. } | Op::BSync { .. } | Op::BClear { .. } | Op::PLop3 { .. } => (vec![], vec![]),
+        | Op::BSsy { .. } | Op::BSync { .. } | Op::Break { .. } | Op::BClear { .. } | Op::PLop3 { .. } => (vec![], vec![]),
         Op::Sel { dst, a, b, .. } | Op::IMnMx { dst, a, b, .. } => {
             let mut s = r(a);
             s.extend(r(b));
