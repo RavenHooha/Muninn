@@ -1,0 +1,24 @@
+#version 450
+// Step 7: a barrier that has to wait. Thread 0 alone - warp 0 - spends
+// 4096 global loads summing the source, then leaves the sum in shared
+// memory; every thread reads it after the barrier. The other warp reaches
+// the barrier long before, so a barrier that does not hold it reads what
+// was there before - which is how an M&M light pass read a garbage count
+// (2026-12-25). Step 3's threads all do the same work and cannot tell.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std430) buffer Src { uint s[]; } src;
+shared uint total;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 4096u; i++) {
+            acc += src.s[i & 255u];
+        }
+        total = acc;
+    }
+    
+    barrier();
+    dst.d[t] = total;
+}

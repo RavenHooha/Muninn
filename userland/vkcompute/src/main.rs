@@ -361,6 +361,9 @@ static STEP_SHARED: &[u8] = include_bytes!("../shaders/steps/3shared.comp.spv");
 static STEP_ATOMIC: &[u8] = include_bytes!("../shaders/steps/4atomic.comp.spv");
 static STEP_GROUPS: &[u8] = include_bytes!("../shaders/steps/5groups.comp.spv");
 static STEP_TREE: &[u8] = include_bytes!("../shaders/steps/6tree.comp.spv");
+static STEP_LATE0: &[u8] = include_bytes!("../shaders/steps/7late0.comp.spv");
+static STEP_LATE63: &[u8] = include_bytes!("../shaders/steps/8late63.comp.spv");
+static STEP_LATE0_DXVK: &[u8] = include_bytes!("../shaders/steps/9late0dxvk.comp.spv");
 
 /// One small grid on a device of its own, so a fault in it takes down
 /// only that step's channel and the next step starts clean: binding 0
@@ -508,9 +511,18 @@ pub extern "win64" fn start() -> ! {
                             &[(0, 47), (1, 1047), (2, 2047), (3, 3047)]) as u32;
         steps_right += step(physical, b"6: the reduction's tree alone (shared memory, a barrier in a loop)", STEP_TREE, 1, false, 1, false,
                             &[(0, 2016)]) as u32;
+        // Steps 7-9: one warp late to the barrier, by 4096 loads. The
+        // sum of the source (1..=256) sixteen times over, in every word.
+        let late = w64(&|_| 16 * 32896);
+        steps_right += step(physical, b"7: a barrier that has to wait - thread 0 (warp 0) late, warp 1 reads", STEP_LATE0, 2, false, 1, false,
+                            &late) as u32;
+        steps_right += step(physical, b"8: the same with thread 63 (warp 1) late, warp 0 reads", STEP_LATE63, 2, false, 1, false,
+                            &late) as u32;
+        steps_right += step(physical, b"9: step 7 as DXVK writes it - memoryBarrierShared, then the barrier", STEP_LATE0_DXVK, 2, false, 1, false,
+                            &late) as u32;
         say(b"  steps right: ");
         number(steps_right as u64);
-        say(b" of 6\n");
+        say(b" of 9\n");
 
         let priority = [1.0f32];
         let qinfo = vk::DeviceQueueCreateInfo {
