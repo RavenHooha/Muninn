@@ -642,6 +642,7 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
     if layers > 1 && color.is_some_and(|(a, _)| a.image().layout.linear) {
         once(Once::Layered, "vulkan: layered rendering into a linear colour image - its first layer is \
                              drawn, it has no others here");
+        layers = 1;
     }
     let pass = Pass {
         color: color.map(|c| c.0),

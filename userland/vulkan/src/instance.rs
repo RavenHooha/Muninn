@@ -473,14 +473,15 @@ unsafe fn fill_features(mut next: *mut vk::BaseOutStructure<'_>) {
                     timeline_semaphore: t,
                     buffer_device_address: t,
                     vulkan_memory_model: t,
-                    // The layer and viewport index written by a vertex
-                    // shader (compiled to RT_ARRAY_INDEX and
-                    // VIEWPORT_INDEX, the draw's SET_RT_LAYER taking the
-                    // layer from it, `cmd::pass_targets` binding every
-                    // layer). Viewports past the first are still refused
-                    // (multiViewport, below), so an index past 0 has no
-                    // viewport of its own yet.
-                    shader_output_viewport_index: t,
+                    // The layer written by a vertex shader (compiled to
+                    // RT_ARRAY_INDEX, the draw's SET_RT_LAYER taking it
+                    // from the shader, `cmd::pass_targets` binding every
+                    // layer). shaderOutputViewportIndex is not reported:
+                    // the compiler writes VIEWPORT_INDEX, but only the
+                    // first viewport and scissor are programmed (see
+                    // multiViewport), so an index past 0 would draw with
+                    // state nobody set. DXVK takes it as optional.
+                    shader_output_viewport_index: vk::FALSE,
                     shader_output_layer: t,
                     ..Default::default()
                 }),
@@ -762,13 +763,9 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceImageFormatProperties2(
 /// features say (see `fill_features`). Nothing that DXVK would take a
 /// path this driver lacks for - surface capabilities 2, descriptor
 /// buffers and heaps - is named here.
-fn device_extensions() -> [vk::ExtensionProperties; 7] {
+fn device_extensions() -> [vk::ExtensionProperties; 6] {
     [
         extension(b"VK_KHR_swapchain", 70),
-        // Layer and viewport index from the vertex shader: Vulkan 1.2's
-        // shaderOutputLayer and shaderOutputViewportIndex, by its older
-        // name too.
-        extension(b"VK_EXT_shader_viewport_index_layer", 1),
         extension(b"VK_EXT_depth_clip_enable", 1),
         extension(b"VK_EXT_robustness2", 1),
         extension(b"VK_KHR_load_store_op_none", 1),

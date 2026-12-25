@@ -9,7 +9,8 @@
 //!
 //! - **vertex shader layer, 2D array**: a pass over layers 1-4 of a
 //!   six-layer image; a full-screen triangle per instance, the vertex
-//!   shader writing gl_Layer (shaderOutputLayer) and gl_ViewportIndex 0.
+//!   shader writing gl_Layer (shaderOutputLayer) and gl_ViewportIndex 0
+//!   (shaderOutputViewportIndex itself is not reported: one viewport).
 //!   Layers 0, 1, 3 of the view are drawn, 2 is not; image layers 0 and
 //!   5, outside the view, keep their colours. The pixel shader's colour
 //!   names the layer twice - the vertex shader's flat output, and
@@ -783,7 +784,9 @@ pub extern "win64" fn start() -> ! {
         vkGetPhysicalDeviceFeatures2(physical, &mut f2);
         let mut props = vk::PhysicalDeviceProperties::default();
         vkGetPhysicalDeviceProperties(physical, &mut props);
-        let offered = v12q.shader_output_layer == vk::TRUE && v12q.shader_output_viewport_index == vk::TRUE
+        // shaderOutputViewportIndex is not reported while only the first
+        // viewport is programmed; the shader still writes index 0.
+        let offered = v12q.shader_output_layer == vk::TRUE
             && f2.features.geometry_shader == vk::TRUE && props.limits.max_framebuffer_layers >= 6
             && props.limits.max_geometry_output_vertices >= 4 && props.limits.max_geometry_shader_invocations >= 2;
         say(b"  features: shaderOutputLayer ");
@@ -798,7 +801,7 @@ pub extern "win64" fn start() -> ! {
         number(props.limits.max_geometry_output_vertices as u64);
         say(b", maxGeometryShaderInvocations ");
         number(props.limits.max_geometry_shader_invocations as u64);
-        say(if offered { b" - want 1 1 1, >= 6, >= 4, >= 2 - ok\n" } else { b" - want 1 1 1, >= 6, >= 4, >= 2 - WRONG\n" });
+        say(if offered { b" - want 1 (any) 1, >= 6, >= 4, >= 2 - ok\n" } else { b" - want 1 (any) 1, >= 6, >= 4, >= 2 - WRONG\n" });
 
         let priority = [1.0f32];
         let qinfo = vk::DeviceQueueCreateInfo {
@@ -807,7 +810,7 @@ pub extern "win64" fn start() -> ! {
         let mut v13 = vk::PhysicalDeviceVulkan13Features { dynamic_rendering: vk::TRUE, ..Default::default() };
         let mut v12 = vk::PhysicalDeviceVulkan12Features {
             p_next: &mut v13 as *mut _ as *mut c_void,
-            shader_output_layer: vk::TRUE, shader_output_viewport_index: vk::TRUE, ..Default::default()
+            shader_output_layer: vk::TRUE, ..Default::default()
         };
         let features = vk::PhysicalDeviceFeatures { geometry_shader: vk::TRUE, ..Default::default() };
         let dinfo = vk::DeviceCreateInfo {

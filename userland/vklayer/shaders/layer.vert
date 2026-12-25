@@ -11,6 +11,5 @@ void main() {
     gl_Position = vec4(p, 0.5, 1.0);
     uint layer = pc.base + uint(gl_InstanceIndex);
     gl_Layer = int(layer);
-    gl_ViewportIndex = 0;
     v_layer = layer + 8u * pc.mode;
 }

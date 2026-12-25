@@ -651,12 +651,15 @@ impl Lower<'_> {
         }
     }
 
-    /// A member of a gl_PerVertex block, by its BuiltIn decoration (the
-    /// member's place if it has none, as glslang orders them): Position
-    /// at 0x70, PointSize at 0x6c. Clip and cull distances are refused
-    /// by name.
+    /// A member of a gl_PerVertex block, by its BuiltIn decoration:
+    /// Position at 0x70, PointSize at 0x6c. Clip and cull distances are
+    /// refused by name, and so is a member with no BuiltIn - a block of
+    /// the shader's own varyings (`out VS_OUT { vec4 c; }`), whose
+    /// members sit at its Location, not at a built-in's attribute.
     fn per_vertex_member(&self, block: Id, member: u32) -> Result<(u16, u32), String> {
-        let builtin = self.m.member_decor.get(&(block, member)).and_then(|d| d.builtin).unwrap_or(member);
+        let Some(builtin) = self.m.member_decor.get(&(block, member)).and_then(|d| d.builtin) else {
+            return Err("an interface block of the shader's own varyings (members with no BuiltIn) is not carried yet".into());
+        };
         match builtin {
             spirv::BUILTIN_POSITION => Ok((POSITION, 4)),
             spirv::BUILTIN_POINT_SIZE => Ok((POINT_SIZE, 1)),
@@ -1727,9 +1730,15 @@ impl Lower<'_> {
                             let ptr = self.m.variables.get(&w[3]).map(|v| v.0)
                                 .ok_or("a gl_PerVertex that is not a variable")?;
                             let block = self.m.pointee(ptr).ok_or("a gl_PerVertex that is not a pointer")?;
-                            match self.per_vertex_member(block, k)? {
-                                (POSITION, _) => Place::Output { addr: POSITION, comps: 4 },
-                                _ => return Err("a gl_PerVertex output member other than Position (point size, clip or cull distance)".into()),
+                            if self.per_vertex_member(block, k)?.0 != POSITION {
+                                return Err("a gl_PerVertex output member other than Position (point size, clip or cull distance)".into());
+                            }
+                            // The position whole, or one component of it
+                            // (gl_Position.y = ...: a second index).
+                            match (w.len(), w.get(5).and_then(|id| self.m.constants.get(id).copied())) {
+                                (5, _) => Place::Output { addr: POSITION, comps: 4 },
+                                (6, Some(c)) if c < 4 => Place::Output { addr: POSITION + 4 * c as u16, comps: 1 },
+                                _ => return Err("an access chain into gl_Position past one constant component".into()),
                             }
                         }
                         Place::Output { addr, .. } if w.len() == 5 => match index(4) {

@@ -69,7 +69,8 @@ fn outs(code: &[u32]) -> Vec<(u32, u32, u32, u32)> {
 
 #[test]
 fn a_vertex_shader_writes_the_layer_and_viewport_index() {
-    let c = compile_with(&spirv("layer.vert"), &binding).unwrap();
+    let path = format!("{}/tests/glsl/viewport.vert.spv", env!("CARGO_MANIFEST_DIR"));
+    let c = compile_with(&words(&std::fs::read(&path).unwrap()), &binding).unwrap();
     let h = &c.header;
     // OMAP_RT_ARRAY_INDEX 425 and OMAP_VIEWPORT_INDEX 426 (cla097sph.h),
     // not OMAP_PRIMITIVE_ID 424 or the point size 427; position 431:428.
@@ -210,6 +211,37 @@ fn find_int_constant(w: &[u32], value: u32) -> Option<u32> {
         i += n.max(1);
     }
     None
+}
+
+/// A block of the shader's own varyings is refused, not read as the
+/// position (its members have no BuiltIn): glslang's `in VS_OUT { ... }
+/// gs_in[]` in a geometry shader.
+#[test]
+fn a_user_interface_block_is_refused() {
+    let path = format!("{}/tests/glsl/block.geom.spv", env!("CARGO_MANIFEST_DIR"));
+    let e = compile_with(&words(&std::fs::read(&path).unwrap()), &binding).err().expect("refused");
+    assert!(e.contains("no BuiltIn"), "{e}");
+}
+
+/// gl_Position.y written alone lands in y (a second access-chain index).
+#[test]
+fn one_component_of_the_position() {
+    let path = format!("{}/tests/glsl/flip.vert.spv", env!("CARGO_MANIFEST_DIR"));
+    let c = compile_with(&words(&std::fs::read(&path).unwrap()), &binding).unwrap();
+    // The input loaded into Rd..Rd+3, its second word (y) negated in
+    // place - FADD Rd+1 = -Rd+1 + RZ - and all four stored from Rd: x
+    // stays x.
+    let all = instrs(&c.code);
+    let ld = all.iter().find(|i| bits(**i, 0, 12) == 0x321).expect("ALD");
+    let d = bits(*ld, 16, 8);
+    let neg_y = all.iter().any(|i| bits(*i, 0, 12) == 0x421 && bits(*i, 16, 8) == d + 1 && bits(*i, 24, 8) == d + 1);
+    assert!(neg_y, "no FADD negating y in place");
+    // And nothing else negated: before, the chain's second index was
+    // dropped and all four words were negated and stored.
+    assert_eq!(all.iter().filter(|i| bits(**i, 0, 12) == 0x421).count(), 1);
+    let st = all.iter().find(|i| bits(**i, 0, 12) == 0x322).expect("AST");
+    assert_eq!((bits(*st, 40, 10), bits(*st, 74, 2) + 1, bits(*st, 32, 8)), (0x70, 4, d));
+    assert_eq!(field(&c.header, 428, 4), 0xf);
 }
 
 #[test]
