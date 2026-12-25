@@ -97,6 +97,12 @@ pub struct Options {
 /// `Options::shared_plain` on one pipeline.
 pub const SHARED_PLAIN_SPEC_ID: u32 = 0x4d55_0388;
 
+/// The specialization constant by which a program asks the driver to
+/// compile one compute pipeline without the shared memory check - for a
+/// hardware experiment the check's own code would change (VKCOMPUTE
+/// step 21).
+pub const NO_SHARED_CHECK_SPEC_ID: u32 = 0x4d55_0c0f;
+
 /// A specialization constant ID no shader declares, by which a program
 /// asks the driver for `Options::bar_bit80` on one pipeline.
 pub const BAR_BIT80_SPEC_ID: u32 = 0x4d55_0080;

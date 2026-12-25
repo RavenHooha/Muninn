@@ -295,3 +295,31 @@ fn register_address_and_atomic_steps_in_the_model() {
     }
     assert_eq!(changed, 2, "step 7 has one STS and one LDS");
 }
+
+/// Steps 22 and 23 give every thread the late thread's sum in the card
+/// model; step 23's barrier has no MEMBAR after it.
+#[test]
+fn gap_and_bare_barrier_steps_in_the_model() {
+    static STEPS: [(&str, &[u8]); 2] = [
+        ("22", include_bytes!("../../vkcompute/shaders/steps/22late0gap.comp.spv")),
+        ("23", include_bytes!("../../vkcompute/shaders/steps/23late0nomembar.comp.spv")),
+    ];
+    for (name, spirv) in STEPS {
+        let c = compile_with(&words(spirv), &bind).unwrap();
+        let info = c.compute.as_ref().unwrap();
+        let src: Vec<u32> = (1..=256).collect();
+        let mut desc = vec![0u32; 16];
+        desc[0] = 0x1000; desc[2] = 1024; desc[4] = 0x2000; desc[6] = 1024;
+        let mut card = Card { cbs: BTreeMap::from([(1, le(&desc)), (0, le(&vec![0u32; 132]))]),
+                              memory: vec![(0x1000, vec![0u8; 1024]), (0x2000, le(&src))] };
+        dispatch(&mut card, &c.code, info.local_size, [1, 1, 1], info.shared_bytes);
+        for t in 0..64 {
+            assert_eq!(card.read(0x1000 + 4 * t), 16 * 32896, "step {name}, thread {t}");
+        }
+        if name == "23" {
+            let ops: Vec<u32> = c.code.chunks(4).map(|w| w[0] & 0xfff).collect();
+            let bar = ops.iter().position(|&o| o == 0xb1d).expect("a BAR");
+            assert_ne!(ops[bar + 1], 0x992, "step 23: a MEMBAR right after the BAR");
+        }
+    }
+}

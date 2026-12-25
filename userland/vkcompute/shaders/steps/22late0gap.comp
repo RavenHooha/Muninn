@@ -1,0 +1,25 @@
+#version 450
+// Step 22: step 7 with arithmetic between the barrier and the read, the
+// result kept so none of it is dropped. If the barrier holds, the gap
+// changes nothing; if warp 1 is let through early, a gap this short does
+// not cover thread 0's 4096 loads either.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std430) buffer Src { uint s[]; } src;
+shared uint total;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 4096u; i++) {
+            acc += src.s[i & 255u];
+        }
+        total = acc;
+    }
+    barrier();
+    uint x = t;
+    for (uint i = 0u; i < 64u; i++) {
+        x = x * 1664525u + 1013904223u;
+    }
+    dst.d[t] = total + (x & 0u);
+}

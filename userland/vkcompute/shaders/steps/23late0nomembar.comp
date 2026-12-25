@@ -1,0 +1,20 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+// Step 23: step 7 with a barrier carrying no memory semantics, so no
+// MEMBAR follows the BAR - as ptxas writes bar.sync.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std430) buffer Src { uint s[]; } src;
+shared uint total;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 4096u; i++) {
+            acc += src.s[i & 255u];
+        }
+        total = acc;
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, 0, 0);
+    dst.d[t] = total;
+}

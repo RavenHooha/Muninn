@@ -970,7 +970,8 @@ unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipe
         return Err(vk::Result::ERROR_INVALID_SHADER_NV);
     };
     let spec = specialization(unsafe { info.stage.p_specialization_info.as_ref() });
-    let check = dev.shared_check.1 != 0;
+    let check = dev.shared_check.1 != 0
+        && !spec.iter().any(|&(id, v)| id == shader::NO_SHARED_CHECK_SPEC_ID && v != 0);
     let Made { code, registers, compute, dump, sites, .. } = compile_full(&module, layout, &spec, true, check)?;
     let Some(info) = compute else {
         log!("vulkan: a compute pipeline whose shader is not a compute shader");

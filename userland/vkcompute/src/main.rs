@@ -388,6 +388,9 @@ static STEP_LATE0_ATOMREAD: &[u8] = include_bytes!("../shaders/steps/19late0atom
 /// step's pipeline.
 const BAR_BIT80_SPEC_ID: u32 = 0x4d55_0080;
 const SHARED_PLAIN_SPEC_ID: u32 = 0x4d55_0388;
+const NO_SHARED_CHECK_SPEC_ID: u32 = 0x4d55_0c0f;
+static STEP_LATE0_GAP: &[u8] = include_bytes!("../shaders/steps/22late0gap.comp.spv");
+static STEP_LATE0_NOMEMBAR: &[u8] = include_bytes!("../shaders/steps/23late0nomembar.comp.spv");
 static EXPERIMENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// One small grid on a device of its own, so a fault in it takes down
@@ -578,10 +581,17 @@ pub extern "win64" fn start() -> ! {
         EXPERIMENT.store(SHARED_PLAIN_SPEC_ID, core::sync::atomic::Ordering::Relaxed);
         steps_right += step(physical, b"20: step 7 with STS/LDS in NVIDIA's form (STS 0x388, bit 91 clear)", STEP_LATE0, 2, false, 1, false,
                             &late) as u32;
+        EXPERIMENT.store(NO_SHARED_CHECK_SPEC_ID, core::sync::atomic::Ordering::Relaxed);
+        steps_right += step(physical, b"21: step 17 without the shared memory check's code around the access", STEP_LATE0_REGADDR, 2, false, 1,
+                            false, &late) as u32;
         EXPERIMENT.store(0, core::sync::atomic::Ordering::Relaxed);
+        steps_right += step(physical, b"22: step 7 with arithmetic between the barrier and the read", STEP_LATE0_GAP, 2, false, 1, false,
+                            &late) as u32;
+        steps_right += step(physical, b"23: step 7 with a barrier and no MEMBAR after it, as ptxas writes bar.sync", STEP_LATE0_NOMEMBAR, 2,
+                            false, 1, false, &late) as u32;
         say(b"  steps right: ");
         number(steps_right as u64);
-        say(b" of 20\n");
+        say(b" of 23\n");
 
         let priority = [1.0f32];
         let qinfo = vk::DeviceQueueCreateInfo {
