@@ -1,0 +1,28 @@
+#version 450
+// Local arrays indexed at run time (DXVK's presenter, and DXBC's
+// indexable temporaries): reads, writes, a member of an element, an
+// element of a vector, and an array never written before its first
+// indexed store.
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer B {
+    uint x[8];
+    int o[8];
+    vec4 v[8];
+    float e[8];
+} b;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    int t[6] = int[6](10, 20, 30, 40, 50, 60);
+    vec4 c[3];
+    c[0] = vec4(1.0);
+    c[1] = vec4(2.0);
+    c[2] = vec4(3.0);
+    uint j = b.x[i];
+    t[j % 6u] += 5;
+    c[j % 3u].y = 9.0;
+    b.o[i] = t[(j + 1u) % 6u] + t[j % 6u];
+    b.v[i] = c[(j + 2u) % 3u] + c[j % 3u];
+    vec4 w = vec4(4.0, 5.0, 6.0, 7.0);
+    w[j & 3u] = -1.0;
+    b.e[i] = w[(j + 1u) & 3u] + w[j & 3u];
+}

@@ -367,6 +367,13 @@ enum Place {
     /// Part of a local variable: the words from `at` of the variable's
     /// value, a value of type `ty` (a vector component, a matrix column).
     LocalAt { var: Id, at: u32, ty: Id },
+    /// Part of a local variable chosen at run time: element `idx` of
+    /// `count` that start at word `at` of the variable, `stride` words
+    /// apart, and within the element the words from `inner` - a value of
+    /// type `ty`. Read and written by comparing the index with each
+    /// element's (NIR's nir_lower_indirect_derefs_to_if_else_trees, as
+    /// selects), the variable staying in registers.
+    LocalDyn { var: Id, at: u32, stride: u32, count: u32, idx: Val, inner: u32, ty: Id },
     /// A combined image and sampler, by descriptor set and binding.
     Texture { set: u32, binding: u32, dim: TexDim },
     /// An image or a sampler alone (dim None), perhaps one element of
@@ -957,6 +964,31 @@ impl Lower<'_> {
             Place::Uniform { cb, offset, dynoff, align, ty, mstride, row_major, vstride } => {
                 self.load_uniform(cb, offset, (dynoff, align), ty, mstride, row_major, vstride)
             }
+            // Each word: element 0's, replaced by element k's where the
+            // index is k - a SEL per element, the comparisons shared.
+            Place::LocalDyn { var, at, stride, count, idx, inner, ty } => {
+                let n = self.size(ty)?;
+                self.ensure_local(var)?;
+                let whole = self.load(Place::Local(var))?;
+                let picks = self.index_picks(idx, count);
+                let mut out = Vec::new();
+                for j in 0..n {
+                    let word = |k: u32| -> Result<Val, String> {
+                        whole.get((at + k * stride + inner) as usize + j).copied().ok_or_else(|| "a read past a local's end".into())
+                    };
+                    let mut v = word(0)?;
+                    for (k, p) in picks.iter().enumerate().skip(1) {
+                        let e = word(k as u32)?;
+                        v = match p {
+                            Cond::Known(true) => e,
+                            Cond::Known(false) => v,
+                            Cond::Pred(p, n) => self.select(*p, *n, e, v),
+                        };
+                    }
+                    out.push(v);
+                }
+                Ok(out)
+            }
             // An output read back: what was last stored to it (DXVK
             // stores its colour, then loads it to pass it on).
             Place::Output { addr, comps } => {
@@ -1099,6 +1131,41 @@ impl Lower<'_> {
                 Ok(())
             }
             Place::Mem { .. } => self.store_mem(place, vals),
+            // Every element's words: the stored value where the index is
+            // the element's, what it was elsewhere.
+            Place::LocalDyn { var, at, stride, count, idx, inner, ty } => {
+                let n = self.size(ty)?;
+                if vals.len() != n {
+                    return Err("a store of the wrong size into part of a local".into());
+                }
+                self.ensure_local(var)?;
+                let whole_n = self.size(self.local_type(var)?)?;
+                let picks = self.index_picks(idx, count);
+                let vals: Vec<Val> = vals.into_iter().map(|v| self.plain(v)).collect();
+                for (k, p) in picks.iter().enumerate() {
+                    let start = at + k as u32 * stride + inner;
+                    if start as usize + n > whole_n {
+                        return Err("a store past a local's end".into());
+                    }
+                    let cur = match p {
+                        Cond::Known(false) => continue,
+                        Cond::Known(true) => vals.clone(),
+                        Cond::Pred(..) => self.load(Place::LocalAt { var, at: start, ty })?,
+                    };
+                    let new: Vec<Val> = match p {
+                        Cond::Pred(pp, pn) => {
+                            let mut out = Vec::new();
+                            for (v, c) in vals.iter().zip(cur) {
+                                out.push(self.select(*pp, *pn, *v, c));
+                            }
+                            out
+                        }
+                        _ => cur,
+                    };
+                    self.store(Place::LocalAt { var, at: start, ty }, new)?;
+                }
+                Ok(())
+            }
             _ => Err("a store to an input".into()),
         }
     }
@@ -1504,6 +1571,38 @@ impl Lower<'_> {
             }
             v => v,
         }
+    }
+
+    /// A local's values made if nothing has written it yet - undefined
+    /// in SPIR-V; zeros (`define_undefined` gives values never written
+    /// a zero at the start).
+    fn ensure_local(&mut self, var: Id) -> Result<(), String> {
+        let whole = self.size(self.local_type(var)?)?;
+        if self.has_cf {
+            if !self.local_vars.contains_key(&var) {
+                let xs: Vec<V> = (0..whole).map(|_| self.value()).collect();
+                self.local_vars.insert(var, xs);
+                self.local_known.remove(&var);
+            }
+        } else if !self.locals.contains_key(&var) {
+            self.locals.insert(var, vec![Val::Imm(0); whole]);
+        }
+        Ok(())
+    }
+
+    /// For each of `count` elements, whether a run-time index picks it:
+    /// a predicate of `idx == k` (one ISETP each), or known for a
+    /// constant index.
+    fn index_picks(&mut self, idx: Val, count: u32) -> Vec<Cond> {
+        (0..count).map(|k| match idx {
+            Val::Imm(i) => Cond::Known(i == k),
+            v => {
+                let p = self.value();
+                self.preds.insert(p);
+                self.ir.push(Ir::SetP { dst: p, a: v, b: Val::Imm(k), cmp: Cmp::I(ICmp::Eq, false) });
+                Cond::Pred(p, false)
+            }
+        }).collect()
     }
 
     /// `v` in a register, plain (a negated value made real first).
@@ -2073,15 +2172,38 @@ impl Lower<'_> {
                     }
                     // Into a local: constant indices only, walked through
                     // the variable's type to the words they pick.
-                    if let Place::Local(_) | Place::LocalAt { .. } = base {
-                        let (var, mut at, mut ty) = match base {
-                            Place::LocalAt { var, at, ty } => (var, at, ty),
-                            Place::Local(var) => (var, 0, self.local_type(var)?),
+                    if let Place::Local(_) | Place::LocalAt { .. } | Place::LocalDyn { .. } = base {
+                        // The words picked so far: from `at` (of the whole
+                        // variable, or within the element of a run-time
+                        // index already met).
+                        let (var, mut at, mut ty, mut dynamic) = match base {
+                            Place::LocalAt { var, at, ty } => (var, at, ty, None),
+                            Place::Local(var) => (var, 0, self.local_type(var)?, None),
+                            Place::LocalDyn { var, at, stride, count, idx, inner, ty } => (var, inner, ty, Some((at, stride, count, idx))),
                             _ => unreachable!(),
                         };
                         for id in &w[4..] {
-                            let Some(Val::Imm(i)) = self.get(*id).ok().filter(|v| v.len() == 1).map(|v| v[0]) else {
-                                return Err("a dynamic index into a local is not compiled yet".into());
+                            let i = match self.get(*id).ok().filter(|v| v.len() == 1).map(|v| v[0]) {
+                                Some(Val::Imm(i)) => i,
+                                // A run-time index into an array, a matrix or
+                                // a vector: one per access chain.
+                                Some(v @ Val::V(_)) if dynamic.is_none() => {
+                                    let (element, size, count) = match self.m.types.get(&ty) {
+                                        Some(Type::Vector { component, count }) => (*component, 1, *count),
+                                        Some(Type::Matrix { column, count }) => (*column, self.size(*column)?, *count),
+                                        Some(Type::Array { element, length }) => (*element, self.size(*element)?,
+                                            *self.m.constants.get(length).ok_or("a local array of no constant length")?),
+                                        _ => return Err("a run-time index into a local of a type not carried yet".into()),
+                                    };
+                                    if count > 64 {
+                                        return Err("a run-time index into a local array of more than 64 elements is not compiled yet".into());
+                                    }
+                                    dynamic = Some((at, size as u32, count, v));
+                                    at = 0;
+                                    ty = element;
+                                    continue;
+                                }
+                                _ => return Err("a second run-time index into a local is not compiled yet".into()),
                             };
                             // A struct member: the words of the members
                             // before it.
@@ -2103,7 +2225,10 @@ impl Lower<'_> {
                             at += i * size as u32;
                             ty = element;
                         }
-                        self.places.insert(w[2], Place::LocalAt { var, at, ty });
+                        self.places.insert(w[2], match dynamic {
+                            None => Place::LocalAt { var, at, ty },
+                            Some((base_at, stride, count, idx)) => Place::LocalDyn { var, at: base_at, stride, count, idx, inner: at, ty },
+                        });
                         return Ok(());
                     }
                     let p = match base {

@@ -481,3 +481,28 @@ fn booleans_used_in_later_blocks_and_a_switch_with_phis() {
         assert_eq!(got[8 + i] as i32, a5 + if big { 100000 } else { 0 }, "x = {x}");
     }
 }
+
+static LOCALINDEX: &[u8] = include_bytes!("glsl/localindex.comp.spv");
+
+#[test]
+fn local_arrays_indexed_at_run_time() {
+    let c = compile_with(&words(LOCALINDEX), &one_buffer).unwrap();
+    let xs: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let mut init = vec![0u32; 56];
+    init[..8].copy_from_slice(&xs);
+    let got = run_one(&c.code, 8, &init);
+    for (i, &j) in xs.iter().enumerate() {
+        let mut t = [10, 20, 30, 40, 50, 60];
+        t[(j % 6) as usize] += 5;
+        assert_eq!(got[8 + i] as i32, t[((j + 1) % 6) as usize] + t[(j % 6) as usize], "t, j = {j}");
+        let mut c = [[1.0f32; 4], [2.0; 4], [3.0; 4]];
+        c[(j % 3) as usize][1] = 9.0;
+        let (a, b) = (c[((j + 2) % 3) as usize], c[(j % 3) as usize]);
+        let want: Vec<f32> = (0..4).map(|k| a[k] + b[k]).collect();
+        let v: Vec<f32> = (0..4).map(|k| f32::from_bits(got[16 + 4 * i + k])).collect();
+        assert_eq!(v, want, "c, j = {j}");
+        let mut w = [4.0f32, 5.0, 6.0, 7.0];
+        w[(j & 3) as usize] = -1.0;
+        assert_eq!(f32::from_bits(got[48 + i]), w[((j + 1) & 3) as usize] + w[(j & 3) as usize], "w, j = {j}");
+    }
+}
