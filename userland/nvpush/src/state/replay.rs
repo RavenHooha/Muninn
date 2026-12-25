@@ -24,7 +24,8 @@
 extern crate std;
 
 use super::{Recorder, Shadow};
-use crate::depth::{self, BlockLinear, Depth, Face, Zeta};
+use crate::blend::{Blend, Target};
+use crate::depth::{self, BlockLinear, Color, Depth, Face, Zeta};
 use crate::gpfifo::draw::{self, Draw, Index, Stream, Textures};
 use crate::gpfifo::{self, ClearTarget};
 use std::vec::Vec;
@@ -285,6 +286,8 @@ pub enum Op {
     Clears(usize, (u32, u32, u32, u32), depth::Clear),
     /// The depth and stencil state for the draws after it.
     Depth(Depth),
+    /// The blend state for the draws after it.
+    Blend(Blend),
     Inline(u64, Vec<u32>),
     Barrier,
     Copy(u64, u64, u32),
@@ -308,6 +311,7 @@ struct Bound {
     null: u16,
     pushed: bool,
     depth: Depth,
+    blend: Blend,
 }
 
 impl Bound {
@@ -315,7 +319,7 @@ impl Bound {
         Bound { pipe: 0, target: 0, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0], scissor: None,
                 cull: (None, draw::FRONT_FACE_CCW), streams: [(0, 0); draw::STREAMS], index: None,
                 sets: [(0, 0); draw::SETS], buffers: [(0, 0); draw::BUFFERS], null: 0, pushed: false,
-                depth: Depth::OFF }
+                depth: Depth::OFF, blend: Blend::OPAQUE }
     }
 }
 
@@ -326,6 +330,10 @@ pub struct World {
     /// Each target's colour MEMORY word and zeta target; a target past
     /// the end of this is pitch-linear with none.
     pub zetas: Vec<(u32, Option<Zeta>)>,
+    /// Each target's colour targets past the first (a pass with several
+    /// colour attachments, some of them NVK's unused target); none past
+    /// the end of this.
+    pub extra: Vec<Vec<Color>>,
 }
 
 impl World {
@@ -337,7 +345,14 @@ impl World {
         let (color, _, _, format) = self.targets[t];
         let (memory, zeta) = self.zeta(t);
         let (third, array_pitch) = self.layers_of(t);
-        depth::Targets { third, array_pitch, ..depth::Targets::new(color, format, memory, zeta) }
+        let mut targets = depth::Targets::new(color, format, memory, zeta);
+        targets.colors[0].third = third;
+        targets.colors[0].array_pitch = array_pitch;
+        for (i, c) in self.extra.get(t).map(|e| &e[..]).unwrap_or(&[]).iter().enumerate() {
+            targets.colors[1 + i] = Color { third: if c.format == 0 { third } else { c.third }, ..*c };
+            targets.count = 2 + i as u32;
+        }
+        targets
     }
 
     /// A layered pass's colour layers and layer stride: as many as its
@@ -379,6 +394,7 @@ pub fn record(world: &World, ops: &[Op], check: bool) -> Recorded {
         match op {
             Op::Pipeline(p) => b.pipe = *p,
             Op::Depth(d) => b.depth = *d,
+            Op::Blend(x) => b.blend = *x,
             Op::Clears(t, clip, c) => {
                 let targets = world.targets_of(*t);
                 old.extend_from_slice(&depth::gr_clear_targets(GR, &targets, *clip, c, CLEAR_SEM, 0));
@@ -427,13 +443,13 @@ pub fn record(world: &World, ops: &[Op], check: bool) -> Recorded {
                 };
                 let samples = b.pushed || b.null != 0
                     || b.sets.iter().chain(b.buffers.iter()).any(|s| s.1 != 0);
-                let (target_memory, zeta) = world.zeta(b.target);
+                let _ = (target, format);
                 let d = Draw {
-                    class_engine: GR, target, width, height, viewport: b.viewport,
-                    target_format: format, target_memory, zeta, depth: b.depth, scissor: b.scissor, zero_va: ZERO, streams: &streams,
+                    class_engine: GR, targets: world.targets_of(b.target), blend: b.blend, width, height,
+                    viewport: b.viewport, depth: b.depth, scissor: b.scissor, zero_va: ZERO, streams: &streams,
                     attributes: pipe.attributes, vs_va: pipe.vs.0, vs_registers: pipe.vs.1,
                     vs_prefetch: pipe.vs.2, fs_va: pipe.fs.0, fs_registers: pipe.fs.1,
-                    fs_prefetch: pipe.fs.2, gs: pipe.gs, layer_from_shader: pipe.layer, target_layers: world.layers_of(b.target), topology: pipe.topology.0, draw_topology: pipe.topology.1,
+                    fs_prefetch: pipe.fs.2, gs: pipe.gs, layer_from_shader: pipe.layer, topology: pipe.topology.0, draw_topology: pipe.topology.1,
                     first_vertex, vertex_count, instances, index, restart: pipe.restart, early_z: pipe.early_z,
                     cull: b.cull.0, front_face: b.cull.1, semaphore_va: DRAW_SEM, payload: 0,
                     textures: samples.then_some(Textures {
@@ -608,7 +624,61 @@ fn world(rng: &mut Rng) -> World {
             zetas.push((gpfifo::GR_LAYOUT_PITCH, None));
         }
     }
-    World { pipes, targets, zetas }
+    // Passes with several colour targets: block-linear beside a zeta
+    // target, pitch-linear without, of other formats, some slots NVK's
+    // unused target.
+    let mut extra = Vec::new();
+    for t in 0..3u64 {
+        let n = rng.pick(&[0usize, 0, 1, 3, 7]);
+        let (_, w, h, _) = targets[t as usize];
+        let blocky = zetas[t as usize].1.is_some();
+        let colours: Vec<Color> = (0..n).map(|i| {
+            if rng.chance(20) {
+                return Color::none(1);
+            }
+            let (format, texel) = rng.pick(&[(0xca, 8), (0xe0, 4), (0xe4, 4), (0xd5, 4)]);
+            let va = 0x4c_0000_0000 + t * 0x1000_0000 + i as u64 * 0x100_0000;
+            if blocky {
+                let l = BlockLinear::new(w, h, texel);
+                Color::new(ClearTarget { va, pitch: l.row_stride / texel, height: h }, format,
+                           depth::block_linear_memory(&l))
+            } else {
+                Color::new(ClearTarget { va, pitch: w * texel, height: h }, format, gpfifo::GR_LAYOUT_PITCH)
+            }
+        }).collect();
+        extra.push(colours);
+    }
+    World { pipes, targets, zetas, extra }
+}
+
+fn blend_target(rng: &mut Rng) -> Target {
+    if rng.chance(30) {
+        return Target { write: rng.pick(&[0xf, 0xf, 0x7, 0x1, 0x8, 0]), ..Target::OPAQUE };
+    }
+    Target {
+        enable: rng.chance(80),
+        src_color: rng.below(19) as u32, dst_color: rng.below(19) as u32, color_op: rng.below(5) as u32,
+        src_alpha: rng.below(19) as u32, dst_alpha: rng.below(19) as u32, alpha_op: rng.below(5) as u32,
+        write: rng.pick(&[0xf, 0xf, 0x7, 0x9, 0x2, 0]),
+    }
+}
+
+fn blend_state(rng: &mut Rng) -> Blend {
+    if rng.chance(15) {
+        return Blend::OPAQUE;
+    }
+    let mut b = Blend::OPAQUE;
+    let first = blend_target(rng);
+    for t in b.targets.iter_mut() {
+        // Often every target the same (one mask: the single control on).
+        *t = if rng.chance(40) { first } else { blend_target(rng) };
+    }
+    b.constants = rng.pick(&[[0; 4], [0x3f00_0000, 0x3e80_0000, 0, 0x3f80_0000]]);
+    b.logic = rng.chance(10);
+    b.logic_op = rng.below(16) as u32;
+    b.alpha_to_coverage = rng.chance(10);
+    b.sample_mask = rng.pick(&[0xffff, 0xffff, 0x1, 0]);
+    b
 }
 
 fn face(rng: &mut Rng) -> Face {
@@ -684,7 +754,9 @@ fn ops(rng: &mut Rng) -> Vec<Op> {
                                         depth: rng.pick(&[None, Some(1.0), Some(0.5)]),
                                         layer: 0,
                                         stencil: rng.pick(&[None, Some(0), Some(0x5a)]),
+                                        target: rng.below(8) as u32,
                                     }),
+            96..=97 => Op::Blend(blend_state(rng)),
             _ => Op::End,
         };
         v.push(op);
@@ -749,19 +821,69 @@ fn a_stale_shadow_is_caught() {
         va: if n == 0 { 0x50_0000_0000 } else { 0 }, bytes: if n == 0 { 96 } else { 0 }, stride, divisor,
     }).collect();
     let (target, width, height, format) = w.targets[0];
+        let _ = (target, format);
     let d = Draw {
-        class_engine: GR, target, width, height, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
-        target_format: format, target_memory: gpfifo::GR_LAYOUT_PITCH, zeta: None,
+        class_engine: GR, targets: depth::Targets::new(target, format, gpfifo::GR_LAYOUT_PITCH, None),
+        blend: Blend::OPAQUE, width, height, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
         depth: crate::depth::Depth::OFF, scissor: None, zero_va: ZERO, streams: &streams,
         attributes: w.pipes[0].attributes, vs_va: w.pipes[0].vs.0, vs_registers: w.pipes[0].vs.1,
         vs_prefetch: w.pipes[0].vs.2, fs_va: w.pipes[0].fs.0, fs_registers: w.pipes[0].fs.1,
-        fs_prefetch: w.pipes[0].fs.2, gs: None, layer_from_shader: false, target_layers: (1, 0), topology: w.pipes[0].topology.0,
+        fs_prefetch: w.pipes[0].fs.2, gs: None, layer_from_shader: false, topology: w.pipes[0].topology.0,
         draw_topology: w.pipes[0].topology.1, first_vertex: 0, vertex_count: 3, instances: (1, 0),
         index: None, restart: w.pipes[0].restart, early_z: w.pipes[0].early_z, cull: None, front_face: draw::FRONT_FACE_CCW,
         semaphore_va: DRAW_SEM, payload: 0, textures: None,
     };
     Recorder { shadow: &mut shadow, out: &mut scratch }.draw(&d);
     Recorder { shadow: &mut shadow, out: &mut stale }.draw(&d);
+    r.new[2] = stale;
+    assert!(compare(&r, 3, false).is_err());
+}
+
+/// A blend the shadow wrongly believes it sent is caught the same way:
+/// the third command buffer blends as the first, the second does not,
+/// and a third recorded against the first's shadow sends no blend words.
+#[test]
+fn a_stale_blend_is_caught() {
+    let mut rng = Rng(9);
+    let w = world(&mut rng);
+    let mut add = Blend::OPAQUE;
+    add.targets[0] = Target { enable: true, src_color: 1, dst_color: 1, color_op: 0, src_alpha: 1, dst_alpha: 1,
+                              alpha_op: 0, write: 0xf };
+    let one = [Op::Blend(add), Op::Stream(0, 0x50_0000_0000, 96), Op::Draw { first: 0, count: 3, instances: (1, 0) }];
+    let mut ops = one.to_vec();
+    ops.extend([Op::End, Op::Blend(Blend::OPAQUE), Op::Draw { first: 0, count: 3, instances: (1, 0) }, Op::End]);
+    ops.extend(one.iter().cloned());
+    let mut r = record(&w, &ops, false);
+    assert!(compare(&r, 3, false).is_ok());
+    // The last command buffer again, recorded by a shadow that never
+    // forgot the first: everything it sends is what changed since then -
+    // nothing - so the blend the middle one turned off stays off.
+    let mut shadow = Shadow::boxed();
+    shadow.forget();
+    let first = record(&w, &one, false);
+    let mut scratch = Vec::new();
+    let mut stale = Vec::new();
+    let mut machine_ops = |shadow: &mut Shadow, out: &mut Vec<u32>| {
+        let pipe = &w.pipes[0];
+        let streams: Vec<Stream> = pipe.streams.iter().enumerate().map(|(n, &(stride, divisor))| Stream {
+            va: if n == 0 { 0x50_0000_0000 } else { 0 }, bytes: if n == 0 { 96 } else { 0 }, stride, divisor,
+        }).collect();
+        let (_, width, height, _) = w.targets[0];
+        let d = Draw {
+            class_engine: GR, targets: w.targets_of(0), blend: add, width, height,
+            viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0], depth: Depth::OFF, scissor: None, zero_va: ZERO,
+            streams: &streams, attributes: pipe.attributes, vs_va: pipe.vs.0, vs_registers: pipe.vs.1,
+            vs_prefetch: pipe.vs.2, fs_va: pipe.fs.0, fs_registers: pipe.fs.1, fs_prefetch: pipe.fs.2, gs: pipe.gs,
+            layer_from_shader: pipe.layer, topology: pipe.topology.0, draw_topology: pipe.topology.1,
+            first_vertex: 0, vertex_count: 3, instances: (1, 0), index: None, restart: pipe.restart,
+            early_z: pipe.early_z, cull: None, front_face: draw::FRONT_FACE_CCW, semaphore_va: DRAW_SEM, payload: 0,
+            textures: None,
+        };
+        Recorder { shadow, out }.draw(&d);
+    };
+    machine_ops(&mut shadow, &mut scratch);
+    machine_ops(&mut shadow, &mut stale);
+    assert!(first.new[0].len() > stale.len());
     r.new[2] = stale;
     assert!(compare(&r, 3, false).is_err());
 }
@@ -779,13 +901,14 @@ fn the_self_check_catches_a_stale_memo() {
     shadow.check = true;
     let mut out = Vec::new();
     let (target, width, height, format) = w.targets[0];
+        let _ = (target, format);
     let streams: Vec<Stream> = Vec::new();
     let mut d = Draw {
-        class_engine: GR, target, width, height, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
-        target_format: format, target_memory: gpfifo::GR_LAYOUT_PITCH, zeta: None,
+        class_engine: GR, targets: depth::Targets::new(target, format, gpfifo::GR_LAYOUT_PITCH, None),
+        blend: Blend::OPAQUE, width, height, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
         depth: crate::depth::Depth::OFF, scissor: None, zero_va: ZERO, streams: &streams,
         attributes: [draw::ATTRIBUTE_INACTIVE; draw::ATTRIBUTES], vs_va: 0, vs_registers: 16,
-        vs_prefetch: 1, fs_va: 0, fs_registers: 16, fs_prefetch: 1, gs: None, layer_from_shader: false, target_layers: (1, 0), topology: 4, draw_topology: 4,
+        vs_prefetch: 1, fs_va: 0, fs_registers: 16, fs_prefetch: 1, gs: None, layer_from_shader: false, topology: 4, draw_topology: 4,
         first_vertex: 0, vertex_count: 3, instances: (1, 0), index: None, restart: false, early_z: false, cull: None,
         front_face: draw::FRONT_FACE_CCW, semaphore_va: DRAW_SEM, payload: 0, textures: None,
     };
@@ -828,7 +951,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
     begin(&mut v);
     v.push(Op::Draw { first: 0, count: 3, instances: (1, 0) });
     out.push(("vktri", World { pipes: vec![pipe(&[attribute(0, WIDTHS_R32_G32_B32, NUM_FLOAT)], 12)],
-                               targets: vec![target(w, h)], zetas: Vec::new() }, v));
+                               targets: vec![target(w, h)], zetas: Vec::new(), extra: Vec::new() }, v));
 
     // vkquad: two textured quads, a set each.
     let mut v = Vec::new();
@@ -838,7 +961,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
         v.push(Op::Draw { first: 6 * k, count: 6, instances: (1, 0) });
     }
     let quad = pipe(&[attribute(0, WIDTHS_R32_G32, NUM_FLOAT), attribute(8, WIDTHS_R32_G32, NUM_FLOAT)], 16);
-    out.push(("vkquad", World { pipes: vec![quad.clone()], targets: vec![target(w, h)], zetas: Vec::new() }, v));
+    out.push(("vkquad", World { pipes: vec![quad.clone()], targets: vec![target(w, h)], zetas: Vec::new(), extra: Vec::new() }, v));
 
     // vkspin: one set, its dynamic uniform buffer at two offsets.
     let mut v = Vec::new();
@@ -848,7 +971,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
         v.push(Op::Buffer(0, (0x71_0000_0000 + k * 256, 256)));
         v.push(Op::Draw { first: 0, count: 6, instances: (1, 0) });
     }
-    out.push(("vkspin", World { pipes: vec![quad], targets: vec![target(w, h)], zetas: Vec::new() }, v));
+    out.push(("vkspin", World { pipes: vec![quad], targets: vec![target(w, h)], zetas: Vec::new(), extra: Vec::new() }, v));
 
     // vkheap and vklit: sets 2 and 0, then per square set 1 with its
     // dynamic matrix and its tint, a push constant, a draw.
@@ -866,7 +989,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
         }
         let lit = pipe(&[attribute(0, WIDTHS_R32_G32_B32, NUM_FLOAT), attribute(12, WIDTHS_R32_G32_B32, NUM_FLOAT),
                          attribute(24, WIDTHS_R32_G32, NUM_FLOAT)], 32);
-        out.push((name, World { pipes: vec![lit], targets: vec![target(w, h)], zetas: Vec::new() }, v));
+        out.push((name, World { pipes: vec![lit], targets: vec![target(w, h)], zetas: Vec::new(), extra: Vec::new() }, v));
     }
 
     // vkdepth: a pass with depth - the colour target block-linear (the
@@ -876,7 +999,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
     let z = Zeta { va: 0x48_0000_0000, format: depth::ZT_ZF32, layout: BlockLinear::new(w, h, 4), texel: 4,
                    height: h, layer: 0, layers: 1 };
     let mut v = Vec::new();
-    v.push(Op::Clears(0, (0, 0, w, h), depth::Clear { rgba: Some([0; 4]), depth: Some(1.0), stencil: None, layer: 0 }));
+    v.push(Op::Clears(0, (0, 0, w, h), depth::Clear { rgba: Some([0; 4]), depth: Some(1.0), stencil: None, layer: 0, target: 0 }));
     v.push(Op::Viewport([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]));
     v.push(Op::Scissor(Some([0, 0, w, h])));
     v.push(Op::Stream(0, 0x50_0000_0000, 4096));
@@ -889,6 +1012,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
         targets: vec![(ClearTarget { va: 0x44_0000_0000, pitch: colour.row_stride / 4, height: h }, w, h,
                        gpfifo::GR_FORMAT_A8R8G8B8)],
         zetas: vec![(depth::block_linear_memory(&colour), Some(z))],
+        extra: Vec::new(),
     }, v));
     out
 }
@@ -936,18 +1060,19 @@ fn a_repeated_draw_recomputes_nothing() {
         assert_eq!(last, 6, "{name}: a repeated draw sent {last} words");
         // Count the groups the repeated draw ran, by recording it twice.
         let (target, width, height, format) = world.targets[0];
+        let _ = (target, format);
         let streams = [Stream { va: 0x50_0000_0000, bytes: 4096, stride: world.pipes[0].streams[0].0, divisor: 0 }];
         let p = &world.pipes[0];
         let (target_memory, zeta) = world.zeta(0);
         let targets = world.targets_of(0);
-        let wipe = depth::Clear { rgba: Some([0; 4]), depth: zeta.map(|_| 1.0), stencil: None, layer: 0 };
+        let wipe = depth::Clear { rgba: Some([0; 4]), depth: zeta.map(|_| 1.0), stencil: None, layer: 0, target: 0 };
         let d = Draw {
-            class_engine: GR, target, width, height, viewport: [0.0, 0.0, width as f32, height as f32, 0.0, 1.0],
-            target_format: format, target_memory, zeta,
+            class_engine: GR, targets: world.targets_of(0), blend: Blend::OPAQUE, width, height,
+            viewport: [0.0, 0.0, width as f32, height as f32, 0.0, 1.0],
             depth: Depth { test: zeta.is_some(), write: zeta.is_some(), compare: 1, ..Depth::OFF },
             scissor: Some([0, 0, width, height]), zero_va: ZERO, streams: &streams,
             attributes: p.attributes, vs_va: p.vs.0, vs_registers: p.vs.1, vs_prefetch: p.vs.2,
-            fs_va: p.fs.0, fs_registers: p.fs.1, fs_prefetch: p.fs.2, gs: None, layer_from_shader: false, target_layers: (1, 0), topology: p.topology.0,
+            fs_va: p.fs.0, fs_registers: p.fs.1, fs_prefetch: p.fs.2, gs: None, layer_from_shader: false, topology: p.topology.0,
             draw_topology: p.topology.1, first_vertex: 0, vertex_count: 6, instances: (1, 0), index: None,
             restart: false, early_z: false, cull: None, front_face: draw::FRONT_FACE_CCW, semaphore_va: DRAW_SEM,
             payload: 0,

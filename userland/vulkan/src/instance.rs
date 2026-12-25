@@ -127,7 +127,11 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.max_geometry_output_vertices = shader::compile::MAX_GEOMETRY_VERTICES;
     l.max_geometry_total_output_components = 1024;
     l.max_fragment_input_components = 128;
-    l.max_fragment_output_attachments = 1;
+    // Eight colour targets (SET_CT_SELECT's, NVK_MAX_RTS), and one of
+    // them dual-source blended - location 0's second colour is target 1's
+    // output (shader's `compile`, nvpush's `blend`).
+    l.max_fragment_output_attachments = 8;
+    l.max_fragment_dual_src_attachments = 1;
     // Storage buffers, storage images and texel buffers a pixel shader
     // writes, and its colour output: descriptors are words in memory,
     // so the descriptor limits are the bound.
@@ -170,7 +174,7 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.framebuffer_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
     l.framebuffer_stencil_sample_counts = vk::SampleCountFlags::TYPE_1;
     l.framebuffer_no_attachments_sample_counts = vk::SampleCountFlags::TYPE_1;
-    l.max_color_attachments = 1;
+    l.max_color_attachments = 8;
     l.sampled_image_color_sample_counts = vk::SampleCountFlags::TYPE_1;
     l.sampled_image_integer_sample_counts = vk::SampleCountFlags::TYPE_1;
     l.sampled_image_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
@@ -364,8 +368,6 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 /// stops the program and names what it called (see `lib.rs`) - so a
 /// program never draws wrongly in silence. Reported but not done yet:
 ///
-/// - dualSrcBlend, independentBlend: no blending; a pipeline that blends
-///   says so.
 /// - fillModeNonSolid, sampleRateShading: a pipeline asking says so.
 /// - tessellationShader: such a pipeline is refused. geometryShader is
 ///   done (`pipeline`, the compiler's GS lowering) but for vertex streams
@@ -376,7 +378,12 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 /// - shaderClipDistance, shaderCullDistance, shaderImageGatherExtended,
 ///   shaderInt64: the compiler refuses a shader using them, by name.
 ///
-/// Done, and no longer on this list: multiDrawIndirect and
+/// Done, and no longer on this list: independentBlend, dualSrcBlend and
+/// logicOp (`pipeline::blend_state`, nvpush's `blend`: every factor and
+/// op per attachment, location 0's second colour as SRC1, the logic op
+/// with blending off as Vulkan says - and not applied to float or sRGB
+/// attachments by the hardware, as NVK, which reports it, relies on);
+/// multiDrawIndirect and
 /// drawIndirectFirstInstance (`cmd::draw_indirect`), occlusionQueryPrecise
 /// (occlusion queries count every sample that passes, precise or not -
 /// `query`); imageCubeArray, textureCompressionBC
@@ -396,6 +403,7 @@ fn features() -> vk::PhysicalDeviceFeatures {
         full_draw_index_uint32: t,
         image_cube_array: t,
         independent_blend: t,
+        logic_op: t,
         geometry_shader: t,
         tessellation_shader: t,
         sample_rate_shading: t,

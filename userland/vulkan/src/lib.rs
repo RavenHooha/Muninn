@@ -190,17 +190,18 @@ impl Drop for Held {
 /// every draw: each is said once, not ten thousand times.
 #[derive(Clone, Copy)]
 pub(crate) enum Once {
-    Blend,
     DepthCopy,
     Layered,
     Viewports,
     Scissors,
-    Attachments,
     PolygonMode,
     SampleShading,
-    LogicOp,
     InputAttachments,
     IndirectInvocations,
+    Resolve,
+    AlphaToOne,
+    BlendFormat,
+    DualSource,
 }
 
 static SAID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

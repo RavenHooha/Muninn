@@ -16,6 +16,7 @@ use ash::vk;
 use nvpush::gpfifo::draw;
 use alloc::vec::Vec;
 use nvpush::shaders;
+use nvpush::blend::{Blend, Target, MAX_TARGETS};
 
 /// SPIR-V this driver has machine code for, and that code (header then
 /// instructions) with its register count.
@@ -46,16 +47,29 @@ pub unsafe extern "system" fn vkCreateShaderModule(
 /// A module's SPIR-V compiled against a pipeline layout, with the
 /// stage's specialization constants: the code and its register count,
 /// or why not.
-/// A graphics stage's compile: its code, its registers, and whether it
-/// writes the layer.
+/// A graphics stage's compile: its code, its registers, whether it
+/// writes the layer, and a pixel shader's colour outputs (four bits a
+/// target, as its header's OMAP_TARGET).
 struct Stage {
     code: Vec<u8>,
     registers: u32,
     writes_layer: bool,
+    color_outputs: u32,
 }
 
 fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) -> Result<Stage, vk::Result> {
-    compile_full(module, layout, spec, false).map(|(code, registers, _, writes_layer)| Stage { code, registers, writes_layer })
+    compile_full(module, layout, spec, false).map(|c| Stage {
+        code: c.code, registers: c.registers, writes_layer: c.writes_layer, color_outputs: c.color_outputs,
+    })
+}
+
+/// What a compile gives a pipeline.
+struct Made {
+    code: Vec<u8>,
+    registers: u32,
+    compute: Option<shader::ComputeInfo>,
+    writes_layer: bool,
+    color_outputs: u32,
 }
 
 /// Shaders compiled so far: each one's dump number.
@@ -107,7 +121,7 @@ pub const COMPUTE_SLOTS: usize = 8;
 /// constant buffers are the QMD's eight: uniform buffers past slot 7
 /// are refused.
 fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], compute: bool)
-                -> Result<(Vec<u8>, u32, Option<shader::ComputeInfo>, bool), vk::Result> {
+                -> Result<Made, vk::Result> {
     let bind = |set: u32, binding: u32, kind: shader::Kind| -> Option<(u8, u16)> {
         match kind {
             shader::Kind::Texture => {
@@ -149,7 +163,8 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
                  c.stage, c.code.len() / 4, c.registers);
             let bytes = c.bytes();
             dump(n, module, layout, spec, &bytes);
-            return Ok((bytes, c.registers, c.compute, c.writes_layer));
+            return Ok(Made { code: bytes, registers: c.registers, compute: c.compute, writes_layer: c.writes_layer,
+                             color_outputs: c.color_outputs });
         }
         Err(why) => why,
     };
@@ -157,7 +172,10 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     match KNOWN.iter().find(|k| k.0 == bytes.as_slice() && spec.is_empty()) {
         Some(&(_, code, registers)) => {
             log!("vulkan: the compiler refused a shader ({why}); using NVK's capture of it");
-            Ok((code.to_vec(), registers, None, false))
+            // The captured pixel shader writes location 0's four
+            // components (tri.frag); the header says so (OMAP_TARGET).
+            let omap = if code.len() >= 76 { u32::from_le_bytes([code[72], code[73], code[74], code[75]]) } else { 0 };
+            Ok(Made { code: code.to_vec(), registers, compute: None, writes_layer: false, color_outputs: omap })
         }
         None => {
             log!("vulkan: a shader of {} words of SPIR-V not compiled: {why}", module.spirv.len());
@@ -276,8 +294,13 @@ pub struct Pipeline {
     /// The pixel shader asked for early depth and stencil tests
     /// (`early_fragment_tests`): SET_API_MANDATED_EARLY_Z.
     pub early_z: bool,
-    /// The colour attachment's format, if it has one.
-    pub color: Option<vk::Format>,
+    /// Each colour attachment's format (UNDEFINED: none), as the
+    /// pipeline was made for.
+    pub colors: [vk::Format; MAX_TARGETS],
+    /// How its pixels meet the colour targets; the blend constant is the
+    /// command buffer's where `dynamic_constants`.
+    pub blend: Blend,
+    pub dynamic_constants: bool,
     pub viewport: Option<vk::Viewport>,
     pub scissor: Option<vk::Rect2D>,
     pub cull: Option<(vk::CullModeFlags, vk::FrontFace)>,
@@ -486,27 +509,28 @@ fn stage_module(stage: &vk::PipelineShaderStageCreateInfo<'_>) -> Option<ShaderM
     None
 }
 
-/// The pipeline's colour format, from its VkPipelineRenderingCreateInfo
-/// (dynamic rendering - the only kind here). One colour attachment is
-/// drawn, more the draw cannot do yet; a format the colour target does
-/// not speak, or a depth or stencil format the zeta target does not, is
-/// refused.
-fn rendering(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<Option<vk::Format>, vk::Result> {
+/// The pipeline's colour formats, from its VkPipelineRenderingCreateInfo
+/// (dynamic rendering - the only kind here): up to eight, each one the
+/// colour target speaks or UNDEFINED; a depth or stencil format the zeta
+/// target does not speak is refused.
+fn rendering(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<[vk::Format; MAX_TARGETS], vk::Result> {
+    let mut formats = [vk::Format::UNDEFINED; MAX_TARGETS];
     let mut next = info.p_next as *const vk::BaseInStructure<'_>;
     while !next.is_null() {
         unsafe {
             if (*next).s_type == vk::StructureType::PIPELINE_RENDERING_CREATE_INFO {
                 let r = &*(next as *const vk::PipelineRenderingCreateInfo<'_>);
-                let formats: Vec<vk::Format> = (0..r.color_attachment_count as usize)
-                    .map(|i| *r.p_color_attachment_formats.add(i))
-                    .collect();
-                let used: Vec<(usize, vk::Format)> = formats.iter().copied().enumerate()
-                    .filter(|(_, f)| *f != vk::Format::UNDEFINED).collect();
-                if used.len() > 1 || used.first().is_some_and(|(i, _)| *i != 0) {
-                    log!("vulkan: a pipeline drawing into {} colour attachments (slots {:?}) - \
-                          one, the first, is drawn here", used.len(),
-                         used.iter().map(|u| u.0).collect::<Vec<_>>());
+                if r.color_attachment_count as usize > MAX_TARGETS {
+                    log!("vulkan: a pipeline drawing into {} colour attachments - {MAX_TARGETS} here",
+                         r.color_attachment_count);
                     return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+                }
+                for (i, f) in formats.iter_mut().enumerate().take(r.color_attachment_count as usize) {
+                    *f = *r.p_color_attachment_formats.add(i);
+                    if *f != vk::Format::UNDEFINED && format::info(*f).and_then(|i| i.target).is_none() {
+                        log!("vulkan: a pipeline drawing format {} - not a colour target here", f.as_raw());
+                        return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+                    }
                 }
                 for f in [r.depth_attachment_format, r.stencil_attachment_format] {
                     if f != vk::Format::UNDEFINED && format::info(f).and_then(|i| i.zeta).is_none() {
@@ -515,20 +539,89 @@ fn rendering(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<Option<vk::For
                         return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
                     }
                 }
-                let color = used.first().map(|u| u.1);
-                if let Some(f) = color {
-                    if format::info(f).and_then(|i| i.target).is_none() {
-                        log!("vulkan: a pipeline drawing format {} - not a colour target here yet",
-                             f.as_raw());
-                        return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
-                    }
-                }
-                return Ok(color);
+                return Ok(formats);
             }
             next = (*next).p_next;
         }
     }
-    Ok(None)
+    Ok(formats)
+}
+
+/// The pipeline's colour blend and multisample state as the draw sends
+/// it (nvpush's `blend`), Vulkan's rules applied here:
+///
+/// - each attachment's equation and write mask, attachment by attachment
+///   (independentBlend); a write mask is also narrowed to the components
+///   the pixel shader writes - Vulkan leaves the rest undefined, and
+///   unwritten is the definite answer;
+/// - an attachment of no format writes nothing; blending is off for a
+///   format that cannot blend (integer - `format::features` does not
+///   report COLOR_ATTACHMENT_BLEND for it, so asking is invalid usage);
+/// - a logic op turns blending off for every attachment, as Vulkan says
+///   ("blending of all attachments is treated as if it were disabled");
+/// - the blend constant, from the pipeline unless dynamic;
+/// - alpha to coverage, and the sample mask's word (one sample: bit 0).
+///   Alpha to one is not reported (alphaToOne) and not done.
+fn blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>, formats: &[vk::Format; MAX_TARGETS], outputs: u32,
+               dynamic: &[vk::DynamicState]) -> Blend {
+    use crate::{once, Once};
+    let mut b = Blend::OPAQUE;
+    for (i, t) in b.targets.iter_mut().enumerate() {
+        if formats[i] == vk::Format::UNDEFINED {
+            t.write = 0;
+        }
+    }
+    if let Some(cb) = unsafe { info.p_color_blend_state.as_ref() } {
+        b.logic = cb.logic_op_enable == vk::TRUE;
+        b.logic_op = cb.logic_op.as_raw() as u32;
+        if !dynamic.contains(&vk::DynamicState::BLEND_CONSTANTS) {
+            b.constants = cb.blend_constants.map(f32::to_bits);
+        }
+        let n = (cb.attachment_count as usize).min(MAX_TARGETS);
+        for i in 0..n {
+            let a = unsafe { &*cb.p_attachments.add(i) };
+            let blendable = format::features(formats[i]).1.contains(vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND);
+            let mut enable = a.blend_enable == vk::TRUE && !b.logic;
+            if enable && !blendable {
+                once(Once::BlendFormat, "vulkan: a pipeline blending into a format that cannot blend - drawn \
+                                         without blending");
+                enable = false;
+            }
+            b.targets[i] = Target {
+                enable,
+                src_color: a.src_color_blend_factor.as_raw() as u32,
+                dst_color: a.dst_color_blend_factor.as_raw() as u32,
+                color_op: a.color_blend_op.as_raw() as u32,
+                src_alpha: a.src_alpha_blend_factor.as_raw() as u32,
+                dst_alpha: a.dst_alpha_blend_factor.as_raw() as u32,
+                alpha_op: a.alpha_blend_op.as_raw() as u32,
+                write: if formats[i] == vk::Format::UNDEFINED { 0 } else { a.color_write_mask.as_raw() & 0xf },
+            };
+            let src1 = [a.src_color_blend_factor, a.dst_color_blend_factor, a.src_alpha_blend_factor,
+                        a.dst_alpha_blend_factor].iter().any(|f| nvpush::blend::is_src1(f.as_raw() as u32));
+            if enable && src1 && (i != 0 || outputs & 0xf0 == 0 || formats[1..].iter().any(|f| *f != vk::Format::UNDEFINED)) {
+                once(Once::DualSource, "vulkan: a dual-source blend that is not attachment 0 alone with a pixel \
+                                        shader writing location 0 index 1 - its second colour is undefined");
+            }
+        }
+        for i in n..MAX_TARGETS {
+            b.targets[i].write = 0;
+        }
+    }
+    // Only what the pixel shader writes (target i's four bits).
+    for (i, t) in b.targets.iter_mut().enumerate() {
+        t.write &= (outputs >> (4 * i)) & 0xf;
+    }
+    if let Some(ms) = unsafe { info.p_multisample_state.as_ref() } {
+        b.alpha_to_coverage = ms.alpha_to_coverage_enable == vk::TRUE;
+        if ms.alpha_to_one_enable == vk::TRUE {
+            once(Once::AlphaToOne, "vulkan: a pipeline with alpha to one - not reported, not done");
+        }
+        if let Some(mask) = unsafe { ms.p_sample_mask.as_ref() } {
+            b.sample_mask = *mask & 0xffff;
+        }
+    }
+    b
 }
 
 /// Fixed-function state the draw does not do yet, said once each, so a
@@ -536,16 +629,6 @@ fn rendering(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<Option<vk::For
 fn unsupported_state(info: &vk::GraphicsPipelineCreateInfo<'_>) {
     use crate::{once, Once};
     unsafe {
-        if let Some(cb) = info.p_color_blend_state.as_ref() {
-            let blends = (0..cb.attachment_count as usize).any(|i| (*cb.p_attachments.add(i)).blend_enable == vk::TRUE);
-            if blends {
-                once(Once::Blend, "vulkan: a pipeline that blends - blending is not done yet, \
-                                   draws overwrite");
-            }
-            if cb.logic_op_enable == vk::TRUE {
-                once(Once::LogicOp, "vulkan: a pipeline with a logic op - not done yet");
-            }
-        }
         if let Some(rs) = info.p_rasterization_state.as_ref() {
             if rs.polygon_mode != vk::PolygonMode::FILL {
                 once(Once::PolygonMode, "vulkan: a pipeline drawing lines or points of polygons - \
@@ -553,9 +636,9 @@ fn unsupported_state(info: &vk::GraphicsPipelineCreateInfo<'_>) {
             }
         }
         if let Some(ms) = info.p_multisample_state.as_ref() {
-            if ms.sample_shading_enable == vk::TRUE || ms.alpha_to_coverage_enable == vk::TRUE {
-                once(Once::SampleShading, "vulkan: a pipeline with sample shading or alpha to \
-                                           coverage - one sample is drawn, not done yet");
+            if ms.sample_shading_enable == vk::TRUE {
+                once(Once::SampleShading, "vulkan: a pipeline with sample shading - one sample is drawn, \
+                                           not done yet");
             }
         }
     }
@@ -611,6 +694,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     let (mut vs_layer, mut gs_layer) = (false, false);
     let mut draw_params = false;
     let mut early_z = false;
+    let mut outputs = 0u32;
     for s in 0..info.stage_count as usize {
         let stage = unsafe { &*info.p_stages.add(s) };
         if ![vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::GEOMETRY, vk::ShaderStageFlags::FRAGMENT]
@@ -638,6 +722,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
             gs = Some(shader);
         } else {
             early_z = early_fragment_tests(&module.spirv);
+            outputs = c.color_outputs;
             fs = Some(shader);
         }
     }
@@ -690,7 +775,9 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     };
     let restart = ia.is_some_and(|ia| ia.primitive_restart_enable == vk::TRUE);
 
-    let color = rendering(info)?;
+    let colors = rendering(info)?;
+    let blend = blend_state(info, &colors, outputs, &dynamic);
+    let dynamic_constants = is_dynamic(vk::DynamicState::BLEND_CONSTANTS);
     unsupported_state(info);
 
     // Static viewport and scissor, where not left to the commands.
@@ -713,8 +800,8 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     // The layer comes from the last stage before the rasterizer: with a
     // geometry shader, a layer the vertex shader writes is its input.
     let writes_layer = if gs.is_some() { gs_layer } else { vs_layer };
-    Ok(Pipeline { vs, gs, writes_layer, draw_params, fs, bindings, attributes, topology, restart, early_z, color, viewport, scissor, cull,
-                  depth, depth_dynamic, clamp, clip })
+    Ok(Pipeline { vs, gs, writes_layer, draw_params, fs, bindings, attributes, topology, restart, early_z, colors,
+                  blend, dynamic_constants, viewport, scissor, cull, depth, depth_dynamic, clamp, clip })
 }
 
 #[unsafe(no_mangle)]
@@ -774,7 +861,7 @@ unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipe
         return Err(vk::Result::ERROR_INVALID_SHADER_NV);
     };
     let spec = specialization(unsafe { info.stage.p_specialization_info.as_ref() });
-    let (code, registers, compute, _) = compile_full(&module, layout, &spec, true)?;
+    let Made { code, registers, compute, .. } = compile_full(&module, layout, &spec, true)?;
     let Some(info) = compute else {
         log!("vulkan: a compute pipeline whose shader is not a compute shader");
         return Err(vk::Result::ERROR_INVALID_SHADER_NV);

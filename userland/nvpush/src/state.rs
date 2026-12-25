@@ -11,7 +11,7 @@
 //! layer 1).
 //!
 //! On top of it, a draw's state is cut into groups - ground, pools,
-//! target, viewport, shaders, vertex input, bindings, depth - and a group whose
+//! target, viewport, shaders, vertex input, bindings, depth, blend - and a group whose
 //! inputs are what they were last time is not even recomputed (layer 2,
 //! purely a CPU saving). A group's memo is dropped whenever any method
 //! the group wrote is changed by anything else, so skipping it is only
@@ -35,7 +35,8 @@
 //!   always-emit stream writes the ground's fixed word and then the
 //!   draw's own over it, the shadow only the draw's.
 
-use crate::depth::{self, Depth, Zeta};
+use crate::blend::{Blend, MAX_TARGETS};
+use crate::depth::{self, Color, Depth, Zeta};
 use crate::gpfifo::draw::{self, Draw, Stream, Textures};
 use crate::gpfifo::{header, header_once, ClearTarget, GR_SUBCHANNEL, SET_OBJECT};
 use alloc::boxed::Box;
@@ -57,6 +58,9 @@ pub const BINDINGS: u8 = 7;
 pub const CALL: u8 = 8;
 /// The depth and stencil tests, bias, clamp and clip.
 pub const DEPTH: u8 = 9;
+/// Blending, write masks, the logic op, alpha to coverage, the sample
+/// mask - for as many colour targets as the target group binds.
+pub const BLEND: u8 = 10;
 
 /// A derived constant buffer binding: what BIND_GROUP_CONSTANT_BUFFER
 /// bound, which is the selector at bind time.
@@ -79,10 +83,13 @@ const BOUND: u8 = 2;
 struct Memo {
     ground: (u32, u64),
     pools: (u64, u32, u64, u32),
-    /// The zeta target as (bound, target): an Option is not known to be
+    /// The surface clip, the colour targets and their count, and the
+    /// zeta target as (bound, target): an Option is not known to be
     /// valid as zero bytes, which is how the memo is made.
-    target: (ClearTarget, u32, u32, u32, u32, (bool, Zeta), (u32, u32)),
+    target: (u32, u32, [Color; MAX_TARGETS], u32, (bool, Zeta)),
     depth: Depth,
+    /// The blend state and the colour target count it was sent for.
+    blend: (Blend, u32),
     viewport: [u32; 6],
     shaders: [(u64, u32, u32); 3],
     attributes: [u32; draw::ATTRIBUTES],
@@ -321,6 +328,10 @@ impl Recorder<'_> {
     /// One draw: the same state `draw::draw_stream` writes, each group
     /// through the shadow, then the trigger words. No semaphore, and the
     /// texture caches dropped once per command buffer (see the top).
+    // Never inlined: with eight colour targets and their blend state a
+    // draw's memo tuples are large, and the driver has no __chkstk to
+    // grow a caller's frame past a page.
+    #[inline(never)]
     pub fn draw(&mut self, t: &Draw<'_>) {
         use draw::*;
         self.draw_state(t);
@@ -337,6 +348,7 @@ impl Recorder<'_> {
 
     /// Everything a draw sends but its trigger: what an indirect draw
     /// sends before the fragment that carries its arguments.
+    #[inline(never)]
     pub fn draw_state(&mut self, t: &Draw<'_>) {
         use draw::*;
         let s = &mut *self.shadow;
@@ -377,16 +389,16 @@ impl Recorder<'_> {
         }
 
         // ---- the target ------------------------------------------------
-        let zeta = (t.zeta.is_some(), t.zeta.unwrap_or_default());
-        let target = (t.target, t.width, t.height, t.target_format, t.target_memory, zeta, t.target_layers);
+        // SET_BLEND(0), which the always-emit stream clears here, is the
+        // blend group's below: it sends the draw's after.
+        let zeta = (t.targets.zeta.is_some(), t.targets.zeta.unwrap_or_default());
+        let target = (t.width, t.height, t.targets.colors, t.targets.count, zeta);
         let same = s.memo.target == target;
         s.memo.target = target;
         s.group(out, TARGET, same, |s, out| {
             use crate::gpfifo::*;
-            s.set(out, SET_BLEND, &[0]);
             s.set(out, GR_SET_SURFACE_CLIP, &[t.width << 16, t.height << 16]);
-            let targets = depth::Targets::of_draw(t);
-            targets.emit(&mut |m, d| { s.set(out, m, d); });
+            t.targets.emit(&mut |m, d| { s.set(out, m, d); });
         });
 
         // ---- the depth and stencil tests -------------------------------
@@ -394,6 +406,14 @@ impl Recorder<'_> {
         s.memo.depth = t.depth;
         s.group(out, DEPTH, same, |s, out| {
             t.depth.emit(&mut |m, d| { s.set(out, m, d); });
+        });
+
+        // ---- how the pixels meet the colour targets --------------------
+        let blend = (t.blend, t.targets.count);
+        let same = s.memo.blend == blend;
+        s.memo.blend = blend;
+        s.group(out, BLEND, same, |s, out| {
+            t.blend.emit(t.targets.count, &mut |m, d| { s.set(out, m, d); });
         });
 
         // ---- the viewport ----------------------------------------------

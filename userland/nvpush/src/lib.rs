@@ -17,6 +17,7 @@
 
 extern crate alloc;
 
+pub mod blend;
 pub mod depth;
 pub mod image;
 pub mod report;
@@ -1143,23 +1144,21 @@ t.blend.emit(&mut m);
         /// released behind it. `Triangle` is the boot's fixed case of it.
         pub struct Draw<'a> {
             pub class_engine: u32,
-            pub target: ClearTarget,
-            /// The target's size: the surface clip.
+            /// The colour targets and the zeta target (`depth::Targets`):
+            /// each colour target's surface, format, MEMORY word -
+            /// GR_LAYOUT_PITCH for a pitch-linear one, its `pitch` bytes a
+            /// row, or a block-linear one's block size, its `pitch` its
+            /// width in texels - and layers; a zeta target binds beside
+            /// block-linear colour targets only (see `depth`).
+            pub targets: super::super::depth::Targets,
+            /// How the pixels meet the colour targets: blending, write
+            /// masks, the logic op, alpha to coverage, the sample mask.
+            pub blend: super::super::blend::Blend,
+            /// The targets' size: the surface clip.
             pub width: u32,
             pub height: u32,
             /// x, y, width, height, minimum and maximum depth.
             pub viewport: [f32; 6],
-            /// SET_COLOR_TARGET_FORMAT for the target: GR_FORMAT_*, or 0
-            /// (DISABLED) for a draw with no colour attachment.
-            pub target_format: u32,
-            /// SET_COLOR_TARGET_MEMORY: GR_LAYOUT_PITCH for a pitch-linear
-            /// target - `target.pitch` its bytes a row - or a block-linear
-            /// target's block size (`depth::block_linear_memory`), when
-            /// `target.pitch` is its width in texels.
-            pub target_memory: u32,
-            /// The depth target, if the draw has one: it binds beside a
-            /// block-linear colour target only (see `depth`).
-            pub zeta: Option<super::super::depth::Zeta>,
             /// The depth and stencil tests, bias, clamp and clip.
             pub depth: super::super::depth::Depth,
             /// The scissor rectangle (x, y, width, height); None, off.
@@ -1182,10 +1181,6 @@ t.blend.emit(&mut m);
             /// The last stage before the rasterizer writes the layer:
             /// SET_RT_LAYER takes it from the shader.
             pub layer_from_shader: bool,
-            /// The colour target's SET_COLOR_TARGET_THIRD_DIMENSION and
-            /// ARRAY_PITCH in bytes (`depth::Targets`): a layered pass's
-            /// layer count and layer stride; one and zero for one layer.
-            pub target_layers: (u32, u32),
             /// SET_PRIMITIVE_TOPOLOGY's value and SET_DRAW_CONTROL_A's
             /// topology field, which number the same shapes differently.
             pub topology: u32,
@@ -1405,14 +1400,13 @@ t.blend.emit(&mut m);
             attributes[0] = ATTRIBUTE_VEC3_FLOAT;
             words(&Draw {
                 class_engine: t.class_engine,
-                target: ClearTarget { va: t.target.va, pitch: t.target.pitch,
-                                      height: t.target.height },
+                targets: super::super::depth::Targets::new(
+                    ClearTarget { va: t.target.va, pitch: t.target.pitch, height: t.target.height },
+                    GR_FORMAT_A8R8G8B8, GR_LAYOUT_PITCH, None),
+                blend: super::super::blend::Blend::OPAQUE,
                 width: t.width,
                 height: t.height,
                 viewport: [0.0, 0.0, t.width as f32, t.height as f32, 0.0, 1.0],
-                target_format: GR_FORMAT_A8R8G8B8,
-                target_memory: GR_LAYOUT_PITCH,
-                zeta: None,
                 depth: super::super::depth::Depth::OFF,
                 scissor: None,
                 zero_va: t.zero_va,
@@ -1429,7 +1423,6 @@ t.blend.emit(&mut m);
                 fs_prefetch: t.fs_prefetch,
                 gs: None,
                 layer_from_shader: false,
-                target_layers: (1, 0),
                 topology: TRIANGLELIST,
                 draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
                 first_vertex: 0,
@@ -1598,7 +1591,7 @@ t.blend.emit(&mut m);
               &[t.width << 16, t.height << 16]);
             // The colour target and the zeta target, the same words the
             // shadow's target group sends.
-            super::super::depth::Targets::of_draw(t).emit(&mut m);
+            t.targets.emit(&mut m);
 
             // ---- the viewport ----------------------------------------
             let [vx, vy, vw, vh, near, far] = t.viewport;
@@ -1663,6 +1656,10 @@ t.blend.emit(&mut m);
             // ---- what a draw call adds -------------------------------
             if call_state {
                 w.extend_from_slice(&draw_call_state(t));
+                // How the pixels meet the targets: the boot's triangle,
+                // with its reset values (blending off, every component),
+                // goes without it like the rest of the call's state.
+                w.extend_from_slice(&super::super::blend::words(&t.blend, t.targets.count));
             }
 
             // ---- the draw, and the word that proves it retired -------
@@ -1813,13 +1810,14 @@ t.blend.emit(&mut m);
                 attributes[0] = ATTRIBUTE_VEC3_FLOAT;
                 let d = Draw {
                     class_engine: 0xc797,
-                    target: ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 },
+                    targets: crate::depth::Targets::new(ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 }, GR_FORMAT_A8R8G8B8, GR_LAYOUT_PITCH, None),
+                    blend: crate::blend::Blend::OPAQUE,
                     width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
-                    target_format: GR_FORMAT_A8R8G8B8, target_memory: GR_LAYOUT_PITCH, zeta: None,
+                    
                     depth: crate::depth::Depth::OFF, scissor: None, zero_va: 0x20_0000_0d00,
                     streams: &[Stream { va: 0x20_0000_0c00, bytes: 36, stride: 12, divisor: 0 }],
                     attributes, vs_va: 0x60_0000_0000, vs_registers: 24, vs_prefetch: 1,
-                    fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1, gs: None, layer_from_shader: false, target_layers: (1, 0),
+                    fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1, gs: None, layer_from_shader: false,
                     topology: TRIANGLELIST, draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
                     first_vertex: 0, vertex_count: 3, instances: (1, 0), index: None,
                     restart: false, early_z: false, cull: None, front_face: FRONT_FACE_CCW,
@@ -1837,6 +1835,10 @@ t.blend.emit(&mut m);
                 ];
                 want.extend(crate::depth::words(|m| crate::depth::Depth::OFF.emit(m)));
                 std::assert_eq!(block, want);
+                // Then how the pixels meet the target: opaque, every
+                // component, one target.
+                let mut block = block;
+                block.extend(crate::blend::words(&crate::blend::Blend::OPAQUE, 1));
                 let mut without = words(&d, false, true);
                 let at = without.iter()
                     .position(|x| *x == header(SET_PRIMITIVE_TOPOLOGY, 1, GR_SUBCHANNEL))
@@ -1853,13 +1855,13 @@ t.blend.emit(&mut m);
             fn an_indexed_draw_names_its_index_buffer() {
                 let d = Draw {
                     class_engine: 0xc797,
-                    target: ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 },
+                    targets: crate::depth::Targets::new(ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 }, super::super::GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH, None),
+                    blend: crate::blend::Blend::OPAQUE,
                     width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
-                    target_format: super::super::GR_FORMAT_A8B8G8R8, target_memory: GR_LAYOUT_PITCH,
-                    zeta: None, depth: crate::depth::Depth::OFF, scissor: Some([8, 16, 100, 50]),
+                     depth: crate::depth::Depth::OFF, scissor: Some([8, 16, 100, 50]),
                     zero_va: 0, streams: &[], attributes: [ATTRIBUTE_INACTIVE; ATTRIBUTES],
                     vs_va: 0, vs_registers: 24, vs_prefetch: 1, fs_va: 0, fs_registers: 24,
-                    fs_prefetch: 1, gs: None, layer_from_shader: false, target_layers: (1, 0), topology: TRIANGLELIST, draw_topology: 4, first_vertex: 0,
+                    fs_prefetch: 1, gs: None, layer_from_shader: false, topology: TRIANGLELIST, draw_topology: 4, first_vertex: 0,
                     vertex_count: 0, instances: (3, 2),
                     index: Some(Index { va: 0x12_3456_7800, bytes: 600, size: INDEX_SIZE_TWO_BYTES,
                                         first: 5, count: 30, base_vertex: -4 }),
