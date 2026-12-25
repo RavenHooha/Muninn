@@ -3865,3 +3865,24 @@ the game. Now data goes in runs and the chain's table entries in one
 batch per table sector: 128 commands for the same file, counted by a
 fatcheck test. The fast path existed and was used on the read side
 only; the write side was never measured at the sizes it now sees.
+
+## 2026-12-25: BAR.SYNC without the yield hint, and a barrier test where nobody waited
+
+NAK gives the yield hint (control bit 109) to BAR, BSYNC and NANOSLEEP
+(`needs_yield`). The scheduler here gave it to BSYNC only. On the card a
+BAR.SYNC without it let one warp of a workgroup through while the other
+was still working toward the barrier: a value a late thread left in
+shared memory was read as the zero from before by every thread of the
+other warp. M&M's light-binning pass reads a count that way, got
+garbage, and ran its loop to index 7,224 of a 128-entry array - the
+"address out of range" that took the channel down.
+
+It took three boots and a diagnostic to find because the one barrier
+test on hardware (VKCOMPUTE step 3) had every thread do equal work, so
+no warp ever had to wait for another and a barrier that does not hold
+passed it. A test of a synchronisation primitive has to make somebody
+wait. Steps 7-9 do (one warp 4,096 loads late); step 9, with a MEMBAR
+before the barrier, passed where 7 and 8 failed, and that difference is
+what pointed at the control bits rather than the instruction. The
+encoding had been compared with NAK's field by field - the scheduling
+bits were the part of the instruction not compared.

@@ -6548,7 +6548,15 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
             }
         }
         set_by_prev = Some((wr, rd));
-        let yld = matches!(o, Op::BSync { .. });
+        // The yield hint on what waits for other threads: NAK's
+        // needs_yield, BAR and BSYNC (and NANOSLEEP, not emitted here).
+        // BSYNC had it and BAR did not, and a BAR.SYNC without it let a
+        // warp through while the other warp of its group was still
+        // working toward it: VKCOMPUTE's steps 7 and 8 on hardware, a
+        // value left in shared memory by a late thread read as the zero
+        // before it by every thread of the other warp - and M&M's light
+        // pass reading a count that way ran off the end of shared memory.
+        let yld = matches!(o, Op::BSync { .. } | Op::Bar);
         out.push(Instr { op: *o, deps: Deps { delay: 1, yld, wr, rd, wait, reuse: 0 } });
         last = Some((out.len() - 1, earliest));
         // After a branch, whatever runs next - fall-through or target -

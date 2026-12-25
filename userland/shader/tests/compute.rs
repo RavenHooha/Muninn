@@ -158,3 +158,28 @@ fn a_return_inside_a_loop() {
     let got: Vec<u32> = (0..8).map(|k| card.read(DST + 4 * k)).collect();
     assert_eq!(got, [1, 31, 61, 91, 121, 999, 999, 999]);
 }
+
+/// What waits for other threads carries the yield hint (bit 109), as
+/// NAK's needs_yield gives it: every BAR (0xb1d) and BSYNC (0x941). A
+/// BAR.SYNC without it let one warp of a group through while the other
+/// was still on its way: VKCOMPUTE steps 7 and 8 on the card, 2026-12-25,
+/// half the threads reading the zero from before a late thread's store.
+#[test]
+fn barriers_and_reconvergence_yield() {
+    static LATE: &[u8] = include_bytes!("../../vkcompute/shaders/steps/7late0.comp.spv");
+    for (name, spirv) in [("reduce", REDUCE), ("late writer", LATE)] {
+        let c = compile_with(&words(spirv), &bind).unwrap();
+        let mut seen = [0usize; 2];
+        for (k, w) in c.code.chunks(4).enumerate() {
+            let opcode = w[0] & 0xfff;
+            let yld = (w[3] >> (109 - 96)) & 1 == 1;
+            for (i, op) in [0xb1d, 0x941].into_iter().enumerate() {
+                if opcode == op {
+                    seen[i] += 1;
+                    assert!(yld, "{name}: instruction {k} ({op:#x}) without the yield hint");
+                }
+            }
+        }
+        assert!(seen[0] > 0 && seen[1] > 0, "{name}: no BAR or no BSYNC to look at ({seen:?})");
+    }
+}
