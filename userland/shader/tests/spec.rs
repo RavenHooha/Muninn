@@ -18,7 +18,7 @@ fn bind(set: u32, binding: u32, kind: Kind) -> Option<(u8, u16)> {
         Kind::Uniform => Some(((5 + binding) as u8, 0)),
         Kind::Push => Some((0, 0)),
         Kind::Storage => Some(((1 + set) as u8, (16 * binding) as u16)),
-        Kind::DynamicOffset => None,
+        Kind::DynamicOffset | Kind::UniformMemory => None,
     }
 }
 

@@ -226,9 +226,15 @@ pub enum Kind {
     /// A storage buffer: its sixteen-byte descriptor (address, then
     /// range) is read from a constant buffer at an offset.
     Storage,
-    /// A dynamic storage buffer's offset: the word (one per element)
-    /// added to its address. None: not dynamic.
+    /// A dynamic buffer's offset (storage, or uniform read by address):
+    /// the word (one per element) added to its address. None: not
+    /// dynamic.
     DynamicOffset,
+    /// A uniform buffer with no constant buffer of its own (Uniform
+    /// said None - the stage's slots are taken): its sixteen-byte
+    /// descriptor in its set's constant buffer, as a storage buffer's,
+    /// and the buffer read by address, bounds-checked against its range.
+    UniformMemory,
 }
 
 /// One word of a descriptor set: its constant buffer and byte offset,
@@ -359,10 +365,13 @@ enum Place {
     /// takes) and component type (compile/image.rs).
     Texel { word: Word, dim: SuDim, coord: [Val; 3], ty: Comp },
     /// A place in a uniform buffer: its constant buffer, the byte
-    /// offset, the type there, the stride and order of a matrix met on
-    /// the way, and the stride between a vector's components (four,
-    /// or a row-major matrix's stride for one of its columns).
-    Uniform { cb: u8, offset: u32, ty: Id, mstride: u32, row_major: bool, vstride: u32 },
+    /// offset known now and the part known at run time (an index into
+    /// an array, a matrix or a vector, in a register LDC adds) with the
+    /// alignment that part keeps, the type there, the stride and order
+    /// of a matrix met on the way, and the stride between a vector's
+    /// components (four, or a row-major matrix's stride for one of its
+    /// columns).
+    Uniform { cb: u8, offset: u32, dynoff: Option<V>, align: u32, ty: Id, mstride: u32, row_major: bool, vstride: u32 },
     /// A place in memory (compile/memory.rs): which memory, the byte
     /// offset known now and the part known at run time, the type there,
     /// a matrix's stride and order and a vector's component stride as
@@ -519,20 +528,27 @@ impl Lower<'_> {
         }
         if storage == spirv::STORAGE_PUSH_CONSTANT {
             let (cb, _) = (self.bind)(0, 0, Kind::Push).ok_or("push constants the pipeline layout has no room for")?;
-            return Ok(Place::Uniform { cb, offset: 0, ty: pointee, mstride: 0, row_major: false, vstride: 4 });
+            return Ok(Place::Uniform { cb, offset: 0, dynoff: None, align: 16, ty: pointee, mstride: 0, row_major: false, vstride: 4 });
         }
         if storage == spirv::STORAGE_UNIFORM {
             let block = self.m.decor.get(&pointee).map(|d| d.block).unwrap_or(false);
             if !block {
-                return Err("a uniform variable that is not a Block (storage buffers are not compiled yet)".into());
+                return Err("a uniform variable that is not a Block (an array of uniform buffers is not compiled yet)".into());
             }
             let (Some(set), Some(binding)) = (d.set, d.binding) else {
                 return Err("a uniform buffer without a descriptor set and binding".into());
             };
-            let (cb, _) = (self.bind)(set, binding, Kind::Uniform).ok_or_else(|| {
+            // A constant buffer of its own (or an inline block's bytes in
+            // its set's, from an offset); or, past the slots a stage has,
+            // its descriptor in its set's, the buffer read by address.
+            if let Some((cb, at)) = (self.bind)(set, binding, Kind::Uniform) {
+                return Ok(Place::Uniform {
+                    cb, offset: at as u32, dynoff: None, align: 16, ty: pointee, mstride: 0, row_major: false, vstride: 4,
+                });
+            }
+            return self.uniform_memory(set, binding, pointee).ok_or_else(|| {
                 format!("uniform buffer set {set} binding {binding} is not in the pipeline layout")
-            })?;
-            return Ok(Place::Uniform { cb, offset: 0, ty: pointee, mstride: 0, row_major: false, vstride: 4 });
+            });
         }
         if storage == spirv::STORAGE_UNIFORM_CONSTANT {
             let (Some(set), Some(binding)) = (d.set, d.binding) else {
@@ -914,8 +930,8 @@ impl Lower<'_> {
                     Ok(xs.get(at..at + n).ok_or("a read past a local's end")?.to_vec())
                 }
             }
-            Place::Uniform { cb, offset, ty, mstride, row_major, vstride } => {
-                self.load_uniform(cb, offset, ty, mstride, row_major, vstride)
+            Place::Uniform { cb, offset, dynoff, align, ty, mstride, row_major, vstride } => {
+                self.load_uniform(cb, offset, (dynoff, align), ty, mstride, row_major, vstride)
             }
             // An output read back: what was last stored to it (DXVK
             // stores its colour, then loads it to pass it on).
@@ -3710,16 +3726,24 @@ impl Lower<'_> {
         Ok(acc.unwrap_or(Val::Imm(0)))
     }
 
-    /// An access chain's constant indices walked through a uniform
-    /// block's layout.
-    fn uniform_chain(&self, base: Place, indices: &[Id]) -> Result<Place, String> {
-        let Place::Uniform { cb, mut offset, mut ty, mut mstride, mut row_major, mut vstride } = base else {
+    /// An access chain's indices walked through a uniform block's
+    /// layout: a constant index into the constant offset, one known only
+    /// at run time into the register part LDC adds (NAK's ldc with a
+    /// register offset). Out of the buffer's bounds a constant buffer
+    /// read gives zeros, which is what robust buffer access asks; NVK's
+    /// uniform buffers in constant buffers lean on the same.
+    fn uniform_chain(&mut self, base: Place, indices: &[Id]) -> Result<Place, String> {
+        let Place::Uniform { cb, mut offset, mut dynoff, mut align, mut ty, mut mstride, mut row_major, mut vstride } = base else {
             unreachable!()
         };
         for id in indices {
-            let i = *self.m.constants.get(id).ok_or("a dynamic index into a uniform buffer")?;
+            let idx = match self.get(*id)?.as_slice() {
+                [v @ (Val::Imm(_) | Val::V(_))] => *v,
+                _ => return Err("a uniform access chain index that is not one integer".into()),
+            };
             match self.m.types.get(&ty).cloned() {
                 Some(Type::Struct { members }) => {
+                    let Val::Imm(i) = idx else { return Err("a struct member chosen at run time".into()) };
                     let d = self.m.member_decor.get(&(ty, i)).copied().unwrap_or_default();
                     offset += d.offset.ok_or("a uniform member without an offset")?;
                     if let Some(s) = d.matrix_stride {
@@ -3730,40 +3754,45 @@ impl Lower<'_> {
                 }
                 Some(Type::Matrix { column, .. }) => {
                     if row_major {
-                        offset += 4 * i;
+                        self.step(idx, 4, &mut offset, &mut dynoff, &mut align);
                         vstride = mstride;
                     } else {
-                        offset += mstride * i;
+                        self.step(idx, mstride, &mut offset, &mut dynoff, &mut align);
                     }
                     ty = column;
                 }
                 Some(Type::Vector { component, .. }) => {
-                    offset += vstride * i;
+                    self.step(idx, vstride, &mut offset, &mut dynoff, &mut align);
                     ty = component;
                 }
-                Some(Type::Array { element, .. }) => {
+                Some(Type::Array { element, .. }) | Some(Type::RuntimeArray { element }) => {
                     let stride = self.m.decor.get(&ty).and_then(|d| d.array_stride)
                         .ok_or("a uniform array without a stride")?;
-                    offset += stride * i;
+                    self.step(idx, stride, &mut offset, &mut dynoff, &mut align);
                     ty = element;
                 }
                 _ => return Err("an access chain into a uniform type not carried yet".into()),
             }
         }
-        Ok(Place::Uniform { cb, offset, ty, mstride, row_major, vstride })
+        Ok(Place::Uniform { cb, offset, dynoff, align, ty, mstride, row_major, vstride })
     }
 
     /// Words of a constant buffer into values: two words a load where
-    /// they are 8-aligned, a matrix column by column.
-    fn load_uniform(&mut self, cb: u8, offset: u32, ty: Id, mstride: u32, row_major: bool,
+    /// they are 8-aligned - the constant offset, and the run-time part
+    /// if any (`dynoff`: its register and the alignment it keeps) - a
+    /// matrix column by column, an array element by element, a struct
+    /// member by member.
+    #[allow(clippy::too_many_arguments)]
+    fn load_uniform(&mut self, cb: u8, offset: u32, dynoff: (Option<V>, u32), ty: Id, mstride: u32, row_major: bool,
                     vstride: u32) -> Result<Vec<Val>, String> {
+        let (index, align) = (dynoff.0.map(Val::V), if dynoff.0.is_some() { dynoff.1 } else { 16 });
         let words = |l: &mut Self, at: u32, n: usize| -> Result<Vec<Val>, String> {
             if at + 4 * n as u32 > 65536 {
                 return Err("a uniform past 64 KiB".into());
             }
             let dst: Vec<V> = (0..n).map(|_| l.value()).collect();
             let mem = if n == 2 { Mem::B64 } else { Mem::B32 };
-            l.ir.push(Ir::Ldc { dst: dst.clone(), cb, offset: at as u16, mem, index: None });
+            l.ir.push(Ir::Ldc { dst: dst.clone(), cb, offset: at as u16, mem, index });
             Ok(dst.into_iter().map(Val::V).collect())
         };
         match self.m.types.get(&ty).cloned() {
@@ -3775,6 +3804,9 @@ impl Lower<'_> {
                 // upper half of a word is its word shifted right.
                 if offset % 2 != 0 || offset >= 65536 {
                     return Err("a 16-bit uniform out of alignment or range".into());
+                }
+                if index.is_some() {
+                    return Err("a 16-bit uniform at a run-time offset is not compiled yet".into());
                 }
                 let d = self.value();
                 if offset % 4 == 0 {
@@ -3802,8 +3834,10 @@ impl Lower<'_> {
                     let at = offset + 4 * k;
                     // LDC loads at most 64 bits: a 128-bit LDC is an
                     // illegal encoding (NAK's nak_mem_vectorize_cb caps
-                    // ldc at 8 bytes; the card said so, 2026-12-22).
-                    let take = if left >= 2 && at % 8 == 0 { 2 } else { 1 };
+                    // ldc at 8 bytes; the card said so, 2026-12-22). A
+                    // 64-bit one needs the whole address 8-aligned, the
+                    // run-time part included.
+                    let take = if left >= 2 && at % 8 == 0 && align % 8 == 0 { 2 } else { 1 };
                     out.extend(words(self, at, take)?);
                     k += take as u32;
                 }
@@ -3813,7 +3847,26 @@ impl Lower<'_> {
                 let mut out = Vec::new();
                 for c in 0..count {
                     let (at, vs) = if row_major { (offset + 4 * c, mstride) } else { (offset + mstride * c, 4) };
-                    out.extend(self.load_uniform(cb, at, column, mstride, row_major, vs)?);
+                    out.extend(self.load_uniform(cb, at, dynoff, column, mstride, row_major, vs)?);
+                }
+                Ok(out)
+            }
+            Some(Type::Array { element, length }) => {
+                let n = *self.m.constants.get(&length).ok_or("a uniform array of no constant length")?;
+                let stride = self.m.decor.get(&ty).and_then(|d| d.array_stride).ok_or("a uniform array without a stride")?;
+                let mut out = Vec::new();
+                for k in 0..n {
+                    out.extend(self.load_uniform(cb, offset + k * stride, dynoff, element, mstride, row_major, 4)?);
+                }
+                Ok(out)
+            }
+            Some(Type::Struct { members }) => {
+                let mut out = Vec::new();
+                for (i, m) in members.iter().enumerate() {
+                    let d = self.m.member_decor.get(&(ty, i as u32)).copied().unwrap_or_default();
+                    let at = offset + d.offset.ok_or("a uniform member without an offset")?;
+                    let (ms, rm) = (d.matrix_stride.unwrap_or(0), d.row_major);
+                    out.extend(self.load_uniform(cb, at, dynoff, *m, ms, rm, 4)?);
                 }
                 Ok(out)
             }
@@ -5433,7 +5486,7 @@ pub fn compile(words: &[u32]) -> Result<Compiled, String> {
         Kind::Texture => Some(((1 + set) as u8, (4 * binding) as u16)),
         Kind::Uniform => Some(((5 + binding) as u8, 0)),
         Kind::Push => Some((0, 0)),
-        Kind::Storage => Some(((1 + set) as u8, (16 * binding) as u16)),
+        Kind::Storage | Kind::UniformMemory => Some(((1 + set) as u8, (16 * binding) as u16)),
         Kind::DynamicOffset => None,
     })
 }

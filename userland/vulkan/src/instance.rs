@@ -97,19 +97,25 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.buffer_image_granularity = 4096;
     l.max_bound_descriptor_sets = draw::SETS as u32;
     // A sampler or an image is a word of a set, so 16384 fit in one;
-    // a buffer sixteen bytes, 4096.
+    // a buffer sixteen bytes, 4096. A uniform buffer is a constant
+    // buffer of its own while the stage has one free (eleven of a draw,
+    // three of a grid) and is read by address after that, so the set's
+    // memory is the bound for it too.
     l.max_per_stage_descriptor_samplers = 16384;
-    l.max_per_stage_descriptor_uniform_buffers = draw::BUFFERS as u32;
+    l.max_per_stage_descriptor_uniform_buffers = 4096;
     l.max_per_stage_descriptor_storage_buffers = 4096;
     l.max_per_stage_descriptor_sampled_images = 16384;
     l.max_per_stage_descriptor_storage_images = 4096;
     l.max_per_stage_descriptor_input_attachments = 0;
     l.max_per_stage_resources = 16384;
     l.max_descriptor_set_samplers = 16384;
-    l.max_descriptor_set_uniform_buffers = draw::BUFFERS as u32;
-    l.max_descriptor_set_uniform_buffers_dynamic = draw::BUFFERS as u32;
+    l.max_descriptor_set_uniform_buffers = 4096;
+    // Every dynamic buffer takes one of the words of slot 0 a shader
+    // reading it by address adds (draw::DYNAMIC_WORDS): half each, as
+    // NVK splits its own.
+    l.max_descriptor_set_uniform_buffers_dynamic = draw::DYNAMIC_WORDS as u32 / 2;
     l.max_descriptor_set_storage_buffers = 4096;
-    l.max_descriptor_set_storage_buffers_dynamic = draw::DYNAMIC_WORDS as u32;
+    l.max_descriptor_set_storage_buffers_dynamic = draw::DYNAMIC_WORDS as u32 / 2;
     l.max_descriptor_set_sampled_images = 16384;
     l.max_descriptor_set_storage_images = 4096;
     l.max_descriptor_set_input_attachments = 0;
@@ -269,16 +275,16 @@ unsafe fn fill_properties(mut next: *mut vk::BaseOutStructure<'_>) {
                     max_update_after_bind_descriptors_in_all_pools: 1 << 20,
                     robust_buffer_access_update_after_bind: vk::TRUE,
                     max_per_stage_descriptor_update_after_bind_samplers: 16384,
-                    max_per_stage_descriptor_update_after_bind_uniform_buffers: draw::BUFFERS as u32,
+                    max_per_stage_descriptor_update_after_bind_uniform_buffers: 4096,
                     max_per_stage_descriptor_update_after_bind_storage_buffers: 4096,
                     max_per_stage_descriptor_update_after_bind_sampled_images: 16384,
                     max_per_stage_descriptor_update_after_bind_storage_images: 4096,
                     max_per_stage_update_after_bind_resources: 16384,
                     max_descriptor_set_update_after_bind_samplers: 16384,
-                    max_descriptor_set_update_after_bind_uniform_buffers: draw::BUFFERS as u32,
-                    max_descriptor_set_update_after_bind_uniform_buffers_dynamic: draw::BUFFERS as u32,
+                    max_descriptor_set_update_after_bind_uniform_buffers: 4096,
+                    max_descriptor_set_update_after_bind_uniform_buffers_dynamic: draw::DYNAMIC_WORDS as u32 / 2,
                     max_descriptor_set_update_after_bind_storage_buffers: 4096,
-                    max_descriptor_set_update_after_bind_storage_buffers_dynamic: draw::DYNAMIC_WORDS as u32,
+                    max_descriptor_set_update_after_bind_storage_buffers_dynamic: draw::DYNAMIC_WORDS as u32 / 2,
                     max_descriptor_set_update_after_bind_sampled_images: 16384,
                     max_descriptor_set_update_after_bind_storage_images: 4096,
                     supported_depth_resolve_modes: vk::ResolveModeFlags::NONE,
