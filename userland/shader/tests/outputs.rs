@@ -124,3 +124,30 @@ fn the_register_rule() {
         assert_eq!(output_register(&all, k), k as u8);
     }
 }
+
+fn vkblend(name: &str) -> Vec<u32> {
+    let path = format!("{}/../vkblend/shaders/{name}.spv", env!("CARGO_MANIFEST_DIR"));
+    words(&std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
+}
+
+/// VKBLEND's shaders (userland/vkblend/shaders) compile here before the
+/// program is built, and their pixel shaders say in their headers the
+/// targets the cases rely on: four (the fourth an integer's one word),
+/// one, location 0's two colours, locations 0 and 2, and the layered
+/// pair - with the push constants as slot 0.
+#[test]
+fn every_vkblend_shader_compiles_with_its_targets() {
+    let push = |_: u32, _: u32, kind: Kind| match kind {
+        Kind::Push => Some((0, 0)),
+        _ => None,
+    };
+    for name in ["tri.vert", "layer.vert"] {
+        compile_with(&vkblend(name), &push).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    for (name, targets) in [("mrt.frag", 0x1fff), ("one.frag", 0xf), ("dual.frag", 0xff), ("gap.frag", 0xf0f),
+                            ("layer.frag", 0x1f)] {
+        let c = compile_with(&vkblend(name), &push).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(omap(&c.header), targets, "{name}");
+        assert_eq!(c.color_outputs, targets, "{name}");
+    }
+}
