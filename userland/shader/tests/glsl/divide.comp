@@ -1,0 +1,22 @@
+#version 450
+// Integer division and remainder by values the compiler cannot know
+// (2026-12-24: an unsigned division by a variable stopped one of Monsters
+// & Memories' shaders): / and % on uint (OpUDiv, OpUMod) and on int
+// (OpSDiv, OpSMod - GLSL's % on ints), and mod-by-sign via a negative.
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer B {
+    uint n[16];
+    uint d[16];
+    uint q[16];
+    uint r[16];
+    int sq[16];
+    int sm[16];
+} b;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint n = b.n[i], d = b.d[i];
+    b.q[i] = n / d;
+    b.r[i] = n % d;
+    b.sq[i] = int(n) / int(d);
+    b.sm[i] = int(n) % int(d);
+}

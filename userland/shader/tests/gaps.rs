@@ -199,3 +199,99 @@ fn a_pixel_shader_writes_its_depth_after_its_packed_targets() {
     assert_eq!(got, [3.0, 5.0, 7.0, 9.0, 2.25], "R0..R3 = c * 2, R5 = c.w * 0.5");
     assert!(c.registers >= 6);
 }
+
+static DIVIDE: &[u8] = include_bytes!("glsl/divide.comp.spv");
+
+/// NIR's emit_udiv as the compiler lowers it, in Rust, with the
+/// reciprocal MUFU.RCP gives taken as either float neighbour of 1/d -
+/// the one at or below it (`up` false) or at or above it - since the
+/// hardware's is within one ulp of the true value (PTX's rcp.approx: "the
+/// maximum ulp error is 1"), and so one of the two.
+fn udiv_model(n: u32, d: u32, up: bool) -> (u32, u32) {
+    let t = 1.0f64 / d as f64;
+    let near = t as f32; // rounded to nearest
+    let rf = match (up, (near as f64) < t, (near as f64) > t) {
+        (true, true, _) => f32::from_bits(near.to_bits() + 1),
+        (false, _, true) => f32::from_bits(near.to_bits() - 1),
+        _ => near,
+    };
+    let est = (rf * 4294966784.0f32) as u32;
+    let err = est.wrapping_mul(d.wrapping_neg());
+    let rcp = est.wrapping_add(((est as u64 * err as u64) >> 32) as u32);
+    let mut q = ((n as u64 * rcp as u64) >> 32) as u32;
+    let mut r = n.wrapping_sub(q.wrapping_mul(d));
+    for _ in 0..2 {
+        if r >= d {
+            q = q.wrapping_add(1);
+            r = r.wrapping_sub(d);
+        }
+    }
+    (q, r)
+}
+
+/// The sequence is exact for every divisor and dividend tried - edges, a
+/// deterministic spread, and every divisor below 2^16 against dividends
+/// near its multiples - whichever neighbour of 1/d the reciprocal is.
+#[test]
+fn the_division_sequence_is_exact() {
+    let mut vals: Vec<u32> = vec![0, 1, 2, 3, 5, 7, 255, 256, 257, 65535, 65536, 65537, 0x7fff_ffff, 0x8000_0000,
+                                  0x8000_0001, 0xffff_fffe, 0xffff_ffff, 1_000_000_007, 0xdead_beef];
+    let mut x = 0x1234_5678u32;
+    for _ in 0..4000 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        vals.push(x);
+        vals.push(x >> (x % 32));
+    }
+    let check = |n: u32, d: u32| {
+        for up in [false, true] {
+            assert_eq!(udiv_model(n, d, up), (n / d, n % d), "{n} / {d}, reciprocal rounded {}", if up { "up" } else { "down" });
+        }
+    };
+    for &d in vals.iter().filter(|d| **d != 0) {
+        for &n in vals.iter().step_by(7) {
+            check(n, d);
+        }
+        for n in [d.wrapping_sub(1), d, d.wrapping_add(1), d.wrapping_mul(2), d.wrapping_mul(3).wrapping_sub(1), u32::MAX] {
+            check(n, d);
+        }
+    }
+    for d in 1..65536u32 {
+        let top = u32::MAX / d * d;
+        for n in [top.wrapping_sub(1), top, u32::MAX, d * 7 - 1, (d << 15).wrapping_sub(1)] {
+            check(n, d);
+        }
+    }
+}
+
+/// The compiled shader on the card model: unsigned and signed quotients
+/// and remainders by divisors it reads from memory.
+#[test]
+fn division_by_a_value() {
+    let c = compile_with(&words(DIVIDE), &one_buffer).unwrap();
+    let ops = instructions(&c.code);
+    assert!(ops.iter().any(|&i| i & 0x1ff == 0x108 && (i >> 74) & 0x3f == 4), "no MUFU.RCP");
+    assert!(ops.iter().any(|&i| i & 0x1ff == 0x020 && (i >> 32) as u32 == 4294966784.0f32.to_bits()), "no 2^32 - 512");
+    let pairs: [(u32, u32); 16] = [
+        (100, 7), (u32::MAX, 1), (u32::MAX, 3), (0x8000_0000, 0xffff_ffff), (7, 100), (0, 5),
+        (123_456_789, 10), (0xffff_fff0, 0x8000_0001), ((-17i32) as u32, 5), (17, (-5i32) as u32),
+        ((-17i32) as u32, (-5i32) as u32), (i32::MIN as u32, (-1i32) as u32), (i32::MIN as u32, 3),
+        (1_000_000_007, 65537), ((-20i32) as u32, 5), (20, (-5i32) as u32),
+    ];
+    let mut init = vec![0u32; 96];
+    for (i, (n, d)) in pairs.iter().enumerate() {
+        init[i] = *n;
+        init[16 + i] = *d;
+    }
+    let got = run_one(&c.code, 16, &init);
+    for (i, &(n, d)) in pairs.iter().enumerate() {
+        assert_eq!(got[32 + i], n / d, "{n} / {d}");
+        assert_eq!(got[48 + i], n % d, "{n} % {d}");
+        let (sn, sd) = (n as i32, d as i32);
+        assert_eq!(got[64 + i] as i32, sn.wrapping_div(sd), "{sn} / {sd}");
+        // OpSMod: the remainder takes the divisor's sign.
+        assert_eq!(got[80 + i] as i32, sn.wrapping_rem(sd) + if sn.wrapping_rem(sd) != 0 && (sn.wrapping_rem(sd) < 0) != (sd < 0) { sd } else { 0 },
+                   "{sn} mod {sd}");
+    }
+}

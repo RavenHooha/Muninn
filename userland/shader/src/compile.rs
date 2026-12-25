@@ -1289,6 +1289,135 @@ impl Lower<'_> {
         }
     }
 
+    /// n / d (or with `rem` n % d) for unsigned registers: NIR's
+    /// emit_udiv (ported there from LLVM's AMDGPU LowerUDIVREM), the
+    /// sequence NAK runs. A reciprocal estimate - MUFU.RCP of d as a
+    /// float, times 2^32 - 512 (4294966784.0), truncated to an integer -
+    /// is refined once by its own error (rcp += mulhi(rcp, rcp * -d)),
+    /// gives a quotient by mulhi(n, rcp) that is at most two short, and
+    /// two corrections (if r >= d: q += 1, r -= d) make it exact for every
+    /// 32-bit n and d > 0. (By zero the answer is undefined, as SPIR-V
+    /// leaves it.)
+    fn udivmod(&mut self, n: V, d: V, rem: bool) -> V {
+        let fd = self.value();
+        self.ir.push(Ir::Cvt { dst: fd, src: d, to_float: true, signed: false, frnd: None });
+        let rf = self.value();
+        self.ir.push(Ir::MuFu { dst: rf, op: MuFu::Rcp, src: Val::V(fd) });
+        let scaled = self.value();
+        self.ir.push(Ir::FMul { dst: scaled, a: Val::V(rf), b: Val::Imm(4294966784.0f32.to_bits()), rnd: Round::NearestEven, ftz: false });
+        let est = self.value();
+        self.ir.push(Ir::Cvt { dst: est, src: scaled, to_float: false, signed: false, frnd: None });
+        let neg_d = self.value();
+        self.ir.push(Ir::IMad { dst: neg_d, a: Val::V(d), b: Val::Imm(u32::MAX), c: Val::Imm(0) });
+        let err = self.value();
+        self.ir.push(Ir::IMad { dst: err, a: Val::V(est), b: Val::V(neg_d), c: Val::Imm(0) });
+        let fix = self.value();
+        self.ir.push(Ir::IMulHi { dst: fix, a: est, b: Val::V(err), signed: false });
+        let rcp = self.value();
+        self.ir.push(Ir::IMad { dst: rcp, a: Val::V(fix), b: Val::Imm(1), c: Val::V(est) });
+        let q0 = self.value();
+        self.ir.push(Ir::IMulHi { dst: q0, a: n, b: Val::V(rcp), signed: false });
+        // r = n - q * d, as q * -d + n.
+        let r0 = self.value();
+        self.ir.push(Ir::IMad { dst: r0, a: Val::V(q0), b: Val::V(neg_d), c: Val::V(n) });
+        // First correction.
+        let ge = self.value();
+        self.preds.insert(ge);
+        self.ir.push(Ir::SetP { dst: ge, a: Val::V(r0), b: Val::V(d), cmp: Cmp::I(ICmp::Ge, false) });
+        let r_less = self.value();
+        self.ir.push(Ir::IMad { dst: r_less, a: Val::V(d), b: Val::Imm(u32::MAX), c: Val::V(r0) });
+        let r1 = self.value();
+        self.ir.push(Ir::Sel { dst: r1, cond: (ge, false), a: Val::V(r_less), b: Val::V(r0) });
+        let q1 = if rem {
+            None
+        } else {
+            let q_more = self.value();
+            self.ir.push(Ir::IMad { dst: q_more, a: Val::V(q0), b: Val::Imm(1), c: Val::Imm(1) });
+            let q1 = self.value();
+            self.ir.push(Ir::Sel { dst: q1, cond: (ge, false), a: Val::V(q_more), b: Val::V(q0) });
+            Some(q1)
+        };
+        // Second correction.
+        let ge2 = self.value();
+        self.preds.insert(ge2);
+        self.ir.push(Ir::SetP { dst: ge2, a: Val::V(r1), b: Val::V(d), cmp: Cmp::I(ICmp::Ge, false) });
+        let out = self.value();
+        match q1 {
+            None => {
+                let r_less = self.value();
+                self.ir.push(Ir::IMad { dst: r_less, a: Val::V(d), b: Val::Imm(u32::MAX), c: Val::V(r1) });
+                self.ir.push(Ir::Sel { dst: out, cond: (ge2, false), a: Val::V(r_less), b: Val::V(r1) });
+            }
+            Some(q1) => {
+                let q_more = self.value();
+                self.ir.push(Ir::IMad { dst: q_more, a: Val::V(q1), b: Val::Imm(1), c: Val::Imm(1) });
+                self.ir.push(Ir::Sel { dst: out, cond: (ge2, false), a: Val::V(q_more), b: Val::V(q1) });
+            }
+        }
+        out
+    }
+
+    /// |x| as an unsigned value (i32::MIN gives 2^31): the larger of x
+    /// and -x, signed.
+    fn iabs(&mut self, x: V) -> V {
+        let neg = self.value();
+        self.ir.push(Ir::IMad { dst: neg, a: Val::V(x), b: Val::Imm(u32::MAX), c: Val::Imm(0) });
+        let d = self.value();
+        self.ir.push(Ir::IMnMx { dst: d, a: Val::V(x), b: Val::V(neg), max: true, signed: true });
+        d
+    }
+
+    /// Signed n / d (OpSDiv), n % d with the dividend's sign (OpSRem) or
+    /// the divisor's (OpSMod), for registers: NIR's emit_idiv - the
+    /// unsigned operation on the magnitudes, the sign put back.
+    fn idivmod(&mut self, n: V, d: V, opcode: u16) -> V {
+        let (an, ad) = (self.iabs(n), self.iabs(d));
+        let negative = |l: &mut Self, v: V| -> V {
+            let p = l.value();
+            l.preds.insert(p);
+            l.ir.push(Ir::SetP { dst: p, a: Val::V(v), b: Val::Imm(0), cmp: Cmp::I(ICmp::Lt, true) });
+            p
+        };
+        let neg_of = |l: &mut Self, v: V| -> V {
+            let m = l.value();
+            l.ir.push(Ir::IMad { dst: m, a: Val::V(v), b: Val::Imm(u32::MAX), c: Val::Imm(0) });
+            m
+        };
+        if opcode == op::S_DIV {
+            // The quotient is negative when exactly one operand is: the
+            // sign bit of n ^ d.
+            let x = self.value();
+            self.ir.push(Ir::Lop3 { dst: x, a: n, b: Val::V(d), c: Val::Imm(0), lut: 0x3c });
+            let sign = negative(self, x);
+            let q = self.udivmod(an, ad, false);
+            let mq = neg_of(self, q);
+            let out = self.value();
+            self.ir.push(Ir::Sel { dst: out, cond: (sign, false), a: Val::V(mq), b: Val::V(q) });
+            return out;
+        }
+        let ln = negative(self, n);
+        let r = self.udivmod(an, ad, true);
+        let mr = neg_of(self, r);
+        let res = self.value();
+        self.ir.push(Ir::Sel { dst: res, cond: (ln, false), a: Val::V(mr), b: Val::V(r) });
+        if opcode == op::S_REM {
+            return res;
+        }
+        // OpSMod: res, or res + d where res is not zero and the signs of
+        // n and d differ (NIR: bcsel(res == 0 || ln == ld, res, res + d)).
+        let ld = negative(self, d);
+        let same = self.plop((ln, false), (ld, false), |x, y| x == y);
+        let zero = self.value();
+        self.preds.insert(zero);
+        self.ir.push(Ir::SetP { dst: zero, a: Val::V(res), b: Val::Imm(0), cmp: Cmp::I(ICmp::Eq, false) });
+        let keep = self.plop((same, false), (zero, false), |x, y| x || y);
+        let plus = self.value();
+        self.ir.push(Ir::IMad { dst: plus, a: Val::V(res), b: Val::Imm(1), c: Val::V(d) });
+        let out = self.value();
+        self.ir.push(Ir::Sel { dst: out, cond: (keep, false), a: Val::V(res), b: Val::V(plus) });
+        out
+    }
+
     /// -x on integers: x * -1 + 0.
     fn negate_int(&mut self, x: V) -> Val {
         let d = self.value();
@@ -2241,23 +2370,29 @@ impl Lower<'_> {
                                 let quot = self.udiv_const(r, q);
                                 if div { quot } else { self.remainder(r, quot, q) }
                             }
-                            _ => return Err("an unsigned division or remainder by a value that is not a \
-                                             constant below 2^31 is not compiled yet".into()),
+                            // Anything else: NIR's emit_udiv, which NAK
+                            // runs (nir_lower_idiv with default options).
+                            (x, y) => {
+                                let (n, d) = (self.int_reg(x), self.int_reg(y));
+                                Val::V(self.udivmod(n, d, !div))
+                            }
                         });
                     }
                     self.set_values(w[2], out);
                 }
                 // Signed division and remainder (the remainder's sign
-                // that of the dividend - OpSRem): folded, or by a
-                // constant, Hacker's Delight's magic multiply.
-                op::S_DIV | 138 => {
+                // that of the dividend - OpSRem - or the divisor's -
+                // OpSMod): folded, or by a constant, Hacker's Delight's
+                // magic multiply; by a value, NIR's emit_idiv.
+                op::S_DIV | op::S_REM | op::S_MOD => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
                     let div = inst.opcode == op::S_DIV;
+                    let smod = inst.opcode == op::S_MOD;
                     let mut out = Vec::new();
                     for (i, x) in a.into_iter().enumerate() {
                         let y = if b.len() == 1 { b[0] } else { b[i] };
                         out.push(match (x, y) {
-                            (Val::Imm(p), Val::Imm(q)) => {
+                            (Val::Imm(p), Val::Imm(q)) if !smod => {
                                 let (p, q) = (p as i32, q as i32);
                                 Val::Imm(match (div, q) {
                                     (_, 0) => if div { u32::MAX } else { p as u32 },
@@ -2265,13 +2400,22 @@ impl Lower<'_> {
                                     (false, q) => p.wrapping_rem(q) as u32,
                                 })
                             }
-                            (x, Val::Imm(q)) if q != 0 && q as i32 != i32::MIN => {
+                            (Val::Imm(p), Val::Imm(q)) if smod => {
+                                let (p, q) = (p as i32, q as i32);
+                                Val::Imm(if q == 0 { p as u32 } else {
+                                    let r = p.wrapping_rem(q);
+                                    if r != 0 && (r < 0) != (q < 0) { r.wrapping_add(q) as u32 } else { r as u32 }
+                                })
+                            }
+                            (x, Val::Imm(q)) if q != 0 && q as i32 != i32::MIN && !smod => {
                                 let r = self.int_reg(x);
                                 let quot = self.sdiv_const(r, q as i32);
                                 if div { quot } else { self.remainder(r, quot, q) }
                             }
-                            _ => return Err("a signed division or remainder by a value that is not a \
-                                             constant is not compiled yet".into()),
+                            (x, y) => {
+                                let (n, d) = (self.int_reg(x), self.int_reg(y));
+                                Val::V(self.idivmod(n, d, inst.opcode))
+                            }
                         });
                     }
                     self.set_values(w[2], out);
