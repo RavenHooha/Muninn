@@ -269,9 +269,12 @@ pub struct Zeta {
     pub texel: u32,
     pub height: u32,
     /// The layer drawn into (SET_ZT_LAYER), counted in the layout's
-    /// size from `va`; SIZE_C's third dimension is one past it, as NVK
-    /// binds a one-layer view of a layered image.
+    /// size from `va`; SIZE_C's third dimension is `layers` past it, as
+    /// NVK binds a view (`base_array_layer + layer_count`).
     pub layer: u32,
+    /// How many layers from `layer` a layered pass draws into; 0 is
+    /// taken as 1.
+    pub layers: u32,
 }
 
 impl Zeta {
@@ -282,7 +285,7 @@ impl Zeta {
         m(SET_ZT_A, &[(self.va >> 32) as u32 & 0xff, self.va as u32, self.format,
                       self.layout.block_size(), (self.layout.size >> 2) as u32]);
         m(SET_ZT_SELECT, &[1]);
-        m(SET_ZT_SIZE_A, &[self.layout.row_stride / self.texel, self.height, self.layer + 1]);
+        m(SET_ZT_SIZE_A, &[self.layout.row_stride / self.texel, self.height, self.layer + self.layers.max(1)]);
         m(SET_ZT_LAYER, &[self.layer]);
         m(SET_ZT_READ_ONLY, &[0]);
         m(SET_Z_COMPRESSION, &[0]);
@@ -327,6 +330,13 @@ impl Targets {
     /// One surface's targets: a single layer.
     pub fn new(color: crate::gpfifo::ClearTarget, format: u32, memory: u32, zeta: Option<Zeta>) -> Targets {
         Targets { color, format, memory, zeta, third: 1, array_pitch: 0 }
+    }
+
+    /// What a draw binds: its colour target with the layers it says,
+    /// and its zeta target.
+    pub fn of_draw(t: &crate::gpfifo::draw::Draw<'_>) -> Targets {
+        Targets { third: t.target_layers.0, array_pitch: t.target_layers.1,
+                  ..Targets::new(t.target, t.target_format, t.target_memory, t.zeta) }
     }
 
     /// The words binding them, as a draw binds them: one colour target,
@@ -737,7 +747,7 @@ mod tests {
     #[test]
     fn a_zeta_target_binds_in_nvks_words() {
         let layout = BlockLinear::new(640, 480, 8);
-        let z = Zeta { va: 0x12_3456_8000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 480, layer: 0 };
+        let z = Zeta { va: 0x12_3456_8000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 480, layer: 0, layers: 1 };
         let w = words(|m| z.emit(m));
         std::assert_eq!(&w[..6], &[header(SET_ZT_A, 5, 0), 0x12, 0x3456_8000, 0x19, 4 << 4,
                                    (layout.size / 4) as u32]);
@@ -805,7 +815,7 @@ mod tests {
     fn a_depth_clear_names_the_zeta_target() {
         use crate::gpfifo::{ClearTarget, GR_CLEAR_SURFACE, GR_FORMAT_A8B8G8R8};
         let layout = BlockLinear::new(64, 64, 8);
-        let z = Zeta { va: 0x10_0000_0000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 64, layer: 0 };
+        let z = Zeta { va: 0x10_0000_0000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 64, layer: 0, layers: 1 };
         let t = Targets::new(ClearTarget { va: 0x10_0100_0000, pitch: 64, height: 64 },
                              GR_FORMAT_A8B8G8R8, block_linear_memory(&BlockLinear::new(64, 64, 4)), Some(z));
         let c = Clear { rgba: None, depth: Some(0.25), stencil: Some(0x15a), layer: 0 };
@@ -922,7 +932,7 @@ mod tests {
         std::assert_eq!(w[word("NVC797_SET_COLOR_TARGET_THIRD_DIMENSION(j)")], 6);
         std::assert_eq!(w[word("NVC797_SET_COLOR_TARGET_ARRAY_PITCH(j)")], 0x1000);
         std::assert_eq!(w[word("NVC797_SET_COLOR_TARGET_LAYER(j)")], 0);
-        let z = Zeta { va: 0, format: ZT_ZF32, layout: BlockLinear::new(64, 64, 4), texel: 4, height: 64, layer: 3 };
+        let z = Zeta { va: 0, format: ZT_ZF32, layout: BlockLinear::new(64, 64, 4), texel: 4, height: 64, layer: 3, layers: 1 };
         let w = words(|m| z.emit(m));
         let i = w.iter().position(|x| *x == header(SET_ZT_SIZE_A, 3, 0)).unwrap();
         std::assert_eq!(w[i + 3], 4);

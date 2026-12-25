@@ -184,6 +184,10 @@ struct Pass {
     has_depth: bool,
     has_stencil: bool,
     area: vk::Rect2D,
+    /// The layers it draws into (VkRenderingInfo's layerCount, no more
+    /// than every attachment's view has): a shader that writes the layer
+    /// picks one of them, and a CLEAR load clears them all.
+    layers: u32,
 }
 
 impl CommandBuffer {
@@ -387,6 +391,8 @@ struct Attach {
     format: vk::Format,
     level: u32,
     layer: u32,
+    /// The view's layers from `layer`.
+    layers: u32,
 }
 
 impl Attach {
@@ -435,6 +441,7 @@ fn zeta_of(image: &Image, level: u32, layer: u32) -> Option<Zeta> {
     Some(Zeta {
         va: image.gpu + image.layout.level_layer_offset(level, layer), format: z.zt,
         layout: zdepth::BlockLinear::of_level(&image.layout, level), texel: z.texel, height: h, layer: 0,
+        layers: 1,
     })
 }
 
@@ -447,6 +454,13 @@ const NO_COLOUR: (ClearTarget, u32, u32) = (ClearTarget { va: 0, pitch: 64, heig
 /// depth, or none) and its zeta target - and the size they share.
 fn pass_targets(pass: &Pass) -> Option<(Targets, u32, u32)> {
     let mut size = (u32::MAX, u32::MAX);
+    // The colour target's layers: from the view's first layer, the
+    // pass's count of them at the image's layer stride - or a 3D level's
+    // slices from the view's first, the third dimension its depth - as
+    // NVK's begin rendering binds them (THIRD_DIMENSION the layer count,
+    // ARRAY_PITCH the array stride, LAYER 0). A linear image, or one
+    // drawn through its shadow, is one surface.
+    let mut third = (1, 0);
     let (color, format, memory) = match pass.color {
         Some(a) => {
             let image = a.image();
@@ -457,7 +471,13 @@ fn pass_targets(pass: &Pass) -> Option<(Targets, u32, u32)> {
                                                   height: image.height() },
                                     format, zdepth::block_linear_memory(&s.layout)),
                 (true, None) => return None,
-                _ => (surface, format, memory),
+                _ if image.layout.linear => (surface, format, memory),
+                _ => {
+                    let l = &image.layout;
+                    third = (pass.layers, l.array_stride as u32);
+                    let memory = if l.dim == Dim::Three { memory | TARGET_3D } else { memory };
+                    (surface, format, memory)
+                }
             }
         }
         None => NO_COLOUR,
@@ -466,11 +486,12 @@ fn pass_targets(pass: &Pass) -> Option<(Targets, u32, u32)> {
         Some(a) => {
             let (w, h, _) = a.image().layout.level_extent(a.level);
             size = (size.0.min(w), size.1.min(h));
-            Some(zeta_of(a.image(), a.level, a.layer)?)
+            Some(Zeta { layers: pass.layers, ..zeta_of(a.image(), a.level, a.layer)? })
         }
         None => None,
     };
-    Some((Targets::new(color, format, memory, zeta), size.0, size.1))
+    let targets = Targets { third: third.0, array_pitch: third.1, ..Targets::new(color, format, memory, zeta) };
+    Some((targets, size.0, size.1))
 }
 
 /// A rectangle, inside a surface `width` x `height`: x, y, width, height.
@@ -480,11 +501,15 @@ fn clip_of(area: vk::Rect2D, width: u32, height: u32) -> (u32, u32, u32, u32) {
     (x, y, area.extent.width.min(width - x), area.extent.height.min(height - y))
 }
 
-/// A clear of any of a pass's targets, inside `area`.
-fn clear_pass(b: &mut CommandBuffer, area: vk::Rect2D, c: &zdepth::Clear) {
+/// A clear of any of a pass's targets, inside `area`, in each of its
+/// layers `layers` (counted from the attachments' first): CLEAR_SURFACE's
+/// RT_ARRAY_INDEX names the layer of the layered targets the pass binds.
+fn clear_pass(b: &mut CommandBuffer, area: vk::Rect2D, layers: core::ops::Range<u32>, c: &zdepth::Clear) {
     let Some(pass) = b.pass else { return };
     let Some((targets, width, height)) = pass_targets(&pass) else { return };
-    clear_targets(b, &targets, clip_of(area, width, height), c);
+    for layer in layers.start..layers.end.min(pass.layers) {
+        clear_targets(b, &targets, clip_of(area, width, height), &zdepth::Clear { layer, ..*c });
+    }
 }
 
 fn clear_targets(b: &mut CommandBuffer, targets: &Targets, clip: (u32, u32, u32, u32), c: &zdepth::Clear) {
@@ -543,7 +568,8 @@ unsafe fn attached(a: Option<&vk::RenderingAttachmentInfo<'_>>) -> Option<(Attac
     if view.image.is_null() {
         return None;
     }
-    Some((Attach { image: view.image, format: view.format, level: view.level, layer: view.layer }, a.load_op))
+    Some((Attach { image: view.image, format: view.format, level: view.level, layer: view.layer, layers: view.layers },
+          a.load_op))
 }
 
 /// Rendering begins. The first colour attachment and the depth and
@@ -568,9 +594,8 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
         once(Once::Attachments, "vulkan: rendering into several colour attachments - the first is \
                                  drawn, the others are not yet");
     }
-    if info.layer_count > 1 {
-        once(Once::Layered, "vulkan: layered rendering - the first layer of each attachment is drawn, \
-                             the others are not yet");
+    if info.view_mask != 0 {
+        log!("vulkan: rendering with a view mask ({:#x}) - multiview is not reported here", info.view_mask);
     }
     let mut color = unsafe { attached(attachments.first().copied()) };
     if let Some((a, _)) = color {
@@ -608,6 +633,16 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
     }
     let shadowed = shadowed && depth.is_some();
     let color_info = attachments.first();
+    // The layers drawn: the pass's count, no more than any attachment's
+    // view has. A linear colour image is one surface.
+    let mut layers = info.layer_count.max(1);
+    for a in color.iter().map(|c| c.0).chain(depth.iter().copied()) {
+        layers = layers.min(a.layers.max(1));
+    }
+    if layers > 1 && color.is_some_and(|(a, _)| a.image().layout.linear) {
+        once(Once::Layered, "vulkan: layered rendering into a linear colour image - its first layer is \
+                             drawn, it has no others here");
+    }
     let pass = Pass {
         color: color.map(|c| c.0),
         shadowed,
@@ -617,6 +652,7 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
         has_depth: depth.is_some() && depth_at.is_some(),
         has_stencil: depth.is_some() && has_stencil,
         area: info.render_area,
+        layers,
     };
     b.pass = Some(pass);
     if shadowed {
@@ -640,7 +676,7 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
         c.stencil = Some(unsafe { a.clear_value.depth_stencil.stencil });
     }
     if c.word() != 0 {
-        clear_pass(b, info.render_area, &c);
+        clear_pass(b, info.render_area, 0..layers, &c);
     }
 }
 
@@ -865,11 +901,8 @@ pub unsafe extern "system" fn vkCmdClearAttachments(
         return;
     }
     for r in unsafe { slice(rect, rects) } {
-        if r.base_array_layer != 0 || r.layer_count > 1 {
-            once(Once::Layered, "vulkan: layered rendering - the first layer of each attachment is drawn, \
-                                 the others are not yet");
-        }
-        clear_pass(b, r.rect, &c);
+        let first = r.base_array_layer;
+        clear_pass(b, r.rect, first..first.saturating_add(r.layer_count), &c);
     }
 }
 
@@ -1236,6 +1269,9 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
         fs_va: pipeline.fs.0,
         fs_registers: pipeline.fs.1,
         fs_prefetch: pipeline.fs.2,
+        gs: pipeline.gs,
+        layer_from_shader: pipeline.writes_layer,
+        target_layers: (targets.third, targets.array_pitch),
         topology: pipeline.topology.0,
         draw_topology: pipeline.topology.1,
         first_vertex,

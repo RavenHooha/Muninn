@@ -94,6 +94,22 @@ pub struct Module {
     /// A compute shader's workgroup size: LocalSize, LocalSizeId, or a
     /// constant decorated BuiltIn WorkgroupSize, which overrides both.
     pub local_size: [u32; 3],
+    /// A geometry shader's execution modes.
+    pub geometry: Geometry,
+}
+
+/// What a geometry shader's execution modes say: how many vertices an
+/// input primitive has (InputPoints 1, InputLines 2, Triangles 3,
+/// InputLinesAdjacency 4, InputTrianglesAdjacency 6; 0 if none was
+/// given), the output strip (OutputPoints, OutputLineStrip,
+/// OutputTriangleStrip: 27, 28, 29; 0 if none), OutputVertices, and
+/// Invocations (1 if not given).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Geometry {
+    pub input_vertices: u32,
+    pub output: u32,
+    pub max_vertices: u32,
+    pub invocations: u32,
 }
 
 pub mod op {
@@ -213,6 +229,10 @@ pub mod op {
 }
 
 pub const MODEL_VERTEX: u32 = 0;
+pub const MODEL_GEOMETRY: u32 = 3;
+pub const MODE_OUTPUT_POINTS: u32 = 27;
+pub const MODE_OUTPUT_LINE_STRIP: u32 = 28;
+pub const MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
 pub const MODEL_FRAGMENT: u32 = 4;
 pub const MODEL_GL_COMPUTE: u32 = 5;
 pub const STORAGE_WORKGROUP: u32 = 4;
@@ -305,6 +325,7 @@ pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, S
         functions: BTreeMap::new(),
         exact: false,
         local_size: [1, 1, 1],
+        geometry: Geometry { invocations: 1, ..Geometry::default() },
     };
     let mut local_size_id: Option<[Id; 3]> = None;
     let mut fast_math_defaults: Vec<Id> = Vec::new();
@@ -353,6 +374,21 @@ pub fn parse_specialized(words: &[u32], spec: &[(u32, u64)]) -> Result<Module, S
                 }
                 if w.len() >= 6 && w[2] == MODE_LOCAL_SIZE_ID {
                     local_size_id = Some([w[3], w[4], w[5]]);
+                }
+                // A geometry shader's: Invocations (0), the input
+                // primitive (19-23), OutputVertices (26), the output
+                // strip (27-29).
+                let g = &mut m.geometry;
+                match (w.get(2).copied(), w.get(3).copied()) {
+                    (Some(0), Some(n)) => g.invocations = n,
+                    (Some(19), _) => g.input_vertices = 1,
+                    (Some(20), _) => g.input_vertices = 2,
+                    (Some(21), _) => g.input_vertices = 4,
+                    (Some(22), _) => g.input_vertices = 3,
+                    (Some(23), _) => g.input_vertices = 6,
+                    (Some(26), Some(n)) => g.max_vertices = n,
+                    (Some(k @ 27..=29), _) => g.output = k,
+                    _ => {}
                 }
             }
             // The same, with operands that are ids. The workgroup size

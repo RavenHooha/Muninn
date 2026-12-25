@@ -24,9 +24,9 @@ fn tri_vert() {
     //         ast a[0x70] r0..4 // delay=2 wt=000001 rd:0
     //         exit              // delay=1 wt=000001
     let code = [
-        Instr { op: Op::ALd { dst: 0, addr: 0x80, comps: 3, output: false }, deps: d(1, Some(0), None, 0) },
+        Instr { op: Op::ALd { dst: 0, addr: 0x80, comps: 3, output: false, vtx: 255 }, deps: d(1, Some(0), None, 0) },
         Instr { op: Op::Mov { dst: 3, src: Src::Imm(0x3f80_0000) }, deps: d(5, None, None, 0) },
-        Instr { op: Op::ASt { data: 0, addr: 0x70, comps: 4 }, deps: d(2, None, Some(0), 1) },
+        Instr { op: Op::ASt { data: 0, addr: 0x70, comps: 4, vtx: 255 }, deps: d(2, None, Some(0), 1) },
         Instr { op: Op::Exit, deps: d(1, None, None, 1) },
     ];
     check("tri.vert code", &encode_all(&code), &[
@@ -88,12 +88,12 @@ fn quad_vert() {
     //         ast a[0x70] r0..4 // delay=2 wt=000001 rd:0
     //         exit              // delay=1 wt=000001
     let code = [
-        Instr { op: Op::ALd { dst: 0, addr: 0x80, comps: 2, output: false }, deps: d(1, Some(0), None, 0) },
-        Instr { op: Op::ALd { dst: 2, addr: 0x90, comps: 2, output: false }, deps: d(2, Some(1), None, 0) },
-        Instr { op: Op::ASt { data: 2, addr: 0x80, comps: 2 }, deps: d(2, None, Some(1), 0b10) },
+        Instr { op: Op::ALd { dst: 0, addr: 0x80, comps: 2, output: false, vtx: 255 }, deps: d(1, Some(0), None, 0) },
+        Instr { op: Op::ALd { dst: 2, addr: 0x90, comps: 2, output: false, vtx: 255 }, deps: d(2, Some(1), None, 0) },
+        Instr { op: Op::ASt { data: 2, addr: 0x80, comps: 2, vtx: 255 }, deps: d(2, None, Some(1), 0b10) },
         Instr { op: Op::Mov { dst: 2, src: Src::Zero }, deps: d(1, None, None, 0b10) },
         Instr { op: Op::Mov { dst: 3, src: Src::Imm(0x3f80_0000) }, deps: d(5, None, None, 0) },
-        Instr { op: Op::ASt { data: 0, addr: 0x70, comps: 4 }, deps: d(2, None, Some(0), 1) },
+        Instr { op: Op::ASt { data: 0, addr: 0x70, comps: 4, vtx: 255 }, deps: d(2, None, Some(0), 1) },
         Instr { op: Op::Exit, deps: d(1, None, None, 1) },
     ];
     check("quad.vert code", &encode_all(&code), &[

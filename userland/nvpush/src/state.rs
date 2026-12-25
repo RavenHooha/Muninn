@@ -81,10 +81,10 @@ struct Memo {
     pools: (u64, u32, u64, u32),
     /// The zeta target as (bound, target): an Option is not known to be
     /// valid as zero bytes, which is how the memo is made.
-    target: (ClearTarget, u32, u32, u32, u32, (bool, Zeta)),
+    target: (ClearTarget, u32, u32, u32, u32, (bool, Zeta), (u32, u32)),
     depth: Depth,
     viewport: [u32; 6],
-    shaders: [(u64, u32, u32); 2],
+    shaders: [(u64, u32, u32); 3],
     attributes: [u32; draw::ATTRIBUTES],
     streams: [Stream; draw::STREAMS],
     used: usize,
@@ -92,6 +92,8 @@ struct Memo {
     buffers: [(u64, u32); draw::BUFFERS],
     push: u64,
     null: u16,
+    /// The constant buffers went to the geometry stage's group too.
+    geometry: bool,
 }
 
 /// One command buffer's view of the 3D engine. About 21 KiB; allocate
@@ -371,19 +373,19 @@ impl Recorder<'_> {
 
         // ---- the textures --------------------------------------------
         if let Some(x) = &t.textures {
-            textures(s, out, x);
+            textures(s, out, x, t.gs.is_some());
         }
 
         // ---- the target ------------------------------------------------
         let zeta = (t.zeta.is_some(), t.zeta.unwrap_or_default());
-        let target = (t.target, t.width, t.height, t.target_format, t.target_memory, zeta);
+        let target = (t.target, t.width, t.height, t.target_format, t.target_memory, zeta, t.target_layers);
         let same = s.memo.target == target;
         s.memo.target = target;
         s.group(out, TARGET, same, |s, out| {
             use crate::gpfifo::*;
             s.set(out, SET_BLEND, &[0]);
             s.set(out, GR_SET_SURFACE_CLIP, &[t.width << 16, t.height << 16]);
-            let targets = depth::Targets::new(t.target, t.target_format, t.target_memory, t.zeta);
+            let targets = depth::Targets::of_draw(t);
             targets.emit(&mut |m, d| { s.set(out, m, d); });
         });
 
@@ -408,12 +410,24 @@ impl Recorder<'_> {
         });
 
         // ---- the shaders -----------------------------------------------
-        let shaders = [(t.vs_va, t.vs_registers, t.vs_prefetch), (t.fs_va, t.fs_registers, t.fs_prefetch)];
+        // A geometry shader's slot is the third: (0, 0, 0) when none.
+        let shaders = [(t.vs_va, t.vs_registers, t.vs_prefetch), (t.fs_va, t.fs_registers, t.fs_prefetch),
+                       t.gs.unwrap_or((0, 0, 0))];
         let same = s.memo.shaders == shaders;
         s.memo.shaders = shaders;
         s.group(out, SHADERS, same, |s, out| {
-            for slot in [2u32, 3, 4] {
+            for slot in [2u32, 3] {
                 s.set(out, SET_PIPELINE_SHADER + slot * PIPELINE_STRIDE, &[slot << 4]);
+            }
+            match t.gs {
+                Some((va, registers, prefetch)) => {
+                    s.set(out, SET_PIPELINE_SHADER + GEOMETRY_SLOT * PIPELINE_STRIDE, &[1 | (GEOMETRY_SLOT << 4)]);
+                    s.set(out, PIPELINE_REGISTER_COUNT_AT + GEOMETRY_SLOT * PIPELINE_STRIDE,
+                          &[registers, GEOMETRY_BINDING, (va >> 32) as u32 & 0xff, va as u32, prefetch]);
+                }
+                None => {
+                    s.set(out, SET_PIPELINE_SHADER + GEOMETRY_SLOT * PIPELINE_STRIDE, &[GEOMETRY_SLOT << 4]);
+                }
             }
             for (slot, binding, (va, registers, prefetch)) in
                 [(VERTEX_SLOT, VERTEX_BINDING, shaders[0]), (PIXEL_SLOT, PIXEL_BINDING, shaders[1])]
@@ -473,6 +487,7 @@ impl Recorder<'_> {
         };
         s.set(out, SET_DA_PRIMITIVE_RESTART, &[t.restart as u32, all_ones]);
         s.set(out, SET_API_MANDATED_EARLY_Z, &[t.early_z as u32]);
+        s.set(out, SET_RT_LAYER, &[if t.layer_from_shader { RT_LAYER_FROM_SHADER } else { 0 }]);
         s.set(out, OGL_SET_CULL, &[t.cull.is_some() as u32, t.front_face, t.cull.unwrap_or(CULL_BACK)]);
         match t.scissor {
             Some([x, y, sw, sh]) => {
@@ -633,7 +648,7 @@ impl Recorder<'_> {
 }
 
 /// The pools and the constant buffer bindings of a draw that samples.
-fn textures(s: &mut Shadow, out: &mut Vec<u32>, x: &Textures) {
+fn textures(s: &mut Shadow, out: &mut Vec<u32>, x: &Textures, geometry: bool) {
     use draw::*;
     let pools = (x.tic_va, x.tic_limit, x.tsc_va, x.tsc_limit);
     let same = s.memo.pools == pools;
@@ -655,7 +670,8 @@ fn textures(s: &mut Shadow, out: &mut Vec<u32>, x: &Textures) {
     });
 
     let same = s.memo.sets == x.sets && s.memo.buffers == x.buffers && s.memo.push == x.push
-        && s.memo.null == x.null_buffers;
+        && s.memo.null == x.null_buffers && s.memo.geometry == geometry;
+    s.memo.geometry = geometry;
     s.memo.sets = x.sets;
     s.memo.buffers = x.buffers;
     s.memo.push = x.push;
@@ -663,7 +679,7 @@ fn textures(s: &mut Shadow, out: &mut Vec<u32>, x: &Textures) {
     s.group(out, BINDINGS, same, |s, out| {
         for k in 0..BUFFERS as u32 {
             if x.null_buffers & (1 << k) != 0 {
-                for group in [VERTEX_BINDING, PIXEL_BINDING] {
+                for &group in bind_groups(geometry) {
                     s.bind_cbuf(out, group, BUFFER_SLOT + k, None);
                 }
             }
@@ -676,7 +692,7 @@ fn textures(s: &mut Shadow, out: &mut Vec<u32>, x: &Textures) {
             if bytes == 0 {
                 continue;
             }
-            for group in [VERTEX_BINDING, PIXEL_BINDING] {
+            for &group in bind_groups(geometry) {
                 s.bind_cbuf(out, group, slot, Some((va, bytes)));
             }
         }
