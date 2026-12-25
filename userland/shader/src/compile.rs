@@ -315,6 +315,12 @@ const PRIMITIVE_ID: u16 = 0x60;
 const LAYER: u16 = 0x64;
 const VIEWPORT_INDEX: u16 = 0x68;
 const POINT_SIZE: u16 = 0x6c;
+/// A pixel shader's outputs are kept by register-like keys, 4 * location
+/// + component (`output_key`); the depth it writes is key 33, NAK's
+/// NAK_FS_OUT_DEPTH / 4 (0x84 / 4), and this is the address that key
+/// comes from. Where it lands is worked out at the end (`finish`).
+const FRAG_DEPTH_KEY: u16 = 33;
+const FRAG_DEPTH: u16 = GENERIC + 4 * FRAG_DEPTH_KEY;
 /// SPIR-V's BuiltIn numbers for them.
 const BUILTIN_PRIMITIVE_ID: u32 = 7;
 const BUILTIN_INVOCATION_ID: u32 = 8;
@@ -639,6 +645,11 @@ impl Lower<'_> {
             }
             (spirv::STORAGE_INPUT, Some(b @ 4424..=4426), _) if self.stage == Stage::Vertex => {
                 Ok(Place::DrawParam { offset: ((b - 4424) * 4) as u16, instance: false })
+            }
+            // The depth a pixel shader writes (FragDepth, 22): one word,
+            // kept apart from the colour outputs (FRAG_DEPTH_KEY).
+            (spirv::STORAGE_OUTPUT, Some(22), _) if self.stage == Stage::Fragment => {
+                Ok(Place::Output { addr: FRAG_DEPTH, comps: 1 })
             }
             (spirv::STORAGE_INPUT, None, Some(loc)) => Ok(Place::Input {
                 addr: addr(loc), comps, flat: d.flat, linear: d.no_perspective,
@@ -4176,13 +4187,49 @@ impl Lower<'_> {
                 let handle = self.gs_handle;
                 self.ir.push(Ir::OutFinal { handle });
             }
+            // The registers the hardware takes a pixel shader's outputs
+            // from (NAK's copy_fs_outputs_nv): four for each colour target
+            // written, in order of target and with no gaps for targets not
+            // written - RT1 alone is R0..R3 - then, when depth is written,
+            // the sample mask's slot (unwritten here) and the depth.
             Stage::Fragment => {
-                let vals = self.outputs.iter().map(|(r, v)| (*r as u8, *v)).collect();
+                let (regs, depth) = pixel_output_registers(self.outputs.keys().copied());
+                let mut vals = Vec::new();
+                for (k, v) in &self.outputs {
+                    let r = if *k == FRAG_DEPTH_KEY { depth.expect("a depth register") } else { regs[(*k / 4) as usize] + (*k % 4) as u8 };
+                    vals.push((r, *v));
+                }
                 self.ir.push(Ir::Out { vals });
             }
             Stage::Compute => {}
         }
     }
+}
+
+/// Where a pixel shader's outputs go, from the keys it writes (4 *
+/// location + component, FRAG_DEPTH_KEY): each written target's first
+/// register, packed in target order (index by location), and the depth's
+/// register if it writes one - after the targets' registers and the
+/// sample mask's.
+fn pixel_output_registers(keys: impl Iterator<Item = u16>) -> ([u8; 8], Option<u8>) {
+    let mut written = [false; 8];
+    let mut depth = false;
+    for k in keys {
+        if k == FRAG_DEPTH_KEY {
+            depth = true;
+        } else if k < 32 {
+            written[(k / 4) as usize] = true;
+        }
+    }
+    let mut regs = [0u8; 8];
+    let mut next = 0u8;
+    for (t, w) in written.iter().enumerate() {
+        if *w {
+            regs[t] = next;
+            next += 4;
+        }
+    }
+    (regs, depth.then_some(next + 1))
 }
 
 /// Output words (by attribute address, in order) as the attribute stores
@@ -5956,10 +6003,13 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
             }
             h.set_system_values_in_ab(ab);
             let mut targets = 0u32;
-            for r in l.outputs.keys() {
+            for r in l.outputs.keys().filter(|k| **k < 32) {
                 targets |= 1 << r;
             }
             h.set_pixel_outputs(targets);
+            if l.outputs.contains_key(&FRAG_DEPTH_KEY) {
+                h.set_writes_depth();
+            }
             if l.kills {
                 h.set_kills_pixels();
             }

@@ -172,3 +172,30 @@ fn nan_inf_negation_packing_and_unpacking() {
         }
     }
 }
+
+static DEPTH: &[u8] = include_bytes!("glsl/depth.frag.spv");
+
+/// The pixel shader run to its EXIT: the registers the hardware reads
+/// its outputs from hold RT1 in R0..R3 and the depth in R5, with R4 the
+/// sample mask's slot - NAK's packing - and the header says so.
+#[test]
+fn a_pixel_shader_writes_its_depth_after_its_packed_targets() {
+    let c = compile_with(&words(DEPTH), &one_buffer).unwrap();
+    // SPHV4T2_OMAP_TARGET bits 607:576: target 1's four components
+    // (bits 4..7 of word 18); OMAP_DEPTH bit 609 (word 19 bit 1); no
+    // sample mask (608).
+    assert_eq!(c.header[18], 0xf0, "OMAP_TARGET");
+    assert_eq!(c.header[19] & 3, 2, "OMAP_DEPTH set, OMAP_SAMPLE_MASK clear");
+    // Attribute c at 0x80, position w (0x7c) 1.0: the model's IPA reads
+    // them from slot 31.
+    let mut attrs = vec![0u32; 64];
+    attrs[0x7c / 4] = f(1.0);
+    for k in 0..4 {
+        attrs[0x80 / 4 + k] = f(1.5 + k as f32);
+    }
+    let mut card = Card { cbs: BTreeMap::from([(31, le(&attrs))]), memory: vec![] };
+    let r = card::run_thread(&mut card, &c.code);
+    let got: Vec<f32> = [0, 1, 2, 3, 5].iter().map(|&k| f32::from_bits(r[k])).collect();
+    assert_eq!(got, [3.0, 5.0, 7.0, 9.0, 2.25], "R0..R3 = c * 2, R5 = c.w * 0.5");
+    assert!(c.registers >= 6);
+}

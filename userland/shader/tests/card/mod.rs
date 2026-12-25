@@ -189,6 +189,13 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
                 }
                 continue;
             }
+            // IPA: a pixel shader's attribute (64:71, in words), taken
+            // here from "constant buffer" 31 at the attribute's address -
+            // the model's stand-in for the interpolated value.
+            0x326 => {
+                t.r[dst] = card.cb(31, f(w, 64, 8) * 4);
+                continue;
+            }
             0x919 => {
                 t.r[dst] = match f(w, 72, 8) {
                     0x00 => tid[0] % 32,
@@ -293,6 +300,11 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
                 let (x, y) = (fl(a), fl(s1));
                 t.r[dst] = if pr(&t.p, 87, 90) { x.min(y) } else { x.max(y) }.to_bits();
             }
+            // MUFU: only RCP (4) is modelled.
+            0x108 => {
+                assert_eq!(f(w, 74, 6), 4, "only MUFU.RCP is modelled");
+                t.r[dst] = (1.0 / fl(s1)).to_bits();
+            }
             // FRND, rounding by 79:78.
             0x107 => {
                 let x = fl(s1);
@@ -317,6 +329,19 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
         }
     }
     panic!("ran too long");
+}
+
+/// One thread run to EXIT (a pixel shader, say): its registers then.
+pub fn run_thread(card: &mut Card, code: &[u32]) -> [u32; 256] {
+    let code: Vec<u128> = code.chunks(4)
+        .map(|c| c[0] as u128 | (c[1] as u128) << 32 | (c[2] as u128) << 64 | (c[3] as u128) << 96)
+        .collect();
+    let mut t = Thread { r: [0; 256], p: [false; 8], pc: 0, done: false };
+    let mut shared = Vec::new();
+    match step(card, &mut shared, &code, &mut t, [0; 3], [0; 3]) {
+        Stop::Exit => t.r,
+        Stop::Bar => panic!("a barrier in a single thread"),
+    }
 }
 
 /// [0, 1], NaN to 0: .SAT.
