@@ -1,0 +1,23 @@
+#version 450
+// bitfieldInsert with the base and the inserted value known only at run
+// time - OpBitFieldInsert, which DXVK makes of DXBC's bfi, and which
+// HDRP's full-screen vertex shader uses on the vertex index. The
+// insert's mask is a constant, and LOP3 has no form with a constant in
+// its third source: the card refused one as "Illegal Instruction
+// Encoding" (2026-12-25). A zero base too, which is the vertex shader's.
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer B {
+    uint base[8];
+    uint ins[8];
+    uint one[8];
+    uint wide[8];
+    uint zero[8];
+    uint top[8];
+} b;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    b.one[i] = bitfieldInsert(b.base[i], b.ins[i], 1, 1);
+    b.wide[i] = bitfieldInsert(b.base[i], b.ins[i], 4, 12);
+    b.zero[i] = bitfieldInsert(0u, b.ins[i], 1, 1);
+    b.top[i] = bitfieldInsert(b.base[i], b.ins[i], 0, 32);
+}

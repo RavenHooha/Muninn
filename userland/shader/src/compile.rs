@@ -5832,11 +5832,35 @@ impl Alloc {
                     self.out.push(Op::ShfR { dst: r, x: sx, by: sb, right: *right, signed: *signed });
                 }
                 Ir::Lop3 { dst, a, b, c, lut } => {
-                    let (sa, sb, sc) = (Src::R(self.reg[a]), self.src(*b), self.src(*c));
+                    // LOP3's third source is a register, always, as
+                    // NAK's legalizer makes it - it swaps a non-register
+                    // third source into the second slot and copies
+                    // whatever is left into a register (sm70_encode.rs,
+                    // OpLop3::legalize). The bitfield insert's mask went
+                    // there (form 2, 0x412), the prime suspect for the
+                    // "Illegal Instruction Encoding" that took Monsters
+                    // & Memories' channel down (2026-12-24/25; GPUSAFE
+                    // step 9 tries it on the card).
+                    let (sa, mut sb, mut sc, mut lut) = (Src::R(self.reg[a]), self.src(*b), self.src(*c), *lut);
+                    let mut temp = None;
+                    if matches!(sc, Src::Imm(_) | Src::UR(_)) {
+                        if matches!(sb, Src::R(_) | Src::Zero) {
+                            core::mem::swap(&mut sb, &mut sc);
+                            lut = lop3_swap_bc(lut);
+                        } else {
+                            let r = self.take(1)?;
+                            self.out.push(Op::Mov { dst: r, src: sc });
+                            temp = Some(r);
+                            sc = Src::R(r);
+                        }
+                    }
+                    if let Some(r) = temp {
+                        self.used[r as usize] = false;
+                    }
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
                     self.reg.insert(*dst, r);
-                    self.out.push(Op::Lop3 { dst: r, a: sa, b: sb, c: sc, lut: *lut });
+                    self.out.push(Op::Lop3 { dst: r, a: sa, b: sb, c: sc, lut });
                 }
                 Ir::Shfl { dst, src, lane, c, mode } => {
                     let s = self.reg[src];
@@ -6993,6 +7017,20 @@ mod round_tests {
         assert_eq!(r(1.0e10, 1), 1.0e10);
         assert!(round_constant(f32::NAN, 1).is_none());
     }
+}
+
+/// A LOP3 table with its second and third sources exchanged: bit i of
+/// the table is the result for a = i.2, b = i.1, c = i.0, so the new
+/// table at (a, b, c) is the old one at (a, c, b).
+pub fn lop3_swap_bc(lut: u8) -> u8 {
+    let mut out = 0u8;
+    for i in 0..8u8 {
+        let (a, b, c) = (i >> 2 & 1, i >> 1 & 1, i & 1);
+        if lut >> (a << 2 | c << 1 | b) & 1 != 0 {
+            out |= 1 << i;
+        }
+    }
+    out
 }
 
 /// The magic number of unsigned division by a constant 1 < d < 2^31

@@ -90,6 +90,7 @@ pub mod nvidia;
 pub mod nvintr;
 pub mod nvmmu;
 pub mod gpu;
+pub mod smfault;
 pub mod nvme;
 pub mod pager;
 pub mod pci;
@@ -4224,6 +4225,7 @@ fn graphics(all: &[pci::Device]) {
     serial_println!("  ---- what a channel is made of ----");
     gsp::check_the_layouts();
     gpu::check_rc_mapping();
+    smfault::check();
 
     // Which of them is holding the panel.
     //

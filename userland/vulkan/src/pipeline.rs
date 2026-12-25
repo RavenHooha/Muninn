@@ -55,11 +55,13 @@ struct Stage {
     registers: u32,
     writes_layer: bool,
     color_outputs: u32,
+    dump: u32,
 }
 
 fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) -> Result<Stage, vk::Result> {
     compile_full(module, layout, spec, false).map(|c| Stage {
         code: c.code, registers: c.registers, writes_layer: c.writes_layer, color_outputs: c.color_outputs,
+        dump: c.dump,
     })
 }
 
@@ -70,6 +72,8 @@ struct Made {
     compute: Option<shader::ComputeInfo>,
     writes_layer: bool,
     color_outputs: u32,
+    /// The dump number the log gave it (u32::MAX for NVK's capture).
+    dump: u32,
 }
 
 /// Shaders compiled so far: each one's dump number.
@@ -182,7 +186,7 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
             let bytes = c.bytes();
             dump(n, module, layout, spec, &bytes);
             return Ok(Made { code: bytes, registers: c.registers, compute: c.compute, writes_layer: c.writes_layer,
-                             color_outputs: c.color_outputs });
+                             color_outputs: c.color_outputs, dump: n });
         }
         Err(why) => why,
     };
@@ -193,7 +197,8 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
             // The captured pixel shader writes location 0's four
             // components (tri.frag); the header says so (OMAP_TARGET).
             let omap = if code.len() >= 76 { u32::from_le_bytes([code[72], code[73], code[74], code[75]]) } else { 0 };
-            Ok(Made { code: code.to_vec(), registers, compute: None, writes_layer: false, color_outputs: omap })
+            Ok(Made { code: code.to_vec(), registers, compute: None, writes_layer: false, color_outputs: omap,
+                      dump: u32::MAX })
         }
         None => {
             log!("vulkan: a shader of {} words of SPIR-V not compiled: {why}", module.spirv.len());
@@ -743,6 +748,9 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
         let c = compile(&module, layout, &spec)?;
         let Some(va) = dev.place_code(&c.code) else { return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) };
         log!("vulkan: stage {:#x}'s code ({} bytes) at {:#x}", stage.stage.as_raw(), c.code.len(), va);
+        // A graphics stage's blob is its 128-byte program header, then
+        // the instructions.
+        crate::note_code(va, c.code.len(), 128, c.dump, stage.stage.as_raw());
         let shader = (va, c.registers, shaders::prefetch(c.code.len()));
         if stage.stage == vk::ShaderStageFlags::VERTEX {
             draw_params = reads_draw_params(&module.spirv);
@@ -892,7 +900,7 @@ unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipe
         return Err(vk::Result::ERROR_INVALID_SHADER_NV);
     };
     let spec = specialization(unsafe { info.stage.p_specialization_info.as_ref() });
-    let Made { code, registers, compute, .. } = compile_full(&module, layout, &spec, true)?;
+    let Made { code, registers, compute, dump, .. } = compile_full(&module, layout, &spec, true)?;
     let Some(info) = compute else {
         log!("vulkan: a compute pipeline whose shader is not a compute shader");
         return Err(vk::Result::ERROR_INVALID_SHADER_NV);
@@ -904,6 +912,8 @@ unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipe
     let Some(va) = dev.place_code(&code) else { return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) };
     log!("vulkan: a compute pipeline: workgroup {:?}, {} bytes shared, barriers {}, code at {:#x}",
          info.local_size, info.shared_bytes, info.barriers, va);
+    // No header in front of a grid's code: the QMD names it.
+    crate::note_code(va, code.len(), 0, dump, vk::ShaderStageFlags::COMPUTE.as_raw());
     Ok(ComputePipeline { code: va, registers, info })
 }
 

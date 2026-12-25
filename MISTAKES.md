@@ -3784,3 +3784,50 @@ The cause is not established; see the report of that work. Written here
 so the next fault of the kind does not start from "probably an
 encoding": the fault report carried no PC, and that - not more reading -
 is what would have settled it.
+
+## 2026-12-25: a register mask read as a PC, a reference read at the wrong layer, and the wrong shader suspected
+
+The shader fault that stopped Monsters & Memories twice ("Illegal
+Instruction Encoding", GPC 0 TPC 2 SM 1, warp 0x2c) had been chased for a
+day without the one fact that settles a fault like it: where the warp was.
+
+**A message read as if it held a PC.** The firmware's "Graphics
+Exception: ESR 0x5057b0=0x2c0009 0x5057b4=0x0 0x5057a8=0xc81eb60
+0x5057ac=0x1174" was taken to be warp ESR, report mask, PC and PC_HI. The
+last two are the warp and global *report masks* (SM base + 0x728 and
+0x72c in nvgpu's hw_gr_ga10b.h; the PC is at 0x738 and 0x73c), and the
+values say so: 0xc81eb60 is exactly the sum of the warp-error report bits,
+0x1174 of the global ones. The message has never carried a PC - NVIDIA's
+own driver prints the same string. Register addresses in a message are
+read against the register list, not against what the reader hoped to
+find. The kernel now asks for the PC (the firmware's SM error state
+through a debugger object made after the RC, and the SM's PC registers
+read when the message comes), places it in the code the driver
+registers, and GPUSAFE step 8 proves the capture with an instruction
+that cannot decode at a known address.
+
+**"Every encoding matches NAK" was the wrong check.** The previous
+session compared the suspect shaders' encodings with NAK's encoder field
+by field and found no mismatch. True, and beside the point: NAK's encoder
+will write LOP3 with an immediate third source (form 2) if asked; its
+legalizer never asks - OpLop3::legalize forces the third source into a
+register, while FFMA, IMAD, IADD3, SHF and LEA may keep an immediate
+there. Our bitfield insert put its mask in LOP3's third source. It is the
+LDC.128 mistake of 12-22 again, one layer over: which forms exist is a
+fact of the legalizer, not of the encoder or of an operand enum.
+
+**The wrong pipeline was suspected.** The previous narrowing named
+DXVK's meta-blit shaders; laid side by side, the two faulting boots have
+one new pipeline in common right before the fault - HDRP's full-screen
+pass (a vertex shader with the LOP3 form 2, and a pixel shader with
+BREV and three other forms the card had not run before, all of which NAK
+does emit). A narrowing done on one boot is a list of candidates; the
+second boot is what intersects it.
+
+What is not established: no PC has been captured yet, so LOP3 form 2 is
+the prime suspect by elimination and by the reference compiler's rule,
+not by observation. The fix (the constant moved to the second source, or
+into a register) and its tests stand either way; GPUSAFE step 9 runs that
+exact LOP3 at a known place on the next boot and will say whether the
+card refuses it - and if the game still faults, the kernel's log will now
+name the instruction.

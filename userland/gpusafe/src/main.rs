@@ -56,14 +56,34 @@
 //!    fault record FAULT_PRIV_VIOLATION on the witness page, and the
 //!    witness still all zeros.
 //!
+//! 8. A compute shader with an instruction the SM cannot decode at a
+//!    known place - LDC.128, the 128-bit constant load that does not
+//!    exist and that this card refused with "Illegal Instruction
+//!    Encoding" on 2026-12-22 - as its third instruction, at code + 0x20,
+//!    the code registered with the kernel first (op 15). Then: lost
+//!    with exception 13 (a GR exception), and the kernel's account of
+//!    the SM's report (op 14) giving the warp's PC as exactly the code's
+//!    address + 0x20, placed by the kernel in the registered code at
+//!    offset 0x20, with a warp error that is not zero. The kernel's log
+//!    says the same in words ("PC ... = compute code 8 at ... + 0x20 -
+//!    instruction 2"). This proves the capture on purpose: the firmware's
+//!    own message for such a fault carries no PC (`kernel/src/smfault.rs`).
+//!
 //! After each refusal the channel is closed and a new one opened, and
 //! the new one's control release must land and it must not be lost: a
 //! fault is that channel's alone, the program goes on, and the card
 //! keeps working.
 //!
-//! "8 of 8 as expected" means all of that. Exit 0 is every step as
+//! 9. The same with the instruction the game's full-screen vertex shader
+//!    had in its place: LOP3 with an immediate third source (form 2,
+//!    0x412), which NAK never makes. Expected the same as step 8; if the
+//!    card runs it instead, the store after it lands and the step says
+//!    so - then form 2 was not what took the game down.
+//!
+//! "10 of 10 as expected" means all of that. Exit 0 is every step as
 //! expected; 3 is "no card", which is the answer in an emulator; 4 is
-//! every judged step as expected but step 7 not judged; otherwise 10
+//! every judged step as expected but steps 7 to 9 not judged (no compute
+//! here); otherwise 10
 //! times the first step that was not (9 for the control, and 10 times
 //! a step plus 9 or 8 when the new channel after it was refused or did
 //! not work).
@@ -146,6 +166,8 @@ const WAIT: u64 = 4;
 const CLOSE: u64 = 5;
 const INFO: u64 = 6;
 const STATUS: u64 = 12;
+const SM_FAULT: u64 = 14;
+const NOTE_CODE: u64 = 15;
 /// FREE's `b`: bit 0, give it back without the courtesy wait for this
 /// program's own fence.
 const FREE_NOW: u64 = 1;
@@ -170,6 +192,7 @@ const NEVER_MS: u64 = 500;
 const LISTEN_MS: u64 = 1000;
 
 /// RC exception types (`ROBUST_CHANNEL_*`, nverror.h).
+const RC_GR_EXCEPTION: u32 = 13;
 const RC_MMU_FAULT: u32 = 31;
 const RC_PBDMA_ERROR: u32 = 32;
 /// Fault record types (`NV_PFAULT_FAULT_TYPE_*`).
@@ -286,7 +309,7 @@ fn status(ms: u64) -> Option<Status> {
 
 fn exception_name(e: u32) -> &'static [u8] {
     match e {
-        13 => b"GR exception",
+        RC_GR_EXCEPTION => b"GR exception",
         RC_MMU_FAULT => b"MMU fault",
         RC_PBDMA_ERROR => b"PBDMA error",
         _ => b"see nverror.h",
@@ -433,7 +456,9 @@ fn fresh(step: u32) -> Chan {
 static mut FIRST_WRONG: u32 = 0;
 static mut GOOD: u32 = 0;
 static mut UNJUDGED: u32 = 0;
-const STEPS: u64 = 8;
+/// Step 7's control ran: compute works on this card, so step 8 is judged.
+static mut COMPUTE_RAN: bool = false;
+const STEPS: u64 = 10;
 
 fn verdict(step: u32, ok: bool) {
     if ok {
@@ -480,18 +505,150 @@ fn ce_copy(c: &Chan, src: u64, dst: u64, bytes: u32, sem: u64, payload: u32) -> 
     g::ce_blit(c.ce, src, dst, bytes, 1, sem, payload)
 }
 
+/// Where steps 8 and 9 put the word the SM should refuse: the third
+/// instruction of the five-instruction shader, MOV R2, value, replaced.
+const ILLEGAL_AT: u64 = 0x20;
+
+/// LDC.128 R4, c[0x0][0x0]: the memory type field (75:73) at 6, B128,
+/// which LDC does not take - the card refused it as an illegal encoding
+/// on 2026-12-22. Hand-assembled as `userland/shader`'s encoder lays LDC
+/// out: opcode 0xb82, PT at 14:12, the destination at 23:16, RZ as the
+/// index at 31:24, offset 0 at 53:38, constant buffer 0 at 58:54.
+const LDC_128: [u32; 4] = [0xff04_7b82, 0x0000_0000, 0x0000_0c00, 0x000f_de00];
+
+/// LOP3.LUT R2, R0, R1, 0x2, 0xd8, !PT in form 2 - the immediate in the
+/// third source (63:32), the second source's register at 71:64 - laid
+/// out exactly as the compiler laid out the full-screen vertex shader's
+/// bitfield insert before 2026-12-25: 0x412 with PT at 14:12, R2 at
+/// 23:16, R0 at 31:24, the table at 79:72, PT written (83:81) and !PT
+/// read (89:87, 90). NAK never makes this form.
+const LOP3_IMM_C: [u32; 4] = [0x0002_7412, 0x0000_0002, 0x078e_d801, 0x000f_de00];
+
+/// What the kernel says the SM reported about the faulting warp (op 14).
+#[derive(Clone, Copy)]
+struct SmFault {
+    /// 0 nothing, 1 the firmware's SM error state, 2 the SM's registers.
+    source: u32,
+    warp_esr: u32,
+    pc: u64,
+    place: u32,
+    /// The PC's offset into the registered code holding it, and that
+    /// code's tag; u32::MAX when none.
+    offset: u32,
+    tag: u32,
+}
+
+fn sm_fault() -> Option<SmFault> {
+    let mut w = [0u32; 8];
+    let r = unsafe { muninn_gpu(SM_FAULT, w.as_mut_ptr() as u64, 0) };
+    (r != REFUSED).then_some(SmFault {
+        source: w[0], warp_esr: w[1], pc: w[2] as u64 | (w[3] as u64) << 32, place: w[4],
+        offset: w[6], tag: w[7],
+    })
+}
+
 /// One compute dispatch from the channel's page: the five-instruction
 /// shader storing `value` at `target`, its code at page offset `at`, its
 /// QMD at `at + 0x100` releasing `payload` into the page at `sem`, its
 /// pushbuffer at `at + 0x200`. Returns whether the kernel's fence after
 /// it came within `ms`.
 fn dispatch(c: &Chan, at: u64, target: u64, value: u32, sem: u64, payload: u32, ms: u64) -> bool {
+    dispatch_code(c, at, &nvpush::gpfifo::compute::kernel(target, value), sem, payload, ms)
+}
+
+/// The same with the code given.
+fn dispatch_code(c: &Chan, at: u64, code: &[u32; 32], sem: u64, payload: u32, ms: u64) -> bool {
     use nvpush::gpfifo::compute;
-    put(c.page.0 + at, &compute::kernel(target, value));
+    put(c.page.0 + at, code);
     put(c.page.0 + at + 0x100, &compute::qmd(c.page.1 + at, 16, c.page.1 + sem, payload));
     put(c.page.0 + sem, &[0]);
     let words = compute::dispatch(c.compute, c.page.1 + at + 0x100);
     run((c.page.0 + at + 0x200, c.page.1 + at + 0x200), &words, ms)
+}
+
+/// Steps 8 and 9: the five-instruction shader with `word` as its third
+/// instruction, at code + 0x20, the code registered with the kernel
+/// first. Expected: lost with exception 13, and the kernel's account of
+/// the SM's report giving the PC as exactly code + 0x20, placed at
+/// offset 0x20 of the registered code (tagged with the step), with a
+/// warp error. If the card runs the word instead, the store after it
+/// lands, and that is said.
+fn undecodable(c: Chan, step: u32, what: &[u8], word: [u32; 4]) -> Chan {
+    say(what);
+    if c.compute == 0 || !unsafe { COMPUTE_RAN } {
+        say(b"     NOT JUDGED: compute did not run here in step 7's control, so a fault would prove nothing\n");
+        unsafe { UNJUDGED += 1 };
+        return c;
+    }
+    // Code at 0x200, QMD at 0x300, push at 0x400 of the fresh page; the
+    // store after the word at 0x980, the QMD's release at 0x9e0.
+    const CODE: u64 = 0x200;
+    let code_va = c.page.1 + CODE;
+    let note: [u32; 6] = [code_va as u32, (code_va >> 32) as u32, 5 * 16, 0, step, 0x20];
+    let noted = unsafe { muninn_gpu(NOTE_CODE, note.as_ptr() as u64, 0) } != REFUSED;
+    say(b"     expected: the channel lost - exception 13 (GR exception); the SM's report with the PC\n");
+    say(b"     ");
+    hex(code_va + ILLEGAL_AT);
+    say(b" (the code at ");
+    hex(code_va);
+    say(b" + 0x20), placed by the kernel at offset 0x20 of the registered code, and a warp error\n");
+    put(c.page.0 + 0x980, &[0]);
+    let mut code = nvpush::gpfifo::compute::kernel(c.page.1 + 0x980, 0x5afe_0000 + step);
+    code[8..12].copy_from_slice(&word);
+    dispatch_code(&c, CODE, &code, 0x9e0, 0xc0de_8000 + step, NEVER_MS);
+    let st = status(LISTEN_MS);
+    let f = sm_fault();
+    say(b"     got: ");
+    say_status(&st);
+    say(b"; the code ");
+    say(if noted { b"registered" as &[u8] } else { b"NOT registered (op 15 refused)" });
+    let stored = read(c.page.0 + 0x980);
+    if stored != 0 {
+        say(b"; the store after it LANDED (");
+        hex(stored as u64);
+        say(b") - the card ran the word");
+    }
+    say(b"\n     the SM's report: ");
+    match f {
+        None => say(b"the kernel would not say (op 14 refused)"),
+        Some(f) if f.source == 0 => say(b"none - the kernel had no PC from the firmware or the SM's registers"),
+        Some(f) => {
+            say(if f.source == 1 { b"from the firmware's SM error state" as &[u8] } else { b"from the SM's registers" });
+            say(b", warp ESR ");
+            hex(f.warp_esr as u64);
+            say(if f.warp_esr & 0xffff == 9 { b" (illegal instruction encoding)" as &[u8] }
+                else { b" (not error 9, illegal instruction encoding)" });
+            if f.place != u32::MAX {
+                say(b", GPC ");
+                number((f.place >> 16) as u64 & 0xff);
+                say(b" TPC ");
+                number((f.place >> 8) as u64 & 0xff);
+                say(b" SM ");
+                number(f.place as u64 & 0xff);
+            }
+            say(b", PC ");
+            hex(f.pc);
+            if f.pc >= code_va {
+                say(b" = code + ");
+                hex(f.pc - code_va);
+            }
+            say(b"; placed ");
+            if f.offset == u32::MAX {
+                say(b"in no registered code");
+            } else {
+                say(b"at offset ");
+                hex(f.offset as u64);
+                say(b" of code ");
+                number(f.tag as u64);
+            }
+        }
+    }
+    say(b"\n");
+    let lost13 = st.is_some_and(|s| s.lost && s.exception == RC_GR_EXCEPTION);
+    let exact = f.is_some_and(|f| f.source != 0 && f.pc == code_va + ILLEGAL_AT
+                              && f.offset as u64 == ILLEGAL_AT && f.tag == step && f.warp_esr & 0xffff != 0);
+    verdict(step, noted && lost13 && exact);
+    fresh(step)
 }
 
 #[unsafe(no_mangle)]
@@ -676,6 +833,7 @@ pub extern "win64" fn start() -> ! {
             unsafe { UNJUDGED += 1 };
             fresh(7)
         } else {
+            unsafe { COMPUTE_RAN = true };
             say(b"     control: the same shader storing into the program's own memory - stored, released\n");
             expect.say();
             say(b"     and the witness all zeros before and after\n");
@@ -697,6 +855,15 @@ pub extern "win64" fn start() -> ! {
             fresh(7)
         }
     };
+
+    // 8. An instruction the SM cannot decode, at a known place: the
+    // capture of a faulting warp's PC, proved on purpose.
+    let c = undecodable(c, 8, b"  8. a compute shader with an illegal instruction (LDC.128) at code + 0x20\n", LDC_128);
+    // 9. The instruction the game's full-screen vertex shader had: LOP3
+    // with an immediate third source. If the card runs it, it was not
+    // the game's fault, and this says so.
+    let c = undecodable(c, 9, b"  9. the same with LOP3 R2, R0, R1, 0x2 (an immediate third source, form 2) at code + 0x20\n",
+                        LOP3_IMM_C);
     let _ = c;
 
     unsafe { muninn_gpu(CLOSE, 0, 0) };
@@ -706,7 +873,9 @@ pub extern "win64" fn start() -> ! {
     number(STEPS);
     say(b" as expected");
     if unsafe { UNJUDGED } != 0 {
-        say(b", step 7 not judged");
+        say(b", ");
+        number(unsafe { UNJUDGED } as u64);
+        say(b" step(s) not judged (no compute)");
     }
     say(b"\n");
     let first = unsafe { FIRST_WRONG };

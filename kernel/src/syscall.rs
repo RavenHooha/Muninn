@@ -2058,8 +2058,67 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
                 })
             }
         }
+        // What the SM said about the warp that took the channel down,
+        // listening up to `b` ms for the loss as STATUS does; written at
+        // `a`, 32 bytes: where it came from (u32: 0 nothing, 1 the
+        // firmware's SM error state, 2 the SM's registers), the warp ESR
+        // (u32), the PC (u64), the SM (u32, GPC << 16 | TPC << 8 | SM,
+        // u32::MAX when only the firmware's SM id is known), the global
+        // ESR (u32), and the PC's offset into the code registered with
+        // op 15 that holds it and that code's tag (u32s, u32::MAX when
+        // none). Returns the first word.
+        14 => {
+            if a == 0 || !crate::user::writable(a, 32) {
+                Err(Refusal::Range)
+            } else {
+                gpu::sm_fault(me, b.min(10_000)).map(|f| {
+                    use crate::smfault::Source;
+                    let source = f.map_or(0, |f| match f.report.source {
+                        Source::Firmware => 1,
+                        Source::Registers => 2,
+                    });
+                    let (esr, pc, global) = f.map_or((0, 0, 0), |f| (f.report.warp_esr, f.report.pc, f.report.global_esr));
+                    let place = f.and_then(|f| f.report.place)
+                        .map_or(u32::MAX, |p| (p.gpc as u32) << 16 | (p.tpc as u32) << 8 | p.sm as u32);
+                    let (off, tag) = f.and_then(|f| f.place)
+                        .map_or((u32::MAX, u32::MAX), |(c, off)| (off.min(u32::MAX as u64 - 1) as u32, c.tag));
+                    unsafe {
+                        (a as *mut u32).write_unaligned(source);
+                        ((a + 4) as *mut u32).write_unaligned(esr);
+                        ((a + 8) as *mut u64).write_unaligned(pc);
+                        ((a + 16) as *mut u32).write_unaligned(place);
+                        ((a + 20) as *mut u32).write_unaligned(global);
+                        ((a + 24) as *mut u32).write_unaligned(off);
+                        ((a + 28) as *mut u32).write_unaligned(tag);
+                    }
+                    source as u64
+                })
+            }
+        }
+        // Where the program put shader code, so a fault's PC can be
+        // named: `a` points at 24 bytes - the card address (u64), bytes,
+        // header bytes in front of the first instruction, a tag of the
+        // program's own (its name for the shader), the stage (u32s).
+        15 => {
+            if a == 0 || !crate::user::readable(a, 24) {
+                Err(Refusal::Range)
+            } else {
+                let r = |at: u64| unsafe { ((a + at) as *const u32).read_unaligned() };
+                let code = crate::smfault::Code {
+                    va: unsafe { (a as *const u64).read_unaligned() },
+                    bytes: r(8), header: r(12), tag: r(16), stage: r(20),
+                };
+                gpu::note_code(me, code).map(|_| 0)
+            }
+        }
         _ => Err(Refusal::Range),
     };
+    // A channel found lost: its fault record, and for a shader's fault
+    // the warp's PC, asked for and said now - no lock is held here - so
+    // the log has it whatever the program does next. Once per loss.
+    if matches!(answer, Err(Refusal::Lost(_))) {
+        gpu::fault_after(me);
+    }
     answer.unwrap_or_else(|why| {
         // A segment submission that found the ring full for a second is
         // told so apart (REFUSED - 1), not logged: the card is busy - its
