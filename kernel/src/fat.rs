@@ -1373,15 +1373,120 @@ impl Fat {
         if from >= end {
             return true;
         }
-        let mut sec = alloc::vec![0u8; per];
-        for i in from / per..end.div_ceil(per) {
+        self.write_sectors(dev, lba, buf, from / per, end.div_ceil(per))
+    }
+
+    /// Sectors `first..last` of `buf`, written from `lba` (the sector
+    /// `buf` starts at): every whole sector in one `write_many` - one
+    /// command per sixty-four kilobytes on a stick - and a last sector
+    /// that `buf` only partly fills, zero-padded, on its own.
+    ///
+    /// It was a command per sector. A 3.5 MB boot log saved while a
+    /// program ran was some seven thousand of them on the 64 GB stick,
+    /// over a minute, with the volume table held throughout - so the
+    /// program's own file reads, on another disk entirely, waited the
+    /// minute out, and the game sat on a black window.
+    fn write_sectors(&self, dev: &mut (impl Blocks + ?Sized), lba: u64, buf: &[u8],
+                     first: usize, last: usize) -> bool {
+        let per = self.bytes_per_sector as usize;
+        if first >= last {
+            return true;
+        }
+        let whole_end = (buf.len() / per).min(last);
+        if whole_end > first && !dev.write_many(lba + first as u64, &buf[first * per..whole_end * per]) {
+            return false;
+        }
+        for i in whole_end.max(first)..last {
             let at = i * per;
-            sec.fill(0);
-            let n = (buf.len().saturating_sub(at)).min(per);
+            let mut sec = alloc::vec![0u8; per];
+            let n = buf.len().saturating_sub(at).min(per);
             sec[..n].copy_from_slice(&buf[at..at + n]);
             if !dev.write(lba + i as u64, &sec) {
                 return false;
             }
+        }
+        true
+    }
+
+    /// `n` free clusters, found in one pass over the table from the
+    /// hint (and from the start if the hint was past them) - nothing
+    /// written. The caller links them with `set_entries`; file
+    /// operations are serialised by the volume table's lock, so nothing
+    /// else claims them in between.
+    fn find_free_run(&self, dev: &mut (impl Blocks + ?Sized), n: usize) -> Option<Vec<u32>> {
+        let per_sector = self.bytes_per_sector / 4;
+        let mut found = Vec::with_capacity(n);
+        if n == 0 {
+            return Some(found);
+        }
+        let hint = self.free_hint().max(2);
+        let mut b = [0u8; 512];
+        let mut sector = u64::MAX;
+        for c in (hint..self.clusters + 2).chain(2..hint) {
+            let want = self.table() + (c / per_sector) as u64;
+            if want != sector {
+                if !dev.read(want, &mut b) {
+                    return None;
+                }
+                sector = want;
+            }
+            if le32(&b, ((c % per_sector) * 4) as usize) & 0x0FFF_FFFF == 0 {
+                found.push(c);
+                if found.len() == n {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// Many table entries at once: each table sector they fall in read
+    /// and written once per copy, rather than once per entry - linking a
+    /// chain of a hundred clusters was four commands a cluster.
+    fn set_entries(&self, dev: &mut (impl Blocks + ?Sized), entries: &[(u32, u32)]) -> bool {
+        if entries.iter().any(|&(c, _)| !self.valid(c)) {
+            return false;
+        }
+        let per_sector = self.bytes_per_sector / 4;
+        let mut order: Vec<(u32, u32)> = entries.to_vec();
+        order.sort_unstable_by_key(|e| e.0);
+        let mut at = 0;
+        while at < order.len() {
+            let s = order[at].0 / per_sector;
+            let mut end = at;
+            while end < order.len() && order[end].0 / per_sector == s {
+                end += 1;
+            }
+            let group = &order[at..end];
+            let mut was: Vec<u32> = Vec::new();
+            for copy in 0..self.copies {
+                if !self.mirrored && copy != self.active {
+                    continue;
+                }
+                let sector = self.fat_start + copy as u64 * self.fat_sectors as u64 + s as u64;
+                let mut b = [0u8; 512];
+                if !dev.read(sector, &mut b) {
+                    return false;
+                }
+                for &(c, value) in group {
+                    let within = ((c % per_sector) * 4) as usize;
+                    // The top four bits belong to the filesystem.
+                    let raw = le32(&b, within);
+                    if copy == self.active {
+                        was.push(raw & 0x0FFF_FFFF);
+                    }
+                    b[within..within + 4].copy_from_slice(&((raw & 0xF000_0000) | (value & 0x0FFF_FFFF)).to_le_bytes());
+                }
+                if !dev.write(sector, &b) {
+                    return false;
+                }
+            }
+            for (k, &(_, value)) in group.iter().enumerate() {
+                if let Some(&w) = was.get(k) {
+                    self.count(w == 0, value & 0x0FFF_FFFF == 0);
+                }
+            }
+            at = end;
         }
         true
     }
@@ -1446,39 +1551,44 @@ impl Fat {
         // chain longer than the file and truncates - every `truncate`
         // and every empty file written here left that behind.
         let needed = data.len().div_ceil(per_cluster);
-        let mut chain: Vec<u32> = Vec::with_capacity(needed);
-        for _ in 0..needed {
-            // Claimed as it is found, or the next search finds it again.
-            match self.claim(dev) {
-                Some(c) => {
-                    if let Some(&prev) = chain.last() {
-                        if !self.set_entry(dev, prev, c) {
-                            self.release(dev, chain[0]);
-                            self.set_entry(dev, c, 0);
-                            return None;
-                        }
-                    }
-                    chain.push(c);
-                }
-                None => {
-                    if let Some(&first) = chain.first() {
-                        self.release(dev, first);
-                    }
-                    return None;
-                }
-            }
-        }
+        // Found in one pass and linked in one batch: each table sector
+        // the chain touches is written once per copy.
+        let chain = self.find_free_run(dev, needed)?;
+        let links: Vec<(u32, u32)> = chain.iter().enumerate()
+            .map(|(i, &c)| (c, chain.get(i + 1).copied().unwrap_or(END)))
+            .collect();
         let first = chain.first().copied().unwrap_or(0);
-        for (i, c) in chain.iter().enumerate() {
+        if !self.set_entries(dev, &links) {
+            // Whatever was linked goes back; what was not is still free.
+            if first != 0 {
+                self.release(dev, first);
+            }
+            return None;
+        }
+        if let Some(&last) = chain.last() {
+            self.hint.store(last, Ordering::Relaxed);
+            self.fsinfo_stale.store(true, Ordering::Relaxed);
+        }
+        // The data, a run of consecutive clusters at a time: the sectors
+        // the data fills and no more - past a file's size the bytes are
+        // never read, so they need not be written.
+        let per = self.bytes_per_sector as usize;
+        let mut i = 0;
+        while i < chain.len() {
+            let mut k = 1;
+            while i + k < chain.len() && chain[i + k] == chain[i] + k as u32 {
+                k += 1;
+            }
             let at = i * per_cluster;
-            let end = (at + per_cluster).min(data.len());
-            let slice = if at < data.len() { &data[at..end] } else { &[][..] };
-            // The sectors the data fills and no more: past a file's size
-            // the bytes are never read, so they need not be written.
-            if !self.write_span(dev, *c, slice, 0, slice.len()) {
+            let end = ((i + k) * per_cluster).min(data.len());
+            let slice = &data[at..end];
+            if !self.valid(chain[i])
+                || !self.write_sectors(dev, self.cluster_lba(chain[i]), slice, 0, slice.len().div_ceil(per))
+            {
                 self.release(dev, first);
                 return None;
             }
+            i += k;
         }
 
         // And only now the record that makes it visible.

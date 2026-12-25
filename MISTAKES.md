@@ -3851,3 +3851,17 @@ other.
 The PC capture from 12-24 did its job on its first boot: GPUSAFE's
 step 9 shows the card refusing the LOP3 form (so that fix was right),
 and the game's fault came back as one instruction at one address.
+
+## 2026-12-25: a file written to the stick a sector at a time, with the volume table held
+
+The stick's driver could take 64 KiB a command (`write_many`, used for
+reads of the GPU firmware), but the FAT driver wrote file data one
+sector per command and linked each new cluster with four more. The
+boot log, saved every 30 s while a program runs, grew to 3.5 MB under
+M&M: 7,864 commands, over a minute on the 64 GB stick, all of it with
+the volume table locked - so M&M's file reads from the Windows drive
+waited the minute out and the window sat black. It read as a stall in
+the game. Now data goes in runs and the chain's table entries in one
+batch per table sector: 128 commands for the same file, counted by a
+fatcheck test. The fast path existed and was used on the read side
+only; the write side was never measured at the sizes it now sees.

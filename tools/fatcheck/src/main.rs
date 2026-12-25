@@ -35,6 +35,9 @@ use fat::{Blocks, Fat};
 struct Image {
     bytes: Vec<u8>,
     writes: usize,
+    /// Commands a device would see: a read, a write, or a run of
+    /// sectors written as one (`write_many`, as a stick does it).
+    commands: usize,
 }
 
 impl Blocks for Image {
@@ -44,6 +47,7 @@ impl Blocks for Image {
             return false;
         }
         into.copy_from_slice(&self.bytes[at..at + into.len()]);
+        self.commands += 1;
         true
     }
     fn write(&mut self, lba: u64, from: &[u8]) -> bool {
@@ -53,6 +57,18 @@ impl Blocks for Image {
         }
         self.bytes[at..at + from.len()].copy_from_slice(from);
         self.writes += 1;
+        self.commands += 1;
+        true
+    }
+    /// One command per 64 KiB, as the stick's driver issues them.
+    fn write_many(&mut self, lba: u64, from: &[u8]) -> bool {
+        let at = lba as usize * 512;
+        if from.len() % 512 != 0 || at + from.len() > self.bytes.len() {
+            return false;
+        }
+        self.bytes[at..at + from.len()].copy_from_slice(from);
+        self.writes += from.len() / 512;
+        self.commands += from.len().div_ceil(64 * 1024);
         true
     }
     fn block_size(&self) -> u32 {
@@ -619,7 +635,7 @@ fn main() {
             std::fs::write(path, format(mib, spc, "MUNINN")).expect("write image");
         }
         "scenario" | "inplace" | "poke" | "list" => {
-            let mut dev = Image { bytes: std::fs::read(path).expect("read image"), writes: 0 };
+            let mut dev = Image { bytes: std::fs::read(path).expect("read image"), writes: 0, commands: 0 };
             let fs = Fat::mount(&mut dev).expect("not a FAT32 volume this driver mounts");
             if mode != "list" {
                 let run = match mode {
@@ -710,9 +726,33 @@ mod tests {
     }
 
     fn fresh(spc: u8) -> (Fat, Image) {
-        let mut dev = Image { bytes: format(40, spc, "MUNINN"), writes: 0 };
+        let mut dev = Image { bytes: format(40, spc, "MUNINN"), writes: 0, commands: 0 };
         let fs = Fat::mount(&mut dev).unwrap();
         (fs, dev)
+    }
+
+    /// A boot log's save, as the 64 GB stick is formatted (32 KiB
+    /// clusters): 3.5 MB written, then written again over itself. Each
+    /// is a few hundred commands, not the eight thousand single sectors
+    /// it was; the contents come back; the old chain is freed and the
+    /// free counts agree.
+    #[test]
+    fn a_big_file_saved_twice_in_few_commands() {
+        let mut dev = Image { bytes: format(64, 64, "MUNINN"), writes: 0, commands: 0 };
+        let fs = Fat::mount(&mut dev).unwrap();
+        let free0 = free_by_table(&fs, &mut dev);
+        for pass in 0..2u8 {
+            let data: Vec<u8> = (0..3_500_123usize).map(|i| (i as u8) ^ pass.wrapping_mul(0x5a)).collect();
+            dev.commands = 0;
+            assert!(fs.create(&mut dev, "BOOT.LOG", &data).is_some(), "pass {pass}: create");
+            let used = dev.commands;
+            assert!(used < 400, "pass {pass}: {used} commands to write 3.5 MB");
+            let e = fs.walk(&mut dev, "BOOT.LOG").unwrap();
+            assert!(fs.read_file(&mut dev, &e) == data, "pass {pass}: contents");
+            let clusters = data.len().div_ceil(32 * 1024) as u32;
+            assert_eq!(free_by_table(&fs, &mut dev), free0 - clusters, "pass {pass}: the old chain freed");
+        }
+        assert_eq!(free_by_table(&fs, &mut dev), free_by_fsinfo(&fs, &mut dev), "FSInfo agrees with the table");
     }
 
     #[test]
