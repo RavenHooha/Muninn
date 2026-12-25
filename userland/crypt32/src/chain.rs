@@ -176,6 +176,8 @@ struct Search<'a> {
     budget: u32,
     best: Option<(Score, Vec<Node>, Judged)>,
     found: bool,
+    /// Links taken through an issuer whose signature did not verify.
+    detours: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -214,6 +216,7 @@ pub fn build(leaf: *mut Ctx, extra: &[*mut Ctx], request: &Request) -> Built {
         budget: SIGNATURE_BUDGET,
         best: None,
         found: false,
+        detours: 0,
     };
     let leaf_cert = unsafe { &(*leaf).cert };
     let start = Node { ctx: leaf, anchor: anchor_for(roots, leaf_cert) };
@@ -322,13 +325,20 @@ impl Search<'_> {
             .collect();
         anchors.sort();
         let mut went_anywhere = false;
+        // The first issuer by name whose key did not verify the
+        // signature, kept for when nothing does.
+        let mut failed: Option<Node> = None;
         for (_, index) in anchors {
             let ctx = self.roots.anchors[index].ctx;
             if in_path(path, unsafe { &(*ctx).cert }) {
                 continue;
             }
             let s = self.signed(top.ctx, ctx);
-            if s == Signed::Good || s == Signed::Weak {
+            if s != Signed::Good && s != Signed::Weak {
+                failed.get_or_insert(Node { ctx, anchor: Some(index) });
+                continue;
+            }
+            {
                 path.push(Node { ctx, anchor: Some(index) });
                 self.offer(path);
                 path.pop();
@@ -354,6 +364,7 @@ impl Search<'_> {
                 }
                 let s = self.signed(top.ctx, ctx);
                 if s != Signed::Good && s != Signed::Weak {
+                    failed.get_or_insert(Node { ctx, anchor: anchor_for(self.roots, unsafe { &(*ctx).cert }) });
                     continue;
                 }
                 let anchor = anchor_for(self.roots, unsafe { &(*ctx).cert });
@@ -373,9 +384,27 @@ impl Search<'_> {
             }
         }
 
-        if !went_anywhere {
+        if went_anywhere {
+            return;
+        }
+        match failed {
+            // An issuer exists and its signature is wrong: the chain goes
+            // through it, flagged IS_NOT_SIGNATURE_VALID, as Windows
+            // reports it - not as a chain with no issuer. Once per chain,
+            // so a forged certificate cannot multiply the search.
+            Some(node) if self.detours == 0 => {
+                let node = match node.anchor {
+                    Some(i) => Node { ctx: self.roots.anchors[i].ctx, anchor: Some(i) },
+                    None => node,
+                };
+                self.detours += 1;
+                path.push(node);
+                self.walk(path);
+                path.pop();
+                self.detours -= 1;
+            }
             // Nowhere further to go: a self-signed top or a partial chain.
-            self.offer(path);
+            _ => self.offer(path),
         }
     }
 }
@@ -416,7 +445,8 @@ fn judge(
         }
         if !is_anchor {
             if c.unsupported_critical {
-                errors[i] |= NOT_SUPPORTED_CRITICAL_EXT;
+                // Both, as Windows sets them for an unknown critical one.
+                errors[i] |= NOT_SUPPORTED_CRITICAL_EXT | INVALID_EXTENSION;
             }
             if c.bad_extension {
                 errors[i] |= INVALID_EXTENSION;
@@ -447,7 +477,7 @@ fn judge(
             if infos[i] & INFO_IS_SELF_SIGNED != 0 {
                 errors[i] |= UNTRUSTED_ROOT;
             } else {
-                errors[i] |= PARTIAL_CHAIN;
+                // Windows marks the chain, not the certificate.
                 chain_error |= PARTIAL_CHAIN;
             }
         }
@@ -477,7 +507,9 @@ fn judge(
                     if k > 0 && below.self_issued() {
                         continue;
                     }
-                    errors[k] |= names::check(&constraints, below.subject_bytes(), below.alt_names.map(|s| below.bytes(s)));
+                    // On the authority whose constraint it breaks, where
+                    // Windows puts it.
+                    errors[i] |= names::check(&constraints, below.subject_bytes(), below.alt_names.map(|s| below.bytes(s)));
                 }
             }
         }
@@ -496,41 +528,57 @@ fn judge(
     }
 
     // The purposes: what every certificate in the chain allows, and the
-    // root's restrictions from the store.
+    // root's restriction from the store (property 9), taken leaf first;
+    // the certificate at which the purposes asked for stop being allowed
+    // is the one marked IS_NOT_VALID_FOR_USAGE.
+    let asked_for = |usage: &Usage| {
+        request.purposes.is_empty()
+            || if request.match_or {
+                request.purposes.iter().any(|p| usage.permits(p))
+            } else {
+                request.purposes.iter().all(|p| usage.permits(p))
+            }
+    };
     let mut usage = Usage::any();
-    for node in path {
+    let mut usable = true;
+    for (i, node) in path.iter().enumerate() {
         let c = cert_of(node);
         if let Some(list) = &c.ext_key_usage {
             let owned: Vec<Vec<u8>> = list.iter().map(|s| c.bytes(*s).to_vec()).collect();
             usage.restrict(&owned);
         }
+        if let Some(index) = node.anchor {
+            if let Some(allowed) = &roots.anchors[index].allowed {
+                usage.restrict(allowed);
+            }
+        }
+        if usable && !asked_for(&usage) {
+            errors[i] |= NOT_VALID_FOR_USAGE;
+            usable = false;
+        }
     }
+    // A root Microsoft has cut off - for certificates issued after a date
+    // (property 126) or entirely after a date (104) - for the purposes
+    // asked: Windows reports the root as distrusted, untrusted and
+    // revoked, and so does this.
     if let Some(index) = top.anchor {
         let anchor = &roots.anchors[index];
-        if let Some(allowed) = &anchor.allowed {
-            usage.restrict(allowed);
-        }
         let leaf = cert_of(&path[0]);
+        let mut cut = usage.clone();
         if let Some((cutoff, purposes)) = &anchor.not_before {
             if leaf.not_before >= *cutoff {
-                usage.deny(purposes);
+                cut.deny(purposes);
             }
         }
         if let Some((date, purposes)) = &anchor.disallowed {
             if request.time >= *date {
-                usage.deny(purposes);
+                cut.deny(purposes);
             }
         }
-    }
-    if !request.purposes.is_empty() {
-        let ok = if request.match_or {
-            request.purposes.iter().any(|p| usage.permits(p))
-        } else {
-            request.purposes.iter().all(|p| usage.permits(p))
-        };
-        if !ok {
-            errors[0] |= NOT_VALID_FOR_USAGE;
+        if usable && !asked_for(&cut) {
+            errors[n - 1] |= EXPLICIT_DISTRUST | UNTRUSTED_ROOT | REVOKED;
         }
+        usage = cut;
     }
     if request.wants_policy {
         chain_error |= NO_ISSUANCE_CHAIN_POLICY;

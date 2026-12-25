@@ -333,6 +333,35 @@ impl<S: Source> Hive<S> {
         None
     }
 
+    /// Every value of a key: its name, type and data (None for data
+    /// that did not read). For tools/hivecheck, which walks whole hives.
+    #[allow(dead_code)]
+    pub fn values(&mut self, key: u32) -> Vec<(alloc::string::String, u32, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        let Some(nk) = self.cell(key) else { return out };
+        if nk.len() < 76 || &nk[0..2] != b"nk" {
+            return out;
+        }
+        let count = le32(&nk, 36) as usize;
+        if count == 0 || count > 100_000 {
+            return out;
+        }
+        let Some(offsets) = self.cell(le32(&nk, 40)) else { return out };
+        for i in 0..count {
+            let Some(at) = offsets.get(i * 4..i * 4 + 4) else { break };
+            let Some(vk) = self.cell(u32::from_le_bytes([at[0], at[1], at[2], at[3]])) else { continue };
+            if vk.len() < 20 || &vk[0..2] != b"vk" {
+                continue;
+            }
+            let name_length = u16::from_le_bytes([vk[2], vk[3]]) as usize;
+            let flags = u16::from_le_bytes([vk[16], vk[17]]);
+            let Some(raw) = vk.get(20..20 + name_length) else { continue };
+            let name = alloc::string::String::from_utf16_lossy(&name_units(raw, flags & 1 != 0));
+            out.push((name, le32(&vk, 12), self.value_data(&vk)));
+        }
+        out
+    }
+
     fn value_data(&mut self, vk: &[u8]) -> Option<Vec<u8>> {
         let size = le32(vk, 4);
         let offset = le32(vk, 8);

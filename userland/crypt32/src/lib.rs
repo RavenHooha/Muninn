@@ -660,14 +660,16 @@ pub unsafe extern "system" fn CertVerifyCertificateChainPolicy(
     let para_size = if parameters.is_null() { 0 } else { unsafe { (parameters as *const u32).read_unaligned() } };
     let flags = if para_size >= 8 { unsafe { (parameters.add(4) as *const u32).read_unaligned() } } else { 0 };
     let errors: Vec<u32> = b.elements.iter().map(|e| e.trust.error).collect();
+    let certs: Vec<&cert::Cert> = b.contexts.iter().map(|&c| unsafe { &(*c).cert }).collect();
     let view = policy::View {
         chain_error: b.public.trust.error,
         errors: &errors,
+        certs: &certs,
         leaf: unsafe { &(*leaf_ctx).cert },
         usage: &b.usage,
     };
     let verdict = match policy_id as usize {
-        CERT_CHAIN_POLICY_BASE => policy::base(&view, flags, 0),
+        CERT_CHAIN_POLICY_BASE => policy::base(&view, flags, 0, false),
         CERT_CHAIN_POLICY_SSL => {
             // SSL_EXTRA_CERT_CHAIN_POLICY_PARA: cbSize, dwAuthType,
             // fdwChecks, pwszServerName. Without it: a server, no name.

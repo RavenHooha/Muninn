@@ -28,6 +28,7 @@ pub const TRUST_E_BASIC_CONSTRAINTS: u32 = 0x8009_6019;
 pub const TRUST_E_EXPLICIT_DISTRUST: u32 = 0x800B_0111;
 pub const TRUST_E_FAIL: u32 = 0x800B_010B;
 pub const CERT_E_EXPIRED: u32 = 0x800B_0101;
+pub const CERT_E_PATHLENCONST: u32 = 0x800B_0103;
 pub const CERT_E_CRITICAL: u32 = 0x800B_0105;
 pub const CERT_E_UNTRUSTEDROOT: u32 = 0x800B_0109;
 pub const CERT_E_CHAINING: u32 = 0x800B_010A;
@@ -87,6 +88,8 @@ pub struct View<'a> {
     pub chain_error: u32,
     pub errors: &'a [u32],
     pub leaf: &'a crate::cert::Cert,
+    /// Every certificate, leaf first.
+    pub certs: &'a [&'a crate::cert::Cert],
     pub usage: &'a Usage,
 }
 
@@ -94,7 +97,7 @@ fn first(view: &View, mask: u32) -> Option<i32> {
     view.errors.iter().position(|e| e & mask != 0).map(|i| i as i32)
 }
 
-pub fn base(view: &View, flags: u32, ssl_checks: u32) -> Verdict {
+pub fn base(view: &View, flags: u32, ssl_checks: u32, ssl: bool) -> Verdict {
     let fail = |error: u32, element: Option<i32>| Verdict { error, chain: 0, element: element.unwrap_or(-1) };
     let e = view.chain_error;
 
@@ -104,6 +107,9 @@ pub fn base(view: &View, flags: u32, ssl_checks: u32) -> Verdict {
     if e & WEAK_SIGNATURE != 0 && flags & IGNORE_WEAK_SIGNATURE == 0 {
         return fail(TRUST_E_CERT_SIGNATURE, first(view, WEAK_SIGNATURE));
     }
+    if e & REVOKED != 0 {
+        return fail(CRYPT_E_REVOKED, first(view, REVOKED));
+    }
     if e & EXPLICIT_DISTRUST != 0 {
         return fail(TRUST_E_EXPLICIT_DISTRUST, first(view, EXPLICIT_DISTRUST));
     }
@@ -111,8 +117,10 @@ pub fn base(view: &View, flags: u32, ssl_checks: u32) -> Verdict {
     if e & UNTRUSTED_ROOT != 0 && !unknown_ca_ok {
         return fail(CERT_E_UNTRUSTEDROOT, first(view, UNTRUSTED_ROOT));
     }
+    // A chain that reaches no root: CERT_E_UNTRUSTEDROOT, as Windows
+    // reports it, about the last certificate found.
     if e & PARTIAL_CHAIN != 0 && !unknown_ca_ok {
-        return fail(CERT_E_CHAINING, first(view, PARTIAL_CHAIN));
+        return fail(CERT_E_UNTRUSTEDROOT, Some(view.errors.len() as i32 - 1));
     }
     if e & CYCLIC != 0 {
         return fail(CERT_E_CHAINING, first(view, CYCLIC));
@@ -130,10 +138,17 @@ pub fn base(view: &View, flags: u32, ssl_checks: u32) -> Verdict {
         return fail(CERT_E_EXPIRED, first(view, NOT_TIME_VALID));
     }
     if e & INVALID_BASIC_CONSTRAINTS != 0 && flags & IGNORE_INVALID_BASIC_CONSTRAINTS == 0 {
-        return fail(TRUST_E_BASIC_CONSTRAINTS, first(view, INVALID_BASIC_CONSTRAINTS));
+        // An authority past its path length is CERT_E_PATHLENCONST; a
+        // certificate that is not an authority at all,
+        // TRUST_E_BASIC_CONSTRAINTS.
+        let at = first(view, INVALID_BASIC_CONSTRAINTS);
+        let authority = at.and_then(|i| view.certs.get(i as usize)).map(|c| c.is_ca == Some(true)).unwrap_or(false);
+        return fail(if authority { CERT_E_PATHLENCONST } else { TRUST_E_BASIC_CONSTRAINTS }, at);
     }
     if e & NAME_CONSTRAINT_ERRORS != 0 && flags & IGNORE_INVALID_NAME == 0 {
-        return fail(CERT_E_INVALID_NAME, first(view, NAME_CONSTRAINT_ERRORS));
+        // Windows' SSL policy calls a name outside an authority's
+        // constraints a name mismatch; the base policy an invalid name.
+        return fail(if ssl { CERT_E_CN_NO_MATCH } else { CERT_E_INVALID_NAME }, first(view, NAME_CONSTRAINT_ERRORS));
     }
     if e & (NO_ISSUANCE_CHAIN_POLICY | INVALID_POLICY_CONSTRAINTS) != 0 && flags & IGNORE_INVALID_POLICY == 0 {
         return fail(CERT_E_INVALID_POLICY, first(view, NO_ISSUANCE_CHAIN_POLICY | INVALID_POLICY_CONSTRAINTS));
@@ -143,9 +158,6 @@ pub fn base(view: &View, flags: u32, ssl_checks: u32) -> Verdict {
     }
     if e & INVALID_EXTENSION != 0 {
         return fail(CERT_E_CRITICAL, first(view, INVALID_EXTENSION));
-    }
-    if e & REVOKED != 0 {
-        return fail(CRYPT_E_REVOKED, first(view, REVOKED));
     }
     if e & REVOCATION_UNKNOWN != 0 && ssl_checks & SECURITY_FLAG_IGNORE_REVOCATION == 0 {
         let last = view.errors.len() as i32 - 1;
@@ -170,7 +182,7 @@ pub fn base(view: &View, flags: u32, ssl_checks: u32) -> Verdict {
 }
 
 pub fn ssl(view: &View, flags: u32, extra: &Ssl) -> Verdict {
-    let verdict = base(view, flags, extra.checks);
+    let verdict = base(view, flags, extra.checks, true);
     if verdict.error != 0 {
         return verdict;
     }
