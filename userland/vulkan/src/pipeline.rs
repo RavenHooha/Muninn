@@ -571,7 +571,15 @@ fn blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>, formats: &[vk::Format;
             t.write = 0;
         }
     }
-    if let Some(cb) = unsafe { info.p_color_blend_state.as_ref() } {
+    // Both pointers are ignored - may be anything - when rasterization is
+    // discarded, and the blend state also when there is no colour
+    // attachment: read only when they mean something.
+    let discard = unsafe { info.p_rasterization_state.as_ref() }
+        .is_some_and(|r| r.rasterizer_discard_enable == vk::TRUE)
+        && !dynamic.contains(&vk::DynamicState::RASTERIZER_DISCARD_ENABLE);
+    let colour = formats.iter().any(|f| *f != vk::Format::UNDEFINED);
+    let cb = if discard || !colour { None } else { unsafe { info.p_color_blend_state.as_ref() } };
+    if let Some(cb) = cb {
         b.logic = cb.logic_op_enable == vk::TRUE;
         b.logic_op = cb.logic_op.as_raw() as u32;
         if !dynamic.contains(&vk::DynamicState::BLEND_CONSTANTS) {
@@ -581,7 +589,7 @@ fn blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>, formats: &[vk::Format;
         for i in 0..n {
             let a = unsafe { &*cb.p_attachments.add(i) };
             let blendable = format::features(formats[i]).1.contains(vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND);
-            let mut enable = a.blend_enable == vk::TRUE && !b.logic;
+            let mut enable = a.blend_enable == vk::TRUE && !b.logic && formats[i] != vk::Format::UNDEFINED;
             if enable && !blendable {
                 once(Once::BlendFormat, "vulkan: a pipeline blending into a format that cannot blend - drawn \
                                          without blending");
@@ -612,7 +620,8 @@ fn blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>, formats: &[vk::Format;
     for (i, t) in b.targets.iter_mut().enumerate() {
         t.write &= (outputs >> (4 * i)) & 0xf;
     }
-    if let Some(ms) = unsafe { info.p_multisample_state.as_ref() } {
+    let ms = if discard { None } else { unsafe { info.p_multisample_state.as_ref() } };
+    if let Some(ms) = ms {
         b.alpha_to_coverage = ms.alpha_to_coverage_enable == vk::TRUE;
         if ms.alpha_to_one_enable == vk::TRUE {
             once(Once::AlphaToOne, "vulkan: a pipeline with alpha to one - not reported, not done");

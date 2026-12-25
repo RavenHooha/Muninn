@@ -5526,12 +5526,16 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         other => return Err(format!("execution model {other} is not compiled yet")),
     };
     // Location 0 index 1 and location 1 are both target 1: a shader with
-    // both is refused rather than one of them silently lost.
+    // both is refused rather than one of them silently lost. Only the
+    // variables the code uses count - the entry point and the functions
+    // it may call - so another entry point's outputs in the module do not.
     if stage == Stage::Fragment {
         let (mut second, mut one) = (false, false);
+        let used = |var: Id| m.body.iter().chain(m.functions.values().flatten())
+            .any(|i| i.words.iter().skip(1).any(|w| *w == var));
         for (var, (_, storage)) in &m.variables {
             let d = m.decor.get(var).copied().unwrap_or_default();
-            if *storage == spirv::STORAGE_OUTPUT && d.builtin.is_none() {
+            if *storage == spirv::STORAGE_OUTPUT && d.builtin.is_none() && used(*var) {
                 second |= d.location == Some(0) && d.index == Some(1);
                 one |= d.location == Some(1);
             }

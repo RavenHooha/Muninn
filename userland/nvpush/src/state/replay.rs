@@ -427,7 +427,7 @@ pub fn record(world: &World, ops: &[Op], check: bool) -> Recorded {
             }
             Op::Draw { .. } | Op::Indexed { .. } => {
                 let pipe = &world.pipes[b.pipe];
-                let (target, width, height, format) = world.targets[b.target];
+                let (_, width, height, _) = world.targets[b.target];
                 let streams: Vec<Stream> = pipe.streams.iter().enumerate()
                     .map(|(n, &(stride, divisor))| Stream {
                         va: b.streams[n].0, bytes: b.streams[n].1, stride, divisor,
@@ -443,7 +443,6 @@ pub fn record(world: &World, ops: &[Op], check: bool) -> Recorded {
                 };
                 let samples = b.pushed || b.null != 0
                     || b.sets.iter().chain(b.buffers.iter()).any(|s| s.1 != 0);
-                let _ = (target, format);
                 let d = Draw {
                     class_engine: GR, targets: world.targets_of(b.target), blend: b.blend, width, height,
                     viewport: b.viewport, depth: b.depth, scissor: b.scissor, zero_va: ZERO, streams: &streams,
@@ -821,7 +820,6 @@ fn a_stale_shadow_is_caught() {
         va: if n == 0 { 0x50_0000_0000 } else { 0 }, bytes: if n == 0 { 96 } else { 0 }, stride, divisor,
     }).collect();
     let (target, width, height, format) = w.targets[0];
-        let _ = (target, format);
     let d = Draw {
         class_engine: GR, targets: depth::Targets::new(target, format, gpfifo::GR_LAYOUT_PITCH, None),
         blend: Blend::OPAQUE, width, height, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
@@ -863,7 +861,7 @@ fn a_stale_blend_is_caught() {
     let first = record(&w, &one, false);
     let mut scratch = Vec::new();
     let mut stale = Vec::new();
-    let mut machine_ops = |shadow: &mut Shadow, out: &mut Vec<u32>| {
+    let machine_ops = |shadow: &mut Shadow, out: &mut Vec<u32>| {
         let pipe = &w.pipes[0];
         let streams: Vec<Stream> = pipe.streams.iter().enumerate().map(|(n, &(stride, divisor))| Stream {
             va: if n == 0 { 0x50_0000_0000 } else { 0 }, bytes: if n == 0 { 96 } else { 0 }, stride, divisor,
@@ -901,7 +899,6 @@ fn the_self_check_catches_a_stale_memo() {
     shadow.check = true;
     let mut out = Vec::new();
     let (target, width, height, format) = w.targets[0];
-        let _ = (target, format);
     let streams: Vec<Stream> = Vec::new();
     let mut d = Draw {
         class_engine: GR, targets: depth::Targets::new(target, format, gpfifo::GR_LAYOUT_PITCH, None),
@@ -1059,11 +1056,10 @@ fn a_repeated_draw_recomputes_nothing() {
         let last = r.each.last().unwrap().1;
         assert_eq!(last, 6, "{name}: a repeated draw sent {last} words");
         // Count the groups the repeated draw ran, by recording it twice.
-        let (target, width, height, format) = world.targets[0];
-        let _ = (target, format);
+        let (_, width, height, _) = world.targets[0];
         let streams = [Stream { va: 0x50_0000_0000, bytes: 4096, stride: world.pipes[0].streams[0].0, divisor: 0 }];
         let p = &world.pipes[0];
-        let (target_memory, zeta) = world.zeta(0);
+        let zeta = world.zeta(0).1;
         let targets = world.targets_of(0);
         let wipe = depth::Clear { rgba: Some([0; 4]), depth: zeta.map(|_| 1.0), stencil: None, layer: 0, target: 0 };
         let d = Draw {

@@ -1813,7 +1813,6 @@ t.blend.emit(&mut m);
                     targets: crate::depth::Targets::new(ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 }, GR_FORMAT_A8R8G8B8, GR_LAYOUT_PITCH, None),
                     blend: crate::blend::Blend::OPAQUE,
                     width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
-                    
                     depth: crate::depth::Depth::OFF, scissor: None, zero_va: 0x20_0000_0d00,
                     streams: &[Stream { va: 0x20_0000_0c00, bytes: 36, stride: 12, divisor: 0 }],
                     attributes, vs_va: 0x60_0000_0000, vs_registers: 24, vs_prefetch: 1,
@@ -1858,7 +1857,7 @@ t.blend.emit(&mut m);
                     targets: crate::depth::Targets::new(ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 }, super::super::GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH, None),
                     blend: crate::blend::Blend::OPAQUE,
                     width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
-                     depth: crate::depth::Depth::OFF, scissor: Some([8, 16, 100, 50]),
+                    depth: crate::depth::Depth::OFF, scissor: Some([8, 16, 100, 50]),
                     zero_va: 0, streams: &[], attributes: [ATTRIBUTE_INACTIVE; ATTRIBUTES],
                     vs_va: 0, vs_registers: 24, vs_prefetch: 1, fs_va: 0, fs_registers: 24,
                     fs_prefetch: 1, gs: None, layer_from_shader: false, topology: TRIANGLELIST, draw_topology: 4, first_vertex: 0,

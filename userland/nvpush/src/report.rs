@@ -677,9 +677,8 @@ mod tests {
                                          count: 60, base_vertex: -4 })] {
             let d = Draw {
                 class_engine: 0xc797, targets: crate::depth::Targets::new(ClearTarget { va: 0x10_0002_0000, pitch: 256, height: 64 }, GR_FORMAT_A8R8G8B8, GR_LAYOUT_PITCH, None),
-                    blend: crate::blend::Blend::OPAQUE,
+                blend: crate::blend::Blend::OPAQUE,
                 width: 64, height: 64, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
-                
                 depth: crate::depth::Depth::OFF, scissor: None, zero_va: 0x10_0003_0000, streams: &streams,
                 attributes, vs_va: 0x10_0004_0000, vs_registers: 16, vs_prefetch: 0, fs_va: 0x10_0004_1000,
                 fs_registers: 8, fs_prefetch: 0, gs: None, layer_from_shader: false, topology: TRIANGLELIST, draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,

@@ -389,9 +389,14 @@ impl Targets {
         let n = self.count.clamp(1, crate::blend::MAX_TARGETS as u32);
         for (i, c) in self.colors.iter().enumerate().take(n as usize) {
             m(GR_SET_COLOR_TARGET + i as u32 * COLOR_TARGET_STRIDE, &c.words());
-            // A block-linear target uncompressed, as NVK says per image:
-            // its pages are generic memory, which has no compression tags.
-            if c.memory & crate::gpfifo::GR_LAYOUT_PITCH == 0 && c.format != 0 {
+            // Uncompressed, as NVK says per image: the pages are generic
+            // memory, which has no compression tags. NVK says it for every
+            // bound target; target 0 has always said it for block-linear
+            // ones only, and a pitch-linear target 0 on the reset value -
+            // the words every stream since the first triangle has sent -
+            // while a target past the first has no such history, so every
+            // one of those with a format says it.
+            if c.format != 0 && (i > 0 || c.memory & crate::gpfifo::GR_LAYOUT_PITCH == 0) {
                 m(SET_COLOR_COMPRESSION + 4 * i as u32, &[0]);
             }
         }
