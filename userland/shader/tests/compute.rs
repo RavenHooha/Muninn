@@ -323,3 +323,31 @@ fn gap_and_bare_barrier_steps_in_the_model() {
         }
     }
 }
+
+/// BAR and MEMBAR take six cycles of their own (NAK's exec_latency on
+/// SM80) and are followed by a NOP of two, as NVIDIA's compiler does:
+/// the stall count in bits 108:105 of each, and the NOP after. An LDS the
+/// cycle after a BAR.SYNC read shared memory before the barrier held, on
+/// the card (VKCOMPUTE steps 7, 20 and 23).
+#[test]
+fn barriers_and_fences_take_their_cycles() {
+    static LATE: &[u8] = include_bytes!("../../vkcompute/shaders/steps/7late0.comp.spv");
+    static BARE: &[u8] = include_bytes!("../../vkcompute/shaders/steps/23late0nomembar.comp.spv");
+    let stall = |w: &[u32]| (w[3] >> (105 - 96)) & 0xf;
+    for (name, spirv) in [("reduce", REDUCE), ("late writer", LATE), ("bare barrier", BARE)] {
+        let c = compile_with(&words(spirv), &bind).unwrap();
+        let ins: Vec<&[u32]> = c.code.chunks(4).collect();
+        let mut seen = 0;
+        for (k, w) in ins.iter().enumerate() {
+            let op = w[0] & 0xfff;
+            if op == 0xb1d || op == 0x992 {
+                seen += 1;
+                assert!(stall(w) >= 6, "{name}: instruction {k} ({op:#x}) stalls {}", stall(w));
+                let next = ins[k + 1];
+                assert_eq!(next[0] & 0xfff, 0x918, "{name}: instruction {k} ({op:#x}) not followed by a NOP");
+                assert!(stall(next) >= 2, "{name}: the NOP after instruction {k} stalls {}", stall(next));
+            }
+        }
+        assert!(seen > 0, "{name}: no BAR or MEMBAR");
+    }
+}

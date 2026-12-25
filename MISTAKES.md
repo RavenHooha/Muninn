@@ -3887,3 +3887,12 @@ test that failed passes. Steps 10-12 now split what is left: the
 barrier holding but the late store still in flight, a CTA-scope MEMBAR,
 and BAR's bit 80, which NVIDIA's compiler sets and NAK does not.
 
+What the card then said, steps 10-23: the barrier holds - a read a few
+instructions after it is right (21, 22) - but an LDS the cycle after it
+is not (7, 20, 23), whatever its encoding. The scheduler gave BAR and
+MEMBAR one cycle; NAK gives them six (exec_latency on SM80) and a NOP
+of two after, as NVIDIA's compiler does. That is now in, with a test;
+the next boot's steps 7 and 23 are what say whether it is the cause.
+The latency table had been carried over from NAK for what reads and
+writes registers, and not for what has latency of its own.
+

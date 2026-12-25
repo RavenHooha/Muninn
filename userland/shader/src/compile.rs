@@ -6236,6 +6236,17 @@ fn class(op: &Op) -> Class {
     }
 }
 
+/// Cycles an instruction takes before the next may issue, whatever it
+/// reads or writes (NAK's exec_latency for SM80 and later): BAR and
+/// MEMBAR 6, CCTL 11 (CCTL.I's; CCTL.C needs 8). 1 for the rest.
+fn exec_latency(op: &Op) -> u64 {
+    match op {
+        Op::Bar | Op::MemBar { .. } => 6,
+        Op::CCtl { .. } => 11,
+        _ => 1,
+    }
+}
+
 /// Cycles from a fixed-latency writer to a reader of its result
 /// (Ampere; NAK's sm80_instr_latencies.rs).
 fn raw(writer: Class, reader: Class) -> u8 {
@@ -6590,6 +6601,24 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
         let yld = matches!(o, Op::BSync { .. } | Op::Bar);
         out.push(Instr { op: *o, deps: Deps { delay: 1, yld, wr, rd, wait, reuse: 0 } });
         last = Some((out.len() - 1, earliest));
+        // What takes cycles of its own before anything may follow it:
+        // nothing issues until they have passed, and a NOP with a delay
+        // of 2 goes after it - NAK's exec_latency and the NOP it inserts
+        // because NVIDIA's compiler does. Without them an LDS issued the
+        // cycle after a BAR.SYNC read shared memory before the barrier
+        // had taken hold: on the card, every warp but the late one read
+        // the value from before the late thread's store (VKCOMPUTE steps
+        // 7, 20, 23), while a read a few instructions later was right
+        // (steps 21, 22) - and M&M's light pass, reading its count the
+        // cycle after a barrier, ran off the end of shared memory.
+        let own = exec_latency(o);
+        if own > 1 {
+            let at_op = out.len() - 1;
+            stall(&mut out, at_op, own);
+            out.push(Instr { op: Op::Nop, deps: Deps { delay: 2, yld: false, wr: None, rd: None, wait: 0, reuse: 0 } });
+            last = Some((out.len() - 1, earliest + own));
+            min_next = earliest + own + 2;
+        }
         // After a branch, whatever runs next - fall-through or target -
         // may read anything at once.
         if matches!(o, Op::Bra { .. }) {
