@@ -565,7 +565,8 @@ What Unity's player imports beyond those has a library each, under the
 name Windows gives it: `winmm` (the timer, on the same clock as
 `GetTickCount64`; no wave devices), `hid` (no devices), `UIAutomationCore`
 (no clients), `oleaut32` (BSTR, VARIANT and SAFEARRAY, real, at Windows'
-ordinals), `crypt32` (no store, and a chain is never reported trusted),
+ordinals), `crypt32` (stores, chains and the SSL policy, real - see
+"Trusting a server" below),
 `opengl32` (no context), `winhttp` (sessions, and no proxy), `iphlpapi`
 (no ICMP for programs), `dwmapi` (no compositor), `shlwapi`, `bcrypt`
 (`RDRAND`, then `RDSEED`, or a failure - never a weak substitute),
@@ -576,6 +577,73 @@ XInput is there under all three names a game probes for -
 `xinput1_4`, `xinput1_3`, `xinput9_1_0`, each with Windows' export
 numbers, the guide-button calls by number only - and says what is true:
 no controller is connected.
+
+### Trusting a server (`userland/crypt32`)
+
+The game's TLS is Unity's own - mbedTLS inside UnityPlayer.dll, for
+UnityWebRequest and for the .NET HttpClient its IL2CPP runtime provides.
+Read off the binary, what it asks of the system is Winsock, random bytes
+(`BCryptGenRandom`, the processor's generator) and one question to
+crypt32: does this chain lead to a root this machine trusts, for this
+name. The question is a fixed sequence (UnityPlayer's
+X509VerifyWindows.cpp): a memory store with the server's certificates,
+`CertGetCertificateChain` for "server authentication or Server Gated
+Crypto", `CertVerifyCertificateChainPolicy(SSL)` with the host name -
+twice more with flags that collect every problem - every element's
+status, and each key re-encoded through `CryptEncodeObject`. Any problem
+at all and Unity refuses. Secur32 is imported for curl's SSPI
+authentication and WinHTTP for proxy settings; neither carries TLS, and
+Schannel is not implemented.
+
+So crypt32 is real where that sequence goes:
+
+- **The root store is the user's own Windows'.** crypt32 reads
+  `<Windows directory>\System32\config\SOFTWARE` - on the laptop, his
+  Windows partition, read-only - with a registry hive reader
+  (`hive.rs`), and takes the machine's ROOT, AuthRoot, group-policy and
+  enterprise roots as anchors, its CA stores as intermediates, and its
+  Disallowed stores and Microsoft's list of refused certificates as
+  refusals. The properties Microsoft attaches to a root (purposes it is
+  trusted for; certificates issued after a date not trusted; the root
+  cut off after a date) are honoured, and only ever take trust away. No
+  hive, no roots: everything is refused, and the log says why. There is
+  no built-in list to fall back on, because that would be trust Muninn
+  decided rather than trust his Windows decided. In the emulator the
+  Windows directory is C:\ and the build writes a test hive there
+  (tools/tlstest/mkpki.py); the stick never carries one.
+- **The chain engine** (`chain.rs`) builds the best path it can -
+  trusted roots first, then the caller's certificates and the CA store,
+  every link's signature checked - and reports every problem per
+  certificate, as Windows does: dates against the machine's clock,
+  signatures (RSA PKCS#1 and PSS, ECDSA on P-256 and P-384: the
+  kernel's arithmetic, shared by path), basic constraints and path
+  length, key usage, name constraints, critical extensions, purposes
+  intersected along the chain, refusals. SHA-1 and MD5 signatures are
+  never verified and so never believed, and RSA keys under 2048 bits
+  are weak - both stricter than Windows. Revocation is answered "offline"
+  when asked for, and not set when not asked, which is Windows' rule.
+- **The policy** (`policy.rs`) turns those into the error Windows would
+  give, in Windows' order; the SSL policy adds the purpose and the host
+  name (subject-alternative names only, one leftmost wildcard label).
+
+It is checked three ways. tools/certcheck runs the engine and the policy
+on the host against thirty-two chains made for the purpose; on the same
+chains, tools/tlstest/winref.py asks Windows' own crypt32, and every
+element's status and every verdict agree, except where Muninn is
+stricter and the two cases that need the machine's own Disallowed
+store. In the emulator HTTPSTEST runs the kernel's TLS 1.3 client
+(`tls.rs`, compiled into a Windows program) over Winsock with crypt32
+deciding in Unity's sequence: the calls, the thirty-two chains, real
+HTTPS to test servers on the host (tools/tlstest/serve.py - a page from
+the good ones, refusals from the expired, wrong-name, untrusted and
+tampered ones), and example.com's real chain against the root store.
+On the laptop the last one runs against the laptop's own Windows store.
+
+`GetSystemTimeAsFileTime` is the battery-backed clock the kernel read at
+boot, carried forward by the cycle counter (`SYS_WALLCLOCK`). A
+certificate's dates are only as right as that clock, and the clock is
+read as UTC: on a Windows machine that keeps the clock in local time,
+Muninn's date is off by the time zone.
 
 ### Names
 

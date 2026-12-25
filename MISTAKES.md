@@ -3601,3 +3601,52 @@ the wait as well. A missed stick ends the boot with nothing saved, which is
 the worst way one can end - a gap with that cost is not a later. Now the
 ports are looked at again (`usb::rescan`), a late stick is mounted
 (`vfs::mount_new_sticks`), and the autorun waits for one before it gives up.
+
+## 2026-12-24: trust taken from the wrong evidence, three ways, and a clock that was honest at the wrong layer
+
+Building crypt32's chain engine (the part of Windows Unity's TLS asks
+whether to believe a server), four things went wrong, each worth the
+lesson more than the fix.
+
+A trusted root was recognised by its name and public key, so that a
+cross-signed copy of a root would count as the root. An independent
+review found what that meant at the start of a chain: a certificate an
+attacker wrote with a root's name and public key, signed by any key at
+all, was taken for the root itself - its signature was never checked,
+because roots are not checked, and its subject-alternative names were
+then read as gospel. Identity was inferred from two fields that are
+public, instead of from the one thing that cannot be copied, a
+signature. Roots now match byte for byte, and the real root is tried as
+the forgery's issuer, where the signature fails.
+
+Signatures over SHA-1 were reported "weak" and never computed - weak
+being a flag a caller may choose to ignore. With that flag, a SHA-1
+certificate with a rubbish signature passed. "We do not do this
+arithmetic" was reported as "this arithmetic came out weak". Not
+computed now means not verified, which no flag overrides.
+
+The store properties Windows uses to cut a root off for some purposes
+(127, 122: lists of purposes taken away) were decoded with the same
+helper as the one that lists purposes allowed (9), which reads an
+unreadable list as empty. Empty is the safe reading of an allow list
+and the unsafe reading of a deny list: an unreadable restriction
+restricted nothing. The same helper served opposite polarities.
+
+The test certificates were checked against Windows' own crypt32 as a
+reference (tools/tlstest/winref.py), and the first comparison disagreed
+on half the cases in ways that made no sense - an untrusted root
+trusted, a chain with no issuer finding one. Windows was right: it finds
+an issuer by key as well as by name, and the test set had several
+authorities sharing one key, so Windows built paths the test never
+meant. A reference comparison is only as good as the independence of
+its inputs; every authority has its own key now, and the two agree on
+every case Windows can run.
+
+And every certificate in the world was "not yet valid" on the first
+run in the emulator, because GetSystemTimeAsFileTime reported time
+since boot counted from 1970 - deliberately, "honestly wrong about the
+date rather than dishonestly right", written when the kernel had no
+clock to offer. The kernel has had a battery-backed clock since; the
+shim never asked it. A decision documented as honest stays honest only
+while the fact behind it does - the comment was true when written and
+quietly became the reason the date was wrong.
