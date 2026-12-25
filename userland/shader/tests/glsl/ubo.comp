@@ -1,0 +1,28 @@
+#version 450
+// Uniform buffers read two ways (2026-12-24): one in a constant buffer
+// of its own, indexed at run time (LDC with a register offset), and one
+// past the constant buffer slots a grid has, read by address from its
+// descriptor in the set (LDG under a bounds predicate) - DXVK's compute
+// shaders bind more uniform buffers than a QMD has slots.
+layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+layout(std140, set = 0, binding = 1) uniform Near {
+    vec4 table[8];
+    uint k;
+    mat3 m;
+} near;
+layout(std140, set = 0, binding = 2) uniform Far {
+    uint scale;
+    vec4 rows[4];
+} far;
+layout(std430, set = 0, binding = 0) buffer Out {
+    vec4 o[16];
+    float c[4];
+} outp;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    outp.o[i] = near.table[(i + near.k) & 7u];
+    outp.o[4 + i] = far.rows[i] * float(far.scale);
+    outp.o[8 + i] = vec4(near.m[i % 3u], 1.0);
+    outp.o[12 + i] = vec4(far.rows[3u - i][i], near.table[i][i], 0.0, 0.0);
+    outp.c[i] = near.table[7][i];
+}

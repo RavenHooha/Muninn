@@ -3735,3 +3735,52 @@ case.
 
 None of this has run on the card yet: VKBLEND is in the autorun with
 the bytes every target should hold, and the first boot will say.
+
+## 2026-12-24: limits that were a table, outputs at the wrong registers, and a modifier carried into integer code
+
+Working through what stopped Monsters & Memories' shaders (the compiler
+gaps of the first real boot) turned up three older mistakes, each of the
+kind this file keeps meeting.
+
+**Limits read off a table instead of off the machinery.** Uniform
+buffers were each given a constant buffer slot, and the reported limit
+was the slot count: eleven a stage - below Vulkan's minimum of twelve,
+which nothing checked - and for a compute grid, whose QMD binds eight
+slots of which five are taken, really three. DXVK's compute shaders bind
+more, and every one past the third was refused with "binding N is not in
+the pipeline layout", which was not what was wrong: the binding was in
+the layout; there was no slot to put it in. Inline uniform blocks were
+reported supported and never written. The limit a driver reports is a
+claim about every path that consumes it; this one was a number copied
+from one of them. Uniform buffers past the slots are read by address now,
+and the limits are what the set memory holds.
+
+**A register layout nobody had compared.** A pixel shader's outputs went
+to register 4 * location + component. The hardware (NAK's
+copy_fs_outputs_nv) takes four registers per written target, packed - a
+shader writing only location 1 has it in R0..R3. Every test shader wrote
+location 0, where the two rules agree, so nothing showed it; reading NAK
+to place the depth output found it. The same lesson as the 128-bit LDC: a
+layout that is a fact about the hardware gets read from where the
+reference compiler decides it, not inferred from the one case that runs.
+
+**A modifier that changes meaning between domains.** OpFNegate is kept
+as a negation modifier on the value, free on float ALU sources. An
+OpBitcast of the same width passed it on unchanged, so integer code got
+a MOV with the negation bit set (MOV takes none) or an IMAD whose
+negation is two's complement - in both, bits other than the float's
+with its sign flipped. It was there before this work; the new division,
+negation, switch and unpack paths were four more ways in, and the
+independent review found it by writing a shader nobody had, bitcast of
+-x into integer arithmetic. The same review found that a run-time index
+into a local made every comparison before any select and ran out of the
+seven predicates at eight elements - the test used three.
+
+**And one thing not found.** The GPU fault of that boot ("Illegal
+Instruction Encoding", one warp, no PC in the report) was narrowed to
+the shaders first run on the card in that boot, and every instruction in
+them was compared with NAK's encoder field by field without a mismatch.
+The cause is not established; see the report of that work. Written here
+so the next fault of the kind does not start from "probably an
+encoding": the fault report carried no PC, and that - not more reading -
+is what would have settled it.

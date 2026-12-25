@@ -66,15 +66,13 @@ pub const MAX_COLOR_TARGETS: u32 = 8;
 /// though the mask is per-component, the actual output space is
 /// per-output vec4s"), whose registers the hardware reads by OMAP_TARGET.
 /// Location 2 alone is R0..R3, not R8..R11.
+///
+/// One rule, `pixel_output_registers`, which the compiler uses: this is
+/// the same answer for one colour word, kept for the tests that state
+/// the rule on its own.
 pub fn output_register(keys: &[u16], key: u16) -> u8 {
-    let target = key / 4;
-    let mut below = 0u16;
-    for t in 0..target {
-        if keys.iter().any(|k| k / 4 == t) {
-            below += 1;
-        }
-    }
-    (4 * below + key % 4) as u8
+    let (regs, _) = pixel_output_registers(keys.iter().copied().filter(|&k| k != FRAG_DEPTH_KEY));
+    regs[(key / 4) as usize] + (key % 4) as u8
 }
 
 /// A compute shader's facts for the QMD: the workgroup size, the bytes
@@ -150,6 +148,12 @@ enum Ir {
     FSwzAdd { dst: V, a: V, b: V, ops: u8 },
     /// The high 32 bits of the 64-bit product a * b (IMAD.WIDE).
     IMulHi { dst: V, a: V, b: Val, signed: bool },
+    /// A half-precision float in the low (or `high`) half of `src`,
+    /// widened (F2F.F32.F16).
+    F2F16 { dst: V, src: V, high: bool },
+    /// Two floats rounded to halves and packed, `a` high and `b` low
+    /// (F2FP.PACK_AB).
+    F2FP { dst: V, a: V, b: Val },
     /// Control flow: a block's start, a branch (on a predicate value,
     /// negated or not), demote, reconvergence, a no-op for BSSY to name.
     Label(u32),
@@ -233,10 +237,12 @@ enum Cond {
     Pred(V, bool),
 }
 
-/// A comparison: float (FSETP) or integer (ISETP, signed or not).
+/// A comparison: float (FSETP), float of the first operand's absolute
+/// value (FSETP with |a|), or integer (ISETP, signed or not).
 #[derive(Clone, Copy, Debug)]
 enum Cmp {
     F(FCmp),
+    FAbs(FCmp),
     I(ICmp, bool),
 }
 
@@ -253,9 +259,15 @@ pub enum Kind {
     /// A storage buffer: its sixteen-byte descriptor (address, then
     /// range) is read from a constant buffer at an offset.
     Storage,
-    /// A dynamic storage buffer's offset: the word (one per element)
-    /// added to its address. None: not dynamic.
+    /// A dynamic buffer's offset (storage, or uniform read by address):
+    /// the word (one per element) added to its address. None: not
+    /// dynamic.
     DynamicOffset,
+    /// A uniform buffer with no constant buffer of its own (Uniform
+    /// said None - the stage's slots are taken): its sixteen-byte
+    /// descriptor in its set's constant buffer, as a storage buffer's,
+    /// and the buffer read by address, bounds-checked against its range.
+    UniformMemory,
 }
 
 /// One word of a descriptor set: its constant buffer and byte offset,
@@ -328,6 +340,12 @@ const PRIMITIVE_ID: u16 = 0x60;
 const LAYER: u16 = 0x64;
 const VIEWPORT_INDEX: u16 = 0x68;
 const POINT_SIZE: u16 = 0x6c;
+/// A pixel shader's outputs are kept by register-like keys, 4 * location
+/// + component (`output_key`); the depth it writes is key 33, NAK's
+/// NAK_FS_OUT_DEPTH / 4 (0x84 / 4), and this is the address that key
+/// comes from. Where it lands is worked out at the end (`finish`).
+const FRAG_DEPTH_KEY: u16 = 33;
+const FRAG_DEPTH: u16 = GENERIC + 4 * FRAG_DEPTH_KEY;
 /// SPIR-V's BuiltIn numbers for them.
 const BUILTIN_PRIMITIVE_ID: u32 = 7;
 const BUILTIN_INVOCATION_ID: u32 = 8;
@@ -374,6 +392,13 @@ enum Place {
     /// Part of a local variable: the words from `at` of the variable's
     /// value, a value of type `ty` (a vector component, a matrix column).
     LocalAt { var: Id, at: u32, ty: Id },
+    /// Part of a local variable chosen at run time: element `idx` of
+    /// `count` that start at word `at` of the variable, `stride` words
+    /// apart, and within the element the words from `inner` - a value of
+    /// type `ty`. Read and written by comparing the index with each
+    /// element's (NIR's nir_lower_indirect_derefs_to_if_else_trees, as
+    /// selects), the variable staying in registers.
+    LocalDyn { var: Id, at: u32, stride: u32, count: u32, idx: Val, inner: u32, ty: Id },
     /// A combined image and sampler, by descriptor set and binding.
     Texture { set: u32, binding: u32, dim: TexDim },
     /// An image or a sampler alone (dim None), perhaps one element of
@@ -386,10 +411,13 @@ enum Place {
     /// takes) and component type (compile/image.rs).
     Texel { word: Word, dim: SuDim, coord: [Val; 3], ty: Comp },
     /// A place in a uniform buffer: its constant buffer, the byte
-    /// offset, the type there, the stride and order of a matrix met on
-    /// the way, and the stride between a vector's components (four,
-    /// or a row-major matrix's stride for one of its columns).
-    Uniform { cb: u8, offset: u32, ty: Id, mstride: u32, row_major: bool, vstride: u32 },
+    /// offset known now and the part known at run time (an index into
+    /// an array, a matrix or a vector, in a register LDC adds) with the
+    /// alignment that part keeps, the type there, the stride and order
+    /// of a matrix met on the way, and the stride between a vector's
+    /// components (four, or a row-major matrix's stride for one of its
+    /// columns).
+    Uniform { cb: u8, offset: u32, dynoff: Option<V>, align: u32, ty: Id, mstride: u32, row_major: bool, vstride: u32 },
     /// A place in memory (compile/memory.rs): which memory, the byte
     /// offset known now and the part known at run time, the type there,
     /// a matrix's stride and order and a vector's component stride as
@@ -462,6 +490,11 @@ struct Lower<'a> {
     /// Boolean phis: each held as a register, 1 or 0, which each edge
     /// in copies and the phi's block turns back into a predicate.
     bool_phis: BTreeMap<Id, V>,
+    /// Booleans used in a block other than the one that made them: each
+    /// component as a register holding 1 or 0 (a SEL where it was made),
+    /// or the constant it is; a block that reads one turns it back into
+    /// a predicate of its own (ISETP.NE), as a boolean phi is.
+    bool_regs: BTreeMap<Id, Vec<Val>>,
     /// How many reconvergence barriers the constructs around the code
     /// being lowered hold: a callee inlined inside them numbers its own
     /// from here. And a count that numbers every block lowered, so a
@@ -497,6 +530,13 @@ impl Lower<'_> {
     fn int_reg(&mut self, v: Val) -> V {
         match v {
             Val::V(x) => x,
+            // A float negated by OpFNegate and then taken as an integer
+            // (OpBitcast): its sign flipped for real first - MOV takes no
+            // modifier, and an integer op's negation is two's complement.
+            Val::N(_) => match self.plain(v) {
+                Val::V(x) => x,
+                _ => unreachable!(),
+            },
             other => {
                 let d = self.value();
                 self.ir.push(Ir::Mov { dst: d, src: other });
@@ -546,20 +586,27 @@ impl Lower<'_> {
         }
         if storage == spirv::STORAGE_PUSH_CONSTANT {
             let (cb, _) = (self.bind)(0, 0, Kind::Push).ok_or("push constants the pipeline layout has no room for")?;
-            return Ok(Place::Uniform { cb, offset: 0, ty: pointee, mstride: 0, row_major: false, vstride: 4 });
+            return Ok(Place::Uniform { cb, offset: 0, dynoff: None, align: 16, ty: pointee, mstride: 0, row_major: false, vstride: 4 });
         }
         if storage == spirv::STORAGE_UNIFORM {
             let block = self.m.decor.get(&pointee).map(|d| d.block).unwrap_or(false);
             if !block {
-                return Err("a uniform variable that is not a Block (storage buffers are not compiled yet)".into());
+                return Err("a uniform variable that is not a Block (an array of uniform buffers is not compiled yet)".into());
             }
             let (Some(set), Some(binding)) = (d.set, d.binding) else {
                 return Err("a uniform buffer without a descriptor set and binding".into());
             };
-            let (cb, _) = (self.bind)(set, binding, Kind::Uniform).ok_or_else(|| {
+            // A constant buffer of its own (or an inline block's bytes in
+            // its set's, from an offset); or, past the slots a stage has,
+            // its descriptor in its set's, the buffer read by address.
+            if let Some((cb, at)) = (self.bind)(set, binding, Kind::Uniform) {
+                return Ok(Place::Uniform {
+                    cb, offset: at as u32, dynoff: None, align: 16, ty: pointee, mstride: 0, row_major: false, vstride: 4,
+                });
+            }
+            return self.uniform_memory(set, binding, pointee).ok_or_else(|| {
                 format!("uniform buffer set {set} binding {binding} is not in the pipeline layout")
-            })?;
-            return Ok(Place::Uniform { cb, offset: 0, ty: pointee, mstride: 0, row_major: false, vstride: 4 });
+            });
         }
         if storage == spirv::STORAGE_UNIFORM_CONSTANT {
             let (Some(set), Some(binding)) = (d.set, d.binding) else {
@@ -642,6 +689,11 @@ impl Lower<'_> {
             }
             (spirv::STORAGE_INPUT, Some(b @ 4424..=4426), _) if self.stage == Stage::Vertex => {
                 Ok(Place::DrawParam { offset: ((b - 4424) * 4) as u16, instance: false })
+            }
+            // The depth a pixel shader writes (FragDepth, 22): one word,
+            // kept apart from the colour outputs (FRAG_DEPTH_KEY).
+            (spirv::STORAGE_OUTPUT, Some(22), _) if self.stage == Stage::Fragment => {
+                Ok(Place::Output { addr: FRAG_DEPTH, comps: 1 })
             }
             (spirv::STORAGE_INPUT, None, Some(loc)) => Ok(Place::Input {
                 addr: addr(loc), comps, flat: d.flat, linear: d.no_perspective,
@@ -960,8 +1012,36 @@ impl Lower<'_> {
                     Ok(xs.get(at..at + n).ok_or("a read past a local's end")?.to_vec())
                 }
             }
-            Place::Uniform { cb, offset, ty, mstride, row_major, vstride } => {
-                self.load_uniform(cb, offset, ty, mstride, row_major, vstride)
+            Place::Uniform { cb, offset, dynoff, align, ty, mstride, row_major, vstride } => {
+                self.load_uniform(cb, offset, (dynoff, align), ty, mstride, row_major, vstride)
+            }
+            // Each word: element 0's, replaced by element k's where the
+            // index is k - a SEL per element, the comparisons shared.
+            Place::LocalDyn { var, at, stride, count, idx, inner, ty } => {
+                let n = self.size(ty)?;
+                self.ensure_local(var)?;
+                let whole = self.load(Place::Local(var))?;
+                let word = |k: u32, j: usize| -> Result<Val, String> {
+                    whole.get((at + k * stride + inner) as usize + j).copied().ok_or_else(|| "a read past a local's end".into())
+                };
+                let mut out = Vec::new();
+                for j in 0..n {
+                    out.push(word(0, j)?);
+                }
+                // Element by element, each comparison made just before the
+                // selects that read it: one predicate live at a time.
+                for k in 1..count {
+                    let p = self.index_pick(idx, k);
+                    for (j, v) in out.iter_mut().enumerate() {
+                        let e = word(k, j)?;
+                        *v = match p {
+                            Cond::Known(true) => e,
+                            Cond::Known(false) => *v,
+                            Cond::Pred(p, n) => self.select(p, n, e, *v),
+                        };
+                    }
+                }
+                Ok(out)
             }
             // An output read back: what was last stored to it (DXVK
             // stores its colour, then loads it to pass it on).
@@ -1105,6 +1185,41 @@ impl Lower<'_> {
                 Ok(())
             }
             Place::Mem { .. } => self.store_mem(place, vals),
+            // Every element's words: the stored value where the index is
+            // the element's, what it was elsewhere.
+            Place::LocalDyn { var, at, stride, count, idx, inner, ty } => {
+                let n = self.size(ty)?;
+                if vals.len() != n {
+                    return Err("a store of the wrong size into part of a local".into());
+                }
+                self.ensure_local(var)?;
+                let whole_n = self.size(self.local_type(var)?)?;
+                let vals: Vec<Val> = vals.into_iter().map(|v| self.plain(v)).collect();
+                for k in 0..count {
+                    let p = &self.index_pick(idx, k);
+                    let start = at + k * stride + inner;
+                    if start as usize + n > whole_n {
+                        return Err("a store past a local's end".into());
+                    }
+                    let cur = match p {
+                        Cond::Known(false) => continue,
+                        Cond::Known(true) => vals.clone(),
+                        Cond::Pred(..) => self.load(Place::LocalAt { var, at: start, ty })?,
+                    };
+                    let new: Vec<Val> = match p {
+                        Cond::Pred(pp, pn) => {
+                            let mut out = Vec::new();
+                            for (v, c) in vals.iter().zip(cur) {
+                                out.push(self.select(*pp, *pn, *v, c));
+                            }
+                            out
+                        }
+                        _ => cur,
+                    };
+                    self.store(Place::LocalAt { var, at: start, ty }, new)?;
+                }
+                Ok(())
+            }
             _ => Err("a store to an input".into()),
         }
     }
@@ -1300,6 +1415,135 @@ impl Lower<'_> {
         }
     }
 
+    /// n / d (or with `rem` n % d) for unsigned registers: NIR's
+    /// emit_udiv (ported there from LLVM's AMDGPU LowerUDIVREM), the
+    /// sequence NAK runs. A reciprocal estimate - MUFU.RCP of d as a
+    /// float, times 2^32 - 512 (4294966784.0), truncated to an integer -
+    /// is refined once by its own error (rcp += mulhi(rcp, rcp * -d)),
+    /// gives a quotient by mulhi(n, rcp) that is at most two short, and
+    /// two corrections (if r >= d: q += 1, r -= d) make it exact for every
+    /// 32-bit n and d > 0. (By zero the answer is undefined, as SPIR-V
+    /// leaves it.)
+    fn udivmod(&mut self, n: V, d: V, rem: bool) -> V {
+        let fd = self.value();
+        self.ir.push(Ir::Cvt { dst: fd, src: d, to_float: true, signed: false, frnd: None });
+        let rf = self.value();
+        self.ir.push(Ir::MuFu { dst: rf, op: MuFu::Rcp, src: Val::V(fd) });
+        let scaled = self.value();
+        self.ir.push(Ir::FMul { dst: scaled, a: Val::V(rf), b: Val::Imm(4294966784.0f32.to_bits()), rnd: Round::NearestEven, ftz: false });
+        let est = self.value();
+        self.ir.push(Ir::Cvt { dst: est, src: scaled, to_float: false, signed: false, frnd: None });
+        let neg_d = self.value();
+        self.ir.push(Ir::IMad { dst: neg_d, a: Val::V(d), b: Val::Imm(u32::MAX), c: Val::Imm(0) });
+        let err = self.value();
+        self.ir.push(Ir::IMad { dst: err, a: Val::V(est), b: Val::V(neg_d), c: Val::Imm(0) });
+        let fix = self.value();
+        self.ir.push(Ir::IMulHi { dst: fix, a: est, b: Val::V(err), signed: false });
+        let rcp = self.value();
+        self.ir.push(Ir::IMad { dst: rcp, a: Val::V(fix), b: Val::Imm(1), c: Val::V(est) });
+        let q0 = self.value();
+        self.ir.push(Ir::IMulHi { dst: q0, a: n, b: Val::V(rcp), signed: false });
+        // r = n - q * d, as q * -d + n.
+        let r0 = self.value();
+        self.ir.push(Ir::IMad { dst: r0, a: Val::V(q0), b: Val::V(neg_d), c: Val::V(n) });
+        // First correction.
+        let ge = self.value();
+        self.preds.insert(ge);
+        self.ir.push(Ir::SetP { dst: ge, a: Val::V(r0), b: Val::V(d), cmp: Cmp::I(ICmp::Ge, false) });
+        let r_less = self.value();
+        self.ir.push(Ir::IMad { dst: r_less, a: Val::V(d), b: Val::Imm(u32::MAX), c: Val::V(r0) });
+        let r1 = self.value();
+        self.ir.push(Ir::Sel { dst: r1, cond: (ge, false), a: Val::V(r_less), b: Val::V(r0) });
+        let q1 = if rem {
+            None
+        } else {
+            let q_more = self.value();
+            self.ir.push(Ir::IMad { dst: q_more, a: Val::V(q0), b: Val::Imm(1), c: Val::Imm(1) });
+            let q1 = self.value();
+            self.ir.push(Ir::Sel { dst: q1, cond: (ge, false), a: Val::V(q_more), b: Val::V(q0) });
+            Some(q1)
+        };
+        // Second correction.
+        let ge2 = self.value();
+        self.preds.insert(ge2);
+        self.ir.push(Ir::SetP { dst: ge2, a: Val::V(r1), b: Val::V(d), cmp: Cmp::I(ICmp::Ge, false) });
+        let out = self.value();
+        match q1 {
+            None => {
+                let r_less = self.value();
+                self.ir.push(Ir::IMad { dst: r_less, a: Val::V(d), b: Val::Imm(u32::MAX), c: Val::V(r1) });
+                self.ir.push(Ir::Sel { dst: out, cond: (ge2, false), a: Val::V(r_less), b: Val::V(r1) });
+            }
+            Some(q1) => {
+                let q_more = self.value();
+                self.ir.push(Ir::IMad { dst: q_more, a: Val::V(q1), b: Val::Imm(1), c: Val::Imm(1) });
+                self.ir.push(Ir::Sel { dst: out, cond: (ge2, false), a: Val::V(q_more), b: Val::V(q1) });
+            }
+        }
+        out
+    }
+
+    /// |x| as an unsigned value (i32::MIN gives 2^31): the larger of x
+    /// and -x, signed.
+    fn iabs(&mut self, x: V) -> V {
+        let neg = self.value();
+        self.ir.push(Ir::IMad { dst: neg, a: Val::V(x), b: Val::Imm(u32::MAX), c: Val::Imm(0) });
+        let d = self.value();
+        self.ir.push(Ir::IMnMx { dst: d, a: Val::V(x), b: Val::V(neg), max: true, signed: true });
+        d
+    }
+
+    /// Signed n / d (OpSDiv), n % d with the dividend's sign (OpSRem) or
+    /// the divisor's (OpSMod), for registers: NIR's emit_idiv - the
+    /// unsigned operation on the magnitudes, the sign put back.
+    fn idivmod(&mut self, n: V, d: V, opcode: u16) -> V {
+        let (an, ad) = (self.iabs(n), self.iabs(d));
+        let negative = |l: &mut Self, v: V| -> V {
+            let p = l.value();
+            l.preds.insert(p);
+            l.ir.push(Ir::SetP { dst: p, a: Val::V(v), b: Val::Imm(0), cmp: Cmp::I(ICmp::Lt, true) });
+            p
+        };
+        let neg_of = |l: &mut Self, v: V| -> V {
+            let m = l.value();
+            l.ir.push(Ir::IMad { dst: m, a: Val::V(v), b: Val::Imm(u32::MAX), c: Val::Imm(0) });
+            m
+        };
+        if opcode == op::S_DIV {
+            // The quotient is negative when exactly one operand is: the
+            // sign bit of n ^ d.
+            let x = self.value();
+            self.ir.push(Ir::Lop3 { dst: x, a: n, b: Val::V(d), c: Val::Imm(0), lut: 0x3c });
+            let sign = negative(self, x);
+            let q = self.udivmod(an, ad, false);
+            let mq = neg_of(self, q);
+            let out = self.value();
+            self.ir.push(Ir::Sel { dst: out, cond: (sign, false), a: Val::V(mq), b: Val::V(q) });
+            return out;
+        }
+        let ln = negative(self, n);
+        let r = self.udivmod(an, ad, true);
+        let mr = neg_of(self, r);
+        let res = self.value();
+        self.ir.push(Ir::Sel { dst: res, cond: (ln, false), a: Val::V(mr), b: Val::V(r) });
+        if opcode == op::S_REM {
+            return res;
+        }
+        // OpSMod: res, or res + d where res is not zero and the signs of
+        // n and d differ (NIR: bcsel(res == 0 || ln == ld, res, res + d)).
+        let ld = negative(self, d);
+        let same = self.plop((ln, false), (ld, false), |x, y| x == y);
+        let zero = self.value();
+        self.preds.insert(zero);
+        self.ir.push(Ir::SetP { dst: zero, a: Val::V(res), b: Val::Imm(0), cmp: Cmp::I(ICmp::Eq, false) });
+        let keep = self.plop((same, false), (zero, false), |x, y| x || y);
+        let plus = self.value();
+        self.ir.push(Ir::IMad { dst: plus, a: Val::V(res), b: Val::Imm(1), c: Val::V(d) });
+        let out = self.value();
+        self.ir.push(Ir::Sel { dst: out, cond: (keep, false), a: Val::V(res), b: Val::V(plus) });
+        out
+    }
+
     /// -x on integers: x * -1 + 0.
     fn negate_int(&mut self, x: V) -> Val {
         let d = self.value();
@@ -1383,6 +1627,248 @@ impl Lower<'_> {
         }
     }
 
+    /// A local's values made if nothing has written it yet - undefined
+    /// in SPIR-V; zeros (`define_undefined` gives values never written
+    /// a zero at the start).
+    fn ensure_local(&mut self, var: Id) -> Result<(), String> {
+        let whole = self.size(self.local_type(var)?)?;
+        if self.has_cf {
+            if !self.local_vars.contains_key(&var) {
+                let xs: Vec<V> = (0..whole).map(|_| self.value()).collect();
+                self.local_vars.insert(var, xs);
+                self.local_known.remove(&var);
+            }
+        } else if !self.locals.contains_key(&var) {
+            self.locals.insert(var, vec![Val::Imm(0); whole]);
+        }
+        Ok(())
+    }
+
+    /// Whether a run-time index picks element `k`: a predicate of
+    /// `idx == k` (one ISETP), or known for a constant index.
+    fn index_pick(&mut self, idx: Val, k: u32) -> Cond {
+        match idx {
+            Val::Imm(i) => Cond::Known(i == k),
+            v => {
+                let p = self.value();
+                self.preds.insert(p);
+                self.ir.push(Ir::SetP { dst: p, a: v, b: Val::Imm(k), cmp: Cmp::I(ICmp::Eq, false) });
+                Cond::Pred(p, false)
+            }
+        }
+    }
+
+    /// `v` in a register, plain (a negated value made real first).
+    fn reg_plain(&mut self, v: Val) -> V {
+        let p = self.plain(v);
+        self.int_reg(p)
+    }
+
+    /// x << by or x >> by (logical, or arithmetic with `signed`) on a
+    /// register, by a constant below 32.
+    fn shift(&mut self, x: V, by: u32, right: bool, signed: bool) -> V {
+        if by == 0 {
+            return x;
+        }
+        let d = self.value();
+        self.ir.push(Ir::Shf { dst: d, x, by: by as u8, right, signed });
+        d
+    }
+
+    /// `a | b` on registers or a constant.
+    fn or(&mut self, a: Val, b: Val) -> Val {
+        match (a, b) {
+            (Val::Imm(p), Val::Imm(q)) => Val::Imm(p | q),
+            (Val::Imm(0), x) | (x, Val::Imm(0)) => x,
+            (x, y) => {
+                let (r, o) = split(x, y).expect("one is a register");
+                let r = self.int_reg(r);
+                let d = self.value();
+                self.ir.push(Ir::Lop3 { dst: d, a: r, b: o, c: Val::Imm(0), lut: 0xfc });
+                Val::V(d)
+            }
+        }
+    }
+
+    /// A float to an integer, rounding toward zero (F2I, saturating as
+    /// the card's does: NaN to 0), signed or not. Constants are done here
+    /// the same way.
+    fn f2i(&mut self, v: Val, signed: bool) -> Val {
+        if let Val::Imm(b) = v {
+            let x = f32::from_bits(b);
+            return Val::Imm(if signed { x as i32 as u32 } else { x as u32 });
+        }
+        let src = self.reg_plain(v);
+        let d = self.value();
+        self.ir.push(Ir::Cvt { dst: d, src, to_float: false, signed, frnd: None });
+        Val::V(d)
+    }
+
+    /// An integer to a float, rounded to nearest even (I2F).
+    fn i2f(&mut self, v: Val, signed: bool) -> Val {
+        if let Val::Imm(b) = v {
+            return Val::Imm(if signed { (b as i32 as f32).to_bits() } else { (b as f32).to_bits() });
+        }
+        let src = self.int_reg(v);
+        let d = self.value();
+        self.ir.push(Ir::Cvt { dst: d, src, to_float: true, signed, frnd: None });
+        Val::V(d)
+    }
+
+    /// The pack and unpack instructions of GLSL.std.450 as NIR lowers
+    /// them for NAK (nir_opt_algebraic's lower_pack_* and
+    /// lower_unpack_* rules, nir_lower_alu_width for the half-precision
+    /// pair): 54 PackSnorm4x8, 55 PackUnorm4x8, 56 PackSnorm2x16, 57
+    /// PackUnorm2x16, 58 PackHalf2x16, 60 UnpackSnorm2x16, 61
+    /// UnpackUnorm2x16, 62 UnpackHalf2x16, 63 UnpackSnorm4x8. None: not
+    /// one of these.
+    fn pack_inst(&mut self, inst: u32, args: &[Vec<Val>]) -> Result<Option<Vec<Val>>, String> {
+        if !matches!(inst, 54..=58 | 60..=63) {
+            return Ok(None);
+        }
+        let a = args.first().ok_or("a pack or unpack of nothing")?.clone();
+        Ok(Some(match inst {
+            // f2u32(fround_even(fsat(v) * scale)), components packed from
+            // the low bits up: unorm.
+            55 | 57 => {
+                let (scale, bits) = if inst == 55 { (255.0f32, 8) } else { (65535.0f32, 16) };
+                let mut acc = Val::Imm(0);
+                for (k, c) in a.iter().enumerate() {
+                    let t = self.saturate(*c);
+                    let m = self.mul(t, Val::Imm(scale.to_bits()));
+                    let r = self.frnd(m, 0);
+                    let u = self.f2i(r, false);
+                    let part = match u {
+                        Val::Imm(x) => Val::Imm(x.wrapping_shl(bits * k as u32)),
+                        x => { let r = self.int_reg(x); Val::V(self.shift(r, bits * k as u32, false, false)) }
+                    };
+                    acc = self.or(acc, part);
+                }
+                vec![acc]
+            }
+            // extract_u(f2i32(fround_even(fmin(1, fmax(-1, v)) * scale))):
+            // snorm, each component's low bits.
+            54 | 56 => {
+                let (scale, bits) = if inst == 54 { (127.0f32, 8) } else { (32767.0f32, 16) };
+                let mask = (1u32 << bits) - 1;
+                let mut acc = Val::Imm(0);
+                for (k, c) in a.iter().enumerate() {
+                    let lo = self.min_max(*c, Val::Imm((-1.0f32).to_bits()), true);
+                    let t = self.min_max(lo, Val::Imm(1.0f32.to_bits()), false);
+                    let m = self.mul(t, Val::Imm(scale.to_bits()));
+                    let r = self.frnd(m, 0);
+                    let i = self.f2i(r, true);
+                    let part = match i {
+                        Val::Imm(x) => Val::Imm((x & mask).wrapping_shl(bits * k as u32)),
+                        x => {
+                            let r = self.int_reg(x);
+                            // The low bits shifted up: a left shift alone
+                            // drops the sign bits above them, except for
+                            // the lowest component, which is masked.
+                            if k as u32 * bits + bits == 32 {
+                                Val::V(self.shift(r, bits * k as u32, false, false))
+                            } else {
+                                let d = self.value();
+                                self.ir.push(Ir::Lop3 { dst: d, a: r, b: Val::Imm(mask), c: Val::Imm(0), lut: 0xc0 });
+                                Val::V(self.shift(d, bits * k as u32, false, false))
+                            }
+                        }
+                    };
+                    acc = self.or(acc, part);
+                }
+                vec![acc]
+            }
+            // pack_half_2x16_split(x, y): F2FP.PACK_AB with y high, x low
+            // (NAK on SM86), rounded to nearest even.
+            58 => {
+                let (x, y) = (*a.first().ok_or("a half pack of nothing")?, *a.get(1).ok_or("a half pack of one")?);
+                let (x, y) = (self.plain(x), self.plain(y));
+                match (x, y) {
+                    (Val::Imm(p), Val::Imm(q)) => vec![Val::Imm(f32_to_f16(p) as u32 | (f32_to_f16(q) as u32) << 16)],
+                    _ => {
+                        let hi = self.int_reg(y);
+                        let d = self.value();
+                        self.ir.push(Ir::F2FP { dst: d, a: hi, b: x });
+                        vec![Val::V(d)]
+                    }
+                }
+            }
+            // f2f32 of each half (F2F.F32.F16, H0 then H1).
+            62 => {
+                let x = *a.first().ok_or("a half unpack of nothing")?;
+                if let Val::Imm(w) = x {
+                    vec![Val::Imm(f16_to_f32(w as u16)), Val::Imm(f16_to_f32((w >> 16) as u16))]
+                } else {
+                    let r = self.int_reg(x);
+                    let mut out = Vec::new();
+                    for high in [false, true] {
+                        let d = self.value();
+                        self.ir.push(Ir::F2F16 { dst: d, src: r, high });
+                        out.push(Val::V(d));
+                    }
+                    out
+                }
+            }
+            // u2f32(extract_u16(v, k)) * (1 / 65535).
+            61 => {
+                let x = *a.first().ok_or("an unpack of nothing")?;
+                let mut out = Vec::new();
+                for k in 0..2u32 {
+                    let e = match x {
+                        Val::Imm(w) => Val::Imm((w >> (16 * k)) & 0xffff),
+                        x => {
+                            let r = self.int_reg(x);
+                            Val::V(if k == 0 {
+                                let d = self.value();
+                                self.ir.push(Ir::Lop3 { dst: d, a: r, b: Val::Imm(0xffff), c: Val::Imm(0), lut: 0xc0 });
+                                d
+                            } else {
+                                self.shift(r, 16, true, false)
+                            })
+                        }
+                    };
+                    let f = self.i2f(e, false);
+                    out.push(self.mul(f, Val::Imm((1.0f32 / 65535.0).to_bits())));
+                }
+                out
+            }
+            // fmin(1, fmax(-1, i2f(extract_i(v, k)) * (1 / scale))).
+            60 | 63 => {
+                let x = *a.first().ok_or("an unpack of nothing")?;
+                let (n, bits, scale) = if inst == 60 { (2u32, 16u32, 32767.0f32) } else { (4, 8, 127.0) };
+                let mut out = Vec::new();
+                for k in 0..n {
+                    let e = match x {
+                        Val::Imm(w) => Val::Imm((((w << (32 - bits * (k + 1))) as i32) >> (32 - bits)) as u32),
+                        x => {
+                            let r = self.int_reg(x);
+                            let up = self.shift(r, 32 - bits * (k + 1), false, false);
+                            Val::V(self.shift(up, 32 - bits, true, true))
+                        }
+                    };
+                    let f = self.i2f(e, true);
+                    let m = self.mul(f, Val::Imm((1.0f32 / scale).to_bits()));
+                    let lo = self.min_max(m, Val::Imm((-1.0f32).to_bits()), true);
+                    out.push(self.min_max(lo, Val::Imm(1.0f32.to_bits()), false));
+                }
+                out
+            }
+            _ => unreachable!(),
+        }))
+    }
+
+    /// fsat: clamped to [0, 1], NaN to 0 - FADD.SAT of -0.0, as the
+    /// clamp's own lowering does; a constant here.
+    fn saturate(&mut self, v: Val) -> Val {
+        if let Val::Imm(b) = v {
+            let x = f32::from_bits(b);
+            return Val::Imm(if x > 0.0 { if x < 1.0 { b } else { 0x3f80_0000 } } else { 0 });
+        }
+        let d = self.value();
+        self.ir.push(Ir::FAdd { dst: d, a: v, b: Val::Imm(0x8000_0000), sat: true });
+        Val::V(d)
+    }
+
     /// GLSL.std.450, the instructions DXVK and glslang emit, applied
     /// component by component.
     fn ext_inst(&mut self, inst: u32, args: &[Vec<Val>]) -> Result<Vec<Val>, String> {
@@ -1434,6 +1920,9 @@ impl Lower<'_> {
             };
             let inv = invert(&k).ok_or("a matrix inverse of a matrix that has none")?;
             return Ok(inv.into_iter().map(|x| Val::Imm((x as f32).to_bits())).collect());
+        }
+        if let Some(r) = self.pack_inst(inst, args)? {
+            return Ok(r);
         }
         // UnpackUnorm4x8 (64): byte k of the word over 255, as a vec4.
         // Each byte isolated (a shift then a mask - LOP3 with 0xff),
@@ -1736,15 +2225,38 @@ impl Lower<'_> {
                     }
                     // Into a local: constant indices only, walked through
                     // the variable's type to the words they pick.
-                    if let Place::Local(_) | Place::LocalAt { .. } = base {
-                        let (var, mut at, mut ty) = match base {
-                            Place::LocalAt { var, at, ty } => (var, at, ty),
-                            Place::Local(var) => (var, 0, self.local_type(var)?),
+                    if let Place::Local(_) | Place::LocalAt { .. } | Place::LocalDyn { .. } = base {
+                        // The words picked so far: from `at` (of the whole
+                        // variable, or within the element of a run-time
+                        // index already met).
+                        let (var, mut at, mut ty, mut dynamic) = match base {
+                            Place::LocalAt { var, at, ty } => (var, at, ty, None),
+                            Place::Local(var) => (var, 0, self.local_type(var)?, None),
+                            Place::LocalDyn { var, at, stride, count, idx, inner, ty } => (var, inner, ty, Some((at, stride, count, idx))),
                             _ => unreachable!(),
                         };
                         for id in &w[4..] {
-                            let Some(Val::Imm(i)) = self.get(*id).ok().filter(|v| v.len() == 1).map(|v| v[0]) else {
-                                return Err("a dynamic index into a local is not compiled yet".into());
+                            let i = match self.get(*id).ok().filter(|v| v.len() == 1).map(|v| v[0]) {
+                                Some(Val::Imm(i)) => i,
+                                // A run-time index into an array, a matrix or
+                                // a vector: one per access chain.
+                                Some(v @ Val::V(_)) if dynamic.is_none() => {
+                                    let (element, size, count) = match self.m.types.get(&ty) {
+                                        Some(Type::Vector { component, count }) => (*component, 1, *count),
+                                        Some(Type::Matrix { column, count }) => (*column, self.size(*column)?, *count),
+                                        Some(Type::Array { element, length }) => (*element, self.size(*element)?,
+                                            *self.m.constants.get(length).ok_or("a local array of no constant length")?),
+                                        _ => return Err("a run-time index into a local of a type not carried yet".into()),
+                                    };
+                                    if count > 64 {
+                                        return Err("a run-time index into a local array of more than 64 elements is not compiled yet".into());
+                                    }
+                                    dynamic = Some((at, size as u32, count, v));
+                                    at = 0;
+                                    ty = element;
+                                    continue;
+                                }
+                                _ => return Err("a second run-time index into a local is not compiled yet".into()),
                             };
                             // A struct member: the words of the members
                             // before it.
@@ -1766,7 +2278,10 @@ impl Lower<'_> {
                             at += i * size as u32;
                             ty = element;
                         }
-                        self.places.insert(w[2], Place::LocalAt { var, at, ty });
+                        self.places.insert(w[2], match dynamic {
+                            None => Place::LocalAt { var, at, ty },
+                            Some((base_at, stride, count, idx)) => Place::LocalDyn { var, at: base_at, stride, count, idx, inner: at, ty },
+                        });
                         return Ok(());
                     }
                     let p = match base {
@@ -1817,14 +2332,25 @@ impl Lower<'_> {
                         self.parts.insert(w[2], (Word { cb, offset, index }, dim));
                         return Ok(());
                     }
-                    // A boolean local, read back in the block that stored it.
+                    // A boolean local: in the block that stored it, what was
+                    // stored; elsewhere its registers (1 or 0, written by
+                    // every store) read back into predicates of this block.
                     if let Place::Local(var) = p {
                         if let Some((c, b)) = self.bool_locals.get(&var).cloned() {
-                            if b != self.block {
-                                return Err("a boolean variable read outside the block that wrote it is not compiled yet".into());
-                            }
                             self.types.insert(w[2], w[1]);
-                            self.set_conds(w[2], c);
+                            if b == self.block {
+                                self.set_conds(w[2], c);
+                                return Ok(());
+                            }
+                            let xs = self.local_vars.get(&var).cloned()
+                                .ok_or("a boolean variable read outside the block that wrote it, not carried")?;
+                            let mut out = Vec::new();
+                            for x in xs {
+                                let d = self.value();
+                                self.ir.push(Ir::Mov { dst: d, src: Val::V(x) });
+                                out.push(Cond::Pred(self.reload_pred(d), false));
+                            }
+                            self.set_conds(w[2], out);
                             return Ok(());
                         }
                     }
@@ -1865,11 +2391,63 @@ impl Lower<'_> {
                             return Err("a boolean stored other than to a whole local is not compiled yet".into());
                         };
                         let c = self.conds(w[2])?;
+                        // With control flow, also as registers holding 1 or
+                        // 0, for a load in another block; the copies go if
+                        // nothing loads them there.
+                        if self.has_cf {
+                            if !self.local_vars.contains_key(&var) {
+                                let xs: Vec<V> = (0..c.len()).map(|_| self.value()).collect();
+                                self.local_vars.insert(var, xs);
+                            }
+                            let xs = self.local_vars[&var].clone();
+                            if xs.len() != c.len() {
+                                return Err("a boolean local stored at two sizes".into());
+                            }
+                            let mut moves = Vec::new();
+                            for (x, k) in xs.iter().zip(c.iter()) {
+                                let v = match *k {
+                                    Cond::Known(t) => Val::Imm(t as u32),
+                                    Cond::Pred(p, n) => self.select(p, n, Val::Imm(1), Val::Imm(0)),
+                                };
+                                moves.push((*x, v));
+                            }
+                            self.ir.push(Ir::Copy { moves });
+                        }
                         self.bool_locals.insert(var, (c, self.block));
                         return Ok(());
                     }
                     let v = self.get(w[2])?;
                     self.store(p, v)?;
+                }
+                // Vectors of booleans are put together, taken apart and
+                // shuffled component by component as their conditions.
+                op::COMPOSITE_CONSTRUCT | op::COMPOSITE_EXTRACT | op::VECTOR_SHUFFLE if self.is_bool_type(w[1]) => {
+                    let out = match inst.opcode {
+                        op::COMPOSITE_CONSTRUCT => {
+                            let mut out = Vec::new();
+                            for part in &w[3..] {
+                                out.extend(self.conds(*part)?);
+                            }
+                            out
+                        }
+                        op::COMPOSITE_EXTRACT => {
+                            let c = self.conds(w[3])?;
+                            if w.len() != 5 {
+                                return Err("an extract from a boolean composite other than a vector's component".into());
+                            }
+                            vec![*c.get(w[4] as usize).ok_or("an extract past a boolean vector's end")?]
+                        }
+                        _ => {
+                            let (a, b) = (self.conds(w[3])?, self.conds(w[4])?);
+                            let mut out = Vec::new();
+                            for sel in &w[5..] {
+                                let k = *sel as usize;
+                                out.push(if k < a.len() { a[k] } else { *b.get(k - a.len()).ok_or("a shuffle past the end")? });
+                            }
+                            out
+                        }
+                    };
+                    self.set_conds(w[2], out);
                 }
                 op::COMPOSITE_CONSTRUCT => {
                     let mut out = Vec::new();
@@ -2038,23 +2616,29 @@ impl Lower<'_> {
                                 let quot = self.udiv_const(r, q);
                                 if div { quot } else { self.remainder(r, quot, q) }
                             }
-                            _ => return Err("an unsigned division or remainder by a value that is not a \
-                                             constant below 2^31 is not compiled yet".into()),
+                            // Anything else: NIR's emit_udiv, which NAK
+                            // runs (nir_lower_idiv with default options).
+                            (x, y) => {
+                                let (n, d) = (self.int_reg(x), self.int_reg(y));
+                                Val::V(self.udivmod(n, d, !div))
+                            }
                         });
                     }
                     self.set_values(w[2], out);
                 }
                 // Signed division and remainder (the remainder's sign
-                // that of the dividend - OpSRem): folded, or by a
-                // constant, Hacker's Delight's magic multiply.
-                op::S_DIV | 138 => {
+                // that of the dividend - OpSRem - or the divisor's -
+                // OpSMod): folded, or by a constant, Hacker's Delight's
+                // magic multiply; by a value, NIR's emit_idiv.
+                op::S_DIV | op::S_REM | op::S_MOD => {
                     let (a, b) = (self.get(w[3])?, self.get(w[4])?);
                     let div = inst.opcode == op::S_DIV;
+                    let smod = inst.opcode == op::S_MOD;
                     let mut out = Vec::new();
                     for (i, x) in a.into_iter().enumerate() {
                         let y = if b.len() == 1 { b[0] } else { b[i] };
                         out.push(match (x, y) {
-                            (Val::Imm(p), Val::Imm(q)) => {
+                            (Val::Imm(p), Val::Imm(q)) if !smod => {
                                 let (p, q) = (p as i32, q as i32);
                                 Val::Imm(match (div, q) {
                                     (_, 0) => if div { u32::MAX } else { p as u32 },
@@ -2062,13 +2646,22 @@ impl Lower<'_> {
                                     (false, q) => p.wrapping_rem(q) as u32,
                                 })
                             }
-                            (x, Val::Imm(q)) if q != 0 && q as i32 != i32::MIN => {
+                            (Val::Imm(p), Val::Imm(q)) if smod => {
+                                let (p, q) = (p as i32, q as i32);
+                                Val::Imm(if q == 0 { p as u32 } else {
+                                    let r = p.wrapping_rem(q);
+                                    if r != 0 && (r < 0) != (q < 0) { r.wrapping_add(q) as u32 } else { r as u32 }
+                                })
+                            }
+                            (x, Val::Imm(q)) if q != 0 && q as i32 != i32::MIN && !smod => {
                                 let r = self.int_reg(x);
                                 let quot = self.sdiv_const(r, q as i32);
                                 if div { quot } else { self.remainder(r, quot, q) }
                             }
-                            _ => return Err("a signed division or remainder by a value that is not a \
-                                             constant is not compiled yet".into()),
+                            (x, y) => {
+                                let (n, d) = (self.int_reg(x), self.int_reg(y));
+                                Val::V(self.idivmod(n, d, inst.opcode))
+                            }
                         });
                     }
                     self.set_values(w[2], out);
@@ -2324,6 +2917,7 @@ impl Lower<'_> {
                             core::mem::swap(&mut a, &mut b);
                             cmp = match cmp {
                                 Cmp::F(c) => Cmp::F(c.flip()),
+                                Cmp::FAbs(_) => return Err("an absolute-value comparison with its operands swapped".into()),
                                 Cmp::I(c, s) => Cmp::I(c.flip(), s),
                             };
                         }
@@ -2359,8 +2953,11 @@ impl Lower<'_> {
                     };
                     let from = width(self, self.type_of(w[3])?).ok_or("a conversion from an unknown type")?;
                     let to = width(self, w[1]).ok_or("a conversion to an unknown type")?;
+                    // Same width: the same bits - a float negated by a
+                    // modifier made real, since what reads it may be an
+                    // integer op, where the modifier means something else.
                     let out = if from == to {
-                        v
+                        v.into_iter().map(|x| self.plain(x)).collect()
                     } else if inst.opcode == op::BITCAST || from > 32 || to > 32 {
                         return Err(format!("a conversion from {from} to {to} bits is not compiled yet"));
                     } else if to > from && inst.opcode == op::U_CONVERT {
@@ -2386,6 +2983,53 @@ impl Lower<'_> {
                 op::F_NEGATE => {
                     let v = self.get(w[3])?;
                     self.set_values(w[2], v.into_iter().map(neg).collect());
+                }
+                // OpSNegate: 0 - x, as x * -1 + 0 (one IMAD; NAK's ineg
+                // is an IADD3 of the negated source - the same bits).
+                op::S_NEGATE => {
+                    let v = self.get(w[3])?;
+                    let mut out = Vec::new();
+                    for x in v {
+                        out.push(match x {
+                            Val::Imm(k) => Val::Imm(k.wrapping_neg()),
+                            x => {
+                                let r = self.int_reg(x);
+                                let d = self.value();
+                                self.ir.push(Ir::IMad { dst: d, a: Val::V(r), b: Val::Imm(u32::MAX), c: Val::Imm(0) });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.set_values(w[2], out);
+                }
+                // OpIsNan: x != x, unordered - FSETP.NEU x, x (NIR's fneu,
+                // which vtn makes of it); OpIsInf: |x| == +inf, ordered -
+                // FSETP.EQ with the absolute-value modifier (vtn's feq of
+                // fabs). A component by component, a constant known here.
+                156 | 157 => {
+                    let v = self.get(w[3])?;
+                    let mut out = Vec::new();
+                    for x in v {
+                        out.push(match x {
+                            Val::Imm(b) => {
+                                let f = f32::from_bits(b);
+                                Cond::Known(if inst.opcode == 156 { f.is_nan() } else { f.is_infinite() })
+                            }
+                            x => {
+                                let p = self.value();
+                                self.preds.insert(p);
+                                if inst.opcode == 156 {
+                                    self.ir.push(Ir::SetP { dst: p, a: x, b: x, cmp: Cmp::F(FCmp::UnordNe) });
+                                } else {
+                                    // |-x| is |x|: the register itself.
+                                    let r = match x { Val::N(r) => Val::V(r), x => x };
+                                    self.ir.push(Ir::SetP { dst: p, a: r, b: Val::Imm(0x7f80_0000), cmp: Cmp::FAbs(FCmp::OrdEq) });
+                                }
+                                Cond::Pred(p, false)
+                            }
+                        });
+                    }
+                    self.set_conds(w[2], out);
                 }
                 op::EXT_INST => {
                     let mut args = Vec::new();
@@ -2661,6 +3305,29 @@ impl Lower<'_> {
                 *into.entry(s).or_insert(0) += 1;
             }
         }
+        // Ids made in one block and named in another: a boolean among
+        // them is carried across as a register (`carry_bool`). Every word
+        // of the other blocks is looked at, operands or not - a literal
+        // that happens to equal an id costs a SEL nothing reads, which
+        // goes with the dead code.
+        let mut made_in: BTreeMap<Id, usize> = BTreeMap::new();
+        for (i, (_, insts)) in blocks.iter().enumerate() {
+            for x in insts {
+                if let Some(id) = result_id(x) {
+                    made_in.insert(id, i);
+                }
+            }
+        }
+        let mut escaping: BTreeSet<Id> = BTreeSet::new();
+        for (j, (_, insts)) in blocks.iter().enumerate() {
+            for x in insts {
+                for w in x.words.iter().skip(1) {
+                    if made_in.get(w).is_some_and(|i| *i != j) {
+                        escaping.insert(*w);
+                    }
+                }
+            }
+        }
         // Every phi's value made before anything is lowered: a block can
         // write a phi of a block lowered after it. A boolean phi is a
         // register holding 1 or 0.
@@ -2801,6 +3468,9 @@ impl Lower<'_> {
             for x in &insts[..insts.len() - 1] {
                 if !matches!(x.opcode, op::PHI | op::LOOP_MERGE | op::SELECTION_MERGE) {
                     self.inst(x)?;
+                    if let Some(id) = result_id(x).filter(|id| escaping.contains(id)) {
+                        self.carry_bool(id);
+                    }
                 }
             }
             let t = insts.last().unwrap();
@@ -2810,6 +3480,7 @@ impl Lower<'_> {
             // predicate.
             let mut to = None;
             let mut on = None;
+            let mut on_value: Option<V> = None;
             match t.opcode {
                 op::RETURN | op::RETURN_VALUE | op::UNREACHABLE => {}
                 op::BRANCH => to = Some(t.words[1]),
@@ -2825,11 +3496,22 @@ impl Lower<'_> {
                     if width != Some(32) {
                         return Err("a switch on a selector that is not a 32-bit integer is not compiled yet".into());
                     }
-                    let Some(Val::Imm(k)) = self.get(w[1]).ok().filter(|v| v.len() == 1).map(|v| v[0]) else {
-                        return Err("a switch on a value that is not a constant is not compiled yet".into());
-                    };
-                    let case = w[3..].chunks(2).find(|c| c.len() == 2 && c[0] == k).map(|c| c[1]);
-                    to = Some(case.unwrap_or(w[2]));
+                    match self.get(w[1])?.as_slice() {
+                        [Val::Imm(k)] => {
+                            let case = w[3..].chunks(2).find(|c| c.len() == 2 && c[0] == *k).map(|c| c[1]);
+                            to = Some(case.unwrap_or(w[2]));
+                        }
+                        // On a value known only at run time: every target
+                        // reachable, lowered below.
+                        [v] => {
+                            let v = *v;
+                            on_value = Some(self.int_reg(v));
+                            for s in succ(i) {
+                                reachable[pos[&s]] = true;
+                            }
+                        }
+                        _ => return Err("a switch on a selector of more than one word".into()),
+                    }
                 }
                 _ => {
                     let (tt, ff) = (t.words[2], t.words[3]);
@@ -2898,6 +3580,62 @@ impl Lower<'_> {
                 let l = target(i, to);
                 if next != Some(l) {
                     self.ir.push(Ir::Bra { to: l, cond: None });
+                }
+            }
+            // A switch on a run-time value: lowered to a compare and a
+            // conditional branch per case, then the default - NIR turns a
+            // switch into an if-ladder for NAK; one ladder is the same
+            // control flow. The threads go their several ways and meet at
+            // the merge, which gets a barrier by the same rule as an if's
+            // (NAK's block_is_merge). An edge into a target with phis
+            // takes its copies on a path of its own.
+            if let Some(sel) = on_value {
+                diverged = true;
+                let w = t.words.clone();
+                if let Some(m) = merge_of(i, op::SELECTION_MERGE) {
+                    if into.get(&m).copied().unwrap_or(0) > 1 && contained(i, m) {
+                        let bar = base as usize + stack.len();
+                        if bar >= 16 {
+                            return Err("control flow nested deeper than sixteen".into());
+                        }
+                        let bar = bar as u8;
+                        let after_sync = self.label();
+                        self.ir.push(Ir::BClear { bar });
+                        self.ir.push(Ir::BSsy { bar, to: after_sync });
+                        stack.push((m, bar, after_sync));
+                    }
+                }
+                // Each distinct target once: its label, or a path of its own
+                // that makes its edge's copies first.
+                let mut targets: Vec<(Id, u32, Vec<(V, Val)>)> = Vec::new();
+                for tgt in core::iter::once(w[2]).chain(w[3..].chunks(2).filter(|c| c.len() == 2).map(|c| c[1])) {
+                    if targets.iter().any(|t| t.0 == tgt) {
+                        continue;
+                    }
+                    let moves = self.edge(label, tgt, &blocks[pos[&tgt]].1)?;
+                    let l = if moves.is_empty() { target(i, tgt) } else { self.label() };
+                    targets.push((tgt, l, moves));
+                }
+                let label_of = |t: Id| targets.iter().find(|x| x.0 == t).map(|x| x.1).expect("a switch target");
+                for c in w[3..].chunks(2).filter(|c| c.len() == 2) {
+                    let p = self.value();
+                    self.preds.insert(p);
+                    self.ir.push(Ir::SetP { dst: p, a: Val::V(sel), b: Val::Imm(c[0]), cmp: Cmp::I(ICmp::Eq, false) });
+                    self.ir.push(Ir::Bra { to: label_of(c[1]), cond: Some((p, false)) });
+                }
+                // The default, then the copying paths.
+                let splits = targets.iter().any(|t| !t.2.is_empty());
+                let d = label_of(w[2]);
+                if splits || next != Some(d) {
+                    self.ir.push(Ir::Bra { to: d, cond: None });
+                }
+                for (tgt, l, moves) in targets {
+                    if moves.is_empty() {
+                        continue;
+                    }
+                    self.ir.push(Ir::Label(l));
+                    self.ir.push(Ir::Copy { moves });
+                    self.ir.push(Ir::Bra { to: target(i, tgt), cond: None });
                 }
             }
             if let Some((p, pn)) = on {
@@ -2976,20 +3714,67 @@ impl Lower<'_> {
         self.next_label
     }
 
-    /// The predicate holding a SPIR-V boolean, in the block that made
-    /// it, and whether the boolean is its negation.
-    fn pred(&self, id: Id) -> Result<(V, bool), String> {
+    /// The predicate holding a SPIR-V boolean, and whether the boolean
+    /// is its negation: the predicate that made it, in its own block;
+    /// elsewhere, one made here from the register that carries it across
+    /// blocks (`bool_regs`, or a boolean phi's), kept for the rest of
+    /// this block.
+    fn pred(&mut self, id: Id) -> Result<(V, bool), String> {
         let (p, n, b) = *self.bools.get(&id).ok_or("a condition that is not a comparison")?;
-        if b != self.block {
-            return Err("a boolean used outside the block that made it is not compiled yet".into());
+        if b == self.block {
+            return Ok((p, n));
         }
-        Ok((p, n))
+        let r = match self.bool_regs.get(&id).map(|v| v.as_slice()) {
+            Some([Val::V(r)]) => *r,
+            _ => match self.bool_phis.get(&id) {
+                Some(r) => *r,
+                None => return Err("a boolean used outside the block that made it, not carried".into()),
+            },
+        };
+        let q = self.reload_pred(r);
+        self.set_bool(id, (q, false, self.block));
+        Ok((q, false))
+    }
+
+    /// A predicate of this block from a register holding 1 or 0.
+    fn reload_pred(&mut self, r: V) -> V {
+        let q = self.value();
+        self.preds.insert(q);
+        self.ir.push(Ir::SetP { dst: q, a: Val::V(r), b: Val::Imm(0), cmp: Cmp::I(ICmp::Ne, false) });
+        q
+    }
+
+    /// A boolean (or vector of them) carried into later blocks: each
+    /// component SEL'd to 1 or 0 here, in the block that made it, where
+    /// its predicate is good.
+    fn carry_bool(&mut self, id: Id) {
+        let conds = if let Some((p, n, b)) = self.bools.get(&id).copied() {
+            if b != self.block {
+                return;
+            }
+            vec![Cond::Pred(p, n)]
+        } else if let Some((c, b)) = self.bvecs.get(&id).cloned() {
+            if b != self.block {
+                return;
+            }
+            c
+        } else {
+            return;
+        };
+        let mut regs = Vec::new();
+        for c in conds {
+            regs.push(match c {
+                Cond::Known(k) => Val::Imm(k as u32),
+                Cond::Pred(p, n) => self.select(p, n, Val::Imm(1), Val::Imm(0)),
+            });
+        }
+        self.bool_regs.insert(id, regs);
     }
 
     /// A SPIR-V boolean as a condition: a predicate, or a value the
     /// compiler knows. Anything else - a boolean loaded from a variable,
     /// say - is refused.
-    fn cond(&self, id: Id) -> Result<Cond, String> {
+    fn cond(&mut self, id: Id) -> Result<Cond, String> {
         if self.bools.contains_key(&id) {
             let (p, n) = self.pred(id)?;
             return Ok(Cond::Pred(p, n));
@@ -3033,15 +3818,29 @@ impl Lower<'_> {
         self.textures.remove(&id);
         self.parts.remove(&id);
         self.bool_phis.remove(&id);
+        self.bool_regs.remove(&id);
     }
 
-    /// A SPIR-V boolean or vector of them, component by component.
-    fn conds(&self, id: Id) -> Result<Vec<Cond>, String> {
-        if let Some((c, b)) = self.bvecs.get(&id) {
-            if *b != self.block {
-                return Err("a boolean used outside the block that made it is not compiled yet".into());
+    /// A SPIR-V boolean or vector of them, component by component - in
+    /// another block than the one that made it, remade from its carried
+    /// registers.
+    fn conds(&mut self, id: Id) -> Result<Vec<Cond>, String> {
+        if let Some((c, b)) = self.bvecs.get(&id).cloned() {
+            if b == self.block {
+                return Ok(c);
             }
-            return Ok(c.clone());
+            let regs = self.bool_regs.get(&id).cloned()
+                .ok_or("a boolean vector used outside the block that made it, not carried")?;
+            let mut out = Vec::new();
+            for r in regs {
+                out.push(match r {
+                    Val::V(r) => Cond::Pred(self.reload_pred(r), false),
+                    Val::Imm(k) => Cond::Known(k != 0),
+                    Val::N(_) => unreachable!(),
+                });
+            }
+            self.set_bvec(id, (out.clone(), self.block));
+            return Ok(out);
         }
         if self.bools.contains_key(&id) {
             return Ok(vec![self.cond(id)?]);
@@ -3214,6 +4013,7 @@ impl Lower<'_> {
             }
         }
         let mut args = w[4..].iter();
+        let cf = body.iter().filter(|x| x.opcode == op::LABEL).count() > 1;
         for x in &body {
             match x.opcode {
                 op::FUNCTION_PARAMETER => {
@@ -3224,6 +4024,14 @@ impl Lower<'_> {
                     } else {
                         self.alias(x.words[2], a)?;
                         self.types.insert(x.words[2], x.words[1]);
+                        // A boolean into a callee with blocks of its own:
+                        // carried as registers, as across any blocks.
+                        if cf {
+                            match self.bool_regs.get(&a).cloned() {
+                                Some(r) => { self.bool_regs.insert(x.words[2], r); }
+                                None => self.carry_bool(x.words[2]),
+                            }
+                        }
                     }
                 }
                 // Each call's variables start unwritten: what an earlier
@@ -3756,16 +4564,24 @@ impl Lower<'_> {
         Ok(acc.unwrap_or(Val::Imm(0)))
     }
 
-    /// An access chain's constant indices walked through a uniform
-    /// block's layout.
-    fn uniform_chain(&self, base: Place, indices: &[Id]) -> Result<Place, String> {
-        let Place::Uniform { cb, mut offset, mut ty, mut mstride, mut row_major, mut vstride } = base else {
+    /// An access chain's indices walked through a uniform block's
+    /// layout: a constant index into the constant offset, one known only
+    /// at run time into the register part LDC adds (NAK's ldc with a
+    /// register offset). Out of the buffer's bounds a constant buffer
+    /// read gives zeros, which is what robust buffer access asks; NVK's
+    /// uniform buffers in constant buffers lean on the same.
+    fn uniform_chain(&mut self, base: Place, indices: &[Id]) -> Result<Place, String> {
+        let Place::Uniform { cb, mut offset, mut dynoff, mut align, mut ty, mut mstride, mut row_major, mut vstride } = base else {
             unreachable!()
         };
         for id in indices {
-            let i = *self.m.constants.get(id).ok_or("a dynamic index into a uniform buffer")?;
+            let idx = match self.get(*id)?.as_slice() {
+                [v @ (Val::Imm(_) | Val::V(_))] => *v,
+                _ => return Err("a uniform access chain index that is not one integer".into()),
+            };
             match self.m.types.get(&ty).cloned() {
                 Some(Type::Struct { members }) => {
+                    let Val::Imm(i) = idx else { return Err("a struct member chosen at run time".into()) };
                     let d = self.m.member_decor.get(&(ty, i)).copied().unwrap_or_default();
                     offset += d.offset.ok_or("a uniform member without an offset")?;
                     if let Some(s) = d.matrix_stride {
@@ -3776,40 +4592,57 @@ impl Lower<'_> {
                 }
                 Some(Type::Matrix { column, .. }) => {
                     if row_major {
-                        offset += 4 * i;
+                        self.step(idx, 4, &mut offset, &mut dynoff, &mut align);
                         vstride = mstride;
                     } else {
-                        offset += mstride * i;
+                        self.step(idx, mstride, &mut offset, &mut dynoff, &mut align);
                     }
                     ty = column;
                 }
                 Some(Type::Vector { component, .. }) => {
-                    offset += vstride * i;
+                    self.step(idx, vstride, &mut offset, &mut dynoff, &mut align);
                     ty = component;
                 }
-                Some(Type::Array { element, .. }) => {
+                Some(Type::Array { element, .. }) | Some(Type::RuntimeArray { element }) => {
                     let stride = self.m.decor.get(&ty).and_then(|d| d.array_stride)
                         .ok_or("a uniform array without a stride")?;
-                    offset += stride * i;
+                    self.step(idx, stride, &mut offset, &mut dynoff, &mut align);
                     ty = element;
                 }
                 _ => return Err("an access chain into a uniform type not carried yet".into()),
             }
         }
-        Ok(Place::Uniform { cb, offset, ty, mstride, row_major, vstride })
+        Ok(Place::Uniform { cb, offset, dynoff, align, ty, mstride, row_major, vstride })
     }
 
     /// Words of a constant buffer into values: two words a load where
-    /// they are 8-aligned, a matrix column by column.
-    fn load_uniform(&mut self, cb: u8, offset: u32, ty: Id, mstride: u32, row_major: bool,
+    /// they are 8-aligned - the constant offset, and the run-time part
+    /// if any (`dynoff`: its register and the alignment it keeps) - a
+    /// matrix column by column, an array element by element, a struct
+    /// member by member.
+    #[allow(clippy::too_many_arguments)]
+    fn load_uniform(&mut self, cb: u8, offset: u32, dynoff: (Option<V>, u32), ty: Id, mstride: u32, row_major: bool,
                     vstride: u32) -> Result<Vec<Val>, String> {
+        let (index, align) = (dynoff.0.map(Val::V), if dynoff.0.is_some() { dynoff.1 } else { 16 });
         let words = |l: &mut Self, at: u32, n: usize| -> Result<Vec<Val>, String> {
             if at + 4 * n as u32 > 65536 {
                 return Err("a uniform past 64 KiB".into());
             }
+            // With a register offset, an immediate of 32 KiB or more is
+            // added into the register instead: NAK never puts an
+            // immediate beside a register in LDC, and whether the
+            // hardware reads that field as signed is not established.
+            let (at, index) = match index {
+                Some(i) if at >= 0x8000 => {
+                    let d = l.value();
+                    l.ir.push(Ir::IMad { dst: d, a: i, b: Val::Imm(1), c: Val::Imm(at) });
+                    (0, Some(Val::V(d)))
+                }
+                _ => (at, index),
+            };
             let dst: Vec<V> = (0..n).map(|_| l.value()).collect();
             let mem = if n == 2 { Mem::B64 } else { Mem::B32 };
-            l.ir.push(Ir::Ldc { dst: dst.clone(), cb, offset: at as u16, mem, index: None });
+            l.ir.push(Ir::Ldc { dst: dst.clone(), cb, offset: at as u16, mem, index });
             Ok(dst.into_iter().map(Val::V).collect())
         };
         match self.m.types.get(&ty).cloned() {
@@ -3821,6 +4654,9 @@ impl Lower<'_> {
                 // upper half of a word is its word shifted right.
                 if offset % 2 != 0 || offset >= 65536 {
                     return Err("a 16-bit uniform out of alignment or range".into());
+                }
+                if index.is_some() {
+                    return Err("a 16-bit uniform at a run-time offset is not compiled yet".into());
                 }
                 let d = self.value();
                 if offset % 4 == 0 {
@@ -3848,8 +4684,10 @@ impl Lower<'_> {
                     let at = offset + 4 * k;
                     // LDC loads at most 64 bits: a 128-bit LDC is an
                     // illegal encoding (NAK's nak_mem_vectorize_cb caps
-                    // ldc at 8 bytes; the card said so, 2026-12-22).
-                    let take = if left >= 2 && at % 8 == 0 { 2 } else { 1 };
+                    // ldc at 8 bytes; the card said so, 2026-12-22). A
+                    // 64-bit one needs the whole address 8-aligned, the
+                    // run-time part included.
+                    let take = if left >= 2 && at % 8 == 0 && align % 8 == 0 { 2 } else { 1 };
                     out.extend(words(self, at, take)?);
                     k += take as u32;
                 }
@@ -3859,7 +4697,26 @@ impl Lower<'_> {
                 let mut out = Vec::new();
                 for c in 0..count {
                     let (at, vs) = if row_major { (offset + 4 * c, mstride) } else { (offset + mstride * c, 4) };
-                    out.extend(self.load_uniform(cb, at, column, mstride, row_major, vs)?);
+                    out.extend(self.load_uniform(cb, at, dynoff, column, mstride, row_major, vs)?);
+                }
+                Ok(out)
+            }
+            Some(Type::Array { element, length }) => {
+                let n = *self.m.constants.get(&length).ok_or("a uniform array of no constant length")?;
+                let stride = self.m.decor.get(&ty).and_then(|d| d.array_stride).ok_or("a uniform array without a stride")?;
+                let mut out = Vec::new();
+                for k in 0..n {
+                    out.extend(self.load_uniform(cb, offset + k * stride, dynoff, element, mstride, row_major, 4)?);
+                }
+                Ok(out)
+            }
+            Some(Type::Struct { members }) => {
+                let mut out = Vec::new();
+                for (i, m) in members.iter().enumerate() {
+                    let d = self.m.member_decor.get(&(ty, i as u32)).copied().unwrap_or_default();
+                    let at = offset + d.offset.ok_or("a uniform member without an offset")?;
+                    let (ms, rm) = (d.matrix_stride.unwrap_or(0), d.row_major);
+                    out.extend(self.load_uniform(cb, at, dynoff, *m, ms, rm, 4)?);
                 }
                 Ok(out)
             }
@@ -3899,14 +4756,49 @@ impl Lower<'_> {
                 let handle = self.gs_handle;
                 self.ir.push(Ir::OutFinal { handle });
             }
+            // The registers the hardware takes a pixel shader's outputs
+            // from (NAK's copy_fs_outputs_nv): four for each colour target
+            // written, in order of target and with no gaps for targets not
+            // written - RT1 alone is R0..R3 - then, when depth is written,
+            // the sample mask's slot (unwritten here) and the depth.
             Stage::Fragment => {
-                let keys: Vec<u16> = self.outputs.keys().copied().collect();
-                let vals = self.outputs.iter().map(|(k, v)| (output_register(&keys, *k), *v)).collect();
+                let (regs, depth) = pixel_output_registers(self.outputs.keys().copied());
+                let mut vals = Vec::new();
+                for (k, v) in &self.outputs {
+                    let r = if *k == FRAG_DEPTH_KEY { depth.expect("a depth register") } else { regs[(*k / 4) as usize] + (*k % 4) as u8 };
+                    vals.push((r, *v));
+                }
                 self.ir.push(Ir::Out { vals });
             }
             Stage::Compute => {}
         }
     }
+}
+
+/// Where a pixel shader's outputs go, from the keys it writes (4 *
+/// location + component, FRAG_DEPTH_KEY): each written target's first
+/// register, packed in target order (index by location), and the depth's
+/// register if it writes one - after the targets' registers and the
+/// sample mask's.
+fn pixel_output_registers(keys: impl Iterator<Item = u16>) -> ([u8; 8], Option<u8>) {
+    let mut written = [false; 8];
+    let mut depth = false;
+    for k in keys {
+        if k == FRAG_DEPTH_KEY {
+            depth = true;
+        } else if k < 32 {
+            written[(k / 4) as usize] = true;
+        }
+    }
+    let mut regs = [0u8; 8];
+    let mut next = 0u8;
+    for (t, w) in written.iter().enumerate() {
+        if *w {
+            regs[t] = next;
+            next += 4;
+        }
+    }
+    (regs, depth.then_some(next + 1))
 }
 
 /// Output words (by attribute address, in order) as the attribute stores
@@ -4009,7 +4901,12 @@ fn uses(ir: &Ir) -> Vec<V> {
             v.extend(vals(&[*b, *c]));
             v
         }
-        Ir::Cvt { src, .. } => vec![*src],
+        Ir::Cvt { src, .. } | Ir::F2F16 { src, .. } => vec![*src],
+        Ir::F2FP { a, b, .. } => {
+            let mut v = vec![*a];
+            v.extend(vals(&[*b]));
+            v
+        }
         Ir::Shfl { src, .. } => vec![*src],
         Ir::FSwzAdd { a, b, .. } => vec![*a, *b],
         Ir::IMulHi { a, b, .. } => {
@@ -4092,7 +4989,8 @@ fn defs(ir: &Ir) -> Vec<V> {
         Ir::Ipa { dst, .. } | Ir::MuFu { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
         | Ir::FFma { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::IMad { dst, .. }
         | Ir::Shf { dst, .. } | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. }
-        | Ir::Shfl { dst, .. } | Ir::FSwzAdd { dst, .. } | Ir::IMulHi { dst, .. } => vec![*dst],
+        | Ir::Shfl { dst, .. } | Ir::FSwzAdd { dst, .. } | Ir::IMulHi { dst, .. }
+        | Ir::F2F16 { dst, .. } | Ir::F2FP { dst, .. } => vec![*dst],
         Ir::Emit { dst, .. } | Ir::Isberd { dst, .. } => vec![*dst],
         Ir::OutFinal { .. } => vec![],
         Ir::Ldc { dst, .. } => dst.clone(),
@@ -4278,7 +5176,8 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
         Ir::Shf { x, .. } => *x = f(*x),
         Ir::ShfR { x, by, .. } => { *x = f(*x); *by = f(*by); }
         Ir::Lop3 { a, b, c, .. } => { *a = f(*a); val(b); val(c); }
-        Ir::Cvt { src, .. } => *src = f(*src),
+        Ir::Cvt { src, .. } | Ir::F2F16 { src, .. } => *src = f(*src),
+        Ir::F2FP { a, b, .. } => { *a = f(*a); val(b); }
         Ir::Shfl { src, .. } => *src = f(*src),
         Ir::FSwzAdd { a, b, .. } => { *a = f(*a); *b = f(*b); }
         Ir::IMulHi { a, b, .. } => { *a = f(*a); val(b); }
@@ -4688,7 +5587,8 @@ impl Alloc {
                     self.pused[p as usize] = true;
                     self.preg.insert(*dst, p);
                     self.out.push(match cmp {
-                        Cmp::F(c) => Op::FSetP { dst: p, a: sa, b: sb, cmp: *c },
+                        Cmp::F(c) => Op::FSetP { dst: p, a: sa, b: sb, cmp: *c, abs: false },
+                        Cmp::FAbs(c) => Op::FSetP { dst: p, a: sa, b: sb, cmp: *c, abs: true },
                         Cmp::I(c, signed) => Op::ISetP { dst: p, a: sa, b: sb, cmp: *c, signed: *signed },
                     });
                 }
@@ -4896,6 +5796,20 @@ impl Alloc {
                         Op::F2I { dst: r, src: s, signed: *signed }
                     });
                 }
+                Ir::F2F16 { dst, src, high } => {
+                    let s = Src::R(self.reg[src]);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::F2F16 { dst: r, src: s, high: *high });
+                }
+                Ir::F2FP { dst, a, b } => {
+                    let (sa, sb) = (Src::R(self.reg[a]), self.src(*b));
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::F2FP { dst: r, a: sa, b: sb });
+                }
                 Ir::Shf { dst, x, by, right, signed } => {
                     let sx = self.reg[x];
                     self.release_dead(at, &read);
@@ -5061,6 +5975,7 @@ impl Alloc {
             }
             if !matches!(i, Ir::MuFu { .. } | Ir::Mov { .. } | Ir::FMnMx { .. } | Ir::FMul { .. } | Ir::Shf { .. }
                 | Ir::ShfR { .. } | Ir::Lop3 { .. } | Ir::Cvt { .. } | Ir::Sel { .. } | Ir::IMnMx { .. }
+                | Ir::F2F16 { .. } | Ir::F2FP { .. }
                 | Ir::Shfl { .. } | Ir::FSwzAdd { .. } | Ir::IMulHi { .. }
                 | Ir::FAdd { .. } | Ir::FFma { .. }) {
                 self.release_dead(at, &read);
@@ -5091,7 +6006,7 @@ fn class(op: &Op) -> Class {
         Op::Mov { .. } | Op::UMov { .. } | Op::FMnMx { .. } | Op::Shf { .. } | Op::ShfR { .. }
         | Op::Lop3 { .. } | Op::Nop
         | Op::FSetP { .. } | Op::ISetP { .. }
-        | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } => Class::Alu,
+        | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } | Op::F2FP { .. } => Class::Alu,
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
         | Op::Break { .. } | Op::BClear { .. } => Class::Decoupled,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
@@ -5100,7 +6015,7 @@ fn class(op: &Op) -> Class {
         Op::Out { .. } | Op::OutFinal { .. } | Op::Isberd { .. } => Class::Agu,
         Op::FSwzAdd { .. } => Class::Fma,
         Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit
-        | Op::I2F { .. } | Op::F2I { .. } | Op::FRnd { .. } => Class::Decoupled,
+        | Op::I2F { .. } | Op::F2I { .. } | Op::FRnd { .. } | Op::F2F16 { .. } => Class::Decoupled,
         Op::IMadWide { .. } => Class::Wide,
         // Memory and barriers read their registers late, as attribute
         // loads do: NAK's sm80 table has Ld, St, Atom, Bar and CCtl as
@@ -5192,7 +6107,13 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             s.extend(r(c));
             (vec![*dst], s)
         }
-        Op::I2F { dst, src, .. } | Op::F2I { dst, src, .. } | Op::FRnd { dst, src, .. } => (vec![*dst], r(src)),
+        Op::I2F { dst, src, .. } | Op::F2I { dst, src, .. } | Op::FRnd { dst, src, .. }
+        | Op::F2F16 { dst, src, .. } => (vec![*dst], r(src)),
+        Op::F2FP { dst, a, b } => {
+            let mut s = r(a);
+            s.extend(r(b));
+            (vec![*dst], s)
+        }
         Op::Shfl { dst, src, .. } => (vec![*dst], vec![*src]),
         Op::FSwzAdd { dst, a, b, .. } => (vec![*dst], vec![*a, *b]),
         Op::IMad { dst, a, b, c, .. } => {
@@ -5480,7 +6401,7 @@ pub fn compile(words: &[u32]) -> Result<Compiled, String> {
         Kind::Texture => Some(((1 + set) as u8, (4 * binding) as u16)),
         Kind::Uniform => Some(((5 + binding) as u8, 0)),
         Kind::Push => Some((0, 0)),
-        Kind::Storage => Some(((1 + set) as u8, (16 * binding) as u16)),
+        Kind::Storage | Kind::UniformMemory => Some(((1 + set) as u8, (16 * binding) as u16)),
         Kind::DynamicOffset => None,
     })
 }
@@ -5503,7 +6424,7 @@ fn lower_new<'a>(m: &'a Module, bind: Bindings<'a>, stage: Stage, emit_keys: Vec
         types: BTreeMap::new(), has_cf: false, block: 0, preds: BTreeSet::new(),
         bools: BTreeMap::new(), out_vars: BTreeMap::new(), local_vars: BTreeMap::new(),
         kills: false, next_label: 0x8000_0000, calls: 0,
-        bvecs: BTreeMap::new(), bool_locals: BTreeMap::new(), bool_phis: BTreeMap::new(), local_known: BTreeMap::new(),
+        bvecs: BTreeMap::new(), bool_locals: BTreeMap::new(), bool_phis: BTreeMap::new(), bool_regs: BTreeMap::new(), local_known: BTreeMap::new(),
         depth: 0, blocks_lowered: 0,
         shared: BTreeMap::new(), shared_bytes: 0, barrier: false,
         stored: BTreeSet::new(), gs_handle: 0, gs_vbase: 0, emit_keys,
@@ -5670,10 +6591,13 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
             }
             h.set_system_values_in_ab(ab);
             let mut targets = 0u32;
-            for r in l.outputs.keys() {
+            for r in l.outputs.keys().filter(|k| **k < 32) {
                 targets |= 1 << r;
             }
             h.set_pixel_outputs(targets);
+            if l.outputs.contains_key(&FRAG_DEPTH_KEY) {
+                h.set_writes_depth();
+            }
             if l.kills {
                 h.set_kills_pixels();
             }
@@ -5695,7 +6619,10 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         registers,
         compute,
         writes_layer: matches!(stage, Stage::Vertex | Stage::Geometry) && l.output_written(LAYER),
-        color_outputs: if stage == Stage::Fragment { l.outputs.keys().fold(0, |m, k| m | 1 << k) } else { 0 },
+        // The colour words only: depth (FRAG_DEPTH_KEY) is not a target.
+        color_outputs: if stage == Stage::Fragment {
+            l.outputs.keys().filter(|&&k| k != FRAG_DEPTH_KEY && k < 4 * MAX_COLOR_TARGETS as u16).fold(0, |m, k| m | 1 << k)
+        } else { 0 },
     })
 }
 
@@ -5781,6 +6708,141 @@ mod invert_tests {
             }
         }
         assert!(invert(&[1.0, 2.0, 2.0, 4.0]).is_none());
+    }
+}
+
+/// A float's bits as a half's, rounded to nearest even - overflow to
+/// infinity, the half's denormals kept, NaN kept a (quiet) NaN: what
+/// F2FP gives a constant would.
+fn f32_to_f16(bits: u32) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let man = bits & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if man != 0 { 0x200 | (man >> 13) as u16 } else { 0 };
+    }
+    // The value is man' * 2^(e - 23 - 127) with the hidden bit in man'.
+    let (m, e) = if exp == 0 { (man, -126 - 23) } else { (man | 0x80_0000, exp - 127 - 23) };
+    if m == 0 {
+        return sign;
+    }
+    // A half is h * 2^(E - 10 - 15), h < 2^11, E at least 1 (with
+    // denormals at the same scale as E = 1): the shift that puts m at
+    // that scale, rounding the bits shifted out to nearest even.
+    let top = 31 - m.leading_zeros() as i32; // m's highest bit
+    let value_exp = e + top; // floor(log2 |x|)
+    let half_exp = value_exp.max(-14);
+    let shift = half_exp - 10 - e; // bits of m below the half's last
+    let r = if shift <= 0 {
+        m << (-shift) as u32
+    } else if shift >= 32 {
+        0
+    } else {
+        let q = m >> shift as u32;
+        let rem = m & ((1u32 << shift as u32) - 1);
+        let half = 1u32 << (shift as u32 - 1);
+        if rem > half || (rem == half && q & 1 == 1) { q + 1 } else { q }
+    };
+    // r is the significand at exponent half_exp (with the hidden bit when
+    // normal); rounding up may carry it to 2^11.
+    let biased = half_exp + 15;
+    let bits16 = if r >= 0x800 {
+        ((biased + 1) as u32) << 10 | ((r >> 1) & 0x3ff)
+    } else if r >= 0x400 {
+        (biased as u32) << 10 | (r & 0x3ff)
+    } else {
+        r // denormal (biased exponent 0)
+    };
+    if bits16 >= 0x7c00 {
+        return sign | 0x7c00;
+    }
+    sign | bits16 as u16
+}
+
+/// A half's bits widened to a float's - exact.
+fn f16_to_f32(h: u16) -> u32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    match exp {
+        0 if man == 0 => sign,
+        0 => {
+            // A denormal: normalise.
+            let shift = man.leading_zeros() - 21; // to bring the top bit to bit 10
+            let m = (man << shift) & 0x3ff;
+            sign | ((127 - 15 + 1 - shift) << 23) | (m << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (man << 13),
+        e => sign | ((e + 127 - 15) << 23) | (man << 13),
+    }
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::{f16_to_f32, f32_to_f16};
+    extern crate std;
+    use std::vec::Vec;
+
+    /// A half's value from its definition, in double precision.
+    fn value(h: u16) -> f64 {
+        let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let (e, m) = (((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f64);
+        match e {
+            0 => s * m * libm_pow2(-24),
+            31 => if m == 0.0 { s * f64::INFINITY } else { f64::NAN },
+            e => s * (1024.0 + m) * libm_pow2(e - 25),
+        }
+    }
+
+    fn libm_pow2(e: i32) -> f64 {
+        f64::from_bits(((e + 1023) as u64) << 52)
+    }
+
+    /// Every half widens to the value its definition gives.
+    #[test]
+    fn every_half_widens_exactly() {
+        for h in 0..=u16::MAX {
+            let (got, want) = (f32::from_bits(f16_to_f32(h)) as f64, value(h));
+            assert!(got == want || (got.is_nan() && want.is_nan()), "{h:#x}: {got} not {want}");
+        }
+    }
+
+    /// Floats round to the nearest half, ties to even, by search over the
+    /// finite halves - every float of a range of exponents in steps, and
+    /// every half and every midpoint between two exactly.
+    #[test]
+    fn floats_round_to_the_nearest_half() {
+        let finite: Vec<f64> = (0..0x7c00u16).map(value).collect();
+        let nearest = |x: f32| -> u16 {
+            let a = (x as f64).abs();
+            let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
+            if a >= 65520.0 {
+                return sign | 0x7c00;
+            }
+            let i = finite.partition_point(|v| *v <= a) - 1;
+            if i + 1 == finite.len() {
+                return sign | i as u16; // below 65520: the largest half
+            }
+            let (lo, hi) = (i as u16, i as u16 + 1);
+            let (dl, dh) = (a - finite[i], finite[i + 1] - a);
+            sign | if dl < dh || (dl == dh && lo & 1 == 0) { lo } else { hi }
+        };
+        let check = |x: f32| assert_eq!(f32_to_f16(x.to_bits()), nearest(x), "{x:e} ({:#x})", x.to_bits());
+        for h in 0..0x7bffu16 {
+            let (a, b) = (value(h) as f32, value(h + 1) as f32);
+            check(a);
+            check(-a);
+            check(((a as f64 + b as f64) / 2.0) as f32);
+            check(f32::from_bits(a.to_bits() + 1));
+        }
+        let mut bits = 0x3000_0000u32; // from 2^-31 up past 65520
+        while bits < 0x4800_0000 {
+            check(f32::from_bits(bits));
+            bits += 0x1235;
+        }
+        assert_eq!(f32_to_f16(f32::INFINITY.to_bits()), 0x7c00);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY.to_bits()), 0xfc00);
+        assert_eq!(f32_to_f16(f32::NAN.to_bits()) & 0x7e00, 0x7e00);
     }
 }
 

@@ -1,0 +1,189 @@
+//! Shaders the driver compiled on the card, run through the compiler on
+//! the build machine against the layouts they were compiled with: the
+//! SPIR-V and the layout line pulled from boot logs (`vulkan: dump N` -
+//! userland/vulkan pipeline.rs), each `<name>.spv` with a `<name>.layout`
+//! beside it holding the line after "layout:"; and DXVK's own built-in
+//! shaders, extracted from its DLLs, with no layout - bound as
+//! tests/extracted.rs binds them.
+//!
+//! What is here is only what may be: DXVK's built-in shaders (zlib, see
+//! tests/corpus/README) and shaders this project wrote (its VK test
+//! programs). A game's shaders stay out of the repository: with
+//! SHADER_CORPUS naming a directory laid out the same way, the ignored
+//! test runs those too.
+
+use shader::{compile_specialized, Kind};
+use std::path::Path;
+
+/// A layout as the driver's dump line says it: each binding's (set,
+/// binding, descriptor type, count, byte offset), each uniform buffer's
+/// (set, binding, first buffer slot index, count), each dynamic
+/// buffer's (set, binding, first word, count), the specialization
+/// constants.
+#[derive(Default)]
+struct Layout {
+    slots: Vec<(u32, u32, u32, u32, u32)>,
+    uniform: Vec<(u32, u32, usize, u32)>,
+    dynamic: Vec<(u32, u32, usize, u32)>,
+    spec: Vec<(u32, u64)>,
+}
+
+fn parse(line: &str) -> Layout {
+    let mut l = Layout::default();
+    let mut parts = line.split('|');
+    for t in parts.next().unwrap_or("").split_whitespace() {
+        // s.b:kindxcount@offset
+        let (sb, rest) = t.split_once(':').unwrap();
+        let (s, b) = sb.split_once('.').unwrap();
+        let (kc, off) = rest.split_once('@').unwrap();
+        let (k, c) = kc.split_once('x').unwrap();
+        l.slots.push((s.parse().unwrap(), b.parse().unwrap(), k.parse().unwrap(), c.parse().unwrap(), off.parse().unwrap()));
+    }
+    let list = |p: Option<&str>, word: &str| -> Vec<(u32, u32, usize, u32)> {
+        p.unwrap_or("").trim().trim_start_matches(word).split_whitespace().map(|t| {
+            // s.b->first+count
+            let (sb, fc) = t.split_once("->").unwrap();
+            let (s, b) = sb.split_once('.').unwrap();
+            let (f, c) = fc.split_once('+').unwrap();
+            (s.parse().unwrap(), b.parse().unwrap(), f.parse().unwrap(), c.parse().unwrap())
+        }).collect()
+    };
+    l.uniform = list(parts.next(), "uniform");
+    l.dynamic = list(parts.next(), "dynamic");
+    l.spec = parts.next().unwrap_or("").trim().trim_start_matches("spec").split_whitespace().map(|t| {
+        let (id, v) = t.split_once('=').unwrap();
+        (id.parse().unwrap(), u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap())
+    }).collect();
+    l
+}
+
+/// The driver's binding callback (pipeline.rs compile_full) for a layout:
+/// texture words and buffer descriptors in their set's constant buffer
+/// (slot 1 + set), uniform buffers in slots 5 to 15 (5 to 7 for a grid)
+/// or else read by address, dynamic offsets at 272 in slot 0.
+fn bind_for<'a>(l: &'a Layout, compute: bool) -> impl Fn(u32, u32, Kind) -> Option<(u8, u16)> + 'a {
+    move |set, binding, kind| {
+        let slot = l.slots.iter().find(|s| s.0 == set && s.1 == binding);
+        let texture_word = |k: u32| matches!(k, 0..=5);
+        match kind {
+            Kind::Push => Some((0, 0)),
+            Kind::Texture => slot.filter(|s| texture_word(s.2) && set < 4).map(|s| ((1 + set) as u8, s.4 as u16)),
+            Kind::Storage => slot.filter(|s| matches!(s.2, 7 | 9) && set < 4).map(|s| ((1 + set) as u8, s.4 as u16)),
+            Kind::UniformMemory => slot.filter(|s| matches!(s.2, 6 | 8) && set < 4).map(|s| ((1 + set) as u8, s.4 as u16)),
+            Kind::DynamicOffset => l.dynamic.iter().find(|d| d.0 == set && d.1 == binding).map(|d| (0, (272 + 4 * d.2) as u16)),
+            Kind::Uniform => {
+                if let Some(s) = slot.filter(|s| s.2 == 1_000_138_000) {
+                    return (set < 4).then_some(((1 + set) as u8, s.4 as u16));
+                }
+                let b = l.uniform.iter().find(|b| b.0 == set && b.1 == binding)?;
+                let slots = if compute { 3 } else { 11 };
+                (b.2 + b.3 as usize <= slots).then_some(((5 + b.2) as u8, 0))
+            }
+        }
+    }
+}
+
+/// Any binding found where tests/extracted.rs looks: for shaders with no
+/// recorded layout.
+fn any_binding(set: u32, binding: u32, kind: Kind) -> Option<(u8, u16)> {
+    match kind {
+        Kind::Texture => Some(((1 + set) as u8, (4 * binding) as u16)),
+        Kind::Uniform => Some(((5 + binding) as u8, 0)),
+        Kind::Push => Some((0, 0)),
+        Kind::Storage | Kind::UniformMemory => Some(((1 + set) as u8, (16 * binding) as u16)),
+        Kind::DynamicOffset => None,
+    }
+}
+
+/// Whether a module's entry point is a compute shader (OpEntryPoint's
+/// execution model 5).
+fn is_compute(w: &[u32]) -> bool {
+    let mut at = 5;
+    while at < w.len() {
+        let (n, op) = ((w[at] >> 16) as usize, w[at] & 0xffff);
+        if op == 15 {
+            return w[at + 1] == 5;
+        }
+        at += n.max(1);
+    }
+    false
+}
+
+/// Every module in `dir`: what each compiled to, or why not.
+fn run(dir: &Path) -> Vec<(String, Result<usize, String>)> {
+    let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "spv")).collect();
+    names.sort();
+    let mut out = Vec::new();
+    for p in names {
+        let b = std::fs::read(&p).unwrap();
+        let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let name = p.file_stem().unwrap().to_string_lossy().to_string();
+        let layout = std::fs::read_to_string(p.with_extension("layout")).ok().map(|s| parse(s.trim()));
+        let r = std::panic::catch_unwind(|| match &layout {
+            Some(l) => compile_specialized(&w, &bind_for(l, is_compute(&w)), &l.spec),
+            None => compile_specialized(&w, &any_binding, &[]),
+        });
+        out.push((name, match r {
+            Ok(Ok(c)) => Ok(c.code.len() / 4),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("PANIC".into()),
+        }));
+    }
+    out
+}
+
+fn report(results: &[(String, Result<usize, String>)]) -> usize {
+    let mut bad = 0;
+    for (name, r) in results {
+        match r {
+            Ok(n) => println!("ok    {name}: {n} instructions"),
+            Err(e) => { bad += 1; println!("FAIL  {name}: {e}") }
+        }
+    }
+    println!("{} compiled, {bad} did not", results.len() - bad);
+    bad
+}
+
+/// Modules of the corpus the compiler refuses, why, and why that is
+/// not a gap a program reaches here: each must fail with that reason (so
+/// a change that makes one compile, or fail differently, is seen).
+const REFUSED: &[(&str, &str, &str)] = &[
+    // DXVK's compute mip generator (dxvk_mipgen): DXVK only uses it with
+    // shaderFloat16 and shaderSubgroupUniformControlFlow, which the
+    // driver does not report.
+    ("dxvk-builtin-d3d11.dll_00645300_17192", "module-level opcode 39",
+     "DXVK's compute mipgen needs shaderFloat16, not reported"),
+    ("dxvk-builtin-dxgi.dll_004b7a00_17192", "module-level opcode 39",
+     "the same shader in dxgi.dll"),
+    // DXVK's presenter for a multisampled back buffer: images here have
+    // one sample (sampledImageColorSampleCounts is 1).
+    ("dxvk-builtin-d3d11.dll_00659880_4469", "a multisampled image",
+     "the presenter's multisampled variant; images have one sample here"),
+    ("dxvk-builtin-d3d11.dll_0065de60_4046", "a multisampled image",
+     "the same, the resolve variant"),
+];
+
+#[test]
+fn every_shader_in_the_corpus_compiles() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let results = run(&dir);
+    assert!(results.len() >= 30, "the corpus is {} modules", results.len());
+    report(&results);
+    for (name, r) in &results {
+        match (REFUSED.iter().find(|x| x.0 == name), r) {
+            (None, Err(e)) => panic!("{name} does not compile: {e}"),
+            (Some((_, why, _)), Err(e)) => assert!(e.contains(why), "{name} now fails differently: {e}"),
+            (Some(_), Ok(_)) => panic!("{name} compiles now - take it off REFUSED"),
+            (None, Ok(_)) => {}
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn every_shader_in_a_private_corpus_compiles() {
+    let Ok(dir) = std::env::var("SHADER_CORPUS") else { return };
+    let results = run(Path::new(&dir));
+    assert_eq!(report(&results), 0, "modules of {dir} that do not compile");
+}

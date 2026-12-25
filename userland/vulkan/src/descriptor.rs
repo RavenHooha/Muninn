@@ -8,8 +8,11 @@
 //! hardware's TEX takes. A uniform buffer's element is sixteen bytes -
 //! its card address, low and high, and its range - which the command
 //! buffer reads when the set is bound and binds as a constant buffer
-//! of its own. A storage buffer's element is the same sixteen bytes,
-//! which the shader reads itself. A storage image's element and a
+//! of its own - or, past the constant buffer slots a stage has, which
+//! the shader reads itself and loads the buffer by address. A storage
+//! buffer's element is the same sixteen bytes, which the shader reads
+//! itself. An inline uniform block is its bytes, in the set: the shader
+//! reads them from the set's constant buffer at the binding's offset. A storage image's element and a
 //! texel buffer's (uniform or storage) is one word, like a sampled
 //! image's: the index of the texture header the shader's surface
 //! instructions or TLD name - the view's storage header
@@ -46,9 +49,22 @@ impl Shape {
     }
 }
 
-/// Bytes one element of a kind takes in a set.
+/// Bytes one element of a kind takes in a set: an inline uniform
+/// block's "elements" are its bytes.
 fn element_bytes(kind: vk::DescriptorType) -> u32 {
-    if is_texture_word(kind) { 4 } else { 16 }
+    if kind == vk::DescriptorType::INLINE_UNIFORM_BLOCK {
+        1
+    } else if is_texture_word(kind) {
+        4
+    } else {
+        16
+    }
+}
+
+/// Where a binding of a kind starts: an element's own size, or 16 bytes
+/// for an inline uniform block, whose std140 members want vec4s on 16.
+fn element_align(kind: vk::DescriptorType) -> u32 {
+    if kind == vk::DescriptorType::INLINE_UNIFORM_BLOCK { 16 } else { element_bytes(kind) }
 }
 
 /// The kinds held as one word a shader reads to name a texture: a
@@ -111,7 +127,7 @@ pub unsafe extern "system" fn vkCreateDescriptorSetLayout(
     let mut at = 0u32;
     for b in given {
         let size = element_bytes(b.descriptor_type);
-        at = at.next_multiple_of(size);
+        at = at.next_multiple_of(element_align(b.descriptor_type));
         slots.push(Slot { binding: b.binding, kind: b.descriptor_type, count: b.descriptor_count, offset: at });
         at += size * b.descriptor_count;
     }
@@ -164,6 +180,17 @@ pub unsafe extern "system" fn vkCreateDescriptorPool(
     for i in 0..info.pool_size_count as usize {
         let s = unsafe { *info.p_pool_sizes.add(i) };
         bytes += s.descriptor_count as u64 * element_bytes(s.ty) as u64;
+        // Room for the padding a set's layout can put before its
+        // bindings: up to 12 bytes before each 16-byte buffer element's
+        // binding (at most one binding per descriptor), and up to 15
+        // before and after each inline block (four a set,
+        // maxDescriptorSetInlineUniformBlocks).
+        if element_bytes(s.ty) == 16 {
+            bytes += s.descriptor_count as u64 * 12;
+        }
+        if s.ty == vk::DescriptorType::INLINE_UNIFORM_BLOCK {
+            bytes += info.max_sets as u64 * 4 * 32;
+        }
     }
     let bytes = bytes.max(SET_ALIGN as u64);
     let Some(mem) = card_memory(bytes) else { return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY };
@@ -317,6 +344,19 @@ unsafe fn write_one(set: &DescriptorSet, slot: &Slot, element: u32, kind: vk::De
     unsafe { core::ptr::write_volatile(at as *mut u32, word) };
 }
 
+/// Bytes of an inline uniform block written, from byte `at` of the
+/// binding, as far as the binding goes.
+unsafe fn write_inline(set: &DescriptorSet, slot: &Slot, at: u32, data: *const u8, n: u32) {
+    if data.is_null() || at >= slot.count {
+        return;
+    }
+    let n = n.min(slot.count - at);
+    let to = set.cpu + slot.offset as u64 + at as u64;
+    for b in 0..n as usize {
+        unsafe { core::ptr::write_volatile((to + b as u64) as *mut u8, *data.add(b)) };
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkUpdateDescriptorSets(
     _d: vk::Device, writes: u32, w: *const vk::WriteDescriptorSet<'_>,
@@ -326,6 +366,22 @@ pub unsafe extern "system" fn vkUpdateDescriptorSets(
         let write = unsafe { &*w.add(i) };
         let Some(set) = (unsafe { object::<_, DescriptorSet>(write.dst_set) }) else { continue };
         let Some(slot) = set.shape.find(write.dst_binding).copied() else { continue };
+        // An inline uniform block: the bytes chained in, at the byte the
+        // array element names.
+        if write.descriptor_type == vk::DescriptorType::INLINE_UNIFORM_BLOCK {
+            let mut next = write.p_next as *const vk::BaseInStructure<'_>;
+            while !next.is_null() {
+                unsafe {
+                    if (*next).s_type == vk::StructureType::WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK {
+                        let b = &*(next as *const vk::WriteDescriptorSetInlineUniformBlock<'_>);
+                        let n = b.data_size.min(write.descriptor_count);
+                        write_inline(set, &slot, write.dst_array_element, b.p_data as *const u8, n);
+                    }
+                    next = (*next).p_next;
+                }
+            }
+            continue;
+        }
         for k in 0..write.descriptor_count as usize {
             let image = if write.p_image_info.is_null() { core::ptr::null() } else { unsafe { write.p_image_info.add(k) } };
             let buffer = if write.p_buffer_info.is_null() { core::ptr::null() } else { unsafe { write.p_buffer_info.add(k) } };
@@ -346,14 +402,16 @@ pub unsafe extern "system" fn vkUpdateDescriptorSets(
         let (Some(s), Some(d)) = (src.shape.find(copy.src_binding).copied(),
                                   dst.shape.find(copy.dst_binding).copied()) else { continue };
         let size = element_bytes(s.kind) as u64;
-        for k in 0..copy.descriptor_count as u64 {
-            let from = src.cpu + s.offset as u64 + (copy.src_array_element as u64 + k) * size;
-            let to = dst.cpu + d.offset as u64 + (copy.dst_array_element as u64 + k) * size;
-            for b in 0..size / 4 {
-                unsafe {
-                    let v = core::ptr::read_volatile((from as *const u32).add(b as usize));
-                    core::ptr::write_volatile((to as *mut u32).add(b as usize), v);
-                }
+        // Byte by byte: an inline block's elements are bytes.
+        let from = src.cpu + s.offset as u64 + copy.src_array_element as u64 * size;
+        let to = dst.cpu + d.offset as u64 + copy.dst_array_element as u64 * size;
+        let room = |slot: &Slot, element: u32| (slot.count.saturating_sub(element) as u64) * size;
+        let n = (copy.descriptor_count as u64 * size)
+            .min(room(&s, copy.src_array_element)).min(room(&d, copy.dst_array_element));
+        for b in 0..n {
+            unsafe {
+                let v = core::ptr::read_volatile((from + b) as *const u8);
+                core::ptr::write_volatile((to + b) as *mut u8, v);
             }
         }
     }
@@ -404,6 +462,12 @@ pub unsafe extern "system" fn vkUpdateDescriptorSetWithTemplate(
                                        unsafe { object::<_, UpdateTemplate>(t) }) else { return };
     for e in &template.entries {
         let Some(slot) = set.shape.find(e.dst_binding).copied() else { continue };
+        // An inline block's entry: its bytes, at the offset.
+        if e.descriptor_type == vk::DescriptorType::INLINE_UNIFORM_BLOCK {
+            let at = unsafe { (data as *const u8).add(e.offset) };
+            unsafe { write_inline(set, &slot, e.dst_array_element, at, e.descriptor_count) };
+            continue;
+        }
         for k in 0..e.descriptor_count as usize {
             let at = unsafe { (data as *const u8).add(e.offset + k * e.stride) };
             unsafe {

@@ -60,7 +60,7 @@ mod builtin {
 
 /// The largest power of two dividing both `a` (itself a power of two)
 /// and `b`: the alignment a run-time multiple of `b` keeps.
-fn align_with(a: u32, b: u32) -> u32 {
+pub(super) fn align_with(a: u32, b: u32) -> u32 {
     let x = a | b;
     x.isolate_lowest_one()
 }
@@ -159,6 +159,18 @@ impl Lower<'_> {
         self.m.decor.get(&t).is_some_and(|d| d.buffer_block)
     }
 
+    /// A uniform buffer read by address (Kind::UniformMemory): a
+    /// storage buffer's place, its descriptor where the layout says,
+    /// and its dynamic offset if it has one. None: not in the layout.
+    pub(super) fn uniform_memory(&self, set: u32, binding: u32, ty: Id) -> Option<Place> {
+        let (cb, desc) = (self.bind)(set, binding, Kind::UniformMemory)?;
+        let dynamic = (self.bind)(set, binding, Kind::DynamicOffset);
+        Some(Place::Mem {
+            space: Space::Buffer { cb, desc, index: None, dynamic },
+            offset: 0, dynoff: None, ty, mstride: 0, row_major: false, vstride: 4, align: BUFFER_ALIGN,
+        })
+    }
+
     fn buffer_at(&self, set: u32, binding: u32, index: Option<Val>, ty: Id) -> Result<Place, String> {
         let (cb, desc) = (self.bind)(set, binding, Kind::Storage).ok_or_else(|| {
             format!("storage buffer set {set} binding {binding} is not in the pipeline layout")
@@ -187,7 +199,7 @@ impl Lower<'_> {
 
     /// `stride * index` added to a place's offset: a constant into the
     /// constant part, a run-time index into the run-time part.
-    fn step(&mut self, idx: Val, stride: u32, offset: &mut u32, dynoff: &mut Option<V>, align: &mut u32) {
+    pub(super) fn step(&mut self, idx: Val, stride: u32, offset: &mut u32, dynoff: &mut Option<V>, align: &mut u32) {
         match idx {
             Val::Imm(i) => *offset = offset.wrapping_add(i.wrapping_mul(stride)),
             v => {

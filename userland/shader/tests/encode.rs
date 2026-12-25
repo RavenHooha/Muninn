@@ -291,3 +291,45 @@ fn suatom_add_signed_max_and_cas() {
                STRONG_GPU, (81, 3, PT), EVICT_NORMAL]),
     );
 }
+
+#[test]
+fn fsetp_with_the_absolute_value_of_its_first_source() {
+    // FSETP.EQ.AND P1, PT, |R4|, +INF, PT: encode_alu(0x00b, None, src0,
+    // src1, None) - form 4, the immediate in 63:32 - src0's abs at 73
+    // (set_alu_reg(24..32, 73, 72, ..)), set_pred_dst(81..84) P1,
+    // dst1 PT at 86:84, accumulate PT at 89:87, set op AND (0) at 75:74,
+    // the comparison at 79:76 (OrdEq 2).
+    assert_eq!(
+        op(Op::FSetP { dst: 1, a: Src::R(4), b: Src::Imm(0x7f80_0000), cmp: shader::encode::FCmp::OrdEq, abs: true }),
+        word(&[(0, 9, 0x00b), (9, 3, 4), (12, 3, PT), (24, 8, 4), (32, 32, 0x7f80_0000), (73, 1, 1),
+               (76, 4, 2), (81, 3, 1), (84, 3, PT), (87, 3, PT)]),
+    );
+}
+
+#[test]
+fn f2f_widens_either_half_and_f2fp_packs_two() {
+    // F2F.F32.F16 R2, R7.H1: encode_alu_base(0x104, dst, None, src, None,
+    // F16) - the source in 39:32 with its swizzle at 61:60 (F16 Yy = 1),
+    // dst size 76:75 = log2(4 bytes) = 2, src size 85:84 = log2(2) = 1,
+    // rounding 79:78 nearest even (0), ftz 80 clear.
+    assert_eq!(
+        op(Op::F2F16 { dst: 2, src: Src::R(7), high: true }),
+        word(&[(0, 9, 0x104), (9, 3, 1), (12, 3, PT), (16, 8, 2), (32, 8, 7), (60, 2, 1), (75, 2, 2), (84, 2, 1)]),
+    );
+    assert_eq!(
+        op(Op::F2F16 { dst: 2, src: Src::R(7), high: false }),
+        word(&[(0, 9, 0x104), (9, 3, 1), (12, 3, PT), (16, 8, 2), (32, 8, 7), (75, 2, 2), (84, 2, 1)]),
+    );
+    // F2FP.F16.F32.PACK_AB R3, R5, R6: encode_alu(0x03e, dst, src0, src1,
+    // ZERO) - src0 (the high half) 31:24, src1 39:32, RZ in 71:64, form 1;
+    // no .MERGE_C (78), no .H1 (72), rounding 80:79 nearest even.
+    assert_eq!(
+        op(Op::F2FP { dst: 3, a: Src::R(5), b: Src::R(6) }),
+        word(&[(0, 9, 0x03e), (9, 3, 1), (12, 3, PT), (16, 8, 3), (24, 8, 5), (32, 8, 6), (64, 8, 255)]),
+    );
+    // With the low half a constant: form 4, the immediate in 63:32.
+    assert_eq!(
+        op(Op::F2FP { dst: 3, a: Src::R(5), b: Src::Imm(0x3f80_0000) }),
+        word(&[(0, 9, 0x03e), (9, 3, 4), (12, 3, PT), (16, 8, 3), (24, 8, 5), (32, 32, 0x3f80_0000), (64, 8, 255)]),
+    );
+}

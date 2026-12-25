@@ -1653,9 +1653,11 @@ pub unsafe extern "system" fn vkCmdPushConstants2KHR(
 /// update-after-bind is refused for uniform buffers) - as constant
 /// buffers of their own, at the slots the layout gave them. Dynamic
 /// offsets are taken in order of set, binding and element: a uniform
-/// buffer's moves its constant buffer; a storage buffer's is a word of
-/// slot 0 the shader adds (draw::DYNAMIC_AT) - written into the stream
-/// for draws, kept for each dispatch's own copy. `compute`: the compute
+/// buffer's moves its constant buffer; every dynamic buffer's is also a
+/// word of slot 0 (draw::DYNAMIC_AT) that a shader reading the buffer by
+/// address adds - a storage buffer, or a uniform buffer with no
+/// constant buffer slot - written into the stream for draws, kept for
+/// each dispatch's own copy. `compute`: the compute
 /// binding point, which has bindings of its own.
 fn bind_sets(b: &mut CommandBuffer, layout: vk::PipelineLayout, first: u32, sets: &[vk::DescriptorSet],
              offsets: &[u32], compute: bool) {
@@ -1688,8 +1690,12 @@ fn bind_sets(b: &mut CommandBuffer, layout: vk::PipelineLayout, first: u32, sets
                     next_dynamic += 1;
                     if slot.kind == vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC {
                         taken.push((slot.binding * 0x1_0000 + e, o));
-                    } else if let Some(d) = layout.as_ref().and_then(|l| {
-                        l.dynamic_storage.iter().find(|d| d.set == n as u32 && d.binding == slot.binding)
+                    }
+                    // Every dynamic buffer's word, for a shader that
+                    // reads it by address: a storage buffer, or a
+                    // uniform buffer past the constant buffer slots.
+                    if let Some(d) = layout.as_ref().and_then(|l| {
+                        l.dynamic.iter().find(|d| d.set == n as u32 && d.binding == slot.binding)
                     }) {
                         if e < d.count && d.first + (e as usize) < draw::DYNAMIC_WORDS {
                             storage_words.push((d.first + e as usize, o));

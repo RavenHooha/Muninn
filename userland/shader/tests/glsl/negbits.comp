@@ -1,0 +1,30 @@
+#version 450
+// A float negated and then taken as an integer (floatBitsToUint of -x:
+// OpFNegate then OpBitcast - DXVK bitcasts between float and integer
+// everywhere): the sign flipped in the bits, then integer operations on
+// them. And a local array of 32 indexed at run time (DXBC's indexable
+// temporaries run that large), which must not hold 32 predicates at once.
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer B {
+    float x[8];
+    uint d[8];
+    uint bits[8];
+    uint quot[8];
+    int neg[8];
+    uint mixed[8];
+    int big[8];
+} b;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint u = floatBitsToUint(-b.x[i]);
+    b.bits[i] = u;
+    b.quot[i] = u / b.d[i];
+    b.neg[i] = -int(u);
+    b.mixed[i] = (u ^ 0x1u) + 3u;
+    int t[32];
+    for (int k = 0; k < 32; k++) {
+        t[k] = k * 3;
+    }
+    t[(b.d[i] * 5u) & 31u] = 1000;
+    b.big[i] = t[(b.d[i] * 5u) & 31u] + t[(b.d[i] + 7u) & 31u];
+}

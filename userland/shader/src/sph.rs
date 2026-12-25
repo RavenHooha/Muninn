@@ -169,6 +169,14 @@ impl Header {
         self.set(16, 1, stores as u32);
     }
 
+    /// A pixel shader that writes the depth (SPHV4T2_OMAP_DEPTH, bit
+    /// 609; NAK's set_omap_depth). Its value is the register after the
+    /// colour targets' and the sample mask's.
+    pub fn set_writes_depth(&mut self) {
+        assert!(self.stage == Stage::Fragment);
+        self.set(609, 1, 1);
+    }
+
     /// Colour components a pixel shader writes, four bits a target
     /// (OMAP_TARGET, bits 607:576).
     pub fn set_pixel_outputs(&mut self, mask: u32) {

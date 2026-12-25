@@ -93,7 +93,7 @@ fn dump(n: u32, module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     }
     let ub: Vec<alloc::string::String> = layout.buffers.iter()
         .map(|b| alloc::format!("{}.{}->{}+{}", b.set, b.binding, b.first, b.count)).collect();
-    let ds: Vec<alloc::string::String> = layout.dynamic_storage.iter()
+    let ds: Vec<alloc::string::String> = layout.dynamic.iter()
         .map(|b| alloc::format!("{}.{}->{}+{}", b.set, b.binding, b.first, b.count)).collect();
     let sp: Vec<alloc::string::String> = spec.iter().map(|(id, v)| alloc::format!("{id}={v:#x}")).collect();
     log!("vulkan: dump {n} layout:{sets} | uniform {} | dynamic {} | spec {}",
@@ -117,9 +117,14 @@ fn dump(n: u32, module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
 /// The constant buffers a QMD binds.
 pub const COMPUTE_SLOTS: usize = 8;
 
-/// The same, with what a compute shader's QMD needs. A compute shader's
-/// constant buffers are the QMD's eight: uniform buffers past slot 7
-/// are refused.
+/// The same, with what a compute shader's QMD needs. A uniform buffer
+/// is a constant buffer of its own while the stage has one to give it
+/// - slots 5 to 15 of a graphics stage, 5 to 7 of a grid (the QMD binds
+/// eight) - in the layout's order; one past those is read by address
+/// from its sixteen bytes in its set (Kind::UniformMemory), bounds
+/// checked against its range as a storage buffer is (NVK reads the
+/// uniform buffers it has no constant buffer for from memory the same
+/// way).
 fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], compute: bool)
                 -> Result<Made, vk::Result> {
     let bind = |set: u32, binding: u32, kind: shader::Kind| -> Option<(u8, u16)> {
@@ -137,22 +142,35 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
                     || slot.kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
                 (storage && set < 4).then_some(((1 + set) as u8, slot.offset as u16))
             }
-            // A dynamic storage buffer's offset: a word of slot 0, past
-            // the push constants, which binding the set writes.
+            // A uniform buffer's sixteen bytes, the same way, for one
+            // read by address.
+            shader::Kind::UniformMemory => {
+                let slot = layout.sets.get(set as usize)?.find(binding)?;
+                (is_uniform_buffer(slot.kind) && set < 4).then_some(((1 + set) as u8, slot.offset as u16))
+            }
+            // A dynamic buffer's offset (storage or uniform): a word of
+            // slot 0, past the push constants, which binding the set
+            // writes.
             shader::Kind::DynamicOffset => {
-                let d = layout.dynamic_storage.iter().find(|d| d.set == set && d.binding == binding)?;
+                let d = layout.dynamic.iter().find(|d| d.set == set && d.binding == binding)?;
                 Some((0, (draw::DYNAMIC_AT as usize + 4 * d.first) as u16))
             }
             shader::Kind::Uniform => {
+                // An inline uniform block: its bytes in its set's memory,
+                // the set's constant buffer, from the binding's offset.
+                if let Some(slot) = layout.sets.get(set as usize).and_then(|s| s.find(binding)) {
+                    if slot.kind == vk::DescriptorType::INLINE_UNIFORM_BLOCK {
+                        return (set < 4).then_some(((1 + set) as u8, slot.offset as u16));
+                    }
+                }
                 let b = layout.buffers.iter().find(|b| b.set == set && b.binding == binding)?;
-                let slot = draw::BUFFER_SLOT as usize + b.first;
-                // A grid has the QMD's eight constant buffers, no more.
-                if compute && slot >= COMPUTE_SLOTS {
-                    log!("vulkan: a compute shader's uniform buffer at constant buffer {slot} - \
-                          a dispatch binds {COMPUTE_SLOTS}");
+                // Every element in a constant buffer slot, or none: a
+                // grid has the QMD's eight, a graphics stage sixteen.
+                let slots = if compute { COMPUTE_SLOTS - draw::BUFFER_SLOT as usize } else { draw::BUFFERS };
+                if b.first + b.count as usize > slots {
                     return None;
                 }
-                Some((slot as u8, 0))
+                Some(((draw::BUFFER_SLOT as usize + b.first) as u8, 0))
             }
         }
     };
@@ -191,14 +209,18 @@ pub unsafe extern "system" fn vkDestroyShaderModule(_d: vk::Device, m: vk::Shade
 
 /// The sets' shapes, copied: a layout outlives nothing it was made of.
 /// And where each uniform buffer binding goes: the constant buffer
-/// slots, in order of set, binding and element.
+/// slots, in order of set, binding and element - as many as a stage
+/// has (`draw::BUFFERS`; a grid fewer), the rest read by address.
 pub struct PipelineLayout {
     pub sets: Vec<Shape>,
     pub buffers: Vec<UniformBinding>,
-    /// Dynamic storage buffers, in order of set, binding and element:
-    /// element `e` of one takes word `first + e` of the offsets in slot
-    /// 0 (draw::DYNAMIC_AT).
-    pub dynamic_storage: Vec<UniformBinding>,
+    /// Dynamic buffers, storage and uniform, in order of set, binding
+    /// and element: element `e` of one takes word `first + e` of the
+    /// offsets in slot 0 (draw::DYNAMIC_AT), which a shader that reads
+    /// the buffer by address adds to its address. (A uniform buffer in
+    /// a constant buffer slot has its offset applied where it is bound
+    /// instead, and does not read the word.)
+    pub dynamic: Vec<UniformBinding>,
 }
 
 /// A uniform buffer binding of a layout: its elements take buffer
@@ -229,7 +251,7 @@ pub unsafe extern "system" fn vkCreatePipelineLayout(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
     let mut buffers = Vec::new();
-    let mut dynamic_storage = Vec::new();
+    let mut dynamic = Vec::new();
     let mut next = 0usize;
     let mut next_dynamic = 0usize;
     for (s, shape) in sets.iter().enumerate() {
@@ -240,24 +262,24 @@ pub unsafe extern "system" fn vkCreatePipelineLayout(
                 });
                 next += slot.count as usize;
             }
-            if slot.kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC {
-                dynamic_storage.push(UniformBinding {
+            if slot.kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+                || slot.kind == vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+            {
+                dynamic.push(UniformBinding {
                     set: s as u32, binding: slot.binding, first: next_dynamic, count: slot.count,
                 });
                 next_dynamic += slot.count as usize;
             }
         }
     }
+    // The limits say 30 of each (maxDescriptorSet*BuffersDynamic): the
+    // words slot 0 holds for them.
     if next_dynamic > draw::DYNAMIC_WORDS {
-        log!("vulkan: a pipeline layout of {next_dynamic} dynamic storage buffers - {} are held here",
+        log!("vulkan: a pipeline layout of {next_dynamic} dynamic buffers - {} are held here",
              draw::DYNAMIC_WORDS);
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
-    if next > draw::BUFFERS {
-        log!("vulkan: a pipeline layout of {next} uniform buffers - {} are bound here", draw::BUFFERS);
-        return vk::Result::ERROR_INITIALIZATION_FAILED;
-    }
-    unsafe { *out = handle(PipelineLayout { sets, buffers, dynamic_storage }) };
+    unsafe { *out = handle(PipelineLayout { sets, buffers, dynamic }) };
     vk::Result::SUCCESS
 }
 
@@ -692,7 +714,7 @@ fn early_fragment_tests(spirv: &[u32]) -> bool {
 
 unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelineCreateInfo<'_>)
                      -> Result<Pipeline, vk::Result> {
-    let empty = PipelineLayout { sets: Vec::new(), buffers: Vec::new(), dynamic_storage: Vec::new() };
+    let empty = PipelineLayout { sets: Vec::new(), buffers: Vec::new(), dynamic: Vec::new() };
     let layout = match unsafe { object::<_, PipelineLayout>(info.layout) } {
         Some(l) => &*l,
         None => &empty,
@@ -860,7 +882,7 @@ unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipe
         log!("vulkan: a compute pipeline, and the kernel gave this channel no compute object");
         return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
     }
-    let empty = PipelineLayout { sets: Vec::new(), buffers: Vec::new(), dynamic_storage: Vec::new() };
+    let empty = PipelineLayout { sets: Vec::new(), buffers: Vec::new(), dynamic: Vec::new() };
     let layout = match unsafe { object::<_, PipelineLayout>(info.layout) } {
         Some(l) => &*l,
         None => &empty,

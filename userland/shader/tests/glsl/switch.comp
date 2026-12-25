@@ -1,0 +1,46 @@
+#version 450
+// A switch on a value read at run time (2026-12-24: "a switch on a value
+// that is not a constant" stopped three of Monsters & Memories' shaders),
+// with a fall-through, two cases on one block, a default in the middle,
+// a case that breaks out of the loop around it, and a boolean variable
+// written in one block and read in later ones.
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer B {
+    int x[16];
+    int o[16];
+    int f[16];
+} b;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    int x = b.x[i];
+    int acc = 0;
+    bool odd = (x & 1) != 0;
+    for (int k = 0; k < 3; k++) {
+        switch (x + k) {
+        case 0:
+            acc += 1;
+        case 1:            // falls in from case 0
+            acc += 10;
+            break;
+        case 2:
+        case 3:
+            acc += 100;
+            break;
+        default:
+            acc += 1000;
+            break;
+        case 7:
+            acc += 10000;
+            break;
+        case -5:
+            k = 100;       // leaves the loop
+            acc -= 1;
+            break;
+        }
+        if (odd) {
+            acc += 3;
+        }
+    }
+    b.o[i] = acc;
+    b.f[i] = odd ? 1 : 0;
+}
