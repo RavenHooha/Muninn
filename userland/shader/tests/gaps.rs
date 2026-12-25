@@ -295,3 +295,189 @@ fn division_by_a_value() {
                    "{sn} mod {sd}");
     }
 }
+
+static SWITCH: &[u8] = include_bytes!("glsl/switch.comp.spv");
+
+/// What tests/glsl/switch.comp computes, in Rust.
+fn switch_model(x: i32) -> (i32, i32) {
+    let mut acc = 0;
+    let odd = x & 1 != 0;
+    let mut k = 0;
+    while k < 3 {
+        match x + k {
+            0 => acc += 11,
+            1 => acc += 10,
+            2 | 3 => acc += 100,
+            7 => acc += 10000,
+            -5 => { k = 100; acc -= 1; }
+            _ => acc += 1000,
+        }
+        if odd {
+            acc += 3;
+        }
+        k += 1;
+    }
+    (acc, odd as i32)
+}
+
+#[test]
+fn a_switch_on_a_value_and_a_boolean_read_in_later_blocks() {
+    let c = compile_with(&words(SWITCH), &one_buffer).unwrap();
+    let ops = instructions(&c.code);
+    // One ISETP.EQ per case literal against the selector, each followed by
+    // a branch on it.
+    let isetp_eq = ops.iter().filter(|&&i| i & 0x1ff == 0x00c && (i >> 76) & 7 == 2).count();
+    assert!(isetp_eq >= 6, "{isetp_eq} ISETP.EQ for six case literals");
+    let xs: [i32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, -5, -6, -7, 100, -1, 8, -3, 9];
+    let mut init = vec![0u32; 48];
+    for (i, x) in xs.iter().enumerate() {
+        init[i] = *x as u32;
+    }
+    let got = run_one(&c.code, 16, &init);
+    for (i, &x) in xs.iter().enumerate() {
+        assert_eq!((got[16 + i] as i32, got[32 + i] as i32), switch_model(x), "x = {x}");
+    }
+}
+
+/// A SPIR-V module written word by word - for shapes glslang does not
+/// make from GLSL but DXVK does: booleans made in one block and used in
+/// later ones (glslang goes through variables), and a switch whose
+/// targets have phis.
+struct Spv {
+    w: Vec<u32>,
+    next: u32,
+}
+
+impl Spv {
+    fn new() -> Spv {
+        Spv { w: vec![0x0723_0203, 0x0001_0300, 0, 0, 0], next: 1 }
+    }
+    fn id(&mut self) -> u32 {
+        self.next += 1;
+        self.next - 1
+    }
+    fn op(&mut self, code: u32, args: &[u32]) {
+        self.w.push(((args.len() as u32 + 1) << 16) | code);
+        self.w.extend_from_slice(args);
+    }
+    /// `op` with a fresh result id after the result type: the id.
+    fn res(&mut self, code: u32, ty: u32, args: &[u32]) -> u32 {
+        let r = self.id();
+        let mut a = vec![ty, r];
+        a.extend_from_slice(args);
+        self.op(code, &a);
+        r
+    }
+    fn finish(mut self) -> Vec<u32> {
+        self.w[3] = self.next;
+        self.w
+    }
+}
+
+/// A compute shader of eight threads with booleans used blocks after the
+/// ones that made them - a comparison, a vector of two, a negation - and
+/// a switch whose three edges into its merge carry a phi.
+fn cross_block_module() -> Vec<u32> {
+    let mut m = Spv::new();
+    let (main, gid, buf, blk, arr) = (m.id(), m.id(), m.id(), m.id(), m.id());
+    m.op(17, &[1]); // Capability Shader
+    m.op(14, &[0, 1]); // MemoryModel Logical GLSL450
+    m.op(15, &[5, main, u32::from_le_bytes(*b"main"), 0, gid]); // EntryPoint GLCompute
+    m.op(16, &[main, 17, 8, 1, 1]); // LocalSize 8 1 1
+    m.op(71, &[gid, 11, 27]); // BuiltIn LocalInvocationId
+    m.op(71, &[arr, 6, 4]); // ArrayStride 4
+    m.op(72, &[blk, 0, 35, 0]); // member 0 at 0
+    m.op(72, &[blk, 1, 35, 32]); // member 1 at 32
+    m.op(71, &[blk, 2]); // Block
+    m.op(71, &[buf, 34, 0]); // DescriptorSet 0
+    m.op(71, &[buf, 33, 0]); // Binding 0
+    let void = m.id();
+    m.op(19, &[void]);
+    let fnty = m.id();
+    m.op(33, &[fnty, void]);
+    let int = m.id();
+    m.op(21, &[int, 32, 1]);
+    let uint = m.id();
+    m.op(21, &[uint, 32, 0]);
+    let bool_ = m.id();
+    m.op(20, &[bool_]);
+    let bvec2 = m.id();
+    m.op(23, &[bvec2, bool_, 2]);
+    let v3 = m.id();
+    m.op(23, &[v3, uint, 3]);
+    let pin = m.id();
+    m.op(32, &[pin, 1, v3]);
+    m.op(59, &[pin, gid, 1]);
+    let c8 = m.res(43, uint, &[8]);
+    m.op(28, &[arr, int, c8]);
+    m.op(30, &[blk, arr, arr]);
+    let psb = m.id();
+    m.op(32, &[psb, 12, blk]);
+    m.op(59, &[psb, buf, 12]);
+    let pint = m.id();
+    m.op(32, &[pint, 12, int]);
+    let k = |m: &mut Spv, v: i32| m.res(43, int, &[v as u32]);
+    let (i0, i1, i2, i7, i10, i100, i1000, i100000) =
+        (k(&mut m, 0), k(&mut m, 1), k(&mut m, 2), k(&mut m, 7), k(&mut m, 10), k(&mut m, 100), k(&mut m, 1000), k(&mut m, 100000));
+    m.op(54, &[void, main, 0, fnty]);
+    let (entry, t1, m1, t2, m2, c1, c2, m3) = (m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id(), m.id());
+    m.op(248, &[entry]);
+    let g = m.res(61, v3, &[gid]);
+    let i = m.res(81, uint, &[g, 0]);
+    let px = m.res(65, pint, &[buf, i0, i]);
+    let x = m.res(61, int, &[px]);
+    let big = m.res(173, bool_, &[x, i10]); // SGreaterThan
+    let neg = m.res(177, bool_, &[x, i0]); // SLessThan
+    let bv = m.res(80, bvec2, &[neg, big]);
+    m.op(247, &[m1, 0]);
+    m.op(250, &[big, t1, m1]);
+    m.op(248, &[t1]);
+    m.op(249, &[m1]);
+    m.op(248, &[m1]);
+    let a1 = m.res(245, int, &[i100, t1, i0, entry]);
+    let nneg = m.res(168, bool_, &[neg]); // LogicalNot of the entry's boolean
+    let e1 = m.res(81, bool_, &[bv, 1]); // the vector's second component: big
+    let s1 = m.res(169, int, &[e1, i7, i0]);
+    let a2 = m.res(128, int, &[a1, s1]);
+    m.op(247, &[m2, 0]);
+    m.op(250, &[nneg, t2, m2]);
+    m.op(248, &[t2]);
+    let a3 = m.res(128, int, &[a2, i1000]);
+    m.op(249, &[m2]);
+    m.op(248, &[m2]);
+    let a4 = m.res(245, int, &[a3, t2, a2, m1]);
+    m.op(247, &[m3, 0]);
+    m.op(251, &[x, m3, 1, c1, 2, c2]); // Switch x: default m3, 1 c1, 2 c2
+    m.op(248, &[c1]);
+    m.op(249, &[m3]);
+    m.op(248, &[c2]);
+    m.op(249, &[m3]);
+    m.op(248, &[m3]);
+    let a5 = m.res(245, int, &[i1, c1, i10, c2, a4, m2]);
+    let s2 = m.res(169, int, &[big, i100000, i0]); // big, three blocks on
+    let a6 = m.res(128, int, &[a5, s2]);
+    let po = m.res(65, pint, &[buf, i1, i]);
+    m.op(62, &[po, a6]);
+    let _ = i2;
+    m.op(253, &[]);
+    m.op(56, &[]);
+    m.finish()
+}
+
+#[test]
+fn booleans_used_in_later_blocks_and_a_switch_with_phis() {
+    let c = compile_with(&cross_block_module(), &one_buffer).unwrap();
+    let xs: [i32; 8] = [-3, 0, 1, 2, 11, 12, 5, -100];
+    let mut init = vec![0u32; 16];
+    for (i, x) in xs.iter().enumerate() {
+        init[i] = *x as u32;
+    }
+    let got = run_one(&c.code, 8, &init);
+    for (i, &x) in xs.iter().enumerate() {
+        let (big, neg) = (x > 10, x < 0);
+        let a2 = if big { 107 } else { 0 };
+        let a4 = if !neg { a2 + 1000 } else { a2 };
+        let a5 = match x { 1 => 1, 2 => 10, _ => a4 };
+        assert_eq!(got[8 + i] as i32, a5 + if big { 100000 } else { 0 }, "x = {x}");
+    }
+}

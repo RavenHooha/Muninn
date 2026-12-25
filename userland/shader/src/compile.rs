@@ -458,6 +458,11 @@ struct Lower<'a> {
     /// Boolean phis: each held as a register, 1 or 0, which each edge
     /// in copies and the phi's block turns back into a predicate.
     bool_phis: BTreeMap<Id, V>,
+    /// Booleans used in a block other than the one that made them: each
+    /// component as a register holding 1 or 0 (a SEL where it was made),
+    /// or the constant it is; a block that reads one turns it back into
+    /// a predicate of its own (ISETP.NE), as a boolean phi is.
+    bool_regs: BTreeMap<Id, Vec<Val>>,
     /// How many reconvergence barriers the constructs around the code
     /// being lowered hold: a callee inlined inside them numbers its own
     /// from here. And a count that numbers every block lowered, so a
@@ -2149,14 +2154,25 @@ impl Lower<'_> {
                         self.parts.insert(w[2], (Word { cb, offset, index }, dim));
                         return Ok(());
                     }
-                    // A boolean local, read back in the block that stored it.
+                    // A boolean local: in the block that stored it, what was
+                    // stored; elsewhere its registers (1 or 0, written by
+                    // every store) read back into predicates of this block.
                     if let Place::Local(var) = p {
                         if let Some((c, b)) = self.bool_locals.get(&var).cloned() {
-                            if b != self.block {
-                                return Err("a boolean variable read outside the block that wrote it is not compiled yet".into());
-                            }
                             self.types.insert(w[2], w[1]);
-                            self.set_conds(w[2], c);
+                            if b == self.block {
+                                self.set_conds(w[2], c);
+                                return Ok(());
+                            }
+                            let xs = self.local_vars.get(&var).cloned()
+                                .ok_or("a boolean variable read outside the block that wrote it, not carried")?;
+                            let mut out = Vec::new();
+                            for x in xs {
+                                let d = self.value();
+                                self.ir.push(Ir::Mov { dst: d, src: Val::V(x) });
+                                out.push(Cond::Pred(self.reload_pred(d), false));
+                            }
+                            self.set_conds(w[2], out);
                             return Ok(());
                         }
                     }
@@ -2197,11 +2213,63 @@ impl Lower<'_> {
                             return Err("a boolean stored other than to a whole local is not compiled yet".into());
                         };
                         let c = self.conds(w[2])?;
+                        // With control flow, also as registers holding 1 or
+                        // 0, for a load in another block; the copies go if
+                        // nothing loads them there.
+                        if self.has_cf {
+                            if !self.local_vars.contains_key(&var) {
+                                let xs: Vec<V> = (0..c.len()).map(|_| self.value()).collect();
+                                self.local_vars.insert(var, xs);
+                            }
+                            let xs = self.local_vars[&var].clone();
+                            if xs.len() != c.len() {
+                                return Err("a boolean local stored at two sizes".into());
+                            }
+                            let mut moves = Vec::new();
+                            for (x, k) in xs.iter().zip(c.iter()) {
+                                let v = match *k {
+                                    Cond::Known(t) => Val::Imm(t as u32),
+                                    Cond::Pred(p, n) => self.select(p, n, Val::Imm(1), Val::Imm(0)),
+                                };
+                                moves.push((*x, v));
+                            }
+                            self.ir.push(Ir::Copy { moves });
+                        }
                         self.bool_locals.insert(var, (c, self.block));
                         return Ok(());
                     }
                     let v = self.get(w[2])?;
                     self.store(p, v)?;
+                }
+                // Vectors of booleans are put together, taken apart and
+                // shuffled component by component as their conditions.
+                op::COMPOSITE_CONSTRUCT | op::COMPOSITE_EXTRACT | op::VECTOR_SHUFFLE if self.is_bool_type(w[1]) => {
+                    let out = match inst.opcode {
+                        op::COMPOSITE_CONSTRUCT => {
+                            let mut out = Vec::new();
+                            for part in &w[3..] {
+                                out.extend(self.conds(*part)?);
+                            }
+                            out
+                        }
+                        op::COMPOSITE_EXTRACT => {
+                            let c = self.conds(w[3])?;
+                            if w.len() != 5 {
+                                return Err("an extract from a boolean composite other than a vector's component".into());
+                            }
+                            vec![*c.get(w[4] as usize).ok_or("an extract past a boolean vector's end")?]
+                        }
+                        _ => {
+                            let (a, b) = (self.conds(w[3])?, self.conds(w[4])?);
+                            let mut out = Vec::new();
+                            for sel in &w[5..] {
+                                let k = *sel as usize;
+                                out.push(if k < a.len() { a[k] } else { *b.get(k - a.len()).ok_or("a shuffle past the end")? });
+                            }
+                            out
+                        }
+                    };
+                    self.set_conds(w[2], out);
                 }
                 op::COMPOSITE_CONSTRUCT => {
                     let mut out = Vec::new();
@@ -3056,6 +3124,29 @@ impl Lower<'_> {
                 *into.entry(s).or_insert(0) += 1;
             }
         }
+        // Ids made in one block and named in another: a boolean among
+        // them is carried across as a register (`carry_bool`). Every word
+        // of the other blocks is looked at, operands or not - a literal
+        // that happens to equal an id costs a SEL nothing reads, which
+        // goes with the dead code.
+        let mut made_in: BTreeMap<Id, usize> = BTreeMap::new();
+        for (i, (_, insts)) in blocks.iter().enumerate() {
+            for x in insts {
+                if let Some(id) = result_id(x) {
+                    made_in.insert(id, i);
+                }
+            }
+        }
+        let mut escaping: BTreeSet<Id> = BTreeSet::new();
+        for (j, (_, insts)) in blocks.iter().enumerate() {
+            for x in insts {
+                for w in x.words.iter().skip(1) {
+                    if made_in.get(w).is_some_and(|i| *i != j) {
+                        escaping.insert(*w);
+                    }
+                }
+            }
+        }
         // Every phi's value made before anything is lowered: a block can
         // write a phi of a block lowered after it. A boolean phi is a
         // register holding 1 or 0.
@@ -3196,6 +3287,9 @@ impl Lower<'_> {
             for x in &insts[..insts.len() - 1] {
                 if !matches!(x.opcode, op::PHI | op::LOOP_MERGE | op::SELECTION_MERGE) {
                     self.inst(x)?;
+                    if let Some(id) = result_id(x).filter(|id| escaping.contains(id)) {
+                        self.carry_bool(id);
+                    }
                 }
             }
             let t = insts.last().unwrap();
@@ -3205,6 +3299,7 @@ impl Lower<'_> {
             // predicate.
             let mut to = None;
             let mut on = None;
+            let mut on_value: Option<V> = None;
             match t.opcode {
                 op::RETURN | op::RETURN_VALUE | op::UNREACHABLE => {}
                 op::BRANCH => to = Some(t.words[1]),
@@ -3220,11 +3315,22 @@ impl Lower<'_> {
                     if width != Some(32) {
                         return Err("a switch on a selector that is not a 32-bit integer is not compiled yet".into());
                     }
-                    let Some(Val::Imm(k)) = self.get(w[1]).ok().filter(|v| v.len() == 1).map(|v| v[0]) else {
-                        return Err("a switch on a value that is not a constant is not compiled yet".into());
-                    };
-                    let case = w[3..].chunks(2).find(|c| c.len() == 2 && c[0] == k).map(|c| c[1]);
-                    to = Some(case.unwrap_or(w[2]));
+                    match self.get(w[1])?.as_slice() {
+                        [Val::Imm(k)] => {
+                            let case = w[3..].chunks(2).find(|c| c.len() == 2 && c[0] == *k).map(|c| c[1]);
+                            to = Some(case.unwrap_or(w[2]));
+                        }
+                        // On a value known only at run time: every target
+                        // reachable, lowered below.
+                        [v] => {
+                            let v = *v;
+                            on_value = Some(self.int_reg(v));
+                            for s in succ(i) {
+                                reachable[pos[&s]] = true;
+                            }
+                        }
+                        _ => return Err("a switch on a selector of more than one word".into()),
+                    }
                 }
                 _ => {
                     let (tt, ff) = (t.words[2], t.words[3]);
@@ -3293,6 +3399,62 @@ impl Lower<'_> {
                 let l = target(i, to);
                 if next != Some(l) {
                     self.ir.push(Ir::Bra { to: l, cond: None });
+                }
+            }
+            // A switch on a run-time value: lowered to a compare and a
+            // conditional branch per case, then the default - NIR turns a
+            // switch into an if-ladder for NAK; one ladder is the same
+            // control flow. The threads go their several ways and meet at
+            // the merge, which gets a barrier by the same rule as an if's
+            // (NAK's block_is_merge). An edge into a target with phis
+            // takes its copies on a path of its own.
+            if let Some(sel) = on_value {
+                diverged = true;
+                let w = t.words.clone();
+                if let Some(m) = merge_of(i, op::SELECTION_MERGE) {
+                    if into.get(&m).copied().unwrap_or(0) > 1 && contained(i, m) {
+                        let bar = base as usize + stack.len();
+                        if bar >= 16 {
+                            return Err("control flow nested deeper than sixteen".into());
+                        }
+                        let bar = bar as u8;
+                        let after_sync = self.label();
+                        self.ir.push(Ir::BClear { bar });
+                        self.ir.push(Ir::BSsy { bar, to: after_sync });
+                        stack.push((m, bar, after_sync));
+                    }
+                }
+                // Each distinct target once: its label, or a path of its own
+                // that makes its edge's copies first.
+                let mut targets: Vec<(Id, u32, Vec<(V, Val)>)> = Vec::new();
+                for tgt in core::iter::once(w[2]).chain(w[3..].chunks(2).filter(|c| c.len() == 2).map(|c| c[1])) {
+                    if targets.iter().any(|t| t.0 == tgt) {
+                        continue;
+                    }
+                    let moves = self.edge(label, tgt, &blocks[pos[&tgt]].1)?;
+                    let l = if moves.is_empty() { target(i, tgt) } else { self.label() };
+                    targets.push((tgt, l, moves));
+                }
+                let label_of = |t: Id| targets.iter().find(|x| x.0 == t).map(|x| x.1).expect("a switch target");
+                for c in w[3..].chunks(2).filter(|c| c.len() == 2) {
+                    let p = self.value();
+                    self.preds.insert(p);
+                    self.ir.push(Ir::SetP { dst: p, a: Val::V(sel), b: Val::Imm(c[0]), cmp: Cmp::I(ICmp::Eq, false) });
+                    self.ir.push(Ir::Bra { to: label_of(c[1]), cond: Some((p, false)) });
+                }
+                // The default, then the copying paths.
+                let splits = targets.iter().any(|t| !t.2.is_empty());
+                let d = label_of(w[2]);
+                if splits || next != Some(d) {
+                    self.ir.push(Ir::Bra { to: d, cond: None });
+                }
+                for (tgt, l, moves) in targets {
+                    if moves.is_empty() {
+                        continue;
+                    }
+                    self.ir.push(Ir::Label(l));
+                    self.ir.push(Ir::Copy { moves });
+                    self.ir.push(Ir::Bra { to: target(i, tgt), cond: None });
                 }
             }
             if let Some((p, pn)) = on {
@@ -3371,20 +3533,67 @@ impl Lower<'_> {
         self.next_label
     }
 
-    /// The predicate holding a SPIR-V boolean, in the block that made
-    /// it, and whether the boolean is its negation.
-    fn pred(&self, id: Id) -> Result<(V, bool), String> {
+    /// The predicate holding a SPIR-V boolean, and whether the boolean
+    /// is its negation: the predicate that made it, in its own block;
+    /// elsewhere, one made here from the register that carries it across
+    /// blocks (`bool_regs`, or a boolean phi's), kept for the rest of
+    /// this block.
+    fn pred(&mut self, id: Id) -> Result<(V, bool), String> {
         let (p, n, b) = *self.bools.get(&id).ok_or("a condition that is not a comparison")?;
-        if b != self.block {
-            return Err("a boolean used outside the block that made it is not compiled yet".into());
+        if b == self.block {
+            return Ok((p, n));
         }
-        Ok((p, n))
+        let r = match self.bool_regs.get(&id).map(|v| v.as_slice()) {
+            Some([Val::V(r)]) => *r,
+            _ => match self.bool_phis.get(&id) {
+                Some(r) => *r,
+                None => return Err("a boolean used outside the block that made it, not carried".into()),
+            },
+        };
+        let q = self.reload_pred(r);
+        self.set_bool(id, (q, false, self.block));
+        Ok((q, false))
+    }
+
+    /// A predicate of this block from a register holding 1 or 0.
+    fn reload_pred(&mut self, r: V) -> V {
+        let q = self.value();
+        self.preds.insert(q);
+        self.ir.push(Ir::SetP { dst: q, a: Val::V(r), b: Val::Imm(0), cmp: Cmp::I(ICmp::Ne, false) });
+        q
+    }
+
+    /// A boolean (or vector of them) carried into later blocks: each
+    /// component SEL'd to 1 or 0 here, in the block that made it, where
+    /// its predicate is good.
+    fn carry_bool(&mut self, id: Id) {
+        let conds = if let Some((p, n, b)) = self.bools.get(&id).copied() {
+            if b != self.block {
+                return;
+            }
+            vec![Cond::Pred(p, n)]
+        } else if let Some((c, b)) = self.bvecs.get(&id).cloned() {
+            if b != self.block {
+                return;
+            }
+            c
+        } else {
+            return;
+        };
+        let mut regs = Vec::new();
+        for c in conds {
+            regs.push(match c {
+                Cond::Known(k) => Val::Imm(k as u32),
+                Cond::Pred(p, n) => self.select(p, n, Val::Imm(1), Val::Imm(0)),
+            });
+        }
+        self.bool_regs.insert(id, regs);
     }
 
     /// A SPIR-V boolean as a condition: a predicate, or a value the
     /// compiler knows. Anything else - a boolean loaded from a variable,
     /// say - is refused.
-    fn cond(&self, id: Id) -> Result<Cond, String> {
+    fn cond(&mut self, id: Id) -> Result<Cond, String> {
         if self.bools.contains_key(&id) {
             let (p, n) = self.pred(id)?;
             return Ok(Cond::Pred(p, n));
@@ -3428,15 +3637,29 @@ impl Lower<'_> {
         self.textures.remove(&id);
         self.parts.remove(&id);
         self.bool_phis.remove(&id);
+        self.bool_regs.remove(&id);
     }
 
-    /// A SPIR-V boolean or vector of them, component by component.
-    fn conds(&self, id: Id) -> Result<Vec<Cond>, String> {
-        if let Some((c, b)) = self.bvecs.get(&id) {
-            if *b != self.block {
-                return Err("a boolean used outside the block that made it is not compiled yet".into());
+    /// A SPIR-V boolean or vector of them, component by component - in
+    /// another block than the one that made it, remade from its carried
+    /// registers.
+    fn conds(&mut self, id: Id) -> Result<Vec<Cond>, String> {
+        if let Some((c, b)) = self.bvecs.get(&id).cloned() {
+            if b == self.block {
+                return Ok(c);
             }
-            return Ok(c.clone());
+            let regs = self.bool_regs.get(&id).cloned()
+                .ok_or("a boolean vector used outside the block that made it, not carried")?;
+            let mut out = Vec::new();
+            for r in regs {
+                out.push(match r {
+                    Val::V(r) => Cond::Pred(self.reload_pred(r), false),
+                    Val::Imm(k) => Cond::Known(k != 0),
+                    Val::N(_) => unreachable!(),
+                });
+            }
+            self.set_bvec(id, (out.clone(), self.block));
+            return Ok(out);
         }
         if self.bools.contains_key(&id) {
             return Ok(vec![self.cond(id)?]);
@@ -3609,6 +3832,7 @@ impl Lower<'_> {
             }
         }
         let mut args = w[4..].iter();
+        let cf = body.iter().filter(|x| x.opcode == op::LABEL).count() > 1;
         for x in &body {
             match x.opcode {
                 op::FUNCTION_PARAMETER => {
@@ -3619,6 +3843,14 @@ impl Lower<'_> {
                     } else {
                         self.alias(x.words[2], a)?;
                         self.types.insert(x.words[2], x.words[1]);
+                        // A boolean into a callee with blocks of its own:
+                        // carried as registers, as across any blocks.
+                        if cf {
+                            match self.bool_regs.get(&a).cloned() {
+                                Some(r) => { self.bool_regs.insert(x.words[2], r); }
+                                None => self.carry_bool(x.words[2]),
+                            }
+                        }
                     }
                 }
                 // Each call's variables start unwritten: what an earlier
@@ -5999,7 +6231,7 @@ fn lower_new<'a>(m: &'a Module, bind: Bindings<'a>, stage: Stage, emit_keys: Vec
         types: BTreeMap::new(), has_cf: false, block: 0, preds: BTreeSet::new(),
         bools: BTreeMap::new(), out_vars: BTreeMap::new(), local_vars: BTreeMap::new(),
         kills: false, next_label: 0x8000_0000, calls: 0,
-        bvecs: BTreeMap::new(), bool_locals: BTreeMap::new(), bool_phis: BTreeMap::new(), local_known: BTreeMap::new(),
+        bvecs: BTreeMap::new(), bool_locals: BTreeMap::new(), bool_phis: BTreeMap::new(), bool_regs: BTreeMap::new(), local_known: BTreeMap::new(),
         depth: 0, blocks_lowered: 0,
         shared: BTreeMap::new(), shared_bytes: 0, barrier: false,
         stored: BTreeSet::new(), gs_handle: 0, gs_vbase: 0, emit_keys,
