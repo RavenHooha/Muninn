@@ -52,7 +52,8 @@ use ash::vk;
 use core::ffi::c_void;
 use alloc::boxed::Box;
 use core::sync::atomic::Ordering::Relaxed;
-use nvpush::depth::{self as zdepth, Side, Targets, Zeta};
+use nvpush::blend::MAX_TARGETS;
+use nvpush::depth::{self as zdepth, Color, Side, Targets, Zeta};
 use nvpush::image::Dim;
 use nvpush::gpfifo::{draw, ClearTarget};
 use nvpush::report;
@@ -133,8 +134,8 @@ pub struct CommandBuffer {
     index: Option<(u64, u32, u32)>,
     viewport: Option<vk::Viewport>,
     scissor: Option<vk::Rect2D>,
-    /// Dynamic rasterisation state. The blend constants are kept as
-    /// recorded; with no blending yet, nothing a draw does reads them.
+    /// Dynamic rasterisation state, and the blend constant a pipeline
+    /// that leaves it dynamic draws with.
     cull: (vk::CullModeFlags, vk::FrontFace),
     blend_constants: [f32; 4],
     /// The depth and stencil state the vkCmdSet* calls set: what a
@@ -171,13 +172,18 @@ pub struct CommandBuffer {
 /// What a pass renders into.
 #[derive(Clone, Copy)]
 struct Pass {
-    /// The colour attachment, and whether it is drawn through its tiled
-    /// shadow (a linear image with a depth image beside it).
-    color: Option<Attach>,
-    shadowed: bool,
-    /// Whether the shadow is copied back when the pass ends: the colour
-    /// attachment's store op is STORE.
-    store: bool,
+    /// The colour attachments, by index (VkRenderingInfo's), None where
+    /// the slot names no view or one the colour target cannot draw.
+    colors: [Option<Attach>; MAX_TARGETS],
+    /// colorAttachmentCount: the colour targets bound (SET_CT_SELECT),
+    /// at least one - a pass with none binds one unused target.
+    count: u32,
+    /// Bit i: attachment i is drawn through its tiled shadow (a linear
+    /// image in a pass that cannot be all pitch-linear), and copied back
+    /// when the pass ends if bit i of `store` is set (its store op
+    /// stores).
+    shadowed: u8,
+    store: u8,
     /// The depth or stencil attachment, and which of the two aspects
     /// are attached.
     depth: Option<Attach>,
@@ -445,44 +451,26 @@ fn zeta_of(image: &Image, level: u32, layer: u32) -> Option<Zeta> {
     })
 }
 
-/// The colour target a pass with no colour attachment binds: NVK's
-/// unused target - width 64, height 0, format DISABLED, block-linear.
-const NO_COLOUR: (ClearTarget, u32, u32) = (ClearTarget { va: 0, pitch: 64, height: 0 }, 0, 0);
-
-/// What a pass's draws and clears bind - its colour target (the view's
-/// level and layer, a linear image's shadow when it is drawn beside
-/// depth, or none) and its zeta target - and the size they share.
+/// What a pass's draws and clears bind - each colour target (the
+/// view's level and layer, a linear image's tiled shadow when the pass
+/// cannot be all pitch-linear, or NVK's unused target) and the zeta
+/// target - and the size they share.
+#[inline(never)]
 fn pass_targets(pass: &Pass) -> Option<(Targets, u32, u32)> {
     let mut size = (u32::MAX, u32::MAX);
-    // The colour target's layers: from the view's first layer, the
-    // pass's count of them at the image's layer stride - or a 3D level's
-    // slices from the view's first, the third dimension its depth - as
-    // NVK's begin rendering binds them (THIRD_DIMENSION the layer count,
-    // ARRAY_PITCH the array stride, LAYER 0). A linear image, or one
-    // drawn through its shadow, is one surface.
-    let mut third = (1, 0);
-    let (color, format, memory) = match pass.color {
-        Some(a) => {
-            let image = a.image();
-            let (surface, format, memory, w, h) = color_target(image, a.format, a.level, a.layer)?;
-            size = (w, h);
-            match (pass.shadowed, image.shadow) {
-                (true, Some(s)) => (ClearTarget { va: s.gpu, pitch: s.layout.row_stride / image.info.el.bytes,
-                                                  height: image.height() },
-                                    format, zdepth::block_linear_memory(&s.layout)),
-                (true, None) => return None,
-                _ if image.layout.linear => (surface, format, memory),
-                _ => {
-                    let l = &image.layout;
-                    third = (pass.layers, l.array_stride as u32);
-                    let memory = if l.dim == Dim::Three { memory | TARGET_3D } else { memory };
-                    (surface, format, memory)
-                }
+    let mut targets = Targets::new(ClearTarget { va: 0, pitch: 64, height: 0 }, 0, 0, None);
+    targets.count = pass.count.clamp(1, MAX_TARGETS as u32);
+    for i in 0..targets.count as usize {
+        targets.colors[i] = match pass.colors[i] {
+            Some(a) => {
+                let (color, w, h) = color_of(&a, pass.shadowed & (1 << i) != 0, pass.layers)?;
+                size = (size.0.min(w), size.1.min(h));
+                color
             }
-        }
-        None => NO_COLOUR,
-    };
-    let zeta = match pass.depth {
+            None => Color::none(pass.layers),
+        };
+    }
+    targets.zeta = match pass.depth {
         Some(a) => {
             let (w, h, _) = a.image().layout.level_extent(a.level);
             size = (size.0.min(w), size.1.min(h));
@@ -490,8 +478,34 @@ fn pass_targets(pass: &Pass) -> Option<(Targets, u32, u32)> {
         }
         None => None,
     };
-    let targets = Targets { third: third.0, array_pitch: third.1, ..Targets::new(color, format, memory, zeta) };
+    if size.0 == u32::MAX {
+        return None;
+    }
     Some((targets, size.0, size.1))
+}
+
+/// One colour attachment as a colour target, and its size. Its layers:
+/// from the view's first layer, the pass's count of them at the image's
+/// layer stride - or a 3D level's slices from the view's first, the third
+/// dimension its depth - as NVK's begin rendering binds them
+/// (THIRD_DIMENSION the layer count, ARRAY_PITCH the array stride, LAYER
+/// 0). A linear image, or one drawn through its shadow, is one surface.
+fn color_of(a: &Attach, shadowed: bool, layers: u32) -> Option<(Color, u32, u32)> {
+    let image = a.image();
+    let (surface, format, memory, w, h) = color_target(image, a.format, a.level, a.layer)?;
+    let color = match (shadowed, image.shadow) {
+        (true, Some(s)) => Color::new(ClearTarget { va: s.gpu, pitch: s.layout.row_stride / image.info.el.bytes,
+                                                    height: image.height() },
+                                      format, zdepth::block_linear_memory(&s.layout)),
+        (true, None) => return None,
+        _ if image.layout.linear => Color::new(surface, format, memory),
+        _ => {
+            let l = &image.layout;
+            let memory = if l.dim == Dim::Three { memory | TARGET_3D } else { memory };
+            Color { third: layers, array_pitch: l.array_stride as u32, ..Color::new(surface, format, memory) }
+        }
+    };
+    Some((color, w, h))
 }
 
 /// A rectangle, inside a surface `width` x `height`: x, y, width, height.
@@ -572,40 +586,57 @@ unsafe fn attached(a: Option<&vk::RenderingAttachmentInfo<'_>>) -> Option<(Attac
           a.load_op))
 }
 
-/// Rendering begins. The first colour attachment and the depth and
-/// stencil attachments are the targets, each at its view's level and
-/// layer; a CLEAR load clears its attachment's part of the render area.
-/// LOAD, DONT_CARE and NONE load nothing - the target is the memory the
-/// draws write - except that a linear colour image drawn through its
-/// shadow is copied into it for LOAD and NONE (NONE keeps what is there,
-/// which is the image's). Every colour store op but DONT_CARE and NONE
-/// stores; through a shadow, that is the copy back.
+/// Rendering begins. Each colour attachment (up to eight) and the depth
+/// and stencil attachments are the targets, each at its view's level and
+/// layer; a CLEAR load clears its attachment's part of the render area,
+/// one CLEAR_SURFACE per colour attachment naming it (MRT_SELECT), as
+/// NVK's begin rendering clears them. LOAD, DONT_CARE and NONE load
+/// nothing - the target is the memory the draws write - except that a
+/// linear colour image drawn through its shadow is copied into it for
+/// LOAD and NONE (NONE keeps what is there, which is the image's). Every
+/// colour store op but DONT_CARE and NONE stores; through a shadow, that
+/// is the copy back.
+///
+/// A pass is pitch-linear when it has no depth and every colour
+/// attachment is linear; otherwise each linear one is drawn through its
+/// tiled shadow - NVK's rule (nvk_rendering_linear), since the hardware
+/// binds a zeta target only beside block-linear colour targets and the
+/// targets of one pass share a layout. A resolve needs a multisampled
+/// attachment, which nothing here can be: one asked for is said and not
+/// done.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdBeginRendering(
     cb: vk::CommandBuffer, info: *const vk::RenderingInfo<'_>,
 ) {
     let (Some(b), Some(info)) = (unsafe { buffer(cb) }, unsafe { info.as_ref() }) else { return };
     b.pass = None;
-    let attachments: Vec<&vk::RenderingAttachmentInfo<'_>> = (0..info.color_attachment_count as usize)
-        .map(|i| unsafe { &*info.p_color_attachments.add(i) })
-        .filter(|a| a.image_view != vk::ImageView::null())
-        .collect();
-    if attachments.len() > 1 {
-        once(Once::Attachments, "vulkan: rendering into several colour attachments - the first is \
-                                 drawn, the others are not yet");
+    if info.color_attachment_count as usize > MAX_TARGETS {
+        log!("vulkan: rendering into {} colour attachments - {MAX_TARGETS} here", info.color_attachment_count);
     }
     if info.view_mask != 0 {
         log!("vulkan: rendering with a view mask ({:#x}) - multiview is not reported here", info.view_mask);
     }
-    let mut color = unsafe { attached(attachments.first().copied()) };
-    if let Some((a, _)) = color {
-        if format::info(a.format).and_then(|i| i.target).is_none() {
-            log!("vulkan: rendering into format {} - not a colour target here", a.format.as_raw());
-            color = None;
-        } else if !a.image().layout.linear && surface_va(a.image(), a.level, a.layer).is_none() {
-            log!("vulkan: rendering into a slice of a 3D image made without 2D_ARRAY_COMPATIBLE");
-            color = None;
+    let count = (info.color_attachment_count as usize).min(MAX_TARGETS);
+    let infos: Vec<&vk::RenderingAttachmentInfo<'_>> = (0..count)
+        .map(|i| unsafe { &*info.p_color_attachments.add(i) })
+        .collect();
+    let mut colors: [Option<(Attach, vk::AttachmentLoadOp)>; MAX_TARGETS] = [None; MAX_TARGETS];
+    for (i, a) in infos.iter().enumerate() {
+        if a.resolve_mode != vk::ResolveModeFlags::NONE && a.resolve_image_view != vk::ImageView::null() {
+            once(Once::Resolve, "vulkan: a resolve of a colour attachment - attachments are single-sampled \
+                                 here, so there is nothing to resolve");
         }
+        let mut c = unsafe { attached(Some(a)) };
+        if let Some((at, _)) = c {
+            if format::info(at.format).and_then(|i| i.target).is_none() {
+                log!("vulkan: rendering into format {} - not a colour target here", at.format.as_raw());
+                c = None;
+            } else if !at.image().layout.linear && surface_va(at.image(), at.level, at.layer).is_none() {
+                log!("vulkan: rendering into a slice of a 3D image made without 2D_ARRAY_COMPATIBLE");
+                c = None;
+            }
+        }
+        colors[i] = c;
     }
     let depth_at = unsafe { attached(info.p_depth_attachment.as_ref()) };
     let stencil_at = unsafe { attached(info.p_stencil_attachment.as_ref()) };
@@ -617,38 +648,52 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
         }
     }
     let has_stencil = stencil_at.is_some() && depth.is_some_and(|d| d.image().info.zeta.is_some_and(|z| z.stencil));
-    if color.is_none() && depth.is_none() {
+    if colors.iter().all(|c| c.is_none()) && depth.is_none() {
         return;
     }
     let dev = unsafe { &*b.device };
-    // A linear colour image beside a depth image is drawn through its
-    // tiled shadow; a tiled one binds as it is.
-    let shadowed = depth.is_some() && color.is_some_and(|(a, _)| a.image().layout.linear);
-    if shadowed {
-        let image = unsafe { &mut *color.unwrap().0.image };
-        if image.shadow(dev).is_none() {
-            log!("vulkan: no memory for a colour image's tiled shadow - the pass draws without depth");
-            depth = None;
+    // Pitch-linear only if every colour attachment is and there is no
+    // depth; otherwise the linear ones through their shadows, and if one
+    // cannot have a shadow, the pass draws without it.
+    let linear = |c: &Option<(Attach, vk::AttachmentLoadOp)>| c.is_some_and(|(a, _)| a.image().layout.linear);
+    let all_linear = depth.is_none() && colors.iter().filter(|c| c.is_some()).all(linear);
+    let mut shadowed = 0u8;
+    if !all_linear {
+        for (i, c) in colors.iter_mut().enumerate() {
+            if !linear(c) {
+                continue;
+            }
+            let image = unsafe { &mut *c.unwrap().0.image };
+            if image.shadow(dev).is_none() {
+                log!("vulkan: no memory for a colour image's tiled shadow - attachment {i} is not drawn");
+                *c = None;
+            } else {
+                shadowed |= 1 << i;
+            }
         }
     }
-    let shadowed = shadowed && depth.is_some();
-    let color_info = attachments.first();
     // The layers drawn: the pass's count, no more than any attachment's
     // view has. A linear colour image is one surface.
     let mut layers = info.layer_count.max(1);
-    for a in color.iter().map(|c| c.0).chain(depth.iter().copied()) {
+    for a in colors.iter().flatten().map(|c| c.0).chain(depth.iter().copied()) {
         layers = layers.min(a.layers.max(1));
     }
-    if layers > 1 && color.is_some_and(|(a, _)| a.image().layout.linear) {
+    if layers > 1 && colors.iter().any(linear) {
         once(Once::Layered, "vulkan: layered rendering into a linear colour image - its first layer is \
                              drawn, it has no others here");
         layers = 1;
     }
+    let mut store = 0u8;
+    for (i, a) in infos.iter().enumerate() {
+        if a.store_op != vk::AttachmentStoreOp::DONT_CARE && a.store_op != vk::AttachmentStoreOp::NONE {
+            store |= 1 << i;
+        }
+    }
     let pass = Pass {
-        color: color.map(|c| c.0),
+        colors: colors.map(|c| c.map(|c| c.0)),
+        count: count.max(1) as u32,
         shadowed,
-        store: color_info.is_some_and(|a| a.store_op != vk::AttachmentStoreOp::DONT_CARE
-                                          && a.store_op != vk::AttachmentStoreOp::NONE),
+        store,
         depth,
         has_depth: depth.is_some() && depth_at.is_some(),
         has_stencil: depth.is_some() && has_stencil,
@@ -656,39 +701,48 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
         layers,
     };
     b.pass = Some(pass);
-    if shadowed {
-        let (a, load) = color.unwrap();
-        if load == vk::AttachmentLoadOp::LOAD || load == vk::AttachmentLoadOp::NONE_EXT {
-            shadow_copy(b, a.image(), info.render_area, true);
+    for (i, c) in colors.iter().enumerate() {
+        if let (Some((a, load)), true) = (c, shadowed & (1 << i) != 0) {
+            if *load == vk::AttachmentLoadOp::LOAD || *load == vk::AttachmentLoadOp::NONE_EXT {
+                shadow_copy(b, a.image(), info.render_area, true);
+            }
         }
     }
-    let mut c = zdepth::Clear::default();
-    if let (Some((_, vk::AttachmentLoadOp::CLEAR)), Some(a)) = (color, color_info) {
-        c.rgba = Some(unsafe { a.clear_value.color.uint32 });
-    }
+    // Depth and stencil go with the first colour clear, or alone.
+    let mut zs = zdepth::Clear::default();
     if let (Some((_, vk::AttachmentLoadOp::CLEAR)), Some(a), true) =
         (depth_at, unsafe { info.p_depth_attachment.as_ref() }, pass.has_depth)
     {
-        c.depth = Some(unsafe { a.clear_value.depth_stencil.depth });
+        zs.depth = Some(unsafe { a.clear_value.depth_stencil.depth });
     }
     if let (Some((_, vk::AttachmentLoadOp::CLEAR)), Some(a), true) =
         (stencil_at, unsafe { info.p_stencil_attachment.as_ref() }, pass.has_stencil)
     {
-        c.stencil = Some(unsafe { a.clear_value.depth_stencil.stencil });
+        zs.stencil = Some(unsafe { a.clear_value.depth_stencil.stencil });
     }
-    if c.word() != 0 {
-        clear_pass(b, info.render_area, 0..layers, &c);
+    for (i, c) in colors.iter().enumerate() {
+        if let Some((_, vk::AttachmentLoadOp::CLEAR)) = c {
+            let rgba = unsafe { infos[i].clear_value.color.uint32 };
+            let clear = zdepth::Clear { rgba: Some(rgba), target: i as u32, ..zs };
+            clear_pass(b, info.render_area, 0..layers, &clear);
+            zs = zdepth::Clear::default();
+        }
+    }
+    if zs.word() != 0 {
+        clear_pass(b, info.render_area, 0..layers, &zs);
     }
 }
 
-/// Rendering ends: a colour image drawn through its shadow gets the
+/// Rendering ends: each colour image drawn through its shadow gets the
 /// render area back, if its store op stores.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdEndRendering(cb: vk::CommandBuffer) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     if let Some(pass) = b.pass.take() {
-        if let (true, true, Some(a)) = (pass.shadowed, pass.store, pass.color) {
-            shadow_copy(b, a.image(), pass.area, false);
+        for (i, c) in pass.colors.iter().enumerate() {
+            if let (Some(a), true) = (c, pass.shadowed & pass.store & (1 << i) != 0) {
+                shadow_copy(b, a.image(), pass.area, false);
+            }
         }
     }
 }
@@ -757,7 +811,9 @@ pub unsafe extern "system" fn vkCmdClearColorImage(
                 (lv.tiling.block_size(), l.layers, layers.clone())
             };
             let pitch = l.array_stride as u32;
-            let targets = Targets { third, array_pitch: pitch, ..Targets::new(surface, format, memory, None) };
+            let mut targets = Targets::new(surface, format, memory, None);
+            targets.colors[0].third = third;
+            targets.colors[0].array_pitch = pitch;
             for layer in slices {
                 let c = zdepth::Clear { rgba: Some(rgba), layer, ..Default::default() };
                 clear_targets(b, &targets, (0, 0, w, h), &c);
@@ -856,22 +912,26 @@ pub unsafe extern "system" fn vkCmdClearDepthStencilImage(
             depth: r.aspect_mask.contains(vk::ImageAspectFlags::DEPTH).then_some(v.depth),
             stencil: (zf.stencil && r.aspect_mask.contains(vk::ImageAspectFlags::STENCIL)).then_some(v.stencil),
             layer: 0,
+            target: 0,
         };
         let (levels, layers) = range_of(image, r);
         for level in levels {
             let (w, h, _) = image.layout.level_extent(level);
             for layer in layers.clone() {
                 let Some(zeta) = zeta_of(image, level, layer) else { continue };
-                let (color, format, memory) = NO_COLOUR;
-                clear_targets(b, &Targets::new(color, format, memory, Some(zeta)), (0, 0, w, h), &c);
+                let mut targets = Targets::new(ClearTarget { va: 0, pitch: 64, height: 0 }, 0, 0, Some(zeta));
+                targets.colors[0] = Color::none(1);
+                clear_targets(b, &targets, (0, 0, w, h), &c);
             }
         }
     }
 }
 
-/// Clears inside rendering: each rectangle of the first colour
-/// attachment, of the depth and of the stencil, as the attachments name
-/// them.
+/// Clears inside rendering: each rectangle of each colour attachment
+/// named - one CLEAR_SURFACE per attachment, MRT_SELECT naming it, its
+/// own value - and of the depth and the stencil, which go with the first
+/// colour clear or alone (NVK's vkCmdClearAttachments). The write masks
+/// do not apply (see `depth::Clear::word`).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdClearAttachments(
     cb: vk::CommandBuffer, count: u32, attachments: *const vk::ClearAttachment,
@@ -879,31 +939,34 @@ pub unsafe extern "system" fn vkCmdClearAttachments(
 ) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let Some(pass) = b.pass else { return };
-    let mut c = zdepth::Clear::default();
+    let mut zs = zdepth::Clear::default();
+    let mut colors: Vec<zdepth::Clear> = Vec::new();
     for a in unsafe { slice(attachments, count) } {
         if a.aspect_mask.contains(vk::ImageAspectFlags::COLOR) {
-            if a.color_attachment != 0 {
-                once(Once::Attachments, "vulkan: a clear of a colour attachment past the first - \
-                                         not drawn yet");
-                continue;
-            }
-            if pass.color.is_some() {
-                c.rgba = Some(unsafe { a.clear_value.color.uint32 });
+            let i = a.color_attachment as usize;
+            if i < MAX_TARGETS && pass.colors[i].is_some() {
+                colors.push(zdepth::Clear { rgba: Some(unsafe { a.clear_value.color.uint32 }), target: i as u32,
+                                            ..Default::default() });
             }
         }
         if a.aspect_mask.contains(vk::ImageAspectFlags::DEPTH) && pass.has_depth {
-            c.depth = Some(unsafe { a.clear_value.depth_stencil.depth });
+            zs.depth = Some(unsafe { a.clear_value.depth_stencil.depth });
         }
         if a.aspect_mask.contains(vk::ImageAspectFlags::STENCIL) && pass.has_stencil {
-            c.stencil = Some(unsafe { a.clear_value.depth_stencil.stencil });
+            zs.stencil = Some(unsafe { a.clear_value.depth_stencil.stencil });
         }
     }
-    if c.word() == 0 {
-        return;
+    if let Some(first) = colors.first_mut() {
+        first.depth = zs.depth;
+        first.stencil = zs.stencil;
+    } else if zs.word() != 0 {
+        colors.push(zs);
     }
     for r in unsafe { slice(rect, rects) } {
         let first = r.base_array_layer;
-        clear_pass(b, r.rect, first..first.saturating_add(r.layer_count), &c);
+        for c in &colors {
+            clear_pass(b, r.rect, first..first.saturating_add(r.layer_count), c);
+        }
     }
 }
 
@@ -1186,13 +1249,27 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
         return;
     };
     let Some((targets, width, height)) = pass_targets(&pass) else { return };
-    if let Some(a) = pass.color {
-        if pipeline.color.is_some_and(|f| f != a.format) {
-            log!("vulkan: a pipeline made for format {} drawing into {}",
-                 pipeline.color.map(|f| f.as_raw()).unwrap_or(0), a.format.as_raw());
+    for (i, c) in pass.colors.iter().enumerate() {
+        if let Some(a) = c {
+            if pipeline.colors[i] != a.format && pipeline.colors[i] != vk::Format::UNDEFINED {
+                log!("vulkan: a pipeline made for format {} drawing into {} at attachment {i}",
+                     pipeline.colors[i].as_raw(), a.format.as_raw());
+            }
         }
     }
     let dev = unsafe { &*b.device };
+    // How the pixels meet the targets: the pipeline's, the blend constant
+    // from the command buffer where the pipeline leaves it dynamic, and
+    // nothing at all written to a slot the pass has no attachment in.
+    let mut blend = pipeline.blend;
+    if pipeline.dynamic_constants {
+        blend.constants = b.blend_constants.map(f32::to_bits);
+    }
+    for (t, c) in blend.targets.iter_mut().zip(pass.colors.iter()) {
+        if c.is_none() {
+            *t = nvpush::blend::Target { write: 0, ..nvpush::blend::Target::OPAQUE };
+        }
+    }
     let v = b.viewport.or(pipeline.viewport).unwrap_or(vk::Viewport {
         x: 0.0, y: 0.0, width: width as f32, height: height as f32,
         min_depth: 0.0, max_depth: 1.0,
@@ -1221,9 +1298,12 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
         [s.offset.x.max(0) as u32, s.offset.y.max(0) as u32, s.extent.width, s.extent.height]
     });
     // The streams the pipeline describes, up to the last of them.
+    // On the heap: a frame past a page would need __chkstk, which the
+    // driver has not got, and eight colour targets' state is already in
+    // this one.
     let used = pipeline.bindings.iter().rposition(|b| b.is_some()).map(|i| i + 1).unwrap_or(0);
-    let mut streams = [draw::Stream::default(); draw::STREAMS];
-    for (s, st) in streams.iter_mut().enumerate().take(used) {
+    let mut streams = alloc::vec![draw::Stream::default(); used];
+    for (s, st) in streams.iter_mut().enumerate() {
         if let Some((stride, divisor)) = pipeline.bindings[s] {
             *st = draw::Stream {
                 va: b.streams[s].0, bytes: b.streams[s].1,
@@ -1252,17 +1332,15 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
         || b.sets.iter().chain(b.buffers.iter()).any(|s| s.1 != 0);
     let d = draw::Draw {
         class_engine: dev.gr,
-        target: targets.color,
+        targets,
+        blend,
         width,
         height,
         viewport: [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth],
-        target_format: targets.format,
-        target_memory: targets.memory,
-        zeta: targets.zeta,
         depth,
         scissor,
         zero_va: dev.scratch.1 + ZERO_AT,
-        streams: &streams[..used],
+        streams: &streams,
         attributes: pipeline.attributes,
         vs_va: pipeline.vs.0,
         vs_registers: pipeline.vs.1,
@@ -1272,7 +1350,6 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
         fs_prefetch: pipeline.fs.2,
         gs: pipeline.gs,
         layer_from_shader: pipeline.writes_layer,
-        target_layers: (targets.third, targets.array_pitch),
         topology: pipeline.topology.0,
         draw_topology: pipeline.topology.1,
         first_vertex,
@@ -1340,6 +1417,7 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
 /// values the previous frames left - a buffer this command buffer
 /// updates first is shown as it was before). For a window that stays
 /// empty while its clear shows, this is where the draw went.
+#[inline(never)]
 fn describe_draw(n: u64, d: &draw::Draw<'_>, pipeline: &Pipeline) {
     let floats = |w: &[u32]| -> alloc::string::String {
         let mut out = alloc::string::String::new();
@@ -1362,12 +1440,20 @@ fn describe_draw(n: u64, d: &draw::Draw<'_>, pipeline: &Pipeline) {
     log!("vulkan: draw {n}: {} vertices from {}, instances {:?}, indexed {}, topology {:#x}/{:#x}, \
           viewport {}, scissor {:?}, cull {:?} front {:#x}, target {:#x} {}x{} format {:#x}",
          d.vertex_count, d.first_vertex, d.instances, d.index.is_some(), d.topology, d.draw_topology,
-         floats(&vp), d.scissor, d.cull, d.front_face, d.target.va, d.width, d.height, d.target_format);
-    if let Some(z) = &d.zeta {
+         floats(&vp), d.scissor, d.cull, d.front_face, d.targets.colors[0].surface.va, d.width, d.height,
+         d.targets.colors[0].format);
+    for (i, c) in d.targets.colors.iter().enumerate().take(d.targets.count as usize).skip(1) {
+        log!("vulkan: draw {n}: colour target {i} {:#x} format {:#x} memory {:#x}", c.surface.va, c.format, c.memory);
+    }
+    for (i, t) in d.blend.targets.iter().enumerate().take(d.targets.count as usize) {
+        log!("vulkan: draw {n}: target {i} blend {} colour {}/{} op {} alpha {}/{} op {} write {:#x}",
+             t.enable, t.src_color, t.dst_color, t.color_op, t.src_alpha, t.dst_alpha, t.alpha_op, t.write);
+    }
+    if let Some(z) = &d.targets.zeta {
         let dd = &d.depth;
         log!("vulkan: draw {n}: zeta target {:#x} format {:#x} {}x{} (block height {} GOBs), colour memory {:#x}; \
               depth test {} write {} compare {} stencil {} bias {} clamp {} clip {}",
-             z.va, z.format, z.layout.row_stride / z.texel, z.height, 1u32 << z.layout.y_log2, d.target_memory,
+             z.va, z.format, z.layout.row_stride / z.texel, z.height, 1u32 << z.layout.y_log2, d.targets.colors[0].memory,
              dd.test, dd.write, dd.compare, dd.stencil_test, dd.bias, dd.clamp, dd.clip);
     }
     for (s, st) in d.streams.iter().enumerate() {
@@ -1429,6 +1515,7 @@ pub unsafe extern "system" fn vkCmdDrawIndexed(
 /// It is NVK's indirect draw with the copy engine and the method
 /// processor where NVK has its MME: the arguments become methods by being
 /// fetched as a pushbuffer.
+#[inline(never)]
 fn draw_indirect(b: &mut CommandBuffer, d: &draw::Draw<'_>, params: bool, ind: Indirect) {
     let dev = unsafe { &*b.device };
     let (ce, word) = (dev.ce, dev.scratch.1 + COPY_AT);

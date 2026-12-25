@@ -331,9 +331,12 @@ pub fn vertex(format: vk::Format) -> Option<(u32, u32)> {
 /// - Storage images: the `storage` formats, optimal tiling only (a
 ///   storage view of a pitch image is not made here), with the same
 ///   without-format reads and writes and the same atomics.
-/// - Not reported, because not done: blending (COLOR_ATTACHMENT_BLEND),
-///   storage on linear images, and blits - DXVK draws its blits and its
-///   mip generation instead when BLIT_SRC and BLIT_DST are absent.
+/// - Blending (COLOR_ATTACHMENT_BLEND) on every colour target format
+///   that is not integer: nil's A column, which is exactly those rows
+///   (nil_formats.csv; NVK reports it from nil_format_supports_blending).
+/// - Not reported, because not done: storage on linear images, and blits
+///   - DXVK draws its blits and its mip generation instead when BLIT_SRC
+///   and BLIT_DST are absent.
 pub fn features(format: vk::Format) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
     use vk::FormatFeatureFlags2 as F;
     let mut buffer = if vertex(format).is_some() { F::VERTEX_BUFFER } else { F::empty() };
@@ -358,6 +361,9 @@ pub fn features(format: vk::Format) -> (vk::FormatFeatureFlags2, vk::FormatFeatu
     }
     if i.target.is_some() {
         common |= F::COLOR_ATTACHMENT;
+        if !i.integer {
+            common |= F::COLOR_ATTACHMENT_BLEND;
+        }
     }
     if i.zeta.is_some() {
         let optimal = common | F::DEPTH_STENCIL_ATTACHMENT | F::SAMPLED_IMAGE_DEPTH_COMPARISON;
@@ -459,6 +465,27 @@ mod tests {
         let (_, o, _) = features(vk::Format::R32_UINT);
         assert!(!o.contains(F::SAMPLED_IMAGE_FILTER_LINEAR));
         assert!(!o.contains(F::COLOR_ATTACHMENT_BLEND) && !o.contains(F::BLIT_SRC));
+    }
+
+    /// Blending as nil's A column has it: every colour target that is
+    /// not integer - UNORM, SNORM, sRGB, float, the packed ones - and no
+    /// integer one; never a format that is not a colour target.
+    #[test]
+    fn blending_follows_nil() {
+        use vk::FormatFeatureFlags2 as F;
+        let blends = |f: vk::Format| features(f).1.contains(F::COLOR_ATTACHMENT_BLEND);
+        for f in [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SNORM, vk::Format::B8G8R8A8_SRGB,
+                  vk::Format::A2B10G10R10_UNORM_PACK32, vk::Format::B10G11R11_UFLOAT_PACK32,
+                  vk::Format::R16G16B16A16_SFLOAT, vk::Format::R16G16B16A16_UNORM, vk::Format::R32_SFLOAT,
+                  vk::Format::R5G6B5_UNORM_PACK16, vk::Format::A8_UNORM_KHR] {
+            assert!(blends(f), "{}", f.as_raw());
+            assert!(features(f).0.contains(F::COLOR_ATTACHMENT_BLEND), "linear {}", f.as_raw());
+        }
+        for f in [vk::Format::R32_UINT, vk::Format::R8G8B8A8_SINT, vk::Format::A2B10G10R10_UINT_PACK32,
+                  vk::Format::R16G16_UINT, vk::Format::E5B9G9R9_UFLOAT_PACK32, vk::Format::D32_SFLOAT,
+                  vk::Format::BC1_RGB_UNORM_BLOCK] {
+            assert!(!blends(f), "{}", f.as_raw());
+        }
     }
 
     /// Storage and texel buffers by nil's columns: R32_UINT everything,

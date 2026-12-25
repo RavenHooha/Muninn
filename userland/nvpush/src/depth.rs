@@ -309,48 +309,96 @@ pub fn no_zeta(m: &mut dyn FnMut(u32, &[u32])) {
     m(SET_ZT_SELECT, &[0]);
 }
 
-/// What a pass renders into: one colour target (pitch-linear, or
-/// block-linear beside a zeta target; or DISABLED, format 0, for a pass
-/// with none) and the zeta target, if any.
+/// One colour target, as `SET_COLOR_TARGET_*(i)` takes it: the surface
+/// (its address; a pitch-linear target's row pitch in bytes, a
+/// block-linear one's width in texels - its row stride over the texel
+/// size, since the hardware has no tile width; its height), the format
+/// (0, DISABLED, for none), MEMORY (`Draw::target_memory`'s values:
+/// GR_LAYOUT_PITCH, or a block size, with bit 16 for a 3D level's
+/// slices), and THIRD_DIMENSION and ARRAY_PITCH in bytes - layers, or a
+/// 3D level's depth; one and zero for a single surface.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Targets {
-    pub color: crate::gpfifo::ClearTarget,
+pub struct Color {
+    pub surface: crate::gpfifo::ClearTarget,
     pub format: u32,
-    /// SET_COLOR_TARGET_MEMORY, as `Draw::target_memory`.
     pub memory: u32,
-    pub zeta: Option<Zeta>,
-    /// SET_COLOR_TARGET_THIRD_DIMENSION - layers, or a 3D level's depth
-    /// when MEMORY's bit 16 says so - and ARRAY_PITCH in bytes: one and
-    /// zero for a single surface.
     pub third: u32,
     pub array_pitch: u32,
 }
 
+impl Color {
+    /// A single surface.
+    pub const fn new(surface: crate::gpfifo::ClearTarget, format: u32, memory: u32) -> Color {
+        Color { surface, format, memory, third: 1, array_pitch: 0 }
+    }
+
+    /// NVK's unused target (nvk_CmdBeginRendering, a slot with no view):
+    /// address 0, width 64, height 0, format DISABLED, block-linear, the
+    /// pass's layer count as its third dimension. Nothing is written to it.
+    pub const fn none(layers: u32) -> Color {
+        Color { surface: crate::gpfifo::ClearTarget { va: 0, pitch: 64, height: 0 }, format: 0, memory: 0,
+                third: layers, array_pitch: 0 }
+    }
+
+    /// Its nine `SET_COLOR_TARGET_A(i)`.. words: A, B, WIDTH, HEIGHT,
+    /// FORMAT, MEMORY, THIRD_DIMENSION, ARRAY_PITCH (in words), LAYER.
+    pub fn words(&self) -> [u32; 9] {
+        let c = &self.surface;
+        [(c.va >> 32) as u32 & 0xff, c.va as u32, c.pitch, c.height, self.format, self.memory, self.third,
+         self.array_pitch >> 2, 0]
+    }
+}
+
+/// `SET_COLOR_TARGET_A(j)`'s stride: sixteen methods a target.
+pub const COLOR_TARGET_STRIDE: u32 = 64;
+
+/// What a pass renders into: up to eight colour targets (each
+/// pitch-linear, or block-linear - which is the only kind that binds
+/// beside a zeta target - or none) and the zeta target, if any. `count`
+/// is SET_CT_SELECT's TARGET_COUNT: targets 0..count are bound, in
+/// order (TARGETn = n), and every one of them is written out.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Targets {
+    pub colors: [Color; crate::blend::MAX_TARGETS],
+    pub count: u32,
+    pub zeta: Option<Zeta>,
+}
+
 impl Targets {
-    /// One surface's targets: a single layer.
+    /// One surface's targets: a single colour target, a single layer.
     pub fn new(color: crate::gpfifo::ClearTarget, format: u32, memory: u32, zeta: Option<Zeta>) -> Targets {
-        Targets { color, format, memory, zeta, third: 1, array_pitch: 0 }
+        let mut colors = [Color::none(1); crate::blend::MAX_TARGETS];
+        colors[0] = Color::new(color, format, memory);
+        Targets { colors, count: 1, zeta }
     }
 
-    /// What a draw binds: its colour target with the layers it says,
-    /// and its zeta target.
-    pub fn of_draw(t: &crate::gpfifo::draw::Draw<'_>) -> Targets {
-        Targets { third: t.target_layers.0, array_pitch: t.target_layers.1,
-                  ..Targets::new(t.target, t.target_format, t.target_memory, t.zeta) }
+    /// SET_CT_SELECT: TARGET_COUNT in 3:0, TARGETn (3 bits from bit 4)
+    /// naming colour target n for output n - one for a single target,
+    /// as it always was.
+    pub fn select(&self) -> u32 {
+        let n = self.count.clamp(1, crate::blend::MAX_TARGETS as u32);
+        (0..n).fold(n, |w, i| w | (i << (4 + 3 * i)))
     }
 
-    /// The words binding them, as a draw binds them: one colour target,
-    /// then the zeta target or none.
+    /// The words binding them, as a draw binds them: the selection, each
+    /// colour target, then the zeta target or none. For one target these
+    /// are the words a draw has always sent.
     pub fn emit(&self, m: &mut dyn FnMut(u32, &[u32])) {
         use crate::gpfifo::{GR_SET_COLOR_TARGET, GR_SET_CT_SELECT};
-        let c = &self.color;
-        m(GR_SET_CT_SELECT, &[1]);
-        m(GR_SET_COLOR_TARGET, &[(c.va >> 32) as u32 & 0xff, c.va as u32, c.pitch, c.height, self.format,
-                                 self.memory, self.third, self.array_pitch >> 2, 0]);
-        // A block-linear target uncompressed, as NVK says per image: its
-        // pages are generic memory, which has no compression tags.
-        if self.memory & crate::gpfifo::GR_LAYOUT_PITCH == 0 && self.format != 0 {
-            m(SET_COLOR_COMPRESSION, &[0]);
+        m(GR_SET_CT_SELECT, &[self.select()]);
+        let n = self.count.clamp(1, crate::blend::MAX_TARGETS as u32);
+        for (i, c) in self.colors.iter().enumerate().take(n as usize) {
+            m(GR_SET_COLOR_TARGET + i as u32 * COLOR_TARGET_STRIDE, &c.words());
+            // Uncompressed, as NVK says per image: the pages are generic
+            // memory, which has no compression tags. NVK says it for every
+            // bound target; target 0 has always said it for block-linear
+            // ones only, and a pitch-linear target 0 on the reset value -
+            // the words every stream since the first triangle has sent -
+            // while a target past the first has no such history, so every
+            // one of those with a format says it.
+            if c.format != 0 && (i > 0 || c.memory & crate::gpfifo::GR_LAYOUT_PITCH == 0) {
+                m(SET_COLOR_COMPRESSION + 4 * i as u32, &[0]);
+            }
         }
         match &self.zeta {
             Some(z) => z.emit(m),
@@ -369,11 +417,16 @@ pub struct Clear {
     /// CLEAR_SURFACE's RT_ARRAY_INDEX (25:10): the layer, or slice of a
     /// 3D target, cleared.
     pub layer: u32,
+    /// CLEAR_SURFACE's MRT_SELECT (9:6): the colour target `rgba` clears.
+    /// One colour target a clear; depth and stencil go with any of them.
+    pub target: u32,
 }
 
 impl Clear {
     /// CLEAR_SURFACE's word: Z (bit 0), STENCIL (1), R, G, B, A (2-5) of
-    /// colour target 0.
+    /// colour target `target` (MRT_SELECT, 9:6), the layer. The colour
+    /// write masks do not apply to a clear (nouveau's nvc0_clear: "COLOR_MASK
+    /// doesn't affect CLEAR_BUFFERS"), as Vulkan's clears require.
     pub fn word(&self) -> u32 {
         let mut w = 0;
         if self.depth.is_some() {
@@ -383,7 +436,7 @@ impl Clear {
             w |= CLEAR_STENCIL;
         }
         if self.rgba.is_some() {
-            w |= crate::gpfifo::GR_CLEAR_RGBA;
+            w |= crate::gpfifo::GR_CLEAR_RGBA | ((self.target & 0xf) << 6);
         }
         w | ((self.layer & 0xffff) << 10)
     }
@@ -803,7 +856,7 @@ mod tests {
         let target = ClearTarget { va: 0x40_0000_1000, pitch: 2560, height: 480 };
         let t = Targets::new(target, GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH, None);
         let rgba = [1, 2, 3, 4];
-        let c = Clear { rgba: Some(rgba), depth: None, stencil: None, layer: 0 };
+        let c = Clear { rgba: Some(rgba), depth: None, stencil: None, layer: 0, target: 0 };
         std::assert_eq!(gr_clear_targets(0xc797, &t, (8, 16, 100, 50), &c, 0x20_0000_0100, 9),
                         gr_clear_as(0xc797, &target, GR_FORMAT_A8B8G8R8, (8, 16, 100, 50), rgba,
                                     0x20_0000_0100, 9).to_vec());
@@ -818,7 +871,7 @@ mod tests {
         let z = Zeta { va: 0x10_0000_0000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 64, layer: 0, layers: 1 };
         let t = Targets::new(ClearTarget { va: 0x10_0100_0000, pitch: 64, height: 64 },
                              GR_FORMAT_A8B8G8R8, block_linear_memory(&BlockLinear::new(64, 64, 4)), Some(z));
-        let c = Clear { rgba: None, depth: Some(0.25), stencil: Some(0x15a), layer: 0 };
+        let c = Clear { rgba: None, depth: Some(0.25), stencil: Some(0x15a), layer: 0, target: 0 };
         let w = gr_clear_targets(0xc797, &t, (0, 0, 64, 64), &c, 0x20_0000_0100, 1);
         let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
         std::assert_eq!(w[at(SET_Z_CLEAR_VALUE, 1)], 0.25f32.to_bits());
@@ -917,10 +970,11 @@ mod tests {
         use crate::gpfifo::{ClearTarget, GR_CLEAR_SURFACE, GR_SET_COLOR_TARGET};
         std::assert_eq!(GR_CLEAR_SURFACE, number(CLC797, "NVC797_CLEAR_SURFACE"));
         std::assert_eq!(lo(CLC797, "NVC797_CLEAR_SURFACE_RT_ARRAY_INDEX"), 10);
-        let c = Clear { rgba: Some([0; 4]), depth: None, stencil: None, layer: 5 };
+        let c = Clear { rgba: Some([0; 4]), depth: None, stencil: None, layer: 5, target: 0 };
         std::assert_eq!(c.word() >> 10, 5);
-        let t = Targets { third: 6, array_pitch: 0x4000,
-                          ..Targets::new(ClearTarget { va: 0x10_0000_0000, pitch: 64, height: 64 }, 0xd5, 0, None) };
+        let mut t = Targets::new(ClearTarget { va: 0x10_0000_0000, pitch: 64, height: 64 }, 0xd5, 0, None);
+        t.colors[0].third = 6;
+        t.colors[0].array_pitch = 0x4000;
         let w = words(|m| t.emit(m));
         let i = w.iter().position(|x| *x == header(GR_SET_COLOR_TARGET, 9, 0)).unwrap();
         // Target 0's method of an indexed family: `(0x0818+(j)*64)`.
@@ -938,6 +992,50 @@ mod tests {
         std::assert_eq!(w[i + 3], 4);
         let i = w.iter().position(|x| *x == header(SET_ZT_LAYER, 1, 0)).unwrap();
         std::assert_eq!(w[i + 1], 3);
+    }
+
+    /// Three colour targets, the second NVK's unused one: SET_CT_SELECT's
+    /// count and TARGETn fields where clc797.h puts them (output n to
+    /// target n), each target's nine words at its own stride, the
+    /// compression word for the block-linear ones only; and a clear of
+    /// target 2 naming it in MRT_SELECT.
+    #[test]
+    fn several_colour_targets_bind_in_order() {
+        use crate::gpfifo::{ClearTarget, GR_SET_COLOR_TARGET, GR_SET_CT_SELECT};
+        std::assert_eq!(GR_SET_CT_SELECT, number(CLC797, "NVC797_SET_CT_SELECT"));
+        let at = |name: &str| {
+            let v = define(CLC797, name).split('+').next().unwrap();
+            u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap()
+        };
+        std::assert_eq!(GR_SET_COLOR_TARGET, at("NVC797_SET_COLOR_TARGET_A(j)"));
+        std::assert!(define(CLC797, "NVC797_SET_COLOR_TARGET_A(j)").ends_with("*64"));
+        std::assert_eq!(SET_COLOR_COMPRESSION, at("NVC797_SET_COLOR_COMPRESSION(i)"));
+        let l = BlockLinear::new(64, 64, 8);
+        let mut t = Targets::new(ClearTarget { va: 0x10_0000_0000, pitch: 64, height: 64 }, 0xd5, 0x20, None);
+        t.colors[1] = Color::none(1);
+        t.colors[2] = Color::new(ClearTarget { va: 0x10_0100_0000, pitch: l.row_stride / 8, height: 64 }, 0xca,
+                                 block_linear_memory(&l));
+        t.count = 3;
+        let w = words(|m| t.emit(m));
+        let sel = w[w.iter().position(|x| *x == header(GR_SET_CT_SELECT, 1, 0)).unwrap() + 1];
+        std::assert_eq!(sel & 0xf, 3);
+        for n in 0..3u32 {
+            let lo = lo(CLC797, &std::format!("NVC797_SET_CT_SELECT_TARGET{n}"));
+            std::assert_eq!((sel >> lo) & 7, n, "TARGET{n}");
+        }
+        let i = w.iter().position(|x| *x == header(GR_SET_COLOR_TARGET + 128, 9, 0)).unwrap();
+        std::assert_eq!(&w[i + 1..i + 10], &[0x10, 0x0100_0000, l.row_stride / 8, 64, 0xca, l.block_size(), 1, 0, 0]);
+        let i = w.iter().position(|x| *x == header(GR_SET_COLOR_TARGET + 64, 9, 0)).unwrap();
+        std::assert_eq!(&w[i + 1..i + 10], &[0, 0, 64, 0, 0, 0, 1, 0, 0]);
+        std::assert!(w.contains(&header(SET_COLOR_COMPRESSION, 1, 0)));
+        std::assert!(!w.contains(&header(SET_COLOR_COMPRESSION + 4, 1, 0)));
+        std::assert!(w.contains(&header(SET_COLOR_COMPRESSION + 8, 1, 0)));
+        std::assert!(!w.contains(&header(GR_SET_COLOR_TARGET + 192, 9, 0)));
+        let c = Clear { rgba: Some([0; 4]), target: 2, ..Clear::default() };
+        std::assert_eq!((c.word() >> lo(CLC797, "NVC797_CLEAR_SURFACE_MRT_SELECT")) & 0xf, 2);
+        std::assert_eq!(c.word() & 0x3c, 0x3c);
+        // One target selects as it always did: count 1, TARGET0 0.
+        std::assert_eq!(Targets::new(ClearTarget { va: 0, pitch: 64, height: 64 }, 0xd5, 0, None).select(), 1);
     }
 
     /// A fill of twelve-byte elements is two launches: X and Y from

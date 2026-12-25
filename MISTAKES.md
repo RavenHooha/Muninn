@@ -3693,3 +3693,45 @@ clock to offer. The kernel has had a battery-backed clock since; the
 shim never asked it. A decision documented as honest stays honest only
 while the fact behind it does - the comment was true when written and
 quietly became the reason the date was wrong.
+
+## 2026-12-24: blending promised and never done, and an output layout argued from location 0
+
+Monsters & Memories ran for minutes into a black window. Two of the
+reasons were in the driver's capability list again: independentBlend and
+dualSrcBlend were reported (DXVK requires them) while the driver did no
+blending at all - a pipeline that blended logged "draws overwrite" once
+and drew opaque - and maxColorAttachments was 1, so HDRP's G-buffer
+pipelines, four or more targets, were refused or drew only the first.
+It is the morning's mistake a fifth time in one day: a required feature
+reported to get a device, the debt kept in a log line.
+
+Building the real thing turned up one older mistake that every test had
+been blind to. The compiler left a pixel shader's output at register
+4 * location + component, and its header named the same bits. That is
+NAK's layout only while every location below the highest is written:
+NAK (copy_fs_outputs_nv) packs the outputs a vec4 per *written* target,
+and the hardware reads them that way, so a shader writing locations 0
+and 2 has location 2 in R4..R7, not R8..R11. Every shader the driver had
+compiled wrote location 0 alone, where the two rules agree - the layout
+was argued from the one case it had, which is the unwinder of 12-22 and
+the vertex ID base of this afternoon in a third place. tests/outputs.rs
+now runs the code and checks the registers for a gap, a lone location 2
+and a dual-source pair; four of its tests fail on the old mapping.
+
+Smaller ones, all caught before a boot. Eight colour targets and their
+blend state made each draw's description eight times larger, and the
+driver's draw function went past a page of stack - the link failed on
+__chkstk, which the driver does not have. The frame was measured from
+the disassembly (3,832 bytes after the first fix, 3,160 before the
+change) rather than guessed at, and the vertex streams moved to the
+heap. And the independent review found three things my tests did not:
+the colour blend and multisample state read through pointers Vulkan says
+may be anything when rasterization is discarded, the compression word
+left to the reset value for targets past the first (which nothing had
+ever bound), and a "cannot blend" log that fired for attachments with no
+format at all. The pattern of the first is the old one about reading
+what a structure says without asking whether it means anything in this
+case.
+
+None of this has run on the card yet: VKBLEND is in the autorun with
+the bytes every target should hold, and the first boot will say.
