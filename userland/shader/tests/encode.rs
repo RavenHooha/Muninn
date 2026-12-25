@@ -333,3 +333,30 @@ fn f2f_widens_either_half_and_f2fp_packs_two() {
         word(&[(0, 9, 0x03e), (9, 3, 4), (12, 3, PT), (16, 8, 3), (24, 8, 5), (32, 32, 0x3f80_0000), (64, 8, 255)]),
     );
 }
+
+#[test]
+fn lop3_with_registers_and_with_an_immediate_second_source() {
+    // LOP3.LUT R1, R1, R2, R3, 0xd8, !PT: encode_alu(0x012, ...) form 1,
+    // the table at 79:72, no .PAND (80), PT as the predicate written
+    // (83:81), and !PT as the predicate source (89:87, 90).
+    assert_eq!(
+        op(Op::Lop3 { dst: 1, a: Src::R(1), b: Src::R(2), c: Src::R(3), lut: 0xd8 }),
+        word(&[(0, 9, 0x012), (9, 3, 1), (12, 3, PT), (16, 8, 1), (24, 8, 1), (32, 8, 2), (64, 8, 3), (72, 8, 0xd8),
+               (81, 3, PT), (87, 3, PT), (90, 1, 1)]),
+    );
+    // LOP3.LUT R1, R1, 0x2, R2, 0xb8, !PT: form 4, the immediate in the
+    // second source - where the insert's mask goes since 2026-12-25.
+    assert_eq!(
+        op(Op::Lop3 { dst: 1, a: Src::R(1), b: Src::Imm(2), c: Src::R(2), lut: 0xb8 }),
+        word(&[(0, 9, 0x012), (9, 3, 4), (12, 3, PT), (16, 8, 1), (24, 8, 1), (32, 32, 2), (64, 8, 2), (72, 8, 0xb8),
+               (81, 3, PT), (87, 3, PT), (90, 1, 1)]),
+    );
+}
+
+#[test]
+#[should_panic(expected = "LOP3's third source must be a register")]
+fn lop3_with_an_immediate_third_source_is_refused() {
+    // Form 2 (0x412): no such instruction - the card refused it as an
+    // illegal encoding, and NAK's legalizer never makes it.
+    op(Op::Lop3 { dst: 1, a: Src::R(1), b: Src::R(2), c: Src::Imm(2), lut: 0xd8 });
+}

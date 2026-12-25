@@ -753,6 +753,10 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
         // NAK sm70_encode.rs OpLop3: 0x012, the table in 79:72, no .PAND,
         // the predicate result to PT and the predicate input false.
         Op::Lop3 { dst, a, b, c, lut } => {
+            // The third source is a register or RZ: LOP3 has no form
+            // with anything else there (NAK's legalizer never makes one,
+            // and the card refused 0x412 as an illegal encoding).
+            assert!(!matches!(c, Src::Imm(_) | Src::UR(_)), "LOP3's third source must be a register: {c:?}");
             alu(&mut e, 0x012, Some(dst), Some(a), Some(b), Some(c));
             e.set(72, 8, lut as u64);
             e.bit(80, false);
