@@ -15,8 +15,10 @@ review. What was built differs from the proposal below:
   where it is first defined or first live-in to where it is last used or
   last live-out; values with several definitions (phis, variables stored
   under control flow) take their register where their life begins;
-- predicates stay in the block that made them (crossing blocks is refused
-  for now), with SM80's 13-cycle predicate latency; every block's first
+- predicates stay in the block that made them, with SM80's 13-cycle
+  predicate latency; a boolean used in another block is carried as a
+  register holding 1 or 0 (a SEL where it was made) and turned back into a
+  predicate there by ISETP.NE (added 2026-12-24); every block's first
   instruction waits on all scoreboards; stalls over 15 become NOPs;
 - `if (c) demote` is one predicated KILL (NAK's demote_if), and the header
   says KILLS_PIXELS.
@@ -43,7 +45,10 @@ Added 2026-12-23, for DXVK's presenter (dxvk_present_frag):
   the value, predicate and predicate-vector maps.
 - **Switch** on a value the compiler knows (DXVK's colour spaces are
   specialization constants) is a branch to the case it picks; on a value
-  it does not know, refused. `OpUnreachable` ends a block (DXVK's merge
+  known only at run time (added 2026-12-24) a compare and predicated
+  branch per case literal, then the default - NIR's if-ladder in one
+  piece - the merge getting a barrier by the if's rule, an edge into a
+  target with phis taking its copies on a path of its own. `OpUnreachable` ends a block (DXVK's merge
   after a switch whose every case returns).
 - **Booleans**: a vector comparison is one FSETP/ISETP a component;
   and/or/equality of two predicates is a PLOP3 (NAK's lop2), `all`/`any`
