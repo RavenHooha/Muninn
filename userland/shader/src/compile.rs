@@ -31,8 +31,13 @@ use alloc::vec::Vec;
 
 mod image;
 mod memory;
+mod shared_check;
 use image::{Comp, ImageKind};
 pub use memory::NUM_WORKGROUPS_AT;
+pub use shared_check::{
+    read_shared_record, shared_limit, SharedRecord, SHARED_CHECK_AT, SHARED_CHECK_BYTES, SHARED_GRANULE,
+    SHARED_RECORD_MAGIC, SHARED_RECORD_WORDS,
+};
 
 /// What the card runs: the program header, the code, and how many
 /// registers a thread needs (SET_PIPELINE_REGISTER_COUNT). A compute
@@ -53,6 +58,22 @@ pub struct Compiled {
     /// at all, and whether target 1 holds a dual-source blend's second
     /// colour (location 0 index 1). Zero for any other stage.
     pub color_outputs: u32,
+    /// With the shared memory check (`Options::shared_check`), each
+    /// site's instruction - the index in `code`, sixteen bytes an
+    /// instruction - by site number, the number a record names. Empty
+    /// without the check.
+    pub shared_sites: Vec<u32>,
+}
+
+/// What a compile may be asked for beyond the module, its layout and
+/// its specialization. The default is the plain compile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// A compute shader's every shared memory access checked first, and
+    /// a thread about to run past the end recording what it was about
+    /// to do before doing it anyway (compile/shared_check.rs). Off, the
+    /// code is the plain compile's, byte for byte.
+    pub shared_check: bool,
 }
 
 /// The colour targets a pixel shader can write (SPHV3_T2's OMAP_TARGET
@@ -215,7 +236,9 @@ enum Ir {
     AtomS { dst: V, addr: Option<V>, offset: i32, data: Val, cmp: Option<Val>, op: Atom, ty: AtomTy },
     S2R { dst: V, sr: u8 },
     Bar,
-    MemBar { scope: Scope },
+    /// A memory barrier, in every thread or only where `pred` holds
+    /// (the shared memory check's: compile/shared_check.rs).
+    MemBar { scope: Scope, pred: Option<(V, bool)> },
     CCtl { op: u8 },
     IMadWide { dst: [V; 2], a: V, b: Val, c: [V; 2] },
     /// The set bits of a value (POPC).
@@ -5059,7 +5082,8 @@ fn uses(ir: &Ir) -> Vec<V> {
             v.extend(cmp.iter().flat_map(|c| vals(&[*c])));
             v
         }
-        Ir::S2R { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. } => vec![],
+        Ir::S2R { .. } | Ir::Bar | Ir::CCtl { .. } => vec![],
+        Ir::MemBar { pred, .. } => pred.iter().map(|p| p.0).collect(),
         Ir::IMadWide { a, b, c, .. } => {
             let mut v = vec![*a];
             v.extend(vals(&[*b]));
@@ -5314,7 +5338,8 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
             val(data);
             if let Some(c) = cmp { val(c) }
         }
-        Ir::S2R { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. } => {}
+        Ir::S2R { .. } | Ir::Bar | Ir::CCtl { .. } => {}
+        Ir::MemBar { pred, .. } => { if let Some(p) = pred { p.0 = f(p.0) } }
         Ir::IMadWide { a, b, c, .. } => {
             *a = f(*a);
             val(b);
@@ -6355,7 +6380,7 @@ fn pregs(op: &Op) -> (Option<u8>, Vec<u8>) {
         Op::PLop3 { dst, a, b, .. } => (Some(*dst), vec![*a, *b]),
         Op::Bra { cond: Some((p, _)), .. } | Op::Kill { cond: Some((p, _)) } | Op::Sel { cond: (p, _), .. }
         | Op::Ldg { pred: Some((p, _)), .. } | Op::Stg { guard: Some((p, _)), .. }
-        | Op::AtomG { guard: Some((p, _)), .. } => (None, vec![*p]),
+        | Op::AtomG { guard: Some((p, _)), .. } | Op::MemBar { guard: Some((p, _)), .. } => (None, vec![*p]),
         _ => (None, vec![]),
     }
 }
@@ -6583,6 +6608,12 @@ fn lower_new<'a>(m: &'a Module, bind: Bindings<'a>, stage: Stage, emit_keys: Vec
 /// decide is folded: comparisons and logic on them, selects on them,
 /// branches on them - the side not taken is not compiled at all.
 pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)]) -> Result<Compiled, String> {
+    compile_options(words, bind, spec, Options::default())
+}
+
+/// `compile_specialized`, with what `opts` asks for as well.
+pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Options)
+                       -> Result<Compiled, String> {
     let m = spirv::parse_specialized(words, spec)?;
     let stage = match m.model {
         spirv::MODEL_VERTEX => Stage::Vertex,
@@ -6661,6 +6692,16 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
     drop_dead(&mut l.ir);
     define_undefined(&mut l.ir);
     mark_nodep(&mut l.ir);
+    // The shared memory check goes in last, on the IR the allocator will
+    // see: every access left is one the code holds, in order. Its words
+    // are in the push constants' constant buffer, which the layout must
+    // have.
+    let sites = if opts.shared_check && stage == Stage::Compute {
+        let (cb, _) = bind(0, 0, Kind::Push).ok_or("the shared memory check, and no push constants' constant buffer")?;
+        shared_check::instrument(&mut l.ir, cb, shared_limit(l.shared_bytes), m.local_size)
+    } else {
+        0
+    };
 
     let (last_use, first) = last_uses(&l.ir);
     let mut early: BTreeMap<usize, Vec<V>> = BTreeMap::new();
@@ -6687,6 +6728,24 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
     };
     a.run(&l.ir)?;
     let instrs = schedule(&a.out)?;
+    // Each site's instruction: each IR shared access became one LDS,
+    // STS or ATOMS, in order, and the check makes none of its own.
+    // Labels take no space in the code.
+    let mut shared_sites = Vec::new();
+    if sites > 0 {
+        let mut at = 0u32;
+        for i in &instrs {
+            match i.op {
+                Op::Label(_) => continue,
+                Op::Lds { .. } | Op::Sts { .. } | Op::AtomS { .. } => shared_sites.push(at),
+                _ => {}
+            }
+            at += 1;
+        }
+        if shared_sites.len() != sites as usize {
+            return Err(format!("the shared memory check counted {sites} sites and the code holds {}", shared_sites.len()));
+        }
+    }
 
     let mut h = Header::new(stage);
     if stage != Stage::Compute {
@@ -6771,6 +6830,7 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         color_outputs: if stage == Stage::Fragment {
             l.outputs.keys().filter(|&&k| k != FRAG_DEPTH_KEY && k < 4 * MAX_COLOR_TARGETS as u16).fold(0, |m, k| m | 1 << k)
         } else { 0 },
+        shared_sites,
     })
 }
 

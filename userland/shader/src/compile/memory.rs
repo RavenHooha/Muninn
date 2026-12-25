@@ -623,7 +623,7 @@ impl Lower<'_> {
                 2 if !global => Scope::Cta,
                 _ => Scope::Gpu,
             };
-            self.ir.push(Ir::MemBar { scope: s });
+            self.ir.push(Ir::MemBar { scope: s, pred: None });
             if global && acquire {
                 self.ir.push(Ir::CCtl { op: 4 });
             }
@@ -923,7 +923,10 @@ impl Alloc {
                 self.out.push(Op::IMadWide { dst: r, a: sa, b: sb, c: cr, signed: false });
             }
             Ir::Bar => self.out.push(Op::Bar),
-            Ir::MemBar { scope } => self.out.push(Op::MemBar { scope: *scope }),
+            Ir::MemBar { scope, pred } => {
+                let g = pred.map(|(p, n)| (self.pred_reg(p), n));
+                self.out.push(Op::MemBar { scope: *scope, guard: g });
+            }
             Ir::CCtl { op } => self.out.push(Op::CCtl { op: *op }),
             _ => unreachable!(),
         }

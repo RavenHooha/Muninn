@@ -373,8 +373,10 @@ pub enum Op {
     S2R { dst: u8, sr: u8 },
     /// BAR.SYNC: wait for every thread of the workgroup.
     Bar,
-    /// MEMBAR: order this thread's memory accesses before and after.
-    MemBar { scope: Scope },
+    /// MEMBAR: order this thread's memory accesses before and after,
+    /// the thread guarded by `guard` (the shared memory check's, which
+    /// waits only in a thread that has just written a record).
+    MemBar { scope: Scope, guard: Option<(u8, bool)> },
     /// POPC: the set bits of `src`.
     PopC { dst: u8, src: Src },
     /// The bits of a register in reverse order.
@@ -1091,11 +1093,12 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
         }
         // NAK OpMemBar: 0x992, not MMIO (72), the scope at 78:76, not
         // .SC (80).
-        Op::MemBar { scope } => {
+        Op::MemBar { scope, guard: g } => {
             e.set(0, 12, 0x992);
             e.bit(72, false);
             e.set(76, 3, scope as u64);
             e.bit(80, false);
+            guard = g;
         }
         // NAK OpPopC: 0x109, the source in the second slot, its bitwise
         // not at 63 (clear).

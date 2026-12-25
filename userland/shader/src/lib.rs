@@ -22,4 +22,8 @@ pub mod encode;
 pub mod sph;
 pub mod spirv;
 
-pub use compile::{compile, compile_specialized, compile_with, Bindings, Compiled, ComputeInfo, Kind, NUM_WORKGROUPS_AT};
+pub use compile::{
+    compile, compile_options, compile_specialized, compile_with, read_shared_record, shared_limit, Bindings, Compiled,
+    ComputeInfo, Kind, Options, SharedRecord, NUM_WORKGROUPS_AT, SHARED_CHECK_AT, SHARED_CHECK_BYTES, SHARED_GRANULE,
+    SHARED_RECORD_MAGIC, SHARED_RECORD_WORDS,
+};

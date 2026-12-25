@@ -38,6 +38,7 @@ mod mem;
 mod pipeline;
 mod plan;
 mod query;
+mod shared_check;
 mod wsi;
 
 use ash::vk;
@@ -118,6 +119,9 @@ pub(crate) fn lost() -> bool {
         log!("vulkan: VK_ERROR_DEVICE_LOST - the card's firmware took this program's channel down \
               (exception {}{}); every wait, submit, acquire and present answers that from now on",
              st[1], fault);
+        // A shader that faulted on shared memory wrote what it was about
+        // to do first, if the check was on: now is when it is wanted.
+        shared_check::report();
     }
     true
 }

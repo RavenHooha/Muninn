@@ -59,7 +59,7 @@ struct Stage {
 }
 
 fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) -> Result<Stage, vk::Result> {
-    compile_full(module, layout, spec, false).map(|c| Stage {
+    compile_full(module, layout, spec, false, false).map(|c| Stage {
         code: c.code, registers: c.registers, writes_layer: c.writes_layer, color_outputs: c.color_outputs,
         dump: c.dump,
     })
@@ -74,6 +74,9 @@ struct Made {
     color_outputs: u32,
     /// The dump number the log gave it (u32::MAX for NVK's capture).
     dump: u32,
+    /// With the shared memory check, each site's instruction
+    /// (shader::Compiled::shared_sites); empty without it.
+    sites: Vec<u32>,
 }
 
 /// Shaders compiled so far: each one's dump number.
@@ -129,7 +132,12 @@ pub const COMPUTE_SLOTS: usize = 8;
 /// checked against its range as a storage buffer is (NVK reads the
 /// uniform buffers it has no constant buffer for from memory the same
 /// way).
-fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], compute: bool)
+///
+/// `check`: a compute shader compiled with the shared memory check
+/// (shared_check.rs). Should the checked compile fail where the plain
+/// one would not, the plain one is used and the log says so: the check
+/// is a diagnostic, never a reason a pipeline cannot be made.
+fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], compute: bool, check: bool)
                 -> Result<Made, vk::Result> {
     let bind = |set: u32, binding: u32, kind: shader::Kind| -> Option<(u8, u16)> {
         match kind {
@@ -178,7 +186,16 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
             }
         }
     };
-    let why = match shader::compile_specialized(&module.spirv, &bind, spec) {
+    let plain = shader::Options::default();
+    let checked = shader::Options { shared_check: check, ..plain };
+    let compiled = match shader::compile_options(&module.spirv, &bind, spec, checked) {
+        Err(why) if check => {
+            log!("vulkan: a compute shader not compiled with the shared memory check ({why}); compiled without it");
+            shader::compile_options(&module.spirv, &bind, spec, plain)
+        }
+        other => other,
+    };
+    let why = match compiled {
         Ok(c) => {
             let n = DUMPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             log!("vulkan: compiled a {:?} shader: {} instructions, {} registers (dump {n})",
@@ -186,7 +203,7 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
             let bytes = c.bytes();
             dump(n, module, layout, spec, &bytes);
             return Ok(Made { code: bytes, registers: c.registers, compute: c.compute, writes_layer: c.writes_layer,
-                             color_outputs: c.color_outputs, dump: n });
+                             color_outputs: c.color_outputs, dump: n, sites: c.shared_sites });
         }
         Err(why) => why,
     };
@@ -198,7 +215,7 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
             // components (tri.frag); the header says so (OMAP_TARGET).
             let omap = if code.len() >= 76 { u32::from_le_bytes([code[72], code[73], code[74], code[75]]) } else { 0 };
             Ok(Made { code: code.to_vec(), registers, compute: None, writes_layer: false, color_outputs: omap,
-                      dump: u32::MAX })
+                      dump: u32::MAX, sites: Vec::new() })
         }
         None => {
             log!("vulkan: a shader of {} words of SPIR-V not compiled: {why}", module.spirv.len());
@@ -877,11 +894,13 @@ pub enum AnyPipeline {
 
 /// What a dispatch needs from its pipeline: the code (no header in
 /// front - the QMD names it), the registers a thread takes, and the
-/// workgroup's size, shared memory and barrier use.
+/// workgroup's size, shared memory and barrier use; and its dump
+/// number, which a dispatch hands the shared memory check as its tag.
 pub struct ComputePipeline {
     pub code: u64,
     pub registers: u32,
     pub info: shader::ComputeInfo,
+    pub dump: u32,
 }
 
 unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipelineCreateInfo<'_>)
@@ -900,7 +919,8 @@ unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipe
         return Err(vk::Result::ERROR_INVALID_SHADER_NV);
     };
     let spec = specialization(unsafe { info.stage.p_specialization_info.as_ref() });
-    let Made { code, registers, compute, dump, .. } = compile_full(&module, layout, &spec, true)?;
+    let check = dev.shared_check.1 != 0;
+    let Made { code, registers, compute, dump, sites, .. } = compile_full(&module, layout, &spec, true, check)?;
     let Some(info) = compute else {
         log!("vulkan: a compute pipeline whose shader is not a compute shader");
         return Err(vk::Result::ERROR_INVALID_SHADER_NV);
@@ -914,7 +934,20 @@ unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipe
          info.local_size, info.shared_bytes, info.barriers, va);
     // No header in front of a grid's code: the QMD names it.
     crate::note_code(va, code.len(), 0, dump, vk::ShaderStageFlags::COMPUTE.as_raw());
-    Ok(ComputePipeline { code: va, registers, info })
+    // Where each shared memory access is, so a record's site is an
+    // instruction of the dump's code: site:instruction, sixteen to a line.
+    if !sites.is_empty() {
+        log!("vulkan: dump {dump} has {} shared memory access sites (instruction k at byte 16k of its code); \
+              site:instruction follows", sites.len());
+        for (k, chunk) in sites.chunks(16).enumerate() {
+            let mut line = alloc::string::String::new();
+            for (j, at) in chunk.iter().enumerate() {
+                line.push_str(&alloc::format!(" {}:{at}", 16 * k + j));
+            }
+            log!("vulkan: dump {dump} sites{line}");
+        }
+    }
+    Ok(ComputePipeline { code: va, registers, info, dump })
 }
 
 #[unsafe(no_mangle)]

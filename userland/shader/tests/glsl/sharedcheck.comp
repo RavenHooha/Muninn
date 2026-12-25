@@ -1,0 +1,19 @@
+#version 450
+// The shared memory check (compile/shared_check.rs): a store to shared
+// memory at the invocation's own index, a barrier, and a load at an
+// index read from a buffer - data the compiler never sees, as in the
+// game shader the check was written for. A 16 x 4 workgroup, so the
+// record's flat invocation index is worked out from two components.
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+shared uint s[64];
+layout(std430, set = 0, binding = 0) buffer B {
+    uint idx[192];
+    uint got[192];
+} b;
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    uint g = gl_WorkGroupID.x * 64u + i;
+    s[i] = i * 3u;
+    barrier();
+    b.got[g] = s[b.idx[g]];
+}

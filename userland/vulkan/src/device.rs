@@ -56,6 +56,10 @@ pub struct Device {
     pub violations: AtomicU64,
     /// Card memory events live in, under `lock`.
     pub events: crate::query::Slab,
+    /// The shared memory check's record buffer (shared_check.rs):
+    /// (program address, card address), zeros for none - this device's
+    /// compute shaders are then compiled without the check.
+    pub shared_check: (u64, u64),
 }
 
 /// `MUNINN_VK_STATE`: how draws send the 3D engine's state.
@@ -181,7 +185,7 @@ pub unsafe extern "system" fn vkCreateDevice(
         code, code_used: 0, tic: Pool::new(tic, POOL_ENTRIES), tsc: Pool::new(tsc, SAMPLER_ENTRIES), lock: Lock::new(),
         queue: Queue { device: core::ptr::null_mut() }, last: 0, state: State::from_environment(),
         draws: AtomicU64::new(0), draw_words: AtomicU64::new(0), violations: AtomicU64::new(0),
-        events: crate::query::Slab::default(),
+        events: crate::query::Slab::default(), shared_check: crate::shared_check::allocate(),
     }));
     unsafe { crate::image::put_null_descriptors(&mut *device) };
     unsafe {
@@ -232,6 +236,7 @@ pub unsafe extern "system" fn vkDestroyDevice(d: vk::Device, _: *const Callbacks
                          v => alloc::format!(" - {v} WORDS A SKIPPED GROUP WOULD HAVE SENT"),
                      });
             }
+            crate::shared_check::release(dev.shared_check.0);
             muninn_gpu(op::CLOSE, 0, 0);
             release::<_, Device>(d);
         }
@@ -263,6 +268,8 @@ pub(crate) enum Waited {
 /// the caller allows - and not a moment past the device being lost,
 /// which is what lets a wait with no timeout end at all when the
 /// channel is taken down (VKCOMPUT.EXE on 12/23 waited for ever).
+/// A fence that passes, or a device lost, is when the shared memory
+/// check's records are read (shared_check.rs).
 pub(crate) fn wait_for(seq: u32, timeout_ns: u64) -> Waited {
     if seq == 0 {
         return Waited::Reached;
@@ -271,9 +278,11 @@ pub(crate) fn wait_for(seq: u32, timeout_ns: u64) -> Waited {
     loop {
         let slice = left_ms.min(1000);
         if unsafe { muninn_gpu(op::WAIT, seq as u64, slice) } != REFUSED {
+            crate::shared_check::report();
             return Waited::Reached;
         }
         if lost() {
+            crate::shared_check::report();
             return Waited::Lost;
         }
         if left_ms == u64::MAX {
